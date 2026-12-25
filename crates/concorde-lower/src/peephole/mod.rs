@@ -362,10 +362,14 @@ impl MetaPtr {
             if r < self.ms_len {
                 let mf = &mut *self.ms.add(r);
                 if mf.first == first {
-                    if new_words != u32::MAX {
-                        mf.words = new_words;
+                    // Never clobber `u32::MAX` (`Measured::forget`): `mf.refs` is stale after `devirt`/`const_spec`
+                    // rewrote `OP_CALL` targets, so subsequent `strip::Funcs::reachable` must rescan this fn's ops!
+                    if mf.words != u32::MAX {
+                        if new_words != u32::MAX {
+                            mf.words = new_words;
+                        }
+                        mf.pads = new_pads;
                     }
-                    mf.pads = new_pads;
                     return true;
                 }
             }
@@ -902,10 +906,12 @@ pub(crate) fn optimize_and_prune_reachable_ex(
                 let first = plan.starts[r];
                 let i = ms.funcs.partition_point(|f| f.first < first);
                 if let Some(mf) = ms.funcs.get_mut(i).filter(|f| f.first == first) {
-                    if new_words != u32::MAX {
-                        mf.words = new_words;
+                    if mf.words != u32::MAX {
+                        if new_words != u32::MAX {
+                            mf.words = new_words;
+                        }
+                        mf.pads = new_pads;
                     }
-                    mf.pads = new_pads;
                 }
             }
         }

@@ -13,19 +13,39 @@ pub(super) enum Wrap {
     Angle,
 }
 
+/// Single-pass check for plain `a::b::c` paths (`IDENT` / `:` tokens with no two adjacent `IDENT`s).
+#[inline]
+fn is_plain_path(t: &Toks, lo: usize, hi: usize) -> bool {
+    let mut prev_ident = false;
+    for i in lo..hi {
+        let k = t.kind[i];
+        if k == kind::IDENT {
+            if prev_ident {
+                return false;
+            }
+            prev_ident = true;
+        } else if k == kind::PUNCT && t.aux[i] == b':' as u32 {
+            prev_ident = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 #[inline]
 pub(super) fn wrap_for(fk: u32, flags: u32, t: &Toks, lo: usize, hi: usize) -> Wrap {
     let n = hi - lo;
-    let v = t.view();
     match fk {
         FK_EXPR | FK_EXPR_2021 => {
-            // Atomic: one token, one delimited group, or a path (identifiers joined by `::`: two identifiers in a
+            if n <= 1 {
+                return Wrap::None;
+            }
+            let v = t.view();
+            // Atomic: one delimited group, or a path (identifiers joined by `::`: two identifiers in a
             // row are not a path, `x as f32` is a cast that `&$e` must not split).
-            let atomic = n <= 1
-                || (kind::is_open(t.kind[lo]) && t.kind[lo] != kind::OPEN_BRACE && group_end(&v, lo, hi) == hi - 1)
-                || ((lo..hi)
-                    .all(|i| t.kind[i] == kind::IDENT || (t.kind[i] == kind::PUNCT && t.aux[i] == b':' as u32))
-                    && (lo + 1..hi).all(|i| !(t.kind[i] == kind::IDENT && t.kind[i - 1] == kind::IDENT)));
+            let atomic = (kind::is_open(t.kind[lo]) && t.kind[lo] != kind::OPEN_BRACE && group_end(&v, lo, hi) == hi - 1)
+                || is_plain_path(t, lo, hi);
             if atomic || block_like(t, &v, lo, hi) { Wrap::None } else { Wrap::Paren }
         }
         // `1 as $t << n`: the invisible group ends the type (twin: `plan.metal`).
@@ -40,6 +60,7 @@ pub(super) fn wrap_for(fk: u32, flags: u32, t: &Toks, lo: usize, hi: usize) -> W
             }
         }
         FK_TY => {
+            let v = t.view();
             let rec = Rec { v, end: hi };
             let plain = n > 0
                 && t.kind[lo] == kind::IDENT
@@ -126,10 +147,19 @@ fn block_like(t: &Toks, v: &TokView<'_>, lo: usize, hi: usize) -> bool {
     false
 }
 
-pub(super) fn piece_text(t: &Toks, src: &Source, i: usize) -> String {
-    let text = String::from_utf8_lossy(src.text(t.lo[i], t.hi[i])).to_string();
-    match t.kind[i] {
-        kind::LIT_STR => text.trim_matches('"').to_string(),
-        _ => text.trim_start_matches("r#").to_string(),
+pub(super) fn push_piece_text(t: &Toks, src: &Source, i: usize, out: &mut Vec<u8>) {
+    let raw = src.text(t.lo[i], t.hi[i]);
+    let append_trimmed = |s: &str, out: &mut Vec<u8>| {
+        let trimmed = match t.kind[i] {
+            kind::LIT_STR => s.trim_matches('"'),
+            _ => s.trim_start_matches("r#"),
+        };
+        out.extend_from_slice(trimmed.as_bytes());
+    };
+    if let Ok(s) = std::str::from_utf8(raw) {
+        append_trimmed(s, out);
+    } else {
+        let lossy = String::from_utf8_lossy(raw);
+        append_trimmed(&lossy, out);
     }
 }

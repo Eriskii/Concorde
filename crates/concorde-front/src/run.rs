@@ -170,6 +170,9 @@ pub struct Front {
     pub unresolved_calls: usize,
     pub diags: Vec<Diag>,
     pub timings: Timings,
+    /// True when no further macro-expansion rounds will run on `self.ex` (`limit.is_none()` in `world_of`, i.e. not
+    /// the intermediate host world of `run_shared`), letting `Front::into_world()` release expansion-only tables.
+    pub(crate) is_final_world: bool,
 }
 
 /// Room for what expansion adds, in tenths of the loaded count: `(allocated, faulted in)`.
@@ -183,15 +186,18 @@ pub(crate) fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// Bytes of the CPU parser's buffers kept for reuse during the item rounds and the bodies, at most.
-const RECYCLE_CAP: usize = 256 << 20;
+/// Bytes of the CPU parser's buffers kept for reuse during the item rounds and the bodies, at most (`64 MiB` while
+/// running beside a concurrent proc-macro host build so idle `MADV_ZERO` pools never stack on top of host peak RSS).
+const RECYCLE_CAP: usize = 128 << 20;
+const RECYCLE_CAP_BESIDE: usize = 64 << 20;
 
 /// `PageBuf` recycling while it lives (also when a stage fails in between).
 pub(crate) struct Recycling;
 
 impl Recycling {
     pub(crate) fn start() -> Recycling {
-        concorde_cpu::recycle_start(RECYCLE_CAP);
+        let cap = if concorde_cpu::is_beside() { RECYCLE_CAP_BESIDE } else { RECYCLE_CAP };
+        concorde_cpu::recycle_start(cap);
         Recycling
     }
 }
@@ -238,8 +244,62 @@ pub fn run_shared<R: Send>(
     run_impl(opts, t0, &side, Some(host))
 }
 
-/// Loads the crates `opts` names, reusing the process-wide `Loader` pool when `opts.threads == 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolRole {
+    /// Normal build or primary proc-macro host (Host #1): uses `shared_pool()` on P-cores.
+    Shared,
+    /// Secondary proc-macro host (Host #2, `opts.pm.is_some() && !opts.pm_host_crates.is_empty()`): on the critical
+    /// path alongside Host #1! Uses its own 8-thread P-core pool + loader (`Qos::UserInitiated`) during `pm_split` so
+    /// it never serializes on `shared_pool()` (Host #1) or `beside_pool()` (`MAIN`), and never sets global `beside`.
+    HostBeside,
+    /// Background program build (`MAIN`, `opts.pm.is_some() && opts.pm_host_crates.is_empty()`): runs on its own
+    /// `beside_pool()` at `Qos::Utility` (E-cores) while Host #1 & Host #2 build on P-cores with zero contention,
+    /// then switches back to `shared_pool()` at `after_boot()` right before `expand: proc macros`.
+    ProgramBeside,
+}
+
+impl PoolRole {
+    fn of(has_pm: bool, has_share: bool, has_pm_host_crates: bool) -> PoolRole {
+        if has_pm && !has_share {
+            if has_pm_host_crates { PoolRole::HostBeside } else { PoolRole::ProgramBeside }
+        } else {
+            PoolRole::Shared
+        }
+    }
+}
+
+/// Dedicated thread pool for a `ProgramBeside` front run (`MAIN` running concurrently while proc-macro hosts build):
+/// avoids blocking the hosts' pools while giving `MAIN` 8 `Qos::Utility` threads (`cpu_threads / 2`, clamped `4..=8`)
+/// so `load`, `load_macro_mods`, and `bodies before PM` finish alongside Host #2 without stealing P-cores.
+fn beside_pool(threads: usize) -> &'static concorde_cpu::Pool {
+    static BESIDE_POOL: std::sync::OnceLock<concorde_cpu::Pool> = std::sync::OnceLock::new();
+    let n = if threads == 0 {
+        (concorde_cpu::Capabilities::global().cpu_threads / 2).clamp(4, 8)
+    } else {
+        threads
+    };
+    BESIDE_POOL.get_or_init(|| concorde_cpu::Pool::new(n))
+}
+
+/// Dedicated P-core thread pool for a secondary proc-macro host (`HostBeside`, e.g. Host #2 running concurrently with
+/// Host #1 and `MAIN`): isolates Host #2 from both `shared_pool()` (Host #1) and `beside_pool()` (`MAIN`).
+fn host2_pool(threads: usize) -> &'static concorde_cpu::Pool {
+    static HOST2_POOL: std::sync::OnceLock<concorde_cpu::Pool> = std::sync::OnceLock::new();
+    let n = if threads == 0 {
+        (concorde_cpu::Capabilities::global().cpu_threads / 2).clamp(4, 8)
+    } else {
+        threads
+    };
+    HOST2_POOL.get_or_init(|| concorde_cpu::Pool::new(n))
+}
+
+/// Loads the crates `opts` names, reusing the process-wide `Loader` pool when `opts.threads == 0` (or an isolated
+/// loader per `PoolRole` so Host #1, Host #2, and `MAIN` never serialize on each other's `job_lock`).
 pub(crate) fn load(opts: &Options) -> Result<Loaded, String> {
+    load_inner(opts, PoolRole::Shared)
+}
+
+fn load_inner(opts: &Options, role: PoolRole) -> Result<Loaded, String> {
     let mut lo = LoadOptions::new(&opts.library);
     lo.user = opts.user.clone();
     lo.libs = opts.libs.clone();
@@ -249,7 +309,16 @@ pub(crate) fn load(opts: &Options) -> Result<Loaded, String> {
     lo.proc_macro = opts.proc_macro;
     lo.target = opts.target;
     if opts.threads == 0 {
-        Loader::shared().load(lo)
+        match role {
+            PoolRole::ProgramBeside | PoolRole::HostBeside => {
+                // One-shot isolated loader for `Host #2` / `MAIN` during `pm_split`: drop its `Pool` and `~40–64 MiB`
+                // `StreamWorkers` (`LexWorker` + `LoadWorker` buffers) immediately after `load()` instead of pinning
+                // them permanently in a `static OnceLock` across `check`/`lower`/`opt`/`codegen`.
+                let n = (concorde_cpu::Capabilities::global().cpu_threads / 2).clamp(4, 8);
+                Loader::new(n)?.load(lo)
+            }
+            PoolRole::Shared => Loader::shared().load(lo),
+        }
     } else {
         Loader::new(opts.threads)?.load(lo)
     }
@@ -259,15 +328,13 @@ pub(crate) fn load(opts: &Options) -> Result<Loaded, String> {
 /// given, the libraries' sealed environments and the proc macros; beside a macro host's build (`beside`), a pool of its
 /// own.
 pub(crate) fn configure(opts: &Options, map: &CrateMap, ex: &mut Expander, beside: bool) {
-    if beside {
-        // Not the shared pool, which the host's build uses (one job at a time). Cached per process (no leak).
-        static BESIDE_POOL: std::sync::OnceLock<concorde_cpu::Pool> = std::sync::OnceLock::new();
-        let n = if opts.threads == 0 {
-            concorde_cpu::Capabilities::global().cpu_threads.max(1)
-        } else {
-            opts.threads
-        };
-        ex.pool = BESIDE_POOL.get_or_init(|| concorde_cpu::Pool::new(n));
+    configure_with_pool(opts, map, ex, beside.then(|| beside_pool(opts.threads)));
+}
+
+fn configure_with_pool(opts: &Options, map: &CrateMap, ex: &mut Expander, pool: Option<&'static concorde_cpu::Pool>) {
+    if let Some(p) = pool {
+        // Isolated pool (cached per process, no leak) so concurrent host/program builds never serialize on `job_lock`.
+        ex.pool = p;
     }
     ex.user_root = opts.user.as_ref().zip(opts.user_given.clone()).map(|(u, g)| (u.root.clone(), g));
     ex.lib_roots = opts.libs.iter().zip(&opts.libs_given).map(|(l, g)| (l.krate.root.clone(), g.clone())).collect();
@@ -339,6 +406,44 @@ pub(crate) fn test_harness(ld: &Loaded, map: &CrateMap, ex: &mut Expander, syn: 
     Ok(krate)
 }
 
+/// Replaces `ld` with a lightweight metadata-only [`Loaded`] (`Loaded::from_meta`) once `adapt` has copied all
+/// token, source, symbol, and AST columns into `ex`, releasing hundreds of MB of loader virtual/physical pages on
+/// a tracked `Qos::Utility` background drop thread BEFORE expansion, body parsing, and Metal buffer allocation.
+pub(crate) fn release_loaded_bulk(ld: &mut Loaded, library: &std::path::Path, ex: &mut Expander) -> Result<(), String> {
+    let target = ld.target();
+    let stats = std::mem::take(&mut ld.stats);
+    let meta = concorde_load::output::LoadedMeta {
+        library: library.to_path_buf(),
+        target,
+        src_len: ld.src_len,
+        n_tokens: ld.n_tokens,
+        n_nodes: ld.n_nodes,
+        files: std::mem::take(&mut ld.files),
+        file_start: std::mem::take(&mut ld.file_start),
+        file_tok: std::mem::take(&mut ld.file_tok),
+        file_node: std::mem::take(&mut ld.file_node),
+        file_err: std::mem::take(&mut ld.file_err),
+        crates: std::mem::take(&mut ld.crates),
+        modules: std::mem::take(&mut ld.modules),
+        branches: std::mem::take(&mut ld.branches),
+        data: std::mem::take(&mut ld.data),
+        diags: std::mem::take(&mut ld.diags),
+        missing_mods: std::mem::take(&mut ld.missing_mods),
+    };
+    let mut slim = Loaded::from_meta(meta)?;
+    slim.stats = stats;
+    let old = std::mem::replace(ld, slim);
+    if !concorde_cpu::is_beside() && (ld.n_tokens >= (1 << 18) || ld.n_nodes >= (1 << 17)) {
+        ex.push_bg_drop(std::thread::spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            drop(old);
+        }));
+    } else {
+        drop(old);
+    }
+    Ok(())
+}
+
 /// Joins the background prefault threads (already finished during item expansion) and submits the non-blocking
 /// residency batch for the spliced arena columns and token buffers so the GPU wires them while `bodies` runs.
 pub(crate) fn finish_tail(
@@ -372,27 +477,38 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     mut host: Option<H>,
 ) -> Result<(Front, R), String> {
     let mut tm = Timings::default();
+    // Separate critical-path proc-macro host builds (Host #1 on `shared_pool()`, Host #2 on `host2_pool()` at P-core
+    // QoS) from the background program build (`MAIN` on `beside_pool()` at `Qos::Utility` during `0..250ms`) so Host
+    // #2 never serializes behind `MAIN` on `beside_pool().job_lock` or runs on E-cores!
+    let role = PoolRole::of(opts.pm.is_some(), opts.share.is_some(), !opts.pm_host_crates.is_empty());
+    let beside = role == PoolRole::ProgramBeside;
+    if beside {
+        concorde_cpu::set_beside(true);
+    }
     // Helper: the expansion parser's grammar (the Metal device is created by `concorde_gpu::boot_at_start!` in a binary
     // that opts in; otherwise `MetalContext::empty` creates it on first use, below).
     let threads = opts.threads;
-    let syn_thread = std::thread::spawn(move || if threads == 0 { Syn::shared() } else { Syn::new(threads) });
+    let syn_thread = std::thread::spawn(move || {
+        if threads != 0 {
+            Syn::new(threads)
+        } else {
+            match role {
+                PoolRole::ProgramBeside => Syn::with_static_pool(beside_pool(0)),
+                PoolRole::HostBeside => Syn::with_static_pool(host2_pool(0)),
+                PoolRole::Shared => Syn::shared(),
+            }
+        }
+    });
     let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
     // Pre-warm the loader's GPU co-lexer asynchronously when the GPU device is already ready so large files offload
     // immediately without stalling `load()`. Skip under burst-locked `CONCORDE_DEFER_GPU_LOCK=1` (concurrent `build.rs`).
     if concorde_cpu::Capabilities::global().has_gpu() && !defer_gpu_lock {
         concorde_load::prewarm_gpu_lexer();
     }
-    // A program with proc macros runs its front beside its macro host's build, which it waits for: until its proc
-    // macros' turn its threads take the cores the host's build leaves (`Utility`, pools of its own). In a world shared
-    // with the host there is no other build: the host's is this front's first part.
-    let beside = opts.pm.is_some() && opts.share.is_none();
-    if beside {
-        concorde_cpu::set_beside(true);
-    }
 
     let t = Instant::now();
     let span = trace::span("front: load");
-    let mut ld = load(opts)?;
+    let mut ld = load_inner(opts, role)?;
     tm.load = ms(t);
     drop(span);
     if trace::front("")
@@ -432,18 +548,26 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     concorde_resolve::register(&mut ctx)?;
     concorde_ty::register(&mut ctx)?;
     // Keep the GPU awake across the front's residency, body-parse, resolve, and collect commits unless
-    // `CONCORDE_DEFER_GPU_LOCK=1` is set (concurrent Cargo `build_script_build` processes only hold the cross-process
-    // GPU lock during short GPU bursts — `early` body parse and `resolve + collect` — releasing it immediately while
-    // CPU expansion, body macros, and splice run).
-    let mut awake =
-        if caps.has_gpu() && !defer_gpu_lock { Some(concorde_gpu::awake::Awake::start(&mut ctx)?) } else { None };
+    // `CONCORDE_DEFER_GPU_LOCK=1` is set (concurrent Cargo `build_script_build` processes) or this build is running
+    // beside an earlier critical-path proc-macro host build (`HostBeside` / `ProgramBeside`: defer all Metal GPU
+    // submissions until Pass 2 so Host #1 owns 100% of the GPU during `early` / `resolve` / `collect`).
+    let defer_pass1_gpu = role != PoolRole::Shared;
+    let mut awake = if caps.has_gpu() && !defer_gpu_lock && !defer_pass1_gpu {
+        Some(concorde_gpu::awake::Awake::start(&mut ctx)?)
+    } else {
+        None
+    };
     tm.ctx = ms(w);
     drop(span);
     // The Metal device is up: promote the shared worker pool (used by `adapt`, expansion, and codegen) out of
     // `Qos::Utility` right now so `adapt` runs on performance cores instead of throttled background cores.
     concorde_cpu::note_boot_done();
-    if concorde_cpu::boot_done() && !beside {
-        concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot());
+    if concorde_cpu::boot_done() {
+        match role {
+            PoolRole::Shared => concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot()),
+            PoolRole::HostBeside => host2_pool(opts.threads).set_qos_others(concorde_cpu::after_boot()),
+            PoolRole::ProgramBeside => {}
+        }
     }
     // Compute non-std token/node counts once so `ex` virtual capacities, GPU early-body parsing, and Pass-2 body
     // prefaulting scale cleanly on large non-std graphs (e.g. `rustc-main`) without growing small/build.rs crates.
@@ -490,9 +614,15 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let t = Instant::now();
     let span = trace::span("front: adapt");
     let mut map = CrateMap::new(&ld);
-    let mut ex = adapt::expander_with_cap(&ld, &map, ex_tok_cap, ex_node_cap);
+    let adapt_pool = match role {
+        PoolRole::ProgramBeside => beside_pool(opts.threads),
+        PoolRole::HostBeside => host2_pool(opts.threads),
+        PoolRole::Shared => concorde_cpu::shared_pool(),
+    };
+    let mut ex = adapt::expander_with_cap_on_pool(&ld, &map, ex_tok_cap, ex_node_cap, adapt_pool);
     adapt::link_empty_roots(&mut ld, &map, &ex);
-    configure(opts, &map, &mut ex, beside);
+    release_loaded_bulk(&mut ld, &opts.library, &mut ex)?;
+    configure_with_pool(opts, &map, &mut ex, (role != PoolRole::Shared).then_some(adapt_pool));
     // A world shared with the host: the program's crates start after the host's root (expander ids).
     let program_lo: Option<u16> = match &opts.share {
         Some(s) => match map.lib(s.host_root) {
@@ -512,40 +642,52 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // Started after `adapt` so background page faults never contend with `adapt`'s column copies on XNU's `vm_map` lock.
     // On burst-locked `<= 2`-thread concurrent builds (`CONCORDE_DEFER_GPU_LOCK=1`, e.g. Cargo `build.rs`) without
     // shared-world host splits, both `prefault_async` and `make_resident` are skipped — so defer allocation to
-    // `Tail::fresh(&ctx, &ex)` right before `splice`, allocating tight exact-sized Metal buffers once instead of
-    // speculative oversized estimates.
-    let (nt, ns) = (ld.n_tokens, ld.src_len);
-    let defer_tail_alloc = defer_gpu_lock && caps.pinned && caps.cpu_threads <= 2 && opts.share.is_none();
-    let (mut reserve, mut pending_tail) = if defer_tail_alloc {
-        (None, None)
-    } else {
+    // `Tail::fresh(&ctx, &ex)` right before `splice`. Likewise for `HostBeside` / `ProgramBeside` (`defer_pass1_gpu`
+    // without `opts.share`), defer allocating/prefaulting 1–2.5 GiB of Metal buffers until Pass 2
+    // (`promote_to_shared_and_gpu`) so Host #1 / Host #2 are already done and peak simultaneous RSS drops dramatically
+    // while Pass 2 still overlaps prefault + residency with `pm_turn` / `bodies`.
+    let (nt, ns, n_loaded_nodes) = (ld.n_tokens, ld.src_len, ld.n_nodes);
+    let alloc_pending_tail = |ctx: &MetalContext, make_res: bool| -> Result<
+        (Option<concorde_ty::Reserve>, Option<(splice::Prefault, upload::PrefaultToks, Option<concorde_gpu::PendingBatch>)>),
+        String,
+    > {
         let mc = if tiny_lazy_build {
-            let cols_cap = ld.n_nodes * 22 / 10 + (1 << 16);
+            let cols_cap = n_loaded_nodes * 22 / 10 + (1 << 16);
             let tok_cap = nt * 2 + (1 << 16);
             let src_cap = ns + ns / 2 + (1 << 20);
             FrontMetalCaps {
                 cols_cap,
                 tok_cap,
                 src_cap,
-                cols_touch: (ld.n_nodes * 16 / 10).min(cols_cap),
+                cols_touch: (n_loaded_nodes * 16 / 10).min(cols_cap),
                 tok_touch: (nt * 13 / 10).min(tok_cap),
                 src_touch: (ns + ns / 8).min(src_cap),
             }
         } else {
-            front_metal_caps(ld.n_nodes, nt, ns, est, g, opts.bodies, has_pm, concorde_cpu::host_memory_bytes())
+            front_metal_caps(n_loaded_nodes, nt, ns, est, g, opts.bodies, has_pm, concorde_cpu::host_memory_bytes())
         };
-        let prefault = splice::Cols::alloc(&ctx, mc.cols_cap)?.prefault_async(mc.cols_touch);
+        let prefault = splice::Cols::alloc(ctx, mc.cols_cap)?.prefault_async(mc.cols_touch);
         let prefault_toks =
-            upload::TokBufs::alloc_cap(&ctx, mc.tok_cap, mc.src_cap)?.prefault_async(mc.tok_touch, mc.src_touch);
+            upload::TokBufs::alloc_cap(ctx, mc.tok_cap, mc.src_cap)?.prefault_async(mc.tok_touch, mc.src_touch);
         let res_nodes = if tiny_lazy_build {
-            ld.n_nodes * 18 / 10 + (1 << 16)
+            n_loaded_nodes * 18 / 10 + (1 << 16)
         } else {
-            ld.n_nodes * (g.nodes.1 - 1) / 10 + (1 << 16)
+            n_loaded_nodes * (g.nodes.1 - 1) / 10 + (1 << 16)
         };
-        let reserve = concorde_ty::Reserve::new(&ctx, res_nodes)?;
-        let warm_tables =
-            if defer_gpu_lock { None } else { Some(upload::make_resident(&ctx, &[], &[], reserve.buffers())?) };
-        (Some(reserve), Some((prefault, prefault_toks, warm_tables)))
+        let reserve = concorde_ty::Reserve::new(ctx, res_nodes)?;
+        let warm_tables = if make_res {
+            Some(upload::make_resident(ctx, &[], &[], reserve.buffers())?)
+        } else {
+            None
+        };
+        Ok((Some(reserve), Some((prefault, prefault_toks, warm_tables))))
+    };
+    let defer_tail_alloc = (defer_gpu_lock && caps.pinned && caps.cpu_threads <= 2 && opts.share.is_none())
+        || (defer_pass1_gpu && opts.share.is_none());
+    let (mut reserve, mut pending_tail) = if defer_tail_alloc {
+        (None, None)
+    } else {
+        alloc_pending_tail(&ctx, !defer_gpu_lock && !defer_pass1_gpu)?
     };
     let mut tail: Option<Tail> = None;
 
@@ -574,26 +716,30 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     if trace::front("") {
         eprintln!("[front] expander start (cfg + scan of the roots) {:.1} ms", ms(ts));
     }
-    let mut early = match &gpu_parser {
-        Some(p) => {
-            let mut skip = lazy_std_crates(opts, &map, ex.crates.len());
-            if opts.pm.is_some() {
-                let pm_dep = ex.pm_dependent_crates();
-                if skip.is_empty() {
-                    skip = pm_dep;
-                } else {
-                    for (s, d) in skip.iter_mut().zip(pm_dep) {
-                        *s |= d;
+    let mut early = if defer_pass1_gpu {
+        None
+    } else {
+        match &gpu_parser {
+            Some(p) => {
+                let mut skip = lazy_std_crates(opts, &map, ex.crates.len());
+                if opts.pm.is_some() {
+                    let pm_dep = ex.pm_dependent_crates();
+                    if skip.is_empty() {
+                        skip = pm_dep;
+                    } else {
+                        for (s, d) in skip.iter_mut().zip(pm_dep) {
+                            *s |= d;
+                        }
                     }
                 }
+                if skip.is_empty() {
+                    crate::early::Early::start(&ex, (&ctx, p))?
+                } else {
+                    crate::early::Early::start_filtered(&ex, (&ctx, p), &skip, None)?
+                }
             }
-            if skip.is_empty() {
-                crate::early::Early::start(&ex, (&ctx, p))?
-            } else {
-                crate::early::Early::start_filtered(&ex, (&ctx, p), &skip, None)?
-            }
+            None => None,
         }
-        None => None,
     };
     if defer_gpu_lock && early.is_some() {
         concorde_gpu::release_lock_when_idle();
@@ -651,7 +797,9 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         rounds += ex.run(&mut syn, opts.max_rounds.saturating_sub(rounds))?;
     }
     let body_room = |opts: &Options, ld: &Loaded| {
-        if opts.lazy_std_bodies {
+        if tiny_lazy_build {
+            (ld.n_tokens / 32, ld.n_nodes / 16)
+        } else if opts.lazy_std_bodies {
             if !pm_split && non_std_toks * 2 >= ld.n_tokens {
                 (
                     (non_std_toks / 2).clamp(ld.n_tokens / 6, ld.n_tokens / 2),
@@ -672,12 +820,12 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         if opts.bodies {
             let tb = Instant::now();
             let _span = trace::span("front: bodies before the proc macros");
-            let gpu = gpu_parser.as_ref().map(|p| (&ctx, p));
+            let gpu = if defer_pass1_gpu { None } else { gpu_parser.as_ref().map(|p| (&ctx, p)) };
             let room = Some(body_room(opts, &ld));
             let skip = ex.pm_dependent_crates();
             let lazy = lazy_std_crates(opts, &map, ex.crates.len());
             crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early.take(), room, 0, &skip, None, &lazy, &mut || {
-                finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)
+                if defer_pass1_gpu { Ok(()) } else { finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail) }
             })?;
             let done: Vec<bool> = skip.into_iter().map(|dep| !dep).collect();
             pre_pm_done = Some((ex.arena.len(), done));
@@ -693,13 +841,18 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             missing_modules(&ld, &ex, Some(lo))?;
             unknown_names(&ex, false, Some(lo))?;
             tm.expand = ms(t) - tm.bodies;
+            // Drain background body-parse drop threads (`early`/`deferred`/`late_gpu` Metal & `PageBuf` buffers)
+            // before tearing down `PageBuf` recycling and entering `world_of` so those 150–400+ MiB never overlap
+            // `resolve`/`collect` peak RSS.
+            ex.join_bg_drops();
             // The parser's dropped buffers are not kept past the host's world.
             drop(recycling.take());
             finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)?;
             let first = tail.take().expect("the first world's buffers");
             let w = (Some(lo as usize), None);
             let size = crate::world::NextTail::size_after(&ex, &ld);
-            let (front, r) = world_of(opts, t0, ctx, ld, map, ex, tm.clone(), first, rounds, w, awake.take(), side)?;
+            let (front, r) =
+                world_of(opts, t0, ctx, ld, map, ex, tm.clone(), first, rounds, w, awake.take(), None, side)?;
             let tw = Instant::now();
             // The whole world's buffers, made while the host's back end runs (`NextTail`).
             let next = crate::world::NextTail::start(size);
@@ -716,40 +869,91 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             recycling = Some(Recycling::start());
         }
         let _span = trace::span("front: proc macros and the rounds after them");
-        // From here on the program's build is the one that matters.
-        concorde_cpu::set_beside(false);
-        let q = concorde_cpu::after_boot();
-        syn.set_qos(q);
-        ex.pool.set_qos_others(q);
-        // Overlap Pass-2 GPU + background CPU pre-parsing of unparsed `pm_dependent` crate bodies (e.g. the 60+
-        // `rustc_*` crates depending on `rustc_macros`) with the proc-macro host turn (`ex.run` below), keeping
-        // Metal dispatches strictly <= `EARLY_GPU_MAX_TOKENS` (Rule-0 safe) and skipping std + Pass-1 crates.
-        if opts.bodies
-            && early.is_none()
-            && let Some(p) = &gpu_parser
-        {
-            let mut skip2 = lazy_std_crates(opts, &map, ex.crates.len());
-            if let Some((_, done)) = pre_pm_done.as_ref() {
-                if skip2.is_empty() {
-                    skip2 = done.clone();
-                } else {
-                    for (s, &d) in skip2.iter_mut().zip(done) {
-                        *s |= d;
+        // For `ProgramBeside` (`MAIN`), Host #1 and Host #2 have already finished their GPU work by Pass 2 (~380 ms):
+        // promote onto `shared_pool()`, start deferred GPU residency/awake, and overlap Pass-2 `Early` with `pm_turn`.
+        // For `HostBeside` (Host #2), keep `host2_pool` and defer GPU activation until AFTER `ex.run` (when Host #1
+        // has finished!) so Host #2 never contends with Host #1's GPU `collect` (`~137..164 ms`) or `lower` on
+        // `shared_pool()`!
+        let promote_to_shared_and_gpu =
+            |ctx: &mut MetalContext,
+             ex: &mut Expander,
+             syn: &mut Syn,
+             awake: &mut Option<concorde_gpu::awake::Awake>,
+             pending_tail: &mut Option<(splice::Prefault, upload::PrefaultToks, Option<concorde_gpu::PendingBatch>)>,
+             reserve: &mut Option<concorde_ty::Reserve>|
+             -> Result<(), String> {
+                if opts.threads == 0 {
+                    ex.pool = concorde_cpu::shared_pool();
+                    syn.use_shared_pool();
+                }
+                let q = concorde_cpu::after_boot();
+                syn.set_qos(q);
+                ex.pool.set_qos_others(q);
+                if pending_tail.is_none() && reserve.is_none() && !(defer_gpu_lock && caps.pinned && caps.cpu_threads <= 2)
+                {
+                    let (r, p) = alloc_pending_tail(ctx, caps.has_gpu() && !defer_gpu_lock)?;
+                    *reserve = r;
+                    *pending_tail = p;
+                }
+                if caps.has_gpu() && !defer_gpu_lock {
+                    if awake.is_none() {
+                        *awake = Some(concorde_gpu::awake::Awake::start(ctx)?);
+                    }
+                    if let (Some((_, _, wt @ None)), Some(res)) = (pending_tail.as_mut(), reserve.as_ref()) {
+                        *wt = Some(upload::make_resident(ctx, &[], &[], res.buffers())?);
                     }
                 }
+                Ok(())
+            };
+        if beside {
+            concorde_cpu::set_beside(false);
+        }
+        if role != PoolRole::HostBeside {
+            if role != PoolRole::Shared {
+                promote_to_shared_and_gpu(&mut ctx, &mut ex, &mut syn, &mut awake, &mut pending_tail, &mut reserve)?;
+            } else {
+                let q = concorde_cpu::after_boot();
+                syn.set_qos(q);
+                ex.pool.set_qos_others(q);
             }
-            let done_before = pre_pm_done.as_ref().map(|(n, d)| (*n, d.as_slice()));
-            early = crate::early::Early::start_filtered_with_budget(&ex, (&ctx, p), &skip2, done_before, 82, 12_000_000)?;
-            if defer_gpu_lock && early.is_some() {
-                concorde_gpu::release_lock_when_idle();
-            }
-            if let Some(e) = early.as_mut() {
-                let pm_cpu_threads = (caps.default_worker_threads() / 2).clamp(4, 8);
-                e.start_cpu_with_threads(&syn, pm_cpu_threads);
+            // Overlap Pass-2 GPU + background CPU pre-parsing of unparsed `pm_dependent` crate bodies (e.g. the 60+
+            // `rustc_*` crates depending on `rustc_macros`) with the proc-macro host turn (`ex.run` below), keeping
+            // Metal dispatches strictly <= `EARLY_GPU_MAX_TOKENS` (Rule-0 safe) and skipping std + Pass-1 crates.
+            if opts.bodies
+                && early.is_none()
+                && let Some(p) = &gpu_parser
+            {
+                let mut skip2 = lazy_std_crates(opts, &map, ex.crates.len());
+                if let Some((_, done)) = pre_pm_done.as_ref() {
+                    if skip2.is_empty() {
+                        skip2 = done.clone();
+                    } else {
+                        for (s, &d) in skip2.iter_mut().zip(done) {
+                            *s |= d;
+                        }
+                    }
+                }
+                let done_before = pre_pm_done.as_ref().map(|(n, d)| (*n, d.as_slice()));
+                early =
+                    crate::early::Early::start_filtered_with_budget(&ex, (&ctx, p), &skip2, done_before, 82, 12_000_000)?;
+                if defer_gpu_lock && early.is_some() {
+                    concorde_gpu::release_lock_when_idle();
+                }
+                if let Some(e) = early.as_mut() {
+                    let pm_cpu_threads = (caps.default_worker_threads() / 2).clamp(4, 8);
+                    // Run Pass-2 background CPU body parsing at `Qos::Utility` when overlapping a concurrent host
+                    // build (`ProgramBeside` — `MAIN` has ~400 ms of proc-macro host slack before Pass-2 `bodies`)
+                    // so it uses idle E-cores without stealing P-cores from Host #2's `lower`.
+                    let bg_qos = (role == PoolRole::ProgramBeside).then_some(concorde_cpu::Qos::Utility);
+                    e.start_cpu_with_threads_qos(&syn, pm_cpu_threads, bg_qos);
+                }
             }
         }
         ex.pm_hold(false);
         rounds += ex.run(&mut syn, opts.max_rounds.saturating_sub(rounds))?;
+        if role == PoolRole::HostBeside {
+            promote_to_shared_and_gpu(&mut ctx, &mut ex, &mut syn, &mut awake, &mut pending_tail, &mut reserve)?;
+        }
     }
     let span = trace::span("front: header type macros");
     // The type macros of headers (no item round takes them: they are not items).
@@ -790,12 +994,27 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         tm.bodies += ms(t);
         syntax_errors(&ex)?;
     }
+    // `gpu_parser` (Metal syntax pipelines/buffers) and `syn` (CPU grammar tables) are never read after `bodies`:
+    // release them before `Tail::fresh` and `world_of` allocate `resolve` / `collect` Metal tables.
+    drop(gpu_parser);
+    drop(syn);
+    drop(pre_pm_done);
     missing_modules(&ld, &ex, None)?;
-    unknown_names(&ex, opts.bodies, None)?;
+    {
+        let _span = trace::span("front: unknown_names");
+        unknown_names(&ex, opts.bodies, None)?;
+    }
     if let Some(krate) = harness_crate {
         ex.clean_entry_points(krate);
     }
-    drop(recycling);
+    {
+        let _span = trace::span("front: stop recycling");
+        // Drain background body-parse drop threads (`early`/`deferred`/`late_gpu` Metal & `PageBuf` buffers, already
+        // finished during `expand_in_bodies`/`unknown_names`) before stopping `PageBuf` recycling and allocating
+        // `Tail::fresh` / `resolve` / `collect` Metal tables, eliminating 150–400+ MiB of overlapping peak RSS.
+        ex.join_bg_drops();
+        drop(recycling);
+    }
     finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)?;
     let tail = match tail.take() {
         Some(t) => t,
@@ -803,7 +1022,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     };
     // The program's world of a shared build may need only its own bodies' paths.
     let own = program_lo.filter(|_| opts.share.as_ref().is_some_and(|s| s.own_bodies_only));
-    world_of(opts, t0, ctx, ld, map, ex, tm, tail, rounds, (None, own), awake.take(), side)
+    world_of(opts, t0, ctx, ld, map, ex, tm, tail, rounds, (None, own), awake.take(), None, side)
 }
 
 /// Mask of expander crates eligible for selective lazy body skipping (`Options::lazy_std_bodies`): only std-graph
@@ -829,7 +1048,7 @@ pub(crate) struct FrontMetalCaps {
 }
 
 const COL_BYTES_PER_NODE: u64 = 28; // 7 × u32 (`Cols`)
-const TOK_BYTES_PER_TOK: u64 = 18; // 4 × u32 + 2 × u8 (`TokBufs`)
+const TOK_BYTES_PER_TOK: u64 = 17; // 4 × u32 + 1 × u8 (`TokBufs`; `lex.flags` omitted)
 
 #[inline]
 pub(crate) fn front_metal_bytes(cols: usize, toks: usize, src: usize) -> u64 {
@@ -839,13 +1058,18 @@ pub(crate) fn front_metal_bytes(cols: usize, toks: usize, src: usize) -> u64 {
         .saturating_add(src as u64)
 }
 
+/// Maximum wired Metal reservation (`Cols` + `TokBufs` + `src`) allowed for `front_metal_caps` / `next_tail_caps`
+/// even on 48–128 GiB hosts (`Cols::alloc` and `TokBufs::fit` drop and grow cleanly on actual overflow).
+pub(crate) const FRONT_METAL_MAX_BUDGET: u64 = 2560u64 << 20;
+
 /// Computes pre-allocated Metal `Cols` / `TokBufs` / `src` capacities and background prefault touch counts.
 ///
 /// Small proc-macro crates keep generous headroom (`7×`/`7×`/`5×`) to avoid `fit()` reallocations, while large
-/// graphs (`n_nodes > 500K` or `n_tokens > 2.5M`) use Wave 55's lean multipliers (`4.5×`/`4.0×`/`2.0×`) and cap
-/// total wired Metal reservation against physical RAM (`<= 20%` of `host_mem_bytes`, min 512 MiB) and prefault
-/// touches (`<= 10%` of `host_mem_bytes`, `<= 1.6×`/`1.5×`/`1.125×`) so `prefault_async` + `make_resident` never
-/// wire multi-GiB unused Metal buffers (`Cols::alloc` and `TokBufs::fit` grow on demand if macro expansion overflows).
+/// graphs (`n_nodes > 500K` or `n_tokens > 2.5M`) use tight zero-copy-body multipliers (`3.0×` lazy / `3.6×` eager
+/// nodes, `2.2–2.4×` tokens, `1.4×` src) and cap total wired Metal reservation against both physical RAM (`<= 20%`
+/// of `host_mem_bytes`, min 512 MiB) and `FRONT_METAL_MAX_BUDGET` (`2.5 GiB`) with prefault touches `<= 50%` of budget
+/// so `prefault_async` + `make_resident` never wire multi-GiB unused Metal buffers that stay alive in `World::corpus`
+/// through `check` and `lower` (`Cols::alloc` and `TokBufs::fit` grow cleanly on demand if expansion overflows).
 pub(crate) fn front_metal_caps(
     n_nodes: usize,
     n_tokens: usize,
@@ -857,24 +1081,42 @@ pub(crate) fn front_metal_caps(
     host_mem_bytes: u64,
 ) -> FrontMetalCaps {
     let small_pm = has_pm && n_nodes <= 500_000 && n_tokens <= 2_500_000;
+    let large_graph = n_nodes > 500_000 || n_tokens > 2_500_000;
     let mut cols_cap = if bodies && small_pm {
         est.max(n_nodes * 7 + (1 << 17))
+    } else if bodies && large_graph {
+        // Plain bodies are zero-copy and `lazy_std_bodies` (`g.nodes.1 <= 24`) skips std pure bodies; keeping
+        // `cols_cap` tight (`3.0×` lazy / `3.6×` eager) avoids wiring 180–250+ MiB of unused `Cols` tail into
+        // `World::corpus` across `check`/`lower`.
+        if g.nodes.1 <= 24 {
+            (n_nodes * 30 / 10 + (1 << 16)).min(est.max(n_nodes * 30 / 10 + (1 << 16)))
+        } else {
+            est.min(n_nodes * 36 / 10 + (1 << 16))
+        }
     } else if bodies {
-        est.max(n_nodes * 45 / 10 + (1 << 16))
+        est.max(n_nodes * 40 / 10 + (1 << 16))
     } else {
         est
     };
     let mut tok_cap = if bodies && small_pm {
         (n_tokens * 7 + (1 << 17)).max(n_tokens * g.toks.0 / 10 + (1 << 16))
+    } else if bodies && large_graph {
+        // `write_stage_deferred_only` keeps plain bodies zero-copy in place, so only item/body macros and deferred
+        // templates append tokens (`~1.4–2.0×`); capping `tok_cap` at `2.2–2.4×` instead of `4.0×` cuts 550–850+ MiB
+        // of permanently wired `TokBufs` tail on `rustc`-scale builds (`TokBufs::fit` grows cleanly on overflow).
+        let tok_tenths = (g.toks.0 + 3).min(24);
+        n_tokens * tok_tenths / 10 + (1 << 16)
     } else if bodies {
-        (n_tokens * 4 + (1 << 16)).max(n_tokens * g.toks.0 / 10 + (1 << 16))
+        (n_tokens * 25 / 10 + (1 << 16)).max(n_tokens * g.toks.0 / 10 + (1 << 16))
     } else {
         n_tokens * g.toks.0 / 10 + (1 << 16)
     };
     let mut src_cap = if bodies && small_pm {
         src_len * 5 + (8 << 20)
+    } else if bodies && large_graph {
+        src_len + src_len * 4 / 10 + (2 << 20)
     } else if bodies {
-        src_len * 2 + (2 << 20)
+        src_len + src_len / 2 + (2 << 20)
     } else {
         src_len + src_len / 4 + (1 << 20)
     };
@@ -885,9 +1127,9 @@ pub(crate) fn front_metal_caps(
     let min_src = (src_len + src_len / 4 + (1 << 20)).min(src_cap);
 
     let budget_bytes = if host_mem_bytes > 0 {
-        (host_mem_bytes / 5).max(512u64 << 20)
+        (host_mem_bytes / 5).clamp(512u64 << 20, FRONT_METAL_MAX_BUDGET)
     } else {
-        3200u64 << 20
+        FRONT_METAL_MAX_BUDGET
     };
     let want_bytes = front_metal_bytes(cols_cap, tok_cap, src_cap);
     if want_bytes > budget_bytes {
@@ -905,7 +1147,6 @@ pub(crate) fn front_metal_caps(
         }
     }
 
-    let large_graph = n_nodes > 500_000 || n_tokens > 2_500_000;
     let (mut cols_touch, mut tok_touch, mut src_touch) = if bodies && small_pm {
         ((n_nodes * 25 / 10).min(cols_cap), (n_tokens * 2).min(tok_cap), (src_len * 3 / 2).min(src_cap))
     } else if large_graph {
@@ -971,11 +1212,11 @@ mod tests {
         assert_eq!(small.cols_touch, 200_000 * 25 / 10);
         assert_eq!(small.tok_touch, 1_000_000 * 2);
 
-        // 3. Medium non-PM build (2M nodes, 10M tokens, 40 MiB src) on 32 GiB Mac keeps full 4.5×/4×/2× caps.
+        // 3. Large lazy build (2M nodes, 10M tokens, 40 MiB src) on 32 GiB Mac uses lean zero-copy 3.0×/2.4×/1.4× caps.
         let med = front_metal_caps(2_000_000, 10_000_000, 40 << 20, 7_200_000 + (1 << 16), g_lazy, true, false, 32 * gib);
-        assert_eq!(med.cols_cap, 2_000_000 * 45 / 10 + (1 << 16));
-        assert_eq!(med.tok_cap, 10_000_000 * 4 + (1 << 16));
-        assert_eq!(med.src_cap, (40 << 20) * 2 + (2 << 20));
+        assert_eq!(med.cols_cap, 2_000_000 * 30 / 10 + (1 << 16));
+        assert_eq!(med.tok_cap, 10_000_000 * 24 / 10 + (1 << 16));
+        assert_eq!(med.src_cap, (40 << 20) + (40 << 20) * 4 / 10 + (2 << 20));
         assert_eq!(med.cols_touch, 2_000_000 * 16 / 10);
         assert_eq!(med.tok_touch, 10_000_000 * 15 / 10);
 
@@ -983,5 +1224,85 @@ mod tests {
         let low = front_metal_caps(4_000_000, 20_000_000, 60 << 20, 14_400_000 + (1 << 16), g_lazy, true, true, 8 * gib);
         assert!(front_metal_bytes(low.cols_cap, low.tok_cap, low.src_cap) <= 8 * gib / 5 + 64);
         assert!(front_metal_bytes(low.cols_touch, low.tok_touch, low.src_touch) <= 8 * gib / 10 + 64);
+
+        // 5. Wave 141: `rustc`-scale lazy build (5M nodes, 25M tokens, 100 MiB src) on a 64 GiB / 128 GiB Mac stays
+        //    tight (~1.5 GiB instead of ~2.65 GiB), and giant 12M-node builds stay <= 2.5 GiB absolute ceiling!
+        let g_rustc = Growth { nodes: (36, 24), toks: (19, 14) };
+        let rustc = front_metal_caps(
+            5_000_000,
+            25_000_000,
+            100 << 20,
+            5_000_000 * 36 / 10 + (1 << 16),
+            g_rustc,
+            true,
+            true,
+            128 * gib,
+        );
+        assert_eq!(rustc.cols_cap, 5_000_000 * 30 / 10 + (1 << 16));
+        assert_eq!(rustc.tok_cap, 25_000_000 * 22 / 10 + (1 << 16));
+        let rustc_bytes = front_metal_bytes(rustc.cols_cap, rustc.tok_cap, rustc.src_cap);
+        assert!(rustc_bytes < 1600u64 << 20, "rustc-scale wired cap should be < 1.6 GiB, got {} MiB", rustc_bytes >> 20);
+        let giant_128 = front_metal_caps(n_nodes, n_tokens, src_len, est, g_rustc, true, true, 128 * gib);
+        let giant_bytes = front_metal_bytes(giant_128.cols_cap, giant_128.tok_cap, giant_128.src_cap);
+        assert!(
+            giant_bytes <= FRONT_METAL_MAX_BUDGET + 64,
+            "128 GiB host cap must obey 2.5 GiB ceiling, got {} MiB",
+            giant_bytes >> 20
+        );
+    }
+
+    #[test]
+    fn wave102_pool_role_isolates_host2_from_main_and_host1() {
+        // Host #1 (no pm, builds proc-macro crates) and normal builds use `Shared`.
+        assert_eq!(PoolRole::of(false, false, false), PoolRole::Shared);
+        assert_eq!(PoolRole::of(false, false, true), PoolRole::Shared);
+        // Shared-world builds always use `Shared`.
+        assert_eq!(PoolRole::of(true, true, false), PoolRole::Shared);
+        assert_eq!(PoolRole::of(true, true, true), PoolRole::Shared);
+        // Host #2 (uses Host #1's proc macros AND builds its own proc-macro crates) gets `HostBeside`.
+        assert_eq!(PoolRole::of(true, false, true), PoolRole::HostBeside);
+        // Background `MAIN` program waiting on Host #2 gets `ProgramBeside`.
+        assert_eq!(PoolRole::of(true, false, false), PoolRole::ProgramBeside);
+    }
+
+    #[test]
+    fn wave106_release_loaded_bulk_preserves_meta_and_stats() {
+        let meta = concorde_load::output::LoadedMeta {
+            library: PathBuf::from("/tmp/lib"),
+            target: concorde_load::TargetSpec::HOST,
+            src_len: 1234,
+            n_tokens: 567,
+            n_nodes: 89,
+            files: vec![],
+            file_start: vec![0, 1234],
+            file_tok: vec![0, 567],
+            file_node: vec![0],
+            file_err: vec![u32::MAX],
+            crates: vec![],
+            modules: vec![],
+            branches: vec![],
+            data: vec![],
+            diags: vec![],
+            missing_mods: vec![(7, "missing".into())],
+        };
+        let mut ld = Loaded::from_meta(meta).unwrap();
+        ld.stats.total_ms = 42.5;
+        let mut ex = Expander::new(concorde_expand::driver::ExpandInput {
+            toks: Default::default(),
+            src: concorde_expand::tok::Source::new(vec![]),
+            syms: concorde_expand::tok::Symbols::new(vec![], vec![]),
+            arena: Default::default(),
+            crates: vec![],
+        });
+        release_loaded_bulk(&mut ld, std::path::Path::new("/tmp/lib"), &mut ex).unwrap();
+        ex.join_bg_drops();
+        assert_eq!(ld.src_len, 1234);
+        assert_eq!(ld.n_tokens, 567);
+        assert_eq!(ld.n_nodes, 89);
+        assert_eq!(ld.file_start, vec![0, 1234]);
+        assert_eq!(ld.file_tok, vec![0, 567]);
+        assert_eq!(ld.missing_mods, vec![(7, "missing".to_string())]);
+        assert_eq!(ld.stats.total_ms, 42.5);
+        assert_eq!(ld.target(), concorde_load::TargetSpec::HOST);
     }
 }

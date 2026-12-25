@@ -38,25 +38,58 @@ const DIRTY_KIND_MASK: [u64; 4] = dirty_kind_mask();
 /// Parallel pass building `dirty` (`F_DIRTY` for subtrees the walk must split, `F_EXP` for nodes present in
 /// `ex.exp_of`), plus whether any glob delegation exists.
 pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
+    dirty_marks_range(ex, 0, 0)
+}
+
+/// Like `dirty_marks`, scanning only expander nodes `start_node..ex.arena.len()` and expansions
+/// `start_exp..ex.expansions.len()` into a compact `n - start_node`-element vector (indexed by `node - start_node`).
+pub(super) fn dirty_marks_range(ex: &Expander, start_node: usize, start_exp: usize) -> (Vec<AtomicU8>, bool) {
     let a = &ex.arena;
     let n = a.len();
+    let len_d = n.saturating_sub(start_node);
     const { assert!(std::mem::size_of::<AtomicU8>() == 1 && std::mem::align_of::<AtomicU8>() == 1) };
-    // Allocate via `vec![0u8; n]` (OS `calloc` zero pages) rather than a serial `n`-element init loop; parallel
-    // workers below fault only pages holding dirty nodes or ancestors.
-    let mut raw = std::mem::ManuallyDrop::new(vec![0u8; n]);
-    // SAFETY: `AtomicU8` has identical size, alignment, and zero bit-validity to `u8`, and `raw` is not dropped.
-    let d: Vec<AtomicU8> =
-        unsafe { Vec::from_raw_parts(raw.as_mut_ptr().cast::<AtomicU8>(), raw.len(), raw.capacity()) };
+    // Parallel-zero large dirty tables across `ex.pool` so macOS `calloc` on reused large malloc blocks never stalls
+    // the main thread for ~7 ms doing serial `bzero` before `scan_block`.
+    let d: Vec<AtomicU8> = if len_d >= (1 << 18) && ex.pool.threads() > 1 {
+        let mut buf: Vec<u8> = Vec::with_capacity(len_d);
+        let ptr = crate::upload::Dst(buf.as_mut_ptr());
+        let n_zero = len_d.div_ceil(DIRTY_BLOCK);
+        ex.pool.for_each_claimed(n_zero, 0, |b| {
+            let lo = b * DIRTY_BLOCK;
+            let hi = (lo + DIRTY_BLOCK).min(len_d);
+            let p = ptr;
+            // SAFETY: block `b` exclusively owns `lo..hi` within `0..len_d <= capacity`.
+            unsafe { std::ptr::write_bytes(p.0.add(lo), 0, hi - lo) };
+        });
+        // SAFETY: every byte in `0..len_d` was zero-initialized above; `AtomicU8` has identical layout to `u8`.
+        unsafe {
+            buf.set_len(len_d);
+            let mut raw = std::mem::ManuallyDrop::new(buf);
+            Vec::from_raw_parts(raw.as_mut_ptr().cast::<AtomicU8>(), raw.len(), raw.capacity())
+        }
+    } else {
+        let mut raw = std::mem::ManuallyDrop::new(vec![0u8; len_d]);
+        // SAFETY: `AtomicU8` has identical size, alignment, and zero bit-validity to `u8`, and `raw` is not dropped.
+        unsafe { Vec::from_raw_parts(raw.as_mut_ptr().cast::<AtomicU8>(), raw.len(), raw.capacity()) }
+    };
+    if len_d == 0 {
+        return (d, false);
+    }
     let glob = std::sync::atomic::AtomicBool::new(false);
     let mark_ancestors = |j: usize| {
-        if d[j].load(Ordering::Relaxed) & F_DIRTY != 0 || d[j].fetch_or(F_DIRTY, Ordering::Relaxed) & F_DIRTY != 0 {
+        if j < start_node {
+            return;
+        }
+        let dj = j - start_node;
+        if d[dj].load(Ordering::Relaxed) & F_DIRTY != 0 || d[dj].fetch_or(F_DIRTY, Ordering::Relaxed) & F_DIRTY != 0 {
             return;
         }
         // Bounded by the arena size (parent links of a valid arena form a forest).
         let (mut x, mut steps) = (a.parent[j], 0);
-        while x != NONE && steps < n {
-            if d[x as usize].load(Ordering::Relaxed) & F_DIRTY != 0
-                || d[x as usize].fetch_or(F_DIRTY, Ordering::Relaxed) & F_DIRTY != 0
+        while x != NONE && (x as usize) >= start_node && steps < len_d {
+            let dx = x as usize - start_node;
+            if d[dx].load(Ordering::Relaxed) & F_DIRTY != 0
+                || d[dx].fetch_or(F_DIRTY, Ordering::Relaxed) & F_DIRTY != 0
             {
                 break;
             }
@@ -64,8 +97,13 @@ pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
             steps += 1;
         }
     };
-    ex.pool.for_each_claimed(n.div_ceil(DIRTY_BLOCK), 0, |b| {
-        let lo = b * DIRTY_BLOCK;
+    let n_blocks = len_d.div_ceil(DIRTY_BLOCK);
+    // For large builds (`>= 1024` parsed bodies, e.g. `rustc-main` with ~100k+), fuse `ex.body_root` ancestor marking
+    // into the parallel `scan_block` sweep (touching `body_root` only on live `FN_BODY`/`CONST_INIT` nodes while
+    // `a.head`/`ex.dead` are hot in L1) instead of running a serial 100k-entry random-access loop on one thread.
+    let par_body_roots = ex.body_root.len() >= 1024 && n_blocks > 1;
+    let scan_block = |b: usize| {
+        let lo = start_node + b * DIRTY_BLOCK;
         let hi = (lo + DIRTY_BLOCK).min(n);
         let heads = &a.head[lo..hi];
         let deads = &ex.dead[lo..hi];
@@ -83,58 +121,58 @@ pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
                 continue;
             }
             let kd = (heads[off] & 0xFFFF) as u16;
-            let split = sz == 0
-                || (kd < 256 && (DIRTY_KIND_MASK[(kd >> 6) as usize] & (1u64 << (kd & 63))) != 0);
+            let split =
+                sz == 0 || (kd < 256 && (DIRTY_KIND_MASK[(kd >> 6) as usize] & (1u64 << (kd & 63))) != 0);
             if split {
                 let j = lo + off;
                 if super::deleg::is_glob(ex, j) {
                     glob.store(true, Ordering::Relaxed);
                 }
                 mark_ancestors(j);
+            } else if par_body_roots
+                && (kd == k::FN_BODY || kd == concorde_syntax::ast::CONST_INIT)
+                && ex.body_root.contains_key(&((lo + off) as u32))
+            {
+                mark_ancestors(lo + off);
             }
             off += 1;
         }
-    });
-    // Scatter parsed body leaves (`ex.body_root`) directly instead of probing the hash map on every `FN_BODY` /
-    // `CONST_INIT` node inside the hot block scan above.
-    if !ex.body_root.is_empty() {
-        if ex.body_root.len() >= 1024 {
-            let keys: Vec<u32> = ex.body_root.keys().copied().collect();
-            ex.pool.for_each_claimed(keys.len().div_ceil(512), 0, |b| {
-                let lo = b * 512;
-                let hi = (lo + 512).min(keys.len());
-                for &k_node in &keys[lo..hi] {
-                    let j = k_node as usize;
-                    if j < n {
-                        mark_ancestors(j);
-                    }
-                }
-            });
-        } else {
-            for &k_node in ex.body_root.keys() {
-                let j = k_node as usize;
-                if j < n {
-                    mark_ancestors(j);
-                }
+    };
+    if n_blocks <= 1 {
+        scan_block(0);
+    } else {
+        ex.pool.for_each_claimed(n_blocks, 0, scan_block);
+    }
+    if !par_body_roots {
+        // Small crates/batches: scatter parsed body leaves directly without probing inside `scan_block`.
+        for &leaf in ex.body_root.keys() {
+            let j = leaf as usize;
+            if j >= start_node
+                && j < n
+                && ex.dead[j] == 0
+                && matches!(a.kind(j), k::FN_BODY | concorde_syntax::ast::CONST_INIT)
+            {
+                mark_ancestors(j);
             }
         }
     }
-    // Scatter expanded nodes (`ex.expansions`, ~0.4% of nodes) in parallel, setting `F_EXP | F_DIRTY` and marking
-    // ancestors without serial cache misses.
+    // Scatter expanded nodes (`ex.expansions[start_exp..]`), setting `F_EXP | F_DIRTY` and marking ancestors.
     const EXP_BLOCK: usize = 512;
-    let exps = &ex.expansions;
+    let exps = &ex.expansions[start_exp.min(ex.expansions.len())..];
     let mark_exp = |node: u32| {
         let j = node as usize;
-        if j < n {
-            let prev = d[j].fetch_or(F_DIRTY | F_EXP, Ordering::Relaxed);
+        if j >= start_node && j < n {
+            let dj = j - start_node;
+            let prev = d[dj].fetch_or(F_DIRTY | F_EXP, Ordering::Relaxed);
             if prev & F_DIRTY == 0 {
                 if super::deleg::is_glob(ex, j) {
                     glob.store(true, Ordering::Relaxed);
                 }
                 let (mut x, mut steps) = (a.parent[j], 0);
-                while x != NONE && steps < n {
-                    if d[x as usize].load(Ordering::Relaxed) & F_DIRTY != 0
-                        || d[x as usize].fetch_or(F_DIRTY, Ordering::Relaxed) & F_DIRTY != 0
+                while x != NONE && (x as usize) >= start_node && steps < len_d {
+                    let dx = x as usize - start_node;
+                    if d[dx].load(Ordering::Relaxed) & F_DIRTY != 0
+                        || d[dx].fetch_or(F_DIRTY, Ordering::Relaxed) & F_DIRTY != 0
                     {
                         break;
                     }
@@ -162,6 +200,149 @@ pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
 
 /// Old nodes per unit of work of `dirty`.
 const DIRTY_BLOCK: usize = 1 << 13;
+
+/// Copies `src` into `dst`, adding `shift` (wrapping) to each element (NEON-vectorized on AArch64).
+#[inline]
+fn copy_shifted_parents(dst: &mut [u32], src: &[u32], shift: u32) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "aarch64")]
+    if concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: NEON is standard on aarch64; loop bounds guarantee all 4-lane loads/stores stay in `0..n`.
+        unsafe {
+            let v_shift = vdupq_n_u32(shift);
+            while i + 16 <= n {
+                vst1q_u32(dp.add(i), vaddq_u32(vld1q_u32(sp.add(i)), v_shift));
+                vst1q_u32(dp.add(i + 4), vaddq_u32(vld1q_u32(sp.add(i + 4)), v_shift));
+                vst1q_u32(dp.add(i + 8), vaddq_u32(vld1q_u32(sp.add(i + 8)), v_shift));
+                vst1q_u32(dp.add(i + 12), vaddq_u32(vld1q_u32(sp.add(i + 12)), v_shift));
+                i += 16;
+            }
+            while i + 4 <= n {
+                vst1q_u32(dp.add(i), vaddq_u32(vld1q_u32(sp.add(i)), v_shift));
+                i += 4;
+            }
+        }
+        while i < n {
+            dst[i] = src[i].wrapping_add(shift);
+            i += 1;
+        }
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = s.wrapping_add(shift);
+    }
+}
+
+/// Fills `dst` with sequential `u32` values `start, start + 1, ...` (NEON-vectorized on AArch64).
+#[inline]
+fn fill_iota_u32(dst: &mut [u32], start: u32) {
+    #[cfg(target_arch = "aarch64")]
+    if concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let n = dst.len();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: NEON is standard on aarch64; loop bounds guarantee all 4-lane stores stay in `0..n`.
+        unsafe {
+            let ramp = [start, start.wrapping_add(1), start.wrapping_add(2), start.wrapping_add(3)];
+            let mut v0 = vld1q_u32(ramp.as_ptr());
+            let v4 = vdupq_n_u32(4);
+            while i + 16 <= n {
+                let v1 = vaddq_u32(v0, v4);
+                let v2 = vaddq_u32(v1, v4);
+                let v3 = vaddq_u32(v2, v4);
+                vst1q_u32(dp.add(i), v0);
+                vst1q_u32(dp.add(i + 4), v1);
+                vst1q_u32(dp.add(i + 8), v2);
+                vst1q_u32(dp.add(i + 12), v3);
+                v0 = vaddq_u32(v3, v4);
+                i += 16;
+            }
+            while i + 4 <= n {
+                vst1q_u32(dp.add(i), v0);
+                v0 = vaddq_u32(v0, v4);
+                i += 4;
+            }
+        }
+        while i < n {
+            dst[i] = start.wrapping_add(i as u32);
+            i += 1;
+        }
+        return;
+    }
+    for (i, d) in dst.iter_mut().enumerate() {
+        *d = start.wrapping_add(i as u32);
+    }
+}
+
+/// Copies `src` heads into `dst`, returning `(bitwise_or_of_all_heads, any_outer_attr)` where an outer `ATTR` satisfies
+/// `(h & 0x1_FFFF) == attr_k` (NEON-vectorized on AArch64 so clean body/expr runs touch `head` once at DRAM speed).
+#[inline]
+fn copy_heads_scan_attr(dst: &mut [u32], src: &[u32], attr_k: u32) -> (u32, bool) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "aarch64")]
+    if concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: NEON is standard on aarch64; loop bounds guarantee all 4-lane loads/stores stay in `0..n`.
+        let (mut or_acc, mut any_attr) = unsafe {
+            let v_mask = vdupq_n_u32(0x1_FFFF);
+            let v_attr = vdupq_n_u32(attr_k);
+            let mut v_or = vdupq_n_u32(0);
+            let mut v_hit = vdupq_n_u32(0);
+            while i + 16 <= n {
+                let h0 = vld1q_u32(sp.add(i));
+                let h1 = vld1q_u32(sp.add(i + 4));
+                let h2 = vld1q_u32(sp.add(i + 8));
+                let h3 = vld1q_u32(sp.add(i + 12));
+                vst1q_u32(dp.add(i), h0);
+                vst1q_u32(dp.add(i + 4), h1);
+                vst1q_u32(dp.add(i + 8), h2);
+                vst1q_u32(dp.add(i + 12), h3);
+                v_or = vorrq_u32(v_or, vorrq_u32(vorrq_u32(h0, h1), vorrq_u32(h2, h3)));
+                let m0 = vceqq_u32(vandq_u32(h0, v_mask), v_attr);
+                let m1 = vceqq_u32(vandq_u32(h1, v_mask), v_attr);
+                let m2 = vceqq_u32(vandq_u32(h2, v_mask), v_attr);
+                let m3 = vceqq_u32(vandq_u32(h3, v_mask), v_attr);
+                v_hit = vorrq_u32(v_hit, vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3)));
+                i += 16;
+            }
+            while i + 4 <= n {
+                let h = vld1q_u32(sp.add(i));
+                vst1q_u32(dp.add(i), h);
+                v_or = vorrq_u32(v_or, h);
+                v_hit = vorrq_u32(v_hit, vceqq_u32(vandq_u32(h, v_mask), v_attr));
+                i += 4;
+            }
+            let lanes: [u32; 4] = std::mem::transmute(v_or);
+            (lanes[0] | lanes[1] | lanes[2] | lanes[3], vmaxvq_u32(v_hit) != 0)
+        };
+        while i < n {
+            let h = src[i];
+            dst[i] = h;
+            or_acc |= h;
+            any_attr |= (h & 0x1_FFFF) == attr_k;
+            i += 1;
+        }
+        return (or_acc, any_attr);
+    }
+    let mut or_acc = 0u32;
+    let mut any_attr = false;
+    for (dh, &h) in dst.iter_mut().zip(src) {
+        *dh = h;
+        or_acc |= h;
+        any_attr |= (h & 0x1_FFFF) == attr_k;
+    }
+    (or_acc, any_attr)
+}
 
 /// Writes one file's rows and runs at `b` of the columns `dst` (head, parent, size, tok_lo, tok_hi, payload, old,
 /// flags), applying `cfg_attr` to each node (`c`: the file's crate). Also returns whether any written node had a pin
@@ -228,23 +409,14 @@ pub(super) unsafe fn place(ex: &Expander, c: usize, w: &Walked, b: u32, dst: &[D
                     std::ptr::copy_nonoverlapping(a.tok_hi.as_ptr().add(o0), d4.add(at), rem);
                     std::ptr::copy_nonoverlapping(a.payload.as_ptr().add(o0), d5.add(at), rem);
                     std::slice::from_raw_parts_mut(d7.add(at), rem).fill(flags);
-                    for (dst, &src) in std::slice::from_raw_parts_mut(d1.add(at), rem).iter_mut().zip(&a.parent[o0..o1])
-                    {
-                        *dst = src.wrapping_add(par_shift);
-                    }
-                    for (i, dst) in std::slice::from_raw_parts_mut(d6.add(at), rem).iter_mut().enumerate() {
-                        *dst = (o0 + i) as u32;
-                    }
-                    // Fuse `a.head[o0..o1]` copy with `head_or` / outer-`ATTR` detection in one SIMD-vectorizable
-                    // pass so ~97% of clean body/expression subtrees touch `a.head` once and skip `cfg_attr` checks.
+                    copy_shifted_parents(std::slice::from_raw_parts_mut(d1.add(at), rem), &a.parent[o0..o1], par_shift);
+                    fill_iota_u32(std::slice::from_raw_parts_mut(d6.add(at), rem), o0 as u32);
+                    // Fuse `a.head[o0..o1]` copy with `head_or` / outer-`ATTR` detection in one NEON pass so ~97%
+                    // of clean body/expression subtrees touch `a.head` once and skip `cfg_attr` checks.
                     let src_head = &a.head[o0..o1];
                     let dst_head = std::slice::from_raw_parts_mut(d0.add(at), rem);
-                    let mut any_attr = false;
-                    for (dh, &h) in dst_head.iter_mut().zip(src_head) {
-                        *dh = h;
-                        head_or |= h;
-                        any_attr |= (h & 0x1_FFFF) == ATTR_K;
-                    }
+                    let (run_or, any_attr) = copy_heads_scan_attr(dst_head, src_head, ATTR_K);
+                    head_or |= run_or;
                     if any_attr {
                         for (i, &h) in src_head.iter().enumerate() {
                             if (h & 0x1_FFFF) == ATTR_K {
@@ -332,4 +504,51 @@ pub(super) fn head_paths(head: &[u32], size: &[u32], flags: &[u32], leaves: &[u3
         }
     }
     (total, active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave134_neon_clean_run_helpers_bit_exact() {
+        const ATTR_K: u32 = k::ATTR as u32;
+        for len in 0..=67usize {
+            let src_p: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2654435761) ^ 0xDEAD_BEEF).collect();
+            let shift = 0xFFFF_FF80u32.wrapping_add(len as u32);
+            let mut got_p = vec![0u32; len];
+            copy_shifted_parents(&mut got_p, &src_p, shift);
+            let exp_p: Vec<u32> = src_p.iter().map(|&x| x.wrapping_add(shift)).collect();
+            assert_eq!(got_p, exp_p, "copy_shifted_parents mismatch at len={len}");
+
+            let start = 0xFFFF_FFF0u32.wrapping_add(len as u32);
+            let mut got_i = vec![0u32; len];
+            fill_iota_u32(&mut got_i, start);
+            let exp_i: Vec<u32> = (0..len as u32).map(|i| start.wrapping_add(i)).collect();
+            assert_eq!(got_i, exp_i, "fill_iota_u32 mismatch at len={len}");
+
+            // Clean heads without outer ATTR (inner ATTR has bit 16 set so `(h & 0x1_FFFF) != ATTR_K`).
+            let mut src_h: Vec<u32> = (0..len as u32)
+                .map(|i| {
+                    let v = (i << 17) | ((i % 7) + 1);
+                    if (v & 0x1_FFFF) == ATTR_K { v | (1 << 16) } else { v }
+                })
+                .collect();
+            let mut got_h = vec![0u32; len];
+            let (or_clean, any_clean) = copy_heads_scan_attr(&mut got_h, &src_h, ATTR_K);
+            assert_eq!(got_h, src_h);
+            assert_eq!(or_clean, src_h.iter().copied().fold(0u32, |a, b| a | b));
+            assert!(!any_clean, "false ATTR positive at len={len}");
+
+            // Place an outer ATTR at the last position (tests tail & every lane mod 16).
+            if len > 0 {
+                let pos = len - 1;
+                src_h[pos] = (0xA5A0 << 16) | ATTR_K;
+                let (or_hit, any_hit) = copy_heads_scan_attr(&mut got_h, &src_h, ATTR_K);
+                assert_eq!(got_h, src_h);
+                assert_eq!(or_hit, src_h.iter().copied().fold(0u32, |a, b| a | b));
+                assert!(any_hit, "missed ATTR at pos={pos}, len={len}");
+            }
+        }
+    }
 }

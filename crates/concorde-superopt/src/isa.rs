@@ -752,6 +752,55 @@ pub const SCALAR_SEARCH_OPS: &[SuperOp] = &[
     SuperOp::SatSubS,
 ];
 
+/// Focused native x86_64 scalar op palette for STOKE-PT & MCTS (eliminates ~40% wasted mutations on
+/// ARM64-only ops like `Rbit`/`Cls`/`Bic`/`CSInc`/`SubLsr`, focusing on 3-op `AddLsl` (`lea`),
+/// `CSel` (`cmov`), `Clz`/`Ctz`, `Rev*` (`bswap`), `Ror`, and native ALU/comparisons).
+pub const X64_SCALAR_SEARCH_OPS: &[SuperOp] = &[
+    SuperOp::Add,
+    SuperOp::Sub,
+    SuperOp::Mul,
+    SuperOp::SMulH,
+    SuperOp::UMulH,
+    SuperOp::Neg,
+    SuperOp::Abs,
+    SuperOp::And,
+    SuperOp::Or,
+    SuperOp::Xor,
+    SuperOp::Not,
+    SuperOp::Shl,
+    SuperOp::LShr,
+    SuperOp::AShr,
+    SuperOp::Ror,
+    SuperOp::AddImm,
+    SuperOp::SubImm,
+    SuperOp::AndImm,
+    SuperOp::OrImm,
+    SuperOp::XorImm,
+    SuperOp::ShlImm,
+    SuperOp::LShrImm,
+    SuperOp::AShrImm,
+    SuperOp::RorImm,
+    SuperOp::AddLsl,
+    SuperOp::Clz,
+    SuperOp::Ctz,
+    SuperOp::Rev16,
+    SuperOp::Rev32,
+    SuperOp::Rev64,
+    SuperOp::ICmpEq,
+    SuperOp::ICmpNe,
+    SuperOp::ICmpULt,
+    SuperOp::ICmpULe,
+    SuperOp::ICmpSLt,
+    SuperOp::ICmpSLe,
+    SuperOp::ICmpEq0,
+    SuperOp::ICmpSGe0,
+    SuperOp::CSel,
+    SuperOp::MinS,
+    SuperOp::MaxS,
+    SuperOp::MinU,
+    SuperOp::MaxU,
+];
+
 /// Core 128-bit NEON SIMD op palette for Minotaur-style SIMD synthesis.
 pub const NEON_SEARCH_OPS: &[SuperOp] = &[
     SuperOp::VecAdd16B,
@@ -1958,20 +2007,39 @@ impl AppleCost {
     }
 }
 
-/// Apple M-series (M1/M2/M3/M4) microarchitecture cost model:
-/// 8-wide decode/retire, 6 integer ALUs, 2 integer multipliers, 4×128-bit NEON pipes.
+/// Target microarchitecture for [`AppleCostModel`] cost-guided extraction and search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum SuperArch {
+    /// Apple Silicon ARM64 (M1/M2/M3/M4: 8-wide decode, 6 ALU, 2 MUL, 4 NEON, fused shifted-ALU & `csinc`/`ubfx`).
+    #[default]
+    Arm64,
+    /// Modern x86_64 (Skylake/Zen4/Rosetta: 3-op `lea`, native `tzcnt`/`lzcnt`/`bswap`/`cmovcc`, 14 GPRs).
+    X86_64,
+}
+
+/// Target-aware microarchitecture cost model (defaults to Apple M-series ARM64:
+/// 8-wide decode/retire, 6 integer ALUs, 2 integer multipliers, 4×128-bit NEON pipes;
+/// also models modern x86_64 when `arch == SuperArch::X86_64`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AppleCostModel {
     pub prefer_size: bool,
+    pub arch: SuperArch,
 }
 
 impl AppleCostModel {
-    pub const SPEED: Self = Self { prefer_size: false };
-    pub const SIZE: Self = Self { prefer_size: true };
+    pub const SPEED: Self = Self { prefer_size: false, arch: SuperArch::Arm64 };
+    pub const SIZE: Self = Self { prefer_size: true, arch: SuperArch::Arm64 };
+    pub const X64_SPEED: Self = Self { prefer_size: false, arch: SuperArch::X86_64 };
+    pub const X64_SIZE: Self = Self { prefer_size: true, arch: SuperArch::X86_64 };
 
     #[inline]
     pub const fn new(prefer_size: bool) -> Self {
-        Self { prefer_size }
+        Self { prefer_size, arch: SuperArch::Arm64 }
+    }
+
+    #[inline]
+    pub const fn for_arch(prefer_size: bool, arch: SuperArch) -> Self {
+        Self { prefer_size, arch }
     }
 
     /// Estimates how many 4-byte ARM64 words are needed to materialize `val` via `movz`/`movn`/`movk`.
@@ -1990,6 +2058,135 @@ impl AppleCostModel {
         }
         let w = if nz < iz { nz } else { iz };
         if w == 0 { 1 } else { w }
+    }
+
+    /// Returns `true` iff `val` fits in an x86_64 sign-extended 32-bit immediate (`imm32`).
+    #[inline]
+    pub const fn x64_fits_simm32(val: u64, ty: SuperType) -> bool {
+        if !matches!(ty, SuperType::I64 | SuperType::V128) {
+            return true;
+        }
+        let sv = val as i64;
+        sv >= (i32::MIN as i64) && sv <= (i32::MAX as i64)
+    }
+
+    #[inline]
+    pub const fn op_info_self(&self, op: SuperOp, ty: SuperType, imm: u64) -> OpCostInfo {
+        Self::op_info_for_arch(self.arch, op, ty, imm)
+    }
+
+    #[inline]
+    pub const fn op_info_for_arch(arch: SuperArch, op: SuperOp, ty: SuperType, imm: u64) -> OpCostInfo {
+        match arch {
+            SuperArch::Arm64 => Self::op_info(op, ty, imm),
+            SuperArch::X86_64 => Self::op_info_x64(op, ty, imm),
+        }
+    }
+
+    #[inline]
+    pub const fn op_info_x64(op: SuperOp, ty: SuperType, imm: u64) -> OpCostInfo {
+        use SuperOp::*;
+        match op {
+            Nop | Copy => OpCostInfo { lat_x10: 0, alu_uops: 0, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 0 },
+            Const => {
+                let v = imm & ty.scalar_mask();
+                if v == 0 {
+                    // `xor eax, eax` — 2 bytes, zero-latency idiom!
+                    OpCostInfo { lat_x10: 5, alu_uops: 1, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 1 }
+                } else if Self::x64_fits_simm32(v, ty) || v <= (u32::MAX as u64) {
+                    OpCostInfo { lat_x10: 10, alu_uops: 1, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 1 }
+                } else {
+                    // 10-byte `movabs r64, imm64`
+                    OpCostInfo { lat_x10: 10, alu_uops: 1, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 3 }
+                }
+            }
+            ConstVec => OpCostInfo { lat_x10: 20, alu_uops: 0, mul_uops: 0, neon_uops: 1, div_uops: 0, words: 2 },
+            Add | Sub | Neg | And | Or | Xor | Not | Shl | LShr | AShr | Ror | ShlImm | LShrImm | AShrImm
+            | RorImm | Rev16 | Rev32 | Rev64 | SExt | ZExt | Trunc => {
+                OpCostInfo { lat_x10: 10, alu_uops: 1, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 1 }
+            }
+            Clz | Ctz => {
+                // Native x86_64 `bsr`/`lzcnt` & `bsf`/`tzcnt` (far cheaper than `rbit + clz`!).
+                OpCostInfo { lat_x10: 20, alu_uops: 1, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 1 }
+            }
+            Popcnt => OpCostInfo { lat_x10: 30, alu_uops: 1, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 1 },
+            AddImm | SubImm | AndImm | OrImm | XorImm => {
+                let v = imm & ty.scalar_mask();
+                if Self::x64_fits_simm32(v, ty) {
+                    OpCostInfo { lat_x10: 10, alu_uops: 1, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 1 }
+                } else {
+                    OpCostInfo { lat_x10: 20, alu_uops: 2, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 3 }
+                }
+            }
+            AddLsl => {
+                // 3-operand x86_64 `lea r, [a + b * (1 << s)]` for `s <= 3` is 1 single-cycle uop!
+                let s = (imm as u32) & ty.shift_mask();
+                if s <= 3 {
+                    OpCostInfo { lat_x10: 10, alu_uops: 1, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 1 }
+                } else {
+                    OpCostInfo { lat_x10: 20, alu_uops: 2, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 2 }
+                }
+            }
+            Bic | Orn | Eon | AddLsr | AddAsr | SubLsl | SubLsr | SubAsr | AndLsl | AndLsr | AndAsr | OrLsl
+            | OrLsr | OrAsr | XorLsl | XorLsr | XorAsr => {
+                // Baseline x86_64 expands shifted-ALU & inverted-ALU into 2 instructions (`shift/not + op`).
+                OpCostInfo { lat_x10: 20, alu_uops: 2, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 2 }
+            }
+            Ubfx => {
+                let lsb = (imm & 63) as u32;
+                if lsb == 0 {
+                    OpCostInfo { lat_x10: 10, alu_uops: 1, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 1 }
+                } else {
+                    OpCostInfo { lat_x10: 20, alu_uops: 2, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 2 }
+                }
+            }
+            Sbfx => OpCostInfo { lat_x10: 20, alu_uops: 2, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 2 },
+            Extr => OpCostInfo { lat_x10: 30, alu_uops: 3, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 3 },
+            Bfi => OpCostInfo { lat_x10: 30, alu_uops: 4, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 4 },
+            Cls => OpCostInfo { lat_x10: 40, alu_uops: 4, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 4 },
+            Rbit => {
+                // No hardware `rbit` on x86_64: expands to bswap + bit-reversal mask cascade!
+                OpCostInfo { lat_x10: 60, alu_uops: 6, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 6 }
+            }
+            Abs | MinS | MaxS | MinU | MaxU => {
+                OpCostInfo { lat_x10: 20, alu_uops: 2, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 2 }
+            }
+            SatAddU | SatSubU | SatAddS | SatSubS => {
+                OpCostInfo { lat_x10: 25, alu_uops: 3, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 3 }
+            }
+            Mul => OpCostInfo { lat_x10: 30, alu_uops: 0, mul_uops: 1, neon_uops: 0, div_uops: 0, words: 1 },
+            MAdd | MSub => OpCostInfo { lat_x10: 40, alu_uops: 1, mul_uops: 1, neon_uops: 0, div_uops: 0, words: 2 },
+            SMulH | UMulH => OpCostInfo { lat_x10: 40, alu_uops: 0, mul_uops: 1, neon_uops: 0, div_uops: 0, words: 2 },
+            UDiv | SDiv | URem | SRem => {
+                OpCostInfo { lat_x10: 150, alu_uops: 0, mul_uops: 0, neon_uops: 0, div_uops: 1, words: 2 }
+            }
+            ICmpEq | ICmpNe | ICmpULt | ICmpULe | ICmpSLt | ICmpSLe | ICmpEq0 | ICmpSGe0 => {
+                OpCostInfo { lat_x10: 15, alu_uops: 2, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 2 }
+            }
+            CSel => OpCostInfo { lat_x10: 20, alu_uops: 2, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 2 },
+            CSInc | CSInv | CSNeg => {
+                // No fused `csinc`/`csinv`/`csneg` on x86_64: expands to `inc/not/neg + cmp + cmovcc`.
+                OpCostInfo { lat_x10: 30, alu_uops: 3, mul_uops: 0, neon_uops: 0, div_uops: 0, words: 3 }
+            }
+            // ---- 128-bit SSE2 / SSE4.1 SIMD ----
+            VecBsl | VecBit | VecBif => {
+                // Emulates bitwise select via `pand + pandn + por` on SSE2.
+                OpCostInfo { lat_x10: 25, alu_uops: 0, mul_uops: 0, neon_uops: 3, div_uops: 0, words: 3 }
+            }
+            VecEor3 => OpCostInfo { lat_x10: 20, alu_uops: 0, mul_uops: 0, neon_uops: 2, div_uops: 0, words: 2 },
+            VecAdd16B | VecAdd8H | VecAdd4S | VecAdd2D | VecSub16B | VecSub8H | VecSub4S | VecSub2D | VecAbs4S
+            | VecAbs2D | VecSMin4S | VecSMax4S | VecUMin4S | VecUMax4S | VecSMin16B | VecSMax16B | VecUMin16B
+            | VecUMax16B | VecCmEq16B | VecCmEq4S | VecCmGt4S | VecCmGt2D | VecAnd | VecOr | VecXor | VecNot
+            | VecBic | VecShl4S | VecUShr4S | VecSShr4S | VecShl2D => {
+                OpCostInfo { lat_x10: 10, alu_uops: 0, mul_uops: 0, neon_uops: 1, div_uops: 0, words: 1 }
+            }
+            VecMul4S | VecMul8H | VecPmull | VecCnt => {
+                OpCostInfo { lat_x10: 30, alu_uops: 0, mul_uops: 0, neon_uops: 1, div_uops: 0, words: 2 }
+            }
+            VecAddv16B | VecAddv4S => {
+                OpCostInfo { lat_x10: 40, alu_uops: 0, mul_uops: 0, neon_uops: 3, div_uops: 0, words: 3 }
+            }
+        }
     }
 
     #[inline]
@@ -2118,7 +2315,7 @@ impl AppleCostModel {
 
         let mut peak_live = 0u8;
         for (k, inst) in prog.insts.iter().enumerate().take(n_ops) {
-            let info = Self::op_info(inst.op, prog.ty, inst.imm);
+            let info = self.op_info_self(inst.op, prog.ty, inst.imm);
             let ar = inst.op.arity();
             let mut dep = 0u32;
             if ar >= 1 {
@@ -2151,16 +2348,21 @@ impl AppleCostModel {
 
         let crit_lat_x10 = ready.get(prog.out_reg as usize).copied().unwrap_or(0);
         let total_uops = total_alu + total_mul + total_neon + total_div;
-        // 8-wide decode, 6-wide ALU, 2-wide MUL, 4-wide NEON, 6 cyc/div throughput.
-        let decode_x10 = (total_uops * 10).div_ceil(8);
-        let alu_x10 = (total_alu * 10).div_ceil(6);
-        let mul_x10 = (total_mul * 10).div_ceil(2);
-        let neon_x10 = (total_neon * 10).div_ceil(4);
-        let div_x10 = total_div * 60;
+        let (decode_w, alu_w, mul_w, neon_w, div_cyc, spill_thresh) = match self.arch {
+            // Apple Silicon M-series: 8-wide decode, 6-wide ALU, 2-wide MUL, 4-wide NEON, 6 cyc/div, 28 GPRs.
+            SuperArch::Arm64 => (8u32, 6u32, 2u32, 4u32, 60u32, 12u8),
+            // Modern x86_64: 6-wide decode, 4-wide ALU, 1-wide MUL, 3-wide SIMD, 8 cyc/div, 14 GPRs.
+            SuperArch::X86_64 => (6u32, 4u32, 1u32, 3u32, 80u32, 8u8),
+        };
+        let decode_x10 = (total_uops * 10).div_ceil(decode_w);
+        let alu_x10 = (total_alu * 10).div_ceil(alu_w);
+        let mul_x10 = (total_mul * 10).div_ceil(mul_w);
+        let neon_x10 = (total_neon * 10).div_ceil(neon_w);
+        let div_x10 = total_div * div_cyc;
         let thru_x10 = decode_x10.max(alu_x10).max(mul_x10).max(neon_x10).max(div_x10);
 
         let code_bytes = total_words * 4;
-        let spill_pen = if peak_live > 12 { ((peak_live - 12) as u32) * 12 } else { 0 };
+        let spill_pen = if peak_live > spill_thresh { ((peak_live - spill_thresh) as u32) * 12 } else { 0 };
         let score = if self.prefer_size {
             code_bytes * 16 + crit_lat_x10 + spill_pen
         } else {

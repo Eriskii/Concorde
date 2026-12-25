@@ -13,7 +13,8 @@ use super::locals::status_of;
 use super::look::Tab;
 use super::paths::{ModCache, def_has_generics, def_of_node0};
 use super::scope::{
-    NameCache, block_scope_mask, def_site_retry, module_scope, node_words, resolve_words, resolve_words_fast,
+    BlockGlobs, FAST_NAME_CACHE, NameCache, Words, block_scope_mask, def_site_retry, module_scope, node_words,
+    node_words_into, resolve_words, resolve_words_fast,
 };
 use crate::consts::{NONE, bst, fuel, ovf};
 use concorde_syntax::ast as k;
@@ -143,6 +144,7 @@ pub fn head_paths(
 /// walks for non-generic owners, and reuses a worker-persistent 256-entry [`ModCache`]. Returns `None` on rare edge
 /// cases (`size > fuel::WALK`, missing owner def, or any fuel overflow) so the caller falls back to exact two-pass
 /// `head_count` + `head_paths`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn head_paths_single_pass(
     t: &Tab<'_>,
     a: &Arena<'_>,
@@ -151,6 +153,7 @@ pub(crate) fn head_paths_single_pass(
     crates: &[[u32; 4]],
     b: u32,
     out: &mut Vec<[u32; 3]>,
+    nc: &mut NameCache<FAST_NAME_CACHE>,
     mc: &mut ModCache,
 ) -> Option<u32> {
     if a.size(b) > fuel::WALK {
@@ -191,9 +194,11 @@ pub(crate) fn head_paths_single_pass(
     for bi in 0..nb {
         block_end[bi] = blocks[bi].0.wrapping_add(a.size(blocks[bi].0));
     }
+    let mut block_globs = BlockGlobs::new();
     let mut nested_until = 0u32;
     let mut nested_def = NONE;
-    let mut nc: NameCache<64> = NameCache::new();
+    let mut wd = Words::default();
+    nc.reset();
 
     while i < end {
         let x = a.kind(i);
@@ -216,6 +221,7 @@ pub(crate) fn head_paths_single_pass(
                 if nb < BODY_BLOCKS {
                     blocks[nb] = (i, bm);
                     block_end[nb] = i.wrapping_add(a.size(i));
+                    block_globs.reset_slot(nb);
                     nb += 1;
                 } else {
                     st |= bst::BLOCKS;
@@ -228,7 +234,7 @@ pub(crate) fn head_paths_single_pass(
             i += 1;
             continue;
         }
-        let wd = node_words(t, a, i, x, cr, &mut o, &mut m);
+        node_words_into::<true>(t, a, i, x, cr, &mut o, &mut m, &mut wd);
         let (nbd, mmd) = match module_scope(t, nested, nested_def, mm) {
             Some(dm) => (0, dm),
             None => (nb, mm),
@@ -239,7 +245,7 @@ pub(crate) fn head_paths_single_pass(
             d0,
             &wd,
             0,
-            &mut nc,
+            nc,
             &blocks[..nbd],
             d,
             dd,
@@ -250,6 +256,7 @@ pub(crate) fn head_paths_single_pass(
             &mut m,
             d_no_generics && dd == d,
             Some(mc),
+            Some(&mut block_globs),
         );
         p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mmd, p, &mut o, &mut m);
         out.push([i, p.res, p.flags | p.rest.min(crate::consts::pf::REST_MASK)]);

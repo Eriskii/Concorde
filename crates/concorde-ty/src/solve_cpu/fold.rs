@@ -222,6 +222,9 @@ impl Tcx {
     /// distinct node once (memo).
     pub fn fold<F: Folder>(&mut self, root: u32, f: &mut F) -> u32 {
         let mask = f.mask();
+        if root == UNSET || root == 0 || (root & CONST_TAG == 0 && !self.interesting(root, mask)) {
+            return root;
+        }
         let mut sc = std::mem::take(&mut self.scratch);
         sc.reset();
         let mut pending = Some(root);
@@ -310,9 +313,83 @@ impl Tcx {
     }
 
     /// Replaces the parameters of `t` (a type or tagged const) by `args[index]`.
+    #[inline]
     pub fn subst(&mut self, t: u32, args: &[u32]) -> u32 {
-        if t == UNSET || t == 0 || (t & CONST_TAG == 0 && self.ent(t)[3] & tf::HAS_PARAM == 0) {
+        if t == UNSET || t == 0 {
             return t;
+        }
+        if t & CONST_TAG == 0 {
+            let e = self.ent(t);
+            if e[3] & tf::HAS_PARAM == 0 {
+                return t;
+            }
+            match e[0] {
+                tk::PARAM => {
+                    return match args.get(e[1] as usize) {
+                        Some(&a) if a != UNSET => a,
+                        _ => t,
+                    };
+                }
+                tk::REF | tk::REF_MUT | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT => {
+                    let inner = self.ent(e[1]);
+                    if inner[0] == tk::PARAM {
+                        return match args.get(inner[1] as usize) {
+                            Some(&a) if a != UNSET => {
+                                if a == e[1] { t } else { self.mk(e[0], a, 0) }
+                            }
+                            _ => t,
+                        };
+                    }
+                }
+                tk::ADT
+                | tk::FN_DEF
+                | tk::CLOSURE
+                | tk::ALIAS_PROJ
+                | tk::ALIAS_OPAQUE
+                | tk::ALIAS_INHERENT
+                | tk::ALIAS_FREE
+                    if e[2] != 0 && e[2] != UNSET =>
+                {
+                    let l = self.list(e[2]);
+                    if l.len() <= 4 {
+                        let n = l.len();
+                        let mut buf = [0u32; 4];
+                        let mut fast = true;
+                        let mut changed = false;
+                        for (k, &x) in l.iter().enumerate() {
+                            if x == UNSET || x == 0 {
+                                buf[k] = x;
+                            } else if x & CONST_TAG != 0 {
+                                if self.const_flags(x & !CONST_TAG) & tf::HAS_PARAM == 0 {
+                                    buf[k] = x;
+                                } else {
+                                    fast = false;
+                                    break;
+                                }
+                            } else {
+                                let xe = self.ent(x);
+                                if xe[3] & tf::HAS_PARAM == 0 {
+                                    buf[k] = x;
+                                } else if xe[0] == tk::PARAM {
+                                    let v = match args.get(xe[1] as usize) {
+                                        Some(&a) if a != UNSET => a,
+                                        _ => x,
+                                    };
+                                    buf[k] = v;
+                                    changed |= v != x;
+                                } else {
+                                    fast = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if fast {
+                            return if changed { self.mk_list_ty(e[0], e[1], &buf[..n]) } else { t };
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         self.fold(t, &mut Subst { args })
     }
@@ -484,20 +561,169 @@ impl Folder for Replace<'_> {
 }
 
 impl Tcx {
+    #[inline]
+    fn canon_var(c: &mut Canon, v: u32) -> u32 {
+        match c.vars.iter().position(|&x| x == v) {
+            Some(k) => k as u32,
+            None => {
+                c.vars.push(v);
+                (c.vars.len() - 1) as u32
+            }
+        }
+    }
+
+    #[inline]
+    fn canon_elem(&mut self, e: u32, c: &mut Canon) -> u32 {
+        if e == UNSET || e == 0 {
+            return e;
+        }
+        if e & CONST_TAG == 0 {
+            let ent = self.ent(e);
+            if ent[3] & tf::HAS_INFER == 0 {
+                return e;
+            }
+            match ent[0] {
+                tk::INFER => {
+                    let k = Self::canon_var(c, ent[1]);
+                    return self.infer(k, ent[2]);
+                }
+                tk::REF | tk::REF_MUT | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT => {
+                    let inner = self.ent(ent[1]);
+                    if inner[0] == tk::INFER {
+                        let k = Self::canon_var(c, inner[1]);
+                        let nv = self.infer(k, inner[2]);
+                        return if nv == ent[1] { e } else { self.mk(ent[0], nv, 0) };
+                    }
+                }
+                tk::TUPLE if ent[1] != 0 && ent[1] != UNSET => {
+                    let l = self.list(ent[1]);
+                    if l.len() <= 4 {
+                        let n = l.len();
+                        let mut orig = [0u32; 4];
+                        orig[..n].copy_from_slice(l);
+                        let mut fast = true;
+                        for &x in &orig[..n] {
+                            if self.arg_flags(x) & tf::HAS_INFER != 0
+                                && !(x & CONST_TAG == 0 && self.ent(x)[0] == tk::INFER)
+                            {
+                                fast = false;
+                                break;
+                            }
+                        }
+                        if fast {
+                            let mut out = [0u32; 4];
+                            let mut changed = false;
+                            for k in 0..n {
+                                let x = orig[k];
+                                if self.arg_flags(x) & tf::HAS_INFER == 0 {
+                                    out[k] = x;
+                                } else {
+                                    let xe = self.ent(x);
+                                    let nv = self.infer(Self::canon_var(c, xe[1]), xe[2]);
+                                    out[k] = nv;
+                                    changed |= nv != x;
+                                }
+                            }
+                            return if changed { self.tuple(&out[..n]) } else { e };
+                        }
+                    }
+                }
+                tk::ADT
+                | tk::ALIAS_PROJ
+                | tk::ALIAS_OPAQUE
+                | tk::ALIAS_INHERENT
+                | tk::ALIAS_FREE
+                | tk::FN_DEF
+                | tk::CLOSURE
+                    if ent[2] != 0 && ent[2] != UNSET =>
+                {
+                    let l = self.list(ent[2]);
+                    if l.len() <= 4 {
+                        let n = l.len();
+                        let mut orig = [0u32; 4];
+                        orig[..n].copy_from_slice(l);
+                        let mut fast = true;
+                        for &x in &orig[..n] {
+                            if self.arg_flags(x) & tf::HAS_INFER != 0
+                                && !(x & CONST_TAG == 0 && self.ent(x)[0] == tk::INFER)
+                            {
+                                fast = false;
+                                break;
+                            }
+                        }
+                        if fast {
+                            let mut out = [0u32; 4];
+                            let mut changed = false;
+                            for k in 0..n {
+                                let x = orig[k];
+                                if self.arg_flags(x) & tf::HAS_INFER == 0 {
+                                    out[k] = x;
+                                } else {
+                                    let xe = self.ent(x);
+                                    let nv = self.infer(Self::canon_var(c, xe[1]), xe[2]);
+                                    out[k] = nv;
+                                    changed |= nv != x;
+                                }
+                            }
+                            return if changed { self.mk_list_ty(ent[0], ent[1], &out[..n]) } else { e };
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if self.const_flags(e & !CONST_TAG) & tf::HAS_INFER == 0 {
+            return e;
+        }
+        self.fold(e, c)
+    }
+
+    /// Canonicalizes `elems` in place (zero heap allocation for the canonical element slice), returning the original
+    /// variable ids in canonical order (empty when no element mentions an inference variable).
+    #[inline]
+    pub fn canonicalize_in_place(&mut self, elems: &mut [u32]) -> Vec<u32> {
+        if elems.iter().all(|&e| self.arg_flags(e) & tf::HAS_INFER == 0) {
+            return Vec::new();
+        }
+        let mut c = Canon { vars: Vec::new() };
+        for slot in elems.iter_mut() {
+            *slot = self.canon_elem(*slot, &mut c);
+        }
+        c.vars
+    }
+
     /// Canonical form of a list of arguments: (new list id, original variable ids in canonical order).
     pub fn canonicalize(&mut self, elems: &[u32]) -> (Vec<u32>, Vec<u32>) {
         if elems.iter().all(|&e| self.arg_flags(e) & tf::HAS_INFER == 0) {
             return (elems.to_vec(), Vec::new());
         }
         let mut c = Canon { vars: Vec::new() };
-        let out = elems.iter().map(|&e| self.fold(e, &mut c)).collect();
+        let out = elems.iter().map(|&e| self.canon_elem(e, &mut c)).collect();
         (out, c.vars)
     }
 
     /// Zero-allocation canonical form of a single type/const when it contains no inference variables.
     #[inline]
     pub fn canonicalize_one(&mut self, t: u32) -> (u32, Vec<u32>) {
-        if self.arg_flags(t) & tf::HAS_INFER == 0 {
+        if t == UNSET || t == 0 {
+            return (t, Vec::new());
+        }
+        if t & CONST_TAG == 0 {
+            let e = self.ent(t);
+            if e[3] & tf::HAS_INFER == 0 {
+                return (t, Vec::new());
+            }
+            if e[0] == tk::INFER {
+                return (self.infer(0, e[2]), vec![e[1]]);
+            }
+            if matches!(e[0], tk::REF | tk::REF_MUT | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT) {
+                let inner = self.ent(e[1]);
+                if inner[0] == tk::INFER {
+                    let nv = self.infer(0, inner[2]);
+                    let out = if nv == e[1] { t } else { self.mk(e[0], nv, 0) };
+                    return (out, vec![inner[1]]);
+                }
+            }
+        } else if self.const_flags(t & !CONST_TAG) & tf::HAS_INFER == 0 {
             return (t, Vec::new());
         }
         let mut c = Canon { vars: Vec::new() };
@@ -512,13 +738,111 @@ impl Tcx {
             return (std::borrow::Cow::Borrowed(elems), Vec::new());
         }
         let mut c = Canon { vars: Vec::new() };
-        let out = elems.iter().map(|&e| self.fold(e, &mut c)).collect();
+        let out = elems.iter().map(|&e| self.canon_elem(e, &mut c)).collect();
         (std::borrow::Cow::Owned(out), c.vars)
     }
 
     /// Maps canonical variable `k` back to `vars[k]` in `t`.
+    #[inline]
     pub fn uncanon(&mut self, t: u32, vars: &[u32]) -> u32 {
-        if vars.is_empty() || self.arg_flags(t) & tf::HAS_INFER == 0 {
+        if vars.is_empty() || t == UNSET || t == 0 {
+            return t;
+        }
+        if t & CONST_TAG == 0 {
+            let e = self.ent(t);
+            if e[3] & tf::HAS_INFER == 0 {
+                return t;
+            }
+            match e[0] {
+                tk::INFER => {
+                    return if (e[1] as usize) < vars.len() { self.infer(vars[e[1] as usize], e[2]) } else { t };
+                }
+                tk::REF | tk::REF_MUT | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT => {
+                    let inner = self.ent(e[1]);
+                    if inner[0] == tk::INFER {
+                        let nv = if (inner[1] as usize) < vars.len() {
+                            self.infer(vars[inner[1] as usize], inner[2])
+                        } else {
+                            e[1]
+                        };
+                        return if nv == e[1] { t } else { self.mk(e[0], nv, 0) };
+                    }
+                }
+                tk::TUPLE if e[1] != 0 && e[1] != UNSET => {
+                    let l = self.list(e[1]);
+                    if l.len() <= 4 {
+                        let n = l.len();
+                        let mut orig = [0u32; 4];
+                        orig[..n].copy_from_slice(l);
+                        let mut fast = true;
+                        let mut out = [0u32; 4];
+                        let mut changed = false;
+                        for k in 0..n {
+                            let x = orig[k];
+                            if self.arg_flags(x) & tf::HAS_INFER == 0 {
+                                out[k] = x;
+                            } else if x & CONST_TAG == 0 && self.ent(x)[0] == tk::INFER {
+                                let xe = self.ent(x);
+                                let nv = if (xe[1] as usize) < vars.len() {
+                                    self.infer(vars[xe[1] as usize], xe[2])
+                                } else {
+                                    x
+                                };
+                                out[k] = nv;
+                                changed |= nv != x;
+                            } else {
+                                fast = false;
+                                break;
+                            }
+                        }
+                        if fast {
+                            return if changed { self.tuple(&out[..n]) } else { t };
+                        }
+                    }
+                }
+                tk::ADT
+                | tk::ALIAS_PROJ
+                | tk::ALIAS_OPAQUE
+                | tk::ALIAS_INHERENT
+                | tk::ALIAS_FREE
+                | tk::FN_DEF
+                | tk::CLOSURE
+                    if e[2] != 0 && e[2] != UNSET =>
+                {
+                    let l = self.list(e[2]);
+                    if l.len() <= 4 {
+                        let n = l.len();
+                        let mut orig = [0u32; 4];
+                        orig[..n].copy_from_slice(l);
+                        let mut fast = true;
+                        let mut out = [0u32; 4];
+                        let mut changed = false;
+                        for k in 0..n {
+                            let x = orig[k];
+                            if self.arg_flags(x) & tf::HAS_INFER == 0 {
+                                out[k] = x;
+                            } else if x & CONST_TAG == 0 && self.ent(x)[0] == tk::INFER {
+                                let xe = self.ent(x);
+                                let nv = if (xe[1] as usize) < vars.len() {
+                                    self.infer(vars[xe[1] as usize], xe[2])
+                                } else {
+                                    x
+                                };
+                                out[k] = nv;
+                                changed |= nv != x;
+                            } else {
+                                fast = false;
+                                break;
+                            }
+                        }
+                        if fast {
+                            return if changed { self.mk_list_ty(e[0], e[1], &out[..n]) } else { t };
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if self.const_flags(t & !CONST_TAG) & tf::HAS_INFER == 0 {
             return t;
         }
         struct Un<'a>(&'a [u32]);
@@ -540,24 +864,93 @@ impl Tcx {
     }
 
     pub fn resolve(&mut self, t: u32, vt: &[u32]) -> u32 {
-        if self.arg_flags(t) & tf::HAS_INFER == 0 {
-            return t;
-        }
-        if let Some(x) = self.chain_end(t, vt) {
-            return x;
-        }
-        self.fold(t, &mut Resolve { vt, consts: false })
+        self.resolve_impl(t, vt, false)
     }
 
     /// `resolve` for the body checker: its const variables are bound in the same table.
     pub fn resolve_all(&mut self, t: u32, vt: &[u32]) -> u32 {
+        self.resolve_impl(t, vt, true)
+    }
+
+    #[inline]
+    fn resolve_impl(&mut self, t: u32, vt: &[u32], consts: bool) -> u32 {
         if self.arg_flags(t) & tf::HAS_INFER == 0 {
             return t;
         }
         if let Some(x) = self.chain_end(t, vt) {
             return x;
         }
-        self.fold(t, &mut Resolve { vt, consts: true })
+        if t & CONST_TAG == 0 {
+            let e = self.ent(t);
+            match e[0] {
+                tk::REF | tk::REF_MUT | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT => {
+                    if let Some(a) = self.chain_end(e[1], vt) {
+                        return if a == e[1] { t } else { self.mk(e[0], a, 0) };
+                    }
+                }
+                tk::TUPLE if e[1] != 0 && e[1] != UNSET => {
+                    let l = self.list(e[1]);
+                    if l.len() <= 4 {
+                        let n = l.len();
+                        let mut buf = [0u32; 4];
+                        let mut fast = true;
+                        let mut changed = false;
+                        for (k, &x) in l.iter().enumerate() {
+                            if self.arg_flags(x) & tf::HAS_INFER == 0 {
+                                buf[k] = x;
+                            } else if let Some(v) = self.chain_end(x, vt) {
+                                buf[k] = v;
+                                changed |= v != x;
+                            } else {
+                                fast = false;
+                                break;
+                            }
+                        }
+                        if fast {
+                            return if changed {
+                                let nl = self.intern_args_list(&buf[..n]);
+                                self.mk(tk::TUPLE, nl, 0)
+                            } else {
+                                t
+                            };
+                        }
+                    }
+                }
+                tk::ADT
+                | tk::FN_DEF
+                | tk::CLOSURE
+                | tk::ALIAS_PROJ
+                | tk::ALIAS_OPAQUE
+                | tk::ALIAS_INHERENT
+                | tk::ALIAS_FREE
+                    if e[2] != 0 && e[2] != UNSET =>
+                {
+                    let l = self.list(e[2]);
+                    if l.len() <= 4 {
+                        let n = l.len();
+                        let mut buf = [0u32; 4];
+                        let mut fast = true;
+                        let mut changed = false;
+                        for (k, &x) in l.iter().enumerate() {
+                            if self.arg_flags(x) & tf::HAS_INFER == 0 {
+                                buf[k] = x;
+                            } else if let Some(v) = self.chain_end(x, vt) {
+                                buf[k] = v;
+                                changed |= v != x;
+                            } else {
+                                fast = false;
+                                break;
+                            }
+                        }
+                        if fast {
+                            return if changed { self.mk_list_ty(e[0], e[1], &buf[..n]) } else { t };
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.fold(t, &mut Resolve { vt, consts })
     }
 
     /// The fold's answer for a type variable bound (through a chain of at most 64 links) to a type without variables,
@@ -684,13 +1077,94 @@ mod tests {
         let v: Vec<u32> = (0..4).map(|i| t.infer(i, 0)).collect();
         let r = t.mk(tk::REF, v[3], 0);
         let ru = t.mk(tk::REF, u, 0);
+        let adt_v = t.adt(9, &[v[0], v[3], u]);
+        let adt_want = t.adt(9, &[v[2], u, u]);
+        let adt_same = t.adt(9, &[v[2], u]);
+        let proj_v = t.alias(11, &[v[3], v[0]]);
+        let proj_want = t.alias(11, &[u, v[2]]);
+        let tup_l = t.intern_list(&[v[3], v[0]]);
+        let tup_v = t.mk(tk::TUPLE, tup_l, 0);
+        let tup_wl = t.intern_list(&[u, v[2]]);
+        let tup_want = t.mk(tk::TUPLE, tup_wl, 0);
         // ?0 -> ?1 -> ?2 (unbound); ?3 -> u.
         let vt = [v[1], v[2], UNSET, u];
-        for (x, want) in [(v[0], v[2]), (v[2], v[2]), (v[3], u), (r, ru)] {
+        for (x, want) in [
+            (v[0], v[2]),
+            (v[2], v[2]),
+            (v[3], u),
+            (r, ru),
+            (adt_v, adt_want),
+            (adt_same, adt_same),
+            (proj_v, proj_want),
+            (tup_v, tup_want),
+        ] {
             assert_eq!(t.resolve(x, &vt), want);
             assert_eq!(t.resolve_all(x, &vt), want);
             assert_eq!(t.fold(x, &mut Resolve { vt: &vt, consts: false }), want);
             assert_eq!(t.fold(x, &mut Resolve { vt: &vt, consts: true }), want);
         }
+    }
+
+    #[test]
+    fn subst_and_canon_fast_paths_match_full_fold() {
+        let mut t = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let u = t.mk(tk::ADT, 7, 0);
+        let p0 = t.mk(tk::PARAM, 0, 0);
+        let p1 = t.mk(tk::PARAM, 1, 0);
+        let c_val = CONST_TAG | t.intern_list(&[ck::VALUE, u, 4, 0]);
+        let c_param = CONST_TAG | t.intern_list(&[ck::PARAM, 1, 0, 0]);
+        let ref_p0 = t.mk(tk::REF, p0, 0);
+        let adt_p0_u = t.adt(10, &[p0, u, c_val]);
+        let adt_with_cparam = t.adt(11, &[p0, c_param]);
+        let proj_p0_p1 = t.alias(12, &[p0, p1]);
+        let args = [u, c_val];
+        for ty in [ref_p0, adt_p0_u, adt_with_cparam, proj_p0_p1] {
+            let fast = t.subst(ty, &args);
+            let full = t.fold(ty, &mut Subst { args: &args });
+            assert_eq!(fast, full);
+        }
+        // Identity substitution returns the exact same type ID without re-interning.
+        assert_eq!(t.subst(ref_p0, &[p0]), ref_p0);
+        assert_eq!(t.subst(adt_p0_u, &[p0, p1]), adt_p0_u);
+
+        let v5 = t.infer(5, 0);
+        let v9 = t.infer(9, 1);
+        let ref_v5 = t.mk(tk::REF, v5, 0);
+        let elems = [u, v9, ref_v5, v5];
+        let (c_fast, vars_fast) = t.canonicalize(&elems);
+        let mut cf = Canon { vars: Vec::new() };
+        let c_full: Vec<u32> = elems.iter().map(|&e| t.fold(e, &mut cf)).collect();
+        assert_eq!((c_fast, vars_fast), (c_full, cf.vars));
+
+        // Single-wrapper `canonicalize_one` and shallow `uncanon` roundtrip parity.
+        let (c_one, vars_one) = t.canonicalize_one(ref_v5);
+        assert_eq!(vars_one, vec![5]);
+        assert_eq!(t.uncanon(c_one, &vars_one), ref_v5);
+
+        let v0 = t.infer(0, 0);
+        let v1 = t.infer(1, 1);
+        let tup = t.tuple(&[v0, u, v1]);
+        let adt = t.adt(13, &[v1, u, v0]);
+        let proj = t.alias(14, &[v0, v1]);
+        let map = [5u32, 9u32];
+        assert_eq!(t.uncanon(tup, &map), t.tuple(&[v5, u, v9]));
+        assert_eq!(t.uncanon(adt, &map), t.adt(13, &[v9, u, v5]));
+        assert_eq!(t.uncanon(proj, &map), t.alias(14, &[v5, v9]));
+
+        // Shallow `canon_elem` (`TUPLE`/`ADT`/`ALIAS_PROJ`) and `canonicalize_in_place` match full `fold`.
+        let tup_hi = t.tuple(&[v9, u, v5]);
+        let adt_hi = t.adt(13, &[v5, u, v9]);
+        let proj_hi = t.alias(14, &[v9, v5]);
+        let mut ip = [tup_hi, adt_hi, proj_hi, u];
+        let vars_ip = t.canonicalize_in_place(&mut ip);
+        let mut cf2 = Canon { vars: Vec::new() };
+        let full2: Vec<u32> = [tup_hi, adt_hi, proj_hi, u].iter().map(|&e| t.fold(e, &mut cf2)).collect();
+        assert_eq!((ip.as_slice(), vars_ip), (full2.as_slice(), cf2.vars));
+
+        // `resolve_all` shallow fast paths agree with full `Resolve { consts: true }` including const infer args.
+        let c_inf = CONST_TAG | t.intern_list(&[ck::INFER, 0, 0, 0]);
+        let adt_c = t.adt(15, &[v0, c_inf]);
+        let vt_c = [c_val];
+        assert_eq!(t.resolve_all(adt_c, &vt_c), t.fold(adt_c, &mut Resolve { vt: &vt_c, consts: true }));
     }
 }

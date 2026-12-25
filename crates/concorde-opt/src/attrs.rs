@@ -74,10 +74,15 @@ pub struct FnAttrs {
     /// that `no_capture` pointer arg (ignoring writes to unrelated heap/stack/global memory, which cannot alias
     /// an uncaptured caller stack range!).
     pub arg_write_bounds: u8,
+    /// Packed direct write-extent bounds for uncaptured `Gpr(1)` (low 4 bits) and `Gpr(2)` (high 4 bits).
+    pub arg_write_bounds_12: u8,
     /// Packed direct read+write access-extent bounds for `no_capture` `Gpr(0)` (low 4 bits) and `Gpr(8)` (high 4 bits):
     /// `0` = unbounded/unknown; `k` in `1..=8` = callee ONLY reads or writes within `[0 .. (k - 1) * 8)` relative to
     /// that `no_capture` pointer arg.
     pub arg_access_bounds: u8,
+    /// Packed direct read+write access-extent bounds for `no_capture` `Gpr(1)` (low 4 bits) and `Gpr(2)` (high 4 bits)
+    /// (unlocks exact-interval SROA & `mem_opt` on `&self, &key` and `sret` methods!).
+    pub arg_access_bounds_12: u8,
     /// Bit `r` (`0..=8`) is set iff entry `AbiReg::Gpr(r)` is NEVER captured into memory,
     /// returned, or passed to a call argument not proven `no_capture`.
     pub no_capture: u16,
@@ -102,6 +107,14 @@ impl FnAttrs {
     /// `Gpr(8)` pointer arguments (plus its own local stack and freshly allocated heap memory — NEVER globals, other
     /// arguments, or pointers loaded from memory!). Safe for disjoint-base Load CSE / LICM at non-unwinding call sites!
     pub const WRITES_G0_G8_ONLY: u8 = 1 << 4;
+    /// Wave 116: On every normal return path, `Gpr(0)` returns a brand-new freshly allocated heap pointer (or null)
+    /// that does NOT escape inside the callee and NEVER aliases any pre-existing caller pointer, parameter, global,
+    /// stack slot, or other allocation (strictly excludes `realloc` and integer/ZST-align fallbacks!).
+    pub const RET_FRESH: u8 = 1 << 5;
+    /// Wave 124 (`#3036` §1): On every reachable normal return path, `Gpr(0)` (`Ptr` or `I64`) is guaranteed non-zero
+    /// (proven via `f.nonnull`, `StackAddr`/`GlobalAddr`, non-zero `Const`/`Or`, dominating deref, dominating
+    /// `p != 0` OOM guard like `Box::new`/`Arc::new`/`TypedArena::alloc`, or SCC-proven `RET_NONNULL` callee!).
+    pub const RET_NONNULL: u8 = 1 << 6;
 
     pub const ALL: u8 = Self::NO_UNWIND | Self::READ_ONLY | Self::NO_MEM | Self::PURE;
     /// Mask covering entry ABI pointer registers `Gpr(0..=8)` (including ARM64 `x8` sret!).
@@ -121,7 +134,9 @@ impl FnAttrs {
             sret_param_words: 0,
             sret_zero_words: 0,
             arg_write_bounds: 0,
+            arg_write_bounds_12: 0,
             arg_access_bounds: 0,
+            arg_access_bounds_12: 0,
             no_capture: 0,
             arg_readonly: 0,
             sret_copy: SretCopy::NONE,
@@ -151,6 +166,16 @@ impl FnAttrs {
     #[inline]
     pub const fn writes_g0_g8_only(self) -> bool {
         (self.bits & Self::WRITES_G0_G8_ONLY) != 0
+    }
+
+    #[inline]
+    pub const fn returns_fresh_alloc(self) -> bool {
+        (self.bits & Self::RET_FRESH) != 0
+    }
+
+    #[inline]
+    pub const fn returns_nonnull(self) -> bool {
+        (self.bits & Self::RET_NONNULL) != 0
     }
 
     #[inline]
@@ -209,6 +234,8 @@ impl FnAttrs {
         }
         let code = match gpr {
             0 if self.arg_no_capture(0) => self.arg_write_bounds & 0x0F,
+            1 if self.arg_no_capture(1) => self.arg_write_bounds_12 & 0x0F,
+            2 if self.arg_no_capture(2) => (self.arg_write_bounds_12 >> 4) & 0x0F,
             8 if self.arg_no_capture(8) => (self.arg_write_bounds >> 4) & 0x0F,
             _ => 0,
         };
@@ -224,6 +251,8 @@ impl FnAttrs {
         }
         let code = match gpr {
             0 if self.arg_no_capture(0) => self.arg_access_bounds & 0x0F,
+            1 if self.arg_no_capture(1) => self.arg_access_bounds_12 & 0x0F,
+            2 if self.arg_no_capture(2) => (self.arg_access_bounds_12 >> 4) & 0x0F,
             8 if self.arg_no_capture(8) => (self.arg_access_bounds >> 4) & 0x0F,
             _ => 0,
         };
@@ -588,7 +617,16 @@ fn solve_tarjan_sccs(
 #[inline]
 fn ext_may_mut_heap(sym: &str) -> bool {
     let base = sym.trim_start_matches('_');
-    matches!(base, "free" | "rust_dealloc" | "rdl_dealloc" | "realloc" | "rust_realloc" | "rdl_realloc")
+    matches!(
+        base,
+        "free"
+            | "rust_dealloc"
+            | "rdl_dealloc"
+            | "concorde_slab_dealloc"
+            | "realloc"
+            | "rust_realloc"
+            | "rdl_realloc"
+    )
 }
 
 /// Classifies external import for `g0_write_words`:
@@ -606,11 +644,14 @@ fn classify_ext_g0(sym: &str) -> (bool, bool, bool, bool) {
         | "rust_realloc"
         | "rdl_alloc"
         | "rdl_alloc_zeroed"
-        | "rdl_realloc" => (true, true, false, false),
+        | "rdl_realloc"
+        | "concorde_slab_alloc"
+        | "concorde_slab_alloc_zeroed" => (true, true, false, false),
         "posix_memalign" => (false, true, false, true),
         "free"
         | "rust_dealloc"
         | "rdl_dealloc"
+        | "concorde_slab_dealloc"
         | "abort"
         | "exit"
         | "memcmp"
@@ -696,16 +737,30 @@ fn blocks_reaching_normal_exit(f: &SsaFn, rpo: &[BlockId]) -> Vec<bool> {
     reach
 }
 
-/// Local scan result for `no_capture`, `arg_readonly`, strict `g0_words`, and direct `g0`/`g8` write-word bounds.
+/// Tracked pointer parameter registers for exact direct write & read+write byte-extent bounds (`0..=56B`):
+/// `idx 0 => Gpr(0)`, `idx 1 => Gpr(1)`, `idx 2 => Gpr(2)`, `idx 3 => Gpr(8)` (ARM64 sret).
+const TRACKED_GPRS: [u8; 4] = [0, 1, 2, 8];
+
+#[inline]
+const fn tracked_gpr_idx(r: u8) -> Option<usize> {
+    match r {
+        0 => Some(0),
+        1 => Some(1),
+        2 => Some(2),
+        8 => Some(3),
+        _ => None,
+    }
+}
+
+/// Local scan result for `no_capture`, `arg_readonly`, strict `g0_words`, and direct `Gpr(0/1/2/8)` write & access bounds.
 struct LocalAliasScan {
     nc: u16,
     ro: u16,
     g0_strict: u8,
-    g0_direct: u8,
-    g8_direct: u8,
-    g0_access: u8,
-    g8_access: u8,
+    direct: [u8; 4],
+    access: [u8; 4],
     ret_fresh: bool,
+    ret_fresh_noalias: bool,
     may_mut_heap: bool,
     sret_cand: bool,
 }
@@ -714,7 +769,7 @@ const G0_V0_SAFE: u8 = 8;
 const G0_V0_UNSAFE: u8 = 9;
 
 /// Scans a single function for local non-capturing & read-only `Gpr(0..=8)` pointer params, strict `Gpr(0)`
-/// written-word mask, direct `Gpr(0)`/`Gpr(8)` write & read+write extent masks, fresh-alloc return candidacy,
+/// written-word mask, direct `Gpr(0/1/2/8)` write & read+write extent masks, fresh-alloc return candidacy,
 /// call-argument deps, and `sret` candidacy.
 #[allow(clippy::too_many_arguments)]
 fn scan_no_capture_local(
@@ -729,15 +784,15 @@ fn scan_no_capture_local(
     g0_deps: &mut Vec<(u32, u8, u16)>,
     g0_fresh_deps: &mut Vec<u32>,
     ret_fresh_deps: &mut Vec<u32>,
-    g0_dir_deps: &mut Vec<(u32, u8, u8)>,
-    g8_dir_deps: &mut Vec<(u32, u8, u8)>,
+    dir_deps: &mut [Vec<(u32, u8, u8)>; 4],
 ) -> LocalAliasScan {
     deps.clear();
     g0_deps.clear();
     g0_fresh_deps.clear();
     ret_fresh_deps.clear();
-    g0_dir_deps.clear();
-    g8_dir_deps.clear();
+    for dd in dir_deps.iter_mut() {
+        dd.clear();
+    }
     let n = fns.len();
     let nv = f.val_ty.len();
     if f.blocks.is_empty() || nv == 0 {
@@ -745,11 +800,10 @@ fn scan_no_capture_local(
             nc: 0,
             ro: 0,
             g0_strict: 0xFF,
-            g0_direct: 0xFF,
-            g8_direct: 0xFF,
-            g0_access: 0xFF,
-            g8_access: 0xFF,
+            direct: [0xFF; 4],
+            access: [0xFF; 4],
             ret_fresh: false,
+            ret_fresh_noalias: false,
             may_mut_heap: true,
             sret_cand: false,
         };
@@ -757,8 +811,7 @@ fn scan_no_capture_local(
 
     let mut derived = vec![0u16; nv];
     let mut slot_derived = vec![0u16; f.slots.len()];
-    let mut g0_off: Vec<Option<i32>> = vec![None; nv];
-    let mut g8_off: Vec<Option<i32>> = vec![None; nv];
+    let mut g_off: Vec<[Option<i32>; 4]> = vec![[None; 4]; nv];
     let mut safe_target = vec![false; nv];
     let mut is_nonptr_param = vec![false; nv];
     let mut has_sret_ptr = false;
@@ -769,11 +822,10 @@ fn scan_no_capture_local(
         {
             derived[dst.index()] = 1u16 << r;
             any_entry_gpr = true;
-            if r == 0 {
-                g0_off[dst.index()] = Some(0);
+            if let Some(k) = tracked_gpr_idx(r) {
+                g_off[dst.index()][k] = Some(0);
             }
             if r == 8 {
-                g8_off[dst.index()] = Some(0);
                 safe_target[dst.index()] = true;
             }
             if matches!(r, 0 | 8) && matches!(ty, Ty::Ptr | Ty::I64) {
@@ -789,11 +841,10 @@ fn scan_no_capture_local(
             nc: FnAttrs::ALL_NC_MASK,
             ro: FnAttrs::ALL_NC_MASK,
             g0_strict: 0xFF,
-            g0_direct: 0,
-            g8_direct: 0,
-            g0_access: 0,
-            g8_access: 0,
+            direct: [0; 4],
+            access: [0; 4],
             ret_fresh: false,
+            ret_fresh_noalias: false,
             may_mut_heap: true,
             sret_cand: false,
         };
@@ -882,11 +933,10 @@ fn scan_no_capture_local(
             nc: 0,
             ro: 0,
             g0_strict: 0xFF,
-            g0_direct: 0xFF,
-            g8_direct: 0xFF,
-            g0_access: 0xFF,
-            g8_access: 0xFF,
+            direct: [0xFF; 4],
+            access: [0xFF; 4],
             ret_fresh: false,
+            ret_fresh_noalias: false,
             may_mut_heap: true,
             sret_cand: false,
         };
@@ -998,6 +1048,7 @@ fn scan_no_capture_local(
     const FRESH_LOCAL: u32 = u32::MAX - 1;
     const FRESH_INT_PARAM: u32 = u32::MAX - 2;
     let mut val_fresh: Vec<u32> = vec![FRESH_NONE; nv];
+    let mut is_const_zero: Vec<bool> = vec![false; nv];
     if saw_alloc_ext {
         for (vi, &np) in is_nonptr_param.iter().enumerate() {
             if np {
@@ -1005,20 +1056,22 @@ fn scan_no_capture_local(
             }
         }
     }
-    let mut slot_g0_off: Vec<Option<Option<i32>>> = vec![None; f.slots.len()]; // None=unwritten, Some(Some(o))=uniform, Some(None)=conflict
-    let mut slot_g8_off: Vec<Option<Option<i32>>> = vec![None; f.slots.len()];
+    let mut slot_g_off: Vec<[Option<Option<i32>>; 4]> = vec![[None; 4]; f.slots.len()]; // None=unwritten, Some(Some(o))=uniform, Some(None)=conflict
     // With a second store of such a pointer, or a copy, the offset is open from the start: around a loop it reaches
     // loads that this pass sees before it.
-    let mut slot_stores = vec![[0u32; 2]; f.slots.len()];
+    let mut slot_stores = vec![[0u32; 4]; f.slots.len()];
     for inst in rpo.iter().flat_map(|b| &f.blocks[b.index()].insts) {
         if let Inst::SlotCopy { dst_slot, .. } = *inst {
-            (slot_g0_off[dst_slot.index()], slot_g8_off[dst_slot.index()]) = (Some(None), Some(None));
+            slot_g_off[dst_slot.index()] = [Some(None); 4];
         } else if let Inst::SlotStore { slot, val, .. } = *inst {
             let si = slot.index();
-            for (k, bit, open) in [(0, 1u16, &mut slot_g0_off[si]), (1, 1 << 8, &mut slot_g8_off[si])] {
-                slot_stores[si][k] += (derived[val.index()] & bit != 0) as u32;
-                if slot_stores[si][k] > 1 {
-                    *open = Some(None);
+            let dv = derived[val.index()];
+            for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                if (dv & (1u16 << r)) != 0 {
+                    slot_stores[si][k] += 1;
+                    if slot_stores[si][k] > 1 {
+                        slot_g_off[si][k] = Some(None);
+                    }
                 }
             }
         }
@@ -1026,10 +1079,8 @@ fn scan_no_capture_local(
     for &bb in &rpo {
         let blk = &f.blocks[bb.index()];
         for phi in &blk.phis {
-            let mut same0: Option<i32> = None;
-            let mut ok0 = !phi.args.is_empty();
-            let mut same8: Option<i32> = None;
-            let mut ok8 = !phi.args.is_empty();
+            let mut same: [Option<i32>; 4] = [None; 4];
+            let mut ok = [!phi.args.is_empty(); 4];
             let mut all_safe = !phi.args.is_empty();
             let mut merged_fresh = FRESH_LOCAL;
             let mut any_arg = false;
@@ -1038,18 +1089,13 @@ fn scan_no_capture_local(
                     continue;
                 }
                 any_arg = true;
-                if ok0 {
-                    match (same0, g0_off[v.index()]) {
-                        (None, Some(o)) => same0 = Some(o),
-                        (Some(a), Some(b)) if a == b => {}
-                        _ => ok0 = false,
-                    }
-                }
-                if ok8 {
-                    match (same8, g8_off[v.index()]) {
-                        (None, Some(o)) => same8 = Some(o),
-                        (Some(a), Some(b)) if a == b => {}
-                        _ => ok8 = false,
+                for k in 0..4 {
+                    if ok[k] {
+                        match (same[k], g_off[v.index()][k]) {
+                            (None, Some(o)) => same[k] = Some(o),
+                            (Some(a), Some(b)) if a == b => {}
+                            _ => ok[k] = false,
+                        }
                     }
                 }
                 if !safe_target[v.index()] {
@@ -1068,11 +1114,10 @@ fn scan_no_capture_local(
                     }
                 }
             }
-            if ok0 {
-                g0_off[phi.dst.index()] = same0;
-            }
-            if ok8 {
-                g8_off[phi.dst.index()] = same8;
+            for k in 0..4 {
+                if ok[k] {
+                    g_off[phi.dst.index()][k] = same[k];
+                }
             }
             if all_safe {
                 safe_target[phi.dst.index()] = true;
@@ -1083,20 +1128,22 @@ fn scan_no_capture_local(
         }
         for inst in &blk.insts {
             match *inst {
-                Inst::Const { dst, val: 0, .. } => val_fresh[dst.index()] = FRESH_LOCAL,
+                Inst::Const { dst, val: 0, .. } => {
+                    val_fresh[dst.index()] = FRESH_LOCAL;
+                    is_const_zero[dst.index()] = true;
+                }
                 Inst::StackAddr { dst, .. } => safe_target[dst.index()] = true,
                 Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. } => {
-                    g0_off[dst.index()] = g0_off[src.index()];
-                    g8_off[dst.index()] = g8_off[src.index()];
+                    g_off[dst.index()] = g_off[src.index()];
                     safe_target[dst.index()] = safe_target[src.index()];
                     val_fresh[dst.index()] = val_fresh[src.index()];
+                    is_const_zero[dst.index()] = is_const_zero[src.index()];
                 }
                 Inst::IntBinImm { dst, op: IntBinOp::Add, lhs, imm, .. } => {
-                    if let Some(o) = g0_off[lhs.index()] {
-                        g0_off[dst.index()] = o.checked_add(imm as i32);
-                    }
-                    if let Some(o) = g8_off[lhs.index()] {
-                        g8_off[dst.index()] = o.checked_add(imm as i32);
+                    for k in 0..4 {
+                        if let Some(o) = g_off[lhs.index()][k] {
+                            g_off[dst.index()][k] = o.checked_add(imm as i32);
+                        }
                     }
                     if safe_target[lhs.index()] {
                         safe_target[dst.index()] = true;
@@ -1106,11 +1153,10 @@ fn scan_no_capture_local(
                     }
                 }
                 Inst::IntBinImm { dst, op: IntBinOp::Sub, lhs, imm, .. } => {
-                    if let Some(o) = g0_off[lhs.index()] {
-                        g0_off[dst.index()] = o.checked_sub(imm as i32);
-                    }
-                    if let Some(o) = g8_off[lhs.index()] {
-                        g8_off[dst.index()] = o.checked_sub(imm as i32);
+                    for k in 0..4 {
+                        if let Some(o) = g_off[lhs.index()][k] {
+                            g_off[dst.index()][k] = o.checked_sub(imm as i32);
+                        }
                     }
                     if safe_target[lhs.index()] {
                         safe_target[dst.index()] = true;
@@ -1121,33 +1167,27 @@ fn scan_no_capture_local(
                 }
                 Inst::SlotStore { slot, val, .. } if !f.slots[slot.index()].escaped => {
                     let si = slot.index();
-                    if (derived[val.index()] & 1) != 0 {
-                        slot_g0_off[si] = match (slot_g0_off[si], g0_off[val.index()]) {
-                            (None, Some(o)) => Some(Some(o)),
-                            (Some(Some(a)), Some(b)) if a == b => Some(Some(a)),
-                            _ => Some(None),
-                        };
-                    }
-                    if (derived[val.index()] & (1u16 << 8)) != 0 {
-                        slot_g8_off[si] = match (slot_g8_off[si], g8_off[val.index()]) {
-                            (None, Some(o)) => Some(Some(o)),
-                            (Some(Some(a)), Some(b)) if a == b => Some(Some(a)),
-                            _ => Some(None),
-                        };
+                    let dv = derived[val.index()];
+                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                        if (dv & (1u16 << r)) != 0 {
+                            slot_g_off[si][k] = match (slot_g_off[si][k], g_off[val.index()][k]) {
+                                (None, Some(o)) => Some(Some(o)),
+                                (Some(Some(a)), Some(b)) if a == b => Some(Some(a)),
+                                _ => Some(None),
+                            };
+                        }
                     }
                 }
                 Inst::SlotCopy { dst_slot, .. } if !f.slots[dst_slot.index()].escaped => {
-                    slot_g0_off[dst_slot.index()] = Some(None);
-                    slot_g8_off[dst_slot.index()] = Some(None);
+                    slot_g_off[dst_slot.index()] = [Some(None); 4];
                 }
                 Inst::SlotLoad { dst, slot, off, .. } => {
                     let si = slot.index();
                     if !f.slots[si].escaped {
-                        if let Some(Some(o)) = slot_g0_off[si] {
-                            g0_off[dst.index()] = Some(o);
-                        }
-                        if let Some(Some(o)) = slot_g8_off[si] {
-                            g8_off[dst.index()] = Some(o);
+                        for k in 0..4 {
+                            if let Some(Some(o)) = slot_g_off[si][k] {
+                                g_off[dst.index()][k] = Some(o);
+                            }
                         }
                     }
                     if !posix_fresh_slot.is_empty() && posix_fresh_slot[si] && off as i32 == posix_fresh_off[si] {
@@ -1196,17 +1236,53 @@ fn scan_no_capture_local(
     let mut local_ro = FnAttrs::ALL_NC_MASK;
     let mut local_g0_words = 0u8;
     let mut local_mut_heap = false;
-    let mut local_g0_dir = 0u8;
-    let mut local_g8_dir = 0u8;
-    let mut local_g0_acc = 0u8;
-    let mut local_g8_acc = 0u8;
+    let mut local_dir = [0u8; 4];
+    let mut local_acc = [0u8; 4];
     let mut any_ret = false;
     let mut local_ret_fresh = true;
+    let mut local_ret_fresh_noalias = true;
+    let is_fresh_non_zero = |v: Val| -> bool {
+        let vf = val_fresh[v.index()];
+        vf != FRESH_NONE && vf != FRESH_INT_PARAM && !is_const_zero[v.index()]
+    };
     for &bb in &rpo {
         let bi = bb.index();
         let blk = &f.blocks[bi];
         let live_exit = reach_exit[bi];
         for inst in &blk.insts {
+            if local_ret_fresh_noalias {
+                match *inst {
+                    Inst::Store { val, .. }
+                    | Inst::StoreIdx { val, .. }
+                    | Inst::AtomicStore { val, .. }
+                    | Inst::AtomicRmw { val, .. }
+                    | Inst::AtomicCas { desired: val, .. }
+                    | Inst::VecStore { val, .. }
+                    | Inst::MemCpy { src: val, .. } => {
+                        if is_fresh_non_zero(val) {
+                            local_ret_fresh_noalias = false;
+                        }
+                    }
+                    Inst::SlotStore { slot, val, .. } if f.slots[slot.index()].escaped => {
+                        if is_fresh_non_zero(val) {
+                            local_ret_fresh_noalias = false;
+                        }
+                    }
+                    Inst::Call(ref ci) => {
+                        let is_mem_write_dst_ext = matches!(
+                            ci.target,
+                            CallTarget::Ext(imp) if ext_g0.get(imp as usize).is_some_and(|t| t.2)
+                        );
+                        for &(reg, _, v) in &ci.args {
+                            if is_fresh_non_zero(v) && !(is_mem_write_dst_ext && reg == AbiReg::Gpr(0)) {
+                                local_ret_fresh_noalias = false;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             match *inst {
                 Inst::Const { .. }
                 | Inst::Const128 { .. }
@@ -1217,6 +1293,7 @@ fn scan_no_capture_local(
                 | Inst::SlotLoad { .. }
                 | Inst::SlotCopy { .. }
                 | Inst::Fence { .. }
+                | Inst::Prefetch { .. }
                 | Inst::Copy { .. }
                 | Inst::Bitcast { .. }
                 | Inst::ICmp { .. }
@@ -1226,82 +1303,60 @@ fn scan_no_capture_local(
                 | Inst::IntBinImm { op: IntBinOp::Add | IntBinOp::Sub, .. } => {}
                 Inst::Load { ty, ptr, off, .. } => {
                     let mp = derived[ptr.index()];
-                    if (mp & 1) != 0 && local_g0_acc != 0xFF {
-                        if let Some(bo) = g0_off[ptr.index()].and_then(|b| b.checked_add(off)) {
-                            local_g0_acc |= mark_word_range(bo, ty.bytes());
-                        } else {
-                            local_g0_acc = 0xFF;
-                        }
-                    }
-                    if (mp & (1u16 << 8)) != 0 && local_g8_acc != 0xFF {
-                        if let Some(bo) = g8_off[ptr.index()].and_then(|b| b.checked_add(off)) {
-                            local_g8_acc |= mark_word_range(bo, ty.bytes());
-                        } else {
-                            local_g8_acc = 0xFF;
+                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                        if (mp & (1u16 << r)) != 0 && local_acc[k] != 0xFF {
+                            if let Some(bo) = g_off[ptr.index()][k].and_then(|b| b.checked_add(off)) {
+                                local_acc[k] |= mark_word_range(bo, ty.bytes());
+                            } else {
+                                local_acc[k] = 0xFF;
+                            }
                         }
                     }
                 }
                 Inst::VecLoad { ptr, off, .. } => {
                     let mp = derived[ptr.index()];
-                    if (mp & 1) != 0 && local_g0_acc != 0xFF {
-                        if let Some(bo) = g0_off[ptr.index()].and_then(|b| b.checked_add(off)) {
-                            local_g0_acc |= mark_word_range(bo, 16);
-                        } else {
-                            local_g0_acc = 0xFF;
-                        }
-                    }
-                    if (mp & (1u16 << 8)) != 0 && local_g8_acc != 0xFF {
-                        if let Some(bo) = g8_off[ptr.index()].and_then(|b| b.checked_add(off)) {
-                            local_g8_acc |= mark_word_range(bo, 16);
-                        } else {
-                            local_g8_acc = 0xFF;
+                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                        if (mp & (1u16 << r)) != 0 && local_acc[k] != 0xFF {
+                            if let Some(bo) = g_off[ptr.index()][k].and_then(|b| b.checked_add(off)) {
+                                local_acc[k] |= mark_word_range(bo, 16);
+                            } else {
+                                local_acc[k] = 0xFF;
+                            }
                         }
                     }
                 }
                 Inst::AtomicLoad { ptr, .. } => {
                     let mp = derived[ptr.index()];
-                    if (mp & 1) != 0 {
-                        local_g0_acc = 0xFF;
-                    }
-                    if (mp & (1u16 << 8)) != 0 {
-                        local_g8_acc = 0xFF;
+                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                        if (mp & (1u16 << r)) != 0 {
+                            local_acc[k] = 0xFF;
+                        }
                     }
                 }
                 Inst::MemCpy { dst, src, len } => {
                     let md = derived[dst.index()];
                     let ms = derived[src.index()];
                     local_ro &= !md;
-                    if (md & 1) != 0 && local_g0_dir != 0xFF {
-                        if let Some(bo) = g0_off[dst.index()] {
-                            local_g0_dir |= mark_word_range(bo, len);
-                        } else {
-                            local_g0_dir = 0xFF;
+                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                        let bit = 1u16 << r;
+                        if (md & bit) != 0 && local_dir[k] != 0xFF {
+                            if let Some(bo) = g_off[dst.index()][k] {
+                                local_dir[k] |= mark_word_range(bo, len);
+                            } else {
+                                local_dir[k] = 0xFF;
+                            }
                         }
-                    }
-                    if (md & (1u16 << 8)) != 0 && local_g8_dir != 0xFF {
-                        if let Some(bo) = g8_off[dst.index()] {
-                            local_g8_dir |= mark_word_range(bo, len);
-                        } else {
-                            local_g8_dir = 0xFF;
-                        }
-                    }
-                    if (ms & 1) != 0 && local_g0_acc != 0xFF {
-                        if let Some(bo) = g0_off[src.index()] {
-                            local_g0_acc |= mark_word_range(bo, len);
-                        } else {
-                            local_g0_acc = 0xFF;
-                        }
-                    }
-                    if (ms & (1u16 << 8)) != 0 && local_g8_acc != 0xFF {
-                        if let Some(bo) = g8_off[src.index()] {
-                            local_g8_acc |= mark_word_range(bo, len);
-                        } else {
-                            local_g8_acc = 0xFF;
+                        if (ms & bit) != 0 && local_acc[k] != 0xFF {
+                            if let Some(bo) = g_off[src.index()][k] {
+                                local_acc[k] |= mark_word_range(bo, len);
+                            } else {
+                                local_acc[k] = 0xFF;
+                            }
                         }
                     }
                     if live_exit && local_g0_words != 0xFF {
                         if (md & 1) != 0 {
-                            if let Some(bo) = g0_off[dst.index()] {
+                            if let Some(bo) = g_off[dst.index()][0] {
                                 local_g0_words |= mark_word_range(bo, len);
                             } else {
                                 local_g0_words = 0xFF;
@@ -1321,11 +1376,10 @@ fn scan_no_capture_local(
                 }
                 Inst::LoadIdx { base, idx, .. } => {
                     let mb = derived[base.index()];
-                    if (mb & 1) != 0 {
-                        local_g0_acc = 0xFF;
-                    }
-                    if (mb & (1u16 << 8)) != 0 {
-                        local_g8_acc = 0xFF;
+                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                        if (mb & (1u16 << r)) != 0 {
+                            local_acc[k] = 0xFF;
+                        }
                     }
                     local_nc &= !derived[idx.index()];
                 }
@@ -1338,23 +1392,18 @@ fn scan_no_capture_local(
                     let mp = derived[ptr.index()];
                     local_ro &= !mp;
                     local_nc &= !derived[val.index()];
-                    if (mp & 1) != 0 && local_g0_dir != 0xFF {
-                        if let Some(bo) = g0_off[ptr.index()].and_then(|b| b.checked_add(off)) {
-                            local_g0_dir |= mark_word_range(bo, ty.bytes());
-                        } else {
-                            local_g0_dir = 0xFF;
-                        }
-                    }
-                    if (mp & (1u16 << 8)) != 0 && local_g8_dir != 0xFF {
-                        if let Some(bo) = g8_off[ptr.index()].and_then(|b| b.checked_add(off)) {
-                            local_g8_dir |= mark_word_range(bo, ty.bytes());
-                        } else {
-                            local_g8_dir = 0xFF;
+                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                        if (mp & (1u16 << r)) != 0 && local_dir[k] != 0xFF {
+                            if let Some(bo) = g_off[ptr.index()][k].and_then(|b| b.checked_add(off)) {
+                                local_dir[k] |= mark_word_range(bo, ty.bytes());
+                            } else {
+                                local_dir[k] = 0xFF;
+                            }
                         }
                     }
                     if live_exit && local_g0_words != 0xFF {
                         if (mp & 1) != 0 {
-                            if let Some(bo) = g0_off[ptr.index()].and_then(|b| b.checked_add(off)) {
+                            if let Some(bo) = g_off[ptr.index()][0].and_then(|b| b.checked_add(off)) {
                                 local_g0_words |= mark_word_range(bo, ty.bytes());
                             } else {
                                 local_g0_words = 0xFF;
@@ -1373,18 +1422,13 @@ fn scan_no_capture_local(
                     let mp = derived[ptr.index()];
                     local_ro &= !mp;
                     local_nc &= !derived[val.index()];
-                    if (mp & 1) != 0 && local_g0_dir != 0xFF {
-                        if let Some(bo) = g0_off[ptr.index()].and_then(|b| b.checked_add(off)) {
-                            local_g0_dir |= mark_word_range(bo, 16);
-                        } else {
-                            local_g0_dir = 0xFF;
-                        }
-                    }
-                    if (mp & (1u16 << 8)) != 0 && local_g8_dir != 0xFF {
-                        if let Some(bo) = g8_off[ptr.index()].and_then(|b| b.checked_add(off)) {
-                            local_g8_dir |= mark_word_range(bo, 16);
-                        } else {
-                            local_g8_dir = 0xFF;
+                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                        if (mp & (1u16 << r)) != 0 && local_dir[k] != 0xFF {
+                            if let Some(bo) = g_off[ptr.index()][k].and_then(|b| b.checked_add(off)) {
+                                local_dir[k] |= mark_word_range(bo, 16);
+                            } else {
+                                local_dir[k] = 0xFF;
+                            }
                         }
                     }
                     if live_exit && !safe_target[ptr.index()] {
@@ -1395,11 +1439,10 @@ fn scan_no_capture_local(
                     let mp = derived[ptr.index()];
                     local_ro &= !mp;
                     local_nc &= !derived[val.index()];
-                    if (mp & 1) != 0 {
-                        local_g0_dir = 0xFF;
-                    }
-                    if (mp & (1u16 << 8)) != 0 {
-                        local_g8_dir = 0xFF;
+                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                        if (mp & (1u16 << r)) != 0 {
+                            local_dir[k] = 0xFF;
+                        }
                     }
                     if live_exit && !safe_target[ptr.index()] {
                         local_g0_words = 0xFF;
@@ -1409,11 +1452,10 @@ fn scan_no_capture_local(
                     let mb = derived[base.index()];
                     local_ro &= !mb;
                     local_nc &= !(derived[idx.index()] | derived[val.index()]);
-                    if (mb & 1) != 0 {
-                        local_g0_dir = 0xFF;
-                    }
-                    if (mb & (1u16 << 8)) != 0 {
-                        local_g8_dir = 0xFF;
+                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                        if (mb & (1u16 << r)) != 0 {
+                            local_dir[k] = 0xFF;
+                        }
                     }
                     if live_exit && !safe_target[base.index()] {
                         local_g0_words = 0xFF;
@@ -1423,11 +1465,10 @@ fn scan_no_capture_local(
                     let mp = derived[ptr.index()];
                     local_ro &= !mp;
                     local_nc &= !(derived[expected.index()] | derived[desired.index()]);
-                    if (mp & 1) != 0 {
-                        local_g0_dir = 0xFF;
-                    }
-                    if (mp & (1u16 << 8)) != 0 {
-                        local_g8_dir = 0xFF;
+                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                        if (mp & (1u16 << r)) != 0 {
+                            local_dir[k] = 0xFF;
+                        }
                     }
                     if live_exit && !safe_target[ptr.index()] {
                         local_g0_words = 0xFF;
@@ -1449,50 +1490,32 @@ fn scan_no_capture_local(
                                     local_nc &= !m;
                                 }
                             }
-                            if (m & 1) != 0 && (local_g0_dir != 0xFF || local_g0_acc != 0xFF) {
-                                if let AbiReg::Gpr(cr) = reg
-                                    && cr <= 8
-                                {
-                                    let sh = if matches!(cr, 0 | 8)
-                                        && let Some(bo) = g0_off[v.index()]
-                                        && bo >= 0
-                                        && (bo % 8) == 0
-                                        && bo <= 56
+                            for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                                if (m & (1u16 << r)) != 0 && (local_dir[k] != 0xFF || local_acc[k] != 0xFF) {
+                                    if let AbiReg::Gpr(cr) = reg
+                                        && cr <= 8
                                     {
-                                        (bo / 8) as u8
+                                        let sh = if tracked_gpr_idx(cr).is_some()
+                                            && let Some(bo) = g_off[v.index()][k]
+                                            && bo >= 0
+                                            && (bo % 8) == 0
+                                            && bo <= 56
+                                        {
+                                            (bo / 8) as u8
+                                        } else {
+                                            u8::MAX
+                                        };
+                                        dir_deps[k].push((callee, cr, sh));
                                     } else {
-                                        u8::MAX
-                                    };
-                                    g0_dir_deps.push((callee, cr, sh));
-                                } else {
-                                    local_g0_dir = 0xFF;
-                                    local_g0_acc = 0xFF;
-                                }
-                            }
-                            if (m & (1u16 << 8)) != 0 && (local_g8_dir != 0xFF || local_g8_acc != 0xFF) {
-                                if let AbiReg::Gpr(cr) = reg
-                                    && cr <= 8
-                                {
-                                    let sh = if matches!(cr, 0 | 8)
-                                        && let Some(bo) = g8_off[v.index()]
-                                        && bo >= 0
-                                        && (bo % 8) == 0
-                                        && bo <= 56
-                                    {
-                                        (bo / 8) as u8
-                                    } else {
-                                        u8::MAX
-                                    };
-                                    g8_dir_deps.push((callee, cr, sh));
-                                } else {
-                                    local_g8_dir = 0xFF;
-                                    local_g8_acc = 0xFF;
+                                        local_dir[k] = 0xFF;
+                                        local_acc[k] = 0xFF;
+                                    }
                                 }
                             }
                             if live_exit && local_g0_words != 0xFF && g0_ok {
                                 if reg == AbiReg::Gpr(0) {
                                     if (m & 1) != 0 {
-                                        if let Some(bo) = g0_off[v.index()]
+                                        if let Some(bo) = g_off[v.index()][0]
                                             && bo >= 0
                                             && (bo % 8) == 0
                                             && bo <= 56
@@ -1559,19 +1582,17 @@ fn scan_no_capture_local(
                                 let ok_ro = matches!(reg, AbiReg::Gpr(cr) if cr <= 8 && (ero & (1u16 << cr)) != 0);
                                 if !ok_ro {
                                     local_ro &= !m;
-                                    if (m & 1) != 0 {
-                                        local_g0_dir = 0xFF;
-                                    }
-                                    if (m & (1u16 << 8)) != 0 {
-                                        local_g8_dir = 0xFF;
+                                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                                        if (m & (1u16 << r)) != 0 {
+                                            local_dir[k] = 0xFF;
+                                        }
                                     }
                                 }
                                 if !enm {
-                                    if (m & 1) != 0 {
-                                        local_g0_acc = 0xFF;
-                                    }
-                                    if (m & (1u16 << 8)) != 0 {
-                                        local_g8_acc = 0xFF;
+                                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                                        if (m & (1u16 << r)) != 0 {
+                                            local_acc[k] = 0xFF;
+                                        }
                                     }
                                 }
                             }
@@ -1598,13 +1619,11 @@ fn scan_no_capture_local(
                         for &(_, _, v) in &ci.args {
                             let m = derived[v.index()];
                             local_nc &= !m;
-                            if (m & 1) != 0 {
-                                local_g0_dir = 0xFF;
-                                local_g0_acc = 0xFF;
-                            }
-                            if (m & (1u16 << 8)) != 0 {
-                                local_g8_dir = 0xFF;
-                                local_g8_acc = 0xFF;
+                            for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                                if (m & (1u16 << r)) != 0 {
+                                    local_dir[k] = 0xFF;
+                                    local_acc[k] = 0xFF;
+                                }
                             }
                         }
                         if live_exit {
@@ -1626,22 +1645,33 @@ fn scan_no_capture_local(
                     local_nc &= !derived[v.index()];
                 }
                 if local_ret_fresh {
-                    if let Some(&(_, _, rv)) = rets.iter().find(|&&(r, _, _)| r == AbiReg::Gpr(0)) {
+                    if let Some(&(_, rty, rv)) = rets.iter().find(|&&(r, _, _)| r == AbiReg::Gpr(0)) {
                         let vf = val_fresh[rv.index()];
                         if vf == FRESH_LOCAL || vf == FRESH_INT_PARAM {
                             // Fresh alloc / Const(0) / ZST align param in an allocator fn.
+                            if vf == FRESH_INT_PARAM || !matches!(rty, Ty::Ptr | Ty::I64) {
+                                local_ret_fresh_noalias = false;
+                            }
                         } else if vf < n as u32 {
                             ret_fresh_deps.push(vf);
+                            if !matches!(rty, Ty::Ptr | Ty::I64) {
+                                local_ret_fresh_noalias = false;
+                            }
                         } else {
                             local_ret_fresh = false;
+                            local_ret_fresh_noalias = false;
                         }
                     } else {
                         local_ret_fresh = false;
+                        local_ret_fresh_noalias = false;
                     }
+                } else {
+                    local_ret_fresh_noalias = false;
                 }
             }
             Terminator::TailCall { target, args } => {
                 local_ret_fresh = false;
+                local_ret_fresh_noalias = false;
                 match *target {
                     CallTarget::Direct(callee) if (callee as usize) < n && fns[callee as usize].is_some() => {
                         let mut v0_kind = G0_V0_SAFE;
@@ -1658,50 +1688,32 @@ fn scan_no_capture_local(
                                     local_nc &= !m;
                                 }
                             }
-                            if (m & 1) != 0 && (local_g0_dir != 0xFF || local_g0_acc != 0xFF) {
-                                if let AbiReg::Gpr(cr) = reg
-                                    && cr <= 8
-                                {
-                                    let sh = if matches!(cr, 0 | 8)
-                                        && let Some(bo) = g0_off[v.index()]
-                                        && bo >= 0
-                                        && (bo % 8) == 0
-                                        && bo <= 56
+                            for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                                if (m & (1u16 << r)) != 0 && (local_dir[k] != 0xFF || local_acc[k] != 0xFF) {
+                                    if let AbiReg::Gpr(cr) = reg
+                                        && cr <= 8
                                     {
-                                        (bo / 8) as u8
+                                        let sh = if tracked_gpr_idx(cr).is_some()
+                                            && let Some(bo) = g_off[v.index()][k]
+                                            && bo >= 0
+                                            && (bo % 8) == 0
+                                            && bo <= 56
+                                        {
+                                            (bo / 8) as u8
+                                        } else {
+                                            u8::MAX
+                                        };
+                                        dir_deps[k].push((callee, cr, sh));
                                     } else {
-                                        u8::MAX
-                                    };
-                                    g0_dir_deps.push((callee, cr, sh));
-                                } else {
-                                    local_g0_dir = 0xFF;
-                                    local_g0_acc = 0xFF;
-                                }
-                            }
-                            if (m & (1u16 << 8)) != 0 && (local_g8_dir != 0xFF || local_g8_acc != 0xFF) {
-                                if let AbiReg::Gpr(cr) = reg
-                                    && cr <= 8
-                                {
-                                    let sh = if matches!(cr, 0 | 8)
-                                        && let Some(bo) = g8_off[v.index()]
-                                        && bo >= 0
-                                        && (bo % 8) == 0
-                                        && bo <= 56
-                                    {
-                                        (bo / 8) as u8
-                                    } else {
-                                        u8::MAX
-                                    };
-                                    g8_dir_deps.push((callee, cr, sh));
-                                } else {
-                                    local_g8_dir = 0xFF;
-                                    local_g8_acc = 0xFF;
+                                        local_dir[k] = 0xFF;
+                                        local_acc[k] = 0xFF;
+                                    }
                                 }
                             }
                             if live_exit && local_g0_words != 0xFF && g0_ok {
                                 if reg == AbiReg::Gpr(0) {
                                     if (m & 1) != 0 {
-                                        if let Some(bo) = g0_off[v.index()]
+                                        if let Some(bo) = g_off[v.index()][0]
                                             && bo >= 0
                                             && (bo % 8) == 0
                                             && bo <= 56
@@ -1753,19 +1765,17 @@ fn scan_no_capture_local(
                                 let ok_ro = matches!(reg, AbiReg::Gpr(cr) if cr <= 8 && (ero & (1u16 << cr)) != 0);
                                 if !ok_ro {
                                     local_ro &= !m;
-                                    if (m & 1) != 0 {
-                                        local_g0_dir = 0xFF;
-                                    }
-                                    if (m & (1u16 << 8)) != 0 {
-                                        local_g8_dir = 0xFF;
+                                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                                        if (m & (1u16 << r)) != 0 {
+                                            local_dir[k] = 0xFF;
+                                        }
                                     }
                                 }
                                 if !enm {
-                                    if (m & 1) != 0 {
-                                        local_g0_acc = 0xFF;
-                                    }
-                                    if (m & (1u16 << 8)) != 0 {
-                                        local_g8_acc = 0xFF;
+                                    for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                                        if (m & (1u16 << r)) != 0 {
+                                            local_acc[k] = 0xFF;
+                                        }
                                     }
                                 }
                             }
@@ -1784,13 +1794,11 @@ fn scan_no_capture_local(
                         for &(_, _, v) in args {
                             let m = derived[v.index()];
                             local_nc &= !m;
-                            if (m & 1) != 0 {
-                                local_g0_dir = 0xFF;
-                                local_g0_acc = 0xFF;
-                            }
-                            if (m & (1u16 << 8)) != 0 {
-                                local_g8_dir = 0xFF;
-                                local_g8_acc = 0xFF;
+                            for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                                if (m & (1u16 << r)) != 0 {
+                                    local_dir[k] = 0xFF;
+                                    local_acc[k] = 0xFF;
+                                }
                             }
                         }
                         if live_exit {
@@ -1811,15 +1819,21 @@ fn scan_no_capture_local(
         }
     }
 
+    let mut access = [0u8; 4];
+    for k in 0..4 {
+        access[k] = local_acc[k] | local_dir[k];
+    }
     LocalAliasScan {
         nc: local_nc,
         ro: local_ro & local_nc,
         g0_strict: local_g0_words,
-        g0_direct: local_g0_dir,
-        g8_direct: local_g8_dir,
-        g0_access: local_g0_acc | local_g0_dir,
-        g8_access: local_g8_acc | local_g8_dir,
+        direct: local_dir,
+        access,
         ret_fresh: any_ret && local_ret_fresh && (saw_alloc_ext || !ret_fresh_deps.is_empty()),
+        ret_fresh_noalias: any_ret
+            && local_ret_fresh_noalias
+            && !local_mut_heap
+            && (saw_alloc_ext || !ret_fresh_deps.is_empty()),
         may_mut_heap: local_mut_heap,
         sret_cand: has_sret_ptr && f.blocks.len() <= 256,
     }
@@ -3081,18 +3095,16 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
     let mut local_nc = vec![0u16; n];
     let mut local_ro = vec![0u16; n];
     let mut local_g0 = vec![0xFFu8; n];
-    let mut local_g0_dir = vec![0xFFu8; n];
-    let mut local_g8_dir = vec![0xFFu8; n];
-    let mut local_g0_acc = vec![0xFFu8; n];
-    let mut local_g8_acc = vec![0xFFu8; n];
+    let mut local_dir = vec![[0xFFu8; 4]; n];
+    let mut local_acc = vec![[0xFFu8; 4]; n];
     let mut local_ret_fresh = vec![false; n];
+    let mut local_ret_fresh_na = vec![false; n];
     let mut local_mut_heap = vec![false; n];
     let mut nc_deps: Vec<Vec<(u16, u32, u8)>> = vec![Vec::new(); n];
     let mut g0_deps: Vec<Vec<(u32, u8, u16)>> = vec![Vec::new(); n];
     let mut g0_fresh_deps: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut ret_fresh_deps: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut g0_dir_deps: Vec<Vec<(u32, u8, u8)>> = vec![Vec::new(); n];
-    let mut g8_dir_deps: Vec<Vec<(u32, u8, u8)>> = vec![Vec::new(); n];
+    let mut dir_deps: Vec<[Vec<(u32, u8, u8)>; 4]> = (0..n).map(|_| std::array::from_fn(|_| Vec::new())).collect();
     let mut sret_cand = vec![false; n];
 
     if n < 64 {
@@ -3110,17 +3122,15 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                     &mut g0_deps[fid],
                     &mut g0_fresh_deps[fid],
                     &mut ret_fresh_deps[fid],
-                    &mut g0_dir_deps[fid],
-                    &mut g8_dir_deps[fid],
+                    &mut dir_deps[fid],
                 );
                 local_nc[fid] = sc.nc;
                 local_ro[fid] = sc.ro;
                 local_g0[fid] = sc.g0_strict;
-                local_g0_dir[fid] = sc.g0_direct;
-                local_g8_dir[fid] = sc.g8_direct;
-                local_g0_acc[fid] = sc.g0_access;
-                local_g8_acc[fid] = sc.g8_access;
+                local_dir[fid] = sc.direct;
+                local_acc[fid] = sc.access;
                 local_ret_fresh[fid] = sc.ret_fresh;
+                local_ret_fresh_na[fid] = sc.ret_fresh_noalias;
                 local_mut_heap[fid] = sc.may_mut_heap;
                 sret_cand[fid] = sc.sret_cand;
             }
@@ -3129,18 +3139,16 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
         let nc_raw = DisjointMut::new(&mut local_nc);
         let ro_raw = DisjointMut::new(&mut local_ro);
         let g0_raw = DisjointMut::new(&mut local_g0);
-        let g0d_raw = DisjointMut::new(&mut local_g0_dir);
-        let g8d_raw = DisjointMut::new(&mut local_g8_dir);
-        let g0a_raw = DisjointMut::new(&mut local_g0_acc);
-        let g8a_raw = DisjointMut::new(&mut local_g8_acc);
+        let dir_raw = DisjointMut::new(&mut local_dir);
+        let acc_raw = DisjointMut::new(&mut local_acc);
         let rf_raw = DisjointMut::new(&mut local_ret_fresh);
+        let rf_na_raw = DisjointMut::new(&mut local_ret_fresh_na);
         let mh_raw = DisjointMut::new(&mut local_mut_heap);
         let deps_raw = DisjointMut::new(&mut nc_deps);
         let g0_deps_raw = DisjointMut::new(&mut g0_deps);
         let g0f_deps_raw = DisjointMut::new(&mut g0_fresh_deps);
         let rf_deps_raw = DisjointMut::new(&mut ret_fresh_deps);
-        let g0d_deps_raw = DisjointMut::new(&mut g0_dir_deps);
-        let g8d_deps_raw = DisjointMut::new(&mut g8_dir_deps);
+        let dir_deps_raw = DisjointMut::new(&mut dir_deps);
         let cand_raw = DisjointMut::new(&mut sret_cand);
         let ext_nc_ref: &[u16] = &ext_nc;
         let ext_ro_ref: &[u16] = &ext_ro;
@@ -3153,8 +3161,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                 let mut gdeps = Vec::new();
                 let mut gfdeps = Vec::new();
                 let mut rfdeps = Vec::new();
-                let mut g0dd = Vec::new();
-                let mut g8dd = Vec::new();
+                let mut ddeps: [Vec<(u32, u8, u8)>; 4] = std::array::from_fn(|_| Vec::new());
                 let sc = scan_no_capture_local(
                     f,
                     fns,
@@ -3167,26 +3174,23 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                     &mut gdeps,
                     &mut gfdeps,
                     &mut rfdeps,
-                    &mut g0dd,
-                    &mut g8dd,
+                    &mut ddeps,
                 );
                 // SAFETY: disjoint `fid` per worker.
                 unsafe {
                     *nc_raw.get_mut(fid) = sc.nc;
                     *ro_raw.get_mut(fid) = sc.ro;
                     *g0_raw.get_mut(fid) = sc.g0_strict;
-                    *g0d_raw.get_mut(fid) = sc.g0_direct;
-                    *g8d_raw.get_mut(fid) = sc.g8_direct;
-                    *g0a_raw.get_mut(fid) = sc.g0_access;
-                    *g8a_raw.get_mut(fid) = sc.g8_access;
+                    *dir_raw.get_mut(fid) = sc.direct;
+                    *acc_raw.get_mut(fid) = sc.access;
                     *rf_raw.get_mut(fid) = sc.ret_fresh;
+                    *rf_na_raw.get_mut(fid) = sc.ret_fresh_noalias;
                     *mh_raw.get_mut(fid) = sc.may_mut_heap;
                     *deps_raw.get_mut(fid) = deps;
                     *g0_deps_raw.get_mut(fid) = gdeps;
                     *g0f_deps_raw.get_mut(fid) = gfdeps;
                     *rf_deps_raw.get_mut(fid) = rfdeps;
-                    *g0d_deps_raw.get_mut(fid) = g0dd;
-                    *g8d_deps_raw.get_mut(fid) = g8dd;
+                    *dir_deps_raw.get_mut(fid) = ddeps;
                     *cand_raw.get_mut(fid) = sc.sret_cand;
                 }
             }
@@ -3194,15 +3198,35 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
     }
 
     let mut g0_words = vec![0xFFu8; n];
-    let mut g0_direct = vec![0xFFu8; n];
-    let mut g8_direct = vec![0xFFu8; n];
-    let mut g0_access = vec![0xFFu8; n];
-    let mut g8_access = vec![0xFFu8; n];
+    let mut g_direct = vec![[0xFFu8; 4]; n];
+    let mut g_access = vec![[0xFFu8; 4]; n];
     let mut ret_fresh = vec![false; n];
+    let mut ret_fresh_na = vec![false; n];
     let mut may_mut_heap = vec![false; n];
 
-    // Solve `no_capture`, `arg_readonly`, `ret_fresh`, `may_mut_heap`, `g0_words`, `g0/g8_direct`,
-    // `g0/g8_access` & `sret_copy` in exact bottom-up Tarjan SCC order!
+    // Solve `no_capture`, `arg_readonly`, `ret_fresh`, `may_mut_heap`, `g0_words`, `g_direct` (`Gpr(0/1/2/8)`),
+    // `g_access` (`Gpr(0/1/2/8)`) & `sret_copy` in exact bottom-up Tarjan SCC order!
+    // Seed per-function `param_ro_mask` from Rust freeze `&T` (`SsaFn::param_readonly`): any `no_capture`
+    // parameter proven `param_readonly` is guaranteed read-only even across opaque/indirect callees.
+    let param_ro: Vec<u16> = fns
+        .iter()
+        .map(|opt_f| {
+            let Some(f) = opt_f.as_ref() else { return 0 };
+            if f.param_readonly.is_empty() {
+                return 0;
+            }
+            let mut m = 0u16;
+            for &(reg, _, v) in &f.params {
+                if let AbiReg::Gpr(r) = reg
+                    && r <= 8
+                    && f.param_readonly.contains(v)
+                {
+                    m |= 1u16 << r;
+                }
+            }
+            m
+        })
+        .collect();
     for scc in sccs.iter() {
         for &u in scc {
             let ui = u as usize;
@@ -3210,26 +3234,23 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
             attrs[ui].arg_readonly = if attrs[ui].is_readonly() || attrs[ui].is_nomem() {
                 local_nc[ui]
             } else {
-                local_ro[ui] & local_nc[ui]
+                (local_ro[ui] | param_ro[ui]) & local_nc[ui]
             };
             ret_fresh[ui] = local_ret_fresh[ui];
+            ret_fresh_na[ui] = local_ret_fresh_na[ui];
             if attrs[ui].is_readonly() || attrs[ui].is_nomem() {
                 g0_words[ui] = 0;
-                g0_direct[ui] = 0;
-                g8_direct[ui] = 0;
+                g_direct[ui] = [0; 4];
                 may_mut_heap[ui] = false;
             } else {
                 g0_words[ui] = local_g0[ui];
-                g0_direct[ui] = local_g0_dir[ui];
-                g8_direct[ui] = local_g8_dir[ui];
+                g_direct[ui] = local_dir[ui];
                 may_mut_heap[ui] = local_mut_heap[ui];
             }
             if attrs[ui].is_nomem() {
-                g0_access[ui] = 0;
-                g8_access[ui] = 0;
+                g_access[ui] = [0; 4];
             } else {
-                g0_access[ui] = local_g0_acc[ui];
-                g8_access[ui] = local_g8_acc[ui];
+                g_access[ui] = local_acc[ui];
             }
         }
         let max_iters = if scc.len() == 1 { 2 } else { 8 };
@@ -3241,12 +3262,11 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                 let mut cur_nc = attrs[ui].no_capture;
                 let mut cur_ro = attrs[ui].arg_readonly;
                 let mut cur_rf = ret_fresh[ui];
+                let mut cur_rf_na = ret_fresh_na[ui];
                 let mut cur_mh = may_mut_heap[ui];
                 let mut cur_g0 = g0_words[ui];
-                let mut cur_d0 = g0_direct[ui];
-                let mut cur_d8 = g8_direct[ui];
-                let mut cur_a0 = g0_access[ui];
-                let mut cur_a8 = g8_access[ui];
+                let mut cur_d = g_direct[ui];
+                let mut cur_a = g_access[ui];
                 for &(pmask, callee, cr) in &nc_deps[ui] {
                     let ca = attrs[callee as usize];
                     if (ca.no_capture & (1u16 << cr)) == 0 {
@@ -3256,7 +3276,7 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                         cur_ro &= !pmask;
                     }
                 }
-                cur_ro &= cur_nc;
+                cur_ro = (cur_ro | param_ro[ui]) & cur_nc;
                 if cur_rf {
                     for &fc in &ret_fresh_deps[ui] {
                         if !ret_fresh[fc as usize] {
@@ -3265,10 +3285,20 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                         }
                     }
                 }
+                if cur_rf_na {
+                    if cur_mh {
+                        cur_rf_na = false;
+                    } else {
+                        for &fc in &ret_fresh_deps[ui] {
+                            if !ret_fresh_na[fc as usize] || may_mut_heap[fc as usize] {
+                                cur_rf_na = false;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (cur_nc & 1) == 0 {
                     cur_g0 = 0xFF;
-                    cur_d0 = 0xFF;
-                    cur_a0 = 0xFF;
                 } else {
                     if cur_g0 != 0xFF {
                         for &fc in &g0_fresh_deps[ui] {
@@ -3313,89 +3343,68 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                             }
                         }
                     }
-                    if cur_d0 != 0xFF {
-                        for &(callee, cr, shift) in &g0_dir_deps[ui] {
-                            let ca = attrs[callee as usize];
-                            if ca.is_readonly() || ca.is_nomem() || ca.arg_readonly(cr) {
-                                continue;
+                }
+                for (k, &r) in TRACKED_GPRS.iter().enumerate() {
+                    if (cur_nc & (1u16 << r)) == 0 {
+                        cur_d[k] = 0xFF;
+                        cur_a[k] = 0xFF;
+                    } else {
+                        if cur_d[k] != 0xFF {
+                            for &(callee, cr, shift) in &dir_deps[ui][k] {
+                                let ca = attrs[callee as usize];
+                                if ca.is_readonly() || ca.is_nomem() || ca.arg_readonly(cr) {
+                                    continue;
+                                }
+                                let Some(ck) = tracked_gpr_idx(cr) else {
+                                    cur_d[k] = 0xFF;
+                                    break;
+                                };
+                                if shift == u8::MAX || !ca.arg_no_capture(cr) {
+                                    cur_d[k] = 0xFF;
+                                    break;
+                                }
+                                let cw = g_direct[callee as usize][ck];
+                                cur_d[k] |= shift_word_mask(cw, shift);
                             }
-                            if shift == u8::MAX || !ca.arg_no_capture(cr) {
-                                cur_d0 = 0xFF;
-                                break;
-                            }
-                            let cw = if cr == 0 { g0_direct[callee as usize] } else { g8_direct[callee as usize] };
-                            cur_d0 |= shift_word_mask(cw, shift);
                         }
-                    }
-                    if cur_a0 != 0xFF {
-                        for &(callee, cr, shift) in &g0_dir_deps[ui] {
-                            let ca = attrs[callee as usize];
-                            if ca.is_nomem() {
-                                continue;
+                        if cur_a[k] != 0xFF {
+                            for &(callee, cr, shift) in &dir_deps[ui][k] {
+                                let ca = attrs[callee as usize];
+                                if ca.is_nomem() {
+                                    continue;
+                                }
+                                let Some(ck) = tracked_gpr_idx(cr) else {
+                                    cur_a[k] = 0xFF;
+                                    break;
+                                };
+                                if shift == u8::MAX || !ca.arg_no_capture(cr) {
+                                    cur_a[k] = 0xFF;
+                                    break;
+                                }
+                                let cw = g_access[callee as usize][ck];
+                                cur_a[k] |= shift_word_mask(cw, shift);
                             }
-                            if shift == u8::MAX || !ca.arg_no_capture(cr) {
-                                cur_a0 = 0xFF;
-                                break;
-                            }
-                            let cw = if cr == 0 { g0_access[callee as usize] } else { g8_access[callee as usize] };
-                            cur_a0 |= shift_word_mask(cw, shift);
                         }
+                        cur_a[k] |= cur_d[k];
                     }
                 }
-                if (cur_nc & (1u16 << 8)) == 0 {
-                    cur_d8 = 0xFF;
-                    cur_a8 = 0xFF;
-                } else {
-                    if cur_d8 != 0xFF {
-                        for &(callee, cr, shift) in &g8_dir_deps[ui] {
-                            let ca = attrs[callee as usize];
-                            if ca.is_readonly() || ca.is_nomem() || ca.arg_readonly(cr) {
-                                continue;
-                            }
-                            if shift == u8::MAX || !ca.arg_no_capture(cr) {
-                                cur_d8 = 0xFF;
-                                break;
-                            }
-                            let cw = if cr == 0 { g0_direct[callee as usize] } else { g8_direct[callee as usize] };
-                            cur_d8 |= shift_word_mask(cw, shift);
-                        }
-                    }
-                    if cur_a8 != 0xFF {
-                        for &(callee, cr, shift) in &g8_dir_deps[ui] {
-                            let ca = attrs[callee as usize];
-                            if ca.is_nomem() {
-                                continue;
-                            }
-                            if shift == u8::MAX || !ca.arg_no_capture(cr) {
-                                cur_a8 = 0xFF;
-                                break;
-                            }
-                            let cw = if cr == 0 { g0_access[callee as usize] } else { g8_access[callee as usize] };
-                            cur_a8 |= shift_word_mask(cw, shift);
-                        }
-                    }
-                }
-                cur_a0 |= cur_d0;
-                cur_a8 |= cur_d8;
                 if cur_nc != attrs[ui].no_capture
                     || cur_ro != attrs[ui].arg_readonly
                     || cur_rf != ret_fresh[ui]
+                    || cur_rf_na != ret_fresh_na[ui]
                     || cur_mh != may_mut_heap[ui]
                     || cur_g0 != g0_words[ui]
-                    || cur_d0 != g0_direct[ui]
-                    || cur_d8 != g8_direct[ui]
-                    || cur_a0 != g0_access[ui]
-                    || cur_a8 != g8_access[ui]
+                    || cur_d != g_direct[ui]
+                    || cur_a != g_access[ui]
                 {
                     attrs[ui].no_capture = cur_nc;
                     attrs[ui].arg_readonly = cur_ro;
                     ret_fresh[ui] = cur_rf;
+                    ret_fresh_na[ui] = cur_rf_na;
                     may_mut_heap[ui] = cur_mh;
                     g0_words[ui] = cur_g0;
-                    g0_direct[ui] = cur_d0;
-                    g8_direct[ui] = cur_d8;
-                    g0_access[ui] = cur_a0;
-                    g8_access[ui] = cur_a8;
+                    g_direct[ui] = cur_d;
+                    g_access[ui] = cur_a;
                     changed = true;
                 }
             }
@@ -3410,22 +3419,27 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                 attrs[ui].no_capture = 0;
                 attrs[ui].arg_readonly = 0;
                 ret_fresh[ui] = false;
+                ret_fresh_na[ui] = false;
                 may_mut_heap[ui] = true;
                 g0_words[ui] = 0xFF;
-                g0_direct[ui] = 0xFF;
-                g8_direct[ui] = 0xFF;
-                g0_access[ui] = 0xFF;
-                g8_access[ui] = 0xFF;
+                g_direct[ui] = [0xFF; 4];
+                g_access[ui] = [0xFF; 4];
             }
         }
         for &u in scc {
             let ui = u as usize;
-            let b0 = if attrs[ui].arg_no_capture(0) { encode_write_bound(g0_direct[ui]) } else { 0 };
-            let b8 = if attrs[ui].arg_no_capture(8) { encode_write_bound(g8_direct[ui]) } else { 0 };
+            let b0 = if attrs[ui].arg_no_capture(0) { encode_write_bound(g_direct[ui][0]) } else { 0 };
+            let b1 = if attrs[ui].arg_no_capture(1) { encode_write_bound(g_direct[ui][1]) } else { 0 };
+            let b2 = if attrs[ui].arg_no_capture(2) { encode_write_bound(g_direct[ui][2]) } else { 0 };
+            let b8 = if attrs[ui].arg_no_capture(8) { encode_write_bound(g_direct[ui][3]) } else { 0 };
             attrs[ui].arg_write_bounds = (b0 & 0x0F) | ((b8 & 0x0F) << 4);
-            let a0 = if attrs[ui].arg_no_capture(0) { encode_write_bound(g0_access[ui]) } else { 0 };
-            let a8 = if attrs[ui].arg_no_capture(8) { encode_write_bound(g8_access[ui]) } else { 0 };
+            attrs[ui].arg_write_bounds_12 = (b1 & 0x0F) | ((b2 & 0x0F) << 4);
+            let a0 = if attrs[ui].arg_no_capture(0) { encode_write_bound(g_access[ui][0]) } else { 0 };
+            let a1 = if attrs[ui].arg_no_capture(1) { encode_write_bound(g_access[ui][1]) } else { 0 };
+            let a2 = if attrs[ui].arg_no_capture(2) { encode_write_bound(g_access[ui][2]) } else { 0 };
+            let a8 = if attrs[ui].arg_no_capture(8) { encode_write_bound(g_access[ui][3]) } else { 0 };
             attrs[ui].arg_access_bounds = (a0 & 0x0F) | ((a8 & 0x0F) << 4);
+            attrs[ui].arg_access_bounds_12 = (a1 & 0x0F) | ((a2 & 0x0F) << 4);
             if g0_words[ui] != 0xFF
                 && !may_mut_heap[ui]
                 && !attrs[ui].is_readonly()
@@ -3435,10 +3449,13 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
             {
                 attrs[ui].bits |= FnAttrs::WRITES_G0_G8_ONLY;
             }
+            if ret_fresh_na[ui] && !may_mut_heap[ui] {
+                attrs[ui].bits |= FnAttrs::RET_FRESH;
+            }
             if sret_cand[ui]
                 && !attrs[ui].is_readonly()
                 && !attrs[ui].is_nomem()
-                && (g0_direct[ui] != 0 || g8_direct[ui] != 0)
+                && (g_direct[ui][0] != 0 || g_direct[ui][3] != 0)
                 && let Some(f) = fns[ui].as_ref()
             {
                 let (op, pw, zw, sc) = analyze_sret_copy(f, attrs, &g0_words);
@@ -3446,6 +3463,342 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
                 attrs[ui].sret_param_words = pw;
                 attrs[ui].sret_zero_words = zw;
                 attrs[ui].sret_copy = sc;
+            }
+        }
+        infer_ret_nonnull_scc(fns, scc, attrs);
+    }
+}
+
+/// Wave 124 (`#3036` §1): Optimistic Tarjan-SCC fixed-point inference of [`FnAttrs::RET_NONNULL`].
+/// Proves that EVERY reachable normal `Ret` (and `TailCall`) of `u` returns a strictly non-zero `Gpr(0)`
+/// (`Ty::Ptr | Ty::I64`), leveraging `f.nonnull`, `StackAddr`/`GlobalAddr`, non-zero `Const`/`Or`, dominating
+/// `off == 0` dereferences, dominating `p != 0` / `!(p == 0)` OOM guards (`Box::new`, `Arc::new`, `RawVec`),
+/// and already-proven `RET_NONNULL` direct callees!
+fn infer_ret_nonnull_scc(fns: &[Option<SsaFn>], scc: &[u32], attrs: &mut [FnAttrs]) {
+    let n = fns.len();
+    let mut cand: Vec<bool> = Vec::with_capacity(scc.len());
+    let mut any_cand = false;
+    for &u in scc {
+        let ok = fns.get(u as usize).and_then(|o| o.as_ref()).is_some_and(|f| {
+            !f.blocks.is_empty()
+                && f.blocks.len() <= 256
+                && f.inst_count() <= 4096
+                && f.blocks.iter().any(|b| {
+                    matches!(&b.term, Terminator::Ret(vals) if vals.iter().any(|&(r, t, _)| r == AbiReg::Gpr(0) && matches!(t, Ty::Ptr | Ty::I64)))
+                        || matches!(b.term, Terminator::TailCall { target: CallTarget::Direct(_), .. })
+                })
+        });
+        cand.push(ok);
+        any_cand |= ok;
+    }
+    if !any_cand {
+        return;
+    }
+
+    let check_fn = |f: &SsaFn, cur_scc: &[bool]| -> bool {
+        let nb = f.blocks.len();
+        let nv = f.val_ty.len();
+        let (dom, preds) = crate::ir::DomTree::compute_with_preds(f);
+        let mut is_lpad = vec![false; nb];
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let Inst::Call(ci) = inst
+                    && let Some(lp) = ci.lpad
+                    && lp.index() < nb
+                {
+                    is_lpad[lp.index()] = true;
+                }
+            }
+        }
+        let callee_ret_nonnull = |cid: u32| -> bool {
+            let ci = cid as usize;
+            if ci >= n {
+                return false;
+            }
+            if attrs[ci].returns_nonnull() {
+                return true;
+            }
+            if let Some(pos) = scc.iter().position(|&x| x == cid) {
+                return cur_scc[pos];
+            }
+            false
+        };
+
+        // Pass 1: Global SSA non-null values + root copy/bitcast map + ICmpImm(Eq/Ne, x, 0) defs.
+        let mut g_nz = vec![false; nv];
+        let mut is_obj_addr = vec![false; nv];
+        let mut root: Vec<Val> = (0..nv as u32).map(Val).collect();
+        let mut cmp0_def: Vec<Option<(ICmpOp, Val)>> = vec![None; nv];
+        for v in f.nonnull.iter() {
+            if v.index() < nv {
+                g_nz[v.index()] = true;
+            }
+        }
+        for &b in &dom.rpo {
+            let bi = b.index();
+            for phi in &f.blocks[bi].phis {
+                if matches!(phi.ty, Ty::Ptr | Ty::I64)
+                    && !phi.args.is_empty()
+                    && phi.args.iter().all(|&(pr, v)| {
+                        !dom.is_reachable(pr) || v == phi.dst || (v.is_valid() && g_nz[v.index()])
+                    })
+                {
+                    g_nz[phi.dst.index()] = true;
+                }
+            }
+            for inst in &f.blocks[bi].insts {
+                match *inst {
+                    Inst::Const { dst, ty, val } if matches!(ty, Ty::Ptr | Ty::I64) && val != 0 => {
+                        g_nz[dst.index()] = true;
+                    }
+                    Inst::StackAddr { dst, .. } => {
+                        g_nz[dst.index()] = true;
+                        is_obj_addr[dst.index()] = true;
+                    }
+                    Inst::GlobalAddr { dst, kind }
+                        if matches!(
+                            kind,
+                            crate::ir::GlobalKind::Data(_)
+                                | crate::ir::GlobalKind::Rodata(_)
+                                | crate::ir::GlobalKind::Func(_)
+                                | crate::ir::GlobalKind::Tls(_)
+                        ) =>
+                    {
+                        g_nz[dst.index()] = true;
+                        is_obj_addr[dst.index()] = true;
+                    }
+                    Inst::Copy { dst, ty, src } if matches!(ty, Ty::Ptr | Ty::I64) && src.is_valid() => {
+                        root[dst.index()] = root[src.index()];
+                        g_nz[dst.index()] |= g_nz[src.index()];
+                        is_obj_addr[dst.index()] |= is_obj_addr[src.index()];
+                    }
+                    Inst::Bitcast { dst, dst_ty, src }
+                        if matches!(dst_ty, Ty::Ptr | Ty::I64)
+                            && src.is_valid()
+                            && matches!(f.val_ty[src.index()], Ty::Ptr | Ty::I64) =>
+                    {
+                        root[dst.index()] = root[src.index()];
+                        g_nz[dst.index()] |= g_nz[src.index()];
+                        is_obj_addr[dst.index()] |= is_obj_addr[src.index()];
+                    }
+                    Inst::IntBinImm { dst, ty, op: IntBinOp::Or, imm, .. }
+                        if matches!(ty, Ty::Ptr | Ty::I64) && imm != 0 =>
+                    {
+                        g_nz[dst.index()] = true;
+                    }
+                    Inst::IntBinImm { dst, ty, op: IntBinOp::Add, lhs, imm }
+                        if matches!(ty, Ty::Ptr | Ty::I64)
+                            && lhs.is_valid()
+                            && is_obj_addr[lhs.index()]
+                            && imm < 4096 =>
+                    {
+                        g_nz[dst.index()] = true;
+                        is_obj_addr[dst.index()] = true;
+                    }
+                    Inst::Select { dst, ty, tval, fval, .. }
+                        if matches!(ty, Ty::Ptr | Ty::I64)
+                            && tval.is_valid()
+                            && fval.is_valid()
+                            && g_nz[tval.index()]
+                            && g_nz[fval.index()] =>
+                    {
+                        g_nz[dst.index()] = true;
+                    }
+                    Inst::ICmpImm { dst, ty, op: op @ (ICmpOp::Eq | ICmpOp::Ne), lhs, imm: 0 }
+                        if matches!(ty, Ty::Ptr | Ty::I64) && lhs.is_valid() =>
+                    {
+                        cmp0_def[dst.index()] = Some((op, lhs));
+                    }
+                    Inst::Call(ref ci) => {
+                        if let CallTarget::Direct(cid) = ci.target
+                            && callee_ret_nonnull(cid)
+                        {
+                            for &(reg, rty, rv) in &ci.rets {
+                                if reg == AbiReg::Gpr(0) && matches!(rty, Ty::Ptr | Ty::I64) {
+                                    g_nz[rv.index()] = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Pass 2: Dominator-tree DFS checking EVERY reachable `Ret` & `TailCall` with scoped edge/deref facts.
+        let mut scoped_nz = g_nz;
+        let mut undo: Vec<u32> = Vec::new();
+        let mut saw_ret = false;
+        let mut all_ok = true;
+        enum Step {
+            Enter(Option<BlockId>, BlockId),
+            Leave(usize),
+        }
+        let mut work = Vec::with_capacity(nb * 2);
+        work.push(Step::Enter(None, BlockId::ENTRY));
+
+        let mark_nz = |v: Val, scoped_nz: &mut [bool], undo: &mut Vec<u32>, root: &[Val]| {
+            if !v.is_valid() {
+                return;
+            }
+            for x in [v, root[v.index()]] {
+                if x.is_valid() && !scoped_nz[x.index()] {
+                    scoped_nz[x.index()] = true;
+                    undo.push(x.0);
+                }
+            }
+        };
+
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Leave(mark) => {
+                    while undo.len() > mark {
+                        scoped_nz[undo.pop().unwrap() as usize] = false;
+                    }
+                }
+                Step::Enter(parent_opt, blk) => {
+                    let mark = undo.len();
+                    work.push(Step::Leave(mark));
+                    let bi = blk.index();
+                    if let Some(parent) = parent_opt
+                        && !is_lpad[bi]
+                        && preds[bi].len() == 1
+                        && preds[bi][0] == parent
+                    {
+                        match f.blocks[parent.index()].term {
+                            Terminator::BrICmpImm { ty, op, lhs, imm: 0, then_bb, else_bb }
+                                if matches!(ty, Ty::Ptr | Ty::I64) && then_bb != else_bb =>
+                            {
+                                let eff = if blk == then_bb {
+                                    Some(op)
+                                } else if blk == else_bb {
+                                    Some(op.invert())
+                                } else {
+                                    None
+                                };
+                                if matches!(eff, Some(ICmpOp::Ne | ICmpOp::UGt)) {
+                                    mark_nz(lhs, &mut scoped_nz, &mut undo, &root);
+                                }
+                            }
+                            Terminator::BrIf { cond, then_bb, else_bb } if then_bb != else_bb => {
+                                if let Some((op, lhs)) = cmp0_def.get(cond.index()).copied().flatten() {
+                                    let eff = if blk == then_bb {
+                                        Some(op)
+                                    } else if blk == else_bb {
+                                        Some(op.invert())
+                                    } else {
+                                        None
+                                    };
+                                    if eff == Some(ICmpOp::Ne) {
+                                        mark_nz(lhs, &mut scoped_nz, &mut undo, &root);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Propagate intra-block non-null from `Copy`/`Bitcast`/`Select` and direct `off == 0` derefs.
+                    for inst in &f.blocks[bi].insts {
+                        match *inst {
+                            Inst::Copy { dst, ty, src }
+                                if matches!(ty, Ty::Ptr | Ty::I64)
+                                    && src.is_valid()
+                                    && (scoped_nz[src.index()] || scoped_nz[root[src.index()].index()]) =>
+                            {
+                                mark_nz(dst, &mut scoped_nz, &mut undo, &root);
+                            }
+                            Inst::Bitcast { dst, dst_ty, src }
+                                if matches!(dst_ty, Ty::Ptr | Ty::I64)
+                                    && src.is_valid()
+                                    && matches!(f.val_ty[src.index()], Ty::Ptr | Ty::I64)
+                                    && (scoped_nz[src.index()] || scoped_nz[root[src.index()].index()]) =>
+                            {
+                                mark_nz(dst, &mut scoped_nz, &mut undo, &root);
+                            }
+                            Inst::Select { dst, ty, tval, fval, .. }
+                                if matches!(ty, Ty::Ptr | Ty::I64)
+                                    && tval.is_valid()
+                                    && fval.is_valid()
+                                    && (scoped_nz[tval.index()] || scoped_nz[root[tval.index()].index()])
+                                    && (scoped_nz[fval.index()] || scoped_nz[root[fval.index()].index()]) =>
+                            {
+                                mark_nz(dst, &mut scoped_nz, &mut undo, &root);
+                            }
+                            Inst::Load { ptr, off: 0, .. }
+                            | Inst::Store { ptr, off: 0, .. }
+                            | Inst::VecLoad { ptr, off: 0, .. }
+                            | Inst::VecStore { ptr, off: 0, .. }
+                            | Inst::AtomicLoad { ptr, .. }
+                            | Inst::AtomicStore { ptr, .. }
+                            | Inst::AtomicRmw { ptr, .. }
+                            | Inst::AtomicCas { ptr, .. } => {
+                                mark_nz(ptr, &mut scoped_nz, &mut undo, &root);
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    match &f.blocks[bi].term {
+                        Terminator::Ret(vals) => {
+                            let g0 = vals
+                                .iter()
+                                .find(|&&(r, t, _)| r == AbiReg::Gpr(0) && matches!(t, Ty::Ptr | Ty::I64));
+                            let Some(&(_, _, rv)) = g0 else {
+                                all_ok = false;
+                                break;
+                            };
+                            saw_ret = true;
+                            if !rv.is_valid() || (!scoped_nz[rv.index()] && !scoped_nz[root[rv.index()].index()]) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        Terminator::TailCall { target, .. } => {
+                            saw_ret = true;
+                            if !matches!(*target, CallTarget::Direct(cid) if callee_ret_nonnull(cid)) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    for &ch in dom.children[bi].iter().rev() {
+                        work.push(Step::Enter(Some(blk), ch));
+                    }
+                }
+            }
+        }
+        all_ok && saw_ret
+    };
+
+    let mut converged = false;
+    for _ in 0..8 {
+        let mut changed = false;
+        for (idx, &u) in scc.iter().enumerate() {
+            if !cand[idx] {
+                continue;
+            }
+            let Some(f) = fns[u as usize].as_ref() else {
+                cand[idx] = false;
+                changed = true;
+                continue;
+            };
+            if !check_fn(f, &cand) {
+                cand[idx] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if converged {
+        for (idx, &u) in scc.iter().enumerate() {
+            if cand[idx] {
+                attrs[u as usize].bits |= FnAttrs::RET_NONNULL;
             }
         }
     }
@@ -5738,5 +6091,216 @@ mod tests {
         assert!(!attrs[1].writes_g0_g8_only(), "transitive wrapper of Box::drop MUST NOT infer WRITES_G0_G8_ONLY!");
         assert_eq!(attrs[1].arg_write_max_bytes(0), Some(0));
         assert!(!attrs[2].writes_g0_g8_only(), "realloc wrapper MUST NOT infer WRITES_G0_G8_ONLY!");
+    }
+
+    #[test]
+    fn wave107_multi_param_gpr1_gpr2_access_and_write_bounds() {
+        // Models `&self` (`Gpr(1)`) + `&key` (`Gpr(2)`) + `sret` (`Gpr(0)`) method:
+        // - `f0(sret: Gpr(0), self: Gpr(1), key: Gpr(2))`: reads `[self + 0..16)`, reads `[key + 0..8)`,
+        //   writes `[sret + 0..8)`, writes `[self + 8..16)`.
+        // - `f1(a: Gpr(1), b: Gpr(2))` forwards `b` into `f0`'s `Gpr(1)` at `+8` (testing cross-register propagation!).
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 2, blocks: 4 }).unwrap();
+        m.n_funcs = 2;
+
+        let mut f0 = SsaFn::new(0, "sret_method".into());
+        let b0 = f0.new_block();
+        let p0 = f0.new_val(Ty::Ptr);
+        let p1 = f0.new_val(Ty::Ptr);
+        let p2 = f0.new_val(Ty::Ptr);
+        let v1 = f0.new_val(Ty::I64);
+        let v2 = f0.new_val(Ty::I64);
+        let sum = f0.new_val(Ty::I64);
+        f0.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, p0),
+            (AbiReg::Gpr(1), Ty::Ptr, p1),
+            (AbiReg::Gpr(2), Ty::Ptr, p2),
+        ];
+        f0.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p1, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p2, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::Load { dst: v1, ty: Ty::I64, ptr: p1, off: 0 },
+            Inst::Load { dst: v2, ty: Ty::I64, ptr: p2, off: 0 },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: v1, rhs: v2 },
+            Inst::Store { ty: Ty::I64, ptr: p0, off: 0, val: sum },
+            Inst::Store { ty: Ty::I64, ptr: p1, off: 8, val: sum },
+        ];
+        f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
+
+        let mut f1 = SsaFn::new(1, "forwarder".into());
+        let b1 = f1.new_block();
+        let s_loc = f1.new_slot(8, 8, 0);
+        let q1 = f1.new_val(Ty::Ptr);
+        let q2 = f1.new_val(Ty::Ptr);
+        let loc_p = f1.new_val(Ty::Ptr);
+        let q2_off = f1.new_val(Ty::Ptr);
+        f1.params = vec![(AbiReg::Gpr(1), Ty::Ptr, q1), (AbiReg::Gpr(2), Ty::Ptr, q2)];
+        f1.blocks[b1.index()].insts = vec![
+            Inst::Param { dst: q1, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: q2, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::StackAddr { dst: loc_p, slot: s_loc, off: 0 },
+            Inst::IntBinImm { dst: q2_off, ty: Ty::Ptr, op: IntBinOp::Add, lhs: q2, imm: 8 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![
+                    (AbiReg::Gpr(0), Ty::Ptr, loc_p),
+                    (AbiReg::Gpr(1), Ty::Ptr, q2_off),
+                    (AbiReg::Gpr(2), Ty::Ptr, q1),
+                ],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f1.blocks[b1.index()].term = Terminator::Ret(vec![]);
+
+        let attrs = analyze(&[Some(f0), Some(f1)], &m);
+        assert_eq!(attrs[0].arg_write_max_bytes(0), Some(8));
+        assert_eq!(attrs[0].arg_write_max_bytes(1), Some(16));
+        assert_eq!(attrs[0].arg_write_max_bytes(2), Some(0));
+        assert_eq!(attrs[0].arg_access_max_bytes(0), Some(8));
+        assert_eq!(attrs[0].arg_access_max_bytes(1), Some(16));
+        assert_eq!(attrs[0].arg_access_max_bytes(2), Some(8));
+        // Transitive cross-register propagation in `f1`:
+        // - `q1` (`Gpr(1)`) passed to `f0`'s `Gpr(2)` -> 0B write, 8B access!
+        // - `q2 + 8` (`Gpr(2)`) passed to `f0`'s `Gpr(1)` -> 8 + 16 = 24B write & 24B access!
+        assert_eq!(attrs[1].arg_write_max_bytes(1), Some(0));
+        assert_eq!(attrs[1].arg_access_max_bytes(1), Some(8));
+        assert_eq!(attrs[1].arg_write_max_bytes(2), Some(24));
+        assert_eq!(attrs[1].arg_access_max_bytes(2), Some(24));
+    }
+
+    /// Wave 124 (`#3036` §1): SCC fixed-point `FnAttrs::RET_NONNULL` inference & end-to-end `gvn`/`sccp`
+    /// null-check elimination (`Box::new`-style OOM guard + deref + wrapper + negative nullable guard)!
+    #[test]
+    fn wave124_ret_nonnull_scc_inference_and_sccp_gvn_null_check_elimination() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 8, funcs: 5, blocks: 8 }).unwrap();
+        m.n_funcs = 5;
+        m.imports = vec!["_malloc".into()];
+
+        // f0: `box_alloc(sz)` — calls `_malloc`, checks `p == 0 -> Trap`, returns `p` -> MUST infer `RET_NONNULL`!
+        let mut f0 = SsaFn::new(0, "box_alloc".into());
+        {
+            let b0 = f0.new_block();
+            let b_oom = f0.new_block();
+            let b_ok = f0.new_block();
+            let sz = f0.new_val(Ty::I64);
+            let p = f0.new_val(Ty::Ptr);
+            f0.params = vec![(AbiReg::Gpr(0), Ty::I64, sz)];
+            f0.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f0.blocks[b0.index()].term =
+                Terminator::BrICmpImm { ty: Ty::Ptr, op: ICmpOp::Eq, lhs: p, imm: 0, then_bb: b_oom, else_bb: b_ok };
+            f0.blocks[b_oom.index()].term = Terminator::Trap;
+            f0.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, p)]);
+        }
+
+        // f1: `deref_and_return(p)` — derefs `*p` (`Load(p, 0)`) then returns `p` -> MUST infer `RET_NONNULL`!
+        let mut f1 = SsaFn::new(1, "deref_and_return".into());
+        {
+            let b0 = f1.new_block();
+            let p = f1.new_val(Ty::Ptr);
+            let v = f1.new_val(Ty::I64);
+            f1.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p)];
+            f1.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Load { dst: v, ty: Ty::I64, ptr: p, off: 0 },
+            ];
+            f1.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, p)]);
+        }
+
+        // f2: `nullable_alloc(sz)` — returns raw `_malloc(sz)` WITHOUT null check -> MUST NOT infer `RET_NONNULL`!
+        let mut f2 = SsaFn::new(2, "nullable_alloc".into());
+        {
+            let b0 = f2.new_block();
+            let sz = f2.new_val(Ty::I64);
+            let p = f2.new_val(Ty::Ptr);
+            f2.params = vec![(AbiReg::Gpr(0), Ty::I64, sz)];
+            f2.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f2.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, p)]);
+        }
+
+        // f3: `wrapper(sz)` — calls `box_alloc(sz)` -> transitive SCC `RET_NONNULL`!
+        let mut f3 = SsaFn::new(3, "wrapper".into());
+        {
+            let b0 = f3.new_block();
+            let sz = f3.new_val(Ty::I64);
+            let p = f3.new_val(Ty::Ptr);
+            f3.params = vec![(AbiReg::Gpr(0), Ty::I64, sz)];
+            f3.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f3.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, p)]);
+        }
+
+        // f4: caller calls `wrapper(sz)` and redundantly checks `if p == 0 { Trap } else { return *p }`
+        let mut f4 = SsaFn::new(4, "caller".into());
+        {
+            let b0 = f4.new_block();
+            let b_null = f4.new_block();
+            let b_ok = f4.new_block();
+            let sz = f4.new_val(Ty::I64);
+            let p = f4.new_val(Ty::Ptr);
+            let v = f4.new_val(Ty::I64);
+            f4.params = vec![(AbiReg::Gpr(0), Ty::I64, sz)];
+            f4.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(3),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f4.blocks[b0.index()].term =
+                Terminator::BrICmpImm { ty: Ty::Ptr, op: ICmpOp::Eq, lhs: p, imm: 0, then_bb: b_null, else_bb: b_ok };
+            f4.blocks[b_null.index()].term = Terminator::Trap;
+            f4.blocks[b_ok.index()].insts = vec![Inst::Load { dst: v, ty: Ty::I64, ptr: p, off: 0 }];
+            f4.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v)]);
+        }
+
+        let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3), Some(f4)];
+        let (attrs, _, _) = analyze_and_prune_tracking_opts(&mut fns, &m, true);
+        assert!(attrs[0].returns_nonnull(), "OOM-guarded box_alloc must infer RET_NONNULL");
+        assert!(attrs[1].returns_nonnull(), "deref_and_return must infer RET_NONNULL");
+        assert!(!attrs[2].returns_nonnull(), "raw nullable_alloc must NOT infer RET_NONNULL");
+        assert!(attrs[3].returns_nonnull(), "wrapper calling RET_NONNULL callee must infer RET_NONNULL");
+
+        let caller = fns[4].as_mut().unwrap();
+        crate::gvn::run_with_attrs(caller, 2, Some(&attrs));
+        crate::sccp::run(caller);
+        caller.verify().unwrap();
+        assert!(
+            !caller.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "RET_NONNULL call return must eliminate redundant null-check Trap:\n{}",
+            crate::dump::text(caller)
+        );
     }
 }

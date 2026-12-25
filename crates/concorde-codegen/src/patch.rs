@@ -570,6 +570,16 @@ pub fn compile_single_fn_for_patch(
     compile_single_fn_for_patch_with_rodata(patch_map, ops, block_first, raw_a64, target_vaddr, None)
 }
 
+/// Whether any call between `__text` and the reserved code cave can exceed ARM64 `bl`'s `+-128 MiB` immediate range
+/// (`FAR_CALL_WORDS * 4`), requiring `adrp + add + blr` (`+-4 GiB`) in both measurement and emission.
+#[inline]
+fn patch_map_needs_far_calls(pm: &PatchMap) -> bool {
+    pm.code_cave_vaddr
+        .saturating_add(pm.code_cave_cap)
+        .saturating_sub(pm.text_vaddr)
+        >= (crate::ir::FAR_CALL_WORDS as u64 * 4)
+}
+
 /// Like [`compile_single_fn_for_patch`], with an optional `(base_rodata_len, extra_rodata_vaddr)` redirect for
 /// brand-new `.rodata` bytes placed in the readable `__TEXT` code cave.
 pub fn compile_single_fn_for_patch_with_rodata(
@@ -583,7 +593,7 @@ pub fn compile_single_fn_for_patch_with_rodata(
     let tab = Tables::new();
     let bh = single_fn_block_heads(ops, block_first);
     let n = ops.len();
-    let far_calls = target_vaddr.abs_diff(patch_map.text_vaddr) >= (crate::ir::FAR_CALL_WORDS as u64 * 4);
+    let far_calls = patch_map_needs_far_calls(patch_map);
     let mut ids = Vec::with_capacity(n);
     let mut offs = Vec::with_capacity(n + 1);
     let mut cur = 0u32;
@@ -653,6 +663,44 @@ pub fn encode_arm64_b(from_vaddr: u64, to_vaddr: u64) -> Result<u32, PatchError>
         return Err(PatchError::BranchOutOfRange { from: from_vaddr, to: to_vaddr });
     }
     Ok(0x1400_0000 | ((rel & 0x03FF_FFFF) as u32))
+}
+
+/// Encodes an ARM64 entry trampoline from `from_vaddr` to `to_vaddr`:
+/// - 4-byte `b <to_vaddr>` when within `+-128 MiB` (`slot_cap >= 4`).
+/// - 12-byte `adrp x16, pg; add x16, x16, #off; br x16` (`+-4 GiB`, using AAPCS64 IP0 scratch `x16`) when
+///   `to_vaddr` is beyond `+-128 MiB` (e.g. `> 128 MiB` `-O0` binaries) and `slot_cap >= 12`.
+fn encode_arm64_trampoline(
+    from_vaddr: u64,
+    to_vaddr: u64,
+    slot_cap: u32,
+    sym_hash: u64,
+) -> Result<([u8; 12], usize), PatchError> {
+    if let Ok(b_word) = encode_arm64_b(from_vaddr, to_vaddr) {
+        if slot_cap < 4 {
+            return Err(PatchError::SlotTooSmall { sym_hash, slot_cap });
+        }
+        let mut buf = [0u8; 12];
+        buf[..4].copy_from_slice(&b_word.to_le_bytes());
+        return Ok((buf, 4));
+    }
+    if !(to_vaddr.wrapping_sub(from_vaddr)).is_multiple_of(4) {
+        return Err(PatchError::BranchOutOfRange { from: from_vaddr, to: to_vaddr });
+    }
+    if slot_cap < 12 {
+        return Err(PatchError::SlotTooSmall { sym_hash, slot_cap });
+    }
+    let pg = ((to_vaddr >> 12) as i64).wrapping_sub((from_vaddr >> 12) as i64);
+    if !(-(1 << 20)..(1 << 20)).contains(&pg) {
+        return Err(PatchError::BranchOutOfRange { from: from_vaddr, to: to_vaddr });
+    }
+    let adrp = 0x9000_0010u32 | (((pg & 3) as u32) << 29) | ((((pg >> 2) & 0x7_FFFF) as u32) << 5);
+    let add = 0x9100_0210u32 | (((to_vaddr & 0xFFF) as u32) << 10);
+    let br = 0xD61F_0200u32;
+    let mut buf = [0u8; 12];
+    buf[0..4].copy_from_slice(&adrp.to_le_bytes());
+    buf[4..8].copy_from_slice(&add.to_le_bytes());
+    buf[8..12].copy_from_slice(&br.to_le_bytes());
+    Ok((buf, 12))
 }
 
 /// O(1) APFS CoW clone via macOS `clonefile(2)` with transparent `std::fs::copy` fallback.
@@ -735,15 +783,12 @@ fn patch_macho_incremental_with_blobs(
         if pf.code.len() as u32 <= entry.slot_cap {
             plan.push((idx, true, entry.file_off, 0));
         } else {
-            if entry.slot_cap < 4 {
-                return Err(PatchError::SlotTooSmall { sym_hash: pf.sym_hash, slot_cap: entry.slot_cap });
-            }
             let need = (pf.code.len() as u64).next_multiple_of(16);
             if need > sim_cave_cap {
                 return Err(PatchError::CaveFull { needed: need, remaining: sim_cave_cap });
             }
-            // Validate +-128 MiB ARM64 branch reach before writing.
-            let _ = encode_arm64_b(entry.vaddr, sim_cave_vaddr)?;
+            // Validate 4B near (`+-128 MiB`) or 12B far (`+-4 GiB`) ARM64 trampoline before writing.
+            let _ = encode_arm64_trampoline(entry.vaddr, sim_cave_vaddr, entry.slot_cap, pf.sym_hash)?;
             plan.push((idx, false, sim_cave_off, sim_cave_vaddr));
             sim_cave_off += need;
             sim_cave_vaddr += need;
@@ -827,11 +872,11 @@ fn patch_macho_incremental_with_blobs(
             }
             mark_dirty(&mut dirty_pages, write_off, padded);
 
-            // Overwrite original entry with 4-byte `b <cave_vaddr>` trampoline!
-            let b_word = encode_arm64_b(entry.vaddr, cave_vaddr)?;
-            file.write_all_at(&b_word.to_le_bytes(), entry.file_off)
+            // Overwrite original entry with 4-byte `b <cave_vaddr>` (or 12-byte `adrp+add+br x16`) trampoline!
+            let (tramp, tlen) = encode_arm64_trampoline(entry.vaddr, cave_vaddr, entry.slot_cap, pf.sym_hash)?;
+            file.write_all_at(&tramp[..tlen], entry.file_off)
                 .map_err(|e| PatchError::Io(format!("write trampoline at {:#x}: {e}", entry.file_off)))?;
-            mark_dirty(&mut dirty_pages, entry.file_off, 4);
+            mark_dirty(&mut dirty_pages, entry.file_off, tlen as u64);
             entry.code_len = pf.code.len() as u32;
             rep.patched_via_cave += 1;
         }
@@ -889,17 +934,32 @@ pub fn patch_macho_ir_fns(
     patch_map: &mut PatchMap,
     changed_fns: &[PatchedIrFn<'_>],
 ) -> Result<PatchReport, PatchError> {
+    patch_macho_ir_fns_with_new(old_bin, new_bin, patch_map, changed_fns, &[])
+}
+
+/// Like [`patch_macho_ir_fns`], additionally placing `new_fns` (`(new_func_id, ir)` for newly lowered helper/closure
+/// callees with `fid >= patch_map.func_word_offs.len()`) directly into the readable+executable `__TEXT` code cave
+/// BEFORE emitting `changed_fns` (and recording each new `FuncId`'s exact cave word offset in
+/// `patch_map.func_word_offs` so both `changed_fns` and mutually-calling `new_fns` `bl` straight to the cave).
+pub fn patch_macho_ir_fns_with_new(
+    old_bin: &Path,
+    new_bin: &Path,
+    patch_map: &mut PatchMap,
+    changed_fns: &[PatchedIrFn<'_>],
+    new_fns: &[(u32, PatchedIrFn<'_>)],
+) -> Result<PatchReport, PatchError> {
+    let orig_word_offs_len = patch_map.func_word_offs.len();
     let mut encoded = Vec::with_capacity(changed_fns.len());
     let mut sim_cave_vaddr = patch_map.code_cave_vaddr;
     let mut sim_cave_cap = patch_map.code_cave_cap;
 
     // Pass 1: reserve all non-empty `extra_rodata` blobs (16-byte aligned) at the front of the readable `__TEXT`
-    // code cave so `patch_macho_incremental_with_blobs` assigns identical cave addresses for both rodata and code!
-    let mut cave_blobs: Vec<&[u8]> = Vec::new();
-    let mut ro_redirects: Vec<Option<(u32, u64)>> = Vec::with_capacity(changed_fns.len());
+    // code cave so `patch_macho_incremental_with_blobs` assigns identical cave addresses for rodata, new fns, and code!
+    let mut ro_blobs: Vec<&[u8]> = Vec::new();
+    let mut changed_ro_redirs: Vec<Option<(u32, u64)>> = Vec::with_capacity(changed_fns.len());
     for cf in changed_fns {
         if cf.extra_rodata.is_empty() {
-            ro_redirects.push(None);
+            changed_ro_redirs.push(None);
         } else {
             let need = (cf.extra_rodata.len() as u64).next_multiple_of(16);
             if need > sim_cave_cap {
@@ -908,23 +968,103 @@ pub fn patch_macho_ir_fns(
             let ro_vaddr = sim_cave_vaddr;
             sim_cave_vaddr += need;
             sim_cave_cap -= need;
-            cave_blobs.push(cf.extra_rodata);
-            ro_redirects.push(Some((cf.base_rodata_len, ro_vaddr)));
+            ro_blobs.push(cf.extra_rodata);
+            changed_ro_redirs.push(Some((cf.base_rodata_len, ro_vaddr)));
+        }
+    }
+    let mut new_ro_redirs: Vec<Option<(u32, u64)>> = Vec::with_capacity(new_fns.len());
+    for (_, nf) in new_fns {
+        if nf.extra_rodata.is_empty() {
+            new_ro_redirs.push(None);
+        } else {
+            let need = (nf.extra_rodata.len() as u64).next_multiple_of(16);
+            if need > sim_cave_cap {
+                return Err(PatchError::CaveFull { needed: need, remaining: sim_cave_cap });
+            }
+            let ro_vaddr = sim_cave_vaddr;
+            sim_cave_vaddr += need;
+            sim_cave_cap -= need;
+            ro_blobs.push(nf.extra_rodata);
+            new_ro_redirs.push(Some((nf.base_rodata_len, ro_vaddr)));
         }
     }
 
-    // Pass 2: choose in-place vs code-cave placement for each function and emit at its exact final vaddr.
-    for (cf, ro_redir) in changed_fns.iter().zip(ro_redirects) {
-        let entry = patch_map.find(cf.sym_hash).ok_or(PatchError::UnknownSymbol(cf.sym_hash))?;
-        let est_far = entry.vaddr.abs_diff(patch_map.text_vaddr) >= (crate::ir::FAR_CALL_WORDS as u64 * 4);
-        let len_in_place = measure_single_fn_bytes(cf.ops, cf.block_first, est_far);
+    // Pass 2a: reserve 16-byte-aligned code-cave slots for ALL `new_fns` and populate `patch_map.func_word_offs[fid]`
+    // BEFORE emitting any machine code so both `changed_fns` and `new_fns` can call each other directly!
+    let far_calls = patch_map_needs_far_calls(patch_map);
+    let mut new_placements: Vec<(u64, u64)> = Vec::with_capacity(new_fns.len());
+    for &(fid, ref nf) in new_fns {
+        let len_cave = measure_single_fn_bytes(nf.ops, nf.block_first, far_calls);
+        if len_cave == 0 || !len_cave.is_multiple_of(4) {
+            patch_map.func_word_offs.truncate(orig_word_offs_len);
+            return Err(PatchError::UnalignedCode { sym_hash: nf.sym_hash, len: len_cave as usize });
+        }
+        let need = (len_cave as u64).next_multiple_of(16);
+        if need > sim_cave_cap {
+            patch_map.func_word_offs.truncate(orig_word_offs_len);
+            return Err(PatchError::CaveFull { needed: need, remaining: sim_cave_cap });
+        }
+        if sim_cave_vaddr < patch_map.text_vaddr || !(sim_cave_vaddr - patch_map.text_vaddr).is_multiple_of(4) {
+            patch_map.func_word_offs.truncate(orig_word_offs_len);
+            return Err(PatchError::Io(format!("invalid new-fn cave vaddr {sim_cave_vaddr:#x}")));
+        }
+        let vaddr = sim_cave_vaddr;
+        sim_cave_vaddr += need;
+        sim_cave_cap -= need;
+        if patch_map.func_word_offs.len() <= fid as usize {
+            patch_map.func_word_offs.resize(fid as usize + 1, u32::MAX);
+        }
+        patch_map.func_word_offs[fid as usize] = ((vaddr - patch_map.text_vaddr) / 4) as u32;
+        new_placements.push((vaddr, need));
+    }
+
+    // Pass 2b: emit all `new_fns` at their reserved cave vaddrs (padded with ARM64 `nop` to exact `need` bytes so
+    // `patch_macho_incremental_with_blobs` advances `sim_cave_off` identically).
+    let mut new_code_blobs: Vec<Vec<u8>> = Vec::with_capacity(new_fns.len());
+    for ((_, nf), (ro_redir, &(vaddr, need))) in new_fns.iter().zip(new_ro_redirs.into_iter().zip(&new_placements)) {
+        let mut code = match compile_single_fn_for_patch_with_rodata(
+            patch_map,
+            nf.ops,
+            nf.block_first,
+            nf.raw_a64,
+            vaddr,
+            ro_redir,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                patch_map.func_word_offs.truncate(orig_word_offs_len);
+                return Err(PatchError::Io(e));
+            }
+        };
+        if (code.len() as u64) > need || !code.len().is_multiple_of(4) {
+            patch_map.func_word_offs.truncate(orig_word_offs_len);
+            return Err(PatchError::Io(format!(
+                "new cave fn emitted {} B exceeding reserved {need} B",
+                code.len()
+            )));
+        }
+        while (code.len() as u64) < need {
+            code.extend_from_slice(&ARM64_NOP.to_le_bytes());
+        }
+        new_code_blobs.push(code);
+    }
+
+    // Pass 2c: choose in-place vs code-cave placement for each existing modified function and emit at its final vaddr.
+    for (cf, ro_redir) in changed_fns.iter().zip(changed_ro_redirs) {
+        let entry = match patch_map.find(cf.sym_hash) {
+            Some(e) => e,
+            None => {
+                patch_map.func_word_offs.truncate(orig_word_offs_len);
+                return Err(PatchError::UnknownSymbol(cf.sym_hash));
+            }
+        };
+        let len_in_place = measure_single_fn_bytes(cf.ops, cf.block_first, far_calls);
         let target_vaddr = if len_in_place <= entry.slot_cap {
             entry.vaddr
         } else {
-            let cave_far = sim_cave_vaddr.abs_diff(patch_map.text_vaddr) >= (crate::ir::FAR_CALL_WORDS as u64 * 4);
-            let len_cave = measure_single_fn_bytes(cf.ops, cf.block_first, cave_far);
-            let need = (len_cave as u64).next_multiple_of(16);
+            let need = (len_in_place as u64).next_multiple_of(16);
             if need > sim_cave_cap {
+                patch_map.func_word_offs.truncate(orig_word_offs_len);
                 return Err(PatchError::CaveFull { needed: need, remaining: sim_cave_cap });
             }
             let v = sim_cave_vaddr;
@@ -932,18 +1072,34 @@ pub fn patch_macho_ir_fns(
             sim_cave_cap -= need;
             v
         };
-        let code = compile_single_fn_for_patch_with_rodata(
+        let code = match compile_single_fn_for_patch_with_rodata(
             patch_map,
             cf.ops,
             cf.block_first,
             cf.raw_a64,
             target_vaddr,
             ro_redir,
-        )
-        .map_err(PatchError::Io)?;
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                patch_map.func_word_offs.truncate(orig_word_offs_len);
+                return Err(PatchError::Io(e));
+            }
+        };
         encoded.push(PatchedFn { sym_hash: cf.sym_hash, code });
     }
-    patch_macho_incremental_with_blobs(old_bin, new_bin, patch_map, &encoded, &cave_blobs)
+
+    let all_blobs: Vec<&[u8]> = ro_blobs.into_iter().chain(new_code_blobs.iter().map(Vec::as_slice)).collect();
+    match patch_macho_incremental_with_blobs(old_bin, new_bin, patch_map, &encoded, &all_blobs) {
+        Ok(mut rep) => {
+            rep.patched_via_cave += new_fns.len();
+            Ok(rep)
+        }
+        Err(e) => {
+            patch_map.func_word_offs.truncate(orig_word_offs_len);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1150,6 +1306,114 @@ mod tests {
         let st3 = std::process::Command::new(&bin3).status().unwrap();
         assert_eq!(st3.code(), Some(115), "extra_rodata patched binary must exit 10 + 72 + 33 = 115");
 
+        // 5. NEW CODE-CAVE CALLEES (`patch_macho_ir_fns_with_new`): patch `helper(x)` to call a brand-new cave callee
+        //    `fid = 2` (`add_extra(x)`) which calls another brand-new cave callee `fid = 3` (`mul3(x)`) and adds a
+        //    byte from `new_fn`'s own `extra_rodata` (`b"*"` = 42): `mul3(10) + 42 = 72`!
+        let bin4 = dir.join("app_v4");
+        let mut m4_caller = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 4, blocks: 8 }).unwrap();
+        let f_caller = m4_caller.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m4_caller, f_caller, 0);
+            let x = b.param(TY_I64, 0);
+            let r = b.call(crate::ir::FuncId(2), &[(TY_I64, x)], Some(TY_I64)).unwrap();
+            b.ret_val(TY_I64, r);
+            b.finish();
+        }
+        let mut m4_new2 = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 4, blocks: 8 }).unwrap();
+        let f_new2 = m4_new2.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m4_new2, f_new2, 0);
+            let x = b.param(TY_I64, 0);
+            let t = b.call(crate::ir::FuncId(3), &[(TY_I64, x)], Some(TY_I64)).unwrap();
+            let p_ro = b.slot(TY_PTR);
+            b.op(OP_GLOBALADDR, TY_PTR, 1, p_ro, base_ro_len, 0);
+            let b0 = b.slot(TY_I8);
+            b.load(TY_I8, b0, p_ro, 0);
+            let v0 = b.slot(TY_I64);
+            b.op(OP_ZEXT, TY_I64, TY_I8 as u16, v0, b0, 0);
+            let sum = b.bin_new(OP_ADD, TY_I64, t, v0);
+            b.ret_val(TY_I64, sum);
+            b.finish();
+        }
+        let mut m4_new3 = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 4, blocks: 8 }).unwrap();
+        let f_new3 = m4_new3.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m4_new3, f_new3, 0);
+            let x = b.param(TY_I64, 0);
+            let three = b.konst_new(TY_I64, 3);
+            let p = b.bin_new(OP_MUL, TY_I64, x, three);
+            b.ret_val(TY_I64, p);
+            b.finish();
+        }
+        let rep4 = patch_macho_ir_fns_with_new(
+            &bin3,
+            &bin4,
+            &mut pm,
+            &[PatchedIrFn {
+                sym_hash: sym_hash("_helper"),
+                ops: m4_caller.ops(),
+                block_first: &[],
+                raw_a64: &[],
+                extra_rodata: &[],
+                base_rodata_len: 0,
+            }],
+            &[
+                (
+                    2,
+                    PatchedIrFn {
+                        sym_hash: sym_hash("__inc_new_2"),
+                        ops: m4_new2.ops(),
+                        block_first: &[],
+                        raw_a64: &[],
+                        extra_rodata: b"*", // 42
+                        base_rodata_len: base_ro_len,
+                    },
+                ),
+                (
+                    3,
+                    PatchedIrFn {
+                        sym_hash: sym_hash("__inc_new_3"),
+                        ops: m4_new3.ops(),
+                        block_first: &[],
+                        raw_a64: &[],
+                        extra_rodata: &[],
+                        base_rodata_len: 0,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(rep4.patched_via_cave >= 2);
+        assert!(pm.func_word_offs.len() >= 4 && pm.func_word_offs[2] != u32::MAX && pm.func_word_offs[3] != u32::MAX);
+        let st4 = std::process::Command::new(&bin4).status().unwrap();
+        assert_eq!(st4.code(), Some(72), "new code-cave callee chain must exit 10 * 3 + 42 = 72");
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arm64_trampoline_encodes_near_b_and_far_adrp_add_br() {
+        // Near (+0x1000): 4-byte `b +0x1000` (`0x1400_0400`).
+        let (buf, len) = encode_arm64_trampoline(0x1_0000_0000, 0x1_0000_1000, 4, 1).unwrap();
+        assert_eq!(len, 4);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 0x1400_0400);
+
+        // Far (+144 MiB = 0x0900_0340, > 128 MiB): 12-byte `adrp x16, +0x9000_0000; add x16, x16, #0x340; br x16`.
+        let (buf, len) = encode_arm64_trampoline(0x1_0000_0000, 0x1_0900_0340, 12, 2).unwrap();
+        assert_eq!(len, 12);
+        let w0 = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+        let w2 = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let pg: i64 = 0x9000;
+        let want_adrp = 0x9000_0010u32 | (((pg & 3) as u32) << 29) | ((((pg >> 2) & 0x7_FFFF) as u32) << 5);
+        assert_eq!(w0, want_adrp);
+        assert_eq!(w1, 0x9100_0210u32 | (0x340u32 << 10));
+        assert_eq!(w2, 0xD61F_0200u32);
+
+        // Far trampoline with slot_cap < 12 fails cleanly.
+        assert_eq!(
+            encode_arm64_trampoline(0x1_0000_0000, 0x1_0900_0340, 8, 3),
+            Err(PatchError::SlotTooSmall { sym_hash: 3, slot_cap: 8 })
+        );
     }
 }

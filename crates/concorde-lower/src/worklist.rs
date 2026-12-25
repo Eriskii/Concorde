@@ -20,9 +20,13 @@ use concorde_ty::dump::DefPaths;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::time::Instant;
 
+mod arg_promo;
+mod const_spec;
+mod devirt;
 mod drain;
 mod entry;
 mod names;
+pub(crate) mod ptr_tag_cert;
 
 pub(crate) use drain::Drain;
 use entry::{fn_entry_and_panic_attrs, imported_main};
@@ -386,10 +390,29 @@ pub fn lower_all<'a>(
         ..Cx::new(env.facts, env.sworld, sess, prov, hcx)
     };
     cx.init_krate_table();
+    let is_lib = env.crate_kind.is_lib();
+    let use_opt_layout = !opts.keep
+        && env_prior.is_none()
+        && !is_pm_host
+        && matches!(
+            opts.opt_mode,
+            opt_mode::O2 | opt_mode::O3 | opt_mode::INTENSE_MIN..=250 | opt_mode::OS | opt_mode::OZ
+        )
+        && std::env::var_os("CONCORDE_NO_LAYOUT_OPT").is_none();
+    if use_opt_layout {
+        cx.lc.set_policy(concorde_layout::LayoutPolicy::Optimized(Default::default()));
+    }
     let tsp = concorde_cpu::trace::span("lower start: prepare ADT table");
     cx.prepare_adt_table()?;
     drop(tsp);
-    let is_lib = env.crate_kind.is_lib();
+    if use_opt_layout && !is_lib && std::env::var_os("CONCORDE_PTR_TAG_ENUM").is_some() {
+        let _s = concorde_cpu::trace::span("lower start: certify ptr-tagged enums");
+        let certs = ptr_tag_cert::PtrTagCertTable::scan_closed_world(&mut cx, true);
+        cx.lc.tcx.ptr_tag_certs = Some(certs.to_cert_map(&cx));
+        let mut cfg = concorde_layout::optimize::OptimizeConfig::default();
+        cfg.low_bit_ptr_tagging = true;
+        cx.lc.set_policy(concorde_layout::LayoutPolicy::Optimized(cfg));
+    }
     let mut st = Stats::default();
     let tsp = concorde_cpu::trace::span("lower start: scan defs, main, handler");
     let t0 = Instant::now();
@@ -819,6 +842,10 @@ pub fn lower_all<'a>(
     drop(span);
     let entry_sym = if is_bare_start { "_start" } else { "main" };
     symbols(&mut cx, &mut m, namer, entry, entry_sym, taken.map(|t| t.names), opts.keep);
+    if m.n_funcs > st.what.len() {
+        st.what.resize(m.n_funcs, What::NONE);
+        st.user.resize(m.n_funcs, false);
+    }
     st.stages.push(("  of which: function records, symbols", tn.elapsed().as_secs_f64() * 1e3));
     // What a later lowering of the same world takes: the kept parts, the main context's interner, the counts.
     if let Some(k) = kept.filter(|_| opts.keep) {

@@ -46,6 +46,7 @@ impl Tys<'_> {
 }
 
 /// Number of children of `t` (`Tcx::kids`).
+#[inline]
 pub fn nkids(tys: &Tys, t: u32) -> u32 {
     let [k, a, b, _] = tys.ents[t as usize];
     match k {
@@ -75,6 +76,7 @@ pub fn nkids(tys: &Tys, t: u32) -> u32 {
 }
 
 /// `(number of args, first arg index, number of bindings, first binding index)` of a `DYN` list.
+#[inline]
 fn dyn_layout(tys: &Tys, l: u32) -> (u32, u32, u32, u32) {
     let na = tys.elem(l, 1);
     let p = 2 + na;
@@ -84,6 +86,7 @@ fn dyn_layout(tys: &Tys, l: u32) -> (u32, u32, u32, u32) {
 }
 
 /// Child `j` of `t` (`Tcx::kids`).
+#[inline]
 pub fn kid(tys: &Tys, t: u32, j: u32) -> u32 {
     let [k, a, b, _] = tys.ents[t as usize];
     match k {

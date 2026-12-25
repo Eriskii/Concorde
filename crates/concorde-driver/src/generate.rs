@@ -61,41 +61,68 @@ fn drop_bodies_parallel<'s>(
     }
 }
 
-/// Background resolution of already-known Mach-O native dylibs, frameworks, and static-archive wrappers overlapped
-/// with `lower_all` (`None` with zero thread spawn when no native libraries or frameworks are linked).
-pub(crate) struct PreNativeLibs {
-    handle: std::thread::JoinHandle<Result<crate::native::NativeLibs, String>>,
-    names: Vec<String>,
-    dirs: Vec<String>,
-    frameworks: Vec<String>,
-    fw_dirs: Vec<String>,
+/// Background resolution of already-known Mach-O or ELF native libraries overlapped with `lower_all`
+/// (`None` with zero thread spawn when no native libraries or frameworks are linked).
+pub(crate) enum PreNativeLibs {
+    MachO {
+        handle: std::thread::JoinHandle<Result<crate::native::NativeLibs, String>>,
+        names: Vec<String>,
+        dirs: Vec<String>,
+        frameworks: Vec<String>,
+        fw_dirs: Vec<String>,
+    },
+    Elf {
+        handle: std::thread::JoinHandle<Result<crate::native::ElfLibs, String>>,
+        names: Vec<String>,
+        dirs: Vec<String>,
+    },
 }
 
-/// Starts resolving already-known Mach-O native libraries & frameworks on a background thread before `lower_all` so
-/// `libLLVM.dylib` export-trie disk reads, `dlopen_shared`, and static-archive `clang -dynamiclib` wrapper builds
-/// overlap 100% with lowering.
+/// Starts resolving already-known Mach-O or ELF native libraries & frameworks on a background thread before
+/// `lower_all` so `libLLVM.dylib` export-trie reads, static-archive wrappers, and ELF `.a`/`.so` discovery overlap
+/// 100% with lowering.
 pub(crate) fn start_pre_native(cfg: &Cfg, cr: &Crates<'_>, link_frameworks: &[String]) -> Option<PreNativeLibs> {
-    if cfg.output_kind == crate::pipeline::OutputKind::Staticlib || !cfg.target.is_macho() || cfg.in_memory {
+    if cfg.output_kind == crate::pipeline::OutputKind::Staticlib || cfg.in_memory {
         return None;
     }
-    let names = lib_names(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)));
-    let frameworks =
-        dedup_strs(cfg.frameworks.iter().chain(cr.libs.iter().flat_map(|m| &m.1.frameworks)).chain(link_frameworks));
-    if names.is_empty() && frameworks.is_empty() {
-        return None;
+    if cfg.target.is_macho() {
+        let names = lib_names(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)));
+        let frameworks =
+            dedup_strs(cfg.frameworks.iter().chain(cr.libs.iter().flat_map(|m| &m.1.frameworks)).chain(link_frameworks));
+        if names.is_empty() && frameworks.is_empty() {
+            return None;
+        }
+        let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
+        let fw_dirs = dedup_strs(cfg.framework_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.framework_search)));
+        let target = cfg.target;
+        let (n, d, f, fd) = (names.clone(), dirs.clone(), frameworks.clone(), fw_dirs.clone());
+        let handle = std::thread::Builder::new()
+            .name("native-libs".into())
+            .spawn(move || {
+                let _sp = trace::span("native: NativeLibs::find_for_target (beside lower)");
+                crate::native::NativeLibs::find_for_target(target, &n, &d, &f, &fd)
+            })
+            .ok()?;
+        return Some(PreNativeLibs::MachO { handle, names, dirs, frameworks, fw_dirs });
     }
-    let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
-    let fw_dirs = dedup_strs(cfg.framework_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.framework_search)));
-    let target = cfg.target;
-    let (n, d, f, fd) = (names.clone(), dirs.clone(), frameworks.clone(), fw_dirs.clone());
-    let handle = std::thread::Builder::new()
-        .name("native-libs".into())
-        .spawn(move || {
-            let _sp = trace::span("native: NativeLibs::find_for_target (beside lower)");
-            crate::native::NativeLibs::find_for_target(target, &n, &d, &f, &fd)
-        })
-        .ok()?;
-    Some(PreNativeLibs { handle, names, dirs, frameworks, fw_dirs })
+    if cfg.target.is_elf() {
+        let names = dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)));
+        if names.is_empty() {
+            return None;
+        }
+        let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
+        let (target, static_pie) = (cfg.target, cfg.static_pie);
+        let (n, d) = (names.clone(), dirs.clone());
+        let handle = std::thread::Builder::new()
+            .name("elf-libs".into())
+            .spawn(move || {
+                let _sp = trace::span("native: find_elf_libs (beside lower)");
+                crate::native::find_elf_libs(target, &n, &d, static_pie)
+            })
+            .ok()?;
+        return Some(PreNativeLibs::Elf { handle, names, dirs });
+    }
+    None
 }
 
 /// What lowering hands code generation: the merged module, lowering's stats, whether each root is a const or static
@@ -127,6 +154,16 @@ fn spawn_teardown<'s>(
     scope.spawn(move || drop((sworld, fn_by_tok, lazy, extra)));
 }
 
+/// Whether one-shot CLI `generate()` should reclaim dead front-end (`WorldRest`), `sworld`, and `Teardown`
+/// (`TypedBody`s + `OnDemand`) in parallel BEFORE `codegen` allocates machine-code / SSA / Mach-O buffers:
+/// active under high RSS (`>= 50%` watchdog limit), before heavy `-O1..O4/-Os/-Oz` SSA lifting on `>= 4k` fns,
+/// and on giant `-O0` modules (`>= 32_768` fns, e.g. `rustc` ~210k fns / `Bevy`), keeping tiny/medium `-O0`
+/// crates on zero-cost CLI fast-exit (`std::mem::forget`).
+#[inline]
+pub(crate) fn should_free_before_codegen(over_rss_half: bool, run_ssa_opt: bool, n_funcs: usize) -> bool {
+    over_rss_half || (run_ssa_opt && n_funcs >= 4_096) || n_funcs >= 32_768
+}
+
 /// Code generation of the `lowered` module; for the macro host of a shared world (`typed_out`), its expander and
 /// loader's output go back to the front (returned with the Metal context), and its lowering and module go into
 /// `typed_out` for the program's lowering to start from.
@@ -149,11 +186,16 @@ pub(crate) fn generate(
     if !keep && !cfg.pm_host && !cfg.in_memory {
         let pm = world.ex.pm.take();
         let (mut gpu, rest) = world.into_parts();
-        if crate::rss::over_fraction(1, 2) {
-            // High memory pressure (`>= 50%` of RSS watchdog limit): synchronously free dead front-end (`rest`:
-            // `Loaded` + `Expander` + `Cols` + `TokBufs`), `sworld`, and `teardown` (`TypedBody`s + `OnDemand`) in
-            // parallel BEFORE `codegen` allocates the output binary + code buffers, reclaiming 2–4 GiB on giant crates
-            // (0 ms overhead on normal/small builds).
+        let free_before_codegen = should_free_before_codegen(
+            crate::rss::over_fraction(1, 2),
+            should_run_ssa_opt(cfg).is_some(),
+            lowered.m.n_funcs,
+        );
+        if free_before_codegen {
+            // Reclaim dead front-end (`rest`: `Loaded` + `Expander` + `Cols` + `TokBufs`), `sworld`, and `teardown`
+            // (`TypedBody`s + `OnDemand`) in parallel BEFORE `codegen` allocates output/SSA buffers under high RSS
+            // (`>= 50%` of watchdog limit) or before heavy `-O1..O4/-Os/-Oz` SSA lifting on large crates (`>= 4k` fns),
+            // cutting peak RSS by 2–4 GiB with zero overhead on `-O0` or small crates.
             std::thread::scope(|scope| {
                 if let Some(pm) = pm {
                     scope.spawn(move || drop(pm));
@@ -275,15 +317,16 @@ pub(crate) fn should_run_ssa_opt(cfg: &Cfg) -> Option<(u8, concorde_opt::OptTarg
 
 #[inline]
 fn should_run_superopt_for(cfg: &Cfg, allow_bs_env: bool) -> bool {
-    cfg.superopt && !cfg.pm_host && (!cfg.build_script || allow_bs_env)
+    cfg.superopt && !cfg.no_superopt && !cfg.pm_host && (!cfg.build_script || allow_bs_env)
 }
 
-/// Whether Wave 65 (or legacy) superoptimization should run on this build: skips proc-macro hosts and
-/// Cargo `build_script_build` scripts by default so `-O4 --superopt-budget=15s` spends 100% of its
-/// budget on the target crate unless `CONCORDE_SUPEROPT_BUILD_SCRIPTS=1` opts in.
+/// Whether Wave 65/106 superoptimization should run on this build: enabled by default on `-O3` (fast zero-bloat
+/// GPU+E-Graph tier, opt-out via `--no-superopt` or `CONCORDE_NO_O3_SUPEROPT=1`), `-O4`/`-Omax`, and explicit
+/// `--superopt*`; skips proc-macro hosts and Cargo `build_script_build` scripts by default so budgets stay 100%
+/// focused on the target crate unless `CONCORDE_SUPEROPT_BUILD_SCRIPTS=1` opts in.
 #[inline]
 pub(crate) fn should_run_superopt(cfg: &Cfg) -> bool {
-    if !cfg.superopt || cfg.pm_host {
+    if !cfg.superopt || cfg.no_superopt || cfg.pm_host {
         return false;
     }
     if !cfg.build_script {
@@ -292,6 +335,338 @@ pub(crate) fn should_run_superopt(cfg: &Cfg) -> bool {
     let allow = std::env::var_os("CONCORDE_SUPEROPT_BUILD_SCRIPTS")
         .is_some_and(|v| !v.is_empty() && v != "0");
     should_run_superopt_for(cfg, allow)
+}
+
+/// Built-in zero-config compile-time budget pacing for Wave 106 `-O3` (fast zero-bloat GPU+E-Graph tier, up to `20s`
+/// on giant `rustc`-scale modules within the `8×` `-O3` budget) and `-O4`/`-Omax` (deep nuclear GPU+E-Graph tier, up
+/// to `60s`), scaled smoothly by lowered function count (`n_funcs`) so tiny crates/tests (`hello`, `optfuzz`,
+/// `cross_targets`) finish in milliseconds while large crates unleash full CPU+GPU power.
+/// Explicit `--superopt-budget`, `-C superopt-budget`, or `CONCORDE_SUPEROPT_BUDGET` always overrides this pacing.
+pub(crate) fn paced_superopt_budget(opt_mode: u8, n_funcs: usize) -> concorde_superopt::BudgetSpec {
+    use concorde_lower::opt_mode as om;
+    use std::time::Duration;
+    let dur = match opt_mode {
+        om::INTENSE_MIN..=250 => {
+            if n_funcs <= 1_000 {
+                Duration::from_secs(1)
+            } else if n_funcs <= 3_000 {
+                Duration::from_secs(5)
+            } else if n_funcs <= 12_000 {
+                Duration::from_secs(20)
+            } else if n_funcs <= 40_000 {
+                Duration::from_secs(45)
+            } else {
+                Duration::from_secs(60)
+            }
+        }
+        om::O3 => {
+            if n_funcs <= 1_000 {
+                Duration::from_millis(200)
+            } else if n_funcs <= 3_000 {
+                Duration::from_millis(1_500)
+            } else if n_funcs <= 12_000 {
+                Duration::from_secs(5)
+            } else if n_funcs <= 40_000 {
+                Duration::from_secs(12)
+            } else {
+                Duration::from_secs(20)
+            }
+        }
+        _ => {
+            if n_funcs <= 1_000 {
+                Duration::from_millis(200)
+            } else if n_funcs <= 12_000 {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(5)
+            }
+        }
+    };
+    concorde_superopt::BudgetSpec::Duration(dur)
+}
+
+/// Zero-alloc classifier for cold formatting, drop-glue, panic, backtrace, and diagnostic symbol names (matches both
+/// demangled Rust paths and Rust legacy/v0 mangled symbols) so `-O3`/`-O4` superopt budgets focus strictly on hot
+/// compute/hash/parser/solver code instead of `fmt::Debug::fmt` or `drop_in_place`.
+fn is_cold_superopt_glue_name(name: &str) -> bool {
+    // Fast byte pre-check: every cold-glue token contains one of a few distinctive substrings.
+    const COLD_SUBSTRS: &[&str] = &[
+        "drop_in_place",
+        "fmt::Debug",
+        "fmt::Display",
+        "fmt::LowerHex",
+        "fmt::UpperHex",
+        "fmt::Octal",
+        "fmt::Binary",
+        "fmt::Pointer",
+        "fmt::LowerExp",
+        "fmt::UpperExp",
+        "fmt::Formatter",
+        "fmt::Arguments",
+        "3fmt5Debug",
+        "3fmt7Display",
+        "3fmt9Formatter",
+        "3fmt8LowerHex",
+        "3fmt8UpperHex",
+        "3fmt7Pointer",
+        "panicking",
+        "panic_fmt",
+        "panic_nounwind",
+        "panic_bounds_check",
+        "panic_const",
+        "begin_panic",
+        "unwrap_failed",
+        "expect_failed",
+        "cold_path",
+        "Backtrace",
+        "backtrace",
+        "emit_fatal",
+        "delay_bug",
+        "DiagCtxt",
+    ];
+    if COLD_SUBSTRS.iter().any(|s| name.contains(s)) {
+        return true;
+    }
+    name.ends_with("::fmt")
+}
+
+/// Static superoptimization hotness score for `f` combining loop nesting depth, bitwise/shift/rotate/SIMD/branch
+/// instruction density (weighted by `1 << loop_depth.min(3)*2`), and whole-program loop-weighted `call_fan_in`.
+fn static_superopt_hotness(f: &concorde_opt::ir::SsaFn, call_fan_in: u32) -> (u16, u64) {
+    use concorde_opt::ir::{Inst, IntBinOp, IntUnOp, Terminator};
+    let mut max_depth = 0u16;
+    let mut yield_score = 0u64;
+    for blk in &f.blocks {
+        if blk.is_cold || matches!(blk.term, Terminator::Trap | Terminator::Unreachable) {
+            continue;
+        }
+        max_depth = max_depth.max(blk.loop_depth);
+        let depth_w = 1u64 << (blk.loop_depth.min(3) * 2);
+        let mut blk_pts = 0u64;
+        for inst in &blk.insts {
+            let pts: u64 = match inst {
+                Inst::IntBin { op, .. } | Inst::IntBinImm { op, .. } => match op {
+                    IntBinOp::And
+                    | IntBinOp::Or
+                    | IntBinOp::Xor
+                    | IntBinOp::Shl
+                    | IntBinOp::LShr
+                    | IntBinOp::AShr
+                    | IntBinOp::Ror => 3,
+                    IntBinOp::Mul
+                    | IntBinOp::UDiv
+                    | IntBinOp::SDiv
+                    | IntBinOp::URem
+                    | IntBinOp::SRem
+                    | IntBinOp::MulHU
+                    | IntBinOp::MulHS => 2,
+                    IntBinOp::Add | IntBinOp::Sub => 1,
+                },
+                Inst::IntUn { op, .. } => match op {
+                    IntUnOp::Not | IntUnOp::Clz | IntUnOp::Rbit | IntUnOp::Bswap | IntUnOp::Popcnt => 3,
+                    IntUnOp::Neg => 1,
+                },
+                Inst::Select { .. }
+                | Inst::ICmp { .. }
+                | Inst::ICmpImm { .. }
+                | Inst::MAdd { .. }
+                | Inst::IntOvf { .. } => 2,
+                Inst::VecBin { .. }
+                | Inst::VecUn { .. }
+                | Inst::VecBsl { .. }
+                | Inst::VecSplat { .. }
+                | Inst::VecLoad { .. }
+                | Inst::VecStore { .. }
+                | Inst::VecExtract { .. }
+                | Inst::VecInsert { .. }
+                | Inst::VecReduceAdd { .. } => 4,
+                Inst::ZExt { .. } | Inst::SExt { .. } | Inst::Trunc { .. } => 1,
+                _ => 0,
+            };
+            blk_pts = blk_pts.saturating_add(pts);
+        }
+        let term_pts: u64 = match blk.term {
+            Terminator::Switch { ref cases, .. } => 2 + (cases.len() as u64).min(8),
+            Terminator::BrIf { .. } | Terminator::BrICmp { .. } | Terminator::BrICmpImm { .. } => 2,
+            _ => 0,
+        };
+        blk_pts = blk_pts.saturating_add(term_pts).min(256);
+        yield_score = yield_score.saturating_add(blk_pts.saturating_mul(depth_w));
+    }
+    let heat_mult = 1u64 + (call_fan_in.min(128) as u64) / 2;
+    (max_depth, yield_score.saturating_mul(heat_mult))
+}
+
+/// Temporarily masks cold glue (`fmt`/`Drop`/panic) and, on giant `-O3` modules (`> 4_096` fns, budget `< 45s`),
+/// masks the lowest-hotness tail (`f.is_cold = true`) for the duration of `run_ssa_superopt` so GPU+E-Graph budgets
+/// focus strictly on the hottest compute/hash/parser/solver functions. Returns the exact list of masked `fid`s to
+/// restore via [`restore_cold_superopt_candidates`] immediately after superopt completes.
+fn mask_cold_superopt_candidates(
+    fns: &mut [Option<concorde_opt::ir::SsaFn>],
+    budget: &concorde_superopt::BudgetSpec,
+    min_fn_threshold: usize,
+) -> Vec<usize> {
+    use concorde_opt::ir::{CallTarget, Inst, Terminator};
+    let n = fns.len();
+    if n <= min_fn_threshold {
+        return Vec::new();
+    }
+    let mut masked = Vec::new();
+    let mut non_glue_active = 0usize;
+    let mut glue_fids = Vec::new();
+    for (fid, slot) in fns.iter().enumerate() {
+        let Some(f) = slot.as_ref() else { continue };
+        if f.is_cold || f.blocks.is_empty() {
+            continue;
+        }
+        if is_cold_superopt_glue_name(&f.name) {
+            glue_fids.push(fid);
+        } else {
+            non_glue_active += 1;
+        }
+    }
+    // Always keep cold glue available if a crate has almost nothing else (e.g. a tiny `fmt` test).
+    if non_glue_active >= 64 {
+        for fid in glue_fids {
+            if let Some(f) = fns[fid].as_mut() {
+                f.is_cold = true;
+                masked.push(fid);
+            }
+        }
+    }
+    // On fast paced budgets (`< 45s`) over giant modules (`> 4_096` fns), focus superopt on the Top-K hottest
+    // functions ranked by `static_superopt_hotness` (loop depth + bitwise/branch/SIMD yield + call fan-in).
+    let top_k = match *budget {
+        concorde_superopt::BudgetSpec::Duration(d) if d < std::time::Duration::from_secs(45) && n > 4_096 => {
+            if d <= std::time::Duration::from_secs(5) { 2_048 } else { 6_144 }
+        }
+        _ => return masked,
+    };
+    if non_glue_active <= top_k {
+        return masked;
+    }
+    let fns_ro: &[Option<concorde_opt::ir::SsaFn>] = &*fns;
+    let chunk = 256usize;
+    let n_chunks = n.div_ceil(chunk);
+    let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16);
+    let mut ranked: Vec<(u64, u16, u32, usize)> = if workers > 1 && n >= 2_048 {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        let call_fan_in: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+        concorde_cpu::shared_pool().for_each_claimed(n_chunks, workers, |ci| {
+            let lo = ci * chunk;
+            let hi = (lo + chunk).min(n);
+            for slot in &fns_ro[lo..hi] {
+                let Some(f) = slot.as_ref() else { continue };
+                if f.is_cold || f.blocks.is_empty() {
+                    continue;
+                }
+                for blk in &f.blocks {
+                    if blk.is_cold || matches!(blk.term, Terminator::Trap | Terminator::Unreachable) {
+                        continue;
+                    }
+                    let site_w = 1u32 << (blk.loop_depth.min(3) * 2);
+                    for inst in &blk.insts {
+                        if let Inst::Call(ci) = inst
+                            && let CallTarget::Direct(callee) = ci.target
+                            && let Some(c) = call_fan_in.get(callee as usize)
+                            && c.load(Relaxed) < 128
+                        {
+                            c.fetch_add(site_w, Relaxed);
+                        }
+                    }
+                    if let Terminator::TailCall { target: CallTarget::Direct(callee), .. } = blk.term
+                        && let Some(c) = call_fan_in.get(callee as usize)
+                        && c.load(Relaxed) < 128
+                    {
+                        c.fetch_add(site_w, Relaxed);
+                    }
+                }
+            }
+        });
+        let chunk_out: Vec<std::sync::OnceLock<Vec<(u64, u16, u32, usize)>>> =
+            (0..n_chunks).map(|_| std::sync::OnceLock::new()).collect();
+        concorde_cpu::shared_pool().for_each_claimed(n_chunks, workers, |ci| {
+            let lo = ci * chunk;
+            let hi = (lo + chunk).min(n);
+            let mut local = Vec::with_capacity(hi - lo);
+            for fid in lo..hi {
+                let Some(f) = fns_ro[fid].as_ref() else { continue };
+                if f.is_cold || f.blocks.is_empty() {
+                    continue;
+                }
+                let fan_in = call_fan_in[fid].load(Relaxed).min(128);
+                let (max_depth, score) = static_superopt_hotness(f, fan_in);
+                local.push((score, max_depth, fan_in, fid));
+            }
+            let _ = chunk_out[ci].set(local);
+        });
+        let mut all = Vec::with_capacity(non_glue_active);
+        for cell in chunk_out {
+            if let Some(mut v) = cell.into_inner() {
+                all.append(&mut v);
+            }
+        }
+        all
+    } else {
+        let mut call_fan_in = vec![0u32; n];
+        for slot in fns_ro {
+            let Some(f) = slot.as_ref() else { continue };
+            if f.is_cold || f.blocks.is_empty() {
+                continue;
+            }
+            for blk in &f.blocks {
+                if blk.is_cold || matches!(blk.term, Terminator::Trap | Terminator::Unreachable) {
+                    continue;
+                }
+                let site_w = 1u32 << (blk.loop_depth.min(3) * 2);
+                for inst in &blk.insts {
+                    if let Inst::Call(ci) = inst
+                        && let CallTarget::Direct(callee) = ci.target
+                        && (callee as usize) < n
+                    {
+                        call_fan_in[callee as usize] = call_fan_in[callee as usize].saturating_add(site_w);
+                    }
+                }
+                if let Terminator::TailCall { target: CallTarget::Direct(callee), .. } = blk.term
+                    && (callee as usize) < n
+                {
+                    call_fan_in[callee as usize] = call_fan_in[callee as usize].saturating_add(site_w);
+                }
+            }
+        }
+        let mut all: Vec<(u64, u16, u32, usize)> = Vec::with_capacity(non_glue_active);
+        for (fid, slot) in fns_ro.iter().enumerate() {
+            let Some(f) = slot.as_ref() else { continue };
+            if f.is_cold || f.blocks.is_empty() {
+                continue;
+            }
+            let fan_in = call_fan_in[fid].min(128);
+            let (max_depth, score) = static_superopt_hotness(f, fan_in);
+            all.push((score, max_depth, fan_in, fid));
+        }
+        all
+    };
+    if ranked.len() <= top_k {
+        return masked;
+    }
+    ranked.select_nth_unstable_by(top_k, |a, b| {
+        b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3))
+    });
+    for &(_, _, _, fid) in &ranked[top_k..] {
+        if let Some(f) = fns[fid].as_mut() {
+            f.is_cold = true;
+            masked.push(fid);
+        }
+    }
+    masked
+}
+
+fn restore_cold_superopt_candidates(fns: &mut [Option<concorde_opt::ir::SsaFn>], masked: &[usize]) {
+    for &fid in masked {
+        if let Some(f) = fns.get_mut(fid).and_then(Option::as_mut) {
+            f.is_cold = false;
+        }
+    }
 }
 
 /// Generates, links, and codesigns `lowered.m`, recording stubs/rejections (`undo` records mutations for shared-world
@@ -338,23 +713,23 @@ pub(crate) fn codegen(
             let is_staticlib = cfg.output_kind == crate::pipeline::OutputKind::Staticlib;
             let mut rejected = if !is_staticlib && (cfg.target.is_macho() || cfg.target.is_elf()) {
                 if cfg.target.is_macho() {
-                    let libs = if let Some(pre) = pre_native {
+                    let libs = if let Some(PreNativeLibs::MachO { handle, names, dirs, frameworks, fw_dirs }) = pre_native {
                         let mut libs =
-                            pre.handle.join().map_err(|_| "native library discovery thread panicked".to_string())??;
+                            handle.join().map_err(|_| "native library discovery thread panicked".to_string())??;
                         let extra: Vec<String> = lib_names(
-                            ls.link_libs.iter().filter(|n| !pre.names.iter().any(|p| p == crate::native::lib_name(n))),
+                            ls.link_libs.iter().filter(|n| !names.iter().any(|p| p == crate::native::lib_name(n))),
                         );
                         if !extra.is_empty()
-                            && !libs.extend_for_target(cfg.target, &extra, &pre.dirs, &[], &pre.fw_dirs)?
+                            && !libs.extend_for_target(cfg.target, &extra, &dirs, &[], &fw_dirs)?
                         {
-                            let mut all = pre.names;
+                            let mut all = names;
                             all.extend(extra);
                             libs = crate::native::NativeLibs::find_for_target(
                                 cfg.target,
                                 &all,
-                                &pre.dirs,
-                                &pre.frameworks,
-                                &pre.fw_dirs,
+                                &dirs,
+                                &frameworks,
+                                &fw_dirs,
                             )?;
                         }
                         libs
@@ -375,10 +750,34 @@ pub(crate) fn codegen(
                     };
                     crate::codegen::check_imports(m, cfg.target, ls, paths, cfg.keep_going, missing, &libs, undo.as_deref_mut())?
                 } else {
-                    let names =
-                        dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
-                    let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
-                    let libs = crate::native::find_elf_libs(cfg.target, &names, &dirs, cfg.static_pie)?;
+                    let libs = if let Some(PreNativeLibs::Elf { handle, names, dirs }) = pre_native {
+                        let mut libs =
+                            handle.join().map_err(|_| "ELF library discovery thread panicked".to_string())??;
+                        let extra: Vec<String> = dedup_strs(
+                            ls.link_libs
+                                .iter()
+                                .filter(|n| !names.iter().any(|p| crate::native::lib_name(p) == crate::native::lib_name(n))),
+                        );
+                        if !extra.is_empty() {
+                            let more = crate::native::find_elf_libs(cfg.target, &extra, &dirs, cfg.static_pie)?;
+                            for f in more.files {
+                                if !libs.files.contains(&f) {
+                                    libs.files.push(f);
+                                }
+                            }
+                            for s in more.sonames {
+                                if !libs.sonames.contains(&s) {
+                                    libs.sonames.push(s);
+                                }
+                            }
+                        }
+                        libs
+                    } else {
+                        let names =
+                            dedup_strs(cfg.libs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.link)).chain(&ls.link_libs));
+                        let dirs = dedup_strs(cfg.lib_dirs.iter().chain(cr.libs.iter().flat_map(|m| &m.1.search)));
+                        crate::native::find_elf_libs(cfg.target, &names, &dirs, cfg.static_pie)?
+                    };
                     (m.link_files, m.dylibs) = (libs.files, libs.sonames);
                     vec![]
                 }
@@ -411,12 +810,9 @@ pub(crate) fn codegen(
                 ocfg.x64_features = x64_features(cfg, ocfg.x64_features);
                 ocfg.elf_lib = cfg.target.is_elf() && cfg.output_kind != crate::pipeline::OutputKind::Bin;
                 let st = if run_superopt {
-                    let default_budget = if matches!(cfg.opt_mode, concorde_lower::opt_mode::INTENSE_MIN..=250) {
-                        concorde_superopt::BudgetSpec::Duration(std::time::Duration::from_secs(10))
-                    } else {
-                        concorde_superopt::BudgetSpec::Duration(std::time::Duration::from_secs(2))
-                    };
-                    let budget = cfg.superopt_budget.unwrap_or(default_budget);
+                    let budget = cfg
+                        .superopt_budget
+                        .unwrap_or_else(|| paced_superopt_budget(cfg.opt_mode, m.n_funcs));
                     let cache_path = if cfg.no_superopt_cache {
                         None
                     } else {
@@ -441,8 +837,12 @@ pub(crate) fn codegen(
                         let t_so = Instant::now();
                         let _so_span = trace::span("codegen: wave65 ssa superopt");
                         let turns = concorde_superopt::gpu_run::Turns::begin();
+                        let masked = mask_cold_superopt_candidates(fns, &pcfg.budget, 256);
                         let pst = crate::superopt_ssa::run_ssa_superopt(fns, inner_cfg, pcfg.clone());
+                        restore_cold_superopt_candidates(fns, &masked);
                         ssa_superopt_note = Some((pst, ms(t_so), turns.report()));
+                        // Release cross-process Metal GPU lock immediately before CPU backend isel/regalloc/emit/link.
+                        concorde_gpu::release_lock_when_idle();
                     })
                 } else {
                     concorde_opt::optimize_module(m, ocfg)
@@ -454,9 +854,9 @@ pub(crate) fn codegen(
                 }
                 None
             };
-            // Legacy IR-level superoptimizer (ONLY when native SSA superopt did not run, e.g. `-O0 --superopt`,
-            // `CONCORDE_NO_SSA_OPT=1`, or non-Mach-O targets).
-            let superopt_note = if run_superopt && ssa_superopt_note.is_none() {
+            // Legacy IR-level superoptimizer (ONLY when explicitly requested via `--superopt` / `-O4` and native
+            // SSA superopt did not run, e.g. `-O0 --superopt` or `CONCORDE_NO_SSA_OPT=1`).
+            let superopt_note = if run_superopt && cfg.superopt_explicit && ssa_superopt_note.is_none() {
                 let t_so = Instant::now();
                 let budget = cfg.superopt_budget_ms.unwrap_or(if cfg.opt_mode >= 250 { 5000 } else { 500 });
                 let mut scfg = if cfg.opt_mode >= 250 {
@@ -663,6 +1063,18 @@ mod tests {
     }
 
     #[test]
+    fn free_before_codegen_guards_giant_o0_ssa_and_high_rss_while_keeping_small_o0_fast_exit() {
+        assert!(!should_free_before_codegen(false, false, 500));
+        assert!(!should_free_before_codegen(false, false, 24_000));
+        assert!(!should_free_before_codegen(false, false, 32_767));
+        assert!(should_free_before_codegen(false, false, 32_768));
+        assert!(should_free_before_codegen(false, false, 210_000));
+        assert!(!should_free_before_codegen(false, true, 4_095));
+        assert!(should_free_before_codegen(false, true, 4_096));
+        assert!(should_free_before_codegen(true, false, 1));
+    }
+
+    #[test]
     fn ssa_opt_mode_maps_all_opt_tiers_and_skips_o0_and_fast() {
         assert_eq!(ssa_opt_mode(om::DEFAULT), 0);
         assert_eq!(ssa_opt_mode(om::FAST), 0);
@@ -741,5 +1153,151 @@ mod tests {
         assert!(should_run_superopt_for(&inf, false));
         assert_eq!(inf.superopt_budget, Some(concorde_superopt::BudgetSpec::Infinite));
         assert!(!concorde_superopt::BudgetSpec::Infinite.is_expired(Instant::now()));
+
+        // Wave 106: `-O3` auto-enables fast zero-bloat GPU+E-Graph superopt across all 4 targets (unless `--no-superopt`
+        // or build script / pm_host), while `-O0`/`-O1`/`-O2`/`-Os`/`-Oz` stay off by default.
+        for triple in [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+        ] {
+            let o3 = cfg_for(triple, &["-O3"]);
+            assert!(should_run_superopt_for(&o3, false), "-O3 should auto-enable superopt on {triple}");
+            assert!(!o3.superopt_explicit);
+            let o3_no = cfg_for(triple, &["-O3", "--no-superopt"]);
+            assert!(!should_run_superopt_for(&o3_no, false), "--no-superopt must disable -O3 superopt on {triple}");
+            let o2 = cfg_for(triple, &["-O2"]);
+            assert!(!should_run_superopt_for(&o2, false), "-O2 must not enable superopt on {triple}");
+        }
+        let mut o3_bs = cfg_for("aarch64-apple-darwin", &["-O3"]);
+        o3_bs.build_script = true;
+        assert!(!should_run_superopt_for(&o3_bs, false));
+        assert!(should_run_superopt_for(&o3_bs, true));
+        let o4_no = cfg_for("aarch64-apple-darwin", &["-O4", "--no-superopt"]);
+        assert!(!should_run_superopt_for(&o4_no, false));
+    }
+
+    #[test]
+    fn paced_superopt_budget_scales_smoothly_from_tiny_crates_to_rustc() {
+        use concorde_superopt::BudgetSpec::Duration;
+        use std::time::Duration as D;
+
+        // `-O3` fast zero-bloat tier: tiny crates/optfuzz stay <= 200ms, rustc gets 20s.
+        assert_eq!(paced_superopt_budget(om::O3, 50), Duration(D::from_millis(200)));
+        assert_eq!(paced_superopt_budget(om::O3, 1_000), Duration(D::from_millis(200)));
+        assert_eq!(paced_superopt_budget(om::O3, 2_500), Duration(D::from_millis(1_500)));
+        assert_eq!(paced_superopt_budget(om::O3, 8_000), Duration(D::from_secs(5)));
+        assert_eq!(paced_superopt_budget(om::O3, 25_000), Duration(D::from_secs(12)));
+        assert_eq!(paced_superopt_budget(om::O3, 210_000), Duration(D::from_secs(20)));
+
+        // `-O4` / `-Omax` deep nuclear tier: tiny kernels get 1s, rustc gets 60s.
+        assert_eq!(paced_superopt_budget(om::INTENSE_MIN, 128), Duration(D::from_secs(1)));
+        assert_eq!(paced_superopt_budget(om::INTENSE_MIN, 2_500), Duration(D::from_secs(5)));
+        assert_eq!(paced_superopt_budget(om::INTENSE_MIN, 8_000), Duration(D::from_secs(20)));
+        assert_eq!(paced_superopt_budget(om::INTENSE_MIN, 25_000), Duration(D::from_secs(45)));
+        assert_eq!(paced_superopt_budget(250, 210_000), Duration(D::from_secs(60)));
+
+        // Explicit `--superopt` on `-O2` stays lean.
+        assert_eq!(paced_superopt_budget(om::O2, 400), Duration(D::from_millis(200)));
+        assert_eq!(paced_superopt_budget(om::O2, 5_000), Duration(D::from_secs(2)));
+        assert_eq!(paced_superopt_budget(om::O2, 50_000), Duration(D::from_secs(5)));
+    }
+
+    #[test]
+    fn cold_superopt_glue_name_classifier_catches_fmt_drop_panic_and_keeps_hot_compute() {
+        for cold in [
+            "core::ptr::drop_in_place::<alloc::vec::Vec<u8>>",
+            "<MyStruct as core::fmt::Debug>::fmt",
+            "__RNvXs0_NtC4core3fmt5Debug3fmt",
+            "core::panicking::panic_bounds_check",
+            "core::option::unwrap_failed",
+            "rustc_errors::DiagCtxt::emit_fatal",
+            "std::backtrace::Backtrace::capture",
+        ] {
+            assert!(is_cold_superopt_glue_name(cold), "expected cold glue: {cold}");
+        }
+        for hot in [
+            "hashbrown::raw::RawTableInner::find_or_find_insert_slot_inner",
+            "rustc_middle::ty::intern_ref",
+            "concorde_opt::gvn::run",
+            "crc32_step",
+            "format_bitmask_fast",
+        ] {
+            assert!(!is_cold_superopt_glue_name(hot), "must keep hot compute: {hot}");
+        }
+    }
+
+    #[test]
+    fn hotness_guided_superopt_mask_deprioritizes_cold_glue_ranks_loops_bitwise_simd_and_restores_flags() {
+        use concorde_opt::ir::{AbiReg, Block, Inst, IntBinOp, SsaFn, Terminator, Ty};
+        use std::time::Duration as D;
+
+        let mk_fn = |id: u32, name: &str, depth: u16, bitwise: bool| {
+            let mut f = SsaFn::new(id, name.into());
+            let a = f.new_val(Ty::I64);
+            let b = f.new_val(Ty::I64);
+            let r = f.new_val(Ty::I64);
+            let op = if bitwise { IntBinOp::Xor } else { IntBinOp::Add };
+            f.blocks.push(Block {
+                phis: vec![],
+                insts: vec![
+                    Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                    Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                    Inst::IntBin { dst: r, ty: Ty::I64, op, lhs: a, rhs: b },
+                ],
+                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]),
+                loop_depth: depth,
+                is_cold: false,
+            });
+            f
+        };
+
+        // 1. Static hotness strictly prioritizes inner loops + bitwise density + call fan-in.
+        let flat_add = mk_fn(0, "flat_add", 0, false);
+        let loop_xor = mk_fn(1, "loop_xor", 2, true);
+        let (d0, s0) = static_superopt_hotness(&flat_add, 0);
+        let (d1, s1) = static_superopt_hotness(&loop_xor, 16);
+        assert_eq!((d0, d1), (0, 2));
+        assert!(s1 > s0 * 10, "loop bitwise fn with call heat ({s1}) must vastly outrank flat add ({s0})");
+
+        // 2. Masking hides cold `fmt`/`drop_in_place` glue (leaving hot compute untouched) and restores `is_cold`!
+        let mut fns: Vec<Option<SsaFn>> = Vec::with_capacity(80);
+        fns.push(Some(mk_fn(0, "<Foo as core::fmt::Debug>::fmt", 1, true)));
+        fns.push(Some(mk_fn(1, "core::ptr::drop_in_place::<Bar>", 0, false)));
+        let mut already_cold = mk_fn(2, "already_cold_fn", 0, false);
+        already_cold.is_cold = true;
+        fns.push(Some(already_cold));
+        for i in 3..80u32 {
+            fns.push(Some(mk_fn(i, &format!("hot_compute_{i}"), 1, true)));
+        }
+        let budget = concorde_superopt::BudgetSpec::Duration(D::from_secs(10));
+        let masked = mask_cold_superopt_candidates(&mut fns, &budget, 16);
+        assert_eq!(masked, vec![0, 1]);
+        assert!(fns[0].as_ref().unwrap().is_cold);
+        assert!(fns[1].as_ref().unwrap().is_cold);
+        assert!(fns[2].as_ref().unwrap().is_cold);
+        assert!(!fns[3].as_ref().unwrap().is_cold);
+
+        restore_cold_superopt_candidates(&mut fns, &masked);
+        assert!(!fns[0].as_ref().unwrap().is_cold);
+        assert!(!fns[1].as_ref().unwrap().is_cold);
+        assert!(fns[2].as_ref().unwrap().is_cold, "pre-existing is_cold must remain true after restore");
+
+        // 3. Parallel giant-module Top-K path (`n > 4_096`, budget <= 5s -> top_k = 2_048): keeps top hot loop/bitwise
+        // functions unmasked, masks cold tail deterministically, and restores every masked flag cleanly.
+        let mut giant: Vec<Option<SsaFn>> = Vec::with_capacity(4_500);
+        for i in 0..4_500u32 {
+            let hot = i < 16;
+            giant.push(Some(mk_fn(i, &format!("fn_{i}"), if hot { 2 } else { 0 }, hot)));
+        }
+        let fast_budget = concorde_superopt::BudgetSpec::Duration(D::from_secs(5));
+        let giant_masked = mask_cold_superopt_candidates(&mut giant, &fast_budget, 256);
+        assert_eq!(giant_masked.len(), 4_500 - 2_048);
+        for i in 0..16usize {
+            assert!(!giant[i].as_ref().unwrap().is_cold, "top hot fn_{i} must remain active for superopt");
+        }
+        restore_cold_superopt_candidates(&mut giant, &giant_masked);
+        assert!(giant.iter().all(|f| !f.as_ref().unwrap().is_cold));
     }
 }

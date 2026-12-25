@@ -95,7 +95,25 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
         }
     }
     // Backward-propagate coldness to fixpoint through blocks whose ALL terminator successors are cold (e.g. multi-block
-    // panic formatting setup chains that jump straight to a `Trap` block).
+    // panic formatting setup chains that jump straight to a `Trap` block), AND forward-propagate coldness through
+    // blocks whose ALL CFG predecessors are cold (moving entire `if unlikely` / `Err` / `Vec::grow` / `tracing`
+    // subgraphs out of the hot straight-line body into `__TEXT,__text_cold`!).
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for bi in 0..n {
+        f.blocks[bi].term.for_each_succ(|s| {
+            if s.index() < n {
+                preds[s.index()].push(bi);
+            }
+        });
+        for inst in &f.blocks[bi].insts {
+            if let Inst::Call(ci) = inst
+                && let Some(lp) = ci.lpad
+                && lp.index() < n
+            {
+                preds[lp.index()].push(bi);
+            }
+        }
+    }
     loop {
         let mut changed = false;
         for bi in 1..n {
@@ -103,14 +121,15 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
                 continue;
             }
             let mut has_succ = false;
-            let mut all_cold = true;
+            let mut all_succs_cold = true;
             f.blocks[bi].term.for_each_succ(|s| {
                 has_succ = true;
                 if s.index() >= n || !cold[s.index()] {
-                    all_cold = false;
+                    all_succs_cold = false;
                 }
             });
-            if has_succ && all_cold {
+            let all_preds_cold = !preds[bi].is_empty() && preds[bi].iter().all(|&p| cold[p]);
+            if (has_succ && all_succs_cold) || all_preds_cold {
                 cold[bi] = true;
                 changed = true;
             }
@@ -125,104 +144,179 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
         }
     }
 
-    // 2. Compute hot-first, loop-local RPO over reachable blocks, deferring cold blocks to Phase 2.
+    // 2. Loop-contiguous greedy hot-chain placement (LLVM `MachineBlockPlacement`-style):
+    //    - Chains hot straight-line diamonds (`bb0 -> hot_arm -> merge -> ... -> exit`) contiguously with ZERO
+    //      unconditional `b`s on the hot path (placing the alternate arm out-of-line after the hot chain!).
+    //    - Preserves 0-branch triangles (`bb0 -> (body, merge)` where `body -> merge` places `[bb0, body, merge]`).
+    //    - Keeps all blocks of every loop (`loop_depth >= d`) contiguous before exiting to outer depth `< d`.
+    //    - Defers all cold/trap/landing-pad blocks strictly to Phase 2 at the tail.
     let mut visited = vec![false; n];
-    let mut hot_post: Vec<BlockId> = Vec::with_capacity(n);
+    let mut hot_order: Vec<BlockId> = Vec::with_capacity(n);
     let mut deferred_cold: Vec<BlockId> = Vec::new();
-    let mut succ_pool: Vec<BlockId> = Vec::with_capacity(n.saturating_mul(2).min(256));
+    let mut pending: Vec<BlockId> = Vec::with_capacity(n.min(64));
     let mut raw_term_succs: Vec<BlockId> = Vec::with_capacity(8);
-    let mut frames: Vec<(BlockId, usize)> = Vec::with_capacity(n.min(64));
+    let mut cands: Vec<BlockId> = Vec::with_capacity(8);
 
-    let push_ordered_succs = |f: &SsaFn,
-                              bi: usize,
-                              cold: &[bool],
-                              deferred: &mut Vec<BlockId>,
-                              raw: &mut Vec<BlockId>,
-                              pool: &mut Vec<BlockId>| {
+    // Precompute whether each hot block directly reaches a loop (1-hop lookahead for tie-breaking diamond arms)
+    // and whether it has any cold successor.
+    let mut leads_to_loop = vec![false; n];
+    for bi in 0..n {
+        if cold[bi] {
+            continue;
+        }
+        let d = f.blocks[bi].loop_depth;
+        f.blocks[bi].term.for_each_succ(|s| {
+            if s.index() < n && !cold[s.index()] && f.blocks[s.index()].loop_depth > d {
+                leads_to_loop[bi] = true;
+            }
+        });
+    }
+
+    let term_has_succ = |f: &SsaFn, bi: usize, target: BlockId| -> bool {
+        let mut found = false;
+        f.blocks[bi].term.for_each_succ(|s| {
+            if s == target {
+                found = true;
+            }
+        });
+        found
+    };
+
+    visited[0] = true;
+    let mut cur_opt = Some(BlockId::ENTRY);
+    while let Some(cur) = cur_opt {
+        let bi = cur.index();
+        hot_order.push(cur);
         let b = &f.blocks[bi];
         let my_depth = b.loop_depth;
-        // Landing pads are always cold and deferred.
+
         for inst in &b.insts {
             if let Inst::Call(ci) = inst
                 && let Some(lp) = ci.lpad
                 && lp.index() < n
             {
-                deferred.push(lp);
+                deferred_cold.push(lp);
             }
         }
-        // Order terminator successors: we want the BEST fallthrough (hot, same/deeper loop depth, `else_bb` on
-        // conditional branches) to appear IMMEDIATELY AFTER `bi` in RPO. In iterative post-order DFS (`hot_post.reverse()`),
-        // the successor visited LAST finishes LAST -> sits closest to `bi` in `hot_post` -> sits IMMEDIATELY AFTER `bi`
-        // in RPO! Since `pool.pop()` pops from the end, the preferred immediate successor belongs at `base`!
-        raw.clear();
+
+        raw_term_succs.clear();
         match &b.term {
             Terminator::BrIf { then_bb, else_bb, .. }
             | Terminator::BrICmp { then_bb, else_bb, .. }
             | Terminator::BrICmpImm { then_bb, else_bb, .. } => {
-                // `else_bb` at index 0 so on equal loop depth it is popped LAST -> immediate fallthrough after `bi`!
-                raw.push(*else_bb);
+                // `else_bb` first so on equal priority it stays the immediate fallthrough.
+                raw_term_succs.push(*else_bb);
                 if *then_bb != *else_bb {
-                    raw.push(*then_bb);
+                    raw_term_succs.push(*then_bb);
                 }
             }
             _ => {
                 b.term.for_each_succ(|s| {
-                    if !raw.contains(&s) {
-                        raw.push(s);
+                    if !raw_term_succs.contains(&s) {
+                        raw_term_succs.push(s);
                     }
                 });
             }
         }
-        let base = pool.len();
-        for &s in raw.iter() {
+
+        cands.clear();
+        for &s in &raw_term_succs {
             if s.index() >= n {
                 continue;
             }
             if cold[s.index()] {
-                deferred.push(s);
-            } else {
-                pool.push(s);
+                deferred_cold.push(s);
+            } else if !visited[s.index()] {
+                cands.push(s);
             }
         }
-        // Stable sort placing highest-priority successor at `base` (popped LAST -> immediate RPO successor):
-        // deeper loop (`0`) < same non-zero loop (`1`) < shallower/outer (`2`), tie-broken by deeper `sd`, then
-        // preserving `else_bb` before `then_bb`!
-        let slice = &mut pool[base..];
-        if slice.len() > 1 {
-            slice.sort_by_key(|s| {
-                let sd = f.blocks[s.index()].loop_depth;
+
+        // Order hot candidates best-first for immediate fallthrough chaining:
+        // 1) loop contiguity (`sd > my_depth` < same loop < same depth 0 < exiting loop),
+        // 2) triangle preference (if another candidate `other` at the same depth flows directly into `s`,
+        //    place `other` first so `[cur, other, s]` has zero unconditional `b`s!),
+        // 3) 1-hop lookahead toward entering a loop (e.g. `sharded -> merge -> probe_loop`),
+        // 4) leaf/call-free fast path before `Call`/`TailCall` slow path (`shrink_wrap_lookup` hit fallthrough!),
+        // 5) original order (`else_bb` before `then_bb`).
+        if cands.len() > 1 {
+            let mut scored: Vec<(u8, u8, u8, u8, Reverse<u16>, usize, BlockId)> = Vec::with_capacity(cands.len());
+            for (idx, &s) in cands.iter().enumerate() {
+                let sb = &f.blocks[s.index()];
+                let sd = sb.loop_depth;
                 let loop_prio: u8 = if sd > my_depth {
                     0
                 } else if sd == my_depth && my_depth > 0 {
                     1
-                } else {
+                } else if sd == my_depth {
                     2
+                } else {
+                    3
                 };
-                (loop_prio, Reverse(sd))
-            });
-        }
-    };
-
-    visited[0] = true;
-    push_ordered_succs(f, 0, &cold, &mut deferred_cold, &mut raw_term_succs, &mut succ_pool);
-    frames.push((BlockId::ENTRY, 0));
-    while let Some(&(b, base)) = frames.last() {
-        if succ_pool.len() > base {
-            let next = succ_pool.pop().unwrap();
-            if !visited[next.index()] {
-                visited[next.index()] = true;
-                let child_base = succ_pool.len();
-                push_ordered_succs(f, next.index(), &cold, &mut deferred_cold, &mut raw_term_succs, &mut succ_pool);
-                frames.push((next, child_base));
+                let tri_pen: u8 = if cands.iter().any(|&other| {
+                    other != s && f.blocks[other.index()].loop_depth == sd && term_has_succ(f, other.index(), s)
+                }) {
+                    1
+                } else {
+                    0
+                };
+                let loop_lookahead: u8 = if leads_to_loop[s.index()] { 0 } else { 1 };
+                let has_call = matches!(sb.term, Terminator::TailCall { .. })
+                    || sb.insts.iter().any(|i| matches!(i, Inst::Call(_)));
+                let call_pen: u8 = if has_call { 1 } else { 0 };
+                scored.push((loop_prio, tri_pen, loop_lookahead, call_pen, Reverse(sd), idx, s));
             }
+            scored.sort_unstable();
+            cands.clear();
+            for item in scored {
+                cands.push(item.6);
+            }
+        }
+
+        let has_deeper_pending = my_depth > 0
+            && pending.iter().any(|&p| !visited[p.index()] && f.blocks[p.index()].loop_depth >= my_depth);
+
+        let chain_next = cands
+            .first()
+            .copied()
+            .filter(|&best| f.blocks[best.index()].loop_depth >= my_depth || !has_deeper_pending);
+
+        if let Some(best) = chain_next {
+            // Defer remaining side branches in reverse priority order so higher-priority siblings pop first.
+            for &other in cands[1..].iter().rev() {
+                pending.push(other);
+            }
+            visited[best.index()] = true;
+            cur_opt = Some(best);
         } else {
-            frames.pop();
-            hot_post.push(b);
+            for &s in cands.iter().rev() {
+                pending.push(s);
+            }
+            // Pick the most recent unvisited pending block at the maximum loop depth (keeps loops contiguous).
+            let mut best_pos: Option<usize> = None;
+            let mut best_depth: u16 = 0;
+            for (idx, &p) in pending.iter().enumerate() {
+                if visited[p.index()] {
+                    continue;
+                }
+                let d = f.blocks[p.index()].loop_depth;
+                if best_pos.is_none() || d >= best_depth {
+                    best_depth = d;
+                    best_pos = Some(idx);
+                }
+            }
+            if let Some(pos) = best_pos {
+                let next = pending.remove(pos);
+                visited[next.index()] = true;
+                cur_opt = Some(next);
+            } else {
+                cur_opt = None;
+            }
         }
     }
-    hot_post.reverse();
 
     // Phase 2: Reachable cold blocks in RPO, appended strictly after all hot blocks!
+    let mut succ_pool: Vec<BlockId> = Vec::with_capacity(n.saturating_mul(2).min(256));
+    let mut frames: Vec<(BlockId, usize)> = Vec::with_capacity(n.min(64));
     let mut cold_order: Vec<BlockId> = Vec::new();
     let mut cold_post: Vec<BlockId> = Vec::new();
     for seed in deferred_cold {
@@ -263,7 +357,7 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
         cold_order.extend_from_slice(&cold_post);
     }
 
-    let mut order = hot_post;
+    let mut order = hot_order;
     order.extend(cold_order);
     debug_assert_eq!(order[0], BlockId::ENTRY);
 
@@ -372,7 +466,15 @@ pub(crate) fn compute_func_order_with_ranges(
         } else {
             is_cold[fid] = hint_cold || is_cold_symbol_name(name);
         }
-        if !is_cold[fid] && is_cold_diag_caller_name(name) {
+        if !is_cold[fid]
+            && (is_cold_diag_caller_name(name)
+                || name.contains("rustc_target4spec4json")
+                || name.contains("rustc_target4spec7targets")
+                || name.contains("annotate_snippets")
+                || name.contains("AlwaysErrorOnGenericParam")
+                || name.contains("DetectNonGenericPointeeAttr")
+                || name.contains("dump_mir"))
+        {
             is_warm_cold[fid] = true;
         }
     }
@@ -429,7 +531,7 @@ pub(crate) fn compute_func_order_with_ranges(
                 {
                     sw = true;
                 }
-                let w: u64 = 2u64 << (b.loop_depth.min(4) * 3);
+                let w: u64 = (2u64 << (b.loop_depth.min(3) * 2)).min(32);
                 for inst in &b.insts {
                     match inst {
                         Inst::Call(ci) => {
@@ -530,17 +632,58 @@ pub(crate) fn compute_func_order_with_ranges(
     }
 
     // 3. Base static heat (fan-in + loop callers + intrinsic loop/switch density) + 2-hop PageRank propagation!
+    //    On real multi-function programs (`n >= 64`), any non-entry, non-export function that has ZERO hot callers
+    //    and ZERO address-taken/vtable references is only ever called from cold/panic/lpad blocks -> relegate to Tier 2!
+    if n >= 64 {
+        let mut is_exported = vec![false; n];
+        if (entry_u32 as usize) < n {
+            is_exported[entry_u32 as usize] = true;
+        }
+        for &(_, fid) in &m.exports {
+            if (fid as usize) < n {
+                is_exported[fid as usize] = true;
+            }
+        }
+        if let Some((pers, _)) = m.personality
+            && (pers.0 as usize) < n
+        {
+            is_exported[pers.0 as usize] = true;
+        }
+        for (fid, name) in m.names.iter().enumerate().take(n) {
+            if name.contains("__rdl_")
+                || name.contains("__rust_alloc")
+                || name.contains("__rust_dealloc")
+                || name.contains("__rust_realloc")
+            {
+                is_exported[fid] = true;
+                is_cold[fid] = false;
+                is_warm_cold[fid] = false;
+            }
+        }
+        for fid in 0..n {
+            if !is_cold[fid]
+                && !is_warm_cold[fid]
+                && !is_exported[fid]
+                && in_callers[fid] == 0
+                && !has_indirect_ref[fid]
+            {
+                is_warm_cold[fid] = true;
+            }
+        }
+    }
     let mut fn_heat = vec![0u64; n];
     for fid in 0..n {
         if is_cold[fid] || is_warm_cold[fid] {
             continue;
         }
-        let sw_bonus: u64 = if has_switch[fid] { 96 } else { 0 };
+        let sw_bonus: u64 = if has_switch[fid] { 48 } else { 0 };
+        // Strongly prioritize distinct cross-compiler fan-in (`in_callers`) over isolated recursive AST-visitor
+        // loop cliques so core kernels (`intern_ty`, `mk_args`, `Sharded::lock`) always own pages 0..30!
         fn_heat[fid] = in_weight[fid]
-            .saturating_mul(4)
-            .saturating_add((in_callers[fid] as u64).saturating_mul(48))
-            .saturating_add((in_loop_callers[fid] as u64).saturating_mul(96))
-            .saturating_add(loop_heat[fid])
+            .saturating_mul(2)
+            .saturating_add((in_callers[fid] as u64).saturating_mul(128))
+            .saturating_add((in_loop_callers[fid] as u64).saturating_mul(128))
+            .saturating_add(loop_heat[fid].min(128))
             .saturating_add(sw_bonus);
     }
     if (entry_u32 as usize) < n {
@@ -1559,6 +1702,102 @@ mod tests {
             "scale-invariant cluster scoring must place ultra-hot _sharded_lock (1) ahead of 24-fn warm chain (2..25): pos(1)={}, pos(2)={}, order={order:?}",
             pos(1),
             pos(2)
+        );
+    }
+
+    /// Wave 104 (`#2428` §1A): greedy hot-chain `order_blocks` places straight-line diamonds (`bb0 -> hot_arm ->
+    /// merge -> exit`) contiguously with ZERO unconditional `b`s on the hot path while keeping triangles (`bb0 ->
+    /// body -> merge`) zero-branch!
+    #[test]
+    fn wave104_order_blocks_greedy_hot_chain_diamond_and_triangle() {
+        use crate::ir::{AbiReg, ICmpOp, Ty};
+        // Diamond: bb0 -> (then: alt_arm, else: hot_arm); both -> merge (which returns).
+        let mut f = SsaFn::new(0, "_diamond".into());
+        let b0 = f.new_block();
+        let b_alt = f.new_block();
+        let b_hot = f.new_block();
+        let b_merge = f.new_block();
+        let p = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, p));
+        f.blocks[b0.index()].insts.push(Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: p,
+            imm: 2,
+            then_bb: b_alt,
+            else_bb: b_hot,
+        };
+        f.blocks[b_alt.index()].term = Terminator::Jump(b_merge);
+        f.blocks[b_hot.index()].term = Terminator::Jump(b_merge);
+        f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, p)]);
+
+        order_blocks(&mut f);
+        f.verify().expect("valid SSA after diamond layout");
+        // Hot path must be `[0: b0, 1: b_hot, 2: b_merge, 3: b_alt]`: `b_hot` (bb1) jumps straight to next block `bb2` (0 `b`!)!
+        assert!(matches!(f.blocks[1].term, Terminator::Jump(BlockId(2))), "hot arm must fall through to merge: {:?}", f.blocks);
+        assert!(matches!(f.blocks[2].term, Terminator::Ret(_)), "merge must immediately follow hot arm: {:?}", f.blocks);
+
+        // Triangle: bb0 -> (then: body, else: merge); body -> merge.
+        let mut ft = SsaFn::new(1, "_triangle".into());
+        let t0 = ft.new_block();
+        let t_merge = ft.new_block();
+        let t_body = ft.new_block();
+        let pt = ft.new_val(Ty::I64);
+        ft.params.push((AbiReg::Gpr(0), Ty::I64, pt));
+        ft.blocks[t0.index()].insts.push(Inst::Param { dst: pt, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        ft.blocks[t0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: pt,
+            imm: 0,
+            then_bb: t_body,
+            else_bb: t_merge,
+        };
+        ft.blocks[t_body.index()].term = Terminator::Jump(t_merge);
+        ft.blocks[t_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, pt)]);
+
+        order_blocks(&mut ft);
+        ft.verify().expect("valid SSA after triangle layout");
+        // Triangle must place `[0: t0, 1: t_body, 2: t_merge]` (0 unconditional `b`s on BOTH paths!).
+        assert!(matches!(ft.blocks[1].term, Terminator::Jump(BlockId(2))), "triangle body must precede merge: {:?}", ft.blocks);
+        assert!(matches!(ft.blocks[2].term, Terminator::Ret(_)), "triangle merge must be bb2: {:?}", ft.blocks);
+    }
+
+    #[test]
+    fn wave106_forward_all_preds_cold_moves_unlikely_subgraph_to_cold_tail() {
+        let mut f = SsaFn::new(0, "unlikely_subgraph".into());
+        let b0 = f.new_block();
+        let b_cold_call = f.new_block();
+        let b_cold_ret = f.new_block();
+        let b_hot_ret = f.new_block();
+        let cond = f.new_val(Ty::I8);
+        let z = f.new_val(Ty::I64);
+        let one = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::I8, cond));
+        f.blocks[b0.index()].insts.push(Inst::Param { dst: cond, ty: Ty::I8, reg: AbiReg::Gpr(0) });
+        f.blocks[b0.index()].term = Terminator::BrIf { cond, then_bb: b_cold_call, else_bb: b_hot_ret };
+        f.blocks[b_cold_call.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(1),
+            args: vec![],
+            rets: vec![],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b_cold_call.index()].term = Terminator::Jump(b_cold_ret);
+        f.blocks[b_cold_ret.index()].insts.push(Inst::Const { dst: one, ty: Ty::I64, val: 1 });
+        f.blocks[b_cold_ret.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, one)]);
+        f.blocks[b_hot_ret.index()].insts.push(Inst::Const { dst: z, ty: Ty::I64, val: 0 });
+        f.blocks[b_hot_ret.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+
+        let cold_fns = vec![false, true];
+        order_blocks_with_cold(&mut f, &cold_fns, &[]);
+        f.verify().expect("valid SSA after forward cold subgraph layout");
+        assert!(!f.blocks[0].is_cold && !f.blocks[1].is_cold, "bb0 + hot_ret must sit contiguously at [0..2]");
+        assert!(
+            f.blocks[2].is_cold && f.blocks[3].is_cold,
+            "BOTH cold_call AND its dominated cold_ret must be marked is_cold and sunk to [2..4]: {:?}",
+            f.blocks.iter().map(|b| b.is_cold).collect::<Vec<_>>()
         );
     }
 }

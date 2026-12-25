@@ -74,4 +74,4 @@ mod interp;
 #[cfg(test)]
 mod loop_tests;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
-mod neon_tests;
+pub(crate) mod neon_tests;

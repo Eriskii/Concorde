@@ -42,6 +42,9 @@ impl PathRes<'_> {
 
 /// Replaces the `ERROR(impl-trait)` leaves of `t` in occurrence order by `repl` (no memoization: equal leaves differ).
 pub(super) fn replace_in_order(tcx: &mut Tcx, t: u32, repl: &[u32], next: &mut usize) -> u32 {
+    if tcx.ent(t)[3] & concorde_ty::consts::tf::HAS_ERROR == 0 {
+        return t;
+    }
     if tcx.kind(t) == tk::ERROR && tcx.ent(t)[1] == err::IMPL_TRAIT {
         let r = repl.get(*next).copied().unwrap_or(t);
         *next += 1;
@@ -49,14 +52,15 @@ pub(super) fn replace_in_order(tcx: &mut Tcx, t: u32, repl: &[u32], next: &mut u
     }
     let mut kids = vec![];
     tcx.kids(t, &mut kids);
-    if kids.is_empty() || tcx.ent(t)[3] & concorde_ty::consts::tf::HAS_ERROR == 0 {
+    if kids.is_empty() {
         return t;
     }
-    let new: Vec<u32> = kids
-        .iter()
-        .map(|&c| if c & concorde_ty::consts::CONST_TAG != 0 { c } else { replace_in_order(tcx, c, repl, next) })
-        .collect();
-    tcx.rebuild(t, &new)
+    for c in &mut kids {
+        if *c & concorde_ty::consts::CONST_TAG == 0 {
+            *c = replace_in_order(tcx, *c, repl, next);
+        }
+    }
+    tcx.rebuild(t, &kids)
 }
 
 /// The associated type `name` of `tr` or of one of its supertraits, with the args of the trait that owns it.
@@ -120,11 +124,13 @@ fn has_non_lifetime_args(dump: &impl AstDump, ab: u32) -> bool {
 
 /// The trait-ref list of the bound `b` (`[Self, args..]`) with `self_ty` for `Self`, and for the defaults that are
 /// `Self` (`Rhs = Self`): the header lowering gives a bound without a self type of its own (in `impl Trait`, in an
-/// associated-type bound) the error type there.
-fn bound_args(dump: &impl AstDump, tcx: &Tcx, b: u32, tref: u32, self_ty: u32) -> Vec<u32> {
+/// associated-type bound) the error type there. Also returns the last `PATH_SEG` child of `b` so callers avoid a
+/// second `dump.children(b)` allocation.
+fn bound_args(dump: &impl AstDump, tcx: &Tcx, b: u32, tref: u32, self_ty: u32) -> (Vec<u32>, Option<u32>) {
     let mut args = tcx.list(tref).to_vec();
     args[0] = self_ty;
-    let explicit = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG).map_or(0, |seg| {
+    let last_seg = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG);
+    let explicit = last_seg.map_or(0, |seg| {
         dump.children(seg)
             .into_iter()
             .filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&dump.kind(c)) || dump.kind(c) == k::CONST_ARG)
@@ -135,7 +141,7 @@ fn bound_args(dump: &impl AstDump, tcx: &Tcx, b: u32, tref: u32, self_ty: u32) -
             *a = self_ty;
         }
     }
-    args
+    (args, last_seg)
 }
 
 /// If `ab` is an associated-type equality binding whose RHS is an `impl Trait` (`Item = impl AsRef<[u8]>`),
@@ -163,20 +169,54 @@ pub(super) fn bound_rows(
     depth: u32,
     allow_assoc_impl: bool,
 ) -> Vec<Pred> {
+    bound_rows_with_sized(dump, paths, w, tcx, holder, self_ty, fn_once_output, tags, depth, allow_assoc_impl, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bound_rows_with_sized(
+    dump: &impl AstDump,
+    paths: &PathRes<'_>,
+    w: &World,
+    tcx: &mut Tcx,
+    holder: u32,
+    self_ty: u32,
+    fn_once_output: u32,
+    tags: u32,
+    depth: u32,
+    allow_assoc_impl: bool,
+    mut sizedness_out: Option<(&[u32; 3], &mut bool, &mut bool)>,
+) -> Vec<Pred> {
     let mut rows: Vec<Pred> = vec![];
     for b in dump.children(holder) {
-        if dump.kind(b) != k::TRAIT_BOUND || dump.flags(b) & k::F_MAYBE != 0 {
+        if dump.kind(b) != k::TRAIT_BOUND {
             continue;
         }
-        let (Some(tref), Some(rs)) = (dump.out_of(b), paths.get(b)) else { continue };
+        if dump.flags(b) & k::F_MAYBE != 0 {
+            if let Some((sizedness, relaxed, _)) = sizedness_out.as_mut()
+                && let Some(rs) = paths.get(b)
+                && res::class(rs) == res::DEF
+                && sizedness.contains(&res::payload(rs))
+            {
+                **relaxed = true;
+            }
+            continue;
+        }
+        let Some(rs) = paths.get(b) else { continue };
+        if let Some((sizedness, _, explicit)) = sizedness_out.as_mut()
+            && res::class(rs) == res::DEF
+            && sizedness.contains(&res::payload(rs))
+        {
+            **explicit = true;
+        }
+        let Some(tref) = dump.out_of(b) else { continue };
         if tref == 0 || res::class(rs) != res::DEF || !matches!(w.kind(res::payload(rs)), dk::TRAIT | dk::TRAIT_ALIAS) {
             continue;
         }
         let tr = res::payload(rs);
-        let args = bound_args(dump, tcx, b, tref, self_ty);
+        let (args, last_seg) = bound_args(dump, tcx, b, tref, self_ty);
         let la = tcx.intern_list(&args);
         rows.push(Pred { kind: ppk::TRAIT, tags, neg: false, a: la, b: tr });
-        let Some(seg) = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG) else { continue };
+        let Some(seg) = last_seg else { continue };
         if dump.flags(seg) & k::F_PAREN_ARGS != 0 && fn_once_output != u32::MAX {
             let ret = (dump.flags(seg) & k::F_HAS_RET != 0)
                 .then(|| dump.children(seg).into_iter().last().and_then(|c| dump.out_of(c)))
@@ -300,7 +340,16 @@ pub(super) fn new_opaque_def_named(
     w.pred_first.push(w.preds.len() as u32);
     w.pred_count.push(rows.len() as u32);
     w.preds.extend(rows);
-    f.paths.push_child(path_parent, &format!("{{opaque#{k}}}"));
+    const OPAQUE_NAMES: [&str; 16] = [
+        "{opaque#0}", "{opaque#1}", "{opaque#2}", "{opaque#3}", "{opaque#4}", "{opaque#5}", "{opaque#6}", "{opaque#7}",
+        "{opaque#8}", "{opaque#9}", "{opaque#10}", "{opaque#11}", "{opaque#12}", "{opaque#13}", "{opaque#14}",
+        "{opaque#15}",
+    ];
+    if let Some(&s) = OPAQUE_NAMES.get(k) {
+        f.paths.push_child(path_parent, s);
+    } else {
+        f.paths.push_child(path_parent, &format!("{{opaque#{k}}}"));
+    }
     f.gen_total.push(w.gen_total[parent as usize]);
     f.parents.push(parent);
     f.names.push(NONE);
@@ -394,9 +443,9 @@ pub(super) fn check_impl_trait_fn(
 }
 
 /// Formats the AST tokens of a `TY_IMPL` node (`impl FnOnce(T) -> U`, `impl [const] Iterator<Item = T>`, ...)
-/// in rustc's `pprust` spacing so APIT synthetic `PARAM`s print with their written bounds.
-fn format_impl_tokens(toks: &[&str]) -> String {
-    let mut out = String::new();
+/// in rustc's `pprust` spacing into `out` so APIT synthetic `PARAM`s print with their written bounds.
+fn format_impl_tokens_into(toks: &[&str], out: &mut String) {
+    out.clear();
     let mut prev: Option<&str> = None;
     let mut paren_depth: usize = 0;
     let mut has_comma = [false; 16];
@@ -434,30 +483,73 @@ fn format_impl_tokens(toks: &[&str]) -> String {
             paren_depth = paren_depth.saturating_sub(1);
         }
     }
+}
+
+#[cfg(test)]
+fn format_impl_tokens(toks: &[&str]) -> String {
+    let mut out = String::new();
+    format_impl_tokens_into(toks, &mut out);
     out
 }
 
-fn impl_trait_name(dump: &Dump<'_>, im: u32) -> Option<String> {
-    let ast = &dump.c.parsed.ast;
-    let t0 = *ast.tok_lo.as_slice().get(im as usize)? as usize;
-    let t1 = *ast.tok_hi.as_slice().get(im as usize)? as usize;
-    let kinds = dump.c.parsed.lex.kind.as_slice();
+/// Formats `TY_IMPL` node `im` into reusable `out` without per-token heap `String` allocations, returning `true` iff
+/// the formatted name starts with `"impl "`.
+fn impl_trait_name_into<'a>(
+    dump: &'a Dump<'_>,
+    im: u32,
+    raw: &mut Vec<std::borrow::Cow<'a, str>>,
+    refs: &mut Vec<&'a str>,
+    out: &mut String,
+) -> bool {
+    let parsed = &dump.c.parsed;
+    let ast = &parsed.ast;
+    let (Some(&t0), Some(&t1)) = (ast.tok_lo.as_slice().get(im as usize), ast.tok_hi.as_slice().get(im as usize))
+    else {
+        return false;
+    };
+    let (t0, t1) = (t0 as usize, t1 as usize);
+    let kinds = parsed.lex.kind.as_slice();
     if t0 >= t1 || t1 > kinds.len() {
-        return None;
+        return false;
     }
-    let mut raw = Vec::with_capacity(t1 - t0);
+    let src = parsed.src();
+    let lex_lo = parsed.lex.lo.as_slice();
+    let lex_hi = parsed.lex.hi.as_slice();
+    raw.clear();
+    refs.clear();
+    let mut all_borrowed = true;
     for t in t0..t1 {
         if kinds[t] == 19 {
             continue;
         }
-        raw.push(dump.c.parsed.tok_text(t));
+        let bytes = &src[lex_lo[t] as usize..lex_hi[t] as usize];
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            if all_borrowed {
+                refs.push(s);
+            } else {
+                raw.push(std::borrow::Cow::Borrowed(s));
+            }
+        } else {
+            if all_borrowed {
+                raw.extend(refs.drain(..).map(std::borrow::Cow::Borrowed));
+                all_borrowed = false;
+            }
+            raw.push(String::from_utf8_lossy(bytes));
+        }
     }
-    if raw.is_empty() {
-        return None;
+    if all_borrowed {
+        if refs.is_empty() {
+            return false;
+        }
+        format_impl_tokens_into(refs, out);
+    } else {
+        if raw.is_empty() {
+            return false;
+        }
+        let owned_refs: Vec<&str> = raw.iter().map(std::borrow::Cow::as_ref).collect();
+        format_impl_tokens_into(&owned_refs, out);
     }
-    let refs: Vec<&str> = raw.iter().map(String::as_str).collect();
-    let s = format_impl_tokens(&refs);
-    s.starts_with("impl ").then_some(s)
+    out.starts_with("impl ")
 }
 
 fn expand_nested_impls(dump: &Dump<'_>, seeds: &[u32]) -> (Vec<u32>, Vec<std::ops::Range<usize>>) {
@@ -474,13 +566,28 @@ fn expand_nested_impls(dump: &Dump<'_>, seeds: &[u32]) -> (Vec<u32>, Vec<std::op
     (order, inner)
 }
 
-fn append_def_preds(w: &mut World, d: u32, extra: impl IntoIterator<Item = Pred>) {
+fn append_def_preds(w: &mut World, d: u32, extra: Vec<Pred>) {
+    if extra.is_empty() {
+        return;
+    }
     let (first, n) = (w.pred_first[d as usize] as usize, w.pred_count[d as usize] as usize);
-    let old: Vec<Pred> = w.preds[first..first + n].to_vec();
-    w.pred_first[d as usize] = w.preds.len() as u32;
-    w.preds.extend(old);
+    if n == 0 {
+        w.pred_first[d as usize] = w.preds.len() as u32;
+        w.pred_count[d as usize] = extra.len() as u32;
+        w.preds.extend(extra);
+        return;
+    }
+    if first + n == w.preds.len() {
+        w.preds.extend(extra);
+        w.pred_count[d as usize] = (w.preds.len() - first) as u32;
+        return;
+    }
+    let new_first = w.preds.len();
+    w.preds.reserve(n + extra.len());
+    w.preds.extend_from_within(first..first + n);
     w.preds.extend(extra);
-    w.pred_count[d as usize] = (w.preds.len() - w.pred_first[d as usize] as usize) as u32;
+    w.pred_first[d as usize] = new_first as u32;
+    w.pred_count[d as usize] = (w.preds.len() - new_first) as u32;
 }
 
 /// `sites`: `impl_trait_sites(dump)`.
@@ -504,6 +611,9 @@ pub(super) fn synth_params_with(
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
     let mut impl_name_syms: concorde_cpu::FxMap<String, u32> = concorde_cpu::FxMap::default();
+    let mut raw_buf: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(32);
+    let mut refs_buf: Vec<&str> = Vec::with_capacity(32);
+    let mut fmt_buf = String::with_capacity(64);
     for (d, impls, ret_impls) in sites {
         let d = *d;
         let sig = w.ty_of[d as usize];
@@ -522,13 +632,18 @@ pub(super) fn synth_params_with(
             .iter()
             .enumerate()
             .map(|(j, &im)| {
-                let sym = match impl_trait_name(dump, im) {
-                    Some(name) => *impl_name_syms.entry(name).or_insert_with_key(|k| {
-                        let id = f.syms.len() as u32;
-                        f.syms.push(k.clone());
+                let sym = if impl_trait_name_into(dump, im, &mut raw_buf, &mut refs_buf, &mut fmt_buf) {
+                    if let Some(&id) = impl_name_syms.get(fmt_buf.as_str()) {
                         id
-                    }),
-                    None => impl_sym,
+                    } else {
+                        let id = f.syms.len() as u32;
+                        let owned = fmt_buf.clone();
+                        f.syms.push(owned.clone());
+                        impl_name_syms.insert(owned, id);
+                        id
+                    }
+                } else {
+                    impl_sym
                 };
                 tcx.mk(tk::PARAM, own_off + explicit + j as u32, sym)
             })
@@ -544,7 +659,20 @@ pub(super) fn synth_params_with(
         let mut repl: Vec<u32> = params[..impls.len()].to_vec();
         let mut rows: Vec<Pred> = vec![];
         for (j, &im) in order.iter().enumerate() {
-            let mut own = bound_rows(dump, &paths, w, tcx, im, params[j], fn_once_output, ppk::TAG_PRED, 0, false);
+            let (mut relaxed, mut explicit_sized) = (false, false);
+            let mut own = bound_rows_with_sized(
+                dump,
+                &paths,
+                w,
+                tcx,
+                im,
+                params[j],
+                fn_once_output,
+                ppk::TAG_PRED,
+                0,
+                false,
+                Some((&sizedness, &mut relaxed, &mut explicit_sized)),
+            );
             if !inner[j].is_empty() {
                 let mut next = 0;
                 for r in own.iter_mut().filter(|r| r.kind == ppk::PROJ) {
@@ -552,21 +680,7 @@ pub(super) fn synth_params_with(
                 }
             }
             rows.extend(own);
-            let (mut relaxed, mut explicit) = (false, false);
-            for b in dump.children(im) {
-                if dump.kind(b) != k::TRAIT_BOUND {
-                    continue;
-                }
-                let Some(rs) = paths.get(b) else { continue };
-                if res::class(rs) == res::DEF && sizedness.contains(&res::payload(rs)) {
-                    if dump.flags(b) & k::F_MAYBE != 0 {
-                        relaxed = true;
-                    } else {
-                        explicit = true;
-                    }
-                }
-            }
-            if !explicit {
+            if !explicit_sized {
                 let tr = sizedness[relaxed as usize];
                 if tr != u32::MAX {
                     let la = tcx.intern_list(&[params[j]]);

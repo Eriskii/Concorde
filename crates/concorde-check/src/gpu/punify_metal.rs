@@ -63,9 +63,12 @@ pub fn header() -> String {
 }
 
 pub fn specs() -> Vec<LibrarySpec<'static>> {
-    let h: &'static str = Box::leak(header().into_boxed_str());
-    let sources: &'static [(&'static str, &'static str)] =
-        Box::leak(vec![("header", h), ("punify", RES)].into_boxed_slice());
+    use std::sync::OnceLock;
+    static SOURCES: OnceLock<&'static [(&'static str, &'static str)]> = OnceLock::new();
+    let sources = *SOURCES.get_or_init(|| {
+        let h: &'static str = Box::leak(header().into_boxed_str());
+        Box::leak(vec![("header", h), ("punify", RES)].into_boxed_slice())
+    });
     vec![LibrarySpec {
         label: "concorde-check/punify",
         sources,

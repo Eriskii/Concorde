@@ -343,6 +343,14 @@ impl Fx<'_, '_, '_> {
     /// Runs the drop glue of the value at `pl`.
     pub fn drop_value(&mut self, pl: Pl, ty: u32) -> R<()> {
         if self.cx.needs_drop(ty) {
+            if !self.in_coro()
+                && !self.cx.ceval.mode
+                && self.cx.opt_policy().inline_max_depth > 0
+                && pl.meta.is_none()
+                && self.vec_drain_drop_inline(pl, ty)?
+            {
+                return Ok(());
+            }
             let (pl, ty) = if pl.meta.is_none() && (self.cx.is_pm_host || self.cx.opt_policy().icf) {
                 let (inner, off) = self.cx.peel_single_drop_wrapper(ty, false);
                 (pl.at(off), inner)
@@ -468,7 +476,13 @@ impl Fx<'_, '_, '_> {
             let Instance::Item { def, args } = self.cx.resolve_instance(m, &[t]) else {
                 return Err("Drop impl not resolved".into());
             };
-            let key = if self.cx.track_caller(def) { Key::new(kind::TRACK, def, args) } else { Key::item(def, args) };
+            let key = if self.cx.track_caller(def) {
+                Key::new(kind::TRACK, def, args)
+            } else if self.cx.fast_arg_mask(def) != 0 {
+                Key::new(kind::ABI_SHIM, def, args)
+            } else {
+                Key::item(def, args)
+            };
             let f = self.cx.func_id(self.b.m, key);
             self.call_drop_fn(f, pl);
         }

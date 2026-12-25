@@ -545,6 +545,53 @@ impl Graph {
         if let Node::Not(m) = self.at(mask) {
             return self.select(elem, m, f, t);
         }
+        // Collapse nested selects that share an arm (e.g. short-circuit `a && b && c` / `a || b`):
+        // `m2 ? (m1 ? x : f) : f` -> `(m2 & m1) ? x : f`, `m2 ? t : (m1 ? t : y)` -> `(m2 | m1) ? t : y`.
+        if let Node::Select { mask: m1, t: x, f: y, .. } = self.at(t) {
+            if y == f {
+                let m = self.and(mask, m1);
+                return self.select(elem, m, x, f);
+            }
+            if x == f {
+                let n1 = self.not(m1);
+                let m = self.and(mask, n1);
+                return self.select(elem, m, y, f);
+            }
+        }
+        if let Node::Select { mask: m1, t: x, f: y, .. } = self.at(f) {
+            if x == t {
+                let m = self.or(mask, m1);
+                return self.select(elem, m, t, y);
+            }
+            if y == t {
+                let n1 = self.not(m1);
+                let m = self.or(mask, n1);
+                return self.select(elem, m, t, x);
+            }
+        }
+        // Unsigned saturating add/sub:
+        // `(a + b) <u a ? MAX : a + b` -> `AddSatU(a, b)`, `a <u b ? 0 : a - b` -> `SubSatU(a, b)`.
+        if !elem.is_float()
+            && let Node::Cmp { elem: e, op: Cmp::GtU, a, b } = self.at(mask)
+            && e == elem
+        {
+            if self.as_konst(t) == Some(lane_mask(elem))
+                && let Node::Bin { elem: be, op: VecBinOp::Add, a: x, b: y } = self.at(f)
+                && be == elem
+                && b == f
+                && (a == x || a == y)
+            {
+                return self.bin(elem, VecBinOp::AddSatU, x, y);
+            }
+            if self.as_konst(t) == Some(0)
+                && let Node::Bin { elem: be, op: VecBinOp::Sub, a: x, b: y } = self.at(f)
+                && be == elem
+                && a == y
+                && b == x
+            {
+                return self.bin(elem, VecBinOp::SubSatU, x, y);
+            }
+        }
         if let Some(p) = self.pair(mask, 4)
             && let (Some(m), Some(x), Some(y)) = (self.mask_tri(mask, p), self.tri_of(t, p), self.tri_of(f, p))
         {
@@ -788,17 +835,55 @@ impl Graph {
         if let Some(r) = self.clamped_float(elem, op, a, b) {
             return Some(r);
         }
-        // A product of numbers extended twice fits in the type between: (u8 as u32) * (u8 as u32) is a u16.
+        // A product of numbers extended twice fits in the type between:
+        // - `(u8 as u32) * (u8 as u32)` -> `ZExt(u16)`, `(i8 as i32) * (i8 as i32)` -> `SExt(i16)`
+        // - mixed-sign `(u8 as i32) * (i8 as i32)` -> `SExt(i16)` ([-32640, 32385] fits in i16!)
+        // - `(u16 as i64) * (i16 as i64)` -> `SExt(i32)` ([-2147450880, 2147385345] fits in i32!)
+        // - double-extended operand * constant fitting in the original narrow width!
         if op == B::Mul
-            && let (Node::Conv { from: h, op: o, a: x, .. }, Node::Conv { op: q, a: y, .. }) = (self.at(a), self.at(b))
-            && o == q
-            && matches!(o, Conv::ZExt | Conv::SExt)
-            && let (Node::Conv { op: v, .. }, Node::Conv { op: w, .. }) = (self.at(x), self.at(y))
-            && v == o
-            && w == o
+            && let Some((h, q_narrow)) = match elem {
+                VecElem::I32 => Some((VecElem::I16, VecElem::I8)),
+                VecElem::I64 => Some((VecElem::I32, VecElem::I16)),
+                _ => None,
+            }
         {
-            let n = self.bin(h, B::Mul, x, y);
-            return Some(self.conv(h, elem, o, n));
+            let ext_from = |s: &Self, id: Id| match s.at(id) {
+                Node::Conv { from, op: o @ (Conv::ZExt | Conv::SExt), a: inner, .. } if from == h => {
+                    match s.at(inner) {
+                        // `SExt(ZExt(u8 -> i16) -> i32)` is identical to `ZExt(u8 -> i32)` since the sign bit is 0.
+                        Node::Conv { from: f2, op: o2 @ (Conv::ZExt | Conv::SExt), .. }
+                            if f2 == q_narrow && (o2 == o || o2 == Conv::ZExt) =>
+                        {
+                            Some((o2, inner))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let const_fits = |k: u64, o: Conv| {
+                let back = if o == Conv::SExt { sext(q_narrow, k) as u64 } else { k & lane_mask(q_narrow) };
+                back & lane_mask(elem) == k
+            };
+            let pair = match (ext_from(self, a), ext_from(self, b)) {
+                (Some((o1, x)), Some((o2, y))) => {
+                    let out_ext = if o1 == Conv::SExt || o2 == Conv::SExt { Conv::SExt } else { Conv::ZExt };
+                    Some((out_ext, x, y))
+                }
+                (Some((o, x)), None) if kb.is_some_and(|k| const_fits(k, o)) => {
+                    let y = self.konst(h, kb.unwrap());
+                    Some((o, x, y))
+                }
+                (None, Some((o, y))) if ka.is_some_and(|k| const_fits(k, o)) => {
+                    let x = self.konst(h, ka.unwrap());
+                    Some((o, x, y))
+                }
+                _ => None,
+            };
+            if let Some((out_ext, x, y)) = pair {
+                let n = self.bin(h, B::Mul, x, y);
+                return Some(self.conv(h, elem, out_ext, n));
+            }
         }
         // A value `&` all ones or zeros by a condition is a choice; `* 1` or `* 0` too.
         let unit = match op {

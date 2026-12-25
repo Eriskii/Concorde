@@ -118,10 +118,14 @@ impl CfgCx<'_> {
                 // `version("1.50")` (`cfg_version`): the compiler's version (rustc's 1.99.1, or
                 // `RUSTC_OVERRIDE_VERSION_STRING` as rustc reads it) is at least the given `major.minor[.patch]`.
                 "version" if start + 1 == close && t.kind[start] == kind::LIT_STR => {
+                    static OUR_VERSION: std::sync::OnceLock<Option<[u16; 3]>> = std::sync::OnceLock::new();
+                    let cur = *OUR_VERSION.get_or_init(|| {
+                        let ours = std::env::var("RUSTC_OVERRIDE_VERSION_STRING").unwrap_or_else(|_| "1.99.1".into());
+                        parse_version(&ours)
+                    });
                     let raw = self.src.text(t.lo[start], t.hi[start]);
                     let v = std::str::from_utf8(&raw[1..raw.len() - 1]).unwrap_or("");
-                    let ours = std::env::var("RUSTC_OVERRIDE_VERSION_STRING").unwrap_or_else(|_| "1.99.1".into());
-                    Ok(match (parse_version(v), parse_version(&ours)) {
+                    Ok(match (parse_version(v), cur) {
                         (Some(min), Some(cur)) => cur >= min,
                         _ => false,
                     })
@@ -143,7 +147,7 @@ impl CfgCx<'_> {
                 &owned
             };
             // `name=value` without allocating for the usual short ones.
-            let mut buf = [0u8; 96];
+            let mut buf = [0u8; 128];
             if name.len() + 1 + v.len() <= buf.len() {
                 buf[..name.len()].copy_from_slice(name.as_bytes());
                 buf[name.len()] = b'=';

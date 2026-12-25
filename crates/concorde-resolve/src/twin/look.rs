@@ -15,16 +15,15 @@ const LK_DEPTH: usize = 8;
 pub const BIN_STEPS: u32 = 40;
 
 /// Fuel-exact binary search on `lo..hi`, metering `class::BIN`.
+#[inline(always)]
 pub(super) fn bin_search(mut lo: u32, mut hi: u32, m: &mut Meter, mut lt: impl FnMut(u32) -> bool) -> u32 {
     let mut f = 0;
     while f < BIN_STEPS && lo < hi {
         f += 1;
         let mid = (lo + hi) >> 1;
-        if lt(mid) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
+        let less = lt(mid);
+        lo = if less { mid + 1 } else { lo };
+        hi = if less { hi } else { mid };
     }
     m.note(class::BIN, f);
     lo
@@ -64,10 +63,29 @@ pub struct Tab<'a> {
     pub dyn_cap: u32,
     pub sb: u32,
     pub n_ext: u32,
+    /// 64-bit bloom filter over `wk[wk::PRIM0..wk::PRIM0 + 19]` to reject non-primitive identifiers in O(1).
+    pub prim_bloom: u64,
 }
 
 impl<'a> Tab<'a> {
+    #[inline]
+    fn prim_bit(name: u32) -> u64 {
+        1u64 << ((name.wrapping_mul(0x9E37_79B1) >> 26) & 63)
+    }
+
+    pub fn compute_prim_bloom(wk: &[u32]) -> u64 {
+        let mut mask = 0u64;
+        let end = (wk::PRIM0 + 19).min(wk.len());
+        for &sym in &wk[wk::PRIM0.min(end)..end] {
+            if sym != NONE {
+                mask |= Self::prim_bit(sym);
+            }
+        }
+        mask
+    }
+
     pub fn of(r: &'a Resolved) -> Tab<'a> {
+        let wk = r.wk.as_slice();
         Tab {
             d1: r.d1.as_slice(),
             cinfo: r.cinfo.as_slice(),
@@ -83,15 +101,17 @@ impl<'a> Tab<'a> {
             croot_def: r.croot_def.as_slice(),
             ext_key: r.ext_key.as_slice(),
             ext_val: r.ext_val.as_slice(),
-            wk: r.wk.as_slice(),
+            wk,
             dyn_ext: r.dyn_ext.as_slice(),
             dyn_n: r.status.as_slice()[st::DYN_EXT],
             dyn_cap: r.params.dyn_cap,
             sb: r.params.sym_bits,
             n_ext: r.params.n_ext,
+            prim_bloom: Self::compute_prim_bloom(wk),
         }
     }
 
+    #[inline]
     fn ent_key(&self, c: u32, ns: u32, name: u32) -> u64 {
         (c as u64) << (self.sb + 2) | (ns as u64) << self.sb | name as u64
     }
@@ -128,6 +148,7 @@ impl<'a> Tab<'a> {
     }
 
     /// `is_ancestor_or_self`: walks the module chain of container `c`.
+    #[inline]
     pub fn is_ancestor_or_self(&self, anc: u32, mut c: u32, o: &mut u32, m: &mut Meter) -> bool {
         let mut f = 0;
         let mut r = false;
@@ -147,29 +168,38 @@ impl<'a> Tab<'a> {
         r
     }
 
+    #[inline]
     pub fn vis_accessible(&self, vis: u32, from: u32, o: &mut u32, m: &mut Meter) -> bool {
-        vis == PUBLIC || self.is_ancestor_or_self(vis, from, o, m)
+        if vis == PUBLIC {
+            return true;
+        }
+        if vis == from {
+            // `PUBLIC == NONE`, so `vis != PUBLIC` guarantees `from != NONE` and `is_ancestor_or_self` hits on step 1.
+            m.note(class::CONTS, 1);
+            return true;
+        }
+        self.is_ancestor_or_self(vis, from, o, m)
     }
 
     /// `a` is at least as visible as `b`.
+    #[inline]
     pub fn vis_ge(&self, a: u32, b: u32, o: &mut u32, m: &mut Meter) -> bool {
-        a == PUBLIC || (b != PUBLIC && self.is_ancestor_or_self(a, b, o, m))
+        if a == PUBLIC {
+            return true;
+        }
+        if b == PUBLIC {
+            return false;
+        }
+        if a == b {
+            m.note(class::CONTS, 1);
+            return true;
+        }
+        self.is_ancestor_or_self(a, b, o, m)
     }
 
+    #[inline]
     pub fn vis_min(&self, a: u32, b: u32, o: &mut u32, m: &mut Meter) -> u32 {
         if self.vis_ge(a, b, o, m) { b } else { a }
-    }
-
-    /// `find_entry`: first entry of `(c, ns, name)`, or `NONE`.
-    #[inline]
-    fn find_entry(&self, c: u32, ns: u32, name: u32, m: &mut Meter) -> u32 {
-        let s = self.seg[c as usize];
-        if s[0] >= s[1] {
-            return NONE;
-        }
-        let key = self.ent_key(c, ns, name);
-        let lo = bin_search(s[0], s[1], m, |mid| self.ekey[mid as usize] < key);
-        if lo < s[1] && self.ekey[lo as usize] == key { lo } else { NONE }
     }
 
     /// `look_in`: `name` in container `c0`, explicit entries first, then the globs (an explicit stack of
@@ -191,6 +221,98 @@ impl<'a> Tab<'a> {
         r
     }
 
+    /// Explicit entry lookup in container `c` for `(ns, name)`, matching `look_in`'s exact fuel/meter accounting.
+    /// Returns `Some(ret)` when lookup finished (found or `LK_INDET`), or `None` when no explicit entry matched.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn look_explicit(
+        &self,
+        c: u32,
+        ns: u32,
+        name: u32,
+        own: [u32; 3],
+        fromlvl: u32,
+        o: &mut u32,
+        m: &mut Meter,
+        f: &mut u32,
+    ) -> Option<Look> {
+        let s = self.seg[c as usize];
+        if s[0] >= s[1] {
+            return None;
+        }
+        let key = self.ent_key(c, ns, name);
+        let e = bin_search(s[0], s[1], m, |mid| self.ekey[mid as usize] < key);
+        let end = s[1];
+        if e >= end || self.ekey[e as usize] != key {
+            return None;
+        }
+        // Fast path for the >99% single-entry key case (exact same fuel/visibility/meter semantics).
+        if e + 1 >= end || self.ekey[(e + 1) as usize] != key {
+            *f += 1;
+            if *f > fuel::LOOK {
+                *o |= ovf::FUEL;
+                return Some(look(LK_INDET, 0, 0, 0));
+            }
+            if e == own[0] || e == own[1] || e == own[2] {
+                return None;
+            }
+            let v = self.eval[e as usize];
+            let evis = self.evis[e as usize];
+            let acc = self.vis_accessible(evis, fromlvl, o, m);
+            return if v == 0 {
+                acc.then(|| look(LK_INDET, 0, 0, 0))
+            } else if v != crate::consts::ABSENT {
+                Some(look(LK_FOUND, v, evis, 0))
+            } else {
+                None
+            };
+        }
+        // All entries of this key: an accessible resolved one wins, then any resolved one, and an unresolved one
+        // the asker could see blocks.
+        let mut pend = false;
+        let mut have = false;
+        let mut ret = look(LK_ABSENT, 0, 0, 0);
+        let mut any = look(LK_ABSENT, 0, 0, 0);
+        let mut j = e;
+        while j < end && self.ekey[j as usize] == key {
+            let jj = j;
+            j += 1;
+            *f += 1;
+            if *f > fuel::LOOK {
+                *o |= ovf::FUEL;
+                return Some(look(LK_INDET, 0, 0, 0));
+            }
+            if jj == own[0] || jj == own[1] || jj == own[2] {
+                continue;
+            }
+            let v = self.eval[jj as usize];
+            let evis = self.evis[jj as usize];
+            let acc = self.vis_accessible(evis, fromlvl, o, m);
+            if v == 0 {
+                if acc {
+                    pend = true;
+                }
+            } else if v != crate::consts::ABSENT {
+                if acc && !have {
+                    ret = look(LK_FOUND, v, evis, 0);
+                    have = true;
+                } else if any.status == LK_ABSENT {
+                    any = look(LK_FOUND, v, evis, 0);
+                }
+            }
+        }
+        if have {
+            return Some(ret);
+        }
+        if pend {
+            return Some(look(LK_INDET, 0, 0, 0));
+        }
+        if any.status == LK_FOUND {
+            return Some(any);
+        }
+        None
+    }
+
     fn look_in_f(
         &self,
         c0: u32,
@@ -204,67 +326,50 @@ impl<'a> Tab<'a> {
         f: &mut u32,
     ) -> Look {
         let indet = look(LK_INDET, 0, 0, 0);
+        // Fast path for `sp == 0`: explicit hit or glob-free container avoids initializing the 192B glob stack.
+        *f += 1;
+        if *f > fuel::LOOK {
+            *o |= ovf::FUEL;
+            return indet;
+        }
+        if let Some(r) = self.look_explicit(c0, ns, name, own, from0, o, m, f) {
+            return r;
+        }
+        let g0 = self.gseg[c0 as usize];
+        if g0[0] >= g0[1] {
+            return look(LK_ABSENT, 0, 0, 0);
+        }
+
         let (mut fc, mut fg, mut fvia) = ([0u32; LK_DEPTH], [0u32; LK_DEPTH], [0u32; LK_DEPTH]);
         let (mut ares, mut avis, mut ast) = ([0u32; LK_DEPTH], [0u32; LK_DEPTH], [0u32; LK_DEPTH]);
         let mut sp = 0usize;
         fc[0] = c0;
-        fg[0] = NONE;
+        fg[0] = g0[0];
         fvia[0] = NONE;
         let mut have = false;
         let mut ret = look(LK_ABSENT, 0, 0, 0);
+        let mut skip_top_fuel = true;
         loop {
-            *f += 1;
-            if *f > fuel::LOOK {
-                *o |= ovf::FUEL;
-                return indet;
+            if skip_top_fuel {
+                skip_top_fuel = false;
+            } else {
+                *f += 1;
+                if *f > fuel::LOOK {
+                    *o |= ovf::FUEL;
+                    return indet;
+                }
             }
             let c = fc[sp];
             let fromlvl = if sp == 0 { from0 } else { fc[sp - 1] };
             if !have {
                 if fg[sp] == NONE {
                     fg[sp] = self.gseg[c as usize][0];
-                    let e = self.find_entry(c, ns, name, m);
-                    if e != NONE {
-                        // All entries of this key: an accessible resolved one wins, then any resolved one, and an
-                        // unresolved one the asker could see blocks.
-                        let key = self.ent_key(c, ns, name);
-                        let end = self.seg[c as usize][1];
-                        let mut pend = false;
-                        let mut any = look(LK_ABSENT, 0, 0, 0);
-                        let mut j = e;
-                        while j < end && self.ekey[j as usize] == key {
-                            let jj = j;
-                            j += 1;
-                            *f += 1;
-                            if *f > fuel::LOOK {
-                                *o |= ovf::FUEL;
-                                return indet;
-                            }
-                            if jj == own[0] || jj == own[1] || jj == own[2] {
-                                continue;
-                            }
-                            let v = self.eval[jj as usize];
-                            let acc = self.vis_accessible(self.evis[jj as usize], fromlvl, o, m);
-                            if v == 0 {
-                                if acc {
-                                    pend = true;
-                                }
-                            } else if v != crate::consts::ABSENT {
-                                if acc && !have {
-                                    ret = look(LK_FOUND, v, self.evis[jj as usize], 0);
-                                    have = true;
-                                } else if any.status == LK_ABSENT {
-                                    any = look(LK_FOUND, v, self.evis[jj as usize], 0);
-                                }
-                            }
-                        }
-                        if !have && pend {
+                    if let Some(r) = self.look_explicit(c, ns, name, own, fromlvl, o, m, f) {
+                        if r.status == LK_INDET {
                             return indet;
                         }
-                        if !have && any.status == LK_FOUND {
-                            ret = any;
-                            have = true;
-                        }
+                        ret = r;
+                        have = true;
                     }
                 }
                 if !have {
@@ -355,7 +460,7 @@ impl<'a> Tab<'a> {
     /// `prim_of`: the primitive type named `name`, as a Res, or 0.
     #[inline]
     pub fn prim_of(&self, name: u32) -> u32 {
-        if name == NONE {
+        if name == NONE || (self.prim_bloom & Self::prim_bit(name)) == 0 {
             return 0;
         }
         for i in 0..19 {

@@ -380,7 +380,7 @@ pub(crate) fn back(
         (adts.0, None)
     };
     let mut deferred_drops: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
-    let high_mem = total_body_defs > 120_000 || crate::rss::over_fraction(1, 2);
+    let high_mem = is_high_mem_world(total_body_defs, crate::rss::over_fraction(1, 2));
     let defer_prep_drops = !keep && !cfg.pm_host && !high_mem;
     macro_rules! maybe_defer {
         ($v:expr) => {
@@ -510,7 +510,6 @@ pub(crate) fn back(
     let capture_inc = allow_heavy_inc && cfg.inc_capture_out.is_some() && !keep && !cfg.pm_host && !cfg.check_only;
     let capture_check_inc =
         allow_heavy_inc && cfg.check_inc_out.is_some() && !keep && !cfg.pm_host && cfg.check_only;
-    let inc_verdicts = (capture_inc || capture_check_inc).then(|| tr.verdicts.clone());
     let inc_own_krates = (capture_inc || capture_check_inc).then(|| own.clone());
     let inc_own_files = (capture_inc || capture_check_inc).then(|| crate::pipeline::own_rs_files(&world.ld, cr));
     maybe_defer!(batch);
@@ -519,12 +518,25 @@ pub(crate) fn back(
     if !check_only || !cfg.no_borrowck {
         p.tcx.freeze();
     }
+    let mut tr = tr;
     let (bck, mut keep_alive) = if host.is_none() && !cfg.pm_host && !cfg.no_borrowck {
         crate::borrowck::start(cfg, sched, ordered, &tr.verdicts, &p.facts, &p.sworld, &p.tcx, &dump, own)
     } else {
         (None, ordered)
     };
+    let mut inc_verdicts = (capture_inc || capture_check_inc).then(|| std::mem::take(&mut tr.verdicts));
     maybe_defer!(tr);
+    // On large one-shot CLI builds (`>= 16k` body defs, e.g. `rustc`), asynchronously reclaim dead prep/typeck
+    // structures (`BodyBatch`, `PreFlat`, `leaf_rec`, `TypedRun`) on a `Qos::Utility` thread BEFORE `Session`,
+    // `lower_all`, and `codegen` hit peak RSS — cutting peak RAM by ~500–800 MiB with 0.0 ms critical-path cost.
+    let bg_reclaim = should_bg_reclaim_prep(cfg.check_only, keep, cfg.pm_host, cfg.in_memory, total_body_defs);
+    if bg_reclaim && !deferred_drops.is_empty() {
+        let trash = std::mem::take(&mut deferred_drops);
+        let _ = std::thread::Builder::new().name("prep-reclaim".into()).spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            drop(trash);
+        });
+    }
 
     // Fast `cargo check` / `concorde check` (`--emit=metadata` without `link`): full `front + tables + bodies +
     // typeck + NLL borrowck` already ran; stop cleanly before `session`, `lower`, `codegen`, and `codesign`.
@@ -560,15 +572,20 @@ pub(crate) fn back(
                     fingerprint: 0,
                 })
                 .collect();
-            let typed_vec: Vec<concorde_check::typed::TypedBody> =
-                keep_alive.into_iter().map(|a| std::sync::Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone())).collect();
-            let verdicts = if verdicts_in.len() == typed_vec.len() {
-                verdicts_in
-            } else {
-                vec![concorde_check::exec::Verdict::Clean; typed_vec.len()]
-            };
+            let own_krates = inc_own_krates.unwrap_or_else(|| vec![user]);
+            let (typed_vec, verdicts, max_cl) = slim_typed_bodies_for_disk_inc(
+                keep_alive,
+                verdicts_in,
+                &own_krates,
+                &p.facts,
+                &p.sworld,
+                None,
+                None,
+                false,
+            );
+            p.sworld.set_envs(Vec::new(), Default::default());
             p.tcx.freeze();
-            let checked_pack = concorde_check::inc_pack::CheckedPack::new(
+            let mut checked_pack = concorde_check::inc_pack::CheckedPack::new(
                 cfg.target.triple,
                 crate_stamps,
                 p.facts,
@@ -577,13 +594,14 @@ pub(crate) fn back(
                 typed_vec,
                 verdicts,
             );
+            checked_pack.next_closure_def = checked_pack.next_closure_def.max(max_cl);
             let cap = crate::inc_patch::CheckIncCapture {
                 ast_head,
                 ast_size,
                 ast_payload,
                 checked_pack,
                 user_krate: user,
-                own_krates: inc_own_krates.unwrap_or_else(|| vec![user]),
+                own_krates,
                 own_files: inc_own_files.unwrap_or_default(),
                 user_file: cr.shown.clone(),
             };
@@ -759,11 +777,11 @@ pub(crate) fn back(
         Some(a) => a,
         None => adts_bg.expect("ADT table").join().expect("ADT table clone thread").0,
     };
-    if capture_inc {
+    if capture_inc && cfg.in_memory {
         p.tcx.freeze();
     }
-    let inc_adts = capture_inc.then(|| adts_final.clone());
-    let inc_tcx = capture_inc.then(|| p.tcx.clone());
+    let inc_adts = (capture_inc && cfg.in_memory).then(|| adts_final.clone());
+    let inc_tcx = (capture_inc && cfg.in_memory).then(|| p.tcx.clone());
     let inc_lib_krates = capture_inc.then(|| lw.libs.clone());
     let env = lw.env(p.tcx, &world.ctx, adts_final, prior, ahead.lower.take());
     let root_const: Vec<bool> = if cfg.timings || (cfg.keep_going && !cfg.pm_host) {
@@ -805,6 +823,8 @@ pub(crate) fn back(
     for (k, v) in &ls.stages {
         sc.stage_sub(k.trim().trim_start_matches("of which: "), *v);
     }
+    let mut inc_od: Option<std::sync::Arc<concorde_check::on_demand::OnDemand>> = None;
+    let mut reclaim_od: Option<std::sync::Arc<concorde_check::on_demand::OnDemand>> = None;
     if let Some(od) = od {
         let (checked, closed, delta, missing_bodies, od_ms) = od.stats();
         sc.checked += checked;
@@ -812,11 +832,29 @@ pub(crate) fn back(
             "check on demand (std/registry bodies lowering reached): {checked} bodies ({closed} on the shared \
              interner, {delta} with new types), {missing_bodies} without a body; {od_ms:.1} ms summed over the shards"
         ));
-        if defer_prep_drops && !crate::rss::over_fraction(1, 2) {
+        if capture_inc && !cfg.in_memory {
+            inc_od = Some(od);
+        } else if bg_reclaim && !capture_inc {
+            reclaim_od = Some(od);
+        } else if defer_prep_drops && !crate::rss::over_fraction(1, 2) {
             deferred_drops.push(Box::new(od));
         } else {
             drop(od);
         }
+    }
+    if bg_reclaim && !capture_inc {
+        // Reclaim dead post-lower CPU arenas (`OnDemand`, `leaf_rec`, `BodyRes`, `merged_old`, `fn_by_tok`) on a
+        // `Qos::Utility` thread right before `codegen` (0.0 ms critical path; `borrowck` touches none of them),
+        // dropping Metal `src.gpu` on the owning driver thread first.
+        drop(src.gpu.take());
+        let leaf = std::mem::take(&mut src.leaf_rec);
+        let bodies = world.bodies.take();
+        let merged_old = std::mem::take(&mut world.merged_old);
+        let fn_by_tok = std::mem::take(&mut src.fn_by_tok);
+        let _ = std::thread::Builder::new().name("post-lower-reclaim".into()).spawn(move || {
+            concorde_cpu::Qos::Utility.set_current();
+            drop((reclaim_od, leaf, bodies, merged_old, fn_by_tok));
+        });
     }
     sc.funcs = m.n_funcs;
     sc.ops = m.n_ops;
@@ -826,8 +864,9 @@ pub(crate) fn back(
         eprintln!("ops {} funcs {} blocks {}", m.n_ops, m.n_funcs, m.n_blocks);
     }
 
+    let free_for_ssa = crate::generate::should_run_ssa_opt(cfg).is_some() && m.n_funcs >= 4_096;
     let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks, pre_native, use_patch_map: capture_inc };
-    let overlapped = !capture_inc && bck.as_ref().is_some_and(|b| !b.is_finished());
+    let overlapped = !capture_inc && !free_for_ssa && bck.as_ref().is_some_and(|b| !b.is_finished());
     let cg_res = overlapped.then(|| {
         // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place).
         crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, None, awake.take())
@@ -846,13 +885,128 @@ pub(crate) fn back(
         keep_alive = bck_bodies;
     }
     if capture_inc {
-        drop(dump);
+        if !cfg.pm_host && !cfg.in_memory && !high_mem && !crate::rss::over_fraction(1, 2) {
+            std::mem::forget(dump);
+        } else {
+            drop(dump);
+        }
+        let own_krates = inc_own_krates.unwrap_or_else(|| vec![user]);
+        let own_files = inc_own_files.unwrap_or_default();
+        let mut prior = lowered.ls.prior.take();
         let mut undo = crate::codegen::Undo::default();
-        crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, Some(&mut undo), awake.take())?;
-        let prior = lowered.ls.prior.take();
+        let mut pre_saved: Option<crate::inc_patch::PreSavedInc> = None;
+        let mut pre_slim: Option<(Vec<concorde_check::typed::TypedBody>, Vec<concorde_check::exec::Verdict>, u32)> = None;
+        if !cfg.in_memory && cfg.inc_capture_out.is_some() {
+            // Overlap `ast-*.ccast`, `fp-*.ccfp`, `stamp_files_parallel`, and `slim_typed_bodies_for_disk_inc`
+            // concurrently with `codegen` so cold `--incremental` builds pay zero critical-path cost for them!
+            let pre_inc = crate::inc::resolve_inc_dir(cfg)
+                .filter(|d| std::fs::create_dir_all(d).is_ok())
+                .map(|d| (d, crate::inc::build_key(cfg)));
+            let ast = &world.corpus.parsed.ast;
+            let n_ast = ast.n_nodes;
+            let (a_head, a_size, a_pay) =
+                (&ast.head.as_slice()[..n_ast], &ast.size.as_slice()[..n_ast], &ast.payload.as_slice()[..n_ast]);
+            let tracked_for_stamp: &[std::path::PathBuf] =
+                if tracked_inputs.is_empty() { &user_files } else { &tracked_inputs };
+            let own_files_ref = &own_files;
+            let own_krates_ref = &own_krates;
+            let facts_ref = &p.facts;
+            let sworld_ref = &p.sworld;
+            let cname = crate::inc::crate_name_for_cfg(cfg);
+            let slim_in = inc_verdicts.take().map(|v| (std::mem::take(&mut keep_alive), v, prior.take()));
+            let od_ref = inc_od.as_deref();
+            let (cg_res, pre_out, slim_out) = std::thread::scope(|s| {
+                let h_ast = pre_inc.as_ref().map(|(dir, key)| {
+                    let ap = dir.join(format!("ast-{key:032x}.ccast"));
+                    s.spawn(move || crate::inc_patch::save_sig_arena_slices(&ap, a_head, a_size, a_pay).is_ok().then_some(ap))
+                });
+                let h_fp_stamp = pre_inc.as_ref().map(|(dir, key)| {
+                    let fp_path = dir.join(format!("fp-{key:032x}.ccfp"));
+                    let cname = cname.clone();
+                    s.spawn(move || {
+                        let mut uniq: Vec<std::path::PathBuf> = Vec::with_capacity(tracked_for_stamp.len());
+                        let mut seen: concorde_cpu::FxSet<std::path::PathBuf> = concorde_cpu::FxSet::default();
+                        for p in tracked_for_stamp {
+                            if seen.insert(p.clone()) {
+                                uniq.push(p.clone());
+                            }
+                        }
+                        uniq.sort();
+                        let stamped = crate::inc::stamp_files_parallel(&uniq).ok();
+                        let fp_inputs: Vec<(std::path::PathBuf, String, String, Vec<u8>)> = if !own_files_ref.is_empty() {
+                            own_files_ref
+                                .iter()
+                                .filter_map(|(p, cn, mp)| std::fs::read(p).ok().map(|b| (p.clone(), cn.clone(), mp.clone(), b)))
+                                .collect()
+                        } else {
+                            uniq.iter()
+                                .filter(|p| p.extension().is_some_and(|e| e == "rs") && !crate::libs::in_registry(p))
+                                .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), cname.clone(), String::new(), b)))
+                                .collect()
+                        };
+                        let fp_ok = concorde_front::inc_diff::fingerprint_files(&fp_inputs)
+                            .ok()
+                            .is_some_and(|fps| concorde_front::FileFingerprint::save_all(&fp_path, &fps).is_ok());
+                        (stamped, fp_ok)
+                    })
+                });
+                let h_slim = slim_in.map(|(ka, vs, mut pr)| {
+                    s.spawn(move || {
+                        let res = slim_typed_bodies_for_disk_inc(
+                            ka,
+                            vs,
+                            own_krates_ref,
+                            facts_ref,
+                            sworld_ref,
+                            pr.as_deref_mut(),
+                            od_ref,
+                            true,
+                        );
+                        (res, pr)
+                    })
+                });
+                let cg_res = crate::generate::codegen(
+                    cfg,
+                    sc,
+                    cr,
+                    &mut lowered,
+                    &p.facts.paths,
+                    &mut world.ctx,
+                    Some(&mut undo),
+                    awake.take(),
+                );
+                let sig_arena_path = h_ast.and_then(|h| h.join().ok().flatten());
+                let (stamped_inputs, fp_saved) =
+                    h_fp_stamp.and_then(|h| h.join().ok()).unwrap_or((None, false));
+                let slim_out = h_slim.and_then(|h| h.join().ok());
+                let pre = pre_inc.map(|_| crate::inc_patch::PreSavedInc {
+                    sig_arena_path,
+                    fp_saved,
+                    stamped_inputs,
+                });
+                (cg_res, pre, slim_out)
+            });
+            if let Some((res, pr)) = slim_out {
+                pre_slim = Some(res);
+                prior = pr;
+            }
+            cg_res?;
+            pre_saved = pre_out;
+        } else {
+            crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, Some(&mut undo), awake.take())?;
+        }
+        if !cfg.pm_host && !cfg.in_memory && !high_mem && !crate::rss::over_fraction(1, 2) {
+            std::mem::forget(inc_od);
+        } else {
+            drop(inc_od);
+        }
         undo.apply(&mut lowered.m);
-        if let (Some(prior), Some(inc_tcx), Some(inc_verdicts), Some(inc_libs), Some(slot)) =
-            (prior, inc_tcx, inc_verdicts, inc_lib_krates, cfg.inc_capture_out.as_ref())
+        if !cfg.in_memory {
+            slim_module_for_disk_inc(&mut lowered.m);
+        }
+        let has_typed = pre_slim.is_some() || inc_verdicts.is_some();
+        if let (Some(mut prior), true, Some(inc_libs), Some(slot)) =
+            (prior, has_typed, inc_lib_krates, cfg.inc_capture_out.as_ref())
         {
             let crate_stamps: Vec<concorde_check::inc_pack::CrateStamp> = world
                 .corpus
@@ -866,22 +1020,47 @@ pub(crate) fn back(
                     fingerprint: 0,
                 })
                 .collect();
-            let typed_vec: Vec<concorde_check::typed::TypedBody> =
-                keep_alive.into_iter().map(|a| std::sync::Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone())).collect();
-            let verdicts = if inc_verdicts.len() == typed_vec.len() {
-                inc_verdicts
+            let (typed_vec, verdicts, max_cl, pack_tcx) = if !cfg.in_memory {
+                let (tv, vs, mc) = pre_slim.unwrap_or_else(|| {
+                    slim_typed_bodies_for_disk_inc(
+                        keep_alive,
+                        inc_verdicts.unwrap_or_default(),
+                        &own_krates,
+                        &p.facts,
+                        &p.sworld,
+                        Some(&mut prior),
+                        None,
+                        true,
+                    )
+                });
+                // `patch_disk_body_only` always seeds `pack.tcx = prior.tcx.clone()` (which is the strict append-only
+                // superset of `inc_tcx`) and computes the single dirty fn's param env on demand (`0.02 ms`). Dropping
+                // duplicate `Tcx` (~35 MiB) and precomputed `World::envs` (~30 MiB) cuts `checked-*.cckp` by ~5×!
+                p.sworld.set_envs(Vec::new(), Default::default());
+                let empty_tcx = concorde_ty::solve_cpu::Tcx::from_frozen_tables(&[[0; 4]; 1], &[0]);
+                (tv, vs, mc, empty_tcx)
             } else {
-                vec![concorde_check::exec::Verdict::Clean; typed_vec.len()]
+                let inc_verdicts = inc_verdicts.unwrap_or_default();
+                let tv: Vec<concorde_check::typed::TypedBody> =
+                    keep_alive.into_iter().map(|a| std::sync::Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone())).collect();
+                let vs = if inc_verdicts.len() == tv.len() {
+                    inc_verdicts
+                } else {
+                    vec![concorde_check::exec::Verdict::Clean; tv.len()]
+                };
+                let tcx = inc_tcx.unwrap_or_else(|| concorde_ty::solve_cpu::Tcx::from_frozen_tables(&[[0; 4]; 1], &[0]));
+                (tv, vs, 0, tcx)
             };
-            let checked_pack = concorde_check::inc_pack::CheckedPack::new(
+            let mut checked_pack = concorde_check::inc_pack::CheckedPack::new(
                 cfg.target.triple,
                 crate_stamps,
                 p.facts,
                 p.sworld,
-                inc_tcx,
+                pack_tcx,
                 typed_vec,
                 verdicts,
             );
+            checked_pack.next_closure_def = checked_pack.next_closure_def.max(max_cl);
             let jit = cfg.jit_out.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take()).map(|s| s.0);
             let patch_map =
                 cfg.patch_map_out.as_ref().and_then(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take());
@@ -892,21 +1071,31 @@ pub(crate) fn back(
                 base_mod: lowered.m,
                 src,
                 user_krate: user,
-                own_krates: inc_own_krates.unwrap_or_else(|| vec![user]),
-                own_files: inc_own_files.unwrap_or_default(),
+                own_krates,
+                own_files,
                 lib_krates: inc_libs,
                 user_file: cr.shown.clone(),
                 adts: inc_adts,
                 bck_cache: None,
                 jit,
                 patch_map,
+                pre_saved,
             };
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::inc_patch::SendIncCapture(cap));
         }
+        if !cfg.pm_host && !cfg.in_memory && !high_mem && !crate::rss::over_fraction(1, 2) {
+            // One-shot CLI exit: skip synchronous single-threaded drop of deferred `batch`/`tr`/`pre`/`body_kind`.
+            std::mem::forget(deferred_drops);
+        }
         return Ok(BackOut { user_files, tracked_inputs, keep: None, typed: None });
     }
-    if !keep && !cfg.pm_host && !cfg.in_memory && !high_mem && !crate::rss::over_fraction(1, 2) {
-        // One-shot CLI exit: skip synchronous `WorldDump` drop right before `generate()`/`_exit(0)`.
+    let free_before_cg = crate::generate::should_free_before_codegen(
+        crate::rss::over_fraction(1, 2),
+        free_for_ssa,
+        lowered.m.n_funcs,
+    );
+    if !keep && !cfg.pm_host && !cfg.in_memory && !high_mem && !free_before_cg {
+        // One-shot CLI exit (small/medium `-O0` crates): skip synchronous `WorldDump` drop right before `generate()`/`_exit(0)`.
         std::mem::forget(dump);
     } else {
         drop(dump);
@@ -933,13 +1122,300 @@ pub(crate) fn back(
     Ok(BackOut { user_files, tracked_inputs, keep, typed })
 }
 
+/// Compacts a checked `Body` for on-disk `CheckedPack` persistence: keeps ONLY the verbatim `FN` + `PARAMS` header
+/// (used by `copy_fn_header`), deduplicated minimal nodes for non-local resolved paths (used by `collect_old_paths`),
+/// and 1-node `E_CLOSURE` semantic hash markers (`size == 1`, `payload == cl.def`, `litval == closure_subtree_hash`)
+/// so `recheck_reparsed_body` can soundly reuse unchanged closure stand-in DefIds, stripping all expression/statement/
+/// literal nodes and `lits` bytes (~10–15× smaller with 100% identical recheck).
+fn compact_body_for_disk_inc(
+    old: &concorde_check::ast::Body,
+    closures: &[concorde_check::typed::ClosT],
+    facts: Option<&concorde_check::facts::Facts>,
+) -> concorde_check::ast::Body {
+    use concorde_check::ast::{Body, NONE, k};
+    use concorde_resolve::consts::{NS_TYPE, NS_VALUE, res};
+
+    if old.is_empty() || old.kind[0] != k::FN {
+        return old.clone();
+    }
+    let header_end = if old.len() > 1 && old.kind[1] == k::PARAMS {
+        (1 + old.size[1] as usize).min(old.len())
+    } else {
+        1
+    };
+    let mut dst = Body {
+        def: old.def,
+        ret_override: old.ret_override,
+        sig_len: old.sig_len,
+        kind: old.kind[..header_end].to_vec(),
+        flags: old.flags[..header_end].to_vec(),
+        payload: old.payload[..header_end].to_vec(),
+        size: old.size[..header_end].to_vec(),
+        parent: old.parent[..header_end].to_vec(),
+        span: old.span[..header_end].to_vec(),
+        tok: old.tok[..header_end].to_vec(),
+        res: old.res[..header_end].to_vec(),
+        rest: old.rest[..header_end].to_vec(),
+        lit: old.lit[..header_end].to_vec(),
+        suffix: old.suffix[..header_end].to_vec(),
+        litval: old.litval[..header_end].to_vec(),
+        alias: old.alias[..header_end].to_vec(),
+        old: old.old[..header_end].to_vec(),
+        n_items: 0,
+        n_unexpanded: 0,
+        lits: Vec::new(),
+        block_traits: Vec::new(),
+        fmt_reqs: Vec::new(),
+        wk: false,
+    };
+
+    // Track already-recorded `(ns, is_global, seg_payloads)` in ascending node order (matching `collect_old_paths`'s
+    // `or_insert` first-occurrence semantics).
+    let mut seen: concorde_cpu::FxSet<(u32, bool, Vec<u32>)> = concorde_cpu::FxSet::default();
+    let collect_segs = |n: u32, take: usize| -> Vec<u32> {
+        let mut segs = Vec::new();
+        for c in old.children(n) {
+            if old.kind[c as usize] == k::PATH_SEG {
+                segs.push(old.payload[c as usize]);
+                if segs.len() == take {
+                    break;
+                }
+            }
+        }
+        segs
+    };
+    for n in 0..old.len() as u32 {
+        let r = old.res[n as usize];
+        if r == 0 || res::class(r) == res::LOCAL {
+            continue;
+        }
+        let kd = old.kind[n as usize];
+        let (ns, is_ident) = match kd {
+            k::TY_PATH => (NS_TYPE, false),
+            k::E_PATH | k::PAT_PATH => {
+                let ns = if old.fl(n) & k::F_QSELF != 0 {
+                    NS_TYPE
+                } else {
+                    let par = old.parent[n as usize];
+                    if par != NONE && matches!(old.kind[par as usize], k::E_STRUCT | k::PAT_STRUCT) && par + 1 == n {
+                        NS_TYPE
+                    } else {
+                        NS_VALUE
+                    }
+                };
+                (ns, false)
+            }
+            k::PAT_IDENT => (NS_VALUE, true),
+            _ => continue,
+        };
+        if is_ident {
+            let key = (NS_VALUE, false, vec![old.payload[n as usize]]);
+            if !seen.insert(key) || (n as usize) < header_end {
+                continue;
+            }
+            let me = dst.push(k::PAT_IDENT, 0, old.payload[n as usize], 0, [NONE, NONE]);
+            dst.res[me as usize] = r;
+            dst.rest[me as usize] = old.rest[n as usize];
+            continue;
+        }
+        let fl = old.fl(n);
+        let qself = fl & k::F_QSELF != 0;
+        let take = if qself { old.payload[n as usize] as usize } else { usize::MAX };
+        if qself && take == 0 {
+            continue;
+        }
+        let segs = collect_segs(n, take);
+        let is_global = fl & k::F_GLOBAL != 0;
+        if !seen.insert((ns, is_global, segs.clone())) || (n as usize) < header_end {
+            continue;
+        }
+        let out_kd = if ns == NS_TYPE { k::TY_PATH } else { k::E_PATH };
+        let out_fl = if is_global { k::F_GLOBAL } else { 0 };
+        let me = dst.push(out_kd, out_fl, NONE, 0, [NONE, NONE]);
+        dst.res[me as usize] = r;
+        dst.rest[me as usize] = old.rest[n as usize];
+        for seg_sym in segs {
+            dst.push(k::PATH_SEG, 0, seg_sym, me, [NONE, NONE]);
+        }
+        dst.size[me as usize] = dst.len() as u32 - me;
+    }
+    if let Some(facts) = facts {
+        for cl in closures {
+            let h = concorde_check::inc_pack::closure_subtree_hash(old, cl.node, facts);
+            let me = dst.push(k::E_CLOSURE, 0, cl.def, 0, [NONE, NONE]);
+            dst.size[me as usize] = 1;
+            dst.litval[me as usize] = h;
+        }
+    }
+    dst.size[0] = dst.len() as u32;
+    dst
+}
+
+/// Strips post-typeck tables and compacts bodies for on-disk `CheckedPack` persistence:
+/// - Keeps ONLY `own_krates` monomorphic `FN`/`ASSOC_FN` items (the only defs that can ever enter `BodyOnly`
+///   incremental recheck/patch), preserving `next_closure_def` across ALL bodies and retaining `closures` metadata
+///   plus 1-node `E_CLOSURE` semantic hash markers for sound unchanged-closure DefId reuse.
+/// - When `keep_aux_bodies` is true (compiled disk builds), also retains full (uncompacted) `TypedBody`s for:
+///   1. Tiny monomorphic `own_krates` `CONST`/`ASSOC_CONST` literal items (`<= 24` nodes, e.g. `&str` / scalar consts)
+///      so pack-only `ceval_share::literal_const` evaluates them in `O(1)` with zero `Provider` or new callees.
+///   2. Tiny `<= 64`-node helpers (`own_krates` AND `on_demand` `core`/`alloc`/`std`/registry) that cold lowering
+///      actually inspected via `try_inline_leaf` (`prior.attr_bits[d] != 0`) and either inlined away (`!prior.has_item(d)`)
+///      or instantiated generically (`gen_total[d] > 0`) — only ~300–800 tiny defs total instead of tens of thousands of
+///      dead functions, keeping `checked-*.cckp` compact while letting `lower_dirty_fns_pack_only` emit any needed helper
+///      (e.g. `Default::default` / `Option::default`) cleanly into the `__TEXT` code cave.
+/// - Compacts every other retained `FN`/`ASSOC_FN` `Body` via [`compact_body_for_disk_inc`].
+#[allow(clippy::too_many_arguments)]
+fn slim_typed_bodies_for_disk_inc(
+    keep_alive: Vec<std::sync::Arc<concorde_check::typed::TypedBody>>,
+    verdicts_in: Vec<concorde_check::exec::Verdict>,
+    own_krates: &[u32],
+    facts: &concorde_check::facts::Facts,
+    sworld: &concorde_ty::solve_cpu::World,
+    prior: Option<&mut concorde_lower::prior::Prior>,
+    od: Option<&concorde_check::on_demand::OnDemand>,
+    keep_aux_bodies: bool,
+) -> (Vec<concorde_check::typed::TypedBody>, Vec<concorde_check::exec::Verdict>, u32) {
+    use concorde_resolve::consts::dk;
+
+    let max_k = own_krates.iter().copied().max().map_or(0, |k| k as usize + 1);
+    let mut own_mask = vec![false; max_k];
+    for &k in own_krates {
+        own_mask[k as usize] = true;
+    }
+    let is_own_def = |d: u32| -> bool {
+        facts
+            .krate
+            .get(d as usize)
+            .is_some_and(|&k| own_mask.get(k as usize).copied().unwrap_or(false))
+    };
+    let has_verdicts = verdicts_in.len() == keep_alive.len();
+    let mut max_cl = 0u32;
+    let mut typed_out = Vec::with_capacity(keep_alive.len() / 3 + 64);
+    let mut verdicts_out = Vec::with_capacity(keep_alive.len() / 3 + 64);
+    let mut v_iter = verdicts_in.into_iter();
+    for a in keep_alive {
+        let verdict = if has_verdicts {
+            v_iter.next().unwrap_or(concorde_check::exec::Verdict::Clean)
+        } else {
+            concorde_check::exec::Verdict::Clean
+        };
+        for c in &a.closures {
+            max_cl = max_cl.max(c.def.saturating_add(1));
+        }
+        let d = a.def;
+        if !is_own_def(d) {
+            continue;
+        }
+        let kd = sworld.kind(d);
+        let is_mono = sworld.gen_total.get(d as usize).copied().unwrap_or(0) == 0;
+        if keep_aux_bodies && is_mono && matches!(kd, dk::CONST | dk::ASSOC_CONST) && a.body.len() <= 24 {
+            let full = std::sync::Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone());
+            typed_out.push(full);
+            verdicts_out.push(verdict);
+            continue;
+        }
+        if !matches!(kd, dk::FN | dk::ASSOC_FN) {
+            continue;
+        }
+        let attr_touched = prior
+            .as_deref()
+            .is_some_and(|pr| pr.attr_bits.get(d as usize).copied().unwrap_or(0) != 0);
+        let in_prior = prior.as_deref().is_some_and(|pr| pr.has_item(d));
+        if keep_aux_bodies && attr_touched && (!in_prior || !is_mono) && a.body.len() <= 64 {
+            let full = std::sync::Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone());
+            typed_out.push(full);
+            verdicts_out.push(verdict);
+            continue;
+        }
+        if !is_mono {
+            continue;
+        }
+        let compact = compact_body_for_disk_inc(&a.body, &a.closures, Some(facts));
+        typed_out.push(concorde_check::typed::TypedBody {
+            body: compact,
+            def: d,
+            ret: a.ret,
+            closures: a.closures.clone(),
+            ..Default::default()
+        });
+        verdicts_out.push(verdict);
+    }
+    // Also retain tiny `<= 64`-node `on_demand` (`core`/`alloc`/`std`/registry) helpers that cold lowering actually
+    // inspected for inlining (`prior.attr_bits[d] != 0`) and either inlined away (`!has_item`) or instantiated
+    // generically (`gen_total > 0`), e.g. `core::option::Option::default`.
+    if keep_aux_bodies
+        && let (Some(pr), Some(od)) = (prior, od)
+    {
+        for d_idx in 0..pr.attr_bits.len() {
+            if pr.attr_bits[d_idx] == 0 {
+                continue;
+            }
+            let d = d_idx as u32;
+            if is_own_def(d) || !matches!(sworld.kind(d), dk::FN | dk::ASSOC_FN) {
+                continue;
+            }
+            let is_mono = sworld.gen_total.get(d_idx).copied().unwrap_or(0) == 0;
+            if is_mono && pr.has_item(d) {
+                continue;
+            }
+            let tb = od.get_closed(d).or_else(|| od.materialize_if_checked(d, &mut pr.tcx));
+            if let Some(tb) = tb
+                && tb.body.len() <= 64
+                && tb.closures.is_empty()
+                && tb.unsupported.is_none()
+                && tb.errors.is_empty()
+            {
+                typed_out.push((*tb).clone());
+                verdicts_out.push(concorde_check::exec::Verdict::Clean);
+            }
+        }
+    }
+    (typed_out, verdicts_out, max_cl)
+}
+
+/// Clears tail-only `ModuleBuf` fields that `PriorPack::load_for_dirty_patch` completely skips (`[full_tail_off..]`),
+/// preserving every dirty-essential table (`n_funcs`, `entry_func`, `rodata`, `data`, `tdata`, `imports`,
+/// `weak_imports`, `dylibs`, `import_lib`, `relocs`, `tlvs`, `tdata_relocs`, `tbss_len`, `personality`, `data_items`,
+/// `rodata_items`, `names`). Cuts `prior-*.ccpr` on `rustc` from ~800 MiB to ~50 MiB!
+fn slim_module_for_disk_inc(m: &mut ModuleBuf) {
+    m.n_ops = 0;
+    m.n_blocks = 0;
+    m.measured = None;
+    m.exports.clear();
+    m.data_exports.clear();
+    m.vtable_method_relocs.clear();
+    m.link_files.clear();
+    m.raw_a64.clear();
+}
+
+/// Whether prep/typeck dead buffers (`BodyBatch`, `PreFlat`, `TypedRun`, `OnDemand`, `leaf_rec`) should be reclaimed
+/// asynchronously on a background `Qos::Utility` thread before `lower_all`/`codegen` hit peak RSS: enabled on large
+/// one-shot CLI compiles (`>= 16_384` body defs, e.g. `rustc`, `ripgrep`, `Bevy`) while skipping tiny crates (`0`
+/// thread spawns) and in-process/shared-world/resident builds (which join teardown deterministically).
+pub(crate) fn should_bg_reclaim_prep(
+    check_only: bool,
+    keep: bool,
+    pm_host: bool,
+    in_memory: bool,
+    total_body_defs: usize,
+) -> bool {
+    !check_only && !keep && !pm_host && !in_memory && total_body_defs >= 16_384
+}
+
+/// Whether prep/dump teardown should free eagerly instead of deferring into `Teardown` / CLI fast-exit: true only
+/// on giant multi-hundred-crate worlds (`> 350_000` body defs, e.g. 380-crate Bevy) or when live RSS exceeds 50% of
+/// the watchdog limit, allowing `rustc`-scale builds (`~210k` defs) to keep synchronous drops off the critical path.
+pub(crate) fn is_high_mem_world(total_body_defs: usize, over_rss_half: bool) -> bool {
+    total_body_defs > 350_000 || over_rss_half
+}
+
 /// Whether heavy incremental snapshot capture (`PriorPack`/`CheckedPack`/`PatchMap`) should run for this build:
-/// always honored when the user explicitly passed `--incremental`, and automatically skipped on giant worlds
-/// (`total_body_defs > 150_000`) or under high memory pressure (`footprint >= 45%` of RSS watchdog limit) during
-/// automatic `concorde cargo` dev incremental so multi-hundred-crate builds (`makima`, Bevy) stay well under 10 GiB
-/// while still keeping lightweight `NoOp`/`CommentOnly` stamps and shared `std.cpack` active.
+/// always honored when the user explicitly passed `--incremental`, and automatically active on workspaces up to
+/// `350_000` body defs (covering `rustc` ~210k and large workspaces) while skipping under high memory pressure
+/// (`footprint >= 45%` of RSS watchdog limit) during automatic `concorde cargo` dev incremental so multi-hundred-crate
+/// builds stay well within RAM while still keeping lightweight `NoOp`/`CommentOnly` stamps and shared `std.cpack`.
 pub(crate) fn should_capture_heavy_inc(incremental_explicit: bool, total_body_defs: usize, over_rss_45: bool) -> bool {
-    incremental_explicit || (total_body_defs <= 150_000 && !over_rss_45)
+    incremental_explicit || (total_body_defs <= 350_000 && !over_rss_45)
 }
 
 /// Per-crate skip mask for a shared-world macro host's second lowering pass: excludes the host's generated root
@@ -977,19 +1453,122 @@ fn pass2_skip_crates(
 
 #[cfg(test)]
 mod tests {
-    use super::{eager_own_only, pass2_skip_crates, should_capture_heavy_inc, use_main_only_lower, use_on_demand};
+    use super::{
+        compact_body_for_disk_inc, eager_own_only, is_high_mem_world, pass2_skip_crates, should_bg_reclaim_prep,
+        should_capture_heavy_inc, use_main_only_lower, use_on_demand,
+    };
     use crate::pipeline::{Cfg, OutputKind};
+
+    #[test]
+    fn compact_body_for_disk_inc_preserves_header_and_dedups_non_local_paths() {
+        use concorde_check::ast::{Body, NONE, k};
+        use concorde_resolve::consts::res;
+
+        let mut b = Body { def: 7, ..Default::default() };
+        // 0: FN, 1: PARAMS (size 2: PARAMS + PARAM)
+        let fn_n = b.push(k::FN, 0, NONE, NONE, [0, 100]);
+        let params_n = b.push(k::PARAMS, 0, NONE, fn_n, [3, 10]);
+        b.push(k::PARAM, 0, 11, params_n, [4, 9]);
+        b.size[params_n as usize] = 2;
+
+        // Body block with expression noise + duplicate non-local E_PATH + struct literal E_PATH + local E_PATH + literals.
+        let blk = b.push(k::E_BLOCK, 0, NONE, fn_n, [12, 99]);
+        b.push(k::E_LIT, 0, 0, blk, [14, 20]);
+        b.lits.extend_from_slice(b"huge string literal payload");
+
+        // Local path (must be dropped).
+        let loc_p = b.push(k::E_PATH, 0, NONE, blk, [22, 24]);
+        b.res[loc_p as usize] = res::make(res::LOCAL, 2);
+        b.push(k::PATH_SEG, 0, 11, loc_p, [22, 24]);
+        b.size[loc_p as usize] = 2;
+
+        // Non-local value path `foo::bar` repeated twice (kept once).
+        for _ in 0..2 {
+            let ep = b.push(k::E_PATH, 0, NONE, blk, [30, 38]);
+            b.res[ep as usize] = res::make(res::DEF, 99);
+            b.rest[ep as usize] = 0;
+            b.push(k::PATH_SEG, 0, 50, ep, [30, 33]);
+            b.push(k::PATH_SEG, 0, 51, ep, [35, 38]);
+            b.size[ep as usize] = 3;
+        }
+
+        // Struct literal path `MyStruct { ... }` (must become TY_PATH -> NS_TYPE).
+        let st = b.push(k::E_STRUCT, 0, NONE, blk, [40, 60]);
+        let sp = b.push(k::E_PATH, 0, NONE, st, [40, 48]);
+        b.res[sp as usize] = res::make(res::DEF, 77);
+        b.push(k::PATH_SEG, 0, 60, sp, [40, 48]);
+        b.size[sp as usize] = 2;
+        b.size[st as usize] = 3;
+        b.size[blk as usize] = b.len() as u32 - blk;
+        b.size[fn_n as usize] = b.len() as u32;
+
+        let compact = compact_body_for_disk_inc(&b, &[], None);
+        assert!(compact.lits.is_empty());
+        // Header preserved verbatim (`FN`, `PARAMS`, `PARAM`).
+        assert_eq!(&compact.kind[..3], &[k::FN, k::PARAMS, k::PARAM]);
+        assert_eq!(compact.size[1], 2);
+        assert_eq!(compact.span[2], [4, 9]);
+        // Only the 2 unique non-local paths kept (3 nodes for `foo::bar` + 2 nodes for `MyStruct` = 5 nodes; total 8 vs 15).
+        assert_eq!(compact.len(), 8);
+        assert_eq!(compact.size[0], 8);
+        assert_eq!(compact.kind[3], k::E_PATH);
+        assert_eq!(compact.res[3], res::make(res::DEF, 99));
+        assert_eq!(compact.kind[6], k::TY_PATH);
+        assert_eq!(compact.res[6], res::make(res::DEF, 77));
+
+        // Closure hash marker emitted when `closures` + `facts` are provided.
+        let cl_node = b.push(k::E_CLOSURE, 0, NONE, blk, [62, 70]);
+        b.push(k::E_LIT, 0, 0, cl_node, [65, 68]);
+        b.size[cl_node as usize] = 2;
+        b.size[blk as usize] = b.len() as u32 - blk;
+        b.size[fn_n as usize] = b.len() as u32;
+        let facts = concorde_check::facts::Facts::default();
+        let cl_info = concorde_check::typed::ClosT {
+            def: 1234,
+            node: cl_node,
+            kind: 0,
+            caps: Vec::new(),
+            ty: 0,
+            params: Vec::new(),
+            ret: 0,
+        };
+        let want_h = concorde_check::inc_pack::closure_subtree_hash(&b, cl_node, &facts);
+        let compact_cl = compact_body_for_disk_inc(&b, &[cl_info], Some(&facts));
+        assert_eq!(compact_cl.len(), 9);
+        assert_eq!(compact_cl.kind[8], k::E_CLOSURE);
+        assert_eq!(compact_cl.size[8], 1);
+        assert_eq!(compact_cl.payload[8], 1234);
+        assert_eq!(compact_cl.litval[8], want_h);
+    }
 
     #[test]
     fn heavy_incremental_capture_guards_giant_worlds_unless_explicit() {
         // Explicit `--incremental` always captures heavy snapshots.
-        assert!(should_capture_heavy_inc(true, 300_000, true));
+        assert!(should_capture_heavy_inc(true, 400_000, true));
         assert!(should_capture_heavy_inc(true, 10_000, false));
-        // Automatic `concorde cargo` dev incremental captures on normal/medium worlds, skips on giant or high-RSS builds.
+        // Automatic `concorde cargo` dev incremental captures through `rustc`-scale worlds (`<= 350k`), skips above or under high RSS.
         assert!(should_capture_heavy_inc(false, 60_000, false));
-        assert!(should_capture_heavy_inc(false, 150_000, false));
-        assert!(!should_capture_heavy_inc(false, 150_001, false));
+        assert!(should_capture_heavy_inc(false, 220_000, false));
+        assert!(should_capture_heavy_inc(false, 350_000, false));
+        assert!(!should_capture_heavy_inc(false, 350_001, false));
         assert!(!should_capture_heavy_inc(false, 60_000, true));
+    }
+
+    #[test]
+    fn high_mem_world_threshold_defers_rustc_and_guards_giant_or_high_rss() {
+        assert!(!is_high_mem_world(60_000, false));
+        assert!(!is_high_mem_world(210_000, false));
+        assert!(!is_high_mem_world(350_000, false));
+        assert!(is_high_mem_world(350_001, false));
+        assert!(is_high_mem_world(60_000, true));
+        // Background Utility-QoS reclaim activates only on large one-shot CLI compiles (`>= 16k` body defs).
+        assert!(!should_bg_reclaim_prep(false, false, false, false, 4_000));
+        assert!(should_bg_reclaim_prep(false, false, false, false, 16_384));
+        assert!(should_bg_reclaim_prep(false, false, false, false, 210_000));
+        assert!(!should_bg_reclaim_prep(true, false, false, false, 210_000));
+        assert!(!should_bg_reclaim_prep(false, true, false, false, 210_000));
+        assert!(!should_bg_reclaim_prep(false, false, true, false, 210_000));
+        assert!(!should_bg_reclaim_prep(false, false, false, true, 210_000));
     }
 
     #[test]

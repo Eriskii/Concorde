@@ -121,16 +121,17 @@ pub fn build_beside_then(
     publish: &(dyn Fn(Tcx, EnvTable) + Sync),
 ) {
     let t0 = Instant::now();
-    let keys = keys_of(w, base, defs);
+    let keys = keys_of(w, base, defs, threads);
     let keys_ms = t0.elapsed().as_secs_f64() * 1e3;
     let t1 = Instant::now();
     let (reps, n) = (&keys.reps[..], keys.reps.len());
     let (n0, p0) = (base.n_ents(), base.pool_len());
-    // Envs claimed in blocks: sizes vary from 1 to ~650 clauses, and a worker the scheduler put aside holds up no more
-    // than its block. Clamp worker count to the number of blocks so small crates (`build.rs`, `<= 8` envs) never spawn
-    // idle threads.
-    const BLOCK: usize = 8;
-    let threads = threads.clamp(1, n.div_ceil(BLOCK).max(1));
+    // Envs claimed in LPT order (heaviest defs first, single-env steps for the head, blocks of 4 for the tail) so
+    // huge `rustc_middle` traits/impls never land on a single straggler worker at the end. Original `reps` indices
+    // are stored in `idx` -> `owner[i]`, keeping `import_clause`, `dst` type IDs, and `EnvTable` 100% bit-exact.
+    const HEAD_SINGLE: usize = 256;
+    const TAIL_BLOCK: usize = 4;
+    let threads = threads.clamp(1, n.div_ceil(TAIL_BLOCK).max(1));
     if n == 0 {
         let mut dst = base.clone();
         dst.freeze();
@@ -160,21 +161,34 @@ pub fn build_beside_then(
         if let Some(c) = class {
             c.unwrap_or(concorde_cpu::Qos::Default).set_current();
         }
-        let fresh = fresh_clauses(&raw_envs, n0 as u32, p0 as u32);
         let (tcx, rest) = s.split_tcx();
         drop(rest);
+        let fresh = fresh_clauses(&raw_envs, n0 as u32, p0 as u32, tcx.n_ents(), tcx.pool_len());
         let mut dst = base.clone();
-        let mut im = Import::new(&tcx, n0, p0);
-        for (env, fr) in raw_envs.iter().zip(&fresh) {
-            for &c in fr {
-                import_clause(&mut im, &mut dst, env[c as usize]);
+        if fresh.idx.is_empty() {
+            // Every clause already uses base type/list IDs (< n0 / < p0): skip Import + rewrite completely.
+            drop(tcx);
+            dst.freeze();
+        } else {
+            let mut im = Import::new(&tcx, n0, p0);
+            for (j, env) in raw_envs.iter().enumerate() {
+                for &c in fresh.of(j) {
+                    import_clause(&mut im, &mut dst, env[c as usize]);
+                }
+            }
+            dst.freeze();
+            let memo = im.into_memo();
+            // Free the worker interner before rewriting `raw_envs` (peak RSS).
+            drop(tcx);
+            if !memo.is_empty() {
+                for e in &mut raw_envs {
+                    for c in e.iter_mut() {
+                        *c = imported_clause(&memo, *c);
+                    }
+                }
             }
         }
-        dst.freeze();
-        let memo = im.into_memo();
-        let envs: Vec<Vec<Clause>> =
-            raw_envs.iter().map(|e| e.iter().map(|&c| imported_clause(&memo, c)).collect()).collect();
-        drop(tcx);
+        let envs = raw_envs;
         let stats = EnvStats {
             defs: defs.len(),
             contributors: keys.contributors,
@@ -190,11 +204,34 @@ pub fn build_beside_then(
         publish(dst, EnvTable { envs, env_of: keys.env_of, tag, stats });
         return;
     }
+    // LPT schedule by predicate count along `generics_parent` (fast O(1) heuristic: own preds + trait bonus + parent
+    // preds) so the heaviest clause elaborations start immediately on turn 0 instead of straggling at the tail.
+    let order: Option<Vec<u32>> = if n > threads * TAIL_BLOCK {
+        let mut ord: Vec<u32> = (0..n as u32).collect();
+        let mut weights: Vec<u32> = Vec::with_capacity(n);
+        for &d in reps {
+            let mut wt = if (d as usize) < w.pred_count.len() { w.pred_count[d as usize] } else { 0 };
+            if w.kind(d) == dk::TRAIT {
+                wt = wt.saturating_add(8);
+            }
+            let p = w.generics_parent(d);
+            if p != NONE && (p as usize) < w.pred_count.len() {
+                wt = wt.saturating_add(w.pred_count[p as usize]);
+            }
+            weights.push(wt);
+        }
+        ord.sort_unstable_by(|&a, &b| weights[b as usize].cmp(&weights[a as usize]).then_with(|| a.cmp(&b)));
+        Some(ord)
+    } else {
+        None
+    };
+    let order = order.as_deref();
     let next = AtomicUsize::new(0);
     let left = AtomicUsize::new(threads);
     let slots: Vec<Mutex<Option<Part>>> = (0..threads).map(|_| Mutex::new(None)).collect();
     let copy: OnceLock<Mutex<Option<Tcx>>> = OnceLock::new();
-    // The import's result: the parts, the workers' memos, each env's (part, index in it), the destination.
+    // The import's result: each worker's `(envs, optional memo)`, each env's `(part, index in it)`, and `dst`.
+    // Worker `Tcx` clones, `FreshClauses`, and `idx` are freed immediately after serial import, before `rewrite`.
     let imported: OnceLock<Imported> = OnceLock::new();
     let gate = (Mutex::new(false), Condvar::new());
     let (jobs, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -218,19 +255,29 @@ pub fn build_beside_then(
                 break;
             }
             let _s = concorde_cpu::trace::span("param envs: rewrite");
-            let (p, im) = (imp.parts[t].lock().unwrap().take().expect("an env part"), &imp.memos[t]);
-            let r: Vec<Vec<Clause>> =
-                p.envs.iter().map(|e| e.iter().map(|&c| imported_clause(im, c)).collect()).collect();
-            // (The worker's interner, freed before the table is published, as its solver's caches.)
-            drop(p);
-            *mine[t].lock().unwrap() = Some(r);
+            let (mut envs, memo) = imp.work[t].lock().unwrap().take().expect("an env part");
+            if let Some(im) = memo {
+                if !im.is_empty() {
+                    for e in &mut envs {
+                        for c in e.iter_mut() {
+                            *c = imported_clause(&im, *c);
+                        }
+                    }
+                }
+                // Free this worker's import memo (`tys` + `args` + `lists`) before `publish`.
+                drop(im);
+            }
+            *mine[t].lock().unwrap() = Some(envs);
             if done.fetch_add(1, Ordering::AcqRel) + 1 < threads {
                 continue;
             }
-            // The last part: the table, in env order.
+            // The last part: assemble the table in env order and free temporary ownership arrays before `publish`.
             let mut parts: Vec<Vec<Vec<Clause>>> = mine.iter().map(|m| m.lock().unwrap().take().unwrap()).collect();
+            let owner = imp.owner.lock().unwrap().take().expect("the import's owner map");
             let envs: Vec<Vec<Clause>> =
-                imp.owner.iter().map(|&(t, j)| std::mem::take(&mut parts[t as usize][j as usize])).collect();
+                owner.iter().map(|&(t, j)| std::mem::take(&mut parts[t as usize][j as usize])).collect();
+            drop(owner);
+            drop(parts);
             let dst = imp.dst.lock().unwrap().take().expect("the import's destination");
             let stats = EnvStats {
                 defs: defs.len(),
@@ -255,6 +302,7 @@ pub fn build_beside_then(
                 let _ = copy.set(Mutex::new(Some(base.clone())));
             });
         }
+        let est_per_worker = n.div_ceil(threads);
         for t in 0..threads {
             let (next, left, slots, copy, imported, gate, rewrite) =
                 (&next, &left, &slots, &copy, &imported, &gate, &rewrite);
@@ -263,30 +311,40 @@ pub fn build_beside_then(
                 let span = concorde_cpu::trace::span("param envs: worker");
                 let mut class = low().then(|| concorde_cpu::Qos::Utility.set_current());
                 let mut s = Solver::new(w, base.clone());
-                let (mut envs, mut idx) = (vec![], vec![]);
+                let (mut envs, mut idx) = (Vec::with_capacity(est_per_worker), Vec::with_capacity(est_per_worker));
                 loop {
-                    if let Some(c) = class.filter(|_| !low()) {
-                        // (The class it had.)
-                        c.unwrap_or(concorde_cpu::Qos::Default).set_current();
-                        class = None;
+                    let cur = next.load(Ordering::Relaxed);
+                    if cur >= n {
+                        break;
                     }
-                    let b = next.fetch_add(BLOCK, Ordering::Relaxed);
+                    let step = if cur < HEAD_SINGLE { 1 } else { TAIL_BLOCK };
+                    let b = next.fetch_add(step, Ordering::Relaxed);
                     if b >= n {
                         break;
                     }
-                    for (i, &d) in reps.iter().enumerate().take((b + BLOCK).min(n)).skip(b) {
-                        envs.push(s.env_clauses(d));
-                        idx.push(i as u32);
+                    let hi = (b + step).min(n);
+                    for pos in b..hi {
+                        let orig_i = order.map_or(pos as u32, |o| o[pos]);
+                        if let Some(c) = class.filter(|_| !low()) {
+                            // Promote off E-cores immediately when type checking starts instead of finishing a block.
+                            c.unwrap_or(concorde_cpu::Qos::Default).set_current();
+                            class = None;
+                        }
+                        envs.push(s.env_clauses(reps[orig_i as usize]));
+                        idx.push(orig_i);
                     }
                 }
                 if let Some(c) = class {
                     c.unwrap_or(concorde_cpu::Qos::Default).set_current();
                 }
-                let fresh = fresh_clauses(&envs, n0 as u32, p0 as u32);
                 // (The solver's caches are freed now, before the table is published: the check's workers then copy its
                 // interner into memory the allocator has at hand. Freed after, each copy took 0.8 ms instead of 0.2.)
                 let (tcx, rest) = s.split_tcx();
                 drop(rest);
+                let fresh = fresh_clauses(&envs, n0 as u32, p0 as u32, tcx.n_ents(), tcx.pool_len());
+                // Drop `tcx` immediately on workers that interned zero fresh types/lists instead of holding it
+                // across the barrier until all other workers finish and serial import completes.
+                let tcx = (!fresh.idx.is_empty()).then_some(tcx);
                 *slots[t].lock().unwrap() = Some(Part { tcx, envs, fresh, idx });
                 drop(span);
                 if left.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -305,21 +363,38 @@ pub fn build_beside_then(
                     } else {
                         copy.wait().lock().unwrap().take().expect("the interner copy")
                     };
-                    let mut ims: Vec<Import> = parts.iter().map(|p| Import::new(&p.tcx, n0, p0)).collect();
+                    // Skip allocating `Import` flat maps for workers whose clauses reference zero fresh types/lists.
+                    let mut ims: Vec<Option<Import>> =
+                        parts.iter().map(|p| p.tcx.as_ref().map(|t| Import::new(t, n0, p0))).collect();
                     for &(t, j) in &owner {
                         let p = &parts[t as usize];
+                        let fresh_c = p.fresh.of(j as usize);
+                        if fresh_c.is_empty() {
+                            continue;
+                        }
+                        let im = ims[t as usize].as_mut().expect("worker with fresh clauses has Import");
                         let env = &p.envs[j as usize];
-                        for &c in &p.fresh[j as usize] {
-                            import_clause(&mut ims[t as usize], &mut dst, env[c as usize]);
+                        for &c in fresh_c {
+                            import_clause(im, &mut dst, env[c as usize]);
                         }
                     }
                     // Freeze `dst` in-place (moves `own` maps without deep-cloning them, and isolates a fresh
                     // `SharedGoalCache` whenever `base_ents`/`base_pool` grew so pre-switchover workers on `base`
                     // never see post-env type IDs while all post-switchover workers share one `SharedGoalCache`).
                     dst.freeze();
-                    let memos = ims.into_iter().map(Import::into_memo).collect();
-                    let parts = parts.into_iter().map(|p| Mutex::new(Some(p))).collect();
-                    let _ = imported.set(Imported { parts, memos, owner, dst: Mutex::new(Some(dst)) });
+                    let memos: Vec<Option<Memo>> = ims.into_iter().map(|im| im.map(Import::into_memo)).collect();
+                    // Immediately free all worker `Tcx` clones, `FreshClauses`, and `idx` vectors before `rewrite`
+                    // and `publish` so peak RSS drops before type-check workers clone `dst`.
+                    let work: Vec<Mutex<Option<(Vec<Vec<Clause>>, Option<Memo>)>>> = parts
+                        .into_iter()
+                        .zip(memos)
+                        .map(|(p, memo)| Mutex::new(Some((p.envs, memo))))
+                        .collect();
+                    let _ = imported.set(Imported {
+                        work,
+                        owner: Mutex::new(Some(owner)),
+                        dst: Mutex::new(Some(dst)),
+                    });
                     drop(span);
                     *gate.0.lock().unwrap() = true;
                     gate.1.notify_all();
@@ -346,11 +421,11 @@ struct Keys {
     contributors: usize,
 }
 
-fn keys_of(w: &World, base: &Tcx, defs: &[u32]) -> Keys {
+fn keys_of(w: &World, base: &Tcx, defs: &[u32], threads: usize) -> Keys {
     if defs.len().saturating_mul(CHAIN * 4) < w.defs.len() {
         return keys_of_sparse(w, base, defs);
     }
-    keys_of_dense(w, base, defs)
+    keys_of_dense(w, base, defs, threads)
 }
 
 /// Sparse `keys_of`: walks only the `<= CHAIN`-deep `generics_parent` chains of `defs`, avoiding a full ~220k-def
@@ -413,14 +488,57 @@ fn keys_hashed_sparse(w: &World, base: &Tcx, contrib: &mut FxMap<u32, bool>, def
     Keys { env_of, reps, contributors }
 }
 
-fn keys_of_dense(w: &World, base: &Tcx, defs: &[u32]) -> Keys {
+fn keys_of_dense(w: &World, base: &Tcx, defs: &[u32], threads: usize) -> Keys {
     let span = concorde_cpu::trace::span("param envs: contributors");
-    let contrib: Vec<bool> = (0..w.defs.len() as u32).map(|d| contributes(w, base, d)).collect();
+    let n_defs = w.defs.len();
+    let pieces = if n_defs >= 32_768 && threads > 1 { threads.clamp(1, 4) } else { 1 };
+    let (contrib, contributors) = if pieces == 1 {
+        let mut c = Vec::with_capacity(n_defs);
+        let mut count = 0usize;
+        for d in 0..n_defs as u32 {
+            let v = contributes(w, base, d);
+            count += usize::from(v);
+            c.push(v);
+        }
+        (c, count)
+    } else {
+        let mut c = vec![false; n_defs];
+        let per = n_defs.div_ceil(pieces);
+        let count: usize = std::thread::scope(|sc| {
+            let mut it = c.chunks_mut(per).enumerate();
+            let first = it.next().unwrap();
+            let hs: Vec<_> = it
+                .map(|(p, chunk)| {
+                    sc.spawn(move || {
+                        let base_d = (p * per) as u32;
+                        let mut cnt = 0usize;
+                        for (i, slot) in chunk.iter_mut().enumerate() {
+                            let v = contributes(w, base, base_d + i as u32);
+                            *slot = v;
+                            cnt += usize::from(v);
+                        }
+                        cnt
+                    })
+                })
+                .collect();
+            let base_d = (first.0 * per) as u32;
+            let mut total = 0usize;
+            for (i, slot) in first.1.iter_mut().enumerate() {
+                let v = contributes(w, base, base_d + i as u32);
+                *slot = v;
+                total += usize::from(v);
+            }
+            for h in hs {
+                total += h.join().expect("keys_of_dense contributors thread");
+            }
+            total
+        });
+        (c, count)
+    };
     drop(span);
     let _span = concorde_cpu::trace::span("param envs: keys");
-    let contributors = contrib.iter().filter(|&&c| c).count();
-    let mut reps: Vec<u32> = vec![];
-    let mut env_of = FxMap::with_capacity_and_hasher(defs.len(), Default::default());
+    let mut reps: Vec<u32> = Vec::with_capacity(contributors.min(defs.len()) + 1);
+    let mut env_of = FxMap::with_capacity_and_hasher(defs.len() + (defs.len() >> 2), Default::default());
     // When a def's whole chain is within `CHAIN`, its contributor list is its innermost contributor's (whose chain is
     // the rest of it), or empty: an env is named by that contributor (by `contrib.len()` for none) without hashing the
     // lists. A contributor on a chain `CHAIN` cuts short (none in std) makes every list hashed.
@@ -461,9 +579,10 @@ fn keys_of_dense(w: &World, base: &Tcx, defs: &[u32]) -> Keys {
 
 /// `keys_of` by the contributor lists themselves.
 fn keys_hashed(w: &World, contrib: &[bool], defs: &[u32], contributors: usize) -> Keys {
-    let mut index: FxMap<([u32; CHAIN], usize), u32> = FxMap::default();
-    let mut reps: Vec<u32> = vec![];
-    let mut env_of = FxMap::default();
+    let mut index: FxMap<([u32; CHAIN], usize), u32> =
+        FxMap::with_capacity_and_hasher(contributors.min(defs.len()) + 1, Default::default());
+    let mut reps: Vec<u32> = Vec::with_capacity(contributors.min(defs.len()) + 1);
+    let mut env_of = FxMap::with_capacity_and_hasher(defs.len() + (defs.len() >> 2), Default::default());
     for &d in defs {
         let k = key(w, contrib, d);
         let e = *index.entry(k).or_insert_with(|| {
@@ -475,21 +594,34 @@ fn keys_hashed(w: &World, contrib: &[bool], defs: &[u32], contributors: usize) -
     Keys { env_of, reps, contributors }
 }
 
-/// What the last env worker's import made: every worker's part and import memo, each env's (part, index in the part)
-/// in env order, and the destination interner (taken by whoever assembles the table).
+/// What the last env worker's import made: every worker's `(envs, optional memo)` (with worker `Tcx`/`FreshClauses`/
+/// `idx` already freed), each env's `(part, index in the part)` in env order, and the destination interner.
 struct Imported {
-    /// (Each taken by whoever rewrites it.)
-    parts: Vec<Mutex<Option<Part>>>,
-    memos: Vec<Memo>,
-    owner: Vec<(u32, u32)>,
+    /// (Each taken by whoever rewrites it; `None` memo skips rewriting completely when a worker had 0 fresh clauses.)
+    work: Vec<Mutex<Option<(Vec<Vec<Clause>>, Option<Memo>)>>>,
+    owner: Mutex<Option<Vec<(u32, u32)>>>,
     dst: Mutex<Option<Tcx>>,
 }
 
-/// One env worker's interner, envs (in its order) and, per env, the clauses `fresh_clauses` marked.
+/// Compact CSR storage for `fresh_clauses`: 2 flat vectors instead of tens of thousands of tiny per-env `Vec<u32>`s.
+struct FreshClauses {
+    off: Vec<u32>,
+    idx: Vec<u32>,
+}
+
+impl FreshClauses {
+    #[inline]
+    fn of(&self, env_idx: usize) -> &[u32] {
+        &self.idx[self.off[env_idx] as usize..self.off[env_idx + 1] as usize]
+    }
+}
+
+/// One env worker's optional interner (`None` when the worker produced zero fresh clauses), envs (in its order) and,
+/// per env, the clauses `fresh_clauses` marked.
 struct Part {
-    tcx: Tcx,
+    tcx: Option<Tcx>,
     envs: Vec<Vec<Clause>>,
-    fresh: Vec<Vec<u32>>,
+    fresh: FreshClauses,
     /// Each env's index among all.
     idx: Vec<u32>,
 }
@@ -497,36 +629,54 @@ struct Part {
 /// Per env (in order), the clauses with a top-level type or list (one the importer memoizes: argument lists, a
 /// projection's term) newer than the base (`n0` types, `p0` pool words) and not met in an earlier clause. Importing
 /// only these, in order, makes the same interner calls as importing every clause: a clause whose top-level items were
-/// all met before is all memo hits.
-fn fresh_clauses(envs: &[Vec<Clause>], n0: u32, p0: u32) -> Vec<Vec<u32>> {
-    let mut seen: FxMap<u64, ()> = FxMap::default();
-    let mut new = |key: Option<u64>| key.is_some_and(|k| seen.insert(k, ()).is_none());
-    let args = |l: u32| (l != 0 && l != UNSET && l >= p0).then_some(1u64 << 32 | l as u64);
-    let arg = |e: u32| {
+/// all met before is all memo hits. Uses compact L1-resident bitsets and flat CSR storage.
+fn fresh_clauses(envs: &[Vec<Clause>], n0: u32, p0: u32, n_ents: usize, pool_len: usize) -> FreshClauses {
+    // O(1) fast path when a worker interned zero new types and zero new pool words: every clause ID is already
+    // `< n0` / `< p0`, so skip allocating bitsets and scanning all clauses.
+    if n_ents <= n0 as usize && pool_len <= p0 as usize {
+        return FreshClauses { off: vec![0; envs.len() + 1], idx: Vec::new() };
+    }
+    let mut seen_args = vec![0u64; pool_len.saturating_sub(p0 as usize).div_ceil(64)];
+    let mut seen_ty = vec![0u64; n_ents.saturating_sub(n0 as usize).div_ceil(64)];
+    let mut seen_const = vec![0u64; pool_len.saturating_sub(p0 as usize).div_ceil(64)];
+    #[inline]
+    fn mark(bits: &mut Vec<u64>, idx: usize) -> bool {
+        let w = idx >> 6;
+        if w >= bits.len() {
+            bits.resize(w + 1, 0);
+        }
+        let m = 1u64 << (idx & 63);
+        let fresh = (bits[w] & m) == 0;
+        bits[w] |= m;
+        fresh
+    }
+    let mut new_args = |l: u32| l != 0 && l != UNSET && l >= p0 && mark(&mut seen_args, (l - p0) as usize);
+    let mut new_arg = |e: u32| {
         if e == 0 || e == UNSET {
-            None
+            false
         } else if e & CONST_TAG != 0 {
             let l = e & !CONST_TAG;
-            (l >= p0).then_some(2u64 << 32 | l as u64)
+            l >= p0 && mark(&mut seen_const, (l - p0) as usize)
         } else {
-            (e >= n0).then_some(e as u64)
+            e >= n0 && mark(&mut seen_ty, (e - n0) as usize)
         }
     };
-    envs.iter()
-        .map(|e| {
-            let mut out = vec![];
-            for (i, c) in e.iter().enumerate() {
-                let fresh = match *c {
-                    Clause::Trait { args: a, .. } => new(args(a)),
-                    Clause::Proj { args: a, term, .. } => new(args(a)) | new(arg(term)),
-                };
-                if fresh {
-                    out.push(i as u32);
-                }
+    let mut off = Vec::with_capacity(envs.len() + 1);
+    let mut idx = Vec::with_capacity(envs.len() * 2);
+    off.push(0);
+    for e in envs {
+        for (i, c) in e.iter().enumerate() {
+            let fresh = match *c {
+                Clause::Trait { args: a, .. } => new_args(a),
+                Clause::Proj { args: a, term, .. } => new_args(a) | new_arg(term),
+            };
+            if fresh {
+                idx.push(i as u32);
             }
-            out
-        })
-        .collect()
+        }
+        off.push(idx.len() as u32);
+    }
+    FreshClauses { off, idx }
 }
 
 /// A clause rewritten by memo lookups alone (every top-level item was imported before: `fresh_clauses`).
@@ -754,7 +904,7 @@ mod tests {
         ];
         let queried = [3u32, 4, 5, 6];
         let ks = super::keys_of_sparse(&w, &base, &queried);
-        let kd = super::keys_of_dense(&w, &base, &queried);
+        let kd = super::keys_of_dense(&w, &base, &queried, 4);
         assert_eq!(ks.reps, kd.reps);
         assert_eq!(ks.env_of, kd.env_of);
 
@@ -768,5 +918,99 @@ mod tests {
         assert_eq!(tab1.env_of[&3], tab1.env_of[&6]);
         assert_ne!(tab1.env_of[&3], tab1.env_of[&4]);
         assert_ne!(tab1.env_of[&4], tab1.env_of[&5]);
+    }
+
+    #[test]
+    fn wave116_import_flat_args_and_fresh_clauses_bitset() {
+        use super::{Import, fresh_clauses};
+        use concorde_ty::consts::{CONST_TAG, ck};
+        use concorde_ty::solve_cpu::goal::Clause;
+
+        let mut base = base_tcx();
+        base.freeze();
+        let (n0, p0) = (base.n_ents(), base.pool_len());
+
+        let mut worker = base.clone();
+        let t_new = worker.mk(tk::REF, ty::UINT0, 0);
+        let l_args = worker.intern_list(&[t_new]);
+        let c_list = worker.intern_list(&[ck::VALUE, t_new, 7, 0]);
+        let c_arg = CONST_TAG | c_list;
+
+        let envs = vec![
+            vec![
+                Clause::Trait { trait_def: 1, args: l_args },
+                Clause::Trait { trait_def: 2, args: l_args }, // duplicate args -> not fresh
+                Clause::Proj { item: 3, args: l_args, term: t_new }, // fresh ty term
+                Clause::Proj { item: 4, args: l_args, term: t_new }, // duplicate -> not fresh
+                Clause::Proj { item: 5, args: l_args, term: c_arg }, // fresh const term
+                Clause::Proj { item: 6, args: l_args, term: c_arg }, // duplicate -> not fresh
+            ],
+        ];
+        let fr = fresh_clauses(&envs, n0 as u32, p0 as u32, worker.n_ents(), worker.pool_len());
+        assert_eq!(fr.of(0), &[0, 2, 4]);
+
+        let mut dst = base.clone();
+        let mut im = Import::new(&worker, n0, p0);
+        let mapped_args = im.args(&mut dst, l_args, 0);
+        let mapped_ty = im.arg(&mut dst, t_new, 0);
+        let mapped_const = im.arg(&mut dst, c_arg, 0);
+        let memo = im.into_memo();
+        assert_eq!(memo.imported_args(l_args), Some(mapped_args));
+        assert_eq!(memo.imported_arg(t_new), Some(mapped_ty));
+        assert_eq!(memo.imported_arg(c_arg), Some(mapped_const));
+        assert_eq!(memo.imported_args(0), Some(0));
+    }
+
+    #[test]
+    fn wave125_env_zero_fresh_worker_and_early_drop_match_direct() {
+        use super::fresh_clauses;
+        use concorde_ty::solve_cpu::goal::Clause;
+
+        let mut base = base_tcx();
+        let u8_ty = ty::UINT0;
+        let args_u8 = base.intern_list(&[u8_ty]);
+        let self_param = base.mk(tk::PARAM, 0, 0);
+        let args_self = base.intern_list(&[self_param]);
+        base.freeze();
+        let (n0, p0) = (base.n_ents(), base.pool_len());
+
+        // 1. O(1) fast path in `fresh_clauses` when worker added 0 types and 0 pool words.
+        let base_only_envs = vec![vec![Clause::Trait { trait_def: 1, args: args_u8 }], vec![]];
+        let fr0 = fresh_clauses(&base_only_envs, n0 as u32, p0 as u32, n0, p0);
+        assert!(fr0.idx.is_empty());
+        assert_eq!(fr0.of(0), &[]);
+        assert_eq!(fr0.of(1), &[]);
+
+        // 2. Build 24 distinct envs across 4 threads (> TAIL_BLOCK * 4 = 16 so LPT + multi-thread early-drop
+        //    AND zero-fresh-type worker skip both run) and verify bit-exact parity with threads=1 inline build.
+        let n_defs = 40usize;
+        let mut w = empty_world(n_defs);
+        w.defs = vec![def(dk::MOD, NONE, 0); n_defs];
+        w.defs[1] = def(dk::TRAIT, 0, 1);
+        w.defs[2] = def(dk::TRAIT, 0, 2);
+        w.gen_total[1] = 1;
+        w.gen_total[2] = 1;
+        w.pred_first[2] = 0;
+        w.pred_count[2] = 1;
+        w.preds.push(Pred { kind: pk::TRAIT, tags: pk::TAG_SUPER, neg: false, a: args_self, b: 1 });
+        let mut queried = Vec::new();
+        for d in 3..27u32 {
+            w.defs[d as usize] = def(dk::FN, 0, d);
+            w.gen_total[d as usize] = 1;
+            w.pred_first[d as usize] = w.preds.len() as u32;
+            w.pred_count[d as usize] = 1;
+            // Alternate simple base-only trait predicates (0 fresh types) and super-trait predicates.
+            let target = if d % 2 == 0 { 1 } else { 2 };
+            w.preds.push(Pred { kind: pk::TRAIT, tags: pk::TAG_PRED, neg: false, a: args_u8, b: target });
+            queried.push(d);
+        }
+
+        let (t1, tab1) = build_beside(&w, &base, &queried, 1);
+        let (t4, tab4) = build_beside(&w, &base, &queried, 4);
+        assert_eq!((t1.n_ents(), t1.pool_len()), (t4.n_ents(), t4.pool_len()));
+        assert_eq!(tab1.envs, tab4.envs);
+        assert_eq!(tab1.env_of, tab4.env_of);
+        assert_eq!(tab1.tag, tab4.tag);
+        assert_eq!(tab4.stats.envs, queried.len());
     }
 }

@@ -3,7 +3,7 @@
 use super::{CONST_ITEM, is_expr, is_type};
 use super::super::synth::PathRes;
 use concorde_resolve::Resolved;
-use concorde_resolve::consts::{ABSENT, NS_VALUE, dk, imp, res, slot};
+use concorde_resolve::consts::{ABSENT, NS_VALUE, dk, res, slot};
 use concorde_syntax::ast as k;
 use concorde_ty::consts::{CONST_TAG, ck, tk};
 use concorde_ty::dump::Dump;
@@ -283,22 +283,20 @@ fn find_const_sym_in_mod(r: &Resolved, w: &World, module: u32, name: u32) -> Opt
     if let Some(it) = find_const_in_mod(r, w, module, name) {
         return Some(it);
     }
-    let n_imp = r.n(slot::IMPORTS);
     let n_globs = r.n(slot::GLOBS);
-    let (imp0, gp_of_imp, gtarget) = (r.imp0.as_slice(), r.gp_of_imp.as_slice(), r.gtarget.as_slice());
+    let (gseg, gtarget) = (r.gseg.as_slice(), r.gtarget.as_slice());
     let mut queue = [0u32; 16];
     queue[0] = module;
     let (mut head, mut qlen) = (0usize, 1usize);
     while head < qlen {
-        let cur = queue[head];
+        let cur = queue[head] as usize;
         head += 1;
-        for k in 0..n_imp {
-            let a = imp0[k];
-            if a[0] & imp::GLOB == 0 || a[0] & imp::PRELUDE != 0 || a[1] != cur {
-                continue;
-            }
-            let gp = gp_of_imp[k] as usize;
-            let res0 = if gp < n_globs { gtarget[gp] } else { 0 };
+        let Some(&[lo, hi]) = gseg.get(cur) else {
+            continue;
+        };
+        let hi = (hi as usize).min(n_globs);
+        for gp in (lo as usize)..hi {
+            let res0 = gtarget[gp];
             if res0 == 0 || res0 == ABSENT {
                 continue;
             }

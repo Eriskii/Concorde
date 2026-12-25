@@ -126,3 +126,410 @@ fn invisible_groups_are_marked() {
     assert_eq!(parens.iter().filter(|p| p.0).count(), 2, "{parens:?}");
     assert_eq!(parens.iter().filter(|p| !p.0).count(), 1, "{parens:?}");
 }
+
+#[test]
+fn body_token_space_macro_chaining_collapses_rounds_and_preserves_semis() {
+    let code = r#"
+macro_rules! push_one {
+    ($v:ident, $x:expr) => { $v += $x; };
+}
+macro_rules! quote_step {
+    ($v:ident) => {};
+    ($v:ident, $head:expr $(, $tail:expr)*) => {
+        push_one!($v, $head);
+        quote_step!($v $(, $tail)*);
+    };
+}
+macro_rules! chain_expr_3 { ($x:expr) => { $x + 10 }; }
+macro_rules! chain_expr_2 { ($x:expr) => { chain_expr_3!($x) }; }
+macro_rules! chain_expr_1 { ($x:expr) => { chain_expr_2!($x) }; }
+macro_rules! void_semi { ($v:ident) => { $v = 1 }; }
+macro_rules! wrap_void { ($v:ident) => { void_semi!($v); }; }
+fn f() -> u32 {
+    let mut acc = 0u32;
+    quote_step!(acc, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+    wrap_void!(acc);
+    chain_expr_1!(acc)
+}
+"#;
+    let (mut ex, mut syn) = setup(code);
+    ex.start();
+    ex.run(&mut syn, 8).unwrap();
+    let fnode = ex.arena.children(0).find(|&c| ex.arena.kind(c) == k::FN).unwrap() as u32;
+    let leaves = ex.body_leaves(fnode);
+    assert_eq!(leaves.len(), 1);
+    let st = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "{:?}", ex.syntax_errors);
+    // All 12 recursive `quote_step!` + `push_one!` calls, `wrap_void!` -> `void_semi!`, and 3-deep `chain_expr_1!`
+    // collapse into a SINGLE body expansion round!
+    assert_eq!(st.rounds, 1, "expected 1 round via token-space chaining, got {st:?}");
+    // Every `push_one!` emitted `acc += N;` (`E_ASSIGN_OP` inside `STMT_SEMI`), and `wrap_void!` preserved its `;`.
+    let assign_ops = (0..ex.arena.len()).filter(|&i| ex.arena.kind(i) == k::E_ASSIGN_OP).count();
+    assert_eq!(assign_ops, 12, "expected 12 `acc += N` ops from quote_step!");
+    let assigns = (0..ex.arena.len()).filter(|&i| ex.arena.kind(i) == k::E_ASSIGN).count();
+    assert_eq!(assigns, 1, "expected 1 `acc = 1` from wrap_void!");
+    let bins = (0..ex.arena.len()).filter(|&i| ex.arena.kind(i) == k::E_BINARY).count();
+    assert_eq!(bins, 1, "expected 1 `acc + 10` from chain_expr_1!");
+}
+
+#[test]
+fn wave100_location_and_cfg_builtins_direct_lits_exact_across_4kib() {
+    let mut code = String::from(
+        "#[rustc_builtin_macro] macro_rules! file { () => {}; }\n\
+         #[rustc_builtin_macro] macro_rules! line { () => {}; }\n\
+         #[rustc_builtin_macro] macro_rules! column { () => {}; }\n\
+         #[rustc_builtin_macro] macro_rules! module_path { () => {}; }\n\
+         #[rustc_builtin_macro] macro_rules! cfg { ($($t:tt)*) => {}; }\n\
+         #[rustc_builtin_macro] macro_rules! concat { ($($t:tt)*) => {}; }\n\
+         mod inner {\n",
+    );
+    // Push > 5 KiB of lines so `line_blocks` (2 KiB stride) exercises multiple block boundaries.
+    for i in 0..90 {
+        code.push_str(&format!("    // padding line {i:03}: 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n"));
+    }
+    let line_num = code.bytes().filter(|&b| b == b'\n').count() + 1;
+    code.push_str(
+        "    fn probe() {\n\
+             let f1 = file!();\n\
+             let f2 = file!();\n\
+             let l1 = line!();\n\
+             let c1 = column!();\n\
+             let m1 = module_path!();\n\
+             let m2 = module_path!();\n\
+             let g1 = cfg!(feature = \"on\");\n\
+             let g2 = cfg!(feature = \"off\");\n\
+             let k1 = concat!(file!(), \":\", line!(), \":\", module_path!());\n\
+         }\n\
+         }\n",
+    );
+    let (mut ex, mut syn) = setup(&code);
+    ex.files.push(concorde_expand::driver::FileMeta { path: std::path::PathBuf::from("/proj/src/lib.rs"), start: 0 });
+    ex.user_root = Some((std::path::PathBuf::from("/proj/src/lib.rs"), "src/lib.rs".into()));
+    ex.crates[0].cfg.set.insert("feature=on".into());
+    ex.start();
+    ex.run(&mut syn, 8).unwrap();
+    let fnode = (0..ex.arena.len()).find(|&i| ex.arena.kind(i) == k::FN).unwrap() as u32;
+    let leaves = ex.body_leaves(fnode);
+    assert_eq!(leaves.len(), 1);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "{:?}", ex.syntax_errors);
+
+    let lit_text_of = |ex: &Expander, var_name: &str| -> String {
+        let root = ex.body_root[&leaves[0]] as usize;
+        for i in root..ex.arena.end(root) {
+            if ex.arena.kind(i) == k::STMT_LET {
+                let has_var = (i..ex.arena.end(i))
+                    .any(|j| ex.arena.payload[j] != concorde_expand::arena::NONE && ex.sym_text(ex.arena.payload[j]) == var_name);
+                if has_var {
+                    let mac = (i..ex.arena.end(i)).find(|&j| ex.arena.kind(j) == k::E_MACRO).unwrap();
+                    let exp = ex.exp_of[&(mac as u32)] as usize;
+                    let r = ex.expansions[exp].root as usize;
+                    assert_eq!(ex.arena.kind(r), k::E_LIT, "expected E_LIT for {var_name}");
+                    let tok = ex.arena.payload[r] as usize;
+                    if ex.toks.kind[tok] == concorde_expand::tok::kind::IDENT {
+                        return ex.sym_text(ex.toks.aux[tok]);
+                    }
+                    return String::from_utf8_lossy(ex.src.text(ex.toks.lo[tok], ex.toks.hi[tok])).into_owned();
+                }
+            }
+        }
+        panic!("missing let {var_name}");
+    };
+    assert_eq!(lit_text_of(&ex, "f1"), "\"src/lib.rs\"");
+    assert_eq!(lit_text_of(&ex, "f2"), "\"src/lib.rs\"");
+    assert_eq!(lit_text_of(&ex, "l1"), (line_num + 3).to_string());
+    assert_eq!(lit_text_of(&ex, "c1"), "10");
+    assert_eq!(lit_text_of(&ex, "m1"), "\"t::inner\"");
+    assert_eq!(lit_text_of(&ex, "m2"), "\"t::inner\"");
+    assert_eq!(lit_text_of(&ex, "g1"), "true");
+    assert_eq!(lit_text_of(&ex, "g2"), "false");
+    assert_eq!(lit_text_of(&ex, "k1"), format!("\"src/lib.rs:{}:t::inner\"", line_num + 9));
+}
+
+#[test]
+fn wave100_mixed_stmt_tt_muncher_quote_each_token_collapses_into_one_round() {
+    // Mimics `quote::quote_each_token!`: each recursive step emits a plain `;`-terminated statement followed by a
+    // tail-recursive statement macro call across 310 tokens (previously 310 body expansion rounds).
+    let mut args = String::new();
+    for i in 0..310 {
+        if i > 0 {
+            args.push_str(", ");
+        }
+        args.push_str(&i.to_string());
+    }
+    let code = format!(
+        "macro_rules! quote_each {{\n\
+             ($s:ident) => {{}};\n\
+             ($s:ident, $head:expr) => {{ $s += $head; }};\n\
+             ($s:ident, $head:expr, $($tail:expr),+) => {{\n\
+                 $s += $head;\n\
+                 quote_each!($s, $($tail),+);\n\
+             }};\n\
+         }}\n\
+         fn f() -> u32 {{\n\
+             let mut s = 0u32;\n\
+             quote_each!(s, {args});\n\
+             s\n\
+         }}\n"
+    );
+    let (mut ex, mut syn) = setup(&code);
+    ex.start();
+    ex.run(&mut syn, 8).unwrap();
+    let fnode = ex.arena.children(0).find(|&c| ex.arena.kind(c) == k::FN).unwrap() as u32;
+    let leaves = ex.body_leaves(fnode);
+    assert_eq!(leaves.len(), 1);
+    let st = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "{:?}", ex.syntax_errors);
+    assert_eq!(st.rounds, 1, "expected 310-step mixed stmt TT-muncher to collapse into 1 round, got {st:?}");
+    let assign_ops = (0..ex.arena.len()).filter(|&i| ex.arena.kind(i) == k::E_ASSIGN_OP).count();
+    assert_eq!(assign_ops, 310, "expected all 310 `s += N;` statements");
+}
+
+#[test]
+fn wave101_batched_load_macro_mods_reads_lexes_parses_multiple_and_empty_files() {
+    let dir = std::env::temp_dir().join(format!("concorde-w101-mods-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let root_path = dir.join("lib.rs");
+    std::fs::write(dir.join("a.rs"), "pub fn fa() -> u32 { 1 }\n").unwrap();
+    std::fs::write(dir.join("empty.rs"), "// comment only\n").unwrap();
+    std::fs::write(dir.join("b.rs"), "macro_rules! mk { () => { pub fn fb() -> u32 { 2 } }; }\nmk!();\n").unwrap();
+    std::fs::write(dir.join("sub").join("custom.rs"), "pub fn fd() -> u32 { 3 }\n").unwrap();
+    let code = r#"
+        macro_rules! load_all {
+            () => {
+                mod a;
+                mod empty;
+                mod b;
+                #[path = "sub/custom.rs"]
+                mod d;
+            };
+        }
+        load_all!();
+    "#;
+    std::fs::write(&root_path, code).unwrap();
+    let (mut ex, mut syn) = setup(code);
+    ex.files.push(concorde_expand::driver::FileMeta { path: root_path, start: 0 });
+    ex.mod_resolver = Some(concorde_expand::driver::ModResolver::new(|_, _| None));
+    ex.start();
+    ex.run(&mut syn, 8).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "{:?}", ex.syntax_errors);
+    assert_eq!(ex.mod_root.len(), 4, "all 4 macro-generated mods (incl. empty) must be linked");
+    let fn_names: Vec<String> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN)
+        .map(|i| ex.sym_text(ex.arena.payload[i]))
+        .collect();
+    for want in ["fa", "fb", "fd"] {
+        assert!(fn_names.iter().any(|s| s == want), "missing fn {want} in {fn_names:?}");
+    }
+}
+
+#[test]
+fn wave102_ext_lit_stringify_concat_env_and_parallel_unknown_names() {
+    let mut code = String::from(
+        "#[rustc_builtin_macro] macro_rules! stringify { ($($t:tt)*) => {}; }\n\
+         #[rustc_builtin_macro] macro_rules! concat { ($($t:tt)*) => {}; }\n\
+         #[rustc_builtin_macro] macro_rules! env { ($($t:tt)*) => {}; }\n\
+         macro_rules! piece { () => { \"_dyn\" }; }\n\
+         fn probe(s: &str) {\n\
+             let a = stringify!(foo + 1);\n\
+             let b = concat!(\"hi\", \"_\", 42, true);\n\
+             let c = env!(\"W102_TEST_ENV\");\n\
+             let d = concat!(\"eager\", piece!());\n\
+             match s {\n\
+                 concat!(\"p\", \"at\") => {}\n\
+                 _ => {}\n\
+             }\n\
+         }\n",
+    );
+    // Add 140 `#[cfg_attr(all(), inline)]` + 1 unknown attr so `unknown_names` takes the parallel path (`>= 128`).
+    for i in 0..140 {
+        code.push_str(&format!("#[cfg_attr(all(), inline)]\nfn helper_{i}() {{}}\n"));
+    }
+    code.push_str("#[no_such_attr_w102]\nfn bad_attr_fn() {}\n");
+
+    let (mut ex, mut syn) = setup(&code);
+    ex.crates[0].env.push(("W102_TEST_ENV".into(), "ok\"val".into()));
+    ex.check_names_from(0);
+    ex.start();
+    ex.run(&mut syn, 8).unwrap();
+    let fnode = (0..ex.arena.len())
+        .find(|&i| ex.arena.kind(i) == k::FN && ex.sym_text(ex.arena.payload[i]) == "probe")
+        .unwrap() as u32;
+    let leaves = ex.body_leaves(fnode);
+    assert_eq!(leaves.len(), 1);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "{:?}", ex.syntax_errors);
+
+    let lit_text_of = |ex: &Expander, var_name: &str| -> String {
+        let root = ex.body_root[&leaves[0]] as usize;
+        for i in root..ex.arena.end(root) {
+            if ex.arena.kind(i) == k::STMT_LET {
+                let has_var = (i..ex.arena.end(i))
+                    .any(|j| ex.arena.payload[j] != concorde_expand::arena::NONE && ex.sym_text(ex.arena.payload[j]) == var_name);
+                if has_var {
+                    let mac = (i..ex.arena.end(i)).find(|&j| ex.arena.kind(j) == k::E_MACRO).unwrap();
+                    let exp = ex.exp_of[&(mac as u32)] as usize;
+                    let r = ex.expansions[exp].root as usize;
+                    assert_eq!(ex.arena.kind(r), k::E_LIT, "expected E_LIT for {var_name}");
+                    let tok = ex.arena.payload[r] as usize;
+                    return String::from_utf8_lossy(ex.src.text(ex.toks.lo[tok], ex.toks.hi[tok])).into_owned();
+                }
+            }
+        }
+        panic!("missing let {var_name}");
+    };
+    assert_eq!(lit_text_of(&ex, "a"), "\"foo + 1\"");
+    assert_eq!(lit_text_of(&ex, "b"), "\"hi_42true\"");
+    assert_eq!(lit_text_of(&ex, "c"), "\"ok\\\"val\"");
+    assert_eq!(lit_text_of(&ex, "d"), "\"eager_dyn\"");
+
+    let unknown = ex.unknown_names(true, None);
+    assert_eq!(unknown.len(), 1, "expected only #[no_such_attr_w102] unknown, got {unknown:?}");
+    assert!(unknown[0].1.contains("no_such_attr_w102"), "{unknown:?}");
+}
+
+#[test]
+fn wave107_outer_brace_expr_and_stmt_chaining_and_local_macro_guard() {
+    // 1. `quote!`-style `ENTRY_EXPR` macro expanding to `{ let mut s = 0; munch!(s, ...); s }` must collapse into
+    //    1 body round via outer-brace unwrapping (and recursive `{ inner!(...) }` too).
+    let mut code = String::from(
+        "macro_rules! munch {\n\
+             ($s:ident,) => {};\n\
+             ($s:ident, $x:literal, $($rest:literal,)*) => { $s += $x; munch!($s, $($rest,)*); };\n\
+         }\n\
+         macro_rules! wrap_expr {\n\
+             ($($x:literal),*) => {{ let mut s = 0u32; munch!(s, $($x,)*); s }};\n\
+         }\n\
+         macro_rules! nested_brace {\n\
+             ($($x:literal),*) => {{ wrap_expr!($($x),*) }};\n\
+         }\n\
+         fn expr_chain() -> u32 {\n\
+             let v = nested_brace!(",
+    );
+    for i in 1..=40 {
+        if i > 1 {
+            code.push_str(", ");
+        }
+        code.push_str(&i.to_string());
+    }
+    code.push_str(");\n    v\n}\n");
+
+    let (mut ex, mut syn) = setup(&code);
+    ex.start();
+    ex.run(&mut syn, 8).unwrap();
+    let fnode = (0..ex.arena.len())
+        .find(|&i| ex.arena.kind(i) == k::FN && ex.sym_text(ex.arena.payload[i]) == "expr_chain")
+        .unwrap() as u32;
+    let leaves = ex.body_leaves(fnode);
+    let st = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "{:?}", ex.syntax_errors);
+    assert_eq!(st.rounds, 1, "expected nested outer-brace ENTRY_EXPR TT-muncher to finish in 1 round, got {st:?}");
+    let assign_ops = (0..ex.arena.len()).filter(|&i| ex.arena.kind(i) == k::E_ASSIGN_OP).count();
+    assert_eq!(assign_ops, 40, "expected all 40 `s += N;` statements");
+
+    // 2. Soundness guard: a local `macro_rules!` following a brace-terminated item (`fn helper() {}`) inside an
+    //    outer-brace macro output must NOT be mis-chained against an outer macro of the same name.
+    let guard_code = r#"
+        macro_rules! shadowed { () => { 111u32 }; }
+        macro_rules! with_local {
+            () => {{
+                fn helper() {}
+                macro_rules! shadowed { () => { 222u32 }; }
+                let _x = 0;
+                shadowed!()
+            }};
+        }
+        fn check_shadow() -> u32 {
+            with_local!()
+        }
+    "#;
+    let (mut ex2, mut syn2) = setup(guard_code);
+    ex2.start();
+    ex2.run(&mut syn2, 8).unwrap();
+    let f2 = (0..ex2.arena.len())
+        .find(|&i| ex2.arena.kind(i) == k::FN && ex2.sym_text(ex2.arena.payload[i]) == "check_shadow")
+        .unwrap() as u32;
+    let l2 = ex2.body_leaves(f2);
+    let st2 = ex2.expand_bodies(&mut syn2, &l2).unwrap();
+    assert!(ex2.diags.is_empty(), "{:?}", ex2.diags);
+    assert!(ex2.syntax_errors.is_empty(), "{:?}", ex2.syntax_errors);
+    assert!(st2.rounds >= 2, "local macro_rules! block must fall back to normal rounds, got {st2:?}");
+    let lits: Vec<String> = (0..ex2.arena.len())
+        .filter(|&i| ex2.arena.kind(i) == k::E_LIT)
+        .map(|i| {
+            let tok = ex2.arena.payload[i] as usize;
+            String::from_utf8_lossy(ex2.src.text(ex2.toks.lo[tok], ex2.toks.hi[tok])).into_owned()
+        })
+        .collect();
+    assert!(lits.iter().any(|s| s == "222u32"), "expected inner shadowed!() -> 222u32, got {lits:?}");
+    assert!(!lits.iter().any(|s| s == "111u32"), "must NOT resolve to outer shadowed!() -> 111u32, got {lits:?}");
+}
+
+#[test]
+fn wave108_zero_arg_format_args_bypasses_parser_and_preserves_inlining() {
+    use concorde_expand::builtins::format::Piece;
+    let code = r#"
+        #[rustc_builtin_macro] macro_rules! format_args { ($($t:tt)*) => {}; }
+        #[rustc_builtin_macro] macro_rules! format_args_nl { ($($t:tt)*) => {}; }
+        #[rustc_builtin_macro] macro_rules! const_format_args { ($($t:tt)*) => {}; }
+        fn probe(y: u32) {
+            let _a = format_args!("plain literal");
+            let _b = format_args_nl!("hello",);
+            let _c = const_format_args!("x = {}", 42);
+            let _d = format_args!("a: {}", format_args!("b"));
+            let _e = format_args!("y = {}", y);
+        }
+    "#;
+    let (mut ex, mut syn) = setup(code);
+    ex.start();
+    ex.run(&mut syn, 8).unwrap();
+    let fnode = (0..ex.arena.len())
+        .find(|&i| ex.arena.kind(i) == k::FN && ex.sym_text(ex.arena.payload[i]) == "probe")
+        .unwrap() as u32;
+    let leaves = ex.body_leaves(fnode);
+    let st = ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "{:?}", ex.syntax_errors);
+    assert_eq!(st.invocations, 5);
+    assert_eq!(ex.formats.len(), 5, "expected 5 FormatArgs records, got {:?}", ex.formats);
+    let fmt_nodes: Vec<usize> = (0..ex.arena.len()).filter(|&i| ex.arena.kind(i) == k::E_FORMAT_ARGS).collect();
+    assert_eq!(fmt_nodes.len(), 5, "expected 5 E_FORMAT_ARGS nodes");
+    let rec_by_var = |var: &str| -> &concorde_expand::builtins::format::FormatArgs {
+        let root = ex.body_root[&leaves[0]] as usize;
+        for i in root..ex.arena.end(root) {
+            if ex.arena.kind(i) == k::STMT_LET
+                && (i..ex.arena.end(i))
+                    .any(|j| ex.arena.payload[j] != concorde_expand::arena::NONE && ex.sym_text(ex.arena.payload[j]) == var)
+            {
+                let mac = (i..ex.arena.end(i)).find(|&j| ex.arena.kind(j) == k::E_MACRO).unwrap();
+                let exp = ex.exp_of[&(mac as u32)] as usize;
+                let r = ex.expansions[exp].root as usize;
+                assert_eq!(ex.arena.kind(r), k::E_FORMAT_ARGS);
+                return &ex.formats[ex.arena.payload[r] as usize];
+            }
+        }
+        panic!("missing {var}");
+    };
+    let a = rec_by_var("_a");
+    assert_eq!(a.n_args, 0);
+    assert_eq!(a.pieces, vec![Piece::Lit("plain literal".into())]);
+    let b = rec_by_var("_b");
+    assert_eq!(b.n_args, 0);
+    assert_eq!(b.pieces, vec![Piece::Lit("hello\n".into())]);
+    let c = rec_by_var("_c");
+    assert_eq!(c.n_args, 0);
+    assert_eq!(c.pieces, vec![Piece::Lit("x = 42".into())]);
+    let d = rec_by_var("_d");
+    assert_eq!(d.n_args, 0);
+    assert_eq!(d.pieces, vec![Piece::Lit("a: b".into())]);
+    let e = rec_by_var("_e");
+    assert_eq!(e.n_args, 1);
+}

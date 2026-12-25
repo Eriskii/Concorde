@@ -221,14 +221,18 @@ pub mod st {
     pub const FIN_NEXT: usize = 41;
     pub const FIN_ANY: usize = 42;
     pub const FIN_DONE: usize = 43;
+    /// A word that is always 1: what the first command buffer of a chain arms its pool from.
+    pub const ONE: usize = 44;
+    /// Count of pending imports collected by `res_pend_collect` into `r.s_glob[0..FIN_N]`, and its sort/mode state
+    /// (`0` = uninitialized, `2` = sorted compact list, `3` = full `0..n` scan fallback).
+    pub const FIN_N: usize = 45;
+    pub const FIN_SORTED: usize = 46;
     /// The pools of the command buffers of one chain (`crate::gpu::Gpu`), one word each: command buffer `k` of the
     /// chain charges word `POOL0 + k % POOLS`. Its first dispatch arms it (`res_arm`) with the value the host wrote
     /// before committing it (in a buffer of the chain's own), if the word of the buffer before it is still alive, so a
     /// runaway stops the rest of the chain; the host reads what is left after it completed (0: a thread ran out).
     pub const POOL0: usize = 48;
     pub const POOLS: usize = 64;
-    /// A word that is always 1: what the first command buffer of a chain arms its pool from.
-    pub const ONE: usize = 44;
     pub const WORDS: usize = POOL0 + POOLS;
 }
 
@@ -482,7 +486,7 @@ pub fn msl_header() -> String {
     defs!("PF_", pf: REST_MASK, UNRESOLVED, PRIVATE, AMBIGUOUS, QSELF, IN_BODY);
     defs!("IMP_", imp: GLOB, SELF_IMPORT, PRELUDE, UNDERSCORE, EDITION_2015, INACTIVE);
     defs!("WK_", wk: MACRO_EXPORT, MACRO_USE, PRELUDE_IMPORT, NON_EXHAUSTIVE, NO_IMPLICIT_PRELUDE, BUILTIN_MACRO, DOLLAR_CRATE, UNDERSCORE, PRIM0);
-    defs!("ST_", st: OVERFLOW, CHANGED0, UNRESOLVED, AMBIGUOUS, DUPLICATES, DEPTH_OVERFLOW, PRIVATE, DYN_EXT, FUEL, PEND0, FIN_PASS, FIN_NEXT, FIN_ANY, FIN_DONE, POOL0, ONE);
+    defs!("ST_", st: OVERFLOW, CHANGED0, UNRESOLVED, AMBIGUOUS, DUPLICATES, DEPTH_OVERFLOW, PRIVATE, DYN_EXT, FUEL, PEND0, FIN_PASS, FIN_NEXT, FIN_ANY, FIN_DONE, FIN_N, FIN_SORTED, POOL0, ONE);
     defs!("FUEL_", fuel: UP, KIDS, WALK, DEFS, CONTS, LOOK, SEGS, LOCALS);
     defs!(RES_CHUNK = cap::CHUNK);
     for (n, v, w) in cap::ALL {

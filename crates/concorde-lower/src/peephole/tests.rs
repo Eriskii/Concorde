@@ -1170,3 +1170,92 @@ fn wave88_unsigned_boundary_cmp_and_jmpz_fusion() {
     assert!(ops6[1..n6].iter().any(|o| o.code == OP_ADDI && o.b == 8));
     assert!(ops6[1..n6].iter().any(|o| o.code == OP_SUBI && o.b == 8));
 }
+
+#[test]
+fn wave114_peephole_preserves_measured_forget_sentinel_so_subsequent_strip_keeps_spec_callee() {
+    use concorde_codegen::builder::FuncBuilder;
+    use concorde_codegen::ir::{Caps, Measured, MeasuredFn, ModuleBuf};
+    use concorde_gpu::MetalContext;
+
+    let ctx = MetalContext::host_only();
+    let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 16, blocks: 64 }).unwrap();
+
+    // f0 = entry (calls f1 originally), f1 = orig_callee.
+    let f0 = m.declare_func();
+    {
+        let mut b = FuncBuilder::new(&mut m, f0, 0);
+        let x = b.param(TY_I64, 0);
+        let r = b.call(concorde_codegen::ir::FuncId(1), &[(TY_I64, x)], Some(TY_I64)).unwrap();
+        b.ret_val(TY_I64, r);
+        b.finish();
+    }
+    let f0_lo = m.func_first_op.as_slice()[f0.0 as usize];
+    // Mark `f0` for deferred peephole (`OP_PROLOGUE.d = 1`), just like real lowering does!
+    m.ops.as_mut_slice()[f0_lo as usize].d = 1;
+
+    let f1 = m.declare_func();
+    {
+        let mut b = FuncBuilder::new(&mut m, f1, 0);
+        let x = b.param(TY_I64, 0);
+        b.ret_val(TY_I64, x);
+        b.finish();
+    }
+    let f1_lo = m.func_first_op.as_slice()[f1.0 as usize];
+    let ms_hi = m.n_ops as u32;
+    m.entry_func = f0.0;
+
+    // Seed `m.measured` with stale pre-`const_spec` refs (`f0 -> f1`).
+    m.measured = Some(Box::new(Measured {
+        lo: 0,
+        hi: ms_hi,
+        funcs: vec![
+            MeasuredFn { id: f0.0, first: f0_lo, words: 8, pads: false, refs: (0, 0, 1) },
+            MeasuredFn { id: f1.0, first: f1_lo, words: 4, pads: false, refs: (0, 0, 0) },
+        ],
+        refs: vec![vec![f1.0]],
+    }));
+
+    // Simulate `const_spec` / `devirt`: append `f2 = spec_callee` past `ms.hi`, rewrite `f0`'s `OP_CALL` to `f2`,
+    // and call `ms.forget(f0_lo)`!
+    let f2 = m.declare_func();
+    {
+        let mut b = FuncBuilder::new(&mut m, f2, 0);
+        let x = b.param(TY_I64, 0);
+        b.ret_val(TY_I64, x);
+        b.finish();
+    }
+    for op in &mut m.ops.as_mut_slice()[f0_lo as usize + 1..f1_lo as usize] {
+        if op.code == OP_CALL && op.a == f1.0 {
+            op.a = f2.0;
+        }
+    }
+    m.measured.as_mut().unwrap().forget(f0_lo);
+
+    // 1. First `strip::Funcs::reachable` + `peephole` (`names.rs` pipeline).
+    let mut plan1 = concorde_codegen::strip::Funcs::reachable(&m);
+    let r2_1 = plan1.of_id[f2.0 as usize] as usize;
+    assert!(plan1.live[r2_1], "spec callee f2 must be live in first strip plan");
+    super::optimize_and_prune_reachable_ex(
+        &mut m,
+        &mut plan1,
+        true,
+        true,
+        true,
+        false,
+        crate::opt::OptCfg::from_mode(crate::worklist::opt_mode::O1, false),
+        true,
+    );
+
+    // `m.measured.funcs[0].words` MUST STILL be `u32::MAX` (never un-forgotten with stale `mf.refs`!).
+    assert_eq!(
+        m.measured.as_ref().unwrap().funcs[0].words,
+        u32::MAX,
+        "peephole must preserve Measured::forget sentinel u32::MAX when mf.refs is stale"
+    );
+
+    // 2. Second `strip::Funcs::reachable` (inside `concorde-codegen` after `concorde-opt`!):
+    //    `f2` MUST STILL BE LIVE (previously dead-stripped -> `OP_CALL` `K_B26` `bad: true` crash!).
+    let plan2 = concorde_codegen::strip::Funcs::reachable(&m);
+    let r2_2 = plan2.of_id[f2.0 as usize] as usize;
+    assert!(plan2.live[r2_2], "spec callee f2 must remain live in second strip::Funcs::reachable!");
+}

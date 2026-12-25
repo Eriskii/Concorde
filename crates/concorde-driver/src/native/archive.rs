@@ -188,8 +188,17 @@ fn fits_archive(file: &mut std::fs::File, machine: u16) -> Result<(), String> {
 /// Whether the file `p` can be linked into an image for `machine`, and why not.
 fn fits(p: &Path, machine: u16) -> Result<(), String> {
     let mut file = std::fs::File::open(p).map_err(|e| format!("cannot be read ({e})"))?;
-    let mut head = Vec::new();
-    (&mut file).take(20).read_to_end(&mut head).map_err(|e| format!("cannot be read ({e})"))?;
+    let mut buf = [0u8; 20];
+    let mut n = 0usize;
+    while n < buf.len() {
+        match file.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("cannot be read ({e})")),
+        }
+    }
+    let head = &buf[..n];
     if head.starts_with(b"!<arch>\n") {
         return fits_archive(&mut file, machine);
     }
@@ -197,7 +206,7 @@ fn fits(p: &Path, machine: u16) -> Result<(), String> {
         return Err("is a thin archive (not supported; rebuild without `ar T`)".into());
     }
     if head.starts_with(b"\x7fELF") {
-        return fits_elf_header(&head, machine);
+        return fits_elf_header(head, machine);
     }
     // (A Linux `libncurses.so` is the text `INPUT(libncurses.so.6 -ltinfo)`.)
     Err("is not a library (a linker script? link what it names)".into())

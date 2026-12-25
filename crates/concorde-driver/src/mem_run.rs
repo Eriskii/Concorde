@@ -315,6 +315,8 @@ fn clone_cfg_for_jit(
         opt_mode: cfg.opt_mode,
         no_borrowck: cfg.no_borrowck,
         superopt: cfg.superopt,
+        superopt_explicit: cfg.superopt_explicit,
+        no_superopt: cfg.no_superopt,
         superopt_budget_ms: cfg.superopt_budget_ms,
         superopt_budget: cfg.superopt_budget,
         superopt_cache: cfg.superopt_cache.clone(),

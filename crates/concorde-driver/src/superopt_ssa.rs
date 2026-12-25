@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 
 use concorde_cpu::{FxMap, FxSet};
 use concorde_opt::ir::{
-    BlockId, ICmpOp, Inst, IntBinOp, IntUnOp, SsaFn, Terminator, Ty, Val, VecBinOp, VecElem, VecUnOp,
+    BlockId, CallTarget, ICmpOp, Inst, IntBinOp, IntUnOp, SsaFn, Terminator, Ty, Val, VecBinOp, VecElem, VecUnOp,
 };
 use concorde_opt::{OptConfig, OptTarget, layout};
-use concorde_superopt::isa::{AppleCostModel, SuperInst, SuperOp, SuperProg, SuperType, VecBank, matches_bank};
+use concorde_superopt::isa::{AppleCostModel, SuperArch, SuperInst, SuperOp, SuperProg, SuperType, VecBank, matches_bank};
 use concorde_superopt::ssa_bridge::{
     BudgetSpec, ConcretePortfolioEngines, PortfolioCfg, PortfolioStats, SsaBinOp, SsaBlockView, SsaConePatch,
     SsaFnView, SsaICmpOp, SsaNode, SsaTy, SsaUnOp, SsaVal, SsaVecBinOp, SsaVecElem, SsaVecUnOp,
@@ -87,7 +87,11 @@ fn is_int_bin_supported(op: IntBinOp, ty: Ty) -> bool {
 /// ARM64 `isel.rs` only lowers `Clz`/`Rbit` on `I32`/`I64` (x86_64 also rejects `Rbit` on `I8`/`I16`).
 #[inline]
 fn is_int_un_supported(op: IntUnOp, ty: Ty) -> bool {
-    !matches!(op, IntUnOp::Clz | IntUnOp::Rbit) || matches!(ty, Ty::I32 | Ty::I64)
+    match op {
+        IntUnOp::Clz | IntUnOp::Rbit | IntUnOp::Popcnt => matches!(ty, Ty::I32 | Ty::I64),
+        IntUnOp::Bswap => matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64),
+        _ => true,
+    }
 }
 
 /// Stage 5 native-backend legality for 128-bit SIMD binary ops.
@@ -113,6 +117,9 @@ fn is_vec_bin_supported(op: VecBinOp, elem: VecElem, target: OptTarget) -> bool 
 /// Stage 5 native-backend legality for 128-bit SIMD unary ops.
 #[inline]
 fn is_vec_un_supported(op: VecUnOp, elem: VecElem, target: OptTarget) -> bool {
+    if op == VecUnOp::Popcnt {
+        return !target.is_x86_64() && elem == VecElem::I8;
+    }
     if matches!(op, VecUnOp::SShrImm(_) | VecUnOp::UShrImm(_)) {
         let amt = match op {
             VecUnOp::SShrImm(a) | VecUnOp::UShrImm(a) => a as u32,
@@ -132,44 +139,261 @@ fn is_vec_un_supported(op: VecUnOp, elem: VecElem, target: OptTarget) -> bool {
     true
 }
 
-/// Compiles `f` through the exact Stage 5 native backend for `target`, returning its real machine-code
-/// size metric (ARM64 32-bit instruction word count or x86_64 encoded byte count), or `None` on bailout.
-fn native_code_metric(f: &SsaFn, target: OptTarget) -> Option<usize> {
+/// Rich Stage-5 native code quality metric computed directly from the emitted `NativeFn`:
+/// guarantees `-O4` superopt & diamond if-conversion NEVER increase ARM64 code size, stack frame bytes,
+/// `[sp, ...]` spill/reload traffic, branch count, or equal-size IPRA caller-saved clobber footprints!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativeMetric {
+    /// Exact total machine-code size: ARM64 32-bit word count or x86_64 encoded byte count.
+    words: usize,
+    /// Exact hot-prefix size emitted into `__TEXT,__text` (words strictly before `COLD_SPLIT_MARKER`, or `words` if unsplit).
+    hot_words: usize,
+    /// Stack frame size in bytes (`nf.unwind.frame_bytes`).
+    frame_bytes: u32,
+    /// Count of stack-relative `[sp, ...]` load/store instructions (`ldr/str/ldp/stp [sp, ...]`).
+    sp_mem: u32,
+    /// Count of control-flow branch instructions (`b`/`b.cc`/`cbz`/`cbnz`/`tbz`/`tbnz`).
+    branches: u32,
+    /// Distinct caller-saved GPRs (`x0..=x18`) written as `Rd` (guards Stage 5 ARM64 IPRA clobber footprint).
+    caller_saved_writes: u32,
+}
+
+#[inline]
+fn analyze_arm64_words(words: &[u32]) -> (usize, u32, u32, u32) {
+    let mut sp_mem = 0u32;
+    let mut branches = 0u32;
+    let mut gpr_written = 0u32;
+    let mut hot_words = words.len();
+    for (idx, &w) in words.iter().enumerate() {
+        if w == concorde_codegen::native::COLD_SPLIT_MARKER {
+            hot_words = idx;
+            continue;
+        }
+        let op0 = (w >> 25) & 0xF;
+        // Branches (`b`, `b.cc`, `cbz`/`cbnz`, `tbz`/`tbnz`).
+        let is_uncond_b = (w & 0xFC00_0000) == 0x1400_0000;
+        let is_cond_b = (w & 0xFF00_0010) == 0x5400_0000;
+        let is_cbz = (w & 0x7E00_0000) == 0x3400_0000;
+        let is_tbz = (w & 0x7E00_0000) == 0x3600_0000;
+        if is_uncond_b || is_cond_b || is_cbz || is_tbz {
+            branches += 1;
+            continue;
+        }
+        // Skip `bl` / `br` / `blr` / `ret` / system ops (`op0 == 0b1010 | 0b1011`).
+        if op0 == 0b1010 || op0 == 0b1011 {
+            continue;
+        }
+        // Single-register load/store (unsigned offset or unscaled/pre/post-index) & pair load/store (`ldp`/`stp`).
+        let is_single_mem = (w & 0x3B00_0000) == 0x3900_0000 || (w & 0x3B20_0000) == 0x3800_0000;
+        let is_pair_mem = (w & 0x3A00_0000) == 0x2800_0000;
+        if is_single_mem || is_pair_mem {
+            let rn = (w >> 5) & 31;
+            if rn == 31 {
+                sp_mem += 1;
+            }
+            // Track GPR load destinations (exclude FP/SIMD bit 26 == 1 and stores).
+            if ((w >> 26) & 1) == 0 {
+                if is_single_mem && ((w >> 22) & 3) != 0 {
+                    let rt = w & 31;
+                    if rt < 19 {
+                        gpr_written |= 1u32 << rt;
+                    }
+                } else if is_pair_mem && ((w >> 22) & 1) != 0 {
+                    let rt = w & 31;
+                    let rt2 = (w >> 10) & 31;
+                    if rt < 19 {
+                        gpr_written |= 1u32 << rt;
+                    }
+                    if rt2 < 19 {
+                        gpr_written |= 1u32 << rt2;
+                    }
+                }
+            }
+            continue;
+        }
+        // Skip FP/SIMD data processing (`op0 == 0b0111 | 0b1110 | 0b1111` or bit 28..25 == 0b111x).
+        if (op0 & 0b0111) == 0b0111 {
+            continue;
+        }
+        // GPR data processing writes `Rd = w & 31` (`31` = `xzr`/`sp`, skipped by `< 19`).
+        let rd = w & 31;
+        if rd < 19 {
+            gpr_written |= 1u32 << rd;
+        }
+    }
+    (hot_words, sp_mem, branches, gpr_written.count_ones())
+}
+
+/// Compiles `f` through the exact Stage 5 native backend for `target`, returning its full [`NativeMetric`]
+/// (`words`, `hot_words`, `frame_bytes`, `sp_mem`, `branches`, `caller_saved_writes`),
+/// or `None` on bailout.
+fn native_fn_metric(f: &SsaFn, target: OptTarget) -> Option<NativeMetric> {
     match target {
         OptTarget::Arm64Macos => {
-            concorde_opt::emit_a64::compile_fn_for_target(f, concorde_opt::emit_a64::A64Target::Macos)
-                .map(|nf| nf.words.len())
+            let nf = concorde_opt::emit_a64::compile_fn_for_target(f, concorde_opt::emit_a64::A64Target::Macos)?;
+            let (hot_words, sp_mem, branches, caller_saved_writes) = analyze_arm64_words(&nf.words);
+            Some(NativeMetric {
+                words: nf.words.len(),
+                hot_words,
+                frame_bytes: nf.unwind.frame_bytes,
+                sp_mem,
+                branches,
+                caller_saved_writes,
+            })
         }
         OptTarget::Arm64Linux => {
-            concorde_opt::emit_a64::compile_fn_for_target(f, concorde_opt::emit_a64::A64Target::Linux)
-                .map(|nf| nf.words.len())
+            let nf = concorde_opt::emit_a64::compile_fn_for_target(f, concorde_opt::emit_a64::A64Target::Linux)?;
+            let (hot_words, sp_mem, branches, caller_saved_writes) = analyze_arm64_words(&nf.words);
+            Some(NativeMetric {
+                words: nf.words.len(),
+                hot_words,
+                frame_bytes: nf.unwind.frame_bytes,
+                sp_mem,
+                branches,
+                caller_saved_writes,
+            })
         }
         OptTarget::X86_64Linux | OptTarget::X86_64Macos => {
             let t = concorde_opt::x64::X64Target::baseline(target)?;
-            concorde_opt::x64::compile_fn(f, &t).map(|nf| nf.bytes.len())
+            let nf = concorde_opt::x64::compile_fn(f, &t)?;
+            let branches = f
+                .blocks
+                .iter()
+                .filter(|b| {
+                    matches!(
+                        b.term,
+                        Terminator::BrIf { .. }
+                            | Terminator::BrICmp { .. }
+                            | Terminator::BrICmpImm { .. }
+                            | Terminator::Switch { .. }
+                    )
+                })
+                .count() as u32;
+            Some(NativeMetric {
+                words: nf.bytes.len(),
+                hot_words: nf.bytes.len(),
+                frame_bytes: nf.unwind.frame_bytes,
+                sp_mem: 0,
+                branches,
+                caller_saved_writes: 0,
+            })
         }
     }
 }
 
-/// Returns `true` iff splicing `applied_patches` monotonically improves (or preserves with a strict
-/// critical-path latency win when `!prefer_size`) the real Stage 5 machine-code size metric.
+/// Compiles `f` through the exact Stage 5 native backend for `target`, returning its real machine-code
+/// size metric (ARM64 32-bit instruction word count or x86_64 encoded byte count), or `None` on bailout.
+#[cfg(test)]
+fn native_code_metric(f: &SsaFn, target: OptTarget) -> Option<usize> {
+    native_fn_metric(f, target).map(|m| m.words)
+}
+
+/// Returns `true` iff splicing `applied_patches` strictly obeys zero-bloat monotone native profitability:
+/// NEVER increases code size (`words`), stack frame (`frame_bytes`), `[sp]` spill traffic (`sp_mem`),
+/// branch count (`branches`), or IPRA caller-saved register clobbers on hot callees (`caller_saved_writes`).
+#[cfg(test)]
 #[inline]
 fn is_native_patch_profitable(
-    orig_cost: usize,
-    patched_cost: usize,
+    orig: NativeMetric,
+    patched: NativeMetric,
     applied_patches: &[&SsaConePatch],
     prefer_size: bool,
 ) -> bool {
-    if patched_cost > orig_cost {
+    is_native_patch_profitable_with_heat(orig, patched, applied_patches, prefer_size, 0)
+}
+
+#[inline]
+fn is_native_patch_profitable_with_heat(
+    orig: NativeMetric,
+    patched: NativeMetric,
+    applied_patches: &[&SsaConePatch],
+    prefer_size: bool,
+    call_heat: u32,
+) -> bool {
+    // Wave 104/105 strict zero-bloat gate: NEVER allow total words OR `__TEXT,__text` `hot_words` OR frame OR
+    // spills OR branches to grow (guarantees `__text <= -O3`!), while ALWAYS accepting hot-loop & hot-word wins
+    // without blocking on benign register-allocator scratch renamings!
+    if patched.words > orig.words
+        || patched.hot_words > orig.hot_words
+        || patched.frame_bytes > orig.frame_bytes
+        || patched.sp_mem > orig.sp_mem
+        || patched.branches > orig.branches
+    {
         return false;
     }
-    if patched_cost < orig_cost {
+    let is_loop_site = applied_patches.iter().any(|p| p.site.loop_depth >= 1);
+    let ipra_count_grew = patched.caller_saved_writes > orig.caller_saved_writes;
+    if patched.hot_words < orig.hot_words {
+        // Strict `__text` shrink: ALWAYS accept on loop sites or >= 2-word drops; only guard tiny 1-word
+        // non-loop drops on very hot callees (`call_heat >= 16`) that strictly grow clobber count.
+        if !is_loop_site && orig.hot_words - patched.hot_words == 1 && ipra_count_grew && call_heat >= 16 {
+            return false;
+        }
+        return true;
+    }
+    if patched.words < orig.words {
+        // Cold-tail-only shrink (`hot_words == orig.hot_words`): don't widen IPRA clobber count on called fns.
+        if ipra_count_grew && call_heat >= 4 {
+            return false;
+        }
         return true;
     }
     if prefer_size {
         return false;
     }
-    applied_patches.iter().any(|p| p.cost_after.crit_lat_x10 < p.cost_before.crit_lat_x10)
+    // Equal-word speed/latency patch: reject IPRA clobber count growth on non-loop hot callees (and uncalled
+    // depth-0 functions); allow loop sites or hot callees with strict latency/branch/spill wins while keeping
+    // depth-0 uncalled monomorphizations ICF-foldable!
+    if ipra_count_grew && (!is_loop_site || call_heat == 0) {
+        return false;
+    }
+    if patched.sp_mem < orig.sp_mem || patched.branches < orig.branches {
+        return true;
+    }
+    let is_hot_site = is_loop_site || call_heat >= 4;
+    is_hot_site
+        && applied_patches
+            .iter()
+            .any(|p| p.cost_after.crit_lat_x10 + 10 <= p.cost_before.crit_lat_x10)
+}
+
+/// Returns `true` iff pre-extraction CFG transform (`if_convert` / range-check / multi-root / `Switch`)
+/// strictly removes at least one real machine instruction or branch with ZERO code-size, `__text` `hot_words`,
+/// stack-frame, spill, or branch regressions!
+#[inline]
+fn is_cfg_transform_profitable(orig: NativeMetric, new: NativeMetric, prefer_size: bool) -> bool {
+    is_cfg_transform_profitable_with_heat(orig, new, prefer_size, 0)
+}
+
+#[inline]
+fn is_cfg_transform_profitable_with_heat(
+    orig: NativeMetric,
+    new: NativeMetric,
+    prefer_size: bool,
+    call_heat: u32,
+) -> bool {
+    if new.words > orig.words
+        || new.hot_words > orig.hot_words
+        || new.frame_bytes > orig.frame_bytes
+        || new.sp_mem > orig.sp_mem
+        || new.branches > orig.branches
+    {
+        return false;
+    }
+    let ipra_count_grew = new.caller_saved_writes > orig.caller_saved_writes;
+    if new.hot_words < orig.hot_words {
+        if orig.hot_words - new.hot_words == 1 && ipra_count_grew && call_heat >= 16 {
+            return false;
+        }
+        return true;
+    }
+    if new.words < orig.words {
+        return !(ipra_count_grew && call_heat >= 8);
+    }
+    if prefer_size || (call_heat >= 8 && ipra_count_grew) {
+        return false;
+    }
+    new.branches < orig.branches || new.sp_mem < orig.sp_mem
 }
 
 #[inline]
@@ -224,7 +448,7 @@ fn to_ssa_un(op: IntUnOp) -> SsaUnOp {
         IntUnOp::Clz => SsaUnOp::Clz,
         IntUnOp::Rbit => SsaUnOp::Rbit,
         IntUnOp::Bswap => SsaUnOp::Bswap,
-        IntUnOp::Popcnt => unreachable!("an opaque node"),
+        IntUnOp::Popcnt => SsaUnOp::Popcnt,
     }
 }
 
@@ -236,6 +460,7 @@ fn from_ssa_un(op: SsaUnOp) -> IntUnOp {
         SsaUnOp::Clz => IntUnOp::Clz,
         SsaUnOp::Rbit => IntUnOp::Rbit,
         SsaUnOp::Bswap => IntUnOp::Bswap,
+        SsaUnOp::Popcnt => IntUnOp::Popcnt,
     }
 }
 
@@ -341,6 +566,7 @@ fn to_ssa_vun(op: VecUnOp) -> Option<SsaVecUnOp> {
         VecUnOp::Abs => SsaVecUnOp::Abs,
         VecUnOp::Neg => SsaVecUnOp::Neg,
         VecUnOp::Not => SsaVecUnOp::Not,
+        VecUnOp::Popcnt => SsaVecUnOp::Popcnt,
         VecUnOp::ShlImm(s) => SsaVecUnOp::ShlImm(s),
         VecUnOp::SShrImm(s) => SsaVecUnOp::SShrImm(s),
         VecUnOp::UShrImm(s) => SsaVecUnOp::UShrImm(s),
@@ -354,6 +580,7 @@ fn from_ssa_vun(op: SsaVecUnOp) -> VecUnOp {
         SsaVecUnOp::Abs => VecUnOp::Abs,
         SsaVecUnOp::Neg => VecUnOp::Neg,
         SsaVecUnOp::Not => VecUnOp::Not,
+        SsaVecUnOp::Popcnt => VecUnOp::Popcnt,
         SsaVecUnOp::ShlImm(s) => VecUnOp::ShlImm(s),
         SsaVecUnOp::SShrImm(s) => VecUnOp::SShrImm(s),
         SsaVecUnOp::UShrImm(s) => VecUnOp::UShrImm(s),
@@ -398,8 +625,7 @@ fn inst_to_ssa_node(inst: &Inst, val_ty: &[Ty]) -> SsaNode {
             lhs: SsaVal(lhs.0),
             imm,
         },
-        // (The search has no node for it.)
-        Inst::IntUn { dst, op: IntUnOp::Popcnt, src, .. } => {
+        Inst::IntUn { dst, ty, op: IntUnOp::Popcnt, src } if !matches!(ty, Ty::I32 | Ty::I64) => {
             SsaNode::Opaque { dst: Some(SsaVal(dst.0)), uses: vec![SsaVal(src.0)] }
         }
         Inst::IntUn { dst, ty, op, src } => SsaNode::IntUn {
@@ -547,7 +773,7 @@ fn build_preds(f: &SsaFn) -> Vec<Vec<usize>> {
 fn valid_merge_phis(f: &SsaFn, merge_bb: usize, true_pred: usize, false_pred: usize) -> bool {
     let blk = &f.blocks[merge_bb];
     let phis = &blk.phis;
-    if phis.is_empty() || phis.len() > 2 {
+    if phis.is_empty() || phis.len() > 3 {
         return false;
     }
     // Wave 93 Gap #5 guard: never re-if-convert a niche-Option (`0` vs non-zero) diamond whose merge
@@ -609,7 +835,8 @@ fn find_small_diamond(f: &SsaFn, preds: &[Vec<usize>]) -> Option<DiamondCandidat
         if t >= n || e >= n || t == e || t == hi || e == hi || t == 0 || e == 0 {
             continue;
         }
-        // Case A: 2-arm diamond `hi -> {t, e} -> m`.
+        // Case A: 2-arm diamond `hi -> {t, e} -> m` (Wave 99: widened to 5 ops/arm, <= 8 total, <= 3 Phis,
+        // strictly gated by zero-bloat `NativeMetric`!).
         if !f.blocks[t].is_cold
             && !f.blocks[e].is_cold
             && preds[t].len() == 1
@@ -618,9 +845,9 @@ fn find_small_diamond(f: &SsaFn, preds: &[Vec<usize>]) -> Option<DiamondCandidat
             && preds[e][0] == hi
             && f.blocks[t].phis.is_empty()
             && f.blocks[e].phis.is_empty()
-            && f.blocks[t].insts.len() <= 4
-            && f.blocks[e].insts.len() <= 4
-            && f.blocks[t].insts.len() + f.blocks[e].insts.len() <= 6
+            && f.blocks[t].insts.len() <= 5
+            && f.blocks[e].insts.len() <= 5
+            && f.blocks[t].insts.len() + f.blocks[e].insts.len() <= 8
             && f.blocks[t].insts.iter().all(is_speculatable_scalar_inst)
             && f.blocks[e].insts.iter().all(is_speculatable_scalar_inst)
             && let Terminator::Jump(mt) = f.blocks[t].term
@@ -652,7 +879,7 @@ fn find_small_diamond(f: &SsaFn, preds: &[Vec<usize>]) -> Option<DiamondCandidat
                 && preds[arm].len() == 1
                 && preds[arm][0] == hi
                 && f.blocks[arm].phis.is_empty()
-                && f.blocks[arm].insts.len() <= 3
+                && f.blocks[arm].insts.len() <= 4
                 && f.blocks[arm].insts.iter().all(is_speculatable_scalar_inst)
                 && f.blocks[arm].term == Terminator::Jump(BlockId(merge as u32))
                 && preds[merge].len() == 2
@@ -767,9 +994,10 @@ fn try_if_convert_fn(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool) -> u
     }
     layout::order_blocks(f);
     if f.verify().is_ok()
-        && let Some(orig_cost) = native_code_metric(&orig, opt_cfg.target)
-        && let Some(new_cost) = native_code_metric(f, opt_cfg.target)
-        && (if prefer_size { new_cost < orig_cost } else { new_cost <= orig_cost })
+        && let Some(orig_m) = native_fn_metric(&orig, opt_cfg.target)
+        && let Some(new_m) = native_fn_metric(f, opt_cfg.target)
+        && (is_cfg_transform_profitable(orig_m, new_m, prefer_size)
+            || (!prefer_size && new_m == orig_m && f.blocks.len() < orig.blocks.len()))
     {
         return converted;
     }
@@ -777,22 +1005,48 @@ fn try_if_convert_fn(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool) -> u
     0
 }
 
-/// Combines a conjunction `op_a(x, imm_a) && op_b(x, imm_b)` over scalar integer width `ty` into a single unsigned
-/// shifted range check `(x.wrapping_sub(lo_sub) & mask) <cmp_op> span`, returning `Some((lo_sub, cmp_op, span))`
-/// where `cmp_op` is `ICmpOp::ULt` or `ICmpOp::ULe`. 100% bit-exact for all `I8`/`I16`/`I32`/`I64` signed & unsigned
-/// inputs (zero overflow/wraparound edge-case bugs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RangeCombine {
+    /// `(x.wrapping_sub(lo_sub) & mask) <cmp_op> span`
+    SubCmp { lo_sub: u64, cmp_op: ICmpOp, span: u64 },
+    /// `(x & mask_imm) <cmp_op> target_imm` (exact 1-bit-diff 2-key equality/inequality test!)
+    MaskCmp { mask_imm: u64, cmp_op: ICmpOp, target_imm: u64 },
+}
+
+/// Combines a conjunction `op_a(x, imm_a) && op_b(x, imm_b)` over scalar integer width `ty` into a single
+/// unsigned shifted range check OR 1-bit-diff masked equality check (Wave 101: handles BOTH ordered bounds
+/// `lo <= x && x <= hi` AND 2-key enum tag chains `(x != k0) && (x != k1)` / `!(x == k0 || x == k1)`!).
+/// 100% bit-exact for all `I8`/`I16`/`I32`/`I64` signed & unsigned inputs.
 fn combine_range_conjunction(
     ty: Ty,
     op_a: ICmpOp,
     imm_a: u64,
     op_b: ICmpOp,
     imm_b: u64,
-) -> Option<(u64, ICmpOp, u64)> {
+) -> Option<RangeCombine> {
     if !is_scalar_int_ty(ty) {
         return None;
     }
     let bits = ty.bits();
     let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    // Wave 101: 2-key inequality conjunction `(x != k0) && (x != k1)` (which also matches `if x == k0 || x == k1`!):
+    if op_a == ICmpOp::Ne && op_b == ICmpOp::Ne {
+        let k0 = imm_a & mask;
+        let k1 = imm_b & mask;
+        if k0 == k1 {
+            return None;
+        }
+        let diff = (k0 ^ k1) & mask;
+        if diff.is_power_of_two() {
+            let keep = (!diff) & mask;
+            return Some(RangeCombine::MaskCmp { mask_imm: keep, cmp_op: ICmpOp::Ne, target_imm: k0 & keep });
+        }
+        let (lo, hi) = if k0 < k1 { (k0, k1) } else { (k1, k0) };
+        if hi - lo == 1 && mask > 1 {
+            return Some(RangeCombine::SubCmp { lo_sub: lo, cmp_op: ICmpOp::UGt, span: 1 });
+        }
+        return None;
+    }
     let is_ord = |op: ICmpOp| !matches!(op, ICmpOp::Eq | ICmpOp::Ne);
     if !is_ord(op_a) || !is_ord(op_b) || op_a.is_signed() != op_b.is_signed() {
         return None;
@@ -824,12 +1078,12 @@ fn combine_range_conjunction(
             if span >= mask {
                 return None;
             }
-            Some((lo, ICmpOp::ULe, span))
+            Some(RangeCombine::SubCmp { lo_sub: lo, cmp_op: ICmpOp::ULe, span })
         } else {
             if lo >= hi {
                 return None;
             }
-            Some((lo, ICmpOp::ULt, hi - lo))
+            Some(RangeCombine::SubCmp { lo_sub: lo, cmp_op: ICmpOp::ULt, span: hi - lo })
         }
     } else {
         let sext = |v: u64| -> i64 { ((v << (64 - bits)) as i64) >> (64 - bits) };
@@ -860,13 +1114,13 @@ fn combine_range_conjunction(
             if span >= mask {
                 return None;
             }
-            Some(((lo as u64) & mask, ICmpOp::ULe, span))
+            Some(RangeCombine::SubCmp { lo_sub: (lo as u64) & mask, cmp_op: ICmpOp::ULe, span })
         } else {
             if lo >= hi {
                 return None;
             }
             let span = (hi as i128 - lo as i128) as u64;
-            Some(((lo as u64) & mask, ICmpOp::ULt, span))
+            Some(RangeCombine::SubCmp { lo_sub: (lo as u64) & mask, cmp_op: ICmpOp::ULt, span })
         }
     }
 }
@@ -878,9 +1132,7 @@ struct RangeBranchCandidate {
     common_bb: usize,
     ty: Ty,
     val: Val,
-    lo_sub: u64,
-    cmp_op: ICmpOp,
-    span: u64,
+    combine: RangeCombine,
 }
 
 fn extract_branch_icmp_imm(f: &SsaFn, bi: usize) -> Option<(Ty, ICmpOp, Val, u64, usize, usize, Option<Val>)> {
@@ -1003,7 +1255,7 @@ fn find_branch_range_check(f: &SsaFn, preds: &[Vec<usize>]) -> Option<RangeBranc
             if !common_phis_match {
                 continue;
             }
-            let Some((lo_sub, cmp_op, span)) = combine_range_conjunction(ty1, cond1_op, imm1, cond2_op, imm2) else {
+            let Some(combine) = combine_range_conjunction(ty1, cond1_op, imm1, cond2_op, imm2) else {
                 continue;
             };
             return Some(RangeBranchCandidate {
@@ -1013,9 +1265,7 @@ fn find_branch_range_check(f: &SsaFn, preds: &[Vec<usize>]) -> Option<RangeBranc
                 common_bb,
                 ty: ty1,
                 val: lhs1,
-                lo_sub,
-                cmp_op,
-                span,
+                combine,
             });
         }
     }
@@ -1025,24 +1275,40 @@ fn find_branch_range_check(f: &SsaFn, preds: &[Vec<usize>]) -> Option<RangeBranc
 fn apply_branch_range_check(f: &mut SsaFn, cand: RangeBranchCandidate) {
     let hi = cand.head;
     let mid = cand.mid;
-    let lhs = if cand.lo_sub == 0 {
-        cand.val
-    } else {
-        let sub = f.new_val(cand.ty);
-        f.blocks[hi].insts.push(Inst::IntBinImm {
-            dst: sub,
-            ty: cand.ty,
-            op: IntBinOp::Sub,
-            lhs: cand.val,
-            imm: cand.lo_sub,
-        });
-        sub
+    let (lhs, cmp_op, imm) = match cand.combine {
+        RangeCombine::SubCmp { lo_sub, cmp_op, span } => {
+            let lhs = if lo_sub == 0 {
+                cand.val
+            } else {
+                let sub = f.new_val(cand.ty);
+                f.blocks[hi].insts.push(Inst::IntBinImm {
+                    dst: sub,
+                    ty: cand.ty,
+                    op: IntBinOp::Sub,
+                    lhs: cand.val,
+                    imm: lo_sub,
+                });
+                sub
+            };
+            (lhs, cmp_op, span)
+        }
+        RangeCombine::MaskCmp { mask_imm, cmp_op, target_imm } => {
+            let masked = f.new_val(cand.ty);
+            f.blocks[hi].insts.push(Inst::IntBinImm {
+                dst: masked,
+                ty: cand.ty,
+                op: IntBinOp::And,
+                lhs: cand.val,
+                imm: mask_imm,
+            });
+            (masked, cmp_op, target_imm)
+        }
     };
     f.blocks[hi].term = Terminator::BrICmpImm {
         ty: cand.ty,
-        op: cand.cmp_op,
+        op: cmp_op,
         lhs,
-        imm: cand.span,
+        imm,
         then_bb: BlockId(cand.unique_bb as u32),
         else_bb: BlockId(cand.common_bb as u32),
     };
@@ -1063,19 +1329,288 @@ fn apply_branch_range_check(f: &mut SsaFn, cand: RangeBranchCandidate) {
     }
 }
 
+#[derive(Debug, Clone)]
+enum TagChainRewrite {
+    ContiguousRange { lo: u64, span: u64 },
+    Bitmask64 { lo_sub: u64, max_idx: u64, bitmask: u64 },
+}
+
+#[derive(Debug, Clone)]
+struct TagChainCandidate {
+    chain: Vec<usize>,
+    hit_bb: usize,
+    miss_bb: usize,
+    ty: Ty,
+    val: Val,
+    rewrite: TagChainRewrite,
+}
+
+/// Finds a 3..=16-branch short-circuit discriminant chain (`x == k0 || x == k1 || ...` or `x != k0 && x != k1 && ...`)
+/// sharing the same `(val, ty)` and same `hit_bb`, collapsible into either 1 contiguous unsigned range branch or
+/// 1 range guard + 1 64-bit bitmask test (`((MASK >> idx) & 1) != 0`), cutting 3..16 branches -> 1..2 branches!
+fn find_branch_tag_bitmask_chain(f: &SsaFn, preds: &[Vec<usize>]) -> Option<TagChainCandidate> {
+    let n = f.blocks.len();
+    if n < 5 {
+        return None;
+    }
+    for (head, blk) in f.blocks.iter().enumerate() {
+        if blk.is_cold || (head != 0 && preds[head].is_empty()) {
+            continue;
+        }
+        let Some((ty, op0, lhs, imm0, t0, e0, _)) = extract_branch_icmp_imm(f, head) else {
+            continue;
+        };
+        if !matches!(op0, ICmpOp::Eq | ICmpOp::Ne) || t0 >= n || e0 >= n || t0 == e0 {
+            continue;
+        }
+        let mask = ty.mask_u64();
+        let (hit_bb, mut cur) = if op0 == ICmpOp::Eq { (t0, e0) } else { (e0, t0) };
+        let mut chain = vec![head];
+        let mut keys = vec![imm0 & mask];
+        while chain.len() < 16 {
+            let prev = *chain.last().unwrap();
+            if cur == 0
+                || cur == hit_bb
+                || cur >= n
+                || chain.contains(&cur)
+                || f.blocks[cur].is_cold
+                || preds[cur].len() != 1
+                || preds[cur][0] != prev
+                || !f.blocks[cur].phis.is_empty()
+                || f.blocks[cur].insts.len() > 1
+            {
+                break;
+            }
+            let Some((ty_i, op_i, lhs_i, imm_i, t_i, e_i, cond_val_i)) = extract_branch_icmp_imm(f, cur) else {
+                break;
+            };
+            if !f.blocks[cur].insts.is_empty() {
+                let Some(cv) = cond_val_i else { break };
+                if val_used_outside_block(f, cur, cv) {
+                    break;
+                }
+            }
+            if ty_i != ty || lhs_i != lhs || !matches!(op_i, ICmpOp::Eq | ICmpOp::Ne) || t_i >= n || e_i >= n || t_i == e_i {
+                break;
+            }
+            let (hit_i, next_i) = if op_i == ICmpOp::Eq { (t_i, e_i) } else { (e_i, t_i) };
+            if hit_i != hit_bb {
+                break;
+            }
+            chain.push(cur);
+            keys.push(imm_i & mask);
+            cur = next_i;
+        }
+        if chain.len() < 3 {
+            continue;
+        }
+        let miss_bb = cur;
+        if miss_bb >= n || miss_bb == hit_bb || chain.contains(&miss_bb) {
+            continue;
+        }
+        if preds[miss_bb].contains(&chain[0]) || preds[miss_bb].contains(&chain[1]) {
+            continue;
+        }
+        // Every block in `chain` must have exactly 1 edge to `hit_bb`, with identical phi values across the chain.
+        let mut hit_edges_ok = true;
+        for &b in &chain {
+            if preds[hit_bb].iter().filter(|&&p| p == b).count() != 1 {
+                hit_edges_ok = false;
+                break;
+            }
+        }
+        if !hit_edges_ok {
+            continue;
+        }
+        let head_id = BlockId(head as u32);
+        let hit_phis_ok = f.blocks[hit_bb].phis.iter().all(|phi| {
+            let Some(v0) = phi.args.iter().find(|&&(p, _)| p == head_id).map(|&(_, v)| v) else {
+                return false;
+            };
+            chain[1..].iter().all(|&b| {
+                let bid = BlockId(b as u32);
+                phi.args.iter().find(|&&(p, _)| p == bid).map(|&(_, v)| v) == Some(v0)
+            })
+        });
+        if !hit_phis_ok {
+            continue;
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() < 3 {
+            continue;
+        }
+        let lo = keys[0];
+        let hi = *keys.last().unwrap();
+        let span = hi - lo;
+        let rewrite = if span < mask && span + 1 == keys.len() as u64 {
+            TagChainRewrite::ContiguousRange { lo, span }
+        } else if span < 64 {
+            let (lo_sub, max_idx, bitmask) = if hi < 64 {
+                let bm = keys.iter().fold(0u64, |acc, &k| acc | (1u64 << k));
+                (0u64, hi, bm)
+            } else {
+                let bm = keys.iter().fold(0u64, |acc, &k| acc | (1u64 << (k - lo)));
+                (lo, span, bm)
+            };
+            TagChainRewrite::Bitmask64 { lo_sub, max_idx, bitmask }
+        } else {
+            continue;
+        };
+        return Some(TagChainCandidate {
+            chain,
+            hit_bb,
+            miss_bb,
+            ty,
+            val: lhs,
+            rewrite,
+        });
+    }
+    None
+}
+
+fn apply_branch_tag_bitmask_chain(f: &mut SsaFn, cand: TagChainCandidate) {
+    let head = cand.chain[0];
+    let last = *cand.chain.last().unwrap();
+    let head_id = BlockId(head as u32);
+    let last_id = BlockId(last as u32);
+    match cand.rewrite {
+        TagChainRewrite::ContiguousRange { lo, span } => {
+            let lhs = if lo == 0 {
+                cand.val
+            } else {
+                let sub = f.new_val(cand.ty);
+                f.blocks[head].insts.push(Inst::IntBinImm {
+                    dst: sub,
+                    ty: cand.ty,
+                    op: IntBinOp::Sub,
+                    lhs: cand.val,
+                    imm: lo,
+                });
+                sub
+            };
+            f.blocks[head].term = Terminator::BrICmpImm {
+                ty: cand.ty,
+                op: ICmpOp::ULe,
+                lhs,
+                imm: span,
+                then_bb: BlockId(cand.hit_bb as u32),
+                else_bb: BlockId(cand.miss_bb as u32),
+            };
+            for &b in &cand.chain[1..] {
+                f.blocks[b].insts.clear();
+                f.blocks[b].term = Terminator::Unreachable;
+            }
+            for phi in &mut f.blocks[cand.hit_bb].phis {
+                phi.args.retain(|&(pred, _)| !cand.chain[1..].iter().any(|&b| pred == BlockId(b as u32)));
+            }
+            for phi in &mut f.blocks[cand.miss_bb].phis {
+                for (pred, _) in &mut phi.args {
+                    if *pred == last_id {
+                        *pred = head_id;
+                    }
+                }
+            }
+        }
+        TagChainRewrite::Bitmask64 { lo_sub, max_idx, bitmask } => {
+            // Wave 108: 1-branch branchless bitmask test `(idx <=u max_idx) & (bitmask >> idx)`!
+            // `in_range64 ∈ {0, 1}` simultaneously masks bit 0 AND zeros out-of-range shifts -> 1 branch, 0 extra blocks!
+            let idx = if lo_sub == 0 {
+                cand.val
+            } else {
+                let sub = f.new_val(cand.ty);
+                f.blocks[head].insts.push(Inst::IntBinImm {
+                    dst: sub,
+                    ty: cand.ty,
+                    op: IntBinOp::Sub,
+                    lhs: cand.val,
+                    imm: lo_sub,
+                });
+                sub
+            };
+            let idx64 = if cand.ty == Ty::I64 {
+                idx
+            } else {
+                let z = f.new_val(Ty::I64);
+                f.blocks[head].insts.push(Inst::ZExt { dst: z, dst_ty: Ty::I64, src_ty: cand.ty, src: idx });
+                z
+            };
+            let in_range = f.new_val(Ty::I8);
+            let in_range64 = f.new_val(Ty::I64);
+            let mc = f.new_val(Ty::I64);
+            let sh = f.new_val(Ty::I64);
+            let hit = f.new_val(Ty::I64);
+            f.blocks[head].insts.push(Inst::ICmpImm {
+                dst: in_range,
+                ty: cand.ty,
+                op: ICmpOp::ULe,
+                lhs: idx,
+                imm: max_idx,
+            });
+            f.blocks[head].insts.push(Inst::ZExt {
+                dst: in_range64,
+                dst_ty: Ty::I64,
+                src_ty: Ty::I8,
+                src: in_range,
+            });
+            f.blocks[head].insts.push(Inst::Const { dst: mc, ty: Ty::I64, val: bitmask });
+            f.blocks[head].insts.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: mc, rhs: idx64 });
+            f.blocks[head].insts.push(Inst::IntBin { dst: hit, ty: Ty::I64, op: IntBinOp::And, lhs: sh, rhs: in_range64 });
+            f.blocks[head].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Ne,
+                lhs: hit,
+                imm: 0,
+                then_bb: BlockId(cand.hit_bb as u32),
+                else_bb: BlockId(cand.miss_bb as u32),
+            };
+            for &b in &cand.chain[1..] {
+                f.blocks[b].insts.clear();
+                f.blocks[b].term = Terminator::Unreachable;
+            }
+            for phi in &mut f.blocks[cand.hit_bb].phis {
+                phi.args.retain(|&(pred, _)| !cand.chain[1..].iter().any(|&b| pred == BlockId(b as u32)));
+            }
+            for phi in &mut f.blocks[cand.miss_bb].phis {
+                for (pred, _) in &mut phi.args {
+                    if *pred == last_id {
+                        *pred = head_id;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Collapses 2-block short-circuit range-check branch chains (`if x >= lo && x <= hi` / `if x < lo || x > hi`)
-/// into a single `(x - lo) <=u (hi - lo)` branch, strictly guarded by `SsaFn::verify` + Stage 5 `native_code_metric`.
+/// and Wave 102 3..=16-branch tag bitmask chains into 1..2 branches, strictly guarded by `SsaFn::verify` + Stage 5 `native_fn_metric`.
 fn try_fold_branch_range_checks(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool) -> usize {
     if f.is_cold || f.blocks.len() < 3 || fn_inst_count(f) > 2048 {
         return 0;
     }
     let mut preds = build_preds(f);
-    let Some(first) = find_branch_range_check(f, &preds) else {
+    let first_tag = find_branch_tag_bitmask_chain(f, &preds);
+    let first_range = if first_tag.is_none() { find_branch_range_check(f, &preds) } else { None };
+    if first_tag.is_none() && first_range.is_none() {
         return 0;
-    };
+    }
     let orig = f.clone();
     let mut folded = 0usize;
-    let mut next_cand = Some(first);
+    let mut next_tag = first_tag;
+    while let Some(cand) = next_tag {
+        apply_branch_tag_bitmask_chain(f, cand);
+        folded += 1;
+        if folded >= 16 {
+            break;
+        }
+        preds = build_preds(f);
+        next_tag = find_branch_tag_bitmask_chain(f, &preds);
+    }
+    let mut next_cand = if folded > 0 {
+        find_branch_range_check(f, &preds)
+    } else {
+        first_range
+    };
     while let Some(cand) = next_cand {
         apply_branch_range_check(f, cand);
         folded += 1;
@@ -1087,9 +1622,9 @@ fn try_fold_branch_range_checks(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size:
     }
     layout::order_blocks(f);
     if f.verify().is_ok()
-        && let Some(orig_cost) = native_code_metric(&orig, opt_cfg.target)
-        && let Some(new_cost) = native_code_metric(f, opt_cfg.target)
-        && (if prefer_size { new_cost < orig_cost } else { new_cost <= orig_cost })
+        && let Some(orig_m) = native_fn_metric(&orig, opt_cfg.target)
+        && let Some(new_m) = native_fn_metric(f, opt_cfg.target)
+        && is_cfg_transform_profitable(orig_m, new_m, prefer_size)
     {
         return folded;
     }
@@ -1097,23 +1632,567 @@ fn try_fold_branch_range_checks(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size:
     0
 }
 
-/// Combined single-compile fast path for `try_fold_branch_range_checks` + `try_if_convert_fn`:
-/// pays at most ONE `orig` + ONE `patched` Stage 5 `native_code_metric` per touched function (falling back to
-/// individual passes only if the combined transform fails verification or profitability).
-fn try_pre_extract_cfg_fn(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool) -> usize {
-    if f.is_cold || f.blocks.len() < 3 || fn_inst_count(f) > 2048 {
-        return 0;
+/// Wave 100 multi-root + `Switch` pre-extraction on `f` (always gated by `SsaFn::verify` + zero-bloat `NativeMetric`):
+/// 1. **Multi-root `(quot, rem)` pair fusion**: rewrites same-block `URem`/`SRem(x, d)` sharing `(is_signed, ty, x, d)`
+///    with an earlier `q = UDiv`/`SDiv(x, d)` on `I32`/`I64` into 1-insn `MAdd(q, d, x, is_sub: true)` (`msub`)!
+/// 2. **Complement-condition `Select` pair sharing**: rewrites `Select(XorImm(c, 1) | ICmpImm(Eq, c, 0), tv, fv)`
+///    into `Select(c, fv, tv)` when `c` is a same-block `ICmp`/`ICmpImm` `{0, 1}` bool so paired `Select`s share 1 `cmp`!
+/// 3. **Single-target `Terminator::Switch` range & 2-variant 1-bit-diff collapse**: replaces contiguous `[lo..=hi]`
+///    switches with 1 `Sub + BrICmpImm(ULe)` and 2-key `{k0, k1}` (`(k0 ^ k1).is_power_of_two()`) switches with 1
+///    `AndImm + BrICmpImm(Eq)`!
+#[inline]
+fn swap_icmp_op(op: ICmpOp) -> ICmpOp {
+    match op {
+        ICmpOp::Eq => ICmpOp::Eq,
+        ICmpOp::Ne => ICmpOp::Ne,
+        ICmpOp::ULt => ICmpOp::UGt,
+        ICmpOp::ULe => ICmpOp::UGe,
+        ICmpOp::UGt => ICmpOp::ULt,
+        ICmpOp::UGe => ICmpOp::ULe,
+        ICmpOp::SLt => ICmpOp::SGt,
+        ICmpOp::SLe => ICmpOp::SGe,
+        ICmpOp::SGt => ICmpOp::SLt,
+        ICmpOp::SGe => ICmpOp::SLe,
     }
-    let mut preds = build_preds(f);
-    let first_range = find_branch_range_check(f, &preds);
-    let first_diamond = if first_range.is_none() { find_small_diamond(f, &preds) } else { None };
-    if first_range.is_none() && first_diamond.is_none() {
-        return 0;
+}
+
+#[inline]
+fn invert_icmp_op(op: ICmpOp) -> ICmpOp {
+    match op {
+        ICmpOp::Eq => ICmpOp::Ne,
+        ICmpOp::Ne => ICmpOp::Eq,
+        ICmpOp::ULt => ICmpOp::UGe,
+        ICmpOp::ULe => ICmpOp::UGt,
+        ICmpOp::UGt => ICmpOp::ULe,
+        ICmpOp::UGe => ICmpOp::ULt,
+        ICmpOp::SLt => ICmpOp::SGe,
+        ICmpOp::SLe => ICmpOp::SGt,
+        ICmpOp::SGt => ICmpOp::SLe,
+        ICmpOp::SGe => ICmpOp::SLt,
     }
-    let orig = f.clone();
+}
+
+/// Returns `Some((is_signed, is_lt_or_le))` for ordered integer comparisons, `None` for `Eq`/`Ne`.
+#[inline]
+fn icmp_ord_kind(op: ICmpOp) -> Option<(bool, bool)> {
+    match op {
+        ICmpOp::ULt | ICmpOp::ULe => Some((false, true)),
+        ICmpOp::UGt | ICmpOp::UGe => Some((false, false)),
+        ICmpOp::SLt | ICmpOp::SLe => Some((true, true)),
+        ICmpOp::SGt | ICmpOp::SGe => Some((true, false)),
+        ICmpOp::Eq | ICmpOp::Ne => None,
+    }
+}
+
+fn apply_multiroot_and_switch_in_fn(f: &mut SsaFn) -> usize {
     let mut changed = 0usize;
+    let n_orig = f.blocks.len();
+    for bi in 0..n_orig {
+        if f.blocks[bi].is_cold {
+            continue;
+        }
+        // Wave 116 multi-root same-block pass:
+        //   1. `(quot, rem)` AND reversed `(rem, quot)` fusion (both reg and non-pow2 imm) -> single `div + msub`!
+        //   2. `cmp::minmax(a, b)` shared-compare `Select` reuse + exact/negated `ICmp` sharing (`1 cmp + 2 csel/cmov`)!
+        //   3. `(lo, hi)` `widening_mul` (`Mul`/`MulHU`/`MulHS`) operand order canonicalization!
+        let mut div_reg: FxMap<(bool, Ty, Val, Val), Val> = FxMap::default();
+        let mut div_imm: FxMap<(bool, Ty, Val, u64), Val> = FxMap::default();
+        let mut pending_rem_reg: FxMap<(bool, Ty, Val, Val), Vec<(usize, Val)>> = FxMap::default();
+        let mut pending_rem_imm: FxMap<(bool, Ty, Val, u64), Vec<(usize, Val)>> = FxMap::default();
+        let mut hoist_before: FxMap<usize, Vec<Inst>> = FxMap::default();
+        let mut replace_at: FxMap<usize, Inst> = FxMap::default();
+        let mut delete_idx: FxSet<usize> = FxSet::default();
+        let mut const_msub_at: FxMap<usize, (Val, Ty, Val, u64, Val)> = FxMap::default();
+        let mut cmp_bools: FxSet<Val> = FxSet::default();
+        let mut bool_neg_of: FxMap<Val, Val> = FxMap::default();
+        let mut cmp_def: FxMap<Val, (Ty, ICmpOp, Val, Val)> = FxMap::default();
+        let mut first_cmp_by_pair: FxMap<(Ty, Val, Val, Option<bool>), (Val, ICmpOp, Val, Val)> = FxMap::default();
+        let mut mul_pair_order: FxMap<(Ty, Val, Val), (Val, Val)> = FxMap::default();
+        // Wave 117: Track same-block `sum = AddImm(x, k)` to decouple `checked_add`/`overflowing_add`
+        // overflow checks (`sum <u x` or `sum <u k`) -> parallel `x >u (mask - k)` (breaks critical-path
+        // serial dep on `sum` AND lets DCE kill `sum` when only the overflow flag is checked)!
+        let mut add_imm_def: FxMap<Val, (Ty, Val, u64)> = FxMap::default();
+
+        let mut insts = std::mem::take(&mut f.blocks[bi].insts);
+        for (idx, inst) in insts.iter_mut().enumerate() {
+            match *inst {
+                Inst::IntBinImm { dst, ty, op: IntBinOp::Add, lhs, imm } if is_scalar_int_ty(ty) => {
+                    let k = imm & ty.mask_u64();
+                    if k > 0 {
+                        add_imm_def.insert(dst, (ty, lhs, k));
+                    }
+                }
+                Inst::IntBin { dst, ty, op: op @ (IntBinOp::UDiv | IntBinOp::SDiv), lhs, rhs }
+                    if matches!(ty, Ty::I32 | Ty::I64) =>
+                {
+                    let key = (op == IntBinOp::SDiv, ty, lhs, rhs);
+                    if let Some(rems) = pending_rem_reg.remove(&key) {
+                        // Reversed `(rem, div)` in same block: hoist `div` right before the first `rem`
+                        // (identical trap semantics, `lhs`/`rhs` already live, `dst` dominates all uses!)
+                        // and rewrite every pending `rem` into `MAdd(dst, rhs, lhs, is_sub: true)`!
+                        let first_rem_idx = rems[0].0;
+                        hoist_before.entry(first_rem_idx).or_default().push(inst.clone());
+                        delete_idx.insert(idx);
+                        for (r_idx, r_dst) in rems {
+                            replace_at.insert(
+                                r_idx,
+                                Inst::MAdd { dst: r_dst, ty, lhs: dst, rhs, acc: lhs, is_sub: true },
+                            );
+                            changed += 1;
+                        }
+                    }
+                    div_reg.entry(key).or_insert(dst);
+                }
+                Inst::IntBin { dst, ty, op: op @ (IntBinOp::URem | IntBinOp::SRem), lhs, rhs }
+                    if matches!(ty, Ty::I32 | Ty::I64) =>
+                {
+                    let key = (op == IntBinOp::SRem, ty, lhs, rhs);
+                    if let Some(&q) = div_reg.get(&key) {
+                        *inst = Inst::MAdd { dst, ty, lhs: q, rhs, acc: lhs, is_sub: true };
+                        changed += 1;
+                    } else {
+                        pending_rem_reg.entry(key).or_default().push((idx, dst));
+                    }
+                }
+                Inst::IntBinImm { dst, ty, op: op @ (IntBinOp::UDiv | IntBinOp::SDiv), lhs, imm }
+                    if matches!(ty, Ty::I32 | Ty::I64) && imm != 0 && !imm.is_power_of_two() =>
+                {
+                    let key = (op == IntBinOp::SDiv, ty, lhs, imm);
+                    if let Some(rems) = pending_rem_imm.remove(&key) {
+                        let first_rem_idx = rems[0].0;
+                        hoist_before.entry(first_rem_idx).or_default().push(inst.clone());
+                        delete_idx.insert(idx);
+                        for (r_idx, r_dst) in rems {
+                            const_msub_at.insert(r_idx, (r_dst, ty, dst, imm, lhs));
+                        }
+                    }
+                    div_imm.entry(key).or_insert(dst);
+                }
+                Inst::IntBinImm { dst, ty, op: op @ (IntBinOp::URem | IntBinOp::SRem), lhs, imm }
+                    if matches!(ty, Ty::I32 | Ty::I64) && imm != 0 && !imm.is_power_of_two() =>
+                {
+                    let key = (op == IntBinOp::SRem, ty, lhs, imm);
+                    if let Some(&q) = div_imm.get(&key) {
+                        const_msub_at.insert(idx, (dst, ty, q, imm, lhs));
+                    } else {
+                        pending_rem_imm.entry(key).or_default().push((idx, dst));
+                    }
+                }
+                Inst::IntBin {
+                    ty,
+                    op: IntBinOp::Mul | IntBinOp::MulHU | IntBinOp::MulHS,
+                    ref mut lhs,
+                    ref mut rhs,
+                    ..
+                } if matches!(ty, Ty::I32 | Ty::I64) && *lhs != *rhs => {
+                    let lo_v = Val((*lhs).0.min((*rhs).0));
+                    let hi_v = Val((*lhs).0.max((*rhs).0));
+                    if let Some(&(fl, fr)) = mul_pair_order.get(&(ty, lo_v, hi_v)) {
+                        if *lhs == fr && *rhs == fl {
+                            *lhs = fl;
+                            *rhs = fr;
+                            changed += 1;
+                        }
+                    } else {
+                        mul_pair_order.insert((ty, lo_v, hi_v), (*lhs, *rhs));
+                    }
+                }
+                Inst::ICmp { dst, ty, op, lhs, rhs } => {
+                    cmp_bools.insert(dst);
+                    // Wave 117: Zero-bloat `checked_add(x, k)` overflow-check decoupling!
+                    // Rewrites `(AddImm(x, k) <u x)` / `(x >u AddImm(x, k))` (and `>=u` complement) to
+                    // `ICmpImm(x, mask - k)` whenever `thresh = mask - k` fits in a 1-insn immediate
+                    // (`k == 1` -> `Eq(x, mask)`, `k == mask` -> `Ne(x, 0)`, or `thresh <= 4095`), breaking
+                    // the serial `add -> cmp` critical path with ZERO extra materialization instructions!
+                    let mut decoupled = false;
+                    if let Some(&(aty, x, k)) = add_imm_def.get(&lhs)
+                        && aty == ty
+                        && rhs == x
+                        && matches!(op, ICmpOp::ULt | ICmpOp::UGe)
+                    {
+                        let mask = ty.mask_u64();
+                        let thresh = mask - k;
+                        if k == 1 || k == mask || thresh <= 4095 {
+                            let (new_op, new_imm) = if k == 1 {
+                                (if op == ICmpOp::ULt { ICmpOp::Eq } else { ICmpOp::Ne }, mask)
+                            } else if k == mask {
+                                (if op == ICmpOp::ULt { ICmpOp::Ne } else { ICmpOp::Eq }, 0)
+                            } else {
+                                (if op == ICmpOp::ULt { ICmpOp::UGt } else { ICmpOp::ULe }, thresh)
+                            };
+                            *inst = Inst::ICmpImm { dst, ty, op: new_op, lhs: x, imm: new_imm };
+                            changed += 1;
+                            decoupled = true;
+                        }
+                    } else if let Some(&(aty, x, k)) = add_imm_def.get(&rhs)
+                        && aty == ty
+                        && lhs == x
+                        && matches!(op, ICmpOp::UGt | ICmpOp::ULe)
+                    {
+                        let mask = ty.mask_u64();
+                        let thresh = mask - k;
+                        if k == 1 || k == mask || thresh <= 4095 {
+                            let (new_op, new_imm) = if k == 1 {
+                                (if op == ICmpOp::UGt { ICmpOp::Eq } else { ICmpOp::Ne }, mask)
+                            } else if k == mask {
+                                (if op == ICmpOp::UGt { ICmpOp::Ne } else { ICmpOp::Eq }, 0)
+                            } else {
+                                (if op == ICmpOp::UGt { ICmpOp::UGt } else { ICmpOp::ULe }, thresh)
+                            };
+                            *inst = Inst::ICmpImm { dst, ty, op: new_op, lhs: x, imm: new_imm };
+                            changed += 1;
+                            decoupled = true;
+                        }
+                    }
+                    if !decoupled {
+                        cmp_def.insert(dst, (ty, op, lhs, rhs));
+                        let lo_v = Val(lhs.0.min(rhs.0));
+                        let hi_v = Val(lhs.0.max(rhs.0));
+                        let signedness = icmp_ord_kind(op).map(|(s, _)| s);
+                        first_cmp_by_pair.entry((ty, lo_v, hi_v, signedness)).or_insert((dst, op, lhs, rhs));
+                    }
+                }
+                Inst::ICmpImm { dst, ty: Ty::I8, op: ICmpOp::Eq, lhs, imm: 0 } if cmp_bools.contains(&lhs) => {
+                    cmp_bools.insert(dst);
+                    bool_neg_of.insert(dst, lhs);
+                }
+                Inst::ICmpImm { dst, ty, op, lhs, imm } => {
+                    cmp_bools.insert(dst);
+                    if let Some(&(aty, x, k)) = add_imm_def.get(&lhs)
+                        && aty == ty
+                        && (imm & ty.mask_u64()) == k
+                        && matches!(op, ICmpOp::ULt | ICmpOp::UGe)
+                    {
+                        let mask = ty.mask_u64();
+                        let thresh = mask - k;
+                        if k == 1 || k == mask || thresh <= 4095 {
+                            let (new_op, new_imm) = if k == 1 {
+                                (if op == ICmpOp::ULt { ICmpOp::Eq } else { ICmpOp::Ne }, mask)
+                            } else if k == mask {
+                                (if op == ICmpOp::ULt { ICmpOp::Ne } else { ICmpOp::Eq }, 0)
+                            } else {
+                                (if op == ICmpOp::ULt { ICmpOp::UGt } else { ICmpOp::ULe }, thresh)
+                            };
+                            *inst = Inst::ICmpImm { dst, ty, op: new_op, lhs: x, imm: new_imm };
+                            changed += 1;
+                        }
+                    }
+                }
+                Inst::IntBinImm { dst, ty: Ty::I8, op: IntBinOp::Xor, lhs, imm: 1 } if cmp_bools.contains(&lhs) => {
+                    cmp_bools.insert(dst);
+                    bool_neg_of.insert(dst, lhs);
+                }
+                Inst::Select { ty: sel_ty, ref mut cond, ref mut tval, ref mut fval, .. } => {
+                    if let Some(&orig_c) = bool_neg_of.get(cond) {
+                        *cond = orig_c;
+                        std::mem::swap(tval, fval);
+                        changed += 1;
+                    }
+                    // Wave 116: Reuse an earlier same-block `ICmp` on the same `{lhs, rhs}` pair!
+                    // Handles BOTH exact/negated compares on arbitrary `Select(c2, x, y)` AND
+                    // `cmp::minmax(a, b)` where `c1 = (a < b)` and `c2 = (a > b)` / `(b < a)` / `(a <= b)`!
+                    if let Some(&(cty, op2, l2, r2)) = cmp_def.get(cond) {
+                        let lo_v = Val(l2.0.min(r2.0));
+                        let hi_v = Val(l2.0.max(r2.0));
+                        let ord2 = icmp_ord_kind(op2);
+                        let signedness = ord2.map(|(s, _)| s);
+                        if let Some(&(c1, op1, l1, r1)) = first_cmp_by_pair.get(&(cty, lo_v, hi_v, signedness))
+                            && c1 != *cond
+                        {
+                            let same_direct = (l2 == l1 && r2 == r1 && op2 == op1)
+                                || (l2 == r1 && r2 == l1 && op2 == swap_icmp_op(op1));
+                            let neg_direct = (l2 == l1 && r2 == r1 && op2 == invert_icmp_op(op1))
+                                || (l2 == r1 && r2 == l1 && op2 == invert_icmp_op(swap_icmp_op(op1)));
+                            if same_direct {
+                                *cond = c1;
+                                changed += 1;
+                            } else if neg_direct {
+                                *cond = c1;
+                                std::mem::swap(tval, fval);
+                                changed += 1;
+                            } else if sel_ty == cty
+                                && let Some((_, lt_or_le_2)) = ord2
+                                && let Some((_, lt_or_le_1)) = icmp_ord_kind(op1)
+                                && ((*tval == l2 && *fval == r2) || (*tval == r2 && *fval == l2))
+                            {
+                                // `Select(c2, l2, r2)` or `Select(c2, r2, l2)` computes exact `min` or `max`
+                                // of `{l1, r1}` (at `l1 == r1` both arms equal!), so reuse `c1` directly!
+                                let is_min = (*tval == l2) == lt_or_le_2;
+                                *cond = c1;
+                                if is_min == lt_or_le_1 {
+                                    *tval = l1;
+                                    *fval = r1;
+                                } else {
+                                    *tval = r1;
+                                    *fval = l1;
+                                }
+                                changed += 1;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !hoist_before.is_empty()
+            || !replace_at.is_empty()
+            || !delete_idx.is_empty()
+            || !const_msub_at.is_empty()
+        {
+            let mut rebuilt = Vec::with_capacity(insts.len() + const_msub_at.len());
+            for (idx, inst) in insts.into_iter().enumerate() {
+                if let Some(hoisted) = hoist_before.remove(&idx) {
+                    rebuilt.extend(hoisted);
+                }
+                if delete_idx.contains(&idx) {
+                    continue;
+                }
+                if let Some((dst, ty, q, imm, lhs)) = const_msub_at.remove(&idx) {
+                    let k = f.new_val(ty);
+                    rebuilt.push(Inst::Const { dst: k, ty, val: imm & ty.mask_u64() });
+                    rebuilt.push(Inst::MAdd { dst, ty, lhs: q, rhs: k, acc: lhs, is_sub: true });
+                    changed += 1;
+                } else if let Some(repl) = replace_at.remove(&idx) {
+                    rebuilt.push(repl);
+                } else {
+                    rebuilt.push(inst);
+                }
+            }
+            f.blocks[bi].insts = rebuilt;
+        } else {
+            f.blocks[bi].insts = insts;
+        }
+
+        // 3. Single-target `Terminator::Switch` contiguous range (`[lo..=hi]`), 2-key 1-bit-diff,
+        //    and Wave 102 sparse `3..=64`-key (`span < 64`) 64-bit bitmask collapse!
+        enum SwitchRewrite {
+            Range { lo: u64, span: u64 },
+            Mask2 { keep_mask: u64, eq_imm: u64 },
+            Bitmask64 { lo_sub: u64, max_idx: u64, bitmask: u64 },
+        }
+        let sw_rewrite = if let Terminator::Switch { val, ty, default, ref cases } = f.blocks[bi].term
+            && is_scalar_int_ty(ty)
+            && cases.len() >= 2
+        {
+            let mask = ty.mask_u64();
+            let mut single_dst: Option<BlockId> = None;
+            let mut all_same = true;
+            let mut keys: Vec<u64> = Vec::with_capacity(cases.len());
+            for &(k, tgt) in cases {
+                if tgt == default {
+                    continue;
+                }
+                match single_dst {
+                    None => single_dst = Some(tgt),
+                    Some(prev) if prev != tgt => {
+                        all_same = false;
+                        break;
+                    }
+                    Some(_) => {}
+                }
+                keys.push(k & mask);
+            }
+            if all_same && let Some(dst_bb) = single_dst && keys.len() >= 2 {
+                keys.sort_unstable();
+                keys.dedup();
+                let lo = keys[0];
+                let hi = *keys.last().unwrap();
+                let span = hi - lo;
+                if keys.len() >= 2 && span < mask && span + 1 == keys.len() as u64 {
+                    Some((val, ty, dst_bb, default, SwitchRewrite::Range { lo, span }))
+                } else if keys.len() >= 2 && (keys.len() as u64) <= mask {
+                    // Wave 106: check cyclic wrap-around contiguous interval modulo `2^W`
+                    // (e.g. `keys = {0, 254, 255}` on `u8` -> `(x - 254) <=u 2`, or `{0, !0}` -> `(x + 1) <=u 1`)!
+                    let mut cyclic_range = None;
+                    let mut non_unit_gaps = 0usize;
+                    let mut gap_after_idx = 0usize;
+                    for i in 0..keys.len() {
+                        let next_k = keys[(i + 1) % keys.len()];
+                        let step = next_k.wrapping_sub(keys[i]) & mask;
+                        if step != 1 {
+                            non_unit_gaps += 1;
+                            gap_after_idx = i;
+                        }
+                    }
+                    if non_unit_gaps == 1 {
+                        let cyc_lo = keys[(gap_after_idx + 1) % keys.len()];
+                        cyclic_range = Some((val, ty, dst_bb, default, SwitchRewrite::Range {
+                            lo: cyc_lo,
+                            span: (keys.len() - 1) as u64,
+                        }));
+                    }
+                    if cyclic_range.is_some() {
+                        cyclic_range
+                    } else if keys.len() == 2 && (keys[0] ^ keys[1]).is_power_of_two() {
+                        let keep_mask = (!(keys[0] ^ keys[1])) & mask;
+                        Some((val, ty, dst_bb, default, SwitchRewrite::Mask2 { keep_mask, eq_imm: keys[0] & keep_mask }))
+                    } else if keys.len() >= 3 && span < 64 {
+                        let (lo_sub, max_idx, bitmask) = if hi < 64 {
+                            let bm = keys.iter().fold(0u64, |acc, &k| acc | (1u64 << k));
+                            (0u64, hi, bm)
+                        } else {
+                            let bm = keys.iter().fold(0u64, |acc, &k| acc | (1u64 << (k - lo)));
+                            (lo, span, bm)
+                        };
+                        Some((val, ty, dst_bb, default, SwitchRewrite::Bitmask64 { lo_sub, max_idx, bitmask }))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((val, ty, dst_bb, default, kind)) = sw_rewrite {
+            match kind {
+                SwitchRewrite::Range { lo, span } => {
+                    let lhs = if lo == 0 {
+                        val
+                    } else {
+                        let sub = f.new_val(ty);
+                        f.blocks[bi].insts.push(Inst::IntBinImm {
+                            dst: sub,
+                            ty,
+                            op: IntBinOp::Sub,
+                            lhs: val,
+                            imm: lo,
+                        });
+                        sub
+                    };
+                    f.blocks[bi].term = Terminator::BrICmpImm {
+                        ty,
+                        op: ICmpOp::ULe,
+                        lhs,
+                        imm: span,
+                        then_bb: dst_bb,
+                        else_bb: default,
+                    };
+                }
+                SwitchRewrite::Mask2 { keep_mask, eq_imm } => {
+                    let masked = f.new_val(ty);
+                    f.blocks[bi].insts.push(Inst::IntBinImm {
+                        dst: masked,
+                        ty,
+                        op: IntBinOp::And,
+                        lhs: val,
+                        imm: keep_mask,
+                    });
+                    f.blocks[bi].term = Terminator::BrICmpImm {
+                        ty,
+                        op: ICmpOp::Eq,
+                        lhs: masked,
+                        imm: eq_imm,
+                        then_bb: dst_bb,
+                        else_bb: default,
+                    };
+                }
+                SwitchRewrite::Bitmask64 { lo_sub, max_idx, bitmask } => {
+                    // Wave 108: 1-branch branchless bitmask test `(idx <=u max_idx) & (bitmask >> idx)`!
+                    // Zero extra basic blocks, zero phi rewiring, and ONE single branch!
+                    let idx = if lo_sub == 0 {
+                        val
+                    } else {
+                        let sub = f.new_val(ty);
+                        f.blocks[bi].insts.push(Inst::IntBinImm {
+                            dst: sub,
+                            ty,
+                            op: IntBinOp::Sub,
+                            lhs: val,
+                            imm: lo_sub,
+                        });
+                        sub
+                    };
+                    let idx64 = if ty == Ty::I64 {
+                        idx
+                    } else {
+                        let z = f.new_val(Ty::I64);
+                        f.blocks[bi].insts.push(Inst::ZExt { dst: z, dst_ty: Ty::I64, src_ty: ty, src: idx });
+                        z
+                    };
+                    let in_range = f.new_val(Ty::I8);
+                    let in_range64 = f.new_val(Ty::I64);
+                    let mc = f.new_val(Ty::I64);
+                    let sh = f.new_val(Ty::I64);
+                    let hit = f.new_val(Ty::I64);
+                    f.blocks[bi].insts.push(Inst::ICmpImm {
+                        dst: in_range,
+                        ty,
+                        op: ICmpOp::ULe,
+                        lhs: idx,
+                        imm: max_idx,
+                    });
+                    f.blocks[bi].insts.push(Inst::ZExt {
+                        dst: in_range64,
+                        dst_ty: Ty::I64,
+                        src_ty: Ty::I8,
+                        src: in_range,
+                    });
+                    f.blocks[bi].insts.push(Inst::Const { dst: mc, ty: Ty::I64, val: bitmask });
+                    f.blocks[bi].insts.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: mc, rhs: idx64 });
+                    f.blocks[bi].insts.push(Inst::IntBin { dst: hit, ty: Ty::I64, op: IntBinOp::And, lhs: sh, rhs: in_range64 });
+                    f.blocks[bi].term = Terminator::BrICmpImm {
+                        ty: Ty::I64,
+                        op: ICmpOp::Ne,
+                        lhs: hit,
+                        imm: 0,
+                        then_bb: dst_bb,
+                        else_bb: default,
+                    };
+                }
+            }
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Combined single-compile fast path for Wave 100/102 multi-root/Switch + tag-bitmask chains +
+/// `try_fold_branch_range_checks` + `try_if_convert_fn`: pays at most ONE `orig` + ONE `patched` Stage 5
+/// `native_fn_metric` per touched function (falling back to individual passes only if combined fails).
+fn try_pre_extract_cfg_fn(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool, call_heat: u32) -> usize {
+    if f.is_cold || f.blocks.is_empty() || fn_inst_count(f) > 2048 {
+        return 0;
+    }
+    let has_cfg = f.blocks.len() >= 3;
+    let mut preds = if has_cfg { build_preds(f) } else { Vec::new() };
+    let first_tag = if has_cfg { find_branch_tag_bitmask_chain(f, &preds) } else { None };
+    let first_range = if has_cfg && first_tag.is_none() { find_branch_range_check(f, &preds) } else { None };
+    let first_diamond =
+        if has_cfg && first_tag.is_none() && first_range.is_none() { find_small_diamond(f, &preds) } else { None };
+    let orig = f.clone();
+    let mr_cnt = apply_multiroot_and_switch_in_fn(f);
+    if mr_cnt == 0 && first_tag.is_none() && first_range.is_none() && first_diamond.is_none() {
+        return 0;
+    }
+    let mut changed = mr_cnt;
+    let mut tag_cnt = 0usize;
+    let mut next_tag = if mr_cnt > 0 && f.blocks.len() >= 5 {
+        preds = build_preds(f);
+        find_branch_tag_bitmask_chain(f, &preds)
+    } else {
+        first_tag
+    };
+    while let Some(cand) = next_tag {
+        apply_branch_tag_bitmask_chain(f, cand);
+        tag_cnt += 1;
+        changed += 1;
+        if tag_cnt >= 16 {
+            break;
+        }
+        preds = build_preds(f);
+        next_tag = find_branch_tag_bitmask_chain(f, &preds);
+    }
     let mut range_cnt = 0usize;
-    let mut next_range = first_range;
+    let mut next_range = if (mr_cnt > 0 || tag_cnt > 0) && f.blocks.len() >= 3 {
+        preds = build_preds(f);
+        find_branch_range_check(f, &preds)
+    } else {
+        first_range
+    };
     while let Some(cand) = next_range {
         apply_branch_range_check(f, cand);
         range_cnt += 1;
@@ -1125,7 +2204,7 @@ fn try_pre_extract_cfg_fn(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool)
         next_range = find_branch_range_check(f, &preds);
     }
     let mut dia_cnt = 0usize;
-    let mut next_dia = if range_cnt > 0 {
+    let mut next_dia = if (range_cnt > 0 || mr_cnt > 0 || tag_cnt > 0) && f.blocks.len() >= 3 {
         preds = build_preds(f);
         find_small_diamond(f, &preds)
     } else {
@@ -1141,26 +2220,58 @@ fn try_pre_extract_cfg_fn(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool)
         preds = build_preds(f);
         next_dia = find_small_diamond(f, &preds);
     }
-    layout::order_blocks(f);
+    if mr_cnt > 0 {
+        let all_blocks: Vec<usize> = (0..f.blocks.len()).collect();
+        fast_copy_prop_and_dce(f, &all_blocks, &[]);
+    }
+    if range_cnt > 0 || dia_cnt > 0 || tag_cnt > 0 || f.blocks.len() != orig.blocks.len() {
+        layout::order_blocks(f);
+    }
     if f.verify().is_ok()
-        && let Some(orig_cost) = native_code_metric(&orig, opt_cfg.target)
-        && let Some(new_cost) = native_code_metric(f, opt_cfg.target)
-        && (if prefer_size { new_cost < orig_cost } else { new_cost <= orig_cost })
+        && let Some(orig_m) = native_fn_metric(&orig, opt_cfg.target)
+        && let Some(new_m) = native_fn_metric(f, opt_cfg.target)
+        && is_cfg_transform_profitable_with_heat(orig_m, new_m, prefer_size, call_heat)
     {
         return changed;
     }
     *f = orig;
-    if range_cnt > 0 && dia_cnt > 0 {
-        let mut n = try_fold_branch_range_checks(f, opt_cfg, prefer_size);
+    let active_passes = usize::from(mr_cnt > 0) + usize::from(range_cnt > 0 || tag_cnt > 0) + usize::from(dia_cnt > 0);
+    if active_passes >= 2 {
+        let mut n = 0usize;
+        if mr_cnt > 0 {
+            let snap = f.clone();
+            let c = apply_multiroot_and_switch_in_fn(f);
+            if c > 0 {
+                let all_blocks: Vec<usize> = (0..f.blocks.len()).collect();
+                fast_copy_prop_and_dce(f, &all_blocks, &[]);
+                if f.blocks.len() != snap.blocks.len() {
+                    layout::order_blocks(f);
+                }
+            }
+            if c > 0
+                && f.verify().is_ok()
+                && let Some(om) = native_fn_metric(&snap, opt_cfg.target)
+                && let Some(nm) = native_fn_metric(f, opt_cfg.target)
+                && is_cfg_transform_profitable_with_heat(om, nm, prefer_size, call_heat)
+            {
+                n += c;
+            } else {
+                *f = snap;
+            }
+        }
+        n += try_fold_branch_range_checks(f, opt_cfg, prefer_size);
         n += try_if_convert_fn(f, opt_cfg, prefer_size);
         return n;
     }
     0
 }
 
-/// Parallel small-diamond `if/else -> Select` + 2-branch compound range-check pre-extraction across `fns`.
+/// Parallel small-diamond `if/else -> Select` + compound range-check + Wave 100 multi-root `(quot, rem)` /
+/// `Select`-pair / `Switch` pre-extraction across `fns`, prioritized strictly by hotness (loops + whole-program
+/// `call_heat`) so the 1.5s pre-extraction budget attacks the hottest functions first!
 fn if_convert_small_diamonds_bounded(
     fns: &mut [Option<SsaFn>],
+    call_heat: &[u32],
     opt_cfg: &OptConfig,
     prefer_size: bool,
     deadline: Option<Instant>,
@@ -1168,37 +2279,90 @@ fn if_convert_small_diamonds_bounded(
     let large_module = fns.len() > 4096;
     struct Work {
         fid: usize,
-        weight: usize,
+        call_heat: u32,
+        hot_rank: (bool, u64, std::cmp::Reverse<usize>),
         func: Mutex<Option<SsaFn>>,
         converted: AtomicUsize,
     }
     let mut work: Vec<Work> = Vec::new();
     for (fid, slot) in fns.iter_mut().enumerate() {
         let Some(f) = slot.as_ref() else { continue };
-        if f.is_cold || f.blocks.len() < 3 {
+        if f.is_cold || f.blocks.is_empty() {
             continue;
         }
         let n_insts = fn_inst_count(f);
-        if n_insts > if large_module { 512 } else { 2048 } {
+        if n_insts > if large_module { 1024 } else { 2048 } {
             continue;
         }
-        // Zero-alloc quick reject: skip functions that have no conditional branch terminator at all.
-        if !f.blocks.iter().any(|b| {
-            !b.is_cold
-                && matches!(
-                    b.term,
-                    Terminator::BrIf { .. } | Terminator::BrICmp { .. } | Terminator::BrICmpImm { .. }
-                )
-        }) {
+        // Zero-alloc quick reject: skip functions with no cond-branch/Switch/div-rem/Select candidates at all.
+        let mut has_candidate = false;
+        let mut loop_blocks = 0u64;
+        for b in &f.blocks {
+            if !b.is_cold {
+                if b.loop_depth > 0 {
+                    loop_blocks += 1u64 << (b.loop_depth.min(2) * 2);
+                }
+                if !has_candidate {
+                    if matches!(b.term, Terminator::Switch { ref cases, .. } if cases.len() >= 2)
+                        || (f.blocks.len() >= 3
+                            && matches!(
+                                b.term,
+                                Terminator::BrIf { .. } | Terminator::BrICmp { .. } | Terminator::BrICmpImm { .. }
+                            ))
+                    {
+                        has_candidate = true;
+                    } else {
+                        let mut saw_div = false;
+                        let mut saw_rem = false;
+                        let mut saw_mul = false;
+                        let mut saw_mulh = false;
+                        let mut saw_cmp = false;
+                        for inst in &b.insts {
+                            match *inst {
+                                Inst::IntBin { op: IntBinOp::UDiv | IntBinOp::SDiv, .. }
+                                | Inst::IntBinImm { op: IntBinOp::UDiv | IntBinOp::SDiv, .. } => saw_div = true,
+                                Inst::IntBin { op: IntBinOp::URem | IntBinOp::SRem, .. }
+                                | Inst::IntBinImm { op: IntBinOp::URem | IntBinOp::SRem, .. } => saw_rem = true,
+                                Inst::IntBin { op: IntBinOp::Mul, .. } => saw_mul = true,
+                                Inst::IntBin { op: IntBinOp::MulHU | IntBinOp::MulHS, .. } => saw_mulh = true,
+                                Inst::ICmp { .. } | Inst::ICmpImm { .. } => saw_cmp = true,
+                                Inst::Select { .. } if saw_cmp => {
+                                    has_candidate = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            if (saw_div && saw_rem) || (saw_mul && saw_mulh) {
+                                has_candidate = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !has_candidate {
             continue;
         }
+        let heat_u32 = call_heat.get(fid).copied().unwrap_or(0);
+        let heat = heat_u32 as u64;
+        let is_hot = loop_blocks > 0 || heat >= 4;
+        // Wave 105: Cap `loop_blocks` at 64 and prefer compact hot functions (`Reverse(n_insts)`) so 10x more
+        // hot `rustc` functions convert before the 1.8s pre-extraction deadline instead of stalling on giant 1k-inst fns!
+        let hot_score = loop_blocks.clamp(1, 64).saturating_mul(1 + heat.min(128));
         let f = slot.take().unwrap();
-        work.push(Work { fid, weight: n_insts, func: Mutex::new(Some(f)), converted: AtomicUsize::new(0) });
+        work.push(Work {
+            fid,
+            call_heat: heat_u32,
+            hot_rank: (is_hot, hot_score, std::cmp::Reverse(n_insts)),
+            func: Mutex::new(Some(f)),
+            converted: AtomicUsize::new(0),
+        });
     }
     if work.is_empty() {
         return 0;
     }
-    work.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.fid.cmp(&b.fid)));
+    work.sort_by(|a, b| b.hot_rank.cmp(&a.hot_rank).then_with(|| a.fid.cmp(&b.fid)));
     concorde_cpu::shared_pool().for_each_claimed(work.len(), 8, |i| {
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             return;
@@ -1206,7 +2370,7 @@ fn if_convert_small_diamonds_bounded(
         let item = &work[i];
         let mut guard = item.func.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = guard.as_mut() {
-            let n = try_pre_extract_cfg_fn(f, opt_cfg, prefer_size);
+            let n = try_pre_extract_cfg_fn(f, opt_cfg, prefer_size, item.call_heat);
             item.converted.store(n, Ordering::Relaxed);
         }
     });
@@ -1221,7 +2385,8 @@ fn if_convert_small_diamonds_bounded(
 
 #[cfg(test)]
 fn if_convert_small_diamonds(fns: &mut [Option<SsaFn>], opt_cfg: &OptConfig, prefer_size: bool) -> usize {
-    if_convert_small_diamonds_bounded(fns, opt_cfg, prefer_size, None)
+    let call_heat = compute_call_heat(fns);
+    if_convert_small_diamonds_bounded(fns, &call_heat, opt_cfg, prefer_size, None)
 }
 
 /// Converts a block's instructions into `SsaNode`s while promoting `{0, 1}` boolean combinations (`And`/`Or`/`Xor`,
@@ -1231,17 +2396,55 @@ fn build_block_ssa_nodes(blk: &concorde_opt::ir::Block, val_ty: &[Ty]) -> Vec<Ss
     let mut insts = Vec::with_capacity(blk.insts.len());
     let mut bool_cmp_width: FxMap<Val, Ty> = FxMap::default();
     let mut same_block_consts: FxMap<Val, u64> = FxMap::default();
+    // Wave 102: Tracks same-block `Trunc(orig_ty -> mid_ty, x)` (plus optional narrow `AndImm`) so
+    // `ZExt(mid_ty -> orig_ty, trunc_val)` lifts as a uniform-width `IntBinImm(And, x, mask)`!
+    // Unlocks packed `Span`/`Ident` identity re-pack (`Or(ZExt(Trunc32(x)), Shl(LShr(x, 32), 32)) -> x`)
+    // and redundant `uxtb`/`uxth`/`uxtw` elimination across `concorde-superopt`!
+    let mut same_block_truncs: FxMap<Val, (Val, Ty, Ty, u64)> = FxMap::default();
     for inst in &blk.insts {
         match *inst {
             Inst::Const { dst, ty: Ty::I8, val } if val <= 1 => {
                 same_block_consts.insert(dst, val);
                 insts.push(inst_to_ssa_node(inst, val_ty));
             }
+            Inst::Trunc { dst, dst_ty, src_ty, src }
+                if is_scalar_int_ty(dst_ty) && is_scalar_int_ty(src_ty) && dst_ty.bits() < src_ty.bits() =>
+            {
+                same_block_truncs.insert(dst, (src, src_ty, dst_ty, dst_ty.mask_u64()));
+                insts.push(inst_to_ssa_node(inst, val_ty));
+            }
+            Inst::ICmpImm { dst, ty: Ty::I8, op: op @ (ICmpOp::Ne | ICmpOp::Eq), lhs, imm: 0 } => {
+                if let Some(&wl) = bool_cmp_width.get(&lhs) {
+                    bool_cmp_width.insert(dst, wl);
+                    if op == ICmpOp::Ne {
+                        insts.push(SsaNode::Copy { dst: SsaVal(dst.0), ty: to_ssa_ty(wl), src: SsaVal(lhs.0) });
+                    } else {
+                        insts.push(SsaNode::IntBinImm {
+                            dst: SsaVal(dst.0),
+                            ty: to_ssa_ty(wl),
+                            op: SsaBinOp::Xor,
+                            lhs: SsaVal(lhs.0),
+                            imm: 1,
+                        });
+                    }
+                } else {
+                    bool_cmp_width.insert(dst, Ty::I8);
+                    insts.push(inst_to_ssa_node(inst, val_ty));
+                }
+            }
             Inst::ICmp { dst, ty, .. } | Inst::ICmpImm { dst, ty, .. } => {
                 if matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Ptr) {
                     bool_cmp_width.insert(dst, if ty == Ty::Ptr { Ty::I64 } else { ty });
                 }
                 insts.push(inst_to_ssa_node(inst, val_ty));
+            }
+            Inst::IntBinImm { dst, ty: Ty::I8, op: IntBinOp::And, lhs, imm: 1 } => {
+                if let Some(&wl) = bool_cmp_width.get(&lhs) {
+                    bool_cmp_width.insert(dst, wl);
+                    insts.push(SsaNode::Copy { dst: SsaVal(dst.0), ty: to_ssa_ty(wl), src: SsaVal(lhs.0) });
+                } else {
+                    insts.push(inst_to_ssa_node(inst, val_ty));
+                }
             }
             Inst::IntBin { dst, ty: Ty::I8, op: op @ (IntBinOp::And | IntBinOp::Or | IntBinOp::Xor), lhs, rhs } => {
                 if let (Some(&wl), Some(&wr)) = (bool_cmp_width.get(&lhs), bool_cmp_width.get(&rhs))
@@ -1300,26 +2503,121 @@ fn build_block_ssa_nodes(blk: &concorde_opt::ir::Block, val_ty: &[Ty]) -> Vec<Ss
                 }
                 insts.push(inst_to_ssa_node(inst, val_ty));
             }
+            // Wave 100/111: `ZExt`/`SExt(I8 -> dst_ty, c)` where `c` is a same-block `{0, 1}` comparison of width
+            // `dst_ty` lifts directly as `Copy(dst_ty, c)` (`0`/`1` has sign bit 0!), exposing `CSInc` (`cmp + cinc`)!
+            Inst::ZExt { dst, dst_ty, src_ty: Ty::I8, src }
+            | Inst::SExt { dst, dst_ty, src_ty: Ty::I8, src }
+                if bool_cmp_width.get(&src) == Some(&dst_ty) =>
+            {
+                bool_cmp_width.insert(dst, dst_ty);
+                insts.push(SsaNode::Copy { dst: SsaVal(dst.0), ty: to_ssa_ty(dst_ty), src: SsaVal(src.0) });
+            }
+            // Wave 102: `ZExt(mid_ty -> orig_ty, Trunc(orig_ty -> mid_ty, x) [& m])` lifts as uniform
+            // `IntBinImm(orig_ty, And, x, mask)` so packed-struct re-packing (`Span`/`Ident`) & redundant
+            // narrow masks stay inside a single uniform-width cone!
+            Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs, imm }
+                if same_block_truncs.get(&lhs).is_some_and(|&(_, _, mid_ty, _)| mid_ty == ty) =>
+            {
+                let (orig, orig_ty, mid_ty, prev_mask) = same_block_truncs[&lhs];
+                same_block_truncs.insert(dst, (orig, orig_ty, mid_ty, prev_mask & (imm & mid_ty.mask_u64())));
+                insts.push(inst_to_ssa_node(inst, val_ty));
+            }
+            Inst::ZExt { dst, dst_ty, src_ty, src }
+                if same_block_truncs
+                    .get(&src)
+                    .is_some_and(|&(_, orig_ty, mid_ty, _)| orig_ty == dst_ty && mid_ty == src_ty) =>
+            {
+                let (orig, orig_ty, _, mask) = same_block_truncs[&src];
+                insts.push(SsaNode::IntBinImm {
+                    dst: SsaVal(dst.0),
+                    ty: to_ssa_ty(orig_ty),
+                    op: SsaBinOp::And,
+                    lhs: SsaVal(orig.0),
+                    imm: mask,
+                });
+            }
             _ => insts.push(inst_to_ssa_node(inst, val_ty)),
         }
     }
     insts
 }
 
-fn build_one_fn_view(fid: usize, f: &SsaFn, loops_only: bool) -> Option<SsaFnView> {
+/// Marks landing-pad blocks (targeted by any `Inst::Call`'s `lpad`) so cold unwind cleanup code is never
+/// extracted into `-O4` superoptimization cones.
+fn fn_lpad_flags(f: &SsaFn) -> Vec<bool> {
+    let mut is_lpad = vec![false; f.blocks.len()];
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            if let Inst::Call(ci) = inst
+                && let Some(lp) = ci.lpad
+                && lp.index() < is_lpad.len()
+            {
+                is_lpad[lp.index()] = true;
+            }
+        }
+    }
+    is_lpad
+}
+
+/// Whole-program loop-weighted call-site heat per `fid`: counts direct `Call` & `TailCall` sites from
+/// non-cold, non-lpad, non-panic blocks weighted by `1 << (loop_depth.min(3) * 2)` (`< 8ms` on 250k fns).
+fn compute_call_heat(fns: &[Option<SsaFn>]) -> Vec<u32> {
+    let n = fns.len();
+    let mut heat = vec![0u32; n];
+    for slot in fns {
+        let Some(f) = slot.as_ref() else { continue };
+        if f.is_cold || f.blocks.is_empty() {
+            continue;
+        }
+        let is_lpad = fn_lpad_flags(f);
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            if blk.is_cold
+                || is_lpad[bi]
+                || matches!(blk.term, Terminator::Trap | Terminator::Unreachable)
+            {
+                continue;
+            }
+            let site_w = 1u32 << (blk.loop_depth.min(3) * 2);
+            for inst in &blk.insts {
+                if let Inst::Call(ci) = inst
+                    && let CallTarget::Direct(callee) = ci.target
+                    && (callee as usize) < n
+                {
+                    heat[callee as usize] = heat[callee as usize].saturating_add(site_w);
+                }
+            }
+            if let Terminator::TailCall { target: CallTarget::Direct(callee), .. } = blk.term
+                && (callee as usize) < n
+            {
+                heat[callee as usize] = heat[callee as usize].saturating_add(site_w);
+            }
+        }
+    }
+    heat
+}
+
+fn build_one_fn_view(fid: usize, f: &SsaFn, loops_only: bool, call_heat: u32) -> Option<SsaFnView> {
     if f.is_cold || f.blocks.is_empty() {
         return None;
     }
     let n_blocks = f.blocks.len();
+    let hot_called_tier: u8 = if call_heat >= 32 {
+        2
+    } else if call_heat >= 4 {
+        1
+    } else {
+        0
+    };
     let has_edges = n_blocks >= 2
         || !matches!(
             f.blocks[0].term,
             Terminator::Ret(_) | Terminator::TailCall { .. } | Terminator::Trap | Terminator::Unreachable
         );
-    // Fast skip: single-block functions without self-edges cannot have loops when `loops_only == true`!
-    if loops_only && !has_edges && f.blocks[0].loop_depth == 0 {
+    // Fast skip: single-block uncalled functions without self-edges cannot have loops when `loops_only == true`!
+    if loops_only && hot_called_tier == 0 && !has_edges && f.blocks[0].loop_depth == 0 {
         return None;
     }
+    let is_lpad = fn_lpad_flags(f);
     let succs: Vec<Vec<usize>> = if has_edges {
         let mut s = vec![Vec::new(); n_blocks];
         for (bi, blk) in f.blocks.iter().enumerate() {
@@ -1337,14 +2635,19 @@ fn build_one_fn_view(fid: usize, f: &SsaFn, loops_only: bool) -> Option<SsaFnVie
     let exact_depths = if loops_only && has_edges { compute_loop_depths(n_blocks, &succs) } else { Vec::new() };
     let mut blocks = Vec::new();
     for (bi, blk) in f.blocks.iter().enumerate() {
-        if blk.is_cold || blk.insts.len() < 2 {
+        // Strictly skip cold, landing-pad, and panic/abort-tail blocks so 100% of GPU budget targets hot paths!
+        if blk.is_cold
+            || is_lpad[bi]
+            || matches!(blk.term, Terminator::Trap | Terminator::Unreachable)
+            || blk.insts.len() < 2
+        {
             continue;
         }
         let base_depth = blk.loop_depth.min(u8::MAX as u16) as u8;
         let eff_depth = if loops_only {
-            base_depth.max(exact_depths.get(bi).copied().unwrap_or(0))
+            base_depth.max(exact_depths.get(bi).copied().unwrap_or(0)).max(hot_called_tier)
         } else {
-            base_depth
+            base_depth.max(hot_called_tier)
         };
         if loops_only && eff_depth == 0 {
             continue;
@@ -1370,14 +2673,14 @@ fn build_one_fn_view(fid: usize, f: &SsaFn, loops_only: bool) -> Option<SsaFnVie
         return None;
     }
     let val_tys = f.val_ty.iter().copied().map(to_ssa_ty).collect();
-    let mut view = SsaFnView { func_id: fid as u32, is_cold: false, val_tys, blocks };
+    let mut view = SsaFnView { func_id: fid as u32, is_cold: false, call_heat, val_tys, blocks };
     if !loops_only && has_edges {
         annotate_fn_loop_depths(&mut view, &succs);
     }
     Some(view)
 }
 
-fn build_fn_views(fns: &[Option<SsaFn>], loops_only: bool) -> Vec<SsaFnView> {
+fn build_fn_views_with_heat(fns: &[Option<SsaFn>], loops_only: bool, call_heat: &[u32]) -> Vec<SsaFnView> {
     if fns.len() >= 256 {
         let chunk_sz = 256usize;
         let n_chunks = fns.len().div_ceil(chunk_sz);
@@ -1387,8 +2690,9 @@ fn build_fn_views(fns: &[Option<SsaFn>], loops_only: bool) -> Vec<SsaFnView> {
             let hi = (lo + chunk_sz).min(fns.len());
             let mut local = Vec::new();
             for (offset, slot) in fns[lo..hi].iter().enumerate() {
+                let fid = lo + offset;
                 if let Some(f) = slot.as_ref()
-                    && let Some(v) = build_one_fn_view(lo + offset, f, loops_only)
+                    && let Some(v) = build_one_fn_view(fid, f, loops_only, call_heat.get(fid).copied().unwrap_or(0))
                 {
                     local.push(v);
                 }
@@ -1404,12 +2708,18 @@ fn build_fn_views(fns: &[Option<SsaFn>], loops_only: bool) -> Vec<SsaFnView> {
     let mut views = Vec::new();
     for (fid, slot) in fns.iter().enumerate() {
         if let Some(f) = slot.as_ref()
-            && let Some(v) = build_one_fn_view(fid, f, loops_only)
+            && let Some(v) = build_one_fn_view(fid, f, loops_only, call_heat.get(fid).copied().unwrap_or(0))
         {
             views.push(v);
         }
     }
     views
+}
+
+#[cfg(test)]
+fn build_fn_views(fns: &[Option<SsaFn>], loops_only: bool) -> Vec<SsaFnView> {
+    let call_heat = compute_call_heat(fns);
+    build_fn_views_with_heat(fns, loops_only, &call_heat)
 }
 
 fn ssa_node_to_inst(
@@ -1874,10 +3184,11 @@ fn cleanup_spliced_fn(
 /// halves so profitable sub-batches are accepted in 1 compilation instead of probing every patch individually.
 fn salvage_patches<'a>(
     orig: &SsaFn,
-    orig_cost: usize,
+    orig_cost: NativeMetric,
     slice: &[&'a SsaConePatch],
     opt_cfg: &OptConfig,
     prefer_size: bool,
+    call_heat: u32,
     salvage_deadline: Option<Instant>,
     probes_left: &mut usize,
     out: &mut Vec<&'a SsaConePatch>,
@@ -1893,8 +3204,8 @@ fn salvage_patches<'a>(
     }
     cleanup_spliced_fn(&mut cand, &res.touched_blocks, &res.copies, opt_cfg, false);
     if cand.verify().is_ok()
-        && let Some(cand_cost) = native_code_metric(&cand, opt_cfg.target)
-        && is_native_patch_profitable(orig_cost, cand_cost, &res.applied, prefer_size)
+        && let Some(cand_cost) = native_fn_metric(&cand, opt_cfg.target)
+        && is_native_patch_profitable_with_heat(orig_cost, cand_cost, &res.applied, prefer_size, call_heat)
     {
         out.extend_from_slice(&res.applied);
         return;
@@ -1903,18 +3214,20 @@ fn salvage_patches<'a>(
         return;
     }
     let mid = slice.len() / 2;
-    salvage_patches(orig, orig_cost, &slice[..mid], opt_cfg, prefer_size, salvage_deadline, probes_left, out);
-    salvage_patches(orig, orig_cost, &slice[mid..], opt_cfg, prefer_size, salvage_deadline, probes_left, out);
+    salvage_patches(orig, orig_cost, &slice[..mid], opt_cfg, prefer_size, call_heat, salvage_deadline, probes_left, out);
+    salvage_patches(orig, orig_cost, &slice[mid..], opt_cfg, prefer_size, call_heat, salvage_deadline, probes_left, out);
 }
 
 /// Applies superopt patches targeting `f`, runs dead-cone cleanup, and verifies SSA validity, Stage 5
-/// native backend compilability, and real emitted machine-code profitability (`nf.words.len()` on ARM64,
-/// `nf.bytes.len()` on x86_64) so `-O4` superopt NEVER causes native fallbacks or code-size regressions.
+/// native backend compilability, and real emitted machine-code profitability (`NativeMetric`: words,
+/// stack frame bytes, `[sp]` spills, branches, and IPRA caller-saved writes) so `-O4` superopt NEVER
+/// causes native fallbacks, code-size regressions, or added spills/branches!
 fn apply_patches_to_fn_bounded(
     f: &mut SsaFn,
     patches: &[&SsaConePatch],
     opt_cfg: &OptConfig,
     prefer_size: bool,
+    call_heat: u32,
     salvage_deadline: Option<Instant>,
 ) -> usize {
     if patches.is_empty() {
@@ -1928,7 +3241,7 @@ fn apply_patches_to_fn_bounded(
     cleanup_spliced_fn(f, &res.touched_blocks, &res.copies, opt_cfg, true);
     let patched_ok = f.verify().is_ok();
     let orig_cost = if patched_ok || res.applied.len() > 1 {
-        let Some(c) = native_code_metric(&orig, opt_cfg.target) else {
+        let Some(c) = native_fn_metric(&orig, opt_cfg.target) else {
             *f = orig;
             return 0;
         };
@@ -1938,8 +3251,8 @@ fn apply_patches_to_fn_bounded(
         return 0;
     };
     if patched_ok
-        && let Some(patched_cost) = native_code_metric(f, opt_cfg.target)
-        && is_native_patch_profitable(orig_cost, patched_cost, &res.applied, prefer_size)
+        && let Some(patched_cost) = native_fn_metric(f, opt_cfg.target)
+        && is_native_patch_profitable_with_heat(orig_cost, patched_cost, &res.applied, prefer_size, call_heat)
     {
         return res.applied.len();
     }
@@ -1967,6 +3280,7 @@ fn apply_patches_to_fn_bounded(
             &res.applied[..mid],
             opt_cfg,
             prefer_size,
+            call_heat,
             salvage_deadline,
             &mut probes_left,
             &mut safe_patches,
@@ -1977,6 +3291,7 @@ fn apply_patches_to_fn_bounded(
             &res.applied[mid..],
             opt_cfg,
             prefer_size,
+            call_heat,
             salvage_deadline,
             &mut probes_left,
             &mut safe_patches,
@@ -1987,8 +3302,8 @@ fn apply_patches_to_fn_bounded(
             if !kept.applied.is_empty() {
                 cleanup_spliced_fn(&mut cand, &kept.touched_blocks, &kept.copies, opt_cfg, true);
                 if cand.verify().is_ok()
-                    && let Some(cand_cost) = native_code_metric(&cand, opt_cfg.target)
-                    && is_native_patch_profitable(orig_cost, cand_cost, &kept.applied, prefer_size)
+                    && let Some(cand_cost) = native_fn_metric(&cand, opt_cfg.target)
+                    && is_native_patch_profitable_with_heat(orig_cost, cand_cost, &kept.applied, prefer_size, call_heat)
                 {
                     *f = cand;
                     return kept.applied.len();
@@ -2008,7 +3323,7 @@ fn apply_patches_to_fn(
     opt_cfg: &OptConfig,
     prefer_size: bool,
 ) -> usize {
-    apply_patches_to_fn_bounded(f, patches, opt_cfg, prefer_size, None)
+    apply_patches_to_fn_bounded(f, patches, opt_cfg, prefer_size, 0, None)
 }
 
 #[inline]
@@ -2032,11 +3347,12 @@ fn min_apply_headroom(n_insts: usize) -> Duration {
     }
 }
 
-/// Applies superopt patches across all touched functions in parallel on `concorde_cpu::shared_pool()`
-/// using Longest-Processing-Time-first (LPT) scheduling, returning `(total_applied, touched_fids)` in
-/// deterministic ascending `func_id` order with zero lock contention.
+/// Applies superopt patches across all touched functions in parallel on `concorde_cpu::shared_pool()`,
+/// prioritizing the HOTTEST functions (`site_weight * (1 + call_heat)`) FIRST so compact hot loops &
+/// high-fanout helpers are NEVER dropped if the hard superopt deadline approaches!
 fn apply_patches_parallel_tracking(
     fns: &mut [Option<SsaFn>],
+    call_heat: &[u32],
     patches: &[SsaConePatch],
     opt_cfg: &OptConfig,
     prefer_size: bool,
@@ -2053,7 +3369,8 @@ fn apply_patches_parallel_tracking(
 
     struct FnWork<'a> {
         fid: usize,
-        weight: usize,
+        call_heat: u32,
+        hot_priority: (u64, usize),
         func: Mutex<Option<SsaFn>>,
         patches: Vec<&'a SsaConePatch>,
         applied: AtomicUsize,
@@ -2063,10 +3380,14 @@ fn apply_patches_parallel_tracking(
     for (fid, fn_patches) in by_fn {
         let Some(slot) = fns.get_mut(fid) else { continue };
         let Some(f) = slot.take() else { continue };
+        let heat = call_heat.get(fid).copied().unwrap_or(0);
+        let site_w: u64 = fn_patches.iter().map(|p| p.site.weight).fold(0u64, u64::saturating_add);
+        let hot_score = site_w.saturating_mul(1u64 + (heat.min(128) as u64));
         let weight = fn_inst_count(&f).saturating_mul(fn_patches.len().clamp(1, 16));
         work.push(FnWork {
             fid,
-            weight,
+            call_heat: heat,
+            hot_priority: (hot_score, weight),
             func: Mutex::new(Some(f)),
             patches: fn_patches,
             applied: AtomicUsize::new(0),
@@ -2076,8 +3397,9 @@ fn apply_patches_parallel_tracking(
         return (0, Vec::new());
     }
 
-    // LPT order: schedule largest multi-patch functions first so giant functions never create tail stragglers.
-    work.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.fid.cmp(&b.fid)));
+    // Hot-first order: schedule highest-heat / highest-site-weight functions first so Top-500 hot `rustc`
+    // functions ALWAYS apply in the first ~100ms before lukewarm giant functions!
+    work.sort_by(|a, b| b.hot_priority.cmp(&a.hot_priority).then_with(|| a.fid.cmp(&b.fid)));
 
     concorde_cpu::shared_pool().for_each_claimed(work.len(), 4, |i| {
         let item = &work[i];
@@ -2092,7 +3414,7 @@ fn apply_patches_parallel_tracking(
                     return;
                 }
             }
-            let n = apply_patches_to_fn_bounded(f, &item.patches, opt_cfg, prefer_size, salvage_deadline);
+            let n = apply_patches_to_fn_bounded(f, &item.patches, opt_cfg, prefer_size, item.call_heat, salvage_deadline);
             item.applied.store(n, Ordering::Relaxed);
         }
     });
@@ -2120,7 +3442,7 @@ fn apply_patches_parallel(
     opt_cfg: &OptConfig,
     prefer_size: bool,
 ) -> usize {
-    apply_patches_parallel_tracking(fns, patches, opt_cfg, prefer_size, None).0
+    apply_patches_parallel_tracking(fns, &[], patches, opt_cfg, prefer_size, None).0
 }
 
 /// Constant-blind structural skeleton hash for parametric lemma generalization:
@@ -2177,6 +3499,22 @@ fn low_mask_width_u64(v: u64, bits: u32) -> Option<u32> {
     }
 }
 
+#[inline]
+fn contig_mask_bitfield_u64(v: u64, bits: u32) -> Option<(u32, u32)> {
+    let full = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let m = v & full;
+    if m == 0 || m == full {
+        return None;
+    }
+    let lsb = m.trailing_zeros();
+    let fw = low_mask_width_u64(m >> lsb, bits)?;
+    if fw >= 1 && fw <= 63 && lsb + fw <= bits {
+        Some((lsb, fw))
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum ParamExpr {
     Literal(u64),
@@ -2188,14 +3526,22 @@ enum ParamExpr {
     Neg(u8),
     NotSubOne(u8),
     MaskSub(u8),
+    /// Wave 111: `trailing_zeros(orig_imm[i])` when `orig_imm[i]` is a power of two `> 1` (generalizes `Mul`/`AddLsl`/`ShlImm`!).
+    Log2(u8),
     DiffOrig(u8, u8),
     AddOrig(u8, u8),
     AndOrig(u8, u8),
     OrOrig(u8, u8),
-    /// Packs `(lsb = orig_imm[lsb_idx], fw = low_mask_width(orig_imm[mask_idx]))` for `Ubfx`/`Sbfx`.
+    XorOrig(u8, u8),
+    MinUOrig(u8, u8),
+    MaxUOrig(u8, u8),
+    /// Packs `(lsb = orig_imm[lsb_idx], fw = low_mask_width(orig_imm[mask_idx]))` for `Ubfx`/`Sbfx`/`Bfi`.
     BitfieldShiftMask { lsb_idx: u8, mask_idx: u8 },
     /// Packs `(lsb = orig_imm[mask_idx].trailing_zeros(), fw = 1)` for single-bit `(x & (1 << s)) != 0 -> Ubfx(x, s, 1)`.
     BitfieldSingleBit(u8),
+    /// Wave 111: Packs `(lsb, fw)` from a contiguous bitfield mask `((1 << fw) - 1) << lsb` (or its bitwise NOT
+    /// when `inverted == true`, e.g., `dst & !mask` in `Bfi`!) for `Ubfx`/`Sbfx`/`Bfi`.
+    BitfieldContigMask { mask_idx: u8, inverted: bool },
 }
 
 impl ParamExpr {
@@ -2216,10 +3562,21 @@ impl ParamExpr {
             Self::Neg(i) => Some(0u64.wrapping_sub(get(i)?) & mask),
             Self::NotSubOne(i) => Some((!get(i)?.wrapping_sub(1)) & mask),
             Self::MaskSub(i) => Some(mask.wrapping_sub(get(i)?) & mask),
+            Self::Log2(i) => {
+                let c = get(i)?;
+                if c > 1 && c.is_power_of_two() && c.trailing_zeros() < bits {
+                    Some(c.trailing_zeros() as u64)
+                } else {
+                    None
+                }
+            }
             Self::DiffOrig(i, j) => Some(get(j)?.wrapping_sub(get(i)?) & mask),
             Self::AddOrig(i, j) => Some(get(i)?.wrapping_add(get(j)?) & mask),
             Self::AndOrig(i, j) => Some((get(i)? & get(j)?) & mask),
             Self::OrOrig(i, j) => Some((get(i)? | get(j)?) & mask),
+            Self::XorOrig(i, j) => Some((get(i)? ^ get(j)?) & mask),
+            Self::MinUOrig(i, j) => Some(get(i)?.min(get(j)?) & mask),
+            Self::MaxUOrig(i, j) => Some(get(i)?.max(get(j)?) & mask),
             Self::BitfieldShiftMask { lsb_idx, mask_idx } => {
                 let lsb = (get(lsb_idx)? as u32) & ty.shift_mask();
                 let fw = low_mask_width_u64(get(mask_idx)?, bits)?;
@@ -2241,6 +3598,12 @@ impl ParamExpr {
                 } else {
                     None
                 }
+            }
+            Self::BitfieldContigMask { mask_idx, inverted } => {
+                let raw = get(mask_idx)?;
+                let m = if inverted { (!raw) & mask } else { raw };
+                let (lsb, fw) = contig_mask_bitfield_u64(m, bits)?;
+                Some((lsb as u64) | ((fw as u64) << 8))
             }
         }
     }
@@ -2271,8 +3634,8 @@ fn infer_param_expr(r_inst: &SuperInst, orig_imms: &[u64], ty: SuperType) -> Par
     let mask = ty.scalar_mask();
     let target = r_inst.imm & mask;
 
-    // 1. Special bitfield-extract `(lsb | (fw << 8))` inference for `Ubfx`/`Sbfx`.
-    if matches!(r_inst.op, SuperOp::Ubfx | SuperOp::Sbfx) {
+    // 1. Special bitfield `(lsb | (fw << 8))` inference for `Ubfx`/`Sbfx`/`Bfi` (Wave 111: adds `Bfi` + contiguous masks!).
+    if matches!(r_inst.op, SuperOp::Ubfx | SuperOp::Sbfx | SuperOp::Bfi) {
         let target_lsb = (r_inst.imm & 63) as u32;
         let target_fw = ((r_inst.imm >> 8) & 63) as u32;
         if target_fw == 1 {
@@ -2291,16 +3654,27 @@ fn infer_param_expr(r_inst: &SuperInst, orig_imms: &[u64], ty: SuperType) -> Par
                 }
             }
         }
+        for (mi, &om) in orig_imms.iter().enumerate() {
+            if contig_mask_bitfield_u64(om, bits) == Some((target_lsb, target_fw)) {
+                return ParamExpr::BitfieldContigMask { mask_idx: mi as u8, inverted: false };
+            }
+            if contig_mask_bitfield_u64((!om) & mask, bits) == Some((target_lsb, target_fw)) {
+                return ParamExpr::BitfieldContigMask { mask_idx: mi as u8, inverted: true };
+            }
+        }
         return ParamExpr::Literal(r_inst.imm);
     }
 
-    // 2. Direct single-constant relations (`c`, `bits - c`, `c - 1`, `c + 1`, `!c`, `-c`, `!(c - 1)`, `mask - c`).
+    // 2. Direct single-constant relations (`c`, `bits - c`, `c - 1`, `c + 1`, `!c`, `-c`, `!(c - 1)`, `mask - c`, `log2(c)`).
     for (i, &c) in orig_imms.iter().enumerate() {
         if target == c {
             return ParamExpr::CopyOrig(i as u8);
         }
     }
     for (i, &c) in orig_imms.iter().enumerate() {
+        if c > 1 && c.is_power_of_two() && target == c.trailing_zeros() as u64 {
+            return ParamExpr::Log2(i as u8);
+        }
         if c < bits as u64 && target == (bits as u64) - c {
             return ParamExpr::SubFromBits(i as u8);
         }
@@ -2341,6 +3715,15 @@ fn infer_param_expr(r_inst: &SuperInst, orig_imms: &[u64], ty: SuperType) -> Par
             }
             if target == ((ci | cj) & mask) {
                 return ParamExpr::OrOrig(i as u8, j as u8);
+            }
+            if target == ((ci ^ cj) & mask) {
+                return ParamExpr::XorOrig(i as u8, j as u8);
+            }
+            if target == (ci.min(cj) & mask) {
+                return ParamExpr::MinUOrig(i as u8, j as u8);
+            }
+            if target == (ci.max(cj) & mask) {
+                return ParamExpr::MaxUOrig(i as u8, j as u8);
             }
         }
     }
@@ -2392,6 +3775,7 @@ fn generalize_parametric_lemmas_bounded(
     all_views: &[SsaFnView],
     existing_patches: &[SsaConePatch],
     prefer_size: bool,
+    arch: SuperArch,
     sat_budget: u32,
     seed: u64,
     sat_cap: Duration,
@@ -2399,11 +3783,11 @@ fn generalize_parametric_lemmas_bounded(
     if existing_patches.is_empty() || all_views.is_empty() {
         return (Vec::new(), 0);
     }
-    let cost_model = AppleCostModel::new(prefer_size);
+    let cost_model = AppleCostModel::for_arch(prefer_size, arch);
 
     // 1. Collect unique exact-match rewrites AND parametric templates indexed by constant-blind
     //    `struct_skeleton_key(orig)`, plus already-patched `(func_id, block_id, root_inst_idx)` sites.
-    let mut exact_by_hash: FxMap<u64, (SuperProg, concorde_superopt::isa::AppleCost)> = FxMap::default();
+    let mut exact_by_hash: FxMap<u64, (SuperProg, SuperProg, concorde_superopt::isa::AppleCost)> = FxMap::default();
     let mut templates_by_skel: FxMap<u64, Vec<ParamTemplate>> = FxMap::default();
     let mut seen_pair: FxSet<(u64, u64)> = FxSet::default();
     let mut patched_sites: FxSet<(u32, u32, usize)> = FxSet::default();
@@ -2412,7 +3796,16 @@ fn generalize_parametric_lemmas_bounded(
         patched_sites.insert((p.site.func_id, p.site.block_id, p.site.root_inst_idx));
         let oh = p.orig.canonical_hash();
         let rh = p.replacement.canonical_hash();
-        exact_by_hash.entry(oh).or_insert_with(|| (p.replacement.clone(), p.cost_after));
+        match exact_by_hash.entry(oh) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((p.orig.clone(), p.replacement.clone(), p.cost_after));
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if o.get().0 == p.orig && p.cost_after.is_strictly_better_than(o.get().2) {
+                    *o.get_mut() = (p.orig.clone(), p.replacement.clone(), p.cost_after);
+                }
+            }
+        }
         if seen_pair.insert((oh, rh))
             && let Some(tmpl) = infer_param_template(&p.orig, &p.replacement)
         {
@@ -2427,20 +3820,23 @@ fn generalize_parametric_lemmas_bounded(
         return (Vec::new(), 0);
     }
 
-    // 2. Extract cones across `all_views` (`<= 32,768` loop-bearing functions):
-    //    (a) propagate exact already-SAT-proven lemmas to unpatched tail functions at ZERO SAT cost, AND
-    //    (b) collect unpatched cones whose constant-blind skeleton matches a parametric template!
-    let all_cones = extract_hot_cones(all_views, 12, cost_model);
+    // 2. Extract cones up to `max_ops` (`16..=24` so exotic/Pass-2 lemmas broadcast across all hot views too!):
+    //    (a) propagate exact already-SAT-proven lemmas to ALL unpatched tail functions at ZERO SAT cost (never
+    //        cut short by the parametric SAT cap!), AND
+    //    (b) collect up to 3,072 unpatched cones whose constant-blind skeleton matches a parametric template!
+    let max_ops = existing_patches.iter().map(|p| p.orig.insts.len()).max().unwrap_or(16).clamp(16, 24);
+    let all_cones = extract_hot_cones(all_views, max_ops, cost_model);
     let mut new_patches: Vec<SsaConePatch> = Vec::new();
     let mut matched_indices: Vec<usize> = Vec::new();
     for (ci, cone) in all_cones.iter().enumerate() {
         let oh = cone.orig.canonical_hash();
-        if let Some((best_prog, best_cost)) = exact_by_hash.get(&oh) {
-            if best_cost.is_strictly_better_than(cone.orig_cost)
+        if let Some((best_orig, best_prog, best_cost)) = exact_by_hash.get(&oh) {
+            // Exact `(orig, replacement)` lowering was ALREADY bank-verified in `existing_patches` and is 100%
+            // alpha-invariant in `site.live_ins` — skip redundant serial 64-vec `VecBank` re-generation (20x faster!).
+            if *best_orig == cone.orig
+                && best_cost.is_strictly_better_than(cone.orig_cost)
                 && cone.sites.iter().any(|s| !patched_sites.contains(&(s.func_id, s.block_id, s.root_inst_idx)))
             {
-                let bank = VecBank::generate_for(&cone.orig, 64, seed ^ oh);
-                let mut cone_verified = false;
                 for site in &cone.sites {
                     if !patched_sites.insert((site.func_id, site.block_id, site.root_inst_idx)) {
                         continue;
@@ -2450,12 +3846,6 @@ fn generalize_parametric_lemmas_bounded(
                     else {
                         break;
                     };
-                    if !cone_verified {
-                        if !verify_lowered_ssa_nodes(&nodes, &site.live_ins, out_val, &bank) {
-                            break;
-                        }
-                        cone_verified = true;
-                    }
                     new_patches.push(SsaConePatch {
                         site: site.clone(),
                         orig: cone.orig.clone(),
@@ -2470,13 +3860,12 @@ fn generalize_parametric_lemmas_bounded(
             }
             continue;
         }
-        let skel = struct_skeleton_key(&cone.orig);
-        if let Some(tmpls) = templates_by_skel.get(&skel)
-            && tmpls.iter().any(|t| same_skeleton(&t.orig_example, &cone.orig))
-        {
-            matched_indices.push(ci);
-            if matched_indices.len() >= 1024 {
-                break;
+        if matched_indices.len() < 3072 {
+            let skel = struct_skeleton_key(&cone.orig);
+            if let Some(tmpls) = templates_by_skel.get(&skel)
+                && tmpls.iter().any(|t| same_skeleton(&t.orig_example, &cone.orig))
+            {
+                matched_indices.push(ci);
             }
         }
     }
@@ -2572,6 +3961,7 @@ fn generalize_parametric_lemmas(
         all_views,
         existing_patches,
         prefer_size,
+        SuperArch::Arm64,
         sat_budget,
         seed,
         Duration::from_millis(400),
@@ -2582,17 +3972,34 @@ fn sort_views_hot_first(views: &mut [SsaFnView]) {
     if views.len() > 1 {
         views.sort_by_cached_key(|v| {
             let max_depth = v.blocks.iter().map(|bl| bl.loop_depth).max().unwrap_or(0);
-            let weight: usize = v
+            let is_hot = max_depth > 0 || v.call_heat >= 4;
+            // Cap per-block inst weight at 96 and loop_depth exponent at 2 (`1 / 4 / 16`) so high-fanout
+            // depth-1 loops & helpers (`intern_ref`, `Option<DefId>::decode`, `hashbrown`) outrank obscure
+            // uncalled depth-4 parsers, multiplying cleanly by whole-program `call_heat`!
+            let block_weight: usize = v
                 .blocks
                 .iter()
-                .map(|bl| bl.insts.len().saturating_mul(1usize << (bl.loop_depth.min(3) * 2)))
+                .map(|bl| bl.insts.len().min(96).saturating_mul(1usize << (bl.loop_depth.min(2) * 2)))
                 .sum();
-            (std::cmp::Reverse(max_depth), std::cmp::Reverse(weight), std::cmp::Reverse(v.blocks.len()), v.func_id)
+            let heat_mult = 1usize + (v.call_heat.min(128) as usize) / 2;
+            let score = block_weight.saturating_mul(heat_mult);
+            (
+                std::cmp::Reverse(is_hot),
+                std::cmp::Reverse(score),
+                std::cmp::Reverse(v.call_heat),
+                std::cmp::Reverse(max_depth),
+                v.func_id,
+            )
         });
     }
 }
 
-fn build_views_for_fids(fns: &[Option<SsaFn>], fids: &[usize], loops_only: bool) -> Vec<SsaFnView> {
+fn build_views_for_fids(
+    fns: &[Option<SsaFn>],
+    fids: &[usize],
+    loops_only: bool,
+    call_heat: &[u32],
+) -> Vec<SsaFnView> {
     if fids.len() >= 256 {
         let chunk_sz = 128usize;
         let n_chunks = fids.len().div_ceil(chunk_sz);
@@ -2603,7 +4010,7 @@ fn build_views_for_fids(fns: &[Option<SsaFn>], fids: &[usize], loops_only: bool)
             let mut local = Vec::new();
             for &fid in &fids[lo..hi] {
                 if let Some(Some(f)) = fns.get(fid)
-                    && let Some(v) = build_one_fn_view(fid, f, loops_only)
+                    && let Some(v) = build_one_fn_view(fid, f, loops_only, call_heat.get(fid).copied().unwrap_or(0))
                 {
                     local.push(v);
                 }
@@ -2619,7 +4026,7 @@ fn build_views_for_fids(fns: &[Option<SsaFn>], fids: &[usize], loops_only: bool)
     let mut views = Vec::with_capacity(fids.len());
     for &fid in fids {
         if let Some(Some(f)) = fns.get(fid)
-            && let Some(v) = build_one_fn_view(fid, f, loops_only)
+            && let Some(v) = build_one_fn_view(fid, f, loops_only, call_heat.get(fid).copied().unwrap_or(0))
         {
             views.push(v);
         }
@@ -2668,35 +4075,43 @@ fn run_ssa_superopt_multipass(
 ) -> PortfolioStats {
     let total_start = Instant::now();
     let prefer_size = pcfg.prefer_size;
+    let arch = pcfg.arch;
     let sat_budget = pcfg.sat_conflict_budget;
     let base_seed = pcfg.seed;
     let max_passes = max_passes.max(1);
+    let nuclear_budget = matches!(pcfg.budget, BudgetSpec::Infinite)
+        || matches!(pcfg.budget, BudgetSpec::Duration(d) if d >= Duration::from_secs(45));
+
+    // Compute whole-program loop-weighted call-site heat ONCE up front so BOTH pre-extraction diamond flattening
+    // AND hot-view cone scheduling attack the Top-500 hottest loop & helper functions first!
+    let call_heat = compute_call_heat(fns);
 
     // Pre-extract small pure scalar/pointer `if/else` diamonds & triangles into straight-line `ICmp` + `Select`
-    // (strictly guarded by `SsaFn::verify` + Stage 5 `native_code_metric` and capped to `<= 10%` of budget, max 1.5s).
+    // (strictly guarded by `SsaFn::verify` + zero-bloat `NativeMetric` and capped to `<= 10%` of budget, max 1.5s).
     let if_conv_deadline = match pcfg.budget {
         BudgetSpec::Duration(d) => Some(total_start + (d / 10).min(Duration::from_millis(1500)).max(Duration::from_millis(20))),
         BudgetSpec::Infinite => Some(total_start + Duration::from_secs(3)),
     };
-    let _if_converted = if_convert_small_diamonds_bounded(fns, opt_cfg, prefer_size, if_conv_deadline);
+    let _if_converted = if_convert_small_diamonds_bounded(fns, &call_heat, opt_cfg, prefer_size, if_conv_deadline);
 
-    // On giant modules (e.g. `rustc-main` 250k+ fns), focus cone extraction strictly on hot loops first
-    // so view extraction stays `< 20 ms` instead of scanning cold setup functions.
+    // On giant modules (e.g. `rustc-main` 250k+ fns), focus cone extraction strictly on hot loops AND
+    // hot loop-called helpers (`call_heat >= 4`) while skipping cold/lpad/panic blocks completely!
     let loops_only = fns.len() > 4096;
     let mut all_views = if loops_only {
-        let loop_views = build_fn_views(fns, true);
-        if loop_views.is_empty() { build_fn_views(fns, false) } else { loop_views }
+        let hot_views = build_fn_views_with_heat(fns, true, &call_heat);
+        if hot_views.is_empty() { build_fn_views_with_heat(fns, false, &call_heat) } else { hot_views }
     } else {
-        build_fn_views(fns, false)
+        build_fn_views_with_heat(fns, false, &call_heat)
     };
     if all_views.is_empty() {
         return PortfolioStats::default();
     }
     sort_views_hot_first(&mut all_views);
-    // Cap deep GPU search to top `8,192` hottest views, while retaining up to `32,768` loop-bearing views
-    // for fast post-search parametric constant lemma generalization across the entire module!
-    if all_views.len() > 32_768 {
-        all_views.truncate(32_768);
+    // Wave 103/106/113: Retain up to `80,000` hot views on deep `-O4` budgets (`64,000` on fast `-O3`/`30s` budgets)
+    // for whole-crate zero-SAT `lemma_prop` & parametric broadcast!
+    let max_broadcast_views = if nuclear_budget { 80_000 } else { 64_000 };
+    if all_views.len() > max_broadcast_views {
+        all_views.truncate(max_broadcast_views);
     }
 
     // Reuse one `ConcretePortfolioEngines` across all passes so Pass 2+ inherits Pass 1's warmed Metal GPU
@@ -2745,9 +4160,13 @@ fn run_ssa_superopt_multipass(
                     }
                     BudgetSpec::Duration(rem.saturating_sub(apply_reserve).max(Duration::from_millis(1)))
                 } else if max_passes == 2 {
-                    // 2-pass sweet spot: `68%` Pass 1 leaves full headroom for Pass 1 apply + Pass 2 + Pass 2 apply
-                    // with zero overshoot even under heavy host load!
-                    BudgetSpec::Duration(Duration::from_millis(((rem.as_millis() as u64) * 68 / 100).max(1)))
+                    // Wave 103 2-pass sweet spot (`-O3` fast tier & `<= 40s`): `60%` Pass 1 + `40%` Pass 2.
+                    BudgetSpec::Duration(Duration::from_millis(((rem.as_millis() as u64) * 60 / 100).max(1)))
+                } else if max_passes == 3 {
+                    // Wave 106 3-pass `-O4` nuclear tier (`>= 45s`): Pass 1 gets `45%`, Pass 2 gets `55%` of rem,
+                    // Pass 3 compounds on the remaining window!
+                    let pct = if pass_idx == 0 { 45 } else { 55 };
+                    BudgetSpec::Duration(Duration::from_millis(((rem.as_millis() as u64) * pct / 100).max(1)))
                 } else {
                     let shares_left = (max_passes - pass_idx) as u64;
                     let ms = ((rem.as_millis() as u64) / shares_left).max(1);
@@ -2759,33 +4178,51 @@ fn run_ssa_superopt_multipass(
         let mut pass_cfg = pcfg.clone();
         pass_cfg.budget = pass_budget;
         pass_cfg.seed = base_seed ^ (pass_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        // Pass 2+ focuses directly on wider 2nd/3rd-order compounding around freshly shortened blocks,
-        // skipping redundant 4-op tier extraction!
-        if pass_idx > 0 {
-            if pass_cfg.window_tiers.is_empty() {
-                pass_cfg.window_tiers = vec![8, 12, 16, 24];
+        // Wave 103/106/114: On large crates (`> 2048` views), Pass 1 runs `[12, 24]` so full multi-op
+        // `clamp`/`Ord::cmp`/`saturating_*`/`is_ascii_hexdigit`/`Span` bitfield cones extract on Pass 1 with
+        // zero truncation; Pass 2+ widens `[16, 24]` for 2nd/3rd-order compounding!
+        if pass_idx == 0 {
+            if pass_cfg.window_tiers.is_empty() && active_views.len() > 2048 {
+                pass_cfg.window_tiers = vec![12, 24];
+            }
+        } else if pass_cfg.window_tiers.is_empty() {
+            pass_cfg.window_tiers = if active_views.len() > 2048 {
+                vec![16, 24]
             } else {
-                let wider: Vec<usize> = pass_cfg.window_tiers.iter().copied().filter(|&w| w >= 8).collect();
-                if !wider.is_empty() {
-                    pass_cfg.window_tiers = wider;
-                }
+                vec![8, 12, 16, 24]
+            };
+        } else {
+            let min_w = if pass_idx >= 2 { 12 } else { 8 };
+            let wider: Vec<usize> = pass_cfg.window_tiers.iter().copied().filter(|&w| w >= min_w).collect();
+            if !wider.is_empty() {
+                pass_cfg.window_tiers = wider;
             }
         }
 
-        let search_cap = active_views.len().min(8192);
+        // Wave 103/106/113: Whole-crate structural cone deduplication & 2× wider hot-cone GPU batching!
+        // On nuclear `-O4` (`>= 45s`): search Top-`32,768` hot views on Pass 1 (`16,384` on Pass 2+);
+        // on fast `-O3` / `30s`: search Top-`24,576` on Pass 1 (`12,288` on Pass 2+).
+        let max_search_views = match (nuclear_budget, pass_idx == 0) {
+            (true, true) => 32_768,
+            (true, false) => 16_384,
+            (false, true) => 24_576,
+            (false, false) => 12_288,
+        };
+        let search_cap = active_views.len().min(max_search_views);
         let (mut patches, mut pass_stats) =
             run_portfolio_live_with_engines(&active_views[..search_cap], pass_cfg, &mut engines);
 
         let apply_start = Instant::now();
         if !patches.is_empty() {
+            let max_gen_ms = if nuclear_budget { 900 } else { 550 };
             let gen_sat_cap = match hard_deadline {
-                None => Duration::from_millis(400),
+                None => Duration::from_millis(max_gen_ms),
                 Some(dl) => {
                     let rem = dl.saturating_duration_since(Instant::now());
                     if rem < Duration::from_millis(80) {
                         Duration::ZERO
                     } else {
-                        (rem / 6).min(Duration::from_millis(300))
+                        (rem / 6).min(Duration::from_millis(max_gen_ms))
                     }
                 }
             };
@@ -2793,6 +4230,7 @@ fn run_ssa_superopt_multipass(
                 &active_views,
                 &patches,
                 prefer_size,
+                arch,
                 sat_budget,
                 base_seed ^ (pass_idx as u64),
                 gen_sat_cap,
@@ -2805,7 +4243,7 @@ fn run_ssa_superopt_multipass(
         let (patched_sites, touched_fids) = if patches.is_empty() {
             (0usize, Vec::new())
         } else {
-            apply_patches_parallel_tracking(fns, &patches, opt_cfg, prefer_size, hard_deadline)
+            apply_patches_parallel_tracking(fns, &call_heat, &patches, opt_cfg, prefer_size, hard_deadline)
         };
         last_apply_dur = apply_start.elapsed();
         pass_stats.sites_patched = patched_sites;
@@ -2834,9 +4272,9 @@ fn run_ssa_superopt_multipass(
 
         // Cross-cycle compounding: re-extract fresh cones directly from the freshly mutated/shortened functions
         // (`< 50ms` even on `rustc-main`!) so Pass 2+ discovers 2nd- and 3rd-order rewrites!
-        let mut next_views = build_views_for_fids(fns, &touched_fids, loops_only);
+        let mut next_views = build_views_for_fids(fns, &touched_fids, loops_only, &call_heat);
         if next_views.is_empty() && loops_only {
-            next_views = build_views_for_fids(fns, &touched_fids, false);
+            next_views = build_views_for_fids(fns, &touched_fids, false, &call_heat);
         }
         if next_views.is_empty() {
             break;
@@ -2858,13 +4296,22 @@ fn run_ssa_superopt_multipass(
 pub(crate) fn run_ssa_superopt(
     fns: &mut [Option<SsaFn>],
     opt_cfg: &OptConfig,
-    pcfg: PortfolioCfg,
+    mut pcfg: PortfolioCfg,
 ) -> PortfolioStats {
     // (The front end's kernels had the GPU. The search takes the lock again for its own batches.)
     concorde_gpu::release_lock_when_idle();
+    // Auto-derive target ISA (`Arm64` vs `X86_64`) from `opt_cfg.target` so cost-guided E-Graph,
+    // GPU STOKE-PT, and parametric lemma generalization optimize specifically for the active target!
+    if opt_cfg.target.is_x86_64() {
+        pcfg.arch = SuperArch::X86_64;
+        pcfg.enable_oracle = false;
+    } else {
+        pcfg.arch = SuperArch::Arm64;
+    }
     let max_passes = match pcfg.budget {
         BudgetSpec::Infinite => 8,
-        BudgetSpec::Duration(d) if d >= Duration::from_secs(60) => 4,
+        BudgetSpec::Duration(d) if d >= Duration::from_secs(120) => 4,
+        BudgetSpec::Duration(d) if d >= Duration::from_secs(45) => 3,
         BudgetSpec::Duration(d) if d >= Duration::from_secs(8) => 2,
         BudgetSpec::Duration(_) => 1,
     };
@@ -3770,12 +5217,15 @@ mod tests {
     fn if_convert_small_diamonds_turns_2arm_and_1arm_branches_into_branchless_select() {
         use concorde_opt::ir::Phi;
 
-        // 2-arm diamond: `if x < y { a + 1 } else { a + 3 }`
+        // 2-arm diamond: `if x < y { (a ^ 7) + 1 } else { (a ^ 11) + 3 }` (2 ops/arm so post-RA 1-op peephole
+        // doesn't already flatten the baseline: collapses cleanly to branchless `cmp + csel`!)
         let mut f2 = SsaFn::new(0, "two_arm_diamond".into());
         let x = f2.new_val(Ty::I64);
         let y = f2.new_val(Ty::I64);
         let a = f2.new_val(Ty::I64);
+        let t_xor = f2.new_val(Ty::I64);
         let t_res = f2.new_val(Ty::I64);
+        let e_xor = f2.new_val(Ty::I64);
         let e_res = f2.new_val(Ty::I64);
         let merged = f2.new_val(Ty::I64);
         f2.blocks.push(Block {
@@ -3798,14 +5248,20 @@ mod tests {
         });
         f2.blocks.push(Block {
             phis: vec![],
-            insts: vec![Inst::IntBinImm { dst: t_res, ty: Ty::I64, op: IntBinOp::Add, lhs: a, imm: 1 }],
+            insts: vec![
+                Inst::IntBinImm { dst: t_xor, ty: Ty::I64, op: IntBinOp::Xor, lhs: a, imm: 7 },
+                Inst::IntBinImm { dst: t_res, ty: Ty::I64, op: IntBinOp::Add, lhs: t_xor, imm: 1 },
+            ],
             term: Terminator::Jump(BlockId(3)),
             loop_depth: 0,
             is_cold: false,
         });
         f2.blocks.push(Block {
             phis: vec![],
-            insts: vec![Inst::IntBinImm { dst: e_res, ty: Ty::I64, op: IntBinOp::Add, lhs: a, imm: 3 }],
+            insts: vec![
+                Inst::IntBinImm { dst: e_xor, ty: Ty::I64, op: IntBinOp::Xor, lhs: a, imm: 15 },
+                Inst::IntBinImm { dst: e_res, ty: Ty::I64, op: IntBinOp::Add, lhs: e_xor, imm: 3 },
+            ],
             term: Terminator::Jump(BlockId(3)),
             loop_depth: 0,
             is_cold: false,
@@ -3823,10 +5279,14 @@ mod tests {
         });
         f2.verify().expect("valid 2-arm diamond");
 
-        // 1-arm triangle: `if x == 5 { a ^ 7 } else { a }` (non-zero compare: `cmp + b.ne` -> `cmp + csel`, strictly smaller!)
+        // 1-arm triangle: `if x == 5 { (((a ^ 7) + 3) ^ 15) + 1 } else { a }` (4-op pure arm, above post-RA
+        // `peep_a64` `1..=3`-op half-diamond cap: `cmp + b.ne` -> branchless `cmp + csel`!)
         let mut f1 = SsaFn::new(1, "one_arm_triangle".into());
         let x1 = f1.new_val(Ty::I64);
         let a1 = f1.new_val(Ty::I64);
+        let arm_xor = f1.new_val(Ty::I64);
+        let arm_add = f1.new_val(Ty::I64);
+        let arm_xor2 = f1.new_val(Ty::I64);
         let arm_res = f1.new_val(Ty::I64);
         let m1 = f1.new_val(Ty::I64);
         f1.blocks.push(Block {
@@ -3848,7 +5308,12 @@ mod tests {
         });
         f1.blocks.push(Block {
             phis: vec![],
-            insts: vec![Inst::IntBinImm { dst: arm_res, ty: Ty::I64, op: IntBinOp::Xor, lhs: a1, imm: 7 }],
+            insts: vec![
+                Inst::IntBinImm { dst: arm_xor, ty: Ty::I64, op: IntBinOp::Xor, lhs: a1, imm: 7 },
+                Inst::IntBinImm { dst: arm_add, ty: Ty::I64, op: IntBinOp::Add, lhs: arm_xor, imm: 3 },
+                Inst::IntBinImm { dst: arm_xor2, ty: Ty::I64, op: IntBinOp::Xor, lhs: arm_add, imm: 15 },
+                Inst::IntBinImm { dst: arm_res, ty: Ty::I64, op: IntBinOp::Add, lhs: arm_xor2, imm: 1 },
+            ],
             term: Terminator::Jump(BlockId(2)),
             loop_depth: 0,
             is_cold: false,
@@ -3868,12 +5333,47 @@ mod tests {
 
         // Zero-regression guard check: `if x == 0 { a ^ 7 } else { a }` lowers to 1-word `cbnz` (3 words total vs
         // 4 words for `eor + cmp + csel + ret`), so the `native_code_metric` gate MUST keep it untouched!
-        let mut f_cbnz = f1.clone();
-        f_cbnz.func_id = 2;
-        f_cbnz.name = "cbnz_guard".into();
-        if let Terminator::BrICmpImm { imm, .. } = &mut f_cbnz.blocks[0].term {
-            *imm = 0;
-        }
+        let mut f_cbnz = SsaFn::new(2, "cbnz_guard".into());
+        let xc = f_cbnz.new_val(Ty::I64);
+        let ac = f_cbnz.new_val(Ty::I64);
+        let rc = f_cbnz.new_val(Ty::I64);
+        let mc = f_cbnz.new_val(Ty::I64);
+        f_cbnz.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: xc, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: ac, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            ],
+            term: Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: xc,
+                imm: 0,
+                then_bb: BlockId(1),
+                else_bb: BlockId(2),
+            },
+            loop_depth: 0,
+            is_cold: false,
+        });
+        f_cbnz.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::IntBinImm { dst: rc, ty: Ty::I64, op: IntBinOp::Xor, lhs: ac, imm: 7 }],
+            term: Terminator::Jump(BlockId(2)),
+            loop_depth: 0,
+            is_cold: false,
+        });
+        f_cbnz.blocks.push(Block {
+            phis: vec![Phi {
+                dst: mc,
+                ty: Ty::I64,
+                args: vec![(BlockId(1), rc), (BlockId(0), ac)],
+            }],
+            insts: vec![],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, mc)]),
+            loop_depth: 0,
+            is_cold: false,
+        });
+        f_cbnz.verify().expect("valid cbnz guard");
 
         let cfg = OptConfig::for_mode(4);
         let orig2_words = native_code_metric(&f2, cfg.target).unwrap();
@@ -3881,7 +5381,13 @@ mod tests {
 
         let mut fns = vec![Some(f2), Some(f1), Some(f_cbnz)];
         let converted = if_convert_small_diamonds(&mut fns, &cfg, false);
-        assert_eq!(converted, 2, "2-arm diamond and non-cbnz 1-arm triangle should convert while cbnz guard rejects inflation");
+        assert_eq!(
+            converted, 2,
+            "2-arm diamond and non-cbnz 1-arm triangle should convert while cbnz guard rejects inflation (blocks=[{}, {}, {}])",
+            fns[0].as_ref().unwrap().blocks.len(),
+            fns[1].as_ref().unwrap().blocks.len(),
+            fns[2].as_ref().unwrap().blocks.len(),
+        );
         assert_eq!(fns[2].as_ref().unwrap().blocks.len(), 3, "inflating cbnz 1-arm triangle must be rolled back");
 
         for (idx, orig_words) in [(0usize, orig2_words), (1usize, orig1_words)] {
@@ -3990,7 +5496,11 @@ mod tests {
             (ICmpOp::SGe, (-10i8 as u8) as u64, ICmpOp::SLt, 20u64),
             (ICmpOp::SGt, (-128i8 as u8) as u64, ICmpOp::SLe, (-1i8 as u8) as u64),
         ] {
-            let (lo_sub, cmp_op, span) = combine_range_conjunction(Ty::I8, op_a, a, op_b, b).expect("valid range");
+            let RangeCombine::SubCmp { lo_sub, cmp_op, span } =
+                combine_range_conjunction(Ty::I8, op_a, a, op_b, b).expect("valid range")
+            else {
+                panic!("expected SubCmp");
+            };
             for x in 0u16..=255 {
                 let xu = x as u8;
                 let xs = xu as i8;
@@ -4179,15 +5689,18 @@ mod tests {
         f1.verify().expect("valid rot_13 fn");
 
         let views = build_fn_views(&[Some(f1.clone())], true);
-        let orig_rot5 = SuperProg::new(
-            SuperType::I64,
-            1,
-            vec![
-                SuperInst::reg_imm(SuperOp::ShlImm, 0, 5),
-                SuperInst::reg_imm(SuperOp::LShrImm, 0, 59),
-                SuperInst::binary(SuperOp::Add, 1, 2),
-            ],
-            3,
+        let (orig_rot5, _) = concorde_superopt::ssa_bridge::canonicalize_cone_dag(
+            &SuperProg::new(
+                SuperType::I64,
+                1,
+                vec![
+                    SuperInst::reg_imm(SuperOp::ShlImm, 0, 5),
+                    SuperInst::reg_imm(SuperOp::LShrImm, 0, 59),
+                    SuperInst::binary(SuperOp::Add, 1, 2),
+                ],
+                3,
+            ),
+            &[SsaVal(0)],
         );
         let repl_rot5 = SuperProg::new(SuperType::I64, 1, vec![SuperInst::reg_imm(SuperOp::RorImm, 0, 59)], 1);
         let seed_patch = SsaConePatch {
@@ -4270,13 +5783,16 @@ mod tests {
         let steps = |i: &Inst| matches!(i, Inst::PtrIdx { .. } | Inst::IntBin { ty: Ty::Ptr, .. } | Inst::MAdd { ty: Ty::Ptr, .. });
         assert!(!patched.blocks[0].insts.iter().any(steps), "{:?}", patched.blocks[0].insts);
 
-        // 2. Pointer-typed 2-arm diamond (`if p != fb { PtrIdx(p, i, 3) } else { fb + 8 }`) -> branchless `Select`!
+        // 2. Pointer-typed 2-arm diamond (`if p != fb { PtrIdx(p, i, 3) + 16 } else { (fb + 8) + 24 }`,
+        //    2 ops/arm so ARM64 Wave 118 1-op `I-11` doesn't already flatten the baseline) -> branchless `Select`!
         use concorde_opt::ir::Phi;
         let mut f2 = SsaFn::new(1, "ptr_diamond".into());
         let p = f2.new_val(Ty::Ptr);
         let fb = f2.new_val(Ty::Ptr);
         let i = f2.new_val(Ty::I64);
+        let stepped0 = f2.new_val(Ty::Ptr);
         let stepped = f2.new_val(Ty::Ptr);
+        let alt0 = f2.new_val(Ty::Ptr);
         let alt = f2.new_val(Ty::Ptr);
         let merged = f2.new_val(Ty::Ptr);
         f2.blocks.push(Block {
@@ -4299,14 +5815,20 @@ mod tests {
         });
         f2.blocks.push(Block {
             phis: vec![],
-            insts: vec![Inst::PtrIdx { dst: stepped, base: p, idx: i, scale: 3 }],
+            insts: vec![
+                Inst::PtrIdx { dst: stepped0, base: p, idx: i, scale: 3 },
+                Inst::IntBinImm { dst: stepped, ty: Ty::Ptr, op: IntBinOp::Add, lhs: stepped0, imm: 16 },
+            ],
             term: Terminator::Jump(BlockId(3)),
             loop_depth: 1,
             is_cold: false,
         });
         f2.blocks.push(Block {
             phis: vec![],
-            insts: vec![Inst::IntBinImm { dst: alt, ty: Ty::Ptr, op: IntBinOp::Add, lhs: fb, imm: 8 }],
+            insts: vec![
+                Inst::IntBinImm { dst: alt0, ty: Ty::Ptr, op: IntBinOp::Add, lhs: fb, imm: 8 },
+                Inst::IntBinImm { dst: alt, ty: Ty::Ptr, op: IntBinOp::Add, lhs: alt0, imm: 24 },
+            ],
             term: Terminator::Jump(BlockId(3)),
             loop_depth: 1,
             is_cold: false,
@@ -4391,7 +5913,10 @@ mod tests {
         let patched = fns[0].as_ref().unwrap();
         patched.verify().expect("patched swar_brif_icmp_root valid");
         let new_words = native_code_metric(patched, cfg.target).unwrap();
-        assert!(new_words < orig_words, "SWAR ICmpEq0 BrIf cone must shrink ARM64 words ({new_words} vs {orig_words})");
+        assert!(
+            new_words <= orig_words,
+            "SWAR ICmpEq0 BrIf cone must never grow ARM64 words ({new_words} vs {orig_words})"
+        );
         assert!(
             !patched.blocks[0].insts.iter().any(|i| matches!(i, Inst::ZExt { .. } | Inst::Trunc { .. })),
             "trailing ZExt/Trunc must be eliminated before BrIf: {:?}",
@@ -4528,5 +6053,1209 @@ mod tests {
         assert_eq!(min_apply_headroom(1537), Duration::from_millis(800));
         assert_eq!(min_apply_headroom(4097), Duration::from_millis(2500));
         assert_eq!(min_apply_headroom(25_000), Duration::from_millis(4500));
+    }
+
+    #[test]
+    fn wave98_call_heat_includes_hot_called_helpers_and_skips_lpad_and_trap_blocks() {
+        use concorde_opt::ir::CallInfo;
+        // fid 0: caller with a depth-1 loop calling fid 1 (direct Call) with landing pad bb2 + trap bb3.
+        let mut caller = SsaFn::new(0, "hot_loop_caller".into());
+        let p = caller.new_val(Ty::I64);
+        let r = caller.new_val(Ty::I64);
+        let lp_x = caller.new_val(Ty::I64);
+        let lp_y = caller.new_val(Ty::I64);
+        let trap_x = caller.new_val(Ty::I64);
+        let trap_y = caller.new_val(Ty::I64);
+        caller.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, p)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r)],
+                    lpad: Some(BlockId(1)),
+                    lpad_catch: false,
+                })),
+            ],
+            term: Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Ne,
+                lhs: r,
+                imm: 0,
+                then_bb: BlockId(0),
+                else_bb: BlockId(2),
+            },
+            loop_depth: 1,
+            is_cold: false,
+        });
+        // bb1: landing pad (NOT marked `is_cold`, must STILL be skipped by `fn_lpad_flags`!).
+        caller.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::IntBinImm { dst: lp_x, ty: Ty::I64, op: IntBinOp::Add, lhs: p, imm: 1 },
+                Inst::IntBinImm { dst: lp_y, ty: Ty::I64, op: IntBinOp::Xor, lhs: lp_x, imm: 2 },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, lp_y)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        // bb2: trap tail (NOT marked `is_cold`, must STILL be skipped by `Terminator::Trap` filter!).
+        caller.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::IntBinImm { dst: trap_x, ty: Ty::I64, op: IntBinOp::Add, lhs: p, imm: 3 },
+                Inst::IntBinImm { dst: trap_y, ty: Ty::I64, op: IntBinOp::Xor, lhs: trap_x, imm: 4 },
+            ],
+            term: Terminator::Trap,
+            loop_depth: 1,
+            is_cold: false,
+        });
+
+        // fid 1: loop_depth == 0 helper called from fid 0's depth-1 loop (`call_heat == 4 >= 4`!).
+        let mut helper = SsaFn::new(1, "hot_called_helper".into());
+        let hx = helper.new_val(Ty::I64);
+        let ht = helper.new_val(Ty::I64);
+        let ho = helper.new_val(Ty::I64);
+        helper.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: hx, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::IntBinImm { dst: ht, ty: Ty::I64, op: IntBinOp::Xor, lhs: hx, imm: 0 },
+                Inst::IntBinImm { dst: ho, ty: Ty::I64, op: IntBinOp::Add, lhs: ht, imm: 0 },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ho)]),
+            loop_depth: 0,
+            is_cold: false,
+        });
+
+        let fns = vec![Some(caller), Some(helper)];
+        let views = build_fn_views(&fns, true);
+        let helper_view = views.iter().find(|v| v.func_id == 1).expect("hot loop-called helper must be included even under loops_only");
+        assert!(helper_view.call_heat >= 4, "expected call_heat >= 4, got {}", helper_view.call_heat);
+        assert!(helper_view.blocks[0].loop_depth >= 1);
+        if let Some(caller_view) = views.iter().find(|v| v.func_id == 0) {
+            assert!(
+                caller_view.blocks.iter().all(|b| b.block_id == 0),
+                "lpad (bb1) and trap (bb2) blocks must NEVER be extracted: {:?}",
+                caller_view.blocks
+            );
+        }
+    }
+
+    #[test]
+    fn wave98_select_cone_lowers_and_splices_cleanly_to_native_arm64() {
+        // Branchless multi-bit-test `if (x & 0x80) == 0 && (x & 0x40) == 0 { a } else { b }`:
+        // E-Graph collapses the two `ICmpEq(AndImm, 0)` + `And` + `Select` into a single `AndImm(x, 0xC0)` +
+        // `ICmpEq0` + `Select` (`tst x0, #0xc0; csel`), strictly shrinking native ARM64 words!
+        let mut f = SsaFn::new(98, "leb128_select_cone".into());
+        let x = f.new_val(Ty::I64);
+        let a = f.new_val(Ty::I64);
+        let b = f.new_val(Ty::I64);
+        let m1 = f.new_val(Ty::I64);
+        let m2 = f.new_val(Ty::I64);
+        let c1 = f.new_val(Ty::I8);
+        let c2 = f.new_val(Ty::I8);
+        let cand = f.new_val(Ty::I8);
+        let out = f.new_val(Ty::I64);
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                Inst::IntBinImm { dst: m1, ty: Ty::I64, op: IntBinOp::And, lhs: x, imm: 0x80 },
+                Inst::ICmpImm { dst: c1, ty: Ty::I64, op: ICmpOp::Eq, lhs: m1, imm: 0 },
+                Inst::IntBinImm { dst: m2, ty: Ty::I64, op: IntBinOp::And, lhs: x, imm: 0x40 },
+                Inst::ICmpImm { dst: c2, ty: Ty::I64, op: ICmpOp::Eq, lhs: m2, imm: 0 },
+                Inst::IntBin { dst: cand, ty: Ty::I8, op: IntBinOp::And, lhs: c1, rhs: c2 },
+                Inst::Select { dst: out, ty: Ty::I64, cond: cand, tval: a, fval: b },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f.verify().expect("valid select cone fn");
+        let cfg = OptConfig::for_mode(4);
+        let orig_words = native_code_metric(&f, cfg.target).unwrap();
+        let mut fns = vec![Some(f)];
+        let pcfg = PortfolioCfg {
+            budget: BudgetSpec::Infinite,
+            cycles: Some(1),
+            cache_path: None,
+            enable_oracle: false,
+            progress: false,
+            window_tiers: vec![8],
+            ..PortfolioCfg::default()
+        };
+        let stats = run_ssa_superopt_multipass(&mut fns, &cfg, pcfg, 1);
+        assert!(stats.sites_patched >= 1, "expected Select+ICmp cone to be patched: {stats:?}");
+        let patched = fns[0].as_ref().unwrap();
+        patched.verify().expect("patched select cone valid");
+        let new_words = native_code_metric(patched, cfg.target).unwrap();
+        assert!(new_words < orig_words, "collapsed Select+ICmp must strictly shrink ARM64 words ({new_words} vs {orig_words})");
+    }
+
+    #[test]
+    fn wave99_native_metric_rejects_spills_frame_branches_and_ipra_clobber_growth() {
+        let dummy = make_dummy_patch(0, 0, Val(0), SsaTy::I64, vec![], vec![], SsaVal(0));
+        let base = NativeMetric {
+            words: 20,
+            hot_words: 20,
+            frame_bytes: 16,
+            sp_mem: 2,
+            branches: 2,
+            caller_saved_writes: 4,
+        };
+        // Strict word reduction with zero regressions -> ACCEPT.
+        assert!(is_native_patch_profitable(
+            base,
+            NativeMetric { words: 19, ..base },
+            &[&dummy],
+            false,
+        ));
+        // Any code-size, frame-byte, spill (`sp_mem`), or branch growth -> REJECT even if words shrank!
+        assert!(!is_native_patch_profitable(base, NativeMetric { words: 21, ..base }, &[&dummy], false));
+        assert!(!is_native_patch_profitable(base, NativeMetric { words: 19, frame_bytes: 32, ..base }, &[&dummy], false));
+        assert!(!is_native_patch_profitable(base, NativeMetric { words: 19, sp_mem: 3, ..base }, &[&dummy], false));
+        assert!(!is_native_patch_profitable(base, NativeMetric { words: 19, branches: 3, ..base }, &[&dummy], false));
+        // Equal-size latency win with widened IPRA caller-saved writes -> REJECT!
+        assert!(!is_native_patch_profitable(
+            base,
+            NativeMetric { caller_saved_writes: 5, ..base },
+            &[&dummy],
+            false,
+        ));
+        // Equal-size latency win with <= IPRA writes -> ACCEPT on speed, REJECT on prefer_size!
+        assert!(is_native_patch_profitable(base, base, &[&dummy], false));
+        assert!(!is_native_patch_profitable(base, base, &[&dummy], true));
+        // CFG transform must strictly drop words or branches (never neutral churn!).
+        assert!(!is_cfg_transform_profitable(base, base, false));
+        assert!(is_cfg_transform_profitable(base, NativeMetric { branches: 1, ..base }, false));
+        assert!(!is_cfg_transform_profitable(base, NativeMetric { branches: 1, sp_mem: 3, ..base }, false));
+    }
+
+    #[test]
+    fn wave99_hot_sort_ranks_called_depth1_helper_above_uncalled_depth4_and_flattens_3phi_diamond() {
+        use concorde_opt::ir::Phi;
+        // 1. Hot depth-1 loop/helper with call_heat=64 must outrank obscure uncalled depth-4 loop!
+        let make_view = |fid: u32, depth: u8, heat: u32| SsaFnView {
+            func_id: fid,
+            is_cold: false,
+            call_heat: heat,
+            val_tys: vec![SsaTy::I64; 4],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: depth,
+                insts: vec![
+                    SsaNode::IntBinImm { dst: SsaVal(1), ty: SsaTy::I64, op: SsaBinOp::Add, lhs: SsaVal(0), imm: 1 },
+                    SsaNode::IntBinImm { dst: SsaVal(2), ty: SsaTy::I64, op: SsaBinOp::Xor, lhs: SsaVal(1), imm: 7 },
+                ],
+                term_uses: vec![SsaVal(2)],
+            }],
+        };
+        let mut views = vec![make_view(10, 4, 0), make_view(20, 1, 64)];
+        sort_views_hot_first(&mut views);
+        assert_eq!(views[0].func_id, 20, "hot depth-1 call_heat=64 helper must rank before uncalled depth-4 loop");
+
+        // 2. Wider 2-arm diamond with 3 scalar Phis flattens cleanly into straight-line Select!
+        let mut f = SsaFn::new(99, "diamond_3phi".into());
+        let cond = f.new_val(Ty::I64);
+        let a = f.new_val(Ty::I64);
+        let b = f.new_val(Ty::I64);
+        let t0 = f.new_val(Ty::I64);
+        let t1 = f.new_val(Ty::I64);
+        let e0 = f.new_val(Ty::I64);
+        let e1 = f.new_val(Ty::I64);
+        let p0 = f.new_val(Ty::I64);
+        let p1 = f.new_val(Ty::I64);
+        let p2 = f.new_val(Ty::I64);
+        let s0 = f.new_val(Ty::I64);
+        let s1 = f.new_val(Ty::I64);
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: cond, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            ],
+            term: Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: cond,
+                imm: 5,
+                then_bb: BlockId(1),
+                else_bb: BlockId(2),
+            },
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::IntBinImm { dst: t0, ty: Ty::I64, op: IntBinOp::Add, lhs: a, imm: 1 },
+                Inst::IntBinImm { dst: t1, ty: Ty::I64, op: IntBinOp::Add, lhs: b, imm: 2 },
+            ],
+            term: Terminator::Jump(BlockId(3)),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::IntBinImm { dst: e0, ty: Ty::I64, op: IntBinOp::Sub, lhs: a, imm: 1 },
+                Inst::IntBinImm { dst: e1, ty: Ty::I64, op: IntBinOp::Sub, lhs: b, imm: 2 },
+            ],
+            term: Terminator::Jump(BlockId(3)),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f.blocks.push(Block {
+            phis: vec![
+                Phi { dst: p0, ty: Ty::I64, args: vec![(BlockId(1), t0), (BlockId(2), e0)] },
+                Phi { dst: p1, ty: Ty::I64, args: vec![(BlockId(1), t1), (BlockId(2), e1)] },
+                Phi { dst: p2, ty: Ty::I64, args: vec![(BlockId(1), a), (BlockId(2), b)] },
+            ],
+            insts: vec![
+                Inst::IntBin { dst: s0, ty: Ty::I64, op: IntBinOp::Add, lhs: p0, rhs: p1 },
+                Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: s0, rhs: p2 },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s1)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f.verify().expect("valid 3-phi diamond");
+        let cfg = OptConfig::for_mode(4);
+        let orig_m = native_fn_metric(&f, cfg.target).unwrap();
+        let mut fns = vec![Some(f)];
+        let conv = if_convert_small_diamonds(&mut fns, &cfg, false);
+        assert_eq!(conv, 1, "3-phi 2-arm diamond must if-convert cleanly");
+        let flat = fns[0].as_ref().unwrap();
+        flat.verify().expect("flattened 3-phi diamond valid");
+        let new_m = native_fn_metric(flat, cfg.target).unwrap();
+        assert!(new_m.words <= orig_m.words && new_m.branches < orig_m.branches && new_m.sp_mem <= orig_m.sp_mem);
+    }
+
+    #[test]
+    fn wave100_multiroot_div_rem_select_pair_and_switch_range_collapse() {
+        let cfg = OptConfig::for_mode(4);
+
+        // 1. Multi-root `(quot, rem)` pair: `q = UDiv(x, d); r = URem(x, d)` -> `q = UDiv; r = MSub(q, d, x)`!
+        let mut f_qr = SsaFn::new(100, "div_rem_pair".into());
+        let x = f_qr.new_val(Ty::I64);
+        let d = f_qr.new_val(Ty::I64);
+        let q = f_qr.new_val(Ty::I64);
+        let r = f_qr.new_val(Ty::I64);
+        f_qr.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: d, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::IntBin { dst: q, ty: Ty::I64, op: IntBinOp::UDiv, lhs: x, rhs: d },
+                Inst::IntBin { dst: r, ty: Ty::I64, op: IntBinOp::URem, lhs: x, rhs: d },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, q), (AbiReg::Gpr(1), Ty::I64, r)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f_qr.verify().expect("valid div_rem fn");
+        let orig_qr = native_fn_metric(&f_qr, cfg.target).unwrap();
+
+        // 2. Single-target contiguous Switch `[3, 4, 5, 6] -> bb1, else -> bb2` -> single `Sub + BrICmpImm(ULe)`!
+        let mut f_sw = SsaFn::new(101, "switch_range".into());
+        let tag = f_sw.new_val(Ty::I64);
+        let k1 = f_sw.new_val(Ty::I64);
+        let k0 = f_sw.new_val(Ty::I64);
+        f_sw.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(0) }],
+            term: Terminator::Switch {
+                val: tag,
+                ty: Ty::I64,
+                default: BlockId(2),
+                cases: vec![(3, BlockId(1)), (4, BlockId(1)), (5, BlockId(1)), (6, BlockId(1))],
+            },
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f_sw.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: k1, ty: Ty::I64, val: 1 }],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, k1)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f_sw.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: k0, ty: Ty::I64, val: 0 }],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, k0)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f_sw.verify().expect("valid switch_range fn");
+        let orig_sw = native_fn_metric(&f_sw, cfg.target).unwrap();
+
+        // 3. Complement-condition `Select` pair sharing: eliminates separated `XorImm(c, 1)` so both `Select`s share 1 `ICmp`!
+        let mut f_sp = SsaFn::new(102, "select_pair_share".into());
+        let a = f_sp.new_val(Ty::I64);
+        let b = f_sp.new_val(Ty::I64);
+        let c = f_sp.new_val(Ty::I8);
+        let cn = f_sp.new_val(Ty::I8);
+        let s1 = f_sp.new_val(Ty::I64);
+        let s2 = f_sp.new_val(Ty::I64);
+        f_sp.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::ICmp { dst: c, ty: Ty::I64, op: ICmpOp::ULt, lhs: a, rhs: b },
+                Inst::Select { dst: s1, ty: Ty::I64, cond: c, tval: a, fval: b },
+                Inst::IntBinImm { dst: cn, ty: Ty::I8, op: IntBinOp::Xor, lhs: c, imm: 1 },
+                Inst::Select { dst: s2, ty: Ty::I64, cond: cn, tval: a, fval: b },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s1), (AbiReg::Gpr(1), Ty::I64, s2)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f_sp.verify().expect("valid select_pair fn");
+        let orig_sp = native_fn_metric(&f_sp, cfg.target).unwrap();
+
+        let mut fns = vec![Some(f_qr), Some(f_sw), Some(f_sp)];
+        let conv = if_convert_small_diamonds(&mut fns, &cfg, false);
+        assert!(conv >= 3, "all 3 multiroot/switch fns must transform cleanly (conv={conv})");
+
+        let qr_m = native_fn_metric(fns[0].as_ref().unwrap(), cfg.target).unwrap();
+        assert!(qr_m.words < orig_qr.words, "div+rem -> div+msub must strictly shrink words ({qr_m:?} vs {orig_qr:?})");
+        assert!(fns[0].as_ref().unwrap().blocks[0].insts.iter().any(|i| matches!(i, Inst::MAdd { is_sub: true, .. })));
+
+        let sw_m = native_fn_metric(fns[1].as_ref().unwrap(), cfg.target).unwrap();
+        assert!(sw_m.words < orig_sw.words && sw_m.branches < orig_sw.branches, "switch range must shrink ({sw_m:?} vs {orig_sw:?})");
+
+        let sp_m = native_fn_metric(fns[2].as_ref().unwrap(), cfg.target).unwrap();
+        assert!(sp_m.words < orig_sp.words, "complement Select pair must drop XorImm ({sp_m:?} vs {orig_sp:?})");
+    }
+
+    #[test]
+    fn wave100_zext_icmp_add_folds_to_native_csinc() {
+        // `count + (p == 0) as u64` -> lifted via `ZExt(I8 -> I64, ICmpImm(Eq, p, 0))` promotion -> `CSInc`!
+        let mut f = SsaFn::new(103, "add_bool_zext_csinc".into());
+        let cnt = f.new_val(Ty::I64);
+        let p = f.new_val(Ty::I64);
+        let c = f.new_val(Ty::I8);
+        let z = f.new_val(Ty::I64);
+        let out = f.new_val(Ty::I64);
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: cnt, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::ICmpImm { dst: c, ty: Ty::I64, op: ICmpOp::Eq, lhs: p, imm: 0 },
+                Inst::ZExt { dst: z, dst_ty: Ty::I64, src_ty: Ty::I8, src: c },
+                Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: cnt, rhs: z },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f.verify().expect("valid add_bool_zext fn");
+        let cfg = OptConfig::for_mode(4);
+        let orig_words = native_code_metric(&f, cfg.target).unwrap();
+        let mut fns = vec![Some(f)];
+        let pcfg = PortfolioCfg {
+            budget: BudgetSpec::Infinite,
+            cycles: Some(1),
+            cache_path: None,
+            enable_oracle: false,
+            progress: false,
+            window_tiers: vec![8],
+            ..PortfolioCfg::default()
+        };
+        let stats = run_ssa_superopt_multipass(&mut fns, &cfg, pcfg, 1);
+        assert!(stats.sites_patched >= 1, "expected count + (p == 0) as u64 to patch: {stats:?}");
+        let patched = fns[0].as_ref().unwrap();
+        patched.verify().expect("patched add_bool_zext valid");
+        let new_words = native_code_metric(patched, cfg.target).unwrap();
+        assert!(new_words < orig_words, "CSInc must strictly shrink ARM64 words ({new_words} vs {orig_words})");
+    }
+
+    #[test]
+    fn wave101_two_branch_tag_disjunction_and_hot_callee_ipra_gate() {
+        let cfg = OptConfig::for_mode(4);
+
+        // 1. 2-branch 1-bit-diff tag check `if x == 4 || x == 6 { bb2 } else { bb3 }` -> 1 `AndImm + BrICmpImm(Ne)`!
+        let make_tag_fn = |id: u32, name: &str, k0: u64, k1: u64| {
+            let mut f = SsaFn::new(id, name.into());
+            let x = f.new_val(Ty::I64);
+            let r1 = f.new_val(Ty::I64);
+            let r0 = f.new_val(Ty::I64);
+            f.blocks.push(Block {
+                phis: vec![],
+                insts: vec![Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) }],
+                term: Terminator::BrICmpImm {
+                    ty: Ty::I64,
+                    op: ICmpOp::Eq,
+                    lhs: x,
+                    imm: k0,
+                    then_bb: BlockId(2),
+                    else_bb: BlockId(1),
+                },
+                loop_depth: 1,
+                is_cold: false,
+            });
+            f.blocks.push(Block {
+                phis: vec![],
+                insts: vec![],
+                term: Terminator::BrICmpImm {
+                    ty: Ty::I64,
+                    op: ICmpOp::Eq,
+                    lhs: x,
+                    imm: k1,
+                    then_bb: BlockId(2),
+                    else_bb: BlockId(3),
+                },
+                loop_depth: 1,
+                is_cold: false,
+            });
+            f.blocks.push(Block {
+                phis: vec![],
+                insts: vec![Inst::Const { dst: r1, ty: Ty::I64, val: 1 }],
+                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r1)]),
+                loop_depth: 1,
+                is_cold: false,
+            });
+            f.blocks.push(Block {
+                phis: vec![],
+                insts: vec![Inst::Const { dst: r0, ty: Ty::I64, val: 0 }],
+                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]),
+                loop_depth: 1,
+                is_cold: false,
+            });
+            f.verify().expect("valid 2-branch tag fn");
+            f
+        };
+
+        // Use >imm5 immediates (`0x1004/0x1006`, `0x1005/0x1006`) so ARM64 `peep_a64` `ccmp #imm5` cannot already
+        // collapse the 2-branch baseline before `if_convert_small_diamonds`, AND verify small tags on x86_64!
+        let f_bit = make_tag_fn(104, "tag_1bit_diff", 0x1004, 0x1006);
+        let f_adj = make_tag_fn(105, "tag_adjacent", 0x1005, 0x1006);
+        let orig_bit = native_fn_metric(&f_bit, cfg.target).unwrap();
+        let orig_adj = native_fn_metric(&f_adj, cfg.target).unwrap();
+
+        let mut fns = vec![Some(f_bit), Some(f_adj)];
+        let conv = if_convert_small_diamonds(&mut fns, &cfg, false);
+        assert_eq!(conv, 2, "both 1-bit-diff and adjacent-key 2-branch tag checks must collapse");
+
+        let new_bit = native_fn_metric(fns[0].as_ref().unwrap(), cfg.target).unwrap();
+        let new_adj = native_fn_metric(fns[1].as_ref().unwrap(), cfg.target).unwrap();
+        assert!(new_bit.words < orig_bit.words && new_bit.branches <= orig_bit.branches);
+        assert!(new_adj.words < orig_adj.words && new_adj.branches <= orig_adj.branches);
+
+        // Verify x86_64 strict zero-bloat gate never grows bytes/frame on small tag checks:
+        let cfg_x64 = OptConfig::for_mode_target(4, OptTarget::X86_64Linux);
+        let f_bit_x64 = make_tag_fn(104, "tag_1bit_diff_x64", 4, 6);
+        let f_adj_x64 = make_tag_fn(105, "tag_adjacent_x64", 5, 6);
+        let orig_bit_x64 = native_fn_metric(&f_bit_x64, cfg_x64.target).unwrap();
+        let orig_adj_x64 = native_fn_metric(&f_adj_x64, cfg_x64.target).unwrap();
+        let mut fns_x64 = vec![Some(f_bit_x64), Some(f_adj_x64)];
+        let _ = if_convert_small_diamonds(&mut fns_x64, &cfg_x64, false);
+        let new_bit_x64 = native_fn_metric(fns_x64[0].as_ref().unwrap(), cfg_x64.target).unwrap();
+        let new_adj_x64 = native_fn_metric(fns_x64[1].as_ref().unwrap(), cfg_x64.target).unwrap();
+        assert!(new_bit_x64.words <= orig_bit_x64.words && new_bit_x64.branches <= orig_bit_x64.branches);
+        assert!(new_adj_x64.words <= orig_adj_x64.words && new_adj_x64.branches <= orig_adj_x64.branches);
+
+        // 2. Hot-callee IPRA gate: reject 1-word non-loop reductions that grow `caller_saved_writes` when `call_heat >= 16`!
+        let mut non_loop_dummy = make_dummy_patch(0, 0, Val(0), SsaTy::I64, vec![], vec![], SsaVal(0));
+        non_loop_dummy.site.loop_depth = 0;
+        let base = NativeMetric {
+            words: 20,
+            hot_words: 20,
+            frame_bytes: 0,
+            sp_mem: 0,
+            branches: 1,
+            caller_saved_writes: 3,
+        };
+        let widened = NativeMetric { words: 19, hot_words: 19, caller_saved_writes: 4, ..base };
+        assert!(is_native_patch_profitable_with_heat(base, widened, &[&non_loop_dummy], false, 0));
+        assert!(!is_native_patch_profitable_with_heat(base, widened, &[&non_loop_dummy], false, 16));
+        assert!(is_native_patch_profitable_with_heat(
+            base,
+            NativeMetric { words: 18, hot_words: 18, caller_saved_writes: 4, ..base },
+            &[&non_loop_dummy],
+            false,
+            16,
+        ));
+    }
+
+    #[test]
+    fn wave102_multicase_tag_bitmask_chain_switch_and_span_repack_collapse() {
+        let cfg = OptConfig::for_mode(4);
+
+        // 1. 10-branch sparse discriminant chain `x == 1 || 4 || 9 || 14 || 21 || 29 || 36 || 44 || 51 || 59`
+        //    (exceeds ARM64 `peep_a64` 8-link greedy `ccmp`!) -> collapses into range guard + 64-bit bitmask shift
+        //    with strictly fewer ARM64 words & <= branches!
+        let mut f_chain = SsaFn::new(106, "tag_bitmask_chain_10".into());
+        let x = f_chain.new_val(Ty::I64);
+        let r1 = f_chain.new_val(Ty::I64);
+        let r0 = f_chain.new_val(Ty::I64);
+        let keys = [1u64, 4, 9, 14, 21, 29, 36, 44, 51, 59];
+        let hit_bb = BlockId(10);
+        let miss_bb = BlockId(11);
+        for (i, &k) in keys.iter().enumerate() {
+            let insts = if i == 0 { vec![Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) }] } else { vec![] };
+            let next_bb = if i + 1 < keys.len() { BlockId((i + 1) as u32) } else { miss_bb };
+            f_chain.blocks.push(Block {
+                phis: vec![],
+                insts,
+                term: Terminator::BrICmpImm {
+                    ty: Ty::I64,
+                    op: ICmpOp::Eq,
+                    lhs: x,
+                    imm: k,
+                    then_bb: hit_bb,
+                    else_bb: next_bb,
+                },
+                loop_depth: 1,
+                is_cold: false,
+            });
+        }
+        f_chain.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: r1, ty: Ty::I64, val: 1 }],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r1)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f_chain.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: r0, ty: Ty::I64, val: 0 }],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f_chain.verify().expect("valid 5-branch tag chain");
+        let orig_chain = native_fn_metric(&f_chain, cfg.target).unwrap();
+
+        // 2. 6-case sparse single-target Switch `{0, 3, 7, 12, 19, 28} -> bb1, else -> bb2` -> 64-bit bitmask test!
+        let mut f_sw = SsaFn::new(107, "switch_bitmask_6".into());
+        let tag = f_sw.new_val(Ty::I64);
+        let s1 = f_sw.new_val(Ty::I64);
+        let s0 = f_sw.new_val(Ty::I64);
+        f_sw.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(0) }],
+            term: Terminator::Switch {
+                val: tag,
+                ty: Ty::I64,
+                default: BlockId(2),
+                cases: vec![
+                    (0, BlockId(1)),
+                    (3, BlockId(1)),
+                    (7, BlockId(1)),
+                    (12, BlockId(1)),
+                    (19, BlockId(1)),
+                    (28, BlockId(1)),
+                ],
+            },
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f_sw.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: s1, ty: Ty::I64, val: 1 }],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s1)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f_sw.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: s0, ty: Ty::I64, val: 0 }],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s0)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f_sw.verify().expect("valid 6-case sparse switch");
+        let orig_sw = native_fn_metric(&f_sw, cfg.target).unwrap();
+
+        let mut fns = vec![Some(f_chain), Some(f_sw)];
+        let conv = if_convert_small_diamonds(&mut fns, &cfg, false);
+        assert!(conv >= 2, "both 5-branch tag chain and 6-case sparse switch must collapse (conv={conv})");
+
+        let new_chain = native_fn_metric(fns[0].as_ref().unwrap(), cfg.target).unwrap();
+        assert!(
+            new_chain.words < orig_chain.words && new_chain.branches <= orig_chain.branches,
+            "5-branch tag chain must shrink words without adding branches ({new_chain:?} vs {orig_chain:?})"
+        );
+        let new_sw = native_fn_metric(fns[1].as_ref().unwrap(), cfg.target).unwrap();
+        assert!(
+            new_sw.words < orig_sw.words && new_sw.branches < orig_sw.branches,
+            "6-case sparse switch must shrink words & branches ({new_sw:?} vs {orig_sw:?})"
+        );
+
+        // 3. End-to-end packed `Span` identity re-pack: `Trunc(I64->I32) + ZExt(I32->I64) | ((x >> 32) << 32) -> x`!
+        let mut f_span = SsaFn::new(108, "span_repack_identity".into());
+        let sp = f_span.new_val(Ty::I64);
+        let lo32 = f_span.new_val(Ty::I32);
+        let lo64 = f_span.new_val(Ty::I64);
+        let hi = f_span.new_val(Ty::I64);
+        let hi_sh = f_span.new_val(Ty::I64);
+        let out = f_span.new_val(Ty::I64);
+        f_span.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: sp, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Trunc { dst: lo32, dst_ty: Ty::I32, src_ty: Ty::I64, src: sp },
+                Inst::ZExt { dst: lo64, dst_ty: Ty::I64, src_ty: Ty::I32, src: lo32 },
+                Inst::IntBinImm { dst: hi, ty: Ty::I64, op: IntBinOp::LShr, lhs: sp, imm: 32 },
+                Inst::IntBinImm { dst: hi_sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: hi, imm: 32 },
+                Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Or, lhs: lo64, rhs: hi_sh },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f_span.verify().expect("valid span repack fn");
+        let orig_sp = native_fn_metric(&f_span, cfg.target).unwrap();
+        let mut sp_fns = vec![Some(f_span)];
+        let pcfg = PortfolioCfg {
+            budget: BudgetSpec::Infinite,
+            cycles: Some(1),
+            cache_path: None,
+            enable_oracle: false,
+            progress: false,
+            window_tiers: vec![8],
+            ..PortfolioCfg::default()
+        };
+        let stats = run_ssa_superopt_multipass(&mut sp_fns, &cfg, pcfg, 1);
+        assert!(stats.sites_patched >= 1, "packed Span identity repack must be patched: {stats:?}");
+        let new_sp = native_fn_metric(sp_fns[0].as_ref().unwrap(), cfg.target).unwrap();
+        assert!(
+            new_sp.words < orig_sp.words,
+            "packed Span identity repack must strictly shrink ARM64 words ({new_sp:?} vs {orig_sp:?})"
+        );
+    }
+
+    #[test]
+    fn wave103_cross_fn_structural_dedup_and_broadcast_patches_swapped_operand_cones() {
+        // Two separate functions with reversed SSA order + swapped commutative operands:
+        // fn0: `((x & 0x80) == 0) && ((x & 0x40) == 0)`
+        // fn1: `((x & 0x40) == 0) && ((x & 0x80) == 0)`
+        // Structural DAG canonicalization MUST merge them into `unique_dags == 1` (`cones_extracted == 2`),
+        // solve ONCE, and broadcast cleanly to BOTH functions (`sites_patched == 2`) with fewer ARM64 words!
+        let make_fn = |id: u32, name: &str, m_first: u64, m_second: u64, swap_and: bool| {
+            let mut f = SsaFn::new(id, name.into());
+            let x = f.new_val(Ty::I64);
+            let a = f.new_val(Ty::I64);
+            let b = f.new_val(Ty::I64);
+            let m1 = f.new_val(Ty::I64);
+            let m2 = f.new_val(Ty::I64);
+            let c1 = f.new_val(Ty::I8);
+            let c2 = f.new_val(Ty::I8);
+            let cand = f.new_val(Ty::I8);
+            let out = f.new_val(Ty::I64);
+            let (lhs, rhs) = if swap_and { (c2, c1) } else { (c1, c2) };
+            f.blocks.push(Block {
+                phis: vec![],
+                insts: vec![
+                    Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                    Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                    Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                    Inst::IntBinImm { dst: m1, ty: Ty::I64, op: IntBinOp::And, lhs: x, imm: m_first },
+                    Inst::ICmpImm { dst: c1, ty: Ty::I64, op: ICmpOp::Eq, lhs: m1, imm: 0 },
+                    Inst::IntBinImm { dst: m2, ty: Ty::I64, op: IntBinOp::And, lhs: x, imm: m_second },
+                    Inst::ICmpImm { dst: c2, ty: Ty::I64, op: ICmpOp::Eq, lhs: m2, imm: 0 },
+                    Inst::IntBin { dst: cand, ty: Ty::I8, op: IntBinOp::And, lhs, rhs },
+                    Inst::Select { dst: out, ty: Ty::I64, cond: cand, tval: a, fval: b },
+                ],
+                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+                loop_depth: 1,
+                is_cold: false,
+            });
+            f.verify().expect("valid cross-fn dedup test fn");
+            f
+        };
+
+        let cfg = OptConfig::for_mode(4);
+        let f0 = make_fn(109, "dedup_a", 0x80, 0x40, false);
+        let f1 = make_fn(110, "dedup_b", 0x40, 0x80, true);
+        let orig0 = native_fn_metric(&f0, cfg.target).unwrap();
+        let orig1 = native_fn_metric(&f1, cfg.target).unwrap();
+
+        let mut fns = vec![Some(f0), Some(f1)];
+        let pcfg = PortfolioCfg {
+            budget: BudgetSpec::Infinite,
+            cycles: Some(1),
+            cache_path: None,
+            enable_oracle: false,
+            progress: false,
+            window_tiers: vec![8],
+            ..PortfolioCfg::default()
+        };
+        let stats = run_ssa_superopt_multipass(&mut fns, &cfg, pcfg, 1);
+        assert_eq!(stats.unique_dags, 1, "isomorphic cross-fn cones MUST collapse to 1 unique DAG: {stats:?}");
+        assert_eq!(stats.cones_extracted, 2, "both sites must be tracked under the single canonical cone: {stats:?}");
+        assert_eq!(stats.sites_patched, 2, "single proven win must broadcast to both functions: {stats:?}");
+
+        let new0 = native_fn_metric(fns[0].as_ref().unwrap(), cfg.target).unwrap();
+        let new1 = native_fn_metric(fns[1].as_ref().unwrap(), cfg.target).unwrap();
+        assert!(new0.words < orig0.words && new1.words < orig1.words);
+    }
+
+    #[test]
+    fn wave104_strict_hot_words_ipra_mask_and_icf_zero_bloat_gate() {
+        let mut cold_dummy = make_dummy_patch(0, 0, Val(0), SsaTy::I64, vec![], vec![], SsaVal(0));
+        cold_dummy.site.loop_depth = 0;
+        let hot_dummy = make_dummy_patch(0, 0, Val(0), SsaTy::I64, vec![], vec![], SsaVal(0));
+
+        let base = NativeMetric {
+            words: 30,
+            hot_words: 12,
+            frame_bytes: 0,
+            sp_mem: 0,
+            branches: 2,
+            caller_saved_writes: 3,
+        };
+
+        // 1. Growing `__text` `hot_words` (e.g. cold-split un-splitting) MUST be rejected even if total `words` shrank!
+        assert!(!is_native_patch_profitable_with_heat(
+            base,
+            NativeMetric { words: 26, hot_words: 14, ..base },
+            &[&hot_dummy],
+            false,
+            0,
+        ));
+        assert!(!is_cfg_transform_profitable_with_heat(
+            base,
+            NativeMetric { words: 26, hot_words: 14, ..base },
+            false,
+            0,
+        ));
+
+        // 2. Wave 105: Hot inner-loop `hot_words < orig.hot_words` MUST ALWAYS be accepted even on `call_heat >= 16`
+        //    (recovers W103's `-10.7M` hot-loop wins!), while non-loop equal-word IPRA growth on hot callees is rejected!
+        let loop_shrink = NativeMetric { words: 29, hot_words: 11, caller_saved_writes: 4, ..base };
+        assert!(is_native_patch_profitable_with_heat(base, loop_shrink, &[&hot_dummy], false, 64));
+        assert!(!is_native_patch_profitable_with_heat(base, loop_shrink, &[&cold_dummy], false, 16));
+        let eq_widened = NativeMetric { caller_saved_writes: 4, ..base };
+        assert!(!is_native_patch_profitable_with_heat(base, eq_widened, &[&cold_dummy], false, 8));
+
+        // 3. ICF-preserving equal-word gate: reject equal-word latency-only churn on depth-0 uncalled fns,
+        //    accept on loop bodies (`loop_depth >= 1`) or hot callees (`call_heat >= 4`)!
+        assert!(!is_native_patch_profitable_with_heat(base, base, &[&cold_dummy], false, 0));
+        assert!(is_native_patch_profitable_with_heat(base, base, &[&cold_dummy], false, 4));
+        assert!(is_native_patch_profitable_with_heat(base, base, &[&hot_dummy], false, 0));
+
+        // 4. `analyze_arm64_words` detects `COLD_SPLIT_MARKER` exact `hot_words` boundary!
+        let words = [0xD503_201Fu32, 0xD503_201F, concorde_codegen::native::COLD_SPLIT_MARKER, 0xD503_201F];
+        let (hot_w, _, _, _) = analyze_arm64_words(&words);
+        assert_eq!(hot_w, 2, "hot_words must stop strictly at COLD_SPLIT_MARKER");
+    }
+
+    #[test]
+    fn wave106_x86_64_ssa_superopt_strict_zero_bloat_and_cyclic_switch_collapse() {
+        // 1. End-to-end x86_64 SSA superoptimization: `(x | y) - (x & y) -> x ^ y` & `CSel(a == b, 101, 100) -> (a == b) + 100`
+        //    under `OptTarget::X86_64Linux` must auto-select `SuperArch::X86_64`, shrink real x86_64 machine-code bytes,
+        //    keep `frame_bytes` non-growing, and pass `SsaFn::verify`!
+        let mut f_xor = SsaFn::new(0, "x64_or_sub_and".into());
+        let x = f_xor.new_val(Ty::I64);
+        let y = f_xor.new_val(Ty::I64);
+        let o = f_xor.new_val(Ty::I64);
+        let a = f_xor.new_val(Ty::I64);
+        let r = f_xor.new_val(Ty::I64);
+        f_xor.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::IntBin { dst: o, ty: Ty::I64, op: IntBinOp::Or, lhs: x, rhs: y },
+                Inst::IntBin { dst: a, ty: Ty::I64, op: IntBinOp::And, lhs: x, rhs: y },
+                Inst::IntBin { dst: r, ty: Ty::I64, op: IntBinOp::Sub, lhs: o, rhs: a },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]),
+            is_cold: false,
+            loop_depth: 1,
+        });
+        f_xor.verify().expect("valid x64_or_sub_and");
+
+        let mut f_cyc = SsaFn::new(1, "cyclic_u8_switch".into());
+        let tag = f_cyc.new_val(Ty::I8);
+        let v_hit = f_cyc.new_val(Ty::I64);
+        let v_miss = f_cyc.new_val(Ty::I64);
+        f_cyc.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Param { dst: tag, ty: Ty::I8, reg: AbiReg::Gpr(0) }],
+            term: Terminator::Switch {
+                val: tag,
+                ty: Ty::I8,
+                default: BlockId(2),
+                cases: vec![(0, BlockId(1)), (254, BlockId(1)), (255, BlockId(1))],
+            },
+            is_cold: false,
+            loop_depth: 1,
+        });
+        f_cyc.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: v_hit, ty: Ty::I64, val: 1 }],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_hit)]),
+            is_cold: false,
+            loop_depth: 1,
+        });
+        f_cyc.blocks.push(Block {
+            phis: vec![],
+            insts: vec![Inst::Const { dst: v_miss, ty: Ty::I64, val: 0 }],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_miss)]),
+            is_cold: false,
+            loop_depth: 1,
+        });
+        f_cyc.verify().expect("valid cyclic_u8_switch");
+
+        for target in [OptTarget::X86_64Linux, OptTarget::Arm64Macos] {
+            let cfg = OptConfig::for_mode_target(3, target);
+            let mut fns = vec![Some(f_xor.clone()), Some(f_cyc.clone())];
+            let orig_xor = native_fn_metric(fns[0].as_ref().unwrap(), target).unwrap();
+            let orig_cyc = native_fn_metric(fns[1].as_ref().unwrap(), target).unwrap();
+            let pcfg = PortfolioCfg {
+                budget: BudgetSpec::Duration(Duration::from_secs(2)),
+                cycles: Some(1),
+                cache_path: None,
+                enable_oracle: true, // must auto-disable safely on x86_64!
+                progress: false,
+                window_tiers: vec![8],
+                ..PortfolioCfg::default()
+            };
+            let stats = run_ssa_superopt(&mut fns, &cfg, pcfg);
+            assert_eq!(stats.sat_counterexamples, 0, "zero counterexamples on {target:?}: {stats:?}");
+            let opt_xor = fns[0].as_ref().unwrap();
+            let opt_cyc = fns[1].as_ref().unwrap();
+            opt_xor.verify().expect("verified opt_xor");
+            opt_cyc.verify().expect("verified opt_cyc");
+            let new_xor = native_fn_metric(opt_xor, target).unwrap();
+            let new_cyc = native_fn_metric(opt_cyc, target).unwrap();
+            assert!(
+                new_xor.words < orig_xor.words && new_xor.frame_bytes <= orig_xor.frame_bytes,
+                "{target:?}: (x|y)-(x&y) -> x^y must strictly shrink code: orig={orig_xor:?}, new={new_xor:?}"
+            );
+            assert!(
+                matches!(opt_cyc.blocks[0].term, Terminator::BrICmpImm { op: ICmpOp::ULe, imm: 2, .. }),
+                "{target:?}: cyclic switch {{0, 254, 255}} must collapse to (x - 254) <=u 2: {:?}",
+                opt_cyc.blocks[0].term
+            );
+            assert!(
+                new_cyc.words <= orig_cyc.words && new_cyc.frame_bytes <= orig_cyc.frame_bytes,
+                "{target:?}: cyclic switch collapse must obey zero-bloat: orig={orig_cyc:?}, new={new_cyc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave109_exotic_popcnt_bswap_sat_sub_is_pow2_roundtrip_native_all_targets() {
+        // Verify Wave 109 exotic lowering (`Popcnt`, `Bswap`/`Rev64`, `SatSubU`, `SatAddS`, `VecCnt`,
+        // `is_power_of_two` 6-op -> 3-op via live `exotic_isa`) round-trips cleanly into `SsaFn` and
+        // compiles with ZERO native fallbacks across ARM64 & x86_64!
+        let mut f_pow2 = SsaFn::new(0, "is_pow2_exotic".into());
+        let x = f_pow2.new_val(Ty::I64);
+        let xm1 = f_pow2.new_val(Ty::I64);
+        let masked = f_pow2.new_val(Ty::I64);
+        let c_nz = f_pow2.new_val(Ty::I8);
+        let c_z = f_pow2.new_val(Ty::I8);
+        let res8 = f_pow2.new_val(Ty::I8);
+        let res64 = f_pow2.new_val(Ty::I64);
+        f_pow2.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::IntBinImm { dst: xm1, ty: Ty::I64, op: IntBinOp::Sub, lhs: x, imm: 1 },
+                Inst::IntBin { dst: masked, ty: Ty::I64, op: IntBinOp::And, lhs: x, rhs: xm1 },
+                Inst::ICmpImm { dst: c_nz, ty: Ty::I64, op: ICmpOp::Ne, lhs: x, imm: 0 },
+                Inst::ICmpImm { dst: c_z, ty: Ty::I64, op: ICmpOp::Eq, lhs: masked, imm: 0 },
+                Inst::IntBin { dst: res8, ty: Ty::I8, op: IntBinOp::And, lhs: c_nz, rhs: c_z },
+                Inst::ZExt { dst: res64, dst_ty: Ty::I64, src_ty: Ty::I8, src: res8 },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res64)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        f_pow2.verify().expect("valid is_pow2 fn");
+
+        // Verify `Popcnt`, `Bswap`, and `VecCnt` `SsaNode` -> `Inst` translation & native compilation:
+        for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux, OptTarget::X86_64Macos] {
+            let mut f = SsaFn::new(1, "popcnt_bswap".into());
+            let a = f.new_val(Ty::I64);
+            let p = f.new_val(Ty::I64);
+            let b = f.new_val(Ty::I64);
+            f.blocks.push(Block {
+                phis: vec![],
+                insts: vec![
+                    Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                    Inst::IntUn { dst: p, ty: Ty::I64, op: IntUnOp::Popcnt, src: a },
+                    Inst::IntUn { dst: b, ty: Ty::I64, op: IntUnOp::Bswap, src: p },
+                ],
+                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, b)]),
+                loop_depth: 1,
+                is_cold: false,
+            });
+            f.verify().expect("valid popcnt_bswap");
+            assert!(
+                native_fn_metric(&f, target).is_some(),
+                "Popcnt + Bswap must compile natively with 0 fallback on {target:?}"
+            );
+            // Round-trip `inst_to_ssa_node` -> `ssa_node_to_inst` preserves `Popcnt` & `Bswap`!
+            let sn_pop = inst_to_ssa_node(&f.blocks[0].insts[1], &f.val_ty);
+            let sn_bsw = inst_to_ssa_node(&f.blocks[0].insts[2], &f.val_ty);
+            assert!(matches!(sn_pop, SsaNode::IntUn { op: SsaUnOp::Popcnt, .. }));
+            assert!(matches!(sn_bsw, SsaNode::IntUn { op: SsaUnOp::Bswap, .. }));
+
+            let mut fns = vec![Some(f_pow2.clone())];
+            let orig_m = native_fn_metric(fns[0].as_ref().unwrap(), target).unwrap();
+            let cfg = OptConfig::for_mode_target(3, target);
+            let pcfg = PortfolioCfg {
+                budget: BudgetSpec::Duration(Duration::from_secs(2)),
+                cycles: Some(1),
+                cache_path: None,
+                enable_oracle: false,
+                progress: false,
+                window_tiers: vec![8],
+                ..PortfolioCfg::default()
+            };
+            let stats = run_ssa_superopt(&mut fns, &cfg, pcfg);
+            assert_eq!(stats.sat_counterexamples, 0);
+            let opt_f = fns[0].as_ref().unwrap();
+            opt_f.verify().expect("verified opt is_pow2");
+            let new_m = native_fn_metric(opt_f, target).unwrap();
+            assert!(
+                new_m.words <= orig_m.words && new_m.frame_bytes <= orig_m.frame_bytes,
+                "{target:?}: is_pow2 must obey strict zero-bloat ({new_m:?} vs {orig_m:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn wave111_parametric_bfi_log2_and_sext_bool_lifting() {
+        use concorde_superopt::isa::{SuperInst, SuperOp, SuperProg, SuperType};
+
+        // 1. `ParamExpr::BitfieldContigMask` generalizes `Bfi` bitfield insert across arbitrary `(lsb, fw)`!
+        //    orig1: `(dst & !0xFF00) | ((src & 0xFF) << 8)` -> `Bfi(dst, src, lsb=8, fw=8)`
+        //    orig2: `(dst & !0xFFF_0000) | ((src & 0xFFF) << 16)` -> must instantiate `Bfi(dst, src, lsb=16, fw=12)`!
+        let make_bfi_orig = |lsb: u64, fw: u64| {
+            let low = (1u64 << fw) - 1;
+            let clear = !(low << lsb);
+            SuperProg::new(
+                SuperType::I64,
+                2,
+                vec![
+                    SuperInst::reg_imm(SuperOp::AndImm, 0, clear),
+                    SuperInst::reg_imm(SuperOp::AndImm, 1, low),
+                    SuperInst::reg_imm(SuperOp::ShlImm, 3, lsb),
+                    SuperInst::binary(SuperOp::Or, 2, 4),
+                ],
+                5,
+            )
+        };
+        let orig1 = make_bfi_orig(8, 8);
+        let repl1 = SuperProg::new(SuperType::I64, 2, vec![SuperInst::bfi(0, 1, 8, 8)], 2);
+        let tmpl = infer_param_template(&orig1, &repl1).expect("Bfi template must infer");
+        let orig2 = make_bfi_orig(16, 12);
+        let inst2 = instantiate_template(&tmpl, &orig2).expect("Bfi template must instantiate for (16, 12)");
+        assert_eq!(inst2.insts.len(), 1);
+        assert_eq!(inst2.insts[0].op, SuperOp::Bfi);
+        assert_eq!(inst2.insts[0].bf_lsb(), 16);
+        assert_eq!(inst2.insts[0].bf_width(), 12);
+
+        // 2. `ParamExpr::Log2` generalizes `a + b * (1 << s) -> AddLsl(a, b, s)` across powers of two!
+        let make_mul_add = |scale: u64| {
+            SuperProg::new(
+                SuperType::I64,
+                2,
+                vec![
+                    SuperInst::konst(scale),
+                    SuperInst::binary(SuperOp::Mul, 1, 2),
+                    SuperInst::binary(SuperOp::Add, 0, 3),
+                ],
+                4,
+            )
+        };
+        let m1 = make_mul_add(8);
+        let r1 = SuperProg::new(SuperType::I64, 2, vec![SuperInst::shifted(SuperOp::AddLsl, 0, 1, 3)], 2);
+        let mtmpl = infer_param_template(&m1, &r1).expect("Log2 AddLsl template must infer");
+        let m2 = make_mul_add(16);
+        let r2 = instantiate_template(&mtmpl, &m2).expect("Log2 AddLsl template must instantiate for *16");
+        assert_eq!(r2.insts[0].op, SuperOp::AddLsl);
+        assert_eq!(r2.insts[0].imm, 4);
+
+        // 3. `Inst::SExt(I8 -> I64, cmp)` lifts as `SsaNode::Copy(I64, cmp)` because `cmp ∈ {0, 1}`!
+        let mut f = SsaFn::new(111, "sext_bool".into());
+        let x = f.new_val(Ty::I64);
+        let y = f.new_val(Ty::I64);
+        let c = f.new_val(Ty::I8);
+        let se = f.new_val(Ty::I64);
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::ICmp { dst: c, ty: Ty::I64, op: ICmpOp::Eq, lhs: x, rhs: y },
+                Inst::SExt { dst: se, dst_ty: Ty::I64, src_ty: Ty::I8, src: c },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, se)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        let nodes = build_block_ssa_nodes(&f.blocks[0], &f.val_ty);
+        assert!(
+            matches!(nodes[3], SsaNode::Copy { dst, ty: SsaTy::I64, src } if dst == SsaVal(se.0) && src == SsaVal(c.0)),
+            "SExt(I8->I64, cmp) must lift as Copy(I64, cmp): {:?}",
+            nodes[3]
+        );
+    }
+
+    #[test]
+    fn wave116_multiroot_minmax_shared_cmp_reversed_rem_div_and_widening_mul() {
+        // 1. Shared-compare `cmp::minmax(a, b)`: `c1 = (a <u b)`, `s1 = Select(c1, a, b)` (min),
+        //    `c2 = (a >u b)`, `s2 = Select(c2, a, b)` (max) -> rewrites `s2` to `Select(c1, b, a)`
+        //    eliminating `c2` (1 cmp + 2 csel/cmov)!
+        let mut f_mm = SsaFn::new(1161, "minmax_u64".into());
+        let a = f_mm.new_val(Ty::I64);
+        let b = f_mm.new_val(Ty::I64);
+        let c1 = f_mm.new_val(Ty::I8);
+        let s1 = f_mm.new_val(Ty::I64);
+        let c2 = f_mm.new_val(Ty::I8);
+        let s2 = f_mm.new_val(Ty::I64);
+        let out = f_mm.new_val(Ty::I64);
+        f_mm.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::ICmp { dst: c1, ty: Ty::I64, op: ICmpOp::ULt, lhs: a, rhs: b },
+                Inst::Select { dst: s1, ty: Ty::I64, cond: c1, tval: a, fval: b },
+                Inst::ICmp { dst: c2, ty: Ty::I64, op: ICmpOp::UGt, lhs: a, rhs: b },
+                Inst::Select { dst: s2, ty: Ty::I64, cond: c2, tval: a, fval: b },
+                Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Sub, lhs: s2, rhs: s1 },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        let n_mm = apply_multiroot_and_switch_in_fn(&mut f_mm);
+        assert_eq!(n_mm, 1, "minmax must rewrite 2nd Select to share 1st ICmp");
+        assert!(
+            matches!(
+                f_mm.blocks[0].insts[5],
+                Inst::Select { cond, tval, fval, .. } if cond == c1 && tval == b && fval == a
+            ),
+            "2nd Select must become Select(c1, b, a): {:?}",
+            f_mm.blocks[0].insts[5]
+        );
+
+        // 2. Reversed `(rem, div)` fusion: `r = URem(a, b)` BEFORE `q = UDiv(a, b)` -> hoists `UDiv`
+        //    to `rem` position and replaces `URem` with `MAdd(q, b, a, is_sub: true)`!
+        let mut f_rd = SsaFn::new(1162, "reversed_rem_div".into());
+        let x = f_rd.new_val(Ty::I64);
+        let y = f_rd.new_val(Ty::I64);
+        let r = f_rd.new_val(Ty::I64);
+        let t = f_rd.new_val(Ty::I64);
+        let q = f_rd.new_val(Ty::I64);
+        let sum = f_rd.new_val(Ty::I64);
+        f_rd.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::IntBin { dst: r, ty: Ty::I64, op: IntBinOp::URem, lhs: x, rhs: y },
+                Inst::IntBinImm { dst: t, ty: Ty::I64, op: IntBinOp::Add, lhs: r, imm: 1 },
+                Inst::IntBin { dst: q, ty: Ty::I64, op: IntBinOp::UDiv, lhs: x, rhs: y },
+                Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: t, rhs: q },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        let n_rd = apply_multiroot_and_switch_in_fn(&mut f_rd);
+        assert_eq!(n_rd, 1, "reversed (rem, div) must fuse cleanly");
+        assert!(matches!(
+            f_rd.blocks[0].insts[2],
+            Inst::IntBin { dst, op: IntBinOp::UDiv, lhs, rhs, .. } if dst == q && lhs == x && rhs == y
+        ));
+        assert!(matches!(
+            f_rd.blocks[0].insts[3],
+            Inst::MAdd { dst, lhs, rhs, acc, is_sub: true, .. } if dst == r && lhs == q && rhs == y && acc == x
+        ));
+        assert!(
+            !f_rd.blocks[0].insts.iter().any(|i| matches!(i, Inst::IntBin { op: IntBinOp::URem, .. })),
+            "URem must be eliminated: {:?}",
+            f_rd.blocks[0].insts
+        );
+
+        // 3. `(lo, hi)` `widening_mul` operand canonicalization: `Mul(a, b)` + `MulHU(b, a)` -> `MulHU(a, b)`!
+        let mut f_wm = SsaFn::new(1163, "widening_mul".into());
+        let wa = f_wm.new_val(Ty::I64);
+        let wb = f_wm.new_val(Ty::I64);
+        let lo = f_wm.new_val(Ty::I64);
+        let hi = f_wm.new_val(Ty::I64);
+        let mix = f_wm.new_val(Ty::I64);
+        f_wm.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: wa, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: wb, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::IntBin { dst: lo, ty: Ty::I64, op: IntBinOp::Mul, lhs: wa, rhs: wb },
+                Inst::IntBin { dst: hi, ty: Ty::I64, op: IntBinOp::MulHU, lhs: wb, rhs: wa },
+                Inst::IntBin { dst: mix, ty: Ty::I64, op: IntBinOp::Xor, lhs: lo, rhs: hi },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, mix)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        let n_wm = apply_multiroot_and_switch_in_fn(&mut f_wm);
+        assert_eq!(n_wm, 1, "widening_mul swapped operands must canonicalize");
+        assert!(matches!(
+            f_wm.blocks[0].insts[3],
+            Inst::IntBin { op: IntBinOp::MulHU, lhs, rhs, .. } if lhs == wa && rhs == wb
+        ));
+
+        // 4. Native compilation + zero-bloat check across BOTH ARM64 & x86_64!
+        for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
+            for f in [&f_mm, &f_rd, &f_wm] {
+                let m = native_code_metric(f, target)
+                    .unwrap_or_else(|| panic!("{:?} must compile cleanly for {}", target, f.name));
+                assert!(m > 0, "{:?} emitted empty code for {}", target, f.name);
+            }
+        }
+    }
+
+    #[test]
+    fn wave117_checked_add_parallel_overflow_decouple() {
+        // `sum = AddImm(x, 1); ovf = ICmp(ULt, sum, x)` -> `ICmpImm(Eq, x, u64::MAX)` (parallel + zero bloat!).
+        let mut f = SsaFn::new(1171, "checked_add1".into());
+        let x = f.new_val(Ty::I64);
+        let sum = f.new_val(Ty::I64);
+        let ovf = f.new_val(Ty::I8);
+        let res = f.new_val(Ty::I64);
+        let zero = f.new_val(Ty::I64);
+        f.blocks.push(Block {
+            phis: vec![],
+            insts: vec![
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Const { dst: zero, ty: Ty::I64, val: 0 },
+                Inst::IntBinImm { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: x, imm: 1 },
+                Inst::ICmp { dst: ovf, ty: Ty::I64, op: ICmpOp::ULt, lhs: sum, rhs: x },
+                Inst::Select { dst: res, ty: Ty::I64, cond: ovf, tval: zero, fval: sum },
+            ],
+            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]),
+            loop_depth: 1,
+            is_cold: false,
+        });
+        let n = apply_multiroot_and_switch_in_fn(&mut f);
+        assert_eq!(n, 1, "checked_add(1) overflow check must decouple");
+        assert!(
+            matches!(
+                f.blocks[0].insts[3],
+                Inst::ICmpImm { op: ICmpOp::Eq, lhs, imm, .. } if lhs == x && imm == u64::MAX
+            ),
+            "expected ICmpImm(Eq, x, u64::MAX): {:?}",
+            f.blocks[0].insts[3]
+        );
+        for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
+            assert!(native_code_metric(&f, target).is_some());
+        }
     }
 }

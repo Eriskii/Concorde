@@ -2,7 +2,7 @@
 //! segment words of a path node, the per-thread cache of first-segment lookups, and the resolution of a path from its
 //! words.
 
-use super::bodies::kk;
+use super::bodies::{BODY_BLOCKS, kk};
 use super::look::{LK_FOUND, Tab};
 use super::paths::{
     Arena, ModCache, PATH_MAX_SEGS, PathOut, def_of_node0, first_named_cached, qself_finish, resolve_qself,
@@ -16,8 +16,15 @@ use concorde_syntax::ast as k;
 /// Use trees from a leaf up to the root tree (`CHAIN_MAX` in `tables.metal`).
 const CHAIN_MAX: usize = 16;
 
+#[inline(always)]
 fn is_type_item(x: u32) -> bool {
-    [k::STRUCT, k::UNION, k::ENUM, k::TRAIT, k::TYPE_ALIAS, k::MOD].iter().any(|&d| kk(d) == x)
+    const M: u64 = (1u64 << k::STRUCT)
+        | (1u64 << k::UNION)
+        | (1u64 << k::ENUM)
+        | (1u64 << k::TRAIT)
+        | (1u64 << k::TYPE_ALIAS)
+        | (1u64 << k::MOD);
+    x < 64 && ((M >> x) & 1) != 0
 }
 
 fn is_val_item(a: &Arena<'_>, cur: u32, x: u32) -> bool {
@@ -540,48 +547,195 @@ pub(super) struct Words {
     pub pbc: bool,
 }
 
-/// `node_words`: the segment words of record node `i` (of kind `x`) in crate `cr`.
-pub(super) fn node_words(t: &Tab<'_>, a: &Arena<'_>, i: u32, x: u32, cr: u32, o: &mut u32, m: &mut Meter) -> Words {
-    let mut wd = Words { sw: [0; PATH_MAX_SEGS], cnt: 0, ns_last: NS_VALUE, qself: false, nt: 0, pbc: false };
+impl Default for Words {
+    #[inline]
+    fn default() -> Self {
+        Self { sw: [0; PATH_MAX_SEGS], cnt: 0, ns_last: NS_VALUE, qself: false, nt: 0, pbc: false }
+    }
+}
+
+/// `node_words_into`: fills `wd` with the segment words and namespace of record node `i` (of kind `x`) in crate `cr`
+/// without zeroing `wd.sw[..]` on every call; fast-paths single-segment non-global/non-qself paths (`size == 2`).
+#[inline]
+pub(super) fn node_words_into<const SINGLE: bool>(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    i: u32,
+    x: u32,
+    cr: u32,
+    o: &mut u32,
+    m: &mut Meter,
+    wd: &mut Words,
+) {
+    wd.cnt = 0;
+    wd.ns_last = NS_VALUE;
+    wd.qself = false;
+    wd.nt = 0;
+    wd.pbc = false;
     let fl = a.flags(i);
     if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) || x == kk(k::E_FIELD_INIT) {
         wd.sw[0] = a.payload[i as usize];
         wd.cnt = 1;
         wd.pbc = x == kk(k::PAT_IDENT) && fl & (k::F_PAT_REF | k::F_PAT_MUT | k::F_HAS_SUB) == 0;
-        return wd;
+        return;
     }
     let global = fl & k::F_GLOBAL != 0;
-    if global {
-        wd.sw[0] = seg::ROOT;
-        wd.cnt = 1;
-    }
-    walk_kids(a, i, o, m, |c, _, _| {
-        if a.kind(c) == kk(k::PATH_SEG) && wd.cnt < PATH_MAX_SEGS {
-            wd.sw[wd.cnt] = seg_word(a, t.wk, cr, c);
-            wd.cnt += 1;
+    let qself = (x == kk(k::TY_PATH) || x == kk(k::E_PATH) || x == kk(k::PAT_PATH)) && fl & k::F_QSELF != 0;
+    if !global && !qself && a.size(i) == 2 {
+        let c = i + 1;
+        if a.kind(c) == kk(k::PATH_SEG) {
+            wd.sw[0] = seg_word(a, t.wk, cr, c);
+            wd.cnt = 1;
         }
-        false
-    });
-    wd.qself = (x == kk(k::TY_PATH) || x == kk(k::E_PATH) || x == kk(k::PAT_PATH)) && fl & k::F_QSELF != 0;
-    wd.nt = a.payload[i as usize];
-    if wd.qself && global {
-        wd.nt = wd.nt.wrapping_add(1);
+        if !SINGLE {
+            m.note(class::KIDS, 1);
+        }
+    } else {
+        if global {
+            wd.sw[0] = seg::ROOT;
+            wd.cnt = 1;
+        }
+        walk_kids(a, i, o, m, |c, _, _| {
+            if a.kind(c) == kk(k::PATH_SEG) && wd.cnt < PATH_MAX_SEGS {
+                wd.sw[wd.cnt] = seg_word(a, t.wk, cr, c);
+                wd.cnt += 1;
+            }
+            false
+        });
+        wd.qself = qself;
+        wd.nt = a.payload[i as usize];
+        if qself && global {
+            wd.nt = wd.nt.wrapping_add(1);
+        }
     }
     if x == kk(k::TY_PATH) || x == kk(k::TRAIT_BOUND) {
         wd.ns_last = NS_TYPE;
+    } else {
+        // A struct literal's or pattern's path (its first child) names a type; a path after it is the `..base` value.
+        let p = a.parent[i as usize];
+        let pk = a.kind(p);
+        let first = p.wrapping_add(1) == i;
+        if (x == kk(k::E_PATH) && pk == kk(k::E_STRUCT) && first) || (x == kk(k::PAT_PATH) && pk == kk(k::PAT_STRUCT)) {
+            wd.ns_last = NS_TYPE;
+        }
     }
-    // A struct literal's or pattern's path (its first child) names a type; a path after it is the `..base` value.
-    let p = a.parent[i as usize];
-    let pk = a.kind(p);
-    let first = p.wrapping_add(1) == i;
-    if (x == kk(k::E_PATH) && pk == kk(k::E_STRUCT) && first) || (x == kk(k::PAT_PATH) && pk == kk(k::PAT_STRUCT)) {
-        wd.ns_last = NS_TYPE;
-    }
+}
+
+/// `node_words`: the segment words of record node `i` (of kind `x`) in crate `cr`.
+pub(super) fn node_words(t: &Tab<'_>, a: &Arena<'_>, i: u32, x: u32, cr: u32, o: &mut u32, m: &mut Meter) -> Words {
+    let mut wd = Words::default();
+    node_words_into::<false>(t, a, i, x, cr, o, m, &mut wd);
     wd
 }
 
-/// Entries of a body thread's cache of first-segment lookups outside the locals.
+/// Entries of a body thread's cache of first-segment lookups outside the locals (GPU-twin parity size).
 pub const NAME_CACHE: usize = 16;
+
+/// Larger worker-persistent `NameCache` for single-pass CPU resolution (3.6 KiB, L1-resident, O(1) epoch reset).
+pub const FAST_NAME_CACHE: usize = 128;
+
+/// Stack-resident lazy cache of resolved glob-`use` target containers per active block in single-pass resolution.
+/// Eliminates repeated `walk_kids` + `use_words` + `resolve_block_use_segs` walks inside functions with `use Enum::*;`.
+pub(super) struct BlockGlobs {
+    entries: [([u32; 4], u8); BODY_BLOCKS],
+}
+
+impl BlockGlobs {
+    const UNINIT: u8 = u8::MAX;
+    const OVERFLOW: u8 = 5;
+
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self { entries: [([0; 4], Self::UNINIT); BODY_BLOCKS] }
+    }
+
+    #[inline]
+    pub(super) fn reset_slot(&mut self, idx: usize) {
+        self.entries[idx].1 = Self::UNINIT;
+    }
+}
+
+/// Resolves `name` in namespace `ns` against the glob `use` items of `blocks[slot]`, caching up to 4 resolved glob
+/// target containers lazily on the first miss so subsequent identifiers in the same block probe `t.look_in` directly.
+#[allow(clippy::too_many_arguments)]
+fn block_use_glob_cached(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    blocks: &[(u32, u32)],
+    bg: &mut BlockGlobs,
+    name: u32,
+    ns: u32,
+    d: u32,
+    mm: u32,
+    cr: u32,
+    ed: u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> u32 {
+    let slot = blocks.len() - 1;
+    let mut state = bg.entries[slot].1;
+    if state == BlockGlobs::UNINIT {
+        let blk = blocks[slot].0;
+        let before_o = *o;
+        let mut conts = [0u32; 4];
+        let mut n = 0usize;
+        let mut overflow = false;
+        walk_kids(a, blk, o, m, |cur, o, m| {
+            if a.kind(cur) != kk(k::USE) {
+                return false;
+            }
+            walk_use_leaves(a, cur, Some(true), o, m, |leaf, o, m| {
+                let (sw, cnt) = use_words(t, a, leaf, cr, o, m);
+                if cnt == 0 {
+                    return false;
+                }
+                let p = resolve_block_use_segs(t, a, d0, blocks, d, mm, cr, &sw, cnt as u32, leaf, NS_TYPE, ed, o, m);
+                if p.rest != 0 || res::class(p.res) != res::DEF {
+                    return false;
+                }
+                let cont = t.d1[res::payload(p.res) as usize][1];
+                if cont == NONE {
+                    return false;
+                }
+                if n < conts.len() {
+                    conts[n] = cont;
+                    n += 1;
+                    false
+                } else {
+                    overflow = true;
+                    true
+                }
+            })
+        });
+        if (*o & !before_o) & ovf::FUEL != 0 {
+            return 0;
+        }
+        if overflow {
+            state = BlockGlobs::OVERFLOW;
+            bg.entries[slot].1 = state;
+        } else {
+            state = n as u8;
+            bg.entries[slot] = (conts, state);
+        }
+    }
+    if state == BlockGlobs::OVERFLOW {
+        return block_use(t, a, d0, blocks, name, ns, true, d, mm, cr, ed, o, m);
+    }
+    let conts = bg.entries[slot].0;
+    for &cont in &conts[..state as usize] {
+        let l = t.look_in(cont, ns, name, NONE, [NONE; 3], mm, o, m);
+        if l.status == LK_FOUND
+            && l.res != 0
+            && l.res != ABSENT
+            && res::class(l.res) != res::ERR
+            && t.vis_accessible(l.vis, mm, o, m)
+        {
+            return l.res;
+        }
+    }
+    0
+}
 
 /// `struct NameCache` in `scope.metal`, direct-mapped. The lookup of a first segment past the locals (block items and
 /// `use`s, the generics of the def in scope, the module scope) is a function of the name, the namespaces, that def and
@@ -599,7 +753,7 @@ impl<const N: usize> NameCache<N> {
         NameCache { epoch: 1, slot_epoch: [0; N], key: [[NONE; 4]; N], val: [[0; 2]; N] }
     }
 
-    /// O(1) epoch reset so a worker-persistent `NameCache` can be reused across bodies without a 1.5 KiB memset per body.
+    /// O(1) epoch reset so a worker-persistent `NameCache` can be reused across bodies without a memset per body.
     #[inline]
     pub fn reset(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
@@ -633,11 +787,22 @@ fn scope_first<const N: usize>(
     m: &mut Meter,
     d_no_generics: bool,
     mc: Option<&mut ModCache>,
+    mut bg: Option<&mut BlockGlobs>,
 ) -> u32 {
     let single_ty = n == 1 && ns_last == NS_TYPE;
     let x = ns0 | (single_ty as u32) << 2;
     let top = blocks.last().map_or(NONE, |b| b.0);
-    let slot = (w0 ^ dd.wrapping_mul(7) ^ top.wrapping_mul(13)) as usize & (N - 1);
+    let slot = if N == NAME_CACHE {
+        (w0 ^ dd.wrapping_mul(7) ^ top.wrapping_mul(13)) as usize & (N - 1)
+    } else {
+        // Mix namespace `x` into the slot index on the single-pass fast path so `NS_TYPE`/`NS_VALUE` lookups of the
+        // same identifier (e.g. `Foo::new()` vs tuple struct ctor `Foo(..)`) never thrash the same cache line.
+        let h = w0.wrapping_mul(0x9E37_79B1)
+            ^ x.wrapping_mul(0x85EB_CA77)
+            ^ dd.wrapping_mul(0xC2B2_AE35)
+            ^ top.wrapping_mul(0x27D4_EB2D);
+        ((h ^ (h >> 16)) as usize) & (N - 1)
+    };
     if nc.slot_epoch[slot] == nc.epoch && nc.key[slot] == [w0, x, dd, top] {
         *flags |= nc.val[slot][1];
         return nc.val[slot][0];
@@ -658,7 +823,11 @@ fn scope_first<const N: usize>(
             first = block_use(t, a, d0, &blocks[..r], w0, ns0, false, d, mm, cr, ed, o, m);
         }
         if first == 0 && bm & BS_USE_GLOB != 0 {
-            first = block_use(t, a, d0, &blocks[..r], w0, ns0, true, d, mm, cr, ed, o, m);
+            first = if let Some(bg) = bg.as_deref_mut() {
+                block_use_glob_cached(t, a, d0, &blocks[..r], bg, w0, ns0, d, mm, cr, ed, o, m)
+            } else {
+                block_use(t, a, d0, &blocks[..r], w0, ns0, true, d, mm, cr, ed, o, m)
+            };
         }
         r -= 1;
     }
@@ -701,10 +870,11 @@ pub(super) fn resolve_words(
     o: &mut u32,
     m: &mut Meter,
 ) -> PathOut {
-    resolve_words_fast(t, a, d0, wd, first, nc, blocks, d, dd, mm, cr, ed, o, m, false, None)
+    resolve_words_fast(t, a, d0, wd, first, nc, blocks, d, dd, mm, cr, ed, o, m, false, None, None)
 }
 
-/// Like [`resolve_words`], parameterized over `NameCache` size, generic-free owner fast-path, and worker [`ModCache`].
+/// Like [`resolve_words`], parameterized over `NameCache` size, generic-free owner fast-path, worker [`ModCache`],
+/// and per-block lazy glob container cache [`BlockGlobs`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_words_fast<const N: usize>(
     t: &Tab<'_>,
@@ -723,6 +893,7 @@ pub(super) fn resolve_words_fast<const N: usize>(
     m: &mut Meter,
     d_no_generics: bool,
     mut mc: Option<&mut ModCache>,
+    mut bg: Option<&mut BlockGlobs>,
 ) -> PathOut {
     let mut p = PathOut::default();
     let n = wd.cnt as u32;
@@ -750,6 +921,7 @@ pub(super) fn resolve_words_fast<const N: usize>(
                 m,
                 d_no_generics,
                 mc.as_deref_mut(),
+                bg.as_deref_mut(),
             );
         }
         if first != 0 {
@@ -780,6 +952,7 @@ pub(super) fn resolve_words_fast<const N: usize>(
             m,
             d_no_generics,
             mc,
+            bg,
         );
         if f != 0 {
             let tp = resolve_tail(t, d0, &wd.sw, nt, 1, f, NONE, mm, NS_TYPE, p.flags, o, m);

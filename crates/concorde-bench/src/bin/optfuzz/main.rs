@@ -52,6 +52,8 @@ pub struct Tools {
     path: String,
     runs: usize,
     jobs: usize,
+    nonnull_trap: bool,
+    extra_env: Vec<(String, String)>,
 }
 
 /// What went wrong with one build.
@@ -147,6 +149,18 @@ impl Tools {
         let mut c = Command::new(&self.concorde);
         c.current_dir(dir).args(["build", "p.rs", "--edition", "2024", "--target", &way.target.triple]);
         c.arg(format!("-{}", way.mode)).env("CONCORDE_OPT_VERIFY", "1").env("CONCORDE_X64_CHECK", "1");
+        if way.mode == "O0" {
+            c.args(["-C", "debug-assertions=off", "-C", "overflow-checks=off"]);
+        }
+        if std::env::var_os("CONCORDE_GPU_MAX_MS").is_none() {
+            c.env("CONCORDE_GPU_MAX_MS", "100");
+        }
+        if self.nonnull_trap {
+            c.env("CONCORDE_OPT_NONNULL", "trap");
+        }
+        for (k, v) in &self.extra_env {
+            c.env(k, v);
+        }
         concorde_bench::no_gpu_for_superopt(&mut c, &way.mode);
         c
     }
@@ -242,6 +256,30 @@ impl Tools {
         if !bad(&vec![]) {
             return ("not again".into(), "the failure did not show again".into());
         }
+        if way.mode == "O0" {
+            return (format!("lowering (-O0, {arch})"), "wrong at -O0".into());
+        }
+        if way.mode == "O4" {
+            let o3 = Way { mode: "O3".into(), target: way.target.clone() };
+            if self.check(dir, &o3, &vec![], want, runs).is_ok() {
+                let cpu_also = bad(&one("CONCORDE_UNITS", "no-gpu".into()));
+                let detail = if cpu_also {
+                    "passes at -O3, fails at -O4 (also with CONCORDE_UNITS=no-gpu)"
+                } else {
+                    "passes at -O3, fails at -O4 only with live GPU"
+                };
+                return ("superopt (-O4)".into(), detail.into());
+            }
+        }
+        if way.mode == "O3" && !bad(&one("CONCORDE_NO_O3_SUPEROPT", "1".into())) {
+            let cpu_also = bad(&one("CONCORDE_UNITS", "no-gpu".into()));
+            let detail = if cpu_also {
+                "passes with CONCORDE_NO_O3_SUPEROPT=1 (also fails with CONCORDE_UNITS=no-gpu)"
+            } else {
+                "passes with CONCORDE_NO_O3_SUPEROPT=1 (only fails with live GPU)"
+            };
+            return ("superopt (-O3)".into(), detail.into());
+        }
         if bad(&one("CONCORDE_OPT_FN", NONE.into())) {
             let bare = |v: String| vec![("CONCORDE_OPT_FN", NONE.to_string()), ("CONCORDE_OPT_FID_RANGE", v)];
             if bad(&bare("0..0".into())) {
@@ -308,13 +346,21 @@ fn search(most: usize, bad: impl Fn(usize) -> bool) -> usize {
 }
 
 fn main() {
-    let with_value = "--seeds --modes --targets --functions --runs --jobs --concorde --out --file --show";
-    only_args(&with_value.split(' ').collect::<Vec<_>>(), &["--no-reduce", "--passes"]);
+    let with_value = "--seeds --modes --targets --functions --runs --jobs --concorde --out --file --show --env";
+    only_args(&with_value.split(' ').collect::<Vec<_>>(), &["--no-reduce", "--passes", "--nonnull-trap"]);
     let functions: usize = arg("--functions", "30").parse().expect("--functions N");
     if has("--show") {
         print!("{}", generate::program(arg("--show", "0").parse().expect("--show SEED"), functions).text());
         return;
     }
+    let extra_env: Vec<(String, String)> = arg("--env", "")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').expect("--env KEY=VAL,...");
+            (k.to_string(), v.to_string())
+        })
+        .collect();
     let root = root();
     let out = std::path::absolute(arg("--out", &root.join("target/optfuzz").display().to_string())).expect("--out DIR");
     let tools = Tools {
@@ -326,6 +372,8 @@ fn main() {
         path: tool_path(),
         runs: arg("--runs", "4").parse().expect("--runs N"),
         jobs: arg("--jobs", "3").parse::<usize>().expect("--jobs N").clamp(1, 3),
+        nonnull_trap: has("--nonnull-trap"),
+        extra_env,
     };
     let file = arg("--file", "");
     let modes = arg("--modes", if file.is_empty() { "O1,O2,O3,Os,Oz" } else { "O3" });

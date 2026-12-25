@@ -143,15 +143,16 @@ impl Expander {
                 p.units.push(u);
             }
         }
-        let lex_threads = self.pool.threads();
+        let lex_pool = self.pool;
         let (raw_results, mut builtins) = if p.jobs.is_empty() {
-            let b = (!builtin_gens.is_empty()).then(|| lex_batched_builtins(builtin_gens, lex_threads));
+            let b = (!builtin_gens.is_empty()).then(|| lex_batched_builtins(builtin_gens, lex_pool));
             (vec![], b)
         } else if !builtin_gens.is_empty() {
-            // Overlap CPU builtin-derive lexing with proc-macro host execution over the bridge pipes.
+            // Overlap CPU builtin-derive lexing (on `self.pool`, which `pm_expand_many` never touches) with
+            // proc-macro host execution over the bridge pipes.
             let n_entries = builtin_gens.len();
             std::thread::scope(|sc| {
-                let lex_h = sc.spawn(move || lex_batched_builtins(builtin_gens, lex_threads));
+                let lex_h = sc.spawn(move || lex_batched_builtins(builtin_gens, lex_pool));
                 let res = self.pm_expand_many(&p.jobs);
                 let b = match lex_h.join() {
                     Ok(b) => b,
@@ -222,11 +223,18 @@ impl Expander {
                 }
             }
         }
+        let Prep { jobs, decls, units } = p;
+        let n_jobs = jobs.len();
+        let jobs_toks: usize = jobs.iter().map(|j| j.input.len() + j.attr.as_ref().map_or(0, Vec::len)).sum();
+        let job_nodes: Vec<u32> = jobs.iter().map(|j| j.node).collect();
+        // Release all proc-macro input `Vec<PmTok>` streams immediately after `pm_expand_many` returns, reclaiming
+        // hundreds of MB on giant workspaces before `pm_stage_outputs` and `toks`/`src.ext` reserve memory.
+        Expander::drop_pm_jobs_par(self.pool, jobs, jobs_toks);
         let mut results: Vec<Option<Result<PmOut, String>>> = raw_results.into_iter().map(Some).collect();
-        if results.len() != p.jobs.len() {
-            results = (0..p.jobs.len()).map(|_| Some(Err("proc-macro host: outputs missing".into()))).collect();
+        if results.len() != n_jobs {
+            results = (0..n_jobs).map(|_| Some(Err("proc-macro host: outputs missing".into()))).collect();
         }
-        let staged = self.pm_stage_outputs(&p.jobs, &results);
+        let staged = self.pm_stage_outputs(&job_nodes, &mut results);
         let (total_pm_toks, total_pm_bytes) = if !staged.is_empty() {
             let mut nt = 0usize;
             let mut nb = 0usize;
@@ -245,7 +253,8 @@ impl Expander {
                 .sum();
             (nt, nt.saturating_mul(6))
         };
-        let add_toks = builtin_toks + total_pm_toks + total_pm_toks / 8;
+        // Pre-staged outputs already split multi-char ops / negative literals, so only pad un-staged raw counts.
+        let add_toks = builtin_toks + total_pm_toks + if staged.is_empty() { total_pm_toks / 8 } else { 0 };
         let add_bytes = builtin_bytes + total_pm_bytes;
         if add_toks > 0 {
             self.toks.reserve(add_toks);
@@ -253,17 +262,14 @@ impl Expander {
         if add_bytes > 0 {
             self.src.ext.reserve(add_bytes);
         }
-        let Prep { jobs, decls, units } = p;
-        let jobs_toks: usize = jobs.iter().map(|j| j.input.len() + j.attr.as_ref().map_or(0, Vec::len)).sum();
-        let mut done = Done { jobs, decls, results, builtins, staged };
+        let mut done = Done { job_nodes, decls, results, builtins, staged };
         let mut batch = BatchCommit { base_tok: self.toks.len(), ..Default::default() };
         for u in units {
             self.pm_apply(u, &mut done, &mut batch, outs, st);
         }
         self.flush_pm_commits(&mut batch, done.builtins.as_ref());
-        // Free the millions of `PmTok` heap `String`s inside `done.jobs`, `done.results`, and staged commit buffers on
-        // a tracked background thread instead of blocking the main thread right before parsing the turn's outputs.
-        if (total_pm_toks + jobs_toks) >= 8192 && !concorde_cpu::is_beside() {
+        // Free remaining staged commit buffers and builtin lex output on a tracked background thread.
+        if (total_pm_toks + builtin_toks) >= 8192 && !concorde_cpu::is_beside() {
             self.push_bg_drop(std::thread::spawn(move || {
                 concorde_cpu::Qos::Utility.set_current();
                 drop((done, batch));
@@ -295,6 +301,7 @@ impl Expander {
             return;
         }
         let mut items = std::mem::take(&mut self.attr_pending);
+        self.pm_invalidate_held_cache();
         items.sort_unstable();
         items.dedup();
         self.prescan_uses();
@@ -336,9 +343,6 @@ impl Expander {
             };
             AttrPrep::Ready { attr, m, content, before, stmts, pre }
         };
-        if items.len() >= 2 {
-            self.prescan_uses();
-        }
         let prepped: Vec<AttrPrep> = self.with_renames_read(|ren| {
             if items.len() >= 2 {
                 let _span = concorde_cpu::trace::span("pm_turn: prep attr inputs (parallel)");
@@ -633,102 +637,114 @@ impl Expander {
         // SAFETY: `total_ext` bytes were reserved past `base_ext`; workers write strictly disjoint `[ext_off, ext_off + len)`.
         let ext_dst = concorde_cpu::RawSlice::new(unsafe { self.src.ext.as_mut_ptr().add(base_ext) }, total_ext);
         let cols = crate::plan::Cols::spare(&mut self.toks, total_tok);
-        let commits_ref = &commits;
-        let weight = (total_tok / 256).max(commits_ref.len());
+        let n_commits = commits.len();
+        let weight = (total_tok / 256).max(n_commits);
         // Schedule heaviest proc-macro/builtin commits first so mega-derives (`TyEncodable`, `HashStable`) never
         // tail-straggle on one core at the end of `flush_pm_commits`.
-        let mut order: Vec<usize> = (0..commits_ref.len()).collect();
-        if commits_ref.len() >= 16 && weight >= 64 {
-            order.sort_unstable_by_key(|&ci| {
-                let len = match &commits_ref[ci] {
+        let order: Option<Vec<usize>> = if n_commits >= 16 && weight >= 64 {
+            let mut v: Vec<usize> = (0..n_commits).collect();
+            v.sort_unstable_by_key(|&ci| {
+                let len = match &commits[ci] {
                     PmCommit::Staged { staged, .. } => staged.toks.len(),
                     PmCommit::Builtin { count, .. } => *count,
                 };
                 std::cmp::Reverse(len)
             });
-        }
-        Self::par_each_on(pool, commits_ref.len(), weight, |k| match &commits_ref[order[k]] {
-            PmCommit::Staged { staged, tok_off, ext_off, .. } => {
-                let n = staged.toks.len();
-                let ext_len = staged.ext_bytes.len();
-                let local_base = staged.local_base;
-                let shift = (crate::tok::EXT_BASE as usize + base_ext + *ext_off).wrapping_sub(local_base as usize) as u32;
-                // SAFETY: each commit owns disjoint `[tok_off, tok_off + n)` and `[ext_off, ext_off + ext_len)`.
-                unsafe {
-                    if ext_len > 0 {
-                        ext_dst.slice_mut(*ext_off, *ext_off + ext_len).copy_from_slice(&staged.ext_bytes);
-                    }
-                    if n > 0 {
-                        let (lo_t, hi_t) = (*tok_off, *tok_off + n);
-                        cols.kind.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.kind);
-                        cols.flags.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.flags);
-                        cols.aux.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.aux);
-                        cols.ctx.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.ctx);
-                        if shift == 0 {
-                            cols.lo.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.lo);
-                            cols.hi.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.hi);
-                        } else {
-                            let dlo = cols.lo.slice_mut(lo_t, hi_t);
-                            let dhi = cols.hi.slice_mut(lo_t, hi_t);
-                            for ((&lo, &hi), (ol, oh)) in
-                                staged.toks.lo.iter().zip(&staged.toks.hi).zip(dlo.iter_mut().zip(dhi.iter_mut()))
-                            {
-                                if lo >= local_base {
-                                    *ol = lo.wrapping_add(shift);
-                                    *oh = hi.wrapping_add(shift);
-                                } else {
-                                    *ol = lo;
-                                    *oh = hi;
+            Some(v)
+        } else {
+            None
+        };
+        // Move each `PmCommit` into an `Option` slot so workers drop each `StagedPmOut` (tokens + `ext_bytes`) in
+        // parallel on the worker core the instant its copy completes, eliminating `BatchCommit::trash` peak RSS.
+        let mut commit_slots: Vec<Option<PmCommit>> = commits.into_iter().map(Some).collect();
+        let slots_ptr = crate::driver::jobs::SyncSlotPtr::new(commit_slots.as_mut_ptr());
+        Self::par_each_on(pool, n_commits, weight, |k| {
+            let ci = order.as_ref().map_or(k, |v| v[k]);
+            // SAFETY: `order` (or identity `k`) visits each index in `0..n_commits` strictly once across workers.
+            let commit = unsafe { (*slots_ptr.get_mut(ci)).take().expect("commit claimed once") };
+            match commit {
+                PmCommit::Staged { staged, tok_off, ext_off, .. } => {
+                    let n = staged.toks.len();
+                    let ext_len = staged.ext_bytes.len();
+                    let local_base = staged.local_base;
+                    let shift =
+                        (crate::tok::EXT_BASE as usize + base_ext + ext_off).wrapping_sub(local_base as usize) as u32;
+                    // SAFETY: each commit owns disjoint `[tok_off, tok_off + n)` and `[ext_off, ext_off + ext_len)`.
+                    unsafe {
+                        if ext_len > 0 {
+                            ext_dst.slice_mut(ext_off, ext_off + ext_len).copy_from_slice(&staged.ext_bytes);
+                        }
+                        if n > 0 {
+                            let (lo_t, hi_t) = (tok_off, tok_off + n);
+                            cols.kind.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.kind);
+                            cols.flags.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.flags);
+                            cols.aux.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.aux);
+                            cols.ctx.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.ctx);
+                            if shift == 0 || ext_len == 0 {
+                                cols.lo.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.lo);
+                                cols.hi.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.hi);
+                            } else {
+                                let dlo = cols.lo.slice_mut(lo_t, hi_t);
+                                let dhi = cols.hi.slice_mut(lo_t, hi_t);
+                                let slo = &staged.toks.lo;
+                                let shi = &staged.toks.hi;
+                                for i in 0..n {
+                                    let lo = slo[i];
+                                    let adj = if lo >= local_base { shift } else { 0 };
+                                    dlo[i] = lo.wrapping_add(adj);
+                                    dhi[i] = shi[i].wrapping_add(adj);
                                 }
                             }
                         }
                     }
+                    drop(staged);
                 }
-            }
-            PmCommit::Builtin { tok_off, ext_off, count, b0, b1, t0, fs_start, ctx, edition, lex_crate_sym } => {
-                let batched = builtins.expect("BatchedBuiltins present for Builtin commit");
-                let out = match &batched.lexed {
-                    Ok(Some(o)) => o,
-                    _ => unreachable!("Builtin commit created from Ok(Some(out))"),
-                };
-                let ext_len = *b1 - *b0;
-                let shift = (crate::tok::EXT_BASE as usize + base_ext + *ext_off).wrapping_sub(*fs_start as usize) as u32;
-                let (okind, oflags, olo, ohi, oaux) = (out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
-                // SAFETY: each commit owns disjoint `[tok_off, tok_off + count)` and `[ext_off, ext_off + ext_len)`.
-                unsafe {
-                    if ext_len > 0 {
-                        ext_dst.slice_mut(*ext_off, *ext_off + ext_len).copy_from_slice(&batched.bytes[*b0..*b1]);
-                    }
-                    if *count > 0 {
-                        let (lo_t, hi_t) = (*tok_off, *tok_off + *count);
-                        let dk = cols.kind.slice_mut(lo_t, hi_t);
-                        let df = cols.flags.slice_mut(lo_t, hi_t);
-                        let dl = cols.lo.slice_mut(lo_t, hi_t);
-                        let dh = cols.hi.slice_mut(lo_t, hi_t);
-                        let da = cols.aux.slice_mut(lo_t, hi_t);
-                        let dc = cols.ctx.slice_mut(lo_t, hi_t);
-                        dk.copy_from_slice(&okind[*t0..*t0 + *count]);
-                        df.copy_from_slice(&oflags[*t0..*t0 + *count]);
-                        dc.fill(*ctx);
-                        for off in 0..*count {
-                            let q = *t0 + off;
-                            let kd = okind[q];
-                            let raw_a = oaux[q];
-                            dl[off] = olo[q].wrapping_add(shift);
-                            dh[off] = ohi[q].wrapping_add(shift);
-                            da[off] = if crate::tok::Toks::is_sym(kd, raw_a) {
-                                if kd == kind::IDENT && Some(raw_a) == *lex_crate_sym {
-                                    DOLLAR_CRATE
-                                } else if (raw_a as usize) < batched.sym_map.len() {
-                                    batched.sym_map[raw_a as usize]
+                PmCommit::Builtin { tok_off, ext_off, count, b0, b1, t0, fs_start, ctx, edition, lex_crate_sym } => {
+                    let batched = builtins.expect("BatchedBuiltins present for Builtin commit");
+                    let out = match &batched.lexed {
+                        Ok(Some(o)) => o,
+                        _ => unreachable!("Builtin commit created from Ok(Some(out))"),
+                    };
+                    let ext_len = b1 - b0;
+                    let shift =
+                        (crate::tok::EXT_BASE as usize + base_ext + ext_off).wrapping_sub(fs_start as usize) as u32;
+                    let (okind, oflags, olo, ohi, oaux) = (out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+                    // SAFETY: each commit owns disjoint `[tok_off, tok_off + count)` and `[ext_off, ext_off + ext_len)`.
+                    unsafe {
+                        if ext_len > 0 {
+                            ext_dst.slice_mut(ext_off, ext_off + ext_len).copy_from_slice(&batched.bytes[b0..b1]);
+                        }
+                        if count > 0 {
+                            let (lo_t, hi_t) = (tok_off, tok_off + count);
+                            let dk = cols.kind.slice_mut(lo_t, hi_t);
+                            let df = cols.flags.slice_mut(lo_t, hi_t);
+                            let dl = cols.lo.slice_mut(lo_t, hi_t);
+                            let dh = cols.hi.slice_mut(lo_t, hi_t);
+                            let da = cols.aux.slice_mut(lo_t, hi_t);
+                            let dc = cols.ctx.slice_mut(lo_t, hi_t);
+                            dk.copy_from_slice(&okind[t0..t0 + count]);
+                            df.copy_from_slice(&oflags[t0..t0 + count]);
+                            dc.fill(ctx);
+                            for off in 0..count {
+                                let q = t0 + off;
+                                let kd = okind[q];
+                                let raw_a = oaux[q];
+                                dl[off] = olo[q].wrapping_add(shift);
+                                dh[off] = ohi[q].wrapping_add(shift);
+                                da[off] = if crate::tok::Toks::is_sym(kd, raw_a) {
+                                    if kd == kind::IDENT && Some(raw_a) == lex_crate_sym {
+                                        DOLLAR_CRATE
+                                    } else if (raw_a as usize) < batched.sym_map.len() {
+                                        batched.sym_map[raw_a as usize]
+                                    } else {
+                                        raw_a
+                                    }
                                 } else {
                                     raw_a
-                                }
-                            } else {
-                                raw_a
-                            };
+                                };
+                            }
+                            concorde_lex::mark_edition(dk, df, da, edition);
                         }
-                        concorde_lex::mark_edition(dk, df, da, *edition);
                     }
                 }
             }
@@ -738,7 +754,6 @@ impl Expander {
             self.src.ext.set_len(base_ext + total_ext);
             self.toks.set_len(base_tok + total_tok);
         }
-        batch.trash.extend(commits);
         batch.base_tok = self.toks.len();
         batch.tok_rel = 0;
         batch.ext_rel = 0;
@@ -838,16 +853,13 @@ impl Expander {
             Step::Job(j) => j,
             Step::Failed(msg) => return Err(msg),
         };
-        let node = done.jobs[j].node;
+        let node = done.job_nodes[j];
         if let Some(res) = done.staged.get_mut(j).and_then(Option::take) {
             let out_ref =
                 done.results[j].as_ref().ok_or_else(|| "proc-macro host: an output taken twice".to_string())?;
             self.pm_received_ref(node, &done.decls[j], out_ref)?;
             let mut st = res?;
-            for (tok_off, slo, shi) in std::mem::take(&mut st.new_syms) {
-                let id = self.syms.intern(&mut self.src, &st.new_sym_buf[slo as usize..shi as usize]);
-                st.toks.aux[tok_off as usize] = id;
-            }
+            st.resolve_new_syms(&mut self.syms, &mut self.src);
             let start = batch.tok_len();
             let n = st.toks.len();
             let ext_len = st.ext_bytes.len();
@@ -868,9 +880,12 @@ impl Expander {
     }
 }
 
-/// Lexes all non-empty builtin derive texts of a `pm_turn` in one single `CpuLexer::lex_blocking` call (independent
-/// of `&Expander`, so it overlaps with `PmHost::expand_many`).
-fn lex_batched_builtins(builtin_gens: Vec<Result<Option<Gen>, String>>, threads: usize) -> BatchedBuiltins {
+/// Lexes all non-empty builtin derive texts of a `pm_turn` in one single `CpuLexer` call on `pool` (independent of
+/// `&Expander` and `PmHost::expand_many`, so it overlaps with host IPC without leaking a static `CpuLexer` pool).
+fn lex_batched_builtins(
+    builtin_gens: Vec<Result<Option<Gen>, String>>,
+    pool: &'static concorde_cpu::Pool,
+) -> BatchedBuiltins {
     let _span = concorde_cpu::trace::span("pm_turn: lex batched builtin derives");
     let total: usize =
         builtin_gens.iter().filter_map(|r| r.as_ref().ok().and_then(|o| o.as_ref())).map(|g| g.text.len()).sum();
@@ -899,20 +914,13 @@ fn lex_batched_builtins(builtin_gens: Vec<Result<Option<Gen>, String>>, threads:
         (Ok(None), vec![], None, None, concorde_cpu::FxMap::default())
     } else {
         // Generated builtin derive impls are punctuation-dense (>0.33 tokens/byte vs normal Rust's ~0.25); size token
-        // capacity at `bytes.len() / 2` so `lex_blocking_with` finishes in 1 pass without overflowing and re-lexing.
+        // capacity at `bytes.len() / 2` so `lex_blocking_on` finishes in 1 pass without overflowing and re-lexing.
         let mut limits = concorde_lex::LexLimits::for_source(bytes.len());
         limits.token_capacity = (bytes.len() / 2).max(4096);
-        let lex_res = if bytes.len() < 16_384 || threads <= 1 {
+        let lex_res = if bytes.len() < 16_384 || pool.threads() <= 1 {
             concorde_lex::cpu::CpuLexer::new(1).lex_blocking_with(&bytes, &fs, limits)
         } else {
-            static PM_BUILTIN_LEXER: std::sync::OnceLock<concorde_lex::cpu::CpuLexer> = std::sync::OnceLock::new();
-            let lexer = PM_BUILTIN_LEXER.get_or_init(|| {
-                let n = concorde_cpu::Capabilities::global().cpu_threads.div_ceil(2).clamp(2, 6);
-                let l = concorde_lex::cpu::CpuLexer::new(n);
-                l.pool().set_qos_others(concorde_cpu::after_boot());
-                l
-            });
-            lexer.lex_blocking_with(&bytes, &fs, limits)
+            concorde_lex::cpu::CpuLexer::lex_blocking_on(pool, &bytes, &fs, limits)
         };
         match lex_res {
             Ok(out) => {
@@ -1002,7 +1010,7 @@ fn lex_batched_builtins(builtin_gens: Vec<Result<Option<Gen>, String>>, threads:
 
 /// What the host made of the turn's jobs, taken as the expansions are made.
 struct Done {
-    jobs: Vec<PmJob>,
+    job_nodes: Vec<u32>,
     decls: Vec<PmDecl>,
     results: Vec<Option<Result<PmOut, String>>>,
     builtins: Option<BatchedBuiltins>,
@@ -1038,7 +1046,6 @@ struct BatchCommit {
     tok_rel: usize,
     ext_rel: usize,
     commits: Vec<PmCommit>,
-    trash: Vec<PmCommit>,
 }
 
 impl BatchCommit {

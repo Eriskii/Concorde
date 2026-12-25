@@ -122,6 +122,57 @@ pub fn resolve_and_collect(
     let paths = path_leaves.unwrap_or(leaves);
     let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
     let cpu_all = cpu_only_body_paths(defer_gpu_lock, paths.len());
+    // When running body paths on the CPU twin (`cpu_all`) and there are many body-header leaves (`> 256`, e.g.
+    // `rustc-main` where GPU `res_head_paths` can exhaust its fuel pool and abandon speculative `collect`), resolve
+    // headers first, run the bit-exact CPU twin `resolve_body_heads_cpu` (~3 ms on 16 cores), then commit `collect`
+    // and overlap `body_paths_cpu` behind it. Burst-locked `build.rs` builds (`CONCORDE_DEFER_GPU_LOCK=1`, even
+    // though `std`'s prefix has `> 256` head leaves) and small crates (`<= 256` head leaves) keep the zero-gap
+    // back-to-back GPU chain (`resolve -> heads -> collect`) to overlap buffer residency wiring with `resolve` and
+    // minimize cross-process `concorde-gpu.lock` hold time.
+    if !defer_gpu_lock && cpu_all && head_leaves.len() > 256 {
+        let span = trace::span("front: chain: commit resolve");
+        let (resolved, begun) = concorde_resolve::resolve_headers_begin_reserved(ctx, &rin, resolve_reserve)?;
+        drop(span);
+        let span = trace::span("front: resolve");
+        let (resolved, _) = begun.finish(ctx, &rin, resolved)?;
+        drop(span);
+        tm.resolve = ms(t);
+        let t = Instant::now();
+        let span = trace::span("front: header paths (CPU twin)");
+        resolved.resolve_body_heads_cpu(&arena, rin.hygiene, flags, head_leaves, twin_threads())?;
+        drop(span);
+        tm.head_resolve = ms(t);
+        let t = Instant::now();
+        let span = trace::span("front: chain: commit collect");
+        let mut f = InFlight::default();
+        f.lowering = Some(concorde_ty::lower_headers_begin(ctx, &staged.ty_input(&resolved), reserve)?);
+        drop(span);
+        let mut bodies_out = None;
+        let mut run_tail = || -> Result<Lowered, String> {
+            if !paths.is_empty() {
+                let _span = trace::span("front: body paths, CPU twin (beside collect)");
+                bodies_out = Some(resolved.body_paths_cpu(&arena, rin.hygiene, paths, twin_threads())?);
+            }
+            let _span = trace::span("front: collect");
+            let lowered = f.lowering.take().unwrap().finish(ctx, &staged.ty_input(&resolved))?;
+            if defer_gpu_lock {
+                concorde_gpu::release_lock_when_idle();
+            }
+            Ok(lowered)
+        };
+        let lowered = if let Some(awake) = awake {
+            std::thread::scope(|sc| {
+                let stop_awake = sc.spawn(move || drop(awake));
+                let res = run_tail();
+                let _ = stop_awake.join();
+                res
+            })?
+        } else {
+            run_tail()?
+        };
+        tm.collect = ms(t);
+        return Ok(Chained { resolved, lowered, bodies: bodies_out });
+    }
     let mut f = InFlight::default();
     // The resolver first: the chain's GPU work starts with it, and every later part of the chain waits for it.
     let span = trace::span("front: chain: commit resolve");
@@ -150,19 +201,45 @@ pub fn resolve_and_collect(
     tm.resolve = ms(t);
     let t = Instant::now();
     if !valid {
-        // The resolver's tables changed after the chain read them: the header pass and collect again, on the final
-        // tables, and every body's paths left to the caller.
+        // The resolver's tables changed after the chain read them: abandon the speculative chain, re-run the header
+        // pass and collect on the final tables, and still overlap CPU body-path resolution with them when `cpu_all`.
         drop(f);
-        let span = trace::span("front: header paths (again)");
-        resolved.resolve_body_heads(ctx, &arena, rin.hygiene, flags, head_leaves)?;
-        drop(span);
+        let bodies = if cpu_all && !paths.is_empty() {
+            let heads = resolved.body_heads_begin(ctx, &arena, rin.hygiene, flags, head_leaves, merged.head_cap)?;
+            let _span = trace::span("front: body paths, CPU twin (beside heads again)");
+            let b = resolved.body_paths_cpu(&arena, rin.hygiene, paths, twin_threads())?;
+            drop(_span);
+            let span = trace::span("front: header paths (again)");
+            let h = heads.finish_or_reused(&resolved, &arena, rin.hygiene, flags, path_leaves.is_none())?;
+            drop(span);
+            if h.as_ref().is_none_or(|h| h.redone) {
+                match h {
+                    Some(h) => {
+                        resolved.merge_body_paths(ctx, &arena, &h)?;
+                    }
+                    None => {
+                        let ready = b.ready_ref().expect("cpu_all ready");
+                        resolved.merge_body_paths_cpu(&arena, ready);
+                    }
+                }
+            }
+            Some(b)
+        } else {
+            let span = trace::span("front: header paths (again)");
+            resolved.resolve_body_heads(ctx, &arena, rin.hygiene, flags, head_leaves)?;
+            drop(span);
+            None
+        };
         tm.head_resolve = ms(t);
         let t = Instant::now();
         let _span = trace::span("front: collect (again)");
         let lowered = concorde_ty::lower_headers(ctx, &staged.ty_input(&resolved))?;
+        if defer_gpu_lock {
+            concorde_gpu::release_lock_when_idle();
+        }
         tm.collect = ms(t);
         drop(awake);
-        return Ok(Chained { resolved, lowered, bodies: None });
+        return Ok(Chained { resolved, lowered, bodies });
     }
     // Every body's paths, on the final tables: queued behind collect on split builds, or resolved immediately on the
     // CPU twin below (overlapping both `heads` and `collect` on the GPU) on wide builds.
@@ -217,6 +294,9 @@ pub fn resolve_and_collect(
             let t = Instant::now();
             let _span = trace::span("front: collect (again)");
             let lowered = concorde_ty::lower_headers(ctx, &staged.ty_input(&resolved))?;
+            if defer_gpu_lock {
+                concorde_gpu::release_lock_when_idle();
+            }
             tm.collect = ms(t);
             return Ok(lowered);
         }

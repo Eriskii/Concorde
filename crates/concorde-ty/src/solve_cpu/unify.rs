@@ -62,18 +62,24 @@ enum Mode {
     Tgt,
 }
 
-/// The pair stack and kid buffers of `run`, kept per thread: a unification is a few steps, and allocating them for
-/// each one (every candidate's header match, every where-clause tried) was most of the solver's allocations.
+/// The pair stack, kid buffers, and `header_cycle` CSR scratch of `run`, kept per thread: a unification is a few steps,
+/// and allocating them for each one (every candidate's header match, every where-clause tried) was most of the solver's
+/// allocations.
 #[derive(Default)]
 struct Scratch {
     stack: Vec<(u32, u32, Mode)>,
     kp: Vec<u32>,
     kt: Vec<u32>,
     occ: Vec<u32>,
+    hc_off: Vec<u32>,
+    hc_edges: Vec<u32>,
+    hc_colour: Vec<u8>,
+    hc_stack: Vec<(usize, usize)>,
 }
 
 thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::default();
+    static USTATE: std::cell::RefCell<UState> = std::cell::RefCell::default();
 }
 
 /// Runs `f` on this thread's scratch (a fresh one if it is in use: a unification inside another's).
@@ -84,8 +90,28 @@ fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
     })
 }
 
+/// Runs `f` on this thread's reusable `UState` (reset to `nparams`), falling back to a fresh `UState` on re-entrancy
+/// so short-lived unifications (`assemble`, `lone`, `env_cand_needs_eval`, `header_covers`) perform zero heap allocs.
+#[inline]
+pub(crate) fn with_ustate<R>(nparams: usize, f: impl FnOnce(&mut UState) -> R) -> R {
+    USTATE.with(|c| match c.try_borrow_mut() {
+        Ok(mut st) => {
+            st.reset(nparams);
+            f(&mut st)
+        }
+        Err(_) => {
+            let mut st = UState::new(nparams);
+            f(&mut st)
+        }
+    })
+}
+
 /// Follows variable bindings at the head of `t`.
+#[inline]
 fn shallow(tcx: &Tcx, st: &UState, mut t: u32) -> u32 {
+    if st.ivar.is_empty() {
+        return t;
+    }
     for _ in 0..64 {
         match tcx.as_infer(t) {
             Some((v, _)) if st.var(v) != UNSET => t = st.var(v),
@@ -157,6 +183,80 @@ pub fn unify_args(tcx: &Tcx, pat: &[u32], tgt: &[u32], st: &mut UState, rigid: b
     if pat.len() != tgt.len() {
         return false;
     }
+    if pat.is_empty() {
+        return true;
+    }
+    // Zero-TLS fast paths: identical non-param slices (any arity), 1-arg / 2-arg blanket `PARAM` direct bind,
+    // and mismatched concrete heads on arg 0 or arg 1 before acquiring TLS `Scratch`.
+    if pat == tgt
+        && (rigid || pat.iter().all(|&p| p == UNSET || p == 0 || tcx.arg_flags(p) & tf::HAS_PARAM == 0))
+    {
+        return true;
+    }
+    let (p0, t0) = (pat[0], tgt[0]);
+    if st.ivar.is_empty() && !rigid {
+        if pat.len() == 1
+            && p0 != 0
+            && t0 != 0
+            && p0 != UNSET
+            && t0 != UNSET
+            && (p0 | t0) & CONST_TAG == 0
+        {
+            let pe = tcx.ent(p0);
+            if pe[0] == tk::PARAM {
+                let idx = pe[1] as usize;
+                if idx >= st.pbind.len() {
+                    return false;
+                }
+                if st.pbind[idx] == UNSET {
+                    st.pbind[idx] = t0;
+                    return true;
+                }
+            }
+        } else if pat.len() == 2 {
+            let (p1, t1) = (pat[1], tgt[1]);
+            if p0 != 0
+                && t0 != 0
+                && p0 != UNSET
+                && t0 != UNSET
+                && p1 != 0
+                && t1 != 0
+                && p1 != UNSET
+                && t1 != UNSET
+                && (p0 | t0 | p1 | t1) & CONST_TAG == 0
+            {
+                let (pe0, pe1) = (tcx.ent(p0), tcx.ent(p1));
+                if pe0[0] == tk::PARAM && pe1[0] == tk::PARAM {
+                    let (i0, i1) = (pe0[1] as usize, pe1[1] as usize);
+                    if i0 != i1
+                        && i0 < st.pbind.len()
+                        && i1 < st.pbind.len()
+                        && st.pbind[i0] == UNSET
+                        && st.pbind[i1] == UNSET
+                    {
+                        st.pbind[i0] = t0;
+                        st.pbind[i1] = t1;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if st.ivar.is_empty() {
+        let check_mismatch = |p: u32, t: u32| -> bool {
+            if p == t || p == 0 || t == 0 || p == UNSET || t == UNSET || (p | t) & CONST_TAG != 0 {
+                return false;
+            }
+            let (pe, te) = (tcx.ent(p), tcx.ent(t));
+            !matches!(te[0], tk::INFER | tk::ALIAS_PROJ | tk::ERROR)
+                && !matches!(pe[0], tk::INFER | tk::ALIAS_PROJ | tk::ERROR)
+                && (rigid || pe[0] != tk::PARAM)
+                && (pe[0] != te[0] || pe[0] == tk::PARAM || (pe[0] == tk::ADT && pe[1] != te[1]))
+        };
+        if check_mismatch(p0, t0) || (pat.len() >= 2 && check_mismatch(pat[1], tgt[1])) {
+            return false;
+        }
+    }
     let mode = if rigid { Mode::Tgt } else { Mode::Pat };
     with_scratch(|sc| {
         sc.stack.clear();
@@ -168,55 +268,77 @@ pub fn unify_args(tcx: &Tcx, pat: &[u32], tgt: &[u32], st: &mut UState, rigid: b
 /// Whether header-match bindings (`Pat` mode) cycle through impl parameters (e.g. `?0 = Ratio<T>`, `T = &?0`).
 pub fn header_cycle(tcx: &Tcx, st: &UState) -> bool {
     let (nv, np) = (st.ivar.len(), st.pbind.len());
-    // Graph nodes: variables `0..nv`, then parameters. An edge to every variable (and, for a variable bound to a
-    // header type, every parameter) its binding names.
-    if !(0..nv).any(|v| st.ivar[v] != UNSET && st.is_pat(v)) {
+    if nv == 0 || np == 0 {
         return false;
     }
-    let mut edges: Vec<Vec<u32>> = vec![Vec::new(); nv + np];
-    for (v, e) in edges[..nv].iter_mut().enumerate() {
-        if st.ivar[v] != UNSET {
-            *e = names(tcx, st.ivar[v], st.is_pat(v), nv, np);
-        }
+    // A cycle through impl parameters requires at least one edge `ivar -> param` (a pattern-bound `ivar` mentioning a
+    // `PARAM`) and at least one edge `param -> ivar` (a `pbind` mentioning an `INFER`). Target-side `ivar -> ivar`
+    // cycles are already prevented by `occurs` during unification.
+    let has_pat_param = (0..nv).any(|v| {
+        let t = st.ivar[v];
+        t != UNSET && st.is_pat(v) && tcx.flags(t) & tf::HAS_PARAM != 0
+    });
+    if !has_pat_param {
+        return false;
     }
-    for (p, e) in edges[nv..].iter_mut().enumerate() {
-        if st.pbind[p] != UNSET {
-            *e = names(tcx, st.pbind[p], false, nv, np);
-        }
+    let has_pbind_infer = st.pbind.iter().any(|&t| t != UNSET && tcx.flags(t) & tf::HAS_INFER != 0);
+    if !has_pbind_infer {
+        return false;
     }
-    // Depth first with colours (0 new, 1 on the path, 2 done), an explicit stack of (node, next edge).
-    let mut colour = vec![0u8; nv + np];
-    for s in 0..nv + np {
-        if colour[s] != 0 {
-            continue;
+    // Zero-allocation CSR graph + DFS in thread-local `Scratch`: nodes `0..nv` (vars), `nv..nv+np` (params).
+    with_scratch(|sc| {
+        let total = nv + np;
+        sc.hc_off.clear();
+        sc.hc_edges.clear();
+        sc.hc_off.reserve(total + 1);
+        sc.hc_off.push(0);
+        for v in 0..nv {
+            if st.ivar[v] != UNSET {
+                push_names(tcx, st.ivar[v], st.is_pat(v), nv, np, &mut sc.hc_edges);
+            }
+            sc.hc_off.push(sc.hc_edges.len() as u32);
         }
-        let mut stack = vec![(s, 0usize)];
-        colour[s] = 1;
-        while let Some(&mut (n, ref mut k)) = stack.last_mut() {
-            if *k < edges[n].len() {
-                let m = edges[n][*k] as usize;
-                *k += 1;
-                match colour[m] {
-                    0 => {
-                        colour[m] = 1;
-                        stack.push((m, 0));
+        for p in 0..np {
+            if st.pbind[p] != UNSET {
+                push_names(tcx, st.pbind[p], false, nv, np, &mut sc.hc_edges);
+            }
+            sc.hc_off.push(sc.hc_edges.len() as u32);
+        }
+        sc.hc_colour.clear();
+        sc.hc_colour.resize(total, 0);
+        for s in 0..total {
+            if sc.hc_colour[s] != 0 {
+                continue;
+            }
+            sc.hc_stack.clear();
+            sc.hc_stack.push((s, sc.hc_off[s] as usize));
+            sc.hc_colour[s] = 1;
+            while let Some(&mut (n, ref mut pos)) = sc.hc_stack.last_mut() {
+                let end = sc.hc_off[n + 1] as usize;
+                if *pos < end {
+                    let m = sc.hc_edges[*pos] as usize;
+                    *pos += 1;
+                    match sc.hc_colour[m] {
+                        0 => {
+                            sc.hc_colour[m] = 1;
+                            sc.hc_stack.push((m, sc.hc_off[m] as usize));
+                        }
+                        1 => return true,
+                        _ => {}
                     }
-                    1 => return true,
-                    _ => {}
+                } else {
+                    sc.hc_colour[n] = 2;
+                    sc.hc_stack.pop();
                 }
-            } else {
-                colour[n] = 2;
-                stack.pop();
             }
         }
-    }
-    false
+        false
+    })
 }
 
-/// The graph nodes `t` names for `header_cycle`: its inference variables, and with `params` (a header type) its
+/// Appends graph nodes `t` names for `header_cycle`: its inference variables, and with `params` (a header type) its
 /// parameters as `nv + index` (of the `np`). Constants are not looked into.
-fn names(tcx: &Tcx, t: u32, params: bool, nv: usize, np: usize) -> Vec<u32> {
-    let mut out = Vec::new();
+fn push_names(tcx: &Tcx, t: u32, params: bool, nv: usize, np: usize, out: &mut Vec<u32>) {
     let mask = if params { tf::HAS_INFER | tf::HAS_PARAM } else { tf::HAS_INFER };
     tcx.visit_nodes(&[t], mask, |tcx, x| {
         let e = tcx.ent(x);
@@ -227,7 +349,6 @@ fn names(tcx: &Tcx, t: u32, params: bool, nv: usize, np: usize) -> Vec<u32> {
         }
         false
     });
-    out
 }
 
 /// Rigid where-clause match: rejects deferred pairs between a param-rooted projection and a param or another rigid item.
@@ -258,7 +379,9 @@ fn clause_matches_at(tcx: &Tcx, clause: &[u32], goal: &[u32], st: &mut UState, d
                     }
                     ea[1] == eb[1]
                         && (depth >= 8
-                            || clause_matches_at(tcx, tcx.list(ea[2]), tcx.list(eb[2]), &mut UState::new(0), depth + 1))
+                            || with_ustate(0, |sub_st| {
+                                clause_matches_at(tcx, tcx.list(ea[2]), tcx.list(eb[2]), sub_st, depth + 1)
+                            }))
                 }
                 _ => true,
             }
@@ -267,6 +390,21 @@ fn clause_matches_at(tcx: &Tcx, clause: &[u32], goal: &[u32], st: &mut UState, d
 
 /// Unifies two goal types (inference variables bind, parameters are rigid).
 pub fn unify_tgt(tcx: &Tcx, a: u32, b: u32, st: &mut UState) -> bool {
+    if a == b {
+        return true;
+    }
+    if a == UNSET || b == UNSET || a == 0 || b == 0 {
+        return false;
+    }
+    if st.ivar.is_empty() && (a | b) & CONST_TAG == 0 {
+        let (ea, eb) = (tcx.ent(a), tcx.ent(b));
+        if !matches!(ea[0], tk::INFER | tk::ALIAS_PROJ | tk::ERROR)
+            && !matches!(eb[0], tk::INFER | tk::ALIAS_PROJ | tk::ERROR)
+            && (ea[0] != eb[0] || ea[0] == tk::PARAM || (ea[0] == tk::ADT && ea[1] != eb[1]))
+        {
+            return false;
+        }
+    }
     with_scratch(|sc| {
         sc.stack.clear();
         sc.stack.push((a, b, Mode::Tgt));
@@ -277,7 +415,7 @@ pub fn unify_tgt(tcx: &Tcx, a: u32, b: u32, st: &mut UState) -> bool {
 /// Unifies the pairs on `sc.stack` (it is left empty unless a pair fails).
 fn run(tcx: &Tcx, sc: &mut Scratch, st: &mut UState) -> bool {
     let mut fuel = 200_000u32;
-    let Scratch { stack, kp, kt, occ } = sc;
+    let Scratch { stack, kp, kt, occ, .. } = sc;
     run_fuel(tcx, stack, kp, kt, occ, st, &mut fuel)
 }
 
@@ -515,5 +653,94 @@ mod tests {
         let mut st = UState::new(0);
         assert!(unify_tgt(&t, int, goal, &mut st));
         assert_eq!((st.var(1), st.var(5)), (int, UNSET));
+    }
+
+    #[test]
+    fn header_cycle_detects_param_cycle_and_fast_exits_acyclic() {
+        let mut t = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let p0 = t.mk(tk::PARAM, 0, 0);
+        let v0 = t.infer(0, 0);
+        let v1 = t.infer(1, 0);
+        let ref_v0 = t.mk(tk::REF, v0, 0);
+        let ratio_p0 = t.adt(42, &[p0]);
+        let concrete = t.mk(tk::BOOL, 0, 0);
+
+        // Cycle: `?0 = Ratio<T>` (pattern), `T = &?0` (target).
+        let mut st = UState::new(1);
+        assert!(unify_args(&t, &[ratio_p0, p0], &[v0, ref_v0], &mut st, false));
+        assert!(header_cycle(&t, &st));
+
+        // Acyclic with pattern param: `?0 = Ratio<T>`, `T = bool`.
+        let mut st2 = UState::new(1);
+        assert!(unify_args(&t, &[ratio_p0, p0], &[v0, concrete], &mut st2, false));
+        assert!(!header_cycle(&t, &st2));
+
+        // Acyclic chain through param without cycle: `?0 = Ratio<T>`, `T = &?1`, `?1 = bool`.
+        let ref_v1 = t.mk(tk::REF, v1, 0);
+        let mut st3 = UState::new(1);
+        assert!(unify_args(&t, &[ratio_p0, p0, concrete], &[v0, ref_v1, v1], &mut st3, false));
+        assert!(!header_cycle(&t, &st3));
+    }
+
+    #[test]
+    fn with_ustate_resets_cleanly_and_handles_reentrancy() {
+        let out = with_ustate(2, |outer| {
+            assert_eq!(outer.pbind, vec![UNSET, UNSET]);
+            outer.pbind[0] = 7;
+            outer.set_var(1, 99, true);
+            outer.deferred.push((1, 2, false));
+            // Re-entrant call gets a fresh independent UState without panicking or clobbering `outer`.
+            with_ustate(1, |inner| {
+                assert_eq!(inner.pbind, vec![UNSET]);
+                assert!(inner.ivar.is_empty());
+                assert!(inner.deferred.is_empty());
+                inner.pbind[0] = 42;
+                inner.pbind[0]
+            }) + outer.pbind[0]
+        });
+        assert_eq!(out, 49);
+        // Subsequent call reuses the thread-local buffer cleanly reset.
+        with_ustate(3, |again| {
+            assert_eq!(again.pbind, vec![UNSET, UNSET, UNSET]);
+            assert!(again.ivar.is_empty());
+            assert!(again.ipat.is_empty());
+            assert!(again.deferred.is_empty());
+        });
+    }
+
+    #[test]
+    fn unify_args_and_tgt_zero_tls_fast_paths_preserve_exact_semantics() {
+        let mut t = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let b = t.mk(tk::BOOL, 0, 0);
+        let c = t.mk(tk::CHAR, 0, 0);
+        let p0 = t.mk(tk::PARAM, 0, 0);
+        let p1 = t.mk(tk::PARAM, 1, 0);
+        let adt1 = t.adt(10, &[b]);
+        let adt2 = t.adt(20, &[b]);
+
+        // 1. Blanket PARAM self-type binds directly (including `p0` vs `p0` in Pat mode!).
+        let mut st = UState::new(1);
+        assert!(unify_args(&t, &[p0], &[b], &mut st, false));
+        assert_eq!(st.pbind[0], b);
+        let mut st_same = UState::new(1);
+        assert!(unify_args(&t, &[p0], &[p0], &mut st_same, false));
+        assert_eq!(st_same.pbind[0], p0);
+        // Out-of-range PARAM index rejects.
+        let mut st_oob = UState::new(1);
+        assert!(!unify_args(&t, &[p1], &[b], &mut st_oob, false));
+        // Rigid mode accepts identical PARAM without touching pbind and rejects distinct PARAMs.
+        let mut st_rigid = UState::new(0);
+        assert!(unify_args(&t, &[p0], &[p0], &mut st_rigid, true));
+        assert!(!unify_args(&t, &[p0], &[p1], &mut st_rigid, true));
+
+        // 2. `unify_tgt` fast-accepts identical and fast-rejects mismatched concrete / ADT / PARAM heads.
+        let mut st_t = UState::new(0);
+        assert!(unify_tgt(&t, b, b, &mut st_t));
+        assert!(unify_tgt(&t, UNSET, UNSET, &mut st_t));
+        assert!(!unify_tgt(&t, b, UNSET, &mut st_t));
+        assert!(!unify_tgt(&t, b, c, &mut st_t));
+        assert!(!unify_tgt(&t, adt1, adt2, &mut st_t));
+        assert!(!unify_tgt(&t, p0, p1, &mut st_t));
+        assert!(unify_tgt(&t, p0, p0, &mut st_t));
     }
 }

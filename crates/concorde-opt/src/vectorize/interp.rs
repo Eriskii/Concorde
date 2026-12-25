@@ -474,8 +474,8 @@ fn run_in(f: &SsaFn, args: &[u128], mem: &mut Mem, max_steps: u64) -> Result<Run
             let get = |v: Val| vals[v.index()].unwrap_or_else(|| panic!("v{} has no value in {i:?}", v.0));
             let addr = |b: Val, off: i64| (get(b) as u64).wrapping_add(off as u64);
             let (dst, v) = match *i {
-                // `f.params` has given it its value.
-                Inst::Param { .. } => continue,
+                // `f.params` has given it its value; `Prefetch` is a pure memory hint.
+                Inst::Param { .. } | Inst::Prefetch { .. } => continue,
                 Inst::StackAddr { dst, slot, off } => (dst, (FRAME + slot.0 as u64 * APART + off as u64) as u128),
                 Inst::Load { dst, ty, ptr, off } => (dst, mem.load(addr(ptr, off as i64), ty.bytes() as usize)?),
                 Inst::LoadIdx { dst, ty, base, idx, scale } => {

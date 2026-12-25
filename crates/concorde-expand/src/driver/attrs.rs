@@ -404,6 +404,7 @@ impl Expander {
             return;
         }
         let mut items = std::mem::take(&mut self.attr_pending);
+        self.pm_invalidate_held_cache();
         items.sort_unstable();
         items.dedup();
         // The crates held back (`pm_hold_crates`: a program's, while its macro host's crates expand) wait.

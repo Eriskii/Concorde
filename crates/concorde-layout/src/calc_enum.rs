@@ -4,6 +4,7 @@
 use crate::abi::*;
 use crate::calc::{StructKind, univariant};
 use crate::data::*;
+use crate::optimize::{FieldHeat, LayoutPolicy, niche_filling_multi, univariant_hot_cold};
 use crate::repr::*;
 
 /// An enum or struct to lay out: variants as lists of field layouts.
@@ -23,7 +24,12 @@ fn absent(fields: &[L]) -> bool {
     fields.iter().any(|f| f.uninhabited) && fields.iter().all(|f| f.is_1zst())
 }
 
-pub fn layout_of_struct_or_enum(i: &Input) -> R<Layout> {
+pub fn layout_of_struct_or_enum_with_policy(
+    i: &Input,
+    policy: LayoutPolicy,
+    field_heats: Option<&[FieldHeat]>,
+    extra_niches: &[Vec<Niche>],
+) -> R<Layout> {
     let repr = i.repr;
     let mut present = i
         .variants
@@ -37,20 +43,23 @@ pub fn layout_of_struct_or_enum(i: &Input) -> R<Layout> {
         None => 0,
     };
     if !i.is_enum || (second.is_none() && !repr.inhibit_enum_layout_opt()) {
-        layout_of_struct(i, first)
+        layout_of_struct(i, first, policy, field_heats)
     } else {
-        layout_of_enum(i)
+        layout_of_enum(i, policy, extra_niches)
     }
 }
 
-fn layout_of_struct(i: &Input, v: usize) -> R<Layout> {
+fn layout_of_struct(i: &Input, v: usize, policy: LayoutPolicy, field_heats: Option<&[FieldHeat]>) -> R<Layout> {
     let fields = &i.variants[v];
     let kind = if i.is_enum || fields.is_empty() || i.always_sized {
         StructKind::AlwaysSized
     } else {
         StructKind::MaybeUnsized
     };
-    let mut st = univariant(fields, i.repr, kind)?;
+    let mut st = match policy.opt_config() {
+        Some(cfg) if cfg.hot_cold_reordering => univariant_hot_cold(fields, i.repr, kind, field_heats, cfg)?,
+        _ => univariant(fields, i.repr, kind)?,
+    };
     st.variants = Variants::Single { index: v };
     if i.is_special_no_niche {
         let hide = |s: &mut Scalar| {
@@ -89,13 +98,26 @@ fn discr_range_of_repr(repr: &Repr, min_negative: i128, max_positive: u128) -> R
     Ok(if unsigned_fit <= signed_fit { (unsigned_fit.max(at_least), false) } else { (signed_fit.max(at_least), true) })
 }
 
-fn layout_of_enum(i: &Input) -> R<Layout> {
+fn layout_of_enum(i: &Input, policy: LayoutPolicy, extra_niches: &[Vec<Niche>]) -> R<Layout> {
     let (repr, variants) = (i.repr, i.variants);
     repr.validate()?;
     if repr.packed() {
         return Err(LayoutError::ReprConflict);
     }
-    let niche_filling = niche_filling_layout(i);
+    let (niche_filling, baseline_niche_size) = match policy.opt_config() {
+        Some(cfg) if cfg.multi_niche_enum => {
+            let baseline = niche_filling_layout(i);
+            let b_size = baseline_size_hint(&baseline);
+            let multi = niche_filling_multi(i, extra_niches, cfg);
+            if let (Some(b), Some(m)) = (&baseline, &multi)
+                && m.size < b.size
+            {
+                crate::optimize::record_enum_multi_niche_win(b.size - m.size);
+            }
+            (multi.or(baseline), b_size)
+        }
+        _ => (niche_filling_layout(i), None),
+    };
 
     let discr_type = repr.discr_type();
     let discr_size = discr_type.integer().size();
@@ -211,6 +233,9 @@ fn layout_of_enum(i: &Input) -> R<Layout> {
         Some(nl) => {
             let niche_size = |l: &Layout| l.largest_niche.map_or(0, |n| n.available());
             if tagged.size > nl.size || (tagged.size == nl.size && niche_size(&tagged) < niche_size(&nl)) {
+                if baseline_niche_size.is_none() && tagged.size > nl.size && policy.opt_config().is_some_and(|c| c.multi_niche_enum) {
+                    crate::optimize::record_enum_multi_niche_win(tagged.size - nl.size);
+                }
                 nl
             } else {
                 tagged
@@ -218,6 +243,11 @@ fn layout_of_enum(i: &Input) -> R<Layout> {
         }
         None => tagged,
     })
+}
+
+#[inline]
+fn baseline_size_hint(l: &Option<Layout>) -> Option<u64> {
+    l.as_ref().map(|x| x.size)
 }
 
 /// A `ScalarPair` ABI for a tagged enum when all variants have one scalar field in a common primitive.

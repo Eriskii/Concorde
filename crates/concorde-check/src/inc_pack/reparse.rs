@@ -12,20 +12,157 @@
 
 use super::{CheckedPack, RecheckError};
 use crate::ast::{Body, NONE, k, lit};
+use crate::cx::{Chk, Lang};
 use crate::errors::{TypeErr, ek};
 use crate::exec::Verdict;
 use crate::facts::Facts;
+use crate::merge::{Base, Export, Import};
 use crate::prep::flatten::{label_hygiene, mark_async_closures, parse_float_lit, parse_int_lit, unescape_one};
 use crate::prep::locals::{self, Walker};
-use crate::typed::TypedBody;
+use crate::typed::{ClosT, TypedBody};
 use concorde_expand::arena::k as xk;
 use concorde_front::inc_diff::ReparsedBody;
 use concorde_lex::sym::PRESEEDED;
 use concorde_resolve::consts::{NS_TYPE, NS_VALUE, dk, res, seg};
 use concorde_ty::consts::UNSET;
-use concorde_ty::solve_cpu::World;
+use concorde_ty::solve_cpu::{Solver, World};
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::sync::Arc;
+
+/// Computes a position-independent semantic 64-bit hash over a closure AST subtree `node..b.end(node)` in `b`.
+///
+/// Invariant under line/statement edits outside the closure (ignores absolute spans, token indices, absolute node
+/// indices, and `b.lits` byte offsets), while hashing `kind`, `flags`, relative subtree shape, resolved symbols,
+/// literals, and path/local resolutions. Used by `CheckedPack::recheck_reparsed_body` (and compacted `CheckedPack`
+/// 1-node `E_CLOSURE` markers) to soundly reuse prior closure stand-in DefIds when an outer function is edited
+/// without modifying its inner closure.
+pub fn closure_subtree_hash(b: &Body, node: u32, facts: &Facts) -> u64 {
+    let start = node as usize;
+    if start >= b.len() {
+        return 0;
+    }
+    let end = b.end(node) as usize;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix_u64 = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+        mix_u64(h, bytes.len() as u64);
+        for &byte in bytes {
+            *h ^= byte as u64;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let mix_sym = |h: &mut u64, sym: u32| {
+        if let Some(s) = facts.syms.get(sym as usize) {
+            mix_bytes(h, s.as_bytes());
+        } else {
+            mix_u64(h, 0x8000_0000_0000_0000 | sym as u64);
+        }
+    };
+    for i in start..end.min(b.len()) {
+        let kd = b.kind[i];
+        let fl = b.flags[i];
+        let sz = b.size[i];
+        let rel_p = if i == start || b.parent[i] == NONE {
+            NONE
+        } else {
+            b.parent[i].wrapping_sub(node)
+        };
+        mix_u64(
+            &mut h,
+            (kd as u64) | ((fl as u64) << 16) | ((sz as u64) << 32) | ((rel_p as u64) << 48),
+        );
+        // Hash semantic payload (symbol text for identifier-bearing nodes; skip token indices on `E_LIT`/`E_TUPLE_FIELD`).
+        match kd {
+            k::PATH_SEG
+            | k::E_FIELD
+            | k::E_METHOD
+            | k::PAT_IDENT
+            | k::PAT_FIELD
+            | k::LIFETIME
+            | k::E_LOOP
+            | k::E_WHILE
+            | k::E_FOR
+            | k::E_BLOCK
+            | k::E_BREAK
+            | k::E_CONTINUE
+            | k::ASSOC_BINDING => mix_sym(&mut h, b.payload[i]),
+            k::E_FIELD_INIT if fl & k::F_FI_NUMERIC == 0 => mix_sym(&mut h, b.payload[i]),
+            k::E_FIELD_INIT | k::E_TUPLE_FIELD | k::ABI => mix_u64(&mut h, b.litval[i]),
+            k::E_LIT | k::PAT_LIT => {
+                let lc = b.lit[i];
+                mix_u64(&mut h, lc as u64);
+                if b.suffix[i] != NONE {
+                    mix_sym(&mut h, b.suffix[i]);
+                }
+                if matches!(lc, lit::STR | lit::BYTESTR | lit::CSTR) {
+                    let off = (b.litval[i] >> 32) as usize;
+                    let len = (b.litval[i] & 0xFFFF_FFFF) as usize;
+                    mix_bytes(&mut h, b.lits.get(off..off.saturating_add(len)).unwrap_or_default());
+                } else {
+                    mix_u64(&mut h, b.litval[i]);
+                }
+            }
+            _ => {}
+        }
+        // Hash path/local resolution (relative offset for closure-internal locals; symbol name for captured outer locals).
+        let r = b.res[i];
+        if r != 0 {
+            if res::class(r) == res::LOCAL {
+                let target = res::payload(r) as usize;
+                if target >= start && target < end {
+                    mix_u64(&mut h, 0x1_0000_0000 | (target - start) as u64);
+                } else if target < b.len() {
+                    mix_u64(&mut h, 0x2_0000_0000);
+                    mix_sym(&mut h, b.payload[target]);
+                } else {
+                    mix_u64(&mut h, 0x3_0000_0000 | target as u64);
+                }
+            } else {
+                mix_u64(&mut h, (r as u64) | ((b.rest[i] as u64) << 32));
+            }
+        }
+    }
+    h
+}
+
+/// Extracts the semantic subtree hash of closure `cl` from a cached `CheckedEntry::typed.body`: reads the stored
+/// `litval` from compacted 1-node `E_CLOSURE` hash markers (`size == 1 && payload == cl.def`), or hashes the live
+/// closure subtree when `body` is uncompacted.
+fn cached_closure_hash(body: &Body, cl: &ClosT, facts: &Facts) -> Option<u64> {
+    if (cl.node as usize) < body.len()
+        && body.kind[cl.node as usize] == k::E_CLOSURE
+        && body.size[cl.node as usize] > 1
+    {
+        return Some(closure_subtree_hash(body, cl.node, facts));
+    }
+    for i in 0..body.len() {
+        if body.kind[i] == k::E_CLOSURE && body.size[i] == 1 && body.payload[i] == cl.def {
+            return Some(body.litval[i]);
+        }
+    }
+    None
+}
+
+/// Returns true iff `new_cl` has the exact same closure kind, signature (`params`, `ret`), capture kinds/projections/types,
+/// and semantic closure subtree hash as `old_cl`.
+fn closure_matches(old_cl: &ClosT, old_hash: u64, new_cl: &ClosT, new_body: &Body, facts: &Facts) -> bool {
+    if new_cl.kind != old_cl.kind
+        || new_cl.params != old_cl.params
+        || new_cl.ret != old_cl.ret
+        || new_cl.caps.len() != old_cl.caps.len()
+    {
+        return false;
+    }
+    for (nc, oc) in new_cl.caps.iter().zip(&old_cl.caps) {
+        if nc.kind != oc.kind || nc.projs != oc.projs || nc.place_ty != oc.place_ty || nc.field_ty != oc.field_ty {
+            return false;
+        }
+    }
+    closure_subtree_hash(new_body, new_cl.node, facts) == old_hash
+}
 
 /// Maps standalone [`ReparsedBody`] symbol IDs into [`Facts::syms`] IDs (plus fresh non-colliding IDs for
 /// brand-new local variable names).
@@ -599,9 +736,10 @@ fn resolve_query(
 
     // Try candidate root prefixes in priority order: explicit (`crate::`/`self::`/`super::`/`::`), current module,
     // crate root, absolute (`core::...`, `alloc::...`, `std::...`), then Rust prelude.
-    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    let mut candidates: Vec<String> = Vec::with_capacity(6);
     let tail_joined = tail_names.join("::");
-    if let Some(pfx) = base_prefix {
+    let std_reexport_ok = base_prefix.is_none() || segs[0] == seg::ROOT;
+    if let Some(pfx) = &base_prefix {
         if pfx.is_empty() {
             candidates.push(tail_joined.clone());
         } else {
@@ -623,6 +761,11 @@ fn resolve_query(
             }
         }
     }
+    if std_reexport_ok && tail_names[0] == "std" && tail_names.len() >= 2 {
+        let rest_tail = tail_names[1..].join("::");
+        candidates.push(format!("core::{rest_tail}"));
+        candidates.push(format!("alloc::{rest_tail}"));
+    }
 
     // First try exact full-path resolution (`rest = 0`).
     for cand in &candidates {
@@ -636,7 +779,7 @@ fn resolve_query(
         for rest in 1..tail_names.len() {
             let prefix_len = tail_names.len() - rest;
             let pfx_tail = tail_names[..prefix_len].join("::");
-            let mut pfx_cands = Vec::with_capacity(4);
+            let mut pfx_cands = Vec::with_capacity(6);
             if !mod_path.is_empty() && segs[0] != seg::ROOT {
                 pfx_cands.push(format!("{mod_path}::{pfx_tail}"));
             }
@@ -650,6 +793,11 @@ fn resolve_query(
                 } else {
                     pfx_cands.push(format!("{full}::{}", tail_names[1..prefix_len].join("::")));
                 }
+            }
+            if std_reexport_ok && tail_names[0] == "std" && prefix_len >= 2 {
+                let rest_pfx = tail_names[1..prefix_len].join("::");
+                pfx_cands.push(format!("core::{rest_pfx}"));
+                pfx_cands.push(format!("alloc::{rest_pfx}"));
             }
             for cand in &pfx_cands {
                 if let Some(d) = find_type_prefix_def(world, facts, cand) {
@@ -774,31 +922,104 @@ impl CheckedPack {
             }
         }
 
-        // Single-body incremental typecheck against frozen `Facts` + `World` + `Tcx`.
-        let out = self.check_dirty_bodies(vec![body]);
-        if out.panics > 0 {
-            return Err(RecheckError::NeedFallback("solver panic during incremental recheck".into()));
-        }
-        let delta = out.deltas.into_iter().next().expect("1 dirty body -> 1 delta");
-        match delta.verdict {
-            Verdict::Clean => Ok(Arc::new(delta.typed)),
+        // Snapshot prior closures (and their semantic hashes) before re-checking so unchanged closures inside an edited
+        // outer function reuse their prior stand-in DefIds cleanly (`Import::chunk_with_closure_reuse`).
+        let old_closures: Vec<(ClosT, u64)> = self
+            .get(def_id)
+            .map(|ent| {
+                ent.typed
+                    .closures
+                    .iter()
+                    .filter_map(|cl| cached_closure_hash(&ent.typed.body, cl, &self.facts).map(|h| (cl.clone(), h)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let all_old_hashed = self.get(def_id).is_some_and(|e| e.typed.closures.len() == old_closures.len());
+
+        // Single-body incremental typecheck against frozen `Facts` + `World` + `Tcx`, reusing unchanged closure DefIds.
+        let (verdict, typed) = if all_old_hashed && !old_closures.is_empty() {
+            self.tcx.freeze();
+            let _ = self.lang.get_or_init(|| Lang::new(&self.facts));
+            let lang = self.lang.get().expect("initialized above");
+            let n_defs = self.world.defs.len() as u32;
+            self.next_closure_def = self.next_closure_def.max(n_defs);
+            let base = Base::of(&self.tcx);
+            let before_ents = self.tcx.n_ents();
+            let facts = &self.facts;
+            let world = &self.world;
+            let worker_tcx = self.tcx.clone();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let solver = Solver::new(world, worker_tcx);
+                let mut chk = Chk::new(facts, world, solver, lang, vec![&body]);
+                chk.run();
+                let (mut typed, verdicts) = chk.typed_with_verdicts(false);
+                let mut reuse: FxMap<u32, u32> = FxMap::default();
+                if typed[0].closures.len() == old_closures.len()
+                    && typed[0]
+                        .closures
+                        .iter()
+                        .zip(&old_closures)
+                        .all(|(nc, (oc, oh))| closure_matches(oc, *oh, nc, &body, facts))
+                {
+                    for (nc, (oc, _)) in typed[0].closures.iter().zip(&old_closures) {
+                        reuse.insert(nc.def, oc.def);
+                    }
+                }
+                let mut exp = Export::new(&chk.s.tcx, base);
+                exp.closure_min = n_defs;
+                exp.body(&mut typed[0]);
+                let delta = exp.finish();
+                (typed.remove(0), verdicts.into_iter().next().unwrap(), delta, reuse)
+            }));
+            let Ok((mut tb, verdict, delta, reuse)) = res else {
+                return Err(RecheckError::NeedFallback("solver panic during incremental recheck".into()));
+            };
+            if !delta.is_empty() {
+                let mut imp = Import::new(&mut self.tcx, base, self.next_closure_def);
+                let map = if reuse.is_empty() {
+                    imp.chunk(&delta)
+                } else {
+                    imp.chunk_with_closure_reuse(&delta, &reuse)
+                };
+                self.next_closure_def = *imp.state().next_closure_mut();
+                map.body_at(0, &mut tb);
+            }
+            if self.tcx.n_ents() > before_ents {
+                self.tcx.freeze();
+            }
+            if self.next_closure_def > n_defs {
+                crate::closure::note_closures_used(self.next_closure_def - n_defs);
+            }
+            tb.body = body;
+            self.upsert_entry(def_id, verdict.clone(), tb.clone());
+            (verdict, tb)
+        } else {
+            let out = self.check_dirty_bodies(vec![body]);
+            if out.panics > 0 {
+                return Err(RecheckError::NeedFallback("solver panic during incremental recheck".into()));
+            }
+            let delta = out.deltas.into_iter().next().expect("1 dirty body -> 1 delta");
+            (delta.verdict, delta.typed)
+        };
+        match verdict {
+            Verdict::Clean => Ok(Arc::new(typed)),
             Verdict::Unsupported(reason) => Err(RecheckError::NeedFallback(reason)),
             Verdict::TypeError(msg) => {
-                let mut errs = delta.typed.errors;
+                let mut errs = typed.errors;
                 if errs.is_empty() {
                     errs.push(TypeErr { kind: ek::MISMATCH, node: UNSET, msg });
                 }
                 Err(RecheckError::TypeErrors(errs))
             }
             Verdict::ErrorType(kd) => {
-                let mut errs = delta.typed.errors;
+                let mut errs = typed.errors;
                 if errs.is_empty() {
                     errs.push(TypeErr { kind: ek::ERROR_TYPE, node: UNSET, msg: format!("error type on {kd}") });
                 }
                 Err(RecheckError::TypeErrors(errs))
             }
             Verdict::InferLeft(kd) => {
-                let mut errs = delta.typed.errors;
+                let mut errs = typed.errors;
                 if errs.is_empty() {
                     errs.push(TypeErr {
                         kind: ek::INFER_LEFT,

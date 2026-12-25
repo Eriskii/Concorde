@@ -17,8 +17,9 @@ use crate::gpu_eval::{
 };
 use crate::isa::{
     AppleCost, AppleCostModel, MAX_CONST_POOL, MAX_SUPER_OPS, MAX_SUPER_REGS, NEON_SEARCH_OPS,
-    SCALAR_SEARCH_OPS, SuperInst, SuperOp, SuperProg, SuperType, Val128, VecBank, eval_super_inst,
-    matches_bank, pack_super_insts, pack_super_vecs, semantic_fingerprint, unpack_super_cand,
+    SCALAR_SEARCH_OPS, SuperArch, SuperInst, SuperOp, SuperProg, SuperType, Val128, VecBank,
+    X64_SCALAR_SEARCH_OPS, eval_super_inst, matches_bank, pack_super_insts, pack_super_vecs,
+    semantic_fingerprint, unpack_super_cand,
 };
 use crate::synth::{SuperProveResult, cegis_verify_and_refine, extract_magic_constants, extract_neon_constants};
 
@@ -243,7 +244,11 @@ impl MctsEngine {
             v.push(SuperOp::ConstVec);
             v
         } else {
-            let mut v = SCALAR_SEARCH_OPS.to_vec();
+            let base = match cfg.cost_model.arch {
+                SuperArch::Arm64 => SCALAR_SEARCH_OPS,
+                SuperArch::X86_64 => X64_SCALAR_SEARCH_OPS,
+            };
+            let mut v = base.to_vec();
             v.push(SuperOp::Const);
             v
         };

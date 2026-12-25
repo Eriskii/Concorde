@@ -29,6 +29,9 @@ pub struct HeaderCx<'a> {
     /// Types below this id are the same in every context that shares the `LayoutCx::table` (lowering's shards: their
     /// interners' common prefix); 0 when nothing is shared.
     pub shared_below: u32,
+    /// Optional closed-world `I-05b` pointer-tagging soundness certificates (`def_id -> ClosedWorldCert`),
+    /// populated by `concorde-lower`'s `ptr_tag_cert` scanner.
+    pub ptr_tag_certs: Option<Arc<FxMap<u32, crate::optimize::ClosedWorldCert>>>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -82,6 +85,7 @@ impl<'a> HeaderCx<'a> {
             stats: Stats::default(),
             coro_body: FxMap::default(),
             shared_below: 0,
+            ptr_tag_certs: None,
         }
     }
 
@@ -267,6 +271,59 @@ impl TyCx for HeaderCx<'_> {
 
     fn shared_index(&self, t: u32) -> Option<usize> {
         (t < self.shared_below && t != 0).then_some(t as usize)
+    }
+
+    fn field_heats(&mut self, t: u32) -> Option<Vec<crate::optimize::FieldHeat>> {
+        let d = self.dump?;
+        if t >= PAT_BASE || t == 0 || t == UNSET || t & CONST_TAG != 0 {
+            return None;
+        }
+        let e = self.solver.tcx.ent(t);
+        if e[0] != tk::ADT {
+            return None;
+        }
+        let def_id = e[1];
+        let info = self.table.adts.get(&def_id)?;
+        if info.kind != AdtKind::Struct || info.repr.inhibit_struct_field_reordering() {
+            return None;
+        }
+        let def = d.defs.get(def_id as usize)?;
+        if def.node == concorde_ty::consts::NONE {
+            return None;
+        }
+        let p = &d.c.parsed;
+        let head = p.ast.head.as_slice();
+        let dead = d.c.dead.as_slice();
+        let fields_node = d
+            .children(def.node)
+            .into_iter()
+            .find(|&c| concorde_syntax::ast::kind_of(head[c as usize]) == concorde_syntax::ast::FIELDS)?;
+        let mut heats = Vec::new();
+        for f in d.children(fields_node) {
+            if concorde_syntax::ast::kind_of(head[f as usize]) != concorde_syntax::ast::FIELD
+                || dead.get(f as usize).copied().unwrap_or(0) != 0
+            {
+                continue;
+            }
+            let name_sym = d.def_of(f).and_then(|id| d.defs.get(id as usize)).map(|fd| fd.name);
+            let h = match name_sym {
+                Some(sym) if sym != concorde_ty::consts::NONE => {
+                    crate::optimize::classify_field_name(&d.sym(sym))
+                }
+                _ => crate::optimize::FieldHeat::Normal,
+            };
+            heats.push(h);
+        }
+        (heats.len() == info.variants.first().map_or(0, Vec::len)).then_some(heats)
+    }
+
+    fn ptr_tag_cert(&mut self, t: u32) -> Option<crate::optimize::ClosedWorldCert> {
+        let certs = self.ptr_tag_certs.as_ref()?;
+        if t >= PAT_BASE || t == 0 || t == UNSET || t & CONST_TAG != 0 {
+            return None;
+        }
+        let e = self.solver.tcx.ent(t);
+        (e[0] == tk::ADT).then(|| certs.get(&e[1]).copied()).flatten()
     }
 
     fn text(&mut self, t: u32) -> String {

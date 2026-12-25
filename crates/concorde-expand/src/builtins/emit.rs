@@ -24,6 +24,33 @@ pub struct BuiltinPlan {
     pub format: Option<FormatArgs>,
 }
 
+/// Appends `bytes` as a Rust double-quoted string literal (`"..."` with standard escapes) into `out`.
+pub(crate) fn push_quoted_str_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    out.reserve(bytes.len() + 2);
+    out.push(b'"');
+    let mut run = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            b'\0' => b"\\0",
+            _ => continue,
+        };
+        if run < i {
+            out.extend_from_slice(&bytes[run..i]);
+        }
+        out.extend_from_slice(esc);
+        run = i + 1;
+    }
+    if run < bytes.len() {
+        out.extend_from_slice(&bytes[run..]);
+    }
+    out.push(b'"');
+}
+
 /// One entry of a builtin's output.
 #[derive(Clone, Copy, Debug)]
 pub enum PTok {
@@ -56,31 +83,8 @@ impl BuiltinPlan {
     }
 
     pub(crate) fn push_str_lit(&mut self, value: &str) {
-        let bytes = value.as_bytes();
         let lo = self.bytes.len() as u32;
-        self.bytes.reserve(bytes.len() + 2);
-        self.bytes.push(b'"');
-        let mut run = 0usize;
-        for (i, &b) in bytes.iter().enumerate() {
-            let esc: &[u8] = match b {
-                b'"' => b"\\\"",
-                b'\\' => b"\\\\",
-                b'\n' => b"\\n",
-                b'\r' => b"\\r",
-                b'\t' => b"\\t",
-                b'\0' => b"\\0",
-                _ => continue,
-            };
-            if run < i {
-                self.bytes.extend_from_slice(&bytes[run..i]);
-            }
-            self.bytes.extend_from_slice(esc);
-            run = i + 1;
-        }
-        if run < bytes.len() {
-            self.bytes.extend_from_slice(&bytes[run..]);
-        }
-        self.bytes.push(b'"');
+        push_quoted_str_bytes(value.as_bytes(), &mut self.bytes);
         let k = self.finish_text(false, lo);
         self.push(PTok::Src(kind::LIT_STR, k));
     }
@@ -207,29 +211,35 @@ impl BuiltinPlan {
 }
 
 impl Expander {
-    /// The effects of `p`, in the order the call made them: the expansion it begins (its context lands at
-    /// `p.base` when that is the expander's next context, which the caller sees to), its texts interned or added
-    /// to the source, its format record (`last_format`). Returns what each text became: `(symbol, 0)` or `(lo, hi)`.
-    pub(crate) fn apply_effects(&mut self, p: &mut BuiltinPlan) -> Vec<(u32, u32)> {
+    /// Applies `p`'s effects in call order, appending each resolved text `(symbol, 0)` or `(lo, hi)` into `out` and
+    /// returning the appended range `(rlo, rhi)`. Zero per-call `Vec` allocation on hot commit loops.
+    pub(crate) fn apply_effects_into(&mut self, p: &mut BuiltinPlan, out: &mut Vec<(u32, u32)>) -> (u32, u32) {
         if let Some((m, tok, call_ctx)) = p.begin {
             let (_, base) = self.hyg.begin(m, crate::hygiene::TRANSP_SEMI, &[0], tok, call_ctx);
             debug_assert_eq!(base, p.base, "a builtin plan applied at another context base");
         }
-        let res = if p.texts.is_empty() {
-            Vec::new()
-        } else {
-            p.texts
-                .iter()
-                .map(|&(intern, lo, hi)| {
-                    let text = &p.bytes[lo as usize..hi as usize];
-                    if intern { (self.syms.intern(&mut self.src, text), 0) } else { self.src.add(text) }
-                })
-                .collect()
-        };
+        let rlo = out.len() as u32;
+        if !p.texts.is_empty() {
+            out.reserve(p.texts.len());
+            for &(intern, lo, hi) in &p.texts {
+                let text = &p.bytes[lo as usize..hi as usize];
+                let entry = if intern { (self.syms.intern(&mut self.src, text), 0) } else { self.src.add(text) };
+                out.push(entry);
+            }
+        }
         if let Some(f) = p.format.take() {
             self.last_format = Some(self.formats.len() as u32);
             self.formats.push(f);
         }
+        (rlo, out.len() as u32)
+    }
+
+    /// The effects of `p`, in the order the call made them: the expansion it begins (its context lands at
+    /// `p.base` when that is the expander's next context, which the caller sees to), its texts interned or added
+    /// to the source, its format record (`last_format`). Returns what each text became: `(symbol, 0)` or `(lo, hi)`.
+    pub(crate) fn apply_effects(&mut self, p: &mut BuiltinPlan) -> Vec<(u32, u32)> {
+        let mut res = Vec::with_capacity(p.texts.len());
+        self.apply_effects_into(p, &mut res);
         res
     }
 

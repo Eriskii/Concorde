@@ -31,9 +31,14 @@ use concorde_cpu::{FxMap, FxSet};
 
 use crate::bench_oracle::{BenchOracle, OracleConfig, is_hardware_oracle_supported};
 use crate::egraph::{self, LearnedLemma, SaturationCfg};
+use crate::exotic_isa::{
+    ChipCostModel, ExoticCond, ExoticDagProg, ExoticEGraph, ExoticInst, ExoticOp, ExoticProg, TargetProfile,
+    fast_prefilter_super_prog, try_superopt_exotic, try_superopt_exotic_dag, unpack_bf_imm, unpack_ccmp_imm,
+    unpack_lea_imm,
+};
 use crate::gpu_eval::{Evaluator, SharedEvaluator, gpu_disabled_by_env, twin_by_env};
 use crate::isa::{
-    AppleCost, AppleCostModel, MAX_SUPER_INPUTS, MAX_SUPER_OPS, SuperInst, SuperOp, SuperProg,
+    AppleCost, AppleCostModel, MAX_SUPER_INPUTS, MAX_SUPER_OPS, SuperArch, SuperInst, SuperOp, SuperProg,
     SuperType, Val128, VecBank, eval_prog_cpu, matches_bank,
 };
 use crate::lemma_db::{CheckpointManager, LemmaDb, LemmaEntry, LemmaSource};
@@ -138,6 +143,7 @@ pub enum SsaUnOp {
     Clz,
     Rbit,
     Bswap,
+    Popcnt,
 }
 
 /// Integer compare predicate mirroring `concorde_opt::ir::ICmpOp`.
@@ -191,6 +197,7 @@ pub enum SsaVecUnOp {
     Abs,
     Neg,
     Not,
+    Popcnt,
     ShlImm(u8),
     SShrImm(u8),
     UShrImm(u8),
@@ -327,6 +334,8 @@ pub struct SsaBlockView {
 pub struct SsaFnView {
     pub func_id: u32,
     pub is_cold: bool,
+    /// Whole-program loop-weighted call-site heat (`0` for uncalled/leaf root, higher for hot loop-called helpers).
+    pub call_heat: u32,
     pub val_tys: Vec<SsaTy>,
     pub blocks: Vec<SsaBlockView>,
 }
@@ -609,6 +618,7 @@ fn map_vec_un(elem: SsaVecElem, op: SsaVecUnOp) -> Option<(SuperOp, u64)> {
     use SsaVecUnOp as U;
     match (elem, op) {
         (_, U::Not) => Some((SuperOp::VecNot, 0)),
+        (E::I8, U::Popcnt) => Some((SuperOp::VecCnt, 0)),
         (E::I32, U::Abs) => Some((SuperOp::VecAbs4S, 0)),
         (E::I64, U::Abs) => Some((SuperOp::VecAbs2D, 0)),
         (E::I32, U::ShlImm(s)) => Some((SuperOp::VecShl4S, s as u64)),
@@ -703,14 +713,16 @@ pub fn extract_hot_cones(
         });
         for slot in slots {
             for lc in slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                if let Some(&idx) = by_key.get(&lc.key) {
+                if let Some(&idx) = by_key.get(&lc.key)
+                    && cones[idx].orig == lc.orig
+                {
                     let entry = &mut cones[idx];
                     entry.max_loop_depth = entry.max_loop_depth.max(lc.max_loop_depth);
                     entry.total_weight = entry.total_weight.saturating_add(lc.total_weight);
                     entry.sites.extend(lc.sites);
                 } else {
                     let idx = cones.len();
-                    by_key.insert(lc.key, idx);
+                    by_key.entry(lc.key).or_insert(idx);
                     cones.push(lc);
                 }
             }
@@ -779,7 +791,10 @@ fn extract_block_cones(
         *use_count.entry(u).or_insert(0) += 1;
     }
 
-    let base_weight = loop_weight(blk.loop_depth);
+    // Wave 105: Sharp hot-loop priority gradient capped at `loop_depth.min(2)` (`1 / 16 / 256`) multiplied
+    // by `(1 + call_heat.min(128))` so hot depth-1 loops (`intern_ty`/`intern_predicate`/`Sharded`, `16*129 = 2,064`)
+    // beat obscure uncalled depth-3/4 parsers (`256*1 = 256`) by 8x AND depth-2 inner loops (`16,640+`) by 65x!
+    let base_weight = 1u64 << (blk.loop_depth.min(2) * 4);
 
     // Walk backward from potential cone roots (skipping pure single-use nodes already subsumed by a wider cone).
     let mut claimed_roots = vec![false; n];
@@ -811,8 +826,10 @@ fn extract_block_cones(
             continue;
         };
 
-        // Require at least 2 real instructions in the DCE-cleaned cone so trivial 1-op nodes don't flood search.
-        let cleaned = prog.dce();
+        // Wave 103: Canonicalize DAG order + commutative operand order + input slot permutation in lockstep
+        // with `live_ins` so structurally isomorphic cones across different functions share ONE canonical
+        // `SuperProg`, ONE `cone.key`, and summed cross-function aggregate heat!
+        let (cleaned, live_ins) = canonicalize_cone_dag(&prog, &live_ins);
         if cleaned.insts.len() < 2 || !cleaned.is_valid() {
             continue;
         }
@@ -827,14 +844,23 @@ fn extract_block_cones(
             }
         }
 
-        // Prioritize critical-path address/index/tag/branch cones (`PtrIdx`/`ICmp`/`ICmpImm` or feeding `Load`/`Store`) 2x higher!
-        let is_critical = matches!(root, SsaNode::PtrIdx { .. } | SsaNode::ICmp { .. } | SsaNode::ICmpImm { .. })
-            || opaque_sink.contains(&root_val);
-        let weight = if is_critical {
-            base_weight.saturating_mul(2)
-        } else {
-            base_weight
-        };
+        // Prioritize critical-path address/index/tag/branch/select/SIMD-mux cones (`PtrIdx`/`ICmp`/`Select`/`VecBsl`
+        // or feeding `Load`/`Store`) 2x higher, scaled by structural win potential and whole-program call-site heat!
+        let is_critical = matches!(
+            root,
+            SsaNode::PtrIdx { .. }
+                | SsaNode::ICmp { .. }
+                | SsaNode::ICmpImm { .. }
+                | SsaNode::Select { .. }
+                | SsaNode::VecBsl { .. }
+        ) || opaque_sink.contains(&root_val);
+        let crit_mult = if is_critical { 2u64 } else { 1u64 };
+        let win_mult = structural_win_potential(&cleaned);
+        let heat_mult = 1u64 + (f.call_heat.min(128) as u64);
+        let weight = base_weight
+            .saturating_mul(crit_mult)
+            .saturating_mul(win_mult)
+            .saturating_mul(heat_mult);
         let key = cone_dedup_key(&cleaned);
         let site = ConeSite {
             func_id: f.func_id,
@@ -848,7 +874,9 @@ fn extract_block_cones(
             covered_insts: covered,
         };
 
-        if let Some(&ci) = by_key.get(&key) {
+        if let Some(&ci) = by_key.get(&key)
+            && cones[ci].orig == cleaned
+        {
             let entry = &mut cones[ci];
             entry.max_loop_depth = entry.max_loop_depth.max(blk.loop_depth);
             entry.total_weight = entry.total_weight.saturating_add(weight);
@@ -856,7 +884,7 @@ fn extract_block_cones(
         } else {
             let orig_cost = cost_model.cost(&cleaned);
             let ci = cones.len();
-            by_key.insert(key, ci);
+            by_key.entry(key).or_insert(ci);
             cones.push(HotCone {
                 key,
                 orig: cleaned,
@@ -869,12 +897,359 @@ fn extract_block_cones(
     }
 }
 
+/// Estimates structural optimization upside of a cone (`1..=3`) so the 30s Metal GPU budget attacks
+/// high-payoff branchless `Select`/`ICmp`, `Mul`/`Div`/`Rem`, NEON `V128`, and bitfield/LEB128/ext cones
+/// before irreducible plain ALU chains.
+#[inline]
+fn structural_win_potential(prog: &SuperProg) -> u64 {
+    if prog.ty == SuperType::V128 {
+        return 3;
+    }
+    let mut best = 1u64;
+    for inst in &prog.insts {
+        match inst.op {
+            SuperOp::CSel
+            | SuperOp::CSInc
+            | SuperOp::CSInv
+            | SuperOp::CSNeg
+            | SuperOp::MinS
+            | SuperOp::MaxS
+            | SuperOp::MinU
+            | SuperOp::MaxU
+            | SuperOp::SatAddU
+            | SuperOp::SatSubU
+            | SuperOp::SatAddS
+            | SuperOp::SatSubS
+            | SuperOp::Mul
+            | SuperOp::UMulH
+            | SuperOp::SMulH
+            | SuperOp::UDiv
+            | SuperOp::SDiv
+            | SuperOp::URem
+            | SuperOp::SRem
+            | SuperOp::Abs => return 3,
+            SuperOp::ICmpEq
+            | SuperOp::ICmpNe
+            | SuperOp::ICmpULt
+            | SuperOp::ICmpULe
+            | SuperOp::ICmpSLt
+            | SuperOp::ICmpSLe
+            | SuperOp::ICmpEq0
+            | SuperOp::ICmpSGe0
+            | SuperOp::Shl
+            | SuperOp::LShr
+            | SuperOp::AShr
+            | SuperOp::ShlImm
+            | SuperOp::LShrImm
+            | SuperOp::AShrImm
+            | SuperOp::Ror
+            | SuperOp::RorImm
+            | SuperOp::Extr
+            | SuperOp::Ubfx
+            | SuperOp::Sbfx
+            | SuperOp::Bfi
+            | SuperOp::ZExt
+            | SuperOp::SExt
+            | SuperOp::Trunc
+            | SuperOp::AddLsl
+            | SuperOp::SubLsl
+            | SuperOp::AddLsr
+            | SuperOp::SubLsr
+            | SuperOp::OrLsr
+            | SuperOp::XorLsl
+            | SuperOp::XorLsr
+            | SuperOp::XorAsr
+            | SuperOp::MAdd
+            | SuperOp::MSub
+            | SuperOp::Clz
+            | SuperOp::Ctz
+            | SuperOp::Popcnt
+            | SuperOp::Rbit
+            | SuperOp::Rev16
+            | SuperOp::Rev32
+            | SuperOp::Rev64 => best = 2,
+            _ => {}
+        }
+    }
+    best
+}
+
+#[inline]
+fn mix64_canon(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Canonicalizes a [`SuperProg`] DAG + its `live_ins` slice in lockstep:
+/// 1. Runs `prog.dce()` and computes bottom-up alpha-invariant structural Merkle fingerprints (identical base FP
+///    for all inputs; sorted child FPs for commutative binary ops, `MAdd`/`MSub` multiplicands, and `VecEor3`).
+/// 2. Traverses from `out_reg` in deterministic canonical post-order DFS, assigning input slots `0..new_n_inputs`
+///    in first-encounter DFS order (permuting `live_ins` identically and pruning dead live-ins!).
+/// 3. Emits instructions in canonical post-order with canonical commutative operand order.
+///
+/// Two structurally isomorphic cones from different functions (differing in ValueIds, SSA block ordering, or
+/// commutative operand order) produce bit-for-bit identical `SuperProg`s and identical `cone_dedup_key`s!
+pub fn canonicalize_cone_dag(prog: &SuperProg, live_ins: &[SsaVal]) -> (SuperProg, Vec<SsaVal>) {
+    let p = prog.dce();
+    if !p.is_valid() || live_ins.len() < p.n_inputs as usize {
+        return (p, live_ins.to_vec());
+    }
+    let n_in = p.n_inputs as usize;
+    let total = n_in + p.insts.len();
+    const INPUT_FP: u64 = 0x1111_2222_3333_4444;
+
+    // 1. Bottom-up structural Merkle fingerprints per register (alpha-invariant over input slots):
+    //    - `skel_fp`: constant-blind structural shape (opcodes + DAG topology only), used as PRIMARY sort key so
+    //      parametric constant variants (`(x << 5) | (x >> 59)` vs `(x << 13) | (x >> 51)`) ALWAYS canonicalize to
+    //      the exact same instruction order & match `generalize_parametric_lemmas_bounded` templates!
+    //    - `full_fp`: constant-sensitive tie-breaker when two commutative children share the same `skel_fp`
+    //      (e.g. `(x & 0x80)` vs `(y & 0x40)`).
+    let mut skel_fp = vec![INPUT_FP; total];
+    let mut full_fp = vec![INPUT_FP; total];
+    for (idx, inst) in p.insts.iter().enumerate() {
+        let arity = inst.op.arity();
+        let mut hs = mix64_canon(0x517C_C1B7_2722_0A95 ^ (inst.op as u64));
+        let mut hf = mix64_canon(0x9E37_79B9_7F4A_7C15 ^ (inst.op as u64));
+        if inst.op.uses_imm() {
+            hf = mix64_canon(hf ^ inst.imm);
+            if inst.op == SuperOp::ConstVec {
+                hf = mix64_canon(hf ^ inst.imm_hi);
+            }
+        }
+        match arity {
+            0 => {}
+            1 => {
+                hs = mix64_canon(hs ^ skel_fp[inst.a as usize]);
+                hf = mix64_canon(hf ^ full_fp[inst.a as usize]);
+            }
+            2 => {
+                let (sa, sb) = (skel_fp[inst.a as usize], skel_fp[inst.b as usize]);
+                let (fa, fb) = (full_fp[inst.a as usize], full_fp[inst.b as usize]);
+                let swap = inst.op.is_commutative() && (sb, fb) < (sa, fa);
+                let (s0, s1) = if swap { (sb, sa) } else { (sa, sb) };
+                let (f0, f1) = if swap { (fb, fa) } else { (fa, fb) };
+                hs = mix64_canon(hs ^ s0);
+                hs = mix64_canon(hs ^ s1.rotate_left(17));
+                hf = mix64_canon(hf ^ f0);
+                hf = mix64_canon(hf ^ f1.rotate_left(17));
+            }
+            _ => {
+                let (sa, sb, sc) = (skel_fp[inst.a as usize], skel_fp[inst.b as usize], skel_fp[inst.c as usize]);
+                let (fa, fb, fc) = (full_fp[inst.a as usize], full_fp[inst.b as usize], full_fp[inst.c as usize]);
+                if matches!(inst.op, SuperOp::MAdd | SuperOp::MSub) {
+                    let swap = (sb, fb) < (sa, fa);
+                    let (s0, s1) = if swap { (sb, sa) } else { (sa, sb) };
+                    let (f0, f1) = if swap { (fb, fa) } else { (fa, fb) };
+                    hs = mix64_canon(hs ^ s0);
+                    hs = mix64_canon(hs ^ s1.rotate_left(17));
+                    hs = mix64_canon(hs ^ sc.rotate_left(33));
+                    hf = mix64_canon(hf ^ f0);
+                    hf = mix64_canon(hf ^ f1.rotate_left(17));
+                    hf = mix64_canon(hf ^ fc.rotate_left(33));
+                } else if inst.op == SuperOp::VecEor3 {
+                    let mut arr = [(sa, fa), (sb, fb), (sc, fc)];
+                    arr.sort_unstable();
+                    hs = mix64_canon(hs ^ arr[0].0);
+                    hs = mix64_canon(hs ^ arr[1].0.rotate_left(17));
+                    hs = mix64_canon(hs ^ arr[2].0.rotate_left(33));
+                    hf = mix64_canon(hf ^ arr[0].1);
+                    hf = mix64_canon(hf ^ arr[1].1.rotate_left(17));
+                    hf = mix64_canon(hf ^ arr[2].1.rotate_left(33));
+                } else {
+                    hs = mix64_canon(hs ^ sa);
+                    hs = mix64_canon(hs ^ sb.rotate_left(17));
+                    hs = mix64_canon(hs ^ sc.rotate_left(33));
+                    hf = mix64_canon(hf ^ fa);
+                    hf = mix64_canon(hf ^ fb.rotate_left(17));
+                    hf = mix64_canon(hf ^ fc.rotate_left(33));
+                }
+            }
+        }
+        skel_fp[n_in + idx] = hs;
+        full_fp[n_in + idx] = hf;
+    }
+
+    // 2. Canonical post-order DFS from `p.out_reg` recording input first-encounter order & instruction post-order.
+    let mut visited = vec![false; total];
+    let mut input_order: Vec<u8> = Vec::with_capacity(n_in);
+    let mut inst_order: Vec<usize> = Vec::with_capacity(p.insts.len());
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        r: u8,
+        n_in: usize,
+        insts: &[SuperInst],
+        skel_fp: &[u64],
+        full_fp: &[u64],
+        visited: &mut [bool],
+        input_order: &mut Vec<u8>,
+        inst_order: &mut Vec<usize>,
+    ) {
+        let ru = r as usize;
+        if visited[ru] {
+            return;
+        }
+        visited[ru] = true;
+        if ru < n_in {
+            input_order.push(r);
+            return;
+        }
+        let idx = ru - n_in;
+        let inst = insts[idx];
+        let child_key = |reg: u8| -> (u64, u64, bool) {
+            (skel_fp[reg as usize], full_fp[reg as usize], (reg as usize) >= n_in)
+        };
+        match inst.op.arity() {
+            0 => {}
+            1 => dfs(inst.a, n_in, insts, skel_fp, full_fp, visited, input_order, inst_order),
+            2 => {
+                let (c0, c1) = if inst.op.is_commutative() && child_key(inst.b) < child_key(inst.a) {
+                    (inst.b, inst.a)
+                } else {
+                    (inst.a, inst.b)
+                };
+                dfs(c0, n_in, insts, skel_fp, full_fp, visited, input_order, inst_order);
+                dfs(c1, n_in, insts, skel_fp, full_fp, visited, input_order, inst_order);
+            }
+            _ => {
+                if matches!(inst.op, SuperOp::MAdd | SuperOp::MSub) {
+                    let (c0, c1) = if child_key(inst.b) < child_key(inst.a) {
+                        (inst.b, inst.a)
+                    } else {
+                        (inst.a, inst.b)
+                    };
+                    dfs(c0, n_in, insts, skel_fp, full_fp, visited, input_order, inst_order);
+                    dfs(c1, n_in, insts, skel_fp, full_fp, visited, input_order, inst_order);
+                    dfs(inst.c, n_in, insts, skel_fp, full_fp, visited, input_order, inst_order);
+                } else if inst.op == SuperOp::VecEor3 {
+                    let mut arr = [inst.a, inst.b, inst.c];
+                    arr.sort_by_key(|&reg| child_key(reg));
+                    for reg in arr {
+                        dfs(reg, n_in, insts, skel_fp, full_fp, visited, input_order, inst_order);
+                    }
+                } else {
+                    dfs(inst.a, n_in, insts, skel_fp, full_fp, visited, input_order, inst_order);
+                    dfs(inst.b, n_in, insts, skel_fp, full_fp, visited, input_order, inst_order);
+                    dfs(inst.c, n_in, insts, skel_fp, full_fp, visited, input_order, inst_order);
+                }
+            }
+        }
+        inst_order.push(idx);
+    }
+
+    dfs(p.out_reg, n_in, &p.insts, &skel_fp, &full_fp, &mut visited, &mut input_order, &mut inst_order);
+
+    // 3. Rebuild canonical `SuperProg` and permuted `new_live_ins` in lockstep.
+    let new_n_in = input_order.len() as u8;
+    let mut reg_map = vec![0u8; total];
+    let mut new_live_ins = Vec::with_capacity(input_order.len());
+    let mut new_live_in_types = [p.ty; MAX_SUPER_INPUTS];
+    for (new_slot, &old_r) in input_order.iter().enumerate() {
+        reg_map[old_r as usize] = new_slot as u8;
+        new_live_ins.push(live_ins[old_r as usize]);
+        if new_slot < MAX_SUPER_INPUTS {
+            new_live_in_types[new_slot] = p.live_in_types[old_r as usize];
+        }
+    }
+    for (new_idx, &old_idx) in inst_order.iter().enumerate() {
+        reg_map[n_in + old_idx] = new_n_in + new_idx as u8;
+    }
+
+    let mut new_insts = Vec::with_capacity(inst_order.len());
+    for &old_idx in &inst_order {
+        let old = p.insts[old_idx];
+        let mut ni = SuperInst {
+            op: old.op,
+            a: 0,
+            b: 0,
+            c: 0,
+            imm: if old.op.uses_imm() { old.imm } else { 0 },
+            imm_hi: if old.op == SuperOp::ConstVec { old.imm_hi } else { 0 },
+        };
+        let ord_key = |old_r: u8, new_r: u8| -> (u64, u64, u8) {
+            (skel_fp[old_r as usize], full_fp[old_r as usize], new_r)
+        };
+        match old.op.arity() {
+            0 => {}
+            1 => {
+                ni.a = reg_map[old.a as usize];
+            }
+            2 => {
+                let na = reg_map[old.a as usize];
+                let nb = reg_map[old.b as usize];
+                if old.op.is_commutative() && ord_key(old.b, nb) < ord_key(old.a, na) {
+                    ni.a = nb;
+                    ni.b = na;
+                } else {
+                    ni.a = na;
+                    ni.b = nb;
+                }
+            }
+            _ => {
+                let na = reg_map[old.a as usize];
+                let nb = reg_map[old.b as usize];
+                let nc = reg_map[old.c as usize];
+                if matches!(old.op, SuperOp::MAdd | SuperOp::MSub) {
+                    if ord_key(old.b, nb) < ord_key(old.a, na) {
+                        ni.a = nb;
+                        ni.b = na;
+                    } else {
+                        ni.a = na;
+                        ni.b = nb;
+                    }
+                    ni.c = nc;
+                } else if old.op == SuperOp::VecEor3 {
+                    let mut arr = [
+                        (ord_key(old.a, na), na),
+                        (ord_key(old.b, nb), nb),
+                        (ord_key(old.c, nc), nc),
+                    ];
+                    arr.sort_unstable();
+                    ni.a = arr[0].1;
+                    ni.b = arr[1].1;
+                    ni.c = arr[2].1;
+                } else {
+                    ni.a = na;
+                    ni.b = nb;
+                    ni.c = nc;
+                }
+            }
+        }
+        new_insts.push(ni);
+    }
+
+    let canon = SuperProg {
+        ty: p.ty,
+        n_inputs: new_n_in,
+        insts: new_insts,
+        out_reg: reg_map[p.out_reg as usize],
+        live_in_types: new_live_in_types,
+    };
+    if canon.is_valid() {
+        (canon, new_live_ins)
+    } else {
+        (p, live_ins.to_vec())
+    }
+}
+
 #[inline]
 fn cone_dedup_key(prog: &SuperProg) -> u64 {
     let mut h = prog.canonical_hash();
     h ^= (prog.ty as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h ^= (prog.n_inputs as u64) << 48;
     h ^ (h >> 33)
+}
+
+#[inline]
+fn node_super_ops(node: &SsaNode) -> usize {
+    match *node {
+        SsaNode::ICmpImm { op, imm, .. } if !(imm == 0 && matches!(op, SsaICmpOp::Eq | SsaICmpOp::SGe)) => 2,
+        SsaNode::IntBinImm { op, .. } if map_bin_imm_op(op).is_none() => 2,
+        _ => 1,
+    }
 }
 
 fn grow_cone(
@@ -886,22 +1261,91 @@ fn grow_cone(
     def_idx: &FxMap<SsaVal, usize>,
     known_consts: &FxMap<SsaVal, u64>,
 ) -> Option<(SuperProg, Vec<SsaVal>, Vec<usize>)> {
-    // Collect candidate node indices via BFS backward from `root_idx`, stopping at `max_ops` (zero HashSet/HashMap
-    // allocations — `selected.len() <= 24`, so linear scans fit in 2 cache lines!).
-    let mut selected: Vec<usize> = Vec::with_capacity(max_ops);
+    // Wave 114: Track exact `SuperInst` count (`est_ops <= cap <= MAX_SUPER_OPS`) AND atomically pair every
+    // `SsaNode::Select` with its same-block `ICmp`/`ICmpImm` `cond` (stopping cleanly before pulling a `Select`
+    // whose narrow `I8` `cond` is cross-block/unliftable) so multi-node `clamp`, 3-way `Ord::cmp`, `saturating_*`,
+    // and `Span`/`TyFlags` bitfield cones extract completely with ZERO dangling-`I8` `#1881` or overflow aborts!
+    let cap = max_ops.clamp(2, MAX_SUPER_OPS);
+    let mut selected: Vec<usize> = Vec::with_capacity(cap);
+    let mut est_ops = node_super_ops(&blk.insts[root_idx]);
+    if est_ops > MAX_SUPER_OPS {
+        return None;
+    }
     selected.push(root_idx);
+    // If the root itself is a `Select` whose `cond` is a same-block liftable `ICmp`/`ICmpImm` of `cone_ty`,
+    // pull `cond` FIRST so it can never be stranded at the `cap` boundary!
+    if let SsaNode::Select { cond, .. } = blk.insts[root_idx]
+        && let Some(&cdi) = def_idx.get(&cond)
+        && cdi != root_idx
+        && can_lift_node(&blk.insts[cdi], cone_ty, known_consts)
+    {
+        let cops = node_super_ops(&blk.insts[cdi]);
+        if est_ops + cops <= MAX_SUPER_OPS {
+            selected.push(cdi);
+            est_ops += cops;
+        }
+    }
     let mut queue_head = 0usize;
 
-    while queue_head < selected.len() && selected.len() < max_ops {
+    while queue_head < selected.len() && est_ops < cap {
         let cur = selected[queue_head];
         queue_head += 1;
         blk.insts[cur].for_each_use(|u| {
-            if selected.len() < max_ops
-                && let Some(&di) = def_idx.get(&u)
-                && !selected.contains(&di)
-                && can_lift_node(&blk.insts[di], cone_ty, known_consts)
-            {
+            if est_ops >= cap {
+                return;
+            }
+            let Some(&di) = def_idx.get(&u) else { return };
+            if selected.contains(&di) || !can_lift_node(&blk.insts[di], cone_ty, known_consts) {
+                return;
+            }
+            // Wave 110: Never pull a width-changing `ZExt`/`SExt`/`Trunc` into `selected` when its `src`
+            // has a different width (`src_ty != cone_ty`) and would become an illegal narrow/mismatched
+            // live-in (`#1881`) — stop BFS cleanly here so the widened `cone_ty` result becomes a valid
+            // `cone_ty` live-in instead of aborting the ENTIRE surrounding cone!
+            let crosses_width_live_in = match blk.insts[di] {
+                SsaNode::ZExt { src, .. } | SsaNode::SExt { src, .. } | SsaNode::Trunc { src, .. } => {
+                    let src_is_cone_ty =
+                        f.val_tys.get(src.0 as usize).copied().and_then(SsaTy::to_super) == Some(cone_ty);
+                    if src_is_cone_ty {
+                        false
+                    } else {
+                        !def_idx.get(&src).is_some_and(|&sdi| can_lift_node(&blk.insts[sdi], cone_ty, known_consts))
+                    }
+                }
+                _ => false,
+            };
+            if crosses_width_live_in {
+                return;
+            }
+            let di_ops = node_super_ops(&blk.insts[di]);
+            // Wave 114: Atomic `Select + narrow cond` pairing! If `di` is a `Select` whose `cond` has a
+            // narrower type (`I8 != cone_ty`), either pull `cond` atomically alongside `di` (allowing up to
+            // `MAX_SUPER_OPS` so `clamp`/`Ord::cmp`/`saturating_*` never truncate mid-pair!) OR stop BFS
+            // cleanly at `di` so `di`'s `cone_ty` result remains a valid `cone_ty` live-in!
+            if let SsaNode::Select { cond, .. } = blk.insts[di] {
+                let cond_is_cone_ty =
+                    f.val_tys.get(cond.0 as usize).copied().and_then(SsaTy::to_super) == Some(cone_ty);
+                if !cond_is_cone_ty {
+                    let Some(&cdi) = def_idx.get(&cond) else { return };
+                    if selected.contains(&cdi) {
+                        if est_ops + di_ops <= MAX_SUPER_OPS {
+                            selected.push(di);
+                            est_ops += di_ops;
+                        }
+                    } else if can_lift_node(&blk.insts[cdi], cone_ty, known_consts) {
+                        let cops = node_super_ops(&blk.insts[cdi]);
+                        if est_ops + di_ops + cops <= MAX_SUPER_OPS && est_ops + di_ops <= cap.max(16).min(MAX_SUPER_OPS) {
+                            selected.push(di);
+                            selected.push(cdi);
+                            est_ops += di_ops + cops;
+                        }
+                    }
+                    return;
+                }
+            }
+            if est_ops + di_ops <= cap {
                 selected.push(di);
+                est_ops += di_ops;
             }
         });
     }
@@ -1003,6 +1447,7 @@ fn grow_cone(
                         SuperType::I64 => SuperOp::Rev64,
                         _ => return None,
                     },
+                    SsaUnOp::Popcnt => SuperOp::Popcnt,
                 };
                 emit(&mut insts, SuperInst::unary(sop, a))?
             }
@@ -1119,6 +1564,9 @@ pub fn lower_prog_to_ssa_nodes(
     let mut regs: Vec<SsaVal> = Vec::with_capacity(prog.n_inputs as usize + prog.insts.len());
     regs.extend_from_slice(&live_ins[..prog.n_inputs as usize]);
     let mut out: Vec<SsaNode> = Vec::with_capacity(prog.insts.len() * 2);
+    // Maps widened `ZExt(I8 -> ty, raw_cmp)` back to `raw_cmp` so `CSel`/`CSInc`/`CSInv`/`CSNeg` consume the
+    // raw `ICmp` directly and fuse into 2-insn `cmp + csel` instead of 4-insn `cmp + cset + uxtb + cmp + csel`!
+    let mut raw_cmp_of: FxMap<SsaVal, SsaVal> = FxMap::default();
 
     let alloc = |nv: &mut u32| -> SsaVal {
         let v = SsaVal(*nv);
@@ -1179,8 +1627,6 @@ pub fn lower_prog_to_ssa_nodes(
             }
             SuperOp::Neg => emit_un(&mut out, next_val, ty, SsaUnOp::Neg, a()),
             SuperOp::Abs => {
-                let zero = alloc(next_val);
-                out.push(SsaNode::Const { dst: zero, ty, val: 0 });
                 let neg = emit_un(&mut out, next_val, ty, SsaUnOp::Neg, a());
                 let is_neg = alloc(next_val);
                 out.push(SsaNode::ICmpImm { dst: is_neg, ty, op: SsaICmpOp::SLt, lhs: a(), imm: 0 });
@@ -1208,17 +1654,36 @@ pub fn lower_prog_to_ssa_nodes(
             }
 
             // ---- Shifts, Rotate, Extract ----
-            SuperOp::Shl => emit_bin(&mut out, next_val, ty, SsaBinOp::Shl, a(), b()),
-            SuperOp::LShr => emit_bin(&mut out, next_val, ty, SsaBinOp::LShr, a(), b()),
-            SuperOp::AShr => emit_bin(&mut out, next_val, ty, SsaBinOp::AShr, a(), b()),
-            SuperOp::Ror => emit_bin(&mut out, next_val, ty, SsaBinOp::Ror, a(), b()),
+            // `#2787` soundness fix: ARM64 (`lsl/lsr/asr w`) and x86_64 (`shll/shrl/sarl`) mask sub-32-bit
+            // variable shift counts by `& 31`, NOT `& 7` (`I8`) or `& 15` (`I16`)! Explicitly emit `b & (bits - 1)`
+            // for `I8`/`I16` so NO engine (E-Graph, STOKE, MCTS, obs_equiv, exotic_isa, or LemmaDb) can ever
+            // emit an unmasked narrow variable shift!
+            SuperOp::Shl | SuperOp::LShr | SuperOp::AShr => {
+                let ssa_op = match inst.op {
+                    SuperOp::Shl => SsaBinOp::Shl,
+                    SuperOp::LShr => SsaBinOp::LShr,
+                    _ => SsaBinOp::AShr,
+                };
+                let sh = if bits < 32 {
+                    emit_bin_imm(&mut out, next_val, ty, SsaBinOp::And, b(), (bits - 1) as u64)
+                } else {
+                    b()
+                };
+                emit_bin(&mut out, next_val, ty, ssa_op, a(), sh)
+            }
+            SuperOp::Ror => {
+                if bits < 32 {
+                    return None;
+                }
+                emit_bin(&mut out, next_val, ty, SsaBinOp::Ror, a(), b())
+            }
             SuperOp::Extr => {
                 let s = (inst.imm as u32) & prog.ty.shift_mask();
                 if s == 0 {
                     let d = alloc(next_val);
                     out.push(SsaNode::Copy { dst: d, ty, src: b() });
                     d
-                } else if inst.a == inst.b {
+                } else if inst.a == inst.b && bits >= 32 {
                     emit_bin_imm(&mut out, next_val, ty, SsaBinOp::Ror, a(), s as u64)
                 } else {
                     let lo = emit_bin_imm(&mut out, next_val, ty, SsaBinOp::LShr, b(), s as u64);
@@ -1243,7 +1708,18 @@ pub fn lower_prog_to_ssa_nodes(
                 emit_bin_imm(&mut out, next_val, ty, SsaBinOp::AShr, a(), (inst.imm as u32 & prog.ty.shift_mask()) as u64)
             }
             SuperOp::RorImm => {
-                emit_bin_imm(&mut out, next_val, ty, SsaBinOp::Ror, a(), (inst.imm as u32 & prog.ty.shift_mask()) as u64)
+                let s = (inst.imm as u32) & prog.ty.shift_mask();
+                if s == 0 {
+                    let d = alloc(next_val);
+                    out.push(SsaNode::Copy { dst: d, ty, src: a() });
+                    d
+                } else if bits >= 32 {
+                    emit_bin_imm(&mut out, next_val, ty, SsaBinOp::Ror, a(), s as u64)
+                } else {
+                    let lo = emit_bin_imm(&mut out, next_val, ty, SsaBinOp::LShr, a(), s as u64);
+                    let hi = emit_bin_imm(&mut out, next_val, ty, SsaBinOp::Shl, a(), (bits - s) as u64);
+                    emit_bin(&mut out, next_val, ty, SsaBinOp::Or, hi, lo)
+                }
             }
 
             // ---- Shifted-Reg ALU (`isel.rs` fuses the two into `ldr/str [base, idx, lsl #s]` / `add base, idx, lsl #s`!) ----
@@ -1265,15 +1741,61 @@ pub fn lower_prog_to_ssa_nodes(
             SuperOp::XorAsr => emit_shifted(&mut out, next_val, ty, SsaBinOp::Xor, SsaBinOp::AShr, a(), b(), inst.imm, prog.ty),
 
             // ---- Bitmanip & Bitfield Ops ----
-            SuperOp::Clz => emit_un(&mut out, next_val, ty, SsaUnOp::Clz, a()),
-            SuperOp::Rbit => emit_un(&mut out, next_val, ty, SsaUnOp::Rbit, a()),
+            SuperOp::Clz => {
+                if !matches!(ty, SsaTy::I32 | SsaTy::I64) {
+                    return None;
+                }
+                emit_un(&mut out, next_val, ty, SsaUnOp::Clz, a())
+            }
+            SuperOp::Rbit => {
+                if !matches!(ty, SsaTy::I32 | SsaTy::I64) {
+                    return None;
+                }
+                emit_un(&mut out, next_val, ty, SsaUnOp::Rbit, a())
+            }
             SuperOp::Ctz => {
+                if !matches!(ty, SsaTy::I32 | SsaTy::I64) {
+                    return None;
+                }
                 let rb = emit_un(&mut out, next_val, ty, SsaUnOp::Rbit, a());
                 emit_un(&mut out, next_val, ty, SsaUnOp::Clz, rb)
             }
-            SuperOp::Rev64 if prog.ty == SuperType::I64 => emit_un(&mut out, next_val, ty, SsaUnOp::Bswap, a()),
-            SuperOp::Rev32 if prog.ty == SuperType::I32 => emit_un(&mut out, next_val, ty, SsaUnOp::Bswap, a()),
-            SuperOp::Rev16 if prog.ty == SuperType::I16 => emit_un(&mut out, next_val, ty, SsaUnOp::Bswap, a()),
+            // Wave 109/111: `isa.rs` defines `Rev64` as full-width byte swap on `I16|I32|I64` (`I8` is identity)
+            // — matching `exotic_isa::ExoticProg::to_super_prog` so `u16`/`u32`/`u64` endian-swap wins ALL lower!
+            SuperOp::Rev64 => match prog.ty {
+                SuperType::I8 => a(),
+                SuperType::I16 | SuperType::I32 | SuperType::I64 => emit_un(&mut out, next_val, ty, SsaUnOp::Bswap, a()),
+                _ => return None,
+            },
+            SuperOp::Rev32 => match prog.ty {
+                SuperType::I8 => a(),
+                SuperType::I16 | SuperType::I32 => emit_un(&mut out, next_val, ty, SsaUnOp::Bswap, a()),
+                SuperType::I64 => {
+                    // Wave 117: `rev32` on 64-bit reverses bytes within each 32-bit half == `ror(bswap(x), 32)` (2 ops!).
+                    let bs = emit_un(&mut out, next_val, ty, SsaUnOp::Bswap, a());
+                    emit_bin_imm(&mut out, next_val, ty, SsaBinOp::Ror, bs, 32)
+                }
+                _ => return None,
+            },
+            SuperOp::Rev16 => match prog.ty {
+                SuperType::I8 => a(),
+                SuperType::I16 => emit_un(&mut out, next_val, ty, SsaUnOp::Bswap, a()),
+                SuperType::I32 => {
+                    // Wave 117: `rev16` on 32-bit reverses bytes within each 16-bit half == `ror(bswap(x), 16)` (2 ops!).
+                    let bs = emit_un(&mut out, next_val, ty, SsaUnOp::Bswap, a());
+                    emit_bin_imm(&mut out, next_val, ty, SsaBinOp::Ror, bs, 16)
+                }
+                SuperType::I64 => {
+                    // Wave 117: `rev16` on 64-bit == `((x & 0x00FF..) << 8) | ((x >> 8) & 0x00FF..)` (4 ops!).
+                    let lo_m = 0x00FF_00FF_00FF_00FFu64;
+                    let lo = emit_bin_imm(&mut out, next_val, ty, SsaBinOp::And, a(), lo_m);
+                    let hi_part = emit_bin_imm(&mut out, next_val, ty, SsaBinOp::Shl, lo, 8);
+                    let shr = emit_bin_imm(&mut out, next_val, ty, SsaBinOp::LShr, a(), 8);
+                    let lo_part = emit_bin_imm(&mut out, next_val, ty, SsaBinOp::And, shr, lo_m);
+                    emit_bin(&mut out, next_val, ty, SsaBinOp::Or, hi_part, lo_part)
+                }
+                _ => return None,
+            },
             SuperOp::Ubfx => {
                 let lsb = inst.bf_lsb().min(bits.saturating_sub(1));
                 let w = inst.bf_width().clamp(1, bits - lsb);
@@ -1321,45 +1843,54 @@ pub fn lower_prog_to_ssa_nodes(
             }
 
             // ---- Scalar Comparisons (0 or 1 in `ty`) ----
-            SuperOp::ICmpEq => emit_cmp_widened(&mut out, next_val, ty, SsaICmpOp::Eq, a(), b()),
-            SuperOp::ICmpNe => emit_cmp_widened(&mut out, next_val, ty, SsaICmpOp::Ne, a(), b()),
-            SuperOp::ICmpULt => emit_cmp_widened(&mut out, next_val, ty, SsaICmpOp::ULt, a(), b()),
-            SuperOp::ICmpULe => emit_cmp_widened(&mut out, next_val, ty, SsaICmpOp::ULe, a(), b()),
-            SuperOp::ICmpSLt => emit_cmp_widened(&mut out, next_val, ty, SsaICmpOp::SLt, a(), b()),
-            SuperOp::ICmpSLe => emit_cmp_widened(&mut out, next_val, ty, SsaICmpOp::SLe, a(), b()),
+            SuperOp::ICmpEq => emit_cmp_widened(&mut out, next_val, ty, SsaICmpOp::Eq, a(), b(), &mut raw_cmp_of),
+            SuperOp::ICmpNe => emit_cmp_widened(&mut out, next_val, ty, SsaICmpOp::Ne, a(), b(), &mut raw_cmp_of),
+            SuperOp::ICmpULt => emit_cmp_widened(&mut out, next_val, ty, SsaICmpOp::ULt, a(), b(), &mut raw_cmp_of),
+            SuperOp::ICmpULe => emit_cmp_widened(&mut out, next_val, ty, SsaICmpOp::ULe, a(), b(), &mut raw_cmp_of),
+            SuperOp::ICmpSLt => emit_cmp_widened(&mut out, next_val, ty, SsaICmpOp::SLt, a(), b(), &mut raw_cmp_of),
+            SuperOp::ICmpSLe => emit_cmp_widened(&mut out, next_val, ty, SsaICmpOp::SLe, a(), b(), &mut raw_cmp_of),
             SuperOp::ICmpEq0 => {
                 let c0 = alloc(next_val);
                 out.push(SsaNode::ICmpImm { dst: c0, ty, op: SsaICmpOp::Eq, lhs: a(), imm: 0 });
-                widen_i8_if_needed(&mut out, next_val, ty, c0)
+                widen_i8_if_needed(&mut out, next_val, ty, c0, &mut raw_cmp_of)
             }
             SuperOp::ICmpSGe0 => {
                 let c0 = alloc(next_val);
                 out.push(SsaNode::ICmpImm { dst: c0, ty, op: SsaICmpOp::SGe, lhs: a(), imm: 0 });
-                widen_i8_if_needed(&mut out, next_val, ty, c0)
+                widen_i8_if_needed(&mut out, next_val, ty, c0, &mut raw_cmp_of)
             }
 
             // ---- Conditional Select, Min/Max ----
+            // `concorde-opt`'s `SsaFn::verify` strictly requires `Select.cond` to be `Ty::I8`:
+            // - If `a()` is a widened `ICmp*`, reuse its raw `I8` comparison (`raw_cmp_of`) so `isel.rs` fuses
+            //   straight to 2-insn `cmp/tst + csel/csinc/csinv/csneg` and dead `ZExt` is stripped below.
+            // - Otherwise for `I16`/`I32`/`I64`, emit `ICmpImm(Ne, a, 0)` (which is `Ty::I8` AND fuses with
+            //   `Select` into zero-overhead `cmp/tst + csel` in `isel.rs`!).
             SuperOp::CSel => {
+                let cond = emit_select_cond_i8(&mut out, next_val, ty, a(), &raw_cmp_of);
                 let d = alloc(next_val);
-                out.push(SsaNode::Select { dst: d, ty, cond: a(), tval: b(), fval: c() });
+                out.push(SsaNode::Select { dst: d, ty, cond, tval: b(), fval: c() });
                 d
             }
             SuperOp::CSInc => {
+                let cond = emit_select_cond_i8(&mut out, next_val, ty, a(), &raw_cmp_of);
                 let inc = emit_bin_imm(&mut out, next_val, ty, SsaBinOp::Add, c(), 1);
                 let d = alloc(next_val);
-                out.push(SsaNode::Select { dst: d, ty, cond: a(), tval: b(), fval: inc });
+                out.push(SsaNode::Select { dst: d, ty, cond, tval: b(), fval: inc });
                 d
             }
             SuperOp::CSInv => {
+                let cond = emit_select_cond_i8(&mut out, next_val, ty, a(), &raw_cmp_of);
                 let inv = emit_un(&mut out, next_val, ty, SsaUnOp::Not, c());
                 let d = alloc(next_val);
-                out.push(SsaNode::Select { dst: d, ty, cond: a(), tval: b(), fval: inv });
+                out.push(SsaNode::Select { dst: d, ty, cond, tval: b(), fval: inv });
                 d
             }
             SuperOp::CSNeg => {
+                let cond = emit_select_cond_i8(&mut out, next_val, ty, a(), &raw_cmp_of);
                 let neg = emit_un(&mut out, next_val, ty, SsaUnOp::Neg, c());
                 let d = alloc(next_val);
-                out.push(SsaNode::Select { dst: d, ty, cond: a(), tval: b(), fval: neg });
+                out.push(SsaNode::Select { dst: d, ty, cond, tval: b(), fval: neg });
                 d
             }
             SuperOp::MinS => emit_minmax(&mut out, next_val, ty, SsaICmpOp::SLt, a(), b()),
@@ -1482,16 +2013,49 @@ pub fn lower_prog_to_ssa_nodes(
                 out.push(SsaNode::Select { dst: d, ty, cond: ge, tval: diff, fval: zero });
                 d
             }
+            SuperOp::SatAddS => {
+                // Wave 113 compact branchless lowering: `sat = MAX_S ^ (a >>s (bits - 1))` fuses to 1 ARM64
+                // `eor x_sat, x_max, x_a, asr #63` (saves 4–5 insns vs `cmp+const+const+csel` so Wave 126
+                // `i64::saturating_add` exotic wins sail right past strict zero-bloat `NativeMetric`!).
+                let sum = emit_bin(&mut out, next_val, ty, SsaBinOp::Add, a(), b());
+                let xa = emit_bin(&mut out, next_val, ty, SsaBinOp::Xor, a(), sum);
+                let xb = emit_bin(&mut out, next_val, ty, SsaBinOp::Xor, b(), sum);
+                let ovf_bits = emit_bin(&mut out, next_val, ty, SsaBinOp::And, xa, xb);
+                let ovf = alloc(next_val);
+                out.push(SsaNode::ICmpImm { dst: ovf, ty, op: SsaICmpOp::SLt, lhs: ovf_bits, imm: 0 });
+                let sign_mask = emit_bin_imm(&mut out, next_val, ty, SsaBinOp::AShr, a(), (bits - 1) as u64);
+                let max_c = alloc(next_val);
+                out.push(SsaNode::Const { dst: max_c, ty, val: (1u64 << (bits - 1)) - 1 });
+                let sat = emit_bin(&mut out, next_val, ty, SsaBinOp::Xor, max_c, sign_mask);
+                let d = alloc(next_val);
+                out.push(SsaNode::Select { dst: d, ty, cond: ovf, tval: sat, fval: sum });
+                d
+            }
+            SuperOp::SatSubS => {
+                let diff = emit_bin(&mut out, next_val, ty, SsaBinOp::Sub, a(), b());
+                let xab = emit_bin(&mut out, next_val, ty, SsaBinOp::Xor, a(), b());
+                let xad = emit_bin(&mut out, next_val, ty, SsaBinOp::Xor, a(), diff);
+                let ovf_bits = emit_bin(&mut out, next_val, ty, SsaBinOp::And, xab, xad);
+                let ovf = alloc(next_val);
+                out.push(SsaNode::ICmpImm { dst: ovf, ty, op: SsaICmpOp::SLt, lhs: ovf_bits, imm: 0 });
+                let sign_mask = emit_bin_imm(&mut out, next_val, ty, SsaBinOp::AShr, a(), (bits - 1) as u64);
+                let max_c = alloc(next_val);
+                out.push(SsaNode::Const { dst: max_c, ty, val: (1u64 << (bits - 1)) - 1 });
+                let sat = emit_bin(&mut out, next_val, ty, SsaBinOp::Xor, max_c, sign_mask);
+                let d = alloc(next_val);
+                out.push(SsaNode::Select { dst: d, ty, cond: ovf, tval: sat, fval: diff });
+                d
+            }
+            SuperOp::Popcnt => {
+                if !matches!(ty, SsaTy::I32 | SsaTy::I64) {
+                    return None;
+                }
+                emit_un(&mut out, next_val, ty, SsaUnOp::Popcnt, a())
+            }
+            SuperOp::VecCnt => emit_vun(&mut out, next_val, SsaVecElem::I8, SsaVecUnOp::Popcnt, a()),
 
             // Ops without a direct `concorde-opt` `Inst` representation fail cleanly to keep SSA lowering 100% sound.
             SuperOp::Cls
-            | SuperOp::Popcnt
-            | SuperOp::Rev16
-            | SuperOp::Rev32
-            | SuperOp::Rev64
-            | SuperOp::SatAddS
-            | SuperOp::SatSubS
-            | SuperOp::VecCnt
             | SuperOp::VecAddv16B
             | SuperOp::VecAddv4S
             | SuperOp::VecPmull => return None,
@@ -1500,6 +2064,30 @@ pub fn lower_prog_to_ssa_nodes(
     }
 
     let out_val = *regs.get(prog.out_reg as usize)?;
+    // Strip any `ZExt(I8 -> ty, raw_cmp)` left dead when `CSel`/`CSInc`/`CSInv`/`CSNeg` consumed `raw_cmp` directly.
+    if !raw_cmp_of.is_empty() && out.len() > 1 {
+        let mut live: FxSet<SsaVal> = FxSet::default();
+        live.insert(out_val);
+        let mut keep = vec![false; out.len()];
+        for idx in (0..out.len()).rev() {
+            if out[idx].dst().is_some_and(|d| live.contains(&d)) {
+                keep[idx] = true;
+                out[idx].for_each_use(|u| {
+                    live.insert(u);
+                });
+            }
+        }
+        let mut wi = 0usize;
+        for ri in 0..out.len() {
+            if keep[ri] {
+                if wi != ri {
+                    out.swap(wi, ri);
+                }
+                wi += 1;
+            }
+        }
+        out.truncate(wi);
+    }
     Some((out, out_val))
 }
 
@@ -1545,13 +2133,20 @@ fn emit_shifted(
 }
 
 #[inline]
-fn widen_i8_if_needed(out: &mut Vec<SsaNode>, nv: &mut u32, ty: SsaTy, c: SsaVal) -> SsaVal {
+fn widen_i8_if_needed(
+    out: &mut Vec<SsaNode>,
+    nv: &mut u32,
+    ty: SsaTy,
+    c: SsaVal,
+    raw_cmp_of: &mut FxMap<SsaVal, SsaVal>,
+) -> SsaVal {
     if ty == SsaTy::I8 {
         return c;
     }
     let dst = SsaVal(*nv);
     *nv += 1;
     out.push(SsaNode::ZExt { dst, dst_ty: ty, src_ty: SsaTy::I8, src: c });
+    raw_cmp_of.insert(dst, c);
     dst
 }
 
@@ -1563,11 +2158,32 @@ fn emit_cmp_widened(
     op: SsaICmpOp,
     lhs: SsaVal,
     rhs: SsaVal,
+    raw_cmp_of: &mut FxMap<SsaVal, SsaVal>,
 ) -> SsaVal {
     let c = SsaVal(*nv);
     *nv += 1;
     out.push(SsaNode::ICmp { dst: c, ty, op, lhs, rhs });
-    widen_i8_if_needed(out, nv, ty, c)
+    widen_i8_if_needed(out, nv, ty, c, raw_cmp_of)
+}
+
+#[inline]
+fn emit_select_cond_i8(
+    out: &mut Vec<SsaNode>,
+    nv: &mut u32,
+    ty: SsaTy,
+    raw_v: SsaVal,
+    raw_cmp_of: &FxMap<SsaVal, SsaVal>,
+) -> SsaVal {
+    if let Some(&raw_cmp) = raw_cmp_of.get(&raw_v) {
+        return raw_cmp;
+    }
+    if ty == SsaTy::I8 {
+        return raw_v;
+    }
+    let c0 = SsaVal(*nv);
+    *nv += 1;
+    out.push(SsaNode::ICmpImm { dst: c0, ty, op: SsaICmpOp::Ne, lhs: raw_v, imm: 0 });
+    c0
 }
 
 #[inline]
@@ -1636,10 +2252,32 @@ pub fn eval_ssa_nodes(
             }
             SsaNode::IntBin { dst, ty, op, lhs, rhs } => {
                 let sty = ty.to_super()?;
-                let r = eval_prog_cpu(
-                    &SuperProg::new(sty, 2, vec![SuperInst::binary(map_bin_op(op), 0, 1)], 2),
-                    &[get(&env, lhs)?, get(&env, rhs)?],
-                );
+                let lv = get(&env, lhs)?;
+                let rv = get(&env, rhs)?;
+                // `#2787` defense-in-depth: simulate exact ARM64/x86_64 32-bit `& 31` hardware shift masking
+                // for sub-32-bit (`I8`/`I16`) variable shifts so any unmasked narrow shift fails bank verification!
+                let r = if matches!(ty, SsaTy::I8 | SsaTy::I16)
+                    && matches!(op, SsaBinOp::Shl | SsaBinOp::LShr | SsaBinOp::AShr)
+                {
+                    let mask = ty.mask_u64();
+                    let sh = (rv.lo as u32) & 31;
+                    let a = lv.lo & mask;
+                    let out = match op {
+                        SsaBinOp::Shl => a.wrapping_shl(sh) & mask,
+                        SsaBinOp::LShr => (a >> sh) & mask,
+                        SsaBinOp::AShr => {
+                            let sx = sty.sext_i64(a);
+                            ((sx >> sh) as u64) & mask
+                        }
+                        _ => unreachable!(),
+                    };
+                    Val128::from_u64(out)
+                } else {
+                    eval_prog_cpu(
+                        &SuperProg::new(sty, 2, vec![SuperInst::binary(map_bin_op(op), 0, 1)], 2),
+                        &[lv, rv],
+                    )
+                };
                 (dst, r)
             }
             SsaNode::IntBinImm { dst, ty, op, lhs, imm } => {
@@ -1668,6 +2306,7 @@ pub fn eval_ssa_nodes(
                         SuperType::I64 => SuperOp::Rev64,
                         _ => return None,
                     },
+                    SsaUnOp::Popcnt => SuperOp::Popcnt,
                 };
                 let r = eval_prog_cpu(&SuperProg::new(sty, 1, vec![SuperInst::unary(sop, 0)], 1), &[get(&env, src)?]);
                 (dst, r)
@@ -1857,8 +2496,10 @@ pub struct PortfolioCfg {
     pub progress: bool,
     /// Enable Metal GPU 262k-candidate evaluator when available.
     pub use_gpu: bool,
-    /// Optimize for ARM64 code size instead of Apple Silicon critical-path latency.
+    /// Optimize for code size instead of critical-path latency.
     pub prefer_size: bool,
+    /// Target microarchitecture for cost-guided extraction and search (`Arm64` or `X86_64`).
+    pub arch: SuperArch,
     /// Deterministic PRNG seed.
     pub seed: u64,
     /// Periodic Lemma DB checkpoint cadence in seconds (default 30s).
@@ -1879,6 +2520,7 @@ impl Default for PortfolioCfg {
             progress: false,
             use_gpu: true,
             prefer_size: false,
+            arch: SuperArch::Arm64,
             seed: 0xC0C0_DE57_2026_0065,
             checkpoint_interval_secs: 30,
             sat_conflict_budget: 20_000,
@@ -2158,33 +2800,36 @@ pub struct ConcretePortfolioEngines {
     pub oracle: Option<BenchOracle>,
     pub gpu: Option<SharedEvaluator>,
     pub prefer_size: bool,
+    pub arch: SuperArch,
     pub sat_conflict_budget: u32,
     pub max_ops: usize,
 }
 
 impl ConcretePortfolioEngines {
     pub fn from_cfg(cfg: &PortfolioCfg) -> Self {
-        let db = match &cfg.cache_path {
-            Some(p) => LemmaDb::load_or_empty(p).unwrap_or_default(),
-            None => LemmaDb::new(),
+        let db = match (&cfg.cache_path, cfg.arch) {
+            (Some(p), SuperArch::Arm64) => LemmaDb::load_or_empty(p).unwrap_or_default(),
+            _ => LemmaDb::new(),
         };
         let checkpoint = CheckpointManager::new(
-            cfg.cache_path.clone(),
+            if cfg.arch == SuperArch::Arm64 { cfg.cache_path.clone() } else { None },
             Duration::from_secs(cfg.checkpoint_interval_secs.max(1)),
         );
-        // Seed E-Graph learned lemmas from all previously proven Lemma DB entries (cross-run compounding!).
+        // Seed E-Graph learned lemmas from all previously proven ARM64 Lemma DB entries (cross-run compounding!).
         let mut learned_lemmas = Vec::new();
-        for entry in db.entries() {
-            if entry.proven && learned_lemmas.len() < 256 {
-                learned_lemmas.push(LearnedLemma {
-                    name: format!("db_{:016x}", entry.key.orig_hash),
-                    ty: entry.orig.ty,
-                    lhs: entry.orig.clone(),
-                    rhs: entry.opt.clone(),
-                });
+        if cfg.arch == SuperArch::Arm64 {
+            for entry in db.entries() {
+                if entry.proven && learned_lemmas.len() < 256 {
+                    learned_lemmas.push(LearnedLemma {
+                        name: format!("db_{:016x}", entry.key.orig_hash),
+                        ty: entry.orig.ty,
+                        lhs: entry.orig.clone(),
+                        rhs: entry.opt.clone(),
+                    });
+                }
             }
         }
-        let oracle = if cfg.enable_oracle && is_hardware_oracle_supported() {
+        let oracle = if cfg.enable_oracle && cfg.arch == SuperArch::Arm64 && is_hardware_oracle_supported() {
             let mut ocfg = OracleConfig::fast();
             ocfg.prefer_size = cfg.prefer_size;
             Some(BenchOracle::new(ocfg))
@@ -2209,6 +2854,7 @@ impl ConcretePortfolioEngines {
             oracle,
             gpu,
             prefer_size: cfg.prefer_size,
+            arch: cfg.arch,
             sat_conflict_budget: cfg.sat_conflict_budget,
             max_ops,
         }
@@ -2230,6 +2876,9 @@ impl ConcretePortfolioEngines {
 
 impl PortfolioEngines for ConcretePortfolioEngines {
     fn lookup_lemma(&mut self, cone: &HotCone) -> Option<SuperProg> {
+        if self.arch != SuperArch::Arm64 {
+            return None;
+        }
         self.db
             .lookup_and_hit(&cone.orig, self.prefer_size)
             .filter(|e| e.proven)
@@ -2239,7 +2888,12 @@ impl PortfolioEngines for ConcretePortfolioEngines {
     fn run_egraph(&mut self, prog: &SuperProg, cost_model: AppleCostModel, budget: Duration) -> Option<SuperProg> {
         let ms = (budget.as_millis() as u64).max(1);
         let cfg = if ms <= 8 { SaturationCfg::fast() } else { SaturationCfg::deep(ms) };
-        let (best, _st) = egraph::optimize_prog(prog, cost_model, &cfg, &self.learned_lemmas);
+        let (mut best, _st) = egraph::optimize_prog(prog, cost_model, &cfg, &self.learned_lemmas);
+        if let Some((ex_sp, ex_cc)) = try_exotic_coextract(prog, cost_model, self.sat_conflict_budget)
+            && ex_cc.is_strictly_better_than(cost_model.cost(&best))
+        {
+            best = ex_sp;
+        }
         if best != *prog { Some(best) } else { None }
     }
 
@@ -2249,7 +2903,7 @@ impl PortfolioEngines for ConcretePortfolioEngines {
             budget_ms: (budget.as_millis() as u64).max(1),
             max_ops: self.max_ops.min(12),
             max_depth: 4,
-            cost_model: AppleCostModel::new(self.prefer_size),
+            cost_model: AppleCostModel::for_arch(self.prefer_size, self.arch),
             sat_conflict_budget: self.sat_conflict_budget,
             ..ObsEquivCfg::default()
         };
@@ -2267,7 +2921,7 @@ impl PortfolioEngines for ConcretePortfolioEngines {
             budget_ms: (budget.as_millis() as u64).max(1),
             max_ops: self.max_ops.min(16),
             seed,
-            cost_model: AppleCostModel::new(self.prefer_size),
+            cost_model: AppleCostModel::for_arch(self.prefer_size, self.arch),
             sat_conflict_budget: self.sat_conflict_budget,
             ..MctsCfg::default()
         };
@@ -2281,7 +2935,7 @@ impl PortfolioEngines for ConcretePortfolioEngines {
             budget_ms: (budget.as_millis() as u64).max(1),
             max_ops: self.max_ops,
             seed,
-            cost_model: AppleCostModel::new(self.prefer_size),
+            cost_model: AppleCostModel::for_arch(self.prefer_size, self.arch),
             sat_conflict_budget: self.sat_conflict_budget,
             ..StokePtCfg::default()
         };
@@ -2298,7 +2952,7 @@ impl PortfolioEngines for ConcretePortfolioEngines {
         let rep = synthesize_algebraic(
             prog,
             &mut local_bank,
-            AppleCostModel::new(self.prefer_size),
+            AppleCostModel::for_arch(self.prefer_size, self.arch),
             self.sat_conflict_budget,
         );
         rep.best.into_iter().map(|(p, _)| p).collect()
@@ -2340,8 +2994,10 @@ impl PortfolioEngines for ConcretePortfolioEngines {
     }
 
     fn store_lemma(&mut self, _key: u64, orig: &SuperProg, best: &SuperProg, engine: &'static str) {
-        let entry = LemmaEntry::new(orig.clone(), best.clone(), self.prefer_size, Self::source_for(engine), true);
-        self.db.insert_if_better(entry);
+        if self.arch == SuperArch::Arm64 {
+            let entry = LemmaEntry::new(orig.clone(), best.clone(), self.prefer_size, Self::source_for(engine), true);
+            self.db.insert_if_better(entry);
+        }
     }
 
     fn checkpoint_db(&mut self) {
@@ -2353,6 +3009,407 @@ impl PortfolioEngines for ConcretePortfolioEngines {
             .as_ref()
             .and_then(|g| g.lock().ok().map(|ev| ev.telemetry()))
             .unwrap_or((0, 0))
+    }
+}
+
+/// Wave 115 Exotic-to-`SuperProg` Bridge:
+/// Fast-paths `ep.to_super_prog()`, and when `ep` contains Wave 121–130 exotic ops without a direct 1:1
+/// `SuperOp` variant (`A64XorRor`, `X64Shrd`, `X64Lea` with non-zero `disp`, `A64Bcax`, `A64Xar`, `A64Rax1`,
+/// `A64Bfxil(lsb > 0)`), expands them into exact 1–2 op `SuperInst` sequences (which ARM64/x86_64 `isel`/`peep`
+/// fuse back into native hardware instructions!) so ZERO verified exotic wins get dropped!
+pub fn lower_exotic_prog_with_bridge(ep: &ExoticProg) -> Option<SuperProg> {
+    if let Some(sp) = ep.to_super_prog() {
+        return Some(sp.dce());
+    }
+    if !ep.is_valid() || ep.n_inputs as usize > MAX_SUPER_INPUTS {
+        return None;
+    }
+    let ty = ep.width.to_super_type();
+    let bits = ty.bits();
+    let mask = ty.scalar_mask();
+    let sm = ty.shift_mask();
+    let n_in = ep.n_inputs;
+    let mut insts: Vec<SuperInst> = Vec::with_capacity(ep.insts.len() + 4);
+    let mut reg_map: Vec<u8> = Vec::with_capacity(n_in as usize + ep.insts.len());
+    for i in 0..n_in {
+        reg_map.push(i);
+    }
+    let push_inst = |insts: &mut Vec<SuperInst>, si: SuperInst| -> Option<u8> {
+        if insts.len() >= MAX_SUPER_OPS {
+            return None;
+        }
+        let r = n_in + insts.len() as u8;
+        insts.push(si);
+        Some(r)
+    };
+    for ei in &ep.insts {
+        let ar = ei.op.arity() as usize;
+        let ra = if ar >= 1 { *reg_map.get(ei.a as usize)? } else { 0 };
+        let rb = if ar >= 2 { *reg_map.get(ei.b as usize)? } else { 0 };
+        let rc = if ar >= 3 { *reg_map.get(ei.c as usize)? } else { 0 };
+        let out_r = match ei.op {
+            ExoticOp::A64XorRor if ty.is_scalar() => {
+                let s = (ei.imm as u32) & sm;
+                if s == 0 {
+                    push_inst(&mut insts, SuperInst::binary(SuperOp::Xor, ra, rb))?
+                } else {
+                    let rot = push_inst(&mut insts, SuperInst::reg_imm(SuperOp::RorImm, rb, s as u64))?;
+                    push_inst(&mut insts, SuperInst::binary(SuperOp::Xor, ra, rot))?
+                }
+            }
+            ExoticOp::X64Shrd if ty.is_scalar() => {
+                let s = (ei.imm as u32) & sm;
+                if s == 0 {
+                    push_inst(&mut insts, SuperInst::unary(SuperOp::Copy, ra))?
+                } else {
+                    push_inst(&mut insts, SuperInst::extr(rb, ra, s as u8))?
+                }
+            }
+            ExoticOp::X64Lea if ty.is_scalar() => {
+                let (scale, disp) = unpack_lea_imm(ei.imm);
+                let base_sum = if scale == 0 {
+                    push_inst(&mut insts, SuperInst::binary(SuperOp::Add, ra, rb))?
+                } else {
+                    push_inst(&mut insts, SuperInst::shifted(SuperOp::AddLsl, ra, rb, scale as u8))?
+                };
+                let d_u64 = (disp as i64 as u64) & mask;
+                if d_u64 == 0 {
+                    base_sum
+                } else {
+                    push_inst(&mut insts, SuperInst::reg_imm(SuperOp::AddImm, base_sum, d_u64))?
+                }
+            }
+            ExoticOp::A64Bcax => {
+                let (bic_op, xor_op) = if ty.is_vec() {
+                    (SuperOp::VecBic, SuperOp::VecXor)
+                } else {
+                    (SuperOp::Bic, SuperOp::Xor)
+                };
+                let t = push_inst(&mut insts, SuperInst::binary(bic_op, rb, rc))?;
+                push_inst(&mut insts, SuperInst::binary(xor_op, ra, t))?
+            }
+            ExoticOp::A64Xar if ty.is_scalar() => {
+                let x = push_inst(&mut insts, SuperInst::binary(SuperOp::Xor, ra, rb))?;
+                let s = (ei.imm as u32) & sm;
+                if s == 0 {
+                    x
+                } else {
+                    push_inst(&mut insts, SuperInst::reg_imm(SuperOp::RorImm, x, s as u64))?
+                }
+            }
+            ExoticOp::A64Rax1 if ty.is_scalar() => {
+                let rot = push_inst(&mut insts, SuperInst::reg_imm(SuperOp::RorImm, rb, (bits - 1) as u64))?;
+                push_inst(&mut insts, SuperInst::binary(SuperOp::Xor, ra, rot))?
+            }
+            ExoticOp::A64Rev32 if ty.is_scalar() => {
+                push_inst(&mut insts, SuperInst::unary(SuperOp::Rev32, ra))?
+            }
+            ExoticOp::A64Rev16 if ty.is_scalar() => {
+                push_inst(&mut insts, SuperInst::unary(SuperOp::Rev16, ra))?
+            }
+            // Wave 119: Bridge scalar `A64Eor3` -> `Xor(Xor(ra, rb), rc)` and `A64CCmpAnd`/`A64CCmpOr` ->
+            // `And`/`Or(ICmp(c1, ra, rb), ICmp(c2, rc, imm2))` (re-fused into hardware `cmp + ccmp` by `peep_a64`!).
+            ExoticOp::A64Eor3 if ty.is_scalar() => {
+                let t = push_inst(&mut insts, SuperInst::binary(SuperOp::Xor, ra, rb))?;
+                push_inst(&mut insts, SuperInst::binary(SuperOp::Xor, t, rc))?
+            }
+            ExoticOp::A64CCmpAnd | ExoticOp::A64CCmpOr if ty.is_scalar() => {
+                let (c1, c2, imm2) = unpack_ccmp_imm(ei.imm);
+                let emit_cond = |insts: &mut Vec<SuperInst>, cond: ExoticCond, lhs: u8, rhs: u8| -> Option<u8> {
+                    let si = match cond {
+                        ExoticCond::Eq => SuperInst::binary(SuperOp::ICmpEq, lhs, rhs),
+                        ExoticCond::Ne => SuperInst::binary(SuperOp::ICmpNe, lhs, rhs),
+                        ExoticCond::ULt => SuperInst::binary(SuperOp::ICmpULt, lhs, rhs),
+                        ExoticCond::ULe => SuperInst::binary(SuperOp::ICmpULe, lhs, rhs),
+                        ExoticCond::UGe => SuperInst::binary(SuperOp::ICmpULe, rhs, lhs),
+                        ExoticCond::UGt => SuperInst::binary(SuperOp::ICmpULt, rhs, lhs),
+                        ExoticCond::SLt => SuperInst::binary(SuperOp::ICmpSLt, lhs, rhs),
+                        ExoticCond::SGe => SuperInst::binary(SuperOp::ICmpSLe, rhs, lhs),
+                    };
+                    push_inst(insts, si)
+                };
+                let cmp1 = emit_cond(&mut insts, c1, ra, rb)?;
+                let k2 = push_inst(&mut insts, SuperInst::konst(imm2 & mask))?;
+                let cmp2 = emit_cond(&mut insts, c2, rc, k2)?;
+                let comb_op = if ei.op == ExoticOp::A64CCmpAnd { SuperOp::And } else { SuperOp::Or };
+                push_inst(&mut insts, SuperInst::binary(comb_op, cmp1, cmp2))?
+            }
+            ExoticOp::A64Bfxil if ty.is_scalar() => {
+                let (lsb, fw) = unpack_bf_imm(ei.imm);
+                let lsb = lsb.min(bits - 1);
+                let fw = fw.clamp(1, bits - lsb);
+                if lsb == 0 {
+                    push_inst(&mut insts, SuperInst::bfi(ra, rb, 0, fw as u8))?
+                } else {
+                    let sh = push_inst(&mut insts, SuperInst::reg_imm(SuperOp::LShrImm, rb, lsb as u64))?;
+                    push_inst(&mut insts, SuperInst::bfi(ra, sh, 0, fw as u8))?
+                }
+            }
+            _ => {
+                if ar > 3 {
+                    return None;
+                }
+                let dummy = ExoticInst {
+                    op: ei.op,
+                    a: 0,
+                    b: if ar >= 2 { 1 } else { 0 },
+                    c: if ar >= 3 { 2 } else { 0 },
+                    d: 0,
+                    e: 0,
+                    imm: ei.imm,
+                    imm_hi: ei.imm_hi,
+                };
+                let sp1 = ExoticProg::new(ep.width, ar as u8, vec![dummy], ar as u8).to_super_prog()?;
+                let base_r = n_in + insts.len() as u8;
+                let inputs_map = [ra, rb, rc];
+                let remap_r = |r: u8| -> u8 {
+                    if (r as usize) < ar {
+                        inputs_map[r as usize]
+                    } else {
+                        base_r + (r - ar as u8)
+                    }
+                };
+                let mut last_r = base_r;
+                for mut si in sp1.insts {
+                    let sar = si.op.arity();
+                    if sar >= 1 {
+                        si.a = remap_r(si.a);
+                    }
+                    if sar >= 2 {
+                        si.b = remap_r(si.b);
+                    }
+                    if sar >= 3 {
+                        si.c = remap_r(si.c);
+                    }
+                    last_r = push_inst(&mut insts, si)?;
+                }
+                last_r
+            }
+        };
+        reg_map.push(out_r);
+    }
+    let out_reg = *reg_map.get(ep.out_reg as usize)?;
+    let sp = SuperProg::new(ty, n_in, insts, out_reg).dce();
+    if sp.is_valid() { Some(sp) } else { None }
+}
+
+/// Pillar 6 (`I-16`) joint RVSDG exotic-ISA co-extraction hook (all hot cones up to Tier 24):
+/// invokes [`try_superopt_exotic`] (~15ns [`fast_prefilter_super_prog`] reject + SAT-proven joint
+/// `ExoticEGraph` port-latency & domain-crossing co-extraction for `Arm64AppleM1` or Rosetta-safe
+/// `X64Rosetta2`) and lowers legal native wins back to [`SuperProg`] (with Wave 115 bridge fallback)!
+pub fn try_exotic_coextract(seed: &SuperProg, cost_model: AppleCostModel, sat_budget: u32) -> Option<(SuperProg, AppleCost)> {
+    if seed.insts.len() < 2 || seed.insts.len() > MAX_SUPER_OPS {
+        return None;
+    }
+    let profile = match cost_model.arch {
+        SuperArch::Arm64 => TargetProfile::Arm64AppleM1,
+        SuperArch::X86_64 => TargetProfile::X64Rosetta2,
+    };
+    if !fast_prefilter_super_prog(seed, profile) {
+        return None;
+    }
+    let orig_cost = cost_model.cost(seed);
+    let mut best: Option<(SuperProg, AppleCost)> = None;
+    // Wave 112/115: Always run `try_superopt_exotic` (which includes O(N) `fast_match_exotic_cone` wins
+    // like `Sbfx`/`Bfi`/`Rev64`/`Rbit`/`Popcnt`/`XorLsr`/`is_ascii_*`/`WyHash`/`FxHash`) on BOTH speed AND
+    // `-Os`/`-Oz` size builds, with `lower_exotic_prog_with_bridge` fallback for `A64XorRor`/`X64Shrd`/`X64Lea`!
+    if let Some(win) = try_superopt_exotic(seed, profile, sat_budget.min(4_000)) {
+        let used_bridge = win.super_prog.is_none();
+        if let Some(sp) = win
+            .super_prog
+            .map(|p| p.dce())
+            .or_else(|| lower_exotic_prog_with_bridge(&win.prog))
+            && sp != *seed
+            && sp.is_valid()
+        {
+            let c = cost_model.cost(&sp);
+            if c.is_strictly_better_than(orig_cost)
+                && (!used_bridge
+                    || crate::synth::prove_super_equiv_tiered(seed, &sp, sat_budget.min(4_000))
+                        == crate::synth::SuperProveResult::Proven)
+            {
+                best = Some((sp, c));
+            }
+        }
+    }
+    if cost_model.prefer_size
+        && let Some(ex_orig) = ExoticProg::from_super_prog(seed)
+    {
+        let chip_model = ChipCostModel::size(profile, ex_orig.width);
+        let mut eg = ExoticEGraph::new(ex_orig.width, ex_orig.n_inputs);
+        let root = eg.add_prog(&ex_orig);
+        eg.saturate_exotic(3);
+        if let Some((ex_best, _)) = eg.extract_for_target(root, chip_model)
+            && let Some(sp) = lower_exotic_prog_with_bridge(&ex_best)
+            && sp != *seed
+            && sp.is_valid()
+        {
+            let c = cost_model.cost(&sp);
+            let cur_best = best.as_ref().map(|(_, bc)| *bc).unwrap_or(orig_cost);
+            if c.is_strictly_better_than(cur_best)
+                && crate::synth::prove_super_equiv_tiered(seed, &sp, sat_budget.min(4_000))
+                    == crate::synth::SuperProveResult::Proven
+            {
+                best = Some((sp, c));
+            }
+        }
+    }
+    best
+}
+
+/// Wave 116: Permutes the input register slots `0..prog.n_inputs` of a [`SuperProg`] according to
+/// bijection `map` (where input `r` is renamed to `map[r]`). Used by Stage-1c multi-root DAG
+/// co-extraction so same-block cone pairs whose `live_ins` are permutations of each other (e.g.
+/// `min(a, b)` with `[a, b]` and `max(a, b)` with `[b, a]`) align onto identical input slots before
+/// calling [`try_exotic_dag_coextract_pair`] and inverse-map back afterwards.
+pub fn remap_prog_inputs(prog: &SuperProg, map: &[u8]) -> Option<SuperProg> {
+    let n_in = prog.n_inputs;
+    if map.len() != n_in as usize {
+        return None;
+    }
+    let mut seen = 0u64;
+    for &m in map {
+        if m >= n_in || m >= 64 || (seen & (1u64 << m)) != 0 {
+            return None;
+        }
+        seen |= 1u64 << m;
+    }
+    let remap = |r: u8| -> u8 { if r < n_in { map[r as usize] } else { r } };
+    let mut insts = Vec::with_capacity(prog.insts.len());
+    for &inst in &prog.insts {
+        let mut ni = inst;
+        let ar = ni.op.arity();
+        if ar >= 1 {
+            ni.a = remap(ni.a);
+        }
+        if ar >= 2 {
+            ni.b = remap(ni.b);
+        }
+        if ar >= 3 {
+            ni.c = remap(ni.c);
+        }
+        insts.push(ni);
+    }
+    let out = SuperProg::new(prog.ty, n_in, insts, remap(prog.out_reg));
+    out.is_valid().then_some(out)
+}
+
+/// Computes input-slot bijection `b_to_a` and its inverse `a_to_b` mapping `sb_ins` onto `sa_ins`
+/// when both slices are permutations of the same unique [`SsaVal`] set.
+fn compute_input_permutation(sa_ins: &[SsaVal], sb_ins: &[SsaVal]) -> Option<(Vec<u8>, Vec<u8>, bool)> {
+    let n = sa_ins.len();
+    if n == 0 || n != sb_ins.len() || n > 16 {
+        return None;
+    }
+    let mut b_to_a = vec![0u8; n];
+    let mut a_to_b = vec![0u8; n];
+    let mut used = 0u16;
+    let mut is_identity = true;
+    for (bi, &bv) in sb_ins.iter().enumerate() {
+        let ai = sa_ins.iter().position(|&av| av == bv)?;
+        if (used & (1u16 << ai)) != 0 {
+            return None;
+        }
+        used |= 1u16 << ai;
+        b_to_a[bi] = ai as u8;
+        a_to_b[ai] = bi as u8;
+        if ai != bi {
+            is_identity = false;
+        }
+    }
+    Some((b_to_a, a_to_b, is_identity))
+}
+
+/// Pillar 6 (`I-16`) multi-output shared-DAG co-extraction (`2`-root cones sharing identical inputs, e.g.
+/// `(quot, rem)`, `(min, max)`, `(lo, hi)` `widening_mul`, `(a + b*c, a - b*c)`): merges both cones into one
+/// [`ExoticDagProg`], calls [`try_superopt_exotic_dag`] (formal joint SAT-proven `ExoticEGraph`), and
+/// lowers both optimal outputs back to [`SuperProg`] whenever strictly cheaper in combined or individual `AppleCost`!
+pub fn try_exotic_dag_coextract_pair(
+    a: &SuperProg,
+    b: &SuperProg,
+    cost_model: AppleCostModel,
+    sat_budget: u32,
+) -> Option<(SuperProg, SuperProg)> {
+    if a.ty != b.ty
+        || a.n_inputs != b.n_inputs
+        || a.insts.is_empty()
+        || b.insts.is_empty()
+        || a.insts.len() + b.insts.len() > 24
+    {
+        return None;
+    }
+    let profile = match cost_model.arch {
+        SuperArch::Arm64 => TargetProfile::Arm64AppleM1,
+        SuperArch::X86_64 => TargetProfile::X64Rosetta2,
+    };
+    if !fast_prefilter_super_prog(a, profile) && !fast_prefilter_super_prog(b, profile) {
+        return None;
+    }
+    let ea = ExoticProg::from_super_prog(a)?;
+    let eb = ExoticProg::from_super_prog(b)?;
+    if ea.width != eb.width || ea.n_inputs != eb.n_inputs {
+        return None;
+    }
+    let n_in = ea.n_inputs;
+    let a_ops = ea.insts.len() as u8;
+    let mut combined = Vec::with_capacity(ea.insts.len() + eb.insts.len());
+    combined.extend_from_slice(&ea.insts);
+    let remap_b = |r: u8| -> u8 { if r < n_in { r } else { r.saturating_add(a_ops) } };
+    for inst in &eb.insts {
+        let mut ni = *inst;
+        let ar = ni.op.arity();
+        if ar >= 1 {
+            ni.a = remap_b(ni.a);
+        }
+        if ar >= 2 {
+            ni.b = remap_b(ni.b);
+        }
+        if ar >= 3 {
+            ni.c = remap_b(ni.c);
+        }
+        if ar >= 4 {
+            ni.d = remap_b(ni.d);
+        }
+        if ar >= 5 {
+            ni.e = remap_b(ni.e);
+        }
+        combined.push(ni);
+    }
+    let out_a = ea.out_reg;
+    let out_b = remap_b(eb.out_reg);
+    let dag = ExoticDagProg::new(ea.width, n_in, combined, vec![out_a, out_b]);
+    let win = try_superopt_exotic_dag(&dag, profile, sat_budget.min(4_000))?;
+    if win.dag.out_regs.len() != 2 {
+        return None;
+    }
+    let opt_a = lower_exotic_prog_with_bridge(&ExoticProg::new(
+        win.dag.width,
+        win.dag.n_inputs,
+        win.dag.insts.clone(),
+        win.dag.out_regs[0],
+    ))?;
+    let opt_b = lower_exotic_prog_with_bridge(&ExoticProg::new(
+        win.dag.width,
+        win.dag.n_inputs,
+        win.dag.insts,
+        win.dag.out_regs[1],
+    ))?;
+    if !opt_a.is_valid() || !opt_b.is_valid() {
+        return None;
+    }
+    let before_a = cost_model.cost(a);
+    let before_b = cost_model.cost(b);
+    let after_a = cost_model.cost(&opt_a);
+    let after_b = cost_model.cost(&opt_b);
+    let before_score = before_a.score.saturating_add(before_b.score);
+    let after_score = after_a.score.saturating_add(after_b.score);
+    if after_score < before_score
+        || after_a.is_strictly_better_than(before_a)
+        || after_b.is_strictly_better_than(before_b)
+    {
+        Some((opt_a, opt_b))
+    } else {
+        None
     }
 }
 
@@ -2417,7 +3474,7 @@ impl PortfolioRunner {
             return (Vec::new(), stats);
         }
 
-        let cost_model = AppleCostModel::new(self.cfg.prefer_size);
+        let cost_model = AppleCostModel::for_arch(self.cfg.prefer_size, self.cfg.arch);
         let tiers: Vec<usize> = if self.cfg.window_tiers.is_empty() {
             DEFAULT_WINDOW_TIERS.to_vec()
         } else {
@@ -2830,7 +3887,7 @@ impl PortfolioRunner {
             return (Vec::new(), stats);
         }
 
-        let cost_model = AppleCostModel::new(self.cfg.prefer_size);
+        let cost_model = AppleCostModel::for_arch(self.cfg.prefer_size, self.cfg.arch);
         let tiers: Vec<usize> = if self.cfg.window_tiers.is_empty() {
             DEFAULT_WINDOW_TIERS.to_vec()
         } else {
@@ -2890,9 +3947,9 @@ impl PortfolioRunner {
                 stats.unique_dags = active_cones.len();
                 stats.cones_extracted = active_cones.iter().map(|c| c.sites.len()).sum();
 
-                // Pre-populate `VecBank`s in parallel ONLY for the top `loop_depth³`-hottest cones (`4096` on Tier 0/1,
-                // `2048` on wider Tier 2+ to eliminate wasted bank builds; cold cones init lazily if ever hit!).
-                let pre_banks = active_cones.len().min(if tier_idx <= 1 { 4096 } else { 2048 });
+                // Pre-populate `VecBank`s upfront ONLY for the top `1,024` hottest cones (4× faster startup;
+                // Stage 1 builds banks lazily for cones `#1024..#8192` ONLY when E-Graph actually improves them!).
+                let pre_banks = active_cones.len().min(1024);
                 banks = (0..active_cones.len()).map(|_| None).collect();
                 if pre_banks >= 128 {
                     let bank_slots: Vec<Mutex<Option<VecBank>>> = (0..pre_banks).map(|_| Mutex::new(None)).collect();
@@ -2995,10 +4052,18 @@ impl PortfolioRunner {
                 }
 
                 // Stage 1: Multi-core CPU parallel E-Graph equality saturation + Pareto K=6 extraction + CDCL SAT proving!
-                // Strictly capped at <= 25% of remaining/total budget (processing top `loop_depth³`-sorted cones first)
-                // so giant modules (50k-100k+ cones) launch Metal GPU STOKE-PT & GPU Obs-Equiv within seconds!
+                // Wave 103/106: Sweeps up to `24,576` deduplicated cross-function hot cones on deep `-O4` budgets (`>= 35s`),
+                // `16,384` on fast `-O3`/`30s` budgets (`12,288..16,384` on Tier 1+), with lazy on-demand `VecBank` generation!
                 let remaining_tiers = tiers.len().saturating_sub(tier_idx).max(1);
-                let s1_count = pre_banks;
+                let nuclear_budget = matches!(self.cfg.budget, BudgetSpec::Infinite)
+                    || matches!(self.cfg.budget, BudgetSpec::Duration(d) if d >= Duration::from_secs(35));
+                let s1_cap = match (nuclear_budget, tier_idx == 0) {
+                    (true, true) => 24_576,
+                    (true, false) => 16_384,
+                    (false, true) => 16_384,
+                    (false, false) => 12_288,
+                };
+                let s1_count = active_cones.len().min(s1_cap);
                 if s1_count > 0
                     && !check_stop(&mut stats)
                     && let Some(s1_deadline) = self.stage1_deadline(start, stage1_spent, remaining_tiers)
@@ -3007,6 +4072,7 @@ impl PortfolioRunner {
                     struct Stage1Outcome {
                         proven: Vec<(SuperProg, AppleCost)>,
                         cex: Vec<([Val128; MAX_SUPER_INPUTS], Val128)>,
+                        lazy_bank: Option<VecBank>,
                     }
                     let learned_snapshot = engines.learned_lemmas.clone();
                     let seeds: Vec<(SuperProg, AppleCost)> = active_cones[..s1_count]
@@ -3023,6 +4089,9 @@ impl PortfolioRunner {
                     let s1_slots: Vec<Mutex<Option<Stage1Outcome>>> =
                         (0..s1_count).map(|_| Mutex::new(None)).collect();
 
+                    // Wave 104: chunk size 2 + tiered SAT conflict budget (`ci < 512` gets full `sat_budget`,
+                    // `512..2048` gets `<= 12k`, tail `>= 2048` gets `<= 4k`) so slow nonlinear tail proofs NEVER
+                    // cause out-of-time stalls on hot-loop cones (`intern_predicate`, `intern_ty`, `Sharded`)!
                     pool.for_each_claimed(s1_count, 2, |ci| {
                         let now = Instant::now();
                         if is_stopped() || now >= s1_deadline {
@@ -3033,14 +4102,17 @@ impl PortfolioRunner {
                             return;
                         }
                         let _until = Until::new(s1_deadline);
-                        let eg_budget = self.slice_budget(start, s1_rem.min(Duration::from_millis(12)));
+                        let eg_budget = self.slice_budget(start, s1_rem.min(Duration::from_millis(10)));
                         let ms = (eg_budget.as_millis() as u64).max(1);
-                        let eg_cfg = if ms <= 6 { SaturationCfg::fast() } else { SaturationCfg::deep(ms) };
-                        // Top 288 loop-depth³-ranked cones receive full K=6 Pareto extraction for Oracle racing;
-                        // remaining cones use fast single-best E-Graph (1 SAT proof vs 6) so Stage 1 saturates
-                        // all 4,096 cones quickly and launches Metal GPU STOKE within ~1s!
-                        let hot_pareto = enable_oracle && ci < 288;
-                        let cands: Vec<(SuperProg, AppleCost)> = if hot_pareto {
+                        // Top 1,024 cones get deep saturation (with K=6 Pareto for top 256); tail `#1024..#8192`
+                        // uses ultra-fast saturation (`~0.5ms/cone`) so Stage 1 sweeps 4x-8x more unique hot cones!
+                        let eg_cfg = if ci >= 1024 || ms <= 6 {
+                            SaturationCfg::fast()
+                        } else {
+                            SaturationCfg::deep(ms)
+                        };
+                        let hot_pareto = enable_oracle && ci < 256;
+                        let mut cands: Vec<(SuperProg, AppleCost)> = if hot_pareto {
                             let (vars, _st) =
                                 egraph::optimize_prog_pareto(&seeds[ci].0, cost_model, &eg_cfg, &learned_snapshot, 6);
                             vars
@@ -3058,20 +4130,46 @@ impl PortfolioRunner {
                                 }
                             }
                         };
+                        // Pillar 6 (`I-16`): run joint RVSDG `ExoticEGraph` port-latency co-extractor across ALL
+                        // Stage-1 hot cones (`try_exotic_coextract` runs ~15ns `fast_prefilter_super_prog` bailout)!
+                        if Instant::now() < s1_deadline
+                            && let Some((ex_sp, ex_cc)) = try_exotic_coextract(&seeds[ci].0, cost_model, sat_budget)
+                            && !cands.iter().any(|(p, _)| *p == ex_sp)
+                        {
+                            cands.push((ex_sp, ex_cc));
+                        }
                         if cands.is_empty() {
                             return;
                         }
-                        let Some(bank) = banks[ci].as_ref() else { return };
+                        let mut lazy_bank: Option<VecBank> = None;
+                        let bank_ref: &VecBank = if let Some(b) = banks[ci].as_ref() {
+                            b
+                        } else {
+                            let b = VecBank::generate_for(
+                                &active_cones[ci].orig,
+                                64,
+                                base_seed ^ (ci as u64).wrapping_mul(0x9E37_79B9),
+                            );
+                            lazy_bank = Some(b);
+                            lazy_bank.as_ref().unwrap()
+                        };
                         let mut proven = Vec::new();
                         let mut cexs = Vec::new();
                         for (cand, cand_cost) in cands {
                             if is_stopped() || Instant::now() >= s1_deadline {
                                 break;
                             }
-                            if !cand.is_valid() || !matches_bank(&cand, bank) {
+                            if !cand.is_valid() || !matches_bank(&cand, bank_ref) {
                                 continue;
                             }
-                            match prove_super_equiv_tiered(&active_cones[ci].orig, &cand, sat_budget) {
+                            let tiered_sat_budget = if ci < 512 {
+                                sat_budget
+                            } else if ci < 2048 {
+                                sat_budget.min(12_000)
+                            } else {
+                                sat_budget.min(4_000)
+                            };
+                            match prove_super_equiv_tiered(&active_cones[ci].orig, &cand, tiered_sat_budget) {
                                 SuperProveResult::Proven => {
                                     proven.push((cand.dce(), cand_cost));
                                 }
@@ -3086,7 +4184,7 @@ impl PortfolioRunner {
                             }
                         }
                         if !proven.is_empty() || !cexs.is_empty() {
-                            *s1_slots[ci].lock().unwrap() = Some(Stage1Outcome { proven, cex: cexs });
+                            *s1_slots[ci].lock().unwrap() = Some(Stage1Outcome { proven, cex: cexs, lazy_bank });
                         }
                     });
                     stage1_spent = stage1_spent.saturating_add(s1_start.elapsed());
@@ -3094,6 +4192,9 @@ impl PortfolioRunner {
                     // Deterministic ascending merge of Stage 1 results.
                     for (ci, slot) in s1_slots.into_iter().enumerate() {
                         let Some(out) = slot.into_inner().unwrap() else { continue };
+                        if banks[ci].is_none() && let Some(lb) = out.lazy_bank {
+                            banks[ci] = Some(lb);
+                        }
                         let cone = &active_cones[ci];
                         for (cex, exp) in out.cex {
                             stats.sat_counterexamples += 1;
@@ -3117,6 +4218,132 @@ impl PortfolioRunner {
                                     get_or_init_bank(&mut banks, ci, cone, base_seed),
                                 );
                                 stats.egraph_rewrites += 1;
+                            }
+                        }
+                    }
+                    // Stage 1c (Pillar 6 `I-16`, Wave 116+118): 2-tier multi-output shared-DAG co-extraction via
+                    // `try_exotic_dag_coextract_pair` (`exotic_isa::try_superopt_exotic_dag`) over BOTH:
+                    //   - Tier 1 (same-block): `(func_id, block_id, ty, sorted_live_ins)` (up to 48 pairs)
+                    //   - Tier 2 (cross-block same-fn): `(func_id, ty, sorted_live_ins)` (fills up to 64 pairs,
+                    //     catching inlined cross-block `cmp::minmax`, `(lo, hi)` `widening_mul`, & `(quot, rem)`!)
+                    if !check_stop(&mut stats) && Instant::now() < s1_deadline {
+                        let dag_dl = s1_deadline.min(Instant::now() + Duration::from_millis(60));
+                        let mut by_blk_in: FxMap<(u32, u32, SuperType, Vec<SsaVal>), (usize, usize)> = FxMap::default();
+                        let mut by_fn_in: FxMap<(u32, SuperType, Vec<SsaVal>), (usize, usize)> = FxMap::default();
+                        let mut seen_pairs: FxSet<(usize, usize)> = FxSet::default();
+                        let mut dag_pairs: Vec<(usize, usize, usize, usize)> = Vec::new();
+                        let mut cross_blk_pairs: Vec<(usize, usize, usize, usize)> = Vec::new();
+                        'dag_scan: for ci in 0..s1_count.min(2048) {
+                            let cone = &active_cones[ci];
+                            if cone.orig.insts.is_empty() || cone.orig.insts.len() > 14 {
+                                continue;
+                            }
+                            for (si, site) in cone.sites.iter().take(4).enumerate() {
+                                if site.live_ins.is_empty()
+                                    || site.live_ins.len() > 4
+                                    || site.live_ins.len() != cone.orig.n_inputs as usize
+                                {
+                                    continue;
+                                }
+                                let mut sorted_ins = site.live_ins.clone();
+                                sorted_ins.sort_unstable();
+                                let k_blk = (site.func_id, site.block_id, cone.orig.ty, sorted_ins.clone());
+                                if let Some(&(prev_ci, prev_si)) = by_blk_in.get(&k_blk) {
+                                    if prev_ci != ci {
+                                        let pkey = (prev_ci.min(ci), prev_ci.max(ci));
+                                        if seen_pairs.insert(pkey) {
+                                            dag_pairs.push((prev_ci, prev_si, ci, si));
+                                            if dag_pairs.len() >= 48 {
+                                                break 'dag_scan;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    by_blk_in.insert(k_blk, (ci, si));
+                                }
+                                let k_fn = (site.func_id, cone.orig.ty, sorted_ins);
+                                if let Some(&(prev_ci, prev_si)) = by_fn_in.get(&k_fn) {
+                                    if prev_ci != ci && cross_blk_pairs.len() < 32 {
+                                        let pkey = (prev_ci.min(ci), prev_ci.max(ci));
+                                        if !seen_pairs.contains(&pkey) {
+                                            cross_blk_pairs.push((prev_ci, prev_si, ci, si));
+                                        }
+                                    }
+                                } else {
+                                    by_fn_in.insert(k_fn, (ci, si));
+                                }
+                            }
+                        }
+                        for p in cross_blk_pairs {
+                            if dag_pairs.len() >= 64 {
+                                break;
+                            }
+                            let pkey = (p.0.min(p.2), p.0.max(p.2));
+                            if seen_pairs.insert(pkey) {
+                                dag_pairs.push(p);
+                            }
+                        }
+                        for (ca, sa_idx, cb, sb_idx) in dag_pairs {
+                            if check_stop(&mut stats) || Instant::now() >= dag_dl {
+                                break;
+                            }
+                            let sa_ins = &active_cones[ca].sites[sa_idx].live_ins;
+                            let sb_ins = &active_cones[cb].sites[sb_idx].live_ins;
+                            let Some((b_to_a, a_to_b, is_identity)) = compute_input_permutation(sa_ins, sb_ins) else {
+                                continue;
+                            };
+                            let pa = best_by_key
+                                .get(&active_cones[ca].key)
+                                .map(|(p, _, _)| p.clone())
+                                .unwrap_or_else(|| active_cones[ca].orig.clone());
+                            let pb_raw = best_by_key
+                                .get(&active_cones[cb].key)
+                                .map(|(p, _, _)| p.clone())
+                                .unwrap_or_else(|| active_cones[cb].orig.clone());
+                            let Some(pb_aligned) = (if is_identity {
+                                Some(pb_raw)
+                            } else {
+                                remap_prog_inputs(&pb_raw, &b_to_a)
+                            }) else {
+                                continue;
+                            };
+                            if let Some((opt_a, opt_b_aligned)) =
+                                try_exotic_dag_coextract_pair(&pa, &pb_aligned, cost_model, sat_budget)
+                            {
+                                let opt_b = if is_identity {
+                                    Some(opt_b_aligned)
+                                } else {
+                                    remap_prog_inputs(&opt_b_aligned, &a_to_b)
+                                };
+                                let cands: [(usize, Option<SuperProg>); 2] = [(ca, Some(opt_a)), (cb, opt_b)];
+                                for (ci, cand_opt) in cands {
+                                    let Some(cand) = cand_opt else { continue };
+                                    let cone = &active_cones[ci];
+                                    let cur_cost = best_by_key.get(&cone.key).map(|(_, c, _)| *c).unwrap_or(cone.orig_cost);
+                                    let cand_cost = cost_model.cost(&cand);
+                                    if cand.is_valid() && cand_cost.is_strictly_better_than(cur_cost) {
+                                        let bank = get_or_init_bank(&mut banks, ci, cone, base_seed);
+                                        if matches_bank(&cand, bank)
+                                            && prove_super_equiv_tiered(&cone.orig, &cand, sat_budget.min(4_000))
+                                                == SuperProveResult::Proven
+                                        {
+                                            stats.sat_proven += 1;
+                                            if self.record_proven_deterministic(
+                                                cone,
+                                                cand,
+                                                cand_cost,
+                                                "egraph",
+                                                engines,
+                                                &mut best_by_key,
+                                                &mut proven_pool_by_key,
+                                                &mut stats,
+                                            ) {
+                                                retain_improved_cone(&mut improved_cones_by_key, cone, bank);
+                                                stats.egraph_rewrites += 1;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -3282,13 +4509,17 @@ impl PortfolioRunner {
                 break;
             }
 
-            // Stage 2 & Stage 3: Loop-Depth³ Multi-core CPU wave fanout over genuine multi-op (`>= 2` ops) hot
-            // cones feeding the 6-slot ring-pipelined Metal GPU with uninterrupted `100–135ms` STOKE bursts!
-            // Filtering out already-optimal `<= 1`-op E-Graph wins and prioritizing unsolved cones prevents 35-45%
-            // of GPU STOKE dispatches from hammering already-solved 1-op cones (`stoke` lemmas 2×-3× higher!).
-            let mut bandit_cones: Vec<usize> = Vec::with_capacity(active_cones.len().min(2048));
+            // Wave 113: Batch 2× more hot cones per Metal GPU wave (`max_bandit = 1280..2048`, `max_cones_per_wave`
+            // doubled to `(pool_threads * 2).clamp(8, 32)` with tighter per-cone GPU slices so each wave still lands
+            // in ~135ms with 100% Rule-0 H6 5-core chunking safety while doubling unique hot-cone coverage!).
+            let rem_now = self.cfg.budget.remaining(start);
+            let nuclear_gpu = rem_now.is_none_or(|r| r >= Duration::from_secs(20));
+            let deep_gpu = rem_now.is_none_or(|r| r >= Duration::from_secs(10));
+            let long_slice = rem_now.is_none_or(|r| r >= Duration::from_secs(2));
+            let max_bandit = if nuclear_gpu { 2048 } else { 1280 };
+            let mut bandit_cones: Vec<usize> = Vec::with_capacity(active_cones.len().min(max_bandit));
             for (ci, c) in active_cones.iter().enumerate() {
-                if bandit_cones.len() >= 2048 {
+                if bandit_cones.len() >= max_bandit {
                     break;
                 }
                 let cur_len = best_by_key.get(&c.key).map_or(c.orig.insts.len(), |(p, _, _)| p.insts.len());
@@ -3297,7 +4528,7 @@ impl PortfolioRunner {
                 }
             }
             if bandit_cones.is_empty() {
-                bandit_cones.extend(0..active_cones.len().min(2048));
+                bandit_cones.extend(0..active_cones.len().min(max_bandit));
             }
             let hot_cap = bandit_cones.len();
             let weights: Vec<u64> = bandit_cones
@@ -3305,6 +4536,9 @@ impl PortfolioRunner {
                 .map(|&ci| {
                     let c = &active_cones[ci];
                     match best_by_key.get(&c.key) {
+                        // Wave 119: Boost untouched rich multi-op cones (`>= 3` ops) by 1.5× so Metal GPU STOKE
+                        // attacks high-leverage multi-op cones ahead of trivial 2-op cones!
+                        None if c.orig.insts.len() >= 3 => (c.total_weight.saturating_mul(3) / 2).max(1),
                         None => c.total_weight,
                         Some((p, _, _)) if p.insts.len() <= 2 => (c.total_weight / 4).max(1),
                         Some(_) => (c.total_weight / 2).max(1),
@@ -3313,18 +4547,16 @@ impl PortfolioRunner {
                 .collect();
             let depths: Vec<u8> = bandit_cones.iter().map(|&ci| active_cones[ci].max_loop_depth).collect();
             let mut bandit = ConeBandit::new_with_depths(&weights, &depths);
-            let rem_now = self.cfg.budget.remaining(start);
-            let deep_gpu = rem_now.is_none_or(|r| r >= Duration::from_secs(10));
-            let long_slice = rem_now.is_none_or(|r| r >= Duration::from_secs(2));
             let steps_this_cycle = if tier_idx == 0 {
-                // Visit top unsolved Tier-0 (4-op) cones broadly while still graduating into 8..16-op tiers!
-                hot_cap.clamp(1, if deep_gpu { 160 } else { 64 })
+                // Wave 117/119: Maximize `-O3`/`-O4` unique hot-cone coverage through Metal GPU STOKE
+                // (`320` Tier-0 / `256` Tier-1+ on `-O3`, `512` / `640` on nuclear `-O4`, strictly under Rule-0 `H6`!)
+                hot_cap.clamp(1, if nuclear_gpu { 512 } else if deep_gpu { 384 } else { 320 })
             } else {
-                hot_cap.clamp(1, if deep_gpu { 224 } else if long_slice { 96 } else { 48 })
+                hot_cap.clamp(1, if nuclear_gpu { 640 } else if deep_gpu { 512 } else if long_slice { 320 } else { 256 })
             };
             let max_cones_per_wave = if engines.gpu.is_some() {
-                // 1 cone/worker keeps wave duration ~135ms with tight deadline control & fast UCB1 updates.
-                pool_threads.clamp(4, 16).min(hot_cap)
+                // 2 cones/worker overlaps 2× hot cones per Metal GPU wave while preserving ~135ms wave cadence!
+                (pool_threads * 2).clamp(8, 32).min(hot_cap)
             } else {
                 (pool_threads * 2).clamp(4, 32).min(hot_cap)
             };
@@ -3415,7 +4647,6 @@ impl PortfolioRunner {
                 let gpu_shared = engines.gpu.clone();
                 let has_gpu = gpu_shared.is_some();
                 let max_ops = engines.max_ops;
-                let prefer_size = engines.prefer_size;
                 let sat_budget = self.cfg.sat_conflict_budget;
                 let run_obs_this_cycle = cycle == tier_idx || cycle % 3 == 0;
 
@@ -3520,7 +4751,7 @@ impl PortfolioRunner {
                                 budget_ms: (b.as_millis() as u64).max(1),
                                 max_ops: max_ops.min(12),
                                 max_depth: 4,
-                                cost_model: AppleCostModel::new(prefer_size),
+                                cost_model,
                                 sat_conflict_budget: sat_budget,
                                 ..ObsEquivCfg::default()
                             };
@@ -3534,12 +4765,14 @@ impl PortfolioRunner {
                             }
                         }
 
-                        // Stage 3a: Algebraic / CEGIS Magic-Constant Synth (primary worker per cone).
-                        if snap.replica_id == 0 && has_burst_budget() {
+                        // Stage 3a: Algebraic / CEGIS Magic-Constant Synth (primary worker per cone; Wave 119:
+                        // `synthesize_algebraic` is deterministic on `cone.orig`, so run once per tier rather than
+                        // repeating identically on later cycles, freeing CPU/SAT cycles for Metal GPU STOKE!).
+                        if snap.replica_id == 0 && cycle == tier_idx && has_burst_budget() {
                             let rep = synthesize_algebraic(
                                 &cone.orig,
                                 bank,
-                                AppleCostModel::new(prefer_size),
+                                cost_model,
                                 sat_budget,
                             );
                             if let Some((cand, _)) = rep.best {
@@ -3557,7 +4790,7 @@ impl PortfolioRunner {
                                 budget_ms: (b.as_millis() as u64).max(1),
                                 max_ops: max_ops.min(16),
                                 seed: iter_seed,
-                                cost_model: AppleCostModel::new(prefer_size),
+                                cost_model,
                                 sat_conflict_budget: sat_budget,
                                 ..MctsCfg::default()
                             };
@@ -3581,30 +4814,34 @@ impl PortfolioRunner {
                         // Stage 3c: 6-Slot Ring-Pipelined On-GPU Parallel Tempering STOKE MCMC (1.048M cands/dispatch!).
                         if best_prog.insts.len() >= 2 && has_burst_budget() {
                             let stoke_cap = if has_gpu {
-                                if deep_gpu && (cone.max_loop_depth >= 1 || snap.cone_idx < 128) {
-                                    Duration::from_millis(135)
+                                // Wave 113: Tighter per-cone slices paired with 2× `max_cones_per_wave` keep
+                                // wave cadence at ~135ms while sweeping 2× more distinct hot cones per wave!
+                                if deep_gpu && (cone.max_loop_depth >= 1 || snap.cone_idx < 256) {
+                                    Duration::from_millis(70)
                                 } else if deep_gpu {
-                                    Duration::from_millis(110)
+                                    Duration::from_millis(55)
                                 } else if long_slice {
-                                    Duration::from_millis(90)
-                                } else {
                                     Duration::from_millis(45)
+                                } else {
+                                    // Wave 119: 18ms crisp `-O3` burst slices keep wall-clock identical while
+                                    // sweeping +25% more unique hot cones through Metal GPU STOKE (Rule-0 H6 safe)!
+                                    Duration::from_millis(18)
                                 }
-                            } else if deep_gpu && (cone.max_loop_depth >= 1 || snap.cone_idx < 128) {
-                                Duration::from_millis(115)
-                            } else if deep_gpu {
-                                Duration::from_millis(85)
-                            } else if long_slice {
+                            } else if deep_gpu && (cone.max_loop_depth >= 1 || snap.cone_idx < 256) {
                                 Duration::from_millis(75)
+                            } else if deep_gpu {
+                                Duration::from_millis(60)
+                            } else if long_slice {
+                                Duration::from_millis(50)
                             } else {
-                                Duration::from_millis(45)
+                                Duration::from_millis(35)
                             };
                             let b = self.slice_budget(start, stoke_cap);
                             let cfg = StokePtCfg {
                                 budget_ms: (b.as_millis() as u64).max(1),
                                 max_ops,
                                 seed: iter_seed ^ 0x94D0_49BB_1331_11EB,
-                                cost_model: AppleCostModel::new(prefer_size),
+                                cost_model,
                                 sat_conflict_budget: sat_budget,
                                 ..StokePtCfg::default()
                             };
@@ -3910,10 +5147,10 @@ impl PortfolioRunner {
                     return None;
                 }
                 let total_s1_cap = if self.cfg.use_gpu && total >= Duration::from_secs(4) {
-                    // When GPU STOKE is enabled on multi-second budgets, cap CPU Stage 1 E-Graph at `<= 18%`
-                    // (dividing by `<= 3` active tiers so Tier 0 & Tier 1 saturate `100,000+` sites cleanly
-                    // even under load while dedicating 82% of the entire budget to GPU STOKE + Oracle!).
-                    Duration::from_millis(((total.as_millis() as u64) * 18 / 100).max(1))
+                    // Wave 103: Allocate `<= 28%` of budget to 16-core Stage-1 E-Graph across the deduplicated
+                    // cross-function hot cones (`16,384` cones across `<= 16,384` views), leaving `72%` for
+                    // Metal GPU STOKE-PT + Hardware Oracle on the Top-640 highest-aggregate-heat unsolved cones!
+                    Duration::from_millis(((total.as_millis() as u64) * 28 / 100).max(1))
                 } else {
                     total / 4
                 };
@@ -4064,6 +5301,7 @@ mod tests {
         SsaFnView {
             func_id: 7,
             is_cold: false,
+            call_heat: 0,
             val_tys: vec![
                 SsaTy::I64,  // 0: x
                 SsaTy::I64,  // 1: y
@@ -4115,21 +5353,28 @@ mod tests {
         let f = make_sample_fn();
         let cones = extract_hot_cones(&[f], 12, AppleCostModel::SPEED);
         assert_eq!(cones.len(), 2);
-        // Loop depth 2 (`weight = 1 << 6 = 64`) comes strictly before loop depth 1 (`weight = 1 << 3 = 8`).
+        // Wave 104: Loop depth 2 (`16^2 = 256`, `win_mult = 2` for `ShlImm`) comes strictly before loop depth 1 (`16^1 = 16`, `win_mult = 3` for `V128`).
         assert_eq!(cones[0].max_loop_depth, 2);
-        assert_eq!(cones[0].total_weight, loop_weight(2));
+        assert_eq!(cones[0].total_weight, 256 * structural_win_potential(&cones[0].orig));
         assert_eq!(cones[0].orig.ty, SuperType::I64);
         assert_eq!(cones[1].max_loop_depth, 1);
+        // Wave 110: `VecBsl` root gets `crit_mult = 2` (`16 * 2 * win_mult(3) = 96`).
+        assert_eq!(cones[1].total_weight, 16 * 2 * structural_win_potential(&cones[1].orig));
         assert_eq!(cones[1].orig.ty, SuperType::V128);
 
         // Verify roundtrip lowering of ARM64-fused `SuperProg` (using `Bic`, `AddLsl`, `Ctz`, `Ubfx`, `Bfi`, `VecBic`, `VecEor3`).
+        // Respect canonicalized input slot permutation of `(SsaVal(0)=x, SsaVal(1)=y, SsaVal(2)=z)`.
+        let slot_of = |v: SsaVal| -> u8 {
+            cones[0].sites[0].live_ins.iter().position(|&li| li == v).unwrap() as u8
+        };
+        let (rx, ry, rz) = (slot_of(SsaVal(0)), slot_of(SsaVal(1)), slot_of(SsaVal(2)));
         let scalar_fused = SuperProg::new(
             SuperType::I64,
             3,
             vec![
-                SuperInst::binary(SuperOp::Bic, 0, 1),          // r3 = x & !y
-                SuperInst::binary(SuperOp::Xor, 0, 3),          // r4 = x ^ (x & !y) == x & y
-                SuperInst::shifted(SuperOp::AddLsl, 4, 2, 2),   // r5 = r4 + (z << 2)
+                SuperInst::binary(SuperOp::Bic, rx, ry),          // r3 = x & !y
+                SuperInst::binary(SuperOp::Xor, rx, 3),           // r4 = x ^ (x & !y) == x & y
+                SuperInst::shifted(SuperOp::AddLsl, 4, rz, 2),    // r5 = r4 + (z << 2)
             ],
             5,
         );
@@ -4176,12 +5421,20 @@ mod tests {
         impl PortfolioEngines for MockEngines {
             fn run_egraph(&mut self, prog: &SuperProg, _cm: AppleCostModel, _b: Duration) -> Option<SuperProg> {
                 if prog.ty == SuperType::I64 && prog.n_inputs == 3 {
+                    // Find which canonical input feeds `ShlImm(_, 2)` (`z`); the other two are `(x, y)`.
+                    let rz = prog
+                        .insts
+                        .iter()
+                        .find(|i| i.op == SuperOp::ShlImm && i.imm == 2)
+                        .map(|i| i.a)
+                        .unwrap_or(2);
+                    let others: Vec<u8> = (0..3u8).filter(|&r| r != rz).collect();
                     Some(SuperProg::new(
                         SuperType::I64,
                         3,
                         vec![
-                            SuperInst::binary(SuperOp::And, 0, 1),
-                            SuperInst::shifted(SuperOp::AddLsl, 3, 2, 2),
+                            SuperInst::binary(SuperOp::And, others[0], others[1]),
+                            SuperInst::shifted(SuperOp::AddLsl, 3, rz, 2),
                         ],
                         4,
                     ))
@@ -4307,6 +5560,7 @@ mod tests {
         let unsafe_fn = SsaFnView {
             func_id: 1,
             is_cold: false,
+            call_heat: 0,
             val_tys: vec![SsaTy::I64; 5],
             blocks: vec![SsaBlockView {
                 block_id: 0,
@@ -4325,6 +5579,7 @@ mod tests {
         let mixed_width_select = SsaFnView {
             func_id: 2,
             is_cold: false,
+            call_heat: 0,
             val_tys: vec![
                 SsaTy::I8,  // 0: bool live-in from `overflowing_mul` (upper 56 bits undefined!)
                 SsaTy::I64, // 1: const 0
@@ -4434,6 +5689,7 @@ mod tests {
             fns.push(SsaFnView {
                 func_id: fid,
                 is_cold: false,
+                call_heat: 0,
                 val_tys: vec![SsaTy::I64; 4],
                 blocks: vec![SsaBlockView {
                     block_id: 0,
@@ -4450,6 +5706,7 @@ mod tests {
         fns.push(SsaFnView {
             func_id: 999,
             is_cold: false,
+            call_heat: 0,
             val_tys: vec![SsaTy::I64; 4],
             blocks: vec![SsaBlockView {
                 block_id: 0,
@@ -4537,6 +5794,7 @@ mod tests {
         let f = SsaFnView {
             func_id: 42,
             is_cold: false,
+            call_heat: 0,
             val_tys: vec![SsaTy::I64; 3],
             blocks: vec![SsaBlockView {
                 block_id: 0,
@@ -4615,6 +5873,7 @@ mod tests {
         let f = SsaFnView {
             func_id: 92,
             is_cold: false,
+            call_heat: 0,
             val_tys: vec![SsaTy::I64; 7],
             blocks: vec![SsaBlockView {
                 block_id: 0,
@@ -4685,5 +5944,905 @@ mod tests {
             "widening from Tier 4 to un-improved Tier 8 MUST retain the proven Tier-4 patch! stats={stats:?}"
         );
         assert_eq!(stats.cones_improved, 1);
+    }
+
+    #[test]
+    fn wave98_hot_call_and_structural_win_potential_rank_select_above_plain_alu() {
+        // Two depth-1 functions: fid=1 has plain ALU `(x + y) ^ z` with `call_heat = 0`;
+        // fid=2 has branchless `Select(ICmpULt(x, y), x, y)` with `call_heat = 32`!
+        let plain_fn = SsaFnView {
+            func_id: 1,
+            is_cold: false,
+            call_heat: 0,
+            val_tys: vec![SsaTy::I64; 5],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: 1,
+                insts: vec![
+                    SsaNode::IntBin { dst: SsaVal(3), ty: SsaTy::I64, op: SsaBinOp::Add, lhs: SsaVal(0), rhs: SsaVal(1) },
+                    SsaNode::IntBin { dst: SsaVal(4), ty: SsaTy::I64, op: SsaBinOp::Xor, lhs: SsaVal(3), rhs: SsaVal(2) },
+                ],
+                term_uses: vec![SsaVal(4)],
+            }],
+        };
+        let hot_select_fn = SsaFnView {
+            func_id: 2,
+            is_cold: false,
+            call_heat: 32,
+            val_tys: vec![SsaTy::I64, SsaTy::I64, SsaTy::I8, SsaTy::I64],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: 1,
+                insts: vec![
+                    SsaNode::ICmp { dst: SsaVal(2), ty: SsaTy::I64, op: SsaICmpOp::ULt, lhs: SsaVal(0), rhs: SsaVal(1) },
+                    SsaNode::Select { dst: SsaVal(3), ty: SsaTy::I64, cond: SsaVal(2), tval: SsaVal(0), fval: SsaVal(1) },
+                ],
+                term_uses: vec![SsaVal(3)],
+            }],
+        };
+        let cones = extract_hot_cones(&[plain_fn, hot_select_fn], 8, AppleCostModel::SPEED);
+        assert_eq!(cones.len(), 2);
+        assert_eq!(cones[0].sites[0].func_id, 2, "hot-called Select+ICmp cone must rank #1 over plain ALU");
+        assert!(cones[0].total_weight > cones[1].total_weight * 10);
+    }
+
+    #[test]
+    fn wave98_icmp_csel_lowering_eliminates_zext_for_2insn_fusion() {
+        // `CSel(ICmpULt(x, y), a, b)` MUST lower to `[ICmp, Select]` (2 nodes, zero redundant `ZExt(I8 -> I64)`!)
+        let prog = SuperProg::new(
+            SuperType::I64,
+            4,
+            vec![
+                SuperInst::binary(SuperOp::ICmpULt, 0, 1),
+                SuperInst::ternary(SuperOp::CSel, 4, 2, 3),
+            ],
+            5,
+        );
+        let live_ins = vec![SsaVal(0), SsaVal(1), SsaVal(2), SsaVal(3)];
+        let mut nv = 10u32;
+        let (nodes, out_v) = lower_prog_to_ssa_nodes(&prog, &live_ins, &mut nv).expect("must lower");
+        assert_eq!(nodes.len(), 2, "ICmp + CSel must lower without redundant ZExt: {nodes:?}");
+        assert!(matches!(nodes[0], SsaNode::ICmp { .. }));
+        assert!(matches!(nodes[1], SsaNode::Select { .. }));
+        let bank = VecBank::generate_for(&prog, 64, 98_001);
+        assert!(verify_lowered_ssa_nodes(&nodes, &live_ins, out_v, &bank));
+    }
+
+    #[test]
+    fn wave103_structural_cone_canonicalization_merges_isomorphic_cross_fn_dags() {
+        // Two functions computing the exact same DAG `((x & 0x80) == 0) && ((y & 0x40) == 0)` with:
+        // - reversed SSA instruction ordering,
+        // - swapped commutative `And` operands, and
+        // - swapped ValueId input slots (`x` vs `y` in different registers!).
+        // Structural DAG canonicalization MUST merge both into ONE `HotCone`, sum their cross-function
+        // aggregate heat, and produce bit-exact permuted `live_ins` for both sites!
+        let fn_a = SsaFnView {
+            func_id: 10,
+            is_cold: false,
+            call_heat: 16,
+            val_tys: vec![SsaTy::I64; 8],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: 1,
+                insts: vec![
+                    SsaNode::IntBinImm { dst: SsaVal(2), ty: SsaTy::I64, op: SsaBinOp::And, lhs: SsaVal(0), imm: 0x80 },
+                    SsaNode::IntBinImm { dst: SsaVal(3), ty: SsaTy::I64, op: SsaBinOp::And, lhs: SsaVal(1), imm: 0x40 },
+                    SsaNode::IntBin { dst: SsaVal(4), ty: SsaTy::I64, op: SsaBinOp::Or, lhs: SsaVal(2), rhs: SsaVal(3) },
+                ],
+                term_uses: vec![SsaVal(4)],
+            }],
+        };
+        let fn_b = SsaFnView {
+            func_id: 20,
+            is_cold: false,
+            call_heat: 32,
+            val_tys: vec![SsaTy::I64; 10],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: 1,
+                insts: vec![
+                    SsaNode::IntBinImm { dst: SsaVal(6), ty: SsaTy::I64, op: SsaBinOp::And, lhs: SsaVal(4), imm: 0x40 },
+                    SsaNode::IntBinImm { dst: SsaVal(7), ty: SsaTy::I64, op: SsaBinOp::And, lhs: SsaVal(5), imm: 0x80 },
+                    SsaNode::IntBin { dst: SsaVal(8), ty: SsaTy::I64, op: SsaBinOp::Or, lhs: SsaVal(7), rhs: SsaVal(6) },
+                ],
+                term_uses: vec![SsaVal(8)],
+            }],
+        };
+        let cones = extract_hot_cones(&[fn_a, fn_b], 8, AppleCostModel::SPEED);
+        assert_eq!(
+            cones.len(),
+            1,
+            "isomorphic cross-fn cones with swapped operands/order MUST merge into 1 HotCone: {cones:?}"
+        );
+        assert_eq!(cones[0].sites.len(), 2);
+        assert_eq!(cones[0].total_weight, cones[0].sites[0].weight + cones[0].sites[1].weight);
+
+        // Verify bit-exact semantic equivalence of `canonicalize_cone_dag` across swapped operands!
+        let p_orig = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::AndImm, 0, 0x80),
+                SuperInst::reg_imm(SuperOp::AndImm, 1, 0x40),
+                SuperInst::binary(SuperOp::Or, 2, 3),
+            ],
+            4,
+        );
+        let live_orig = vec![SsaVal(100), SsaVal(200)];
+        let (p_canon, live_canon) = canonicalize_cone_dag(&p_orig, &live_orig);
+        assert!(p_canon.is_valid());
+        assert_eq!(live_canon.len(), 2);
+        for &(x, y) in &[(0u64, 0u64), (0x80, 0), (0, 0x40), (0xFF, 0xFF), (0x1234_5678, 0x9ABC_DEF0)] {
+            let expected = eval_prog_cpu(&p_orig, &[Val128::from_u64(x), Val128::from_u64(y)]).lo;
+            let mapped: Vec<Val128> = live_canon
+                .iter()
+                .map(|&v| Val128::from_u64(if v == SsaVal(100) { x } else { y }))
+                .collect();
+            let got = eval_prog_cpu(&p_canon, &mapped).lo;
+            assert_eq!(got, expected, "canonicalized cone + permuted live_ins must be bit-exact!");
+        }
+    }
+
+    #[test]
+    fn wave104_hot_loop_priority_ranks_inner_loop_callee_above_cold_fanout() {
+        // 100 depth-0 uncalled boilerplate copies (`100 * 1 = 100`) MUST rank strictly BELOW a single
+        // depth-2 inner-loop hot callee (`call_heat = 64` -> `256 * 65 = 16,640+`)!
+        let mut views: Vec<SsaFnView> = (0..100u32)
+            .map(|fid| SsaFnView {
+                func_id: fid,
+                is_cold: false,
+                call_heat: 0,
+                val_tys: vec![SsaTy::I64; 5],
+                blocks: vec![SsaBlockView {
+                    block_id: 0,
+                    loop_depth: 0,
+                    insts: vec![
+                        SsaNode::IntBin { dst: SsaVal(2), ty: SsaTy::I64, op: SsaBinOp::Add, lhs: SsaVal(0), rhs: SsaVal(1) },
+                        SsaNode::IntBin { dst: SsaVal(3), ty: SsaTy::I64, op: SsaBinOp::Xor, lhs: SsaVal(2), rhs: SsaVal(1) },
+                    ],
+                    term_uses: vec![SsaVal(3)],
+                }],
+            })
+            .collect();
+        views.push(SsaFnView {
+            func_id: 999,
+            is_cold: false,
+            call_heat: 64,
+            val_tys: vec![SsaTy::I64; 5],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: 2,
+                insts: vec![
+                    SsaNode::IntBinImm { dst: SsaVal(2), ty: SsaTy::I64, op: SsaBinOp::And, lhs: SsaVal(0), imm: 0xFF },
+                    SsaNode::IntBinImm { dst: SsaVal(3), ty: SsaTy::I64, op: SsaBinOp::LShr, lhs: SsaVal(2), imm: 4 },
+                ],
+                term_uses: vec![SsaVal(3)],
+            }],
+        });
+        let cones = extract_hot_cones(&views, 8, AppleCostModel::SPEED);
+        assert_eq!(cones.len(), 2);
+        assert_eq!(cones[0].sites[0].func_id, 999, "hot inner-loop callee must rank #1 ahead of 100 depth-0 sites");
+        assert!(cones[0].total_weight > cones[1].total_weight * 50);
+    }
+
+    #[test]
+    fn wave108_live_exotic_isa_single_and_multiroot_dag_coextraction() {
+        // 1. Single-root `try_exotic_coextract` on ARM64: 3-input NEON XOR `(a ^ b) ^ c -> VecEor3(a, b, c)`!
+        let eor3_orig = SuperProg::new(
+            SuperType::V128,
+            3,
+            vec![
+                SuperInst::binary(SuperOp::VecXor, 0, 1),
+                SuperInst::binary(SuperOp::VecXor, 3, 2),
+            ],
+            4,
+        );
+        let (ex_opt, ex_cost) = try_exotic_coextract(&eor3_orig, AppleCostModel::SPEED, 4_000)
+            .expect("try_exotic_coextract must synthesize 1-op VecEor3 on Apple Silicon");
+        assert_eq!(ex_opt.insts.len(), 1, "expected 1-op VecEor3: {:?}", ex_opt.insts);
+        assert_eq!(ex_opt.insts[0].op, SuperOp::VecEor3);
+        assert!(ex_cost.is_strictly_better_than(AppleCostModel::SPEED.cost(&eor3_orig)));
+        assert_eq!(prove_super_equiv_tiered(&eor3_orig, &ex_opt, 4_000), SuperProveResult::Proven);
+
+        //    x86_64 Rosetta 2 MUST NOT emit ARM64-only `VecEor3`!
+        assert!(
+            try_exotic_coextract(&eor3_orig, AppleCostModel::X64_SPEED, 4_000).is_none(),
+            "Rosetta 2 x86_64 must never emit ARM64-only VecEor3"
+        );
+
+        // 2. Multi-root shared-DAG `try_exotic_dag_coextract_pair` (`exotic_isa::try_superopt_exotic_dag`):
+        //    Pair sharing inputs `(a, b, c)`: `out0 = (a ^ b) ^ c`, `out1 = (a ^ b) ^ c ^ a` (or `(a & !b)` + `(a << 8) | (b >> 56)`)!
+        let funnel_a = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::ShlImm, 0, 48),
+                SuperInst::reg_imm(SuperOp::LShrImm, 1, 16),
+                SuperInst::binary(SuperOp::Or, 2, 3),
+            ],
+            4,
+        );
+        let bic_b = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::unary(SuperOp::Not, 1),
+                SuperInst::binary(SuperOp::And, 0, 2),
+            ],
+            3,
+        );
+        let (opt_a, opt_b) = try_exotic_dag_coextract_pair(&funnel_a, &bic_b, AppleCostModel::SPEED, 4_000)
+            .expect("try_exotic_dag_coextract_pair must jointly optimize (funnel_shift, bit_clear) on ARM64");
+        assert_eq!(opt_a.insts.len(), 1, "funnel shift must collapse to 1-op Extr: {:?}", opt_a.insts);
+        assert_eq!(opt_a.insts[0].op, SuperOp::Extr);
+        assert_eq!(opt_b.insts.len(), 1, "bit-clear must collapse to 1-op Bic: {:?}", opt_b.insts);
+        assert_eq!(opt_b.insts[0].op, SuperOp::Bic);
+        assert_eq!(prove_super_equiv_tiered(&funnel_a, &opt_a, 4_000), SuperProveResult::Proven);
+        assert_eq!(prove_super_equiv_tiered(&bic_b, &opt_b, 4_000), SuperProveResult::Proven);
+    }
+
+    #[test]
+    fn wave109_exotic_ops_popcnt_bswap_veccnt_sats_roundtrip_lower_and_verify() {
+        for (label, prog) in [
+            ("popcnt_i64", SuperProg::new(SuperType::I64, 1, vec![SuperInst::unary(SuperOp::Popcnt, 0)], 1)),
+            ("rev64_i64", SuperProg::new(SuperType::I64, 1, vec![SuperInst::unary(SuperOp::Rev64, 0)], 1)),
+            ("rev32_i32", SuperProg::new(SuperType::I32, 1, vec![SuperInst::unary(SuperOp::Rev32, 0)], 1)),
+            ("rev16_i16", SuperProg::new(SuperType::I16, 1, vec![SuperInst::unary(SuperOp::Rev16, 0)], 1)),
+            ("sat_add_s_i64", SuperProg::new(SuperType::I64, 2, vec![SuperInst::binary(SuperOp::SatAddS, 0, 1)], 2)),
+            ("sat_sub_s_i64", SuperProg::new(SuperType::I64, 2, vec![SuperInst::binary(SuperOp::SatSubS, 0, 1)], 2)),
+            ("sat_add_s_i8", SuperProg::new(SuperType::I8, 2, vec![SuperInst::binary(SuperOp::SatAddS, 0, 1)], 2)),
+            ("sat_sub_s_i8", SuperProg::new(SuperType::I8, 2, vec![SuperInst::binary(SuperOp::SatSubS, 0, 1)], 2)),
+            ("vec_cnt_v128", SuperProg::new(SuperType::V128, 1, vec![SuperInst::unary(SuperOp::VecCnt, 0)], 1)),
+        ] {
+            let live_ins: Vec<SsaVal> = (0..prog.n_inputs as u32).map(SsaVal).collect();
+            let mut next_val = 100u32;
+            let (nodes, out_val) = lower_prog_to_ssa_nodes(&prog, &live_ins, &mut next_val)
+                .unwrap_or_else(|| panic!("wave109 must lower {label} to SsaNode"));
+            let bank = VecBank::generate_for(&prog, 64, 0x1090_0001);
+            assert!(
+                verify_lowered_ssa_nodes(&nodes, &live_ins, out_val, &bank),
+                "lowered {label} must match SuperProg bit-for-bit across all 64 adversarial vectors"
+            );
+        }
+    }
+
+    #[test]
+    fn wave110_grow_cone_stops_at_narrow_zext_sext_boundary_and_boosts_vecbsl() {
+        // Real `rustc` byte-lexer / u32-index pattern: `v1 = ZExt(I8 -> I64, param_u8); v2 = (v1 | y) - (v1 & y)`.
+        // Previously `grow_cone` pulled `ZExt(I8 -> I64)` into `selected`, saw `param_u8` had `I8 != I64`, and
+        // aborted the ENTIRE cone with `None`! Wave 110 stops cleanly at `v1` (`I64` live-in) and extracts the cone!
+        let f = SsaFnView {
+            func_id: 110,
+            is_cold: false,
+            call_heat: 8,
+            val_tys: vec![
+                SsaTy::I8,  // 0: narrow live-in u8 param
+                SsaTy::I64, // 1: y (I64)
+                SsaTy::I64, // 2: v1 = ZExt(I8->I64, v0)
+                SsaTy::I64, // 3: o = v1 | y
+                SsaTy::I64, // 4: a = v1 & y
+                SsaTy::I64, // 5: r = o - a  (== v1 ^ y!)
+            ],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: 1,
+                insts: vec![
+                    SsaNode::ZExt { dst: SsaVal(2), dst_ty: SsaTy::I64, src_ty: SsaTy::I8, src: SsaVal(0) },
+                    SsaNode::IntBin { dst: SsaVal(3), ty: SsaTy::I64, op: SsaBinOp::Or, lhs: SsaVal(2), rhs: SsaVal(1) },
+                    SsaNode::IntBin { dst: SsaVal(4), ty: SsaTy::I64, op: SsaBinOp::And, lhs: SsaVal(2), rhs: SsaVal(1) },
+                    SsaNode::IntBin { dst: SsaVal(5), ty: SsaTy::I64, op: SsaBinOp::Sub, lhs: SsaVal(3), rhs: SsaVal(4) },
+                ],
+                term_uses: vec![SsaVal(5)],
+            }],
+        };
+        let cones = extract_hot_cones(&[f], 8, AppleCostModel::SPEED);
+        assert_eq!(cones.len(), 1, "must extract I64 cone above narrow ZExt(I8->I64) boundary: {cones:?}");
+        assert_eq!(cones[0].orig.ty, SuperType::I64);
+        assert_eq!(cones[0].sites[0].live_ins, vec![SsaVal(2), SsaVal(1)]);
+        assert_eq!(cones[0].orig.insts.len(), 3);
+    }
+
+    #[test]
+    fn wave111_rev64_full_width_bswap_lowers_and_verifies_on_i16_i32_i64() {
+        // Wave 111: `isa.rs` defines `SuperOp::Rev64` as full-width byte swap on `I16|I32|I64` (matching
+        // `exotic_isa::ExoticProg::to_super_prog` so `@isa-alien`'s `u16`/`u32`/`u64` endian-swap wins all lower!).
+        for (ty, expected_ssa_ty) in [
+            (SuperType::I16, SsaTy::I16),
+            (SuperType::I32, SsaTy::I32),
+            (SuperType::I64, SsaTy::I64),
+        ] {
+            let p = SuperProg::new(ty, 1, vec![SuperInst::unary(SuperOp::Rev64, 0)], 1);
+            let mut next_val = 10u32;
+            let (nodes, out) = lower_prog_to_ssa_nodes(&p, &[SsaVal(0)], &mut next_val)
+                .unwrap_or_else(|| panic!("Rev64 must lower on {ty:?}"));
+            assert!(
+                nodes.iter().any(|n| matches!(n, SsaNode::IntUn { ty: t, op: SsaUnOp::Bswap, .. } if *t == expected_ssa_ty)),
+                "Rev64 on {ty:?} must lower to SsaUnOp::Bswap({expected_ssa_ty:?}): {nodes:?}"
+            );
+            let bank = VecBank::generate_for(&p, 64, 0x1110_0001 ^ (ty.bits() as u64));
+            assert!(verify_lowered_ssa_nodes(&nodes, &[SsaVal(0)], out, &bank), "Rev64 bank check on {ty:?}");
+        }
+    }
+
+    #[test]
+    fn wave112_live_exotic_sbfx_bfi_xorlsr_ascii_and_size_mode_lower_and_verify() {
+        // 1. Packed `Span`/`TyFlags` bitfield insert `(dst & !(0xFFF << 8)) | ((src & 0xFFF) << 8)` -> 1-op `Bfi`
+        //    on BOTH ARM64 `SPEED` and `-Os` `SIZE`!
+        let bfi_orig = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::AndImm, 0, !(0xFFFu64 << 8)),
+                SuperInst::reg_imm(SuperOp::AndImm, 1, 0xFFF),
+                SuperInst::reg_imm(SuperOp::ShlImm, 3, 8),
+                SuperInst::binary(SuperOp::Or, 2, 4),
+            ],
+            5,
+        );
+        for cm in [AppleCostModel::SPEED, AppleCostModel::SIZE] {
+            let (opt, _) = try_exotic_coextract(&bfi_orig, cm, 8_000)
+                .unwrap_or_else(|| panic!("Bfi cone must fire live through try_exotic_coextract on {cm:?}"));
+            assert_eq!(opt.insts.len(), 1, "Bfi must collapse 4->1 op: {:?}", opt.insts);
+            assert_eq!(opt.insts[0].op, SuperOp::Bfi);
+            let mut next_val = 20u32;
+            let (nodes, out) = lower_prog_to_ssa_nodes(&opt, &[SsaVal(0), SsaVal(1)], &mut next_val)
+                .expect("Bfi must lower to SsaNode");
+            let bank = VecBank::generate_for(&bfi_orig, 64, 0x1120_0001);
+            assert!(verify_lowered_ssa_nodes(&nodes, &[SsaVal(0), SsaVal(1)], out, &bank));
+        }
+
+        // 2. Sign-extend bit-twiddle `((x >> 4) & 0xFFF) ^ 0x800 - 0x800` -> 1-op `Sbfx(4, 12)`!
+        let sbfx_orig = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::LShrImm, 0, 4),
+                SuperInst::reg_imm(SuperOp::AndImm, 1, 0xFFF),
+                SuperInst::reg_imm(SuperOp::XorImm, 2, 0x800),
+                SuperInst::reg_imm(SuperOp::SubImm, 3, 0x800),
+            ],
+            4,
+        );
+        let (opt_sbfx, _) = try_exotic_coextract(&sbfx_orig, AppleCostModel::SPEED, 8_000)
+            .expect("Sbfx cone must fire live through try_exotic_coextract");
+        assert_eq!(opt_sbfx.insts.len(), 1, "Sbfx must collapse 4->1 op: {:?}", opt_sbfx.insts);
+        assert_eq!(opt_sbfx.insts[0].op, SuperOp::Sbfx);
+        let mut next_val = 20u32;
+        let (nodes, out) = lower_prog_to_ssa_nodes(&opt_sbfx, &[SsaVal(0)], &mut next_val)
+            .expect("Sbfx must lower to SsaNode");
+        let bank = VecBank::generate_for(&sbfx_orig, 64, 0x1120_0002);
+        assert!(verify_lowered_ssa_nodes(&nodes, &[SsaVal(0)], out, &bank));
+
+        // 3. SplitMix64 `x ^ (x >> 30)` -> 1-op `XorLsr`!
+        let xmix_orig = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![SuperInst::reg_imm(SuperOp::LShrImm, 0, 30), SuperInst::binary(SuperOp::Xor, 0, 1)],
+            2,
+        );
+        let (opt_mix, _) = try_exotic_coextract(&xmix_orig, AppleCostModel::SPEED, 8_000)
+            .expect("SplitMix64 XorLsr must fire live through try_exotic_coextract");
+        assert_eq!(opt_mix.insts.len(), 1);
+        assert_eq!(opt_mix.insts[0].op, SuperOp::XorLsr);
+        let mut next_val = 20u32;
+        let (nodes, out) = lower_prog_to_ssa_nodes(&opt_mix, &[SsaVal(0)], &mut next_val)
+            .expect("XorLsr must lower to SsaNode");
+        let bank = VecBank::generate_for(&xmix_orig, 64, 0x1120_0003);
+        assert!(verify_lowered_ssa_nodes(&nodes, &[SsaVal(0)], out, &bank));
+    }
+
+    #[test]
+    fn fuzz2787_narrow_i16_i8_shift_lowering_preserves_mask_for_hardware_32bit_shifts() {
+        // `#2787` defense-in-depth: even if any search engine (STOKE/MCTS/LemmaDb) emits `SuperOp::Shl(x, y)` on
+        // `I16` or `I8`, `lower_prog_to_ssa_nodes` MUST emit an explicit `AndImm(y, 15)` / `AndImm(y, 7)` mask so
+        // 32-bit hardware shifts (`& 31`) match exact `I16`/`I8` semantics for `y = 148`, `149`, `32767`!
+        for (ty, expected_mask) in [(SuperType::I16, 15u64), (SuperType::I8, 7u64)] {
+            for op in [SuperOp::Shl, SuperOp::LShr, SuperOp::AShr] {
+                let p = SuperProg::new(ty, 2, vec![SuperInst::binary(op, 0, 1)], 2);
+                let mut next_val = 10u32;
+                let (nodes, out) = lower_prog_to_ssa_nodes(&p, &[SsaVal(0), SsaVal(1)], &mut next_val)
+                    .expect("narrow shift must lower with explicit mask");
+                assert!(
+                    nodes.iter().any(|n| matches!(n, SsaNode::IntBinImm { op: SsaBinOp::And, imm, .. } if *imm == expected_mask)),
+                    "{ty:?} {op:?} lowering must emit explicit `& {expected_mask}` mask: {nodes:?}"
+                );
+                let bank = VecBank::generate_for(&p, 64, 0x2787_0001);
+                assert!(
+                    verify_lowered_ssa_nodes(&nodes, &[SsaVal(0), SsaVal(1)], out, &bank),
+                    "{ty:?} {op:?} lowering must pass hardware `& 31` bank verification!"
+                );
+            }
+        }
+        // Negative check: an unmasked `SsaNode::IntBin(I16, Shl, x, y)` MUST be caught & rejected by `verify_lowered_ssa_nodes`!
+        let p16 = SuperProg::new(SuperType::I16, 2, vec![SuperInst::binary(SuperOp::Shl, 0, 1)], 2);
+        let unmasked = vec![SsaNode::IntBin {
+            dst: SsaVal(10),
+            ty: SsaTy::I16,
+            op: SsaBinOp::Shl,
+            lhs: SsaVal(0),
+            rhs: SsaVal(1),
+        }];
+        let bank = VecBank::generate_for(&p16, 64, 0x2787_0002);
+        assert!(
+            !verify_lowered_ssa_nodes(&unmasked, &[SsaVal(0), SsaVal(1)], SsaVal(10), &bank),
+            "unmasked I16 shift MUST fail hardware `& 31` verification!"
+        );
+    }
+
+    #[test]
+    fn wave113_exotic_12_ops_compact_sats_narrow_extr_and_wave125_127_live_bridge() {
+        // 1. Verify ALL 12 Wave 125–127 `NativeSuperProg` ops lower cleanly and pass bit-exact bank verification:
+        let progs_2in = [
+            SuperProg::new(SuperType::I64, 2, vec![SuperInst::shifted(SuperOp::OrLsr, 0, 1, 13)], 2),
+            SuperProg::new(SuperType::I64, 2, vec![SuperInst::shifted(SuperOp::AddLsr, 0, 1, 7)], 2),
+            SuperProg::new(SuperType::I64, 2, vec![SuperInst::shifted(SuperOp::SubLsr, 0, 1, 5)], 2),
+            SuperProg::new(SuperType::I64, 2, vec![SuperInst::shifted(SuperOp::XorLsl, 0, 1, 3)], 2),
+            SuperProg::new(SuperType::I64, 2, vec![SuperInst::shifted(SuperOp::XorAsr, 0, 1, 17)], 2),
+            SuperProg::new(SuperType::I64, 2, vec![SuperInst::extr(0, 1, 19)], 2),
+            SuperProg::new(SuperType::I64, 2, vec![SuperInst::binary(SuperOp::SatAddS, 0, 1)], 2),
+            SuperProg::new(SuperType::I64, 2, vec![SuperInst::binary(SuperOp::SatSubS, 0, 1)], 2),
+        ];
+        for (idx, p) in progs_2in.iter().enumerate() {
+            let mut next_val = 20u32;
+            let (nodes, out) = lower_prog_to_ssa_nodes(p, &[SsaVal(0), SsaVal(1)], &mut next_val)
+                .unwrap_or_else(|| panic!("prog #{idx} ({:?}) must lower cleanly", p.insts[0].op));
+            if matches!(p.insts[0].op, SuperOp::SatAddS | SuperOp::SatSubS) {
+                assert!(
+                    nodes.len() <= 9,
+                    "Wave 113 compact {:?} must emit <= 9 SSA nodes (got {})",
+                    p.insts[0].op,
+                    nodes.len()
+                );
+            }
+            let bank = VecBank::generate_for(p, 64, 0x1130_0000 + idx as u64);
+            assert!(verify_lowered_ssa_nodes(&nodes, &[SsaVal(0), SsaVal(1)], out, &bank));
+        }
+
+        // 2. Verify `CSInc`, `CSInv`, `CSNeg` + `Rbit` + narrow `I16` `Extr(a==b)`/`RorImm` (no unsupported I16 Ror!):
+        for op in [SuperOp::CSInc, SuperOp::CSInv, SuperOp::CSNeg] {
+            let p = SuperProg::new(SuperType::I64, 3, vec![SuperInst::ternary(op, 0, 1, 2)], 3);
+            let mut next_val = 20u32;
+            let (nodes, out) = lower_prog_to_ssa_nodes(&p, &[SsaVal(0), SsaVal(1), SsaVal(2)], &mut next_val)
+                .unwrap_or_else(|| panic!("{op:?} must lower cleanly"));
+            let bank = VecBank::generate_for(&p, 64, 0x1131_0000 + op.as_u8() as u64);
+            assert!(verify_lowered_ssa_nodes(&nodes, &[SsaVal(0), SsaVal(1), SsaVal(2)], out, &bank));
+        }
+        let rbit_p = SuperProg::new(SuperType::I64, 1, vec![SuperInst::unary(SuperOp::Rbit, 0)], 1);
+        let mut next_val = 20u32;
+        let (rn, ro) = lower_prog_to_ssa_nodes(&rbit_p, &[SsaVal(0)], &mut next_val).expect("Rbit I64 lowers");
+        let rbank = VecBank::generate_for(&rbit_p, 64, 0x1132_0001);
+        assert!(verify_lowered_ssa_nodes(&rn, &[SsaVal(0)], ro, &rbank));
+
+        let extr16 = SuperProg::new(SuperType::I16, 1, vec![SuperInst::extr(0, 0, 5)], 1);
+        let mut next_val = 20u32;
+        let (en, eo) = lower_prog_to_ssa_nodes(&extr16, &[SsaVal(0)], &mut next_val).expect("Extr I16 lowers");
+        assert!(
+            !en.iter().any(|n| matches!(n, SsaNode::IntBinImm { op: SsaBinOp::Ror, .. })),
+            "I16 Extr must not emit backend-unsupported SsaBinOp::Ror: {en:?}"
+        );
+        let ebank = VecBank::generate_for(&extr16, 64, 0x1132_0002);
+        assert!(verify_lowered_ssa_nodes(&en, &[SsaVal(0)], eo, &ebank));
+
+        // 3. End-to-end LIVE `try_exotic_coextract` -> `lower_prog_to_ssa_nodes` on Wave 126 ZigZag encode & Wave 127 signum!
+        //    ZigZag encode: `if x <s 0 { !(x << 1) } else { x << 1 }` -> 2-op `AShrImm(63) + XorLsl(1)`!
+        let zz_orig = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::konst(0),
+                SuperInst::binary(SuperOp::ICmpSLt, 0, 1),
+                SuperInst::reg_imm(SuperOp::ShlImm, 0, 1),
+                SuperInst::unary(SuperOp::Not, 3),
+                SuperInst::ternary(SuperOp::CSel, 2, 4, 3),
+            ],
+            5,
+        );
+        let (zz_opt, _) = try_exotic_coextract(&zz_orig, AppleCostModel::SPEED, 8_000)
+            .expect("Wave 126 ZigZag encode must fire live through try_exotic_coextract");
+        assert!(zz_opt.insts.len() <= 2, "ZigZag encode must collapse 5->2 ops: {:?}", zz_opt.insts);
+        let mut next_val = 20u32;
+        let (zn, zo) = lower_prog_to_ssa_nodes(&zz_opt, &[SsaVal(0)], &mut next_val).expect("ZigZag lowers");
+        let zbank = VecBank::generate_for(&zz_orig, 64, 0x1133_0001);
+        assert!(verify_lowered_ssa_nodes(&zn, &[SsaVal(0)], zo, &zbank));
+    }
+
+    #[test]
+    fn wave114_grow_cone_atomic_select_cond_and_cross_block_select_boundary() {
+        // 1. Multi-node `clamp(x, lo, hi)` (`2x ICmp + 2x Select`): even at tight `max_ops = 3` (where naive BFS
+        //    would pull `s1 = Select` without its `I8` `c1 = ICmp` and abort the ENTIRE cone with `#1881`!),
+        //    Wave 114 atomically pairs `Select + cond` so the full 4-op `clamp` cone extracts cleanly!
+        let clamp_fn = SsaFnView {
+            func_id: 114,
+            is_cold: false,
+            call_heat: 16,
+            val_tys: vec![
+                SsaTy::I64, // 0: x
+                SsaTy::I64, // 1: lo
+                SsaTy::I64, // 2: hi
+                SsaTy::I8,  // 3: c1 = x <s lo
+                SsaTy::I64, // 4: s1 = Select(c1, lo, x)
+                SsaTy::I8,  // 5: c2 = s1 >s hi
+                SsaTy::I64, // 6: s2 = Select(c2, hi, s1)
+            ],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: 1,
+                insts: vec![
+                    SsaNode::ICmp { dst: SsaVal(3), ty: SsaTy::I64, op: SsaICmpOp::SLt, lhs: SsaVal(0), rhs: SsaVal(1) },
+                    SsaNode::Select { dst: SsaVal(4), ty: SsaTy::I64, cond: SsaVal(3), tval: SsaVal(1), fval: SsaVal(0) },
+                    SsaNode::ICmp { dst: SsaVal(5), ty: SsaTy::I64, op: SsaICmpOp::SGt, lhs: SsaVal(4), rhs: SsaVal(2) },
+                    SsaNode::Select { dst: SsaVal(6), ty: SsaTy::I64, cond: SsaVal(5), tval: SsaVal(2), fval: SsaVal(4) },
+                ],
+                term_uses: vec![SsaVal(6)],
+            }],
+        };
+        let cones = extract_hot_cones(&[clamp_fn], 3, AppleCostModel::SPEED);
+        assert!(
+            cones.iter().any(|c| c.sites[0].root_inst_idx == 3 && c.orig.insts.len() == 4),
+            "atomic Select+cond pairing must extract full 4-op clamp cone: {cones:?}"
+        );
+        assert_eq!(cones[0].orig.insts.len(), 4);
+
+        // 2. Surrounding cone above a `Select` whose narrow `I8` `cond` is a cross-block live-in:
+        //    Wave 114 stops BFS cleanly BEFORE pulling that `Select`, preserving its `I64` output as a valid live-in!
+        let cross_sel = SsaFnView {
+            func_id: 115,
+            is_cold: false,
+            call_heat: 8,
+            val_tys: vec![
+                SsaTy::I8,  // 0: cross-block narrow I8 bool param
+                SsaTy::I64, // 1: a
+                SsaTy::I64, // 2: b
+                SsaTy::I64, // 3: s = Select(v0, a, b)
+                SsaTy::I64, // 4: o = s | b
+                SsaTy::I64, // 5: n = s & b
+                SsaTy::I64, // 6: r = o - n  (== s ^ b!)
+            ],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: 1,
+                insts: vec![
+                    SsaNode::Select { dst: SsaVal(3), ty: SsaTy::I64, cond: SsaVal(0), tval: SsaVal(1), fval: SsaVal(2) },
+                    SsaNode::IntBin { dst: SsaVal(4), ty: SsaTy::I64, op: SsaBinOp::Or, lhs: SsaVal(3), rhs: SsaVal(2) },
+                    SsaNode::IntBin { dst: SsaVal(5), ty: SsaTy::I64, op: SsaBinOp::And, lhs: SsaVal(3), rhs: SsaVal(2) },
+                    SsaNode::IntBin { dst: SsaVal(6), ty: SsaTy::I64, op: SsaBinOp::Sub, lhs: SsaVal(4), rhs: SsaVal(5) },
+                ],
+                term_uses: vec![SsaVal(6)],
+            }],
+        };
+        let cones2 = extract_hot_cones(&[cross_sel], 8, AppleCostModel::SPEED);
+        assert_eq!(cones2.len(), 1, "must extract I64 cone above cross-block-cond Select: {cones2:?}");
+        assert_eq!(cones2[0].orig.insts.len(), 3);
+        assert_eq!(cones2[0].sites[0].live_ins, vec![SsaVal(3), SsaVal(2)]);
+    }
+
+    #[test]
+    fn wave115_exotic_bridge_xorror_shrd_lea_bcax_xar_and_live_wyhash_fxhash_mixers() {
+        use crate::exotic_isa::{ExoticWidth, eval_exotic_prog, pack_bf_imm, pack_lea_imm, synthesize_fxhash_step};
+
+        // 1. Direct bridge lowering of `A64XorRor`, `X64Shrd`, `X64Lea(disp!=0)`, `A64Bcax`, `A64Xar`, `A64Rax1`, `A64Bfxil(lsb>0)`:
+        let bridge_cases = [
+            ExoticProg::new(ExoticWidth::W64, 2, vec![ExoticInst::binary_imm(ExoticOp::A64XorRor, 0, 1, 13)], 2),
+            ExoticProg::new(ExoticWidth::W64, 2, vec![ExoticInst::binary_imm(ExoticOp::X64Shrd, 0, 1, 19)], 2),
+            ExoticProg::new(ExoticWidth::W64, 2, vec![ExoticInst::binary_imm(ExoticOp::X64Lea, 0, 1, pack_lea_imm(3, 24))], 2),
+            ExoticProg::new(ExoticWidth::W64, 3, vec![ExoticInst::ternary(ExoticOp::A64Bcax, 0, 1, 2)], 3),
+            ExoticProg::new(ExoticWidth::W64, 2, vec![ExoticInst::binary_imm(ExoticOp::A64Xar, 0, 1, 7)], 2),
+            ExoticProg::new(ExoticWidth::W64, 2, vec![ExoticInst::binary(ExoticOp::A64Rax1, 0, 1)], 2),
+            ExoticProg::new(ExoticWidth::W64, 2, vec![ExoticInst::binary_imm(ExoticOp::A64Bfxil, 0, 1, pack_bf_imm(8, 12))], 2),
+            // Wave 129 FxHash with `native_only = false` (uses `A64XorRor` + `Const` + `Mul`!):
+            synthesize_fxhash_step(ExoticWidth::W64, 5, 0x517C_C1B7_2722_0A95, TargetProfile::Arm64AppleM1, false),
+        ];
+        for (idx, ep) in bridge_cases.iter().enumerate() {
+            let sp = lower_exotic_prog_with_bridge(ep)
+                .unwrap_or_else(|| panic!("case #{idx} ({:?}) must bridge to SuperProg", ep.insts[0].op));
+            let live_ins: Vec<SsaVal> = (0..ep.n_inputs as u32).map(SsaVal).collect();
+            let mut next_val = 20u32;
+            let (nodes, out) = lower_prog_to_ssa_nodes(&sp, &live_ins, &mut next_val)
+                .unwrap_or_else(|| panic!("case #{idx} must lower to SsaNode"));
+            let bank = VecBank::generate_for(&sp, 64, 0x1150_0000 + idx as u64);
+            // Verify bit-exact parity against `eval_exotic_prog` AND `verify_lowered_ssa_nodes`!
+            for vi in 0..bank.len() {
+                let ins = &bank.inputs[vi][..ep.n_inputs as usize];
+                assert_eq!(
+                    eval_exotic_prog(ep, ins),
+                    bank.expected[vi],
+                    "case #{idx} bridge must match ExoticProg bit-exact on vec {vi}"
+                );
+            }
+            assert!(verify_lowered_ssa_nodes(&nodes, &live_ins, out, &bank));
+        }
+
+        // 2. Live `try_exotic_coextract` on `rustc` `FxHash` `(h << 5 | h >> 59) ^ w * K` (6 ops -> 4 ops!)
+        let fx_orig = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::ShlImm, 0, 5),
+                SuperInst::reg_imm(SuperOp::LShrImm, 0, 59),
+                SuperInst::binary(SuperOp::Or, 2, 3),
+                SuperInst::binary(SuperOp::Xor, 4, 1),
+                SuperInst::konst(0x517C_C1B7_2722_0A95),
+                SuperInst::binary(SuperOp::Mul, 5, 6),
+            ],
+            7,
+        );
+        let (fx_opt, _) = try_exotic_coextract(&fx_orig, AppleCostModel::SPEED, 8_000)
+            .expect("Wave 129 FxHash step must fire live through try_exotic_coextract");
+        assert!(fx_opt.insts.len() <= 4, "FxHash must shrink 6->4 ops: {:?}", fx_opt.insts);
+        let mut next_val = 20u32;
+        let (fnodes, fout) = lower_prog_to_ssa_nodes(&fx_opt, &[SsaVal(0), SsaVal(1)], &mut next_val)
+            .expect("FxHash must lower cleanly");
+        let fbank = VecBank::generate_for(&fx_orig, 64, 0x1151_0001);
+        assert!(verify_lowered_ssa_nodes(&fnodes, &[SsaVal(0), SsaVal(1)], fout, &fbank));
+    }
+
+    #[test]
+    fn wave116_stage1c_multiroot_minmax_permuted_inputs_and_divrem_widening_mul() {
+        // 1. Permutation helper aligns swapped `[a, b]` vs `[b, a]` live-ins cleanly and rejects duplicates.
+        let (b_to_a, a_to_b, is_id) =
+            compute_input_permutation(&[SsaVal(10), SsaVal(20)], &[SsaVal(20), SsaVal(10)])
+                .expect("swapped live-ins must compute bijection");
+        assert!(!is_id);
+        assert_eq!(b_to_a, vec![1, 0]);
+        assert_eq!(a_to_b, vec![1, 0]);
+        assert!(compute_input_permutation(&[SsaVal(10), SsaVal(20)], &[SsaVal(10), SsaVal(30)]).is_none());
+        assert!(compute_input_permutation(&[SsaVal(10), SsaVal(10)], &[SsaVal(10), SsaVal(10)]).is_none());
+
+        // 2. Permuted 2-output cone pair: `a + (b << 3)` (`[a, b]`) paired with `a - (b << 3)` written with
+        //    swapped inputs `[b, a]` (`Sub(1, ShlImm(0, 3))`)! Align via `remap_prog_inputs`, co-extract via
+        //    `try_exotic_dag_coextract_pair`, inverse-remap back to `[b, a]`, and verify SSA lowering bit-exact!
+        let cone_a = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::ShlImm, 1, 3),
+                SuperInst::binary(SuperOp::Add, 0, 2),
+            ],
+            3,
+        );
+        let cone_b_swapped = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::ShlImm, 0, 3),
+                SuperInst::binary(SuperOp::Sub, 1, 2),
+            ],
+            3,
+        );
+        let cone_b_aligned = remap_prog_inputs(&cone_b_swapped, &b_to_a).expect("remap b->a must succeed");
+        let (opt_a, opt_b_aligned) = try_exotic_dag_coextract_pair(
+            &cone_a,
+            &cone_b_aligned,
+            AppleCostModel::SPEED,
+            4_000,
+        )
+        .expect("permuted (Add+Shl, Sub+Shl) pair must co-extract via Stage-1c DAG");
+        let opt_b = remap_prog_inputs(&opt_b_aligned, &a_to_b).expect("inverse remap a->b must succeed");
+        assert!(opt_a.insts.len() <= 1, "opt_a must shrink to 1 op: {:?}", opt_a.insts);
+        assert!(opt_b.insts.len() <= 1, "opt_b must shrink to 1 op: {:?}", opt_b.insts);
+        let mut next_val = 40u32;
+        let (na, oa) = lower_prog_to_ssa_nodes(&opt_a, &[SsaVal(10), SsaVal(20)], &mut next_val)
+            .expect("opt_a must lower");
+        let (nb, ob) = lower_prog_to_ssa_nodes(&opt_b, &[SsaVal(20), SsaVal(10)], &mut next_val)
+            .expect("opt_b must lower");
+        let bank_a = VecBank::generate_for(&cone_a, 64, 0x1160_0001);
+        let bank_b = VecBank::generate_for(&cone_b_swapped, 64, 0x1160_0002);
+        assert!(verify_lowered_ssa_nodes(&na, &[SsaVal(10), SsaVal(20)], oa, &bank_a));
+        assert!(verify_lowered_ssa_nodes(&nb, &[SsaVal(20), SsaVal(10)], ob, &bank_b));
+
+        // 3. Permuted `cmp::minmax(a, b)` cones: `min` takes `[a, b]`, `max` takes `[b, a]`!
+        let min_ab = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::ICmpULt, 0, 1),
+                SuperInst::ternary(SuperOp::CSel, 2, 0, 1),
+            ],
+            3,
+        );
+        let max_ba = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::ICmpULt, 1, 0),
+                SuperInst::ternary(SuperOp::CSel, 2, 0, 1),
+            ],
+            3,
+        );
+        let max_aligned = remap_prog_inputs(&max_ba, &b_to_a).expect("max remap must succeed");
+        // Verify aligned `max(a, b)` matches `u64::max(a, b)` and inverse-remapped matches `max_ba(b, a)`!
+        let max_roundtrip = remap_prog_inputs(&max_aligned, &a_to_b).expect("roundtrip must succeed");
+        assert_eq!(max_roundtrip, max_ba);
+        for (a, b) in [(0u64, 0u64), (3, 9), (9, 3), (u64::MAX, 1), (1, u64::MAX)] {
+            assert_eq!(eval_prog_cpu(&min_ab, &[Val128::from_u64(a), Val128::from_u64(b)]).lo, a.min(b));
+            assert_eq!(eval_prog_cpu(&max_aligned, &[Val128::from_u64(a), Val128::from_u64(b)]).lo, a.max(b));
+            assert_eq!(eval_prog_cpu(&max_ba, &[Val128::from_u64(b), Val128::from_u64(a)]).lo, a.max(b));
+        }
+    }
+
+    #[test]
+    fn wave117_rev16_rev32_full_width_lowering_and_exotic_bridge() {
+        use crate::exotic_isa::{ExoticWidth, eval_exotic_prog};
+
+        for (w, op) in [
+            (ExoticWidth::W64, ExoticOp::A64Rev32),
+            (ExoticWidth::W32, ExoticOp::A64Rev16),
+            (ExoticWidth::W64, ExoticOp::A64Rev16),
+        ] {
+            let ep = ExoticProg::new(w, 1, vec![ExoticInst::unary(op, 0)], 1);
+            let sp = lower_exotic_prog_with_bridge(&ep).expect("A64Rev16/32 must bridge cleanly");
+            let mut next_val = 10u32;
+            let (nodes, out) = lower_prog_to_ssa_nodes(&sp, &[SsaVal(0)], &mut next_val)
+                .expect("Rev16/32 must lower cleanly to native SsaNodes across I32/I64");
+            let bank = VecBank::generate_for(&sp, 64, 0x1170_0001 ^ (op as u64));
+            for vi in 0..bank.len() {
+                assert_eq!(eval_exotic_prog(&ep, &[bank.inputs[vi][0]]), bank.expected[vi]);
+            }
+            assert!(verify_lowered_ssa_nodes(&nodes, &[SsaVal(0)], out, &bank));
+        }
+    }
+
+    #[test]
+    fn wave118_cross_block_multiroot_dag_and_deg2_ring_fast_prover() {
+        // 1. Degree-2 modular ring fast prover proves `Mul(-a, -b) == Mul(a, b)` & `(a + b)*(a - b) == a*a - b*b`
+        //    on full 64-bit `I64` in microseconds (0 CDCL multiplier blowup!) and catches real counterexamples!
+        let mul_neg = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::unary(SuperOp::Neg, 0),
+                SuperInst::unary(SuperOp::Neg, 1),
+                SuperInst::binary(SuperOp::Mul, 2, 3),
+            ],
+            4,
+        );
+        let mul_direct = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![SuperInst::binary(SuperOp::Mul, 0, 1)],
+            2,
+        );
+        assert_eq!(prove_super_equiv_tiered(&mul_neg, &mul_direct, 500), SuperProveResult::Proven);
+
+        let diff_sq_l = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::Add, 0, 1),
+                SuperInst::binary(SuperOp::Sub, 0, 1),
+                SuperInst::binary(SuperOp::Mul, 2, 3),
+            ],
+            4,
+        );
+        let diff_sq_r = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::Mul, 0, 0),
+                SuperInst::binary(SuperOp::Mul, 1, 1),
+                SuperInst::binary(SuperOp::Sub, 2, 3),
+            ],
+            4,
+        );
+        assert_eq!(prove_super_equiv_tiered(&diff_sq_l, &diff_sq_r, 500), SuperProveResult::Proven);
+
+        let mul_wrong = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::Mul, 0, 1),
+                SuperInst::reg_imm(SuperOp::AddImm, 2, 1),
+            ],
+            3,
+        );
+        assert!(matches!(
+            prove_super_equiv_tiered(&mul_direct, &mul_wrong, 500),
+            SuperProveResult::Counterexample(_)
+        ));
+
+        // 2. Cross-block same-function multi-root cones sharing live-in params `(SsaVal(0), SsaVal(1))` in
+        //    distinct blocks `block_id = 1` (`a + (b << 3)`) and `block_id = 2` (`a - (b << 3)` with swapped inputs)
+        //    must both be extracted and rewritten through `run_portfolio_live`!
+        let fview = SsaFnView {
+            func_id: 118,
+            is_cold: false,
+            call_heat: 8,
+            val_tys: vec![SsaTy::I64; 24],
+            blocks: vec![
+                SsaBlockView {
+                    block_id: 1,
+                    loop_depth: 1,
+                    insts: vec![
+                        SsaNode::IntBinImm { dst: SsaVal(10), ty: SsaTy::I64, op: SsaBinOp::Shl, lhs: SsaVal(1), imm: 3 },
+                        SsaNode::IntBin { dst: SsaVal(11), ty: SsaTy::I64, op: SsaBinOp::Add, lhs: SsaVal(0), rhs: SsaVal(10) },
+                    ],
+                    term_uses: vec![SsaVal(11)],
+                },
+                SsaBlockView {
+                    block_id: 2,
+                    loop_depth: 1,
+                    insts: vec![
+                        SsaNode::IntBinImm { dst: SsaVal(20), ty: SsaTy::I64, op: SsaBinOp::Shl, lhs: SsaVal(1), imm: 3 },
+                        SsaNode::IntBin { dst: SsaVal(21), ty: SsaTy::I64, op: SsaBinOp::Sub, lhs: SsaVal(0), rhs: SsaVal(20) },
+                    ],
+                    term_uses: vec![SsaVal(21)],
+                },
+            ],
+        };
+        let cfg = PortfolioCfg {
+            budget: BudgetSpec::from_ms(300),
+            cycles: Some(1),
+            use_gpu: false,
+            enable_oracle: false,
+            window_tiers: vec![8],
+            ..PortfolioCfg::default()
+        };
+        let (patches, stats) = run_portfolio_live(&[fview], cfg);
+        assert!(stats.sat_proven >= 2 && patches.len() >= 2, "cross-block pair must prove & patch both cones: {stats:?}");
+    }
+
+    #[test]
+    fn wave119_ccmp_and_scalar_eor3_exotic_bridge_sat_proven() {
+        use crate::exotic_isa::{ExoticCond, ExoticWidth, pack_ccmp_imm};
+
+        // 1. Bridge `A64CCmpAnd(a >=u b && c <u 100)` & `A64CCmpOr(a == b || c >=s 16)` to valid `SuperProg`s!
+        let ccmp_and = ExoticProg::new(
+            ExoticWidth::W64,
+            3,
+            vec![ExoticInst::ternary_imm(
+                ExoticOp::A64CCmpAnd,
+                0,
+                1,
+                2,
+                pack_ccmp_imm(ExoticCond::UGe, ExoticCond::ULt, 100),
+            )],
+            3,
+        );
+        let sp_and = lower_exotic_prog_with_bridge(&ccmp_and).expect("A64CCmpAnd must bridge");
+        assert!(sp_and.is_valid());
+        for (a, b, c) in [(50u64, 10u64, 42u64), (5, 10, 42), (50, 10, 100), (10, 10, 0)] {
+            let got = eval_prog_cpu(&sp_and, &[Val128::from_u64(a), Val128::from_u64(b), Val128::from_u64(c)]).lo;
+            let exp = u64::from(a >= b && c < 100);
+            assert_eq!(got, exp, "A64CCmpAnd mismatch for ({a}, {b}, {c})");
+        }
+
+        let ccmp_or = ExoticProg::new(
+            ExoticWidth::W64,
+            3,
+            vec![ExoticInst::ternary_imm(
+                ExoticOp::A64CCmpOr,
+                0,
+                1,
+                2,
+                pack_ccmp_imm(ExoticCond::Eq, ExoticCond::SGe, 16),
+            )],
+            3,
+        );
+        let sp_or = lower_exotic_prog_with_bridge(&ccmp_or).expect("A64CCmpOr must bridge");
+        assert!(sp_or.is_valid());
+        for (a, b, c) in [(7u64, 7u64, 0u64), (7, 8, 16), (7, 8, 15), (7, 8, (-1i64) as u64)] {
+            let got = eval_prog_cpu(&sp_or, &[Val128::from_u64(a), Val128::from_u64(b), Val128::from_u64(c)]).lo;
+            let exp = u64::from(a == b || (c as i64) >= 16);
+            assert_eq!(got, exp, "A64CCmpOr mismatch for ({a}, {b}, {c})");
+        }
+
+        // 2. Bridge scalar `A64Eor3(a, b, c) -> (a ^ b) ^ c` and formally SAT-prove equivalence!
+        let eor3 = ExoticProg::new(
+            ExoticWidth::W64,
+            3,
+            vec![ExoticInst::ternary(ExoticOp::A64Eor3, 0, 1, 2)],
+            3,
+        );
+        let sp_eor3 = lower_exotic_prog_with_bridge(&eor3).expect("scalar A64Eor3 must bridge");
+        let spec_eor3 = SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![SuperInst::binary(SuperOp::Xor, 0, 1), SuperInst::binary(SuperOp::Xor, 3, 2)],
+            4,
+        );
+        assert_eq!(
+            prove_super_equiv_tiered(&spec_eor3, &sp_eor3, crate::DEFAULT_CONFLICT_BUDGET),
+            SuperProveResult::Proven
+        );
     }
 }

@@ -24,8 +24,8 @@ use crate::scev::{Count, Defs, Lin, Rec, Scev, branch_cmp};
 const MAX_INSTS: usize = 300;
 const MAX_BLOCKS: usize = 24;
 const MAX_ACCESSES: usize = 32;
-/// Lanes that one round of the vector loop has at most.
-pub const MAX_LANES: u32 = 64;
+/// Lanes that one round of the vector loop has at most (`128` = `8x16` bytes = 1 full 128B Apple Silicon cache line).
+pub const MAX_LANES: u32 = 128;
 
 /// How the addresses of an access go on from one iteration to the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +36,9 @@ pub enum Stride {
     Next(bool),
     /// Every second, third or fourth element, in a [`Bundle`].
     Every(u32),
+    /// Larger constant stride (`|step| > size`, e.g. matrix column or large struct field) or runtime loop-invariant
+    /// byte stride (`step_lin: Some(...)`), gathered/scattered lane-by-lane into `V128`.
+    Gather,
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +48,8 @@ pub struct Access {
     /// Address on iteration 0, and how far it moves per iteration.
     pub start: Lin,
     pub step: i64,
+    /// Runtime loop-invariant byte stride per iteration when `step` is not a compile-time constant (`Stride::Gather`).
+    pub step_lin: Option<Lin>,
     pub stride: Stride,
     /// Where it happens; `Node::True` for every iteration.
     pub mask: Id,
@@ -66,6 +71,7 @@ pub struct Access {
 pub struct Group {
     pub start: Lin,
     pub step: i64,
+    pub step_lin: Option<Lin>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +86,22 @@ pub enum RedKind {
     OrBit,
     /// The initial value `& 1`, or 0 if a term was ever set.
     AndBit,
+    /// Extremum value (`best`) of a paired `argmax`/`argmin` reduction (`if cmp(cand, best) { best = cand; idx = iv; }`).
+    /// `terms = [(cand, false)]`, `partner` is the index in `Plan::reds` of the companion [`RedKind::ArgIdx`].
+    ArgExt {
+        is_max: bool,
+        signed: bool,
+        strict: bool,
+        partner: u16,
+    },
+    /// Companion index/position reduction (`best_idx`) paired with [`RedKind::ArgExt`] at `partner`.
+    /// `terms` is empty; `iv` indexes `Plan::ivs` (`iv_elem` optionally converted by `conv`).
+    ArgIdx {
+        partner: u16,
+        iv: u32,
+        conv: Option<Conv>,
+        iv_elem: VecElem,
+    },
 }
 
 /// A header phi that only collects: `phi = phi op term op term ..`.
@@ -111,6 +133,11 @@ pub enum Check {
     /// The bytes that two accesses touch in all iterations do not overlap: (group, first offset, end offset) on
     /// iteration 0.
     Apart { a: (u32, i64, i64), b: (u32, i64, i64) },
+    /// A loop-invariant group's bytes `[lo, hi)` all lie on one 4 KiB page (so conditional fields beside an
+    /// unconditional field are readable without faulting).
+    SamePage { group: u32, lo: i64, hi: i64 },
+    /// A runtime-strided group's byte stride satisfies `|step_lin| >= min_bytes` so distinct iterations do not overlap.
+    MinStride { group: u32, min_bytes: i64 },
 }
 
 /// A value computed in the loop and used after it.
@@ -130,8 +157,8 @@ pub enum LiveOut {
 pub struct Search {
     /// Where an iteration leaves the loop by an exit without a count.
     pub stop: Id,
-    /// The load that every used load is the same as, apart from those whose address does not change.
-    pub load: usize,
+    /// Distinct stride-1 unconditional loads (1 for `memchr`/`any`, 2..=4 for `memcmp`/`slice::eq`).
+    pub loads: Vec<usize>,
     pub limit: Limit,
 }
 
@@ -266,7 +293,7 @@ pub fn analyze(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: us
         false => Some(b.limit(&counts[..whole]).ok_or("a search without a limit to change")?),
     };
     let scalar_cost = b.body(&counts)?;
-    let search = limit.map(|limit| Search { stop: b.stop(), load: 0, limit });
+    let search = limit.map(|limit| Search { stop: b.stop(), loads: Vec::new(), limit });
     let reds = b.reductions()?;
     let direct = match (&lp.latches[..], lp.exits.len()) {
         (&[latch], _) => counts[..whole].iter().position(|c| c.block == latch).map(|i| (latch, counts[i].exit, i)),
@@ -304,7 +331,7 @@ pub fn analyze(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: us
     if plan.reds.is_empty() && plan.search.is_none() && !plan.accesses.iter().any(|a| a.store) {
         return Err("nothing to compute");
     }
-    super::deps::check(&mut plan)?;
+    super::deps::check(f, defs, &mut plan)?;
     plan.one_load()?;
     Ok(plan)
 }
@@ -411,6 +438,7 @@ impl<'a> Build<'a> {
                 }
                 return Err("a division that may trap");
             }
+            Inst::Prefetch { .. } => return Ok(0),
             ref x if x.has_side_effects() || x.may_read_mem() || x.may_write_mem() => {
                 return Err("an instruction with an effect");
             }
@@ -418,7 +446,7 @@ impl<'a> Build<'a> {
         };
         let addr = self.address(base, idx, scale, off);
         let elem = elem_of(ty);
-        let (Some((start, step)), Some(elem)) = (addr, elem) else {
+        let (Some((start, const_step, full_step)), Some(elem)) = (addr, elem) else {
             if store.is_some() {
                 return Err("a store to an address that is no recurrence");
             }
@@ -429,13 +457,17 @@ impl<'a> Build<'a> {
             return Err("too many accesses");
         }
         let size = ty.bytes() as i64;
-        let stride = match step {
-            0 => Some(Stride::Same),
-            s if s.abs() == size => Some(Stride::Next(s < 0)),
-            s if (2..=4).contains(&(s / size)) && s % size == 0 => Some(Stride::Every((s / size) as u32)),
-            _ => None,
+        let (step, step_lin, stride) = match const_step {
+            Some(0) => (0, None, Some(Stride::Same)),
+            Some(s) if s.abs() == size => (s, None, Some(Stride::Next(s < 0))),
+            Some(s) if (2..=4).contains(&(s / size)) && s % size == 0 => (s, None, Some(Stride::Every((s / size) as u32))),
+            Some(s) if s.abs() > size && elem.bits() >= 32 => (s, None, Some(Stride::Gather)),
+            None if elem.bits() >= 32 && (store.is_none() || self.g.at(mask) == Node::True) => {
+                (0, Some(full_step), Some(Stride::Gather))
+            }
+            _ => (0, None, None),
         };
-        if store.is_some() && !matches!(stride, Some(Stride::Next(_) | Stride::Every(_))) {
+        if store.is_some() && !matches!(stride, Some(Stride::Next(_) | Stride::Every(_) | Stride::Gather)) {
             return Err("a store that is not to the next element");
         }
         let Some(stride) = stride else {
@@ -455,6 +487,7 @@ impl<'a> Build<'a> {
             elem,
             start,
             step,
+            step_lin,
             stride,
             mask,
             value,
@@ -467,8 +500,8 @@ impl<'a> Build<'a> {
         Ok(1)
     }
 
-    /// `base + (idx << scale) + off` on iteration 0 and its step.
-    fn address(&mut self, base: Val, idx: Option<Val>, scale: u8, off: i32) -> Option<(Lin, i64)> {
+    /// `base + (idx << scale) + off` on iteration 0 and its step (constant `sconst()` if known, plus full `Lin`).
+    fn address(&mut self, base: Val, idx: Option<Val>, scale: u8, off: i32) -> Option<(Lin, Option<i64>, Lin)> {
         let b = self.se.rec(base)?;
         let (mut start, mut step) = (b.start, b.step);
         if let Some(i) = idx {
@@ -480,7 +513,7 @@ impl<'a> Build<'a> {
             step = step.add_scaled(&i.step, 1 << scale)?;
         }
         let start = start.add(&Lin::konst_of(64, off as i64 as u64))?;
-        Some((start, step.sconst()?))
+        Some((start, step.sconst(), step))
     }
 
     /// The masks of the edges out of `b` that stay in the loop. An exit that is counted is never taken here.
@@ -679,14 +712,27 @@ impl<'a> Build<'a> {
                 let (x, y) = (self.arg(lhs, elem)?, self.g.konst(elem, imm));
                 self.int_bin(elem, op, x, y)?
             }
-            Inst::IntOvf { dst_val, op, lhs, rhs, .. } if dst_val == v => {
-                let (x, y) = (self.arg(lhs, elem)?, self.arg(rhs, elem)?);
-                let op = match op {
-                    OvfOp::AddU | OvfOp::AddS => B::Add,
-                    OvfOp::SubU | OvfOp::SubS => B::Sub,
-                    OvfOp::MulU | OvfOp::MulS => B::Mul,
-                };
-                self.g.bin(elem, op, x, y)
+            Inst::IntOvf { dst_val, dst_ovf, op, lhs, rhs, ty, .. } if dst_val == v || dst_ovf == v => {
+                let e = elem_of(ty)?;
+                let (x, y) = (self.arg(lhs, e)?, self.arg(rhs, e)?);
+                if dst_val == v {
+                    let op = match op {
+                        OvfOp::AddU | OvfOp::AddS => B::Add,
+                        OvfOp::SubU | OvfOp::SubS => B::Sub,
+                        OvfOp::MulU | OvfOp::MulS => B::Mul,
+                    };
+                    self.g.bin(e, op, x, y)
+                } else {
+                    let m = match op {
+                        OvfOp::AddU => {
+                            let s = self.g.bin(e, B::Add, x, y);
+                            self.g.cmp(e, Cmp::GtU, x, s)
+                        }
+                        OvfOp::SubU => self.g.cmp(e, Cmp::GtU, y, x),
+                        _ => return None,
+                    };
+                    self.g.from_mask(elem, m)
+                }
             }
             Inst::IntUn { op, src, .. } => {
                 let x = self.arg(src, elem)?;
@@ -821,7 +867,15 @@ impl<'a> Build<'a> {
                 let lo = self.g.un(elem, VecUnOp::UShrImm(k as u8), x);
                 return Some(self.g.bin(elem, B::Or, hi, lo));
             }
-            _ => return None,
+            IntBinOp::MulHU | IntBinOp::MulHS => {
+                let wide = elem.widen()?;
+                let signed = op == IntBinOp::MulHS;
+                let wx = self.g.resize(x, wide, signed);
+                let wy = self.g.resize(y, wide, signed);
+                let prod = self.g.bin(wide, B::Mul, wx, wy);
+                let hi = self.g.un(wide, VecUnOp::UShrImm(elem.bits() as u8), prod);
+                return Some(self.g.resize(hi, elem, false));
+            }
         };
         Some(self.g.bin(elem, op, x, y))
     }
@@ -852,16 +906,168 @@ impl<'a> Build<'a> {
 
     // ── Reductions ──
 
+    /// Parses a comparison mask `mask` comparing `cand` against `Node::Acc { elem, phi: val_phi }` for an extremum
+    /// update `if update_on_true { best = cand }` (or inverted when `!update_on_true`).
+    /// Returns `(is_max, signed, strict)` where `strict` means `>`/`<` (FIRST-wins) and `!strict` means `>=`/`<=` (LAST-wins).
+    fn extract_ext_cmp(
+        &self,
+        mask: Id,
+        val_elem: VecElem,
+        cand: Id,
+        val_phi: u32,
+        mut update_on_true: bool,
+    ) -> Option<(bool, bool, bool)> {
+        let mut m = mask;
+        if let Node::Not(inner) = self.g.at(m) {
+            m = inner;
+            update_on_true = !update_on_true;
+        }
+        let Node::Cmp { elem, op, a, b } = self.g.at(m) else { return None };
+        if elem != val_elem || op == Cmp::Eq {
+            return None;
+        }
+        let is_acc = |id: Id| matches!(self.g.at(id), Node::Acc { elem: e, phi } if e == val_elem && phi == val_phi);
+        let mut cand_on_lhs = if a == cand && is_acc(b) {
+            true
+        } else if b == cand && is_acc(a) {
+            false
+        } else {
+            return None;
+        };
+        let signed = elem.is_float() || matches!(op, Cmp::Gt | Cmp::Ge);
+        let mut strict = matches!(op, Cmp::Gt | Cmp::GtU);
+        if !update_on_true {
+            // For floats, `!(a > b)` is true on NaN (overwriting `best` with NaN!), which is NOT standard `if x > best`.
+            if elem.is_float() {
+                return None;
+            }
+            // For integers: `!(a > b) <=> b >= a`, `!(a >= b) <=> b > a`.
+            cand_on_lhs = !cand_on_lhs;
+            strict = !strict;
+        }
+        Some((cand_on_lhs, signed, strict))
+    }
+
     fn reductions(&mut self) -> Result<Vec<Red>, Why> {
         let header = self.forest.loops[self.l].header;
-        let mut out = Vec::new();
-        for (i, &phi) in self.accs.clone().iter().enumerate() {
+        let accs = self.accs.clone();
+        let mut raw: Vec<(Val, VecElem, Id, Option<Val>)> = Vec::with_capacity(accs.len());
+        for &phi in &accs {
             let p = self.defs.phi(self.f, phi).expect("a header phi");
             let elem =
                 elem_of(p.ty).filter(|_| p.ty != Ty::Ptr).ok_or("a value of a type without lanes goes around")?;
             let inside: Vec<_> = p.args.iter().copied().filter(|a| self.forest.contains(self.l, a.0)).collect();
             let next =
                 self.merge(elem, header, &inside).ok_or("a value that goes around the loop, not in vector form")?;
+            let out_v = if inside.len() == 1 { Some(inside[0].1) } else { None };
+            raw.push((phi, elem, next, out_v));
+        }
+
+        // Phase 1: recognize paired `(ArgExt, ArgIdx)` reductions (`if a[i] > best { best = a[i]; best_idx = i; }`).
+        #[derive(Clone, Copy)]
+        struct ExtCand {
+            cand: Id,
+            is_max: bool,
+            signed: bool,
+            /// `None` if `expr.rs` folded integer `Select(Cmp)` -> `Min/Max` (strictness comes from `ArgIdx`'s `Cmp`).
+            strict: Option<bool>,
+        }
+        let mut ext_cands: Vec<Option<ExtCand>> = vec![None; raw.len()];
+        for (i, &(_, elem, next, _)) in raw.iter().enumerate() {
+            let is_acc = |id: Id| matches!(self.g.at(id), Node::Acc { elem: e, phi } if e == elem && phi == i as u32);
+            match self.g.at(next) {
+                Node::Bin {
+                    elem: be,
+                    op: op @ (VecBinOp::MaxS | VecBinOp::MaxU | VecBinOp::MinS | VecBinOp::MinU),
+                    a,
+                    b,
+                } if be == elem => {
+                    let cand = if is_acc(a) && !self.g.has_acc(b) {
+                        b
+                    } else if is_acc(b) && !self.g.has_acc(a) {
+                        a
+                    } else {
+                        continue;
+                    };
+                    ext_cands[i] = Some(ExtCand {
+                        cand,
+                        is_max: matches!(op, VecBinOp::MaxS | VecBinOp::MaxU),
+                        signed: matches!(op, VecBinOp::MaxS | VecBinOp::MinS),
+                        strict: None,
+                    });
+                }
+                Node::Select { elem: se, mask, t, f } if se == elem => {
+                    let (cand, update_on_true) = if is_acc(f) && !self.g.has_acc(t) {
+                        (t, true)
+                    } else if is_acc(t) && !self.g.has_acc(f) {
+                        (f, false)
+                    } else {
+                        continue;
+                    };
+                    if let Some((is_max, signed, strict)) = self.extract_ext_cmp(mask, elem, cand, i as u32, update_on_true) {
+                        ext_cands[i] = Some(ExtCand { cand, is_max, signed, strict: Some(strict) });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut paired: Vec<Option<(RedKind, Vec<(Id, bool)>)>> = vec![None; raw.len()];
+        for (j, &(_, idx_elem, next, _)) in raw.iter().enumerate() {
+            if idx_elem.is_float() {
+                continue;
+            }
+            let Node::Select { elem: se, mask, t, f } = self.g.at(next) else { continue };
+            if se != idx_elem {
+                continue;
+            }
+            let is_idx_acc = |id: Id| matches!(self.g.at(id), Node::Acc { elem: e, phi } if e == idx_elem && phi == j as u32);
+            let (payload, update_on_true) = if is_idx_acc(f) && !self.g.has_acc(t) {
+                (t, true)
+            } else if is_idx_acc(t) && !self.g.has_acc(f) {
+                (f, false)
+            } else {
+                continue;
+            };
+            let (iv, iv_elem, conv) = match self.g.at(payload) {
+                Node::Iv { elem: ie, iv } if !ie.is_float() => (iv, ie, None),
+                Node::Conv { from, to, op: op @ (Conv::ZExt | Conv::SExt | Conv::Trunc), a }
+                    if to == idx_elem && !from.is_float() =>
+                {
+                    let Node::Iv { elem: ie, iv } = self.g.at(a) else { continue };
+                    if ie != from {
+                        continue;
+                    }
+                    (iv, ie, Some(op))
+                }
+                _ => continue,
+            };
+            for (i, &(_, val_elem, _, _)) in raw.iter().enumerate() {
+                if i == j || paired[i].is_some() || paired[j].is_some() {
+                    continue;
+                }
+                let Some(ec) = ext_cands[i] else { continue };
+                let Some((is_max, signed, strict)) =
+                    self.extract_ext_cmp(mask, val_elem, ec.cand, i as u32, update_on_true)
+                else {
+                    continue;
+                };
+                if is_max == ec.is_max && signed == ec.signed && ec.strict.is_none_or(|s| s == strict) {
+                    paired[i] = Some((
+                        RedKind::ArgExt { is_max, signed, strict, partner: j as u16 },
+                        vec![(ec.cand, false)],
+                    ));
+                    paired[j] = Some((RedKind::ArgIdx { partner: i as u16, iv, conv, iv_elem }, Vec::new()));
+                    break;
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(raw.len());
+        for (i, (phi, elem, next, out_v)) in raw.into_iter().enumerate() {
+            if let Some((kind, terms)) = paired[i].take() {
+                out.push(Red { phi, elem, out: out_v, kind, terms });
+                continue;
+            }
             let mut kind = None;
             let mut terms = Vec::new();
             self.chain(next, i as u32, &mut kind, &mut terms).ok_or("a value that depends on the iteration before")?;
@@ -874,8 +1080,7 @@ impl<'a> Build<'a> {
                 kind = if or { RedKind::OrBit } else { RedKind::AndBit };
                 terms = masks.into_iter().map(|m| (if or { m } else { self.g.not(m) }, false)).collect();
             }
-            let next = if inside.len() == 1 { Some(inside[0].1) } else { None };
-            out.push(Red { phi, elem, out: next, kind, terms });
+            out.push(Red { phi, elem, out: out_v, kind, terms });
         }
         Ok(out)
     }
@@ -942,7 +1147,8 @@ impl<'a> Build<'a> {
         })
     }
 
-    /// `mask ? t : f` where both arms go on from a common value: that value; what the arms add gets the mask.
+    /// `mask ? t : f` (or nested `Select` / `else if` / multi-branch reduction trees up to depth 8) where every leaf
+    /// arm goes on from a common value: returns that value, pushing the masked (or single collapsed `Select`) terms.
     fn choice(
         &mut self,
         elem: VecElem,
@@ -952,31 +1158,154 @@ impl<'a> Build<'a> {
         kind: &mut Option<RedKind>,
         terms: &mut Vec<(Id, bool)>,
     ) -> Option<Id> {
-        let mut arm = |s: &mut Self, mut n: Id| -> Vec<(Id, Option<(Id, bool)>)> {
+        enum ChoiceArm {
+            Split(Id, Box<ChoiceArm>, Box<ChoiceArm>),
+            Leaf(Vec<(Id, Option<(Id, bool)>)>),
+        }
+        fn collect(
+            s: &mut Build<'_>,
+            n: Id,
+            k: &mut Option<RedKind>,
+            depth: u8,
+            leaves: &mut usize,
+        ) -> Option<ChoiceArm> {
+            if depth > 0
+                && *leaves < 16
+                && let Node::Select { mask, t, f, .. } = s.g.at(n)
+                && !s.g.has_acc(mask)
+                && s.g.has_acc(t)
+                && s.g.has_acc(f)
+            {
+                let lt = collect(s, t, k, depth - 1, leaves)?;
+                let lf = collect(s, f, k, depth - 1, leaves)?;
+                return Some(ChoiceArm::Split(mask, Box::new(lt), Box::new(lf)));
+            }
+            *leaves += 1;
+            if *leaves > 16 {
+                return None;
+            }
             let mut l = vec![(n, None)];
-            while let Some((k, term, next)) = s.link(n) {
-                if kind.is_some_and(|x| x != k) {
+            let mut cur = n;
+            while let Some((rk, term, next)) = s.link(cur) {
+                if k.is_some_and(|x| x != rk) {
                     break;
                 }
-                *kind = Some(k);
+                *k = Some(rk);
                 l.push((next, Some(term)));
-                n = next;
+                cur = next;
             }
-            l
-        };
-        let (x, y) = (arm(self, t), arm(self, f));
-        let (i, j) = x.iter().enumerate().find_map(|(i, p)| Some((i, y.iter().position(|q| q.0 == p.0)?)))?;
-        let kind = (*kind)?;
-        let id = self.identity(elem, kind)?;
-        let not = self.g.not(mask);
-        for (m, part) in [(mask, &x[1..=i]), (not, &y[1..=j])] {
-            for &(_, t) in part {
-                let (t, neg) = t.expect("a term on every step");
-                let t = self.g.select(elem, m, t, id);
-                terms.push((t, neg));
+            Some(ChoiceArm::Leaf(l))
+        }
+        fn first_leaf(a: &ChoiceArm) -> &[(Id, Option<(Id, bool)>)] {
+            match a {
+                ChoiceArm::Split(_, t, _) => first_leaf(t),
+                ChoiceArm::Leaf(l) => l,
             }
         }
-        Some(x[i].0)
+        fn all_have(a: &ChoiceArm, base: Id) -> bool {
+            match a {
+                ChoiceArm::Split(_, t, f) => all_have(t, base) && all_have(f, base),
+                ChoiceArm::Leaf(l) => l.iter().any(|x| x.0 == base),
+            }
+        }
+        fn single_neg(a: &ChoiceArm, base: Id, neg: &mut Option<bool>) -> bool {
+            match a {
+                ChoiceArm::Split(_, t, f) => single_neg(t, base, neg) && single_neg(f, base, neg),
+                ChoiceArm::Leaf(l) => {
+                    let pos = l.iter().position(|x| x.0 == base).expect("base present");
+                    if pos == 0 {
+                        true
+                    } else if pos == 1 {
+                        let n = l[1].1.expect("step").1;
+                        if neg.is_some_and(|prev| prev != n) {
+                            return false;
+                        }
+                        *neg = Some(n);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+        fn fold_single(a: &ChoiceArm, base: Id, id: Id, elem: VecElem, g: &mut Graph) -> Id {
+            match a {
+                ChoiceArm::Split(m, t, f) => {
+                    let tv = fold_single(t, base, id, elem, g);
+                    let fv = fold_single(f, base, id, elem, g);
+                    g.select(elem, *m, tv, fv)
+                }
+                ChoiceArm::Leaf(l) => {
+                    if l[0].0 == base {
+                        id
+                    } else {
+                        l[1].1.expect("step").0
+                    }
+                }
+            }
+        }
+        fn emit_masked(
+            a: &ChoiceArm,
+            cur_mask: Id,
+            base: Id,
+            id: Id,
+            elem: VecElem,
+            g: &mut Graph,
+            terms: &mut Vec<(Id, bool)>,
+        ) {
+            match a {
+                ChoiceArm::Split(m, t, f) => {
+                    let tm = g.and(cur_mask, *m);
+                    let nm = g.not(*m);
+                    let fm = g.and(cur_mask, nm);
+                    emit_masked(t, tm, base, id, elem, g, terms);
+                    emit_masked(f, fm, base, id, elem, g, terms);
+                }
+                ChoiceArm::Leaf(l) => {
+                    let pos = l.iter().position(|x| x.0 == base).expect("base present");
+                    for &(_, t) in &l[1..=pos] {
+                        let (t, neg) = t.expect("a term on every step");
+                        let t = g.select(elem, cur_mask, t, id);
+                        terms.push((t, neg));
+                    }
+                }
+            }
+        }
+
+        // Try shallow (depth 0) first so sequential `if c1 { acc += x }; if c2 { acc += y }` shares `s1` directly;
+        // if that has no common ancestor, recurse up to depth 7 to flatten `else if` / nested `if` trees!
+        let mut found = None;
+        for max_depth in [0u8, 7] {
+            let mut k = *kind;
+            let mut leaves = 0;
+            if let (Some(lt), Some(lf)) = (
+                collect(self, t, &mut k, max_depth, &mut leaves),
+                collect(self, f, &mut k, max_depth, &mut leaves),
+            ) {
+                let tree = ChoiceArm::Split(mask, Box::new(lt), Box::new(lf));
+                if let Some(base) = first_leaf(&tree).iter().find(|p| all_have(&tree, p.0)).map(|p| p.0)
+                    && let Some(rk) = k
+                    && let Some(id) = self.identity(elem, rk)
+                {
+                    found = Some((tree, base, rk, id));
+                    break;
+                }
+            }
+        }
+        let (tree, base, rk, id) = found?;
+        *kind = Some(rk);
+
+        let mut neg = None;
+        if single_neg(&tree, base, &mut neg)
+            && let Some(neg) = neg
+        {
+            let term = fold_single(&tree, base, id, elem, &mut self.g);
+            terms.push((term, neg));
+        } else {
+            let yes = self.g.mask_const(true);
+            emit_masked(&tree, yes, base, id, elem, &mut self.g, terms);
+        }
+        Some(base)
     }
 
     /// The value that changes nothing.
@@ -1083,25 +1412,77 @@ impl Plan {
     }
 
     /// A search may only read where the loop itself reads, or next to it: all it needs has to be one element after the
-    /// other, read by every iteration before it can leave.
+    /// other, read by every iteration before it can leave. Up to 4 distinct arrays (`memcmp`/`slice::eq`) or a single
+    /// 16B/32B fixed-stride struct bundle (`Rec16`/`Rec32` equality scan) are allowed.
     fn one_load(&mut self) -> Result<(), Why> {
         let Some(s) = &mut self.search else { return Ok(()) };
         if self.accesses.iter().any(|a| a.store) {
             return Err("a search that also writes");
         }
-        let used = |a: &&Access| a.used && a.stride != Stride::Same;
-        let is_first = |a: &Access| {
-            used(&a) && a.certain && a.stride == Stride::Next(false) && self.graph.at(a.mask) == Node::True
-        };
-        s.load = self.accesses.iter().position(is_first).ok_or("a search in something else than an array")?;
-        let l = &self.accesses[s.load];
-        if self.accesses.iter().filter(used).any(|a| (a.group, a.off, a.elem.bits()) != (l.group, l.off, l.elem.bits()))
+        let mut loads: Vec<usize> = Vec::new();
+        let mut bundle_id: Option<u32> = None;
+        let mut bundle_only = true;
+        for (i, a) in self.accesses.iter().enumerate() {
+            if !a.used || a.stride == Stride::Same {
+                continue;
+            }
+            if let Some(bid) = a.bundle {
+                if bundle_id.is_some_and(|prev| prev != bid) {
+                    bundle_only = false;
+                }
+                bundle_id = Some(bid);
+            } else {
+                bundle_only = false;
+            }
+            if a.bundle.is_none() && (!a.certain || a.stride != Stride::Next(false) || self.graph.at(a.mask) != Node::True)
+            {
+                return Err("a search in something else than an array");
+            }
+            let key = (a.group, a.off, a.elem.bits());
+            if !loads.iter().any(|&j| {
+                let l = &self.accesses[j];
+                (l.group, l.off, l.elem.bits()) == key
+            }) {
+                loads.push(i);
+            }
+        }
+        if loads.is_empty() {
+            return Err("a search in something else than an array");
+        }
+        if bundle_only
+            && let Some(bid) = bundle_id
         {
+            let b = &self.bundles[bid as usize];
+            let rec_bytes = b.n as i64 * (b.elem.bits() as i64 / 8);
+            let ok_shape = matches!((b.n, b.elem), (2, VecElem::I64) | (4, VecElem::I64) | (4, VecElem::I32));
+            let has_base_uncond = loads.iter().any(|&i| {
+                let a = &self.accesses[i];
+                a.certain && self.graph.at(a.mask) == Node::True && a.off == b.off
+            });
+            if !ok_shape
+                || b.store
+                || self.groups[b.group as usize].step != rec_bytes
+                || !has_base_uncond
+                || (s.limit.count.block != self.header && s.limit.count.stay != self.header)
+            {
+                return Err("a search in something else than an array");
+            }
+            s.loads = loads;
+            return Ok(());
+        }
+        if bundle_id.is_some() {
+            return Err("a search in something else than an array");
+        }
+        if loads.len() > 4 {
             return Err("a search in several places");
+        }
+        if loads.len() >= 2 && s.limit.count.block != self.header && s.limit.count.stay != self.header {
+            return Err("a search without a limit to change");
         }
         if self.accesses.iter().any(|a| a.used && a.stride == Stride::Same && self.graph.at(a.mask) != Node::True) {
             return Err("a search that may not read what it compares with");
         }
+        s.loads = loads;
         Ok(())
     }
 

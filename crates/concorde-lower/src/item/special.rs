@@ -8,7 +8,10 @@ use concorde_layout::data::Variants;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::tk;
 
-use super::fast::{is_niche_some_at_0, is_thin_ptr};
+use super::fast::{
+    ControlFlowScalar, IterPredKind, control_flow_scalar, is_niche_some_at_0, is_thin_ptr, is_unit_bool_enum,
+    niche_err_scalar, niche_none_scalar, niche_untagged_scalar,
+};
 
 impl Fx<'_, '_, '_> {
     /// Calls lowered in place. `core::mem::zeroed::<T>()` (`#[inline(always)]`: `MaybeUninit::zeroed().assume_init()`)
@@ -64,13 +67,43 @@ impl Fx<'_, '_, '_> {
             }
             return Ok(None);
         }
+        // `-O0` (`!self.optimizing()`, where `inline_max_depth == 0`): `core::hint::black_box::<T>(x)` is an identity
+        // identical to `intrinsics.rs:248`, avoiding an unnecessary monomorphized callee (and keeping `-O0` incremental
+        // body-only patches from introducing a brand-new `black_box::<T>` instance).
+        if vals.len() == 1
+            && !self.cx.ceval.mode
+            && !self.optimizing()
+            && self.cx.in_core_or_alloc(def)
+            && self.cx.name_str(def) == "black_box"
+            && vals[0].1 == ret
+            && self.cx.path_str(def).starts_with("core::hint::")
+        {
+            return Ok(Some(vals[0].0));
+        }
+        // `-O0` fast path for `Vec::<T>::push` (`!needs_drop`, `<= 16 B`, non-ZST) & ASCII `String::push`:
+        // falls back to `def` on reallocation (zero new callees, incremental-safe) while eliminating 99% of `Vec::push` calls!
+        if vals.len() == 2
+            && !self.cx.ceval.mode
+            && !self.optimizing()
+            && self.cx.in_core_or_alloc(def)
+            && self.tb.def != def
+            && self.cx.name_str(def) == "push"
+            && {
+                let p = self.cx.path_str(def);
+                p.starts_with("alloc::vec::") || p.starts_with("alloc::string::")
+            }
+        {
+            if let Some(v) = self.vec_or_string_push_fast(def, args, vals, ret)? {
+                return Ok(Some(v));
+            }
+        }
         // Depth-independent 0-block fast paths for zero-panic transparent `core` primitives (`NonNull`, `slice`,
         // `str`, `ptr::{metadata, read}`, `Borrow`, `IntoIterator`, `ManuallyDrop`, `MaybeUninit`, `From<narrow>`,
         // scalar `Clone`, `Option::unwrap_unchecked`, branchless primitive `Ord::cmp`/`PartialEq`/`PartialOrd`/
         // `min`/`max`, and `SliceIndex::get_unchecked(_mut)`): eliminates `bl` calls and `OP_FRAMEADDR` poisoning
         // inside deeply inlined iterators (`BTreeMap`, `regex`, `slice::Iter`, `hashbrown`, `indexmap`).
         if self.cx.ceval.mode
-            || !self.cx.in_core_or_alloc(def)
+            || !self.cx.in_special_crate(def)
             || self.cx.opt_policy().inline_max_depth == 0
         {
             return Ok(None);
@@ -94,7 +127,9 @@ impl Fx<'_, '_, '_> {
                             return Ok(Some(V::Sc(self.ptr_parts(v0, t0)?.0, TY_PTR)));
                         }
                     }
-                    if (path.starts_with("alloc::vec::") || path.starts_with("alloc::string::"))
+                    if (path.starts_with("alloc::vec::")
+                        || path.starts_with("alloc::string::")
+                        || path.starts_with("rustc_index::vec::"))
                         && self.is_thin_ptr_ty(t0)?
                         && self.is_thin_ptr_ty(ret)?
                         && let Some((base_off, offs)) = self.vec_or_string_offs(t0)?
@@ -104,6 +139,9 @@ impl Fx<'_, '_, '_> {
                     }
                 }
                 "as_ref" | "as_mut" => {
+                    if path.starts_with("alloc::vec::") || path.starts_with("alloc::string::") {
+                        return self.vec_or_string_fat_slice(v0, t0, ret);
+                    }
                     if path.starts_with("core::ptr::non_null::")
                         && self.is_thin_ptr_ty(t0)?
                         && self.is_thin_ptr_ty(ret)?
@@ -125,6 +163,11 @@ impl Fx<'_, '_, '_> {
                         && matches!(&opt_tl.l.variants, Variants::Multiple { .. })
                     {
                         let p = self.sc(v0, TY_PTR)?;
+                        if let Some((vty, ns)) = niche_none_scalar(&opt_tl) {
+                            let raw = self.ld(Pl::ptr(p), vty);
+                            let is_some = self.cmp_ne_imm(vty, raw, ns);
+                            return Ok(Some(V::Sc(self.mask_ptr_by_bool(p, is_some), TY_PTR)));
+                        }
                         let vi = self.variant_index(Pl::ptr(p), opt_ty)?;
                         let off = self.field_off(&opt_tl, 1, 0)?;
                         let payload_ptr = if off == 0 {
@@ -134,7 +177,8 @@ impl Fx<'_, '_, '_> {
                             self.b.imm(OP_ADDI, ty, d, p, off);
                             d
                         };
-                        return Ok(Some(V::Sc(self.mask_ptr_by_bit64(payload_ptr, vi), TY_PTR)));
+                        let is_some = self.cmp_ne_imm(TY_I64, vi, 0);
+                        return Ok(Some(V::Sc(self.mask_ptr_by_bool(payload_ptr, is_some), TY_PTR)));
                     }
                 }
                 "cast"
@@ -155,8 +199,7 @@ impl Fx<'_, '_, '_> {
                         && self.tl(ret)?.sc == Some(TY_I8) =>
                 {
                     let p = self.sc(v0, TY_PTR)?;
-                    let z = self.konst(TY_I64, 0);
-                    return Ok(Some(V::Sc(self.b.cmp_new(OP_ICMP_EQ, TY_I64, p, z), TY_I8)));
+                    return Ok(Some(V::Sc(self.cmp_eq_imm(TY_PTR, p, 0), TY_I8)));
                 }
                 "addr"
                     if (path.starts_with("core::ptr::const_ptr::") || path.starts_with("core::ptr::mut_ptr::"))
@@ -195,6 +238,15 @@ impl Fx<'_, '_, '_> {
                     if path.starts_with("alloc::vec::") || path.starts_with("alloc::string::") {
                         return self.vec_or_string_fat_slice(v0, t0, ret);
                     }
+                    if path.starts_with("alloc::boxed::")
+                        && self.is_thin_ptr_ty(t0)?
+                        && let Some(box_ty) = self.cx.pointee(t0)
+                        && self.is_adt_path(box_ty, "alloc::boxed::Box")
+                        && matches!(self.cx.tkind(ret), tk::REF | tk::REF_MUT)
+                        && self.tl(box_ty)?.l.size == self.tl(ret)?.l.size
+                    {
+                        return self.fast_ptr_load(v0, t0, ret, 16);
+                    }
                 }
                 "as_slice" | "as_mut_slice" | "as_str"
                     if path.starts_with("alloc::vec::") || path.starts_with("alloc::string::") =>
@@ -202,7 +254,9 @@ impl Fx<'_, '_, '_> {
                     return self.vec_or_string_fat_slice(v0, t0, ret);
                 }
                 "capacity"
-                    if (path.starts_with("alloc::vec::") || path.starts_with("alloc::string::"))
+                    if (path.starts_with("alloc::vec::")
+                        || path.starts_with("alloc::string::")
+                        || path.starts_with("rustc_index::vec::"))
                         && self.is_thin_ptr_ty(t0)?
                         && self.tl(ret)?.sc == Some(TY_I64)
                         && let Some((base_off, offs)) = self.vec_or_string_offs(t0)?
@@ -226,15 +280,31 @@ impl Fx<'_, '_, '_> {
                             || (path.starts_with("core::str::") && self.is_pointee_kind(t0, tk::STR))
                         {
                             (self.tl(t0)?.l.size == 16).then(|| self.ptr_parts(v0, t0).map(|(_, m)| m)).transpose()?.flatten()
-                        } else if path.starts_with("alloc::vec::") || path.starts_with("alloc::string::") {
+                        } else if path.starts_with("alloc::vec::")
+                            || path.starts_with("alloc::string::")
+                            || path.starts_with("rustc_index::vec::")
+                        {
                             self.vec_len_fast(v0, t0)?
+                        } else if path.starts_with("core::iter::traits::exact_size::")
+                            || path.starts_with("core::slice::iter::")
+                            || path.starts_with("core::iter::adapters::")
+                            || path.starts_with("core::str::iter::")
+                        {
+                            if let Some(len) = self.slice_iter_count_or_len_fast(v0, t0, true)? {
+                                Some(len)
+                            } else if let Some(len) = self.windows_iter_count_or_len_fast(v0, t0, true)? {
+                                Some(len)
+                            } else if let Some(len) = self.chunks_exact_count_or_len_fast(v0, t0, true)? {
+                                Some(len)
+                            } else {
+                                self.slice_step_by_count_or_len_fast(v0, t0, true)?
+                            }
                         } else {
                             None
                         };
                         if let Some(len) = len_slot {
                             return Ok(Some(if is_empty {
-                                let z = self.konst(TY_I64, 0);
-                                V::Sc(self.b.cmp_new(OP_ICMP_EQ, TY_I64, len, z), TY_I8)
+                                V::Sc(self.cmp_eq_imm(TY_I64, len, 0), TY_I8)
                             } else {
                                 V::Sc(len, TY_I64)
                             }));
@@ -330,6 +400,194 @@ impl Fx<'_, '_, '_> {
                         return Ok(Some(v));
                     }
                 }
+                "bytes" if path.starts_with("core::str::") && self.is_pointee_kind(t0, tk::STR) => {
+                    if let Some(v) = self.str_bytes_new_fast(v0, t0, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "first" | "first_mut" | "last" | "last_mut"
+                    if (path.starts_with("core::slice::") && self.is_pointee_kind(t0, tk::SLICE))
+                        || path.starts_with("alloc::vec::")
+                        || path.starts_with("rustc_index::vec::") =>
+                {
+                    if let Some(v) = self.slice_first_last_fast(v0, t0, ret, matches!(name, "last" | "last_mut"))? {
+                        return Ok(Some(v));
+                    }
+                }
+                "pop" if path.starts_with("alloc::vec::") || path.starts_with("rustc_index::vec::") => {
+                    if let Some(v) = self.vec_pop_fast(v0, t0, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "clear"
+                    if path.starts_with("alloc::vec::")
+                        || path.starts_with("alloc::string::")
+                        || path.starts_with("rustc_index::vec::") =>
+                {
+                    if let Some(v) = self.vec_clear_fast(v0, t0, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "reverse" if self.tb.def != def && path.starts_with("core::slice::") => {
+                    if let Some(v) = self.slice_reverse_fast(v0, t0, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "dedup" if self.tb.def != def && path.starts_with("alloc::vec::") => {
+                    if let Some(v) = self.vec_dedup_fast(v0, t0, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "with_capacity"
+                    if self.tb.def != def
+                        && (path.starts_with("alloc::vec::")
+                            || path.starts_with("alloc::string::")
+                            || path.starts_with("rustc_index::vec::")) =>
+                {
+                    if let Some(v) = self.vec_or_string_with_capacity_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "to_vec" if self.tb.def != def && path.starts_with("alloc::slice::") => {
+                    if let Some(v) = self.slice_or_str_to_vec_fast(v0, t0, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "to_owned"
+                    if self.tb.def != def && (path.starts_with("alloc::slice::") || path.starts_with("alloc::str::")) =>
+                {
+                    if let Some(v) = self.slice_or_str_to_vec_fast(v0, t0, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "rev" if path.starts_with("core::iter::traits::iterator::")
+                    && self.is_adt_path(ret, "core::iter::adapters::rev::Rev")
+                    && self.is_fast_iter_chain(t0, true)? =>
+                {
+                    return self.fast_transparent_id(v0, t0, ret);
+                }
+                "copied" | "cloned" => {
+                    if path.starts_with("core::iter::traits::iterator::")
+                        && self.is_adt_path(
+                            ret,
+                            if name == "copied" {
+                                "core::iter::adapters::copied::Copied"
+                            } else {
+                                "core::iter::adapters::cloned::Cloned"
+                            },
+                        )
+                        && self.is_fast_iter_chain(t0, false)?
+                    {
+                        return self.fast_transparent_id(v0, t0, ret);
+                    }
+                    if path.starts_with("core::option::") || path.starts_with("core::result::") {
+                        if let Some(v) =
+                            self.option_copied_fast(v0, t0, ret, name == "cloned", path.starts_with("core::result::"))?
+                        {
+                            return Ok(Some(v));
+                        }
+                    }
+                }
+                "count"
+                    if self.tb.def != def
+                        && self.tl(ret)?.sc == Some(TY_I64)
+                        && (path.starts_with("core::iter::traits::iterator::")
+                            || path.starts_with("core::slice::iter::")
+                            || path.starts_with("core::iter::adapters::")
+                            || path.starts_with("core::str::iter::")) =>
+                {
+                    if let Some(len) = self.slice_iter_count_or_len_fast(v0, t0, false)? {
+                        return Ok(Some(V::Sc(len, TY_I64)));
+                    }
+                    if let Some(cnt) = self.slice_iter_filter_count_fast(v0, t0)? {
+                        return Ok(Some(V::Sc(cnt, TY_I64)));
+                    }
+                    if let Some(len) = self.windows_iter_count_or_len_fast(v0, t0, false)? {
+                        return Ok(Some(V::Sc(len, TY_I64)));
+                    }
+                    if let Some(len) = self.chunks_exact_count_or_len_fast(v0, t0, false)? {
+                        return Ok(Some(V::Sc(len, TY_I64)));
+                    }
+                    if let Some(len) = self.slice_step_by_count_or_len_fast(v0, t0, false)? {
+                        return Ok(Some(V::Sc(len, TY_I64)));
+                    }
+                }
+                "remainder" | "into_remainder" if path.starts_with("core::slice::iter::") => {
+                    if let Some(v) = self.chunks_exact_remainder_fast(v0, t0, ret, name == "into_remainder")? {
+                        return Ok(Some(v));
+                    }
+                }
+                "sum" | "product" if self.tb.def != def && path.starts_with("core::iter::traits::iterator::") => {
+                    let is_prod = name == "product";
+                    if let Some(v) = self.slice_iter_sum_or_product_fast(v0, t0, ret, is_prod)? {
+                        return Ok(Some(v));
+                    }
+                    if let Some(v) = self.slice_step_by_sum_or_product_fast(v0, t0, ret, is_prod)? {
+                        return Ok(Some(v));
+                    }
+                    if let Some(v) = self.range_iter_sum_or_product_fast(v0, t0, ret, is_prod)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "min" | "max" if self.tb.def != def && path.starts_with("core::iter::traits::iterator::") => {
+                    if let Some(v) = self.slice_iter_min_or_max_fast(v0, t0, ret, name == "max")? {
+                        return Ok(Some(v));
+                    }
+                }
+                "collect" if self.tb.def != def && path.starts_with("core::iter::traits::iterator::") => {
+                    if let Some(v) = self.slice_iter_collect_vec_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                    if let Some(v) = self.range_iter_collect_vec_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "split_first" | "split_first_mut" | "split_last" | "split_last_mut"
+                    if path.starts_with("core::slice::") && self.is_pointee_kind(t0, tk::SLICE) =>
+                {
+                    if let Some(v) =
+                        self.slice_split_first_last_fast(v0, t0, ret, matches!(name, "split_last" | "split_last_mut"))?
+                    {
+                        return Ok(Some(v));
+                    }
+                }
+                "take" if path.starts_with("core::option::") => {
+                    if let Some(v) = self.option_take_replace_fast(v0, t0, None, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "take" if path == "core::mem::take" && self.is_thin_ptr_ty(t0)? && self.cx.pointee(t0) == Some(ret) => {
+                    if self.is_adt_path(ret, "core::option::Option") {
+                        if let Some(v) = self.option_take_replace_fast(v0, t0, None, ret)? {
+                            return Ok(Some(v));
+                        }
+                    } else if self.cx.tkind(ret) == tk::TUPLE && self.tl(ret)?.l.size == 0 {
+                        return Ok(Some(V::Zst));
+                    } else if matches!(
+                        self.cx.tkind(ret),
+                        tk::INT | tk::UINT | tk::BOOL | tk::CHAR | tk::FLOAT
+                    ) && let Some(rty) = self.tl(ret)?.sc
+                        && rty != TY_I128
+                    {
+                        let p = self.sc(v0, TY_PTR)?;
+                        let old = self.ld(Pl::ptr(p), rty);
+                        let z = self.konst(rty, 0);
+                        self.st(Pl::ptr(p), rty, z);
+                        return Ok(Some(V::Sc(old, rty)));
+                    }
+                }
+                "unwrap" if path.starts_with("core::option::") || path.starts_with("core::result::") => {
+                    if let Some(v) =
+                        self.option_result_unwrap_expect_fast(def, args, vals, ret, path.starts_with("core::result::"))?
+                    {
+                        return Ok(Some(v));
+                    }
+                }
+                "enumerate" if path.starts_with("core::iter::traits::iterator::") => {
+                    if let Some(v) = self.iter_enumerate_new_fast(v0, t0, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
                 "len_utf8" if path.starts_with("core::char::") && matches!(self.cx.tkind(t0), tk::CHAR | tk::UINT) => {
                     let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
                     if vtl.l.size == 4 && vtl.sc == Some(TY_I32) && rtl.l.size == 8 && rtl.sc == Some(TY_I64) {
@@ -387,6 +645,18 @@ impl Fx<'_, '_, '_> {
                 {
                     return Ok(Some(V::Sc(self.sc(v0, TY_PTR)?, TY_PTR)));
                 }
+                "new"
+                    if self.tb.def != def && (path.starts_with("alloc::boxed::") || path.starts_with("alloc::sync::")) =>
+                {
+                    if let Some(v) = self.box_or_arc_new_fast(v0, t0, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "err" if path.starts_with("core::result::") => {
+                    if let Some(v) = self.result_err_fast(v0, t0, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
                 "likely" | "unlikely"
                     if path.starts_with("core::hint::") && t0 == ret && self.tl(ret)?.sc == Some(TY_I8) =>
                 {
@@ -408,6 +678,11 @@ impl Fx<'_, '_, '_> {
                     if path.starts_with("core::ptr::non_null::") {
                         return self.fast_ptr_id(v0, t0, ret, true);
                     }
+                    if path.starts_with("alloc::string::") || path.starts_with("alloc::vec::") {
+                        if let Some(v) = self.slice_or_str_to_vec_fast(v0, t0, ret)? {
+                            return Ok(Some(v));
+                        }
+                    }
                     if (path.starts_with("core::convert::num::") || path.starts_with("core::char::convert::"))
                         && matches!(self.cx.tkind(t0), tk::INT | tk::UINT | tk::BOOL | tk::CHAR)
                         && matches!(self.cx.tkind(ret), tk::INT | tk::UINT)
@@ -421,17 +696,163 @@ impl Fx<'_, '_, '_> {
                     }
                 }
                 "is_some" | "is_none" | "is_ok" | "is_err" => {
-                    let ok = (matches!(name, "is_some" | "is_none") && path.starts_with("core::option::"))
-                        || (matches!(name, "is_ok" | "is_err") && path.starts_with("core::result::"));
-                    if ok && self.is_thin_ptr_ty(t0)? && self.tl(ret)?.sc == Some(TY_I8)
+                    let is_opt = matches!(name, "is_some" | "is_none") && path.starts_with("core::option::");
+                    let is_res = matches!(name, "is_ok" | "is_err") && path.starts_with("core::result::");
+                    if (is_opt || is_res)
+                        && self.is_thin_ptr_ty(t0)?
+                        && self.tl(ret)?.sc == Some(TY_I8)
                         && let Some(adt_ty) = self.cx.pointee(t0)
-                        && !self.tl(adt_ty)?.l.uninhabited
                     {
+                        let adt_tl = self.tl(adt_ty)?;
+                        if !adt_tl.l.uninhabited {
+                            let p = self.sc(v0, TY_PTR)?;
+                            let (ok_var, err_var) = if is_opt { (1, 0) } else { (0, 1) };
+                            if let Some((vty, ns)) = niche_untagged_scalar(&adt_tl, ok_var, err_var) {
+                                let raw = self.ld(Pl::ptr(p), vty);
+                                let want_ok = matches!(name, "is_some" | "is_ok");
+                                let res = if want_ok {
+                                    self.cmp_ne_imm(vty, raw, ns)
+                                } else {
+                                    self.cmp_eq_imm(vty, raw, ns)
+                                };
+                                return Ok(Some(V::Sc(res, TY_I8)));
+                            }
+                            let vi = self.variant_index(Pl::ptr(p), adt_ty)?;
+                            let z = self.konst(TY_I64, 0);
+                            let op = if matches!(name, "is_none" | "is_ok") { OP_ICMP_EQ } else { OP_ICMP_NE };
+                            return Ok(Some(V::Sc(self.b.cmp_new(op, TY_I64, vi, z), TY_I8)));
+                        }
+                    }
+                }
+                "is_break" | "is_continue"
+                    if path.starts_with("core::ops::control_flow::")
+                        && self.is_thin_ptr_ty(t0)?
+                        && self.tl(ret)?.sc == Some(TY_I8)
+                        && let Some(cf_ty) = self.cx.pointee(t0) =>
+                {
+                    let cf_tl = self.tl(cf_ty)?;
+                    if !cf_tl.l.uninhabited {
                         let p = self.sc(v0, TY_PTR)?;
-                        let vi = self.variant_index(Pl::ptr(p), adt_ty)?;
-                        let z = self.konst(TY_I64, 0);
-                        let op = if matches!(name, "is_none" | "is_ok") { OP_ICMP_EQ } else { OP_ICMP_NE };
-                        return Ok(Some(V::Sc(self.b.cmp_new(op, TY_I64, vi, z), TY_I8)));
+                        let want_cont = name == "is_continue";
+                        if let Some(kind) = control_flow_scalar(&cf_tl) {
+                            let res = match kind {
+                                ControlFlowScalar::ContinueNiche { ty, cont_val } => {
+                                    let raw = self.ld(Pl::ptr(p), ty);
+                                    if want_cont {
+                                        self.cmp_eq_imm(ty, raw, cont_val)
+                                    } else {
+                                        self.cmp_ne_imm(ty, raw, cont_val)
+                                    }
+                                }
+                                ControlFlowScalar::BreakNiche { ty, brk_val } => {
+                                    let raw = self.ld(Pl::ptr(p), ty);
+                                    if want_cont {
+                                        self.cmp_ne_imm(ty, raw, brk_val)
+                                    } else {
+                                        self.cmp_eq_imm(ty, raw, brk_val)
+                                    }
+                                }
+                                ControlFlowScalar::UnitBool => {
+                                    let raw = self.ld(Pl::ptr(p), TY_I8);
+                                    if want_cont { self.cmp_eq_imm(TY_I8, raw, 0) } else { raw }
+                                }
+                            };
+                            return Ok(Some(V::Sc(res, TY_I8)));
+                        }
+                        let vi = self.variant_index(Pl::ptr(p), cf_ty)?;
+                        let res = if want_cont {
+                            self.cmp_eq_imm(TY_I64, vi, 0)
+                        } else {
+                            self.cmp_ne_imm(TY_I64, vi, 0)
+                        };
+                        return Ok(Some(V::Sc(res, TY_I8)));
+                    }
+                }
+                "break_value" | "continue_value"
+                    if path.starts_with("core::ops::control_flow::")
+                        && self.cx.tkind(t0) == tk::ADT
+                        && self.cx.tkind(ret) == tk::ADT =>
+                {
+                    let want_brk = name == "break_value";
+                    let args_id = self.cx.ent(t0)[2];
+                    let args0 = self.cx.list(args_id);
+                    // `ControlFlow<B, C>`: `break_value` drops `C` (`args0[1]`); `continue_value` drops `B` (`args0[0]`).
+                    let dropped_ty = if want_brk { args0.get(1) } else { args0.first() };
+                    if args0.len() == 2 && dropped_ty.is_some_and(|&dt| !self.cx.needs_drop(dt)) {
+                        let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
+                        if let Some(kind) = control_flow_scalar(&vtl) {
+                            match (kind, want_brk) {
+                                (ControlFlowScalar::ContinueNiche { ty: vty, cont_val }, true)
+                                | (ControlFlowScalar::BreakNiche { ty: vty, brk_val: cont_val }, false) => {
+                                    if let Some((rty, ns1)) = niche_none_scalar(&rtl)
+                                        && vtl.size == rtl.size
+                                        && (rty == vty
+                                            || (matches!(vty, TY_PTR | TY_I64) && matches!(rty, TY_PTR | TY_I64)))
+                                    {
+                                        let raw = self.sc(v0, vty)?;
+                                        if cont_val == ns1 {
+                                            return Ok(Some(V::Sc(raw, rty)));
+                                        }
+                                        let has_val = self.cmp_ne_imm(vty, raw, cont_val);
+                                        let out = if ns1 == 0 {
+                                            let d = self.tmp(rty);
+                                            self.b.op(OP_SELECT, rty, 1, d, has_val, raw);
+                                            d
+                                        } else {
+                                            let ns1_c = self.konst(rty, ns1);
+                                            self.select_scalar(rty, has_val, raw, ns1_c)
+                                        };
+                                        return Ok(Some(V::Sc(out, rty)));
+                                    }
+                                }
+                                (ControlFlowScalar::ContinueNiche { ty: vty, cont_val }, false)
+                                | (ControlFlowScalar::BreakNiche { ty: vty, brk_val: cont_val }, true)
+                                    if is_unit_bool_enum(&rtl) =>
+                                {
+                                    let raw = self.sc(v0, vty)?;
+                                    return Ok(Some(V::Sc(self.cmp_eq_imm(vty, raw, cont_val), TY_I8)));
+                                }
+                                (ControlFlowScalar::UnitBool, true) if is_unit_bool_enum(&rtl) => {
+                                    // `Continue(()) = 0 -> None = 0`, `Break(()) = 1 -> Some(()) = 1`: 0-op identity!
+                                    return Ok(Some(V::Sc(self.sc(v0, TY_I8)?, TY_I8)));
+                                }
+                                (ControlFlowScalar::UnitBool, false) if is_unit_bool_enum(&rtl) => {
+                                    let raw = self.sc(v0, TY_I8)?;
+                                    return Ok(Some(V::Sc(self.cmp_eq_imm(TY_I8, raw, 0), TY_I8)));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                "ok" if path.starts_with("core::result::")
+                    && self.cx.tkind(t0) == tk::ADT
+                    && self.cx.tkind(ret) == tk::ADT =>
+                {
+                    let args_id = self.cx.ent(t0)[2];
+                    let args0 = self.cx.list(args_id);
+                    if args0.len() == 2 && !self.cx.needs_drop(args0[1]) {
+                        let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
+                        if let (Some((vty, ns0)), Some((rty, ns1))) =
+                            (niche_err_scalar(&vtl), niche_none_scalar(&rtl))
+                            && vtl.size == rtl.size
+                            && (rty == vty || (matches!(vty, TY_PTR | TY_I64) && matches!(rty, TY_PTR | TY_I64)))
+                        {
+                            let raw = self.sc(v0, vty)?;
+                            if ns0 == ns1 {
+                                return Ok(Some(V::Sc(raw, rty)));
+                            }
+                            let is_ok = self.cmp_ne_imm(vty, raw, ns0);
+                            let out = if ns1 == 0 {
+                                let d = self.tmp(rty);
+                                self.b.op(OP_SELECT, rty, 1, d, is_ok, raw);
+                                d
+                            } else {
+                                let ns1_c = self.konst(rty, ns1);
+                                self.select_scalar(rty, is_ok, raw, ns1_c)
+                            };
+                            return Ok(Some(V::Sc(out, rty)));
+                        }
                     }
                 }
                 "get" if path.starts_with("core::cell::") && self.is_thin_ptr_ty(t0)?
@@ -447,10 +868,19 @@ impl Fx<'_, '_, '_> {
                         return self.fast_ptr_load(v0, t0, ret, 32);
                     }
                 }
-                "unwrap_unchecked" if path.starts_with("core::option::") => {
+                "unwrap_unchecked" if path.starts_with("core::option::") || path.starts_with("core::result::") => {
                     let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
-                    if vtl.size == rtl.size && vtl.sc == rtl.sc && is_niche_some_at_0(&vtl, false) && let Some(ty) = vtl.sc {
+                    let is_res = path.starts_with("core::result::");
+                    let niche_ok = if is_res { niche_err_scalar(&vtl).is_some() } else { is_niche_some_at_0(&vtl, false) };
+                    if vtl.size == rtl.size && vtl.sc == rtl.sc && niche_ok && let Some(ty) = vtl.sc {
                         return Ok(Some(V::Sc(self.sc(v0, ty)?, ty)));
+                    }
+                }
+                "unwrap_or_default" if path.starts_with("core::option::") || path.starts_with("core::result::") => {
+                    if let Some(v) =
+                        self.option_result_unwrap_or_default_fast(v0, t0, ret, path.starts_with("core::result::"))?
+                    {
+                        return Ok(Some(v));
                     }
                 }
                 _ => {}
@@ -461,6 +891,146 @@ impl Fx<'_, '_, '_> {
             let ((v0, t0), (v1, t1)) = (vals[0], vals[1]);
             let path = self.cx.path_str(def);
             match name {
+                "zip"
+                    if path.starts_with("core::iter::traits::iterator::")
+                        || path == "core::iter::adapters::zip::zip" =>
+                {
+                    if let Some(v) = self.iter_zip_new_fast(v0, t0, v1, t1, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "map" | "and_then"
+                    if (path.starts_with("core::option::")
+                        || (name == "map" && path.starts_with("core::result::"))) =>
+                {
+                    if let Some(v) = self.option_result_map_fast(
+                        v0,
+                        t0,
+                        v1,
+                        t1,
+                        ret,
+                        path.starts_with("core::result::"),
+                        name == "and_then",
+                    )? {
+                        return Ok(Some(v));
+                    }
+                }
+                "map" if path.starts_with("core::iter::traits::iterator::") => {
+                    if let Some(v) = self.iter_map_new_fast(v0, t0, v1, t1, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "filter" if path.starts_with("core::iter::traits::iterator::") => {
+                    if let Some(v) = self.iter_filter_new_fast(v0, t0, v1, t1, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "skip" | "take" if path.starts_with("core::iter::traits::iterator::") => {
+                    if let Some(v) = self.iter_skip_or_take_new_fast(v0, t0, v1, t1, ret, name == "skip")? {
+                        return Ok(Some(v));
+                    }
+                }
+                "step_by" if self.tb.def != def && path.starts_with("core::iter::traits::iterator::") => {
+                    if let Some(v) = self.iter_step_by_new_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "contains" if self.tb.def != def && path.starts_with("core::slice::") => {
+                    if let Some(v) = self.slice_contains_fast(v0, t0, v1, t1, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "from_elem" if self.tb.def != def && path == "alloc::vec::from_elem" => {
+                    if let Some(v) = self.vec_from_elem_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "windows" if self.tb.def != def && path.starts_with("core::slice::") => {
+                    if let Some(v) = self.slice_windows_new_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "chunks_exact" | "chunks_exact_mut" | "rchunks_exact" | "rchunks_exact_mut"
+                    if self.tb.def != def && path.starts_with("core::slice::") =>
+                {
+                    if let Some(v) = self.slice_chunks_exact_new_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "drain" if self.tb.def != def && path.starts_with("alloc::vec::") => {
+                    if let Some(v) = self.vec_drain_full_fast(v0, t0, t1, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "append" if self.tb.def != def && path.starts_with("alloc::vec::") => {
+                    if let Some(v) = self.vec_append_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "unwrap_or_else" if path.starts_with("core::option::") => {
+                    if let Some(v) = self.option_unwrap_or_else_fast(v0, t0, v1, t1, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "unwrap_or"
+                    if (path.starts_with("core::option::") || path.starts_with("core::result::"))
+                        && t1 == ret
+                        && !self.cx.needs_drop(t0)
+                        && !self.cx.needs_drop(ret) =>
+                {
+                    let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
+                    let niche = if path.starts_with("core::result::") {
+                        niche_err_scalar(&vtl)
+                    } else {
+                        niche_none_scalar(&vtl)
+                    };
+                    if let Some((vty, ns)) = niche
+                        && rtl.size == vtl.size
+                        && let Some(rty) = rtl.sc
+                        && (rty == vty || (matches!(vty, TY_PTR | TY_I64) && matches!(rty, TY_PTR | TY_I64)))
+                    {
+                        let raw = self.sc(v0, vty)?;
+                        let def_v = self.sc(v1, rty)?;
+                        let is_ok = self.cmp_ne_imm(vty, raw, ns);
+                        return Ok(Some(V::Sc(self.select_scalar(rty, is_ok, raw, def_v), rty)));
+                    }
+                }
+                "or"
+                    if path.starts_with("core::option::")
+                        && t0 == t1
+                        && t0 == ret
+                        && !self.cx.needs_drop(ret) =>
+                {
+                    let vtl = self.tl(t0)?;
+                    if let Some((vty, ns)) = niche_none_scalar(&vtl) {
+                        let a = self.sc(v0, vty)?;
+                        let b = self.sc(v1, vty)?;
+                        let is_some = self.cmp_ne_imm(vty, a, ns);
+                        return Ok(Some(V::Sc(self.select_scalar(vty, is_some, a, b), vty)));
+                    }
+                }
+                "and"
+                    if path.starts_with("core::option::")
+                        && t1 == ret
+                        && !self.cx.needs_drop(t0)
+                        && !self.cx.needs_drop(ret) =>
+                {
+                    let (vtl, rtl) = (self.tl(t0)?, self.tl(ret)?);
+                    if let (Some((vty, ns0)), Some((rty, ns1))) = (niche_none_scalar(&vtl), niche_none_scalar(&rtl)) {
+                        let a = self.sc(v0, vty)?;
+                        let b = self.sc(v1, rty)?;
+                        let is_some = self.cmp_ne_imm(vty, a, ns0);
+                        let out = if ns1 == 0 {
+                            let d = self.tmp(rty);
+                            self.b.op(OP_SELECT, rty, 1, d, is_some, b);
+                            d
+                        } else {
+                            let ns1_c = self.konst(rty, ns1);
+                            self.select_scalar(rty, is_some, b, ns1_c)
+                        };
+                        return Ok(Some(V::Sc(out, rty)));
+                    }
+                }
                 "rotate_left" | "rotate_right"
                     if t0 == ret
                         && path.starts_with("core::num::")
@@ -523,6 +1093,11 @@ impl Fx<'_, '_, '_> {
                         None
                     };
                     if let Some((sl, idx)) = pair && let Some(v) = self.slice_get_fast(sl, idx, ret, checked)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "replace" if path.starts_with("core::option::") => {
+                    if let Some(v) = self.option_take_replace_fast(v0, t0, Some((v1, t1)), ret)? {
                         return Ok(Some(v));
                     }
                 }
@@ -594,10 +1169,76 @@ impl Fx<'_, '_, '_> {
                         return Ok(Some(V::Sc(self.select_by_bit(vi_r, some_v, def_v, op_ty, rty), rty)));
                     }
                 }
-                "swap" if t0 == t1 && path == "core::mem::swap"
-                    && self.tl(ret)?.l.size == 0
-                    && self.is_thin_ptr_ty(t0)?
-                    && let Some(elem) = self.cx.pointee(t0) =>
+                "expect" if path.starts_with("core::option::") || path.starts_with("core::result::") => {
+                    if let Some(v) =
+                        self.option_result_unwrap_expect_fast(def, args, vals, ret, path.starts_with("core::result::"))?
+                    {
+                        return Ok(Some(v));
+                    }
+                }
+                "ok_or" | "ok_or_else" if path.starts_with("core::option::") => {
+                    if let Some(v) = self.option_ok_or_fast(v0, t0, v1, t1, ret, name == "ok_or_else")? {
+                        return Ok(Some(v));
+                    }
+                }
+                "map_err" if path.starts_with("core::result::") => {
+                    if let Some(v) = self.result_map_err_fast(v0, t0, v1, t1, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "xor" if path.starts_with("core::option::") => {
+                    if let Some(v) = self.option_xor_fast(v0, t0, v1, t1, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "swap_remove" | "remove" if self.tb.def != def && path.starts_with("alloc::vec::") => {
+                    if let Some(v) = self.vec_remove_fast(def, args, vals, ret, name == "swap_remove")? {
+                        return Ok(Some(v));
+                    }
+                }
+                "retain" | "retain_mut" if self.tb.def != def && path.starts_with("alloc::vec::") => {
+                    if let Some(v) = self.vec_retain_fast(v0, t0, v1, t1, ret, name == "retain_mut")? {
+                        return Ok(Some(v));
+                    }
+                }
+                "split_at" | "split_at_mut" if self.tb.def != def && path.starts_with("core::slice::") => {
+                    if let Some(v) = self.slice_split_at_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "copy_from_slice" | "clone_from_slice" if self.tb.def != def && path.starts_with("core::slice::") => {
+                    if let Some(v) = self.slice_copy_or_clone_from_slice_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "fill" if self.tb.def != def && path.starts_with("core::slice::") => {
+                    if let Some(v) = self.slice_fill_fast(v0, t0, v1, t1, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "starts_with" | "ends_with" if path.starts_with("core::slice::") || path.starts_with("core::str::") => {
+                    if let Some(v) = self.slice_or_str_starts_ends_with_fast(v0, t0, v1, t1, ret, name == "ends_with")? {
+                        return Ok(Some(v));
+                    }
+                }
+                "reserve"
+                    if self.tb.def != def
+                        && (path.starts_with("alloc::vec::")
+                            || path.starts_with("alloc::string::")
+                            || path.starts_with("rustc_index::vec::")) =>
+                {
+                    if let Some(v) = self.vec_reserve_fast(v0, t0, v1, t1, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "swap"
+                    if t0 == t1
+                        && (path == "core::mem::swap"
+                            || path == "core::ptr::swap"
+                            || path == "core::ptr::swap_nonoverlapping")
+                        && self.tl(ret)?.l.size == 0
+                        && self.is_thin_ptr_ty(t0)?
+                        && let Some(elem) = self.cx.pointee(t0) =>
                 {
                     let etl = self.tl(elem)?;
                     if etl.l.size == 0 {
@@ -649,6 +1290,71 @@ impl Fx<'_, '_, '_> {
                     };
                     return Ok(Some(V::Sc(self.b.bin_new(op, ety, a, b), ety)));
                 }
+                "any" | "all" | "position" | "find"
+                    if self.tb.def != def
+                        && (path.starts_with("core::iter::traits::iterator::")
+                            || path.starts_with("core::slice::iter::")
+                            || path.starts_with("core::iter::adapters::")
+                            || path.starts_with("core::str::iter::")
+                            || path.starts_with("core::iter::range::")) =>
+                {
+                    let kind = match name {
+                        "any" => IterPredKind::Any,
+                        "all" => IterPredKind::All,
+                        "position" => IterPredKind::Position,
+                        _ => IterPredKind::Find,
+                    };
+                    if let Some(v) = self.slice_iter_pred_fast(v0, t0, v1, t1, ret, kind)? {
+                        return Ok(Some(v));
+                    }
+                    if matches!(kind, IterPredKind::Any | IterPredKind::All | IterPredKind::Position)
+                        && let Some(v) = self.windows_iter_pred_fast(v0, t0, v1, t1, ret, kind)?
+                    {
+                        return Ok(Some(v));
+                    }
+                    if matches!(kind, IterPredKind::Any | IterPredKind::All)
+                        && let Some(v) = self.range_iter_pred_fast(v0, t0, v1, t1, ret, kind == IterPredKind::All)?
+                    {
+                        return Ok(Some(v));
+                    }
+                }
+                "for_each"
+                    if self.tb.def != def
+                        && (path.starts_with("core::iter::traits::iterator::")
+                            || path.starts_with("core::slice::iter::")
+                            || path.starts_with("core::iter::adapters::")
+                            || path.starts_with("core::str::iter::")
+                            || path.starts_with("core::iter::range::")) =>
+                {
+                    if let Some(v) = self.slice_iter_fold_or_for_each_fast(vals[0], None, vals[1], ret)? {
+                        return Ok(Some(v));
+                    }
+                    if let Some(v) = self.slice_iter_filter_fold_or_for_each_fast(vals[0], None, vals[1], ret)? {
+                        return Ok(Some(v));
+                    }
+                    if let Some(v) = self.windows_iter_fold_or_for_each_fast(vals[0], None, vals[1], ret)? {
+                        return Ok(Some(v));
+                    }
+                    if let Some(v) = self.chunks_exact_fold_or_for_each_fast(vals[0], None, vals[1], ret)? {
+                        return Ok(Some(v));
+                    }
+                    if let Some(v) = self.slice_step_by_fold_or_for_each_fast(vals[0], None, vals[1], ret)? {
+                        return Ok(Some(v));
+                    }
+                    if let Some(v) = self.range_iter_fold_or_for_each_fast(vals[0], None, vals[1], ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "truncate" if path.starts_with("alloc::vec::") || path.starts_with("rustc_index::vec::") => {
+                    if let Some(v) = self.vec_truncate_fast(v0, t0, v1, t1, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
+                "push" if self.tb.def != def && path.starts_with("rustc_index::vec::") => {
+                    if let Some(v) = self.index_vec_push_fast(def, args, vals, ret)? {
+                        return Ok(Some(v));
+                    }
+                }
                 "push" if self.tb.def != def && (path.starts_with("alloc::vec::") || path.starts_with("alloc::string::")) => {
                     if let Some(v) = self.vec_or_string_push_fast(def, args, vals, ret)? {
                         return Ok(Some(v));
@@ -657,11 +1363,46 @@ impl Fx<'_, '_, '_> {
                 "extend_from_slice" | "push_str"
                     if self.tb.def != def && (path.starts_with("alloc::vec::") || path.starts_with("alloc::string::")) =>
                 {
-                    if let Some(v) = self.vec_or_string_extend_bytes_fast(def, args, vals, ret)? {
+                    if let Some(v) = self.vec_or_string_extend_slice_fast(def, args, vals, ret)? {
                         return Ok(Some(v));
                     }
                 }
                 _ => {}
+            }
+        }
+        if vals.len() == 3 {
+            let path = self.cx.path_str(def);
+            if name == "fold"
+                && self.tb.def != def
+                && (path.starts_with("core::iter::traits::iterator::")
+                    || path.starts_with("core::slice::iter::")
+                    || path.starts_with("core::iter::adapters::")
+                    || path.starts_with("core::str::iter::")
+                    || path.starts_with("core::iter::range::"))
+            {
+                if let Some(v) = self.slice_iter_fold_or_for_each_fast(vals[0], Some(vals[1]), vals[2], ret)? {
+                    return Ok(Some(v));
+                }
+                if let Some(v) = self.slice_iter_filter_fold_or_for_each_fast(vals[0], Some(vals[1]), vals[2], ret)? {
+                    return Ok(Some(v));
+                }
+                if let Some(v) = self.windows_iter_fold_or_for_each_fast(vals[0], Some(vals[1]), vals[2], ret)? {
+                    return Ok(Some(v));
+                }
+                if let Some(v) = self.chunks_exact_fold_or_for_each_fast(vals[0], Some(vals[1]), vals[2], ret)? {
+                    return Ok(Some(v));
+                }
+                if let Some(v) = self.slice_step_by_fold_or_for_each_fast(vals[0], Some(vals[1]), vals[2], ret)? {
+                    return Ok(Some(v));
+                }
+                if let Some(v) = self.range_iter_fold_or_for_each_fast(vals[0], Some(vals[1]), vals[2], ret)? {
+                    return Ok(Some(v));
+                }
+            } else if name == "resize" && self.tb.def != def && path.starts_with("alloc::vec::") {
+                let ((v0, t0), (v1, t1), (v2, t2)) = (vals[0], vals[1], vals[2]);
+                if let Some(v) = self.vec_resize_fast(v0, t0, v1, t1, v2, t2, ret)? {
+                    return Ok(Some(v));
+                }
             }
         }
         Ok(None)

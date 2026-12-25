@@ -49,6 +49,8 @@ struct Phase<'a> {
     user_ovf: bool,
     is_pm_host: bool,
     opt_mode: u8,
+    layout_policy: concorde_layout::LayoutPolicy,
+    ptr_tag_certs: Option<Arc<concorde_cpu::FxMap<u32, concorde_layout::optimize::ClosedWorldCert>>>,
     panic_handler: Option<u32>,
     global_alloc: Option<Option<u32>>,
     locs: &'a BaseMap<(u32, u32, u32), u32>,
@@ -424,6 +426,7 @@ fn start_cx<'a>(
         ph.tcx.clone()
     };
     let mut hcx = HeaderCx::with_table(dump, w, tcx, ph.table.clone());
+    hcx.ptr_tag_certs = ph.ptr_tag_certs.clone();
     let layouts = ph.sh.layouts.get().cloned();
     if layouts.is_some() {
         hcx.shared_below = ph.tcx.n_ents() as u32;
@@ -452,6 +455,7 @@ fn start_cx<'a>(
         prior,
         ..Cx::new_with_shared(f, w, sess, prov, hcx, ph.sh.clone())
     };
+    cx.lc.set_policy(ph.layout_policy);
     cx.lc.table = layouts;
     cx
 }
@@ -651,6 +655,8 @@ pub(crate) fn run<'a>(
         user_ovf: cx.user_ovf,
         is_pm_host: cx.is_pm_host,
         opt_mode: cx.opt_mode,
+        layout_policy: cx.lc.policy(),
+        ptr_tag_certs: cx.lc.tcx.ptr_tag_certs.clone(),
         panic_handler: cx.panic_handler,
         global_alloc: cx.global_alloc,
         locs: &cx.locs,

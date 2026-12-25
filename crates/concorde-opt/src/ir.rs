@@ -651,6 +651,9 @@ pub enum Inst {
     AtomicRmw { dst: Val, ty: Ty, op: AtomicRmwOp, ord: AtomicOrd, ptr: Val, val: Val },
     AtomicCas { dst_old: Val, dst_ok: Val, ty: Ty, ord: AtomicOrd, ptr: Val, expected: Val, desired: Val },
     Fence { ord: AtomicOrd },
+    /// Non-faulting software cache prefetch hint (`ptr + off`, `write` = RFO/store intent, `locality`: `0`=Stream,
+    /// `1`=L1Keep, `2`=L2Keep, `3`=L3Keep). Preserved by DCE (`has_side_effects == true`), does not read/write memory.
+    Prefetch { ptr: Val, off: i32, write: bool, locality: u8 },
 
     // 128-bit SIMD instructions (produced by `vectorize`, lowered by both back ends). Every vector value is a `V128`.
     /// Every lane = the scalar `src` (its low `elem` bits).
@@ -841,6 +844,7 @@ impl Inst {
             | Inst::MemCpy { .. }
             | Inst::AtomicStore { .. }
             | Inst::Fence { .. }
+            | Inst::Prefetch { .. }
             | Inst::VecStore { .. } => {}
         }
     }
@@ -872,6 +876,7 @@ impl Inst {
             | Inst::FpTrunc { src, .. }
             | Inst::Bitcast { src, .. }
             | Inst::Load { ptr: src, .. }
+            | Inst::Prefetch { ptr: src, .. }
             | Inst::SlotStore { val: src, .. }
             | Inst::AtomicLoad { ptr: src, .. }
             | Inst::VecSplat { src, .. }
@@ -965,6 +970,7 @@ impl Inst {
             | Inst::FpTrunc { src, .. }
             | Inst::Bitcast { src, .. }
             | Inst::Load { ptr: src, .. }
+            | Inst::Prefetch { ptr: src, .. }
             | Inst::SlotStore { val: src, .. }
             | Inst::AtomicLoad { ptr: src, .. }
             | Inst::VecSplat { src, .. }
@@ -1047,6 +1053,7 @@ impl Inst {
                 | Inst::AtomicRmw { .. }
                 | Inst::AtomicCas { .. }
                 | Inst::Fence { .. }
+                | Inst::Prefetch { .. }
                 | Inst::VecStore { .. }
                 | Inst::Param { .. }
         ) || matches!(
@@ -1289,6 +1296,24 @@ pub struct SsaFn {
     /// from here (`forget_nonnull`), and one that makes a copy of it need not add the copy. A `Copy` in here says the same
     /// about its source, from there on.
     pub nonnull: ValSet,
+    /// Entry pointer parameters (`Inst::Param`) proven Rust `noalias` (`&mut T`, `Box<T>`, freeze `&T` with non-ZST
+    /// pointee, or `sret`): disjoint for memory read-vs-write and write-vs-write alias queries against any other
+    /// `Param`, `Global`, `Slot`, or non-derived `Ptr`. NEVER fold pointer equality `ICmp::Eq(p1, p2) -> false` from
+    /// this set (two freeze `&T`s may share an address). Never leaked from an inlined callee onto a caller's params.
+    pub param_noalias: ValSet,
+    /// Entry pointer parameters (`Inst::Param`) proven Rust freeze `&T` (`T: Freeze`, non-ZST): memory addressed
+    /// directly via `Param(p) + off` / `PtrIdx(Param(p), ...)` (NOT double-deref `Load(p)`) is NEVER mutated by any
+    /// store, call, atomic, or fence for the entire duration of `f`. Never leaked from an inlined callee onto a caller.
+    pub param_readonly: ValSet,
+    /// Per-field 8-byte word-freeze bitmasks `(param_val, word_mask)` for `!Freeze` `&T` entry parameters
+    /// (`TyCtxt`/`GlobalCtxt`/`FnCtxt`/`InferCtxt`/`DecodeContext`): bit `k` (`0..64`) = `1` iff ALL 8 bytes
+    /// `[8*k .. 8*k+8)` of `*param` lie strictly inside `Freeze` fields with zero `UnsafeCell`/`UnsafePinned`
+    /// overlap. Never leaked from an inlined callee onto a caller.
+    pub param_word_freeze: Vec<(Val, u64)>,
+    /// Call return values (`Inst::Call` `rets` in `Gpr(0)`) proven strictly `0` or `1` (`FN_HINT_RET_BOOL` on
+    /// internal Rust `bool`-returning callees, ICF-safe `&=` intersected): lets `gvn`/`isel`/`peep_a64` drop
+    /// redundant `uxtb w, w0` / `and w, w0, #1` masks!
+    pub ret_bool_vals: ValSet,
     /// Header phis of the loops the vectorizer is done with (its vector loops and their scalar remainder loops): the
     /// vectorizer and the unroller leave a loop alone when its header has one of these.
     pub vec_done: Vec<Val>,
@@ -1308,8 +1333,39 @@ impl SsaFn {
             is_exported: false,
             has_sret: false,
             nonnull: ValSet::default(),
+            param_noalias: ValSet::default(),
+            param_readonly: ValSet::default(),
+            param_word_freeze: Vec::new(),
+            ret_bool_vals: ValSet::default(),
             vec_done: Vec::new(),
         }
+    }
+
+    /// True iff every byte in `[off .. off + size)` relative to entry parameter `p` is proven immutable
+    /// (either whole-struct `param_readonly`, OR all touched 8-byte words in `[0..512)` have bit `1` in
+    /// `param_word_freeze`).
+    #[inline]
+    pub fn is_param_range_readonly(&self, p: Val, off: i64, size: u32) -> bool {
+        if self.param_readonly.contains(p) {
+            return true;
+        }
+        if self.param_word_freeze.is_empty() || off < 0 || size == 0 {
+            return false;
+        }
+        let Some(hi) = off.checked_add(size as i64) else {
+            return false;
+        };
+        if hi > 512 {
+            return false;
+        }
+        let Some(&(_, mask)) = self.param_word_freeze.iter().find(|&&(pv, _)| pv == p) else {
+            return false;
+        };
+        let w_lo = (off as u64) >> 3;
+        let w_hi = ((hi - 1) as u64) >> 3;
+        let span = w_hi - w_lo + 1;
+        let need = if span >= 64 { u64::MAX } else { ((1u64 << span) - 1) << w_lo };
+        (mask & need) == need
     }
 
     /// The instructions `block.insts[from..]` run earlier than they did, or on more paths.

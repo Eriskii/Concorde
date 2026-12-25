@@ -21,7 +21,6 @@ mod tait;
 pub use bodies::{
     BodyBatch, BodySrc, items_by_tok, prepare, prepare_batch, prepare_sig_consts, resolve_flat, why,
 };
-pub(crate) use bodies::par_map_threads;
 use flat::PickedGuard;
 pub use flat::{DefMeta, Flat, Picked, Records, prepare_flat, prepare_flat_ahead};
 
@@ -343,7 +342,11 @@ fn tables<
             let (w, dump) = (wr, dr);
             let _s = span("prepare_world: scopes (beside)");
             let ix = facts_build::ScopeIndex::new(&w.0.resolved, dump.0);
-            let scopes = ix.modules(facts_build::fn_modules(dump.0), dump.0, facts_build::preludes(dump.0));
+            let pre_syms = w.0.ex.syms.is_prepared().then(|| {
+                let (s, src) = (&w.0.ex.syms, &w.0.ex.src);
+                [s.peek(src, b"rust_2024"), s.peek(src, b"prelude"), s.peek(src, b"core"), s.peek(src, b"std")]
+            });
+            let scopes = ix.modules(facts_build::fn_modules(dump.0), dump.0, facts_build::preludes_with(dump.0, pre_syms));
             let mut uses = ready.then(|| facts_build::block_uses(w.0.bodies.as_ref(), dump.0));
             if let Some(u) = uses.as_mut() {
                 ix.resolve_block_uses(u, dump.0);
@@ -377,9 +380,15 @@ fn tables<
             facts_build::facts(dump.0)
         };
         let run_stability = move || {
-            let dump = dr;
+            let (w, dump) = (wr, dr);
             let _s = span("prepare_world: stability (beside)");
-            facts_build::stability(dump.0)
+            let (leg, unst) = if w.0.ex.syms.is_prepared() {
+                let (s, src) = (&w.0.ex.syms, &w.0.ex.src);
+                (Some(s.peek(src, b"rustc_legacy_const_generics")), Some(s.peek(src, b"unstable")))
+            } else {
+                (None, None)
+            };
+            facts_build::stability_with(dump.0, leg, unst)
         };
         let run_methods = move || {
             let dump = dr;
@@ -653,15 +662,25 @@ fn body_traits(
     let globbed = uses.globs.iter().flat_map(|&(o, b, c)| {
         exported.get(&(dump.defs[o as usize].module, c)).into_iter().flatten().map(move |&t| (o, b, t))
     });
+    let mut last_blk = NONE;
+    let mut last_range = (0usize, 0usize);
     for (o, blk, t) in uses.traits.iter().copied().chain(globbed) {
         let v = blocks.entry(o).or_default();
         if !v.contains(&(blk, t)) {
             v.push((blk, t));
         }
         // The defs declared inside the block (defs are numbered in arena order) whose bodies the checker walks from.
-        let end = blk + size[blk as usize];
-        let (lo, hi) = (dump.defs.partition_point(|x| x.node <= blk), dump.defs.partition_point(|x| x.node < end));
-        for d in &dump.defs[lo..hi.max(lo)] {
+        let (lo, hi) = if blk == last_blk {
+            last_range
+        } else {
+            let end = blk + size[blk as usize];
+            let lo = dump.defs.partition_point(|x| x.node <= blk);
+            let hi = lo + dump.defs[lo..].partition_point(|x| x.node < end);
+            last_blk = blk;
+            last_range = (lo, hi);
+            (lo, hi)
+        };
+        for d in &dump.defs[lo..hi] {
             if matches!(
                 d.kind,
                 dk::FN | dk::ASSOC_FN | dk::IMPL | dk::TRAIT | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD

@@ -187,15 +187,22 @@ fn recycle(mut m: ModuleBuf) -> ModuleBuf {
     m.tdata_relocs.clear();
     m.personality = None;
     m.data_items.clear();
+    m.immut_data_items.clear();
     m.measured = None;
     m.names.clear();
     m.exports.clear();
     m.data_exports.clear();
     m.init_array = None;
+    m.fn_hints.clear();
+    m.param_noalias.clear();
+    m.param_readonly.clear();
+    m.param_word_freeze.clear();
     m.has_nonnull = false;
     m.strip_plan = None;
     m.vtable_method_relocs.clear();
     m.virt_called.clear();
+    m.vtable_method_sigs.clear();
+    m.virt_call_sites.clear();
     m
 }
 
@@ -603,8 +610,12 @@ impl Cx<'_> {
                 st.pending.push((off, len.max(1), statics as u32));
                 statics += 1;
             }
-            st.statics =
-                self.items.iter().filter(|it| it.kind == crate::merge::ik::STATIC).map(|it| (it.off, it.len)).collect();
+            st.statics = self
+                .items
+                .iter()
+                .filter(|it| (it.kind & crate::merge::ik::KIND_MASK) == crate::merge::ik::STATIC)
+                .map(|it| (it.off, it.len))
+                .collect();
             let ready = |g: u32| lowered.contains(&g);
             let out = Interp::new(m, st, &ready).run();
             if out.is_err()
@@ -696,7 +707,11 @@ impl Cx<'_> {
             return Ok((true, off));
         }
         let off = m.add_data(bytes, align);
-        self.log_item(off, bytes.len(), align, crate::merge::ik::CONTENT, 0);
+        let immut = allow_rodata
+            && !self.ceval.mode
+            && v.ptrs.iter().all(|(_, t, _)| !matches!(t, CTarget::Own(_)));
+        let kind = crate::merge::ik::CONTENT | if immut { crate::merge::ik::IMMUT } else { 0 };
+        self.log_item(off, bytes.len(), align, kind, 0);
         if min_align <= v.align {
             self.ceval.installed.insert(id, (v.clone(), false, off));
         }
@@ -735,7 +750,10 @@ impl Cx<'_> {
         let Ok(tl) = self.tl(t) else { return };
         let item = self.items.len() - 1;
         let it = self.items[item];
-        if it.off != off || it.kind != crate::merge::ik::STATIC || m.data.len() != (off + it.len) as usize {
+        if it.off != off
+            || (it.kind & crate::merge::ik::KIND_MASK) != crate::merge::ik::STATIC
+            || m.data.len() != (off + it.len) as usize
+        {
             return;
         }
         if v.bytes.len() != tl.size as usize || !self.placeable(&v) {
@@ -774,6 +792,19 @@ impl Cx<'_> {
                 _ => return,
             };
             m.add_reloc(at, rel_target, add);
+        }
+        if !self.ceval.mode
+            && !self.is_static_mut(def)
+            && !self.is_foreign(def)
+            && self.exported_static(def).is_none()
+            && !self.item_attr(def, "no_mangle")
+            && !self.item_attr(def, "export_name")
+            && !self.item_attr(def, "link_section")
+            && self.items[item].len == tl.size.max(1)
+            && v.ptrs.iter().all(|(_, pt, _)| !matches!(pt, CTarget::Own(_)))
+            && self.freeze(t)
+        {
+            self.items[item].kind |= crate::merge::ik::IMMUT;
         }
         if let Some(s) = self.static_vals.as_mut() {
             s.insert(def, ());
@@ -1069,17 +1100,29 @@ impl Cx<'_> {
                 return Ok((false, false));
             }
             if self.shapes_seen.contains(&root) && self.coro.seen.contains_key(&root) {
-                return Ok((self.shapes_fixed.contains(&root), self.coro.has_coro.contains(&root)));
+                // Already walked on this shard, but NOT certified globally clean (`is_clean` was false above):
+                // never return `(false, false)` so `Cx::tl` cannot cache an uncertified layout in `sh.canon_layouts`!
+                return Ok((true, true));
             }
         }
         let mut stack: Vec<u32> = Vec::with_capacity(8);
         stack.push(root);
+        let mut local_seen: concorde_cpu::FxSet<u32> = Default::default();
+        let mut visited: Vec<u32> = Vec::with_capacity(8);
         let mut kids: Vec<u32> = Vec::new();
         let mut found: Vec<u32> = Vec::new();
         let mut any_fixed = false;
         let mut any_coro = false;
-        while let Some(t) = stack.pop() {
+        let mut uncertified = false;
+        while let Some(raw_t) = stack.pop() {
+            if raw_t == 0 || raw_t == u32::MAX || raw_t & CONST_TAG != 0 {
+                continue;
+            }
+            let t = self.lc.tcx.unpat(raw_t);
             if t == 0 || t == u32::MAX || t & CONST_TAG != 0 || t as usize >= self.tcx().n_ents() {
+                continue;
+            }
+            if !local_seen.insert(t) {
                 continue;
             }
             if self.tcx().coro_of(t).is_some() {
@@ -1089,8 +1132,8 @@ impl Cx<'_> {
                     found.push(t);
                 }
             }
-            let new_shape = self.shapes_seen.insert(t);
-            let new_coro = self.coro.seen.insert(t, ()).is_none();
+            let new_shape = !self.shapes_seen.contains(&t);
+            let new_coro = !self.coro.seen.contains_key(&t);
             if !new_shape && self.shapes_fixed.contains(&t) {
                 any_fixed = true;
             }
@@ -1098,11 +1141,19 @@ impl Cx<'_> {
                 any_coro = true;
             }
             if !new_shape && !new_coro {
+                // A previously-seen node that isn't globally certified clean (`is_clean == 1`) may be an intermediate
+                // ancestor of a fixed shape: never certify `root` clean!
+                if !is_clean(self, t) {
+                    uncertified = true;
+                }
                 continue;
             }
             if is_clean(self, t) && self.tcx().coro_of(t).is_none() {
+                self.shapes_seen.insert(t);
+                self.coro.seen.insert(t, ());
                 continue;
             }
+            visited.push(t);
             match self.tcx().kind(t) {
                 concorde_ty::consts::tk::ADT => {
                     let concorde_layout::tycx::Kind::Adt(a) = concorde_layout::TyCx::kind(&mut self.lc.tcx, t) else {
@@ -1152,22 +1203,48 @@ impl Cx<'_> {
                         stack.push(ups);
                     }
                 }
+                concorde_ty::consts::tk::ALIAS_PROJ
+                | concorde_ty::consts::tk::ALIAS_INHERENT
+                | concorde_ty::consts::tk::ALIAS_FREE
+                | concorde_ty::consts::tk::ALIAS_OPAQUE => {
+                    if let Ok(n) = self.norm(t) && n != t {
+                        stack.push(n);
+                    }
+                }
                 _ => {}
             }
         }
+        // Commit `shapes_seen` / `coro.seen` ONLY after the full walk finishes so re-entrant `eval_anon -> tl()` calls
+        // never mistake an in-progress outer node (whose children are still on `stack`) for a finished subgraph!
+        for &v in &visited {
+            self.shapes_seen.insert(v);
+            self.coro.seen.insert(v, ());
+        }
+        self.shapes_seen.insert(root);
+        self.coro.seen.insert(root, ());
         if any_fixed {
+            for &v in &visited {
+                self.shapes_fixed.insert(v);
+            }
             self.shapes_fixed.insert(root);
         }
         if any_coro {
+            for &v in &visited {
+                self.coro.has_coro.insert(v);
+            }
             self.coro.has_coro.insert(root);
         }
         if let Some(slot) = self.sh.clean_shapes.get().and_then(|cs| cs.get(root as usize)) {
-            slot.store(if any_fixed || any_coro { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+            if any_fixed || any_coro {
+                slot.store(2, std::sync::atomic::Ordering::Release);
+            } else if !uncertified {
+                slot.store(1, std::sync::atomic::Ordering::Release);
+            }
         }
         if !found.is_empty() {
             self.measure_coro_list(found)?;
         }
-        Ok((any_fixed, any_coro))
+        Ok((any_fixed || uncertified, any_coro))
     }
 
     /// The type of field `fd` with the arguments `args`, its array lengths evaluated (paired in pre-order with the
@@ -1518,7 +1595,7 @@ impl Extract<'_> {
                 Word::Data(o) => {
                     let i = self.item(o, false).ok_or("the value points into data outside every item")?;
                     let base = crate::interp::data_addr(i.off);
-                    match i.kind {
+                    match i.kind & crate::merge::ik::KIND_MASK {
                         crate::merge::ik::STATIC => (CTarget::Static(i.who), o - i.off),
                         crate::merge::ik::OWNED => {
                             (CTarget::Own(self.mem(it, base, i.len as usize, i.align)?), o - i.off)
@@ -1548,7 +1625,7 @@ impl Extract<'_> {
 
     /// The item of rodata (`ro`) or data that holds offset `o` (or ends there: a pointer one past the end).
     fn item(&self, o: u32, ro: bool) -> Option<crate::merge::Item> {
-        let mine = |i: &&crate::merge::Item| (i.kind == crate::merge::ik::RO) == ro;
+        let mine = |i: &&crate::merge::Item| ((i.kind & crate::merge::ik::KIND_MASK) == crate::merge::ik::RO) == ro;
         let items = || self.items.iter().filter(mine);
         items()
             .find(|i| o >= i.off && o - i.off < i.len)

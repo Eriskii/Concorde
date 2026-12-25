@@ -89,7 +89,7 @@ pub const LIBS: &[Lib] = &[
             ("lookup.metal", LOOKUP),
             ("imports.metal", include_str!("../shaders/imports.metal")),
         ],
-        kernels: &["res_import_round", "res_import_final", "res_prelude_init"],
+        kernels: &["res_import_round", "res_pend_collect", "res_import_final", "res_prelude_init"],
     },
     Lib {
         label: "concorde-resolve/paths",

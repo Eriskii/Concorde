@@ -15,7 +15,7 @@ pub enum StructKind {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum NicheBias {
+pub(crate) enum NicheBias {
     Start,
     End,
 }
@@ -45,8 +45,6 @@ pub fn univariant(fields: &[L], repr: &Repr, kind: StructKind) -> R<Layout> {
 fn univariant_biased(fields: &[L], repr: &Repr, kind: StructKind, bias: NicheBias) -> R<Layout> {
     repr.validate()?;
     let pack = repr.pack;
-    let mut align = if pack.is_some() { 1 } else { AGGREGATE_ALIGN };
-    let mut max_repr_align = repr.align;
     let mut in_memory_order: Vec<u32> = (0..fields.len() as u32).collect();
     let optimize_field_order = !repr.inhibit_struct_field_reordering();
     let end = if kind == StructKind::MaybeUnsized { fields.len().saturating_sub(1) } else { fields.len() };
@@ -100,6 +98,20 @@ fn univariant_biased(fields: &[L], repr: &Repr, kind: StructKind, bias: NicheBia
         }
     }
 
+    finish_univariant(fields, repr, kind, in_memory_order, bias)
+}
+
+pub(crate) fn finish_univariant(
+    fields: &[L],
+    repr: &Repr,
+    kind: StructKind,
+    in_memory_order: Vec<u32>,
+    bias: NicheBias,
+) -> R<Layout> {
+    repr.validate()?;
+    let pack = repr.pack;
+    let mut align = if pack.is_some() { 1 } else { AGGREGATE_ALIGN };
+    let mut max_repr_align = repr.align;
     let mut unsized_field = false;
     let mut offsets = vec![0u64; fields.len()];
     let mut offset = 0u64;

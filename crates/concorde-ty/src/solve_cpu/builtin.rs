@@ -2,9 +2,9 @@
 
 use super::consts::lk;
 use super::solver::Solver;
-use super::step_cand::Obl;
+use super::step_cand::{Obl, OblArgs};
 use super::tcx::dyn_parts;
-use super::unify::{UState, unify_args};
+use super::unify::{unify_args, with_ustate};
 use crate::consts::{fnh, tk, ty};
 use concorde_resolve::consts::dk;
 
@@ -24,6 +24,132 @@ pub(crate) enum BiProj {
 }
 
 impl Solver<'_> {
+    /// Zero-allocation callable metadata `(header, closure_kind)` for `builtin_cand_has_nested`: succeeds iff `fn_sig`
+    /// would succeed, without substituting inputs, interning a `FN_PTR`, or allocating `Vec<u32>`.
+    fn fn_sig_call_check(&self, t: u32) -> Option<(u32, Option<u32>)> {
+        let e = self.tcx.ent(t);
+        let (fnptr, kind) = match e[0] {
+            tk::FN_PTR => (t, None),
+            tk::FN_DEF => {
+                let def = e[1];
+                let sig = self.w.ty_of.get(def as usize).copied().unwrap_or(0);
+                if sig != 0 && self.tcx.kind(sig) == tk::FN_PTR {
+                    (sig, None)
+                } else if matches!(self.w.kind(def), dk::VARIANT | dk::STRUCT) {
+                    if let Some(fields) = self.w.fields.get(&def) {
+                        for &f in fields {
+                            let ft = *self.w.ty_of.get(f as usize)?;
+                            if ft == 0 || ft == crate::consts::UNSET {
+                                return None;
+                            }
+                        }
+                    }
+                    let adt = if self.w.kind(def) == dk::VARIANT { self.w.parent(def) } else { def };
+                    if adt == crate::consts::NONE {
+                        return None;
+                    }
+                    return Some((0, None));
+                } else {
+                    return None;
+                }
+            }
+            tk::CLOSURE => {
+                if self.tcx.coro_of(t).is_some() {
+                    return None;
+                }
+                let a = self.tcx.list(e[2]);
+                if a.len() < 3 {
+                    return None;
+                }
+                let (k, sig) = (a[a.len() - 3], a[a.len() - 2]);
+                (sig, Some(k.wrapping_sub(ty::INT0)))
+            }
+            _ => return None,
+        };
+        if self.tcx.kind(fnptr) != tk::FN_PTR {
+            return None;
+        }
+        let l = self.tcx.list(self.tcx.ent(fnptr)[1]);
+        Some((l[0], kind))
+    }
+
+    /// Output type of a callable (`FN_PTR`, `FN_DEF`, or non-coroutine `CLOSURE`) without allocating `inputs: Vec<u32>`
+    /// or substituting/interning the full `FN_PTR` signature.
+    fn fn_sig_output(&mut self, t: u32) -> Option<u32> {
+        let e = self.tcx.ent(t);
+        match e[0] {
+            tk::FN_PTR => {
+                let l = self.tcx.list(e[1]);
+                Some(l[l.len() - 1])
+            }
+            tk::FN_DEF => {
+                let def = e[1];
+                let sig = self.w.ty_of.get(def as usize).copied().unwrap_or(0);
+                if sig != 0 && self.tcx.kind(sig) == tk::FN_PTR {
+                    let l = self.tcx.list(self.tcx.ent(sig)[1]);
+                    let raw_out = l[l.len() - 1];
+                    let al = self.tcx.list(e[2]);
+                    if al.is_empty()
+                        || raw_out == 0
+                        || raw_out == crate::consts::UNSET
+                        || (raw_out & crate::consts::CONST_TAG == 0
+                            && self.tcx.flags(raw_out) & crate::consts::tf::HAS_PARAM == 0)
+                    {
+                        return Some(raw_out);
+                    }
+                    if al.len() <= 8 {
+                        let mut buf = [0u32; 8];
+                        buf[..al.len()].copy_from_slice(al);
+                        Some(self.tcx.subst(raw_out, &buf[..al.len()]))
+                    } else {
+                        let args = al.to_vec();
+                        Some(self.tcx.subst(raw_out, &args))
+                    }
+                } else if matches!(self.w.kind(def), dk::VARIANT | dk::STRUCT) {
+                    if let Some(fields) = self.w.fields.get(&def) {
+                        for &f in fields {
+                            let ft = *self.w.ty_of.get(f as usize)?;
+                            if ft == 0 || ft == crate::consts::UNSET {
+                                return None;
+                            }
+                        }
+                    }
+                    let adt = if self.w.kind(def) == dk::VARIANT { self.w.parent(def) } else { def };
+                    if adt == crate::consts::NONE {
+                        return None;
+                    }
+                    let al = self.tcx.list(e[2]);
+                    if al.len() <= 8 {
+                        let mut buf = [0u32; 8];
+                        buf[..al.len()].copy_from_slice(al);
+                        Some(self.tcx.adt(adt, &buf[..al.len()]))
+                    } else {
+                        let args = al.to_vec();
+                        Some(self.tcx.adt(adt, &args))
+                    }
+                } else {
+                    None
+                }
+            }
+            tk::CLOSURE => {
+                if self.tcx.coro_of(t).is_some() {
+                    return None;
+                }
+                let a = self.tcx.list(e[2]);
+                if a.len() < 3 {
+                    return None;
+                }
+                let sig = a[a.len() - 2];
+                if self.tcx.kind(sig) != tk::FN_PTR {
+                    return None;
+                }
+                let l = self.tcx.list(self.tcx.ent(sig)[1]);
+                Some(l[l.len() - 1])
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn fn_sig(&mut self, t: u32) -> Option<Sig> {
         let e = self.tcx.ent(t);
         let (fnptr, kind) = match e[0] {
@@ -31,10 +157,31 @@ impl Solver<'_> {
             tk::FN_DEF => {
                 let def = e[1];
                 let sig = self.w.ty_of.get(def as usize).copied().unwrap_or(0);
-                let args = self.tcx.list(e[2]).to_vec();
                 if sig != 0 && self.tcx.kind(sig) == tk::FN_PTR {
-                    (self.tcx.subst(sig, &args), None)
+                    let al = self.tcx.list(e[2]);
+                    if al.is_empty() || self.tcx.flags(sig) & crate::consts::tf::HAS_PARAM == 0 {
+                        (sig, None)
+                    } else if al.len() <= 8 {
+                        let mut buf = [0u32; 8];
+                        buf[..al.len()].copy_from_slice(al);
+                        (self.tcx.subst(sig, &buf[..al.len()]), None)
+                    } else {
+                        let args = al.to_vec();
+                        (self.tcx.subst(sig, &args), None)
+                    }
                 } else if matches!(self.w.kind(def), dk::VARIANT | dk::STRUCT) {
+                    let mut args_stack = [0u32; 8];
+                    let args_heap: Vec<u32>;
+                    let args: &[u32] = {
+                        let al = self.tcx.list(e[2]);
+                        if al.len() <= 8 {
+                            args_stack[..al.len()].copy_from_slice(al);
+                            &args_stack[..al.len()]
+                        } else {
+                            args_heap = al.to_vec();
+                            &args_heap
+                        }
+                    };
                     // Tuple variant (`ConcreteInt::U32`) or tuple struct constructor used as a callable `FN_DEF`.
                     let mut inputs = Vec::new();
                     if let Some(fields) = self.w.fields.get(&def) {
@@ -44,14 +191,14 @@ impl Solver<'_> {
                             if ft == 0 || ft == crate::consts::UNSET {
                                 return None;
                             }
-                            inputs.push(self.tcx.subst(ft, &args));
+                            inputs.push(self.tcx.subst(ft, args));
                         }
                     }
                     let adt = if self.w.kind(def) == dk::VARIANT { self.w.parent(def) } else { def };
                     if adt == crate::consts::NONE {
                         return None;
                     }
-                    let output = self.tcx.adt(adt, &args);
+                    let output = self.tcx.adt(adt, args);
                     return Some(Sig { inputs, output, header: 0, closure_kind: None });
                 } else {
                     return None;
@@ -110,8 +257,14 @@ impl Solver<'_> {
         if te[0] == tk::PARAM {
             return Some(args.get(te[1] as usize).copied().unwrap_or(t));
         }
-        let args = args.to_vec();
-        Some(self.tcx.subst(t, &args))
+        if args.len() <= 8 {
+            let mut buf = [0u32; 8];
+            buf[..args.len()].copy_from_slice(args);
+            Some(self.tcx.subst(t, &buf[..args.len()]))
+        } else {
+            let args = args.to_vec();
+            Some(self.tcx.subst(t, &args))
+        }
     }
 
     /// A field representing type `FieldRepresentingType<T, VARIANT, FIELD>` whose field exists: `(T, the field's
@@ -299,7 +452,9 @@ impl Solver<'_> {
         let e = self.tcx.ent(me);
         let yes = Some(Vec::new());
         let mut obls = Vec::new();
-        let mut seen = Vec::new();
+        let mut seen_stack = [0u32; 8];
+        let mut seen_n = 0usize;
+        let mut seen_heap: Vec<u32> = Vec::new();
         let mut push_ty = |s: &Self, ft: u32| {
             if ft == 0 || ft == crate::consts::UNSET || ft & crate::consts::CONST_TAG != 0 {
                 return;
@@ -321,9 +476,19 @@ impl Solver<'_> {
             {
                 return;
             }
-            if !seen.contains(&ft) {
-                seen.push(ft);
-                obls.push(Obl::Trait { def: tr, args: vec![ft] });
+            let dup = if seen_heap.is_empty() {
+                seen_stack[..seen_n].contains(&ft)
+            } else {
+                seen_stack.contains(&ft) || seen_heap.contains(&ft)
+            };
+            if !dup {
+                if seen_n < 8 {
+                    seen_stack[seen_n] = ft;
+                    seen_n += 1;
+                } else {
+                    seen_heap.push(ft);
+                }
+                obls.push(Obl::Trait { def: tr, args: OblArgs::one(ft) });
             }
         };
         match e[0] {
@@ -350,8 +515,7 @@ impl Solver<'_> {
                 Some(obls)
             }
             tk::TUPLE => {
-                let elems = self.tcx.list(e[1]).to_vec();
-                for ft in elems {
+                for &ft in self.tcx.list(e[1]) {
                     push_ty(self, ft);
                 }
                 Some(obls)
@@ -363,7 +527,18 @@ impl Solver<'_> {
             }
             tk::ADT => {
                 let adt = e[1];
-                let args = self.tcx.list(e[2]).to_vec();
+                let mut args_stack = [0u32; 8];
+                let args_heap: Vec<u32>;
+                let args: &[u32] = {
+                    let l = self.tcx.list(e[2]);
+                    if l.len() <= 8 {
+                        args_stack[..l.len()].copy_from_slice(l);
+                        &args_stack[..l.len()]
+                    } else {
+                        args_heap = l.to_vec();
+                        &args_heap
+                    }
+                };
                 let phantom = self.w.lang_def[lk::PHANTOM_DATA as usize - 1];
                 if phantom != crate::consts::NONE && adt == phantom {
                     if let Some(&t) = args.first() {
@@ -371,35 +546,47 @@ impl Solver<'_> {
                     }
                     return Some(obls);
                 }
-                let mut fdefs: Vec<u32> = Vec::new();
                 match self.w.kind(adt) {
                     dk::STRUCT | dk::UNION => {
                         if let Some(fs) = self.w.fields.get(&adt) {
-                            fdefs.extend_from_slice(fs);
+                            for &f in fs {
+                                let ft = self.w.ty_of.get(f as usize).copied().unwrap_or(0);
+                                if ft == 0 || ft == crate::consts::UNSET {
+                                    continue;
+                                }
+                                let inst = if args.is_empty() || self.tcx.flags(ft) & crate::consts::tf::HAS_PARAM == 0
+                                {
+                                    ft
+                                } else {
+                                    self.tcx.subst(ft, args)
+                                };
+                                push_ty(self, inst);
+                            }
                         }
                     }
                     dk::ENUM => {
                         if let Some(vars) = self.w.fields.get(&adt) {
                             for &v in vars {
                                 if let Some(fs) = self.w.fields.get(&v) {
-                                    fdefs.extend_from_slice(fs);
+                                    for &f in fs {
+                                        let ft = self.w.ty_of.get(f as usize).copied().unwrap_or(0);
+                                        if ft == 0 || ft == crate::consts::UNSET {
+                                            continue;
+                                        }
+                                        let inst = if args.is_empty()
+                                            || self.tcx.flags(ft) & crate::consts::tf::HAS_PARAM == 0
+                                        {
+                                            ft
+                                        } else {
+                                            self.tcx.subst(ft, args)
+                                        };
+                                        push_ty(self, inst);
+                                    }
                                 }
                             }
                         }
                     }
                     _ => {}
-                }
-                for f in fdefs {
-                    let ft = self.w.ty_of.get(f as usize).copied().unwrap_or(0);
-                    if ft == 0 || ft == crate::consts::UNSET {
-                        continue;
-                    }
-                    let inst = if args.is_empty() || self.tcx.flags(ft) & crate::consts::tf::HAS_PARAM == 0 {
-                        ft
-                    } else {
-                        self.tcx.subst(ft, &args)
-                    };
-                    push_ty(self, inst);
                 }
                 Some(obls)
             }
@@ -426,8 +613,19 @@ impl Solver<'_> {
             }
             match pr.kind {
                 crate::consts::pk::TRAIT if pr.a != 0 && pr.a != crate::consts::UNSET => {
-                    let el = self.tcx.list(pr.a).to_vec();
-                    let args = self.tcx.subst_all(&el, goal);
+                    let mut el_stack = [0u32; 8];
+                    let el_heap: Vec<u32>;
+                    let el: &[u32] = {
+                        let l = self.tcx.list(pr.a);
+                        if l.len() <= 8 {
+                            el_stack[..l.len()].copy_from_slice(l);
+                            &el_stack[..l.len()]
+                        } else {
+                            el_heap = l.to_vec();
+                            &el_heap
+                        }
+                    };
+                    let args = OblArgs::from_subst(&mut self.tcx, el, goal);
                     obls.push(Obl::Trait { def: pr.b, args });
                 }
                 crate::consts::pk::PROJ => {
@@ -438,6 +636,92 @@ impl Solver<'_> {
             }
         }
         obls
+    }
+
+    /// Fast predicate for `assemble`: equivalent to `self.builtin_cand(lkind, goal).map(|o| !o.is_empty())`,
+    /// avoiding `Vec<Obl>` allocations for the hot `Sized`/`MetaSized`/`Copy`/`Clone`/`Unsize`/coroutine cases.
+    pub(crate) fn builtin_cand_has_nested(&mut self, lkind: u32, goal: &[u32]) -> Option<bool> {
+        let me = goal[0];
+        let e = self.tcx.ent(me);
+        let kind = e[0];
+        if let Some(c) = self.tcx.coro_of(me) {
+            use crate::consts::coro;
+            return match lkind {
+                lk::POINTEE_SIZED | lk::POINTEE | lk::DISCR_KIND | lk::DESTRUCT | lk::META_SIZED | lk::SIZED => {
+                    Some(false)
+                }
+                lk::COROUTINE if c.flavor == coro::PLAIN => goal.get(1).map(|_| true),
+                lk::FUTURE if c.flavor == coro::ASYNC => Some(false),
+                lk::ITERATOR if c.flavor == coro::GEN => Some(false),
+                lk::ASYNC_ITERATOR if c.flavor == coro::ASYNC_GEN => Some(false),
+                _ => None,
+            };
+        }
+        match lkind {
+            lk::POINTEE_SIZED | lk::POINTEE | lk::DISCR_KIND | lk::DESTRUCT => Some(false),
+            lk::FN_PTR_TRAIT => (kind == tk::FN_PTR).then_some(false),
+            lk::TRY_AS_DYN => (kind == tk::DYN).then_some(false),
+            lk::META_SIZED | lk::SIZED => {
+                let unsized_ok = lkind == lk::META_SIZED;
+                match kind {
+                    tk::INT
+                    | tk::UINT
+                    | tk::FLOAT
+                    | tk::BOOL
+                    | tk::CHAR
+                    | tk::NEVER
+                    | tk::REF
+                    | tk::REF_MUT
+                    | tk::PTR_CONST
+                    | tk::PTR_MUT
+                    | tk::FN_DEF
+                    | tk::FN_PTR
+                    | tk::CLOSURE
+                    | tk::ARRAY
+                    | tk::ERROR
+                    | tk::ALIAS_OPAQUE => Some(false),
+                    tk::INFER if matches!(e[2], 1 | 2) => Some(false),
+                    tk::STR | tk::SLICE | tk::DYN => unsized_ok.then_some(false),
+                    tk::TUPLE | tk::ADT => Some(self.unsized_tail(e).is_some()),
+                    _ => None,
+                }
+            }
+            lk::COPY | lk::CLONE => match kind {
+                tk::FN_DEF | tk::FN_PTR | tk::ERROR => Some(false),
+                tk::TUPLE => Some(!self.tcx.list(e[1]).is_empty()),
+                tk::CLOSURE => self.tcx.list(e[2]).last().map(|_| true),
+                _ => None,
+            },
+            lk::TUPLE => (kind == tk::TUPLE).then_some(false),
+            lk::FN | lk::FN_MUT | lk::FN_ONCE | lk::ASYNC_FN | lk::ASYNC_FN_MUT | lk::ASYNC_FN_ONCE => {
+                let (header, closure_kind) = self.fn_sig_call_check(me)?;
+                if header & fnh::UNSAFE != 0 || header >> fnh::ABI_SHIFT != 0 {
+                    return None;
+                }
+                if let Some(k) = closure_kind {
+                    let want = match lkind {
+                        lk::FN | lk::ASYNC_FN => 0,
+                        lk::FN_MUT | lk::ASYNC_FN_MUT => 1,
+                        _ => 2,
+                    };
+                    if k > want {
+                        return None;
+                    }
+                }
+                Some(true)
+            }
+            lk::UNSIZE => {
+                let te = self.tcx.ent(goal[1]);
+                match (kind, te[0]) {
+                    (tk::ARRAY, tk::SLICE) => Some(true),
+                    (tk::DYN, tk::DYN) => self.builtin_cand(lkind, goal).map(|o| !o.is_empty()),
+                    (_, tk::DYN) if !matches!(kind, tk::SLICE | tk::STR) => Some(true),
+                    (tk::ADT, tk::ADT) if e[1] == te[1] => Some(false),
+                    _ => None,
+                }
+            }
+            _ => self.builtin_cand(lkind, goal).map(|o| !o.is_empty()),
+        }
     }
 
     /// The builtin impl of lang trait `lkind` for `goal = [Self, args..]`: `Some(nested obligations)` if one exists.
@@ -480,7 +764,7 @@ impl Solver<'_> {
                     tk::INFER if matches!(e[2], 1 | 2) => yes,
                     tk::STR | tk::SLICE | tk::DYN => unsized_ok.then(Vec::new),
                     tk::TUPLE | tk::ADT => match self.unsized_tail(e) {
-                        Some(tail) => Some(vec![Obl::Trait { def: trait_of(self, lkind), args: vec![tail] }]),
+                        Some(tail) => Some(vec![Obl::Trait { def: trait_of(self, lkind), args: OblArgs::one(tail) }]),
                         None => yes,
                     },
                     _ => None,
@@ -493,11 +777,11 @@ impl Solver<'_> {
                 match kind {
                     tk::FN_DEF | tk::FN_PTR | tk::ERROR => yes,
                     tk::TUPLE => {
-                        Some(self.tcx.list(e[1]).iter().map(|&x| Obl::Trait { def: me_trait, args: vec![x] }).collect())
+                        Some(self.tcx.list(e[1]).iter().map(|&x| Obl::Trait { def: me_trait, args: OblArgs::one(x) }).collect())
                     }
                     tk::CLOSURE => {
                         let up = *self.tcx.list(e[2]).last()?;
-                        Some(vec![Obl::Trait { def: me_trait, args: vec![up] }])
+                        Some(vec![Obl::Trait { def: me_trait, args: OblArgs::one(up) }])
                     }
                     _ => None,
                 }
@@ -535,7 +819,7 @@ impl Solver<'_> {
                     && kind != tk::CLOSURE
                     && self.tcx.flags(sig.output) & crate::consts::tf::HAS_OPAQUE == 0
                 {
-                    v.push(Obl::Trait { def: trait_of(self, lk::FUTURE), args: vec![sig.output] });
+                    v.push(Obl::Trait { def: trait_of(self, lk::FUTURE), args: OblArgs::one(sig.output) });
                 }
                 Some(v)
             }
@@ -564,8 +848,7 @@ impl Solver<'_> {
                                     Some(first)
                                 } else {
                                     std::iter::once(first).chain(rest).find(|(_, sa)| {
-                                        let mut st = UState::new(0);
-                                        unify_args(&self.tcx, &sa[1..], tgt_args, &mut st, false)
+                                        with_ustate(0, |st| unify_args(&self.tcx, &sa[1..], tgt_args, st, false))
                                     })
                                 }
                             } else {
@@ -583,7 +866,7 @@ impl Solver<'_> {
                             }
                         }
                         for &auto_tr in &tl[tp.autos] {
-                            v.push(Obl::Trait { def: auto_tr, args: vec![me] });
+                            v.push(Obl::Trait { def: auto_tr, args: OblArgs::one(me) });
                         }
                         Some(v)
                     }
@@ -600,13 +883,13 @@ impl Solver<'_> {
                             v.push(Obl::Proj { alias, term: pair[1] });
                         }
                         if p.principal != u32::MAX {
-                            v.insert(0, Obl::Trait { def: p.principal, args });
+                            v.insert(0, Obl::Trait { def: p.principal, args: OblArgs::from_vec(args) });
                         }
                         for &auto_tr in &l[p.autos] {
-                            v.push(Obl::Trait { def: auto_tr, args: vec![me] });
+                            v.push(Obl::Trait { def: auto_tr, args: OblArgs::one(me) });
                         }
                         let sized = self.w.lang_def[lk::SIZED as usize - 1];
-                        v.push(Obl::Trait { def: sized, args: vec![me] });
+                        v.push(Obl::Trait { def: sized, args: OblArgs::one(me) });
                         Some(v)
                     }
                     (tk::ADT, tk::ADT) if se[1] == te[1] => yes,
@@ -642,14 +925,28 @@ impl Solver<'_> {
             return None;
         }
         let e = self.tcx.ent(o);
-        let args = self.tcx.list(e[2]).to_vec();
         let pr = self.w.preds_of(e[1]).iter().copied().find(|p| {
             p.kind == crate::consts::pk::PROJ && !p.neg && p.a != 0 && {
                 let al = self.tcx.ent(p.a);
                 al[0] == tk::ALIAS_PROJ && al[1] == item
             }
         })?;
-        Some(self.tcx.subst(pr.b, &args))
+        let al = self.tcx.list(e[2]);
+        if al.is_empty()
+            || pr.b == 0
+            || pr.b == crate::consts::UNSET
+            || (pr.b & crate::consts::CONST_TAG == 0 && self.tcx.flags(pr.b) & crate::consts::tf::HAS_PARAM == 0)
+        {
+            return Some(pr.b);
+        }
+        if al.len() <= 8 {
+            let mut buf = [0u32; 8];
+            buf[..al.len()].copy_from_slice(al);
+            Some(self.tcx.subst(pr.b, &buf[..al.len()]))
+        } else {
+            let args = al.to_vec();
+            Some(self.tcx.subst(pr.b, &args))
+        }
     }
 
     /// `by_move_future` of the closure type `me`.
@@ -696,17 +993,27 @@ impl Solver<'_> {
             // `FnOnce::Output`, `AsyncFnOnce::CallOnceFuture`: the output, or the by-move future of an `async`
             // closure; `AsyncFnMut::CallRefFuture`: the output; `AsyncFnOnce::Output`: the output's `Future::Output`.
             l @ (lk::FN_ONCE_OUTPUT | lk::CALL_ONCE_FUTURE | lk::CALL_REF_FUTURE | lk::ASYNC_FN_ONCE_OUTPUT) => {
-                match self.fn_sig(me) {
-                    Some(s) => BiProj::Term(match l {
-                        lk::CALL_REF_FUTURE => s.output,
+                match self.fn_sig_output(me) {
+                    Some(output) => BiProj::Term(match l {
+                        lk::CALL_REF_FUTURE => output,
                         lk::ASYNC_FN_ONCE_OUTPUT => {
                             let out = self.w.lang_def[lk::FUTURE_OUTPUT as usize - 1];
-                            match self.opaque_bound_term(s.output, out) {
+                            match self.opaque_bound_term(output, out) {
                                 Some(t) => t,
-                                None => self.tcx.alias(out, &[s.output]),
+                                None => self.tcx.alias(out, &[output]),
                             }
                         }
-                        _ => self.by_move_future(me, &s).unwrap_or(s.output),
+                        _ => {
+                            if e[0] == tk::CLOSURE
+                                && self.tcx.coro_of(output).is_some_and(|c| c.cl == crate::consts::coro::CL_BODY)
+                                && let Some(s) = self.fn_sig(me)
+                                && let Some(bm) = self.by_move_future(me, &s)
+                            {
+                                bm
+                            } else {
+                                output
+                            }
+                        }
                     }),
                     None if matches!(e[0], tk::PARAM | tk::ALIAS_PROJ) => BiProj::Rigid,
                     None => BiProj::Unsupported,

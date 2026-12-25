@@ -21,7 +21,7 @@ use concorde_check::typed::TypedBody;
 use concorde_codegen::ir::ModuleBuf;
 use concorde_codegen::jit::JitImage;
 use concorde_codegen::patch::{PatchMap, PatchReport, PatchedIrFn};
-use concorde_front::inc_diff::{ChangedFnBody, IncEdit, ModifiedFile, reparse_body_tokens};
+use concorde_front::inc_diff::{ChangedFnBody, IncEdit, ModifiedFile, ReparsedBody, reparse_body_tokens};
 use concorde_load::MappedFile;
 use concorde_lower::{
     Env, LoweredDirtyFn, PackDirtyEnv, PriorPack, inst::LibKrate, lower_dirty_fns, lower_dirty_fns_pack_only,
@@ -35,30 +35,51 @@ const SIG_ARENA_MAGIC: [u8; 4] = *b"CCAS";
 
 /// Writes the 3 flat `u32` header-AST columns (`head`, `size`, `payload`, length `n_nodes`) atomically to `path` for
 /// instant (`< 0.05 ms`) zero-copy `mmap` reload by `concorde_borrowck::check_subset` on disk `BodyOnly` patches.
+/// Streams the 3 slices directly to a temp file + atomic rename (avoiding a ~150 MiB intermediate buffer on `rustc`).
 pub fn save_sig_arena_slices(path: &Path, head: &[u32], size: &[u32], payload: &[u32]) -> Result<(), String> {
+    use std::io::Write as _;
     let n = head.len().min(size.len()).min(payload.len());
-    let total = 8 + n * 3 * 4;
-    let mut buf = Vec::with_capacity(total);
-    buf.extend_from_slice(&SIG_ARENA_MAGIC);
-    buf.extend_from_slice(&(n as u32).to_le_bytes());
-    let push_u32s = |dst: &mut Vec<u8>, xs: &[u32]| {
-        #[cfg(target_endian = "little")]
-        {
-            // SAFETY: `u32` has no padding or invalid bit patterns; little-endian matches wire order.
-            let raw = unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), std::mem::size_of_val(xs)) };
-            dst.extend_from_slice(raw);
-        }
-        #[cfg(not(target_endian = "little"))]
-        {
-            for &x in xs {
-                dst.extend_from_slice(&x.to_le_bytes());
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        let mut hdr = [0u8; 8];
+        hdr[..4].copy_from_slice(&SIG_ARENA_MAGIC);
+        hdr[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+        f.write_all(&hdr)?;
+        let write_u32s = |f: &mut std::fs::File, xs: &[u32]| -> std::io::Result<()> {
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `u32` has no padding or invalid bit patterns; little-endian matches wire order.
+                let raw = unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), std::mem::size_of_val(xs)) };
+                f.write_all(raw)
             }
-        }
-    };
-    push_u32s(&mut buf, &head[..n]);
-    push_u32s(&mut buf, &size[..n]);
-    push_u32s(&mut buf, &payload[..n]);
-    crate::inc::write_atomic(path, &buf)
+            #[cfg(not(target_endian = "little"))]
+            {
+                let mut buf = Vec::with_capacity(xs.len() * 4);
+                for &x in xs {
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                f.write_all(&buf)
+            }
+        };
+        write_u32s(&mut f, &head[..n])?;
+        write_u32s(&mut f, &size[..n])?;
+        write_u32s(&mut f, &payload[..n])?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
 }
 
 /// Zero-copy read-only `mmap` backing for `concorde_borrowck::sig::Arena` (`head`, `size`, `payload`).
@@ -105,15 +126,29 @@ pub struct BckCache {
 }
 
 impl BckCache {
-    fn build(pack: &CheckedPack, ents: &[[u32; 4]]) -> Self {
-        let (copy_impls, drop_adts, fn_calls, boxed) = std::thread::scope(|s| {
+    fn build_with_pre(pack: &CheckedPack, ents: &[[u32; 4]], pre_fn_boxed: Option<([u32; 6], u32)>) -> Self {
+        let (copy_impls, drop_adts, (fn_calls, boxed)) = std::thread::scope(|s| {
             let h_copy = s.spawn(|| tyq::copy_impls(&pack.world, ents));
-            let h_drop = s.spawn(|| tyq::drop_adts(&pack.world, ents, &pack.facts.lifetimes));
-            let (fn_calls, boxed) = BckCx::fn_calls_and_boxed(&pack.facts);
-            (h_copy.join().expect("copy_impls thread"), h_drop.join().expect("drop_adts thread"), fn_calls, boxed)
+            let (drop_adts, fb) = match pre_fn_boxed {
+                Some(fb) => (tyq::drop_adts(&pack.world, ents, &pack.facts.lifetimes), fb),
+                None => {
+                    let h_drop = s.spawn(|| tyq::drop_adts(&pack.world, ents, &pack.facts.lifetimes));
+                    let fb = BckCx::fn_calls_and_boxed(&pack.facts);
+                    (h_drop.join().expect("drop_adts thread"), fb)
+                }
+            };
+            (h_copy.join().expect("copy_impls thread"), drop_adts, fb)
         });
         Self { copy_impls, drop_adts, fn_calls, boxed }
     }
+}
+
+/// Incremental sidecar artifacts already written/computed in parallel with `codegen` (`back.rs`) so
+/// `record_success_with_capture` avoids repeating `ast-*.ccast`, `fp-*.ccfp`, or `stamp_files_parallel` post-codegen.
+pub struct PreSavedInc {
+    pub sig_arena_path: Option<PathBuf>,
+    pub fp_saved: bool,
+    pub stamped_inputs: Option<Vec<crate::inc::FileStamp>>,
 }
 
 /// Complete resident compiler snapshot captured once after a build (used by `watch --in-memory` in RAM and persisted
@@ -135,6 +170,8 @@ pub struct IncCapture {
     pub bck_cache: Option<BckCache>,
     pub jit: Option<JitImage>,
     pub patch_map: Option<PatchMap>,
+    /// Sidecar artifacts already computed/written beside `codegen` on cold disk incremental builds.
+    pub pre_saved: Option<PreSavedInc>,
 }
 
 /// Single-owner `Send` wrapper transferring [`IncCapture`] across the 64 MiB compile thread boundary after `join()`.
@@ -177,16 +214,236 @@ pub enum PatchOutcome {
 
 /// Outcome of attempting an on-disk `--incremental` `BodyOnly` APFS Mach-O binary delta patch.
 pub enum DiskPatchResult {
-    /// Successfully patched the on-disk executable via `patch_macho_ir_fns` and updated `PatchMap`.
-    Patched(PatchReport),
+    /// Successfully patched the on-disk executable via `patch_macho_ir_fns` and returned `(report, updated_patch_map)`
+    /// so the caller can persist `PatchMap` concurrently with `FileFingerprint`, APFS backup, and `IncSession` saves.
+    Patched(PatchReport, Box<PatchMap>),
     /// Sound fallback required (inlined fn, new callee/data/import, missing sidecar, or macro).
     Fallback(String),
 }
 
+/// Splits `impl(<inner>)` text into `(trait_hint, self_ty_hint)` on `" for "` at angle/paren/bracket depth 0
+/// (ignoring HRTBs like `for<'a>`).
+fn split_impl_for(inner: &str) -> (Option<&str>, &str) {
+    let b = inner.as_bytes();
+    let (mut angle, mut paren, mut brack) = (0usize, 0usize, 0usize);
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => brack += 1,
+            b']' => brack = brack.saturating_sub(1),
+            b' ' if angle == 0 && paren == 0 && brack == 0 && b[i..].starts_with(b" for ") => {
+                return (Some(inner[..i].trim()), inner[i + 5..].trim());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (None, inner.trim())
+}
+
+/// Parses an `IncDiff` impl method `item_path` of the form `[<mod>::]impl(<SelfTy>)#<ord>::<method>` or
+/// `[<mod>::]impl(<Trait> for <SelfTy>)#<ord>::<method>` into `(mod_prefix, trait_hint, self_ty_hint, method_name)`.
+fn parse_impl_item_path(item_path: &str) -> Option<(&str, Option<&str>, &str, &str)> {
+    let (prefix_and_impl, method) = item_path.rsplit_once("::")?;
+    let (before_hash, ord_str) = prefix_and_impl.rsplit_once('#')?;
+    if ord_str.is_empty() || !ord_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let before_close = before_hash.strip_suffix(')')?;
+    let (mod_prefix, inner) = if let Some(rest) = before_close.strip_prefix("impl(") {
+        ("", rest)
+    } else if let Some(idx) = before_close.find("::impl(") {
+        (&before_close[..idx], &before_close[idx + 7..])
+    } else {
+        return None;
+    };
+    let (trait_hint, self_ty_hint) = split_impl_for(inner);
+    Some((mod_prefix, trait_hint, self_ty_hint, method))
+}
+
+/// Strips outer whitespace, redundant parens, leading `::`, and generic `<...>` arguments from a type/trait path hint.
+fn strip_path_hint(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        if let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')'))
+            && !inner.contains(',')
+        {
+            s = inner;
+            continue;
+        }
+        break;
+    }
+    if let Some(idx) = s.find('<') {
+        s = s[..idx].trim_end();
+    }
+    s = s.strip_suffix("::").unwrap_or(s);
+    s.strip_prefix("::").unwrap_or(s).trim()
+}
+
+/// Returns true if a fully qualified `DefPaths` string (`"rustc_span::ErrorGuaranteed"`) matches a source path hint
+/// (`"ErrorGuaranteed"`, `"rustc_span::ErrorGuaranteed"`, `"ErrorGuaranteed<'_>"`, etc.).
+fn path_matches_hint(full_path: &str, hint: &str) -> bool {
+    let base = strip_path_hint(hint);
+    if base.is_empty() {
+        return false;
+    }
+    if full_path == base {
+        return true;
+    }
+    full_path.len() > base.len() + 2
+        && full_path.ends_with(base)
+        && full_path.as_bytes()[full_path.len() - base.len() - 2..full_path.len() - base.len()] == *b"::"
+}
+
+/// Strips `&`, optional `'lifetime`, and optional `mut` from a reference type hint, returning `(is_mut, pointee_hint)`.
+fn strip_ref_hint(s: &str) -> Option<(bool, &str)> {
+    let mut rest = s.trim().strip_prefix('&')?.trim_start();
+    if let Some(after_tick) = rest.strip_prefix('\'') {
+        let len = after_tick.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+        rest = after_tick[len..].trim_start();
+    }
+    if let Some(after_mut) = rest.strip_prefix("mut")
+        && after_mut.as_bytes().first().is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+    {
+        Some((true, after_mut.trim_start()))
+    } else {
+        Some((false, rest))
+    }
+}
+
+/// Matches a `World::ty_of[impl_def]` type ID in `pack.tcx` against the source-text `Self` type hint from `IncDiff`.
+fn self_ty_matches(pack: &CheckedPack, ty_id: u32, hint: &str) -> bool {
+    use concorde_ty::consts::{CONST_TAG, UNSET, tk};
+    if ty_id == 0 || ty_id == UNSET || ty_id & CONST_TAG != 0 || (ty_id as usize) >= pack.tcx.n_ents() {
+        return false;
+    }
+    let mut h = hint.trim();
+    while let Some(inner) = h.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        if !inner.contains(',') && !inner.is_empty() {
+            h = inner.trim();
+        } else {
+            break;
+        }
+    }
+    let e = pack.tcx.ent(ty_id);
+    match e[0] {
+        tk::BOOL => h == "bool",
+        tk::CHAR => h == "char",
+        tk::STR => h == "str",
+        tk::NEVER => h == "!",
+        tk::INT => matches!(
+            (e[1], h),
+            (0, "i8") | (1, "i16") | (2, "i32") | (3, "i64") | (4, "i128") | (5, "isize")
+        ),
+        tk::UINT => matches!(
+            (e[1], h),
+            (0, "u8") | (1, "u16") | (2, "u32") | (3, "u64") | (4, "u128") | (5, "usize")
+        ),
+        tk::FLOAT => matches!((e[1], h), (0, "f16") | (1, "f32") | (2, "f64") | (3, "f128")),
+        tk::ADT | tk::FOREIGN => pack.facts.paths.get(e[1] as usize).is_some_and(|p| path_matches_hint(p, h)),
+        tk::REF => strip_ref_hint(h).is_some_and(|(is_mut, inner)| !is_mut && self_ty_matches(pack, e[1], inner)),
+        tk::REF_MUT => strip_ref_hint(h).is_some_and(|(is_mut, inner)| is_mut && self_ty_matches(pack, e[1], inner)),
+        tk::PTR_CONST => h.strip_prefix("*const").is_some_and(|inner| self_ty_matches(pack, e[1], inner)),
+        tk::PTR_MUT => h.strip_prefix("*mut").is_some_and(|inner| self_ty_matches(pack, e[1], inner)),
+        tk::SLICE => h
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(|inner| !inner.contains(';') && self_ty_matches(pack, e[1], inner)),
+        tk::ARRAY => h
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|inner| inner.rsplit_once(';'))
+            .is_some_and(|(elem, _)| self_ty_matches(pack, e[1], elem)),
+        tk::TUPLE => h.starts_with('(') && h.ends_with(')'),
+        tk::DYN => h.starts_with("dyn ") || h.starts_with("dyn\t"),
+        tk::FN_PTR => h.contains("fn(") || h.contains("fn ("),
+        _ => false,
+    }
+}
+
 /// Resolves a [`ChangedFnBody`] from `IncDiff` to its unique `DefId` inside `pack` across all `own_krates` (user crate
-/// + local workspace library crates), preferring an exact `crate::mod::fn` match before falling back to a unique
-/// suffix match (`None` if missing or ambiguous -> sound fallback).
+/// + local workspace library crates), handling both free/module functions (`crate::mod::fn`) and inherent/trait `impl`
+/// methods (`[mod::]impl(SelfTy)#0::method` / `[mod::]impl(Trait for SelfTy)#0::method`). Pre-filters by O(1) def
+/// symbol name before touching `DefPaths::get` (`None` if missing or ambiguous -> sound fallback).
 pub fn resolve_changed_fn_def(pack: &CheckedPack, own_krates: &[u32], cf: &ChangedFnBody) -> Option<u32> {
+    use concorde_resolve::consts::{NONE, dk};
+
+    let leaf_name = cf.item_path.rsplit("::").next().unwrap_or(&cf.item_path);
+    let name_matches = |d: u32| -> bool {
+        let Some(di) = pack.world.defs.get(d as usize) else { return true };
+        if di.name == NONE {
+            return true;
+        }
+        match pack.facts.syms.get(di.name as usize) {
+            Some(s) => s == leaf_name,
+            None => true,
+        }
+    };
+
+    if let Some((mod_prefix, trait_hint, self_ty_hint, _method)) = parse_impl_item_path(&cf.item_path) {
+        let exact_parent_prefix = if mod_prefix.is_empty() {
+            format!("{}::{{impl#", cf.crate_name)
+        } else {
+            format!("{}::{}::{{impl#", cf.crate_name, mod_prefix)
+        };
+        let crate_prefix = format!("{}::", cf.crate_name);
+        let mut exact_hit: Option<u32> = None;
+        let mut exact_ambig = false;
+        let mut crate_hit: Option<u32> = None;
+        let mut crate_ambig = false;
+        for entry in &pack.entries {
+            let d = entry.def;
+            if !pack.facts.krate.get(d as usize).is_some_and(|k| own_krates.contains(k)) || !name_matches(d) {
+                continue;
+            }
+            let parent = pack.world.parent(d);
+            if parent == NONE || pack.world.kind(parent) != dk::IMPL {
+                continue;
+            }
+            let impl_tr = pack.world.trait_of_impl(parent);
+            match trait_hint {
+                None => {
+                    if impl_tr != NONE {
+                        continue;
+                    }
+                }
+                Some(th) => {
+                    if impl_tr == NONE
+                        || !pack.facts.paths.get(impl_tr as usize).is_some_and(|p| path_matches_hint(p, th))
+                    {
+                        continue;
+                    }
+                }
+            }
+            let st = pack.world.ty_of.get(parent as usize).copied().unwrap_or(0);
+            if !self_ty_matches(pack, st, self_ty_hint) {
+                continue;
+            }
+            let Some(parent_path) = pack.facts.paths.get(parent as usize) else { continue };
+            let pp = parent_path.as_str();
+            if pp.starts_with(&exact_parent_prefix) {
+                if exact_hit.is_some() {
+                    exact_ambig = true;
+                }
+                exact_hit = Some(d);
+            } else if pp.starts_with(&crate_prefix) {
+                if crate_hit.is_some() {
+                    crate_ambig = true;
+                }
+                crate_hit = Some(d);
+            }
+        }
+        return if exact_hit.is_some() {
+            (!exact_ambig).then_some(exact_hit).flatten()
+        } else {
+            (!crate_ambig).then_some(crate_hit).flatten()
+        };
+    }
+
     let exact = format!("{}::{}", cf.crate_name, cf.item_path);
     let suffix = format!("::{}", cf.item_path);
     let mut exact_hit: Option<u32> = None;
@@ -196,7 +453,7 @@ pub fn resolve_changed_fn_def(pack: &CheckedPack, own_krates: &[u32], cf: &Chang
     for entry in &pack.entries {
         let d = entry.def;
         let in_own = pack.facts.krate.get(d as usize).is_some_and(|k| own_krates.contains(k));
-        if !in_own {
+        if !in_own || !name_matches(d) {
             continue;
         }
         let Some(path) = pack.facts.paths.get(d as usize) else { continue };
@@ -231,6 +488,20 @@ pub fn check_subset_dirty_slices(
     threads: usize,
     cache: Option<&mut Option<BckCache>>,
 ) -> Result<(), String> {
+    check_subset_dirty_slices_with_pre(pack, head, size, payload, dirty_bodies, threads, cache, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_subset_dirty_slices_with_pre(
+    pack: &CheckedPack,
+    head: &[u32],
+    size: &[u32],
+    payload: &[u32],
+    dirty_bodies: &[Arc<TypedBody>],
+    threads: usize,
+    cache: Option<&mut Option<BckCache>>,
+    pre_fn_boxed: Option<([u32; 6], u32)>,
+) -> Result<(), String> {
     if dirty_bodies.is_empty() {
         return Ok(());
     }
@@ -238,9 +509,9 @@ pub fn check_subset_dirty_slices(
     let (ents, pool) = (snap.ents(), snap.pool());
     let local_cache;
     let bc: &BckCache = match cache {
-        Some(slot) => slot.get_or_insert_with(|| BckCache::build(pack, ents)),
+        Some(slot) => slot.get_or_insert_with(|| BckCache::build_with_pre(pack, ents, pre_fn_boxed)),
         None => {
-            local_cache = BckCache::build(pack, ents);
+            local_cache = BckCache::build_with_pre(pack, ents, pre_fn_boxed);
             &local_cache
         }
     };
@@ -305,23 +576,17 @@ pub fn check_subset_dirty(
     )
 }
 
-/// Re-parses and re-typechecks all `changed_fns` against `pack`, returning `(dirty_pairs, dirty_bodies)` or a
-/// `CompileError` / `NeedFallback`.
-fn recheck_changed_fns(
-    pack: &mut CheckedPack,
-    own_krates: &[u32],
+/// Deep-parses every modified function body `{ ... }` without touching `CheckedPack`, so disk `--incremental` paths
+/// can overlap body reparsing with `CheckedPack` / `PriorPack` loading.
+fn reparse_changed_bodies(
     changed_fns: &[ChangedFnBody],
     modified_files: &[ModifiedFile],
-) -> Result<(Vec<(u32, Arc<TypedBody>)>, Vec<Arc<TypedBody>>), PatchOutcome> {
-    let mut dirty_pairs: Vec<(u32, Arc<TypedBody>)> = Vec::with_capacity(changed_fns.len());
-    let mut dirty_bodies: Vec<Arc<TypedBody>> = Vec::with_capacity(changed_fns.len());
+) -> Result<Vec<ReparsedBody>, PatchOutcome> {
+    let mut out = Vec::with_capacity(changed_fns.len());
     for cf in changed_fns {
         if cf.is_generic {
             return Err(PatchOutcome::NeedFallback(format!("generic fn `{}` requires monomorphization", cf.item_path)));
         }
-        let Some(def_id) = resolve_changed_fn_def(pack, own_krates, cf) else {
-            return Err(PatchOutcome::NeedFallback(format!("could not uniquely resolve `{}::{}`", cf.crate_name, cf.item_path)));
-        };
         let Some(src_bytes) = modified_files.iter().find(|m| m.path == cf.file).and_then(|m| m.content.as_deref()) else {
             return Err(PatchOutcome::NeedFallback(format!("missing modified content for `{}`", cf.file.display())));
         };
@@ -329,7 +594,42 @@ fn recheck_changed_fns(
             Ok(r) => r,
             Err(e) => return Err(PatchOutcome::NeedFallback(format!("reparse `{}`: {e}", cf.item_path))),
         };
-        match pack.recheck_reparsed_body(def_id, &reparsed) {
+        out.push(reparsed);
+    }
+    Ok(out)
+}
+
+/// Resolves all `changed_fns` to their unique `DefId`s in `pack` (immutable borrow of `pack`, so it can run while
+/// `PriorPack` finishes loading).
+fn resolve_changed_fn_defs(
+    pack: &CheckedPack,
+    own_krates: &[u32],
+    changed_fns: &[ChangedFnBody],
+) -> Result<Vec<u32>, PatchOutcome> {
+    let mut out = Vec::with_capacity(changed_fns.len());
+    for cf in changed_fns {
+        if cf.is_generic {
+            return Err(PatchOutcome::NeedFallback(format!("generic fn `{}` requires monomorphization", cf.item_path)));
+        }
+        let Some(def_id) = resolve_changed_fn_def(pack, own_krates, cf) else {
+            return Err(PatchOutcome::NeedFallback(format!("could not uniquely resolve `{}::{}`", cf.crate_name, cf.item_path)));
+        };
+        out.push(def_id);
+    }
+    Ok(out)
+}
+
+/// Typechecks pre-resolved, pre-reparsed `changed_fns` against `pack`.
+fn recheck_prepared_fns(
+    pack: &mut CheckedPack,
+    changed_fns: &[ChangedFnBody],
+    defs: &[u32],
+    reparsed_bodies: &[ReparsedBody],
+) -> Result<(Vec<(u32, Arc<TypedBody>)>, Vec<Arc<TypedBody>>), PatchOutcome> {
+    let mut dirty_pairs: Vec<(u32, Arc<TypedBody>)> = Vec::with_capacity(changed_fns.len());
+    let mut dirty_bodies: Vec<Arc<TypedBody>> = Vec::with_capacity(changed_fns.len());
+    for ((cf, &def_id), reparsed) in changed_fns.iter().zip(defs).zip(reparsed_bodies) {
+        match pack.recheck_reparsed_body(def_id, reparsed) {
             Ok(tb) => {
                 dirty_bodies.push(tb.clone());
                 dirty_pairs.push((def_id, tb));
@@ -346,6 +646,19 @@ fn recheck_changed_fns(
         }
     }
     Ok((dirty_pairs, dirty_bodies))
+}
+
+/// Re-parses and re-typechecks all `changed_fns` against `pack`, returning `(dirty_pairs, dirty_bodies)` or a
+/// `CompileError` / `NeedFallback`.
+fn recheck_changed_fns(
+    pack: &mut CheckedPack,
+    own_krates: &[u32],
+    changed_fns: &[ChangedFnBody],
+    modified_files: &[ModifiedFile],
+) -> Result<(Vec<(u32, Arc<TypedBody>)>, Vec<Arc<TypedBody>>), PatchOutcome> {
+    let defs = resolve_changed_fn_defs(pack, own_krates, changed_fns)?;
+    let reparsed = reparse_changed_bodies(changed_fns, modified_files)?;
+    recheck_prepared_fns(pack, changed_fns, &defs, &reparsed)
 }
 
 /// Runs the full `BodyOnly` incremental delta pipeline (`reparse_body_tokens` -> `recheck_reparsed_body` ->
@@ -411,16 +724,25 @@ pub fn patch_body_only_resident(
 
 /// Applies re-lowered [`LoweredDirtyFn`]s from `src_path` (either `out_path` or its O(1) APFS `clonefile` backup when
 /// Cargo unlinked `out_path`) to `out_path` via O(1) APFS `clonefile` + dirty-4KB-page `CodeDirectory` rehash
-/// (`patch_macho_ir_fns`), atomically replacing `out_path` and updating `patch_map`.
+/// (`patch_macho_ir_fns_with_new`), placing any newly lowered helper/closure callees (`is_new == true`) directly in
+/// the `__TEXT` code cave before emitting modified callers, atomically replacing `out_path` and updating `patch_map`.
 pub fn apply_disk_patch(
     src_path: &Path,
     out_path: &Path,
     patch_map: &mut PatchMap,
     lowered_fns: &[LoweredDirtyFn],
 ) -> Result<PatchReport, String> {
-    let patched: Vec<PatchedIrFn<'_>> = lowered_fns.iter().map(LoweredDirtyFn::as_patched).collect();
+    let mut patched: Vec<PatchedIrFn<'_>> = Vec::with_capacity(lowered_fns.len());
+    let mut new_fns: Vec<(u32, PatchedIrFn<'_>)> = Vec::new();
+    for lf in lowered_fns {
+        if lf.is_new {
+            new_fns.push((lf.fid, lf.as_patched()));
+        } else {
+            patched.push(lf.as_patched());
+        }
+    }
     let tmp = out_path.with_extension(format!("patch-tmp-{}", std::process::id()));
-    let rep = concorde_codegen::patch::patch_macho_ir_fns(src_path, &tmp, patch_map, &patched)
+    let rep = concorde_codegen::patch::patch_macho_ir_fns_with_new(src_path, &tmp, patch_map, &patched, &new_fns)
         .map_err(|e| format!("incremental binary patch: {e}"))?;
     std::fs::rename(&tmp, out_path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -429,15 +751,14 @@ pub fn apply_disk_patch(
     Ok(rep)
 }
 
-/// Classifies `changed` files on disk against saved `FileFingerprint`s for `--incremental` builds.
-/// Returns `Some(IncEdit::NoOp)` on comment/whitespace-only edits (instant `< 2 ms` hit!), or `Some(IncEdit::BodyOnly)`
-/// for single-body delta re-checking & zero-GPU APFS patching.
-pub fn classify_disk_changes(
+/// Classifies `changed` files on disk against saved `FileFingerprint`s for `--incremental` builds, returning the
+/// already-loaded `prev_fps` so callers can update modified entries in place without re-reading `fp-*.ccfp` from disk.
+pub fn classify_disk_changes_with_fps(
     inc_dir: &Path,
     key: u128,
     crate_name: &str,
     changed: &[PathBuf],
-) -> Option<(IncEdit, Vec<ModifiedFile>)> {
+) -> Option<(IncEdit, Vec<ModifiedFile>, Vec<concorde_front::FileFingerprint>)> {
     let fp_path = inc_dir.join(format!("fp-{key:032x}.ccfp"));
     let prev_fps = concorde_front::FileFingerprint::load_all(&fp_path).ok()?;
     let mut modified = Vec::with_capacity(changed.len());
@@ -454,16 +775,18 @@ pub fn classify_disk_changes(
         modified.push(ModifiedFile { path: p.clone(), crate_name: cn, mod_path: mp, content: Some(content) });
     }
     let edit = concorde_front::inc_diff::classify_edit(&prev_fps, &modified);
-    Some((edit, modified))
+    Some((edit, modified, prev_fps))
 }
 
-/// Updates ONLY the modified `.rs` file entries inside `<inc_dir>/fp-<key>.ccfp` in `< 0.5 ms` (avoiding re-lexing
-/// unchanged workspace or registry files after a `BodyOnly` APFS patch).
-pub fn update_disk_fingerprints(inc_dir: &Path, key: u128, modified: &[ModifiedFile]) {
+/// Updates ONLY the modified `.rs` file entries inside an already-loaded `fps` list and saves `<inc_dir>/fp-<key>.ccfp`
+/// atomically (avoiding a redundant `FileFingerprint::load_all` disk read after [`classify_disk_changes_with_fps`]).
+pub fn update_disk_fingerprints_loaded(
+    inc_dir: &Path,
+    key: u128,
+    mut fps: Vec<concorde_front::FileFingerprint>,
+    modified: &[ModifiedFile],
+) {
     let fp_path = inc_dir.join(format!("fp-{key:032x}.ccfp"));
-    let Ok(mut fps) = concorde_front::FileFingerprint::load_all(&fp_path) else {
-        return;
-    };
     let inputs: Vec<(PathBuf, String, String, Vec<u8>)> = modified
         .iter()
         .filter_map(|m| {
@@ -503,8 +826,9 @@ pub fn patch_disk_body_only(
     };
     let own_krates: &[u32] = if sess.own_krates.is_empty() { std::slice::from_ref(&sess.user_krate) } else { &sess.own_krates };
     let (Some(prior_path), Some(pm_path)) = (sess.prior_pack.as_deref(), sess.patch_map.as_deref()) else {
-        // Even without PriorPack/PatchMap, still fast-fail genuine type errors in `< 3 ms`.
+        // Even without PriorPack/PatchMap, still fast-fail genuine type errors in `< 3 ms` when `pack.tcx` is populated.
         if let Ok(mut pack) = CheckedPack::load_trusted(cp_path)
+            && pack.tcx.n_ents() > 1
             && let Err(PatchOutcome::CompileError(e)) = recheck_changed_fns(&mut pack, own_krates, changed_fns, modified)
         {
             return Err(e);
@@ -512,103 +836,214 @@ pub fn patch_disk_body_only(
         return Ok(DiskPatchResult::Fallback("missing cached PriorPack / PatchMap".into()));
     };
 
-    // Single-owner transfer of host-only `(Prior, ModuleBuf, PatchMap)` loaded with `ctx: None` on a scoped thread.
-    struct SendPriorPm(concorde_lower::prior::Prior, ModuleBuf, PatchMap);
+    // Single-owner transfer of host-only `(Prior, ModuleBuf)` loaded with `ctx: None` on a scoped thread.
+    struct SendPrior(concorde_lower::prior::Prior, ModuleBuf);
     // SAFETY: loaded with `ctx: None` (pure CPU host-only buffers) and moved whole across a single `join()` boundary.
-    unsafe impl Send for SendPriorPm {}
+    unsafe impl Send for SendPrior {}
 
-    // Overlap `CheckedPack::load_trusted` with zero-copy `PriorPack::load_for_dirty_patch` (which skips the ~200 MB
-    // cold `ops`/`logs` tail via `MappedFile` `mmap`!) + `PatchMap::load`!
-    let (pack_res, prior_pm_res) = std::thread::scope(|s| {
-        let h_prior = s.spawn(|| -> Result<SendPriorPm, String> {
-            let (prior, base_mod) = PriorPack::load_for_dirty_patch(prior_path)?;
-            let pm = PatchMap::load(pm_path)?;
-            Ok(SendPriorPm(prior, base_mod, pm))
+    let t_total = std::time::Instant::now();
+    // Overlap all 3 independent sidecar loads in parallel (`CheckedPack::load_trusted`, zero-copy `PriorPack` +
+    // `prior.tcx.freeze()`, and `PatchMap::load`), and while `PriorPack` finishes loading run `reparse_changed_bodies`,
+    // `BckCx::fn_calls_and_boxed`, `MappedSigArena::open`, and `lib_krates` build on the driver thread (`0.0 ms`
+    // critical path)! Note: `resolve_changed_fn_defs` MUST run AFTER `pack.tcx = prior.tcx.clone()` below because
+    // disk `CheckedPack` strips its duplicate `tcx` (`n_ents() == 1`) and `self_ty_matches` reads `pack.tcx` for impl
+    // methods (e.g. `rustc_span::ErrorGuaranteed::raise_fatal`).
+    let (pack_res, pre_fn_boxed, pre_arena, pre_reparsed, lib_krates, prior_res, pm_res) =
+        std::thread::scope(|s| {
+            let h_prior = s.spawn(|| -> Result<SendPrior, String> {
+                let (mut prior, base_mod) = PriorPack::load_for_dirty_patch(prior_path)?;
+                prior.tcx.freeze();
+                Ok(SendPrior(prior, base_mod))
+            });
+            let h_pm = s.spawn(|| PatchMap::load(pm_path));
+            let pk = CheckedPack::load_trusted(cp_path);
+            let pre_fn_boxed = if !cfg.no_borrowck {
+                pk.as_ref().ok().map(|p| BckCx::fn_calls_and_boxed(&p.facts))
+            } else {
+                None
+            };
+            let pre_arena = if !cfg.no_borrowck {
+                sess.sig_arena.as_deref().map(MappedSigArena::open)
+            } else {
+                None
+            };
+            let pre_reparsed = reparse_changed_bodies(changed_fns, modified);
+            let lib_krates: Arc<[LibKrate]> = sess
+                .lib_krates
+                .iter()
+                .map(|l| LibKrate {
+                    krate: l.krate,
+                    file: l.file.clone(),
+                    root: l.root.clone(),
+                    overflow_checks: l.overflow_checks,
+                    disambiguator: l.disambiguator,
+                    optimize: l.optimize,
+                })
+                .collect::<Vec<_>>()
+                .into();
+            let pr = h_prior.join().unwrap_or_else(|_| Err("PriorPack loader thread panicked".into()));
+            let pm = h_pm.join().unwrap_or_else(|_| Err("PatchMap loader thread panicked".into()));
+            (pk, pre_fn_boxed, pre_arena, pre_reparsed, lib_krates, pr, pm)
         });
-        let pk = CheckedPack::load_trusted(cp_path);
-        let pp = h_prior.join().unwrap_or_else(|_| Err("PriorPack/PatchMap loader thread panicked".into()));
-        (pk, pp)
-    });
+    let load_ms = t_total.elapsed().as_secs_f64() * 1e3;
 
     let mut pack = match pack_res {
         Ok(p) => p,
         Err(e) => return Ok(DiskPatchResult::Fallback(format!("load CheckedPack: {e}"))),
     };
-    let SendPriorPm(prior, base_mod, mut patch_map) = match prior_pm_res {
+    let SendPrior(prior, base_mod) = match prior_res {
         Ok(v) => v,
-        Err(e) => return Ok(DiskPatchResult::Fallback(format!("load PriorPack/PatchMap: {e}"))),
+        Err(e) => return Ok(DiskPatchResult::Fallback(format!("load PriorPack: {e}"))),
     };
-    // `prior.tcx` is an append-only superset of `pack.tcx` that also includes all `AdtTable` / `known::apply` types
-    // interned during cold lowering; seeding `pack.tcx` from it before `recheck_reparsed_body` guarantees every type
-    // ID in `prior.adts` is valid AND any newly interned dirty-body types append cleanly with zero ID collisions!
+    let mut patch_map = match pm_res {
+        Ok(v) => v,
+        Err(e) => return Ok(DiskPatchResult::Fallback(format!("load PatchMap: {e}"))),
+    };
+    // `prior.tcx` is already frozen inside `h_prior` and is an append-only superset of `pack.tcx` (including all
+    // `AdtTable` / `known::apply` types): O(1) `Arc::clone` into `pack.tcx` BEFORE `resolve_changed_fn_defs` and
+    // `recheck_reparsed_body` so impl-method resolution (`self_ty_matches`) sees every ADT type ID!
     if prior.tcx.n_ents() >= pack.tcx.n_ents() {
         pack.tcx = prior.tcx.clone();
     }
+    let defs = match resolve_changed_fn_defs(&pack, own_krates, changed_fns) {
+        Ok(d) => d,
+        Err(PatchOutcome::CompileError(e)) => return Err(e),
+        Err(PatchOutcome::NeedFallback(why)) => return Ok(DiskPatchResult::Fallback(why)),
+        Err(PatchOutcome::Patched(_)) => unreachable!(),
+    };
+    let reparsed = match pre_reparsed {
+        Ok(r) => r,
+        Err(PatchOutcome::CompileError(e)) => return Err(e),
+        Err(PatchOutcome::NeedFallback(why)) => return Ok(DiskPatchResult::Fallback(why)),
+        Err(PatchOutcome::Patched(_)) => unreachable!(),
+    };
 
-    let (dirty_pairs, dirty_bodies) = match recheck_changed_fns(&mut pack, own_krates, changed_fns, modified) {
+    let t_recheck = std::time::Instant::now();
+    let (dirty_pairs, dirty_bodies) = match recheck_prepared_fns(&mut pack, changed_fns, &defs, &reparsed) {
         Ok(pair) => pair,
         Err(PatchOutcome::CompileError(e)) => return Err(e),
         Err(PatchOutcome::NeedFallback(why)) => return Ok(DiskPatchResult::Fallback(why)),
         Err(PatchOutcome::Patched(_)) => unreachable!(),
     };
+    let recheck_ms = t_recheck.elapsed().as_secs_f64() * 1e3;
     if dirty_pairs.is_empty() {
         return Ok(DiskPatchResult::Fallback("no dirty functions to patch".into()));
     }
+    // Freeze `pack.tcx` once after dirty body recheck so both `borrowck::tyq::Snapshot::from_tcx(&pack.tcx)` and
+    // `PackDirtyEnv { tcx: pack.tcx.clone() }` share `base_ents`/`base_pool` via O(1) `Arc::clone` instead of
+    // duplicating ~500k type entries twice on `rustc`-scale worlds!
+    pack.tcx.freeze();
 
-    if !cfg.no_borrowck {
-        let Some(ast_path) = sess.sig_arena.as_deref() else {
-            return Ok(DiskPatchResult::Fallback("missing cached sig_arena for borrowck".into()));
-        };
-        let arena = match MappedSigArena::open(ast_path) {
-            Ok(a) => a,
-            Err(why) => return Ok(DiskPatchResult::Fallback(format!("load sig_arena: {why}"))),
-        };
-        let (head, size, payload) = arena.slices();
-        if let Err(e) = check_subset_dirty_slices(&pack, head, size, payload, &dirty_bodies, cfg.threads, None) {
-            return Err(e);
+    // Move all full (uncompacted) cached `TypedBody`s out of `pack.entries` (`!ty.is_empty()` — zero-copy O(1) moves
+    // since `check_subset_dirty_slices` never reads `pack.entries`!) plus `dirty_pairs`'s closures into `check_sess`,
+    // so `&pack` is immutable and NLL borrowck overlaps in parallel with `lower_dirty_fns_pack_only`!
+    let mut aux_bodies: FxMap<u32, Arc<TypedBody>> = FxMap::default();
+    let mut aux_closures: FxMap<u32, (u32, u32)> = FxMap::default();
+    for ent in &mut pack.entries {
+        if !ent.typed.ty.is_empty() && !dirty_pairs.iter().any(|&(d, _)| d == ent.def) {
+            let tb = std::mem::take(&mut ent.typed);
+            for cl in &tb.closures {
+                aux_closures.insert(cl.def, (ent.def, cl.node));
+            }
+            aux_bodies.insert(ent.def, Arc::new(tb));
         }
     }
-
-    let lib_krates: Arc<[LibKrate]> = sess
-        .lib_krates
-        .iter()
-        .map(|l| LibKrate {
-            krate: l.krate,
-            file: l.file.clone(),
-            root: l.root.clone(),
-            overflow_checks: l.overflow_checks,
-            disambiguator: l.disambiguator,
-            optimize: l.optimize,
-        })
-        .collect::<Vec<_>>()
-        .into();
-    let env = PackDirtyEnv {
-        facts: &pack.facts,
-        sworld: &pack.world,
-        tcx: pack.tcx.clone(),
-        user_krate: sess.user_krate,
-        user_file: sess.user_file.clone(),
-        target: cfg.target,
-        panic_abort: cfg.panic_abort,
-        overflow_checks: cfg.overflow_checks,
-        libs: lib_krates,
-    };
-    let check_sess = Session::new(&pack.facts, &pack.world);
+    for (def, tb) in &dirty_pairs {
+        for cl in &tb.closures {
+            aux_closures.insert(cl.def, (*def, cl.node));
+        }
+    }
     let on_prior = OnPrior::same_world(prior);
-    let lowered_fns = match lower_dirty_fns_pack_only(env, check_sess, &on_prior, &base_mod, dirty_pairs, cfg.opt_mode) {
+
+    enum BckOutcome {
+        Ok,
+        CompileErr(String),
+        Fallback(String),
+    }
+
+    let (bck_res, bck_ms, lower_res, lower_ms) = std::thread::scope(|s| {
+        let pack_ref = &pack;
+        let dirty_bodies_ref = &dirty_bodies;
+        let do_bck = !cfg.no_borrowck;
+        let bck_threads = cfg.threads;
+        let h_bck = do_bck.then(|| {
+            s.spawn(move || {
+                let t_bck = std::time::Instant::now();
+                let res = match pre_arena {
+                    None => BckOutcome::Fallback("missing cached sig_arena for borrowck".into()),
+                    Some(Err(why)) => BckOutcome::Fallback(format!("load sig_arena: {why}")),
+                    Some(Ok(arena)) => {
+                        let (head, size, payload) = arena.slices();
+                        match check_subset_dirty_slices_with_pre(
+                            pack_ref,
+                            head,
+                            size,
+                            payload,
+                            dirty_bodies_ref,
+                            bck_threads,
+                            None,
+                            pre_fn_boxed,
+                        ) {
+                            Ok(()) => BckOutcome::Ok,
+                            Err(e) => BckOutcome::CompileErr(e),
+                        }
+                    }
+                };
+                (res, t_bck.elapsed().as_secs_f64() * 1e3)
+            })
+        });
+        let t_lower = std::time::Instant::now();
+        let env = PackDirtyEnv {
+            facts: &pack_ref.facts,
+            sworld: &pack_ref.world,
+            tcx: pack_ref.tcx.clone(),
+            user_krate: sess.user_krate,
+            user_file: sess.user_file.clone(),
+            target: cfg.target,
+            panic_abort: cfg.panic_abort,
+            overflow_checks: cfg.overflow_checks,
+            libs: lib_krates,
+        };
+        let mut check_sess = Session::new(&pack_ref.facts, &pack_ref.world);
+        if !aux_bodies.is_empty() || !aux_closures.is_empty() {
+            check_sess.fill_shared(aux_bodies, aux_closures);
+        }
+        let lower_res = lower_dirty_fns_pack_only(env, check_sess, &on_prior, &base_mod, dirty_pairs, cfg.opt_mode);
+        let lower_ms = t_lower.elapsed().as_secs_f64() * 1e3;
+        let (bck_res, bck_ms) = match h_bck {
+            Some(h) => h.join().unwrap_or_else(|_| (BckOutcome::Fallback("borrowck thread panicked".into()), 0.0)),
+            None => (BckOutcome::Ok, 0.0),
+        };
+        (bck_res, bck_ms, lower_res, lower_ms)
+    });
+    match bck_res {
+        BckOutcome::Ok => {}
+        BckOutcome::CompileErr(e) => return Err(e),
+        BckOutcome::Fallback(why) => return Ok(DiskPatchResult::Fallback(why)),
+    }
+    let lowered_fns = match lower_res {
         Ok(fns) => fns,
         Err(why) => return Ok(DiskPatchResult::Fallback(why)),
     };
 
+    let t_apply = std::time::Instant::now();
     let rep = match apply_disk_patch(base_bin, Path::new(&cfg.out), &mut patch_map, &lowered_fns) {
         Ok(r) => r,
         Err(why) => return Ok(DiskPatchResult::Fallback(why)),
     };
-    // Persist updated `PatchMap` (`~50 KB`, `< 0.2 ms`) so code-cave cursor & code_len stay exact for chained patches!
-    // (`CheckedPack`'s `Facts`/`World`/`Tcx` prefix & all fn headers are 100% unchanged on `BodyOnly`, so skipping a
-    // redundant ~15 MB `CheckedPack::save` keeps total disk APFS patching strictly `< 12 ms`.)
-    let _ = patch_map.save(pm_path);
-    Ok(DiskPatchResult::Patched(rep))
+    let apply_ms = t_apply.elapsed().as_secs_f64() * 1e3;
+    if cfg.timings {
+        eprintln!(
+            "[incremental] body-only patch: load={load_ms:.1}ms recheck={recheck_ms:.1}ms bck={bck_ms:.1}ms \
+             lower={lower_ms:.1}ms apply={apply_ms:.1}ms (total={:.1}ms)",
+            t_total.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    if !cfg.pm_host && !cfg.in_memory {
+        // One-shot CLI fast-path exit: skip synchronous single-threaded drop of `CheckedPack`/`Prior`/`ModuleBuf`.
+        std::mem::forget((pack, on_prior, base_mod));
+    }
+    Ok(DiskPatchResult::Patched(rep, Box::new(patch_map)))
 }
 
 /// Zero-GPU on-disk `--incremental` `BodyOnly` checker for `check_only` (`concorde cargo check` / `concorde check`):
@@ -625,11 +1060,39 @@ pub fn check_disk_body_only(
     };
     let own_krates: &[u32] =
         if sess.own_krates.is_empty() { std::slice::from_ref(&sess.user_krate) } else { &sess.own_krates };
-    let mut pack = match CheckedPack::load_trusted(cp_path) {
+    let (pack_res, reparsed_res, pre_arena) = std::thread::scope(|s| {
+        let h_prep = s.spawn(|| {
+            let reparsed = reparse_changed_bodies(changed_fns, modified);
+            let arena = if !cfg.no_borrowck {
+                sess.sig_arena.as_deref().map(MappedSigArena::open)
+            } else {
+                None
+            };
+            (reparsed, arena)
+        });
+        let pk = CheckedPack::load_trusted(cp_path);
+        let (reparsed, arena) = h_prep.join().unwrap_or_else(|_| {
+            (Err(PatchOutcome::NeedFallback("body reparse thread panicked".into())), None)
+        });
+        (pk, reparsed, arena)
+    });
+    let mut pack = match pack_res {
         Ok(p) => p,
         Err(e) => return Ok(DiskCheckResult::Fallback(format!("load CheckedPack: {e}"))),
     };
-    let (dirty_pairs, dirty_bodies) = match recheck_changed_fns(&mut pack, own_krates, changed_fns, modified) {
+    let defs = match resolve_changed_fn_defs(&pack, own_krates, changed_fns) {
+        Ok(d) => d,
+        Err(PatchOutcome::CompileError(e)) => return Err(e),
+        Err(PatchOutcome::NeedFallback(why)) => return Ok(DiskCheckResult::Fallback(why)),
+        Err(PatchOutcome::Patched(_)) => unreachable!(),
+    };
+    let reparsed = match reparsed_res {
+        Ok(r) => r,
+        Err(PatchOutcome::CompileError(e)) => return Err(e),
+        Err(PatchOutcome::NeedFallback(why)) => return Ok(DiskCheckResult::Fallback(why)),
+        Err(PatchOutcome::Patched(_)) => unreachable!(),
+    };
+    let (dirty_pairs, dirty_bodies) = match recheck_prepared_fns(&mut pack, changed_fns, &defs, &reparsed) {
         Ok(pair) => pair,
         Err(PatchOutcome::CompileError(e)) => return Err(e),
         Err(PatchOutcome::NeedFallback(why)) => return Ok(DiskCheckResult::Fallback(why)),
@@ -638,18 +1101,21 @@ pub fn check_disk_body_only(
     if dirty_pairs.is_empty() {
         return Ok(DiskCheckResult::Fallback("no dirty functions to check".into()));
     }
+    pack.tcx.freeze();
     if !cfg.no_borrowck {
-        let Some(ast_path) = sess.sig_arena.as_deref() else {
-            return Ok(DiskCheckResult::Fallback("missing cached sig_arena for borrowck".into()));
-        };
-        let arena = match MappedSigArena::open(ast_path) {
-            Ok(a) => a,
-            Err(why) => return Ok(DiskCheckResult::Fallback(format!("load sig_arena: {why}"))),
+        let arena = match pre_arena {
+            None => return Ok(DiskCheckResult::Fallback("missing cached sig_arena for borrowck".into())),
+            Some(Err(why)) => return Ok(DiskCheckResult::Fallback(format!("load sig_arena: {why}"))),
+            Some(Ok(a)) => a,
         };
         let (head, size, payload) = arena.slices();
         if let Err(e) = check_subset_dirty_slices(&pack, head, size, payload, &dirty_bodies, cfg.threads, None) {
             return Err(e);
         }
+    }
+    if !cfg.pm_host && !cfg.in_memory {
+        // One-shot CLI fast-path exit: skip synchronous single-threaded drop of `CheckedPack`.
+        std::mem::forget((pack, dirty_pairs, dirty_bodies));
     }
     Ok(DiskCheckResult::Clean)
 }
@@ -665,13 +1131,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ast.ccast");
 
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&SIG_ARENA_MAGIC);
-        raw.extend_from_slice(&3u32.to_le_bytes());
-        for &v in &[11u32, 22, 33, 1, 2, 3, 100, 200, 300] {
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-        crate::inc::write_atomic(&path, &raw).unwrap();
+        save_sig_arena_slices(&path, &[11, 22, 33], &[1, 2, 3], &[100, 200, 300]).unwrap();
 
         let mapped = MappedSigArena::open(&path).unwrap();
         let (h, s, p) = mapped.slices();
@@ -684,5 +1144,142 @@ mod tests {
         assert!(MappedSigArena::open(&bad).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_changed_fn_def_handles_inherent_and_trait_impl_methods_and_ambiguity() {
+        use concorde_check::exec::Verdict;
+        use concorde_check::facts::Facts;
+        use concorde_check::inc_pack::CrateStamp;
+        use concorde_resolve::consts::{NONE, dk};
+        use concorde_ty::consts::tk;
+        use concorde_ty::dump::DefPaths;
+        use concorde_ty::solve_cpu::world::DefInfo;
+        use concorde_ty::solve_cpu::{Tcx, World};
+
+        // Defs:
+        // 0: crate `rustc_span`
+        // 1: struct `rustc_span::ErrorGuaranteed`
+        // 2: inherent impl `rustc_span::{impl#0}` for `ErrorGuaranteed`
+        // 3: method `rustc_span::{impl#0}::raise_fatal`
+        // 4: trait `core::fmt::Display` (krate 0)
+        // 5: trait impl `rustc_span::{impl#1}` for `Display for &mut ErrorGuaranteed`
+        // 6: method `rustc_span::{impl#1}::fmt`
+        // 7: free fn `rustc_span::main`
+        // 8: second inherent impl `rustc_span::{impl#2}` for `ErrorGuaranteed` (tests ambiguity fallback)
+        // 9: method `rustc_span::{impl#2}::dup_method`
+        // 10: third inherent impl `rustc_span::{impl#3}` for `ErrorGuaranteed`
+        // 11: method `rustc_span::{impl#3}::dup_method`
+        let mut tcx = Tcx::from_frozen_tables(&[[0; 4]; 1], &[0]);
+        let eg_ty = tcx.adt(1, &[]);
+        let ref_mut_eg = tcx.mk(tk::REF_MUT, eg_ty, 0);
+        tcx.freeze();
+
+        let syms: Vec<String> = vec![
+            "".into(),
+            "rustc_span".into(),
+            "ErrorGuaranteed".into(),
+            "raise_fatal".into(),
+            "Display".into(),
+            "fmt".into(),
+            "main".into(),
+            "dup_method".into(),
+        ];
+        let mut world = World::default();
+        world.defs = vec![
+            DefInfo { kind: dk::MOD, parent: NONE, name: 1, node: 0 },
+            DefInfo { kind: dk::STRUCT, parent: 0, name: 2, node: 0 },
+            DefInfo { kind: dk::IMPL, parent: 0, name: NONE, node: 0 },
+            DefInfo { kind: dk::ASSOC_FN, parent: 2, name: 3, node: 0 },
+            DefInfo { kind: dk::TRAIT, parent: NONE, name: 4, node: 0 },
+            DefInfo { kind: dk::IMPL, parent: 0, name: NONE, node: 0 },
+            DefInfo { kind: dk::ASSOC_FN, parent: 5, name: 5, node: 0 },
+            DefInfo { kind: dk::FN, parent: 0, name: 6, node: 0 },
+            DefInfo { kind: dk::IMPL, parent: 0, name: NONE, node: 0 },
+            DefInfo { kind: dk::ASSOC_FN, parent: 8, name: 7, node: 0 },
+            DefInfo { kind: dk::IMPL, parent: 0, name: NONE, node: 0 },
+            DefInfo { kind: dk::ASSOC_FN, parent: 10, name: 7, node: 0 },
+        ];
+        world.ty_of = vec![0, eg_ty, eg_ty, 0, 0, ref_mut_eg, 0, 0, eg_ty, 0, eg_ty, 0];
+        world.impl_trait = vec![NONE, NONE, NONE, NONE, NONE, 4, NONE, NONE, NONE, NONE, NONE, NONE];
+        world.gen_total = vec![0; world.defs.len()];
+        world.gen_own = vec![0; world.defs.len()];
+
+        let raw_strs = [
+            "rustc_span",
+            "rustc_span::ErrorGuaranteed",
+            "rustc_span::{impl#0}",
+            "rustc_span::{impl#0}::raise_fatal",
+            "core::fmt::Display",
+            "rustc_span::{impl#1}",
+            "rustc_span::{impl#1}::fmt",
+            "rustc_span::main",
+            "rustc_span::{impl#2}",
+            "rustc_span::{impl#2}::dup_method",
+            "rustc_span::{impl#3}",
+            "rustc_span::{impl#3}::dup_method",
+        ];
+        let mut seg = Vec::with_capacity(raw_strs.len());
+        let mut text = Vec::new();
+        for s in raw_strs {
+            let lo = text.len() as u32;
+            text.extend_from_slice(s.as_bytes());
+            seg.push((lo, text.len() as u32));
+        }
+        let paths = DefPaths::from_raw_parts(vec![NONE; raw_strs.len()], seg, text, vec![0; raw_strs.len()]);
+        let mut facts = Facts::default();
+        facts.syms = syms;
+        facts.paths = paths;
+        facts.krate = vec![1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1];
+
+        let bodies: Vec<TypedBody> = [3u32, 6, 7, 9, 11]
+            .into_iter()
+            .map(|def| TypedBody { def, ..Default::default() })
+            .collect();
+        let verdicts = vec![Verdict::Clean; bodies.len()];
+        let pack = CheckedPack::new(
+            "aarch64-apple-darwin",
+            vec![CrateStamp { krate: 1, name: "rustc_span".into(), edition: 2024, fingerprint: 0 }],
+            facts,
+            world,
+            tcx,
+            bodies,
+            verdicts,
+        );
+
+        let mk_cf = |item_path: &str| ChangedFnBody {
+            file: PathBuf::from("lib.rs"),
+            crate_name: "rustc_span".into(),
+            item_path: item_path.into(),
+            old_body_hash: 1,
+            new_body_hash: 2,
+            body_span: (0, 2),
+            is_generic: false,
+            is_inline_attr: false,
+            is_pub: true,
+        };
+
+        // Inherent impl method (matches `rustc_span::ErrorGuaranteed::raise_fatal`).
+        assert_eq!(resolve_changed_fn_def(&pack, &[1], &mk_cf("impl(ErrorGuaranteed)#0::raise_fatal")), Some(3));
+        // Trait impl method with `&'a mut Self` + module-qualified trait path.
+        assert_eq!(
+            resolve_changed_fn_def(&pack, &[1], &mk_cf("impl(fmt::Display for &'a mut ErrorGuaranteed)#0::fmt")),
+            Some(6)
+        );
+        // Wrong trait name must NOT resolve to the trait impl or inherent impl.
+        assert_eq!(resolve_changed_fn_def(&pack, &[1], &mk_cf("impl(Debug for &mut ErrorGuaranteed)#0::fmt")), None);
+        assert_eq!(resolve_changed_fn_def(&pack, &[1], &mk_cf("impl(&mut ErrorGuaranteed)#0::fmt")), None);
+        // Free function still resolves directly.
+        assert_eq!(resolve_changed_fn_def(&pack, &[1], &mk_cf("main")), Some(7));
+        // Ambiguous duplicate impls in the same module must fall back soundly (`None`).
+        assert_eq!(resolve_changed_fn_def(&pack, &[1], &mk_cf("impl(ErrorGuaranteed)#0::dup_method")), None);
+
+        // Disk `CheckedPack` saves an empty 1-entry `tcx` until seeded from `prior.tcx`; impl methods MUST be
+        // resolved only after `pack.tcx = prior.tcx.clone()` (regression guard for `rustc_span` deep patch).
+        let mut pack = pack;
+        let full_tcx = std::mem::replace(&mut pack.tcx, Tcx::from_frozen_tables(&[[0; 4]; 1], &[0]));
+        assert_eq!(resolve_changed_fn_def(&pack, &[1], &mk_cf("impl(ErrorGuaranteed)#0::raise_fatal")), None);
+        pack.tcx = full_tcx;
+        assert_eq!(resolve_changed_fn_def(&pack, &[1], &mk_cf("impl(ErrorGuaranteed)#0::raise_fatal")), Some(3));
     }
 }

@@ -29,22 +29,18 @@ pub fn arg_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<St
     }
     let t = &ex.toks;
     if hi == lo + 1 {
-        let (k, text) = (t.kind[lo], ex.src.text(t.lo[lo], t.hi[lo]).to_vec());
+        let (k, text) = (t.kind[lo], ex.src.text(t.lo[lo], t.hi[lo]));
         return match k {
-            kind::LIT_STR | kind::LIT_RAW_STR => unquote(&text, k).ok_or_else(|| "bad string literal".into()),
-            kind::LIT_CHAR => unquote(&text, kind::LIT_STR).ok_or_else(|| "bad char literal".into()),
-            kind::LIT_INT => Ok(int_text(&text)),
+            kind::LIT_STR | kind::LIT_RAW_STR => unquote(text, k).ok_or_else(|| "bad string literal".into()),
+            kind::LIT_CHAR => unquote(text, kind::LIT_STR).ok_or_else(|| "bad char literal".into()),
+            kind::LIT_INT => Ok(int_text(text)),
             kind::LIT_FLOAT => {
-                let s = String::from_utf8_lossy(&text).to_string();
-                let end = s.find(|c: char| c == 'f' && s[s.find(c).unwrap()..].starts_with(['f'])).unwrap_or(s.len());
+                let s = String::from_utf8_lossy(text);
+                let end = s.find('f').unwrap_or(s.len());
                 Ok(s[..end].replace('_', ""))
             }
-            kind::IDENT
-                if t.flags[lo] & F_RAW == 0
-                    && (ex.sym_text(t.aux[lo]) == "true" || ex.sym_text(t.aux[lo]) == "false") =>
-            {
-                Ok(ex.sym_text(t.aux[lo]))
-            }
+            kind::IDENT if t.flags[lo] & F_RAW == 0 && t.aux[lo] == concorde_lex::sym::KW_TRUE => Ok("true".into()),
+            kind::IDENT if t.flags[lo] & F_RAW == 0 && t.aux[lo] == concorde_lex::sym::KW_FALSE => Ok("false".into()),
             _ => Err("expected a literal".into()),
         };
     }
@@ -213,7 +209,7 @@ fn arg_bytes(ex: &Expander, call: &Call, lo: usize, hi: usize, out: &mut Vec<u8>
     Err("expected a byte literal".into())
 }
 
-fn concat_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<String, String> {
+pub(crate) fn concat_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<String, String> {
     let mut s = String::new();
     for (a, b) in split_commas(&ex.toks, lo, hi) {
         s.push_str(&arg_string(ex, call, a, b)?);
@@ -222,29 +218,19 @@ fn concat_string(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<Str
 }
 
 fn position(ex: &Expander, call: &Call, what: &str) -> Result<String, String> {
-    let tok = ex.expansion_cause(call.path_tok) as usize;
-    let loc = ex.locate(tok).or_else(|| {
-        // Fallback when a proc macro or synthetic expansion emitted a token with no recorded span: walk enclosing
-        // AST nodes from `call.node` to the nearest real source token.
-        let mut n = call.node;
-        while n != crate::arena::NONE {
-            if let Some(loc) = ex.locate(ex.arena.tok_lo[n as usize] as usize) {
-                return Some(loc);
-            }
-            n = ex.arena.parent[n as usize];
-        }
-        None
-    });
-    let (path, line, col) = loc.ok_or("no source position")?;
+    let (f, lo) = ex.locate_call_file_and_lo(call).ok_or("no source position")?;
     Ok(match what {
-        "line" => line.to_string(),
-        "column" => col.to_string(),
-        _ => ex.display_path(&path),
+        "line" => ex.locate_line_at(f, lo).to_string(),
+        "column" => ex.locate_col_at(f, lo).to_string(),
+        _ => ex.display_path_of(f).into_owned(),
     })
 }
 
-fn env_value(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<String, String> {
+pub(crate) fn env_value(ex: &Expander, call: &Call, lo: usize, hi: usize) -> Result<String, String> {
     let parts = split_commas(&ex.toks, lo, hi);
+    if parts.is_empty() {
+        return Err("env! takes 1 or 2 arguments".into());
+    }
     let name = arg_string(ex, call, parts[0].0, parts[0].1)?;
     let cr = if call.node == NONE { 0 } else { ex.crate_of(call.node) as usize };
     compile_env(ex, cr, &name).ok_or_else(|| format!("environment variable `{name}` not defined at compile time"))
@@ -284,11 +270,13 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
             Emit::new(ex, p, call, m).ident(if v { "true" } else { "false" });
         }
         BI_LINE | BI_COLUMN => {
-            let n: u64 = position(ex, call, if id == BI_LINE { "line" } else { "column" })?.parse().unwrap();
-            Emit::new(ex, p, call, m).int_lit(n);
+            let (f, lo) = ex.locate_call_file_and_lo(call).ok_or("no source position")?;
+            let n = if id == BI_LINE { ex.locate_line_at(f, lo) } else { ex.locate_col_at(f, lo) };
+            Emit::new(ex, p, call, m).int_lit(n as u64);
         }
         BI_FILE => {
-            let s = position(ex, call, "file")?;
+            let (f, _) = ex.locate_call_file_and_lo(call).ok_or("no source position")?;
+            let s = ex.display_path_of(f);
             Emit::new(ex, p, call, m).str_lit(&s);
         }
         BI_MODULE_PATH => {

@@ -131,9 +131,39 @@ pub(crate) struct StagedPmOut {
     pub(crate) toks: Toks,
     pub(crate) ext_bytes: Vec<u8>,
     pub(crate) ext_pos: Vec<(u32, u32, PmSpan)>,
-    pub(crate) new_syms: Vec<(u32, u32, u32)>,
+    /// Unique brand-new symbol byte ranges `(slo, shi)` in `new_sym_buf`, recorded in exact first-appearance order.
+    pub(crate) new_sym_texts: Vec<(u32, u32)>,
+    /// Token patches `(tok_off, unique_idx)` referencing `new_sym_texts`.
+    pub(crate) new_syms: Vec<(u32, u32)>,
     pub(crate) new_sym_buf: Vec<u8>,
     pub(crate) local_base: u32,
+}
+
+impl StagedPmOut {
+    /// Interns every unique brand-new symbol once in exact first-appearance order and patches `self.toks.aux` in O(1).
+    pub(crate) fn resolve_new_syms(&mut self, syms: &mut Symbols, src: &mut Source) {
+        if self.new_syms.is_empty() {
+            return;
+        }
+        let n_uniq = self.new_sym_texts.len();
+        let mut stack = [0u32; 64];
+        let mut heap: Vec<u32> = Vec::new();
+        let ids: &mut [u32] = if n_uniq <= stack.len() {
+            &mut stack[..n_uniq]
+        } else {
+            heap.resize(n_uniq, 0);
+            &mut heap
+        };
+        for (slot, &(slo, shi)) in ids.iter_mut().zip(&self.new_sym_texts) {
+            *slot = syms.intern(src, &self.new_sym_buf[slo as usize..shi as usize]);
+        }
+        for &(tok_off, uniq_idx) in &self.new_syms {
+            self.toks.aux[tok_off as usize] = ids[uniq_idx as usize];
+        }
+        self.new_sym_texts = Vec::new();
+        self.new_syms = Vec::new();
+        self.new_sym_buf = Vec::new();
+    }
 }
 
 /// Like `pm_text_in`, reading immutable `src` / `pm` and writing any synthesized bytes into job-local `ext_bytes`
@@ -217,10 +247,14 @@ const STAGE_SYM_MASK: usize = STAGE_SYM_CACHE - 1;
 impl Expander {
     /// Stages all eligible `Ok` proc-macro outputs in parallel across `self.pool` (symbol `peek`, text/span
     /// staging, `ext_pos` coalescing, delimiter matching, and `mark_edition`) when total output tokens >= 2048.
+    /// Converts successful proc-macro token streams into compact [`StagedPmOut`] buffers in parallel across
+    /// `self.pool`, draining and dropping each staged `Vec<PmTok>` (and its heap `String`s) on the worker core the
+    /// instant `pm_stage_one` finishes so hundreds of MB of transient proc-macro tokens are freed BEFORE `toks`/
+    /// `src.ext` reservation and fragment parsing.
     pub(crate) fn pm_stage_outputs(
         &mut self,
-        jobs: &[PmJob],
-        results: &[Option<Result<PmOut, String>>],
+        job_nodes: &[u32],
+        results: &mut [Option<Result<PmOut, String>>],
     ) -> Vec<Option<Result<StagedPmOut, String>>> {
         let mut total = 0usize;
         let mut work: Vec<(usize, usize)> = Vec::new();
@@ -241,6 +275,17 @@ impl Expander {
         self.syms.prepare(&self.src);
         // Largest outputs first so mega-derives (`serde`, `bevy_reflect`) start immediately and avoid tail stragglers.
         work.sort_unstable_by_key(|&(_, len)| std::cmp::Reverse(len));
+        // Move each staged `Vec<PmTok>` out of `results` (leaving `Ok(Vec::new())` so `pm_received_ref` / `pm_received`
+        // still observe `Ok(_)` + any warnings/notes) so workers drop each `Vec<PmTok>` in parallel right after staging.
+        let mut work_toks: Vec<Option<Vec<PmTok>>> = work
+            .iter()
+            .map(|&(j, _)| {
+                let p = results[j].as_mut().and_then(|o| o.as_mut().ok()).expect("work entry belongs to Ok PmOut");
+                let toks = p.tokens.as_mut().expect("work entry belongs to Ok tokens");
+                Some(std::mem::take(toks))
+            })
+            .collect();
+        let toks_ptr = crate::driver::jobs::SyncSlotPtr::new(work_toks.as_mut_ptr());
         let local_base = (EXT_BASE as usize + self.src.ext.len()) as u32;
         let this: &Expander = &*self;
         let staged = this.par_map_blocks_with(
@@ -250,13 +295,12 @@ impl Expander {
             || vec![(&b""[..], NO_SYM); STAGE_SYM_CACHE],
             |sym_cache, wi| {
                 let j = work[wi].0;
-                let toks = results[j]
-                    .as_ref()
-                    .and_then(|o| o.as_ref().ok())
-                    .and_then(|p| p.tokens.as_ref().ok())
-                    .expect("work entry belongs to Ok tokens");
-                let krate = this.crate_of(jobs[j].node);
-                this.pm_stage_one(toks, krate, local_base, sym_cache)
+                // SAFETY: each `wi` in `0..work.len()` is claimed strictly once by `par_map_blocks_with`.
+                let toks = unsafe { (*toks_ptr.get_mut(wi)).take().expect("staged toks claimed once") };
+                let krate = this.crate_of(job_nodes[j]);
+                let res = this.pm_stage_one(&toks, krate, local_base, sym_cache);
+                drop(toks);
+                res
             },
         );
         let mut out: Vec<Option<Result<StagedPmOut, String>>> = (0..results.len()).map(|_| None).collect();
@@ -266,9 +310,33 @@ impl Expander {
         out
     }
 
-    fn pm_stage_one<'a>(
-        &self,
-        toks: &'a [PmTok],
+    /// Drops `jobs` (`Vec<PmJob>`, whose `input`/`attr` hold millions of `PmTok` heap `String`s) in parallel across
+    /// `pool` once `pm_expand_many` has returned so input token memory is reclaimed before output staging and parsing.
+    pub(crate) fn drop_pm_jobs_par(pool: &concorde_cpu::Pool, mut jobs: Vec<PmJob>, total_toks: usize) {
+        if total_toks < 8192 || jobs.len() < 4 || pool.threads() <= 1 {
+            drop(jobs);
+            return;
+        }
+        let n = jobs.len();
+        let block = (n / (pool.threads() * 4)).clamp(1, 32);
+        let n_blocks = n.div_ceil(block);
+        let ptr = crate::driver::jobs::SyncSlotPtr::new(jobs.as_mut_ptr());
+        pool.for_each_claimed(n_blocks, 0, |b| {
+            let lo = b * block;
+            let hi = (lo + block).min(n);
+            for i in lo..hi {
+                // SAFETY: each block `b` exclusively owns `lo..hi` in `jobs`.
+                let job = unsafe { ptr.get_mut(i) };
+                job.input = Vec::new();
+                job.attr = None;
+            }
+        });
+        drop(jobs);
+    }
+
+    fn pm_stage_one<'a, 't>(
+        &'a self,
+        toks: &'t [PmTok],
         krate: u16,
         local_base: u32,
         sym_cache: &mut [(&'a [u8], u32)],
@@ -308,30 +376,41 @@ impl Expander {
                 w += 1;
             }};
         }
-        let mut ext_bytes: Vec<u8> = Vec::with_capacity(toks.len().saturating_mul(6));
+        let mut ext_bytes: Vec<u8> = Vec::with_capacity(toks.len().saturating_mul(4));
         let mut ext_pos: Vec<(u32, u32, PmSpan)> = Vec::new();
-        let mut new_syms: Vec<(u32, u32, u32)> = Vec::new();
+        let mut new_sym_texts: Vec<(u32, u32)> = Vec::new();
+        let mut new_syms: Vec<(u32, u32)> = Vec::new();
         let mut new_sym_buf: Vec<u8> = Vec::new();
+        let mut new_sym_map: FxMap<&'t [u8], u32> = FxMap::default();
         let mut open: Vec<(u8, bool)> = Vec::with_capacity(16);
         let mut scratch = String::with_capacity(64);
         let mut last_ext: (u32, Option<PmSpan>) = (u32::MAX, None);
         let src = &self.src;
         let pm = self.pm.as_deref();
         let syms = &self.syms;
-        let mut push_sym = |tok_off: usize, bytes: &'a [u8]| -> u32 {
+        let mut push_sym = |tok_off: usize, bytes: &'t [u8]| -> u32 {
             let slot = sym_cache_hash(bytes) & STAGE_SYM_MASK;
             let cached = sym_cache[slot];
             if cached.1 != NO_SYM && cached.0 == bytes {
                 return cached.1;
             }
             if let Some(id) = syms.peek(src, bytes) {
-                sym_cache[slot] = (bytes, id);
+                sym_cache[slot] = (syms.text(src, id), id);
                 id
             } else {
-                let slo = new_sym_buf.len() as u32;
-                new_sym_buf.extend_from_slice(bytes);
-                let shi = new_sym_buf.len() as u32;
-                new_syms.push((tok_off as u32, slo, shi));
+                let uniq_idx = if let Some(&existing) = new_sym_map.get(bytes) {
+                    existing
+                } else {
+                    let slo = new_sym_buf.len() as u32;
+                    new_sym_buf.extend_from_slice(bytes);
+                    let shi = new_sym_buf.len() as u32;
+                    let idx = new_sym_texts.len() as u32;
+                    new_sym_texts.push((slo, shi));
+                    // Reborrow from `toks` (`&[PmTok]` outlives `new_sym_map`).
+                    new_sym_map.insert(bytes, idx);
+                    idx
+                };
+                new_syms.push((tok_off as u32, uniq_idx));
                 NO_SYM
             }
         };
@@ -342,7 +421,6 @@ impl Expander {
         };
         for (j, t) in toks.iter().enumerate() {
             let ctx = t.span.ctx;
-            let next_op = toks.get(j + 1).is_some_and(|n| n.tag == tag::OP);
             match t.tag {
                 tag::IDENT => {
                     if t.text == "$crate" {
@@ -435,9 +513,9 @@ impl Expander {
                 tag::OP => {
                     let bytes = t.text.as_bytes();
                     let n = bytes.len();
+                    let joint_next = t.spacing == spacing::JOINT && toks.get(j + 1).is_some_and(|n| n.tag == tag::OP);
                     if n == 1 {
                         let ch = bytes[0];
-                        let joint = t.spacing == spacing::JOINT && next_op;
                         let (lo, hi) = pm_stage_text(
                             src,
                             pm,
@@ -449,12 +527,12 @@ impl Expander {
                             t.spacing,
                             &mut last_ext,
                         );
-                        push_tok!(kind::PUNCT, if joint { F_JOINT } else { 0 }, lo, hi, ch as u32, ctx);
+                        push_tok!(kind::PUNCT, if joint_next { F_JOINT } else { 0 }, lo, hi, ch as u32, ctx);
                     } else {
                         let whole = t.span.lo <= t.span.hi && (t.span.hi - t.span.lo) as usize == n;
                         for (i, &ch) in bytes.iter().enumerate() {
                             let last = i + 1 == n;
-                            let joint = !last || (t.spacing == spacing::JOINT && next_op);
+                            let joint = !last || joint_next;
                             let one = [ch];
                             let s = std::str::from_utf8(&one).unwrap_or("?");
                             let sp = if whole {
@@ -564,18 +642,16 @@ impl Expander {
         unsafe { out.set_len(w) };
         let ed = self.crates.get(krate as usize).map_or(2021, |c| c.edition);
         concorde_lex::mark_edition(&out.kind, &mut out.flags, &out.aux, ed);
-        Ok(StagedPmOut { toks: out, ext_bytes, ext_pos, new_syms, new_sym_buf, local_base })
+        Ok(StagedPmOut { toks: out, ext_bytes, ext_pos, new_sym_texts, new_syms, new_sym_buf, local_base })
     }
 
     /// Commits a pre-staged `StagedPmOut` into `self.{syms, src, pm, toks}` in exact deterministic order.
     pub(crate) fn pm_commit_staged(&mut self, mut staged: StagedPmOut) -> (usize, usize) {
-        for (tok_off, slo, shi) in staged.new_syms {
-            let id = self.syms.intern(&mut self.src, &staged.new_sym_buf[slo as usize..shi as usize]);
-            staged.toks.aux[tok_off as usize] = id;
-        }
+        staged.resolve_new_syms(&mut self.syms, &mut self.src);
         let local_base = staged.local_base;
         let shift = (EXT_BASE as usize + self.src.ext.len()).wrapping_sub(local_base as usize) as u32;
-        if !staged.ext_bytes.is_empty() {
+        let has_local = !staged.ext_bytes.is_empty();
+        if has_local {
             self.src.ext.extend_from_slice(&staged.ext_bytes);
         }
         if let Some(pm) = self.pm.as_mut()
@@ -607,20 +683,16 @@ impl Expander {
         self.toks.flags.extend_from_slice(&staged.toks.flags);
         self.toks.aux.extend_from_slice(&staged.toks.aux);
         self.toks.ctx.extend_from_slice(&staged.toks.ctx);
-        if shift == 0 {
+        if shift == 0 || !has_local {
             self.toks.lo.extend_from_slice(&staged.toks.lo);
             self.toks.hi.extend_from_slice(&staged.toks.hi);
         } else {
             self.toks.lo.reserve(n);
             self.toks.hi.reserve(n);
             for (&lo, &hi) in staged.toks.lo.iter().zip(&staged.toks.hi) {
-                if lo >= local_base {
-                    self.toks.lo.push(lo.wrapping_add(shift));
-                    self.toks.hi.push(hi.wrapping_add(shift));
-                } else {
-                    self.toks.lo.push(lo);
-                    self.toks.hi.push(hi);
-                }
+                let adj = if lo >= local_base { shift } else { 0 };
+                self.toks.lo.push(lo.wrapping_add(adj));
+                self.toks.hi.push(hi.wrapping_add(adj));
             }
         }
         (start, start + n)
@@ -683,7 +755,6 @@ impl Expander {
         };
         for (j, t) in toks.iter().enumerate() {
             let ctx = t.span.ctx;
-            let next_op = toks.get(j + 1).is_some_and(|n| n.tag == tag::OP);
             match t.tag {
                 tag::IDENT => {
                     if t.text == "$crate" {
@@ -726,16 +797,16 @@ impl Expander {
                 tag::OP => {
                     let bytes = t.text.as_bytes();
                     let n = bytes.len();
+                    let joint_next = t.spacing == spacing::JOINT && toks.get(j + 1).is_some_and(|n| n.tag == tag::OP);
                     if n == 1 {
                         let ch = bytes[0];
-                        let joint = t.spacing == spacing::JOINT && next_op;
                         let (lo, hi) = pm_text_in(src, pm.as_deref_mut(), t.span, &t.text, t.spacing, &mut last_ext);
-                        push_tok!(kind::PUNCT, if joint { F_JOINT } else { 0 }, lo, hi, ch as u32, ctx);
+                        push_tok!(kind::PUNCT, if joint_next { F_JOINT } else { 0 }, lo, hi, ch as u32, ctx);
                     } else {
                         let whole = t.span.lo <= t.span.hi && (t.span.hi - t.span.lo) as usize == n;
                         for (i, &ch) in bytes.iter().enumerate() {
                             let last = i + 1 == n;
-                            let joint = !last || (t.spacing == spacing::JOINT && next_op);
+                            let joint = !last || joint_next;
                             let one = [ch];
                             let s = std::str::from_utf8(&one).unwrap_or("?");
                             let sp = if whole {
@@ -814,5 +885,65 @@ impl Expander {
         let ed = crates.get(krate as usize).map_or(2021, |c| c.edition);
         concorde_lex::mark_edition(&out_toks.kind[start..end], &mut out_toks.flags[start..end], &out_toks.aux[start..end], ed);
         Ok((start, end))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::ExpandInput;
+
+    #[test]
+    fn wave122_stage_dedup_new_syms_matches_pm_append() {
+        let make_ex = || {
+            Expander::new(ExpandInput {
+                toks: Toks::default(),
+                src: Source::new(b"fn seed() {}".to_vec()),
+                syms: Symbols::default(),
+                arena: crate::arena::Arena::default(),
+                crates: vec![],
+            })
+        };
+        let sp = PmSpan { lo: 0, hi: 0, ctx: 0, file: NO_FILE };
+        let ident = |s: &str| PmTok { tag: tag::IDENT, text: s.to_owned(), spacing: spacing::ALONE, span: sp, ..Default::default() };
+        let op = |s: &str, spacing: u8| PmTok { tag: tag::OP, text: s.to_owned(), spacing, span: sp, ..Default::default() };
+        let toks = vec![
+            ident("__gen_alpha"),
+            op("::", spacing::ALONE),
+            ident("__gen_beta"),
+            op("+", spacing::JOINT),
+            op("=", spacing::ALONE),
+            ident("__gen_alpha"),
+            ident("__gen_gamma"),
+            ident("__gen_beta"),
+            PmTok { tag: tag::LIT, kind: 2, text: "-42".to_owned(), suffix: Some("__gen_suf".to_owned()), spacing: spacing::ALONE, span: sp, ..Default::default() },
+            PmTok { tag: tag::LIT, kind: 2, text: "7".to_owned(), suffix: Some("__gen_suf".to_owned()), spacing: spacing::ALONE, span: sp, ..Default::default() },
+        ];
+
+        let mut ex_serial = make_ex();
+        let (s0, s1) = ex_serial.pm_append(&toks, 0).expect("serial pm_append");
+
+        let mut ex_staged = make_ex();
+        ex_staged.syms.prepare(&ex_staged.src);
+        let mut cache = vec![(&b""[..], NO_SYM); STAGE_SYM_CACHE];
+        let local_base = (EXT_BASE as usize + ex_staged.src.ext.len()) as u32;
+        let staged = ex_staged.pm_stage_one(&toks, 0, local_base, &mut cache).expect("pm_stage_one");
+        // 4 unique new symbols (`__gen_alpha`, `__gen_beta`, `__gen_gamma`, `__gen_suf`) across 7 occurrences.
+        assert_eq!(staged.new_sym_texts.len(), 4);
+        assert_eq!(staged.new_syms.len(), 7);
+        let (p0, p1) = ex_staged.pm_commit_staged(staged);
+
+        assert_eq!((p0, p1), (s0, s1));
+        assert_eq!(ex_staged.toks.kind, ex_serial.toks.kind);
+        assert_eq!(ex_staged.toks.flags, ex_serial.toks.flags);
+        assert_eq!(ex_staged.toks.aux, ex_serial.toks.aux);
+        assert_eq!(ex_staged.toks.ctx, ex_serial.toks.ctx);
+        for i in p0..p1 {
+            assert_eq!(
+                ex_staged.src.text(ex_staged.toks.lo[i], ex_staged.toks.hi[i]),
+                ex_serial.src.text(ex_serial.toks.lo[i], ex_serial.toks.hi[i]),
+                "token {i} text mismatch"
+            );
+        }
     }
 }

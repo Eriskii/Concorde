@@ -129,6 +129,8 @@ pub struct Cx<'a> {
     /// `bits 4..6`: `freeze`, `bits 6..8`: `has_uneval`, matching `Shared::needs_drop`).
     pub nd: FxMap<u32, u8>,
     pub nad: FxMap<u32, bool>,
+    /// Per-def cached bitmask of non-escaping parameters eligible for selective `ArgAbi::{W24, W32}` (`fast_arg_mask`).
+    pub fast_arg_masks: FxMap<u32, u16>,
     pub fids: BaseMap<Key, FuncId>,
     pub queue: Vec<Key>,
     pub strs: BaseMap<Vec<u8>, u32>,
@@ -174,6 +176,11 @@ pub struct Cx<'a> {
     pub check_ms: f64,
     pub global_alloc: Option<Option<u32>>,
     pub zeroed_def: Option<Option<u32>>,
+    pub raw_vec_grow_one: Option<Option<u32>>,
+    pub raw_vec_reserve: Option<Option<u32>>,
+    pub rdl_alloc_def: Option<Option<u32>>,
+    pub rdl_alloc_zeroed_def: Option<Option<u32>>,
+    pub rust_oom_def: Option<Option<u32>>,
     pub colour_retry: bool,
     pub far_peak: u32,
     pub nounwind: FxMap<u32, bool>,
@@ -199,6 +206,8 @@ pub struct Cx<'a> {
     pub dirty_base_rodata: usize,
     /// Resident `Location<'static>` offsets reconstructed from `base_mod.data` during `lower_dirty_fns` (`None` normally).
     pub dirty_locs: Option<Box<DirtyLocs>>,
+    /// Per-shard memoization of per-field 8-byte word-freeze masks (`0..512B`) for `!Freeze` pointee types (`ty.rs`).
+    pub word_freeze_cache: FxMap<u32, u64>,
 }
 
 /// The attribute of std's functions and closures that take the overflow checks of the crate that instantiates them.
@@ -460,6 +469,7 @@ impl<'a> Cx<'a> {
             prim_tls: [const { None }; concorde_ty::consts::ty::UNIT as usize + 1],
             nd: FxMap::default(),
             nad: FxMap::default(),
+            fast_arg_masks: FxMap::default(),
             fids: BaseMap::default(),
             queue: vec![],
             strs: BaseMap::default(),
@@ -479,6 +489,7 @@ impl<'a> Cx<'a> {
             fx_scratch: None,
             dirty_base_rodata: 0,
             dirty_locs: None,
+            word_freeze_cache: FxMap::default(),
             target: concorde_load::TargetSpec::HOST,
             user_file: String::new(),
             panic_abort: false,
@@ -505,6 +516,11 @@ impl<'a> Cx<'a> {
             check_ms: 0.0,
             global_alloc: None,
             zeroed_def: None,
+            raw_vec_grow_one: None,
+            raw_vec_reserve: None,
+            rdl_alloc_def: None,
+            rdl_alloc_zeroed_def: None,
+            rust_oom_def: None,
             colour_retry: false,
             far_peak: 0,
             nounwind: FxMap::default(),
@@ -760,6 +776,93 @@ impl<'a> Cx<'a> {
         concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize).copied()
     }
 
+    /// Whether internal Rust functions return `17..=32B` aggregates in `x0..=x3` (`RetAbi::{W24, W32}`) instead of a
+    /// hidden `sret` pointer (`RetAbi::Ind`): enabled on AArch64 under `-O1+` outside `ceval.mode`.
+    #[inline]
+    pub fn fast_reg_ret(&self) -> bool {
+        !self.ceval.mode
+            && self.target.arch == concorde_load::Arch::Aarch64
+            && !matches!(self.opt_mode, crate::worklist::opt_mode::DEFAULT | crate::worklist::opt_mode::FAST)
+    }
+
+    /// Explicit `CONCORDE_FAST_REG_ARG` override: `Some(true)` (`=1`, global 8-GPR mode), `Some(false)` (`=0`, off),
+    /// or `None` (default: selective non-escaping per-param `ArgAbi::{W24, W32}` capped at 6 GPRs).
+    #[inline]
+    pub fn fast_reg_arg_override() -> Option<bool> {
+        static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        *OVERRIDE.get_or_init(|| std::env::var_os("CONCORDE_FAST_REG_ARG").map(|v| v != "0"))
+    }
+
+    /// Whether global (unconditional, indirect-inclusive) `17..=32B` register parameter passing is active
+    /// (`CONCORDE_FAST_REG_ARG=1` on AArch64 `-O1+` outside `ceval.mode`). By default returns `false` so closures,
+    /// coroutines, indirect calls, and escaping callees use `ArgAbi::Ind` while non-escaping direct `kind::ITEM`
+    /// callees opt in per-parameter via [`Cx::fast_arg_mask`].
+    #[inline]
+    pub fn fast_reg_arg(&self) -> bool {
+        self.fast_reg_ret() && Self::fast_reg_arg_override() == Some(true)
+    }
+
+    /// Returns `(fast_mask, max_gprs)` for direct calls to / lowering of `kind::ITEM` `def`.
+    /// - Under `CONCORDE_FAST_REG_ARG=1`: `(u16::MAX, 8)` (global mode).
+    /// - Under `CONCORDE_FAST_REG_ARG=0` or `!fast_reg_ret()`: `(0, 8)`.
+    /// - Default (`-O1+` AArch64 outside `ceval` & incremental `prior`): `(fast_arg_mask(def), FAST_ARG_MAX_GPRS)`.
+    #[inline]
+    pub fn direct_item_fast_arg(&mut self, def: u32) -> (u16, u32) {
+        if !self.fast_reg_ret() {
+            return (0, 8);
+        }
+        match Self::fast_reg_arg_override() {
+            Some(true) => (u16::MAX, 8),
+            Some(false) => (0, 8),
+            None => (self.fast_arg_mask(def), crate::abi::FAST_ARG_MAX_GPRS),
+        }
+    }
+
+    /// Cached per-parameter bitmask (`0..16`) of non-escaping parameters of Rust item `def` eligible for selective
+    /// `ArgAbi::{W24, W32}` direct register passing. Returns `0` for C-ABI/extern/exported/no_mangle/rust-call/naked
+    /// items, closures, constructors, incremental (`prior`) builds, or when `!fast_reg_ret()`.
+    pub fn fast_arg_mask(&mut self, def: u32) -> u16 {
+        if !self.fast_reg_ret()
+            || self.prior.is_some()
+            || self.prov.is_none()
+            || Self::fast_reg_arg_override().is_some()
+        {
+            return 0;
+        }
+        if let Some(&m) = self.fast_arg_masks.get(&def) {
+            return m;
+        }
+        let mask = self.compute_fast_arg_mask(def);
+        self.fast_arg_masks.insert(def, mask);
+        mask
+    }
+
+    fn compute_fast_arg_mask(&mut self, def: u32) -> u16 {
+        if (def as usize) >= self.w.defs.len() {
+            return 0;
+        }
+        if !matches!(self.w.kind(def), concorde_resolve::consts::dk::FN | concorde_resolve::consts::dk::ASSOC_FN) {
+            return 0;
+        }
+        if self.is_foreign(def)
+            || self.is_c_abi_def(def)
+            || matches!(self.abi_name(def), Some(a) if a != "Rust")
+            || self.item_attr(def, "no_mangle")
+            || self.item_attr(def, "export_name")
+            || self.item_attr(def, "link_name")
+            || self.item_attr(def, "linkage")
+            || self.item_attr(def, "naked")
+            || self.item_attr(def, "rustc_std_internal_symbol")
+            || self.exported.as_ref().is_some_and(|e| e.values().any(|&d| d == def))
+        {
+            return 0;
+        }
+        let Ok(tb) = self.body_of(def) else {
+            return 0;
+        };
+        crate::abi::non_escaping_param_mask(&tb)
+    }
+
     /// Whether `def` uses the platform C ABI (`"C"`, `"C-unwind"`, `"system"`, `"system-unwind"`).
     /// Skipped in `ceval.mode` (closed-world scratch interpreter) and for C-variadic defs (`va_list_param`).
     pub fn is_c_abi_def(&mut self, def: u32) -> bool {
@@ -978,12 +1081,31 @@ impl<'a> Cx<'a> {
     /// Whether def `d` belongs to `core` or `alloc` (small non-generic helpers like `core::fmt::write` and
     /// `<u64 as Display>::fmt` benefit from Tier-1 inlining without touching ~37k dead `std`/`gimli`/`object` roots).
     pub fn in_core_or_alloc(&self, d: u32) -> bool {
-        let Some(p) = self.prov.as_ref() else { return false };
-        self.f
-            .krate
-            .get(d as usize)
-            .and_then(|&k| p.refs.corpus.specs.get(k as usize))
-            .is_some_and(|s| matches!(s.name.as_str(), "core" | "alloc"))
+        if let Some(p) = self.prov.as_ref() {
+            return self
+                .f
+                .krate
+                .get(d as usize)
+                .and_then(|&k| p.refs.corpus.specs.get(k as usize))
+                .is_some_and(|s| matches!(s.name.as_str(), "core" | "alloc"));
+        }
+        let path = self.path_str(d);
+        path.starts_with("core::") || path.starts_with("alloc::")
+    }
+
+    /// O(1) crate gate for `special_item`: `core`, `alloc`, and `rustc_index` (`IndexVec` fast paths).
+    #[inline]
+    pub fn in_special_crate(&self, d: u32) -> bool {
+        if let Some(p) = self.prov.as_ref() {
+            return self
+                .f
+                .krate
+                .get(d as usize)
+                .and_then(|&k| p.refs.corpus.specs.get(k as usize))
+                .is_some_and(|s| matches!(s.name.as_str(), "core" | "alloc" | "rustc_index"));
+        }
+        let path = self.path_str(d);
+        path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("rustc_index::")
     }
 
     /// The `-C overflow-checks` of crate `k` when it is the user crate or a library compiled with it.
@@ -1188,6 +1310,17 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// Whether static item `def` is declared `static mut` (conservatively `true` if AST node is unavailable).
+    pub(crate) fn is_static_mut(&self, def: u32) -> bool {
+        let Some(p) = self.prov.as_ref() else { return true };
+        let Some(d) = self.w.defs.get(def as usize) else { return true };
+        let node = d.node as usize;
+        let head = p.refs.corpus.parsed.ast.head.as_slice();
+        let Some(&h) = head.get(node) else { return true };
+        concorde_syntax::ast::kind_of(h) != concorde_syntax::ast::STATIC
+            || (concorde_syntax::ast::flags_of(h) & concorde_syntax::ast::F_MUT) != 0
+    }
+
     /// Whether the header attribute node `c` contains a token whose source bytes equal `tok` (zero allocations).
     fn attr_has_tok(&self, c: usize, tok: &[u8]) -> bool {
         let Some(p) = self.prov.as_ref() else { return false };
@@ -1378,7 +1511,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Cached per-def pre-lowering `ShapeKey` erasability bitmask (`bits 0..31`, computed once per def on `Shared`).
-    fn poly_param_mask(&mut self, def: u32) -> u32 {
+    pub(crate) fn poly_param_mask(&mut self, def: u32) -> u32 {
         let sh = self.sh.clone();
         sh.poly_mask(def, || crate::inline::compute_poly_param_mask(self, def))
     }

@@ -27,6 +27,28 @@ fn is_binary(kd: u16) -> bool {
     matches!(kd, k::E_BINARY | k::E_ASSIGN | k::E_ASSIGN_OP | k::E_CAST)
 }
 
+/// Incremental cache for [`Expander::pm_held_items`]: classifies each newly appended `attr_pending` item once and
+/// only re-checks non-PM candidates when macro definitions or `use` renames change.
+#[derive(Default)]
+pub(crate) struct HeldCache {
+    scanned_len: usize,
+    first_item: u32,
+    last_item: u32,
+    confirmed_pm: Vec<u32>,
+    other_attrs: Vec<u32>,
+    checked_epoch: (usize, u64),
+    no_rules_attrs: bool,
+}
+
+impl HeldCache {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.scanned_len = 0;
+        self.confirmed_pm.clear();
+        self.other_attrs.clear();
+    }
+}
+
 /// Items held back by a pending proc-macro attribute (`Expander::pm_held_items`), paired with a `min..=max` range
 /// guard and a 512-byte L1-resident bloom filter so 99% of ancestor steps in `contains_ancestor` avoid probing `FxSet`.
 pub(crate) struct HeldItems {
@@ -43,6 +65,29 @@ impl Default for HeldItems {
 }
 
 impl HeldItems {
+    #[inline]
+    pub(crate) fn from_set(items: &concorde_cpu::FxSet<u32>) -> Self {
+        let mut out = Self::default();
+        for &n in items {
+            out.insert(n);
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, n: u32) -> bool {
+        if self.set.is_empty() || n < self.min || n > self.max {
+            return false;
+        }
+        let h = n.wrapping_mul(0x9E37_79B1);
+        (self.bloom[((h >> 20) as usize) & 63] & (1u64 << (n & 63))) != 0 && self.set.contains(&n)
+    }
+
     #[inline]
     fn insert(&mut self, n: u32) {
         if self.set.insert(n) {
@@ -130,71 +175,121 @@ impl Expander {
         dep
     }
 
+    /// Clears the incremental `pm_held_items` cache whenever `self.attr_pending` is drained or rewritten.
+    #[inline]
+    pub(crate) fn pm_invalidate_held_cache(&mut self) {
+        if let Some(pm) = self.pm.as_mut() {
+            pm.held_cache.clear();
+        }
+    }
+
     /// The items an attribute macro will consume (found by the scan, not expanded yet): nothing in them expands
     /// before it does, as in rustc, where the outer attribute goes first.
-    pub(crate) fn pm_held_items(&self) -> HeldItems {
-        let Some(pm) = self.pm.as_ref() else { return HeldItems::default() };
+    pub(crate) fn pm_held_items(&mut self) -> HeldItems {
+        if self.pm.is_none() {
+            return HeldItems::default();
+        }
         // The items waiting for an attribute proc macro (`attrs.rs`; a `macro_rules!` attribute's are expanded at the
         // start of every round) and the statements and expressions waiting for one.
         let mut out = HeldItems::default();
         if !self.attr_pending.is_empty() {
-            let is_pm_attr = |i: u32, memo: &mut crate::driver::scope::ResolveCtxMemo<'_>| -> bool {
-                self.dead[i as usize] == 0
-                    && !self.exp_of.contains_key(&i)
-                    && matches!(
+            let no_rules_attrs = self.attr_rule_names.is_empty();
+            let ap_len = self.attr_pending.len();
+            let first_item = self.attr_pending[0];
+            // Check how much of `attr_pending` needs classification under the current `(macros, renames)` epoch.
+            let mut cache = std::mem::take(&mut self.pm.as_mut().unwrap().held_cache);
+            let valid_prefix = cache.scanned_len > 0
+                && cache.scanned_len <= ap_len
+                && cache.first_item == first_item
+                && cache.last_item == self.attr_pending[cache.scanned_len - 1]
+                && (no_rules_attrs || !cache.no_rules_attrs);
+            if !valid_prefix {
+                cache.clear();
+            }
+            let tail_len = ap_len - cache.scanned_len;
+            if tail_len >= 64 || (cache.scanned_len > 0 && cache.other_attrs.len() >= 64) {
+                self.prescan_uses();
+            }
+            let cur_epoch = self.with_renames_read(|ren| (self.macros.len(), ren.rev));
+            let epoch_changed = cur_epoch != cache.checked_epoch;
+            if !no_rules_attrs && epoch_changed && !cache.confirmed_pm.is_empty() {
+                // A newly defined/imported `macro_rules!` attribute could shadow a previously confirmed PM attr.
+                cache.clear();
+            }
+            let mut to_check: Vec<u32> = Vec::new();
+            if epoch_changed && !cache.other_attrs.is_empty() {
+                to_check.extend(
+                    std::mem::take(&mut cache.other_attrs)
+                        .into_iter()
+                        .filter(|&i| self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i)),
+                );
+            }
+            if cache.scanned_len < ap_len {
+                to_check.extend(
+                    self.attr_pending[cache.scanned_len..]
+                        .iter()
+                        .copied()
+                        .filter(|&i| self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i)),
+                );
+            }
+            if !to_check.is_empty() {
+                if to_check.len() >= 64 {
+                    self.prescan_uses();
+                }
+                let is_pm_attr = |i: u32, memo: &mut crate::driver::scope::ResolveCtxMemo<'_>| -> bool {
+                    matches!(
                         self.attr_macro_of_with(i as usize, Some(memo)),
                         Some((_, crate::driver::attrs::Custom::Pm(_), _))
                     )
-            };
-            if self.attr_pending.len() >= 64 {
-                self.prescan_uses();
+                };
+                self.with_renames_read(|ren| {
+                    if to_check.len() >= 64 {
+                        let flags = self.par_map_blocks_with(
+                            to_check.len(),
+                            32,
+                            to_check.len(),
+                            || crate::driver::scope::ResolveCtxMemo::with_renames(ren),
+                            |memo, idx| is_pm_attr(to_check[idx], memo),
+                        );
+                        for (i, keep) in to_check.into_iter().zip(flags) {
+                            if keep {
+                                cache.confirmed_pm.push(i);
+                            } else {
+                                cache.other_attrs.push(i);
+                            }
+                        }
+                    } else {
+                        let mut memo = crate::driver::scope::ResolveCtxMemo::with_renames(ren);
+                        for i in to_check {
+                            if is_pm_attr(i, &mut memo) {
+                                cache.confirmed_pm.push(i);
+                            } else {
+                                cache.other_attrs.push(i);
+                            }
+                        }
+                    }
+                });
             }
-            self.with_renames_read(|ren| {
-                if self.attr_pending.len() >= 64 {
-                    let flags = self.par_map_blocks_with(
-                        self.attr_pending.len(),
-                        32,
-                        self.attr_pending.len(),
-                        || crate::driver::scope::ResolveCtxMemo::with_renames(ren),
-                        |memo, idx| is_pm_attr(self.attr_pending[idx], memo),
-                    );
-                    for (&i, keep) in self.attr_pending.iter().zip(flags) {
-                        if keep {
-                            out.insert(i);
-                        }
-                    }
-                } else {
-                    let mut memo = crate::driver::scope::ResolveCtxMemo::with_renames(ren);
-                    for &i in &self.attr_pending {
-                        if is_pm_attr(i, &mut memo) {
-                            out.insert(i);
-                        }
-                    }
+            cache.scanned_len = ap_len;
+            cache.first_item = first_item;
+            cache.last_item = self.attr_pending[ap_len - 1];
+            cache.checked_epoch = cur_epoch;
+            cache.no_rules_attrs = no_rules_attrs;
+            for &i in &cache.confirmed_pm {
+                if self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i) {
+                    out.insert(i);
                 }
-            });
+            }
+            self.pm.as_mut().unwrap().held_cache = cache;
         }
-        for &i in &pm.body_targets {
-            if self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i) {
-                out.insert(i);
+        if let Some(pm) = self.pm.as_ref() {
+            for &i in &pm.body_targets {
+                if self.dead[i as usize] == 0 && !self.exp_of.contains_key(&i) {
+                    out.insert(i);
+                }
             }
         }
         out
-    }
-
-    /// Whether `node` is one of `held` or inside one.
-    pub(crate) fn pm_in_held(&self, node: u32, held: &concorde_cpu::FxSet<u32>) -> bool {
-        if held.is_empty() {
-            return false;
-        }
-        let (mut n, mut steps) = (node, 0);
-        while n != NO_NODE && steps <= self.arena.len() {
-            if held.contains(&n) {
-                return true;
-            }
-            n = self.arena.parent[n as usize];
-            steps += 1;
-        }
-        false
     }
 
     /// Borrows the proc-macro declaration behind stub macro `m` in O(1) without allocating or cloning.
@@ -252,7 +347,7 @@ impl Expander {
         self.pm.as_mut().unwrap().invocations += 1;
         let out = {
             let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
-            let mut cx = Services { ex: self, node };
+            let mut cx = Services::new(self, node);
             h.expand(d.index, g, attr.as_deref(), &input, &mut cx)
         };
         self.pm_received(node, d, out)
@@ -263,7 +358,7 @@ impl Expander {
         let host = self.pm.as_ref().expect("proc macros set up").host.clone();
         self.pm.as_mut().unwrap().invocations += jobs.len();
         let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cx = Services { ex: self, node: NO_NODE };
+        let mut cx = Services::new(self, NO_NODE);
         h.expand_many(jobs, &mut cx)
     }
 
@@ -355,7 +450,7 @@ impl Expander {
         if s.file == NO_FILE {
             return String::new();
         }
-        let i = Services { ex: self, node: NO_NODE }.span_info(s);
+        let i = Services::new(self, NO_NODE).span_info(s);
         format!(" (at {}:{}:{})", i.file, i.line, i.col)
     }
 
@@ -659,11 +754,15 @@ impl Expander {
             return results;
         }
         let mut raw = self.pm_expand_many(&jobs);
-        if raw.len() != jobs.len() {
-            raw = (0..jobs.len()).map(|_| Err("proc-macro host: outputs missing".into())).collect();
+        let n_jobs = jobs.len();
+        let jobs_toks: usize = jobs.iter().map(|j| j.input.len() + j.attr.as_ref().map_or(0, Vec::len)).sum();
+        let job_nodes: Vec<u32> = jobs.iter().map(|j| j.node).collect();
+        Expander::drop_pm_jobs_par(self.pool, jobs, jobs_toks);
+        if raw.len() != n_jobs {
+            raw = (0..n_jobs).map(|_| Err("proc-macro host: outputs missing".into())).collect();
         }
-        let opt_raw: Vec<Option<Result<PmOut, String>>> = raw.into_iter().map(Some).collect();
-        let mut staged = self.pm_stage_outputs(&jobs, &opt_raw);
+        let mut opt_raw: Vec<Option<Result<PmOut, String>>> = raw.into_iter().map(Some).collect();
+        let mut staged = self.pm_stage_outputs(&job_nodes, &mut opt_raw);
         for (j, ((orig_i, decl), out)) in idx_map.into_iter().zip(decls).zip(opt_raw).enumerate() {
             let st = staged.get_mut(j).and_then(Option::take);
             results[orig_i] = Some((decl, out.unwrap(), st));
@@ -691,5 +790,50 @@ impl Expander {
             });
         }
         self.pm_append(&toks, self.crate_of(node)).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HeldCache, HeldItems};
+    use crate::arena::{Arena, NONE};
+
+    #[test]
+    fn held_items_bloom_and_from_set_match_exact_ancestors() {
+        let mut arena = Arena::default();
+        // Build a 10-node tree: 0 -> 1 -> 2 -> 3, 0 -> 4 -> 5 -> 6, 4 -> 7, 0 -> 8 -> 9.
+        let parents = [NONE, 0, 1, 2, 0, 4, 5, 4, 0, 8];
+        for p in parents {
+            arena.head.push(0);
+            arena.parent.push(p);
+            arena.size.push(1);
+            arena.tok_lo.push(0);
+            arena.tok_hi.push(0);
+            arena.payload.push(0);
+        }
+        let mut set = concorde_cpu::FxSet::default();
+        set.insert(2);
+        set.insert(4);
+        let held = HeldItems::from_set(&set);
+        assert!(!held.is_empty());
+        assert!(held.contains(2));
+        assert!(held.contains(4));
+        assert!(!held.contains(0));
+        assert!(!held.contains(3));
+        assert!(!held.contains(9));
+        for node in 0..parents.len() as u32 {
+            let expected = matches!(node, 2 | 3 | 4 | 5 | 6 | 7);
+            assert_eq!(held.contains_ancestor(&arena, node), expected, "node {node}");
+        }
+        let empty = HeldItems::default();
+        assert!(empty.is_empty());
+        assert!(!empty.contains(2));
+        assert!(!empty.contains_ancestor(&arena, 3));
+
+        let mut hc = HeldCache { scanned_len: 5, confirmed_pm: vec![1, 2], other_attrs: vec![3], ..Default::default() };
+        hc.clear();
+        assert_eq!(hc.scanned_len, 0);
+        assert!(hc.confirmed_pm.is_empty());
+        assert!(hc.other_attrs.is_empty());
     }
 }

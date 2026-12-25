@@ -255,7 +255,7 @@ fn build_one_adt(d: &Dump, field_ty: &FxMap<u32, u32>, def_id: u32, kind: AdtKin
         }
         let mut fields = Vec::new();
         for_each_child(size, fs, |f| {
-            if ast::kind_of(head[f as usize]) != ast::FIELD || dead[f as usize] != 0 {
+            if ast::kind_of(head[f as usize]) != ast::FIELD || dead.get(f as usize).copied().unwrap_or(0) != 0 {
                 return;
             }
             let ty = field_ty.get(&f).copied().unwrap_or(0);
@@ -280,7 +280,7 @@ fn build_one_adt(d: &Dump, field_ty: &FxMap<u32, u32>, def_id: u32, kind: AdtKin
         let mut vars = Vec::new();
         let mut has_discr = false;
         for_each_child(size, n, |c| {
-            if ast::kind_of(head[c as usize]) == ast::VARIANT && dead[c as usize] == 0 {
+            if ast::kind_of(head[c as usize]) == ast::VARIANT && dead.get(c as usize).copied().unwrap_or(0) == 0 {
                 vars.push(c);
                 if !has_discr {
                     for_each_child(size, c, |vc| {
@@ -418,7 +418,7 @@ fn module_const(d: &Dump, item: u32, name: &str, depth: u32) -> Option<i128> {
         let vars: Vec<u32> = d
             .children(e.node)
             .into_iter()
-            .filter(|&c| d.kind(c) == ast::VARIANT && d.c.dead.as_slice()[c as usize] == 0)
+            .filter(|&c| d.kind(c) == ast::VARIANT && d.c.dead.as_slice().get(c as usize).copied().unwrap_or(0) == 0)
             .collect();
         let i = vars.iter().position(|&v| d.def_of(v).is_some_and(|vd| d.sym(d.defs[vd as usize].name) == var))?;
         // From the nearest variant up to this one with a discriminant written: the others may name this one (`Y =

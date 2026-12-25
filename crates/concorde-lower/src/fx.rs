@@ -310,6 +310,9 @@ pub struct Fx<'c, 'a, 'm> {
     pub sc_call_dst: Option<(u32, Slot)>,
     /// Optimizing: words that cannot be 0 are marked (`nonnull.rs`).
     pub nonnull: bool,
+    /// Bitmask of incoming parameter indices whose unsubstituted signature type mentions a `ShapeKey`-erased
+    /// generic parameter (`poly_mask != 0`); those params skip `param_noalias`/`param_readonly` stamping.
+    pub poly_erased_params: u64,
     /// Named-local tail NRVO target `(pat_node, dst_place)` armed by `block_expr` for a single simple `let`.
     pub nrvo_local: Option<(u32, Pl)>,
     pub built_args: Vec<Pl>,
@@ -446,6 +449,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             sret_dst: None,
             sc_call_dst: None,
             nonnull,
+            poly_erased_params: 0,
             nrvo_local: None,
             built_args: sc.built_args,
             inline_scratch: sc.inline_scratch,
@@ -460,6 +464,9 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         m.block_first_op.as_mut_slice()[saved.1..m.n_blocks].fill(0);
         (m.n_ops, m.n_blocks, m.bound_words) = (saved.0, saved.1, saved.2);
         m.frame_objs.truncate(saved.3);
+        while m.virt_call_sites.last().is_some_and(|&(idx, _, _)| idx >= saved.0 as u32) {
+            m.virt_call_sites.pop();
+        }
         if let Some(f) = fid
             && let Some(slot) = m.func_frame_objs.get_mut(f.0 as usize)
         {
@@ -616,7 +623,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                         m.set_fn_hint(fid.0, hints);
                     }
                 }
-                kind::CTOR | kind::ONCE | kind::REIFY | kind::TRACK | kind::CLOSURE => {
+                kind::CTOR | kind::ONCE | kind::REIFY | kind::TRACK | kind::ABI_SHIM | kind::CLOSURE => {
                     m.set_fn_hint(fid.0, concorde_codegen::ir::FN_HINT_INLINE);
                 }
                 _ => {}
@@ -633,6 +640,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             kind::TRACK => Fx::lower_track_shim(cx, m, key, fid),
             kind::VSHIM => Fx::lower_vtable_shim(cx, m, key, fid),
             kind::VIRT => Fx::lower_virtual_shim(cx, m, key, fid),
+            kind::ABI_SHIM => Fx::lower_abi_shim(cx, m, key, fid),
             kind::CORO => Fx::lower_coro(cx, m, key, fid),
             kind::CORO_SHIM | kind::CORO_MOVE_SHIM => Fx::lower_coro_shim(cx, m, key, fid),
             kind::CORO_MOVE => Fx::lower_coro_move(cx, m, key, fid),
@@ -704,13 +712,26 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 op.a = u32::try_from(base + op.a as u64).map_err(|_| "a frame address past 4 GiB")?;
             }
         }
-        if self.sret.is_some() && !self.cx.ceval.mode && self.cx.opt_policy().mid_opt.any() {
-            self.b.m.set_fn_hint(self.b.id.0, concorde_codegen::ir::FN_HINT_SRET);
+        if !self.cx.ceval.mode && self.cx.opt_policy().mid_opt.any() {
+            if self.sret.is_some() {
+                self.b.m.set_fn_hint(self.b.id.0, concorde_codegen::ir::FN_HINT_SRET);
+            }
+            if !self.c_abi
+                && self.coro.is_none()
+                && self.ret_ty != 0
+                && (self.cx.tkind(self.ret_ty) == concorde_ty::consts::tk::BOOL
+                    || self.tl(self.ret_ty).is_ok_and(|tl| crate::nonnull::is_bool01_scalar(&tl)))
+            {
+                self.b.m.set_fn_hint(self.b.id.0, concorde_codegen::ir::FN_HINT_RET_BOOL);
+            }
         }
+        let fn_start = self.b.first_op();
         if self.colouring() {
+            self.drop_virt_call_sites_from(fn_start);
             self.b.discard_frame_objs();
             self.colour_finish()?;
         } else if self.coro.is_some() {
+            self.drop_virt_call_sites_from(fn_start);
             self.b.discard_frame_objs();
             self.coro_finish()?;
         } else if !self.cx.ceval.mode {
@@ -718,7 +739,6 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             if !needs_far {
                 let policy = self.cx.opt_policy();
                 if policy.peephole {
-                    let fn_start = self.b.first_op();
                     if policy.peephole_unlimited
                         || self.b.m.n_ops.saturating_sub(fn_start) <= crate::peephole::NORMAL_MAX_OPS
                     {
@@ -742,16 +762,19 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                         self.b.m.ops.as_mut_slice()[fn_start].d = tag;
                     }
                 }
-            } else if self.b.is_recording_frame_objs() && self.huge_size == 0 {
-                let fn_start = self.b.first_op();
-                let end = self.b.m.n_ops;
-                if end > fn_start + 1 {
-                    let objs = build_did_far_frame_objs(
-                        self.b.recorded_frame_objs(),
-                        &self.b.m.ops.as_slice()[fn_start + 1..end],
-                    );
-                    if !objs.is_empty() {
-                        self.cx.did_far_frame_objs = Some((self.b.id.0, fn_start, objs));
+            } else {
+                // `b.finish()` runs `far::legalize` which inserts/shifts ops; drop recorded op indices for this fn.
+                self.drop_virt_call_sites_from(fn_start);
+                if self.b.is_recording_frame_objs() && self.huge_size == 0 {
+                    let end = self.b.m.n_ops;
+                    if end > fn_start + 1 {
+                        let objs = build_did_far_frame_objs(
+                            self.b.recorded_frame_objs(),
+                            &self.b.m.ops.as_slice()[fn_start + 1..end],
+                        );
+                        if !objs.is_empty() {
+                            self.cx.did_far_frame_objs = Some((self.b.id.0, fn_start, objs));
+                        }
                     }
                 }
             }
@@ -759,6 +782,14 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
         self.return_scratch();
         self.b.finish();
         Ok(())
+    }
+
+    #[inline]
+    fn drop_virt_call_sites_from(&mut self, fn_start: usize) {
+        let lo = fn_start as u32;
+        while self.b.m.virt_call_sites.last().is_some_and(|&(idx, _, _)| idx >= lo) {
+            self.b.m.virt_call_sites.pop();
+        }
     }
 
     /// Returns this function's reusable collections back to `self.cx.fx_scratch` for subsequent functions on this shard.

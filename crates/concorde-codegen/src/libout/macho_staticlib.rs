@@ -486,7 +486,18 @@ pub(super) fn compile_macho_staticlib_inner(
                                 text_relocs.push((off as i32, macho_reloc_info(sym, true, 2, true, 2))); // ARM64_RELOC_BRANCH26
                             }
                         }
-                        NativeReloc::CallExt { word, import, .. } | NativeReloc::ExtDataGot { word, import } => {
+                        NativeReloc::CallExt { word, import, .. } => {
+                            let off = 4 * (fn_w0 + word);
+                            let at = off as usize;
+                            let w = u32::from_le_bytes(code_buf[at..at + 4].try_into().unwrap());
+                            if crate::native::is_a64_branch26(w) {
+                                code_buf[at..at + 4].copy_from_slice(&(w & 0xFC00_0000).to_le_bytes());
+                                text_relocs.push((off as i32, macho_reloc_info(get_undef(import), true, 2, true, 2))); // ARM64_RELOC_BRANCH26
+                            } else {
+                                push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, get_undef(import), 0, 5, 6)?;
+                            }
+                        }
+                        NativeReloc::ExtDataGot { word, import } => {
                             let off = 4 * (fn_w0 + word);
                             push_arm64_page_pair(&mut code_buf, &mut text_relocs, off, get_undef(import), 0, 5, 6)?;
                         }

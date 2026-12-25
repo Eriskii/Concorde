@@ -3,9 +3,10 @@
 
 use crate::abi::*;
 use crate::calc::{StructKind, univariant};
-use crate::calc_enum::{Input, layout_of_struct_or_enum};
+use crate::calc_enum::{Input, layout_of_struct_or_enum_with_policy};
 use crate::calc_union::{layout_of_union, scalable_type, simd_type};
 use crate::data::*;
+use crate::optimize::{LayoutPolicy, univariant_hot_cold};
 use crate::repr::*;
 use crate::tycx::*;
 use concorde_ty::solve_cpu::tcx::FxMap;
@@ -19,6 +20,8 @@ pub struct LayoutCx<C: TyCx> {
     /// Layouts shared with other contexts (`LayoutTable`): looked up before one is computed, and a computed one put
     /// there, for the types `TyCx::shared_index` gives a place in it.
     pub table: Option<std::sync::Arc<LayoutTable>>,
+    /// Layout optimization policy (`RustcExact` by default for oracle compatibility; `Optimized` for Pillar 2).
+    policy: LayoutPolicy,
 }
 
 /// Layouts by type index, shared by the contexts whose type providers give the same index the same type (lowering's
@@ -55,7 +58,23 @@ enum Tail {
 
 impl<C: TyCx> LayoutCx<C> {
     pub fn new(tcx: C) -> Self {
-        LayoutCx { tcx, cache: FxMap::default(), depth: 0, table: None }
+        LayoutCx { tcx, cache: FxMap::default(), depth: 0, table: None, policy: LayoutPolicy::RustcExact }
+    }
+
+    pub fn with_policy(tcx: C, policy: LayoutPolicy) -> Self {
+        LayoutCx { tcx, cache: FxMap::default(), depth: 0, table: None, policy }
+    }
+
+    pub fn policy(&self) -> LayoutPolicy {
+        self.policy
+    }
+
+    /// Changes the layout policy and clears the local layout cache so future queries reflect it.
+    pub fn set_policy(&mut self, policy: LayoutPolicy) {
+        if self.policy != policy {
+            self.policy = policy;
+            self.cache.clear();
+        }
     }
 
     pub fn cache_len(&self) -> usize {
@@ -167,7 +186,12 @@ impl<C: TyCx> LayoutCx<C> {
             Kind::Dyn | Kind::Foreign => Layout::unit(false),
             Kind::Closure(tys) => {
                 let f = self.layouts(&tys)?;
-                univariant(&f, &Repr::default(), StructKind::AlwaysSized)?
+                match self.policy.opt_config() {
+                    Some(cfg) if cfg.hot_cold_reordering => {
+                        univariant_hot_cold(&f, &Repr::default(), StructKind::AlwaysSized, None, cfg)?
+                    }
+                    _ => univariant(&f, &Repr::default(), StructKind::AlwaysSized)?,
+                }
             }
             Kind::Coroutine(tys, shape) => {
                 let shape = shape
@@ -179,7 +203,12 @@ impl<C: TyCx> LayoutCx<C> {
             Kind::Tuple(tys) => {
                 let f = self.layouts(&tys)?;
                 let kind = if tys.is_empty() { StructKind::AlwaysSized } else { StructKind::MaybeUnsized };
-                univariant(&f, &Repr::default(), kind)?
+                match self.policy.opt_config() {
+                    Some(cfg) if cfg.hot_cold_reordering => {
+                        univariant_hot_cold(&f, &Repr::default(), kind, None, cfg)?
+                    }
+                    _ => univariant(&f, &Repr::default(), kind)?,
+                }
             }
             Kind::Pat(base, range) => {
                 let mut l = Layout::clone(&*self.layout_of(base)?);
@@ -255,15 +284,177 @@ impl<C: TyCx> LayoutCx<C> {
         let is_enum = adt.kind == AdtKind::Enum;
         let discriminants: Vec<(usize, u128)> =
             if is_enum { adt.discrs.iter().copied().enumerate().collect() } else { vec![] };
-        let l = layout_of_struct_or_enum(&Input {
-            repr,
-            variants: &variants,
-            is_enum,
-            is_special_no_niche: adt.special_no_niche,
-            discriminants: &discriminants,
-            always_sized: !adt.maybe_unsized,
-        })?;
+        let field_heats = if !is_enum && self.policy.opt_config().is_some_and(|c| c.hot_cold_reordering) {
+            self.tcx.field_heats(t)
+        } else {
+            None
+        };
+        let extra_niches = if is_enum && self.policy.opt_config().is_some_and(|c| c.multi_niche_enum) {
+            self.collect_variant_nested_niches(&adt.variants, &variants, repr)
+        } else {
+            vec![]
+        };
+        let mut l = layout_of_struct_or_enum_with_policy(
+            &Input {
+                repr,
+                variants: &variants,
+                is_enum,
+                is_special_no_niche: adt.special_no_niche,
+                discriminants: &discriminants,
+                always_sized: !adt.maybe_unsized,
+            },
+            self.policy,
+            field_heats.as_deref(),
+            &extra_niches,
+        )?;
+        // `I-05b`: Certified closed-world portable low-alignment-bit pointer tagging (`16 B -> 8 B`, `Scalar`).
+        // Strictly gated on `OptimizeConfig::low_bit_ptr_tagging` AND a valid `ClosedWorldCert` from `TyCx::ptr_tag_cert`!
+        if is_enum
+            && l.size > POINTER_SIZE
+            && !repr.inhibit_enum_layout_opt()
+            && let Some(cfg) = self.policy.opt_config()
+        {
+            if cfg.low_bit_ptr_tagging
+                && !crate::optimize::PtrTagPolicy::env_explicitly_disabled()
+                && let Some(cert) = self.tcx.ptr_tag_cert(t)
+                && let Some(shapes) = crate::optimize::extract_ptr_variant_shapes(self, &adt.variants)
+                && let Some(plan) = crate::optimize::plan_pointer_tagged_enum(
+                    repr,
+                    &shapes,
+                    l.size,
+                    // Use X86_64 target profile here so ONLY portable `LowAlignBits` (all 4 targets!) is emitted.
+                    crate::optimize::LayoutTarget::X86_64,
+                    cert,
+                )
+            {
+                let eff_policy = match cfg.ptr_tag_policy {
+                    crate::optimize::PtrTagPolicy::HighRoi => crate::optimize::PtrTagPolicy::HighRoi,
+                    crate::optimize::PtrTagPolicy::All => {
+                        if crate::optimize::PtrTagPolicy::env_is_high_roi() {
+                            crate::optimize::PtrTagPolicy::HighRoi
+                        } else {
+                            crate::optimize::PtrTagPolicy::All
+                        }
+                    }
+                };
+                let inhabited_variants = variants.iter().filter(|fs| !fs.iter().any(|f| f.uninhabited)).count();
+                let roi = crate::optimize::assess_ptr_tag_roi(&plan, l.backend_repr, inhabited_variants);
+                crate::optimize::record_ptr_tag_eligible();
+                if eff_policy == crate::optimize::PtrTagPolicy::HighRoi && !roi.is_high_roi {
+                    crate::optimize::record_ptr_tag_skipped_low_roi();
+                } else if let Some(tagged_layout) = crate::optimize::build_low_bit_ptr_layout(&variants, &plan) {
+                    let saved = l.size.saturating_sub(tagged_layout.size);
+                    crate::optimize::record_enum_ptr_tagged(saved);
+                    l = tagged_layout;
+                }
+            } else if std::env::var_os("CONCORDE_LAYOUT_STATS").is_some()
+                && let Some(shapes) = crate::optimize::extract_ptr_variant_shapes(self, &adt.variants)
+            {
+                let cert = crate::optimize::ClosedWorldCert {
+                    is_closed_world: true,
+                    no_ref_borrow_of_payload: true,
+                    no_ffi_escape: true,
+                    no_raw_ptr_identity: false,
+                };
+                if crate::optimize::plan_pointer_tagged_enum(
+                    repr,
+                    &shapes,
+                    l.size,
+                    crate::optimize::LayoutTarget::X86_64,
+                    cert,
+                )
+                .is_some()
+                {
+                    crate::optimize::record_ptr_tag_eligible();
+                }
+            }
+        }
         if adt.maybe_unsized || !l.is_unsized() { Ok(l) } else { Err(LayoutError::UnexpectedUnsized) }
+    }
+
+    /// Collects all initialized niches inside each variant's payload fields (including secondary niches
+    /// nested inside struct/tuple fields, strictly stopping at `UnsafeCell`/`UnsafePinned`/`Union`).
+    fn collect_variant_nested_niches(
+        &mut self,
+        var_tys: &[Vec<C::Ty>],
+        var_layouts: &[Vec<L>],
+        repr: &Repr,
+    ) -> Vec<Vec<Niche>> {
+        let mut out = Vec::with_capacity(var_tys.len());
+        for (vtys, vls) in var_tys.iter().zip(var_layouts.iter()) {
+            let mut niches = Vec::new();
+            if let Ok(st) = univariant(vls, repr, StructKind::AlwaysSized)
+                && let FieldsShape::Arbitrary { offsets, .. } = &st.fields
+            {
+                for (&fty, (fl, &off)) in vtys.iter().zip(vls.iter().zip(offsets.iter())) {
+                    self.collect_type_niches(fty, fl, off, 0, &mut niches);
+                }
+            }
+            out.push(niches);
+        }
+        out
+    }
+
+    fn collect_type_niches(&mut self, ty: C::Ty, layout: &Layout, base_off: u64, depth: u32, out: &mut Vec<Niche>) {
+        // Soundness guard: if a type hides all niches (e.g. `UnsafeCell`, `UnsafePinned`, `Union`), NEVER peek inside!
+        if depth > 8 || layout.largest_niche.is_none() {
+            return;
+        }
+        if let Some(mut n) = layout.largest_niche {
+            n.offset += base_off;
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+        match self.tcx.kind(ty) {
+            Kind::Adt(a) if a.kind == AdtKind::Struct && !a.special_no_niche => {
+                if let FieldsShape::Arbitrary { offsets, .. } = &layout.fields
+                    && let Some(fs) = a.variants.first()
+                {
+                    for (&ft, &foff) in fs.iter().zip(offsets.iter()) {
+                        if let Ok(fl) = self.layout_of(ft) {
+                            self.collect_type_niches(ft, &fl, base_off + foff, depth + 1, out);
+                        }
+                    }
+                }
+            }
+            // Single-inhabited-variant enums (e.g. `Result<MyStruct, Infallible>`, `Option<!>` wrappers)
+            // expose all initialized interior niches of their sole inhabited variant!
+            Kind::Adt(a) if a.kind == AdtKind::Enum && !a.special_no_niche => {
+                if let Variants::Single { index } = layout.variants
+                    && let FieldsShape::Arbitrary { offsets, .. } = &layout.fields
+                    && let Some(fs) = a.variants.get(index)
+                {
+                    for (&ft, &foff) in fs.iter().zip(offsets.iter()) {
+                        if let Ok(fl) = self.layout_of(ft) {
+                            self.collect_type_niches(ft, &fl, base_off + foff, depth + 1, out);
+                        }
+                    }
+                }
+            }
+            Kind::Tuple(fs) => {
+                if let FieldsShape::Arbitrary { offsets, .. } = &layout.fields {
+                    for (&ft, &foff) in fs.iter().zip(offsets.iter()) {
+                        if let Ok(fl) = self.layout_of(ft) {
+                            self.collect_type_niches(ft, &fl, base_off + foff, depth + 1, out);
+                        }
+                    }
+                }
+            }
+            // Fixed-size non-empty arrays `[T; N]` have initialized edge elements at BOTH index `0` and `N - 1`!
+            Kind::Array(elem, Some(len)) if len >= 1 => {
+                if let FieldsShape::Array { stride, .. } = layout.fields
+                    && let Ok(el) = self.layout_of(elem)
+                {
+                    self.collect_type_niches(elem, &el, base_off, depth + 1, out);
+                    if len >= 2 {
+                        let tail_off = base_off + (len - 1) * stride;
+                        self.collect_type_niches(elem, &el, tail_off, depth + 1, out);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 

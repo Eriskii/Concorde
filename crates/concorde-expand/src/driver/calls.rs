@@ -19,17 +19,34 @@
 //! the effects are applied in call order, so the tokens, contexts, symbols and source come out byte-identical to the
 //! serial order.
 
-use super::jobs::{Planned, RuleJob, SyncSlotPtr};
+use super::chain::CallSegs;
+use super::jobs::SyncSlotPtr;
 use super::outs::Out;
 use super::*;
 use crate::builtins::{self, BuiltinPlan, Call};
+use crate::expand::{ExpandCaps, ExpandScratch, plan_rules_in_with, with_worker_scratch};
+use crate::isa::{P_COPY_ARG, P_COPY_DEF, P_EMIT};
 use crate::parse::FragParser;
-use crate::plan::{Cols, PlanOut, write_plan_raw_rebased};
+use crate::plan::{Cols, PlanOp, SrcCols, write_plan_raw_in, write_plan_raw_rebased};
+use concorde_lex::sym::{
+    KW_AS, KW_CONST, KW_ENUM, KW_EXTERN, KW_FN, KW_IMPL, KW_LET, KW_MACRO, KW_MOD, KW_PUB, KW_STATIC, KW_STRUCT,
+    KW_TRAIT, KW_TYPE, KW_USE, MACRO_RULES,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Calls planned in one pass: keeps peak transient `PlanOut` memory bounded on 380-crate graphs while still planning
-/// the entire std graph's first body round (7,333 calls) in a single pass.
-const PLAN_CHUNK: usize = 1 << 14;
+/// Calls planned in one pass: runs entire `rustc-main` body rounds (~39k calls) in a single parallel batch without
+/// splitting into multiple plan/commit/flush cycles while keeping transient per-worker op arenas bounded.
+const PLAN_CHUNK: usize = 1 << 16;
+
+/// Provisional hygiene context tag for token-space chained body macro expansions (remapped to real `hyg.ctx` IDs in
+/// `commit`/`flush_with`). Disjoint from real contexts (`< 2^31`).
+const BODY_PROV: u32 = 1 << 31;
+/// Maximum nested token-space chain depth per root body call before leaving remaining calls for the next round.
+const MAX_BODY_CHAIN_DEPTH: u16 = 512;
+/// Maximum total chained sub-expansions per root body call.
+const MAX_BODY_CHAIN_STEPS: usize = 2048;
+/// Maximum total output tokens accumulated for one chained root body call before bailing out to normal rounds.
+const MAX_BODY_CHAIN_TOKS: usize = 65_536;
 
 /// Outputs of fewer tokens than this are written on the calling thread (`flush`).
 const FLUSH_PAR_TOKENS: usize = 1 << 15;
@@ -65,20 +82,94 @@ fn builtin_ctxs(id: u32) -> u32 {
     }
 }
 
-/// The plan of one call of a round (`plan_calls` / `builtins_planned`).
+/// The plan of one call in `builtins_planned`.
 enum CallPlan {
-    Rules(Planned),
     /// A builtin's plan, and whether it failed (its effects up to the failure are applied all the same).
-    Builtin(BuiltinPlan, Result<(), String>),
+    Builtin(Box<BuiltinPlan>, Result<(), String>),
     /// A pre-read `include!()` file (lexed together in one `CpuLexer` batch by `builtins_planned`).
     Include(Result<(std::path::PathBuf, Vec<u8>), String>),
 }
 
-/// An output placed at the end of the token buffer, to be written by `flush`: its first token and what it is (a
-/// rule plan or a builtin plan with its resolved texts and `(old_base, new_base)` context rebase applied in parallel).
+/// Compact handle into a worker's flat `Vec<PlanOp>` arena (zero per-call heap allocation or drop).
+#[derive(Clone, Copy)]
+struct RuleSlice {
+    wid: u16,
+    op_lo: u32,
+    op_hi: u32,
+    n_tok: u32,
+    arm: u32,
+}
+
+/// One hygiene-allocation step of a token-space chained body macro expansion.
+#[derive(Clone, Copy)]
+struct ChainStep {
+    m: u32,
+    call_tok: u32,
+    call_ctx: u32,
+}
+
+/// Compact handle into a worker's flat `Toks` + `ChainStep` arenas for a multi-step chained body macro expansion.
+#[derive(Clone, Copy)]
+struct ChainSlice {
+    wid: u16,
+    tok_lo: u32,
+    tok_hi: u32,
+    step_lo: u32,
+    step_hi: u32,
+    arm: u32,
+}
+
+/// Per-worker reusable arenas for `plan_body_calls` (zero per-call heap allocations across the whole round).
+#[derive(Default)]
+struct WorkerArena {
+    ops: Vec<PlanOp>,
+    toks: Toks,
+    steps: Vec<ChainStep>,
+    /// Flat quoted-literal bytes for zero-alloc `SinglePlan::ExtLit` (`stringify!`, `concat!`, `env!`).
+    lit_bytes: Vec<u8>,
+}
+
+impl WorkerArena {
+    fn clear(&mut self) {
+        self.ops.clear();
+        self.toks.clear();
+        self.steps.clear();
+        self.lit_bytes.clear();
+    }
+}
+
+/// Zero-allocation single-token builtin plan for `cfg!()`, `line!()`, `column!()`, `file!()`, `module_path!()`,
+/// `stringify!()`, `concat!()`, and `env!()`.
+#[derive(Clone, Copy)]
+enum SinglePlan {
+    Bool(bool),
+    Int(u32),
+    File(u32),
+    ModPath(u32),
+    /// Quoted string literal bytes stored in `worker_arenas[wid].lit_bytes[lo..hi]`.
+    ExtLit(u16, u32, u32),
+}
+
+/// Direct per-call plan output for `plan_body_calls` (written straight into call-indexed slots by workers).
+#[derive(Default)]
+enum BodyPlan {
+    #[default]
+    None,
+    Rules(RuleSlice),
+    Chained(ChainSlice),
+    SingleTok(SinglePlan),
+    DirectFormat(crate::builtins::format::FormatArgs),
+    Builtin(Box<BuiltinPlan>, Result<(), String>),
+}
+
+/// An output placed at the end of the token buffer, to be written by `flush_with`: its first token and what it is (a
+/// slice into `worker_arenas`, a chained token slice with provisional contexts remapped via `real_ctxs`, a single
+/// synthesized token, or a boxed builtin plan referencing `builtin_res[rlo..rhi]`).
 pub(super) enum Placed {
-    Rules(PlanOut, u32, u32),
-    Builtin(BuiltinPlan, Vec<(u32, u32)>, u32, u32),
+    RulesSlice(u16, u32, u32, u32, u32),
+    Chained(u16, u32, u32, u32),
+    Single(u8, u32, u32, u32, u32),
+    Builtin(Box<BuiltinPlan>, u32, u32, u32, u32),
 }
 
 /// What a macro node of a round is: dead or expanded already, a call whose macro is not defined yet, or a call.
@@ -96,15 +187,20 @@ const PAR_PER_BLOCK: usize = 16;
 
 impl Expander {
     /// Macro node `node` of a round (read-only: the round's nodes are resolved on the pool).
-    fn found(&self, node: u32, memo: &mut super::scope::ResolveCtxMemo<'_>) -> Found {
+    fn found(
+        &self,
+        node: u32,
+        memo: &mut super::scope::ResolveCtxMemo<'_>,
+        body_held: &crate::procmacro::HeldItems,
+    ) -> Found {
         if self.dead[node as usize] != 0 || self.exp_of.contains_key(&node) {
             return Found::Skip;
         }
         // Proc macros: an attribute macro on a statement or expression goes first, and nothing inside it before it.
         // While the invocations are held (`pm_hold`: the host is not up yet) they wait in the queue.
         let held = self.pm.as_ref().is_some_and(|p| p.hold);
-        if let Some(pm) = self.pm.as_ref().filter(|p| !p.body_targets.is_empty()) {
-            if pm.body_targets.contains(&node) {
+        if !body_held.is_empty() {
+            if body_held.contains(node) {
                 if held {
                     return Found::Later;
                 }
@@ -114,7 +210,7 @@ impl Expander {
                 }
             }
             let p = self.arena.parent[node as usize];
-            if p != NONE && self.pm_in_held(p, &pm.body_targets) {
+            if p != NONE && body_held.contains_ancestor(&self.arena, p) {
                 return Found::Later;
             }
         }
@@ -162,12 +258,20 @@ impl Expander {
             }
         }
         let span = concorde_cpu::trace::span("bodies: resolve macro calls");
-        self.prescan_uses();
+        {
+            let _ps = concorde_cpu::trace::span("bodies: prescan_uses");
+            self.prescan_uses();
+        }
+        let body_held = self
+            .pm
+            .as_ref()
+            .filter(|p| !p.body_targets.is_empty())
+            .map_or_else(Default::default, |p| crate::procmacro::HeldItems::from_set(&p.body_targets));
         let mut calls: Vec<BodyCall> = vec![];
         let found: Vec<Found> = self.with_renames_read(|ren| {
             if nodes.len() < 4 * RESOLVE_BLOCK {
                 let mut memo = super::scope::ResolveCtxMemo::with_renames(ren);
-                nodes.iter().map(|&node| self.found(node, &mut memo)).collect()
+                nodes.iter().map(|&node| self.found(node, &mut memo, &body_held)).collect()
             } else {
                 // Resolved on the pool into disjoint slots (zero mutexes), then taken in node order.
                 let n_blocks = nodes.len().div_ceil(RESOLVE_BLOCK);
@@ -176,7 +280,7 @@ impl Expander {
                     RESOLVE_BLOCK,
                     n_blocks * PAR_PER_BLOCK,
                     || super::scope::ResolveCtxMemo::with_renames(ren),
-                    |memo, idx| self.found(nodes[idx], memo),
+                    |memo, idx| self.found(nodes[idx], memo, &body_held),
                 )
             }
         });
@@ -201,8 +305,13 @@ impl Expander {
         let mut starts: Vec<u32> = Vec::with_capacity(calls.len());
         let mut entries: Vec<u32> = Vec::with_capacity(calls.len());
         let mut jobs: Vec<(u32, u32, u32, Option<u32>)> = Vec::with_capacity(calls.len()); // (node, macro, arm, format record)
+        // Zero-parse direct `E_LIT` outputs for single-token `ENTRY_EXPR` builtins (`file!`/`line!`/`column!`/`module_path!`/`cfg!`):
+        // `(node, macro_id, tok_kind, tok_lo, tok_hi, tok_aux, tok_ctx)` — bypasses `syn.parse_fragments`, `append_parsed_roots`, and `kill_scan`.
+        let mut direct_lits: Vec<(u32, u32, u8, u32, u32, u32, u32)> = Vec::new();
+        // Zero-parse direct `E_FORMAT_ARGS` outputs for zero-argument `ENTRY_EXPR` `format_args!` family calls.
+        let mut direct_fmts: Vec<(u32, u32, crate::builtins::format::FormatArgs)> = Vec::new();
         self.hyg.expn.reserve(calls.len());
-        self.hyg.ctx.reserve(calls.len());
+        self.hyg.ctx.reserve(calls.len() * 4);
         // Pre-batch all body proc-macro calls across all hosts in one parallel `expand_many` call instead of
         // running them one-by-one serially inside the commit loop.
         let mut pm_pre: concorde_cpu::FxMap<
@@ -213,13 +322,11 @@ impl Expander {
                 Option<Result<crate::procmacro::StagedPmOut, String>>,
             ),
         > = Default::default();
-        let mut any_pm = false;
         if self.pm.is_some() {
             let mut pm_idxs: Vec<usize> = vec![];
             let mut pm_batch: Vec<(u32, u32, Call, u32)> = vec![];
             for (idx, c) in calls.iter().enumerate() {
                 if self.pm_is(c.m) {
-                    any_pm = true;
                     pm_idxs.push(idx);
                     pm_batch.push((c.node, c.m, c.call, c.attr));
                 }
@@ -234,35 +341,56 @@ impl Expander {
                 }
             }
         }
-        // Fast serial path for tiny tail body rounds (< 16 calls, no proc macros): avoids allocating `plan_calls`
-        // scratch/mutexes/boxes/flush buffers and reuses `self.scr` directly (byte-identical to `plan_calls` + `flush`).
-        if calls.len() < 16 && !any_pm {
-            let t = std::time::Instant::now();
+        if !calls.is_empty() {
+            // Builtins look symbols up while they are planned; prepare lazy location caches if any `line!`/`file!`
+            // calls appear in this round so every `line!`/`file!` call is O(1) across all workers.
+            self.syms.prepare(&self.src);
+            let (mut n_line, mut n_file) = (0usize, 0usize);
             for c in &calls {
-                let start = self.toks.len();
-                self.last_format = None;
-                match self.expand_call(c.m, &c.call, None, false) {
-                    Ok(arm) => {
-                        starts.push(start as u32);
-                        entries.push(c.entry);
-                        jobs.push((c.node, c.m, arm, self.last_format.take()));
-                        st.invocations += 1;
-                    }
-                    Err(msg) => self.fail_call(c.node, start, msg, &mut st.failed),
+                match self.macros[c.m as usize].builtin {
+                    builtins::BI_LINE => n_line += 1,
+                    builtins::BI_FILE => n_file += 1,
+                    _ => {}
                 }
             }
-            st.builtin_ms += t.elapsed().as_secs_f64() * 1e3;
-        } else {
-            // Builtins look symbols up while they are planned.
-            self.syms.prepare(&self.src);
+            if n_file > 0 {
+                self.sync_file_root_cache();
+            }
+            if n_line >= 64 {
+                self.ensure_line_blocks(None);
+            } else if n_line > 0 {
+                let mut line_files: Vec<u32> = Vec::with_capacity(n_line);
+                for c in &calls {
+                    if self.macros[c.m as usize].builtin == builtins::BI_LINE
+                        && let Some((f, _)) = self.locate_call_file_and_lo(&c.call)
+                    {
+                        line_files.push(f as u32);
+                    }
+                }
+                self.ensure_line_blocks(Some(&line_files));
+            }
+            let kw_true = self.syms.peek(&self.src, b"true");
+            let kw_false = self.syms.peek(&self.src, b"false");
+            let total_arg_toks: usize = calls.iter().map(|c| c.call.args.1.saturating_sub(c.call.args.0)).sum();
+            let n_workers =
+                if calls.len() >= 16 || total_arg_toks >= 256 { self.pool.threads().max(1) } else { 1 };
+            let mut worker_arenas: Vec<WorkerArena> = (0..n_workers).map(|_| WorkerArena::default()).collect();
+            let mut real_ctxs: Vec<u32> = Vec::new();
+            let mut builtin_res: Vec<(u32, u32)> = Vec::new();
             let mut k = 0;
             // Each pass plans up to `PLAN_CHUNK` calls from `k` on and commits all of them in order. When an earlier call
             // shifts `hyg.ctx.len()` (e.g. an eager `concat!(m!(), ..)` or proc macro), subsequent pre-planned calls
-            // rebase their synthesized context base in parallel during `flush` instead of mutating plans serially.
+            // rebase their synthesized context base in parallel during `flush_with` instead of mutating plans serially.
             while k < calls.len() {
+                for a in &mut worker_arenas {
+                    a.clear();
+                }
+                real_ctxs.clear();
+                builtin_res.clear();
                 let t = std::time::Instant::now();
                 let span = concorde_cpu::trace::span_with(|| format!("bodies: plan macro calls ({})", calls.len() - k));
-                let (mut plans, bases) = self.plan_calls(&calls[k..calls.len().min(k + PLAN_CHUNK)], k, &pm_pre);
+                let (mut plans, bases) =
+                    self.plan_body_calls(&calls[k..calls.len().min(k + PLAN_CHUNK)], k, &pm_pre, &mut worker_arenas);
                 drop(span);
                 st.rules_ms += t.elapsed().as_secs_f64() * 1e3;
                 st.planned_passes += 1;
@@ -278,7 +406,7 @@ impl Expander {
                     self.last_format = None;
                     let r = if self.pm_is(c.m) {
                         // A proc macro: flush prior outputs, then commit the pre-batched result (or run in place).
-                        self.flush(&mut placed, end);
+                        self.flush_with(&mut placed, end, &worker_arenas, &real_ctxs, &mut builtin_res);
                         let r = if let Some((decl, out, staged)) = pm_pre.remove(&global_i) {
                             self.pm_commit_body_batched(c.node, c.attr, decl, out, staged).map(|_| 0)
                         } else {
@@ -290,23 +418,124 @@ impl Expander {
                         end = self.toks.len();
                         r
                     } else if self.macros[c.m as usize].builtin != 0 {
-                        match plans[i].take() {
-                            Some(CallPlan::Builtin(p, r)) if !eager(&r) => {
-                                self.commit_builtin_plan(p, r, start, &mut end, &mut placed)
+                        match std::mem::take(&mut plans[i]) {
+                            BodyPlan::SingleTok(sp) => {
+                                let (kd, tlo, thi, aux, ctx) = match sp {
+                                    SinglePlan::Bool(v) => {
+                                        let pt = c.call.path_tok as usize;
+                                        let call_ctx = self.toks.ctx[pt];
+                                        let (_, new_base) = self.hyg.begin(
+                                            c.m,
+                                            crate::hygiene::TRANSP_SEMI,
+                                            &[0],
+                                            c.call.path_tok,
+                                            call_ctx,
+                                        );
+                                        let sym = if v {
+                                            kw_true.unwrap_or_else(|| self.syms.intern(&mut self.src, b"true"))
+                                        } else {
+                                            kw_false.unwrap_or_else(|| self.syms.intern(&mut self.src, b"false"))
+                                        };
+                                        (kind::IDENT, self.toks.lo[pt], self.toks.hi[pt], sym, new_base)
+                                    }
+                                    SinglePlan::Int(n) => {
+                                        let (lo, hi) = self.intern_int_lit_span(n);
+                                        (kind::LIT_INT, lo, hi, NO_SYM, 0)
+                                    }
+                                    SinglePlan::File(f) => {
+                                        let (lo, hi) = self.intern_file_lit_span(f as usize);
+                                        (kind::LIT_STR, lo, hi, NO_SYM, 0)
+                                    }
+                                    SinglePlan::ModPath(mk) => {
+                                        let (lo, hi) = self.intern_mod_lit_span(mk);
+                                        (kind::LIT_STR, lo, hi, NO_SYM, 0)
+                                    }
+                                    SinglePlan::ExtLit(wid, blo, bhi) => {
+                                        let bytes = &worker_arenas[wid as usize].lit_bytes[blo as usize..bhi as usize];
+                                        let (lo, hi) = self.src.add(bytes);
+                                        (kind::LIT_STR, lo, hi, NO_SYM, 0)
+                                    }
+                                };
+                                if c.entry == crate::parse::ENTRY_EXPR {
+                                    direct_lits.push((c.node, c.m, kd, tlo, thi, aux, ctx));
+                                    st.invocations += 1;
+                                    continue;
+                                }
+                                end += 1;
+                                placed.push((start, Placed::Single(kd, tlo, thi, aux, ctx)));
+                                Ok(0)
                             }
-                            _ => self.expand_in_place(c.m, &c.call, None, false, &mut placed, &mut end),
+                            BodyPlan::DirectFormat(fmt) => {
+                                direct_fmts.push((c.node, c.m, fmt));
+                                st.invocations += 1;
+                                continue;
+                            }
+                            BodyPlan::Builtin(p, r) if !eager(&r) => {
+                                self.commit_builtin_plan(p, r, start, &mut end, &mut placed, &mut builtin_res)
+                            }
+                            _ => self.expand_in_place_with(
+                                c.m,
+                                &c.call,
+                                None,
+                                false,
+                                &mut placed,
+                                &mut end,
+                                &worker_arenas,
+                                &real_ctxs,
+                                &mut builtin_res,
+                            ),
                         }
                     } else {
-                        let base = self.begin_rules(c.m, &c.call);
-                        match plans[i].take() {
-                            Some(CallPlan::Rules(Planned::Done { arm, plan })) => {
-                                end += plan.n_tok as usize;
-                                placed.push((start, Placed::Rules(plan, bases[i], base)));
-                                Ok(arm)
+                        match std::mem::take(&mut plans[i]) {
+                            BodyPlan::Rules(sl) => {
+                                let base = self.begin_rules(c.m, &c.call);
+                                end += sl.n_tok as usize;
+                                placed.push((start, Placed::RulesSlice(sl.wid, sl.op_lo, sl.op_hi, bases[i], base)));
+                                Ok(sl.arm)
+                            }
+                            BodyPlan::Chained(ch) => {
+                                let rlo = real_ctxs.len() as u32;
+                                let steps = &worker_arenas[ch.wid as usize].steps[ch.step_lo as usize..ch.step_hi as usize];
+                                for step in steps {
+                                    let call_ctx = if step.call_ctx & BODY_PROV != 0 {
+                                        real_ctxs[rlo as usize + (step.call_ctx & !BODY_PROV) as usize]
+                                    } else {
+                                        step.call_ctx
+                                    };
+                                    let opaque = self.prog.macros[step.m as usize][2] & crate::program::MF_OPAQUE != 0;
+                                    let classes = self.prog.macro_classes(step.m);
+                                    let transp = if opaque {
+                                        crate::hygiene::TRANSP_OPAQUE
+                                    } else {
+                                        crate::hygiene::TRANSP_SEMI
+                                    };
+                                    let (_, rb) = self.hyg.begin(step.m, transp, classes, step.call_tok, call_ctx);
+                                    for off in 0..classes.len() as u32 {
+                                        real_ctxs.push(rb + off);
+                                    }
+                                }
+                                let n_tok = (ch.tok_hi - ch.tok_lo) as usize;
+                                if n_tok > 0 {
+                                    end += n_tok;
+                                    placed.push((start, Placed::Chained(ch.wid, ch.tok_lo, ch.tok_hi, rlo)));
+                                }
+                                st.invocations += steps.len().saturating_sub(1);
+                                Ok(ch.arm)
                             }
                             _ => {
+                                let base = self.begin_rules(c.m, &c.call);
                                 st.serial_rules += 1;
-                                self.expand_in_place(c.m, &c.call, Some(base), false, &mut placed, &mut end)
+                                self.expand_in_place_with(
+                                    c.m,
+                                    &c.call,
+                                    Some(base),
+                                    false,
+                                    &mut placed,
+                                    &mut end,
+                                    &worker_arenas,
+                                    &real_ctxs,
+                                    &mut builtin_res,
+                                )
                             }
                         }
                     };
@@ -325,71 +554,153 @@ impl Expander {
                 }
                 drop(span);
                 let span = concorde_cpu::trace::span("bodies: write macro outputs");
-                self.flush(&mut placed, end);
+                self.flush_with(&mut placed, end, &worker_arenas, &real_ctxs, &mut builtin_res);
                 drop(span);
                 st.builtin_ms += t.elapsed().as_secs_f64() * 1e3;
             }
         }
-        if jobs.is_empty() {
+        if jobs.is_empty() && direct_lits.is_empty() && direct_fmts.is_empty() {
             return Ok(());
         }
-        self.strip_trailing_expr_semis(lo, &mut starts, &entries);
-        let hi = self.toks.len();
-        let t = std::time::Instant::now();
-        let span = concorde_cpu::trace::span_with(|| format!("bodies: parse macro outputs ({} tokens)", hi - lo));
-        let parsed = syn.parse_fragments(&self.toks, lo, hi, &starts, &entries)?;
-        drop(span);
-        st.out_parse_ms += t.elapsed().as_secs_f64() * 1e3;
-        let t = std::time::Instant::now();
-        let _span = concorde_cpu::trace::span("bodies: link macro outputs");
-        for e in &parsed.errors {
-            let node = jobs.get(e.file).map_or(NONE, |j| j.0);
-            self.syntax_errors.push(SyntaxError { token: e.token + lo as u32, call: node, message: e.message.clone() });
-            self.diags.push(Diag {
-                node,
-                msg: format!("parse error in expansion: {} (token {})", e.message, e.token + lo as u32),
-            });
-        }
-        let (base, roots) = self.append_parsed_roots(parsed.arena.seg(), lo as u32, NONE);
-        let crate::parse::Parsed { arena: parsed_arena, errors: parsed_errors } = parsed;
-        if parsed_arena.len() >= super::round::DROP_BESIDE_NODES && !concorde_cpu::is_beside() {
-            self.push_bg_drop(std::thread::spawn(move || drop(parsed_arena)));
-        } else {
-            drop(parsed_arena);
-        }
-        drop(parsed_errors);
-        let first_exp = self.expansions.len();
-        self.exp_of.reserve(jobs.len());
-        self.expansions.reserve(jobs.len());
-        for &(node, m, arm, _) in &jobs {
-            let idx = self.expansions.len() as u32;
-            self.expansions.push(Exp { node, macro_id: m, lo: 0, hi: 0, root: NONE, arm, ctx_base: 0, args: (0, 0) });
-            self.insert_exp_of(node, idx);
-        }
-        // The roots are the nodes the parser gave no parent (collected during `append_parsed_roots`).
-        let mut piece = super::body::Piece::default();
-        for i in roots {
-            let i = i as usize;
-            let j = piece.of(&starts, self.arena.tok_lo[i]);
-            self.arena.parent[i] = jobs[j].0;
-            if self.expansions[first_exp + j].root == NONE {
-                self.expansions[first_exp + j].root = i as u32;
+        if !jobs.is_empty() {
+            self.strip_trailing_expr_semis(lo, &mut starts, &entries);
+            let hi = self.toks.len();
+            let t = std::time::Instant::now();
+            let span = concorde_cpu::trace::span_with(|| format!("bodies: parse macro outputs ({} tokens)", hi - lo));
+            let parsed = syn.parse_fragments(&self.toks, lo, hi, &starts, &entries)?;
+            drop(span);
+            st.out_parse_ms += t.elapsed().as_secs_f64() * 1e3;
+            let t = std::time::Instant::now();
+            let _span = concorde_cpu::trace::span("bodies: link macro outputs");
+            for e in &parsed.errors {
+                let node = jobs.get(e.file).map_or(NONE, |j| j.0);
+                self.syntax_errors.push(SyntaxError {
+                    token: e.token + lo as u32,
+                    call: node,
+                    message: e.message.clone(),
+                });
+                self.diags.push(Diag {
+                    node,
+                    msg: format!("parse error in expansion: {} (token {})", e.message, e.token + lo as u32),
+                });
             }
-            if self.macros[jobs[j].1 as usize].builtin == builtins::BI_ITER {
-                self.mark_gen_closure(i);
+            let (base, roots) = self.append_parsed_roots(parsed.arena.seg(), lo as u32, NONE);
+            let crate::parse::Parsed { arena: parsed_arena, errors: parsed_errors } = parsed;
+            if parsed_arena.len() >= super::round::DROP_BESIDE_NODES && !concorde_cpu::is_beside() {
+                self.push_bg_drop(std::thread::spawn(move || drop(parsed_arena)));
+            } else {
+                drop(parsed_arena);
             }
-            if let Some(f) = jobs[j].3 {
-                // The array of arguments becomes the `format_args` node.
-                if let Some(arr) =
-                    (i..self.arena.end(i).min(self.arena.len())).find(|&n| self.arena.kind(n) == k::E_ARRAY)
-                {
-                    self.arena.head[arr] = k::E_FORMAT_ARGS as u32;
-                    self.arena.payload[arr] = f;
+            drop(parsed_errors);
+            let first_exp = self.expansions.len();
+            self.exp_of.reserve(jobs.len());
+            self.expansions.reserve(jobs.len());
+            for &(node, m, arm, _) in &jobs {
+                let idx = self.expansions.len() as u32;
+                self.expansions.push(Exp { node, macro_id: m, lo: 0, hi: 0, root: NONE, arm, ctx_base: 0, args: (0, 0) });
+                self.insert_exp_of(node, idx);
+            }
+            // The roots are the nodes the parser gave no parent (collected during `append_parsed_roots`).
+            let mut piece = super::body::Piece::default();
+            for i in roots {
+                let i = i as usize;
+                let j = piece.of(&starts, self.arena.tok_lo[i]);
+                self.arena.parent[i] = jobs[j].0;
+                if self.expansions[first_exp + j].root == NONE {
+                    self.expansions[first_exp + j].root = i as u32;
+                }
+                if self.macros[jobs[j].1 as usize].builtin == builtins::BI_ITER {
+                    self.mark_gen_closure(i);
+                }
+                if let Some(f) = jobs[j].3 {
+                    // The array of arguments becomes the `format_args` node.
+                    if let Some(arr) =
+                        (i..self.arena.end(i).min(self.arena.len())).find(|&n| self.arena.kind(n) == k::E_ARRAY)
+                    {
+                        self.arena.head[arr] = k::E_FORMAT_ARGS as u32;
+                        self.arena.payload[arr] = f;
+                    }
                 }
             }
+            self.kill_scan(vec![(base, self.arena.len())]);
+            st.link_ms += t.elapsed().as_secs_f64() * 1e3;
         }
-        self.kill_scan(vec![(base, self.arena.len())]);
-        st.link_ms += t.elapsed().as_secs_f64() * 1e3;
+        if !direct_lits.is_empty() {
+            let t = std::time::Instant::now();
+            let _span = concorde_cpu::trace::span("bodies: link direct literals");
+            let n = direct_lits.len();
+            let lit_base = self.arena.len();
+            self.toks.kind.reserve(n);
+            self.toks.flags.reserve(n);
+            self.toks.lo.reserve(n);
+            self.toks.hi.reserve(n);
+            self.toks.aux.reserve(n);
+            self.toks.ctx.reserve(n);
+            self.arena.head.reserve(n);
+            self.arena.parent.reserve(n);
+            self.arena.size.reserve(n);
+            self.arena.tok_lo.reserve(n);
+            self.arena.tok_hi.reserve(n);
+            self.arena.payload.reserve(n);
+            self.expansions.reserve(n);
+            self.exp_of.reserve(n);
+            for (node, m, kd, tlo, thi, aux, ctx) in direct_lits {
+                let tid = self.toks.len() as u32;
+                self.toks.kind.push(kd);
+                self.toks.flags.push(0);
+                self.toks.lo.push(tlo);
+                self.toks.hi.push(thi);
+                self.toks.aux.push(aux);
+                self.toks.ctx.push(ctx);
+                let nid = self.arena.len() as u32;
+                self.arena.head.push(k::E_LIT as u32);
+                self.arena.parent.push(node);
+                self.arena.size.push(1);
+                self.arena.tok_lo.push(tid);
+                self.arena.tok_hi.push(tid + 1);
+                self.arena.payload.push(tid);
+                let idx = self.expansions.len() as u32;
+                self.expansions.push(Exp { node, macro_id: m, lo: 0, hi: 0, root: nid, arm: 0, ctx_base: 0, args: (0, 0) });
+                self.insert_exp_of(node, idx);
+            }
+            self.dead.resize(self.arena.len(), 0);
+            self.record_scanned_uses(lit_base, self.arena.len(), Vec::new());
+            st.link_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
+        if !direct_fmts.is_empty() {
+            let t = std::time::Instant::now();
+            let _span = concorde_cpu::trace::span("bodies: link direct format_args");
+            let n = direct_fmts.len();
+            let fmt_base = self.arena.len();
+            self.formats.reserve(n);
+            self.arena.head.reserve(n);
+            self.arena.parent.reserve(n);
+            self.arena.size.reserve(n);
+            self.arena.tok_lo.reserve(n);
+            self.arena.tok_hi.reserve(n);
+            self.arena.payload.reserve(n);
+            self.expansions.reserve(n);
+            self.exp_of.reserve(n);
+            for (node, m, fmt) in direct_fmts {
+                let fid = self.formats.len() as u32;
+                self.formats.push(fmt);
+                let nid = self.arena.len() as u32;
+                let tlo = self.arena.tok_lo[node as usize];
+                let thi = self.arena.tok_hi[node as usize];
+                self.arena.head.push(k::E_FORMAT_ARGS as u32);
+                self.arena.parent.push(node);
+                self.arena.size.push(1);
+                self.arena.tok_lo.push(tlo);
+                self.arena.tok_hi.push(thi);
+                self.arena.payload.push(fid);
+                let idx = self.expansions.len() as u32;
+                self.expansions.push(Exp { node, macro_id: m, lo: 0, hi: 0, root: nid, arm: 0, ctx_base: 0, args: (0, 0) });
+                self.insert_exp_of(node, idx);
+            }
+            self.dead.resize(self.arena.len(), 0);
+            self.record_scanned_uses(fmt_base, self.arena.len(), Vec::new());
+            st.link_ms += t.elapsed().as_secs_f64() * 1e3;
+        }
         Ok(())
     }
 
@@ -457,9 +768,10 @@ impl Expander {
         }
     }
 
-    /// The plans of `calls` (`None` for the item-position builtins), made on the pool with the context base each is
-    /// predicted to get (see the module comment), and those bases.
-    fn plan_calls(
+    /// Plans `calls` directly into call-indexed `BodyPlan` slots on the pool, storing all `macro_rules!` `PlanOp`s
+    /// (and token-space chained outputs for pure-macro expansions like `quote!`, `debug!`, `assert_eq!`) in per-worker
+    /// flat arenas (`worker_arenas`) to eliminate per-call heap allocations and intermediate AST parse rounds.
+    fn plan_body_calls(
         &self,
         calls: &[BodyCall],
         from: usize,
@@ -471,12 +783,12 @@ impl Expander {
                 Option<Result<crate::procmacro::StagedPmOut, String>>,
             ),
         >,
-    ) -> (Vec<Option<CallPlan>>, Vec<u32>) {
+        worker_arenas: &mut [WorkerArena],
+    ) -> (Vec<BodyPlan>, Vec<u32>) {
         let mut next = self.hyg.ctx.len() as u32;
         let mut bases = Vec::with_capacity(calls.len());
-        let mut jobs: Vec<RuleJob> = vec![];
-        let mut which: Vec<usize> = vec![];
-        let mut built: Vec<usize> = vec![];
+        let mut rule_idxs: Vec<u32> = Vec::new();
+        let mut built: Vec<u32> = Vec::new();
         for (i, c) in calls.iter().enumerate() {
             bases.push(next);
             let info = &self.macros[c.m as usize];
@@ -489,48 +801,473 @@ impl Expander {
             }
             if info.builtin != 0 {
                 if !builtins::is_item(info.builtin) {
-                    built.push(i);
+                    built.push(i as u32);
                 }
-                next += builtin_ctxs(info.builtin);
+                // `SinglePlan::{Int, File, ModPath, ExtLit}` emit `ctx = 0` without calling `hyg.begin`, so reserve 0
+                // here to keep subsequent pre-planned `bases[i]` aligned with `self.hyg.ctx.len()` (zero rebase).
+                if !matches!(
+                    info.builtin,
+                    builtins::BI_LINE
+                        | builtins::BI_COLUMN
+                        | builtins::BI_FILE
+                        | builtins::BI_MODULE_PATH
+                        | builtins::BI_STRINGIFY
+                        | builtins::BI_CONCAT
+                        | builtins::BI_ENV
+                ) {
+                    next += builtin_ctxs(info.builtin);
+                }
                 continue;
             }
-            jobs.push(RuleJob { node: c.node, scope: c.node, chain_of: NONE, m: c.m, call: c.call, ctx_base: next });
-            which.push(i);
+            rule_idxs.push(i as u32);
             next += self.prog.macro_classes(c.m).len() as u32;
         }
-        // The builtins in the same pool job, blocks of them claimed as workers go (small blocks: a `format_args!`
-        // takes microseconds to plan, and blocks of 64 kept an item round's few hundred builtins on four threads).
-        const BLOCK: usize = 8;
-        let n_blocks = built.len().div_ceil(BLOCK);
-        let mut built_plans: Vec<Option<CallPlan>> = (0..built.len()).map(|_| None).collect();
-        let slot_ptr = SyncSlotPtr::new(built_plans.as_mut_ptr());
-        let claim = AtomicUsize::new(0);
-        let work = || {
-            loop {
-                let b = claim.fetch_add(1, Ordering::Relaxed);
-                if b >= n_blocks {
-                    break;
+        // Largest arguments first so long `macro_rules!` / `quote!` TT-munchers never straggle at the tail.
+        let mut total_rule_arg_toks = 0usize;
+        for &i in &rule_idxs {
+            let a = calls[i as usize].call.args;
+            total_rule_arg_toks += a.1.saturating_sub(a.0);
+        }
+        if rule_idxs.len() >= 8 {
+            rule_idxs.sort_unstable_by_key(|&i| {
+                let a = calls[i as usize].call.args;
+                std::cmp::Reverse(a.1 - a.0)
+            });
+        }
+        let mut plans: Vec<BodyPlan> = (0..calls.len()).map(|_| BodyPlan::None).collect();
+        let plan_ptr = SyncSlotPtr::new(plans.as_mut_ptr());
+        let arena_ptr = SyncSlotPtr::new(worker_arenas.as_mut_ptr());
+        let n_rules = rule_idxs.len();
+        let n_built = built.len();
+        const SINGLE_HEAD: usize = 256;
+        const TAIL_CHUNK: usize = 8;
+        const BUILT_BLOCK: usize = 8;
+        let n_built_blocks = n_built.div_ceil(BUILT_BLOCK);
+        let rule_next = AtomicUsize::new(0);
+        let built_next = AtomicUsize::new(0);
+        let (prog, toks, src) = (&self.prog, &self.toks, &self.src);
+        let bases_ref = &bases[..];
+        let rule_idxs_ref = &rule_idxs[..];
+        let built_ref = &built[..];
+        self.with_renames_read(|ren| {
+            let work = |wid: usize| {
+                // SAFETY: `Pool::run_claimed` gives each active worker a unique `wid` in `0..worker_arenas.len()`.
+                let arena = unsafe { arena_ptr.get_mut(wid) };
+                let mut chain_scr = ChainScratch::default();
+                let mut memo = super::scope::ResolveCtxMemo::with_renames(ren);
+                with_worker_scratch(|scr| {
+                    loop {
+                        let cur = rule_next.load(Ordering::Relaxed);
+                        if cur >= n_rules {
+                            break;
+                        }
+                        let step = if cur < SINGLE_HEAD { 1 } else { TAIL_CHUNK };
+                        let k0 = rule_next.fetch_add(step, Ordering::Relaxed);
+                        if k0 >= n_rules {
+                            break;
+                        }
+                        let k1 = (k0 + step).min(n_rules);
+                        for &idx in &rule_idxs_ref[k0..k1] {
+                            let i = idx as usize;
+                            let c = &calls[i];
+                            let caps = ExpandCaps::default();
+                            let transparent = prog.macros[c.m as usize][2] & crate::program::MF_TRANSPARENT != 0;
+                            if let Ok(arm) = plan_rules_in_with(
+                                prog,
+                                c.m,
+                                toks,
+                                toks,
+                                src,
+                                c.call.args,
+                                bases_ref[i],
+                                scr,
+                                caps,
+                                None,
+                                false,
+                            ) {
+                                if transparent {
+                                    scr.plan.make_transparent(toks.ctx[c.call.path_tok as usize]);
+                                }
+                                let maybe_chain = scr.plan.n_tok > 0
+                                    && match c.entry {
+                                        crate::parse::ENTRY_STMTS => plan_contains_bang(&scr.plan.ops, toks),
+                                        crate::parse::ENTRY_EXPR => {
+                                            plan_starts_with_macro_call(&scr.plan.ops, toks)
+                                                || plan_starts_with_brace_and_bang(&scr.plan.ops, toks)
+                                        }
+                                        _ => plan_starts_with_macro_call(&scr.plan.ops, toks),
+                                    };
+                                if maybe_chain
+                                    && let Some(ch) = self.try_chain_body_call(
+                                        c,
+                                        arm,
+                                        bases_ref[i],
+                                        wid as u16,
+                                        scr,
+                                        &mut chain_scr,
+                                        arena,
+                                        &mut memo,
+                                    )
+                                {
+                                    // SAFETY: `rule_idxs` has distinct indices disjoint from `built`, each claimed once.
+                                    unsafe { plan_ptr.write(i, BodyPlan::Chained(ch)) };
+                                    continue;
+                                }
+                                let op_lo = arena.ops.len() as u32;
+                                arena.ops.extend_from_slice(&scr.plan.ops);
+                                let op_hi = arena.ops.len() as u32;
+                                let sl = RuleSlice { wid: wid as u16, op_lo, op_hi, n_tok: scr.plan.n_tok, arm };
+                                // SAFETY: `rule_idxs` has distinct indices disjoint from `built`, each claimed once.
+                                unsafe { plan_ptr.write(i, BodyPlan::Rules(sl)) };
+                            }
+                        }
+                    }
+                });
+                loop {
+                    let b = built_next.fetch_add(1, Ordering::Relaxed);
+                    if b >= n_built_blocks {
+                        break;
+                    }
+                    let lo_k = b * BUILT_BLOCK;
+                    let hi_k = (lo_k + BUILT_BLOCK).min(n_built);
+                    for &idx in &built_ref[lo_k..hi_k] {
+                        let i = idx as usize;
+                        let c = &calls[i];
+                        let id = self.macros[c.m as usize].builtin;
+                        match id {
+                            builtins::BI_CFG => {
+                                let cr = if c.call.node == NONE { 0 } else { self.crate_of(c.call.node) as usize };
+                                let (lo, mut hi) = c.call.args;
+                                if hi > lo + 1 && toks.kind[hi - 1] == kind::PUNCT && toks.aux[hi - 1] == b',' as u32 {
+                                    hi -= 1;
+                                }
+                                if let Ok(v) = (crate::cfg::CfgCx { t: toks, src, syms: &self.syms })
+                                    .eval(&self.crates[cr].cfg, lo, hi)
+                                {
+                                    // SAFETY: `built` has distinct indices disjoint from `rule_idxs`, each claimed once.
+                                    unsafe { plan_ptr.write(i, BodyPlan::SingleTok(SinglePlan::Bool(v))) };
+                                    continue;
+                                }
+                            }
+                            builtins::BI_LINE => {
+                                if let Some((f, lo)) = self.locate_call_file_and_lo(&c.call) {
+                                    let line = self.locate_line_at(f, lo);
+                                    // SAFETY: `built` has distinct indices disjoint from `rule_idxs`, each claimed once.
+                                    unsafe { plan_ptr.write(i, BodyPlan::SingleTok(SinglePlan::Int(line))) };
+                                    continue;
+                                }
+                            }
+                            builtins::BI_COLUMN => {
+                                if let Some((f, lo)) = self.locate_call_file_and_lo(&c.call) {
+                                    let col = self.locate_col_at(f, lo);
+                                    // SAFETY: `built` has distinct indices disjoint from `rule_idxs`, each claimed once.
+                                    unsafe { plan_ptr.write(i, BodyPlan::SingleTok(SinglePlan::Int(col))) };
+                                    continue;
+                                }
+                            }
+                            builtins::BI_FILE => {
+                                if let Some((f, _)) = self.locate_call_file_and_lo(&c.call) {
+                                    // SAFETY: `built` has distinct indices disjoint from `rule_idxs`, each claimed once.
+                                    unsafe { plan_ptr.write(i, BodyPlan::SingleTok(SinglePlan::File(f as u32))) };
+                                    continue;
+                                }
+                            }
+                            builtins::BI_MODULE_PATH => {
+                                let mk = self.enclosing_mod_node(c.call.node);
+                                // SAFETY: `built` has distinct indices disjoint from `rule_idxs`, each claimed once.
+                                unsafe { plan_ptr.write(i, BodyPlan::SingleTok(SinglePlan::ModPath(mk))) };
+                                continue;
+                            }
+                            builtins::BI_STRINGIFY => {
+                                let (lo, hi) = c.call.args;
+                                let s = crate::print::tts_to_string(toks, src, &self.syms, lo, hi);
+                                let blo = arena.lit_bytes.len() as u32;
+                                builtins::push_quoted_str_bytes(s.as_bytes(), &mut arena.lit_bytes);
+                                let bhi = arena.lit_bytes.len() as u32;
+                                // SAFETY: `built` has distinct indices disjoint from `rule_idxs`, each claimed once.
+                                unsafe {
+                                    plan_ptr.write(i, BodyPlan::SingleTok(SinglePlan::ExtLit(wid as u16, blo, bhi)));
+                                }
+                                continue;
+                            }
+                            builtins::BI_CONCAT => {
+                                let (lo, hi) = c.call.args;
+                                if let Ok(s) = builtins::lit::concat_string(self, &c.call, lo, hi) {
+                                    let blo = arena.lit_bytes.len() as u32;
+                                    builtins::push_quoted_str_bytes(s.as_bytes(), &mut arena.lit_bytes);
+                                    let bhi = arena.lit_bytes.len() as u32;
+                                    // SAFETY: `built` has distinct indices disjoint from `rule_idxs`, each claimed once.
+                                    unsafe {
+                                        plan_ptr.write(
+                                            i,
+                                            BodyPlan::SingleTok(SinglePlan::ExtLit(wid as u16, blo, bhi)),
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                            builtins::BI_ENV => {
+                                let (lo, hi) = c.call.args;
+                                if let Ok(s) = builtins::lit::env_value(self, &c.call, lo, hi) {
+                                    let blo = arena.lit_bytes.len() as u32;
+                                    builtins::push_quoted_str_bytes(s.as_bytes(), &mut arena.lit_bytes);
+                                    let bhi = arena.lit_bytes.len() as u32;
+                                    // SAFETY: `built` has distinct indices disjoint from `rule_idxs`, each claimed once.
+                                    unsafe {
+                                        plan_ptr.write(
+                                            i,
+                                            BodyPlan::SingleTok(SinglePlan::ExtLit(wid as u16, blo, bhi)),
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
+                            builtins::BI_FORMAT_ARGS | builtins::BI_FORMAT_ARGS_NL | builtins::BI_CONST_FORMAT_ARGS
+                                if c.entry == crate::parse::ENTRY_EXPR =>
+                            {
+                                let plan = match builtins::format::plan_body_format(self, c.m, id, &c.call, bases_ref[i]) {
+                                    builtins::format::BodyFormatPlan::Direct(fmt) => BodyPlan::DirectFormat(fmt),
+                                    builtins::format::BodyFormatPlan::Planned(p, r) => BodyPlan::Builtin(p, r),
+                                };
+                                // SAFETY: `built` has distinct indices disjoint from `rule_idxs`, each claimed once.
+                                unsafe { plan_ptr.write(i, plan) };
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        let mut p = Box::new(BuiltinPlan::new(bases_ref[i]));
+                        let r = builtins::plan_builtin(self, c.m, id, &c.call, &mut p);
+                        // SAFETY: `built` has distinct indices disjoint from `rule_idxs`, each claimed once.
+                        unsafe { plan_ptr.write(i, BodyPlan::Builtin(p, r)) };
+                    }
                 }
-                let lo_k = b * BLOCK;
-                let hi_k = (lo_k + BLOCK).min(built.len());
-                for k in lo_k..hi_k {
-                    let i = built[k];
-                    let c = &calls[i];
-                    let mut p = BuiltinPlan::new(bases[i]);
-                    let r = builtins::plan_builtin(self, c.m, self.macros[c.m as usize].builtin, &c.call, &mut p);
-                    // SAFETY: block `b` exclusively owns `lo_k..hi_k` in `built_plans`.
-                    unsafe { slot_ptr.write(k, Some(CallPlan::Builtin(p, r))) };
+            };
+            // Weight heavy `quote!`/`macro_rules!` TT-muncher rounds by argument token count so medium-N rounds
+            // (`76..250` calls with tens of thousands of chained tokens) run in parallel instead of serially on 1 core.
+            let work_units = (n_rules + n_built).max(total_rule_arg_toks / 4);
+            if worker_arenas.len() < self.pool.threads() {
+                work(0);
+            } else {
+                self.par(work_units, &work);
+            }
+        });
+        (plans, bases)
+    }
+
+    /// Attempts token-space DFS chaining for a body `macro_rules!` expansion whose output consists of unattributed
+    /// macro call(s) (single call in `ENTRY_EXPR`/`ENTRY_TYPE`/`ENTRY_PAT`, or pure/mixed statement lists containing
+    /// plain `;`-terminated statements + unattributed statement macro calls in `ENTRY_STMTS`, e.g. `quote_each_token!`
+    /// emitting `push_ident(...); quote_each_token!(...);`). Returns `None` without mutating `scr.plan` or `arena` if
+    /// step 0 has no chainable macro call.
+    #[allow(clippy::too_many_arguments)]
+    fn try_chain_body_call(
+        &self,
+        c: &BodyCall,
+        arm0: u32,
+        old_base: u32,
+        wid: u16,
+        scr: &mut ExpandScratch,
+        cs: &mut ChainScratch,
+        arena: &mut WorkerArena,
+        memo: &mut super::scope::ResolveCtxMemo<'_>,
+    ) -> Option<ChainSlice> {
+        let allow_multi = c.entry == crate::parse::ENTRY_STMTS;
+        let allow_outer_brace = matches!(c.entry, crate::parse::ENTRY_STMTS | crate::parse::ENTRY_EXPR);
+        let n0 = scr.plan.n_tok as usize;
+        if n0 == 0 || n0 > MAX_BODY_CHAIN_TOKS {
+            return None;
+        }
+        cs.toks.clear();
+        let src0 = SrcCols::of(&self.toks);
+        let dst0 = Cols::spare(&mut cs.toks, n0);
+        // SAFETY: `dst0` owns `0..n0` of `cs.toks`; `src0` reads immutable `self.toks`.
+        unsafe {
+            write_plan_raw_rebased(&scr.plan.ops, src0, &dst0, 0, old_base, BODY_PROV);
+            cs.toks.set_len(n0);
+        }
+        let Some(first_multi) =
+            scan_chain_pieces_into(&cs.toks, 0, n0, allow_multi, allow_outer_brace, &mut cs.first_pieces)
+        else {
+            return None;
+        };
+        cs.local_steps.clear();
+        cs.prov_step.clear();
+        let n_cls0 = self.prog.macro_classes(c.m).len();
+        cs.local_steps.push(ChainStep {
+            m: c.m,
+            call_tok: c.call.path_tok,
+            call_ctx: self.toks.ctx[c.call.path_tok as usize],
+        });
+        cs.prov_step.resize(n_cls0, 0);
+
+        let resolve_sub = |call: &PureCall,
+                           scratch: &Toks,
+                           local_steps: &[ChainStep],
+                           prov_step: &[u16],
+                           memo: &mut super::scope::ResolveCtxMemo<'_>|
+         -> Option<u32> {
+            let dollar = if call.segs[0].0 == DOLLAR_CRATE {
+                let ctx = scratch.ctx[call.segs[0].1 as usize];
+                let m = if ctx & BODY_PROV != 0 {
+                    let s = *prov_step.get((ctx & !BODY_PROV) as usize)? as usize;
+                    local_steps[s].m
+                } else {
+                    self.hyg.dollar_crate_macro(ctx)?
+                };
+                Some(self.macros[m as usize].crate_id)
+            } else {
+                None
+            };
+            let m = self.resolve_path_global_memo(c.node, &call.segs, call.global, dollar, memo)?;
+            if self.macros[m as usize].builtin != 0 || self.pm_is(m) {
+                return None;
+            }
+            if scratch.kind[call.args.0..call.args.1].contains(&kind::DOC) {
+                return None;
+            }
+            Some(m)
+        };
+
+        // Bail out immediately (zero arena writes, keeping `scr.plan` untouched!) if none of step 0's macro calls
+        // resolve to a chainable `macro_rules!` macro (e.g. `format_args!(...)` or a proc macro).
+        cs.first_resolved.clear();
+        let mut any_chainable = false;
+        for piece in &cs.first_pieces {
+            let rm = match piece {
+                StmtPiece::Call(fc) => resolve_sub(fc, &cs.toks, &cs.local_steps, &cs.prov_step, memo),
+                StmtPiece::Raw(..) => None,
+            };
+            any_chainable |= rm.is_some();
+            cs.first_resolved.push(rm);
+        }
+        if !any_chainable {
+            return None;
+        }
+
+        let tok_lo = arena.toks.len() as u32;
+        let step_lo = arena.steps.len() as u32;
+        cs.stack.clear();
+        for (piece, rm) in cs.first_pieces.drain(..).zip(cs.first_resolved.drain(..)).rev() {
+            cs.stack.push((piece, rm, 1, first_multi));
+        }
+
+        let def_src = SrcCols::of(&self.toks);
+        let caps = ExpandCaps::default();
+        let mut steps_done = 0usize;
+        let mut out_toks = 0usize;
+        while let Some((piece, pre_m, depth, cur_multi)) = cs.stack.pop() {
+            let pc = match piece {
+                StmtPiece::Raw(rlo, rhi, semi_tok) => {
+                    append_toks_range(&mut arena.toks, &cs.toks, rlo, rhi);
+                    out_toks += rhi - rlo;
+                    if let Some(st) = semi_tok
+                        && rlo < rhi
+                        && !ends_with_semi(&cs.toks, rlo, rhi)
+                        && !starts_with_item_or_let(&cs.toks, rlo)
+                    {
+                        append_toks_range(&mut arena.toks, &cs.toks, st as usize, st as usize + 1);
+                        out_toks += 1;
+                    }
+                    continue;
+                }
+                StmtPiece::Call(pc) => pc,
+            };
+            let can_expand = depth <= MAX_BODY_CHAIN_DEPTH
+                && steps_done < MAX_BODY_CHAIN_STEPS
+                && out_toks < MAX_BODY_CHAIN_TOKS
+                && cs.toks.len() < MAX_BODY_CHAIN_TOKS * 4;
+            let m2 = if can_expand {
+                pre_m.or_else(|| resolve_sub(&pc, &cs.toks, &cs.local_steps, &cs.prov_step, memo))
+            } else {
+                None
+            };
+            if let Some(m2) = m2 {
+                let prov_base = BODY_PROV | (cs.prov_step.len() as u32);
+                let n_cls = self.prog.macro_classes(m2).len();
+                if cs.prov_step.len() + n_cls <= 0x7FFF_FFFF
+                    && plan_rules_in_with(
+                        &self.prog,
+                        m2,
+                        &cs.toks,
+                        &self.toks,
+                        &self.src,
+                        pc.args,
+                        prov_base,
+                        scr,
+                        caps,
+                        None,
+                        false,
+                    )
+                    .is_ok()
+                {
+                    let call_ctx = cs.toks.ctx[pc.path_tok as usize];
+                    if self.prog.macros[m2 as usize][2] & crate::program::MF_TRANSPARENT != 0 {
+                        scr.plan.make_transparent(call_ctx);
+                    }
+                    let step_idx = cs.local_steps.len() as u16;
+                    cs.local_steps.push(ChainStep { m: m2, call_tok: c.call.path_tok, call_ctx });
+                    cs.prov_step.resize(cs.prov_step.len() + n_cls, step_idx);
+                    steps_done += 1;
+                    let n = scr.plan.n_tok as usize;
+                    if n == 0 {
+                        continue;
+                    }
+                    let nlo = cs.toks.len();
+                    let (args_src, dst) = Cols::spare_with_src(&mut cs.toks, n);
+                    // SAFETY: `dst` owns `nlo..nlo + n`; `args_src` reads `0..nlo`; `def_src` reads immutable `self.toks`.
+                    unsafe {
+                        write_plan_raw_in(&scr.plan.ops, def_src, args_src, &dst, 0);
+                        cs.toks.set_len(nlo + n);
+                    }
+                    let nhi = nlo + n;
+                    if depth < MAX_BODY_CHAIN_DEPTH
+                        && steps_done < MAX_BODY_CHAIN_STEPS
+                        && let Some(sub_multi) = scan_chain_pieces_into(
+                            &cs.toks,
+                            nlo,
+                            nhi,
+                            cur_multi,
+                            allow_outer_brace,
+                            &mut cs.sub_pieces,
+                        )
+                    {
+                        if let (Some(st), Some(last)) = (pc.semi_tok, cs.sub_pieces.last_mut()) {
+                            match last {
+                                StmtPiece::Call(sc) if sc.semi_tok.is_none() => sc.semi_tok = Some(st),
+                                StmtPiece::Raw(_, _, rs) if rs.is_none() => *rs = Some(st),
+                                _ => {}
+                            }
+                        }
+                        for sp in cs.sub_pieces.drain(..).rev() {
+                            cs.stack.push((sp, None, depth + 1, sub_multi));
+                        }
+                        continue;
+                    }
+                    append_toks_range(&mut arena.toks, &cs.toks, nlo, nhi);
+                    out_toks += n;
+                    if let Some(st) = pc.semi_tok
+                        && !ends_with_semi(&cs.toks, nlo, nhi)
+                        && !starts_with_item_or_let(&cs.toks, nlo)
+                    {
+                        append_toks_range(&mut arena.toks, &cs.toks, st as usize, st as usize + 1);
+                        out_toks += 1;
+                    }
+                    continue;
                 }
             }
-        };
-        let mut plans: Vec<Option<CallPlan>> = (0..calls.len()).map(|_| None).collect();
-        for (p, i) in self.plan_jobs_and(&jobs, false, built.len(), &work).into_iter().zip(which) {
-            plans[i] = Some(CallPlan::Rules(p));
+            // Fallback: emit this unexpanded call (including any trailing `;`) verbatim for the next round.
+            append_toks_range(&mut arena.toks, &cs.toks, pc.call_lo, pc.call_end);
+            out_toks += pc.call_end - pc.call_lo;
         }
-        for (p, &i) in built_plans.into_iter().zip(&built) {
-            plans[i] = p;
-        }
-        (plans, bases)
+        arena.steps.extend_from_slice(&cs.local_steps);
+        Some(ChainSlice {
+            wid,
+            tok_lo,
+            tok_hi: arena.toks.len() as u32,
+            step_lo,
+            step_hi: arena.steps.len() as u32,
+            arm: arm0,
+        })
     }
 
     /// The builtin calls `calls` (`(node, macro, call)`) of an item round, expanded in order as `expand_call` would
@@ -557,7 +1294,7 @@ impl Expander {
             } else if !builtins::is_item(id) {
                 let mut p = BuiltinPlan::new(bases[i]);
                 let r = builtins::plan_builtin(self, m, id, &call, &mut p);
-                Some(CallPlan::Builtin(p, r))
+                Some(CallPlan::Builtin(Box::new(p), r))
             } else {
                 None
             }
@@ -601,15 +1338,16 @@ impl Expander {
             None
         };
         let mut placed: Vec<(usize, Placed)> = Vec::with_capacity(calls.len());
+        let mut builtin_res: Vec<(u32, u32)> = Vec::new();
         let mut end = self.toks.len();
         for (i, (&(node, m, call), plan)) in calls.iter().zip(plans).enumerate() {
             let start = end;
             let r = match plan {
                 Some(CallPlan::Builtin(p, r)) if !eager(&r) => {
-                    self.commit_builtin_plan(p, r, start, &mut end, &mut placed)
+                    self.commit_builtin_plan(p, r, start, &mut end, &mut placed, &mut builtin_res)
                 }
                 Some(CallPlan::Include(Ok((path, bytes)))) => {
-                    self.flush(&mut placed, end);
+                    self.flush(&mut placed, end, &mut builtin_res);
                     let slot_idx = inc_slots[i].expect("include slot");
                     let r = match inc_lex.as_mut() {
                         Some(Ok((out, sym_map))) => {
@@ -642,8 +1380,17 @@ impl Expander {
                                     let id = a as usize;
                                     let mut g = sym_map[id];
                                     if g == NONE {
-                                        let text = &inc_bytes[sym_lo[id] as usize..sym_hi[id] as usize];
-                                        g = self.syms.intern(&mut self.src, text);
+                                        let (slo_b, shi_b) = (sym_lo[id], sym_hi[id]);
+                                        if slo_b >= inc_fs[slot_idx] && shi_b <= inc_fs[slot_idx + 1] {
+                                            g = self.syms.intern_at(
+                                                &self.src,
+                                                slo_b.wrapping_add(shift),
+                                                shi_b.wrapping_add(shift),
+                                            );
+                                        } else {
+                                            let text = &inc_bytes[slo_b as usize..shi_b as usize];
+                                            g = self.syms.intern(&mut self.src, text);
+                                        }
                                         sym_map[id] = g;
                                     }
                                     g
@@ -668,7 +1415,7 @@ impl Expander {
                     r
                 }
                 Some(CallPlan::Include(Err(msg))) if !msg.starts_with(builtins::EAGER) => Err(msg),
-                _ => self.expand_in_place(m, &call, None, true, &mut placed, &mut end),
+                _ => self.expand_in_place(m, &call, None, true, &mut placed, &mut end, &mut builtin_res),
             };
             match r {
                 Ok(arm) => {
@@ -682,7 +1429,7 @@ impl Expander {
                 }
             }
         }
-        self.flush(&mut placed, end);
+        self.flush(&mut placed, end, &mut builtin_res);
         if let Some(Ok((out, _))) = inc_lex
             && out.token_count() >= 16_384
         {
@@ -698,6 +1445,7 @@ impl Expander {
         *failed += 1;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn expand_in_place(
         &mut self,
         m: u32,
@@ -706,8 +1454,25 @@ impl Expander {
         in_items: bool,
         placed: &mut Vec<(usize, Placed)>,
         end: &mut usize,
+        builtin_res: &mut Vec<(u32, u32)>,
     ) -> Result<u32, String> {
-        self.flush(placed, *end);
+        self.expand_in_place_with(m, call, base, in_items, placed, end, &[], &[], builtin_res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_in_place_with(
+        &mut self,
+        m: u32,
+        call: &Call,
+        base: Option<u32>,
+        in_items: bool,
+        placed: &mut Vec<(usize, Placed)>,
+        end: &mut usize,
+        worker_arenas: &[WorkerArena],
+        real_ctxs: &[u32],
+        builtin_res: &mut Vec<(u32, u32)>,
+    ) -> Result<u32, String> {
+        self.flush_with(placed, *end, worker_arenas, real_ctxs, builtin_res);
         let r = self.expand_call(m, call, base, in_items);
         *end = self.toks.len();
         r
@@ -716,11 +1481,12 @@ impl Expander {
     /// Applies a pre-planned builtin's side effects and queues its tokens at `start` (or drops them on error).
     fn commit_builtin_plan(
         &mut self,
-        mut p: BuiltinPlan,
+        mut p: Box<BuiltinPlan>,
         r: Result<(), String>,
         start: usize,
         end: &mut usize,
         placed: &mut Vec<(usize, Placed)>,
+        builtin_res: &mut Vec<(u32, u32)>,
     ) -> Result<u32, String> {
         let old_base = p.base;
         let new_base = if p.begin.is_some() {
@@ -730,18 +1496,30 @@ impl Expander {
         } else {
             old_base
         };
-        let res = self.apply_effects(&mut p);
+        let (rlo, rhi) = self.apply_effects_into(&mut p, builtin_res);
         r.map(|()| {
             *end += p.n_tok as usize;
-            placed.push((start, Placed::Builtin(p, res, old_base, new_base)));
+            placed.push((start, Placed::Builtin(p, rlo, rhi, old_base, new_base)));
             0
         })
     }
 
     /// Writes the outputs `placed` (each at its first token; together the buffer's tokens up to `end`) in parallel,
     /// and empties it.
-    pub(super) fn flush(&mut self, placed: &mut Vec<(usize, Placed)>, end: usize) {
+    fn flush(&mut self, placed: &mut Vec<(usize, Placed)>, end: usize, builtin_res: &mut Vec<(u32, u32)>) {
+        self.flush_with(placed, end, &[], &[], builtin_res);
+    }
+
+    fn flush_with(
+        &mut self,
+        placed: &mut Vec<(usize, Placed)>,
+        end: usize,
+        worker_arenas: &[WorkerArena],
+        real_ctxs: &[u32],
+        builtin_res: &mut Vec<(u32, u32)>,
+    ) {
         if placed.is_empty() {
+            builtin_res.clear();
             return;
         }
         let base = self.toks.len();
@@ -749,6 +1527,7 @@ impl Expander {
         let pool = self.pool;
         let (src, cols) = Cols::spare_with_src(&mut self.toks, end - base);
         let list = &*placed;
+        let res_slice = &builtin_res[..];
         // Waking the pool costs tens of microseconds: small rounds are written here.
         const FLUSH_BLOCK: usize = 16;
         let n_blocks = list.len().div_ceil(FLUSH_BLOCK);
@@ -772,11 +1551,48 @@ impl Expander {
                 // the sizes, ending at `end`); `src` reads only `0..base` from the same raw-pointer provenance.
                 unsafe {
                     match w {
-                        Placed::Rules(plan, old_base, new_base) => {
-                            write_plan_raw_rebased(&plan.ops, src, &cols, at - base, *old_base, *new_base);
+                        Placed::RulesSlice(wid, lo, hi, old_base, new_base) => {
+                            let ops = &worker_arenas[*wid as usize].ops[*lo as usize..*hi as usize];
+                            write_plan_raw_rebased(ops, src, &cols, at - base, *old_base, *new_base);
                         }
-                        Placed::Builtin(p, res, old_base, new_base) => {
-                            p.write_raw_rebased(res, src, &cols, at - base, *old_base, *new_base);
+                        Placed::Chained(wid, tlo, thi, rlo) => {
+                            let st = &worker_arenas[*wid as usize].toks;
+                            let (s, c, d) = (*tlo as usize, (*thi - *tlo) as usize, at - base);
+                            if c > 0 {
+                                std::ptr::copy_nonoverlapping(st.kind.as_ptr().add(s), cols.kind.as_ptr().add(d), c);
+                                std::ptr::copy_nonoverlapping(st.flags.as_ptr().add(s), cols.flags.as_ptr().add(d), c);
+                                std::ptr::copy_nonoverlapping(st.lo.as_ptr().add(s), cols.lo.as_ptr().add(d), c);
+                                std::ptr::copy_nonoverlapping(st.hi.as_ptr().add(s), cols.hi.as_ptr().add(d), c);
+                                std::ptr::copy_nonoverlapping(st.aux.as_ptr().add(s), cols.aux.as_ptr().add(d), c);
+                                let rbase = *rlo as usize;
+                                let dst_ctx = cols.ctx.as_ptr().add(d);
+                                for (j, &cv) in st.ctx[s..s + c].iter().enumerate() {
+                                    *dst_ctx.add(j) = if cv & BODY_PROV != 0 {
+                                        real_ctxs[rbase + (cv & !BODY_PROV) as usize]
+                                    } else {
+                                        cv
+                                    };
+                                }
+                            }
+                        }
+                        Placed::Single(kd, lo, hi, aux, ctx) => {
+                            let d = at - base;
+                            cols.kind.set(d, *kd);
+                            cols.flags.set(d, 0);
+                            cols.lo.set(d, *lo);
+                            cols.hi.set(d, *hi);
+                            cols.aux.set(d, *aux);
+                            cols.ctx.set(d, *ctx);
+                        }
+                        Placed::Builtin(p, rlo, rhi, old_base, new_base) => {
+                            p.write_raw_rebased(
+                                &res_slice[*rlo as usize..*rhi as usize],
+                                src,
+                                &cols,
+                                at - base,
+                                *old_base,
+                                *new_base,
+                            );
                         }
                     }
                 }
@@ -784,7 +1600,8 @@ impl Expander {
         });
         // SAFETY: every token of `base..end` was written by exactly one output.
         unsafe { self.toks.set_len(end) };
-        if placed.len() >= 2048 {
+        builtin_res.clear();
+        if placed.len() >= 2048 && placed.iter().any(|(_, w)| matches!(w, Placed::Builtin(..))) {
             let old = std::mem::take(placed);
             self.push_bg_drop(std::thread::spawn(move || drop(old)));
         } else {
@@ -806,4 +1623,390 @@ impl Expander {
         let (delim, seg) = (delim?, seg?);
         Some(Call { node, args: (a.tok_lo[delim] as usize + 1, a.tok_hi[delim] as usize - 1), path_tok: a.tok_lo[seg] })
     }
+}
+
+/// Reusable per-worker scratch buffers for [`Expander::try_chain_body_call`] (zero per-call heap allocations).
+#[derive(Default)]
+struct ChainScratch {
+    toks: Toks,
+    first_pieces: Vec<StmtPiece>,
+    first_resolved: Vec<Option<u32>>,
+    sub_pieces: Vec<StmtPiece>,
+    local_steps: Vec<ChainStep>,
+    prov_step: Vec<u16>,
+    stack: Vec<(StmtPiece, Option<u32>, u16, bool)>,
+}
+
+/// One piece of a statement-list expansion: either a verbatim non-macro statement slice (with optional inherited
+/// trailing `;`) or an unattributed statement-position macro invocation to chain inline.
+enum StmtPiece {
+    Raw(usize, usize, Option<u32>),
+    Call(PureCall),
+}
+
+/// One unattributed macro call parsed out of a token slice (`scan_stmt_pieces_into`).
+struct PureCall {
+    segs: CallSegs,
+    global: bool,
+    args: (usize, usize),
+    path_tok: u32,
+    call_lo: usize,
+    call_end: usize,
+    semi_tok: Option<u32>,
+}
+
+/// Zero-copy O(ops) pre-filter for `ENTRY_STMTS` expansions: returns `true` iff any template/emitted token in `ops`
+/// contains `PUNCT '!'`, catching both pure-macro outputs and mixed `stmt; tail_macro!(...);` TT-munchers like
+/// `quote_each_token!` while skipping ~90% of plain statement outputs without materializing tokens.
+#[inline]
+fn plan_contains_bang(ops: &[PlanOp], toks: &Toks) -> bool {
+    for &o in ops {
+        match o[0] & 0xFF {
+            P_COPY_DEF => {
+                let s = o[1] as usize;
+                let e = s + o[2] as usize;
+                let kinds = &toks.kind[s..e];
+                let auxs = &toks.aux[s..e];
+                for j in 0..kinds.len() {
+                    if kinds[j] == kind::PUNCT && auxs[j] == b'!' as u32 {
+                        return true;
+                    }
+                }
+            }
+            P_EMIT => {
+                if ((o[0] >> 8) & 0xFF) as u8 == kind::PUNCT && o[3] == b'!' as u32 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Zero-copy O(1)+O(ops) pre-filter for brace-wrapped `ENTRY_EXPR` expansions (`{ let mut _s = ...; munch!(...); _s }`):
+/// checks the first token is `{` (`OPEN_BRACE`) and that the template/emitted ops contain `'!'`.
+#[inline]
+fn plan_starts_with_brace_and_bang(ops: &[PlanOp], toks: &Toks) -> bool {
+    for &o in ops {
+        match o[0] & 0xFF {
+            P_COPY_DEF | P_COPY_ARG => {
+                if o[2] == 0 {
+                    continue;
+                }
+                return toks.kind[o[1] as usize] == kind::OPEN_BRACE && plan_contains_bang(ops, toks);
+            }
+            P_EMIT => {
+                return ((o[0] >> 8) & 0xFF) as u8 == kind::OPEN_BRACE && plan_contains_bang(ops, toks);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Zero-copy O(1) pre-filter directly over `PlanOp`s: returns `true` iff the planned output begins with
+/// `[::]? ident (:: ident)* ! <open-delim>`, skipping `write_plan_raw_rebased` materialization on ~95% of body calls.
+#[inline]
+fn plan_starts_with_macro_call(ops: &[PlanOp], toks: &Toks) -> bool {
+    let (mut oi, mut sub) = (0usize, 0usize);
+    let mut next_tok = || -> Option<(u8, u32)> {
+        while oi < ops.len() {
+            let o = ops[oi];
+            match o[0] & 0xFF {
+                P_COPY_DEF | P_COPY_ARG => {
+                    let len = o[2] as usize;
+                    if sub < len {
+                        let s = o[1] as usize + sub;
+                        sub += 1;
+                        return Some((toks.kind[s], toks.aux[s]));
+                    }
+                    oi += 1;
+                    sub = 0;
+                }
+                P_EMIT => {
+                    oi += 1;
+                    sub = 0;
+                    return Some((((o[0] >> 8) & 0xFF) as u8, o[3]));
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+    let Some(mut cur) = next_tok() else { return false };
+    if cur.0 == kind::PUNCT && cur.1 == b':' as u32 {
+        let Some(c2) = next_tok() else { return false };
+        if c2.0 != kind::PUNCT || c2.1 != b':' as u32 {
+            return false;
+        }
+        let Some(next) = next_tok() else { return false };
+        cur = next;
+    }
+    if cur.0 != kind::IDENT {
+        return false;
+    }
+    for _ in 0..8 {
+        let Some((k1, a1)) = next_tok() else { return false };
+        if k1 == kind::PUNCT && a1 == b'!' as u32 {
+            return next_tok().is_some_and(|(k2, _)| kind::is_open(k2));
+        }
+        if k1 == kind::PUNCT && a1 == b':' as u32 {
+            let Some((k2, a2)) = next_tok() else { return false };
+            if k2 != kind::PUNCT || a2 != b':' as u32 {
+                return false;
+            }
+            let Some((k3, _)) = next_tok() else { return false };
+            if k3 != kind::IDENT {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+#[inline]
+fn append_toks_range(dst: &mut Toks, src: &Toks, lo: usize, hi: usize) {
+    if lo >= hi {
+        return;
+    }
+    dst.kind.extend_from_slice(&src.kind[lo..hi]);
+    dst.flags.extend_from_slice(&src.flags[lo..hi]);
+    dst.lo.extend_from_slice(&src.lo[lo..hi]);
+    dst.hi.extend_from_slice(&src.hi[lo..hi]);
+    dst.aux.extend_from_slice(&src.aux[lo..hi]);
+    dst.ctx.extend_from_slice(&src.ctx[lo..hi]);
+}
+
+#[inline]
+fn ends_with_semi(t: &Toks, lo: usize, hi: usize) -> bool {
+    hi > lo && t.kind[hi - 1] == kind::PUNCT && t.aux[hi - 1] == b';' as u32
+}
+
+#[inline]
+fn starts_with_item_or_let(t: &Toks, lo: usize) -> bool {
+    t.kind[lo] == kind::IDENT
+        && matches!(
+            t.aux[lo],
+            KW_FN
+                | KW_STRUCT
+                | KW_ENUM
+                | KW_TRAIT
+                | KW_IMPL
+                | KW_MOD
+                | KW_TYPE
+                | KW_USE
+                | KW_EXTERN
+                | KW_PUB
+                | KW_CONST
+                | KW_STATIC
+                | KW_LET
+        )
+}
+
+/// Whether token `k` can continue an expression starting with a brace-delimited macro call (`foo! { .. }.bar()`,
+/// `foo! { .. } + 1`, `foo! { .. } as T`, `foo! { .. }?`), meaning the brace macro is NOT a standalone statement.
+#[inline]
+fn continues_expr_after_brace(t: &Toks, idx: usize) -> bool {
+    let k = t.kind[idx];
+    let a = t.aux[idx];
+    if k == kind::IDENT {
+        return a == KW_AS;
+    }
+    if k == kind::OPEN_PAREN || k == kind::OPEN_BRACKET {
+        return true;
+    }
+    if k == kind::PUNCT {
+        return matches!(
+            a as u8,
+            b'.' | b'?' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'<' | b'>' | b'=' | b'!'
+        );
+    }
+    false
+}
+
+/// Scans `t[lo..hi]` for chainable macro pieces, optionally unwrapping a single outer `{ ... }` block (or `{ ... };`
+/// in statement-list position) when `allow_outer_brace` is true (`ENTRY_EXPR` / `ENTRY_STMTS`, e.g. `quote!`, `vec!`,
+/// `bug!`). Returns `Some(child_allow_multi)` on success, or `None` if no chainable macro call was found.
+fn scan_chain_pieces_into(
+    t: &Toks,
+    lo: usize,
+    hi: usize,
+    allow_multi: bool,
+    allow_outer_brace: bool,
+    out: &mut Vec<StmtPiece>,
+) -> Option<bool> {
+    if allow_outer_brace && hi >= lo + 3 && t.kind[lo] == kind::OPEN_BRACE {
+        let v = t.view();
+        let close = group_end(&v, lo, hi);
+        let whole_block = close + 1 == hi
+            || (allow_multi
+                && close + 2 == hi
+                && t.kind[hi - 1] == kind::PUNCT
+                && t.aux[hi - 1] == b';' as u32);
+        if whole_block && scan_stmt_pieces_into(t, lo + 1, close, true, out) {
+            out.insert(0, StmtPiece::Raw(lo, lo + 1, None));
+            out.push(StmtPiece::Raw(close, hi, None));
+            return Some(true);
+        }
+    }
+    if scan_stmt_pieces_into(t, lo, hi, allow_multi, out) {
+        Some(allow_multi)
+    } else {
+        None
+    }
+}
+
+/// Splits `t[lo..hi]` into statement pieces (`StmtPiece::Raw` / `StmtPiece::Call`), returning `true` iff at least one
+/// unattributed macro call was found and (when `!allow_multi`) the entire range is a single unattributed macro call.
+///
+/// In `ENTRY_STMTS` (`allow_multi == true`), supports mixed lists of plain `;`-terminated statements followed by
+/// statement-position macro calls (e.g. `::quote::__private::push_ident(&mut _s, "x"); quote_each_token!(...);`),
+/// aborting (`false`) if any statement begins with `#` (attributes/`#[cfg]`) or a macro-scoping item (`macro_rules!`,
+/// `macro`, `use`, `mod`, `pub`, `extern`) so normal rounds handle scoping and `#[cfg]` with 100% soundness.
+fn scan_stmt_pieces_into(t: &Toks, lo: usize, hi: usize, allow_multi: bool, out: &mut Vec<StmtPiece>) -> bool {
+    out.clear();
+    let v = t.view();
+    let punct = |j: usize, c: u8| t.kind[j] == kind::PUNCT && t.aux[j] == c as u32;
+    let mut i = lo;
+    let mut any_call = false;
+    while i < hi {
+        if allow_multi && punct(i, b';') {
+            out.push(StmtPiece::Raw(i, i + 1, None));
+            i += 1;
+            continue;
+        }
+        // Try parsing an unattributed macro call `[::]? ident (:: ident)* ! <delim-group> [;]?` starting at `i`.
+        let mut matched_call: Option<(PureCall, usize)> = None;
+        {
+            let call_lo = i;
+            let mut p = i;
+            let mut global = false;
+            if punct(p, b':') && p + 1 < hi && punct(p + 1, b':') {
+                global = true;
+                p += 2;
+            }
+            let path_start = p;
+            let mut j = p;
+            let mut n_segs = 0usize;
+            while j < hi && t.kind[j] == kind::IDENT {
+                n_segs += 1;
+                j += 1;
+                if j + 1 < hi && punct(j, b':') && punct(j + 1, b':') {
+                    j += 2;
+                    continue;
+                }
+                break;
+            }
+            if n_segs > 0 && j + 1 < hi && punct(j, b'!') && kind::is_open(t.kind[j + 1]) {
+                let open_kind = t.kind[j + 1];
+                let close = group_end(&v, j + 1, hi);
+                if close < hi {
+                    let mut end = close + 1;
+                    let mut semi_tok = None;
+                    let valid_end = if end == hi {
+                        true
+                    } else if punct(end, b';') {
+                        if allow_multi {
+                            semi_tok = Some(end as u32);
+                            end += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        allow_multi && open_kind == kind::OPEN_BRACE && !continues_expr_after_brace(t, end)
+                    };
+                    if valid_end {
+                        let segs = if n_segs <= 4 {
+                            let mut arr = [(0u32, 0u32); 4];
+                            let mut q = path_start;
+                            for slot in arr.iter_mut().take(n_segs) {
+                                *slot = (t.aux[q], q as u32);
+                                q += 3;
+                            }
+                            CallSegs::Inline(arr, n_segs as u8)
+                        } else {
+                            let mut sv = Vec::with_capacity(n_segs);
+                            let mut q = path_start;
+                            for _ in 0..n_segs {
+                                sv.push((t.aux[q], q as u32));
+                                q += 3;
+                            }
+                            CallSegs::Heap(sv)
+                        };
+                        matched_call = Some((
+                            PureCall {
+                                segs,
+                                global,
+                                args: (j + 2, close),
+                                path_tok: path_start as u32,
+                                call_lo,
+                                call_end: end,
+                                semi_tok,
+                            },
+                            end,
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((pc, end)) = matched_call {
+            out.push(StmtPiece::Call(pc));
+            any_call = true;
+            i = end;
+            if !allow_multi {
+                return i == hi;
+            }
+            continue;
+        }
+        if !allow_multi {
+            return false;
+        }
+        // Mixed statement list (`ENTRY_STMTS`): abort on attributes (`#`) or macro-scoping items (`macro_rules!`,
+        // `macro`, `use`, `mod`, `pub`, `extern`) so normal rounds apply `#[cfg]` and register local macros first.
+        if punct(i, b'#')
+            || (t.kind[i] == kind::IDENT
+                && matches!(t.aux[i], MACRO_RULES | KW_MACRO | KW_USE | KW_MOD | KW_PUB | KW_EXTERN))
+        {
+            return false;
+        }
+        // Consume one plain statement up to the next depth-0 `;` (or `hi` if it is a trailing expression).
+        // Abort if any depth-0 token inside this span is `#` or a macro-scoping keyword (`macro_rules`, `macro`,
+        // `use`, `mod`, `pub`, `extern`) so a brace-terminated item (`fn helper() {}`) can never hide a following
+        // local `macro_rules!` or `use` before a macro call.
+        let raw_lo = i;
+        let mut p = i;
+        while p < hi {
+            let pk = t.kind[p];
+            if kind::is_open(pk) {
+                let close = group_end(&v, p, hi);
+                if close >= hi {
+                    return false;
+                }
+                p = close + 1;
+                continue;
+            }
+            if pk == kind::PUNCT {
+                let pa = t.aux[p];
+                if pa == b';' as u32 {
+                    p += 1;
+                    break;
+                }
+                if pa == b'#' as u32 {
+                    return false;
+                }
+            } else if pk == kind::IDENT
+                && matches!(t.aux[p], MACRO_RULES | KW_MACRO | KW_USE | KW_MOD | KW_PUB | KW_EXTERN)
+            {
+                return false;
+            }
+            p += 1;
+        }
+        out.push(StmtPiece::Raw(raw_lo, p, None));
+        i = p;
+    }
+    any_call
 }

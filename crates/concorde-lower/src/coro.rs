@@ -2,7 +2,7 @@
 //! State 0 = unresumed, 1 = returned, 2 = poisoned, `3 + k` = suspended at point `k`; mode 0 resumes, mode 1 drops.
 
 use crate::R;
-use crate::abi::Abi;
+use crate::abi::{ArgAbi, ParamIr, RetAbi};
 use crate::coro_live::{EV_PART, EV_USE, int_ir};
 use crate::cx::Cx;
 use crate::expr::V;
@@ -56,8 +56,8 @@ impl Cx<'_> {
             }
             if self.coro.active.contains(&x) {
                 // Recursive async fn referencing itself by value (e.g. `Box::pin(self_fn()).await`): install a
-                // temporary placeholder shape (> 16B -> `Abi::Ind`), keep it out of the shared `LayoutTable`, and
-                // fixed-point verify once the outer measurement finishes.
+                // temporary placeholder shape (> 32B -> `RetAbi::Ind`/`ArgAbi::Ind`), keep it out of the shared
+                // `LayoutTable`, and fixed-point verify once the outer measurement finishes.
                 if self.coro.placeholders.is_empty() {
                     self.coro.saved_table = self.lc.table.take();
                 }
@@ -65,7 +65,7 @@ impl Cx<'_> {
                     self.coro.placeholders.push(x);
                 }
                 let placeholder = Rc::new(CoroShape {
-                    locals: vec![concorde_layout::calc_coro::SavedLocal { size: 24, align: 8, niche: None }],
+                    locals: vec![concorde_layout::calc_coro::SavedLocal { size: 40, align: 8, niche: None }],
                     variant_fields: vec![vec![0]],
                     conflicts: vec![1],
                 });
@@ -346,32 +346,43 @@ impl Fx<'_, '_, '_> {
         let state_ty = self.cx.coro_state_ty(c)?;
         self.ret_ty = state_ty;
         self.b.placed = Some(vec![]);
-        let (rabi, aabi) = (self.abi_of_ty(state_ty)?, self.abi_of_ty(c.resume)?);
-        let mut irtys = vec![];
-        if rabi == Abi::Ind { irtys.push(TY_PTR); }
-        irtys.push(TY_PTR);
-        match aabi {
-            Abi::Zst => {}
-            Abi::W8 => irtys.push(TY_I64),
-            Abi::W16 => irtys.push(TY_I128),
-            Abi::Ind => irtys.push(TY_PTR),
-        }
-        irtys.push(TY_I64);
+        let rabi = self.ret_abi_of_ty(state_ty)?;
         let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
-        let slots = crate::abi::emit_params_for(&mut self.b, is_x86, &irtys);
+        let fast_arg = self.cx.fast_reg_arg();
+        let mut irtys = Vec::with_capacity(4);
+        let mut next_gpr = 0u32;
+        if rabi == RetAbi::Ind {
+            irtys.push(ParamIr::Ty(TY_PTR));
+            next_gpr += 1;
+        }
+        irtys.push(ParamIr::Ty(TY_PTR));
+        next_gpr += 1;
+        let resume_sz = self.tl(c.resume)?.size;
+        let aabi = ArgAbi::next_for_size(resume_sz, fast_arg, is_x86, &mut next_gpr);
+        match aabi {
+            ArgAbi::Zst => {}
+            ArgAbi::W8 => irtys.push(ParamIr::Ty(TY_I64)),
+            ArgAbi::W16 => irtys.push(ParamIr::Ty(TY_I128)),
+            ArgAbi::W24 => irtys.push(ParamIr::Words(3)),
+            ArgAbi::W32 => irtys.push(ParamIr::Words(4)),
+            ArgAbi::Ind => irtys.push(ParamIr::Ty(TY_PTR)),
+        }
+        irtys.push(ParamIr::Ty(TY_I64));
+        let (slots, top) = crate::abi::emit_params_planned(&mut self.b, is_x86, &irtys);
+        self.fr_top = self.fr_top.max(top);
         let mut si = 0;
-        if rabi == Abi::Ind {
+        if rabi == RetAbi::Ind {
             self.sret = Some(slots[0]);
             si = 1;
         }
         let env = slots[si];
         si += 1;
         let arg = match aabi {
-            Abi::Zst => Pl::ptr(env),
-            Abi::Ind => Pl::ptr(slots[si]),
+            ArgAbi::Zst => Pl::ptr(env),
+            ArgAbi::Ind => Pl::ptr(slots[si]),
             _ => Pl { b: Base::Fr(slots[si]), off: 0, meta: None },
         };
-        if aabi != Abi::Zst {
+        if aabi != ArgAbi::Zst {
             si += 1;
         }
         let mode = slots[si];
@@ -526,12 +537,12 @@ impl Fx<'_, '_, '_> {
     fn coro_enum_val(&mut self, ty: u32, vi: usize, payload: Option<(V, u32)>) -> R<V> {
         let tl = self.tl(ty)?;
         let p = self.obj(tl.size, tl.align);
-        self.set_variant(p, ty, vi)?;
         if let Some((v, t)) = payload {
-            let fp = self.field_pl(p, ty, vi, 0)?;
+            let fp = self.field_pl_raw(p, ty, vi, 0)?;
             let ftl = self.tl(t)?;
             self.store_v(fp, v, &ftl);
         }
+        self.set_variant(p, ty, vi)?;
         Ok(self.load_v(p, &tl))
     }
 

@@ -1109,4 +1109,485 @@ mod tests {
             assert_eq!(cfi, vec![0x0E, 16, 0x80 | 3, 2]);
         }
     }
+
+    #[test]
+    fn wave106_elf_arm64_cold_bb_tail_split_and_x64_c3_clustering() {
+        use crate::ir::{Caps, NativeCallSite, NativeFn, NativeReloc, NativeUnwind};
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let find_sec = |img: &[u8], name: &str| -> Option<(u64, u64, u64)> {
+            let e_shoff = u64::from_le_bytes(img[40..48].try_into().unwrap()) as usize;
+            let e_shentsize = u16::from_le_bytes(img[58..60].try_into().unwrap()) as usize;
+            let e_shnum = u16::from_le_bytes(img[60..62].try_into().unwrap()) as usize;
+            let e_shstrndx = u16::from_le_bytes(img[62..64].try_into().unwrap()) as usize;
+            let shstr_off =
+                u64::from_le_bytes(img[e_shoff + e_shstrndx * e_shentsize + 24..][..8].try_into().unwrap()) as usize;
+            for i in 0..e_shnum {
+                let s = e_shoff + i * e_shentsize;
+                let n_off = u32::from_le_bytes(img[s..s + 4].try_into().unwrap()) as usize;
+                let end = img[shstr_off + n_off..].iter().position(|&b| b == 0).unwrap();
+                if &img[shstr_off + n_off..shstr_off + n_off + end] == name.as_bytes() {
+                    let va = u64::from_le_bytes(img[s + 16..s + 24].try_into().unwrap());
+                    let off = u64::from_le_bytes(img[s + 24..s + 32].try_into().unwrap());
+                    let sz = u64::from_le_bytes(img[s + 32..s + 40].try_into().unwrap());
+                    return Some((va, off, sz));
+                }
+            }
+            None
+        };
+        let find_sym = |img: &[u8], sym_name: &str| -> Option<(u64, u64, u16)> {
+            let (_, sym_off, sym_sz) = find_sec(img, ".symtab")?;
+            let (_, str_off, _) = find_sec(img, ".strtab")?;
+            let n = (sym_sz / 24) as usize;
+            for i in 0..n {
+                let s = sym_off as usize + i * 24;
+                let n_off = u32::from_le_bytes(img[s..s + 4].try_into().unwrap()) as usize;
+                let end = img[str_off as usize + n_off..].iter().position(|&b| b == 0).unwrap();
+                if &img[str_off as usize + n_off..str_off as usize + n_off + end] == sym_name.as_bytes() {
+                    let shndx = u16::from_le_bytes(img[s + 6..s + 8].try_into().unwrap());
+                    let val = u64::from_le_bytes(img[s + 8..s + 16].try_into().unwrap());
+                    let sz = u64::from_le_bytes(img[s + 16..s + 24].try_into().unwrap());
+                    return Some((val, sz, shndx));
+                }
+            }
+            None
+        };
+
+        // 1. ARM64 Linux ELF basic-block `.text.cold` tail splitting (`COLD_SPLIT_MARKER`), patched cross-boundary
+        //    branch, `<name>.cold` in `.symtab`, strictly sorted `.eh_frame_hdr`, and split LSDA!
+        {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 2, blocks: 0 }).unwrap();
+            m.n_funcs = 2;
+            m.entry_func = 0;
+            m.personality = Some((crate::ir::FuncId(1), 0));
+            m.names = vec!["main".into(), "rust_eh_personality".into()];
+            // Hot prefix (4 words):
+            //   [0] b +5 (unconditional B26 jump past marker to cold tail word 5 -> cold_start!)
+            //   [1] nop (call_word for LSDA test)
+            //   [2] mov x0, #0
+            //   [3] ret
+            //   [4] COLD_SPLIT_MARKER
+            // Cold tail (3 words, starting at word 5):
+            //   [5] mov x0, #1
+            //   [6] b -3 (branches back to hot word 3 `ret`!)
+            //   [7] brk #0
+            let words = vec![
+                0x1400_0005,                        // [0] b +5 words (-> word 5, cold tail start)
+                0xD503_201F,                        // [1] nop (call_word for LSDA test)
+                0xD280_0000,                        // [2] mov x0, #0
+                0xD65F_03C0,                        // [3] ret
+                crate::native::COLD_SPLIT_MARKER,   // [4] split marker
+                0xD280_0020,                        // [5] mov x0, #1 (cold lpad)
+                0x17FF_FFFD,                        // [6] b -3 words (-> word 3 `ret` in hot `.text`!)
+                0xD420_0000,                        // [7] brk #0
+            ];
+            let main_fn = NativeFn {
+                words,
+                bytes: Vec::new(),
+                relocs: Vec::new(),
+                unwind: NativeUnwind {
+                    frame_bytes: 0,
+                    saved_gpr_mask: 0,
+                    saved_fpr_mask: 0,
+                    has_fp_lr: true,
+                    frameless: false,
+                },
+                // Hot call site [1] whose landing pad is in the split cold tail [5],
+                // plus a cold-tail call site [5] -> cold lpad [7]!
+                call_sites: vec![
+                    NativeCallSite { call_word: 1, lpad_word: 5, is_catch: false },
+                    NativeCallSite { call_word: 5, lpad_word: 7, is_catch: true },
+                ],
+            };
+            let pers_fn = NativeFn {
+                words: vec![0xD280_0000, 0xD65F_03C0],
+                bytes: Vec::new(),
+                relocs: Vec::new(),
+                unwind: NativeUnwind {
+                    frame_bytes: 0,
+                    saved_gpr_mask: 0,
+                    saved_fpr_mask: 0,
+                    has_fp_lr: false,
+                    frameless: true,
+                },
+                call_sites: Vec::new(),
+            };
+            m.native_fns = vec![Some(main_fn), Some(pers_fn)];
+
+            let (img, _) = compile_bytes(&mut m, ElfConfig::AARCH64_LINUX_GNU).expect("ARM64 ELF cold tail split");
+            let (text_va, text_off, _) = find_sec(&img, ".text").expect(".text");
+            let (cold_va, cold_off, cold_sz) = find_sec(&img, ".text.cold").expect(".text.cold must be emitted");
+            assert_eq!(cold_sz, 12, "cold tail must be exactly 3 words = 12 bytes in .text.cold");
+            let (main_va, main_sz, main_shndx) = find_sym(&img, "main").expect("main sym");
+            let (cold_sym_va, cold_sym_sz, cold_shndx) = find_sym(&img, "main.cold").expect("main.cold sym");
+            assert_eq!(main_sz, 16, "hot prefix of main must be 4 words = 16 bytes");
+            assert_eq!(cold_sym_va, cold_va);
+            assert_eq!(cold_sym_sz, 12);
+            assert_ne!(main_shndx, cold_shndx, "main and main.cold must live in distinct sections (.text vs .text.cold)");
+            assert!(find_sec(&img, ".gcc_except_table").is_some(), "LSDA must be emitted for split hot/cold tails");
+
+            // Verify patched cross-boundary `b` at `main[0]` jumps directly to `main.cold` (`cold_va`)!
+            let main_file_off = (text_off + (main_va - text_va)) as usize;
+            let b_hot = u32::from_le_bytes(img[main_file_off..main_file_off + 4].try_into().unwrap());
+            let b_hot_imm26 = ((b_hot & 0x03FF_FFFF) as i32) << 6 >> 6;
+            assert_eq!(
+                main_va.wrapping_add_signed((b_hot_imm26 as i64) * 4),
+                cold_va,
+                "patched hot->cold b must jump straight to main.cold"
+            );
+            // Verify patched cross-boundary `b` at `main.cold[1]` jumps back to `main[3]` (`main_va + 12`)!
+            let cold_b_off = cold_off as usize + 4;
+            let b_w = u32::from_le_bytes(img[cold_b_off..cold_b_off + 4].try_into().unwrap());
+            let b_imm26 = ((b_w & 0x03FF_FFFF) as i32) << 6 >> 6;
+            assert_eq!(
+                (cold_va + 4).wrapping_add_signed((b_imm26 as i64) * 4),
+                main_va + 12,
+                "patched cold->hot b must jump straight back to main's `ret`"
+            );
+
+            // Verify `.eh_frame_hdr` binary-search table has strictly ascending FDE initial PCs!
+            let (hdr_va, hdr_off, _) = find_sec(&img, ".eh_frame_hdr").expect(".eh_frame_hdr");
+            let ho = hdr_off as usize;
+            let fde_count = u32::from_le_bytes(img[ho + 8..ho + 12].try_into().unwrap()) as usize;
+            assert!(fde_count >= 3, "expected FDEs for main, pers, and main.cold; got {fde_count}");
+            let mut prev_pc = 0u64;
+            for idx in 0..fde_count {
+                let rel = i32::from_le_bytes(img[ho + 12 + idx * 8..ho + 16 + idx * 8].try_into().unwrap());
+                let pc = hdr_va.wrapping_add_signed(rel as i64);
+                assert!(pc > prev_pc, ".eh_frame_hdr entry {idx} not strictly ascending: {pc:#x} <= {prev_pc:#x}");
+                prev_pc = pc;
+            }
+        }
+
+        // 2. x86_64 Linux ELF post-ICF C³ call-chain clustering!
+        {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 6, blocks: 0 }).unwrap();
+            m.n_funcs = 6;
+            m.entry_func = 0;
+            m.names = vec![
+                "main".into(),
+                "isolated_a".into(),
+                "isolated_b".into(),
+                "hot_driver".into(),
+                "hot_leaf".into(),
+                "hot_leaf_icf_dup".into(),
+            ];
+            let mk_fn = |bytes: Vec<u8>, relocs: Vec<NativeReloc>| NativeFn {
+                words: Vec::new(),
+                bytes,
+                relocs,
+                unwind: NativeUnwind {
+                    frame_bytes: 0,
+                    saved_gpr_mask: 0,
+                    saved_fpr_mask: 0,
+                    has_fp_lr: false,
+                    frameless: true,
+                },
+                call_sites: Vec::new(),
+            };
+            // f0 (main): calls isolated_a, isolated_b, hot_driver
+            let f0 = mk_fn(
+                vec![0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xC3],
+                vec![
+                    NativeReloc::X64Rel32Func { off: 1, func: 1, is_tail: false },
+                    NativeReloc::X64Rel32Func { off: 6, func: 2, is_tail: false },
+                    NativeReloc::X64Rel32Func { off: 11, func: 3, is_tail: false },
+                ],
+            );
+            // f1 & f2: large isolated leaves (low heat density)
+            let mut iso_a = vec![0x90u8; 64];
+            iso_a[0] = 0xB8;
+            iso_a[1] = 1;
+            iso_a[63] = 0xC3;
+            let mut iso_b = vec![0x90u8; 64];
+            iso_b[0] = 0xB8;
+            iso_b[1] = 2;
+            iso_b[63] = 0xC3;
+            // f3 (hot_driver): calls hot_leaf (f4) x2 and hot_leaf_icf_dup (f5) x2 -> 4 combined sites after ICF!
+            let f3 = mk_fn(
+                vec![
+                    0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xC3,
+                ],
+                vec![
+                    NativeReloc::X64Rel32Func { off: 1, func: 4, is_tail: false },
+                    NativeReloc::X64Rel32Func { off: 6, func: 4, is_tail: false },
+                    NativeReloc::X64Rel32Func { off: 11, func: 5, is_tail: false },
+                    NativeReloc::X64Rel32Func { off: 16, func: 5, is_tail: false },
+                ],
+            );
+            // f4 & f5: identical compact hot leaf (post-ICF folded into f4!)
+            let hot_leaf_bytes = vec![0xB8, 42, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3];
+            m.native_fns = vec![
+                Some(f0),
+                Some(mk_fn(iso_a, vec![])),
+                Some(mk_fn(iso_b, vec![])),
+                Some(f3),
+                Some(mk_fn(hot_leaf_bytes.clone(), vec![])),
+                Some(mk_fn(hot_leaf_bytes, vec![])),
+            ];
+
+            let ord = emit::cluster_x64_hot_order_c3(&m, None, false);
+            assert_eq!(ord[0], 0, "main must stay pinned at index 0: {ord:?}");
+            let pos_driver = ord.iter().position(|&f| f == 3).unwrap();
+            let pos_leaf = ord.iter().position(|&f| f == 4).unwrap();
+            let pos_iso_a = ord.iter().position(|&f| f == 1).unwrap();
+            assert_eq!(pos_driver + 1, pos_leaf, "C³ must chain hot_driver -> hot_leaf contiguously: {ord:?}");
+            assert!(
+                pos_leaf < pos_iso_a,
+                "C³ must pack hot chain ahead of isolated functions: {ord:?}"
+            );
+
+            // End-to-end compile_bytes must install C³ clustering automatically and restore `m.func_order`!
+            assert!(m.func_order.is_empty());
+            let (img, tm) = compile_bytes(&mut m, ElfConfig::X86_64_LINUX_GNU).expect("x86_64 C³ ELF");
+            assert!(m.func_order.is_empty(), "FuncOrderRestoreGuard must restore caller's m.func_order");
+            assert_eq!(tm.kept_funcs, 5, "f5 must ICF-fold into f4");
+            let (va_main, _, _) = find_sym(&img, "main").unwrap();
+            let (va_driver, _, _) = find_sym(&img, "hot_driver").unwrap();
+            let (va_leaf, _, _) = find_sym(&img, "hot_leaf").unwrap();
+            let (va_iso_a, _, _) = find_sym(&img, "isolated_a").unwrap();
+            assert!(
+                va_main < va_driver && va_driver < va_leaf && va_leaf < va_iso_a,
+                "ELF .text must follow C³ order main < hot_driver < hot_leaf < isolated_a: {va_main:#x} {va_driver:#x} {va_leaf:#x} {va_iso_a:#x}"
+            );
+
+            // 3. x86_64 Linux ELF Cold-Tail Segregation: even a high-fan-in `panic_bounds_check` + `FN_HINT_COLD`
+            //    + `ud2`-only trap function MUST stay strictly at the cold tail AFTER all hot functions!
+            let mut mc = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 7, blocks: 0 }).unwrap();
+            mc.n_funcs = 7;
+            mc.entry_func = 0;
+            mc.names = vec![
+                "main".into(),
+                "hot_a".into(),
+                "hot_b".into(),
+                "hot_c".into(),
+                "_RNvNtC4core9panicking18panic_bounds_check".into(),
+                "cold_hinted".into(),
+                "trap_only_abort".into(),
+            ];
+            mc.set_fn_hint(5, crate::ir::FN_HINT_COLD);
+            // Every hot fn calls panic_bounds_check (f4) so f4 has maximum fan-in (in_deg = 4)!
+            let mk_hot_calling_panic = |tag: u8| {
+                mk_fn(
+                    vec![0xB8, tag, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0xC3],
+                    vec![NativeReloc::X64Rel32Func { off: 6, func: 4, is_tail: false }],
+                )
+            };
+            mc.native_fns = vec![
+                Some(mk_hot_calling_panic(0)),
+                Some(mk_hot_calling_panic(1)),
+                Some(mk_hot_calling_panic(2)),
+                Some(mk_hot_calling_panic(3)),
+                Some(mk_fn(vec![0xB8, 9, 0, 0, 0, 0xC3], vec![])), // panic_bounds_check (huge fan-in!)
+                Some(mk_fn(vec![0xB8, 8, 0, 0, 0, 0xC3], vec![])), // cold_hinted (`FN_HINT_COLD`)
+                Some(mk_fn(vec![0x0F, 0x0B], vec![])),             // trap_only_abort (`ud2`, no `ret`)
+            ];
+            let ord_c = emit::cluster_x64_hot_order_c3(&mc, None, false);
+            assert_eq!(ord_c[0], 0, "main pinned first: {ord_c:?}");
+            let max_hot_pos = [0u32, 1, 2, 3]
+                .iter()
+                .map(|f| ord_c.iter().position(|x| x == f).unwrap())
+                .max()
+                .unwrap();
+            for cold_f in [4u32, 5, 6] {
+                let cp = ord_c.iter().position(|&x| x == cold_f).unwrap();
+                assert!(
+                    cp > max_hot_pos,
+                    "cold function {cold_f} must be segregated strictly after all hot functions (max_hot={max_hot_pos}): {ord_c:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave115_elf_sorted_relative_relas_and_dt_relacount() {
+        use crate::ir::{Caps, FuncId, NativeFn, NativeReloc, NativeUnwind, Reloc, RelocTarget};
+
+        let ctx = MetalContext::host_only();
+        let frameless = NativeUnwind {
+            frame_bytes: 0,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: true,
+        };
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 2, blocks: 0 }).unwrap();
+        m.n_funcs = 2;
+        m.entry_func = 0;
+        m.names = vec!["main".into(), "helper".into()];
+        m.imports = vec!["puts".into()];
+        m.data = vec![0u8; 40];
+        // Deliberately insert out-of-order data relocs (`at = 24, 0, 16, 8`)!
+        m.relocs = vec![
+            Reloc { at: 24, target: RelocTarget::Func(FuncId(1)), addend: 0 },
+            Reloc { at: 0, target: RelocTarget::Func(FuncId(0)), addend: 0 },
+            Reloc { at: 16, target: RelocTarget::Data(0), addend: 0 },
+            Reloc { at: 8, target: RelocTarget::Func(FuncId(1)), addend: 0 },
+        ];
+        m.native_fns = vec![
+            Some(NativeFn {
+                words: Vec::new(),
+                bytes: vec![0x48, 0x8B, 0x05, 0, 0, 0, 0, 0x31, 0xC0, 0xC3],
+                relocs: vec![NativeReloc::X64GotRel32Ext { off: 3, import: 0, is_tail: false }],
+                unwind: frameless,
+                call_sites: Vec::new(),
+            }),
+            Some(NativeFn {
+                words: Vec::new(),
+                bytes: vec![0xB8, 7, 0, 0, 0, 0xC3],
+                relocs: Vec::new(),
+                unwind: frameless,
+                call_sites: Vec::new(),
+            }),
+        ];
+        let (img, _) = compile_bytes(&mut m, ElfConfig::X86_64_LINUX_GNU).expect("ELF x64 relas");
+
+        // Locate `.rela.dyn` and `.dynamic` via section header table.
+        let e_shoff = u64::from_le_bytes(img[40..48].try_into().unwrap()) as usize;
+        let e_shentsize = u16::from_le_bytes(img[58..60].try_into().unwrap()) as usize;
+        let e_shnum = u16::from_le_bytes(img[60..62].try_into().unwrap()) as usize;
+        let e_shstrndx = u16::from_le_bytes(img[62..64].try_into().unwrap()) as usize;
+        let str_sh = e_shoff + e_shstrndx * e_shentsize;
+        let str_off = u64::from_le_bytes(img[str_sh + 24..str_sh + 32].try_into().unwrap()) as usize;
+        let str_sz = u64::from_le_bytes(img[str_sh + 32..str_sh + 40].try_into().unwrap()) as usize;
+        let shstr = &img[str_off..str_off + str_sz];
+        let find_sec = |want: &str| -> (usize, usize) {
+            for i in 0..e_shnum {
+                let sh = e_shoff + i * e_shentsize;
+                let name_off = u32::from_le_bytes(img[sh..sh + 4].try_into().unwrap()) as usize;
+                let end = shstr[name_off..].iter().position(|&b| b == 0).unwrap_or(0);
+                if &shstr[name_off..name_off + end] == want.as_bytes() {
+                    let off = u64::from_le_bytes(img[sh + 24..sh + 32].try_into().unwrap()) as usize;
+                    let sz = u64::from_le_bytes(img[sh + 32..sh + 40].try_into().unwrap()) as usize;
+                    return (off, sz);
+                }
+            }
+            panic!("missing section {want}");
+        };
+
+        let (dyn_off, dyn_sz) = find_sec(".dynamic");
+        let mut dt_relacount = 0usize;
+        for chunk in img[dyn_off..dyn_off + dyn_sz].chunks_exact(16) {
+            let tag = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            let val = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            if tag == DT_RELACOUNT {
+                dt_relacount = val as usize;
+            }
+        }
+        assert!(dt_relacount >= 4, "DT_RELACOUNT must cover all >=4 R_X86_64_RELATIVE entries: {dt_relacount}");
+
+        let (rela_off, rela_sz) = find_sec(".rela.dyn");
+        let entries: Vec<(u64, u64)> = img[rela_off..rela_off + rela_sz]
+            .chunks_exact(24)
+            .map(|c| {
+                let r_off = u64::from_le_bytes(c[0..8].try_into().unwrap());
+                let r_info = u64::from_le_bytes(c[8..16].try_into().unwrap());
+                (r_off, r_info & 0xFFFF_FFFF)
+            })
+            .collect();
+        assert!(entries.len() > dt_relacount, "must have R_X86_64_GLOB_DAT after relative prefix");
+        // Prefix `[..dt_relacount]` must be ALL `R_X86_64_RELATIVE` (8) in strictly non-decreasing `r_offset` order!
+        for w in entries[..dt_relacount].windows(2) {
+            assert_eq!(w[0].1, 8, "relative prefix must be R_X86_64_RELATIVE");
+            assert_eq!(w[1].1, 8, "relative prefix must be R_X86_64_RELATIVE");
+            assert!(w[0].0 <= w[1].0, "R_X86_64_RELATIVE entries must be sorted by ascending r_offset: {:?}", entries);
+        }
+        // Suffix `[dt_relacount..]` must contain `R_X86_64_GLOB_DAT` (6), ZERO relative entries!
+        assert!(
+            entries[dt_relacount..].iter().all(|&(_, rt)| rt != 8),
+            "no R_X86_64_RELATIVE may appear after DT_RELACOUNT: {:?}",
+            entries
+        );
+    }
+
+    #[test]
+    fn wave118_elf_x64_direct_fs_tpoff_and_i02_slab_tls_reloc_patching() {
+        use crate::ir::{Caps, NativeFn, NativeReloc, NativeUnwind, Tlv};
+        use concorde_gpu::MetalContext;
+
+        // Verify Linux x86_64 ELF Local-Exec patches BOTH:
+        // 1. 1-instruction frameless direct `%fs:[-tpoff]` load (`64 48 8B 04 25 <neg_tp>`) & RMW
+        //    (`64 48 83 04 25 <neg_tp> 01`) for standalone TLS accesses; AND
+        // 2. `I-02 × I-07` MT-TLS slab `BoundaryRoot` (`mov r15, %fs:[0]; lea r15, [r15 + (-tpoff)]`) calling
+        //    a frameless `PinnedCallee` (`mov rax, [r15 + 8]; ret`, 0 TLS relocs)!
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 2, blocks: 0 }).unwrap();
+        m.n_funcs = 2;
+        m.entry_func = 0;
+        m.names = vec!["main".into(), "slab_pinned_callee".into()];
+        m.tdata = vec![0u8; 72];
+        m.tlvs = vec![Tlv { off: 0, zero: false }, Tlv { off: 64, zero: false }];
+        // f0: direct `%fs:[-tpoff0]` load (off 5), direct `%fs:[-tpoff1]` += 1 (off 14),
+        //     `I-02` root `mov r15, %fs:[0]; lea r15, [r15 + (-tpoff0)]` (off 32), `call f1` (off 37), `ret`.
+        let f0_bytes: Vec<u8> = vec![
+            0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, // [0..9]   mov rax, qword ptr %fs:[tpoff0] (reloc at 5)
+            0x64, 0x48, 0x83, 0x04, 0x25, 0, 0, 0, 0, 0x01, // [9..19] add qword ptr %fs:[tpoff1], 1 (reloc at 14)
+            0x64, 0x4C, 0x8B, 0x3C, 0x25, 0, 0, 0, 0, // [19..28] mov r15, qword ptr %fs:[0]
+            0x4D, 0x8D, 0xBF, 0, 0, 0, 0, // [28..35] lea r15, [r15 + tpoff0] (reloc at 31)
+            0xE8, 0, 0, 0, 0, // [35..40] call f1 (reloc at 36)
+            0xC3, // [40] ret
+        ];
+        let f0 = NativeFn {
+            words: Vec::new(),
+            bytes: f0_bytes,
+            relocs: vec![
+                NativeReloc::X64TlsLocalExec { off: 5, tlv: 0 },
+                NativeReloc::X64TlsLocalExec { off: 14, tlv: 1 },
+                NativeReloc::X64TlsLocalExec { off: 31, tlv: 0 },
+                NativeReloc::X64Rel32Func { off: 36, func: 1, is_tail: false },
+            ],
+            unwind: NativeUnwind {
+                frame_bytes: 0,
+                saved_gpr_mask: 0,
+                saved_fpr_mask: 0,
+                has_fp_lr: false,
+                frameless: true,
+            },
+            call_sites: Vec::new(),
+        };
+        let f1 = NativeFn {
+            words: Vec::new(),
+            bytes: vec![0x49, 0x8B, 0x47, 0x08, 0xC3], // mov rax, [r15 + 8]; ret
+            relocs: Vec::new(),
+            unwind: NativeUnwind {
+                frame_bytes: 0,
+                saved_gpr_mask: 0,
+                saved_fpr_mask: 0,
+                has_fp_lr: false,
+                frameless: true,
+            },
+            call_sites: Vec::new(),
+        };
+        m.native_fns = vec![Some(f0), Some(f1)];
+
+        let (img, _) = compile_bytes(&mut m, ElfConfig::X86_64_LINUX_GNU).expect("ELF x86_64 direct %fs: TLS");
+        assert_eq!(&img[0..4], b"\x7fELF");
+        // Locate PT_TLS (`p_type == 7`) and verify non-zero memsz >= 72B.
+        let e_phoff = u64::from_le_bytes(img[32..40].try_into().unwrap()) as usize;
+        let e_phentsize = u16::from_le_bytes(img[54..56].try_into().unwrap()) as usize;
+        let e_phnum = u16::from_le_bytes(img[56..58].try_into().unwrap()) as usize;
+        let mut tls_memsz = 0u64;
+        for i in 0..e_phnum {
+            let ph = e_phoff + i * e_phentsize;
+            if u32::from_le_bytes(img[ph..ph + 4].try_into().unwrap()) == 7 {
+                tls_memsz = u64::from_le_bytes(img[ph + 40..ph + 48].try_into().unwrap());
+            }
+        }
+        assert!(tls_memsz >= 72, "PT_TLS must cover both slab_bank (64B) and tls_ctr (8B): {tls_memsz}");
+
+        // Find our `64 48 8B 04 25` instruction inside `.text` and verify ALL THREE patched Variant-II negative `tpoff`s!
+        let pos = img
+            .windows(5)
+            .position(|w| w == [0x64, 0x48, 0x8B, 0x04, 0x25])
+            .expect("patched direct %fs:[-tpoff] mov in ELF .text");
+        let tp0_a = i32::from_le_bytes(img[pos + 5..pos + 9].try_into().unwrap());
+        let tp1 = i32::from_le_bytes(img[pos + 14..pos + 18].try_into().unwrap());
+        let tp0_b = i32::from_le_bytes(img[pos + 31..pos + 35].try_into().unwrap());
+        assert!(tp0_a < 0 && tp1 < 0, "Variant-II x86_64 tpoffs must be negative: tp0={tp0_a}, tp1={tp1}");
+        assert_eq!(tp0_a, tp0_b, "direct %fs: load and I-02 BoundaryRoot lea must patch identical tpoff0");
+        assert_ne!(tp0_a, tp1, "distinct TLS vars (slab_bank vs tls_ctr) must get distinct tpoffs");
+        assert!(
+            (tp1 - tp0_a).abs() >= 8,
+            "slab_bank (64B) and tls_ctr (8B) must not overlap: tp0={tp0_a}, tp1={tp1}"
+        );
+    }
 }

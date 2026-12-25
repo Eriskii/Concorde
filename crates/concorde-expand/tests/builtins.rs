@@ -102,3 +102,30 @@ fn assert_condition_is_an_expression() {
     let msg = "size_of::<A>() == size_of::<B<u16, N>>()";
     assert_eq!(r[0], format!("if!({cond}) {{ $crate::panicking::panic(\"assertion failed: {msg}\") }}"));
 }
+
+#[test]
+fn wave110_panic_assert_unreachable_skip_nested_format_args_rounds() {
+    let r = run(concat!(
+        r#"core_panic!("plain msg");"#,
+        r#"core_panic!("escaped {{braces}}");"#,
+        r#"assert!(x > 0, "must be positive");"#,
+        r#"assert!(x > 0, "got {}", x);"#,
+        r#"unreachable!("impossible");"#,
+        r#"unreachable!("bad kind: {:?}", k);"#,
+        r#"unreachable!("bad {local}");"#,
+    ));
+    assert_eq!(r[0], r#"$crate::panicking::panic("plain msg")"#);
+    assert!(r[1].contains("const_format_args!"), "braces must still use const_format_args: {}", r[1]);
+    assert_eq!(r[2], r#"if!(x > 0) { $crate::panicking::panic("must be positive") }"#);
+    assert!(r[3].contains("const_format_args!(\"got {}\", x)"), "formatted assert: {}", r[3]);
+    assert_eq!(r[4], r#"$crate::panicking::panic("internal error: entered unreachable code: impossible")"#);
+    assert_eq!(
+        r[5],
+        r#"$crate::panicking::panic_fmt($crate::const_format_args!("internal error: entered unreachable code: bad kind: {:?}", k))"#
+    );
+    assert!(
+        r[6].contains("$crate::format_args!(\"bad {local}\")"),
+        "implicit capture must preserve template token hygiene: {}",
+        r[6]
+    );
+}

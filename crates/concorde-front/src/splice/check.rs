@@ -27,6 +27,26 @@ pub(super) fn nested(parent: &[u32], size: &[u32], b: u32) -> Result<(), usize> 
     let mut j = 1usize;
     while j < n {
         // Fast leaf-run inner loop (~60% of nodes have `size == 1` inside the current open parent).
+        // On AArch64 NEON, verify 4 leaves at once (`size == 1 && parent == top_p`) and fall through to the exact
+        // scalar loop on any non-leaf or mismatch so `Err(j)` always reports the exact first offending index.
+        #[cfg(target_arch = "aarch64")]
+        if j + 4 <= top_e && concorde_cpu::Capabilities::global().has_neon() {
+            use std::arch::aarch64::*;
+            let sp = size.as_ptr();
+            let pp = parent.as_ptr();
+            // SAFETY: `j + 4 <= top_e <= n == size.len() == parent.len()` and NEON is verified.
+            unsafe {
+                let v_one = vdupq_n_u32(1);
+                let v_top_p = vdupq_n_u32(top_p);
+                while j + 4 <= top_e {
+                    let ok = vandq_u32(vceqq_u32(vld1q_u32(sp.add(j)), v_one), vceqq_u32(vld1q_u32(pp.add(j)), v_top_p));
+                    if vminvq_u32(ok) == 0 {
+                        break;
+                    }
+                    j += 4;
+                }
+            }
+        }
         while j < top_e && size[j] == 1 {
             if parent[j] != top_p {
                 return Err(j);
@@ -71,14 +91,42 @@ pub(super) fn nested(parent: &[u32], size: &[u32], b: u32) -> Result<(), usize> 
 }
 
 /// First node in `head` that uses unsupported pin syntax (`&pin mut self` or `&pin` in a non-signature type); uses a
-/// single-mask pre-filter so clean files scan at SIMD speed without per-node calls.
+/// NEON 16-lane pre-filter on AArch64 so clean segments skip at full memory bandwidth without per-node calls.
 pub(super) fn find_unsupported(head: &[u32], parent: &[u32], base: usize) -> Option<usize> {
     use concorde_syntax::ast as k;
     const PIN_MASK: u32 = (k::F_SELF_PIN | k::F_TY_PIN) << 16;
-    for (at, &h) in head.iter().enumerate() {
+    let n = head.len();
+    let mut at = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    if n >= 16 && concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let hp = head.as_ptr();
+        // SAFETY: `at + 16 <= n == head.len()` and NEON is verified.
+        unsafe {
+            let v_mask = vdupq_n_u32(PIN_MASK);
+            while at + 16 <= n {
+                let o0 = vorrq_u32(vld1q_u32(hp.add(at)), vld1q_u32(hp.add(at + 4)));
+                let o1 = vorrq_u32(vld1q_u32(hp.add(at + 8)), vld1q_u32(hp.add(at + 12)));
+                if vmaxvq_u32(vandq_u32(vorrq_u32(o0, o1), v_mask)) == 0 {
+                    at += 16;
+                    continue;
+                }
+                for j in at..at + 16 {
+                    let h = head[j];
+                    if h & PIN_MASK != 0 && (unsupported(h).is_some() || header_pin(head, parent, base, j)) {
+                        return Some(j);
+                    }
+                }
+                at += 16;
+            }
+        }
+    }
+    while at < n {
+        let h = head[at];
         if h & PIN_MASK != 0 && (unsupported(h).is_some() || header_pin(head, parent, base, at)) {
             return Some(at);
         }
+        at += 1;
     }
     None
 }
@@ -155,5 +203,46 @@ mod tests {
         assert_eq!(nested(&[NONE, 10, 13, 11, 10], &size, 10), Err(2));
         // A size of -1 (u32::MAX).
         assert_eq!(nested(&parent, &[5, 3, 1, u32::MAX, 1], 10), Err(3));
+    }
+
+    #[test]
+    fn wave138_neon_nested_and_find_unsupported_exact_across_lanes() {
+        use super::find_unsupported;
+        use concorde_syntax::ast as k;
+
+        // 1. Test `nested` across leaf runs of length 0..=67 and inject a bad parent or bad size at every index.
+        for n_leaves in 0..=67usize {
+            let n = 1 + n_leaves;
+            let base = 42u32;
+            let mut parent = vec![base; n];
+            parent[0] = NONE;
+            let mut size = vec![1u32; n];
+            size[0] = n as u32;
+            assert_eq!(nested(&parent, &size, base), Ok(()), "clean n_leaves={n_leaves}");
+            for bad in 1..n {
+                parent[bad] = base + 999;
+                assert_eq!(nested(&parent, &size, base), Err(bad), "bad parent n={n} bad={bad}");
+                parent[bad] = base;
+                size[bad] = 0;
+                assert_eq!(nested(&parent, &size, base), Err(bad), "zero size n={n} bad={bad}");
+                size[bad] = 1;
+            }
+        }
+
+        // 2. Test `find_unsupported` across every lane 0..=67.
+        let pin_head = (k::SELF_PARAM as u32) | ((k::F_SELF_PIN as u32) << 16);
+        let plain_head = k::NAME as u32;
+        for n in 1..=67usize {
+            let mut head = vec![plain_head; n];
+            let parent = vec![NONE; n];
+            assert_eq!(find_unsupported(&head, &parent, 0), None);
+            for at in [0, 1, 3, 4, 15, 16, 17, n - 1] {
+                if at < n {
+                    head[at] = pin_head;
+                    assert_eq!(find_unsupported(&head, &parent, 0), Some(at), "n={n} at={at}");
+                    head[at] = plain_head;
+                }
+            }
+        }
     }
 }

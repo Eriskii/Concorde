@@ -126,6 +126,34 @@ impl Resolved {
         Ok(BodiesBegun { paths, t0, split: None, ready: None })
     }
 
+    /// Resolves body-header type paths and trait bounds (`res_head_paths` CPU twin, skipping `NOT_HEADER` subtrees)
+    /// directly on `threads` CPU threads and merges them into the header path table on the CPU, bit-identical to the
+    /// GPU `body_heads_begin` + `res_body_merge` pass without GPU command-buffer allocation or fuel-fallback risk.
+    pub fn resolve_body_heads_cpu(
+        &self,
+        arena: &ArenaView,
+        hyg: Option<Hygiene>,
+        flags: &GpuBuffer<u32>,
+        bodies: &[u32],
+        threads: usize,
+    ) -> Result<(), String> {
+        if bodies.is_empty() {
+            return Ok(());
+        }
+        let ta = crate::twin::arena(arena, hyg);
+        let tw = crate::twin::resolve_heads_no_meters(self, &ta, flags.as_slice(), bodies, threads);
+        let out = BodyRes {
+            bodies: bodies.to_vec(),
+            recs: tw.recs,
+            off: tw.off,
+            status: tw.status,
+            ..Default::default()
+        };
+        out.check(tw.count_status).map_err(|e| format!("body header paths (CPU twin): {e}"))?;
+        self.merge_body_paths_cpu(arena, &out);
+        Ok(())
+    }
+
     /// Resolves all `bodies` on the CPU twin (byte-identical to the GPU pass) on `threads` threads, returning a
     /// ready [`BodiesBegun`] so callers waiting later (`World::body_paths`) pay `0.0 ms`.
     pub fn body_paths_cpu(
@@ -308,31 +336,50 @@ impl BodySplit {
     pub fn by_size(arena: &ArenaView, bodies: &[u32], percent: u32) -> Option<BodySplit> {
         let sizes = arena.size.as_slice();
         let size = |b: u32| sizes.get(b as usize).copied().unwrap_or(0) as u64;
-        let total: u64 = bodies.iter().map(|&b| size(b)).sum();
+        let mut total = 0u64;
+        let mut max_small = 0usize;
+        let mut big: Vec<u64> = Vec::new();
+        for &b in bodies {
+            let x = size(b);
+            total += x;
+            if x >= HIST as u64 {
+                big.push(x);
+            } else if (x as usize) > max_small {
+                max_small = x as usize;
+            }
+        }
         let want = total * percent.min(100) as u64 / 100;
-        // The floor from the largest sizes down: a count per size (bodies are at most a few thousand nodes; this runs
-        // right before the resolver's first command buffer), sorted sizes past `HIST`.
+        // The floor from the largest sizes down: sorted sizes past `HIST`, then a dense histogram sized to `max_small + 1`
+        // (avoids zeroing 128 KiB on small/medium crates and skips the histogram entirely if `big` already fills `want`).
         let (mut sum, mut at) = (0u64, None);
-        let mut take = |x: u64, n: u64| {
+        let mut take = |x: u64, n: u64| -> bool {
             if sum < want && n > 0 {
                 sum += x * n.min((want - sum).div_ceil(x.max(1)));
                 at = Some(x);
             }
+            sum >= want
         };
-        let mut big: Vec<u64> = bodies.iter().map(|&b| size(b)).filter(|&x| x >= HIST as u64).collect();
         big.sort_unstable_by(|a, b| b.cmp(a));
+        let mut done = want == 0;
         for &x in &big {
-            take(x, 1);
-        }
-        let mut count = vec![0u64; HIST];
-        for &b in bodies {
-            let x = size(b);
-            if x < HIST as u64 {
-                count[x as usize] += 1;
+            if take(x, 1) {
+                done = true;
+                break;
             }
         }
-        for x in (0..HIST).rev() {
-            take(x as u64, count[x]);
+        if !done {
+            let mut count = vec![0u64; max_small + 1];
+            for &b in bodies {
+                let x = size(b) as usize;
+                if x <= max_small {
+                    count[x] += 1;
+                }
+            }
+            for x in (0..=max_small).rev() {
+                if take(x as u64, count[x]) {
+                    break;
+                }
+            }
         }
         let floor = at?;
         let cpu_of: Vec<bool> = bodies.iter().map(|&b| size(b) >= floor).collect();

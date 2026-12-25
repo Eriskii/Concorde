@@ -406,6 +406,7 @@ fn write_key<O: Olds>(w: &mut W<'_, '_, O>, key: &Key) -> Option<()> {
         | kind::TRACK
         | kind::VSHIM
         | kind::VIRT
+        | kind::ABI_SHIM
         | kind::CORO_MOVE
         | kind::CORO_MOVE_SHIM => w.push(w.o.def(key.def)?)?,
         kind::DROP => w.ty(key.def, 0)?,

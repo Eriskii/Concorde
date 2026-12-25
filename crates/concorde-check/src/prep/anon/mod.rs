@@ -133,10 +133,11 @@ pub(super) struct Rw<'a, 'b> {
     pub(super) sites: Vec<(u32, u32)>,
     /// Only lengths that evaluate here are rewritten (an impl header: it has no body for an anonymous const).
     pub(super) values_only: bool,
-    /// The def's identity arguments (a generic fn's), carried by its anonymous consts so that substituting the
-    /// signature gives them the caller's arguments (`Foo<{ N > 10 }>` of `test::<12>` is evaluated with `N = 12`);
-    /// 0 for none.
-    pub(super) args: u32,
+    /// The def whose identity arguments should be computed lazily when an anonymous const is actually emitted
+    /// (`Foo<{ N > 10 }>` of `test::<12>` is evaluated with `N = 12`); `None` for none.
+    pub(super) args_def: Option<u32>,
+    /// Cached interned identity arguments for `args_def` (`None` until first `const_args_for` call).
+    pub(super) args_cache: Option<u32>,
     /// The self types of the impls rewritten so far, `impl -> (before, after)`: `Self` in their items' signatures.
     pub(super) impl_self: &'a concorde_cpu::FxMap<u32, (u32, u32)>,
     pub(super) facts: &'a crate::facts::Facts,
@@ -234,18 +235,18 @@ impl Rw<'_, '_> {
             cur_cidx = find_root_mod(segs[0])?.cidx;
             start = 1;
         } else if segs[0] == concorde_lex::sym::KW_CRATE {
-            cur_cidx = self
-                .d
-                .defs
-                .iter()
-                .find(|d| d.krate == def_rec.krate && d.parent == u32::MAX && d.kind == dk::MOD && d.cidx != u32::MAX)?
-                .cidx;
+            let croot = r.croot.as_slice().get(def_rec.krate as usize).copied().unwrap_or(u32::MAX);
+            if croot == u32::MAX {
+                return None;
+            }
+            cur_cidx = croot;
             start = 1;
         } else if segs[0] == concorde_lex::sym::KW_SELF_LOWER {
             start = 1;
         } else {
             while start + 1 < segs.len() && segs[start] == concorde_lex::sym::KW_SUPER {
-                let cur_def = self.d.defs.iter().find(|d| d.cidx == cur_cidx)?;
+                let def_id = r.cont_def.as_slice().get(cur_cidx as usize).copied().unwrap_or(u32::MAX);
+                let cur_def = self.d.defs.get(def_id as usize)?;
                 cur_cidx = self.d.defs.get(cur_def.parent as usize)?.cidx;
                 start += 1;
             }
@@ -288,8 +289,16 @@ impl Rw<'_, '_> {
     /// parameters (returning `0` for a closed const expression, or replacing unmentioned type parameters with `()`),
     /// preventing self-referential occurs-check cycles when e.g. `fn new<F>(f: F) where F: FnOnce(&mut [u8; MAX + 1])`
     /// instantiates `F` with a closure whose parameter type mentions the const.
-    fn const_args_for(&self, tcx: &mut Tcx, n: u32) -> u32 {
-        if self.args == 0 {
+    fn const_args_for(&mut self, tcx: &mut Tcx, n: u32) -> u32 {
+        let args = match self.args_cache {
+            Some(a) => a,
+            None => {
+                let a = self.args_def.map_or(0, |g| identity_args(self.facts, self.w, tcx, g));
+                self.args_cache = Some(a);
+                a
+            }
+        };
+        if args == 0 {
             return 0;
         }
         let p = &self.d.c.parsed;
@@ -301,7 +310,7 @@ impl Rw<'_, '_> {
             if kinds[t] == concorde_lex::TokenKind::Ident as u8 {
                 let sym = aux[t];
                 if sym == concorde_lex::sym::KW_SELF_UPPER {
-                    return self.args;
+                    return args;
                 }
                 if !idents.contains(&sym) {
                     idents.push(sym);
@@ -311,7 +320,7 @@ impl Rw<'_, '_> {
         if idents.is_empty() {
             return 0;
         }
-        let orig = tcx.list(self.args).to_vec();
+        let orig = tcx.list(args).to_vec();
         let mut mentioned = vec![false; orig.len()];
         let mut any_mentioned = false;
         let mut cur = self.def;
@@ -336,7 +345,7 @@ impl Rw<'_, '_> {
             return 0;
         }
         if mentioned.iter().all(|&m| m) {
-            return self.args;
+            return args;
         }
         let filtered: Vec<u32> = orig
             .into_iter()
@@ -718,20 +727,45 @@ fn impl_trait_path(d: &Dump<'_>, node: u32) -> Option<u32> {
     (tys.len() >= 2).then(|| tys[tys.len() - 2])
 }
 
-/// The components of a def's type and their syntax: `(type, type node)`.
-fn components(d: &Dump<'_>, tcx: &Tcx, kind: u32, node: u32, t: u32) -> Vec<(u32, Option<u32>)> {
+/// The components of a def's type and their syntax: `(type, type node)`. Skips walking fn parameter syntax for
+/// non-candidate parameter types (`memo[t] == 1`) when no rewritten impl `Self` replacement is active.
+fn components(
+    d: &Dump<'_>,
+    tcx: &Tcx,
+    kind: u32,
+    node: u32,
+    t: u32,
+    memo: &[u8],
+    has_self_ty: bool,
+) -> Vec<(u32, Option<u32>)> {
     let kids = d.children(node);
     if matches!(kind, dk::FN | dk::ASSOC_FN) {
-        let ins = tcx.list(tcx.ent(t)[1]).to_vec();
+        let ins = tcx.list(tcx.ent(t)[1]);
         let (ins, ret) = (&ins[1..ins.len() - 1], ins[ins.len() - 1]);
-        let mut v = vec![];
-        let params = kids.iter().copied().find(|&c| d.kind(c) == k::PARAMS);
-        let ps: Vec<u32> = params.map(|p| d.children(p)).unwrap_or_default();
-        for (i, &it) in ins.iter().enumerate() {
-            let tn = ps.get(i).and_then(|&p| d.children(p).into_iter().rev().find(|&c| is_type(d.kind(c))));
-            v.push((it, tn));
+        let mut v = Vec::with_capacity(ins.len() + 1);
+        let any_in_cand = has_self_ty || ins.iter().any(|&it| memo.get(it as usize) != Some(&1));
+        if any_in_cand {
+            let params = kids.iter().copied().find(|&c| d.kind(c) == k::PARAMS);
+            let ps: Vec<u32> = params.map(|p| d.children(p)).unwrap_or_default();
+            for (i, &it) in ins.iter().enumerate() {
+                let tn = if !has_self_ty && memo.get(it as usize) == Some(&1) {
+                    None
+                } else {
+                    ps.get(i).and_then(|&p| d.children(p).into_iter().rev().find(|&c| is_type(d.kind(c))))
+                };
+                v.push((it, tn));
+            }
+        } else {
+            for &it in ins {
+                v.push((it, None));
+            }
         }
-        v.push((ret, kids.iter().copied().find(|&c| is_type(d.kind(c)))));
+        let ret_node = if !has_self_ty && memo.get(ret as usize) == Some(&1) {
+            None
+        } else {
+            kids.iter().copied().find(|&c| is_type(d.kind(c)))
+        };
+        v.push((ret, ret_node));
         return v;
     }
     // An impl's type is its self type, its last type child (after the trait's path).
@@ -941,7 +975,9 @@ pub(super) fn anon_consts(
      -> bool {
         let t = w.ty_of[def.id as usize];
         let fnlike = matches!(def.kind, dk::FN | dk::ASSOC_FN);
-        let comps = components(dump, tcx, def.kind, def.node, t);
+        // `self`, `&self`, `&mut self` of an item of a rewritten impl (no type node to walk).
+        let self_ty = (def.kind == dk::ASSOC_FN).then(|| impl_self.get(&w.parent(def.id)).copied()).flatten();
+        let comps = components(dump, tcx, def.kind, def.node, t, memo, self_ty.is_some());
         // A generic fn's own parameters; a field's are its ADT's (its type is substituted with the ADT's arguments).
         let generics = match def.kind {
             dk::FN | dk::ASSOC_FN => Some(def.id),
@@ -954,7 +990,6 @@ pub(super) fn anon_consts(
             }
             _ => None,
         };
-        let args = generics.map_or(0, |g| identity_args(facts, w, tcx, g));
         let values_only = def.kind == dk::IMPL;
         let mut rw = Rw {
             d: dump,
@@ -963,14 +998,13 @@ pub(super) fn anon_consts(
             def: def.id,
             sites: vec![],
             values_only,
-            args,
+            args_def: generics,
+            args_cache: None,
             impl_self,
             facts,
             memo,
         };
-        // `self`, `&self`, `&mut self` of an item of a rewritten impl (no type node to walk).
-        let self_ty = (def.kind == dk::ASSOC_FN).then(|| impl_self.get(&w.parent(def.id)).copied()).flatten();
-        let mut new_parts = vec![];
+        let mut new_parts = Vec::with_capacity(comps.len());
         for (ct, node) in comps {
             new_parts.push(match (node, self_ty) {
                 (Some(n), _) => rw.walk(tcx, ct, n),

@@ -38,14 +38,12 @@ pub(super) fn image_matches(req: &str, loaded: &str) -> bool {
     }
     // Framework symlink: `<dir>/<Name>.framework/<Name>` -> `<dir>/<Name>.framework/Versions/<V>/<Name>`.
     if let Some((prefix, tail)) = req.rsplit_once(".framework/") {
-        let fw_dir = format!("{prefix}.framework/");
-        let fw_end = format!("/{tail}");
-        return loaded.starts_with(&fw_dir) && loaded.ends_with(&fw_end);
+        return loaded.strip_prefix(prefix).is_some_and(|s| s.starts_with(".framework/"))
+            && loaded.strip_suffix(tail).is_some_and(|s| s.ends_with('/'));
     }
     // Versioned system dylib: `/usr/lib/libfoo.dylib` -> `/usr/lib/libfoo.A.dylib` or `/usr/lib/libfoo.1.dylib`.
     if let Some(stem) = req.strip_suffix(".dylib") {
-        let dot = format!("{stem}.");
-        return loaded.starts_with(&dot) && loaded.ends_with(".dylib");
+        return loaded.strip_prefix(stem).is_some_and(|s| s.starts_with('.')) && loaded.ends_with(".dylib");
     }
     false
 }
@@ -110,7 +108,7 @@ fn inspect_loaded_image(req: &str) -> (String, Option<(usize, usize)>, Vec<(usiz
             reexports.push(t);
         }
         for target in more {
-            if let Some(j) = images.iter().position(|(n, _, _)| image_matches(&target, n)) {
+            if let Some(j) = images.iter().position(|(n, _, _)| image_matches(target, n)) {
                 queue.push(j);
             }
         }
@@ -126,7 +124,7 @@ fn inspect_loaded_image(req: &str) -> (String, Option<(usize, usize)>, Vec<(usiz
 /// Reads an in-memory 64-bit Mach-O header's `LC_DYLD_EXPORTS_TRIE` (or `LC_DYLD_INFO(_ONLY)`) address/length and any
 /// `LC_REEXPORT_DYLIB` paths.
 #[cfg(target_vendor = "apple")]
-fn parse_in_memory_macho(hdr: *const u8, slide: isize) -> (Option<(usize, usize)>, Vec<String>) {
+fn parse_in_memory_macho(hdr: *const u8, slide: isize) -> (Option<(usize, usize)>, Vec<&'static str>) {
     // SAFETY: `hdr` is a live `mach_header_64` mapped by dyld for the lifetime of the process.
     let read_u32 = |off: usize| u32::from_le(unsafe { (hdr.add(off) as *const u32).read_unaligned() });
     let read_u64 = |off: usize| u64::from_le(unsafe { (hdr.add(off) as *const u64).read_unaligned() });
@@ -168,9 +166,11 @@ fn parse_in_memory_macho(hdr: *const u8, slide: isize) -> (Option<(usize, usize)
             0x8000_001F if cmdsize >= 12 => {
                 let name_off = read_u32(at + 8) as usize;
                 if name_off < cmdsize {
-                    // SAFETY: dyld guarantees a NUL-terminated path inside the load command.
+                    // SAFETY: dyld guarantees a process-lifetime NUL-terminated path inside the load command.
                     let s = unsafe { CStr::from_ptr(hdr.add(at + name_off) as *const libc::c_char) };
-                    reexports.push(s.to_string_lossy().into_owned());
+                    if let Ok(path) = s.to_str() {
+                        reexports.push(path);
+                    }
                 }
             }
             _ => {}
@@ -250,11 +250,11 @@ pub(super) fn read_export_trie_for_cpu(path: &str, cpu: u32) -> Result<Vec<u8>, 
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic).map_err(|e| format!("{path}: {e}"))?;
     let slice_off: u64 = if &magic[..4] == b"\xCA\xFE\xBA\xBE" {
-        let n = u32::from_be_bytes(magic[4..8].try_into().unwrap()) as usize;
-        let mut archs = vec![0u8; n.min(16) * 20];
-        f.read_exact(&mut archs).map_err(|e| format!("truncated universal header: {e}"))?;
+        let count = (u32::from_be_bytes(magic[4..8].try_into().unwrap()) as usize).min(16);
+        let mut archs = [0u8; 16 * 20];
+        f.read_exact(&mut archs[..count * 20]).map_err(|e| format!("truncated universal header: {e}"))?;
         let mut found = None;
-        for i in 0..n.min(16) {
+        for i in 0..count {
             let a = i * 20;
             if u32::from_be_bytes(archs[a..a + 4].try_into().unwrap()) == cpu {
                 found = Some(u32::from_be_bytes(archs[a + 8..a + 12].try_into().unwrap()) as u64);

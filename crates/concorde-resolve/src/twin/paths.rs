@@ -48,10 +48,12 @@ pub struct PathOut {
     pub flags: u32,
 }
 
+#[inline(always)]
 pub fn def_kind_of(d0: [u32; 4]) -> u32 {
     d0[1] & 0xFF
 }
 
+#[inline(always)]
 pub fn def_attrs_of(d0: [u32; 4]) -> u32 {
     (d0[1] >> 8) & 0xFF
 }
@@ -90,6 +92,7 @@ pub fn def_of_node0(d0: &[[u32; 4]], node: u32, m: &mut Meter) -> u32 {
 }
 
 /// `seg_word`: a path segment node as a segment word (codes for `crate`, `self`, `super`, `Self`, `$crate`).
+#[inline(always)]
 pub fn seg_word(a: &Arena<'_>, wkt: &[u32], own_crate: u32, seg_node: u32) -> u32 {
     match a.payload[seg_node as usize] {
         sym::KW_CRATE => seg::CRATE,

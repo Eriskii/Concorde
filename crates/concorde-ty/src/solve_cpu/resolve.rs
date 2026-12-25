@@ -20,56 +20,103 @@ pub enum Instance {
 }
 
 impl Solver<'_> {
-    /// Methods of `trait_def` that occupy a vtable slot (no own type parameters, no `where Self: Sized`).
-    fn vtable_methods(&self, trait_def: u32) -> Vec<u32> {
+    /// Whether `m` (an `ASSOC_FN` of a trait) occupies a vtable slot (no own type params, no `where Self: Sized`).
+    #[inline]
+    fn is_vtable_method(&self, m: u32, sized: u32) -> bool {
+        self.w.gen_own[m as usize] == 0
+            && !self.w.preds_of(m).iter().any(|p| {
+                p.kind == crate::consts::pk::TRAIT
+                    && p.b == sized
+                    && self.tcx.list(p.a)[0] == ty::SELF_PARAM
+            })
+    }
+
+    #[inline]
+    fn has_own_vtable_methods(&self, trait_def: u32) -> bool {
         let sized = self.w.lang_def[lk::SIZED as usize - 1];
         self.w
             .trait_fns
             .get(&trait_def)
-            .map(|v| {
-                v.iter()
-                    .copied()
-                    .filter(|&m| {
-                        self.w.gen_own[m as usize] == 0
-                            && !self.w.preds_of(m).iter().any(|p| {
-                                p.kind == crate::consts::pk::TRAIT
-                                    && p.b == sized
-                                    && self.tcx.list(p.a)[0] == ty::SELF_PARAM
-                            })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+            .is_some_and(|v| v.iter().copied().any(|m| self.is_vtable_method(m, sized)))
+    }
+
+    #[inline]
+    fn vtable_method_count(&self, trait_def: u32) -> u32 {
+        let sized = self.w.lang_def[lk::SIZED as usize - 1];
+        self.w
+            .trait_fns
+            .get(&trait_def)
+            .map_or(0, |v| v.iter().copied().filter(|&m| self.is_vtable_method(m, sized)).count() as u32)
+    }
+
+    #[inline]
+    fn vtable_method_index(&self, trait_def: u32, method: u32) -> Option<u32> {
+        let sized = self.w.lang_def[lk::SIZED as usize - 1];
+        let v = self.w.trait_fns.get(&trait_def)?;
+        v.iter()
+            .copied()
+            .filter(|&m| self.is_vtable_method(m, sized))
+            .position(|m| m == method)
+            .map(|i| i as u32)
     }
 
     /// The supertrait refs of the trait ref `(t, args)` (`args` with `Self` first), their arguments substituted:
     /// `trait A: PartialEq<Foo> + PartialEq<Bar>` has two, `trait Sub<X>: Super<X>` passes its `X` on.
     pub fn super_refs(&mut self, t: u32, args: &[u32]) -> Vec<(u32, Vec<u32>)> {
-        let preds: Vec<(u32, u32)> = self
-            .w
-            .preds_of(t)
-            .iter()
-            .filter(|p| p.kind == crate::consts::pk::TRAIT && !p.neg && p.tags & crate::consts::pk::TAG_SUPER != 0)
-            .filter(|p| !matches!(self.w.lk(p.b), lk::SIZED | lk::META_SIZED | lk::POINTEE_SIZED))
-            .map(|p| (p.b, p.a))
-            .collect();
-        preds
-            .into_iter()
-            .map(|(b, a)| {
-                let l = self.tcx.list(a).to_vec();
-                (b, self.tcx.subst_all(&l, args))
-            })
-            .collect()
+        let mut p_stack = [(0u32, 0u32); 8];
+        let mut p_n = 0usize;
+        let mut p_heap: Vec<(u32, u32)> = Vec::new();
+        for p in self.w.preds_of(t) {
+            if p.kind == crate::consts::pk::TRAIT
+                && !p.neg
+                && p.tags & crate::consts::pk::TAG_SUPER != 0
+                && !matches!(self.w.lk(p.b), lk::SIZED | lk::META_SIZED | lk::POINTEE_SIZED)
+            {
+                if p_heap.is_empty() && p_n < 8 {
+                    p_stack[p_n] = (p.b, p.a);
+                    p_n += 1;
+                } else {
+                    if p_heap.is_empty() {
+                        p_heap.extend_from_slice(&p_stack[..p_n]);
+                    }
+                    p_heap.push((p.b, p.a));
+                }
+            }
+        }
+        let preds: &[(u32, u32)] = if p_heap.is_empty() { &p_stack[..p_n] } else { &p_heap };
+        if preds.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(preds.len());
+        let mut el_stack = [0u32; 8];
+        for &(b, a) in preds {
+            let sub = {
+                let l = self.tcx.list(a);
+                if l.len() <= 8 {
+                    let n = l.len();
+                    el_stack[..n].copy_from_slice(l);
+                    self.tcx.subst_all(&el_stack[..n], args)
+                } else {
+                    let lv = l.to_vec();
+                    self.tcx.subst_all(&lv, args)
+                }
+            };
+            out.push((b, sub));
+        }
+        out
     }
 
     /// Whether `t` or one of its supertraits has methods in a vtable.
     fn has_vtable_entries(&mut self, t: u32) -> bool {
+        if self.has_own_vtable_methods(t) {
+            return true;
+        }
         let mut seen = vec![t];
         let mut i = 0;
         while i < seen.len() {
             let d = seen[i];
             i += 1;
-            if !self.vtable_methods(d).is_empty() {
+            if i > 1 && self.has_own_vtable_methods(d) {
                 return true;
             }
             for p in self.w.preds_of(d) {
@@ -110,15 +157,19 @@ impl Solver<'_> {
     /// Per segment: the trait ref, its first method slot (slots 0..3 are drop glue, size and alignment) and its vptr
     /// slot, if any.
     pub fn vtable_segments(&mut self, dyn_ty: u32) -> Vec<((u32, Vec<u32>), u32, Option<u32>)> {
-        let l = self.tcx.list(self.tcx.ent(dyn_ty)[1]).to_vec();
-        let parts = super::tcx::dyn_parts(&l);
-        let principal = parts.principal;
+        let (principal, pargs) = {
+            let l = self.tcx.list(self.tcx.ent(dyn_ty)[1]);
+            let parts = super::tcx::dyn_parts(l);
+            let principal = parts.principal;
+            if principal == u32::MAX || principal == 0 {
+                return Vec::new();
+            }
+            let mut pargs = Vec::with_capacity(1 + parts.args.len());
+            pargs.push(dyn_ty);
+            pargs.extend_from_slice(&l[parts.args]);
+            (principal, pargs)
+        };
         let mut out = vec![];
-        if principal == u32::MAX || principal == 0 {
-            return out;
-        }
-        let mut pargs = vec![dyn_ty];
-        pargs.extend_from_slice(&l[parts.args]);
         struct Frame {
             t: (u32, Vec<u32>),
             emit: bool,
@@ -157,7 +208,7 @@ impl Solver<'_> {
             loop {
                 let Some(fr) = stack.pop() else { return out };
                 let first = slot;
-                slot += self.vtable_methods(fr.t.0).len() as u32;
+                slot += self.vtable_method_count(fr.t.0);
                 // A trait without entries of its own or of its supertraits (a marker like `Send`) has no vptr, and only
                 // a trait with entries makes the later ones need theirs (rustc's `prepare_vtable_segments`).
                 let has = self.has_vtable_entries(fr.t.0);
@@ -184,11 +235,11 @@ impl Solver<'_> {
     fn vtable_slot(&mut self, dyn_ty: u32, method: u32, targs: &[u32]) -> Option<u32> {
         let mut first = None;
         for (t, at, _) in self.vtable_segments(dyn_ty) {
-            if let Some(i) = self.vtable_methods(t.0).iter().position(|&m| m == method) {
+            if let Some(i) = self.vtable_method_index(t.0, method) {
                 if t.1 == targs {
-                    return Some(at + i as u32);
+                    return Some(at + i);
                 }
-                first.get_or_insert(at + i as u32);
+                first.get_or_insert(at + i);
             }
         }
         first
@@ -332,22 +383,34 @@ impl Solver<'_> {
             return Instance::Unresolved(sel.status, sel.why);
         }
         match sel.cand {
-            CandKind::Impl => match self
-                .leaf_impl(sel.rec, sel.args, item)
-                .or_else(|| self.leaf_impl_projected(sel.rec, sel.args, item, env))
-            {
-                Some((r, mut a)) => match self.w.assoc_like(self.w.impls[r as usize].def, item) {
-                    Some(leaf) => {
-                        a.extend_from_slice(&args[ntr..]);
-                        Instance::Item { def: leaf, args: a }
+            CandKind::Impl => {
+                // Fast path (99.9% of trait method calls): selected impl defines `item` directly — single `assoc_like`
+                // lookup and single exact-capacity `Vec` (zero realloc when method has own generic args).
+                if let Some(leaf) = self.w.assoc_like(self.w.impls[sel.rec as usize].def, item) {
+                    let sl = self.tcx.list(sel.args);
+                    let own = &args[ntr.min(args.len())..];
+                    let mut a = Vec::with_capacity(sl.len() + own.len());
+                    a.extend_from_slice(sl);
+                    a.extend_from_slice(own);
+                    return Instance::Item { def: leaf, args: a };
+                }
+                match self
+                    .leaf_impl(sel.rec, sel.args, item)
+                    .or_else(|| self.leaf_impl_projected(sel.rec, sel.args, item, env))
+                {
+                    Some((r, mut a)) => match self.w.assoc_like(self.w.impls[r as usize].def, item) {
+                        Some(leaf) => {
+                            a.extend_from_slice(&args[ntr.min(args.len())..]);
+                            Instance::Item { def: leaf, args: a }
+                        }
+                        None => Instance::Unresolved(Status::Err, Why::MissingItem),
+                    },
+                    None if self.w.flags(item) & super::consts::dyf::HAS_VALUE != 0 => {
+                        Instance::Item { def: item, args: args.to_vec() }
                     }
                     None => Instance::Unresolved(Status::Err, Why::MissingItem),
-                },
-                None if self.w.flags(item) & super::consts::dyf::HAS_VALUE != 0 => {
-                    Instance::Item { def: item, args: args.to_vec() }
                 }
-                None => Instance::Unresolved(Status::Err, Why::MissingItem),
-            },
+            }
             CandKind::Object => match self.vtable_slot(args[0], item, &args[..ntr.min(args.len())]) {
                 Some(slot) => Instance::Virtual { method: item, slot },
                 None => Instance::Unresolved(Status::Err, Why::Builtin),
@@ -377,14 +440,25 @@ impl Solver<'_> {
                 );
                 if fn_like && me == tk::CLOSURE {
                     let e = self.tcx.ent(args[0]);
-                    let cl = self.tcx.list(e[2]).to_vec();
+                    let cl = self.tcx.list(e[2]);
                     let kind = cl[cl.len() - 3].wrapping_sub(ty::INT0);
                     // By value: the closure is dropped after the call. An `async` closure's `Fn*` and
                     // `AsyncFnOnce` calls return its by-move future, which holds the closure (moved, or copied: an
                     // `Fn` / `FnMut` one has no captures the future would borrow).
                     let once = matches!(l, lk::FN_ONCE | lk::ASYNC_FN_ONCE);
-                    let by_move = self.fn_sig(args[0]).and_then(|s| self.by_move_future(args[0], &s)).is_some();
-                    if (once && kind < 2) || (by_move && l != lk::ASYNC_FN && l != lk::ASYNC_FN_MUT) {
+                    let by_move = !matches!(l, lk::ASYNC_FN | lk::ASYNC_FN_MUT)
+                        && self.tcx.coro_of(args[0]).is_none()
+                        && cl.len() >= 3
+                        && {
+                            let sig = cl[cl.len() - 2];
+                            self.tcx.kind(sig) == tk::FN_PTR && {
+                                let sl = self.tcx.list(self.tcx.ent(sig)[1]);
+                                self.tcx
+                                    .coro_of(sl[sl.len() - 1])
+                                    .is_some_and(|c| c.cl == crate::consts::coro::CL_BODY)
+                            }
+                        };
+                    if (once && kind < 2) || by_move {
                         return Instance::Shim { method: item, args: args.to_vec(), builtin: "closure_once" };
                     }
                     return Instance::Item { def: e[1], args: cl[..cl.len() - 3].to_vec() };

@@ -52,6 +52,9 @@ pub mod kind {
     /// the object type): rustc's `Virtual` instance reified, a function of the method's signature that calls the
     /// receiver's vtable slot (`closure.rs`, `lower_virtual_shim`).
     pub const VIRT: u8 = 13;
+    /// Indirect-ABI bridge shim for an item (`def`, `args` as for `ITEM`) whose direct calls use selective
+    /// non-escaping `ArgAbi::{W24, W32}`: accepts standard indirect (`ArgAbi::Ind`) parameters and forwards to `ITEM`.
+    pub const ABI_SHIM: u8 = 14;
 }
 
 /// A library crate of the build compiled from source with the user crate (the user crate has an entry too, for its

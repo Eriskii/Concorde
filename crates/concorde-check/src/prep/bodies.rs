@@ -255,28 +255,35 @@ pub fn resolve_flat(
         // The records are on already: the block traits of the bodies that have records (few have any).
         (Some(got), _) => {
             body_stats(&mut out, &mut has_wk);
-            // The bodies are in def order (`pick`), each def once.
-            let by_def = |d: u32| out.bodies.binary_search_by_key(&d, |b| b.def).ok();
-            let sorted = out.bodies.windows(2).all(|x| x[0].def < x[1].def);
-            let mut with: Vec<usize> = match sorted {
-                true => facts.block_traits.keys().filter_map(|&d| by_def(d)).collect(),
-                false => {
-                    (0..out.bodies.len()).filter(|&i| facts.block_traits.contains_key(&out.bodies[i].def)).collect()
-                }
-            };
-            with.sort_unstable();
-            for i in with {
-                let b = &mut out.bodies[i];
-                if got[i].is_some()
-                    && let Some(blocks) = facts.block_traits.get(&b.def)
-                {
-                    super::records::add_blocks(b, blocks, w.merged_old);
+            if !facts.block_traits.is_empty() {
+                // The bodies are in def order (`pick`), each def once.
+                let by_def = |d: u32| out.bodies.binary_search_by_key(&d, |b| b.def).ok();
+                let sorted = out.bodies.windows(2).all(|x| x[0].def < x[1].def);
+                let mut with: Vec<usize> = match sorted {
+                    true => facts.block_traits.keys().filter_map(|&d| by_def(d)).collect(),
+                    false => {
+                        (0..out.bodies.len()).filter(|&i| facts.block_traits.contains_key(&out.bodies[i].def)).collect()
+                    }
+                };
+                with.sort_unstable();
+                let mut blk_buf = Vec::new();
+                for i in with {
+                    let b = &mut out.bodies[i];
+                    if got[i].is_some()
+                        && let Some(blocks) = facts.block_traits.get(&b.def)
+                    {
+                        super::records::add_blocks_with_buf(b, blocks, w.merged_old, &mut blk_buf);
+                    }
                 }
             }
-            cpu = got.iter().enumerate().filter(|x| x.1.is_none()).map(|x| x.0).collect();
-            for (n, u) in got.into_iter().flatten() {
-                q += n;
-                unresolved += u;
+            for (i, g) in got.into_iter().enumerate() {
+                match g {
+                    Some((n, u)) => {
+                        q += n;
+                        unresolved += u;
+                    }
+                    None => cpu.push(i),
+                }
             }
             out.ms.push(("resolve: GPU body records onto the flat bodies [cpu, threads]", ms(t)));
         }
@@ -293,7 +300,7 @@ pub fn resolve_flat(
                 has_wk: bool,
                 cpu: Vec<usize>,
             }
-            const REC_CHUNK: usize = 256;
+            const REC_CHUNK: usize = 64;
             let leaf_rec = &src.leaf_rec;
             let merged_old = w.merged_old;
             let defs = &sworld.defs;
@@ -423,6 +430,25 @@ pub(super) fn fingerprint(ex: &Expander, at: &str) {
     );
 }
 
+/// Single-thread pool (spawns zero worker threads) used when `prepare_sig_consts` runs on a `beside` thread during
+/// full-core `type check`, preventing `ex.expand_bodies` from waking 16 `UserInitiated` `shared_pool()` threads on top
+/// of the 16 checker workers.
+fn single_thread_pool() -> &'static concorde_cpu::Pool {
+    static ONE: std::sync::OnceLock<concorde_cpu::Pool> = std::sync::OnceLock::new();
+    ONE.get_or_init(|| concorde_cpu::Pool::new(1))
+}
+
+struct PoolSwap<'a> {
+    ex: &'a mut Expander,
+    prev: &'static concorde_cpu::Pool,
+}
+
+impl Drop for PoolSwap<'_> {
+    fn drop(&mut self) {
+        self.ex.pool = self.prev;
+    }
+}
+
 /// The anonymous consts of item types (`Facts::sig_consts`, `anon.rs`), each parsed, expanded, flattened and resolved
 /// as `fn() -> usize { expr }` with its item's scope and generics (`Body::sig_len` names the header node). Those of the
 /// items `skip` names are left out (another world checked them: a shared world's macro host, concorde-driver).
@@ -437,6 +463,8 @@ pub fn prepare_sig_consts(
 ) -> Result<Vec<Body>, String> {
     let ast = &w.corpus.parsed.ast;
     let mut picked = vec![];
+    // Cache `tok_lo -> leaf` for large items (e.g. 500-variant enums) to avoid O(V^2) rescans.
+    let mut item_leaf_idx: FxMap<u32, FxMap<u32, usize>> = FxMap::default();
     for &(owner, len) in facts.sig_consts.iter().filter(|s| !skip(s.0)) {
         // A field's length is found in its struct, union or enum (through the variant).
         let mut item = owner;
@@ -450,21 +478,42 @@ pub fn prepare_sig_consts(
         let Some(&fnode) = src.fn_by_tok.get(&ftl) else { continue };
         let a = &ex.arena;
         let end = a.end(fnode as usize);
-        let mut i = fnode as usize;
-        let mut leaf = None;
-        while i < end {
-            let kd = a.kind(i);
-            if matches!(kd, k::ARRAY_LEN | k::CONST_ARG | k::DISCR) && a.tok_lo[i] == ltl {
-                leaf = Some(i);
-                break;
+        let leaf = if end - fnode as usize >= 64 {
+            let map = item_leaf_idx.entry(fnode).or_insert_with(|| {
+                let mut m = FxMap::default();
+                let mut i = fnode as usize;
+                while i < end {
+                    let kd = a.kind(i);
+                    if matches!(kd, k::ARRAY_LEN | k::CONST_ARG | k::DISCR) {
+                        m.entry(a.tok_lo[i]).or_insert(i);
+                    }
+                    if i > fnode as usize && kd == k::FN_BODY {
+                        i = a.end(i).max(i + 1);
+                    } else {
+                        i += 1;
+                    }
+                }
+                m
+            });
+            map.get(&ltl).copied()
+        } else {
+            let mut i = fnode as usize;
+            let mut found = None;
+            while i < end {
+                let kd = a.kind(i);
+                if matches!(kd, k::ARRAY_LEN | k::CONST_ARG | k::DISCR) && a.tok_lo[i] == ltl {
+                    found = Some(i);
+                    break;
+                }
+                // Signature consts live in item/impl headers, never inside a nested function body.
+                if i > fnode as usize && kd == k::FN_BODY {
+                    i = a.end(i).max(i + 1);
+                } else {
+                    i += 1;
+                }
             }
-            // Signature consts live in item/impl headers, never inside a nested function body.
-            if i > fnode as usize && kd == k::FN_BODY {
-                i = a.end(i).max(i + 1);
-            } else {
-                i += 1;
-            }
-        }
+            found
+        };
         let Some(leaf) = leaf else {
             continue;
         };
@@ -478,48 +527,92 @@ pub fn prepare_sig_consts(
         picked.push((owner, len, fnode, leaf as u32, ret));
     }
     if picked.is_empty() {
+        ex.release_if_final();
         return Ok(vec![]);
     }
-    let leaves: Vec<u32> = picked.iter().map(|p| p.3).collect();
-    let mut scan_from = ex.arena.len();
-    ex.expand_bodies(&mut src.syn, &leaves)?;
-    // An anonymous sig const (`static_assertions::const_assert!`) may declare block-local `const ASSERT: bool = ...;`
-    // whose `CONST_INIT` leaf was created by `expand_bodies` above and has no DefId in `sworld`: expand those leaves
-    // too so `flatten_const` can lower them to block-local `let` bindings.
-    for _ in 0..4 {
-        let a = &ex.arena;
-        let inner: Vec<u32> = (scan_from..a.len())
-            .filter(|&i| {
-                a.kind(i) == k::CONST_INIT
-                    && !ex.body_root.contains_key(&(i as u32))
-                    && a.parent[i] != crate::ast::NONE
-                    && a.kind(a.parent[i] as usize) == k::CONST
-            })
-            .map(|i| i as u32)
-            .collect();
-        if inner.is_empty() {
-            break;
-        }
-        scan_from = a.len();
-        ex.expand_bodies(&mut src.syn, &inner)?;
-    }
-    let mut bodies = vec![];
-    for &(owner, len, fnode, leaf, ret) in &picked {
-        if let Some(mut b) = flatten::flatten_const(ex, fnode, leaf, owner) {
+    // Fast-path trivial literal leaves (`4`, `32usize`, `-1`, `true`, `'a'`) AND single-identifier leaves (`N`, `CONST`)
+    // directly into flat `Body`s without staging, parsing, or macro-expanding them. Only single-ident + complex leaves
+    // need `resolve_bodies`; pure literals have zero paths/patterns.
+    let mut slots: Vec<Option<Body>> = vec![None; picked.len()];
+    let mut ident_bodies: Vec<Body> = Vec::new();
+    let mut ident_slots: Vec<usize> = Vec::new();
+    let mut complex: Vec<(usize, u32, u32, u32, u32, u32)> = Vec::new();
+    for (idx, &(owner, len, fnode, leaf, ret)) in picked.iter().enumerate() {
+        if let Some(mut b) = flatten::try_flatten_const_lit(ex, fnode, leaf, owner) {
             b.ret_override = ret;
             b.sig_len = len;
-            bodies.push(b);
+            slots[idx] = Some(b);
+        } else if let Some(mut b) = flatten::try_flatten_const_ident(ex, fnode, leaf, owner) {
+            b.ret_override = ret;
+            b.sig_len = len;
+            ident_bodies.push(b);
+            ident_slots.push(idx);
+        } else {
+            complex.push((idx, owner, len, fnode, leaf, ret));
         }
     }
+    let mut to_resolve: Vec<Body> = ident_bodies;
+    let mut to_resolve_slots: Vec<usize> = ident_slots;
+    if !complex.is_empty() {
+        let leaves: Vec<u32> = complex.iter().map(|p| p.4).collect();
+        // `prepare_sig_consts` runs concurrently beside full-core `type check` (`sched.co_run`): keep `ex.expand_bodies`
+        // on a 1-thread pool so it never wakes 16 `UserInitiated` `shared_pool()` threads on top of the 16 checker workers.
+        let prev_pool = ex.pool;
+        ex.pool = single_thread_pool();
+        let guard = PoolSwap { ex, prev: prev_pool };
+        let ex_ref: &mut Expander = guard.ex;
+        let mut scan_from = ex_ref.arena.len();
+        ex_ref.expand_bodies(&mut src.syn, &leaves)?;
+        // An anonymous sig const (`static_assertions::const_assert!`) may declare block-local `const ASSERT: bool = ...;`
+        // whose `CONST_INIT` leaf was created by `expand_bodies` above and has no DefId in `sworld`: expand those leaves
+        // too so `flatten_const` can lower them to block-local `let` bindings.
+        for _ in 0..4 {
+            let a = &ex_ref.arena;
+            let inner: Vec<u32> = (scan_from..a.len())
+                .filter(|&i| {
+                    a.kind(i) == k::CONST_INIT
+                        && !ex_ref.body_root.contains_key(&(i as u32))
+                        && a.parent[i] != crate::ast::NONE
+                        && a.kind(a.parent[i] as usize) == k::CONST
+                })
+                .map(|i| i as u32)
+                .collect();
+            if inner.is_empty() {
+                break;
+            }
+            scan_from = a.len();
+            ex_ref.expand_bodies(&mut src.syn, &inner)?;
+        }
+        to_resolve.reserve(complex.len());
+        to_resolve_slots.reserve(complex.len());
+        for &(idx, owner, len, fnode, leaf, ret) in &complex {
+            if let Some(mut b) = flatten::flatten_const(ex_ref, fnode, leaf, owner) {
+                b.ret_override = ret;
+                b.sig_len = len;
+                to_resolve.push(b);
+                to_resolve_slots.push(idx);
+            }
+        }
+        drop(guard);
+    }
+    if !to_resolve.is_empty() {
+        let mut tm = vec![];
+        resolve_bodies(w, dump, facts, sworld, &mut to_resolve, 1, &mut tm)?;
+        block_item_paths(&mut to_resolve, facts, sworld);
+        for (slot_idx, b) in to_resolve_slots.into_iter().zip(to_resolve) {
+            slots[slot_idx] = Some(b);
+        }
+    }
+    let bodies: Vec<Body> = slots.into_iter().flatten().collect();
     progress(&format!(
-        "sig consts: {} sites, {} found in the arena, {} flattened",
+        "sig consts: {} sites, {} found in the arena ({} lit+ident fast-path, {} expanded), {} flattened",
         facts.sig_consts.len(),
         picked.len(),
+        picked.len() - complex.len(),
+        complex.len(),
         bodies.len()
     ));
-    let mut tm = vec![];
-    resolve_bodies(w, dump, facts, sworld, &mut bodies, 1, &mut tm)?;
-    block_item_paths(&mut bodies, facts, sworld);
+    ex.release_if_final();
     Ok(bodies)
 }
 
@@ -647,7 +740,8 @@ pub(super) fn on_threads(own: bool, threads: usize, work: &(dyn Fn() + Sync)) {
     });
 }
 
-/// Runs `f(block_idx)` over `0..n_blocks` on up to `threads` workers, returning results in block order.
+/// Runs `f(block_idx)` over `0..n_blocks` on up to `threads` workers, returning results in block order (lock-free
+/// disjoint result slots).
 pub(super) fn par_index_on<R: Send>(
     own: bool,
     n_blocks: usize,
@@ -658,22 +752,35 @@ pub(super) fn par_index_on<R: Send>(
     if n_th == 1 {
         return (0..n_blocks).map(f).collect();
     }
+    struct SlotPtr<T>(*mut Option<T>);
+    impl<T> SlotPtr<T> {
+        #[inline]
+        fn get(&self) -> *mut Option<T> {
+            self.0
+        }
+    }
+    // SAFETY: each `b` in `0..n_blocks` is claimed strictly once via `AtomicUsize::fetch_add`.
+    unsafe impl<T: Send> Sync for SlotPtr<T> {}
+
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Option<R>>> = (0..n_blocks).map(|_| std::sync::Mutex::new(None)).collect();
+    let mut slots: Vec<Option<R>> = (0..n_blocks).map(|_| None).collect();
+    let ptr = SlotPtr(slots.as_mut_ptr());
     on_threads(own, n_th, &|| {
         loop {
             let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if b >= n_blocks {
                 break;
             }
-            *slots[b].lock().unwrap() = Some(f(b));
+            let val = f(b);
+            // SAFETY: slot `b` is uniquely owned by this worker.
+            unsafe { *ptr.get().add(b) = Some(val) };
         }
     });
-    slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+    slots.into_iter().map(|s| s.expect("every block completed")).collect()
 }
 
 /// Processes `(bodies, leaves)` in `chunk`-sized slices with a per-worker reusable scratch buffer, returning per-chunk
-/// results in chunk order.
+/// results in chunk order (lock-free atomic chunk claiming and disjoint result slots).
 pub(super) fn par_body_leaf_chunks<R: Send>(
     own: bool,
     bodies: &mut [Body],
@@ -682,56 +789,103 @@ pub(super) fn par_body_leaf_chunks<R: Send>(
     threads: usize,
     f: impl Fn(usize, &mut [Body], &[u32], &mut Vec<(u32, u32)>) -> R + Sync,
 ) -> Vec<R> {
-    let n_chunks = bodies.len().div_ceil(chunk);
+    struct MutPtr<T>(*mut T);
+    impl<T> MutPtr<T> {
+        #[inline]
+        fn get(&self) -> *mut T {
+            self.0
+        }
+    }
+    // SAFETY: callers index strictly disjoint chunk ranges / slots claimed once via `AtomicUsize::fetch_add`.
+    unsafe impl<T: Send> Sync for MutPtr<T> {}
+
+    let total = bodies.len();
+    let n_chunks = total.div_ceil(chunk);
     let n_threads = threads.max(1).min(n_chunks.max(1));
     if n_threads == 1 {
         let mut buf = Vec::with_capacity(256);
         return vec![f(0, bodies, leaves, &mut buf)];
     }
-    let work = std::sync::Mutex::new(bodies.chunks_mut(chunk).zip(leaves.chunks(chunk)).enumerate());
-    let results: std::sync::Mutex<Vec<(usize, R)>> = std::sync::Mutex::new(Vec::with_capacity(n_chunks));
+    let bodies_ptr = MutPtr(bodies.as_mut_ptr());
+    let mut slots: Vec<Option<R>> = (0..n_chunks).map(|_| None).collect();
+    let slots_ptr = MutPtr(slots.as_mut_ptr());
+    let next = std::sync::atomic::AtomicUsize::new(0);
     on_threads(own, n_threads, &|| {
         let mut buf: Vec<(u32, u32)> = Vec::with_capacity(256);
-        let mut local = Vec::new();
         loop {
-            let Some((ci, (bs, ls))) = work.lock().unwrap().next() else { break };
-            local.push((ci, f(ci * chunk, bs, ls, &mut buf)));
-        }
-        if !local.is_empty() {
-            results.lock().unwrap().extend(local);
+            let ci = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if ci >= n_chunks {
+                break;
+            }
+            let lo = ci * chunk;
+            let hi = (lo + chunk).min(total);
+            // SAFETY: each `ci` is claimed once, so `lo..hi` of `bodies` and `slots[ci]` are exclusively owned.
+            let res = unsafe {
+                let bs = std::slice::from_raw_parts_mut(bodies_ptr.get().add(lo), hi - lo);
+                f(lo, bs, &leaves[lo..hi], &mut buf)
+            };
+            unsafe { *slots_ptr.get().add(ci) = Some(res) };
         }
     });
-    let mut parts = results.into_inner().unwrap();
-    parts.sort_unstable_by_key(|p| p.0);
-    parts.into_iter().map(|(_, p)| p).collect()
+    slots.into_iter().map(|s| s.expect("every chunk completed")).collect()
 }
 
 /// `f` over `items` on up to `threads` threads, results in order.
 pub fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    par_blocks_on(false, items, threads, BLOCK, f).into_iter().flatten().collect()
+    let blocks = par_blocks_on(false, items, threads, BLOCK, f);
+    let mut out = Vec::with_capacity(items.len());
+    for blk in blocks {
+        out.extend(blk);
+    }
+    out
 }
 
-/// `par_map` on scoped threads of its own (beside other users of the process's pool).
-pub fn par_map_threads<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    par_blocks_on(true, items, threads, BLOCK, f).into_iter().flatten().collect()
-}
-
-/// `f` over `items` (mutably) on up to `threads` threads, in blocks taken as workers go; results in order.
+/// `f` over `items` (mutably) on up to `threads` threads, in blocks claimed lock-free; writes results directly into
+/// `out` in input order (zero mutexes, zero intermediate per-block `Vec`s or `.flat_map()` doubling copies).
 pub fn par_map_mut<T: Send, R: Send>(items: &mut [T], threads: usize, f: impl Fn(&mut T) -> R + Sync) -> Vec<R> {
-    let n_blocks = items.len().div_ceil(BLOCK);
-    let threads = threads.max(1).min(n_blocks.max(1));
-    if threads == 1 {
+    let total = items.len();
+    let n_blocks = total.div_ceil(BLOCK);
+    let n_th = threads.max(1).min(n_blocks.max(1));
+    if n_th == 1 || total == 0 {
         return items.iter_mut().map(f).collect();
     }
-    let blocks = std::sync::Mutex::new(items.chunks_mut(BLOCK).enumerate());
-    let slots: Vec<std::sync::Mutex<Vec<R>>> = (0..n_blocks).map(|_| Default::default()).collect();
-    on_threads(false, threads, &|| {
+    struct MutPtr<U>(*mut U);
+    impl<U> MutPtr<U> {
+        #[inline]
+        fn get(&self) -> *mut U {
+            self.0
+        }
+    }
+    // SAFETY: each block `b` in `0..n_blocks` is claimed strictly once via `AtomicUsize::fetch_add`, giving exclusive
+    // access to disjoint ranges `lo..hi` in `items` and `out`.
+    unsafe impl<U: Send> Sync for MutPtr<U> {}
+
+    let mut out: Vec<std::mem::MaybeUninit<R>> = Vec::with_capacity(total);
+    // SAFETY: `MaybeUninit<R>` requires no initialization; every slot `0..total` is written once before `assume_init`.
+    unsafe { out.set_len(total) };
+    let items_ptr = MutPtr(items.as_mut_ptr());
+    let out_ptr = MutPtr(out.as_mut_ptr());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    on_threads(false, n_th, &|| {
         loop {
-            let Some((b, c)) = blocks.lock().unwrap().next() else { break };
-            *slots[b].lock().unwrap() = c.iter_mut().map(&f).collect();
+            let b = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if b >= n_blocks {
+                break;
+            }
+            let lo = b * BLOCK;
+            let hi = (lo + BLOCK).min(total);
+            for i in lo..hi {
+                // SAFETY: `i` in `lo..hi` is uniquely owned by this worker.
+                let val = unsafe { f(&mut *items_ptr.get().add(i)) };
+                // SAFETY: `i < total` and uniquely owned by this worker.
+                unsafe { (*out_ptr.get().add(i)).write(val) };
+            }
         }
     });
-    slots.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
+    // Convert `Vec<MaybeUninit<R>>` -> `Vec<R>` in place with zero copy.
+    let mut out = std::mem::ManuallyDrop::new(out);
+    // SAFETY: every element in `0..total` was initialized above, and `MaybeUninit<R>` has identical layout to `R`.
+    unsafe { Vec::from_raw_parts(out.as_mut_ptr().cast::<R>(), total, out.capacity()) }
 }
 
 /// `f` over `items` on up to `threads` threads, in blocks of `block` taken as workers go.
@@ -810,8 +964,9 @@ fn resolve_bodies(
             })
             .collect()
     });
-    let mut q1: Vec<Query> = vec![];
-    let mut q1_at: Vec<(usize, u32)> = vec![];
+    let q1_total: usize = pats.iter().map(Vec::len).sum();
+    let mut q1: Vec<Query> = Vec::with_capacity(q1_total);
+    let mut q1_at: Vec<(usize, u32)> = Vec::with_capacity(q1_total);
     for (bi, ns) in pats.into_iter().enumerate() {
         let b = &bodies[bi];
         for n in ns {
@@ -822,10 +977,14 @@ fn resolve_bodies(
     tm.push(("resolve: gather item-name patterns [cpu, threads]", ms(t)));
     let t = Instant::now();
     let r1 = if q1.is_empty() { vec![] } else { query_chunked(w, &q1)? };
+    let q1_len = q1.len();
+    drop(q1);
     tm.push(("resolve: query set 1 [gpu]", ms(t)));
     let t = Instant::now();
     // The locals walk is per body: run it on worker threads, then gather the queries in body order.
-    let walked = if r1.is_empty() {
+    let has_pat_item = r1.iter().any(|&r| is_pat_item_def(sworld, facts, r));
+    let walked = if !has_pat_item {
+        drop((r1, q1_at));
         let empty: FxMap<u32, u32> = FxMap::default();
         par_map_mut(bodies, threads, |b| walk_body_locals(b, &empty))
     } else {
@@ -835,11 +994,13 @@ fn resolve_bodies(
                 is_path[bi].insert(n, r1[i].res);
             }
         }
+        drop((r1, q1_at));
         let mut work: Vec<(&mut Body, &FxMap<u32, u32>)> = bodies.iter_mut().zip(is_path.iter()).collect();
         par_map_mut(&mut work, threads, |(b, ip)| walk_body_locals(b, ip))
     };
-    let mut q2: Vec<Query> = vec![];
-    let mut q2_at: Vec<(usize, u32)> = vec![];
+    let q2_total: usize = walked.iter().map(Vec::len).sum();
+    let mut q2: Vec<Query> = Vec::with_capacity(q2_total);
+    let mut q2_at: Vec<(usize, u32)> = Vec::with_capacity(q2_total);
     for (bi, qs) in walked.into_iter().enumerate() {
         let def = bodies[bi].def;
         for q in qs {
@@ -851,9 +1012,11 @@ fn resolve_bodies(
     let t = Instant::now();
     if q2.is_empty() {
         tm.push(("resolve: query set 2 [gpu]", ms(t)));
-        return Ok((q1.len(), 0));
+        return Ok((q1_len, 0));
     }
     let r2 = query_chunked(w, &q2)?;
+    let q2_len = q2.len();
+    drop(q2);
     tm.push(("resolve: query set 2 [gpu]", ms(t)));
     let mut unresolved = 0;
     for (i, &(bi, n)) in q2_at.iter().enumerate() {
@@ -866,7 +1029,7 @@ fn resolve_bodies(
             }
         }
     }
-    Ok((q1.len() + q2.len(), unresolved))
+    Ok((q1_len + q2_len, unresolved))
 }
 
 /// `items`: `(crate name, oracle items.txt text)` for the impl numbering; `strip`: the rust-src prefix to remove from
@@ -964,5 +1127,22 @@ mod tests {
         assert_eq!(m.get(&20), Some(&c_item));
         assert_eq!(m.get(&22), None, "CONST's CONST_INIT must not be indexed");
         assert_eq!(m.get(&30), Some(&fn_item));
+    }
+
+    #[test]
+    fn wave130_par_map_mut_lock_free_exact_order_and_drop_safe() {
+        for n in [0usize, 1, 63, 64, 65, 257] {
+            let mut xs: Vec<u32> = (0..n as u32).collect();
+            let ys: Vec<String> = super::par_map_mut(&mut xs, 4, |x| {
+                *x = x.wrapping_mul(3).wrapping_add(1);
+                format!("v{}", *x)
+            });
+            assert_eq!(ys.len(), n);
+            for i in 0..n {
+                let want = (i as u32).wrapping_mul(3).wrapping_add(1);
+                assert_eq!(xs[i], want);
+                assert_eq!(ys[i], format!("v{want}"));
+            }
+        }
     }
 }

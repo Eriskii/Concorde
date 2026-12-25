@@ -160,6 +160,7 @@ impl World {
             env_of: FxMap::default(),
             envs_tag: (0, 0),
             discr_ty,
+            fn_ptr_impls: std::sync::OnceLock::new(),
         }
     }
 }
@@ -432,8 +433,15 @@ fn impl_tables(i: &In) -> ImplPart {
     };
     let build_segs = || {
         let (tk, tv) = (i.tkeys, i.tvals);
-        let tent: Vec<[u32; 3]> = (0..tk.len()).map(|j| [(tk[j] >> 32) as u32, tk[j] as u32, tv[j]]).collect();
-        let tseg: Vec<[u32; 3]> = (0..=defs.len()).map(|t| [i.trait_lo[t], i.trait_bl[t], i.trait_hi[t]]).collect();
+        let tent: Vec<[u32; 3]> =
+            tk.iter().zip(tv).map(|(&k, &v)| [(k >> 32) as u32, k as u32, v]).collect();
+        let n = defs.len() + 1;
+        let tseg: Vec<[u32; 3]> = i.trait_lo[..n]
+            .iter()
+            .zip(&i.trait_bl[..n])
+            .zip(&i.trait_hi[..n])
+            .map(|((&lo, &bl), &hi)| [lo, bl, hi])
+            .collect();
         (tent, tseg, i.spec_parent.to_vec())
     };
     let cpu_threads = concorde_cpu::Capabilities::global().cpu_threads;
@@ -456,82 +464,100 @@ type LangPart = (Vec<u8>, super::world::LangDefs, Vec<u32>, Vec<u32>, Vec<Pred>)
 fn lang_and_preds(i: &In) -> LangPart {
     let n_defs = i.defs.len();
     let dof = i.dof;
-    let mut lang = vec_with_slack(n_defs, 0u8, SYNTH_SLACK);
-    let mut lang_def = super::world::LangDefs([NONE; LANG.len()]);
-    // Scan only def kinds that can carry any solver `LANG` item (all 45 entries are traits, structs, or assoc types;
-    // keep enums/unions/aliases too), skipping >90% of defs before random DRAM probes into `i.lang_tok[node]`.
-    let n_nodes = i.n_nodes.min(i.lang_tok.len());
-    let mut hits: Vec<(u32, u32, usize)> = Vec::new();
-    for def in i.defs {
-        if !matches!(def.kind, dk::TRAIT | dk::STRUCT | dk::ASSOC_TY | dk::ENUM | dk::UNION | dk::TY_ALIAS) {
-            continue;
+    let build_lang = || {
+        let mut lang = vec_with_slack(n_defs, 0u8, SYNTH_SLACK);
+        let mut lang_def = super::world::LangDefs([NONE; LANG.len()]);
+        // Scan only def kinds that can carry any solver `LANG` item (all 45 entries are traits, structs, or assoc
+        // types; keep enums/unions/aliases too), skipping >90% of defs before random DRAM probes into `i.lang_tok`.
+        let n_nodes = i.n_nodes.min(i.lang_tok.len());
+        let mut hits: Vec<(u32, u32, usize)> = Vec::new();
+        for def in i.defs {
+            if !matches!(def.kind, dk::TRAIT | dk::STRUCT | dk::ASSOC_TY | dk::ENUM | dk::UNION | dk::TY_ALIAS) {
+                continue;
+            }
+            let node = def.node as usize;
+            if node >= n_nodes {
+                continue;
+            }
+            let t = i.lang_tok[node];
+            if t == NONE || dof[node] != def.id {
+                continue;
+            }
+            let (a, b) = (i.tlo[t as usize] as usize + 1, i.thi[t as usize] as usize - 1);
+            if let Some(k) = LANG.iter().position(|n| n.as_bytes() == &i.src[a..b]) {
+                hits.push((def.node, def.id, k));
+            }
         }
-        let node = def.node as usize;
-        if node >= n_nodes {
-            continue;
+        // Apply in ascending node order (a later node wins, matching a node-order scan).
+        hits.sort_unstable_by_key(|&(node, _, _)| node);
+        for (_, def, k) in hits {
+            lang[def as usize] = k as u8 + 1;
+            lang_def[k] = def;
         }
-        let t = i.lang_tok[node];
-        if t == NONE || dof[node] != def.id {
-            continue;
+        (lang, lang_def)
+    };
+    let build_preds = || {
+        // O(N) counting sort by owner def, preserving ascending row order within each def.
+        // Cache `dof[r[0]]` in a compact sequential `row_defs` buffer during pass 1 to avoid a second sweep of random
+        // DRAM probes into the 40-80 MB `dof` table during pass 2.
+        let p0 = &i.prow0[..i.n_rows];
+        let mut pred_count = vec_with_slack(n_defs, 0u32, SYNTH_SLACK);
+        let mut row_defs = Vec::with_capacity(p0.len());
+        let mut total = 0usize;
+        for r in p0 {
+            let def = dof[r[0] as usize];
+            row_defs.push(def);
+            if def != NONE {
+                pred_count[def as usize] += 1;
+                total += 1;
+            }
         }
-        let (a, b) = (i.tlo[t as usize] as usize + 1, i.thi[t as usize] as usize - 1);
-        if let Some(k) = LANG.iter().position(|n| n.as_bytes() == &i.src[a..b]) {
-            hits.push((def.node, def.id, k));
+        let mut pred_first = vec_with_slack(n_defs, 0u32, SYNTH_SLACK);
+        let mut off = 0u32;
+        for d in 0..n_defs {
+            let c = pred_count[d];
+            if c != 0 {
+                pred_first[d] = off;
+                off += c;
+            }
         }
-    }
-    // Apply in ascending node order (a later node wins, matching a node-order scan).
-    hits.sort_unstable_by_key(|&(node, _, _)| node);
-    for (_, def, k) in hits {
-        lang[def as usize] = k as u8 + 1;
-        lang_def[k] = def;
-    }
-    // O(N) counting sort by owner def, preserving ascending row order within each def.
-    let p0 = i.prow0;
-    let mut pred_count = vec_with_slack(n_defs, 0u32, SYNTH_SLACK);
-    let mut total = 0usize;
-    for r in &p0[..i.n_rows] {
-        let def = dof[r[0] as usize];
-        if def != NONE {
-            pred_count[def as usize] += 1;
-            total += 1;
+        let mut preds: Vec<Pred> = Vec::with_capacity(total + SYNTH_SLACK * 4);
+        let spare = &mut preds.spare_capacity_mut()[..total];
+        // Scatter in-place using `pred_first` as write cursor, then restore `pred_first[d] -= pred_count[d]`.
+        for (r, &def) in p0.iter().zip(&row_defs) {
+            if def != NONE {
+                let dst = pred_first[def as usize] as usize;
+                pred_first[def as usize] = (dst + 1) as u32;
+                spare[dst].write(Pred {
+                    kind: r[1] & 0xFF,
+                    tags: (r[1] >> 8) & 0xFF,
+                    neg: (r[1] >> 16) & 1 != 0,
+                    a: r[2],
+                    b: r[3],
+                });
+            }
         }
-    }
-    let mut pred_first = vec_with_slack(n_defs, 0u32, SYNTH_SLACK);
-    let mut off = 0u32;
-    for d in 0..n_defs {
-        let c = pred_count[d];
-        if c != 0 {
-            pred_first[d] = off;
-            off += c;
+        for d in 0..n_defs {
+            let c = pred_count[d];
+            if c != 0 {
+                pred_first[d] -= c;
+            }
         }
-    }
-    let mut preds: Vec<Pred> = Vec::with_capacity(total + SYNTH_SLACK * 4);
-    let spare = &mut preds.spare_capacity_mut()[..total];
-    // Scatter in-place using `pred_first` as write cursor, then restore `pred_first[d] -= pred_count[d]` (zero 1.4 MB
-    // `cursor` allocation/fault).
-    for r in &p0[..i.n_rows] {
-        let def = dof[r[0] as usize];
-        if def != NONE {
-            let dst = pred_first[def as usize] as usize;
-            pred_first[def as usize] = (dst + 1) as u32;
-            spare[dst].write(Pred {
-                kind: r[1] & 0xFF,
-                tags: (r[1] >> 8) & 0xFF,
-                neg: (r[1] >> 16) & 1 != 0,
-                a: r[2],
-                b: r[3],
-            });
-        }
-    }
-    for d in 0..n_defs {
-        let c = pred_count[d];
-        if c != 0 {
-            pred_first[d] -= c;
-        }
-    }
-    // SAFETY: `pred_count` and `pred_first` were computed from the exact same `p0[..i.n_rows]` filter, so every index
-    // in `0..total` is written exactly once.
-    unsafe { preds.set_len(total) };
+        // SAFETY: `pred_count` and `pred_first` were computed from the exact same `p0` filter, so every index in
+        // `0..total` is written exactly once.
+        unsafe { preds.set_len(total) };
+        (pred_first, pred_count, preds)
+    };
+    let ((lang, lang_def), (pred_first, pred_count, preds)) =
+        if concorde_cpu::Capabilities::global().cpu_threads >= 3 && n_defs >= 16_384 {
+            std::thread::scope(|sc| {
+                let h_lang = sc.spawn(build_lang);
+                let pr = build_preds();
+                (h_lang.join().unwrap(), pr)
+            })
+        } else {
+            (build_lang(), build_preds())
+        };
     (lang, lang_def, pred_first, pred_count, preds)
 }
 

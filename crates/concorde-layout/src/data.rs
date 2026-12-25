@@ -63,6 +63,45 @@ impl FieldsShape {
 pub enum TagEncoding {
     Direct,
     Niche { untagged_variant: usize, niche_variants: (usize, usize), niche_start: u128 },
+    /// `I-05b` Closed-world low-alignment-bit pointer tagging (`16 B -> 8 B`, `BackendRepr::Scalar(I64)`).
+    /// - Variant `v` (`0..variants.len() <= 32`) carries a non-null aligned thin pointer iff `(ptr_variant_mask >> v) & 1 != 0`.
+    /// - Pointer variant `v` encodes as `ptr_addr | tag_val` where `tag_val = (ptr_variant_mask & ((1u64 << v) - 1)).count_ones()`.
+    /// - ZST/unit variant `v` encodes as sentinel `((!ptr_variant_mask) & ((1u64 << v) - 1)).count_ones()` (`word & !tag_mask == 0`).
+    /// - Decoding: `ptr = word & !tag_mask`, `tag = word & tag_mask`; if `ptr != 0`, active variant is the `tag`-th set bit of
+    ///   `ptr_variant_mask`; else active variant is the `tag`-th clear bit of `ptr_variant_mask`.
+    /// - Fast path when all variants are pointers (`ptr_variant_mask == (1u64 << n_variants) - 1`): `variant_index == word & tag_mask`!
+    LowBitPtr { tag_bits: u8, tag_mask: u64, ptr_variant_mask: u64 },
+}
+
+impl TagEncoding {
+    /// For [`TagEncoding::LowBitPtr`], returns `(is_ptr_variant, tag_or_sentinel)` for `variant`.
+    #[inline]
+    pub const fn low_bit_ptr_variant_code(ptr_variant_mask: u64, variant: usize) -> (bool, u8) {
+        let lower_mask = if variant >= 64 { u64::MAX } else { (1u64 << variant) - 1 };
+        let is_ptr = ((ptr_variant_mask >> variant) & 1) != 0;
+        let code = if is_ptr {
+            (ptr_variant_mask & lower_mask).count_ones() as u8
+        } else {
+            ((!ptr_variant_mask) & lower_mask).count_ones() as u8
+        };
+        (is_ptr, code)
+    }
+
+    /// Inverse of [`Self::low_bit_ptr_variant_code`]: returns the variant index for `(is_ptr, tag_or_sentinel)`.
+    #[inline]
+    pub fn low_bit_ptr_variant_of(ptr_variant_mask: u64, is_ptr: bool, code: u8, n_variants: usize) -> Option<usize> {
+        let mut seen = 0u8;
+        for v in 0..n_variants.min(64) {
+            let bit = ((ptr_variant_mask >> v) & 1) != 0;
+            if bit == is_ptr {
+                if seen == code {
+                    return Some(v);
+                }
+                seen += 1;
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]

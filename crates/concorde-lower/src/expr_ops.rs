@@ -532,22 +532,93 @@ impl Fx<'_, '_, '_> {
         self.arith_into(op, lt, l, rt, r, dst)
     }
 
+    /// Flattens a contiguous same-operator `&&` or `||` chain (through `E_PAREN`, stopping at any node with
+    /// adjustments or coercions) left-to-right so `((a && b) && c) && d` compiles to a single short-circuit cascade
+    /// instead of chained `bool` phis + redundant `tst + b.eq` hops on mismatch.
+    fn collect_short_circuit_chain(&self, c: u32, op_kind: u32, out: &mut Vec<u32>) {
+        flatten_short_circuit_chain(
+            c,
+            op_kind,
+            |n| self.nk(n),
+            |n| self.fl(n),
+            |n| {
+                let ks = self.kids(n);
+                (ks[0], ks.get(1).copied().unwrap_or(0))
+            },
+            |n| self.tb.adj.get(&n).is_some_and(|a| !a.is_empty()) || self.tb.coerce_to.contains_key(&n),
+            out,
+        );
+    }
+
+    /// Whether `c` is a pure boolean `&&`/`||`/`!` tree (no adjustments/coercions) that `cond_jump` can route
+    /// directly without materializing an intermediate `bool` temp.
+    pub(crate) fn is_pure_bool_branch(&mut self, mut c: u32) -> R<bool> {
+        loop {
+            if self.tb.adj.get(&c).is_some_and(|a| !a.is_empty()) || self.tb.coerce_to.contains_key(&c) {
+                return Ok(false);
+            }
+            match self.nk(c) {
+                k::E_PAREN => c = self.kids(c)[0],
+                k::E_BINARY if matches!(self.fl(c) & k::F_OP_MASK, k::B_AND | k::B_OR) => return Ok(true),
+                k::E_UNARY if (self.fl(c) & 3) == k::U_NOT => {
+                    let kid = self.kids(c)[0];
+                    if self.tb.adj.get(&kid).is_some_and(|a| !a.is_empty()) || self.tb.coerce_to.contains_key(&kid) {
+                        return Ok(false);
+                    }
+                    let tc = self.nty(c)?;
+                    let tk = self.nty(kid)?;
+                    return Ok(self.cx.tkind(tc) == tk::BOOL && self.cx.tkind(tk) == tk::BOOL);
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+
     /// `l && r`, `l || r`. Each operand is a terminating scope (rustc): its temporaries are dropped right after it.
+    /// Flattens chains (`a && b && c && d`, `(a || b) && c`) into a single `short_blk` + `done` block so mismatching
+    /// clauses jump straight to `short_blk` with zero intermediate `bool` phis or redundant `tst + b.eq` hops.
     fn short_circuit(&mut self, n: u32, is_and: bool, l: u32, r: u32) -> R<V> {
+        let op_kind = if is_and { k::B_AND } else { k::B_OR };
+        let mut clauses = Vec::with_capacity(4);
+        self.collect_short_circuit_chain(l, op_kind, &mut clauses);
+        self.collect_short_circuit_chain(r, op_kind, &mut clauses);
+
         let res = self.take_sc_dest(n, TY_I8);
+        let short_blk = self.b.new_block();
+        let done = self.b.new_block();
+
+        let last = clauses.pop().expect("short_circuit has >= 2 clauses");
+        for c in clauses {
+            if self.is_pure_bool_branch(c)? {
+                let next = self.b.new_block();
+                if is_and {
+                    self.cond_jump_fall(c, next, short_blk, true)?;
+                } else {
+                    self.cond_jump_fall(c, short_blk, next, false)?;
+                }
+                self.b.place(next);
+            } else {
+                let mark = self.temps.len();
+                let (v, _) = self.expr_t(c)?;
+                let s = self.sc(v, TY_I8)?;
+                self.flush_temps(mark)?;
+                if is_and {
+                    self.b.jmp_z(s, short_blk);
+                } else {
+                    self.b.jmp_nz(s, short_blk);
+                }
+            }
+        }
+
         let mark = self.temps.len();
-        let (lv, _) = self.expr_t(l)?;
-        let ls = self.sc(lv, TY_I8)?;
-        self.b.copy(TY_I8, res, ls);
-        self.flush_temps(mark)?;
-        let (rhs, done) = (self.b.new_block(), self.b.new_block());
-        if is_and { self.b.jmp_nz(ls, rhs) } else { self.b.jmp_z(ls, rhs) };
-        self.goto(done);
-        self.b.place(rhs);
-        let (rv, _) = self.expr_t(r)?;
+        let (rv, _) = self.expr_t(last)?;
         let rs = self.sc(rv, TY_I8)?;
         self.b.copy(TY_I8, res, rs);
         self.flush_temps(mark)?;
+        self.goto(done);
+
+        self.b.place(short_blk);
+        self.b.konst(TY_I8, res, u64::from(!is_and));
         self.enter(done);
         Ok(V::Sc(res, TY_I8))
     }
@@ -813,5 +884,92 @@ impl Fx<'_, '_, '_> {
         let V::Sc(d, ty) = v else { return Err("compound assignment result".into()) };
         self.st(pl, ty, d);
         Ok(V::Zst)
+    }
+}
+
+/// Iteratively flattens a same-operator `&&` or `||` expression tree left-to-right (stripping `E_PAREN`, stopping at
+/// opposite operators or nodes with adjustments/coercions).
+fn flatten_short_circuit_chain(
+    mut c: u32,
+    op_kind: u32,
+    nk: impl Fn(u32) -> u16,
+    fl: impl Fn(u32) -> u32,
+    kids: impl Fn(u32) -> (u32, u32),
+    has_adj: impl Fn(u32) -> bool,
+    out: &mut Vec<u32>,
+) {
+    let mut stack = Vec::new();
+    loop {
+        if !has_adj(c) {
+            match nk(c) {
+                k::E_PAREN => {
+                    c = kids(c).0;
+                    continue;
+                }
+                k::E_BINARY if (fl(c) & k::F_OP_MASK) == op_kind => {
+                    let (lhs, rhs) = kids(c);
+                    stack.push(rhs);
+                    c = lhs;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+        match stack.pop() {
+            Some(next) => c = next,
+            None => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave107_flatten_short_circuit_chain_preserves_order_opposite_op_and_adj_barriers() {
+        // Nodes:
+        //   0..=3: leaf comparisons (a, b, c, d)
+        //   4: (0 && 1)
+        //   5: paren(4)
+        //   6: (5 && 2)
+        //   7: (6 && 3)             -> flattens to [0, 1, 2, 3]
+        //   8: (0 || 1)
+        //   9: (8 && 2)             -> flattens to [8, 2] (stops at opposite op `||`)
+        //  10: (0 && 1) with adj    -> barrier stops flattening at 10
+        //  11: (10 && 2)            -> flattens to [10, 2]
+        let kinds = [
+            k::E_LIT, k::E_LIT, k::E_LIT, k::E_LIT,
+            k::E_BINARY, k::E_PAREN, k::E_BINARY, k::E_BINARY,
+            k::E_BINARY, k::E_BINARY, k::E_BINARY, k::E_BINARY,
+        ];
+        let flags = [
+            0, 0, 0, 0,
+            k::B_AND, 0, k::B_AND, k::B_AND,
+            k::B_OR, k::B_AND, k::B_AND, k::B_AND,
+        ];
+        let children: [(u32, u32); 12] = [
+            (0, 0), (0, 0), (0, 0), (0, 0),
+            (0, 1), (4, 0), (5, 2), (6, 3),
+            (0, 1), (8, 2), (0, 1), (10, 2),
+        ];
+        let run = |root: u32, op: u32| {
+            let mut out = Vec::new();
+            flatten_short_circuit_chain(
+                root,
+                op,
+                |n| kinds[n as usize],
+                |n| flags[n as usize],
+                |n| children[n as usize],
+                |n| n == 10,
+                &mut out,
+            );
+            out
+        };
+        assert_eq!(run(7, k::B_AND), vec![0, 1, 2, 3]);
+        assert_eq!(run(9, k::B_AND), vec![8, 2]);
+        assert_eq!(run(11, k::B_AND), vec![10, 2]);
+        assert_eq!(run(8, k::B_OR), vec![0, 1]);
     }
 }

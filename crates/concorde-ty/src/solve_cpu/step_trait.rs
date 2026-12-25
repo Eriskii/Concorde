@@ -7,7 +7,7 @@
 use super::goal::*;
 use super::solver::{Solver, Step, Work};
 use super::tcx::FxMap;
-use super::unify::{UState, unify_args};
+use super::unify::{UState, unify_args, with_ustate};
 use crate::consts::{EMPTY_LIST, UNSET, tk};
 use concorde_cpu::FxSet;
 
@@ -21,6 +21,14 @@ pub(crate) struct TraitWork {
     pub norm_done: bool,
 }
 
+/// Compact wait state for `step_eval` only while `try_norm_self_goal` is waiting on `NORM` / delegated `EVAL`.
+pub(crate) struct EvalNormWork {
+    pub norm_last: [Option<Key>; 2],
+}
+
+const EVAL_ASKED_TRAIT: u8 = 1 << 0;
+const EVAL_ASKED_CAND: u8 = 1 << 1;
+
 enum NormSelf {
     /// No normalization applied (not an alias proj, exact env clause matched, or rigid); continue normally.
     Proceed,
@@ -32,7 +40,36 @@ enum NormSelf {
 
 impl Solver<'_> {
     /// Binds over the goal's canonical variables from a header unification whose parameters are all bound.
-    fn header_binds(&mut self, st: &UState, ng: usize) -> u32 {
+    pub(crate) fn header_binds(&mut self, st: &UState, ng: usize) -> u32 {
+        if ng == 0 {
+            return 0;
+        }
+        if ng <= 8 {
+            let mut conv = [UNSET; 8];
+            let mut any = false;
+            for k in 0..ng {
+                let mut v = st.var(k as u32);
+                if v != UNSET {
+                    if st.is_pat(k) {
+                        v = self.tcx.subst(v, &st.pbind);
+                    }
+                    conv[k] = v;
+                    any = true;
+                }
+            }
+            if !any {
+                return 0;
+            }
+            let mut b = [UNSET; 8];
+            let mut any_b = false;
+            for k in 0..ng {
+                if conv[k] != UNSET {
+                    b[k] = self.tcx.resolve(conv[k], &conv[..ng]);
+                    any_b |= b[k] != UNSET;
+                }
+            }
+            return if !any_b { 0 } else { self.tcx.intern_args_list(&b[..ng]) };
+        }
         let mut conv: Vec<u32> = (0..ng).map(|k| st.var(k as u32)).collect();
         for k in 0..ng {
             if conv[k] != UNSET && st.is_pat(k) {
@@ -41,50 +78,80 @@ impl Solver<'_> {
         }
         let b: Vec<u32> =
             (0..ng).map(|k| if conv[k] == UNSET { UNSET } else { self.tcx.resolve(conv[k], &conv) }).collect();
-        if b.iter().all(|&x| x == UNSET) { 0 } else { self.tcx.intern_list(&b) }
+        if b.iter().all(|&x| x == UNSET) { 0 } else { self.tcx.intern_args_list(&b) }
     }
 
     /// The answer for a lone candidate when no nested obligation is needed to complete it.
     fn lone(&mut self, tr: u32, goal: &[u32], c: Cand, env: u32) -> Option<Answer> {
-        let ng = self.max_var(goal) as usize;
         let mut a = Answer { status: Status::Ok, cand: c.kind, rec: c.id, ..Default::default() };
         match c.kind {
             CandKind::Impl => {
-                let st = self.match_impl(c.id, goal)?;
-                if !st.deferred.is_empty() || st.pbind.contains(&UNSET) {
-                    return None;
+                let ng = self.max_var(goal) as usize;
+                let (args, binds) = with_ustate(0, |st| {
+                    if !self.match_impl_into(c.id, goal, st) || !st.deferred.is_empty() || st.pbind.contains(&UNSET) {
+                        return None;
+                    }
+                    let args = if st.pbind.is_empty() { EMPTY_LIST } else { self.tcx.intern_args_list(&st.pbind) };
+                    let binds = self.header_binds(st, ng);
+                    Some((args, binds))
+                })?;
+                a.args = args;
+                a.binds = binds;
+                // An unconditional impl (0 active where-clauses, 0 deferred equalities, all params bound) is already
+                // fully evaluated — letting `step_eval` skip creating and solving a redundant `CANDEVAL` child node.
+                if !self.impl_has_obls(self.w.impls[c.id as usize].def) {
+                    a.flags |= af::EVALUATED;
                 }
-                a.args = if st.pbind.is_empty() { EMPTY_LIST } else { self.tcx.intern_list(&st.pbind) };
-                a.binds = self.header_binds(&st, ng);
             }
             CandKind::Env => {
                 if self.env_cand_needs_eval(c.id, goal, env) {
                     return None;
+                }
+                let ng = self.max_var(goal) as usize;
+                if ng == 0 {
+                    return Some(a);
                 }
                 let Clause::Trait { args, .. } =
                     super::solver::env_clauses(self.table.envs, &self.envs, env)[c.id as usize]
                 else {
                     return Some(a);
                 };
-                let mut st = UState::new(0);
-                unify_args(&self.tcx, self.tcx.list(args), goal, &mut st, true);
-                a.binds = self.header_binds(&st, ng);
+                a.binds = with_ustate(0, |st| {
+                    unify_args(&self.tcx, self.tcx.list(args), goal, st, true);
+                    self.header_binds(st, ng)
+                });
             }
             CandKind::Object => {
+                // With no goal inference variables, `header_binds` is always `0` and multiple matching supertrait refs
+                // cannot disagree on bindings — skip `object_traits` + `elaborate` + TLS completely.
+                let ng = self.max_var(goal) as usize;
+                if ng == 0 {
+                    return Some(a);
+                }
                 // The object's trait ref binds the goal's variables (`dyn Fn(&[u8]): Fn<(?A,)>` gives `?A = &[u8]`).
                 // Two of its trait refs that fit with different bindings (`dyn Both: PartialEq<?R>` with `trait Both:
                 // PartialEq<Foo> + PartialEq<Bar>`) are rustc's two object candidates: ambiguous, nothing bound.
+                let traits = self.object_traits(goal[0]);
                 let mut first = None;
-                for (t, args) in self.object_traits(goal[0]) {
-                    let mut st = UState::new(0);
-                    if t == tr && unify_args(&self.tcx, &args, goal, &mut st, true) {
-                        let b = self.header_binds(&st, ng);
-                        match &first {
-                            None => first = Some(b),
-                            Some(f) if *f == b => {}
-                            Some(_) => return Some(Answer { status: Status::Ambig, ..a }),
+                let ambig = with_ustate(0, |st| {
+                    for (t, args) in &traits {
+                        if *t != tr {
+                            continue;
+                        }
+                        st.reset(0);
+                        if unify_args(&self.tcx, args, goal, st, true) {
+                            let b = self.header_binds(st, ng);
+                            match &first {
+                                None => first = Some(b),
+                                Some(f) if *f == b => {}
+                                Some(_) => return true,
+                            }
                         }
                     }
+                    false
+                });
+                if ambig {
+                    return Some(Answer { status: Status::Ambig, ..a });
                 }
                 if let Some(b) = first {
                     a.binds = b;
@@ -94,10 +161,15 @@ impl Solver<'_> {
             // An alias bound (`assemble`, `alias_bound_args`) binds the goal's variables as a where-clause does:
             // `<F as Family>::Member<u8>: Collection<?T>` by `type Member<T>: Collection<T>` gives `?T = u8`.
             CandKind::Builtin if self.w.lk(tr) == 0 => {
+                let ng = self.max_var(goal) as usize;
+                if ng == 0 {
+                    return Some(a);
+                }
                 if let Some(args) = self.alias_bound_args(tr, goal) {
-                    let mut st = UState::new(0);
-                    unify_args(&self.tcx, &args, goal, &mut st, true);
-                    a.binds = self.header_binds(&st, ng);
+                    a.binds = with_ustate(0, |st| {
+                        unify_args(&self.tcx, &args, goal, st, true);
+                        self.header_binds(st, ng)
+                    });
                 }
             }
             _ => {}
@@ -133,7 +205,7 @@ impl Solver<'_> {
                 }
             }
         }
-        if out.iter().all(|&x| x == UNSET) { 0 } else { self.tcx.intern_list(&out) }
+        if out.iter().all(|&x| x == UNSET) { 0 } else { self.tcx.intern_args_list(&out) }
     }
 
     /// If `goal[0]` is a normalizable `ALIAS_PROJ` (without an exact `env` trait clause on `goal[0]`), normalizes it
@@ -186,10 +258,19 @@ impl Solver<'_> {
         if norm_me == me {
             return NormSelf::Proceed;
         }
-        let mut ngo = goal.to_vec();
-        ngo[0] = norm_me;
-        let (canon2, vars2) = self.tcx.canonicalize_cow(&ngo);
-        let l2 = self.tcx.intern_list(&canon2);
+        let mut ngo_stack = [0u32; 8];
+        let mut ngo_heap: Vec<u32>;
+        let ngo: &[u32] = if goal.len() <= 8 {
+            ngo_stack[..goal.len()].copy_from_slice(goal);
+            ngo_stack[0] = norm_me;
+            &ngo_stack[..goal.len()]
+        } else {
+            ngo_heap = goal.to_vec();
+            ngo_heap[0] = norm_me;
+            &ngo_heap
+        };
+        let (canon2, vars2) = self.tcx.canonicalize_cow(ngo);
+        let l2 = self.tcx.intern_args_list(&canon2);
         let env2 = self.child_env(env, &canon2);
         let dkey = Key([op_code << 24 | tr & 0xFF_FFFF, l2, env2, 0]);
         let Some((_, mut ans)) = self.child(g, dkey, &mut norm_last[1]) else {
@@ -200,6 +281,62 @@ impl Solver<'_> {
             ans.binds = self.remap_delegated_binds(ans.binds, &vars2, ng);
         }
         NormSelf::Done(ans)
+    }
+
+    /// Zero-alloc fast path for a single-candidate `step_trait` goal (avoids `Box<TraitWork>`, `Vec<Cand>`, and
+    /// `Vec<Option<Key>>` by storing `Work::TraitOne` inline in the 16-byte `Work` enum while waiting on `CANDEVAL`).
+    fn finish_single_cand(
+        &mut self,
+        g: u32,
+        tr: u32,
+        goal: &[u32],
+        env: u32,
+        c: Cand,
+        reserved: bool,
+        asked: bool,
+    ) -> Step {
+        let needs_eval = asked
+            || c.kind == CandKind::Impl
+            || (matches!(c.kind, CandKind::Builtin | CandKind::Auto) && c.id != 0)
+            || (c.kind == CandKind::Env && self.env_cand_needs_eval(c.id, goal, env));
+        let ev = if !needs_eval {
+            None
+        } else {
+            let ckey = Key([op::CANDEVAL << 24, g, c.pack(), 0]);
+            let mut last = if asked { Some(ckey) } else { None };
+            match self.child(g, ckey, &mut last) {
+                None => {
+                    self.nodes[g as usize].work = Work::TraitOne { packed: c.pack(), reserved };
+                    return Step::Wait;
+                }
+                Some((_, a)) => Some(a),
+            }
+        };
+        match ev {
+            Some(a) => match a.status {
+                Status::Ok | Status::Ambig => {
+                    if a.status == Status::Ambig && self.tcx.list(a.args).contains(&UNSET) {
+                        if goal.iter().any(|&x| self.tcx.arg_flags(x) & crate::consts::tf::HAS_INFER != 0) {
+                            return Step::Done(Answer { flags: 0, ..a });
+                        }
+                        return Step::Done(Answer::err(Why::Unbound));
+                    }
+                    Step::Done(Answer {
+                        flags: if a.status == Status::Ok { af::EVALUATED } else { 0 },
+                        status: Status::Ok,
+                        ..a
+                    })
+                }
+                Status::Err => Step::Done(Answer::err(Why::Child)),
+                _ => Step::Done(Answer::of(if reserved { Status::Ambig } else { Status::No })),
+            },
+            None => Step::Done(self.lone(tr, goal, c, env).unwrap_or(Answer {
+                status: Status::Ok,
+                cand: c.kind,
+                rec: c.id,
+                ..Default::default()
+            })),
+        }
     }
 
     pub(crate) fn step_trait(&mut self, g: u32) -> Step {
@@ -218,8 +355,11 @@ impl Solver<'_> {
             }
         };
         let mut tw = match std::mem::replace(&mut self.nodes[g as usize].work, Work::None) {
+            Work::TraitOne { packed, reserved } => {
+                return self.finish_single_cand(g, tr, goal, env, Cand::unpack(packed), reserved, true);
+            }
             Work::Trait(mut t) if !t.norm_done => {
-                match self.try_norm_self_goal(g, op::TRAIT, tr, &goal, env, &mut t.norm_last) {
+                match self.try_norm_self_goal(g, op::TRAIT, tr, goal, env, &mut t.norm_last) {
                     NormSelf::Wait => {
                         self.nodes[g as usize].work = Work::Trait(t);
                         return Step::Wait;
@@ -227,17 +367,19 @@ impl Solver<'_> {
                     NormSelf::Done(a) => return Step::Done(a),
                     NormSelf::Proceed => {}
                 }
-                let asm = self.assemble(tr, &goal, env);
+                let asm = self.assemble(tr, goal, env);
                 if asm.neg || asm.cands.is_empty() {
                     return Step::Done(Answer::of(if asm.reserved && !asm.neg { Status::Ambig } else { Status::No }));
                 }
-                if asm.cands.len() == 1
-                    && let Some(a) = self.lone(tr, &goal, asm.cands[0], env)
-                {
-                    return Step::Done(a);
+                if asm.cands.len() == 1 {
+                    let c = asm.cands[0];
+                    if let Some(a) = self.lone(tr, goal, c, env) {
+                        return Step::Done(a);
+                    }
+                    return self.finish_single_cand(g, tr, goal, env, c, asm.reserved, false);
                 }
                 t.last = vec![None; asm.cands.len()];
-                t.cands = asm.cands;
+                t.cands = asm.cands.into_vec();
                 t.reserved = asm.reserved;
                 t.norm_done = true;
                 t
@@ -262,7 +404,7 @@ impl Solver<'_> {
                     return Step::Done(Answer::err(Why::Unsupported));
                 }
                 let mut norm_last = [None, None];
-                match self.try_norm_self_goal(g, op::TRAIT, tr, &goal, env, &mut norm_last) {
+                match self.try_norm_self_goal(g, op::TRAIT, tr, goal, env, &mut norm_last) {
                     NormSelf::Wait => {
                         self.nodes[g as usize].work = Work::Trait(Box::new(TraitWork {
                             cands: Vec::new(),
@@ -277,18 +419,20 @@ impl Solver<'_> {
                     NormSelf::Done(a) => return Step::Done(a),
                     NormSelf::Proceed => {}
                 }
-                let asm = self.assemble(tr, &goal, env);
+                let asm = self.assemble(tr, goal, env);
                 if asm.neg || asm.cands.is_empty() {
                     return Step::Done(Answer::of(if asm.reserved && !asm.neg { Status::Ambig } else { Status::No }));
                 }
-                if asm.cands.len() == 1
-                    && let Some(a) = self.lone(tr, &goal, asm.cands[0], env)
-                {
-                    return Step::Done(a);
+                if asm.cands.len() == 1 {
+                    let c = asm.cands[0];
+                    if let Some(a) = self.lone(tr, goal, c, env) {
+                        return Step::Done(a);
+                    }
+                    return self.finish_single_cand(g, tr, goal, env, c, asm.reserved, false);
                 }
                 Box::new(TraitWork {
                     last: vec![None; asm.cands.len()],
-                    cands: asm.cands,
+                    cands: asm.cands.into_vec(),
                     reserved: asm.reserved,
                     spec_last: Vec::new(),
                     norm_last,
@@ -296,55 +440,105 @@ impl Solver<'_> {
                 })
             }
         };
-        let mut evals: Vec<Option<Answer>> = Vec::new();
+        let n_cands = tw.cands.len();
+        let mut evals_stack = [None; 8];
+        let mut evals_heap: Vec<Option<Answer>> = if n_cands > 8 { Vec::with_capacity(n_cands) } else { Vec::new() };
         let mut waiting = false;
-        for i in 0..tw.cands.len() {
+        for i in 0..n_cands {
             let c = tw.cands[i];
             let needs_eval = c.kind == CandKind::Impl
                 || (matches!(c.kind, CandKind::Builtin | CandKind::Auto) && c.id != 0)
-                || (c.kind == CandKind::Env && self.env_cand_needs_eval(c.id, &goal, env));
-            if !needs_eval {
-                evals.push(None);
-                continue;
-            }
-            match self.child(g, Key([op::CANDEVAL << 24, g, c.pack(), 0]), &mut tw.last[i]) {
-                None => waiting = true,
-                Some((_, a)) => evals.push(Some(a)),
+                || (c.kind == CandKind::Env && self.env_cand_needs_eval(c.id, goal, env));
+            let val = if !needs_eval {
+                None
+            } else {
+                match self.child(g, Key([op::CANDEVAL << 24, g, c.pack(), 0]), &mut tw.last[i]) {
+                    None => {
+                        waiting = true;
+                        None
+                    }
+                    Some((_, a)) => Some(a),
+                }
+            };
+            if n_cands <= 8 {
+                evals_stack[i] = val;
+            } else {
+                evals_heap.push(val);
             }
         }
         if waiting {
             self.nodes[g as usize].work = Work::Trait(tw);
             return Step::Wait;
         }
-        let mut alive: Vec<(Cand, Option<Answer>)> = Vec::new();
-        let mut any_err = false;
-        for (c, e) in tw.cands.iter().zip(evals) {
-            match e.map(|a| a.status) {
-                None | Some(Status::Ok) | Some(Status::Ambig) => alive.push((*c, e)),
-                Some(Status::Err) => any_err = true,
-                _ => {}
+        let evals: &[Option<Answer>] = if n_cands <= 8 { &evals_stack[..n_cands] } else { &evals_heap };
+        let (c, e) = if n_cands <= 8 {
+            let mut alive_stack = [(Cand { kind: CandKind::None, id: 0 }, None); 8];
+            let mut n_alive = 0usize;
+            let mut any_err = false;
+            for (cand, &ev) in tw.cands.iter().zip(evals) {
+                match ev.map(|a| a.status) {
+                    None | Some(Status::Ok) | Some(Status::Ambig) => {
+                        alive_stack[n_alive] = (*cand, ev);
+                        n_alive += 1;
+                    }
+                    Some(Status::Err) => any_err = true,
+                    _ => {}
+                }
             }
-        }
-        if alive.is_empty() {
-            return Step::Done(if any_err {
-                Answer::err(Why::Child)
+            if n_alive == 0 {
+                return Step::Done(if any_err {
+                    Answer::err(Why::Child)
+                } else {
+                    Answer::of(if tw.reserved { Status::Ambig } else { Status::No })
+                });
+            }
+            if n_alive == 1 {
+                alive_stack[0]
             } else {
-                Answer::of(if tw.reserved { Status::Ambig } else { Status::No })
-            });
-        }
-        if alive.len() > 1
-            && alive.iter().any(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok))
-        {
-            alive.retain(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok));
-        }
-        if alive.len() > 1 && !self.spec_winnow(g, &mut tw, &mut alive) {
-            self.nodes[g as usize].work = Work::Trait(tw);
-            return Step::Wait;
-        }
-        if alive.len() > 1 {
-            return Step::Done(Answer::of(Status::Ambig));
-        }
-        let (c, e) = alive[0];
+                let mut alive: Vec<(Cand, Option<Answer>)> = alive_stack[..n_alive].to_vec();
+                if alive.iter().any(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok)) {
+                    alive.retain(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok));
+                }
+                if alive.len() > 1 && !self.spec_winnow(g, &mut tw, &mut alive) {
+                    self.nodes[g as usize].work = Work::Trait(tw);
+                    return Step::Wait;
+                }
+                if alive.len() > 1 {
+                    return Step::Done(Answer::of(Status::Ambig));
+                }
+                alive[0]
+            }
+        } else {
+            let mut alive: Vec<(Cand, Option<Answer>)> = Vec::with_capacity(n_cands);
+            let mut any_err = false;
+            for (cand, &ev) in tw.cands.iter().zip(evals) {
+                match ev.map(|a| a.status) {
+                    None | Some(Status::Ok) | Some(Status::Ambig) => alive.push((*cand, ev)),
+                    Some(Status::Err) => any_err = true,
+                    _ => {}
+                }
+            }
+            if alive.is_empty() {
+                return Step::Done(if any_err {
+                    Answer::err(Why::Child)
+                } else {
+                    Answer::of(if tw.reserved { Status::Ambig } else { Status::No })
+                });
+            }
+            if alive.len() > 1
+                && alive.iter().any(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok))
+            {
+                alive.retain(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok));
+            }
+            if alive.len() > 1 && !self.spec_winnow(g, &mut tw, &mut alive) {
+                self.nodes[g as usize].work = Work::Trait(tw);
+                return Step::Wait;
+            }
+            if alive.len() > 1 {
+                return Step::Done(Answer::of(Status::Ambig));
+            }
+            alive[0]
+        };
         if let Some(a) = e {
             // Parameters nothing determined (T1 does not lower associated bounds like `I: Iterator<Item: Tr<X = U>>`).
             // With inference variables in the goal that is only ambiguous, as rustc's evaluation is, and the
@@ -374,44 +568,49 @@ impl Solver<'_> {
     pub(crate) fn step_eval(&mut self, g: u32) -> Step {
         let key = self.nodes[g as usize].key;
         let (tr, env) = (key.def(), key.0[2]);
-        let mut tw = match std::mem::replace(&mut self.nodes[g as usize].work, Work::None) {
-            Work::Trait(t) => t,
-            _ => Box::new(TraitWork {
-                cands: Vec::new(),
-                last: vec![None, None],
-                reserved: false,
-                spec_last: Vec::new(),
-                norm_last: [None, None],
-                norm_done: false,
-            }),
+        let (norm_done, mut flags, norm_box) = match std::mem::replace(&mut self.nodes[g as usize].work, Work::None)
+        {
+            Work::EvalFast(f) => (true, f, None),
+            Work::EvalNorm(b) => (false, 0, Some(b)),
+            _ => (false, 0, None),
         };
-        if !tw.norm_done {
-            let mut goal_stack = [0u32; 8];
-            let goal_heap: Vec<u32>;
-            let goal: &[u32] = {
-                let l = self.tcx.list(key.0[1]);
-                if l.len() <= 8 {
-                    goal_stack[..l.len()].copy_from_slice(l);
-                    &goal_stack[..l.len()]
-                } else {
-                    goal_heap = l.to_vec();
-                    &goal_heap
+        if !norm_done {
+            let me = self.tcx.list(key.0[1]).first().copied().unwrap_or(0);
+            let may_norm =
+                me != 0 && me != UNSET && me & crate::consts::CONST_TAG == 0 && self.tcx.kind(me) == tk::ALIAS_PROJ;
+            if may_norm {
+                let mut goal_stack = [0u32; 8];
+                let goal_heap: Vec<u32>;
+                let goal: &[u32] = {
+                    let l = self.tcx.list(key.0[1]);
+                    if l.len() <= 8 {
+                        goal_stack[..l.len()].copy_from_slice(l);
+                        &goal_stack[..l.len()]
+                    } else {
+                        goal_heap = l.to_vec();
+                        &goal_heap
+                    }
+                };
+                let mut norm_last = norm_box.as_ref().map_or([None, None], |b| b.norm_last);
+                match self.try_norm_self_goal(g, op::EVAL, tr, goal, env, &mut norm_last) {
+                    NormSelf::Wait => {
+                        let mut b = norm_box.unwrap_or_else(|| Box::new(EvalNormWork { norm_last }));
+                        b.norm_last = norm_last;
+                        self.nodes[g as usize].work = Work::EvalNorm(b);
+                        return Step::Wait;
+                    }
+                    NormSelf::Done(a) => return Step::Done(a),
+                    NormSelf::Proceed => {}
                 }
-            };
-            match self.try_norm_self_goal(g, op::EVAL, tr, goal, env, &mut tw.norm_last) {
-                NormSelf::Wait => {
-                    self.nodes[g as usize].work = Work::Trait(tw);
-                    return Step::Wait;
-                }
-                NormSelf::Done(a) => return Step::Done(a),
-                NormSelf::Proceed => tw.norm_done = true,
             }
         }
         let tkey = Key([super::goal::op::TRAIT << 24 | key.def(), key.0[1], key.0[2], 0]);
-        let Some((tid, sel)) = self.child(g, tkey, &mut tw.last[0]) else {
-            self.nodes[g as usize].work = Work::Trait(tw);
+        let mut last0 = if flags & EVAL_ASKED_TRAIT != 0 { Some(tkey) } else { None };
+        let Some((tid, sel)) = self.child(g, tkey, &mut last0) else {
+            self.nodes[g as usize].work = Work::EvalFast(flags | EVAL_ASKED_TRAIT);
             return Step::Wait;
         };
+        flags |= EVAL_ASKED_TRAIT;
         if sel.status != Status::Ok {
             return Step::Done(Answer { flags: sel.flags & !af::CYCLE, ..sel });
         }
@@ -420,9 +619,11 @@ impl Solver<'_> {
             return Step::Done(Answer { flags: sel.flags | af::EVALUATED, ..sel });
         }
         let c = Cand { kind: sel.cand, id: sel.rec };
-        match self.child(g, Key([op::CANDEVAL << 24, tid, c.pack(), 0]), &mut tw.last[1]) {
+        let ckey = Key([op::CANDEVAL << 24, tid, c.pack(), 0]);
+        let mut last1 = if flags & EVAL_ASKED_CAND != 0 { Some(ckey) } else { None };
+        match self.child(g, ckey, &mut last1) {
             None => {
-                self.nodes[g as usize].work = Work::Trait(tw);
+                self.nodes[g as usize].work = Work::EvalFast(flags | EVAL_ASKED_CAND);
                 Step::Wait
             }
             Some((_, a)) => Step::Done(match a.status {
@@ -438,8 +639,9 @@ impl Solver<'_> {
             return c;
         }
         let (g, s) = (self.w.impls[general as usize], self.w.impls[specific as usize]);
-        let mut st = UState::new(self.w.gen_total[g.def as usize] as usize);
-        let c = unify_args(&self.tcx, self.tcx.list(g.tref), self.tcx.list(s.tref), &mut st, false);
+        let c = with_ustate(self.w.gen_total[g.def as usize] as usize, |st| {
+            unify_args(&self.tcx, self.tcx.list(g.tref), self.tcx.list(s.tref), st, false)
+        });
         self.covers.insert((general, specific), c);
         c
     }

@@ -16,6 +16,8 @@ mod reparse;
 #[cfg(test)]
 mod tests;
 
+pub use reparse::closure_subtree_hash;
+
 use crate::ast::Body;
 use crate::cx::{Chk, Lang};
 use crate::errors::TypeErr;

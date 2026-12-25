@@ -27,7 +27,8 @@ pub enum VecOp {
 pub fn supports(target: OptTarget, op: VecOp, elem: VecElem) -> bool {
     match target {
         OptTarget::Arm64Macos | OptTarget::Arm64Linux => neon(op, elem),
-        OptTarget::X86_64Linux | OptTarget::X86_64Macos => x64(op, elem),
+        OptTarget::X86_64Linux => x64(op, elem, false),
+        OptTarget::X86_64Macos => x64(op, elem, true),
     }
 }
 
@@ -74,10 +75,10 @@ fn neon(op: VecOp, elem: VecElem) -> bool {
     defined(op, elem) && !(no_i64 && elem == VecElem::I64)
 }
 
-fn x64(op: VecOp, elem: VecElem) -> bool {
+fn x64(op: VecOp, elem: VecElem, ssse3: bool) -> bool {
     use VecBinOp as B;
     use VecUnOp as U;
-    let (i8, i64) = (elem == VecElem::I8, elem == VecElem::I64);
+    let (i8, i16, i32, i64) = (elem == VecElem::I8, elem == VecElem::I16, elem == VecElem::I32, elem == VecElem::I64);
     defined(op, elem)
         && match op {
             VecOp::Bin(b) => match b {
@@ -85,6 +86,8 @@ fn x64(op: VecOp, elem: VecElem) -> bool {
                 B::FAdd | B::FSub | B::FMul | B::FDiv | B::FMin | B::FMax => true,
                 B::Mul => !i8 && !i64,
                 B::MinS | B::MaxS | B::MinU | B::MaxU | B::CmGtU => !i64,
+                B::MulWideLoU | B::MulWideHiU => i16 || i32,
+                B::MulWideLoS | B::MulWideHiS => i16 || (i32 && ssse3),
                 _ => false,
             },
             VecOp::Un(u) => match u {
@@ -92,7 +95,8 @@ fn x64(op: VecOp, elem: VecElem) -> bool {
                 U::ShlImm(_) | U::SShrImm(_) | U::UShrImm(_) => !i8,
                 _ => false,
             },
-            VecOp::Lane | VecOp::ReduceAdd => true,
+            VecOp::Lane | VecOp::ReduceAdd | VecOp::AnyTrue | VecOp::FirstTrue => true,
+            VecOp::Tbl => ssse3,
             _ => false,
         }
 }

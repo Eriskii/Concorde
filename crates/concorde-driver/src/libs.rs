@@ -490,14 +490,13 @@ impl Walk<'_> {
             && let Ok(meta) = std::fs::symlink_metadata(path)
             && !meta.file_type().is_symlink()
         {
-            let cdir = if let Some(c) = self.canon_dirs.get(parent) {
-                c.clone()
-            } else {
-                let c = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-                self.canon_dirs.insert(parent.to_path_buf(), c.clone());
-                c
-            };
-            return cdir.join(name);
+            if let Some(c) = self.canon_dirs.get(parent) {
+                return c.join(name);
+            }
+            let c = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            let joined = c.join(name);
+            self.canon_dirs.insert(parent.to_path_buf(), c);
+            return joined;
         }
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
@@ -511,8 +510,11 @@ impl Walk<'_> {
     }
 
     /// Indexes unhashed `lib<name>.{rlib,rmeta,dylib,so}` concorde manifests in directory `dir` once.
-    fn index_dir(&mut self, dir: &str) -> &FxMap<String, PathBuf> {
-        if !self.dir_manifests.contains_key(dir) {
+    fn index_dir_in<'d>(
+        dir_manifests: &'d mut FxMap<String, FxMap<String, PathBuf>>,
+        dir: &str,
+    ) -> &'d FxMap<String, PathBuf> {
+        if !dir_manifests.contains_key(dir) {
             let mut ranked: FxMap<String, (u8, PathBuf)> = FxMap::default();
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
@@ -543,14 +545,14 @@ impl Walk<'_> {
                 }
             }
             let map: FxMap<String, PathBuf> = ranked.into_iter().map(|(k, (_, p))| (k, p)).collect();
-            self.dir_manifests.insert(dir.to_string(), map);
+            dir_manifests.insert(dir.to_string(), map);
         }
-        &self.dir_manifests[dir]
+        &dir_manifests[dir]
     }
 
     /// Whether any directory in `search` contains at least one unhashed concorde manifest.
-    fn has_searchable(&mut self, search: &[String]) -> bool {
-        search.iter().any(|d| !self.index_dir(d).is_empty())
+    fn has_searchable_in(dir_manifests: &mut FxMap<String, FxMap<String, PathBuf>>, search: &[String]) -> bool {
+        search.iter().any(|d| !Self::index_dir_in(dir_manifests, d).is_empty())
     }
 
     /// The manifest at `path`: a `.cpack` precompiled pack, a `concorde-lib 1` manifest file, or a `.rs` source taken
@@ -602,10 +604,14 @@ impl Walk<'_> {
     }
 
     /// `lib<name>.rlib` (or `.rmeta`, `.dylib`, `.so`) holding a manifest in one of `search`.
-    fn find(&mut self, search: &[String], name: &str) -> Option<PathBuf> {
+    fn find_in(
+        dir_manifests: &mut FxMap<String, FxMap<String, PathBuf>>,
+        search: &[String],
+        name: &str,
+    ) -> Option<PathBuf> {
         if !name.contains('-') {
             for d in search {
-                if let Some(p) = self.index_dir(d).get(name) {
+                if let Some(p) = Self::index_dir_in(dir_manifests, d).get(name) {
                     return Some(p.clone());
                 }
             }
@@ -624,8 +630,8 @@ impl Walk<'_> {
 
     /// Collects the raw `(extern_name, path)` edges of one crate from its `--extern`s and (only when a `-L` search
     /// directory holds unhashed concorde manifests) its `extern crate` items.
-    fn collect_wanted(
-        &mut self,
+    fn collect_wanted_in(
+        dir_manifests: &mut FxMap<String, FxMap<String, PathBuf>>,
         root: &Path,
         root_src: Option<&str>,
         externs: &[(String, Option<String>)],
@@ -637,11 +643,12 @@ impl Walk<'_> {
             let path = match p {
                 Some(p) => PathBuf::from(p),
                 None if SYSROOT.contains(&n.as_str()) => continue,
-                None => self.find(search, n).ok_or_else(|| format!("--extern {n}: no library `{n}` found"))?,
+                None => Self::find_in(dir_manifests, search, n)
+                    .ok_or_else(|| format!("--extern {n}: no library `{n}` found"))?,
             };
             wanted.push((n.clone(), path));
         }
-        if !search.is_empty() && self.has_searchable(search) {
+        if !search.is_empty() && Self::has_searchable_in(dir_manifests, search) {
             let files = if cargo {
                 let text = match root_src {
                     Some(s) => s.to_string(),
@@ -655,7 +662,7 @@ impl Walk<'_> {
                 if SYSROOT.contains(&n.as_str()) || wanted.iter().any(|w| w.0 == n) {
                     continue;
                 }
-                if let Some(p) = self.find(search, &n) {
+                if let Some(p) = Self::find_in(dir_manifests, search, &n) {
                     wanted.push((n, p));
                 }
             }
@@ -666,7 +673,8 @@ impl Walk<'_> {
     /// Walks the crate dependency graph wave-by-wave (deterministic BFS), reading & parsing newly discovered
     /// manifests in parallel on `concorde_cpu::shared_pool()` when a wave has `>= 4` crates.
     fn walk_bfs(&mut self, root: &Path, user_src: Option<&str>, search: &[String], cargo: bool) -> Result<(), String> {
-        let user_wanted = self.collect_wanted(root, user_src, &self.cfg.externs, search, cargo)?;
+        let user_wanted =
+            Self::collect_wanted_in(&mut self.dir_manifests, root, user_src, &self.cfg.externs, search, cargo)?;
         // `(parent_idx: None for user crate else Some(i), wanted edges)` for the current BFS wave.
         let mut wave_edges: Vec<(Option<usize>, Vec<(String, PathBuf)>)> = vec![(None, user_wanted)];
         for depth in 0u32.. {
@@ -718,33 +726,40 @@ impl Walk<'_> {
                 break;
             }
             let n_load = to_load.len();
-            let loaded: Vec<Result<Manifest, String>> = if n_load >= 4 && concorde_cpu::Capabilities::global().cpu_threads > 1 {
-                let slots: Vec<std::sync::Mutex<Option<Result<Manifest, String>>>> =
-                    (0..n_load).map(|_| std::sync::Mutex::new(None)).collect();
+            let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 8);
+            let loaded: Vec<Result<Manifest, String>> = if n_load >= 4 && workers > 1 {
+                let slots: Vec<std::sync::OnceLock<Result<Manifest, String>>> =
+                    (0..n_load).map(|_| std::sync::OnceLock::new()).collect();
                 let walk_ref = &*self;
                 let paths_ref = &to_load;
-                concorde_cpu::shared_pool().for_each_claimed(n_load, 2, |k| {
-                    let res = walk_ref.manifest(&paths_ref[k]);
-                    *slots[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                concorde_cpu::shared_pool().for_each_claimed(n_load, workers, |k| {
+                    let _ = slots[k].set(walk_ref.manifest(&paths_ref[k]));
                 });
-                slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap()).collect()
+                slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
             } else {
                 to_load.iter().map(|p| self.manifest(p)).collect()
             };
-            let mut next_parents: Vec<(usize, PathBuf, Vec<(String, Option<String>)>, Vec<String>, bool)> =
-                Vec::with_capacity(n_load);
+            let first_new = self.g.libs.len();
+            let mut next_cargo: Vec<bool> = Vec::with_capacity(n_load);
             for (path, res) in to_load.into_iter().zip(loaded) {
                 let m = res?;
-                let i = self.g.libs.len();
-                let is_cargo = m.env.iter().any(|e| e.0 == "CARGO_PKG_NAME");
-                next_parents.push((i, m.root.clone(), m.externs.clone(), m.search.clone(), is_cargo));
+                next_cargo.push(m.env.iter().any(|e| e.0 == "CARGO_PKG_NAME"));
                 self.g.libs.push(m);
                 self.g.deps.push(Vec::new());
                 self.g.paths.push(path);
             }
-            wave_edges = Vec::with_capacity(next_parents.len());
-            for (i, mroot, externs, msearch, is_cargo) in next_parents {
-                let w = self.collect_wanted(&mroot, None, &externs, &msearch, is_cargo)?;
+            wave_edges = Vec::with_capacity(next_cargo.len());
+            for (off, is_cargo) in next_cargo.into_iter().enumerate() {
+                let i = first_new + off;
+                let m = &self.g.libs[i];
+                let w = Self::collect_wanted_in(
+                    &mut self.dir_manifests,
+                    &m.root,
+                    None,
+                    &m.externs,
+                    &m.search,
+                    is_cargo,
+                )?;
                 wave_edges.push((Some(i), w));
             }
         }

@@ -294,3 +294,91 @@ fn libc_c_enum_vis_keeps_default_variant_private() {
     }
     assert!(saw_e1_priv && saw_e2_pub, "expected both PRIV_ON_1 consts (e1={saw_e1_priv}, e2={saw_e2_pub})");
 }
+
+#[test]
+fn wave98_block_use_collapsing_and_qual_cache_isolation() {
+    let code = r#"
+        mod a {
+            pub macro_rules! pick { () => { 10u32 }; }
+            pub macro_rules! gpick { () => { 11u32 }; }
+            pub(crate) use pick;
+            pub(crate) use gpick;
+            pub struct Dummy;
+        }
+        mod b {
+            pub macro_rules! pick { () => { 20u32 }; }
+            pub macro_rules! gpick { () => { 22u32 }; }
+            pub(crate) use pick;
+            pub(crate) use gpick;
+        }
+        use a::pick;
+        use a::*;
+
+        pub fn block_unrelated_use_uses_mod_scope() -> u32 {
+            use a::Dummy;
+            let _ = Dummy;
+            pick!()
+        }
+
+        pub fn block_unrelated_use_uses_mod_glob() -> u32 {
+            use a::Dummy;
+            let _ = Dummy;
+            gpick!()
+        }
+
+        pub fn block_shadow_bare_use_overrides_mod_scope() -> u32 {
+            use b::pick;
+            pick!()
+        }
+
+        pub fn block_shadow_glob_overrides_mod_scope() -> u32 {
+            use b::*;
+            gpick!()
+        }
+
+        pub fn block_qual_alias_is_isolated() -> u32 {
+            use b as alias;
+            alias::pick!()
+        }
+
+        pub fn sibling_block_qual_alias_picks_a() -> u32 {
+            use a as alias;
+            alias::pick!()
+        }
+    "#;
+    let ex = expand_with_core(code, 2021, CfgSet::default(), false);
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "diags: {:?}", ex.diags);
+    let mut results: Vec<(String, String)> = Vec::new();
+    for i in 0..ex.arena.len() {
+        if ex.arena.kind(i) == k::FN && !ex.is_dead(i) {
+            let name = String::from_utf8_lossy(ex.syms.text(&ex.src, ex.arena.payload[i])).into_owned();
+            if !name.starts_with("block_") && !name.starts_with("sibling_") {
+                continue;
+            }
+            let body = ex.arena.children(i).find(|&c| ex.arena.kind(c) == k::FN_BODY).unwrap();
+            let root = *ex.body_root.get(&(body as u32)).expect("expanded body");
+            let mut lits = String::new();
+            for n in root as usize..ex.arena.end(root as usize) {
+                if let Some(&eid) = ex.exp_of.get(&(n as u32)) {
+                    let er = ex.expansions[eid as usize].root as usize;
+                    lits.push_str(&concorde_expand::print::tokens_to_string(
+                        &ex.toks,
+                        &ex.src,
+                        &ex.syms,
+                        ex.arena.tok_lo[er] as usize,
+                        ex.arena.tok_hi[er] as usize,
+                    ));
+                }
+            }
+            results.push((name, lits));
+        }
+    }
+    let find = |n: &str| results.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str()).unwrap_or("");
+    assert!(find("block_unrelated_use_uses_mod_scope").contains("10u32"), "{results:?}");
+    assert!(find("block_unrelated_use_uses_mod_glob").contains("11u32"), "{results:?}");
+    assert!(find("block_shadow_bare_use_overrides_mod_scope").contains("20u32"), "{results:?}");
+    assert!(find("block_shadow_glob_overrides_mod_scope").contains("22u32"), "{results:?}");
+    assert!(find("block_qual_alias_is_isolated").contains("20u32"), "{results:?}");
+    assert!(find("sibling_block_qual_alias_picks_a").contains("10u32"), "{results:?}");
+}

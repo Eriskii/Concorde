@@ -57,31 +57,112 @@ pub fn apply_records(b: &mut Body, recs: &[[u32; 3]], merged_old: &[u32], defs: 
     apply_with_buf(b, recs, &[], merged_old, defs, &mut buf)
 }
 
+const fn kind_mask(kinds: &[u16]) -> [u64; 4] {
+    let mut m = [0u64; 4];
+    let mut i = 0;
+    while i < kinds.len() {
+        let kd = kinds[i] as usize;
+        assert!(kd < 256);
+        m[kd >> 6] |= 1u64 << (kd & 63);
+        i += 1;
+    }
+    m
+}
+
+/// Every AST kind that `BodyRes` records (`r[0]`) or `res::LOCAL` targets can name (`gets_record` + `SELF_PARAM`).
+/// Filtering `fill_by_old` through this 256-bit mask skips ~80-85% of flat body nodes (literals, binops, calls,
+/// statements, path segments, etc.) before pushing/sorting `by_old`.
+const RECORD_KIND_MASK: [u64; 4] = kind_mask(&[
+    k::E_PATH,
+    k::TY_PATH,
+    k::TRAIT_BOUND,
+    k::PAT_PATH,
+    k::PAT_IDENT,
+    k::E_FIELD_INIT,
+    k::PAT_FIELD,
+    k::SELF_PARAM,
+    k::USE_TREE,
+]);
+
+/// [`RECORD_KIND_MASK`] plus `k::E_BLOCK` when the body also has block-level trait imports (`!blocks.is_empty()`).
+const RECORD_OR_BLOCK_MASK: [u64; 4] = kind_mask(&[
+    k::E_PATH,
+    k::TY_PATH,
+    k::TRAIT_BOUND,
+    k::PAT_PATH,
+    k::PAT_IDENT,
+    k::E_FIELD_INIT,
+    k::PAT_FIELD,
+    k::SELF_PARAM,
+    k::USE_TREE,
+    k::E_BLOCK,
+]);
+
+#[inline(always)]
+fn kind_in_mask(kd: u16, mask: &[u64; 4]) -> bool {
+    let u = kd as usize;
+    u < 256 && ((mask[u >> 6] >> (u & 63)) & 1) != 0
+}
+
 /// The `block_traits` part of `apply` (records leave them alone, so the order of the two does not matter).
 pub fn add_blocks(b: &mut Body, blocks: &[(u32, u32)], merged_old: &[u32]) {
     if blocks.is_empty() {
         return;
     }
-    let mut buf = Vec::with_capacity(b.old.len());
-    fill_by_old(b, &mut buf);
+    let mut buf = Vec::with_capacity(16);
+    add_blocks_with_buf(b, blocks, merged_old, &mut buf);
+}
+
+/// Like [`add_blocks`], reusing `buf` across bodies to avoid per-body heap allocations.
+pub(crate) fn add_blocks_with_buf(
+    b: &mut Body,
+    blocks: &[(u32, u32)],
+    merged_old: &[u32],
+    buf: &mut Vec<(u32, u32)>,
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    fill_by_old_blocks_only(b, buf);
     for &(blk, t) in blocks {
-        if let Some(n) = flat_of(&buf, merged_old, blk) {
+        if let Some(n) = flat_of(buf, merged_old, blk) {
             b.block_traits.push([n, n + b.size[n as usize], t]);
         }
     }
 }
 
-/// Populates `buf` with the flat nodes of `b` sorted by the expander node each was made from, reusing `buf`'s
-/// allocation across bodies. Returns `true` when every `old` key in `buf` is unique (enabling the monotonic cursor
-/// fast path in `apply_with_buf` with bit-identical results to full binary search).
-fn fill_by_old(b: &Body, buf: &mut Vec<(u32, u32)>) -> bool {
+fn fill_by_old_blocks_only(b: &Body, buf: &mut Vec<(u32, u32)>) {
     buf.clear();
+    let mut sorted = true;
+    let mut prev = 0u32;
+    let mut has_prev = false;
+    for (i, (&o, &kd)) in b.old.iter().zip(b.kind.iter()).enumerate() {
+        if o != NONE && kd == k::E_BLOCK {
+            if has_prev && o < prev {
+                sorted = false;
+            }
+            prev = o;
+            has_prev = true;
+            buf.push((o, i as u32));
+        }
+    }
+    if !sorted {
+        buf.sort_unstable();
+    }
+}
+
+/// Populates `buf` with the record-relevant flat nodes of `b` sorted by the expander node each was made from,
+/// reusing `buf`'s allocation across bodies. Returns `true` when every `old` key in `buf` is unique (enabling the
+/// monotonic cursor fast path in `apply_with_buf` with bit-identical results to full binary search).
+fn fill_by_old(b: &Body, include_blocks: bool, buf: &mut Vec<(u32, u32)>) -> bool {
+    buf.clear();
+    let mask = if include_blocks { &RECORD_OR_BLOCK_MASK } else { &RECORD_KIND_MASK };
     let mut sorted = true;
     let mut unique = true;
     let mut prev = 0u32;
     let mut has_prev = false;
-    for (i, &o) in b.old.iter().enumerate() {
-        if o != NONE {
+    for (i, (&o, &kd)) in b.old.iter().zip(b.kind.iter()).enumerate() {
+        if o != NONE && kind_in_mask(kd, mask) {
             if has_prev {
                 if o < prev {
                     sorted = false;
@@ -170,7 +251,7 @@ pub(crate) fn apply_with_buf(
     }
     let kind = |d: u32| defs.get(d as usize).map_or(0, super::flat::DefMeta::def_kind);
     let parent = |d: u32| defs.get(d as usize).map_or(NONE, super::flat::DefMeta::def_parent);
-    let unique = fill_by_old(b, buf);
+    let unique = fill_by_old(b, !blocks.is_empty(), buf);
     let by_old = buf.as_slice();
     let flat = |arena_node: u32| flat_of(by_old, merged_old, arena_node);
     for &(blk, t) in blocks {
@@ -180,8 +261,9 @@ pub(crate) fn apply_with_buf(
     }
     let mut unresolved = 0;
     let mut cur = 0usize;
-    // Direct-mapped 8-slot stack cache for `res::LOCAL` arena->resolved lookups (repeated `self`/local refs).
-    let mut local_cache = [(NONE, 0u32); 8];
+    // Direct-mapped 64-slot stack cache (512 B, L1-resident) for `res::LOCAL` arena->resolved lookups, pre-warmed
+    // directly at fresh binding sites (`ap == r[0]`) so even the first use of every local skips binary search.
+    let mut local_cache = [(NONE, 0u32); 64];
     for r in recs {
         // Nodes flatten leaves out (items inside the body and their headers, undefined-behavior checks) have none.
         let Some(n) = (if unique { flat_of_hint(by_old, merged_old, r[0], &mut cur) } else { flat(r[0]) }) else {
@@ -192,8 +274,13 @@ pub(crate) fn apply_with_buf(
         let mut rest = r[2] & pf::REST_MASK;
         if res::class(rv) == res::LOCAL {
             let ap = res::payload(rv);
-            let slot = (ap as usize) & 7;
-            if local_cache[slot].0 == ap {
+            let slot = (ap.wrapping_mul(0x9E37_79B1) >> 26) as usize;
+            if ap == r[0] {
+                // Fresh binding (`PAT_IDENT`/`PAT_FIELD`) resolves to itself: `flat(r[0]) == Some(n)` is already known,
+                // so skip the binary search and seed `local_cache` for every subsequent reference to this binding.
+                rv = res::make(res::LOCAL, n);
+                local_cache[slot] = (ap, rv);
+            } else if local_cache[slot].0 == ap {
                 rv = local_cache[slot].1;
             } else {
                 rv = flat(ap).map_or(0, |x| res::make(res::LOCAL, x));
@@ -269,7 +356,8 @@ mod tests {
         for &old in cases {
             let mut b = Body::default();
             b.old = old.to_vec();
-            fill_by_old(&b, &mut buf);
+            b.kind = vec![k::E_PATH; old.len()];
+            fill_by_old(&b, false, &mut buf);
             let mut expected: Vec<(u32, u32)> =
                 old.iter().enumerate().filter(|&(_, &o)| o != NONE).map(|(i, &o)| (o, i as u32)).collect();
             expected.sort_unstable();
@@ -295,8 +383,9 @@ mod tests {
     fn flat_of_hint_matches_binary_search_for_all_orders() {
         let mut b = Body::default();
         b.old = (0..40u32).map(|i| if i % 4 == 0 { NONE } else { i * 3 }).collect();
+        b.kind = vec![k::E_PATH; 40];
         let mut buf = Vec::new();
-        assert!(fill_by_old(&b, &mut buf));
+        assert!(fill_by_old(&b, false, &mut buf));
         let merged_old: Vec<u32> = (0..140u32).collect();
         // Mix ascending, repeated, >8-stride jumps, missing keys, and backward jumps.
         let queries = [3, 6, 6, 9, 10, 45, 99, 100, 117, 130, 15, 3, 117, 0];
@@ -306,7 +395,58 @@ mod tests {
         }
         // Duplicates report `unique == false` so `apply_with_buf` falls back to `flat_of`.
         b.old.push(6);
-        assert!(!fill_by_old(&b, &mut buf));
+        b.kind.push(k::E_PATH);
+        assert!(!fill_by_old(&b, false, &mut buf));
+    }
+
+    #[test]
+    fn wave105_record_kind_mask_filters_non_record_nodes_and_preserves_blocks() {
+        let mut b = Body::default();
+        // Mix non-record nodes (`E_LIT`, `E_BINARY`, `STMT_EXPR`) with record/binding/block nodes in macro-reordered order.
+        b.kind = vec![
+            k::E_BLOCK,      // 0 (old 50)
+            k::SELF_PARAM,   // 1 (old 10)
+            k::E_LIT,        // 2 (old 60 - filtered out)
+            k::PAT_IDENT,    // 3 (old 20)
+            k::E_BINARY,     // 4 (old 70 - filtered out)
+            k::E_PATH,       // 5 (old 90 - macro-reordered)
+            k::E_PATH,       // 6 (old 30)
+            k::STMT_EXPR,    // 7 (old 80 - filtered out)
+            k::E_FIELD_INIT, // 8 (old 40)
+        ];
+        b.old = vec![50, 10, 60, 20, 70, 90, 30, 80, 40];
+        b.flags = vec![0; 9];
+        b.payload = vec![0; 9];
+        b.size = vec![9, 1, 1, 1, 1, 1, 1, 1, 1];
+        b.parent = vec![NONE; 9];
+        b.res = vec![0; 9];
+        b.rest = vec![0; 9];
+        b.alias = vec![NONE; 9];
+        let mut buf = Vec::new();
+        assert!(fill_by_old(&b, false, &mut buf));
+        // Without blocks: only SELF_PARAM, PAT_IDENT, E_PATH, E_FIELD_INIT are indexed (5 of 9).
+        assert_eq!(buf, vec![(10, 1), (20, 3), (30, 6), (40, 8), (90, 5)]);
+
+        let mut merged_old = vec![NONE; 100];
+        for (i, &o) in b.old.iter().enumerate() {
+            merged_old[i] = o;
+        }
+        let recs = [
+            [5, res::make(res::LOCAL, 1), 0], // E_PATH -> SELF_PARAM
+            [6, res::make(res::LOCAL, 3), 0], // E_PATH -> PAT_IDENT
+            [8, res::make(res::LOCAL, 3), 0], // E_FIELD_INIT -> PAT_IDENT
+        ];
+        let unres = apply_with_buf(&mut b, &recs, &[(0, 42)], &merged_old, &[] as &[DefInfo], &mut buf);
+        assert_eq!(unres, 0);
+        assert_eq!(b.res[5], res::make(res::LOCAL, 1));
+        assert_eq!(b.res[6], res::make(res::LOCAL, 3));
+        assert_eq!(b.res[8], res::make(res::LOCAL, 3));
+        assert_eq!(b.block_traits, vec![[0, 9, 42]]);
+
+        // `add_blocks` standalone filters directly to `k::E_BLOCK`.
+        b.block_traits.clear();
+        add_blocks(&mut b, &[(0, 99)], &merged_old);
+        assert_eq!(b.block_traits, vec![[0, 9, 99]]);
     }
 
     #[test]
@@ -342,5 +482,47 @@ mod tests {
         assert_eq!(b.res[13], res::make(res::LOCAL, 9));
         assert_eq!(b.res[14], res::make(res::LOCAL, 1));
         assert_eq!(b.res[15], res::make(res::LOCAL, 2));
+    }
+
+    #[test]
+    fn wave139_self_binding_prewarms_64slot_local_cache_and_preserves_or_pat_alias() {
+        let mut b = Body::default();
+        // 40 bindings (`0..40`: 0..38 fresh `PAT_IDENT`, 38..40 or-pattern repeats of 0 and 1) + 40 `E_PATH` uses.
+        b.kind = vec![k::PAT_IDENT; 40];
+        b.kind.extend(std::iter::repeat_n(k::E_PATH, 40));
+        b.flags = vec![0; 80];
+        b.payload = vec![0; 80];
+        b.size = vec![1; 80];
+        b.parent = vec![NONE; 80];
+        b.res = vec![0; 80];
+        b.rest = vec![0; 80];
+        b.alias = vec![NONE; 80];
+        b.old = (0..80u32).map(|i| i * 4 + 10).collect();
+        let merged_old: Vec<u32> = (0..80u32).map(|i| i * 4 + 10).collect();
+
+        let mut recs = Vec::with_capacity(80);
+        for i in 0..38u32 {
+            recs.push([i, res::make(res::LOCAL, i), 0]);
+        }
+        // Or-pattern repeats point to earlier bindings 0 and 1 (`ap != r[0]`).
+        recs.push([38, res::make(res::LOCAL, 0), 0]);
+        recs.push([39, res::make(res::LOCAL, 1), 0]);
+        for i in 0..40u32 {
+            let target = i % 38;
+            recs.push([40 + i, res::make(res::LOCAL, target), 0]);
+        }
+
+        let mut buf = Vec::new();
+        let unres = apply_with_buf(&mut b, &recs, &[], &merged_old, &[] as &[DefInfo], &mut buf);
+        assert_eq!(unres, 0);
+        for i in 0..38usize {
+            assert_eq!(b.res[i], 0, "fresh binding must leave res == 0");
+            assert_eq!(b.alias[i], NONE, "fresh binding must leave alias == NONE");
+        }
+        assert_eq!(b.alias[38], 0);
+        assert_eq!(b.alias[39], 1);
+        for i in 0..40usize {
+            assert_eq!(b.res[40 + i], res::make(res::LOCAL, (i % 38) as u32));
+        }
     }
 }

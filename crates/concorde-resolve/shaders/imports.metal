@@ -148,6 +148,18 @@ kernel void res_import_round(
     constant uint&      n         [[buffer(BUF_N)]],
     uint it [[thread_position_in_grid]]
 ) {
+    // Short-circuit redundant unrolled rounds once the fixpoint has converged (0 pending, or 0 changed in the
+    // previous round: propagate `prev_pend` once so `res_pend_collect`/`res_import_final` and the host observe the
+    // exact same final round status).
+    if (round > 0u) {
+        uint prev_pend = load_u32(&status[ST_PEND0 + round - 1u]);
+        if (prev_pend == 0u) return;
+        if (load_u32(&status[ST_CHANGED0 + round - 1u]) == 0u) {
+            if (P.part == 0u && it == 0u)
+                atomic_store_explicit(&status[ST_PEND0 + round], prev_pend, memory_order_relaxed);
+            return;
+        }
+    }
     // Part `P.part` of the dispatch (`part_range`; the threads past its share return).
     uint2 pr = part_range(n, P.part, P.parts);
     uint ik = pr.x + it;
@@ -162,53 +174,106 @@ kernel void res_import_round(
     if (load_u32(&istate[ik]) == 0u) atomic_fetch_add_explicit(&status[ST_PEND0 + round], 1u, memory_order_relaxed);
 }
 
+// Collects still-pending import indices (`istate[ik] == 0`) into `pend[0..min(ST_FIN_N, 1024)]` so `res_import_final`
+// only touches pending imports instead of scanning all imports on one GPU thread. O(1) per thread, zero loops.
+kernel void res_pend_collect(
+    device const uint*  istate     [[buffer(0)]],
+    device uint*        pend       [[buffer(1)]],
+    device atomic_uint* status     [[buffer(2)]],
+    constant uint&      last_round [[buffer(3)]],
+    constant uint&      n          [[buffer(BUF_N)]],
+    uint ik [[thread_position_in_grid]]
+) {
+    if (ik >= n) return;
+    if (last_round != NONE) {
+        if (load_u32(&status[ST_CHANGED0 + last_round]) != 0u || load_u32(&status[ST_PEND0 + last_round]) == 0u) return;
+    }
+    if (istate[ik] == 0u) {
+        uint pos = atomic_fetch_add_explicit(&status[ST_FIN_N], 1u, memory_order_relaxed);
+        if (pos < 1024u) pend[pos] = ik;
+    }
+}
+
 // Sequential lenient pass: what is still pending is blocked on itself (an invalid program); resolve it in index order,
 // at most 64 passes over the imports, until a pass changes nothing. One thread, resumable: the pass, the next import and
 // whether the pass changed something live in status words (ST_FIN_*), and the thread stops to resume in the next
 // command buffer when fewer than RES_WIDE_ROUND steps of its cap are left, so one import never takes more than it may in
 // a round; ST_FIN_DONE = 1 once the pass is over.
+// When `res_pend_collect` collected <= 1024 pending imports into `pend`, sorts `pend` into ascending index order once
+// and iterates only over `pend[0..fin_n]`, finishing in <0.1 ms inside the first command buffer so chained header-paths
+// and collect remain valid.
 kernel void res_import_final(
     TAB_PARAMS,
-    device const uint4* imp0      [[buffer(17)]],
-    device const uint4* imp1      [[buffer(18)]],
-    device const uint*  segw      [[buffer(19)]],
-    device atomic_uint* istate    [[buffer(20)]],
-    device const uint*  epos      [[buffer(21)]],
-    device const uint*  gp_of_imp [[buffer(22)]],
-    device atomic_uint* status    [[buffer(23)]],
-    constant Params&    P         [[buffer(24)]],
-    device const uint*  counts    [[buffer(26)]],
+    device const uint4* imp0       [[buffer(17)]],
+    device const uint4* imp1       [[buffer(18)]],
+    device const uint*  segw       [[buffer(19)]],
+    device atomic_uint* istate     [[buffer(20)]],
+    device const uint*  epos       [[buffer(21)]],
+    device const uint*  gp_of_imp  [[buffer(22)]],
+    device atomic_uint* status     [[buffer(23)]],
+    constant Params&    P          [[buffer(24)]],
+    device uint*        pend       [[buffer(25)]],
+    device const uint*  counts     [[buffer(26)]],
+    constant uint&      last_round [[buffer(27)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid != 0u) return;
+    if (last_round != NONE) {
+        if (load_u32(&status[ST_CHANGED0 + last_round]) != 0u || load_u32(&status[ST_PEND0 + last_round]) == 0u) return;
+    }
     device atomic_uint* pool = &status[P.pool];
     if (!fuel_alive(pool) || load_u32(&status[ST_FIN_DONE]) != 0u) return;
     RFuel ovf = rfuel(pool, RES_CAP_FINAL);
     Tab t = MAKE_TAB(P);
     uint n = counts[SLOT_IMPORTS];
+    uint fin_n = load_u32(&status[ST_FIN_N]);
+    uint sorted = load_u32(&status[ST_FIN_SORTED]);
+    if (sorted == 0u) {
+        if (fin_n > 0u && fin_n <= 1024u) {
+            bool ok = true;
+            for (uint i = 1u; i < fin_n && ok; i++) {
+                if (!rtake(ovf, false)) { ok = false; break; }
+                uint key = pend[i];
+                uint j = i;
+                while (j > 0u && pend[j - 1u] > key) {
+                    if (!rtake(ovf, false)) { ok = false; break; }
+                    pend[j] = pend[j - 1u];
+                    j--;
+                }
+                pend[j] = key;
+            }
+            sorted = ok ? 2u : 3u;
+        } else {
+            sorted = 3u;
+        }
+        atomic_store_explicit(&status[ST_FIN_SORTED], sorted, memory_order_relaxed);
+    }
+    bool use_pend = (sorted == 2u);
+    uint limit = use_pend ? fin_n : n;
     uint pass = load_u32(&status[ST_FIN_PASS]);
-    uint ik = load_u32(&status[ST_FIN_NEXT]);
+    uint idx = load_u32(&status[ST_FIN_NEXT]);
     bool any = load_u32(&status[ST_FIN_ANY]) != 0u;
     bool done = false;
     while (pass < 64u) {
-        if (ik >= n) {
+        if (idx >= limit) {
             if (!any) { done = true; break; }
             pass++;
-            ik = 0u;
+            idx = 0u;
             any = false;
             continue;
         }
         if (ovf.g.left + ovf.g.run < RES_WIDE_ROUND) break;   // resume in the next command buffer
         if (!rtake(ovf, false)) break;
+        uint ik = use_pend ? pend[idx] : idx;
         if (load_u32(&istate[ik]) == 0u) {
             if ((imp0[ik].x & IMP_INACTIVE) != 0u) atomic_store_explicit(&istate[ik], 1u, memory_order_relaxed);
             else any |= process_import(t, imp0, imp1, segw, istate, epos, gp_of_imp, status, ik, true, ovf);
         }
-        ik++;
+        idx++;
     }
     if (pass >= 64u) done = true;
     atomic_store_explicit(&status[ST_FIN_PASS], pass, memory_order_relaxed);
-    atomic_store_explicit(&status[ST_FIN_NEXT], ik, memory_order_relaxed);
+    atomic_store_explicit(&status[ST_FIN_NEXT], idx, memory_order_relaxed);
     atomic_store_explicit(&status[ST_FIN_ANY], any ? 1u : 0u, memory_order_relaxed);
     if (done) atomic_store_explicit(&status[ST_FIN_DONE], 1u, memory_order_relaxed);
 }

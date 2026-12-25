@@ -88,6 +88,9 @@ pub fn layout_fields(l: &Layout) -> Vec<(String, String)> {
                         "niche(untagged={untagged_variant},variants={}..={},start={niche_start})",
                         niche_variants.0, niche_variants.1
                     ),
+                    TagEncoding::LowBitPtr { tag_bits, tag_mask, ptr_variant_mask } => format!(
+                        "lowbitptr(bits={tag_bits},mask=0x{tag_mask:x},ptrs=0x{ptr_variant_mask:x})"
+                    ),
                 },
             ));
             for (i, vl) in variants.iter().enumerate() {

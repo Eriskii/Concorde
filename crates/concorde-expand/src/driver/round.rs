@@ -193,9 +193,10 @@ impl Expander {
         }
     }
 
-    /// Whether tokens `lo..hi` hold a doc comment.
+    /// Whether tokens `lo..hi` hold a doc comment (NEON 64B/16B scan on AArch64).
+    #[inline]
     pub(super) fn has_docs(&self, lo: usize, hi: usize) -> bool {
-        self.toks.kind[lo..hi].contains(&kind::DOC)
+        contains_u8_fast(&self.toks.kind[lo..hi], kind::DOC)
     }
 
     /// rustc's matcher sees a doc comment in the input of a `macro_rules!` or `macro` macro as the attribute it stands
@@ -280,10 +281,12 @@ impl Expander {
         if self.quiescent_epoch == self.item_epoch {
             return Ok(None);
         }
+        let pm_hold = self.pm.as_ref().is_some_and(|p| p.hold);
         let has_pm_parked = self.pm.as_ref().is_some_and(|p| !p.hold && !p.pm_derive_pending.is_empty());
+        let attr_actionable = !self.attr_pending.is_empty() && !(self.attr_rule_names.is_empty() && pm_hold);
         if self.pending.is_empty()
             && self.derive_pending.is_empty()
-            && self.attr_pending.is_empty()
+            && !attr_actionable
             && self.unlinked.is_empty()
             && !has_pm_parked
         {
@@ -487,7 +490,6 @@ impl Expander {
             outs.sort_by_key(|o| o.lo);
         }
         let starts: Vec<u32> = outs.iter().map(|o| o.lo).collect();
-        let jobs: Vec<(u32, u32, u32)> = outs.iter().map(|o| (o.scope, o.macro_id, o.arm)).collect();
         let round_hi = self.toks.len();
         st.tokens = round_hi - round_lo;
         st.expand_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -516,7 +518,7 @@ impl Expander {
         for (first, lo, parsed) in &runs {
             st.parse_errors += parsed.errors.len();
             for e in &parsed.errors {
-                let node = jobs.get(first + e.file).map_or(NONE, |j| j.0);
+                let node = outs.get(first + e.file).map_or(NONE, |o| o.scope);
                 let token = e.token + *lo as u32;
                 self.syntax_errors.push(SyntaxError { token, call: node, message: e.message.clone() });
                 self.diags.push(Diag { node, msg: format!("parse error in expansion: {} (token {token})", e.message) });
@@ -542,7 +544,8 @@ impl Expander {
         }
         drop(span);
         let span = trace::span("expand: link outputs");
-        let mut exp_roots: Vec<(usize, usize)> = vec![]; // (job, root)
+        // An output's first root (a statement list has several): recorded directly during the top-level walk.
+        let mut root_of: Vec<u32> = vec![NONE; outs.len()];
         let mut i = base;
         let mut piece = super::body::Piece::default();
         while i < self.arena.len() {
@@ -550,17 +553,10 @@ impl Expander {
             if outs[j].chain_of == NONE {
                 self.arena.parent[i] = outs[j].node;
             }
-            exp_roots.push((j, i));
-            i += (self.arena.size[i] as usize).max(1);
-        }
-        // Chained calls: find each one in the tree of the expansion that holds it (parents come first). An
-        // expansion with no tokens has no tree but its call must be found all the same.
-        // An output's first root (a statement list has several).
-        let mut root_of: Vec<u32> = vec![NONE; outs.len()];
-        for &(j, root) in &exp_roots {
             if root_of[j] == NONE {
-                root_of[j] = root as u32;
+                root_of[j] = i as u32;
             }
+            i += (self.arena.size[i] as usize).max(1);
         }
         // One scan of each parent's tree finds all the calls it holds. Chained item calls sit at the top level of
         // the output `FILE` root (`a.children(r)`), so check direct children first (skipping `impl`/`fn` bodies in
@@ -572,7 +568,9 @@ impl Expander {
                 chained.push((starts.partition_point(|&s| s <= o.chain_of) - 1, j));
             }
         }
-        chained.sort_unstable();
+        if chained.len() > 1 {
+            chained.sort_unstable();
+        }
         let mut direct: Vec<(u32, u32)> = Vec::new();
         let mut nodes: concorde_cpu::FxMap<u32, u32> = Default::default();
         let mut ci = 0usize;
@@ -632,17 +630,16 @@ impl Expander {
                 }
             }
         }
-        let first_exp = self.expansions.len();
         self.expansions.reserve(outs.len());
         self.exp_of.reserve(outs.len());
-        for o in outs.iter() {
+        for (o, &root) in outs.iter().zip(&root_of) {
             let idx = self.expansions.len() as u32;
             self.expansions.push(Exp {
                 node: o.node,
                 macro_id: o.macro_id,
                 lo: o.lo,
                 hi: o.hi,
-                root: NONE,
+                root,
                 arm: o.arm,
                 ctx_base: o.ctx_base,
                 args: o.args,
@@ -655,9 +652,6 @@ impl Expander {
             let exp = self.exp_of[&o.node];
             self.push_defers(exp, o.lo, std::mem::take(&mut o.defers), &o.stack);
             self.push_derive_defers(exp, o.node, &o.derive_defers);
-        }
-        for (j, &root) in root_of.iter().enumerate() {
-            self.expansions[first_exp + j].root = root;
         }
         drop(span);
         let _span = trace::span("expand: cfg and scan");
@@ -681,5 +675,63 @@ impl Expander {
             n += 1;
         }
         Ok(n)
+    }
+}
+
+/// Fast byte membership test (`contains`) with 64B/16B AArch64 NEON vectorization for `has_docs`.
+#[inline]
+fn contains_u8_fast(haystack: &[u8], needle: u8) -> bool {
+    let n = haystack.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    if n >= 16 && concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let p = haystack.as_ptr();
+        // SAFETY: `i + 64 <= n` / `i + 16 <= n` keep all loads strictly in bounds and NEON is verified.
+        unsafe {
+            let v_needle = vdupq_n_u8(needle);
+            while i + 64 <= n {
+                let m0 = vorrq_u8(
+                    vceqq_u8(vld1q_u8(p.add(i)), v_needle),
+                    vceqq_u8(vld1q_u8(p.add(i + 16)), v_needle),
+                );
+                let m1 = vorrq_u8(
+                    vceqq_u8(vld1q_u8(p.add(i + 32)), v_needle),
+                    vceqq_u8(vld1q_u8(p.add(i + 48)), v_needle),
+                );
+                if vmaxvq_u8(vorrq_u8(m0, m1)) != 0 {
+                    return true;
+                }
+                i += 64;
+            }
+            while i + 16 <= n {
+                if vmaxvq_u8(vceqq_u8(vld1q_u8(p.add(i)), v_needle)) != 0 {
+                    return true;
+                }
+                i += 16;
+            }
+        }
+    }
+    haystack[i..].contains(&needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_u8_fast;
+    use crate::tok::kind;
+
+    #[test]
+    fn wave140_contains_u8_fast_neon_exact_across_lengths_and_positions() {
+        for n in 0..=131usize {
+            let mut buf = vec![kind::IDENT; n];
+            assert!(!contains_u8_fast(&buf, kind::DOC), "empty hit n={n}");
+            for pos in [0, 1, 15, 16, 17, 31, 32, 63, 64, 65, n.saturating_sub(1)] {
+                if pos < n {
+                    buf[pos] = kind::DOC;
+                    assert!(contains_u8_fast(&buf, kind::DOC), "missed n={n} pos={pos}");
+                    buf[pos] = kind::IDENT;
+                }
+            }
+        }
     }
 }

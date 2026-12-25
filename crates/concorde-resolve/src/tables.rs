@@ -213,6 +213,51 @@ impl Resolved {
             None => (&self.dummy, &self.dummy2),
         }
     }
+
+    /// Releases the 20 header-resolution scratch Metal buffers that are never read once `resolve_headers` completes
+    /// (`inode`, `iflags`, `ipar`, `s_def`, `s_imp`, `s_ent`, `dnode`, `dinfo`, `s_cont`, `pre_vis`, `gkey`, `gval`,
+    /// `imp_item`, `s_seg`, `s_glob`, `mf_file`, `mf_decl`, `synth`, `explicit_pre`, `inject`), replacing each with a
+    /// zero-alloc handle aliasing the 16-byte `self.dummy` sentinel so ~25–120+ MiB of shared Metal memory per crate
+    /// returns to the OS before `collect`/`prep`/`check`.
+    pub fn release_scratch(&mut self) {
+        let d32 = || self.dummy.reinterpret::<u32>();
+        let d64 = || self.dummy.reinterpret::<u64>();
+        let d128 = || self.dummy.reinterpret::<[u32; 4]>();
+        self.inode = d32();
+        self.iflags = d32();
+        self.ipar = d32();
+        self.s_def = d32();
+        self.s_imp = d32();
+        self.s_ent = d32();
+        self.dnode = d32();
+        self.dinfo = d128();
+        self.s_cont = d32();
+        self.pre_vis = d32();
+        self.gkey = d64();
+        self.gval = d32();
+        self.imp_item = d32();
+        self.s_seg = d32();
+        self.s_glob = d32();
+        self.mf_file = d32();
+        self.mf_decl = d32();
+        self.synth = d128();
+        self.explicit_pre = d32();
+        self.inject = d32();
+    }
+
+    /// Releases `eperm`, `pre_val`, `epos`, `segw`, `imp2`, and `istate` once duplicate-definition checking
+    /// (`Resolved::duplicate_defs`) and optional front import tracing (`Resolved::imports`) have completed
+    /// (`Front::into_world`): frees ~20–65+ MiB of import/entry Metal tables per crate before `prep`/`check`/`lower`.
+    pub fn release_dup_scratch(&mut self) {
+        let d32 = || self.dummy.reinterpret::<u32>();
+        let d128 = || self.dummy.reinterpret::<[u32; 4]>();
+        self.eperm = d32();
+        self.pre_val = d32();
+        self.epos = d32();
+        self.segw = d32();
+        self.imp2 = d128();
+        self.istate = d32();
+    }
 }
 
 fn a<T: Copy>(ctx: &MetalContext, n: usize) -> Result<GpuBuffer<T>, String> {

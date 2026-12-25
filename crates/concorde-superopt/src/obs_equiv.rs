@@ -228,7 +228,7 @@ impl ObsEquivEngine {
                 let val = Val128::from_u64(c).mask_for(self.ty);
                 let outs = vec![val; self.eval_vecs];
                 let fp = semantic_fingerprint(&outs);
-                let info = AppleCostModel::op_info(SuperOp::Const, self.ty, c);
+                let info = self.cost_model.op_info_self(SuperOp::Const, self.ty, c);
                 let score = if self.cost_model.prefer_size {
                     (info.words as u32) * 40
                 } else {
@@ -247,7 +247,7 @@ impl ObsEquivEngine {
             for v in consts {
                 let outs = vec![v; self.eval_vecs];
                 let fp = semantic_fingerprint(&outs);
-                let info = AppleCostModel::op_info(SuperOp::ConstVec, self.ty, v.lo);
+                let info = self.cost_model.op_info_self(SuperOp::ConstVec, self.ty, v.lo);
                 let score = if self.cost_model.prefer_size {
                     (info.words as u32) * 40
                 } else {
@@ -725,7 +725,7 @@ impl ObsEquivEngine {
     #[inline]
     fn approx_score_for(&self, op: SuperOp, a: usize, b: usize, c: usize, imm: u64) -> u32 {
         let ar = op.arity();
-        let info = AppleCostModel::op_info(op, self.ty, imm);
+        let info = self.cost_model.op_info_self(op, self.ty, imm);
         let op_step = if self.cost_model.prefer_size {
             (info.words as u32) * 40 + (info.lat_x10 as u32) / 5
         } else {
@@ -1005,7 +1005,7 @@ impl ObsEquivEngine {
     ) -> Option<usize> {
         self.stats.candidates_evaluated += 1;
         let ar = op.arity();
-        let info = AppleCostModel::op_info(op, self.ty, imm);
+        let info = self.cost_model.op_info_self(op, self.ty, imm);
         let op_step = if self.cost_model.prefer_size {
             (info.words as u32) * 40 + (info.lat_x10 as u32) / 5
         } else {

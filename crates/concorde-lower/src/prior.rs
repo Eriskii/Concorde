@@ -474,6 +474,11 @@ impl Prior {
     pub(crate) fn item(&self, d: u32) -> Option<u32> {
         self.items.binary_search_by_key(&d, |x| x.0).ok().map(|i| self.items[i].1)
     }
+
+    /// Whether def `d` of this world has a monomorphic function entry in `self.items`.
+    pub fn has_item(&self, d: u32) -> bool {
+        self.item(d).is_some()
+    }
 }
 
 impl crate::cx::Cx<'_> {

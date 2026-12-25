@@ -258,6 +258,7 @@ pub(crate) fn decanon_with<M: OldsIn>(tcx: &mut Tcx, form: &[u32], m: &mut M) ->
         | kind::TRACK
         | kind::VSHIM
         | kind::VIRT
+        | kind::ABI_SHIM
         | kind::CORO_MOVE
         | kind::CORO_MOVE_SHIM => {
             let d = r.word()?;

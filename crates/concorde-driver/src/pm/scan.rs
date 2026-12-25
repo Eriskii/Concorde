@@ -660,12 +660,7 @@ fn expand_macro_calls(defs: &[(String, u16)], calls: &[(usize, String)]) -> Opti
     use concorde_expand::print::tokens_to_string;
     use concorde_expand::program::{MK_RULES, Program};
     use concorde_expand::tok::{Source, Symbols, Toks, group_end, kind};
-    use concorde_lex::cpu::CpuLexer;
-
-    thread_local! {
-        static LEXER: std::cell::RefCell<CpuLexer> =
-            std::cell::RefCell::new(CpuLexer::with_arena_records(1, 1 << 15));
-    }
+    use concorde_lex::{LexLimits, cpu::CpuLexer};
 
     let mut buf = String::new();
     for (body, _) in defs {
@@ -680,10 +675,7 @@ fn expand_macro_calls(defs: &[(String, u16)], calls: &[(usize, String)]) -> Opti
     }
     let bytes = buf.into_bytes();
     let fs = [0u32, bytes.len() as u32];
-    let out = LEXER.with(|cell| match cell.try_borrow_mut() {
-        Ok(lexer) => lexer.lex_blocking(&bytes, &fs).ok(),
-        Err(_) => CpuLexer::with_arena_records(1, 1 << 15).lex_blocking(&bytes, &fs).ok(),
-    })?;
+    let out = CpuLexer::lex_blocking_on(concorde_cpu::shared_pool(), &bytes, &fs, LexLimits::for_source(bytes.len())).ok()?;
     let mut toks = Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
     let syms = Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
     let src = Source::new(bytes);

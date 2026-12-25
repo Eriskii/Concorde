@@ -31,7 +31,6 @@ pub struct Staged {
     pub ctx_crate: GpuBuffer<u32>,
     pub n_ctx: u32,
     pub kind: GpuBuffer<u8>,
-    pub flags: GpuBuffer<u8>,
     pub aux: GpuBuffer<u32>,
     pub lo: GpuBuffer<u32>,
     pub hi: GpuBuffer<u32>,
@@ -71,9 +70,9 @@ fn ty_well_known() -> TyWellKnown {
     TYWK.get_or_init(|| TyWellKnown::from_lookup(preseeded)).clone()
 }
 
-fn flag_attr(ex: &Expander, c: &Cols, root: u32, names: &[&str]) -> Vec<bool> {
+fn flag_attr<const N: usize>(ex: &Expander, c: &Cols, root: u32, names: [&str; N]) -> [bool; N] {
     let (head, size, payload) = (c.head.as_slice(), c.size.as_slice(), c.payload.as_slice());
-    let mut found = vec![false; names.len()];
+    let mut found = [false; N];
     let end = root + size[root as usize];
     let mut c = root + 1;
     while c < end && head[c as usize] & 0xFFFF == k::ATTR as u32 {
@@ -146,8 +145,7 @@ pub fn crate_infos(ex: &Expander, nm: &Names, m: &Merged, cols: &Cols) -> Vec<Cr
     let mut out = vec![];
     for c in 0..n {
         let root = m.root[c];
-        let f = flag_attr(ex, cols, root, &["no_core", "no_std"]);
-        let (no_core, no_std) = (f[0], f[1]);
+        let [no_core, no_std] = flag_attr(ex, cols, root, ["no_core", "no_std"]);
         let mut ext = dep_syms[c].clone();
         let mut push = |id: u32, idx: Option<usize>| {
             if let Some(idx) = idx
@@ -371,7 +369,6 @@ pub fn stage(
         ctx_crate,
         n_ctx: ex.hyg.ctx.len() as u32,
         kind: tb.kind,
-        flags: tb.flags,
         aux: tb.aux,
         lo: tb.lo,
         hi: tb.hi,

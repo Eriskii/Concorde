@@ -1,7 +1,7 @@
 //! Calls: argument marshalling under the internal ABI, instance resolution, direct, indirect, virtual and C calls.
 
 use crate::R;
-use crate::abi::Abi;
+use crate::abi::{ArgAbi, RetAbi};
 use crate::expr::V;
 use crate::fx::{Base, Fx, Pl};
 use crate::inst::{Key, kind};
@@ -152,6 +152,54 @@ impl Fx<'_, '_, '_> {
         }
     }
 
+    /// Stages a `17..=32B` return value into `n_words` (`3` or `4`) fresh `TY_I64` frame slots for `x0..=x3` return
+    /// (`OP_ARG 0..n_words` + `OP_RET`), zero-extending any partial final word so upper bytes are deterministic and
+    /// subsequent `drop_live()` cannot clobber the staged return words.
+    pub(crate) fn stage_ret_words(&mut self, v: V, size: u32, n_words: usize) -> R<[Slot; 4]> {
+        debug_assert!(matches!(n_words, 3 | 4) && size > 16 && size <= (n_words as u32) * 8);
+        let mut ws = [0 as Slot; 4];
+        for w in &mut ws[..n_words] {
+            *w = self.tmp(TY_I64);
+        }
+        match v {
+            V::Mem(p) => {
+                let last = n_words - 1;
+                for (k, &w) in ws[..last].iter().enumerate() {
+                    self.ld_into(p.at((k as u32) * 8), TY_I64, w);
+                }
+                let rem = size - (last as u32) * 8;
+                let tail_p = p.at((last as u32) * 8);
+                match rem {
+                    8 => {
+                        self.ld_into(tail_p, TY_I64, ws[last]);
+                    }
+                    1 | 2 | 4 => self.zext_load_into(tail_p, rem, ws[last]),
+                    _ => {
+                        let z = self.konst(TY_I64, 0);
+                        self.b.copy(TY_I64, ws[last], z);
+                        self.copy(fr_pl(ws[last]), tail_p, rem);
+                    }
+                }
+                Ok(ws)
+            }
+            V::Sc(s, ty) => {
+                let bytes = (n_words as u32) * 8;
+                let tmp = self.b.slot_bytes(bytes, 8);
+                self.fr_top = self.fr_top.max(tmp.saturating_add(bytes));
+                let z = self.konst(TY_I64, 0);
+                for k in 0..n_words as u32 {
+                    self.b.copy(TY_I64, tmp + k * 8, z);
+                }
+                self.st(fr_pl(tmp), ty, s);
+                for (k, &w) in ws[..n_words].iter().enumerate() {
+                    self.b.copy(TY_I64, w, tmp + (k as u32) * 8);
+                }
+                Ok(ws)
+            }
+            V::Zst => Err("multi-word return of a ZST".into()),
+        }
+    }
+
     fn call_target(&mut self, target: Target, args: &[(u8, Slot)], rty: Option<u8>, padded: bool) -> Option<Slot> {
         let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
         match (target, padded) {
@@ -172,8 +220,23 @@ impl Fx<'_, '_, '_> {
 
     /// Marshals `vals` (value, type) and calls `target`; returns the result of type `ret`.
     pub fn emit_call(&mut self, target: Target, vals: &[(V, u32)], ret: u32) -> R<V> {
+        let mask = if self.cx.fast_reg_arg() { u16::MAX } else { 0 };
+        self.emit_call_with_mask(target, vals, ret, mask, 8)
+    }
+
+    /// Like [`Fx::emit_call`], enabling `ArgAbi::{W24, W32}` selectively for parameter index `i < 16` when bit `i`
+    /// is set in `fast_mask` (and `!needs_drop(t)` in selective mode), capped at `fast_max_gprs` GPRs.
+    pub fn emit_call_with_mask(
+        &mut self,
+        target: Target,
+        vals: &[(V, u32)],
+        ret: u32,
+        fast_mask: u16,
+        fast_max_gprs: u32,
+    ) -> R<V> {
         let rtl = self.tl(ret)?;
-        let rabi = Abi::of(&rtl);
+        let rabi = self.ret_abi_of(&rtl);
+        let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
         // The call of a `become` (taken first: the drops below make calls of their own).
         let tail = self.become_call.is_some() && self.become_call == self.cur_call;
         if tail {
@@ -181,10 +244,12 @@ impl Fx<'_, '_, '_> {
         }
         let mut args = SmallArgs::new();
         let mut arg_objs: Vec<u32> = vec![];
-        let rpl = if tail && rabi == Abi::Ind && let Some(sret) = self.sret {
+        let mut next_gpr = 0u32;
+        let rpl = if tail && rabi == RetAbi::Ind && let Some(sret) = self.sret {
             args.push((TY_PTR, sret));
+            next_gpr = 1;
             None
-        } else if rabi == Abi::Ind {
+        } else if rabi == RetAbi::Ind {
             let p = match self.sret_dst {
                 Some((t, d)) if t == ret => {
                     self.sret_dst = None;
@@ -194,6 +259,7 @@ impl Fx<'_, '_, '_> {
             };
             let wk = self.write_kind(p, rtl.size);
             args.push((TY_PTR, self.addr_as(p, wk)));
+            next_gpr = 1;
             if let Base::Obj(o) = p.b {
                 arg_objs.push(o);
             }
@@ -201,13 +267,75 @@ impl Fx<'_, '_, '_> {
         } else {
             None
         };
-        for &(v, t) in vals {
+        let mut any_ind_arg = false;
+        for (i, &(v, t)) in vals.iter().enumerate() {
             let tl = self.tl(t)?;
-            match Abi::of(&tl) {
-                Abi::Zst => {}
-                Abi::W8 => args.push((TY_I64, self.word(v, tl.size)?)),
-                Abi::W16 => args.push((TY_I128, self.dword(v, tl.size)?)),
-                Abi::Ind => {
+            let fast_arg = if fast_mask == u16::MAX {
+                true
+            } else {
+                i < 16 && ((fast_mask >> i) & 1) != 0 && !self.cx.needs_drop(t)
+            };
+            let aabi = ArgAbi::next_for_size_capped(tl.size, fast_arg, is_x86, fast_max_gprs, &mut next_gpr);
+            match aabi {
+                ArgAbi::Zst => {}
+                ArgAbi::W8 => {
+                    let w = if !tail
+                        && let V::Mem(p) = v
+                        && p.meta.is_none()
+                        && let Base::Fr(o) = p.b
+                        && tl.size == 8
+                        && (o + p.off).is_multiple_of(8)
+                        && o + p.off + 8 <= crate::place::reach(TY_I64)
+                    {
+                        o + p.off
+                    } else {
+                        self.word(v, tl.size)?
+                    };
+                    args.push((TY_I64, w));
+                }
+                ArgAbi::W16 => {
+                    let w = if !tail
+                        && let V::Mem(p) = v
+                        && p.meta.is_none()
+                        && let Base::Fr(o) = p.b
+                        && tl.size == 16
+                        && (o + p.off).is_multiple_of(8)
+                        && o + p.off + 16 <= crate::place::reach(TY_I64)
+                    {
+                        o + p.off
+                    } else {
+                        self.dword(v, tl.size)?
+                    };
+                    args.push((TY_I128, w));
+                }
+                ArgAbi::W24 | ArgAbi::W32 => {
+                    if let V::Mem(q) = v
+                        && let Some(i) = self.built_args.iter().position(|&b| crate::expr::same_pl(b, q))
+                    {
+                        self.built_args.swap_remove(i);
+                    }
+                    let n = aabi.reg_words() as usize;
+                    if !tail
+                        && let V::Mem(p) = v
+                        && p.meta.is_none()
+                        && let Base::Fr(o) = p.b
+                        && tl.size == (n as u32) * 8
+                        && (o + p.off).is_multiple_of(8)
+                        && o + p.off + tl.size <= crate::place::reach(TY_I64)
+                    {
+                        let slot = o + p.off;
+                        for k in 0..n as u32 {
+                            args.push((TY_I64, slot + 8 * k));
+                        }
+                    } else {
+                        let ws = self.stage_ret_words(v, tl.size, n)?;
+                        for &w in &ws[..n] {
+                            args.push((TY_I64, w));
+                        }
+                    }
+                }
+                ArgAbi::Ind => {
+                    any_ind_arg = true;
                     // Reuse an argument `eval_args` already built in its own object; else copy into one.
                     let p = if let V::Mem(q) = v
                         && let Some(i) = self.built_args.iter().position(|&b| crate::expr::same_pl(b, q))
@@ -236,20 +364,20 @@ impl Fx<'_, '_, '_> {
             }
         }
         if tail {
-            return self.tail_call(target, args, vals, ret, rpl, &arg_objs);
+            return self.tail_call(target, args, any_ind_arg, ret, rpl, &arg_objs);
         }
         let rty = match rabi {
-            Abi::W8 => Some(match rtl.sc {
+            RetAbi::W8 => Some(match rtl.sc {
                 Some(ty) if matches!(ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR) => ty,
                 _ => TY_I64,
             }),
-            Abi::W16 => Some(TY_I128),
+            RetAbi::W16 => Some(TY_I128),
             _ => None,
         };
         // Forward GPR scalar call results directly into an alias-free `Base::Fr` destination slot, and forward exact
-        // 8B (`Abi::W8` non-scalar) / 16B (`Abi::W16`, e.g. `&[T]`, `&str`, `Option<usize>`, `Result<u64, u64>`)
-        // aggregate returns directly into an 8B-aligned `Base::Fr` `sret_dst` to avoid temp slot + 1–2 `OP_COPY`s.
-        let direct_sc = if rabi == Abi::W8
+        // 8B (`W8` non-scalar) / 16B (`W16`) / 24B (`W24`) / 32B (`W32`) aggregate returns directly into an 8B-aligned
+        // `Base::Fr` `sret_dst` to avoid temp slot + copies.
+        let direct_sc = if rabi == RetAbi::W8
             && let Some(ty) = rtl.sc
             && matches!(ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR)
             && let Some((t, s)) = self.sc_call_dst
@@ -263,7 +391,7 @@ impl Fx<'_, '_, '_> {
             None
         };
         let direct_agg = if direct_sc.is_none()
-            && matches!(rabi, Abi::W8 | Abi::W16)
+            && matches!(rabi, RetAbi::W8 | RetAbi::W16 | RetAbi::W24 | RetAbi::W32)
             && rtl.sc.is_none()
             && let Some((t, d)) = self.sret_dst
             && t == ret
@@ -271,13 +399,14 @@ impl Fx<'_, '_, '_> {
             && let Base::Fr(o) = d.b
         {
             let slot = o + d.off;
-            let exact_sz = if rabi == Abi::W16 { 16 } else { 8 };
+            let n_words = rabi.words();
+            let exact_sz = n_words * 8;
             if rtl.size == exact_sz
                 && slot.is_multiple_of(8)
                 && slot + exact_sz <= crate::place::reach(TY_I64)
             {
                 self.sret_dst = None;
-                Some((d, slot, rabi == Abi::W16))
+                Some((d, slot, n_words))
             } else {
                 None
             }
@@ -289,11 +418,20 @@ impl Fx<'_, '_, '_> {
             self.call_target(target, args, None, true);
             self.b.op(OP_RETVAL, ty, 0, ds, 0, 0);
             Some(ds)
-        } else if let Some((_, slot, is_w16)) = direct_agg {
+        } else if let Some((_, slot, n_words)) = direct_agg {
             self.call_target(target, args, None, true);
-            self.b.op(OP_RETVAL, TY_I64, 0, slot, 0, 0);
-            if is_w16 {
-                self.b.op(OP_RETVAL, TY_I64, 1, slot + 8, 0, 0);
+            for k in 0..n_words {
+                self.b.op(OP_RETVAL, TY_I64, k as u16, slot + 8 * k, 0, 0);
+            }
+            Some(slot)
+        } else if matches!(rabi, RetAbi::W24 | RetAbi::W32) {
+            let n_words = rabi.words();
+            let bytes = n_words * 8;
+            let slot = self.b.slot_bytes(bytes, 8);
+            self.fr_top = self.fr_top.max(slot.saturating_add(bytes));
+            self.call_target(target, args, None, true);
+            for k in 0..n_words {
+                self.b.op(OP_RETVAL, TY_I64, k as u16, slot + 8 * k, 0, 0);
             }
             Some(slot)
         } else {
@@ -312,9 +450,10 @@ impl Fx<'_, '_, '_> {
             return Ok(V::Mem(d));
         }
         Ok(match (rabi, r) {
-            (Abi::Zst, _) => V::Zst,
-            (Abi::Ind, _) => V::Mem(rpl.unwrap()),
-            (Abi::W8 | Abi::W16, Some(s)) => match rtl.sc {
+            (RetAbi::Zst, _) => V::Zst,
+            (RetAbi::Ind, _) => V::Mem(rpl.unwrap()),
+            (RetAbi::W24 | RetAbi::W32, Some(s)) => V::Mem(fr_pl(s)),
+            (RetAbi::W8 | RetAbi::W16, Some(s)) => match rtl.sc {
                 // Word-sized result slot: a narrower value outside its direct reach moves to a slot of its own.
                 Some(ty) if tsize(ty) < 8 && s + tsize(ty) > crate::place::reach(ty) => {
                     V::Sc(self.ld(fr_pl(s), ty), ty)
@@ -332,16 +471,14 @@ impl Fx<'_, '_, '_> {
         &mut self,
         target: Target,
         args: &[(u8, Slot)],
-        vals: &[(V, u32)],
+        any_ind_arg: bool,
         ret: u32,
         rpl: Option<Pl>,
         arg_objs: &[u32],
     ) -> R<V> {
         let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
         let tys: Vec<u8> = args.iter().map(|a| a.0).collect();
-        let in_frame = rpl.is_some()
-            || crate::abi::arg_places_for(is_x86, &tys).1 > 0
-            || vals.iter().any(|&(_, t)| self.tl(t).is_ok_and(|tl| Abi::of(&tl) == Abi::Ind));
+        let in_frame = rpl.is_some() || crate::abi::arg_places_for(is_x86, &tys).1 > 0 || any_ind_arg;
         self.drop_live()?;
         if !in_frame {
             match target {
@@ -352,19 +489,31 @@ impl Fx<'_, '_, '_> {
             return self.undef(ret);
         }
         let rtl = self.tl(ret)?;
-        let rabi = Abi::of(&rtl);
+        let rabi = self.ret_abi_of(&rtl);
         let rty = match rabi {
-            Abi::W8 => Some(TY_I64),
-            Abi::W16 => Some(TY_I128),
+            RetAbi::W8 => Some(TY_I64),
+            RetAbi::W16 => Some(TY_I128),
             _ => None,
         };
         let saved = self.unwind_override.replace(0);
-        let r = self.call_target(target, args, rty, false);
+        let r = if matches!(rabi, RetAbi::W24 | RetAbi::W32) {
+            let n_words = rabi.words();
+            let bytes = n_words * 8;
+            let slot = self.b.slot_bytes(bytes, 8);
+            self.fr_top = self.fr_top.max(slot.saturating_add(bytes));
+            self.call_target(target, args, None, false);
+            for k in 0..n_words {
+                self.b.op(OP_RETVAL, TY_I64, k as u16, slot + 8 * k, 0, 0);
+            }
+            Some(slot)
+        } else {
+            self.call_target(target, args, rty, false)
+        };
         self.unwind_override = saved;
         self.note_arg_objs(arg_objs);
         let v = match (rabi, r, rpl) {
-            (Abi::Ind, _, Some(p)) => V::Mem(p),
-            (Abi::W8 | Abi::W16, Some(s), _) => self.load_v(fr_pl(s), &rtl),
+            (RetAbi::Ind, _, Some(p)) => V::Mem(p),
+            (RetAbi::W8 | RetAbi::W16 | RetAbi::W24 | RetAbi::W32, Some(s), _) => self.load_v(fr_pl(s), &rtl),
             _ => V::Zst,
         };
         self.emit_ret_value(Some((v, ret)), false)?;
@@ -539,20 +688,20 @@ impl Fx<'_, '_, '_> {
     fn ctor_into(&mut self, def: u32, t: u32, argn: &[u32], dst: Pl) -> R<V> {
         let vi = self.cx.variant_of_def(def);
         let tl = self.tl(t)?;
-        self.set_variant(dst, t, vi)?;
         let ftys = self.field_tys(t, vi)?;
         if ftys.len() != argn.len() {
             return Err(format!("constructor of {} fields called with {} arguments", ftys.len(), argn.len()));
         }
         let mark = self.arg_ents.len();
         for (i, &a) in argn.iter().enumerate() {
-            let fp = self.field_pl(dst, t, vi, i)?;
+            let fp = self.field_pl_raw(dst, t, vi, i)?;
             let (v, _) = self.expr_dest(a, Some(fp))?;
             let ftl = self.tl(ftys[i])?;
             self.store_v(fp, v, &ftl);
             self.hold_part(fp, ftys[i], i + 1 == argn.len());
         }
         self.arg_ents.truncate(mark);
+        self.set_variant(dst, t, vi)?;
         Ok(self.load_v(dst, &tl))
     }
 
@@ -775,10 +924,10 @@ impl Fx<'_, '_, '_> {
                 if let Some(bp) = owned_box && self.cx.name_str(def) == "call_once" {
                     self.note_box_contents_moved(callee, bp);
                 }
-                let slot = match self.cx.resolve_instance(def, &args) {
+                let (method, slot) = match self.cx.resolve_instance(def, &args) {
                     Instance::Virtual { method, slot } => {
                         self.cx.sh.mark_virt_called(method);
-                        slot
+                        (method, slot)
                     }
                     other => {
                         let a: Vec<String> = args.iter().map(|&x| self.cx.show(x)).collect();
@@ -790,7 +939,10 @@ impl Fx<'_, '_, '_> {
                 let mut vals = vec![(V::Sc(data, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, tyc::UNIT, 0))];
                 vals.extend(self.eval_args(argn)?);
                 let fp = self.vtable_fn(meta, slot);
-                self.with_call_dest(ret, rdst, |fx| fx.emit_call(Target::Indirect(fp), &vals, ret))
+                let before = self.b.m.n_ops;
+                let v = self.with_call_dest(ret, rdst, |fx| fx.emit_call(Target::Indirect(fp), &vals, ret))?;
+                self.record_virt_call_site(before, fp, method, &args);
+                Ok(v)
             }
             // A type with its own `Fn*` impls: `extern "rust-call"` method with arguments packed as one tuple.
             tk::ADT | tk::REF | tk::REF_MUT if own_ref_impl || self.cx.tkind(t) == tk::ADT => {
@@ -825,7 +977,7 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    fn emit_closure_call(
+    pub(crate) fn emit_closure_call(
         &mut self,
         def: u32,
         key_args: Vec<u32>,
@@ -1089,8 +1241,9 @@ impl Fx<'_, '_, '_> {
                     let cu = self.unwinds && !self.cx.cannot_unwind(d);
                     self.extern_call_target(CTarget::Direct(f), None, &vals, call_ret, cu)?
                 } else {
+                    let (mask, cap) = self.cx.direct_item_fast_arg(d);
                     self.callee_nounwind = self.unwinds && self.cx.cannot_unwind(d);
-                    self.emit_call(Target::Direct(f), &vals, call_ret)?
+                    self.emit_call_with_mask(Target::Direct(f), &vals, call_ret, mask, cap)?
                 };
                 if sig_never && self.cx.tkind(ret) != tk::NEVER { self.undef(ret) } else { Ok(v) }
             }
@@ -1107,7 +1260,9 @@ impl Fx<'_, '_, '_> {
                     let loc = self.caller_arg()?;
                     v2.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));
                 }
+                let before = self.b.m.n_ops;
                 let v = self.emit_call(Target::Indirect(fp), &v2, call_ret)?;
+                self.record_virt_call_site(before, fp, method, &args);
                 if sig_never && self.cx.tkind(ret) != tk::NEVER { self.undef(ret) } else { Ok(v) }
             }
             Instance::Shim { args: a, builtin, method } => self.shim_call(method, &a, builtin, vals, ret),
@@ -1115,6 +1270,21 @@ impl Fx<'_, '_, '_> {
                 let a: Vec<String> = args.iter().map(|&x| self.cx.show(x)).collect();
                 Err(format!("cannot resolve {} <{}> ({st:?}, {why:?})", self.cx.path(def), a.join(", ")))
             }
+        }
+    }
+
+    /// Records an `OP_CALLIND` / `OP_TAILCALLIND` site calling vtable function pointer slot `fp` for trait method
+    /// `method` + instantiation `args` so closed-world single-impl vtable devirtualization can rewrite it to a direct
+    /// `OP_CALL` / `OP_TAILCALL`.
+    #[inline]
+    fn record_virt_call_site(&mut self, before: usize, fp: Slot, method: u32, args: &[u32]) {
+        if !self.cx.opt_policy().vfe || self.cx.ceval.mode {
+            return;
+        }
+        let ops = &self.b.m.ops.as_slice()[before..self.b.m.n_ops];
+        if let Some(rel) = ops.iter().rposition(|o| matches!(o.code, OP_CALLIND | OP_TAILCALLIND) && o.a == fp) {
+            let sig_hash = self.cx.dyn_method_sig_hash(method, args);
+            self.b.m.virt_call_sites.push(((before + rel) as u32, method, sig_hash));
         }
     }
 
@@ -1228,12 +1398,12 @@ impl Fx<'_, '_, '_> {
         let vi = self.cx.variant_of_def(def);
         let tl = self.tl(t)?;
         let p = dst.unwrap_or_else(|| self.obj(tl.size, tl.align));
-        self.set_variant(p, t, vi)?;
         for (i, &(v, ft)) in vals.iter().enumerate() {
-            let fp = self.field_pl(p, t, vi, i)?;
+            let fp = self.field_pl_raw(p, t, vi, i)?;
             let ftl = self.tl(ft)?;
             self.store_v(fp, v, &ftl);
         }
+        self.set_variant(p, t, vi)?;
         Ok(self.load_v(p, &tl))
     }
 
@@ -1305,7 +1475,33 @@ impl Fx<'_, '_, '_> {
         if self.cx.is_c_abi_def(d) {
             return self.extern_call_target(CTarget::Direct(f), None, vals, ret, false).map(Some);
         }
-        self.emit_call(Target::Direct(f), vals, ret).map(Some)
+        let (mask, cap) = self.cx.direct_item_fast_arg(d);
+        self.emit_call_with_mask(Target::Direct(f), vals, ret, mask, cap).map(Some)
+    }
+
+    /// Direct nounwind call to `std::alloc::__default_lib_allocator::{__rdl_alloc, __rdl_alloc_zeroed}(size, align) -> *mut u8`
+    /// matching `allocator_shim` ABI so `alloc_opt` (`I-07` MT-TLS slab & `I-08a/b` heap-to-stack promotion) sees the
+    /// allocation directly in the caller!
+    pub(crate) fn emit_rdl_alloc_direct(&mut self, rdl_def: u32, byte_len: Slot, align_k: Slot) -> R<Slot> {
+        let usize_ty = concorde_ty::consts::ty::UINT0 + 5;
+        let ptr_u8_ty = self.cx.tcx().mk(tk::PTR_MUT, concorde_ty::consts::ty::UINT0, 0);
+        let vals = [(V::Sc(byte_len, TY_I64), usize_ty), (V::Sc(align_k, TY_I64), usize_ty)];
+        let f = self.cx.func_id(self.b.m, Key::item(rdl_def, vec![]));
+        let v = if self.cx.is_c_abi_def(rdl_def) {
+            self.extern_call_target(CTarget::Direct(f), None, &vals, ptr_u8_ty, false)?
+        } else {
+            let (mask, cap) = self.cx.direct_item_fast_arg(rdl_def);
+            self.callee_nounwind = self.unwinds;
+            self.emit_call_with_mask(Target::Direct(f), &vals, ptr_u8_ty, mask, cap)?
+        };
+        self.sc(v, TY_PTR)
+    }
+
+    /// Direct diverging call to `std::alloc::rust_oom(Layout::from_size_align_unchecked(size, align)) -> !`.
+    pub(crate) fn emit_rust_oom_direct(&mut self, oom_def: u32, byte_len: Slot, align_k: Slot) -> R<()> {
+        let layout = self.layout_value(V::Sc(byte_len, TY_I64), V::Sc(align_k, TY_I64))?;
+        let _ = self.call_def(oom_def, vec![], vec![layout], concorde_ty::consts::ty::NEVER)?;
+        Ok(())
     }
 
     /// The panic runtime's entry points. A program that unwinds calls the definitions in `panic_unwind` and std
@@ -1502,19 +1698,26 @@ impl Fx<'_, '_, '_> {
     /// Bytes of the outgoing stack area the named arguments of types `tys` take in the internal convention (after an
     /// sret pointer for `ret`): where a C-variadic call's variadic part starts.
     pub fn named_stack_bytes(&mut self, tys: &[u32], ret: u32) -> R<u32> {
+        let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
+        let fast_arg = self.cx.fast_reg_arg();
         let mut irtys = vec![];
-        if self.abi_of_ty(ret)? == Abi::Ind {
+        let mut next_gpr = 0u32;
+        if self.ret_abi_of_ty(ret)? == RetAbi::Ind {
             irtys.push(TY_PTR);
+            next_gpr = 1;
         }
         for &t in tys {
-            match self.abi_of_ty(t)? {
-                Abi::Zst => {}
-                Abi::W8 => irtys.push(TY_I64),
-                Abi::W16 => irtys.push(TY_I128),
-                Abi::Ind => irtys.push(TY_PTR),
+            let sz = self.tl(t)?.size;
+            match ArgAbi::next_for_size(sz, fast_arg, is_x86, &mut next_gpr) {
+                ArgAbi::Zst => {}
+                ArgAbi::W8 => irtys.push(TY_I64),
+                ArgAbi::W16 => irtys.push(TY_I128),
+                ArgAbi::W24 => irtys.extend_from_slice(&[TY_I64; 3]),
+                ArgAbi::W32 => irtys.extend_from_slice(&[TY_I64; 4]),
+                ArgAbi::Ind => irtys.push(TY_PTR),
             }
         }
-        Ok(crate::abi::arg_places_for(self.cx.target.arch == concorde_load::Arch::X86_64, &irtys).1)
+        Ok(crate::abi::arg_places_for(is_x86, &irtys).1)
     }
 
     pub fn extern_call(&mut self, def: u32, vals: &[(V, u32)], ret: u32) -> R<V> {
@@ -1842,6 +2045,7 @@ impl Fx<'_, '_, '_> {
         } else {
             match self.cx.resolve_instance(def, &args) {
                 Instance::Item { def, args } if self.cx.track_caller(def) => Key::new(kind::TRACK, def, args),
+                Instance::Item { def, args } if self.cx.fast_arg_mask(def) != 0 => Key::new(kind::ABI_SHIM, def, args),
                 Instance::Item { def, args } => Key::item(def, args),
                 Instance::Virtual { method, .. } => {
                     self.cx.sh.mark_virt_called(method);

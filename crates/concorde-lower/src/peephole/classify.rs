@@ -300,7 +300,7 @@ pub(super) fn gpr_fill_d_kind(op: &Op) -> u8 {
         OP_PARAM if (op.flags & 7) <= 7 => int_kind_1_4(op.ty),
         OP_RETVAL => match op.flags & 7 {
             0 => int_kind_1_4(op.ty),
-            1 => u8::from(op.ty == TY_I64) * 4,
+            1..=3 => u8::from(op.ty == TY_I64) * 4,
             _ => 0,
         },
         _ => gpr_fwd_prod_kind(op),

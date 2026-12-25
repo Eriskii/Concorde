@@ -55,6 +55,36 @@ enum SpecPlan {
     Fail(String),
 }
 
+/// Inline-1 child list for `Spec` (0 heap allocations for 0 or 1 nested calls, covering ~99% of `tt`-munchers).
+enum SpecKids {
+    Empty,
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl SpecKids {
+    #[inline]
+    fn push(&mut self, v: u32) {
+        match self {
+            SpecKids::Empty => *self = SpecKids::One(v),
+            SpecKids::One(first) => {
+                let f = *first;
+                *self = SpecKids::Many(vec![f, v]);
+            }
+            SpecKids::Many(vec) => vec.push(v),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            SpecKids::Empty => &[],
+            SpecKids::One(v) => std::slice::from_ref(v),
+            SpecKids::Many(vec) => vec.as_slice(),
+        }
+    }
+}
+
 /// One call: of the first wave (`Parent::Root`), or nested.
 struct Spec {
     parent: Parent,
@@ -71,7 +101,7 @@ struct Spec {
     hi: u32,
     /// First provisional context (the running number).
     prov: u32,
-    kids: Vec<u32>,
+    kids: SpecKids,
 }
 
 /// One worker's calls, their outputs, its reusable matcher/plan scratch, and its provisional contexts (running number
@@ -120,6 +150,181 @@ fn map(lanes: &[Lane], c: u32) -> u32 {
 }
 
 impl Expander {
+    /// Frees per-worker DFS expansion lanes, top-level matcher/plan scratch, the 128-shard macro resolution cache,
+    /// proc-macro held-item cache, and lazy auxiliary `CpuLexer` thread pools/scratch arenas (`~104+ MiB` of
+    /// `PageRegion` mappings) once expansion is done (before `splice`/`resolve`/`collect`/`check` peak RSS). All are
+    /// rebuilt lazily if another round runs.
+    pub fn release_scratch(&mut self) {
+        let lanes = std::mem::take(&mut self.lanes);
+        self.scr = ExpandScratch::default();
+        let lexer = self.lexer.take();
+        let lexer1 = self.lexer1.take();
+        let derive_lexer = self.derive_lexer.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        let resolve_cache = std::mem::take(&mut self.resolve_cache);
+        if let Some(pm) = self.pm.as_deref_mut() {
+            pm.held_cache = Default::default();
+            for v in [
+                &mut pm.held_calls,
+                &mut pm.held_derives,
+                &mut pm.held_attrs,
+                &mut pm.pm_derive_pending,
+                &mut pm.pm_call_pending,
+            ] {
+                if v.is_empty() && v.capacity() >= 4096 {
+                    v.shrink_to_fit();
+                }
+            }
+        }
+        for v in [&mut self.pending, &mut self.derive_pending, &mut self.attr_pending, &mut self.body_pending] {
+            if v.is_empty() && v.capacity() >= 4096 {
+                v.shrink_to_fit();
+            }
+        }
+        crate::expand::clear_current_worker_scratch();
+        if !concorde_cpu::is_beside() && self.pool.threads() > 1 {
+            self.pool.run_claimed(&|_| crate::expand::clear_current_worker_scratch());
+        }
+        let has_heavy = !lanes.is_empty() || lexer.is_some() || lexer1.is_some() || derive_lexer.is_some();
+        if has_heavy && !concorde_cpu::is_beside() {
+            self.push_bg_drop(std::thread::spawn(move || {
+                concorde_cpu::Qos::Utility.set_current();
+                drop((lanes, lexer, lexer1, derive_lexer, resolve_cache));
+            }));
+        } else {
+            drop((lanes, lexer, lexer1, derive_lexer, resolve_cache));
+        }
+    }
+
+    /// Marks this expander as belonging to a final world (not `run_shared`'s intermediate host world) and releases
+    /// strictly pre-front item-only state (`odd_attrs`, `mod_resolver`, `linked`, `unlinked`, `last`) immediately,
+    /// while keeping `renames`, `by_name`, `local_defs`, `exports`, `loc_cache`, `materialized`, `attr_rule_names`,
+    /// and `derive_rule_names` intact for post-front `prepare_sig_consts` (`ARRAY_LEN`/`CONST_ARG`/`DISCR` macro
+    /// expansion). Call [`release_if_final`](Self::release_if_final) once `prepare_sig_consts` finishes.
+    pub fn mark_final_world(&mut self) {
+        self.final_world = true;
+        let odd_attrs = std::mem::take(&mut self.odd_attrs);
+        let mod_resolver = self.mod_resolver.take();
+        let linked = std::mem::take(&mut self.linked);
+        let unlinked = std::mem::take(&mut self.unlinked);
+        let last = std::mem::take(&mut self.last);
+        let heavy = mod_resolver.is_some() || !linked.is_empty() || !unlinked.is_empty();
+        let trash = (odd_attrs, mod_resolver, linked, unlinked, last);
+        if heavy && !concorde_cpu::is_beside() {
+            self.push_bg_drop(std::thread::spawn(move || {
+                concorde_cpu::Qos::Utility.set_current();
+                drop(trash);
+            }));
+        } else {
+            drop(trash);
+        }
+    }
+
+    /// Releases all remaining expansion scratch and macro lookup tables once `prepare_sig_consts` completes on a
+    /// final world (`self.final_world == true`; no-op on `run_shared`'s intermediate host world).
+    pub fn release_if_final(&mut self) {
+        if self.final_world {
+            self.release_scratch();
+            self.release_post_expand_tables();
+        }
+    }
+
+    /// Frees strictly expansion-only lookup tables and queues once all item/body/sig-const expansion rounds are
+    /// completely finished. Releases `renames` (all 13 `FxMap`/`FxSet` tables + snapshot `Before`/`SavedUses`),
+    /// `by_name`, `local_defs`, `exports`, `odd_attrs`, `loc_cache`, `mod_resolver`, `linked`, `unlinked`,
+    /// `attr_rule_names`, `derive_rule_names`, `materialized`, `last`, `mod_root`, `crate_by_name`, `pending`,
+    /// `derive_pending`, `attr_pending`, `body_pending`, `env_sealed`, and `generic_assert` on a tracked
+    /// `Qos::Utility` background drop thread while keeping every field read post-expand (`arena`, `toks`, `src`,
+    /// `syms`, `dead`, `hyg`, `prog`, `deferred`, `defer_stack`, `expansions`, `exp_of`, `body_root`, `root_crate`,
+    /// `macros`, `formats`, `inline_asms`, `crates`, `files`, `diags`).
+    pub fn release_post_expand_tables(&mut self) {
+        let renames = std::mem::take(self.renames.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let by_name = std::mem::take(&mut self.by_name);
+        let local_defs = std::mem::take(&mut self.local_defs);
+        self.local_defs_bloom = [0; 8];
+        let exports = std::mem::take(&mut self.exports);
+        let odd_attrs = std::mem::take(&mut self.odd_attrs);
+        let loc_cache = std::mem::take(&mut self.loc_cache);
+        let mod_resolver = self.mod_resolver.take();
+        let linked = std::mem::take(&mut self.linked);
+        let unlinked = std::mem::take(&mut self.unlinked);
+        let attr_rule_names = std::mem::take(&mut self.attr_rule_names);
+        let derive_rule_names = std::mem::take(&mut self.derive_rule_names);
+        let materialized = std::mem::take(&mut self.materialized);
+        let last = std::mem::take(&mut self.last);
+        let mod_root = std::mem::take(&mut self.mod_root);
+        let crate_by_name = std::mem::take(&mut self.crate_by_name);
+        let pending = std::mem::take(&mut self.pending);
+        let derive_pending = std::mem::take(&mut self.derive_pending);
+        let attr_pending = std::mem::take(&mut self.attr_pending);
+        let body_pending = std::mem::take(&mut self.body_pending);
+        let env_sealed = std::mem::take(&mut self.env_sealed);
+        let generic_assert = std::mem::take(&mut self.generic_assert);
+        // Single pass over `self.deferred` to see what `on_demand::parse_lazy_body_ro` still needs:
+        // - `self.syms` hash index (`8–16+ MiB`) is only read for `DeferKind::Derive` bodies;
+        // - `self.prog` (`10–30+ MiB` compiled `macro_rules!` bytecode) and `self.defer_stack` are only read for
+        //   `DeferKind::Rules` bodies.
+        let (mut has_rules, mut has_derive) = (false, false);
+        for d in &self.deferred {
+            match d.kind {
+                DeferKind::Rules { .. } => has_rules = true,
+                DeferKind::Derive { .. } => has_derive = true,
+            }
+            if has_rules && has_derive {
+                break;
+            }
+        }
+        let sym_index = if has_derive { None } else { self.syms.release_index() };
+        let (prog, defer_stack) = if has_rules {
+            (None, None)
+        } else {
+            (Some(std::mem::take(&mut self.prog)), Some(std::mem::take(&mut self.defer_stack)))
+        };
+        let heavy = !by_name.is_empty()
+            || !local_defs.is_empty()
+            || !exports.is_empty()
+            || !materialized.is_empty()
+            || !mod_root.is_empty()
+            || !body_pending.is_empty()
+            || mod_resolver.is_some()
+            || sym_index.is_some()
+            || prog.as_ref().is_some_and(|p| !p.code.is_empty() || !p.macros.is_empty())
+            || renames.rev != 0;
+        let trash = (
+            renames,
+            by_name,
+            local_defs,
+            exports,
+            odd_attrs,
+            loc_cache,
+            mod_resolver,
+            linked,
+            unlinked,
+            attr_rule_names,
+            derive_rule_names,
+            materialized,
+            last,
+            mod_root,
+            crate_by_name,
+            pending,
+            derive_pending,
+            attr_pending,
+            body_pending,
+            env_sealed,
+            generic_assert,
+            sym_index,
+            prog,
+            defer_stack,
+        );
+        if heavy && !concorde_cpu::is_beside() {
+            self.push_bg_drop(std::thread::spawn(move || {
+                concorde_cpu::Qos::Utility.set_current();
+                drop(trash);
+            }));
+        } else {
+            drop(trash);
+        }
+    }
+
     /// The crate of a `$crate` token with context `c` (in the expander's buffer, or a lane's scratch whose provisional
     /// contexts `lane` has).
     fn dollar_crate(&self, c: u32, lane: &Lane) -> Option<u16> {
@@ -236,7 +441,7 @@ impl Expander {
         let prov = ctx_base & LOCAL;
         let args = (c.args.0 as u32, c.args.1 as u32);
         let spec =
-            Spec { parent, scope, m, path_tok: c.path_tok, args, planned: None, lo: 0, hi: 0, prov, kids: vec![] };
+            Spec { parent, scope, m, path_tok: c.path_tok, args, planned: None, lo: 0, hi: 0, prov, kids: SpecKids::Empty };
         lane.specs.push(spec);
         if depth >= MAX_CHAIN {
             return idx;
@@ -297,7 +502,7 @@ impl Expander {
         (s.lo, s.hi) = (lo as u32, (lo + n) as u32);
         s.planned = Some(SpecPlan::Done { arm, n_tok: n as u32, defers, stack });
         let calls = item_calls_in(&lane.toks, lo, lo + n);
-        let mut kids = Vec::with_capacity(calls.len());
+        let mut kids = SpecKids::Empty;
         for k in calls {
             if let Some(s) = self.nested((&mut *lane, id, scope, defer, &mut *memo), Parent::Spec(idx), &k, depth + 1)
             {
@@ -357,7 +562,7 @@ impl Expander {
                     (o.scope, o.chain_of, o.path_tok) = (job.scope, job.chain_of, job.call.path_tok);
                     outs.push(o);
                     st.invocations += 1;
-                    wave.extend(s.kids.iter().map(|&k| (w, k)));
+                    wave.extend(s.kids.as_slice().iter().map(|&k| (w, k)));
                 }
                 SpecPlan::Fail(msg) => {
                     self.diags.push(Diag { node: job.scope, msg });
@@ -462,7 +667,7 @@ impl Expander {
                             outs.push(o);
                             st.invocations += 1;
                             copies.push((w, i));
-                            next.extend(s.kids.iter().map(|&k| (w, k)));
+                            next.extend(s.kids.as_slice().iter().map(|&k| (w, k)));
                             lane.place[i as usize] = lo;
                         }
                         SpecPlan::Fail(msg) => {
@@ -558,3 +763,95 @@ impl Expander {
 /// What a lane's work needs: the lane (with its reusable scratch), the lane's id, the scope (the node of the first
 /// wave's output the calls descend from), whether bodies are deferred, and its per-worker resolution memo.
 type Worker<'a, 'r> = (&'a mut Lane, usize, u32, bool, &'a mut super::scope::ResolveCtxMemo<'r>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave134_release_post_expand_tables_clears_and_renames_rescan_safely() {
+        let mut ex = Expander::new(ExpandInput {
+            toks: Toks::default(),
+            src: Source::new(Vec::new()),
+            syms: Symbols::new(Vec::new(), Vec::new()),
+            arena: Arena::default(),
+            crates: vec![],
+        });
+        ex.by_name.insert(1, vec![0]);
+        ex.local_defs.insert((0, 1), vec![0]);
+        ex.local_defs_bloom = [u64::MAX; 8];
+        ex.exports.insert((0, 1), 0);
+        ex.attr_rule_names.insert(42);
+        ex.derive_rule_names.insert(43);
+        ex.materialized.insert(7, (1, 2));
+        ex.mod_root.insert(9, 10);
+        ex.body_pending.push(11);
+        ex.mod_resolver = Some(ModResolver::new(|_, _| None));
+        {
+            let r = ex.renames.get_mut().unwrap();
+            r.rev = 9;
+        }
+        // Before `mark_final_world()` (e.g. `run_shared`'s intermediate host world), `release_if_final` is a no-op.
+        ex.release_if_final();
+        assert!(!ex.by_name.is_empty() && !ex.exports.is_empty() && ex.mod_resolver.is_some());
+        // `mark_final_world()` frees item-only pre-front state (`mod_resolver`, etc.) while keeping macro lookup
+        // tables (`by_name`, `local_defs`, `exports`, `renames`) intact for post-front `prepare_sig_consts`.
+        ex.mark_final_world();
+        ex.join_bg_drops();
+        assert!(ex.mod_resolver.is_none());
+        assert!(!ex.by_name.is_empty() && !ex.local_defs.is_empty() && !ex.exports.is_empty());
+        assert_eq!(ex.renames.read().unwrap().rev, 9);
+        // Once `prepare_sig_consts` finishes, `release_if_final()` frees all remaining macro lookup tables.
+        ex.release_if_final();
+        ex.join_bg_drops();
+        assert!(ex.by_name.is_empty());
+        assert!(ex.local_defs.is_empty());
+        assert_eq!(ex.local_defs_bloom, [0; 8]);
+        assert!(ex.exports.is_empty());
+        assert!(ex.attr_rule_names.is_empty());
+        assert!(ex.derive_rule_names.is_empty());
+        assert!(ex.materialized.is_empty());
+        assert!(ex.mod_root.is_empty());
+        assert!(ex.body_pending.is_empty());
+        assert!(ex.mod_resolver.is_none());
+        assert!(ex.renames_upto_is_zero());
+        // Even if `saved_uses` is queried afterward, `with_renames` rescans cleanly without panicking.
+        let uses = ex.saved_uses();
+        assert!(uses.nodes.is_empty());
+    }
+
+    #[test]
+    fn wave141_release_post_expand_tables_releases_prog_unless_deferred_rules_exist() {
+        let mk = || {
+            let mut ex = Expander::new(ExpandInput {
+                toks: Toks::default(),
+                src: Source::new(Vec::new()),
+                syms: Symbols::new(Vec::new(), Vec::new()),
+                arena: Arena::default(),
+                crates: vec![],
+            });
+            ex.prog.code.push([1, 2, 3, 4]);
+            ex.defer_stack.push(99);
+            ex.mark_final_world();
+            ex
+        };
+        // No deferred `DeferKind::Rules`: both `prog` and `defer_stack` are freed.
+        let mut ex_eager = mk();
+        ex_eager.release_if_final();
+        ex_eager.join_bg_drops();
+        assert!(ex_eager.prog.code.is_empty());
+        assert!(ex_eager.defer_stack.is_empty());
+
+        // With a `DeferKind::Rules` entry still pending for `parse_lazy_body_ro`: both stay intact.
+        let mut ex_lazy = mk();
+        ex_lazy.deferred.push(Deferred {
+            tok: 0,
+            exp: 0,
+            kind: DeferKind::Rules { pc: 0, n: 1, stack: 0, depth: 0 },
+        });
+        ex_lazy.release_if_final();
+        ex_lazy.join_bg_drops();
+        assert_eq!(ex_lazy.prog.code.len(), 1);
+        assert_eq!(ex_lazy.defer_stack.len(), 1);
+    }
+}

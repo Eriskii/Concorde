@@ -59,6 +59,10 @@ pub struct Cfg {
     pub no_borrowck: bool,
     /// Wave 57 & Wave 65 optimization, storage, precompiled-pack, incremental & in-memory execution settings.
     pub superopt: bool,
+    /// True when superoptimization was explicitly requested (`--superopt*` or `-O4`/`-Omax`), vs auto-enabled by `-O3`.
+    pub superopt_explicit: bool,
+    /// True when `--no-superopt` explicitly disabled superoptimization (including `-O3` auto tier and `-O4`).
+    pub no_superopt: bool,
     pub superopt_budget_ms: Option<u64>,
     pub superopt_budget: Option<concorde_superopt::BudgetSpec>,
     pub superopt_cache: Option<std::path::PathBuf>,
@@ -207,6 +211,8 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> 
         }
         return Ok(files);
     }
+    // Open the Metal shader boot gate immediately on cold builds or incremental misses (idempotent if already open).
+    concorde_gpu::boot::main_entered();
     let mut tracked_inputs = Vec::new();
     let mut r = stages(cfg, None, t0, &mut sc).map(|(files, tracked)| {
         tracked_inputs = tracked;
@@ -237,6 +243,8 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> 
             {
                 eprintln!("[incremental] record_check_success skipped: {e}");
             }
+            // One-shot CLI exit (`!cfg.pm_host && !cfg.in_memory`): skip synchronous `CheckIncCapture` drop.
+            std::mem::forget(cap);
         } else if !cfg.out.is_empty() {
             let cap = cfg
                 .inc_capture_out
@@ -249,11 +257,17 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> 
             {
                 eprintln!("[incremental] record_success skipped: {e}");
             }
+            // One-shot CLI exit (`!cfg.pm_host && !cfg.in_memory`): tear down proc-macro child cleanly, then skip
+            // synchronous single-threaded drop of `IncCapture` (`~200-300 ms` on `rustc`).
+            if let Some(mut cap) = cap {
+                drop(cap.world.ex.pm.take());
+                std::mem::forget((cap, pm));
+            }
         }
     }
     sc.total_ms = ms(t0);
     if cfg.superopt_stats && !cfg.superopt {
-        sc.notes.push("note: --superopt-stats has no effect without --superopt or -O4/-Omax".into());
+        sc.notes.push("note: --superopt-stats has no effect without -O3, -O4/-Omax, or --superopt".into());
     }
     let lock = concorde_gpu::lock_wait_ms();
     if lock > 0.0 {
@@ -698,16 +712,21 @@ pub(crate) fn tracked_inputs(ld: &concorde_load::Loaded, cfg: &Cfg) -> Vec<std::
 pub(crate) fn own_rs_files(ld: &concorde_load::Loaded, cr: &Crates<'_>) -> Vec<(std::path::PathBuf, String, String)> {
     let n_std = concorde_load::graph::STD_GRAPH.len();
     let last = ld.crates.len().saturating_sub(1);
-    let mut own_cids: Vec<(usize, String, std::path::PathBuf)> = Vec::new();
-    own_cids.push((last, cr.name.clone(), cr.abs.clone()));
+    let mut own_meta: Vec<(String, std::path::PathBuf)> = Vec::with_capacity(cr.libs.len() + 1);
+    let mut cid_to_idx: Vec<Option<usize>> = vec![None; ld.crates.len()];
+    if last < cid_to_idx.len() {
+        cid_to_idx[last] = Some(own_meta.len());
+        own_meta.push((cr.name.clone(), cr.abs.clone()));
+    }
     for &(i, m) in &cr.libs {
         let cid = n_std + i;
-        if cid < ld.crates.len()
+        if cid < cid_to_idx.len()
             && !crate::libs::in_registry(&m.root)
             && !is_ephemeral_pm_path(&m.root)
             && m.name != "concorde_pm_host"
         {
-            own_cids.push((cid, m.name.clone(), m.root.clone()));
+            cid_to_idx[cid] = Some(own_meta.len());
+            own_meta.push((m.name.clone(), m.root.clone()));
         }
     }
     let mut out = Vec::new();
@@ -716,7 +735,8 @@ pub(crate) fn own_rs_files(ld: &concorde_load::Loaded, cr: &Crates<'_>) -> Vec<(
             continue;
         }
         let cid = f.crate_id as usize;
-        if let Some((_, cname, root)) = own_cids.iter().find(|(c, _, _)| *c == cid) {
+        if let Some(idx) = cid_to_idx.get(cid).copied().flatten() {
+            let (cname, root) = &own_meta[idx];
             let mp = mod_path_of_file(root, &f.path);
             out.push((f.path.clone(), cname.clone(), mp));
         }

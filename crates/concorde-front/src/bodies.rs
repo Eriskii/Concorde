@@ -77,6 +77,38 @@ fn declares_macro(ex: &Expander, i: usize) -> bool {
 /// Nodes per unit of work of `unparsed_leaves`.
 const LEAF_CHUNK: usize = 1 << 13;
 
+/// Whether any of the 16 `head` words at `heads[off..off + 16]` has AST kind in `FN_BODY..=CONST_ARG` (`90..=94`).
+#[inline(always)]
+fn has_body_leaf_16(heads: &[u32], off: usize) -> bool {
+    const _: () = assert!(
+        k::FN_BODY == 90
+            && concorde_syntax::ast::CONST_INIT == 91
+            && concorde_syntax::ast::ARRAY_LEN == 92
+            && concorde_syntax::ast::CONST_ARG == 94
+    );
+    #[cfg(target_arch = "aarch64")]
+    if concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        // SAFETY: caller ensures `off + 16 <= heads.len()` and NEON is verified.
+        unsafe {
+            let p = heads.as_ptr().add(off);
+            let v_lo16 = vdupq_n_u32(0xFFFF);
+            let v_base = vdupq_n_u32(k::FN_BODY as u32);
+            let v_span = vdupq_n_u32((concorde_syntax::ast::CONST_ARG - k::FN_BODY) as u32);
+            let m0 = vcleq_u32(vsubq_u32(vandq_u32(vld1q_u32(p), v_lo16), v_base), v_span);
+            let m1 = vcleq_u32(vsubq_u32(vandq_u32(vld1q_u32(p.add(4)), v_lo16), v_base), v_span);
+            let m2 = vcleq_u32(vsubq_u32(vandq_u32(vld1q_u32(p.add(8)), v_lo16), v_base), v_span);
+            let m3 = vcleq_u32(vsubq_u32(vandq_u32(vld1q_u32(p.add(12)), v_lo16), v_base), v_span);
+            return vmaxvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3))) != 0;
+        }
+    }
+    let mut any = false;
+    for &h in &heads[off..off + 16] {
+        any |= ((h & 0xFFFF) as u16).wrapping_sub(k::FN_BODY) <= (concorde_syntax::ast::CONST_ARG - k::FN_BODY);
+    }
+    any
+}
+
 /// `unparsed_leaves` among the nodes `lo..hi`.
 fn leaves_in(
     ex: &Expander,
@@ -100,85 +132,100 @@ fn leaves_in(
     // liveness + root crate + whether it sits inside a body/block to avoid repeating the ancestor walk.
     let mut cached_p = NONE;
     let mut cached_cr: Option<(u16, bool)> = None;
-    for (off, &h) in a.head[lo..hi].iter().enumerate() {
-        let kd = (h & 0xFFFF) as u16;
-        // An array length, discriminant or const argument of a header that declares a macro (`[u8; { macro_rules!
-        // m { .. } m!() }]`): its macros are visible to the bodies (a `#[macro_export]` one in the whole crate), so it
-        // is parsed with them; the others wait for the checker (`prepare_sig_consts`).
-        let anon = match kd {
-            k::FN_BODY | concorde_syntax::ast::CONST_INIT => false,
-            concorde_syntax::ast::ARRAY_LEN..=concorde_syntax::ast::CONST_ARG => {
-                if !declares_macro(ex, lo + off) {
-                    continue;
-                }
-                true
-            }
-            _ => continue,
-        };
-        let i = lo + off;
-        if has_body_roots && ex.body_root.contains_key(&(i as u32)) {
-            continue;
+    let heads = &a.head[lo..hi];
+    let len = heads.len();
+    let mut off = 0usize;
+    while off < len {
+        // 16-lane NEON pre-filter skips >98% of non-leaf blocks at memory bandwidth before inspecting per-node kinds.
+        while off + 16 <= len && !has_body_leaf_16(heads, off) {
+            off += 16;
         }
-        let owner = a.parent[i];
-        // A delegation's target block (`reuse path { target }`) and `#![feature(default_field_values)]` field default
-        // initializers (`field: Ty = expr`) are bodies too (`splice/deleg.rs`, `concorde-check`).
-        let ok = |kd: u16| matches!(kd, k::FN | k::CONST | k::STATIC | k::FIELD) || kd == concorde_syntax::ast::REUSE;
-        if owner == NONE || !(anon || ok(a.kind(owner as usize))) {
-            continue;
+        if off >= len {
+            break;
         }
-        if ex.dead[i] != 0 || ex.dead[owner as usize] != 0 {
-            continue;
-        }
-        let p = a.parent[owner as usize];
-        let live_cr = if p == NONE {
-            root_crate(owner).map(|c| (c, false))
-        } else if p == cached_p {
-            cached_cr
-        } else {
-            // Up to the root: no dead node, and a crate root at the end. Bounded by the arena size (parent links of a
-            // valid arena form a forest). Also note whether any ancestor is a body/block so inner items stay eager
-            // (their paths depend on their enclosing block's local items).
-            let (mut n, mut live, mut in_body, mut steps) = (p, true, false, 0usize);
-            while a.parent[n as usize] != NONE && steps <= a.len() {
-                if ex.dead[n as usize] != 0 {
-                    live = false;
-                    break;
+        let end = (off + 16).min(len);
+        while off < end {
+            let h = heads[off];
+            let kd = (h & 0xFFFF) as u16;
+            let i = lo + off;
+            off += 1;
+            // An array length, discriminant or const argument of a header that declares a macro (`[u8; { macro_rules!
+            // m { .. } m!() }]`): its macros are visible to the bodies (a `#[macro_export]` one in the whole crate), so it
+            // is parsed with them; the others wait for the checker (`prepare_sig_consts`).
+            let anon = match kd {
+                k::FN_BODY | concorde_syntax::ast::CONST_INIT => false,
+                concorde_syntax::ast::ARRAY_LEN..=concorde_syntax::ast::CONST_ARG => {
+                    if !declares_macro(ex, i) {
+                        continue;
+                    }
+                    true
                 }
-                let ak = a.kind(n as usize);
-                if matches!(
-                    ak,
-                    k::FN_BODY
-                        | k::E_BLOCK
-                        | concorde_syntax::ast::CONST_INIT..=concorde_syntax::ast::CONST_ARG
-                ) {
-                    in_body = true;
-                }
-                n = a.parent[n as usize];
-                steps += 1;
-            }
-            let res = if live && ex.dead[n as usize] == 0 { root_crate(n).map(|c| (c, in_body)) } else { None };
-            cached_p = p;
-            cached_cr = res;
-            res
-        };
-        if let Some((cr, in_body)) = live_cr {
-            if let Some((before, done)) = done_before
-                && i < before
-                && done.get(cr as usize).copied().unwrap_or(false)
-            {
+                _ => continue,
+            };
+            if has_body_roots && ex.body_root.contains_key(&(i as u32)) {
                 continue;
             }
-            if let Some(lf) = lazy
-                && lf.is_lazy_crate(cr)
-            {
-                if in_body {
-                    lf.bump(&lf.c_in_body);
-                } else if !lf.needs_eager(ex, i as u32) {
-                    lf.bump(&lf.c_skipped);
+            let owner = a.parent[i];
+            // A delegation's target block (`reuse path { target }`) and `#![feature(default_field_values)]` field default
+            // initializers (`field: Ty = expr`) are bodies too (`splice/deleg.rs`, `concorde-check`).
+            let ok = |kd: u16| matches!(kd, k::FN | k::CONST | k::STATIC | k::FIELD) || kd == concorde_syntax::ast::REUSE;
+            if owner == NONE || !(anon || ok(a.kind(owner as usize))) {
+                continue;
+            }
+            if ex.dead[i] != 0 || ex.dead[owner as usize] != 0 {
+                continue;
+            }
+            let p = a.parent[owner as usize];
+            let live_cr = if p == NONE {
+                root_crate(owner).map(|c| (c, false))
+            } else if p == cached_p {
+                cached_cr
+            } else {
+                // Up to the root: no dead node, and a crate root at the end. Bounded by the arena size (parent links of a
+                // valid arena form a forest). Also note whether any ancestor is a body/block so inner items stay eager
+                // (their paths depend on their enclosing block's local items).
+                let (mut n, mut live, mut in_body, mut steps) = (p, true, false, 0usize);
+                while a.parent[n as usize] != NONE && steps <= a.len() {
+                    if ex.dead[n as usize] != 0 {
+                        live = false;
+                        break;
+                    }
+                    let ak = a.kind(n as usize);
+                    if matches!(
+                        ak,
+                        k::FN_BODY
+                            | k::E_BLOCK
+                            | concorde_syntax::ast::CONST_INIT..=concorde_syntax::ast::CONST_ARG
+                    ) {
+                        in_body = true;
+                    }
+                    n = a.parent[n as usize];
+                    steps += 1;
+                }
+                let res = if live && ex.dead[n as usize] == 0 { root_crate(n).map(|c| (c, in_body)) } else { None };
+                cached_p = p;
+                cached_cr = res;
+                res
+            };
+            if let Some((cr, in_body)) = live_cr {
+                if let Some((before, done)) = done_before
+                    && i < before
+                    && done.get(cr as usize).copied().unwrap_or(false)
+                {
                     continue;
                 }
+                if let Some(lf) = lazy
+                    && lf.is_lazy_crate(cr)
+                {
+                    if in_body {
+                        lf.bump(&lf.c_in_body);
+                    } else if !lf.needs_eager(ex, i as u32) {
+                        lf.bump(&lf.c_skipped);
+                        continue;
+                    }
+                }
+                out.push(i as u32);
             }
-            out.push(i as u32);
         }
     }
     out
@@ -266,6 +313,8 @@ fn expand_round(
         let span = concorde_cpu::trace::span("bodies: parse (early batch + late pieces)");
         let (base, first_roots, errors, es) =
             early.parse_staged(ex, syn, gpu, &st, &ranges, &copies, nodes_room, deferred)?;
+        drop(ranges);
+        drop(copies);
         drop(span);
         bs.parse_ms = ms(t);
         if concorde_cpu::trace::front("") {
@@ -277,6 +326,7 @@ fn expand_round(
         let t = std::time::Instant::now();
         let span = concorde_cpu::trace::span("bodies: link");
         ex.link_bodies_fast(&st, base, &errors, &first_roots);
+        drop((st, first_roots, errors));
         bs.attach_ms = ms(t);
         drop(span);
         let _span = concorde_cpu::trace::span("bodies: expand macro calls");
@@ -293,12 +343,17 @@ fn expand_round(
     if n > 0 {
         let (base, first_roots, errors, parse_ms, assemble_ms) =
             crate::early::parse_ranges(ex, syn, gpu, &st, &ranges, nodes_room, on_gpu_idle)?;
+        drop(ranges);
         bs.parse_ms = parse_ms;
         let t = std::time::Instant::now();
         ex.link_bodies_fast(&st, base, &errors, &first_roots);
+        drop((st, first_roots, errors));
         bs.attach_ms = assemble_ms + ms(t);
     } else if let Some(r) = nodes_room {
+        drop((st, ranges));
         r.join();
+    } else {
+        drop((st, ranges));
     }
     let _span = concorde_cpu::trace::span("bodies: expand macro calls");
     if let Some(r) = outs {
@@ -356,7 +411,7 @@ pub(crate) fn expand_all_with_hook(
     let (mut early, mut room) = (early, room);
     let mut total = BodyStats::default();
     let mut from = start_from;
-    let lazy_filter = lazy_crates.iter().any(|&b| b).then(|| LazyFilter::new(ex, lazy_crates));
+    let mut lazy_filter = lazy_crates.iter().any(|&b| b).then(|| LazyFilter::new(ex, lazy_crates));
     for round in 0..MAX_NESTING {
         let span = concorde_cpu::trace::span("bodies: find leaves");
         // Only lazify top-level items in round 0; nested items discovered inside bodies (round >= 1) depend on their
@@ -369,7 +424,7 @@ pub(crate) fn expand_all_with_hook(
             if round == 0 { lazy_filter.as_ref() } else { None },
         );
         if round == 0
-            && let Some(lf) = lazy_filter.as_ref()
+            && let Some(lf) = lazy_filter.take()
         {
             lf.report();
         }
@@ -405,6 +460,12 @@ pub(crate) struct LazyFilter<'a> {
     eager_bloom: u64,
     eager_syms: [u32; 20],
     eager_len: usize,
+    /// Lock-free memo of `DeferKind::Rules` template eagerness indexed by `pc` in `ex.prog.code`:
+    /// `0` = uncomputed, `1` = lazy (atomic-only vars), `2` = check `e.args`, `3` = eager.
+    tmpl_state: Vec<std::sync::atomic::AtomicU8>,
+    /// Lock-free memo of `tokens_need_eager(ex, e.args.0, e.args.1, false)` indexed by `dr.exp`:
+    /// `0` = uncomputed, `1` = lazy, `2` = eager.
+    exp_args_state: Vec<std::sync::atomic::AtomicU8>,
     trace: bool,
     c_skipped: std::sync::atomic::AtomicUsize,
     c_in_body: std::sync::atomic::AtomicUsize,
@@ -474,11 +535,21 @@ impl<'a> LazyFilter<'a> {
                 }
             }
         }
+        let (tmpl_state, exp_args_state) = if ex.deferred.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                (0..ex.prog.code.len()).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+                (0..ex.expansions.len()).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+            )
+        };
         Self {
             lazy_crates,
             eager_bloom,
             eager_syms,
             eager_len,
+            tmpl_state,
+            exp_args_state,
             trace: concorde_cpu::trace::front(""),
             c_skipped: Default::default(),
             c_in_body: Default::default(),
@@ -676,62 +747,96 @@ impl<'a> LazyFilter<'a> {
                 // materialized lock-free on demand by `Expander::parse_lazy_body_ro`.
                 DeferKind::Derive { .. } => false,
                 DeferKind::Rules { pc, n, .. } => {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    const TMPL_UNKNOWN: u8 = 0;
+                    const TMPL_LAZY: u8 = 1;
+                    const TMPL_CHECK_ARGS: u8 = 2;
+                    const TMPL_EAGER: u8 = 3;
                     let e = ex.expansions[dr.exp as usize];
-                    let mut checked_args = false;
-                    let mut eager = false;
-                    for ins in &ex.prog.code[pc as usize..(pc + n) as usize] {
-                        match op(ins) {
-                            T_COPY => {
-                                let dlo = ins[1] as usize;
-                                let dhi = dlo + ins[2] as usize;
-                                // Catch patterns split across `T_COPY` / `T_VAR` boundaries:
-                                // - `$mac!(` (`T_VAR` followed by `T_COPY` starting with `!(`)
-                                // - `const $NAME: ...` (`T_COPY` ending in `const`, not `*const`)
-                                // - `foo! $tt` (`T_COPY` ending in `ident !` with `F_JOINT == 0`)
-                                let starts_bang_open = dlo + 1 < dhi
-                                    && ex.toks.kind[dlo] == concorde_expand::tok::kind::PUNCT
-                                    && ex.toks.aux[dlo] == b'!' as u32
-                                    && (ex.toks.flags[dlo] & concorde_expand::tok::F_JOINT) == 0
-                                    && concorde_expand::tok::kind::is_open(ex.toks.kind[dlo + 1]);
-                                let ends_const = dlo < dhi
-                                    && ex.toks.kind[dhi - 1] == concorde_expand::tok::kind::IDENT
-                                    && ex.toks.aux[dhi - 1] == concorde_lex::sym::KW_CONST
-                                    && !(dhi >= dlo + 2
-                                        && ex.toks.kind[dhi - 2] == concorde_expand::tok::kind::PUNCT
-                                        && ex.toks.aux[dhi - 2] == b'*' as u32);
-                                let ends_ident_bang = dhi >= dlo + 2
-                                    && ex.toks.kind[dhi - 2] == concorde_expand::tok::kind::IDENT
-                                    && ex.toks.kind[dhi - 1] == concorde_expand::tok::kind::PUNCT
-                                    && ex.toks.aux[dhi - 1] == b'!' as u32
-                                    && (ex.toks.flags[dhi - 1] & concorde_expand::tok::F_JOINT) == 0;
-                                if starts_bang_open
-                                    || ends_const
-                                    || ends_ident_bang
-                                    || self.tokens_need_eager(ex, dlo, dhi, false)
-                                {
-                                    eager = true;
-                                    break;
-                                }
-                            }
-                            T_VAR => {
-                                let frag = ex.prog.bind_info(e.arm, ins[1]).frag;
-                                // Only skip scanning `e.args` for strictly atomic fragments that cannot contain items,
-                                // `use`, `#[cfg]`, or macro invocations.
-                                if !matches!(frag, FK_IDENT | FK_LIFETIME | FK_LITERAL | FK_VIS) && !checked_args {
-                                    checked_args = true;
-                                    if self.tokens_need_eager(ex, e.args.0 as usize, e.args.1 as usize, false) {
-                                        eager = true;
+                    let pcu = pc as usize;
+                    let mut state = self.tmpl_state.get(pcu).map_or(TMPL_UNKNOWN, |a| a.load(Relaxed));
+                    if state == TMPL_UNKNOWN {
+                        let mut needs_args = false;
+                        let mut tmpl_eager = false;
+                        for ins in &ex.prog.code[pcu..(pc + n) as usize] {
+                            match op(ins) {
+                                T_COPY => {
+                                    let dlo = ins[1] as usize;
+                                    let dhi = dlo + ins[2] as usize;
+                                    // Catch patterns split across `T_COPY` / `T_VAR` boundaries:
+                                    // - `$mac!(` (`T_VAR` followed by `T_COPY` starting with `!(`)
+                                    // - `const $NAME: ...` (`T_COPY` ending in `const`, not `*const`)
+                                    // - `foo! $tt` (`T_COPY` ending in `ident !` with `F_JOINT == 0`)
+                                    let starts_bang_open = dlo + 1 < dhi
+                                        && ex.toks.kind[dlo] == concorde_expand::tok::kind::PUNCT
+                                        && ex.toks.aux[dlo] == b'!' as u32
+                                        && (ex.toks.flags[dlo] & concorde_expand::tok::F_JOINT) == 0
+                                        && concorde_expand::tok::kind::is_open(ex.toks.kind[dlo + 1]);
+                                    let ends_const = dlo < dhi
+                                        && ex.toks.kind[dhi - 1] == concorde_expand::tok::kind::IDENT
+                                        && ex.toks.aux[dhi - 1] == concorde_lex::sym::KW_CONST
+                                        && !(dhi >= dlo + 2
+                                            && ex.toks.kind[dhi - 2] == concorde_expand::tok::kind::PUNCT
+                                            && ex.toks.aux[dhi - 2] == b'*' as u32);
+                                    let ends_ident_bang = dhi >= dlo + 2
+                                        && ex.toks.kind[dhi - 2] == concorde_expand::tok::kind::IDENT
+                                        && ex.toks.kind[dhi - 1] == concorde_expand::tok::kind::PUNCT
+                                        && ex.toks.aux[dhi - 1] == b'!' as u32
+                                        && (ex.toks.flags[dhi - 1] & concorde_expand::tok::F_JOINT) == 0;
+                                    if starts_bang_open
+                                        || ends_const
+                                        || ends_ident_bang
+                                        || self.tokens_need_eager(ex, dlo, dhi, false)
+                                    {
+                                        tmpl_eager = true;
                                         break;
                                     }
                                 }
+                                T_VAR => {
+                                    let frag = ex.prog.bind_info(e.arm, ins[1]).frag;
+                                    // Only skip scanning `e.args` for strictly atomic fragments that cannot contain items,
+                                    // `use`, `#[cfg]`, or macro invocations.
+                                    if !matches!(frag, FK_IDENT | FK_LIFETIME | FK_LITERAL | FK_VIS) {
+                                        needs_args = true;
+                                    }
+                                }
+                                T_CONCAT => {
+                                    tmpl_eager = true;
+                                    break;
+                                }
+                                _ => {}
                             }
-                            T_CONCAT => {
-                                eager = true;
-                                break;
-                            }
-                            _ => {}
+                        }
+                        state = if tmpl_eager {
+                            TMPL_EAGER
+                        } else if needs_args {
+                            TMPL_CHECK_ARGS
+                        } else {
+                            TMPL_LAZY
+                        };
+                        if let Some(slot) = self.tmpl_state.get(pcu) {
+                            slot.store(state, Relaxed);
                         }
                     }
+                    let eager = match state {
+                        TMPL_LAZY => false,
+                        TMPL_EAGER => true,
+                        _ => {
+                            let exp_idx = dr.exp as usize;
+                            let mut astate = self.exp_args_state.get(exp_idx).map_or(0, |a| a.load(Relaxed));
+                            if astate == 0 {
+                                astate = if self.tokens_need_eager(ex, e.args.0 as usize, e.args.1 as usize, false) {
+                                    2
+                                } else {
+                                    1
+                                };
+                                if let Some(slot) = self.exp_args_state.get(exp_idx) {
+                                    slot.store(astate, Relaxed);
+                                }
+                            }
+                            astate == 2
+                        }
+                    };
                     if eager {
                         self.bump(&self.c_rules_eager);
                     }
@@ -876,5 +981,94 @@ pub fn eager_macro_call() -> usize { assert!(true); 0 }
                 "eager_macro_call",
             ]
         );
+    }
+
+    #[test]
+    fn wave114_lazy_filter_memoizes_deferred_rules_templates_and_exp_args() {
+        let src = r#"
+macro_rules! gen_methods {
+    ($a:ident, $b:ident, $e:expr) => {
+        pub fn $a(x: usize) -> usize { x + 1 }
+        pub fn $b(x: usize) -> usize { x + $e }
+    };
+}
+macro_rules! gen_eager_tmpl {
+    ($a:ident, $b:ident) => {
+        pub fn $a() -> usize { assert!(true); 1 }
+        pub fn $b() -> usize { 2 }
+    };
+}
+gen_methods!(lazy_atomic_1, lazy_expr_1, 42);
+gen_methods!(lazy_atomic_2, eager_expr_2, inner_mac!());
+gen_eager_tmpl!(eager_tmpl_1, lazy_sibling_1);
+"#;
+        let bytes = src.as_bytes().to_vec();
+        let out = CpuLexer::new(1).lex_blocking(&bytes, &[0, bytes.len() as u32]).unwrap();
+        let toks = Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+        let syms = Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+        let mut syn = Syn::new(2).unwrap();
+        let parsed = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+        assert!(parsed.errors.is_empty(), "parse errors: {:?}", parsed.errors);
+        let arena = parsed.arena.into_arena();
+        let mut ex = Expander::new(ExpandInput {
+            toks,
+            src: Source::new(bytes),
+            syms,
+            arena,
+            crates: vec![CrateInfo {
+                name: "demo".into(),
+                edition: 2024,
+                root: 0,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            }],
+        });
+        ex.start();
+        ex.run(&mut syn, 8).unwrap();
+        assert!(!ex.deferred.is_empty(), "expected deferred macro_rules! bodies");
+
+        let lazy = LazyFilter::new(&mut ex, &[true]);
+        let eager_leaves = unparsed_leaves_but(&ex, 0, &[], None, Some(&lazy));
+        let eager_names: Vec<String> = eager_leaves
+            .iter()
+            .map(|&leaf| {
+                let owner = ex.arena.parent[leaf as usize] as usize;
+                let sym = ex.arena.payload[owner];
+                String::from_utf8_lossy(ex.syms.text(&ex.src, sym)).into_owned()
+            })
+            .collect();
+        // `lazy_atomic_2` uses ONLY atomic `$a:ident` so it stays lazy even though `e.args` contains `inner_mac!()`;
+        // `eager_expr_2` uses `$e:expr` with `inner_mac!()` in `e.args`, and `eager_tmpl_1` has `assert!()` in template.
+        assert_eq!(eager_names, vec!["eager_expr_2", "eager_tmpl_1"]);
+        // Verify both memo tables were populated cleanly.
+        assert!(
+            lazy.tmpl_state.iter().any(|s| s.load(std::sync::atomic::Ordering::Relaxed) != 0),
+            "expected tmpl_state memo entries to be populated"
+        );
+        assert!(
+            lazy.exp_args_state.iter().any(|s| s.load(std::sync::atomic::Ordering::Relaxed) != 0),
+            "expected exp_args_state memo entries to be populated"
+        );
+    }
+
+    #[test]
+    fn wave139_has_body_leaf_16_neon_matches_scalar_across_all_lanes_and_boundaries() {
+        use super::has_body_leaf_16;
+        let mut heads = [0u32; 32];
+        // Non-leaf boundary values (`89`, `95`) with upper flags set must never match.
+        for (i, h) in heads.iter_mut().enumerate() {
+            *h = if i & 1 == 0 { (0xABCD << 16) | 89 } else { (0x1234 << 16) | 95 };
+        }
+        assert!(!has_body_leaf_16(&heads, 0));
+        assert!(!has_body_leaf_16(&heads, 16));
+        for lane in 0..16usize {
+            for kd in [90u32, 91, 92, 93, 94] {
+                let prev = heads[lane];
+                heads[lane] = (0xBEEF << 16) | kd;
+                assert!(has_body_leaf_16(&heads, 0), "lane={lane} kd={kd}");
+                heads[lane] = prev;
+            }
+        }
     }
 }

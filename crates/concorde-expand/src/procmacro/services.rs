@@ -7,10 +7,29 @@ use crate::driver::Expander;
 use crate::tok::*;
 use concorde_lex::TokenFlags;
 
+/// Incremental cursor for `Services::span_info`, turning repeated same-file `Span::line`/`column` queries from
+/// O(file_size) full-file newline rescans + path formatting into O(delta) / O(1).
+struct SpanCursor {
+    file: u32,
+    pos: usize,
+    line: u32,
+    line_start: usize,
+    display: String,
+    local: String,
+}
+
 /// The expander answering the host while the macro invoked at `node` runs.
 pub(crate) struct Services<'a> {
     pub ex: &'a mut Expander,
     pub node: u32,
+    span_cursor: Option<SpanCursor>,
+}
+
+impl<'a> Services<'a> {
+    #[inline]
+    pub(crate) fn new(ex: &'a mut Expander, node: u32) -> Self {
+        Self { ex, node, span_cursor: None }
+    }
 }
 
 /// Fast zero-lexer-allocation ASCII scanner for `TokenStream::from_str` (`Services::lex`), returning `None` to fall
@@ -353,18 +372,53 @@ impl PmServices for Services<'_> {
         };
         let start = f.start as usize;
         let lo = (s.lo as usize).clamp(start, ex.src.base.len());
-        let before = &ex.src.base[start..lo];
-        let line = 1 + crate::driver::files::newlines(before) as u32;
-        let last = before.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
-        let tail = &before[last..];
+        let (line, line_start, display, local) = match self.span_cursor.as_mut() {
+            Some(c) if c.file == s.file => {
+                if lo >= c.pos {
+                    let delta = &ex.src.base[c.pos..lo];
+                    let dn = crate::driver::files::newlines(delta) as u32;
+                    if dn > 0 {
+                        c.line += dn;
+                        c.line_start = c.pos + delta.iter().rposition(|&b| b == b'\n').unwrap() + 1;
+                    }
+                    c.pos = lo;
+                } else if lo >= c.line_start {
+                    // Same line in reverse order (`span.end()` then `span.start()`): zero bytes scanned.
+                    c.pos = lo;
+                } else {
+                    let before = &ex.src.base[start..lo];
+                    c.line = 1 + crate::driver::files::newlines(before) as u32;
+                    c.line_start = start + before.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+                    c.pos = lo;
+                }
+                (c.line, c.line_start, c.display.clone(), c.local.clone())
+            }
+            _ => {
+                let before = &ex.src.base[start..lo];
+                let line = 1 + crate::driver::files::newlines(before) as u32;
+                let line_start = start + before.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+                let display = ex.display_path(&f.path);
+                let local = f.path.to_string_lossy().into_owned();
+                self.span_cursor = Some(SpanCursor {
+                    file: s.file,
+                    pos: lo,
+                    line,
+                    line_start,
+                    display: display.clone(),
+                    local: local.clone(),
+                });
+                (line, line_start, display, local)
+            }
+        };
+        let tail = &ex.src.base[line_start..lo];
         let col = 1 + if tail.is_ascii() {
             tail.len() as u32
         } else {
             String::from_utf8_lossy(tail).chars().count() as u32
         };
         PmSpanInfo {
-            file: ex.display_path(&f.path),
-            local: Some(f.path.to_string_lossy().into_owned()),
+            file: display,
+            local: Some(local),
             line,
             col,
             byte_lo: s.lo.saturating_sub(f.start),
@@ -574,6 +628,56 @@ mod tests {
         ];
         for s in fallback_cases {
             assert!(lex_toks_ascii_fast(s, span).is_none(), "expected fallback on `{s}`");
+        }
+    }
+
+    #[test]
+    fn wave122_span_info_cursor_matches_full_scan() {
+        let f0 = "line1 abc\nline2 café\nline3 xyz\n";
+        let f1 = "second\nfile\nhere";
+        let mut base = Vec::new();
+        base.extend_from_slice(f0.as_bytes());
+        let f1_start = base.len() as u32;
+        base.extend_from_slice(f1.as_bytes());
+
+        let mut ex = Expander::new(ExpandInput {
+            toks: Toks::default(),
+            src: Source::new(base),
+            syms: Symbols::default(),
+            arena: crate::arena::Arena::default(),
+            crates: vec![],
+        });
+        ex.files.push(crate::driver::FileMeta { path: std::path::PathBuf::from("a.rs"), start: 0 });
+        ex.files.push(crate::driver::FileMeta { path: std::path::PathBuf::from("b.rs"), start: f1_start });
+
+        // Exercise forward jumps, same-line backward (`end` -> `start`), earlier-line backward, UTF-8 col, and cross-file.
+        let queries = [
+            PmSpan { lo: 0, hi: 5, ctx: 0, file: 0 },
+            PmSpan { lo: 6, hi: 9, ctx: 0, file: 0 },
+            PmSpan { lo: 2, hi: 4, ctx: 0, file: 0 },
+            PmSpan { lo: 16, hi: 21, ctx: 0, file: 0 }, // "café" on line 2
+            PmSpan { lo: 20, hi: 21, ctx: 0, file: 0 }, // after multi-byte char
+            PmSpan { lo: 10, hi: 15, ctx: 0, file: 0 }, // same line backward
+            PmSpan { lo: 28, hi: 31, ctx: 0, file: 0 }, // line 3
+            PmSpan { lo: 4, hi: 5, ctx: 0, file: 0 },   // earlier line backward
+            PmSpan { lo: f1_start + 7, hi: f1_start + 11, ctx: 0, file: 1 }, // file 1 line 2
+            PmSpan { lo: f1_start + 12, hi: f1_start + 16, ctx: 0, file: 1 }, // file 1 line 3
+            PmSpan { lo: 16, hi: 21, ctx: 0, file: 0 }, // back to file 0
+        ];
+
+        let mut cached = Services::new(&mut ex, crate::arena::NONE);
+        let got: Vec<PmSpanInfo> = queries.iter().map(|&sp| cached.span_info(sp)).collect();
+        drop(cached);
+
+        for (&sp, g) in queries.iter().zip(&got) {
+            let ref_info = Services::new(&mut ex, crate::arena::NONE).span_info(sp);
+            assert_eq!(g.file, ref_info.file);
+            assert_eq!(g.local, ref_info.local);
+            assert_eq!(g.line, ref_info.line);
+            assert_eq!(g.col, ref_info.col);
+            assert_eq!(g.byte_lo, ref_info.byte_lo);
+            assert_eq!(g.byte_hi, ref_info.byte_hi);
+            assert_eq!(g.text, ref_info.text);
         }
     }
 }

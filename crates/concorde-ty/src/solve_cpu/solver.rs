@@ -8,7 +8,6 @@ use super::stats::Stats;
 use super::tcx::{FxMap, Tcx};
 use super::world::World;
 use crate::consts::{UNSET, tf};
-use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,9 +19,18 @@ pub(crate) enum St {
 
 pub(crate) enum Work {
     None,
+    /// Inline zero-alloc wait state for `step_trait` with a single candidate awaiting its `op::CANDEVAL` child.
+    TraitOne { packed: u32, reserved: bool },
     Trait(Box<super::step_trait::TraitWork>),
+    /// Inline zero-alloc wait state for `step_eval` once `norm_done` holds (bit 0: asked `TRAIT`, bit 1: asked `CANDEVAL`).
+    EvalFast(u8),
+    EvalNorm(Box<super::step_trait::EvalNormWork>),
     Cand(Box<super::step_cand::CandWork>),
+    /// Inline zero-alloc wait state for `step_proj` while waiting on its `op::TRAIT` child.
+    ProjWaitTrait,
     Proj(Box<super::step_proj::ProjWork>),
+    /// Inline zero-alloc wait state for `step_norm` on a bare leaf `ALIAS_PROJ` waiting on its `op::PROJ` child.
+    NormLeaf,
     Norm(Box<super::step_proj::NormWork>),
 }
 
@@ -60,6 +68,8 @@ impl Default for Config {
 #[derive(Default, Clone)]
 pub struct Env {
     pub clauses: Vec<Clause>,
+    /// True when all clauses in `clauses` already ran through `add_item_bounds_from` + `normalize_env_clauses`.
+    pub(crate) elaborated: bool,
 }
 
 /// The clauses of env `id` (see `Solver::envs`): a free function over the two tables (the solver's `table`, its
@@ -91,6 +101,49 @@ pub struct Solution {
     pub taint: u32,
 }
 
+/// Compact root-goal cache key packing 7 `u32` words into 4 `u64` `Hasher::write_u64` calls (~2× fewer CRC32C ops).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct RawKey(pub [u32; 7]);
+
+impl std::hash::Hash for RawKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0[0] as u64 | ((self.0[1] as u64) << 32));
+        state.write_u64(self.0[2] as u64 | ((self.0[3] as u64) << 32));
+        state.write_u64(self.0[4] as u64 | ((self.0[5] as u64) << 32));
+        state.write_u32(self.0[6]);
+    }
+}
+
+/// Inline-small canonical var mapping for `Solver::raw`: zero heap allocations for `0..=2` inference vars (~98% of
+/// root goals) and 16B compact storage vs 24B `Vec<u32>`.
+#[derive(Clone)]
+pub(crate) enum RawVars {
+    Inline([u32; 2], u8),
+    Heap(Vec<u32>),
+}
+
+impl RawVars {
+    #[inline]
+    fn from_slice(vars: &[u32]) -> Self {
+        match vars {
+            [] => Self::Inline([0, 0], 0),
+            &[a] => Self::Inline([a, 0], 1),
+            &[a, b] => Self::Inline([a, b], 2),
+            _ => Self::Heap(vars.to_vec()),
+        }
+    }
+
+    #[inline]
+    fn to_vec(&self) -> Vec<u32> {
+        match self {
+            Self::Inline(_, 0) => Vec::new(),
+            Self::Inline(buf, n) => buf[..*n as usize].to_vec(),
+            Self::Heap(v) => v.clone(),
+        }
+    }
+}
+
 /// A solver's owned memory (`Solver::into_owned`), freed when dropped (nothing reads it).
 #[allow(clippy::type_complexity)]
 pub struct Owned(
@@ -99,7 +152,7 @@ pub struct Owned(
         Option<Tcx>,
         Vec<Node>,
         FxMap<Key, u32>,
-        FxMap<[u32; 7], (u32, Vec<u32>)>,
+        FxMap<RawKey, (u32, RawVars)>,
         Vec<Env>,
         Vec<u32>,
         FxMap<u32, u32>,
@@ -118,7 +171,7 @@ pub struct Solver<'w> {
     pub(crate) nodes: Vec<Node>,
     pub(crate) cache: FxMap<Key, u32>,
     /// Root-goal cache keyed by raw caller args (`raw_key`).
-    pub(crate) raw: FxMap<[u32; 7], (u32, Vec<u32>)>,
+    pub(crate) raw: FxMap<RawKey, (u32, RawVars)>,
     /// Solver-local param envs (id 0 = empty, `1..=table.envs.len()` = world envs, then these).
     pub(crate) envs: Vec<Env>,
     pub(crate) want: Vec<u32>,
@@ -229,8 +282,25 @@ impl<'w> Solver<'w> {
     }
 
     pub fn add_env(&mut self, clauses: Vec<Clause>) -> u32 {
-        self.envs.push(Env { clauses });
+        self.envs.push(Env { clauses, elaborated: false });
         (self.table.envs.len() + self.envs.len()) as u32
+    }
+
+    /// Registers an already-elaborated param env (`env_of_def` / `env_with_opaques`) so later opaque extensions skip
+    /// re-elaborating its prefix clauses.
+    pub(crate) fn add_elaborated_env(&mut self, clauses: Vec<Clause>) -> u32 {
+        self.envs.push(Env { clauses, elaborated: true });
+        (self.table.envs.len() + self.envs.len()) as u32
+    }
+
+    /// Whether env `id` already had its item bounds elaborated (`id == 0`, precomputed `table.envs`, or `elaborated`).
+    #[inline]
+    pub(crate) fn env_is_elaborated(&self, id: u32) -> bool {
+        match (id as usize).checked_sub(1) {
+            None => true,
+            Some(i) if i < self.table.envs.len() => true,
+            Some(i) => self.envs.get(i - self.table.envs.len()).is_some_and(|e| e.elaborated),
+        }
     }
 
     /// Forgets every goal (the interner keeps its types): the next root starts with a cold cache.
@@ -241,24 +311,26 @@ impl<'w> Solver<'w> {
     }
 
     fn node_for(&mut self, key: Key) -> (u32, bool) {
-        if let Some(&i) = self.cache.get(&key) {
-            return (i, false);
+        match self.cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => (*e.get(), false),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let id = self.nodes.len() as u32;
+                self.nodes.push(Node {
+                    key,
+                    st: St::New,
+                    ans: Answer::default(),
+                    work: Work::None,
+                    child_rounds: 0,
+                    rounds: 0,
+                    cyc: false,
+                    root: self.cur_root,
+                    taint: crate::consts::NONE,
+                });
+                v.insert(id);
+                self.stats.goals += 1;
+                (id, true)
+            }
         }
-        let id = self.nodes.len() as u32;
-        self.nodes.push(Node {
-            key,
-            st: St::New,
-            ans: Answer::default(),
-            work: Work::None,
-            child_rounds: 0,
-            rounds: 0,
-            cyc: false,
-            root: self.cur_root,
-            taint: crate::consts::NONE,
-        });
-        self.cache.insert(key, id);
-        self.stats.goals += 1;
-        (id, true)
     }
 
     /// Requests the answer to `key` on behalf of node `me`. `None`: not computed yet, the child was added to
@@ -267,6 +339,29 @@ impl<'w> Solver<'w> {
         let first = *asked != Some(key);
         *asked = Some(key);
         let (id, created) = self.node_for(key);
+        if created
+            && matches!(key.op(), op::EVAL | op::PROJ)
+            && self.tcx.shared_goals.is_nonempty()
+            && let Some(sk) = self.shared_key_for_list_goal(key)
+            && let Some((ans, taint)) = self.shared_get(&sk)
+        {
+            let n = &mut self.nodes[id as usize];
+            n.st = St::Done;
+            n.ans = ans;
+            n.rounds = 1;
+            n.taint = taint;
+            if first {
+                self.stats.lookups += 1;
+                self.stats.hits += 1;
+                self.stats.hits_cross += 1;
+            }
+            let m = &mut self.nodes[me as usize];
+            m.child_rounds = m.child_rounds.max(1);
+            if m.taint == crate::consts::NONE {
+                m.taint = taint;
+            }
+            return Some((id, ans));
+        }
         if first {
             self.stats.lookups += 1;
             if !created && self.nodes[id as usize].st == St::Done {
@@ -318,6 +413,7 @@ impl<'w> Solver<'w> {
         let n = &mut self.nodes[g as usize];
         n.ans = ans;
         n.st = St::Done;
+        n.work = Work::None;
         n.rounds = n.child_rounds + 1;
         if ans.status == Status::No
             && n.taint == crate::consts::NONE
@@ -385,10 +481,23 @@ impl<'w> Solver<'w> {
         }
         self.dstack = stack;
         // Results that rest on a provisional cycle are valid for this root only.
+        // Multi-round non-cycle base-only `EVAL`/`PROJ` sub-goals are published to `SharedGoalCache` so other
+        // check workers and lowering shards reuse expensive shared subtrees in O(1).
         for i in before..self.nodes.len() {
-            if self.nodes[i].cyc && i as u32 != root {
+            if i as u32 == root {
+                continue;
+            }
+            if self.nodes[i].cyc {
                 let k = self.nodes[i].key;
                 self.cache.remove(&k);
+            } else if self.nodes[i].st == St::Done
+                && self.nodes[i].rounds >= 3
+                && matches!(self.nodes[i].key.op(), op::EVAL | op::PROJ)
+            {
+                let (k, ans, taint) = (self.nodes[i].key, self.nodes[i].ans, self.nodes[i].taint);
+                if let Some(sk) = self.shared_key_for_list_goal(k) {
+                    self.shared_put(sk, ans, taint, false);
+                }
             }
         }
         let n = &self.nodes[root as usize];
@@ -410,24 +519,38 @@ impl<'w> Solver<'w> {
     // ---- the public interface -------------------------------------------------------------------------------
 
     /// The key of a root goal as the caller asked it (at most 4 arguments).
-    fn raw_key(w0: u32, env: u32, elems: &[u32]) -> Option<[u32; 7]> {
+    fn raw_key(w0: u32, env: u32, elems: &[u32]) -> Option<RawKey> {
         if elems.len() > 4 {
             return None;
         }
         let mut k = [w0, env, elems.len() as u32, UNSET, UNSET, UNSET, UNSET];
         k[3..3 + elems.len()].copy_from_slice(elems);
-        Some(k)
+        Some(RawKey(k))
     }
 
     /// A root goal asked before with the same arguments: its finished root node.
-    fn raw_hit(&mut self, rk: &[u32; 7]) -> Option<Solution> {
-        let (g, vars) = self.raw.get(rk)?.clone();
+    fn raw_hit(&mut self, rk: &RawKey) -> Option<Solution> {
+        let (g, rv) = self.raw.get(rk)?;
+        let (g, vars) = (*g, rv.to_vec());
         self.cur_root += 1;
         self.stats.root_hits += 1;
         let n = &self.nodes[g as usize];
         let (ans, taint) = (n.ans, n.taint);
         self.last_taint = taint;
         Some(Solution { ans, vars, taint })
+    }
+
+    /// Build-wide cache key for a list-payload goal `Key` (`op::EVAL` / `op::PROJ`) using a stack slice.
+    #[inline]
+    fn shared_key_for_list_goal(&self, key: Key) -> Option<SharedKey> {
+        let l = self.tcx.list(key.0[1]);
+        if l.len() > 4 {
+            return None;
+        }
+        let mut buf = [0u32; 4];
+        let n = l.len();
+        buf[..n].copy_from_slice(l);
+        self.shared_key(key.0[0], key.0[2], &buf[..n])
     }
 
     /// Build-wide cache key for a base-only canonical root goal (`None` if custom budget, solver-local env, or any
@@ -529,25 +652,44 @@ impl<'w> Solver<'w> {
     }
 
     fn record_shared_hit(&mut self, key: Key, ans: Answer, taint: u32) -> u32 {
-        if let Some(&g) = self.cache.get(&key)
-            && self.nodes[g as usize].st == St::Done
-        {
-            return g;
+        match self.cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let g = *e.get();
+                if self.nodes[g as usize].st == St::Done {
+                    return g;
+                }
+                let id = self.nodes.len() as u32;
+                self.nodes.push(Node {
+                    key,
+                    st: St::Done,
+                    ans,
+                    work: Work::None,
+                    child_rounds: 0,
+                    rounds: 1,
+                    cyc: false,
+                    root: self.cur_root,
+                    taint,
+                });
+                e.insert(id);
+                id
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let id = self.nodes.len() as u32;
+                self.nodes.push(Node {
+                    key,
+                    st: St::Done,
+                    ans,
+                    work: Work::None,
+                    child_rounds: 0,
+                    rounds: 1,
+                    cyc: false,
+                    root: self.cur_root,
+                    taint,
+                });
+                v.insert(id);
+                id
+            }
         }
-        let id = self.nodes.len() as u32;
-        self.nodes.push(Node {
-            key,
-            st: St::Done,
-            ans,
-            work: Work::None,
-            child_rounds: 0,
-            rounds: 1,
-            cyc: false,
-            root: self.cur_root,
-            taint,
-        });
-        self.cache.insert(key, id);
-        id
     }
 
     fn root_goal(&mut self, op: u32, def: u32, elems: &[u32], env: u32) -> Solution {
@@ -556,16 +698,33 @@ impl<'w> Solver<'w> {
         if let Some(s) = rk.as_ref().and_then(|k| self.raw_hit(k)) {
             return s;
         }
-        let (canon, vars): (Cow<'_, [u32]>, Vec<u32>) = if elems.iter().all(|&e| self.tcx.arg_flags(e) & tf::HAS_INFER == 0) {
-            (Cow::Borrowed(elems), Vec::new())
+        let mut flags = 0u32;
+        for &e in elems {
+            flags |= self.tcx.arg_flags(e);
+        }
+        let mut canon_stack = [0u32; 4];
+        let mut canon_heap: Vec<u32>;
+        let (canon, vars): (&[u32], Vec<u32>) = if flags & tf::HAS_INFER == 0 {
+            (elems, Vec::new())
+        } else if elems.len() <= 4 {
+            let n = elems.len();
+            canon_stack[..n].copy_from_slice(elems);
+            let vars = self.tcx.canonicalize_in_place(&mut canon_stack[..n]);
+            (&canon_stack[..n], vars)
         } else {
-            let (c, v) = self.tcx.canonicalize(elems);
-            (Cow::Owned(c), v)
+            canon_heap = elems.to_vec();
+            let vars = self.tcx.canonicalize_in_place(&mut canon_heap);
+            (&canon_heap, vars)
         };
         // Over the canonical arguments: the bounds of an opaque type whose arguments hold variables bind the goal's
         // variables (`opt(one(b'+'))`'s `impl Parser<I, Option<O>, E>`, its `I` still the caller's variable).
-        let env = self.env_with_opaques(env, &canon);
-        let payload = if op == op::NORM { canon[0] } else { self.tcx.intern_list(&canon) };
+        // Canonicalization only renumbers `tk::INFER`, so `HAS_OPAQUE` on `elems` is invariant on `canon`.
+        let env = if flags & tf::HAS_OPAQUE == 0 && self.open_envs.is_empty() {
+            env
+        } else {
+            self.env_with_opaques(env, canon)
+        };
+        let payload = if op == op::NORM { canon[0] } else { self.tcx.intern_args_list(canon) };
         let key = Key([w0, payload, env, 0]);
         if let Some(&g) = self.cache.get(&key)
             && self.nodes[g as usize].st == St::Done
@@ -573,7 +732,7 @@ impl<'w> Solver<'w> {
             self.cur_root += 1;
             self.stats.root_hits += 1;
             if let Some(k) = rk {
-                self.raw.insert(k, (g, vars.clone()));
+                self.raw.insert(k, (g, RawVars::from_slice(&vars)));
             }
             let n = &self.nodes[g as usize];
             if op != op::NORM {
@@ -581,7 +740,7 @@ impl<'w> Solver<'w> {
             }
             return Solution { ans: n.ans, vars, taint: n.taint };
         }
-        let sk = self.shared_key(w0, env, &canon);
+        let sk = self.shared_key(w0, env, canon);
         if let Some(ref k) = sk
             && let Some((ans, taint)) = self.shared_get(k)
         {
@@ -589,7 +748,7 @@ impl<'w> Solver<'w> {
             self.stats.root_hits += 1;
             let g = self.record_shared_hit(key, ans, taint);
             if let Some(rk) = rk {
-                self.raw.insert(rk, (g, vars.clone()));
+                self.raw.insert(rk, (g, RawVars::from_slice(&vars)));
             }
             if op != op::NORM {
                 self.last_taint = taint;
@@ -598,14 +757,14 @@ impl<'w> Solver<'w> {
         }
         let steps_before = self.stats.steps;
         let g = self.drive(key);
-        if let Some(sk) = sk
-            && self.stats.steps - steps_before >= 4
-        {
+        if let Some(sk) = sk {
             let n = &self.nodes[g as usize];
-            self.shared_put(sk, n.ans, n.taint, n.cyc);
+            if self.stats.steps - steps_before >= 4 || n.ans.cand == CandKind::Impl {
+                self.shared_put(sk, n.ans, n.taint, n.cyc);
+            }
         }
         if let Some(k) = rk {
-            self.raw.insert(k, (g, vars.clone()));
+            self.raw.insert(k, (g, RawVars::from_slice(&vars)));
         }
         let n = &self.nodes[g as usize];
         if op != op::NORM {
@@ -749,7 +908,10 @@ mod tests {
 
         let steps0 = s1.stats.steps;
         let m1 = s1.eval(2, &[u8_ty], 0);
-        assert!(m1.ans.status == Status::Ok && s1.stats.steps - steps0 >= 4 && tcx.shared_goals.len() == 1);
+        // Wave 107b: unconditional 0-predicate impl sets `af::EVALUATED` in `lone()`, skipping redundant `CANDEVAL`
+        // (3 steps instead of 5) while still populating `SharedGoalCache` via `cand == CandKind::Impl`.
+        assert!(m1.ans.status == Status::Ok && m1.ans.flags & af::EVALUATED != 0);
+        assert!(s1.stats.steps - steps0 <= 3 && tcx.shared_goals.len() == 1);
         assert_eq!(s2.eval(2, &[u8_ty], 0).ans, m1.ans);
         assert_eq!((s2.stats.root_hits, s2.stats.goals), (1, 0));
 
@@ -1015,5 +1177,122 @@ mod tests {
         assert_eq!(w.cached_envs_tag(), 0);
         let s2 = Solver::new(&w, tcx.clone());
         assert_eq!(s2.env_table_tag.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn wave107_inline_work_keeps_node_compact_and_preserves_eval_proj_norm_semantics() {
+        use super::super::world::NS_TYPE;
+        use crate::consts::pk;
+
+        // Inline zero-alloc wait states (`EvalFast`, `ProjWaitTrait`, `NormLeaf`) must not enlarge `Work` beyond 16 B.
+        assert!(std::mem::size_of::<Work>() <= 16, "Work grew to {} bytes", std::mem::size_of::<Work>());
+
+        let mut tcx = tcx();
+        let u8_ty = ty::UINT0;
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let wrap_p0 = tcx.adt(5, &[p0]);
+        let wrap_u8 = tcx.adt(5, &[u8_ty]);
+        let tref_wrap_p0 = tcx.intern_list(&[wrap_p0]);
+        let tref_u8 = tcx.intern_list(&[u8_ty]);
+        let pred_p0 = tcx.intern_list(&[p0]);
+        let proj_wrap_u8 = tcx.alias(3, &[wrap_u8]);
+        let proj_param = tcx.alias(3, &[p0]);
+        let env_p0 = tcx.intern_list(&[p0]);
+        tcx.freeze();
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 0),    // 1: Helper
+                (dk::TRAIT, 0, 0),    // 2: Tr
+                (dk::ASSOC_TY, 2, 1), // 3: Tr::Out
+                (dk::IMPL, 0, 0),     // 4: impl<T: Helper> Tr for Wrap<T> { type Out = T; }
+                (dk::STRUCT, 0, 2),   // 5: Wrap<T>
+                (dk::ASSOC_TY, 4, 1), // 6: impl Tr::Out = T
+                (dk::IMPL, 0, 0),     // 7: impl Helper for u8
+            ],
+            &[0, 1, 1, 1, 1, 1, 1, 0],
+        );
+        wb.imp(imp(&tcx, 4, 2, wrap_p0, tref_wrap_p0, 0));
+        wb.pred(4, pk::TRAIT, pk::TAG_PRED, pred_p0, 1);
+        wb.w.assoc.insert((4, NS_TYPE | 1), 6);
+        wb.w.ty_of[6] = p0;
+        wb.imp(imp(&tcx, 7, 1, u8_ty, tref_u8, 0));
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        // `EVAL` waits on `TRAIT` -> `CANDEVAL` via inline `Work::EvalFast` (zero Box/Vec allocs).
+        let ev = s.eval(2, &[wrap_u8], 0);
+        assert_eq!(ev.ans.status, Status::Ok);
+        // Bare leaf `NORM` waits on `PROJ` -> `TRAIT` via inline `Work::NormLeaf` + `Work::ProjWaitTrait`.
+        let n = s.normalize(proj_wrap_u8, 0);
+        assert_eq!((n.ans.status, n.ans.term), (Status::Ok, u8_ty));
+        // Rigid projection lazily constructs `alias` only on rigid return.
+        let env = s.add_env(vec![Clause::Trait { trait_def: 2, args: env_p0 }]);
+        let rigid = s.project(3, &[p0], env);
+        assert_eq!((rigid.ans.status, rigid.ans.term), (Status::Rigid, proj_param));
+    }
+
+    #[test]
+    fn shared_goal_cache_shares_multi_round_subgoals_across_solvers() {
+        use crate::consts::pk;
+        let mut tcx = tcx();
+        let u8_ty = ty::UINT0;
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let inner_p0 = tcx.adt(7, &[p0]);
+        let inner_u8 = tcx.adt(7, &[u8_ty]);
+        let w1_p0 = tcx.adt(8, &[p0]);
+        let w2_p0 = tcx.adt(9, &[p0]);
+        let w1_inner_u8 = tcx.adt(8, &[inner_u8]);
+        let w2_inner_u8 = tcx.adt(9, &[inner_u8]);
+        let tref_u8 = tcx.intern_list(&[u8_ty]);
+        let tref_inner_p0 = tcx.intern_list(&[inner_p0]);
+        let tref_w1_p0 = tcx.intern_list(&[w1_p0]);
+        let tref_w2_p0 = tcx.intern_list(&[w2_p0]);
+        let pred_p0 = tcx.intern_list(&[p0]);
+        tcx.freeze();
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 0),  // 1: Leaf
+                (dk::TRAIT, 0, 0),  // 2: Mid
+                (dk::TRAIT, 0, 0),  // 3: Top
+                (dk::IMPL, 0, 0),   // 4: impl Leaf for u8
+                (dk::IMPL, 0, 0),   // 5: impl<T: Leaf> Mid for Inner<T>
+                (dk::IMPL, 0, 0),   // 6: impl<T: Mid> Top for Wrap1<T>
+                (dk::STRUCT, 0, 0), // 7: Inner<T>
+                (dk::STRUCT, 0, 0), // 8: Wrap1<T>
+                (dk::STRUCT, 0, 0), // 9: Wrap2<T>
+                (dk::IMPL, 0, 0),   // 10: impl<T: Mid> Top for Wrap2<T>
+            ],
+            &[0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1],
+        );
+        wb.imp(imp(&tcx, 4, 1, u8_ty, tref_u8, 0));
+        wb.imp(imp(&tcx, 5, 2, inner_p0, tref_inner_p0, 0));
+        wb.pred(5, pk::TRAIT, pk::TAG_PRED, pred_p0, 1);
+        wb.imp(imp(&tcx, 6, 3, w1_p0, tref_w1_p0, 0));
+        wb.pred(6, pk::TRAIT, pk::TAG_PRED, pred_p0, 2);
+        wb.imp(imp(&tcx, 10, 3, w2_p0, tref_w2_p0, 0));
+        wb.pred(10, pk::TRAIT, pk::TAG_PRED, pred_p0, 2);
+        let w = wb.build();
+
+        let (mut s1, mut s2) = (Solver::new(&w, tcx.clone()), Solver::new(&w, tcx.clone()));
+        let r1 = s1.eval(3, &[w1_inner_u8], 0);
+        assert_eq!(r1.ans.status, Status::Ok);
+        let s1_steps = s1.stats.steps;
+        // Both root (`Wrap1<Inner<u8>>: Top`) and multi-round sub-goal (`Inner<u8>: Mid`) are cached.
+        assert!(tcx.shared_goals.len() >= 2, "expected multi-round sub-goal in SharedGoalCache");
+
+        // Second solver evaluates a distinct root (`Wrap2<Inner<u8>>: Top`) and reuses `Inner<u8>: Mid` in O(1).
+        let r2 = s2.eval(3, &[w2_inner_u8], 0);
+        assert_eq!(r2.ans.status, Status::Ok);
+        assert!(s2.stats.hits_cross >= 1, "expected cross-solver sub-goal hit");
+        assert!(
+            s2.stats.steps < s1_steps,
+            "shared sub-goal hit must cut steps ({} vs {})",
+            s2.stats.steps,
+            s1_steps
+        );
     }
 }

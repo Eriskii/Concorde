@@ -7,12 +7,12 @@
 //! the expander only for bodies the front did not parse). `CONCORDE_EARLY_FLATTEN=0` turns it off; `=check` also
 //! flattens every taken body again and fails on a difference.
 
+use super::bodies::on_threads;
 use super::flatten::{flatten_const, flatten_fn};
-use super::par_map_threads;
 use crate::ast::{Body, NONE, k};
 use concorde_expand::driver::Expander;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// One-shot lock-free slot holding a pre-flattened body (`Some(None)`: flattening failed).
 struct Slot {
@@ -71,8 +71,8 @@ impl PreFlat {
     pub fn build_from(ex: &Expander, threads: usize, from: Option<u16>) -> PreFlat {
         let t = std::time::Instant::now();
         let a = &ex.arena;
-        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(if from.is_some() { 256 } else { ex.body_root.len() });
-        for &leaf in ex.body_root.keys() {
+        let mut pairs: Vec<(u32, u32, u32)> = Vec::with_capacity(if from.is_some() { 256 } else { ex.body_root.len() });
+        for (&leaf, &root) in &ex.body_root {
             let kind = a.kind(leaf as usize);
             if !matches!(kind, k::FN_BODY | k::CONST_INIT) {
                 continue;
@@ -87,33 +87,38 @@ impl PreFlat {
                 && matches!(a.kind(owner as usize), k::FN | k::CONST | k::STATIC | k::FIELD)
                 && a.children(owner as usize).find(|&c| a.kind(c) == kind) == Some(leaf as usize)
             {
-                pairs.push((owner, leaf));
+                let sz = a.size.get(root as usize).copied().unwrap_or(0);
+                pairs.push((owner, leaf, sz));
             }
         }
-        pairs.sort_unstable_by_key(|&(_, leaf)| leaf);
-        let build_index = |pairs: &[(u32, u32)]| {
+        // LPT order (largest parsed bodies first, tie-broken by `leaf` for 100% deterministic slot layout) so
+        // mega-bodies start immediately instead of tail-straggling `front: wait for the side job`.
+        pairs.sort_unstable_by(|x, y| y.2.cmp(&x.2).then_with(|| x.1.cmp(&y.1)));
+        let build_index = |pairs: &[(u32, u32, u32)]| {
             let mut index = concorde_cpu::FxMap::with_capacity_and_hasher(
                 pairs.len().saturating_add(pairs.len() >> 2),
                 Default::default(),
             );
-            for (i, &p) in pairs.iter().enumerate() {
-                index.insert(p, i as u32);
+            for (i, &(owner, leaf, _)) in pairs.iter().enumerate() {
+                index.insert((owner, leaf), i as u32);
             }
             index
         };
-        let (flat, index) = if pairs.len() >= 1024 && threads > 1 {
+        let flatten_slots = |pairs: &[(u32, u32, u32)]| -> Vec<Slot> {
+            build_slots_lpt(pairs, threads, |&(owner, leaf, _)| flatten_leaf(ex, owner, leaf, NONE))
+        };
+        let (slots, index) = if pairs.len() >= 1024 && threads > 1 {
             let pairs_ref = pairs.as_slice();
             std::thread::scope(|sc| {
                 let h = sc.spawn(move || build_index(pairs_ref));
-                let flat = par_map_threads(pairs_ref, threads, |&(owner, leaf)| flatten_leaf(ex, owner, leaf, NONE));
-                (flat, h.join().expect("PreFlat index thread"))
+                let slots = flatten_slots(pairs_ref);
+                (slots, h.join().expect("PreFlat index thread"))
             })
         } else {
-            let flat = par_map_threads(&pairs, threads, |&(owner, leaf)| flatten_leaf(ex, owner, leaf, NONE));
+            let slots = flatten_slots(&pairs);
             let index = build_index(&pairs);
-            (flat, index)
+            (slots, index)
         };
-        let slots = flat.into_iter().map(Slot::new).collect();
         let check = std::env::var_os("CONCORDE_EARLY_FLATTEN").is_some_and(|v| v == "check");
         PreFlat { index, slots, ms: t.elapsed().as_secs_f64() * 1e3, check, ..Default::default() }
     }
@@ -155,6 +160,54 @@ impl PreFlat {
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
+}
+
+/// Builds `Vec<Slot>` directly in place on up to `threads` scoped workers using adaptive LPT claiming: the first
+/// `threads * 8` largest bodies are claimed 1-by-1 across all cores so mega-bodies never bunch onto one worker, and
+/// the remaining smaller bodies are claimed in 32-body blocks. Writes each `Slot` once with zero intermediate
+/// `Vec<Vec<Option<Body>>>` or `.flatten().collect()` copies.
+fn build_slots_lpt<T: Sync>(items: &[T], threads: usize, f: impl Fn(&T) -> Option<Body> + Sync) -> Vec<Slot> {
+    let n = items.len();
+    let n_th = threads.max(1).min(n.max(1));
+    if n_th == 1 || n < 64 {
+        return items.iter().map(|x| Slot::new(f(x))).collect();
+    }
+    struct RawSlotPtr(*mut Slot);
+    impl RawSlotPtr {
+        #[inline]
+        fn get(&self) -> *mut Slot {
+            self.0
+        }
+    }
+    // SAFETY: each index in `0..n` is claimed strictly once via monotonic `AtomicUsize::fetch_add`.
+    unsafe impl Sync for RawSlotPtr {}
+
+    let mut slots: Vec<Slot> = Vec::with_capacity(n);
+    let ptr = RawSlotPtr(slots.as_mut_ptr());
+    let next = AtomicUsize::new(0);
+    let single_end = (n_th * 8).min(n);
+    on_threads(true, n_th, &|| {
+        loop {
+            let cur = next.load(Ordering::Relaxed);
+            if cur >= n {
+                break;
+            }
+            let step = if cur < single_end { 1 } else { 32 };
+            let lo = next.fetch_add(step, Ordering::Relaxed);
+            if lo >= n {
+                break;
+            }
+            let hi = (lo + step).min(n);
+            for (i, item) in items[lo..hi].iter().enumerate() {
+                let slot = Slot::new(f(item));
+                // SAFETY: `lo + i < n <= slots.capacity()` and uniquely owned by this worker.
+                unsafe { ptr.get().add(lo + i).write(slot) };
+            }
+        }
+    });
+    // SAFETY: every index in `0..n` was written strictly once before `on_threads` returned.
+    unsafe { slots.set_len(n) };
+    slots
 }
 
 /// `flatten_fn` or `flatten_const`, by the leaf's kind (as `prepare_batch` chooses them by the def's kind: a fn's leaf is
@@ -244,5 +297,23 @@ mod tests {
         assert_eq!(pf.missed.load(Ordering::Relaxed), n * 3);
         assert!(pf.take(0, 1000, 99).is_none());
         assert_eq!(pf.missed.load(Ordering::Relaxed), n * 3 + 1);
+    }
+
+    #[test]
+    fn wave115_build_slots_lpt_initializes_every_slot_exactly_once_across_boundary() {
+        let items: Vec<u32> = (0..500).collect();
+        let slots = super::build_slots_lpt(&items, 4, |&x| {
+            (x % 7 != 0).then(|| Body { sig_len: x * 3 + 1, ..Default::default() })
+        });
+        assert_eq!(slots.len(), items.len());
+        for (i, s) in slots.iter().enumerate() {
+            let got = s.take().expect("slot initialized once");
+            if i % 7 == 0 {
+                assert!(got.is_none());
+            } else {
+                assert_eq!(got.expect("body present").sig_len, (i as u32) * 3 + 1);
+            }
+            assert!(s.take().is_none(), "second take must return None");
+        }
     }
 }

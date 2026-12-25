@@ -12,6 +12,7 @@
 pub mod bench_oracle;
 pub mod bound;
 pub mod egraph;
+pub mod exotic_isa;
 pub mod gpu_eval;
 pub mod gpu_run;
 pub mod isa;
@@ -34,6 +35,7 @@ use concorde_codegen::ir::{ModuleBuf, Op};
 use concorde_codegen::opcodes::*;
 
 pub use gpu_eval::{Evaluator, GpuScore, SharedEvaluator};
+pub use isa::SuperArch;
 pub use prover::{DEFAULT_CONFLICT_BUDGET, ProveResult, prove_equiv};
 pub use slice::{Cost, Inst, Program, Spec, Width, Window, extract_windows, program_cost, spec_fingerprint};
 pub use ssa_bridge::{

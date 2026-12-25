@@ -128,8 +128,11 @@ pub struct Shared {
     /// Per def pre-lowering `ShapeKey` polymorphization param mask (`bit 31` = known, `bits 0..31` = erasable generic
     /// param indices `0..31`; `0` until first queried).
     poly_mask: Box<[AtomicU32]>,
-    /// Per trait method def: `1` once any lowered function dispatches or reifies `Instance::Virtual` for it (VFE).
+    /// Per trait method def: bit 0 = virtually called/reified (VFE), bit 1 = unhashable vtable built in `ceval.mode`.
     pub virt_called: Box<[AtomicU8]>,
+    /// Partition-scoped `(trait_method_def, sig_hash)` entries for vtables built inside `ceval.mode`, so a single
+    /// `const`/`static` `&dyn Fn()` vtable poisons ONLY its own `(meth, sig_hash)` partition instead of all `dyn Fn*`.
+    pub ceval_vtable_sigs: std::sync::Mutex<concorde_cpu::FxSet<(u32, u64)>>,
     /// Per file of the corpus: its line starts, and its name in a `Location` (`Cx::file_name`).
     pub lines: Box<[OnceLock<Box<[u32]>>]>,
     pub names: Box<[OnceLock<Box<str>>]>,
@@ -170,6 +173,10 @@ pub struct Shared {
     pub copy_adts: OnceLock<Option<concorde_cpu::FxSet<u32>>>,
     /// Cached def id of `core::mem::manually_drop::ManuallyDrop` (`u32::MAX` if absent).
     pub manually_drop_def: OnceLock<u32>,
+    /// Cached def id of `core::marker::PhantomPinned` (`u32::MAX` if absent).
+    pub phantom_pinned_def: OnceLock<u32>,
+    /// Cached def id of `core::pin::unsafe_pinned::UnsafePinned` (`u32::MAX` if absent).
+    pub unsafe_pinned_def: OnceLock<u32>,
 }
 
 /// Verified field layout of `alloc::string::String` (`Vec<u8>`) + `String::reserve` def for direct buffer formatting.
@@ -467,6 +474,7 @@ impl Shared {
             body_meta: (0..n_defs).map(|_| AtomicU16::new(0)).collect(),
             poly_mask: (0..n_defs).map(|_| AtomicU32::new(0)).collect(),
             virt_called: (0..n_defs).map(|_| AtomicU8::new(0)).collect(),
+            ceval_vtable_sigs: Default::default(),
             lines: (0..n_files).map(|_| OnceLock::new()).collect(),
             names: (0..n_files).map(|_| OnceLock::new()).collect(),
             eii: OnceLock::new(),
@@ -486,6 +494,8 @@ impl Shared {
             drop_adts: OnceLock::new(),
             copy_adts: OnceLock::new(),
             manually_drop_def: OnceLock::new(),
+            phantom_pinned_def: OnceLock::new(),
+            unsafe_pinned_def: OnceLock::new(),
         }
     }
 
@@ -500,6 +510,7 @@ impl Shared {
                     body_meta: Box::default(),
                     poly_mask: Box::default(),
                     virt_called: Box::default(),
+                    ceval_vtable_sigs: Default::default(),
                     lines: Box::default(),
                     names: Box::default(),
                     eii: OnceLock::new(),
@@ -519,6 +530,8 @@ impl Shared {
                     drop_adts: OnceLock::new(),
                     copy_adts: OnceLock::new(),
                     manually_drop_def: OnceLock::new(),
+                    phantom_pinned_def: OnceLock::new(),
+                    unsafe_pinned_def: OnceLock::new(),
                 })
             })
             .clone()
@@ -599,20 +612,49 @@ impl Shared {
         self.attrs.get(d as usize).map_or(0, |a| a.load(Ordering::Acquire))
     }
 
-    /// Marks trait method `method` as virtually called/reified in the closed program (guarded read-before-write to
-    /// avoid cross-core cache-line bouncing across lowering shards).
+    /// Marks trait method `method` as virtually called/reified in the closed program (bit 0; guarded read-before-write
+    /// to avoid cross-core cache-line bouncing across lowering shards).
     #[inline]
     pub fn mark_virt_called(&self, method: u32) {
         if let Some(a) = self.virt_called.get(method as usize)
-            && a.load(Ordering::Relaxed) == 0
+            && (a.load(Ordering::Relaxed) & 1) == 0
         {
-            a.store(1, Ordering::Relaxed);
+            a.fetch_or(1, Ordering::Relaxed);
         }
+    }
+
+    /// Marks trait method `method` as having a vtable built inside `ceval.mode` (bit 1), which copies vtable bytes
+    /// without recording `vtable_method_relocs`; blocks whole-program devirtualization for `method`.
+    #[inline]
+    pub fn mark_vtable_ceval(&self, method: u32) {
+        if let Some(a) = self.virt_called.get(method as usize)
+            && (a.load(Ordering::Relaxed) & 2) == 0
+        {
+            a.fetch_or(2, Ordering::Relaxed);
+        }
+    }
+
+    /// Marks a specific `(method, sig_hash)` partition as having a vtable built inside `ceval.mode`, blocking
+    /// devirtualization ONLY for that partition (instead of whole-method poisoning).
+    #[inline]
+    pub fn mark_vtable_ceval_sig(&self, method: u32, sig_hash: u64) {
+        self.ceval_vtable_sigs.lock().unwrap_or_else(|e| e.into_inner()).insert((method, sig_hash));
+    }
+
+    /// Snapshots partition-scoped `ceval` vtable poisons for `devirt_single_impl_vtable_calls`.
+    pub fn snapshot_ceval_vtable_sigs(&self) -> concorde_cpu::FxSet<(u32, u64)> {
+        self.ceval_vtable_sigs.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whether any vtable for `method` was constructed inside `ceval.mode` with an unhashable signature.
+    #[inline]
+    pub fn vtable_in_ceval(&self, method: u32) -> bool {
+        self.virt_called.get(method as usize).is_some_and(|a| (a.load(Ordering::Relaxed) & 2) != 0)
     }
 
     /// Materializes the closed-world `virt_called` table for `concorde_codegen::strip::Funcs::reachable` (VFE).
     pub fn snapshot_virt_called(&self) -> Vec<bool> {
-        self.virt_called.iter().map(|a| a.load(Ordering::Relaxed) != 0).collect()
+        self.virt_called.iter().map(|a| (a.load(Ordering::Relaxed) & 1) != 0).collect()
     }
 }
 

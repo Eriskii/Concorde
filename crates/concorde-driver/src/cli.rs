@@ -591,6 +591,47 @@ pub(crate) fn parse_target(args: &[String]) -> Result<concorde_load::TargetSpec,
     })
 }
 
+/// Resolves `(superopt, superopt_explicit, no_superopt)` from CLI args, effective `opt_mode`, and
+/// `CONCORDE_NO_O3_SUPEROPT`:
+/// - Explicit `--superopt` / `--superopt-budget` / `--superopt-cache` / `--superopt-oracle` / `--superopt-progress`
+///   vs `--no-superopt` are resolved in argument order before `--` (last flag wins).
+/// - `-O4`/`-Omax` (`INTENSE_MIN..=250`) enables `superopt` + `superopt_explicit` unless overridden by `--no-superopt`.
+/// - Wave 106 `-O3` auto-enables the fast zero-bloat SSA GPU+E-Graph superopt tier (`superopt = true`,
+///   `superopt_explicit = false`) unless disabled by `--no-superopt` or `CONCORDE_NO_O3_SUPEROPT=1`.
+pub(crate) fn resolve_superopt_flags(args: &[String], opt_mode: u8, no_o3_superopt_env: bool) -> (bool, bool, bool) {
+    let mut cli_override: Option<bool> = None;
+    for a in args {
+        if a == "--" {
+            break;
+        }
+        if a == "--no-superopt" {
+            cli_override = Some(false);
+        } else if matches!(
+            a.as_str(),
+            "--superopt" | "--superopt-budget" | "--superopt-cache" | "--superopt-oracle" | "--superopt-progress"
+        ) || a.starts_with("--superopt-budget=")
+            || a.starts_with("--superopt-cache=")
+        {
+            cli_override = Some(true);
+        }
+    }
+    let is_intense = matches!(opt_mode, concorde_lower::opt_mode::INTENSE_MIN..=250);
+    let is_o3_auto = opt_mode == concorde_lower::opt_mode::O3 && !no_o3_superopt_env;
+    match cli_override {
+        Some(false) => (false, false, true),
+        Some(true) => (true, true, false),
+        None if is_intense => (true, true, false),
+        None if is_o3_auto => (true, false, false),
+        None => (false, false, false),
+    }
+}
+
+/// Whether `CONCORDE_NO_O3_SUPEROPT=1` disables the default `-O3` fast GPU+E-Graph superopt tier.
+#[inline]
+pub(crate) fn no_o3_superopt_env() -> bool {
+    std::env::var_os("CONCORDE_NO_O3_SUPEROPT").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 /// The build settings of a command line (`concorde build`'s or rustc's), with `edition` when it names none: the user
 /// crate's edition and extra `--cfg`s (`name` or `name="value"`), its codegen options, libraries and names.
 pub(crate) fn cfg_of(args: &[String], edition: u16, target: concorde_load::TargetSpec) -> pipeline::Cfg {
@@ -696,7 +737,16 @@ pub(crate) fn cfg_of_with_mode(
     } else {
         (None, false)
     };
-    let (superopt_budget, superopt_cache, no_superopt_cache, superopt_oracle, superopt_progress, superopt) = if for_compile {
+    let (
+        superopt_budget,
+        superopt_cache,
+        no_superopt_cache,
+        superopt_oracle,
+        superopt_progress,
+        superopt,
+        superopt_explicit,
+        no_superopt,
+    ) = if for_compile {
         let superopt_budget_arg = long_values(args, "--superopt-budget").pop();
         let superopt_budget = superopt_budget_arg
             .as_deref()
@@ -711,15 +761,20 @@ pub(crate) fn cfg_of_with_mode(
         let no_superopt_cache = args.iter().any(|a| a == "--no-superopt-cache");
         let superopt_oracle = args.iter().any(|a| a == "--superopt-oracle");
         let superopt_progress = args.iter().any(|a| a == "--superopt-progress");
-        let superopt = args.iter().any(|a| a == "--superopt")
-            || matches!(opt_mode, concorde_lower::opt_mode::INTENSE_MIN..=250)
-            || superopt_budget_arg.is_some()
-            || superopt_cache.is_some()
-            || superopt_oracle
-            || superopt_progress;
-        (superopt_budget, superopt_cache, no_superopt_cache, superopt_oracle, superopt_progress, superopt)
+        let (superopt, superopt_explicit, no_superopt) =
+            resolve_superopt_flags(args, opt_mode, no_o3_superopt_env());
+        (
+            superopt_budget,
+            superopt_cache,
+            no_superopt_cache,
+            superopt_oracle,
+            superopt_progress,
+            superopt,
+            superopt_explicit,
+            no_superopt,
+        )
     } else {
-        (None, None, false, false, false, false)
+        (None, None, false, false, false, false, false, false)
     };
     let merge_rodata = args.iter().any(|a| a == "--merge-rodata")
         || matches!(opt_mode, concorde_lower::opt_mode::OS | concorde_lower::opt_mode::OZ);
@@ -737,6 +792,8 @@ pub(crate) fn cfg_of_with_mode(
         opt_mode,
         no_borrowck: args.iter().any(|a| a == "--no-borrowck"),
         superopt,
+        superopt_explicit,
+        no_superopt,
         superopt_budget_ms: cg.superopt_budget_ms(),
         superopt_budget,
         superopt_cache,
@@ -829,7 +886,8 @@ Options:
   --cfg <spec>                 Pass a cfg predicate (`name` or `name=\"value\"`)
   --test                       Compile the #[test] harness
   --fast, -O[0|1|2|3|4|s|z|max] Optimization tier (`--fast`, `-O1..O3`, `-Os/-Oz`, `-O4/-Omax`)
-  --superopt                   Enable Wave 65 SOTA SSA + GPU/SAT/E-Graph superoptimizer
+  --superopt                   Enable Wave 65 SOTA SSA + GPU/SAT/E-Graph superoptimizer (auto-on in -O3/-O4)
+  --no-superopt                Disable superoptimization (including -O3 fast tier and -O4)
   --superopt-budget <dur>      Superopt search budget (`500ms`, `30s`, `10m`, `6h`, `24h`, `inf`)
   --superopt-cache <path>      Persistent CRC32 lemma DB path (`--no-superopt-cache` disables)
   --superopt-oracle            Enable live Apple Silicon MAP_JIT cycle-counter oracle
@@ -1195,8 +1253,8 @@ fn prepare_cargo_invocation(
             }
             if matches!(
                 a,
-                "--fast" | "--incremental" | "--precompiled-std" | "--superopt" | "--superopt-stats"
-                    | "--no-superopt-cache" | "--superopt-oracle" | "--superopt-progress"
+                "--fast" | "--incremental" | "--precompiled-std" | "--superopt" | "--no-superopt"
+                    | "--superopt-stats" | "--no-superopt-cache" | "--superopt-oracle" | "--superopt-progress"
                     | "--merge-rodata" | "--compact-eh"
             ) || a.starts_with("--incremental=")
                 || a.starts_with("--std-pack=")
@@ -1763,5 +1821,31 @@ mod tests {
         assert!(ucfgs.iter().any(|x| x == "target_feature=crt-static"), "{ucfgs:?}");
         assert!(ucfgs.iter().any(|x| x == "target_feature=avx2"), "{ucfgs:?}");
         assert!(!ucfgs.iter().any(|x| x == "target_feature=lse"), "{ucfgs:?}");
+    }
+
+    #[test]
+    fn wave106_superopt_mode_resolution_and_cargo_forwarding() {
+        use concorde_lower::opt_mode as om;
+
+        // `-O0`, `-O1`, `-O2`, `-Os`, `-Oz` leave superopt off by default.
+        for m in [om::DEFAULT, om::FAST, om::O1, om::O2, om::OS, om::OZ] {
+            assert_eq!(resolve_superopt_flags(&args(&[]), m, false), (false, false, false));
+        }
+        // `-O3` auto-enables fast superopt unless `CONCORDE_NO_O3_SUPEROPT=1` or `--no-superopt`.
+        assert_eq!(resolve_superopt_flags(&args(&[]), om::O3, false), (true, false, false));
+        assert_eq!(resolve_superopt_flags(&args(&[]), om::O3, true), (false, false, false));
+        assert_eq!(resolve_superopt_flags(&args(&["--superopt"]), om::O3, true), (true, true, false));
+        assert_eq!(resolve_superopt_flags(&args(&["--no-superopt"]), om::O3, false), (false, false, true));
+        // Last flag wins (`--no-superopt --superopt` vs `--superopt --no-superopt`).
+        assert_eq!(resolve_superopt_flags(&args(&["--no-superopt", "--superopt"]), om::O3, false), (true, true, false));
+        assert_eq!(resolve_superopt_flags(&args(&["--superopt", "--no-superopt"]), om::O3, false), (false, false, true));
+        // `-O4` enables explicit superopt unless overridden by `--no-superopt`.
+        assert_eq!(resolve_superopt_flags(&args(&[]), om::INTENSE_MIN, true), (true, true, false));
+        assert_eq!(resolve_superopt_flags(&args(&["--no-superopt"]), om::INTENSE_MIN, false), (false, false, true));
+        // `concorde cargo --no-superopt` forwards `--no-superopt` cleanly and `validate_args` accepts it.
+        let prep = prepare_cargo_invocation(&args(&["build", "--release", "--no-superopt"]), None, None);
+        assert_eq!(prep.args, args(&["build", "--release"]));
+        assert_eq!(prep.rustflags_env, Some(("RUSTFLAGS", "--no-superopt".into())));
+        assert!(crate::rustc::validate_args(&args(&["-O3", "--no-superopt", "main.rs"])).is_ok());
     }
 }

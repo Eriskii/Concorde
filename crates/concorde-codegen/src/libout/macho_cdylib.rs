@@ -13,7 +13,7 @@ use crate::macho::check_ids_opt;
 use crate::macho_fixups::{ImportTable, import_table, par_copy_bytes};
 use crate::opcodes::*;
 use crate::strip::Funcs;
-use crate::unwind::{ENC_LSDA, ENC_PERSONALITY1};
+use crate::unwind::{ENC_FRAMELESS, ENC_LSDA, ENC_PERSONALITY1};
 
 use super::{
     Buf, DualCodePlan, LiveFn, MachoDataPlan, S_MOD_INIT_FUNC_POINTERS, align_up, build_lsda_table, build_macho_unwind_info, collect_live_fns,
@@ -380,15 +380,33 @@ pub(super) fn compile_macho_cdylib_inner(
             }
             (lfs, lsda, Vec::new(), ents)
         } else if let (Some(be), Some(nl)) = (native_be.as_ref(), native_layout.as_ref()) {
-            let mut lfs = Vec::with_capacity(nl.order.len());
+            let mut lfs: Vec<LiveFn> = Vec::with_capacity(nl.order.len() + 1);
             let mut lsda_buf = Vec::new();
             let mut ents: Vec<(usize, u32)> = Vec::new();
+            let need_stub_sentinel = nl.stub_words > 0 || nl.cold_start_word > nl.hot_words;
+            let mut stub_sentinel_emitted = false;
+            let stub_end = nl.cold_start_word.max(nl.stub_start_word + nl.stub_words);
             for &fid in &nl.order {
                 let i = fid as usize;
                 let w_off = nl.fn_word_off[i];
                 let w_len = nl.fn_word_len[i];
                 if w_len == 0 {
                     continue;
+                }
+                if need_stub_sentinel && !stub_sentinel_emitted && w_off >= nl.stub_start_word {
+                    stub_sentinel_emitted = true;
+                    if ents.last().is_some_and(|e| e.1 != ENC_FRAMELESS && lfs[e.0].start_op < nl.stub_start_word) {
+                        let sidx = lfs.len();
+                        lfs.push(LiveFn {
+                            start_op: nl.stub_start_word,
+                            end_op: stub_end,
+                            next_live_op: stub_end,
+                            has_pads: false,
+                            prologue: Op::default(),
+                            lsda_off: u32::MAX,
+                        });
+                        ents.push((sidx, ENC_FRAMELESS));
+                    }
                 }
                 let (enc, lsda_off) = if let Some(Some(nf)) = m.native_fns.get(i) {
                     let has_l = has_pers && !nf.call_sites.is_empty();
@@ -434,6 +452,21 @@ pub(super) fn compile_macho_cdylib_inner(
                     ents.push((idx, enc));
                 }
             }
+            if need_stub_sentinel
+                && !stub_sentinel_emitted
+                && ents.last().is_some_and(|e| e.1 != ENC_FRAMELESS && lfs[e.0].start_op < nl.stub_start_word)
+            {
+                let sidx = lfs.len();
+                lfs.push(LiveFn {
+                    start_op: nl.stub_start_word,
+                    end_op: stub_end,
+                    next_live_op: stub_end,
+                    has_pads: false,
+                    prologue: Op::default(),
+                    lsda_off: u32::MAX,
+                });
+                ents.push((sidx, ENC_FRAMELESS));
+            }
             (lfs, lsda_buf, Vec::new(), ents)
         } else {
             let code = stencil_code.as_ref().unwrap();
@@ -447,11 +480,16 @@ pub(super) fn compile_macho_cdylib_inner(
     let has_unwind = unwind_info_len > 0;
     let has_lsda = !lsda.is_empty();
 
+    let code_sects = native_layout
+        .as_ref()
+        .and_then(|nl| nl.code_sects())
+        .or_else(|| x64_layout.as_ref().and_then(|nl| nl.code_sects()));
+    let n_extra_code = code_sects.map_or(0, |cs| u32::from(cs.has_stubs()) + u32::from(cs.has_cold()));
     let it = import_table(m);
     let dplan = plan_macho_data(m, &it, fr, page as u32);
     let ro_present = !m.rodata.is_empty();
     let got_bytes = m.imports.len() as u64 * 8;
-    let n_tsect = 1 + u32::from(ro_present) + u32::from(has_unwind) + u32::from(has_lsda);
+    let n_tsect = 1 + n_extra_code + u32::from(ro_present) + u32::from(has_unwind) + u32::from(has_lsda);
     let n_gsect = u32::from(got_bytes > 0);
     // (The constructors' pointers are the end of the data.)
     let data_len = m.init_array.map_or(m.data.len() as u64, u64::from);
@@ -521,8 +559,14 @@ pub(super) fn compile_macho_cdylib_inner(
         syms_nlist.u64(addr);
         nsyms += 1;
     };
+    let cold_split = code_sects.filter(|cs| cs.has_cold()).map(|cs| (cs.cold_off as u64, cs.cold_sect_idx()));
     for (name, fid) in &live_fn_exports {
-        push_ext_sym(name, 1, text_off + func_byte(*fid));
+        let rel = func_byte(*fid);
+        let sect = match cold_split {
+            Some((cold_off, cold_sect)) if rel >= cold_off => cold_sect,
+            _ => 1,
+        };
+        push_ext_sym(name, sect, text_off + rel);
     }
     for (name, off) in &live_data_exports {
         push_ext_sym(name, data_sect_idx, data_off + *off as u64);
@@ -599,7 +643,19 @@ pub(super) fn compile_macho_cdylib_inner(
     hdr.u32(0);
 
     push_segment(&mut hdr, "__TEXT", 0, text_seg_size, 0, text_seg_size, 5, n_tsect, 0);
-    push_section(&mut hdr, "__text", "__TEXT", text_off, code_bytes, text_off as u32, 4, 0x8000_0400);
+    if let Some(cs) = code_sects {
+        push_section(&mut hdr, "__text", "__TEXT", text_off, cs.hot_bytes as u64, text_off as u32, 4, 0x8000_0400);
+        if cs.has_stubs() {
+            let so = text_off + cs.stub_off as u64;
+            push_section(&mut hdr, "__stubs", "__TEXT", so, cs.stub_bytes as u64, so as u32, 2, 0x8000_0400);
+        }
+        if cs.has_cold() {
+            let co = text_off + cs.cold_off as u64;
+            push_section(&mut hdr, "__text_cold", "__TEXT", co, cs.cold_bytes as u64, co as u32, 4, 0x8000_0400);
+        }
+    } else {
+        push_section(&mut hdr, "__text", "__TEXT", text_off, code_bytes, text_off as u32, 4, 0x8000_0400);
+    }
     if ro_present {
         push_section(&mut hdr, "__const", "__TEXT", ro_off, m.rodata.len() as u64, ro_off as u32, 4, 0);
     }

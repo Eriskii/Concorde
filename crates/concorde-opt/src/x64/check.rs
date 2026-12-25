@@ -53,11 +53,22 @@ pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
         // Saving a register to a spill slot is not a use of its value: the allocator saves registers it borrows.
         X64Inst::Store { mem: X64Mem::Spill { .. }, .. } => (0, 0),
         X64Inst::Store { src, size, mem: m } => (mem(m) | bit(*src, size.class()), 0),
-        X64Inst::FltBin { dst, lhs, rhs, .. } | X64Inst::VecBin { dst, lhs, rhs, .. } => (x(*lhs) | x(*rhs), x(*dst)),
+        X64Inst::StoreImm { mem: m, .. } | X64Inst::AluToMemImm { mem: m, .. } => (mem(m), 0),
+        X64Inst::AluToMem { mem: m, src, .. } => (mem(m) | g(*src), 0),
+        X64Inst::FltBin { dst, lhs, rhs, .. }
+        | X64Inst::FltMinMax { dst, lhs, rhs, .. }
+        | X64Inst::VecBin { dst, lhs, rhs, .. }
+        | X64Inst::VecTbl { dst, table: lhs, idx: rhs, .. } => (x(*lhs) | x(*rhs), x(*dst)),
+        X64Inst::FltBinMem { dst, lhs, mem: m, .. }
+        | X64Inst::FltMinMaxMem { dst, lhs, mem: m, .. }
+        | X64Inst::VecBinMem { dst, lhs, mem: m, .. } => {
+            (x(*lhs) | mem(m), x(*dst))
+        }
         X64Inst::FltUn { dst, src, .. } | X64Inst::VecUn { dst, src, .. } | X64Inst::FpCvt { dst, src, .. } => {
             (x(*src), x(*dst))
         }
         X64Inst::UComi { lhs, rhs, .. } => (x(*lhs) | x(*rhs), 0),
+        X64Inst::UComiMem { lhs, mem: m, .. } => (x(*lhs) | mem(m), 0),
         X64Inst::IntToFlt { dst, src, .. } => (g(*src), x(*dst)),
         X64Inst::FltToInt { dst, src, .. } => (x(*src), g(*dst)),
         X64Inst::MovGprXmm { dst, src, to_xmm: true, .. } => (g(*src), x(*dst)),
@@ -69,6 +80,8 @@ pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
         X64Inst::VecExtract { dst, elem, vec, .. } | X64Inst::VecReduceAdd { dst, elem, vec } => {
             (x(*vec), bit(*dst, elem_class(*elem)))
         }
+        X64Inst::VecAnyTrue { dst, vec, .. } | X64Inst::VecFirstTrue { dst, mask: vec, .. } => (x(*vec), g(*dst)),
+        X64Inst::PTest { vec } => (x(*vec), 0),
         X64Inst::VecInsert { dst, elem, vec, val, .. } => (x(*vec) | bit(*val, elem_class(*elem)), x(*dst)),
         X64Inst::Call { target, arg_gpr_mask, arg_xmm_mask, ret_gpr_mask, ret_xmm_mask, .. } => {
             let t = if let X64CallTarget::Indirect(r) = target { g(*r) } else { 0 };
@@ -86,6 +99,7 @@ pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
         X64Inst::ParCopy(moves) => {
             moves.iter().fold((0, 0), |(r, w), m| (r | bit(m.src, m.class), w | bit(m.dst, m.class)))
         }
+        X64Inst::JmpTable { idx, tmp, .. } => (g(*idx), if tmp.is_phys() { g(*tmp) } else { 0 }),
         // `xor r, r` and `sbb r, r` read a register for form only.
         X64Inst::Alu { dst, lhs, rhs, op: super::mir::X64AluOp::Xor | super::mir::X64AluOp::Sub, .. } if lhs == rhs => {
             (0, g(*dst))
@@ -124,7 +138,7 @@ pub fn undefined_read(mf: &X64Func) -> Option<(usize, usize, String)> {
     let n_spill = 1 + mf.frame_bytes.max(mf.local_bytes) as usize / 8;
     // What is defined at the start of each block: `None` until a predecessor has been seen.
     let mut ins: Vec<Option<(u32, Vec<bool>)>> = vec![None; nb];
-    ins[0] = Some((ENTRY_GPRS | ENTRY_XMMS, vec![false; n_spill]));
+    ins[0] = Some((ENTRY_GPRS | ENTRY_XMMS | mf.pinned_entry_gpr_mask as u32, vec![false; n_spill]));
     let mut work = vec![0usize];
     let mut found: Option<(usize, usize, String)> = None;
     // Two rounds: reach the fixed point (definitions only shrink), then report against it.
@@ -167,7 +181,17 @@ pub fn undefined_read(mf: &X64Func) -> Option<(usize, usize, String)> {
                     found = Some((b, i, name));
                 }
                 if let X64Inst::AluMem { mem: X64Mem::Spill { off }, .. }
+                | X64Inst::ImulMem { mem: X64Mem::Spill { off }, .. }
+                | X64Inst::ImulMemImm { mem: X64Mem::Spill { off }, .. }
+                | X64Inst::CMovMem { mem: X64Mem::Spill { off }, .. }
+                | X64Inst::FltBinMem { mem: X64Mem::Spill { off }, .. }
+                | X64Inst::FltMinMaxMem { mem: X64Mem::Spill { off }, .. }
+                | X64Inst::UComiMem { mem: X64Mem::Spill { off }, .. }
+                | X64Inst::VecBinMem { mem: X64Mem::Spill { off }, .. }
+                | X64Inst::AluToMem { mem: X64Mem::Spill { off }, .. }
+                | X64Inst::AluToMemImm { mem: X64Mem::Spill { off }, .. }
                 | X64Inst::CmpMemImm { mem: X64Mem::Spill { off }, .. }
+                | X64Inst::TestMemImm { mem: X64Mem::Spill { off }, .. }
                 | X64Inst::CmpMem { mem: X64Mem::Spill { off }, .. } = inst
                     && report
                     && found.is_none()
@@ -191,6 +215,11 @@ pub fn undefined_read(mf: &X64Func) -> Option<(usize, usize, String)> {
                         let words = if *size == X64MemSize::V128 { 2 } else { 1 };
                         for s in spills.iter_mut().skip(*off as usize / 8).take(words) {
                             *s = stored;
+                        }
+                    }
+                    X64Inst::StoreImm { mem: X64Mem::Spill { off }, .. } => {
+                        if let Some(s) = spills.get_mut(*off as usize / 8) {
+                            *s = true;
                         }
                     }
                     X64Inst::Load { mem: X64Mem::Spill { off }, .. }
@@ -244,6 +273,12 @@ enum Flags {
     Upper,
     /// A comparison of floats.
     Float,
+    /// `bt` bit-test (`CF` only; `ZF`/`SF`/`OF`/`PF` undefined). Only `B`/`Ae` (`jc`/`jnc`/`setc`/`setnc`/`cmovc`/`cmovnc`) may read it.
+    BitCarry,
+    /// Non-zero `shl`/`shr`/`sar r, imm8` (`ZF`/`SF` defined; `OF` undefined for `imm > 1`). Only `E`/`Ne`/`S`/`Ns` may read it.
+    ZeroSign,
+    /// Byte-narrowed `test r8, imm8` / `test byte [mem], imm8` with `imm in 128..=255` (`ZF` exact; `SF = bit7` differs from 32-bit `SF=0`). Only `E`/`Ne` may read it.
+    ZeroOnly,
 }
 
 /// The flags after `inst`, which were `before`. An instruction not named here counts as writing them.
@@ -254,14 +289,33 @@ fn flags_after(inst: &X64Inst, before: Flags) -> Flags {
         X64AluOp::And | X64AluOp::Or | X64AluOp::Xor => Flags::Logic,
     };
     match inst {
-        X64Inst::Alu { op, .. } | X64Inst::AluImm { op, .. } | X64Inst::AluMem { op, .. } => of(*op),
+        X64Inst::Alu { op, .. }
+        | X64Inst::AluImm { op, .. }
+        | X64Inst::AluMem { op, .. }
+        | X64Inst::AluToMem { op, .. }
+        | X64Inst::AluToMemImm { op, .. } => of(*op),
         X64Inst::Cmp { .. } | X64Inst::CmpImm { .. } | X64Inst::CmpMem { .. } | X64Inst::CmpMemImm { .. } => {
             Flags::Carry { is_sub: true }
         }
         X64Inst::Unary { op: X64UnaryOp::Neg, .. } => Flags::Carry { is_sub: true },
-        X64Inst::Test { .. } | X64Inst::TestImm { .. } => Flags::Logic,
-        X64Inst::AdcSbb { .. } => Flags::Upper,
-        X64Inst::UComi { .. } => Flags::Float,
+        X64Inst::TestImm { imm, .. } if (128..=255).contains(imm) => Flags::ZeroOnly,
+        X64Inst::TestMemImm { size, imm, .. } if size.bytes() > 1 && (128..=255).contains(imm) => Flags::ZeroOnly,
+        X64Inst::Test { .. }
+        | X64Inst::TestImm { .. }
+        | X64Inst::TestMemImm { .. }
+        | X64Inst::PTest { .. }
+        | X64Inst::Andn { .. } => {
+            Flags::Logic
+        }
+        X64Inst::Bt { .. } | X64Inst::BtImm { .. } => Flags::BitCarry,
+        X64Inst::ShiftImm {
+            is64,
+            op: super::mir::X64ShiftOp::Shl | super::mir::X64ShiftOp::Shr | super::mir::X64ShiftOp::Sar,
+            amt,
+            ..
+        } if (*amt & if *is64 { 63 } else { 31 }) != 0 => Flags::ZeroSign,
+        X64Inst::AdcSbb { .. } | X64Inst::AdcSbbImm { .. } => Flags::Upper,
+        X64Inst::UComi { .. } | X64Inst::UComiMem { .. } => Flags::Float,
         // The emitter makes 0 with `xor`.
         X64Inst::MovImm { is64, val, .. } if *val == 0 || !is64 && *val as u32 == 0 => Flags::Lost,
         X64Inst::Nop
@@ -270,20 +324,38 @@ fn flags_after(inst: &X64Inst, before: Flags) -> Flags {
         | X64Inst::ParCopy(_)
         | X64Inst::Lea { .. }
         | X64Inst::GlobalAddr { .. }
+        | X64Inst::TlsAddr { .. }
         | X64Inst::Extend { .. }
+        | X64Inst::BmiShift { .. }
+        | X64Inst::Rorx { .. }
         | X64Inst::Unary { op: X64UnaryOp::Not | X64UnaryOp::Bswap, .. }
         | X64Inst::SetCc { .. }
         | X64Inst::CMov { .. }
+        | X64Inst::CMovMem { .. }
         | X64Inst::Jcc { .. }
         | X64Inst::JmpFcc { .. }
         | X64Inst::FltBin { .. }
+        | X64Inst::FltBinMem { .. }
+        | X64Inst::FltMinMax { .. }
+        | X64Inst::FltMinMaxMem { .. }
         | X64Inst::FltUn { op: FltUnOp::FSqrt, .. }
         | X64Inst::FpCvt { .. }
         | X64Inst::IntToFlt { signed: true, .. }
         | X64Inst::MovGprXmm { .. }
         | X64Inst::Load { .. }
         | X64Inst::Store { .. }
-        | X64Inst::VecConst { .. } => before,
+        | X64Inst::StoreImm { .. }
+        | X64Inst::Prefetch { .. }
+        | X64Inst::VecConst { .. }
+        | X64Inst::VecSplat { .. }
+        | X64Inst::VecBin { .. }
+        | X64Inst::VecBinMem { .. }
+        | X64Inst::VecUn { .. }
+        | X64Inst::VecBsl { .. }
+        | X64Inst::VecBlendv { .. }
+        | X64Inst::VecExtract { .. }
+        | X64Inst::VecInsert { .. }
+        | X64Inst::VecTbl { .. } => before,
         _ => Flags::Lost,
     }
 }
@@ -294,10 +366,54 @@ pub fn lost_flags(mf: &X64Func) -> Option<(usize, usize)> {
         let mut flags = Flags::Lost;
         for (i, inst) in blk.insts.iter().enumerate() {
             let ok = match inst {
-                X64Inst::AdcSbb { is_sub, .. } => flags == Flags::Carry { is_sub: *is_sub },
-                X64Inst::Jcc { .. } | X64Inst::SetCc { .. } | X64Inst::CMov { .. } => {
-                    !matches!(flags, Flags::Lost | Flags::Float)
+                X64Inst::AdcSbb { is_sub, lhs, rhs, .. } => {
+                    if *is_sub && lhs == rhs {
+                        matches!(flags, Flags::Carry { .. } | Flags::Upper | Flags::BitCarry | Flags::Logic)
+                    } else {
+                        flags == Flags::Carry { is_sub: *is_sub }
+                    }
                 }
+                X64Inst::AdcSbbImm { .. } => {
+                    matches!(flags, Flags::Carry { .. } | Flags::Upper | Flags::BitCarry | Flags::Logic)
+                }
+                X64Inst::CMov { cc, .. } | X64Inst::CMovMem { cc, .. } => match flags {
+                    Flags::Lost => false,
+                    Flags::BitCarry => matches!(cc, super::mir::X64Cc::B | super::mir::X64Cc::Ae),
+                    Flags::ZeroOnly => matches!(cc, super::mir::X64Cc::E | super::mir::X64Cc::Ne),
+                    Flags::ZeroSign => matches!(
+                        cc,
+                        super::mir::X64Cc::E | super::mir::X64Cc::Ne | super::mir::X64Cc::S | super::mir::X64Cc::Ns
+                    ),
+                    Flags::Float => matches!(
+                        cc,
+                        super::mir::X64Cc::A
+                            | super::mir::X64Cc::Ae
+                            | super::mir::X64Cc::B
+                            | super::mir::X64Cc::Be
+                    ),
+                    _ => true,
+                },
+                X64Inst::SetCc { cc, .. } => match flags {
+                    Flags::Lost => false,
+                    Flags::BitCarry => matches!(cc, super::mir::X64Cc::B | super::mir::X64Cc::Ae),
+                    Flags::ZeroOnly => matches!(cc, super::mir::X64Cc::E | super::mir::X64Cc::Ne),
+                    Flags::ZeroSign => matches!(
+                        cc,
+                        super::mir::X64Cc::E | super::mir::X64Cc::Ne | super::mir::X64Cc::S | super::mir::X64Cc::Ns
+                    ),
+                    Flags::Float => matches!(cc, super::mir::X64Cc::A | super::mir::X64Cc::Ae),
+                    _ => true,
+                },
+                X64Inst::Jcc { cc, .. } => match flags {
+                    Flags::Lost | Flags::Float => false,
+                    Flags::BitCarry => matches!(cc, super::mir::X64Cc::B | super::mir::X64Cc::Ae),
+                    Flags::ZeroOnly => matches!(cc, super::mir::X64Cc::E | super::mir::X64Cc::Ne),
+                    Flags::ZeroSign => matches!(
+                        cc,
+                        super::mir::X64Cc::E | super::mir::X64Cc::Ne | super::mir::X64Cc::S | super::mir::X64Cc::Ns
+                    ),
+                    _ => true,
+                },
                 X64Inst::JmpFcc { .. } | X64Inst::SetFcc { .. } => flags == Flags::Float,
                 _ => true,
             };
@@ -369,6 +485,8 @@ mod tests {
             saved_gpr_mask: 0,
             has_fp: false,
             frameless: true,
+            pinned_entry_gpr_mask: 0,
+            features: super::super::X64Features::LINUX,
         };
         lost_flags(&mf).map(|(_, i)| i)
     }
@@ -393,6 +511,24 @@ mod tests {
         assert_eq!(lost(vec![add.clone(), store.clone(), load.clone(), mov.clone(), carry(false)]), None);
         assert_eq!(lost(vec![cmp.clone(), imm(7), cmov.clone(), set.clone()]), None);
         assert_eq!(lost(vec![sub.clone(), carry(true), set.clone()]), None);
+        // `sbb d, d` & `adc/sbb d, 0` read only CF (exact match with `SetCc(B)` across Carry/Upper/BitCarry/Logic!).
+        let sbb_self = X64Inst::AdcSbb { dst: c, is64: true, is_sub: true, lhs: c, rhs: c };
+        let adc0 = X64Inst::AdcSbbImm { dst: c, is64: true, is_sub: false, lhs: c, imm: 0 };
+        let test = X64Inst::Test { is64: true, lhs: a, rhs: a };
+        assert_eq!(lost(vec![test.clone(), sbb_self.clone()]), None);
+        assert_eq!(lost(vec![test.clone(), adc0.clone()]), None);
+        assert_eq!(lost(vec![sub.clone(), carry(true), sbb_self]), None);
+        assert_eq!(lost(vec![X64Inst::BtImm { is64: true, lhs: a, bit: 3 }, adc0]), None);
+        // SSE/SIMD value ops (`VecSplat`/`VecInsert`/`VecBin`/`VecTbl`) never touch RFLAGS!
+        assert_eq!(
+            lost(vec![
+                test,
+                X64Inst::VecSplat { dst: X64Reg::phys(1), elem: VecElem::I64, src: a },
+                X64Inst::VecInsert { dst: X64Reg::phys(1), elem: VecElem::I64, vec: X64Reg::phys(1), lane: 1, val: b },
+                X64Inst::CMov { dst: a, is64: true, cc: X64Cc::Ne, fval: a, tval: c },
+            ]),
+            None
+        );
 
         // The addition became a `lea`; whatever set flags earlier is not its carry.
         assert_eq!(lost(vec![lea.clone(), mov.clone(), carry(false)]), Some(2));

@@ -5,6 +5,7 @@
 use super::consts::LANG;
 use super::tcx::FxMap;
 use crate::consts::NONE;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Monotonic per-instance identity for `World` (prevents `SharedGoalCache` pointer-reuse ABA).
@@ -98,6 +99,9 @@ pub struct World {
     /// Enums with a `repr(int)`: def -> the integer type id of `<E as DiscriminantKind>::Discriminant` (others have
     /// `isize`).
     pub discr_ty: FxMap<u32, u32>,
+    /// Lazily computed sorted list of `impl_def`s carrying any `FnPtr` trait predicate (~8 blanket impls in `core`),
+    /// keeping `assemble::impl_violates_fn_ptr_bound` in a single 32B L1 cache line instead of probing `preds` per impl.
+    pub(crate) fn_ptr_impls: OnceLock<Box<[u32]>>,
 }
 
 /// The def of each lang item of `LANG` (`NONE` when absent), by index (`lk::* - 1`).
@@ -155,10 +159,12 @@ impl World {
     }
 
     /// Kind of a def (0 for stand-in defs beyond the table, such as closures of the oracle harness).
+    #[inline]
     pub fn kind(&self, d: u32) -> u32 {
         self.defs.get(d as usize).map_or(0, |x| x.kind)
     }
 
+    #[inline]
     pub fn parent(&self, d: u32) -> u32 {
         self.defs.get(d as usize).map_or(NONE, |x| x.parent)
     }
@@ -166,6 +172,7 @@ impl World {
     /// The parent whose generics and where-clauses `d` inherits: `NONE` at a module, and for an item declared in a
     /// body (its parent is the fn, const or static that holds it), which sees nothing of the enclosing item (as in
     /// rustc).
+    #[inline]
     pub fn generics_parent(&self, d: u32) -> u32 {
         use concorde_resolve::consts::dk;
         let p = self.parent(d);
@@ -179,19 +186,23 @@ impl World {
     }
 
     /// The trait the impl `d` implements, `NONE` for an inherent impl or another kind of def.
+    #[inline]
     pub fn trait_of_impl(&self, d: u32) -> u32 {
         self.impl_trait.get(d as usize).copied().unwrap_or(NONE)
     }
 
     /// Lang item index + 1 of `d` (`consts::lk`), 0 if none.
+    #[inline]
     pub fn lk(&self, d: u32) -> u32 {
         self.lang.get(d as usize).copied().unwrap_or(0) as u32
     }
 
+    #[inline]
     pub fn flags(&self, d: u32) -> u32 {
         self.dflags.get(d as usize).copied().unwrap_or(0)
     }
 
+    #[inline]
     pub fn preds_of(&self, d: u32) -> &[Pred] {
         let (f, n) = (self.pred_first[d as usize] as usize, self.pred_count[d as usize] as usize);
         &self.preds[f..f + n]
@@ -220,18 +231,56 @@ impl World {
         bits.get((ik as usize) >> 6).is_none_or(|&w| (w >> (ik & 63)) & 1 != 0)
     }
 
+    /// Whether `impl_def` carries any `FnPtr` trait where-clause (`OnceLock`-cached sorted `Box<[u32]>`).
+    #[inline]
+    pub(crate) fn has_fn_ptr_bound(&self, impl_def: u32) -> bool {
+        let defs = self.fn_ptr_impls.get_or_init(|| {
+            use crate::consts::pk;
+            let fn_ptr_tr = self.lang_def[super::consts::lk::FN_PTR_TRAIT as usize - 1];
+            if fn_ptr_tr == NONE {
+                return Box::new([]);
+            }
+            let mut v: Vec<u32> = Vec::new();
+            for im in &self.impls {
+                let d = im.def;
+                if d == NONE || (d as usize) >= self.pred_first.len() {
+                    continue;
+                }
+                if self.preds_of(d).iter().any(|pr| {
+                    pr.kind == pk::TRAIT && !pr.neg && pr.tags & pk::TAG_PRED != 0 && pr.b == fn_ptr_tr && pr.a != 0
+                }) {
+                    v.push(d);
+                }
+            }
+            v.sort_unstable();
+            v.dedup();
+            v.into_boxed_slice()
+        });
+        if defs.is_empty() {
+            false
+        } else if defs.len() <= 16 {
+            defs.contains(&impl_def)
+        } else {
+            defs.binary_search(&impl_def).is_ok()
+        }
+    }
+
     /// Trait segment bounds: exact-key range and blanket range in `tent` for `(trait, simp)`.
+    #[inline]
     pub fn impls_for(&self, trait_def: u32, simp: u32) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
         let Some(seg) = self.tseg.get(trait_def as usize).copied().filter(|s| s[0] != NONE) else {
             return (0..0, 0..0);
         };
         let hi = seg[2] as usize;
         let lo = seg[0] as usize;
-        let exact = if simp == u32::MAX {
+        let exact_hi = if seg[1] == NONE { hi } else { seg[1] as usize };
+        let exact = if simp == u32::MAX || lo >= exact_hi {
             0..0
+        } else if exact_hi - lo == 1 {
+            if self.tent[lo][1] == simp { lo..exact_hi } else { 0..0 }
         } else {
-            let start = lo + self.tent[lo..hi].partition_point(|e| e[1] < simp);
-            let end = start + self.tent[start..hi].iter().take_while(|e| e[1] == simp).count();
+            let start = lo + self.tent[lo..exact_hi].partition_point(|e| e[1] < simp);
+            let end = start + self.tent[start..exact_hi].iter().take_while(|e| e[1] == simp).count();
             start..end
         };
         let blanket = if seg[1] == NONE { 0..0 } else { seg[1] as usize..hi };

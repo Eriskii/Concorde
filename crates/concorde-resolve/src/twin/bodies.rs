@@ -4,8 +4,8 @@ use super::locals::{Locals, binding_scope, name_ctx, same_local_ctx, status_of};
 use super::look::Tab;
 use super::paths::{ModCache, PathOut, def_attrs_of, def_has_generics, def_kind_of, def_of_node0, find_child};
 use super::scope::{
-    NAME_CACHE, NameCache, block_scope_mask, def_site_retry, module_scope, node_words, param_pattern,
-    resolve_words_fast, use_leaf_res,
+    BlockGlobs, FAST_NAME_CACHE, NAME_CACHE, NameCache, Words, block_scope_mask, def_site_retry, module_scope,
+    node_words_into, param_pattern, resolve_words_fast, use_leaf_res,
 };
 use super::{Meter, class};
 use crate::consts::{NONE, NS_TYPE, NS_VALUE, bst, da, dk, fuel, ovf, pf, res, seg};
@@ -184,6 +184,7 @@ fn body_walk_interesting(x: u32) -> bool {
 
 /// Whether a node of kind `x` inside a body starts an item whose paths resolve in its own scope (not a generic
 /// parameter, field, variant or `macro_rules`).
+#[inline(always)]
 pub(super) fn starts_nested_item(x: u32) -> bool {
     is_def_kind(x)
         && x != kk(k::TYPE_PARAM)
@@ -204,11 +205,10 @@ pub(super) fn emit(out: &mut Vec<[u32; 3]>, cap: usize, i: u32, mut p: PathOut, 
     }
 }
 
-/// Whether node `i` of kind `x` gets a record (shorthand field patterns and initialisers only; the leaves of `use`
+/// Whether node with `(x, fl)` gets a record (shorthand field patterns and initialisers only; the leaves of `use`
 /// trees, not their groups).
 #[inline(always)]
-fn gets_record(a: &Arena<'_>, i: u32, x: u32) -> bool {
-    let fl = a.flags(i);
+fn gets_record_fl(x: u32, fl: u32) -> bool {
     if x == kk(k::USE_TREE) {
         return fl & k::F_GROUP == 0;
     }
@@ -222,6 +222,12 @@ fn gets_record(a: &Arena<'_>, i: u32, x: u32) -> bool {
         return false;
     }
     true
+}
+
+/// Whether node `i` of kind `x` gets a record.
+#[inline(always)]
+fn gets_record(a: &Arena<'_>, i: u32, x: u32) -> bool {
+    gets_record_fl(x, a.flags(i))
 }
 
 /// Walks every record-bearing node inside the patterns of fn `up`'s `PARAMS` child (returning the optional `SELF_PARAM`).
@@ -342,10 +348,10 @@ pub(crate) fn body_paths_with(
 }
 
 /// Single-pass byte-exact fast path for `resolve_bodies_no_meters`: avoids the preliminary `body_count` walk,
-/// reuses a worker-persistent epoch-reset 64-entry [`NameCache`], skips generic-chain walks for non-generic owners,
-/// and consults a worker-persistent 4096-entry module-scope [`ModCache`]. Returns `None` on rare edge cases
-/// (`size > fuel::WALK`, missing owner def, or fuel overflow) so the caller falls back to exact two-pass `body_count`
-/// + `body_paths_with`.
+/// reuses a worker-persistent epoch-reset 128-entry [`NameCache`], skips generic-chain walks for non-generic owners,
+/// caches per-block glob `use` containers lazily, and consults a worker-persistent 4096-entry module-scope [`ModCache`].
+/// Returns `None` on rare edge cases (`size > fuel::WALK`, missing owner def, or fuel overflow) so the caller falls
+/// back to exact two-pass `body_count` + `body_paths_with`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn body_paths_single_pass(
     t: &Tab<'_>,
@@ -355,7 +361,7 @@ pub(crate) fn body_paths_single_pass(
     b: u32,
     locals_buf: &mut Vec<[u32; 4]>,
     out: &mut Vec<[u32; 3]>,
-    nc: &mut NameCache<64>,
+    nc: &mut NameCache<FAST_NAME_CACHE>,
     mc: &mut ModCache,
 ) -> Option<u32> {
     if a.size(b) > fuel::WALK {
@@ -363,7 +369,35 @@ pub(crate) fn body_paths_single_pass(
     }
     nc.reset();
     let mut m = Meter::default();
-    body_paths_core::<true, 64>(t, a, d0, crates, b, 0, 0, locals_buf, out, &mut m, nc, Some(mc))
+    body_paths_core::<true, FAST_NAME_CACHE>(t, a, d0, crates, b, 0, 0, locals_buf, out, &mut m, nc, Some(mc))
+}
+
+/// Monotonic 128-bit 2-hash bloom filter over local symbol IDs bound so far in a body (`SINGLE = true` fast path).
+/// Rejects module/std/enum/fn/const names and fresh `let` bindings in 2 register checks before scanning
+/// `locals_buf[..nl]`. Monotonicity guarantees zero false negatives even as inner scopes pop (`nl -= 1`), and
+/// guarding by `nl <= fuel::LOCALS as usize` keeps `fuel::LOCALS` overflow semantics 100% bit-exact.
+#[derive(Clone, Copy, Default)]
+struct LocalBloom(u64, u64);
+
+impl LocalBloom {
+    #[inline(always)]
+    fn bits(name: u32) -> (u64, u64) {
+        let h = name.wrapping_mul(0x9E37_79B9);
+        (1u64 << (h & 63), 1u64 << ((h >> 16) & 63))
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, name: u32) {
+        let (b0, b1) = Self::bits(name);
+        self.0 |= b0;
+        self.1 |= b1;
+    }
+
+    #[inline(always)]
+    fn may_contain(&self, name: u32) -> bool {
+        let (b0, b1) = Self::bits(name);
+        (self.0 & b0) != 0 && (self.1 & b1) != 0
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -406,10 +440,13 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
         locals_buf.resize(locals_cap, [0; 4]);
     }
     let mut nl = 0usize;
+    let mut local_bloom = LocalBloom::default();
     macro_rules! add_local {
         ($name:expr, $node:expr, $vf:expr, $se:expr, $now:expr, $o:expr, $m:expr) => {{
             if SINGLE {
-                let entry = [$name, $node, $vf, $se];
+                let name = $name;
+                local_bloom.insert(name);
+                let entry = [name, $node, $vf, $se];
                 if nl == locals_buf.len() {
                     locals_buf.push(entry);
                 } else {
@@ -443,10 +480,12 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
     for bi in 0..nb {
         block_end[bi] = blocks[bi].0.wrapping_add(a.size(blocks[bi].0));
     }
+    let mut block_globs = BlockGlobs::new();
     let mut nested_until = 0u32;
     let mut nested_def = NONE;
     let mut nested_binds = true;
 
+    let mut wd = Words::default();
     // The patterns of the owner fn's parameters: their bindings are visible in the whole body, their paths resolve in
     // the owner's scope.
     let self_node = walk_fn_params(a, up, &mut o, m, |i, x, o, m| {
@@ -461,7 +500,7 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
                 PathOut { res: res::make(res::ERR, 0), rest: 0, flags: pf::UNRESOLVED }
             }
         } else {
-            let wd = node_words(t, a, i, x, cr, o, m);
+            node_words_into::<SINGLE>(t, a, i, x, cr, o, m, &mut wd);
             resolve_words_fast(
                 t,
                 a,
@@ -479,6 +518,7 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
                 m,
                 d_no_generics,
                 mc.as_deref_mut(),
+                SINGLE.then_some(&mut block_globs),
             )
         };
         emit_rec!(i, p);
@@ -542,6 +582,9 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
                 if nb < BODY_BLOCKS {
                     blocks[nb] = (i, bm);
                     block_end[nb] = i.wrapping_add(a.size(i));
+                    if SINGLE {
+                        block_globs.reset_slot(nb);
+                    }
                     nb += 1;
                 } else {
                     st |= bst::BLOCKS;
@@ -550,7 +593,7 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
             i += 1;
             continue;
         }
-        if !gets_record(a, i, x) {
+        if !gets_record_fl(x, fl) {
             i += 1;
             continue;
         }
@@ -568,63 +611,85 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
             continue;
         }
 
-        // 1. The segment words; locals for the first segment, then the scopes around (`resolve_words`).
-        let wd = node_words(t, a, i, x, cr, &mut o, m);
-        let pbc = wd.pbc;
-        let w0 = if wd.cnt > 0 { wd.sw[0] } else { NONE };
+        // In SINGLE mode, shorthand `PAT_FIELD` and `!pbc` `PAT_IDENT` (`mut`/`ref`/`@`) with a non-`_` name when
+        // `!nested || nested_binds` unconditionally overwrite `p` with `LOCAL(i)` below, skipping dead module/prelude
+        // miss probes (guarded on `nl <= fuel::LOCALS` so fuel overflow still triggers exact fallback).
+        let skip_dead_lookup = SINGLE
+            && nl <= fuel::LOCALS as usize
+            && (x == kk(k::PAT_FIELD)
+                || (x == kk(k::PAT_IDENT) && fl & (k::F_PAT_REF | k::F_PAT_MUT | k::F_HAS_SUB) != 0))
+            && a.payload[i as usize] != sym::UNDERSCORE
+            && (!nested || nested_binds);
+        let pbc;
         let mut p;
-        if x == kk(k::E_PATH) && wd.cnt == 1 && w0 == seg::SELF_MOD && self_node != NONE && !nested {
-            p = PathOut { res: res::make(res::LOCAL, self_node), rest: 0, flags: 0 };
+        if skip_dead_lookup {
+            pbc = false;
+            p = PathOut { res: res::make(res::LOCAL, i), rest: 0, flags: 0 };
         } else {
-            let mut first = 0u32;
-            if !wd.qself && wd.cnt > 0 && w0 < seg::SPECIAL {
-                let ns0 = if wd.cnt == 1 { wd.ns_last } else { NS_TYPE };
-                if ns0 == NS_VALUE && !nested && !(x == kk(k::PAT_IDENT) && !pbc) {
-                    let mut f = 0;
-                    if nl > 0 {
-                        let mut r = nl;
-                        while r > 0 && first == 0 {
-                            f += 1;
-                            if f > fuel::LOCALS {
-                                o |= ovf::FUEL;
-                                break;
+            // 1. The segment words; locals for the first segment, then the scopes around (`resolve_words`).
+            node_words_into::<SINGLE>(t, a, i, x, cr, &mut o, m, &mut wd);
+            pbc = wd.pbc;
+            let w0 = if wd.cnt > 0 { wd.sw[0] } else { NONE };
+            if x == kk(k::E_PATH) && wd.cnt == 1 && w0 == seg::SELF_MOD && self_node != NONE && !nested {
+                p = PathOut { res: res::make(res::LOCAL, self_node), rest: 0, flags: 0 };
+            } else {
+                let mut first = 0u32;
+                if !wd.qself && wd.cnt > 0 && w0 < seg::SPECIAL {
+                    let ns0 = if wd.cnt == 1 { wd.ns_last } else { NS_TYPE };
+                    if ns0 == NS_VALUE && !nested && !(x == kk(k::PAT_IDENT) && !pbc) {
+                        let mut f = 0;
+                        if nl > 0 && (!SINGLE || nl > fuel::LOCALS as usize || local_bloom.may_contain(w0)) {
+                            let mut r = nl;
+                            while r > 0 && first == 0 {
+                                f += 1;
+                                if f > fuel::LOCALS {
+                                    o |= ovf::FUEL;
+                                    break;
+                                }
+                                let l = locals_buf[r - 1];
+                                if l[0] == w0 && l[2] <= i && i < l[3] && same_local_ctx(a, l[1], l[2], i) {
+                                    first = res::make(res::LOCAL, l[1]);
+                                }
+                                r -= 1;
                             }
-                            let l = locals_buf[r - 1];
-                            if l[0] == w0 && l[2] <= i && i < l[3] && same_local_ctx(a, l[1], l[2], i) {
-                                first = res::make(res::LOCAL, l[1]);
-                            }
-                            r -= 1;
+                        }
+                        if !SINGLE {
+                            m.note(class::LOCALS, f);
                         }
                     }
-                    if !SINGLE {
-                        m.note(class::LOCALS, f);
-                    }
+                }
+                if first != 0 && wd.cnt == 1 {
+                    // Single-segment local variable hit: `resolve_words_fast` -> `resolve_tail` (`LOCAL != DEF`,
+                    // 0 loop iterations) -> `def_site_retry` (`!unresolved`) always returns `LOCAL` verbatim.
+                    p = PathOut { res: first, rest: 0, flags: 0 };
+                } else {
+                    // A nested item in a module declared in the body: that module's scope (`module_scope`).
+                    let (nbd, mmd) = match module_scope(t, nested, nested_def, mm) {
+                        Some(dm) => (0, dm),
+                        None => (nb, mm),
+                    };
+                    p = resolve_words_fast(
+                        t,
+                        a,
+                        d0,
+                        &wd,
+                        first,
+                        nc,
+                        &blocks[..nbd],
+                        d,
+                        dd,
+                        mmd,
+                        cr,
+                        ed,
+                        &mut o,
+                        m,
+                        d_no_generics && dd == d,
+                        mc.as_deref_mut(),
+                        SINGLE.then_some(&mut block_globs),
+                    );
+                    p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mmd, p, &mut o, m);
                 }
             }
-            // A nested item in a module declared in the body: that module's scope (`module_scope`).
-            let (nbd, mmd) = match module_scope(t, nested, nested_def, mm) {
-                Some(dm) => (0, dm),
-                None => (nb, mm),
-            };
-            p = resolve_words_fast(
-                t,
-                a,
-                d0,
-                &wd,
-                first,
-                nc,
-                &blocks[..nbd],
-                d,
-                dd,
-                mmd,
-                cr,
-                ed,
-                &mut o,
-                m,
-                d_no_generics && dd == d,
-                mc.as_deref_mut(),
-            );
-            p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mmd, p, &mut o, m);
         }
         // 2. Bindings: an identifier pattern is a fresh binding unless it names a constant or a unit constructor.
         if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) {
@@ -647,7 +712,7 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
                 // two `x`s of different macros in one pattern are two bindings).
                 let mut dup = false;
                 let mut f = 0;
-                if nl > 0 {
+                if nl > 0 && (!SINGLE || nl > fuel::LOCALS as usize || local_bloom.may_contain(name)) {
                     let nc_ctx = name_ctx(a, i);
                     for r in (1..=nl).rev() {
                         f += 1;

@@ -307,6 +307,9 @@ impl Fx<'_, '_, '_> {
             Instance::Item { def, args } if self.cx.track_caller(def) => {
                 Key::new(crate::inst::kind::TRACK, def, args)
             }
+            Instance::Item { def, args } if self.cx.fast_arg_mask(def) != 0 => {
+                Key::new(crate::inst::kind::ABI_SHIM, def, args)
+            }
             Instance::Item { def, args } => Key::item(def, args),
             other => return Err(format!("{path}::fmt for {}: {other:?}", self.cx.show(t))),
         };

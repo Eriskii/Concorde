@@ -10,7 +10,7 @@
 //! of a field or of an element have type `TY_PTR` (`Fx::step_ty`), `wrapping_add` and other arithmetic has `TY_I64`.
 
 use concorde_codegen::ir::Slot;
-use concorde_codegen::opcodes::{TY_I64, TY_PTR};
+use concorde_codegen::opcodes::{OP_PARAM, TY_I64, TY_PTR};
 use concorde_layout::abi::Scalar;
 use concorde_layout::data::BackendRepr;
 
@@ -33,6 +33,24 @@ fn nonzero_words(tl: &TL) -> [bool; 2] {
         BackendRepr::ScalarPair { a, b, b_offset } => [nonzero(a), b_offset == 8 && nonzero(b)],
         _ => [false; 2],
     }
+}
+
+/// Whether word 0 of `tl` is guaranteed non-zero (e.g. thin/fat `&T`, `&mut T`, `Box<T>`, `NonNull<T>`).
+#[inline]
+pub(crate) fn word0_nonzero(tl: &TL) -> bool {
+    nonzero_words(tl)[0]
+}
+
+/// Whether every value of `tl` is a 1-byte initialized scalar in `{0, 1}` (e.g. `bool`, `Option<()>`, `Result<(), ()>`,
+/// `ControlFlow<(), ()>`, `Mutability`, `Safety`, `#[repr(transparent)] struct Flag(bool)`), allowing `FN_HINT_RET_BOOL`.
+#[inline]
+pub(crate) fn is_bool01_scalar(tl: &TL) -> bool {
+    tl.size == 1
+        && matches!(
+            tl.l.backend_repr,
+            BackendRepr::Scalar(Scalar::Initialized { value, valid_range: r })
+                if value.size() == 1 && r.start == 0 && r.end == 1
+        )
 }
 
 impl Fx<'_, '_, '_> {
@@ -90,5 +108,68 @@ impl Fx<'_, '_, '_> {
         if self.nonnull {
             self.b.m.mark_nonnull(from, d);
         }
+    }
+
+    /// Records Rust pointer-parameter `noalias` / `readonly` and sparse per-field `word_freeze` bitmasks on
+    /// `ModuleBuf` for the `OP_PARAM` receiving pointer slot `d` (ops from `from` on) under `-O1+`.
+    pub fn note_param_alias(&mut self, from: usize, d: Slot, noalias: bool, readonly: bool, word_freeze: u64) {
+        if !self.nonnull || (!noalias && !readonly && word_freeze == 0) {
+            return;
+        }
+        let end = self.b.m.n_ops;
+        let gpr = self.b.m.ops()[from..end]
+            .iter()
+            .find(|op| op.d == d && op.code == OP_PARAM && matches!(op.ty, TY_PTR | TY_I64))
+            .map(|op| (op.flags & 7) as u32);
+        if let Some(r) = gpr {
+            let fid = self.b.id.0;
+            if noalias || readonly {
+                let bit = 1u16 << r;
+                self.b.m.set_param_attrs(fid, if noalias { bit } else { 0 }, if readonly { bit } else { 0 });
+            }
+            if word_freeze != 0 && !readonly {
+                self.b.m.add_param_word_freeze(fid, r as u8, word_freeze);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_bool01_scalar;
+    use crate::ty::TL;
+    use concorde_layout::abi::{Integer, Primitive, Scalar, WrappingRange};
+    use concorde_layout::data::Layout;
+
+    fn tl_of(l: Layout, size: u32) -> TL {
+        TL { ty: 0, l: std::sync::Arc::new(l), size, align: 1, sc: None }
+    }
+
+    #[test]
+    fn is_bool01_scalar_accepts_only_1b_0_to_1_initialized_scalars() {
+        let s01 = Scalar::Initialized {
+            value: Primitive::Int(Integer::I8, false),
+            valid_range: WrappingRange { start: 0, end: 1 },
+        };
+        let s02 = Scalar::Initialized {
+            value: Primitive::Int(Integer::I8, false),
+            valid_range: WrappingRange { start: 0, end: 2 },
+        };
+        let s_u8 = Scalar::Initialized {
+            value: Primitive::Int(Integer::I8, false),
+            valid_range: WrappingRange { start: 0, end: 255 },
+        };
+        let s_union = Scalar::Union { value: Primitive::Int(Integer::I8, false) };
+        let s_i16 = Scalar::Initialized {
+            value: Primitive::Int(Integer::I16, false),
+            valid_range: WrappingRange { start: 0, end: 1 },
+        };
+
+        assert!(is_bool01_scalar(&tl_of(Layout::scalar(s01), 1)));
+        assert!(!is_bool01_scalar(&tl_of(Layout::scalar(s01), 2)));
+        assert!(!is_bool01_scalar(&tl_of(Layout::scalar(s02), 1)));
+        assert!(!is_bool01_scalar(&tl_of(Layout::scalar(s_u8), 1)));
+        assert!(!is_bool01_scalar(&tl_of(Layout::scalar(s_union), 1)));
+        assert!(!is_bool01_scalar(&tl_of(Layout::scalar(s_i16), 2)));
     }
 }

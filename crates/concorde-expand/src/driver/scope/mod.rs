@@ -173,14 +173,25 @@ impl Expander {
 
     /// Looks `name` up among the exported macros of crate `c` and, failing that, of its dependencies.
     fn exported(&self, c: u16, name: u32, depth: u32) -> Option<u32> {
+        let exports_len = self.exports.len();
+        if exports_len == 0 {
+            return None;
+        }
+        let key = (c, name, depth as u8);
+        let shard = shard_hash(c, depth, name);
+        if let Some(hit) = self.resolve_cache.get_exported(shard, exports_len, key) {
+            return hit;
+        }
         let nc = self.crates.len();
-        if nc <= 64 {
-            let mut seen = [0u8; 64];
+        let res = if nc <= 512 {
+            let mut seen = [0u8; 512];
             self.exported_in(c, name, depth, &mut seen[..nc])
         } else {
             let mut seen = vec![0u8; nc];
             self.exported_in(c, name, depth, &mut seen)
-        }
+        };
+        self.resolve_cache.put_exported(shard, exports_len, key, res);
+        res
     }
 
     /// Visits crate `c`'s dependencies with `std` first, returning the first `Some` from `f`.
@@ -356,6 +367,64 @@ impl Expander {
         self.resolve_path_top(at, segs, false, dollar, Some(memo))
     }
 
+    /// Like `resolve_path_with_memo`, allowing leading `::` (`global = true`) for body macro chaining (`calls.rs`).
+    pub(super) fn resolve_path_global_memo(
+        &self,
+        at: u32,
+        segs: &[(u32, u32)],
+        global: bool,
+        dollar: Option<u16>,
+        memo: &mut ResolveCtxMemo<'_>,
+    ) -> Option<u32> {
+        self.resolve_path_top(at, segs, global, dollar, Some(memo))
+    }
+
+    #[inline]
+    fn with_ren<T>(&self, ren: Option<&Renames>, f: impl FnOnce(&Renames) -> T) -> T {
+        match ren {
+            Some(r) => f(r),
+            None => self.with_renames(f),
+        }
+    }
+
+    /// Collapses `inner_block` to `NONE` when no enclosing `E_BLOCK` around `at` has a `use` binding for `sym`
+    /// (or, when `check_globs` is true, any glob `use` or block-scoped `#[macro_use] extern crate`), so blocks with
+    /// unrelated `use` statements share the module's single cache entry.
+    fn effective_block(&self, ren: Option<&Renames>, own: u16, inner_block: u32, sym: u32, check_globs: bool) -> u32 {
+        if inner_block == NONE {
+            return NONE;
+        }
+        self.with_ren(ren, |r| {
+            if check_globs
+                && self
+                    .uses_of(r, own)
+                    .filter_map(|t| t.macro_use_externs.get(&own))
+                    .any(|list| list.iter().any(|e| e.anchor != NONE))
+            {
+                return inner_block;
+            }
+            let a = &self.arena;
+            let mut cur = inner_block;
+            loop {
+                if a.kind(cur as usize) == k::E_BLOCK && r.is_anchor(cur) {
+                    let hit = self.uses_of(r, own).any(|t| {
+                        t.scoped_plain.contains_key(&(own, cur, sym))
+                            || t.scoped_ren.contains_key(&(own, cur, sym))
+                            || (check_globs && t.scoped_globs.contains_key(&(own, cur)))
+                    });
+                    if hit {
+                        return inner_block;
+                    }
+                }
+                let p = a.parent[cur as usize];
+                if p == NONE || a.kind(p as usize) == k::MOD {
+                    return NONE;
+                }
+                cur = p;
+            }
+        })
+    }
+
     fn cached_bare(
         &self,
         at: u32,
@@ -363,8 +432,9 @@ impl Expander {
         tag: u8,
         mut memo: Option<&mut ResolveCtxMemo<'_>>,
         bare_local: bool,
-        compute: impl FnOnce(u16) -> Option<u32>,
+        compute: impl FnOnce(u16, Option<&Renames>) -> Option<u32>,
     ) -> Option<u32> {
+        let ren = memo.as_deref().and_then(|m| m.renames);
         let (epoch, own, mod_node, inner_block) = match memo.as_deref_mut() {
             Some(m) => self.resolve_context_memo(at, m),
             None => self.resolve_context(at),
@@ -372,7 +442,8 @@ impl Expander {
         if bare_local && let Some(m) = self.resolve_bare_local(at, own, name) {
             return Some(m);
         }
-        let key = (own, mod_node, inner_block, name);
+        let eff_blk = self.effective_block(ren, own, inner_block, name, tag == 1);
+        let key = (own, mod_node, eff_blk, name);
         let shard = shard_hash(key.0, key.1, key.3);
         if let Some(m) = memo.as_deref_mut()
             && let Some(hit) = m.get_bare(epoch, tag, key)
@@ -386,7 +457,7 @@ impl Expander {
             }
             return hit;
         }
-        let res = compute(own);
+        let res = compute(own, ren);
         self.resolve_cache.put(shard, epoch, |s| {
             if tag == 1 { s.bare.insert(key, res) } else { s.imported.insert(key, res) };
         });
@@ -408,10 +479,11 @@ impl Expander {
     ) -> Option<u32> {
         let last = segs.last()?.0;
         if segs.len() == 1 && !global {
-            return self.cached_bare(at, last, 1, memo, true, |_| {
-                self.resolve_path_in(at, segs, false, 0, &mut UseSeen::default(), None, true, true)
+            return self.cached_bare(at, last, 1, memo, true, |_, ren| {
+                self.resolve_path_in(at, segs, false, 0, &mut UseSeen::default(), None, true, true, ren)
             });
         }
+        let ren = memo.as_deref().and_then(|m| m.renames);
         let (epoch, own, mod_node, inner_block) = match memo.as_deref_mut() {
             Some(m) => self.resolve_context_memo(at, m),
             None => self.resolve_context(at),
@@ -421,32 +493,35 @@ impl Expander {
         } else {
             None
         };
-        if inner_block != NONE && !global && eff_dollar.is_none() && !self.is_path_kw(segs[0].0) {
-            return self.resolve_path_in(at, segs, global, 0, &mut UseSeen::default(), None, true, false);
-        }
-        let (k_own, k_mod) = if eff_dollar.is_some_and(|c| c != own) { (u16::MAX, NONE) } else { (own, mod_node) };
+        let eff_blk = if global || eff_dollar.is_some() || self.is_path_kw(segs[0].0) {
+            NONE
+        } else {
+            self.effective_block(ren, own, inner_block, segs[0].0, false)
+        };
+        let (k_own, k_mod, k_blk) =
+            if eff_dollar.is_some_and(|c| c != own) { (u16::MAX, NONE, NONE) } else { (own, mod_node, eff_blk) };
         let memo_qual = segs.len() <= 4 && eff_dollar != Some(u16::MAX);
         let d16 = eff_dollar.unwrap_or(u16::MAX);
         if memo_qual
             && let Some(m) = memo.as_deref_mut()
-            && let Some(hit) = m.get_qual(epoch, k_own, k_mod, global, d16, segs)
+            && let Some(hit) = m.get_qual(epoch, k_own, k_mod, k_blk, global, d16, segs)
         {
             return hit;
         }
-        let key = QualKey::new(own, mod_node, global, eff_dollar, segs);
+        let key = QualKey::new(own, mod_node, eff_blk, global, eff_dollar, segs);
         let shard = key.shard();
         if let Some(hit) = self.resolve_cache.get(shard, epoch, |s| s.qual.get(&key).copied()) {
             if memo_qual && let Some(m) = memo {
-                m.put_qual(k_own, k_mod, global, d16, segs, hit);
+                m.put_qual(k_own, k_mod, k_blk, global, d16, segs, hit);
             }
             return hit;
         }
-        let res = self.resolve_path_in(at, segs, global, 0, &mut UseSeen::default(), eff_dollar, true, false);
+        let res = self.resolve_path_in(at, segs, global, 0, &mut UseSeen::default(), eff_dollar, true, false, ren);
         self.resolve_cache.put(shard, epoch, |s| {
             s.qual.insert(key, res);
         });
         if memo_qual && let Some(m) = memo {
-            m.put_qual(k_own, k_mod, global, d16, segs, res);
+            m.put_qual(k_own, k_mod, k_blk, global, d16, segs, res);
         }
         res
     }
@@ -557,8 +632,8 @@ impl Expander {
 
     /// Runs `f` with the visible `use` scope anchors of `at` in priority order: enclosing `E_BLOCK`s containing
     /// `use`s (innermost first), followed by `module_node(at)`.
-    fn with_use_anchors<T>(&self, at: u32, f: impl FnOnce(&Renames, &[u32]) -> T) -> T {
-        self.with_renames(|r| {
+    fn with_use_anchors<T>(&self, at: u32, ren: Option<&Renames>, f: impl FnOnce(&Renames, &[u32]) -> T) -> T {
+        self.with_ren(ren, |r| {
             let a = &self.arena;
             let has_blocks = r.has_anchors();
             let mut anchors: SmallBuf<u32, 8> = SmallBuf::new();
@@ -585,20 +660,21 @@ impl Expander {
 
     /// A bare macro name through visible `use` imports around `at` only (an import shadows prelude builtins).
     pub(crate) fn resolve_imported(&self, at: u32, name: u32) -> Option<u32> {
-        self.cached_bare(at, name, 2, None, false, |own| {
-            self.resolve_local_use(at, own, name, 0, &mut UseSeen::default(), true)
+        self.cached_bare(at, name, 2, None, false, |own, ren| {
+            self.resolve_local_use(at, own, name, 0, &mut UseSeen::default(), true, ren)
         })
     }
 
     pub(super) fn resolve_imported_memo(&self, at: u32, name: u32, memo: &mut ResolveCtxMemo<'_>) -> Option<u32> {
-        self.cached_bare(at, name, 2, Some(memo), false, |own| {
-            self.resolve_local_use(at, own, name, 0, &mut UseSeen::default(), true)
+        self.cached_bare(at, name, 2, Some(memo), false, |own, ren| {
+            self.resolve_local_use(at, own, name, 0, &mut UseSeen::default(), true, ren)
         })
     }
 
     /// Resolves a non-global multi-segment path `first::tail...` through a visible local `use` binding of `first`
     /// (in an enclosing block or `at`'s module) or a local `mod first;` declared in `at`'s module, shadowing any
     /// extern crate with the same name.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_local_prefix(
         &self,
         at: u32,
@@ -607,12 +683,13 @@ impl Expander {
         depth: u32,
         seen: &mut UseSeen,
         dep_fallback: bool,
+        ren: Option<&Renames>,
     ) -> Option<u32> {
         if depth >= 8 {
             return None;
         }
         let first = segs[0].0;
-        let (cands, local_submod): (SmallBuf<u32, 8>, bool) = self.with_use_anchors(at, |r, anchors| {
+        let (cands, local_submod): (SmallBuf<u32, 8>, bool) = self.with_use_anchors(at, ren, |r, anchors| {
             let mut out = SmallBuf::new();
             for &anc in anchors {
                 for map in self.uses_of(r, own).flat_map(|r| [&r.scoped_ren, &r.scoped_plain]) {
@@ -638,7 +715,7 @@ impl Expander {
                 continue;
             }
             path.extend_from_slice(tail);
-            let found = self.resolve_path_in(t, &path, glob, depth + 1, seen, None, dep_fallback, false);
+            let found = self.resolve_path_in(t, &path, glob, depth + 1, seen, None, dep_fallback, false, ren);
             seen.leave();
             if found.is_some() {
                 return found;
@@ -651,7 +728,7 @@ impl Expander {
                 rooted.push((self.arena.payload[mn as usize], 0));
             }
             rooted.extend_from_slice(segs);
-            if let Some(m) = self.resolve_path_in(at, &rooted, false, depth + 1, seen, None, false, false) {
+            if let Some(m) = self.resolve_path_in(at, &rooted, false, depth + 1, seen, None, false, false, ren) {
                 return Some(m);
             }
         }
@@ -660,6 +737,7 @@ impl Expander {
 
     /// Resolves bare `name` through explicit `use` imports visible at `at` (enclosing block innermost-first, else same
     /// module). With `dep_fallback == false`, non-macro imports return `None` instead of leaking dependency macros.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_local_use(
         &self,
         at: u32,
@@ -668,11 +746,12 @@ impl Expander {
         depth: u32,
         seen: &mut UseSeen,
         dep_fallback: bool,
+        ren: Option<&Renames>,
     ) -> Option<u32> {
         if depth >= 8 {
             return None;
         }
-        let cands: SmallBuf<u32, 8> = self.with_use_anchors(at, |r, anchors| {
+        let cands: SmallBuf<u32, 8> = self.with_use_anchors(at, ren, |r, anchors| {
             let mut out = SmallBuf::new();
             for &anc in anchors {
                 for map in self.uses_of(r, own).flat_map(|r| [&r.scoped_ren, &r.scoped_plain]) {
@@ -695,7 +774,7 @@ impl Expander {
             if !seen.enter(t, &[], depth, dep_fallback) {
                 continue;
             }
-            let found = self.resolve_path_in(t, &path, glob, depth + 1, seen, None, dep_fallback, false);
+            let found = self.resolve_path_in(t, &path, glob, depth + 1, seen, None, dep_fallback, false, ren);
             seen.leave();
             if found.is_some() {
                 return found;
@@ -705,11 +784,19 @@ impl Expander {
     }
 
     /// Resolves bare `seg` through glob `use ...::*;` imports visible at `at`, with `dep_fallback = false`.
-    fn resolve_local_glob(&self, at: u32, own: u16, seg: (u32, u32), depth: u32, seen: &mut UseSeen) -> Option<u32> {
+    fn resolve_local_glob(
+        &self,
+        at: u32,
+        own: u16,
+        seg: (u32, u32),
+        depth: u32,
+        seen: &mut UseSeen,
+        ren: Option<&Renames>,
+    ) -> Option<u32> {
         if depth >= 8 {
             return None;
         }
-        let cands: SmallBuf<u32, 8> = self.with_use_anchors(at, |r, anchors| {
+        let cands: SmallBuf<u32, 8> = self.with_use_anchors(at, ren, |r, anchors| {
             let mut out = SmallBuf::new();
             if !self.uses_of(r, own).any(|r| r.globs.contains_key(&own)) {
                 return out;
@@ -725,7 +812,7 @@ impl Expander {
             }
             out
         });
-        self.try_uses(cands.iter().copied(), &[], Some(seg), true, depth, seen, false)
+        self.try_uses(cands.iter().copied(), &[], Some(seg), true, depth, seen, false, ren)
     }
 
     /// Resolves bare `seg` through `#[macro_use] extern crate <dep>;` declarations visible at `at` (reverse
@@ -737,12 +824,13 @@ impl Expander {
         seg: (u32, u32),
         depth: u32,
         seen: &mut UseSeen,
+        ren: Option<&Renames>,
     ) -> Option<u32> {
         if depth >= 8 {
             return None;
         }
         let last = seg.0;
-        let targets: SmallBuf<u32, 4> = self.with_renames(|r| {
+        let targets: SmallBuf<u32, 4> = self.with_ren(ren, |r| {
             let mut out = SmallBuf::new();
             let lists = self.uses_of(r, own).filter_map(|r| r.macro_use_externs.get(&own));
             let lists: SmallBuf<&[_], 2> = lists.map(Vec::as_slice).collect();
@@ -771,7 +859,7 @@ impl Expander {
             {
                 return Some(m);
             }
-            let explicit: SmallBuf<u32, 8> = self.with_renames(|r| {
+            let explicit: SmallBuf<u32, 8> = self.with_ren(ren, |r| {
                 let mut out = SmallBuf::new();
                 let lists = self.uses_of(r, dep).flat_map(|r| [r.map.get(&(dep, last)), r.plain.get(&(dep, last))]);
                 for list in lists.flatten() {
@@ -783,10 +871,10 @@ impl Expander {
                 }
                 out
             });
-            if let Some(m) = self.try_uses(explicit.iter().copied(), &[], None, false, depth, seen, false) {
+            if let Some(m) = self.try_uses(explicit.iter().copied(), &[], None, false, depth, seen, false, ren) {
                 return Some(m);
             }
-            let root_globs: SmallBuf<u32, 8> = self.with_renames(|r| {
+            let root_globs: SmallBuf<u32, 8> = self.with_ren(ren, |r| {
                 let mut out = SmallBuf::new();
                 for gs in self.uses_of(r, dep).filter_map(|r| r.globs_by_mod.get(&(dep, NONE))) {
                     for &t in gs {
@@ -797,7 +885,7 @@ impl Expander {
                 }
                 out
             });
-            if let Some(m) = self.try_uses(root_globs.iter().copied(), &[], Some(seg), false, depth, seen, false) {
+            if let Some(m) = self.try_uses(root_globs.iter().copied(), &[], Some(seg), false, depth, seen, false, ren) {
                 return Some(m);
             }
         }
@@ -814,6 +902,7 @@ impl Expander {
         depth: u32,
         seen: &mut UseSeen,
         dep_fallback: bool,
+        ren: Option<&Renames>,
     ) -> Option<u32> {
         for t in nodes {
             let (mut path, glob) = self.use_path(t);
@@ -827,7 +916,7 @@ impl Expander {
             if let Some(last) = extra_last {
                 path.push(last);
             }
-            let found = self.resolve_path_in(t, &path, glob, depth + 1, seen, None, dep_fallback, false);
+            let found = self.resolve_path_in(t, &path, glob, depth + 1, seen, None, dep_fallback, false, ren);
             seen.leave();
             if found.is_some() {
                 return found;
@@ -892,6 +981,7 @@ impl Expander {
         dollar: Option<u16>,
         dep_fallback: bool,
         skip_bare_local: bool,
+        ren: Option<&Renames>,
     ) -> Option<u32> {
         let last = segs.last()?.0;
         let bare = segs.len() == 1 && !global;
@@ -907,17 +997,17 @@ impl Expander {
                 return Some(m);
             }
             // 2. Explicit `use` imports visible at `at` shadow `#[macro_export]` preludes and dependencies.
-            if let Some(m) = self.resolve_local_use(at, own, last, depth, seen, false) {
+            if let Some(m) = self.resolve_local_use(at, own, last, depth, seen, false, ren) {
                 return Some(m);
             }
             // 3. When multiple macros share `last`, visible glob imports shadow transitive `exported` guesses.
             if self.by_name.get(&last).is_some_and(|v| v.len() > 1)
-                && let Some(m) = self.resolve_local_glob(at, own, segs[0], depth, seen)
+                && let Some(m) = self.resolve_local_glob(at, own, segs[0], depth, seen, ren)
             {
                 return Some(m);
             }
             // 3.5. `#[macro_use] extern crate dep;` shadows implicit `std`/`core` prelude macros.
-            if let Some(m) = self.resolve_macro_use_extern(at, own, segs[0], depth, seen) {
+            if let Some(m) = self.resolve_macro_use_extern(at, own, segs[0], depth, seen, ren) {
                 return Some(m);
             }
             // 4. Exported macros of this crate and its dependencies, else any local definition in this crate.
@@ -934,14 +1024,14 @@ impl Expander {
                 && segs.len() >= 2
                 && segs[0].0 != DOLLAR_CRATE
                 && !self.is_path_kw(segs[0].0)
-                && let Some(m) = self.resolve_local_prefix(at, own, segs, depth, seen, dep_fallback)
+                && let Some(m) = self.resolve_local_prefix(at, own, segs, depth, seen, dep_fallback, ren)
             {
                 return Some(m);
             }
             // Compute `rc` and `path_mod_segs` once and share them across `resolve_direct` and the re-export search.
-            rc = if segs.len() > 1 { self.path_crate_in(at, segs, dollar, 0) } else { None };
-            let rc_direct = if segs.len() > 1 { rc } else { self.path_crate_in(at, segs, dollar, 0) };
-            path_mod_segs = self.path_mod_segs(at, own, segs, rc);
+            rc = if segs.len() > 1 { self.path_crate_in(at, segs, dollar, 0, ren) } else { None };
+            let rc_direct = if segs.len() > 1 { rc } else { self.path_crate_in(at, segs, dollar, 0, ren) };
+            path_mod_segs = self.path_mod_segs(at, own, segs, rc, ren);
             for &(s, _) in &*path_mod_segs {
                 path_mods_buf.push(s);
             }
@@ -958,7 +1048,7 @@ impl Expander {
         let trail_mod = path_mods.last().copied().unwrap_or(NONE);
         let at_mod = self.module_node(at);
         let cross_crate = rc.is_some_and(|c| c != own);
-        let (mut explicit_match, mut explicit_other) = self.with_renames(|r| {
+        let (mut explicit_match, mut explicit_other) = self.with_ren(ren, |r| {
             let (mut em, mut eo) = (Vec::new(), Vec::new());
             let key = (target_crate, last);
             for (is_rename, list) in
@@ -991,18 +1081,18 @@ impl Expander {
         fn ids(v: &[(u32, usize, u8)]) -> impl Iterator<Item = u32> + '_ {
             v.iter().map(|&(t, _, _)| t)
         }
-        if let Some(m) = self.try_uses(ids(&explicit_match), &[], None, false, depth, seen, dep_fallback) {
+        if let Some(m) = self.try_uses(ids(&explicit_match), &[], None, false, depth, seen, dep_fallback, ren) {
             return Some(m);
         }
         if !has_mods
-            && let Some(m) = self.try_uses(ids(&explicit_other), &[], None, false, depth, seen, dep_fallback)
+            && let Some(m) = self.try_uses(ids(&explicit_other), &[], None, false, depth, seen, dep_fallback, ren)
         {
             return Some(m);
         }
         // Glob imports (`use proc_macro::*;` or module-qualified `pub use dep::*;`), filtered under the read lock.
         if bare || segs.len() >= 2 {
             let last_seg = *segs.last()?;
-            let matched_globs = self.with_renames(|r| {
+            let matched_globs = self.with_ren(ren, |r| {
                 let in_mod = (target_crate, trail_mod);
                 let gs = self.uses_of(r, target_crate).filter_map(|r| {
                     if bare { r.globs.get(&target_crate) } else { r.globs_by_mod.get(&in_mod) }
@@ -1013,7 +1103,9 @@ impl Expander {
                 }
                 self.rank_use_slices(&gs, path_mods, true, bare, dep_fallback, cross_crate, at_mod)
             });
-            if let Some(m) = self.try_uses(ids(&matched_globs), &[], Some(last_seg), false, depth, seen, dep_fallback) {
+            if let Some(m) =
+                self.try_uses(ids(&matched_globs), &[], Some(last_seg), false, depth, seen, dep_fallback, ren)
+            {
                 return Some(m);
             }
         }
@@ -1025,7 +1117,7 @@ impl Expander {
             for idx in (0..mod_segs.len()).rev() {
                 let seg = mod_segs[idx].0;
                 let prefix_mods = &path_mods[..idx];
-                let cands = self.with_renames(|r| {
+                let cands = self.with_ren(ren, |r| {
                     let key = (target_crate, seg);
                     let lists = self.uses_of(r, target_crate).flat_map(|r| [r.map.get(&key), r.plain.get(&key)]);
                     let lists: SmallBuf<&[u32], 4> = lists.flatten().map(Vec::as_slice).collect();
@@ -1036,14 +1128,22 @@ impl Expander {
                     }
                 });
                 if !cands.is_empty()
-                    && let Some(m) =
-                        self.try_uses(ids(&cands), &mod_segs[idx + 1..], Some(last_seg), true, depth, seen, dep_fallback)
+                    && let Some(m) = self.try_uses(
+                        ids(&cands),
+                        &mod_segs[idx + 1..],
+                        Some(last_seg),
+                        true,
+                        depth,
+                        seen,
+                        dep_fallback,
+                        ren,
+                    )
                 {
                     return Some(m);
                 }
                 let parent_mod = if idx == 0 { NONE } else { path_mods[idx - 1] };
                 // A declared `mod <seg>` in `parent_mod` shadows any glob import of the same module name.
-                let glob_cands = self.with_renames(|r| {
+                let glob_cands = self.with_ren(ren, |r| {
                     let tables = || self.uses_of(r, target_crate);
                     if tables().any(|r| r.submods.contains(&(target_crate, parent_mod, seg))) {
                         return Vec::new();
@@ -1056,8 +1156,16 @@ impl Expander {
                     self.rank_use_slices(&gs, prefix_mods, false, bare, dep_fallback, cross_crate, at_mod)
                 });
                 if !glob_cands.is_empty()
-                    && let Some(m) =
-                        self.try_uses(ids(&glob_cands), &mod_segs[idx..], Some(last_seg), true, depth, seen, dep_fallback)
+                    && let Some(m) = self.try_uses(
+                        ids(&glob_cands),
+                        &mod_segs[idx..],
+                        Some(last_seg),
+                        true,
+                        depth,
+                        seen,
+                        dep_fallback,
+                        ren,
+                    )
                 {
                     return Some(m);
                 }
@@ -1065,7 +1173,7 @@ impl Expander {
         }
         if has_mods
             && dep_fallback
-            && let Some(m) = self.try_uses(ids(&explicit_other), &[], None, false, depth, seen, dep_fallback)
+            && let Some(m) = self.try_uses(ids(&explicit_other), &[], None, false, depth, seen, dep_fallback, ren)
         {
             return Some(m);
         }
@@ -1104,7 +1212,14 @@ impl Expander {
     /// Module segments `(sym, tok)` of `segs[..segs.len() - 1]` inside the target crate `rc` (resolving leading
     /// `self` / `super` against `at`'s enclosing modules, and stripping a leading crate name, `extern crate` alias,
     /// `$crate`, or `crate`).
-    fn path_mod_segs(&self, at: u32, own: u16, segs: &[(u32, u32)], rc: Option<u16>) -> SmallBuf<(u32, u32), 8> {
+    fn path_mod_segs(
+        &self,
+        at: u32,
+        own: u16,
+        segs: &[(u32, u32)],
+        rc: Option<u16>,
+        ren: Option<&Renames>,
+    ) -> SmallBuf<(u32, u32), 8> {
         let mut out = SmallBuf::new();
         let prefix = &segs[..segs.len().saturating_sub(1)];
         if let Some(&(first, _)) = prefix.first()
@@ -1132,7 +1247,7 @@ impl Expander {
             let bytes = self.syms.text(&self.src, first);
             bytes == self.crates[c as usize].name.as_bytes()
                 || self.crates[own as usize].deps.iter().any(|(n, d)| *d == c && n.as_bytes() == bytes)
-                || self.with_renames(|r| self.uses_of(r, own).any(|r| r.externs.contains_key(&(own, first))))
+                || self.with_ren(ren, |r| self.uses_of(r, own).any(|r| r.externs.contains_key(&(own, first))))
         });
         for &(s, tok) in &prefix[usize::from(skip_first)..] {
             if s != DOLLAR_CRATE && !self.is_path_kw(s) {
@@ -1196,7 +1311,14 @@ impl Expander {
 
     /// The crate a path of several segments starts in: `$crate`'s (by hygiene), this crate for `crate`/`self`/`super`,
     /// a dependency or loaded crate of that name, an `extern crate` alias, or a module imported from another crate.
-    fn path_crate_in(&self, at: u32, segs: &[(u32, u32)], dollar: Option<u16>, depth: u32) -> Option<u16> {
+    fn path_crate_in(
+        &self,
+        at: u32,
+        segs: &[(u32, u32)],
+        dollar: Option<u16>,
+        depth: u32,
+        ren: Option<&Renames>,
+    ) -> Option<u16> {
         let first = segs.first()?.0;
         if first == DOLLAR_CRATE {
             return dollar.or_else(|| self.dollar_crate_of(segs[0].1));
@@ -1206,7 +1328,7 @@ impl Expander {
             Some(own)
         } else {
             self.dep_crate_by_sym(own, first).or_else(|| {
-                self.with_renames(|r| self.uses_of(r, own).find_map(|r| r.externs.get(&(own, first)).copied()))
+                self.with_ren(ren, |r| self.uses_of(r, own).find_map(|r| r.externs.get(&(own, first)).copied()))
                     .and_then(|a| self.dep_crate_by_sym(own, a))
             })
         };
@@ -1214,7 +1336,7 @@ impl Expander {
             return direct;
         }
         let module = self.module_node(at);
-        let (same_cands, outer_cands): (SmallBuf<u32, 4>, SmallBuf<u32, 4>) = self.with_renames(|r| {
+        let (same_cands, outer_cands): (SmallBuf<u32, 4>, SmallBuf<u32, 4>) = self.with_ren(ren, |r| {
             let (mut same, mut outer) = (SmallBuf::new(), SmallBuf::new());
             let lists = self.uses_of(r, own).flat_map(|r| [r.map.get(&(own, first)), r.plain.get(&(own, first))]);
             for list in lists.flatten() {
@@ -1235,7 +1357,7 @@ impl Expander {
                 if path.is_empty() || (path.len() == 1 && path[0].0 == first) {
                     continue;
                 }
-                if let Some(c) = self.path_crate_in(t, &path, None, depth + 1).filter(|&c| c != own) {
+                if let Some(c) = self.path_crate_in(t, &path, None, depth + 1, ren).filter(|&c| c != own) {
                     return Some(c);
                 }
             }

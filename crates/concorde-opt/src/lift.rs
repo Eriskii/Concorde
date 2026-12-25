@@ -5,7 +5,7 @@
 //! `OP_PARAMADDR`, huge `>= 16 MiB` frames, or non-Darwin TLS variants) so `concorde-codegen` falls back seamlessly
 //! to stencil emission for those functions.
 
-use concorde_codegen::ir::{FN_HINT_SRET, LPAD_CATCH, ModuleBuf, Op};
+use concorde_codegen::ir::{FN_HINT_RET_BOOL, FN_HINT_SRET, LPAD_CATCH, ModuleBuf, Op};
 use concorde_codegen::opcodes::*;
 use concorde_cpu::{FxMap, FxSet};
 
@@ -35,6 +35,14 @@ pub struct LiftView<'a> {
     pub func_frame_objs: &'a [(u32, u32, u32)],
     /// Per `func_id`: true iff EVERY ICF alias mapped to `func_id` carries `FN_HINT_SRET` (100% ICF-safe NRVO!).
     pub sret_safe: Vec<bool>,
+    /// Per `func_id`: true iff EVERY ICF alias mapped to `func_id` carries `FN_HINT_RET_BOOL` (0 or 1 in `Gpr(0)`!).
+    pub ret_bool_safe: Vec<bool>,
+    /// Per `func_id`: ICF-safe `&=` intersection of `ModuleBuf::param_noalias` bitmasks across all aliases sharing `func_id`.
+    pub param_noalias: Vec<u16>,
+    /// Per `func_id`: ICF-safe `&=` intersection of `ModuleBuf::param_readonly` bitmasks across all aliases sharing `func_id`.
+    pub param_readonly: Vec<u16>,
+    /// Sparse ICF-safe `&=` intersection of `ModuleBuf::param_word_freeze` `(canon_fid, gpr_r) -> u64` word mask.
+    pub param_word_freeze: FxMap<(u32, u8), u64>,
 }
 
 impl<'a> LiftView<'a> {
@@ -117,12 +125,30 @@ impl<'a> LiftView<'a> {
         }
 
         // Map every ICF-folded alias `fid` sharing `st` to its canonical lifted `FuncId`, and compute ICF-safe
-        // `sret_safe[canon]`: true ONLY when every real function sharing `canon`'s `OP_PROLOGUE` carries `FN_HINT_SRET`.
+        // `sret_safe[canon]` + `ret_bool_safe[canon]` + `param_noalias[canon]` + `param_readonly[canon]` +
+        // `param_word_freeze[(canon, r)]` via exact `&=` intersection across every real function sharing `canon`.
         let mut canon_of: Vec<u32> = (0..m.n_funcs as u32).collect();
         let mut sret_safe = vec![false; m.n_funcs];
+        let mut ret_bool_safe = vec![false; m.n_funcs];
+        let mut param_noalias = vec![0u16; m.n_funcs];
+        let mut param_readonly = vec![0u16; m.n_funcs];
         for &(_, fid) in &unique_starts {
-            if (m.fn_hints.get(fid as usize).copied().unwrap_or(0) & FN_HINT_SRET) != 0 {
-                sret_safe[fid as usize] = true;
+            let fi = fid as usize;
+            let hint = m.fn_hints.get(fi).copied().unwrap_or(0);
+            if (hint & FN_HINT_SRET) != 0 {
+                sret_safe[fi] = true;
+            }
+            if (hint & FN_HINT_RET_BOOL) != 0 {
+                ret_bool_safe[fi] = true;
+            }
+            param_noalias[fi] = m.param_noalias_mask(fid);
+            param_readonly[fi] = m.param_readonly_mask(fid);
+        }
+        let mut raw_wf: FxMap<(u32, u8), u64> = FxMap::default();
+        let mut wf_regs_of_canon: FxMap<u32, u8> = FxMap::default();
+        for &(fid, reg, mask) in &m.param_word_freeze {
+            if mask != 0 && reg < 8 {
+                raw_wf.entry((fid, reg)).and_modify(|v| *v |= mask).or_insert(mask);
             }
         }
         for (fid, &st) in func_first_op.iter().enumerate() {
@@ -131,10 +157,58 @@ impl<'a> LiftView<'a> {
             {
                 let canon = unique_starts[pos].1;
                 canon_of[fid] = canon;
-                if (m.fn_hints.get(fid).copied().unwrap_or(0) & FN_HINT_SRET) == 0 {
-                    sret_safe[canon as usize] = false;
+                let ci = canon as usize;
+                let hint = m.fn_hints.get(fid).copied().unwrap_or(0);
+                if (hint & FN_HINT_SRET) == 0 {
+                    sret_safe[ci] = false;
+                }
+                if (hint & FN_HINT_RET_BOOL) == 0 {
+                    ret_bool_safe[ci] = false;
+                }
+                param_noalias[ci] &= m.param_noalias_mask(fid as u32);
+                param_readonly[ci] &= m.param_readonly_mask(fid as u32);
+            }
+        }
+        let mut param_word_freeze: FxMap<(u32, u8), u64> = FxMap::default();
+        if !raw_wf.is_empty() {
+            for &(fid, reg) in raw_wf.keys() {
+                if let Some(&canon) = canon_of.get(fid as usize) {
+                    *wf_regs_of_canon.entry(canon).or_insert(0) |= 1u8 << reg;
                 }
             }
+            let eff_wf = |fid: u32, r: u8| -> u64 {
+                if (m.param_readonly_mask(fid) & (1u16 << r)) != 0 {
+                    u64::MAX
+                } else {
+                    raw_wf.get(&(fid, r)).copied().unwrap_or(0)
+                }
+            };
+            for (&canon, &rmask) in &wf_regs_of_canon {
+                let ro_c = param_readonly[canon as usize];
+                for r in 0..8u8 {
+                    if (rmask & (1u8 << r)) != 0 && (ro_c & (1u16 << r)) == 0 {
+                        let m0 = eff_wf(canon, r);
+                        if m0 != 0 {
+                            param_word_freeze.insert((canon, r), m0);
+                        }
+                    }
+                }
+            }
+            for (fid, &st) in func_first_op.iter().enumerate() {
+                if is_real_fn(fid, st) {
+                    let canon = canon_of[fid];
+                    if let Some(&rmask) = wf_regs_of_canon.get(&canon) {
+                        for r in 0..8u8 {
+                            if (rmask & (1u8 << r)) != 0
+                                && let Some(cur) = param_word_freeze.get_mut(&(canon, r))
+                            {
+                                *cur &= eff_wf(fid as u32, r);
+                            }
+                        }
+                    }
+                }
+            }
+            param_word_freeze.retain(|_, v| *v != 0);
         }
 
         let mut exported = FxSet::default();
@@ -165,6 +239,10 @@ impl<'a> LiftView<'a> {
             frame_objs: &m.frame_objs,
             func_frame_objs: &m.func_frame_objs,
             sret_safe,
+            ret_bool_safe,
+            param_noalias,
+            param_readonly,
+            param_word_freeze,
         }
     }
 }
@@ -862,6 +940,8 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
     let mut f = SsaFn::new(func_id, name);
     f.is_exported = v.exported.contains(&func_id);
     f.has_sret = v.sret_safe.get(fi).copied().unwrap_or(false);
+    let na_mask = v.param_noalias.get(fi).copied().unwrap_or(0);
+    let ro_mask = v.param_readonly.get(fi).copied().unwrap_or(0);
 
     // Exact per-object frame partitioning: when `concorde-lower` recorded per-local `(off, size)` boundaries
     // for this function and no frame compaction moved offsets, isolate ONLY the individual objects targeted by
@@ -1665,17 +1745,47 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                         f.blocks[cur_bb].insts.push(Inst::Param { dst: v1, ty: Ty::I64, reg: r1 });
                         f.params.push((r0, Ty::I64, v0));
                         f.params.push((r1, Ty::I64, v1));
+                        if (sub as u32) < 16 {
+                            if (na_mask & (1u16 << sub)) != 0 {
+                                f.param_noalias.insert(v0);
+                            }
+                            if (ro_mask & (1u16 << sub)) != 0 {
+                                f.param_readonly.insert(v0);
+                            } else if let Some(&wf) = v.param_word_freeze.get(&(func_id, sub)) {
+                                f.param_word_freeze.push((v0, wf));
+                            }
+                        }
+                        if ((sub + 1) as u32) < 16 {
+                            if (na_mask & (1u16 << (sub + 1))) != 0 {
+                                f.param_noalias.insert(v1);
+                            }
+                            if (ro_mask & (1u16 << (sub + 1))) != 0 {
+                                f.param_readonly.insert(v1);
+                            } else if let Some(&wf) = v.param_word_freeze.get(&(func_id, sub + 1)) {
+                                f.param_word_freeze.push((v1, wf));
+                            }
+                        }
                         emit_slot_store(&mut f, cur_bb, op.d, Ty::I64, v0)?;
                         emit_slot_store(&mut f, cur_bb, op.d + 8, Ty::I64, v1)?;
                     } else {
-                        let v = f.new_val(ty);
+                        let pv = f.new_val(ty);
                         let reg = AbiReg::Gpr(sub);
-                        f.blocks[cur_bb].insts.push(Inst::Param { dst: v, ty, reg });
-                        f.params.push((reg, ty, v));
+                        f.blocks[cur_bb].insts.push(Inst::Param { dst: pv, ty, reg });
+                        f.params.push((reg, ty, pv));
                         if op.flags & FLAG_NONNULL != 0 {
-                            f.nonnull.insert(v);
+                            f.nonnull.insert(pv);
                         }
-                        emit_slot_store(&mut f, cur_bb, op.d, ty, v)?;
+                        if (sub as u32) < 16 && matches!(ty, Ty::Ptr | Ty::I64) {
+                            if (na_mask & (1u16 << sub)) != 0 || (f.has_sret && sub == 0 && ty == Ty::Ptr) {
+                                f.param_noalias.insert(pv);
+                            }
+                            if (ro_mask & (1u16 << sub)) != 0 {
+                                f.param_readonly.insert(pv);
+                            } else if let Some(&wf) = v.param_word_freeze.get(&(func_id, sub)) {
+                                f.param_word_freeze.push((pv, wf));
+                            }
+                        }
+                        emit_slot_store(&mut f, cur_bb, op.d, ty, pv)?;
                     }
                 }
                 OP_PARAMF => {
@@ -1788,12 +1898,19 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                                 ret_stores.push((rop.d, Ty::I64, v0));
                                 ret_stores.push((rop.d + 8, Ty::I64, v1));
                             } else {
-                                let v = f.new_val(rty);
-                                rets.push((AbiReg::Gpr(rsub), rty, v));
+                                let rv = f.new_val(rty);
+                                rets.push((AbiReg::Gpr(rsub), rty, rv));
                                 if rop.flags & FLAG_NONNULL != 0 {
-                                    f.nonnull.insert(v);
+                                    f.nonnull.insert(rv);
                                 }
-                                ret_stores.push((rop.d, rty, v));
+                                if rsub == 0
+                                    && matches!(rty, Ty::I8 | Ty::I32 | Ty::I64)
+                                    && let CallTarget::Direct(cid) = target
+                                    && v.ret_bool_safe.get(cid as usize).copied().unwrap_or(false)
+                                {
+                                    f.ret_bool_vals.insert(rv);
+                                }
+                                ret_stores.push((rop.d, rty, rv));
                             }
                         } else {
                             let v = f.new_val(rty);
@@ -2938,5 +3055,115 @@ mod tests {
             let got = jit.call_i64(sym_hash("_w93_simd64"), ctrl as i64, 0x42).unwrap() as u64;
             assert_eq!(got, !want_eq, "OP_SIMD64 live NEON execution mismatch!");
         }
+    }
+
+    #[test]
+    fn wave98_icf_alias_intersects_param_noalias_and_param_readonly() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 4, blocks: 16 }).unwrap();
+        let f_canon = m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m, f_canon, 0);
+            let p0 = b.slot(TY_PTR);
+            let p1 = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, p0, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, p1, 0, 0);
+            b.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            b.finish();
+        }
+        let f_alias = m.declare_func();
+        m.func_first_op.as_mut_slice()[f_alias.0 as usize] =
+            m.func_first_op.as_slice()[f_canon.0 as usize];
+        let f_clean = m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m, f_clean, 0);
+            let p0 = b.slot(TY_PTR);
+            let p1 = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, p0, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, p1, 0, 0);
+            b.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            b.finish();
+        }
+        // `f_canon`: both p0 & p1 noalias, p0 readonly.
+        // `f_alias`: only p0 noalias, neither readonly (e.g. `&Cell<T>`).
+        // ICF intersection MUST yield `noalias = {p0}`, `readonly = {}` on `f_canon`!
+        m.set_param_attrs(f_canon.0, 0b11, 0b01);
+        m.set_param_attrs(f_alias.0, 0b01, 0b00);
+        m.set_param_attrs(f_clean.0, 0b11, 0b01);
+        m.names = vec!["_w98_canon".into(), "_w98_alias".into(), "_w98_clean".into()];
+
+        let view = LiftView::from_module(&m);
+        let ssa_aliased = lift_fn_from_view(&view, f_canon.0).expect("lift aliased");
+        let ssa_clean = lift_fn_from_view(&view, f_clean.0).expect("lift clean");
+
+        let a_p0 = ssa_aliased.params[0].2;
+        let a_p1 = ssa_aliased.params[1].2;
+        assert!(ssa_aliased.param_noalias.contains(a_p0), "shared noalias bit must survive ICF intersection");
+        assert!(!ssa_aliased.param_noalias.contains(a_p1), "non-shared noalias bit must be cleared on ICF alias");
+        assert!(!ssa_aliased.param_readonly.contains(a_p0), "non-shared readonly bit must be cleared on ICF alias");
+
+        let c_p0 = ssa_clean.params[0].2;
+        let c_p1 = ssa_clean.params[1].2;
+        assert!(ssa_clean.param_noalias.contains(c_p0) && ssa_clean.param_noalias.contains(c_p1));
+        assert!(ssa_clean.param_readonly.contains(c_p0) && !ssa_clean.param_readonly.contains(c_p1));
+    }
+
+    #[test]
+    fn wave99_icf_intersects_param_word_freeze_and_ret_bool() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 5, blocks: 16 }).unwrap();
+        // `f_canon` (whole-struct Freeze on p0, FN_HINT_RET_BOOL) aliased with `f_alias`
+        // (partial word_freeze `0b101` on p0, NOT FN_HINT_RET_BOOL).
+        let f_canon = m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m, f_canon, 0);
+            let p0 = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, p0, 0, 0);
+            b.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            b.finish();
+        }
+        let f_alias = m.declare_func();
+        m.func_first_op.as_mut_slice()[f_alias.0 as usize] =
+            m.func_first_op.as_slice()[f_canon.0 as usize];
+        let f_bool = m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m, f_bool, 0);
+            let r = b.slot(TY_I8);
+            b.op(OP_CONST, TY_I8, 0, r, 1, 0);
+            b.op(OP_RET, TY_I8, 1, 0, r, 0);
+            b.finish();
+        }
+        let f_caller = m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m, f_caller, 0);
+            let p0 = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, p0, 0, 0);
+            b.op(OP_CALL, TY_I8, 0, 0, f_bool.0, 0);
+            let rv = b.slot(TY_I8);
+            b.op(OP_RETVAL, TY_I8, 0, rv, 0, 0);
+            b.op(OP_RET, TY_I8, 1, 0, rv, 0);
+            b.finish();
+        }
+        m.set_param_attrs(f_canon.0, 0b01, 0b01);
+        m.add_param_word_freeze(f_alias.0, 0, 0b101);
+        m.set_fn_hint(f_canon.0, FN_HINT_RET_BOOL);
+        m.set_fn_hint(f_bool.0, FN_HINT_RET_BOOL);
+        m.add_param_word_freeze(f_caller.0, 0, 0b1101);
+        m.names = vec!["_w99_canon".into(), "_w99_alias".into(), "_w99_bool".into(), "_w99_caller".into()];
+
+        let view = LiftView::from_module(&m);
+        assert!(!view.ret_bool_safe[f_canon.0 as usize], "ICF alias without FN_HINT_RET_BOOL must clear ret_bool_safe");
+        assert!(view.ret_bool_safe[f_bool.0 as usize], "unaliased FN_HINT_RET_BOOL must keep ret_bool_safe");
+
+        let ssa_aliased = lift_fn_from_view(&view, f_canon.0).expect("lift aliased");
+        let a_p0 = ssa_aliased.params[0].2;
+        assert!(!ssa_aliased.param_readonly.contains(a_p0));
+        assert!(ssa_aliased.is_param_range_readonly(a_p0, 0, 8), "word 0 survives Freeze & 0b101");
+        assert!(!ssa_aliased.is_param_range_readonly(a_p0, 8, 8), "word 1 (RefCell) must NOT be readonly");
+        assert!(ssa_aliased.is_param_range_readonly(a_p0, 16, 8), "word 2 survives Freeze & 0b101");
+        assert!(!ssa_aliased.is_param_range_readonly(a_p0, 6, 4), "straddling word 0..1 must NOT be readonly");
+
+        let ssa_caller = lift_fn_from_view(&view, f_caller.0).expect("lift caller");
+        assert!(!ssa_caller.ret_bool_vals.is_empty(), "direct call to FN_HINT_RET_BOOL callee must populate ret_bool_vals");
     }
 }

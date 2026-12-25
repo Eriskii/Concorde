@@ -130,9 +130,27 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
     let (mut par_parent, mut par_ids) = (NONE, Vec::new());
     let (mut par_base, mut par_seen) = (0u32, 0u32);
     let record_lifetimes = |f: &mut Facts, id: u32, node: u32| {
-        if let Some(gn) = ast_kids(size, node)
-            .find(|&ch| concorde_syntax::ast::kind_of(head[ch as usize]) == concorde_syntax::ast::GENERICS)
-        {
+        // In `concorde-syntax` (`STRUCT`/`ENUM`/`UNION`/`TRAIT`), `GENERICS` immediately follows leading
+        // `ATTR`/`VIS_PATH`/`IMPL_RESTRICT`/`ABI` children: stop on the first body/where/field/variant child instead
+        // of walking every field or variant of non-generic items.
+        let mut gn = NONE;
+        for ch in ast_kids(size, node) {
+            let ck = concorde_syntax::ast::kind_of(head[ch as usize]);
+            if ck == concorde_syntax::ast::GENERICS {
+                gn = ch;
+                break;
+            }
+            if !matches!(
+                ck,
+                concorde_syntax::ast::ATTR
+                    | concorde_syntax::ast::VIS_PATH
+                    | concorde_syntax::ast::IMPL_RESTRICT
+                    | concorde_syntax::ast::ABI
+            ) {
+                break;
+            }
+        }
+        if gn != NONE {
             let n = ast_kids(size, gn)
                 .filter(|&g| concorde_syntax::ast::kind_of(head[g as usize]) == concorde_syntax::ast::LIFETIME_PARAM)
                 .count() as u8;
@@ -311,10 +329,12 @@ pub fn facts(d: &Dump<'_>) -> (Facts, Vec<u32>, Vec<(u32, u32)>) {
 
 type Parsed = concorde_resolve::harness::Parsed;
 
-/// The tokens' source bytes (`Parsed::tok_text` without an allocation or a Metal call per token: the passes below read
-/// every attribute token of every inherent method).
+/// The tokens' columns and source bytes (`Parsed::tok_text` without an allocation or a Metal call per token: the
+/// passes below classify `#`/`!`/`[`/`]`/doc-comments via `kind`/`aux` alone and only slice `src` on matched attrs).
 #[derive(Clone, Copy)]
 struct Toks<'a> {
+    kind: &'a [u8],
+    aux: &'a [u32],
     lo: &'a [u32],
     hi: &'a [u32],
     src: &'a [u8],
@@ -322,18 +342,38 @@ struct Toks<'a> {
 
 impl<'a> Toks<'a> {
     fn new(p: &'a Parsed) -> Toks<'a> {
-        Toks { lo: p.lex.lo.as_slice(), hi: p.lex.hi.as_slice(), src: p.src() }
+        Toks {
+            kind: p.lex.kind.as_slice(),
+            aux: p.lex.aux.as_slice(),
+            lo: p.lex.lo.as_slice(),
+            hi: p.lex.hi.as_slice(),
+            src: p.src(),
+        }
     }
 
     /// The source bytes of token `t`.
+    #[inline]
     fn get(self, t: usize) -> &'a [u8] {
         &self.src[self.lo[t] as usize..self.hi[t] as usize]
     }
-}
 
-/// Whether token text `s` is a comment (doc comments are tokens).
-fn is_comment(s: &[u8]) -> bool {
-    s.starts_with(b"//") || s.starts_with(b"/*")
+    #[inline]
+    fn is_doc(self, t: usize) -> bool {
+        self.kind[t] == concorde_lex::TokenKind::DocComment as u8
+    }
+
+    #[inline]
+    fn is_punct(self, t: usize, ch: u8) -> bool {
+        self.kind[t] == concorde_lex::TokenKind::Punct as u8 && self.aux[t] == ch as u32
+    }
+
+    /// `+1` for `(`/ `[`/ `{`, `-1` for `)`/ `]`/ `}`, `0` otherwise (`TokenKind::OpenParen..=CloseBrace` = `13..=18`).
+    #[inline]
+    fn delim_delta(self, t: usize) -> i32 {
+        const OPEN_PAREN: u8 = concorde_lex::TokenKind::OpenParen as u8;
+        let d = self.kind[t].wrapping_sub(OPEN_PAREN);
+        if d < 6 { 1 - 2 * ((d & 1) as i32) } else { 0 }
+    }
 }
 
 /// The token texts of the attribute group `#[ .. ]` / `#![ .. ]` that starts at token `t` (at `#`; an inner one starts
@@ -341,26 +381,21 @@ fn is_comment(s: &[u8]) -> bool {
 /// tokens.
 fn attr_toks<'a>(p: Toks<'a>, t: usize, end: usize, out: &mut Vec<&'a [u8]>) -> Option<usize> {
     out.clear();
-    if t >= end || p.get(t) != b"#" {
+    if t >= end || !p.is_punct(t, b'#') {
         return None;
     }
     let mut i = t + 1;
-    if i < end && p.get(i) == b"!" {
+    if i < end && p.is_punct(i, b'!') {
         out.push(b"!");
         i += 1;
     }
-    if i >= end || p.get(i) != b"[" {
+    if i >= end || p.kind[i] != concorde_lex::TokenKind::OpenBracket as u8 {
         return None;
     }
     let mut depth = 0i32;
     while i < end && out.len() < 257 {
-        let s = p.get(i);
-        match s {
-            b"[" | b"(" | b"{" => depth += 1,
-            b"]" | b")" | b"}" => depth -= 1,
-            _ => {}
-        }
-        out.push(s);
+        depth += p.delim_delta(i);
+        out.push(p.get(i));
         i += 1;
         if depth == 0 {
             return Some(i);
@@ -381,23 +416,17 @@ fn attr_at(p: Toks<'_>, t: usize, end: usize) -> Option<(Vec<String>, usize)> {
 fn attr_before(p: Toks<'_>, end: usize) -> Option<usize> {
     let (mut j, mut depth, mut open) = (end - 1, 0i32, None);
     for _ in 0..256 {
-        match p.get(j) {
-            b"]" | b")" | b"}" => depth += 1,
-            b"[" | b"(" | b"{" => {
-                depth -= 1;
-                if depth == 0 {
-                    open = Some(j);
-                    break;
-                }
-            }
-            _ => {}
+        depth -= p.delim_delta(j);
+        if depth == 0 {
+            open = Some(j);
+            break;
         }
         if j == 0 {
             break;
         }
         j -= 1;
     }
-    open.filter(|&o| o > 0 && p.get(o - 1) == b"#").map(|o| o - 1)
+    open.filter(|&o| o > 0 && p.is_punct(o - 1, b'#')).map(|o| o - 1)
 }
 
 /// The token texts of the outer attribute groups of the item at `node` (`attr_at`'s), found forward from its first
@@ -411,7 +440,7 @@ pub(super) fn outer_attrs(parsed: &Parsed, node: u32) -> Vec<Vec<String>> {
     let t0 = (parsed.ast.tok_lo.as_slice()[node as usize] as usize).min(n_tok);
     let mut t = t0;
     for _ in 0..32 {
-        if t < n_tok && is_comment(p.get(t)) {
+        if t < n_tok && p.is_doc(t) {
             t += 1;
             continue;
         }
@@ -424,12 +453,11 @@ pub(super) fn outer_attrs(parsed: &Parsed, node: u32) -> Vec<Vec<String>> {
         if end == 0 {
             break;
         }
-        let prev = p.get(end - 1);
-        if is_comment(prev) {
+        if p.is_doc(end - 1) {
             end -= 1;
             continue;
         }
-        if prev != b"]" {
+        if p.kind[end - 1] != concorde_lex::TokenKind::CloseBracket as u8 {
             break;
         }
         let Some(hash) = attr_before(p, end) else { break };
@@ -442,31 +470,40 @@ pub(super) fn outer_attrs(parsed: &Parsed, node: u32) -> Vec<Vec<String>> {
 }
 
 /// Advances past an attribute group `#[ .. ]` / `#![ .. ]` starting at `t`, populating `out` only when it is an
-/// outer `#[unstable(..)]` group. Returns `(next_tok, is_unstable)`.
-fn skip_or_unstable_attr<'a>(p: Toks<'a>, t: usize, end: usize, out: &mut Vec<&'a [u8]>) -> Option<(usize, bool)> {
-    if t >= end || p.get(t) != b"#" {
+/// outer `#[unstable(..)]` group (reads only `kind`/`aux` on non-`unstable` attributes — zero `src` cache misses).
+/// Returns `(next_tok, is_unstable)`.
+fn skip_or_unstable_attr<'a>(
+    p: Toks<'a>,
+    t: usize,
+    end: usize,
+    unstable_sym: Option<u32>,
+    out: &mut Vec<&'a [u8]>,
+) -> Option<(usize, bool)> {
+    if t >= end || !p.is_punct(t, b'#') {
         return None;
     }
     let mut i = t + 1;
     let mut inner = false;
-    if i < end && p.get(i) == b"!" {
+    if i < end && p.is_punct(i, b'!') {
         inner = true;
         i += 1;
     }
-    if i >= end || p.get(i) != b"[" {
+    if i >= end || p.kind[i] != concorde_lex::TokenKind::OpenBracket as u8 {
         return None;
     }
-    if !inner && i + 1 < end && p.get(i + 1) == b"unstable" {
-        return attr_toks(p, t, end, out).map(|next| (next, true));
+    if !inner && i + 1 < end && p.kind[i + 1] == concorde_lex::TokenKind::Ident as u8 {
+        let is_unst = match unstable_sym {
+            Some(sym) => p.aux[i + 1] == sym,
+            None => p.get(i + 1) == b"unstable",
+        };
+        if is_unst {
+            return attr_toks(p, t, end, out).map(|next| (next, true));
+        }
     }
     let mut depth = 0i32;
     let limit = (i + 257 - inner as usize).min(end);
     while i < limit {
-        match p.get(i) {
-            b"[" | b"(" | b"{" => depth += 1,
-            b"]" | b")" | b"}" => depth -= 1,
-            _ => {}
-        }
+        depth += p.delim_delta(i);
         i += 1;
         if depth == 0 {
             return Some((i, false));
@@ -489,47 +526,84 @@ fn unstable_feature(toks: &[&[u8]]) -> Option<String> {
 /// `integer_widen_truncate`, against libm's `HInt::widen`). The inherent methods marked `#[unstable(feature = ..)]`
 /// (read from the tokens around the item: the attribute is inert, so it is not in the arena) and each crate's
 /// `#![feature(..)]` lists (also inside `cfg_attr`), from the tokens at the start of its root file.
-pub fn stability(d: &Dump<'_>) -> Stability {
+/// Takes optional pre-resolved `(rustc_legacy_const_generics, unstable)` symbol ids from `Expander::syms` (O(1) hash
+/// lookup instead of scanning all ~400K symbols).
+pub(super) fn stability_with(
+    d: &Dump<'_>,
+    legacy_opt: Option<Option<u32>>,
+    unstable_opt: Option<Option<u32>>,
+) -> Stability {
     let mut f = Stability::default();
     let parsed = &d.c.parsed;
     let (p, n_tok, tok_lo) = (Toks::new(parsed), parsed.n_tokens(), parsed.ast.tok_lo.as_slice());
     let n_nodes = tok_lo.len();
-    let sym = d.c.sym_bytes_fn();
-    let legacy_sym = (0..d.c.sym_text_count()).find(|&s| *sym(s) == *b"rustc_legacy_const_generics").unwrap_or(NONE);
+    let legacy_sym = match legacy_opt {
+        Some(opt) => opt.unwrap_or(NONE),
+        None => {
+            let sym = d.c.sym_bytes_fn();
+            (0..d.c.sym_text_count()).find(|&s| *sym(s) == *b"rustc_legacy_const_generics").unwrap_or(NONE)
+        }
+    };
+    // `Some(None)` means `ex.syms` is prepared and `"unstable"` does not exist anywhere in the workspace, so zero
+    // `#[unstable(..)]` attributes can exist; `Some(Some(id))` lets `skip_or_unstable_attr` check `aux == id` in O(1).
+    let (has_unstable_sym, unstable_sym) = match unstable_opt {
+        Some(None) => (false, None),
+        Some(Some(id)) => (true, Some(id)),
+        None => (true, None),
+    };
     let (head, size, payload) = (parsed.ast.head.as_slice(), parsed.ast.size.as_slice(), parsed.ast.payload.as_slice());
     let tok_hi = parsed.ast.tok_hi.as_slice();
     let all_defs = d.defs.as_slice();
     // `Facts::unstable` is only queried on trait methods and inherent impl methods (never trait-impl methods).
-    // Indexing inherent impl defs up front skips ~75-80% of `ASSOC_FN` forward/backward token walks across std.
+    // A compact bitset over `all_defs.len()` (~4–6 KiB, L1-resident) skips ~75-80% of `ASSOC_FN` forward/backward
+    // token walks across std without building a ~1 MiB hash set.
     let n_impls = d.l.index.n_impls.as_slice()[0] as usize;
     let r0 = &d.l.index.irec0.as_slice()[..n_impls];
-    let mut inh_impls: FxSet<u32> = FxSet::with_capacity_and_hasher(n_impls / 4, Default::default());
-    for rec in r0 {
-        if rec[0] != NONE && rec[1] == NONE {
-            inh_impls.insert(rec[0]);
+    let mut inh_impls = vec![0u64; all_defs.len().div_ceil(64)];
+    if has_unstable_sym {
+        for rec in r0 {
+            if rec[0] != NONE && rec[1] == NONE {
+                let idx = rec[0] as usize;
+                if idx < all_defs.len() {
+                    inh_impls[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
         }
     }
-    let scan_slice = |defs: &[concorde_resolve::output::Def]| -> (Vec<(u32, String)>, Vec<(u32, Vec<u32>)>) {
+    type ScanPart = (Vec<(u32, String)>, Vec<(u32, Vec<u32>)>, Vec<(u32, u32)>, usize);
+    let scan_slice = |defs: &[concorde_resolve::output::Def]| -> ScanPart {
         let mut unst = Vec::new();
         let mut leg = Vec::new();
+        let mut roots = Vec::new();
+        let mut max_crates = 0usize;
         let mut toks = Vec::with_capacity(64);
         let (mut last_parent, mut last_keep) = (NONE, false);
         for def in defs {
+            let k1 = def.krate as usize + 1;
+            if k1 > max_crates {
+                max_crates = k1;
+            }
             if def.node == NONE || def.node as usize >= n_nodes {
                 continue;
             }
-            let check_unstable = match def.kind {
-                dk::TRAIT => def.parent != NONE,
-                dk::ASSOC_FN if def.parent != NONE => {
-                    if def.parent != last_parent {
-                        last_parent = def.parent;
-                        let pk = all_defs[last_parent as usize].kind;
-                        last_keep = pk == dk::TRAIT || (pk == dk::IMPL && inh_impls.contains(&last_parent));
+            if def.parent == NONE && def.kind == dk::MOD {
+                roots.push((def.krate, def.node));
+            }
+            let check_unstable = has_unstable_sym
+                && match def.kind {
+                    dk::TRAIT => def.parent != NONE,
+                    dk::ASSOC_FN if def.parent != NONE => {
+                        if def.parent != last_parent {
+                            last_parent = def.parent;
+                            let lp = last_parent as usize;
+                            let pk = all_defs[lp].kind;
+                            last_keep = pk == dk::TRAIT
+                                || (pk == dk::IMPL && ((inh_impls[lp >> 6] >> (lp & 63)) & 1) != 0);
+                        }
+                        last_keep
                     }
-                    last_keep
-                }
-                _ => false,
-            };
+                    _ => false,
+                };
             if check_unstable {
                 let t0 = (tok_lo[def.node as usize] as usize).min(n_tok);
                 let mut found: Option<String> = None;
@@ -538,16 +612,16 @@ pub fn stability(d: &Dump<'_>) -> Stability {
                     if t >= n_tok {
                         break;
                     }
-                    let tok = p.get(t);
-                    match tok.first().copied() {
-                        Some(b'/') if is_comment(tok) => {
-                            t += 1;
-                            continue;
-                        }
-                        Some(b'#') => {}
-                        _ => break,
+                    if p.is_doc(t) {
+                        t += 1;
+                        continue;
                     }
-                    let Some((next, is_unstable)) = skip_or_unstable_attr(p, t, n_tok, &mut toks) else { break };
+                    if !p.is_punct(t, b'#') {
+                        break;
+                    }
+                    let Some((next, is_unstable)) = skip_or_unstable_attr(p, t, n_tok, unstable_sym, &mut toks) else {
+                        break;
+                    };
                     if is_unstable && let Some(ft) = unstable_feature(&toks) {
                         found = Some(ft);
                     }
@@ -558,19 +632,18 @@ pub fn stability(d: &Dump<'_>) -> Stability {
                     if end == 0 {
                         break;
                     }
-                    let prev = p.get(end - 1);
-                    match prev.first().copied() {
-                        Some(b'/') if is_comment(prev) => {
-                            end -= 1;
-                            continue;
-                        }
-                        Some(b']') if prev.len() == 1 => {}
-                        _ => break,
+                    if p.is_doc(end - 1) {
+                        end -= 1;
+                        continue;
+                    }
+                    if p.kind[end - 1] != concorde_lex::TokenKind::CloseBracket as u8 {
+                        break;
                     }
                     let Some(hash) = attr_before(p, end) else { break };
                     if hash + 2 < n_tok
-                        && p.get(hash + 1) == b"["
-                        && p.get(hash + 2) == b"unstable"
+                        && p.kind[hash + 1] == concorde_lex::TokenKind::OpenBracket as u8
+                        && p.kind[hash + 2] == concorde_lex::TokenKind::Ident as u8
+                        && unstable_sym.map_or_else(|| p.get(hash + 2) == b"unstable", |s| p.aux[hash + 2] == s)
                         && attr_toks(p, hash, n_tok, &mut toks).is_some()
                         && let Some(ft) = unstable_feature(&toks)
                     {
@@ -599,7 +672,7 @@ pub fn stability(d: &Dump<'_>) -> Stability {
                 }
             }
         }
-        (unst, leg)
+        (unst, leg, roots, max_crates)
     };
     let cpu_threads = concorde_cpu::Capabilities::global().cpu_threads;
     let pieces = if cpu_threads <= 2 { 1 } else { cpu_threads.clamp(1, 4) };
@@ -607,7 +680,13 @@ pub fn stability(d: &Dump<'_>) -> Stability {
     let total_unst: usize = parts.iter().map(|p| p.0.len()).sum();
     f.unstable = FxMap::with_capacity_and_hasher(total_unst + total_unst / 4, Default::default());
     let mut any_unstable_trait = false;
-    for (unst, leg) in parts {
+    let mut n_crates = 0usize;
+    let mut roots: Vec<(u32, u32)> = Vec::new();
+    for (unst, leg, part_roots, max_c) in parts {
+        if max_c > n_crates {
+            n_crates = max_c;
+        }
+        roots.extend(part_roots);
         for (id, ft) in unst {
             if all_defs.get(id as usize).is_some_and(|x| x.kind == dk::TRAIT) {
                 any_unstable_trait = true;
@@ -623,18 +702,6 @@ pub fn stability(d: &Dump<'_>) -> Stability {
     if any_unstable_trait {
         propagate_unstable_traits(&d.defs, &mut f.unstable);
     }
-    // Crate roots: the top modules (no parent); their node starts at the root file's first token.
-    let mut n_crates = 0usize;
-    let mut roots: Vec<(u32, u32)> = Vec::new();
-    for x in &d.defs {
-        let k1 = x.krate as usize + 1;
-        if k1 > n_crates {
-            n_crates = k1;
-        }
-        if x.parent == NONE && x.kind == dk::MOD && x.node != NONE {
-            roots.push((x.krate, x.node));
-        }
-    }
     f.crate_features = vec![vec![]; n_crates];
     f.crate_edition = (0..n_crates).map(|k| d.c.specs.get(k).map_or(2024, |s| s.edition as u16)).collect();
     for (krate, node) in roots {
@@ -645,7 +712,7 @@ pub fn stability(d: &Dump<'_>) -> Stability {
         let mut t = tok_lo[node as usize] as usize;
         let hi = n_tok;
         for _ in 0..8192 {
-            if t < hi && is_comment(p.get(t)) {
+            if t < hi && p.is_doc(t) {
                 t += 1;
                 continue;
             }
@@ -765,12 +832,13 @@ pub fn method_indices(d: &Dump<'_>) -> MethodIndices {
     let (mut by_name, mut inherent) = if parts.len() == 1 {
         parts.into_iter().next().unwrap()
     } else {
-        let by_cap: usize = parts.iter().map(|p| p.0.len()).sum();
-        let inh_cap: usize = parts.iter().map(|p| p.1.len()).sum();
-        let mut by_name: FxMap<u32, Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(by_cap, Default::default());
-        let mut inherent: FxMap<(u32, u32), Vec<(u32, u32)>> =
-            FxMap::with_capacity_and_hasher(inh_cap, Default::default());
-        for (b, i) in parts {
+        let by_extra: usize = parts[1..].iter().map(|p| p.0.len()).sum();
+        let inh_extra: usize = parts[1..].iter().map(|p| p.1.len()).sum();
+        let mut it = parts.into_iter();
+        let (mut by_name, mut inherent) = it.next().unwrap();
+        by_name.reserve(by_extra);
+        inherent.reserve(inh_extra);
+        for (b, i) in it {
             merge_sorted(&mut by_name, b);
             merge_sorted(&mut inherent, i);
         }
@@ -802,8 +870,10 @@ fn method_indices_shard(
         }
     }
     let assoc_cap = (defs.len() / (16 * shards as usize)).max(64);
-    let mut assoc: FxMap<(u32, u32), u32> = FxMap::with_capacity_and_hasher(assoc_cap, Default::default());
-    let (mut last_parent, mut last_keep) = (NONE, false);
+    // Maps `(parent, name) -> (item_id, simp_or_max)` (`u32::MAX` for trait methods) so loop 2 dispatches directly
+    // without probing `inh_simp` or `defs[parent]` again and `inh_simp` is freed before allocating output maps.
+    let mut assoc: FxMap<(u32, u32), (u32, u32)> = FxMap::with_capacity_and_hasher(assoc_cap, Default::default());
+    let (mut last_parent, mut last_keep, mut last_simp) = (NONE, false, u32::MAX);
     for def in defs {
         if def.kind != dk::ASSOC_FN || def.parent == NONE || def.parent % shards != shard {
             continue;
@@ -811,21 +881,32 @@ fn method_indices_shard(
         if def.parent != last_parent {
             last_parent = def.parent;
             let pk = defs[last_parent as usize].kind;
-            last_keep = pk == dk::TRAIT || (pk == dk::IMPL && inh_simp.contains_key(&last_parent));
+            if pk == dk::TRAIT {
+                last_keep = true;
+                last_simp = u32::MAX;
+            } else if pk == dk::IMPL
+                && let Some(&simp) = inh_simp.get(&last_parent)
+            {
+                last_keep = true;
+                last_simp = simp;
+            } else {
+                last_keep = false;
+            }
         }
         if last_keep {
-            assoc.insert((def.parent, def.name & 0x7FFF_FFFF), def.id);
+            assoc.insert((def.parent, def.name & 0x7FFF_FFFF), (def.id, last_simp));
         }
     }
+    drop(inh_simp);
     let mut by_name: FxMap<u32, Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(inh_cap / 2, Default::default());
     let mut inherent: FxMap<(u32, u32), Vec<(u32, u32)>> = FxMap::with_capacity_and_hasher(inh_cap, Default::default());
-    for ((parent, name), item) in assoc {
+    for ((parent, name), (item, simp)) in assoc {
         if !has_self(item) {
             continue;
         }
-        if defs[parent as usize].kind == dk::TRAIT {
+        if simp == u32::MAX {
             by_name.entry(name).or_default().push((parent, item));
-        } else if let Some(&simp) = inh_simp.get(&parent) {
+        } else {
             inherent.entry((simp, name)).or_default().push((parent, item));
         }
     }
@@ -898,7 +979,13 @@ pub fn sym_texts(c: &Corpus) -> Vec<String> {
             if lo == u32::MAX {
                 concorde_lex::sym::PRESEEDED.get(i).copied().unwrap_or("").to_owned()
             } else {
-                String::from_utf8_lossy(&src[lo as usize..sym_hi[i] as usize]).into_owned()
+                let bytes = &src[lo as usize..sym_hi[i] as usize];
+                if bytes.is_ascii() {
+                    // SAFETY: every ASCII byte (`< 0x80`) is strictly valid UTF-8.
+                    unsafe { String::from_utf8_unchecked(bytes.to_vec()) }
+                } else {
+                    String::from_utf8_lossy(bytes).into_owned()
+                }
             }
         } else if let Some(s) = crate_syms.get(i - n_lex) {
             s.clone()
@@ -913,32 +1000,77 @@ pub fn sym_texts(c: &Corpus) -> Vec<String> {
     }
     let per = total.div_ceil(pieces);
     let make_ref = &make_one;
-    let parts = std::thread::scope(|sc| {
+    struct StrSlotPtr(*mut std::mem::MaybeUninit<String>);
+    impl StrSlotPtr {
+        #[inline]
+        fn get(&self) -> *mut std::mem::MaybeUninit<String> {
+            self.0
+        }
+    }
+    // SAFETY: each chunk `lo..hi` is disjoint and uniquely owned by one scoped worker.
+    unsafe impl Sync for StrSlotPtr {}
+    let mut out: Vec<std::mem::MaybeUninit<String>> = Vec::with_capacity(total);
+    // SAFETY: `MaybeUninit<String>` requires no initialization; every slot `0..total` is written once below.
+    unsafe { out.set_len(total) };
+    let out_ptr = StrSlotPtr(out.as_mut_ptr());
+    let fill = |lo: usize, hi: usize| {
+        for i in lo..hi {
+            // SAFETY: `i` in `lo..hi <= total` and uniquely owned by this worker.
+            unsafe { (*out_ptr.get().add(i)).write(make_ref(i)) };
+        }
+    };
+    let fill_ref = &fill;
+    std::thread::scope(|sc| {
         let mut hs = Vec::with_capacity(pieces - 1);
-        let mut last = Vec::new();
-        for p in 0..pieces {
+        for p in 0..pieces - 1 {
             let lo = (p * per).min(total);
             let hi = ((p + 1) * per).min(total);
-            if p + 1 == pieces {
-                last = (lo..hi).map(make_ref).collect();
-            } else {
-                hs.push(sc.spawn(move || (lo..hi).map(make_ref).collect::<Vec<String>>()));
-            }
+            hs.push(sc.spawn(move || fill_ref(lo, hi)));
         }
-        let mut out = Vec::with_capacity(total);
+        let lo = ((pieces - 1) * per).min(total);
+        fill_ref(lo, total);
         for h in hs {
-            out.extend(h.join().expect("sym_texts chunk"));
+            h.join().expect("sym_texts chunk");
         }
-        out.extend(last);
-        out
     });
-    parts
+    let mut out = std::mem::ManuallyDrop::new(out);
+    // SAFETY: every element in `0..total` was initialized once across the disjoint chunks covering `0..total`.
+    unsafe { Vec::from_raw_parts(out.as_mut_ptr().cast::<String>(), total, out.capacity()) }
 }
 
 /// The containers of the crate preludes the traits in scope include: `core::prelude::rust_2024` (for `core` and
-/// `alloc`) and `std::prelude::rust_2024`. A module's path is its chain of names (no override names a module), so
-/// the chain is compared name by name and no path is made.
-pub fn preludes(d: &Dump<'_>) -> [Option<u32>; 2] {
+/// `alloc`) and `std::prelude::rust_2024`. Uses pre-resolved `(rust_2024, prelude, core, std)` symbol ids from
+/// `Expander::syms` when available (zero per-module source-byte slice lookups).
+pub(super) fn preludes_with(d: &Dump<'_>, syms: Option<[Option<u32>; 4]>) -> [Option<u32>; 2] {
+    if let Some([s_2024, s_pre, s_core, s_std]) = syms {
+        let (Some(s_2024), Some(s_pre)) = (s_2024, s_pre) else {
+            return [None, None];
+        };
+        let (mut core_p, mut std_p) = (None, None);
+        for x in &d.defs {
+            if x.cidx != NONE
+                && x.kind == dk::MOD
+                && x.name == s_2024
+                && x.parent != NONE
+                && d.defs[x.parent as usize].kind == dk::MOD
+                && d.defs[x.parent as usize].name == s_pre
+            {
+                let r = d.defs[x.parent as usize].parent;
+                if r != NONE && d.defs[r as usize].parent == NONE && d.defs[r as usize].kind == dk::MOD {
+                    let rn = d.defs[r as usize].name;
+                    if core_p.is_none() && s_core == Some(rn) {
+                        core_p = Some(x.cidx);
+                    } else if std_p.is_none() && s_std == Some(rn) {
+                        std_p = Some(x.cidx);
+                    }
+                    if core_p.is_some() && std_p.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        return [core_p, std_p];
+    }
     let sym = d.c.sym_bytes_fn();
     let named = |x: u32, name: &[u8]| d.defs[x as usize].kind == dk::MOD && *sym(d.defs[x as usize].name) == *name;
     let (mut core_p, mut std_p) = (None, None);
@@ -994,7 +1126,7 @@ pub fn fn_modules(d: &Dump<'_>) -> FxSet<u32> {
 
 fn fn_modules_of(defs: &[concorde_resolve::output::Def]) -> FxSet<u32> {
     // Coalesce contiguous runs of AST-ordered defs sharing the same module (cuts FxSet probes >50x).
-    let mut out: FxSet<u32> = FxSet::default();
+    let mut out: FxSet<u32> = FxSet::with_capacity_and_hasher((defs.len() / 32).max(64), Default::default());
     let mut last = NONE;
     for x in defs {
         if x.module != NONE && x.module != last && has_checked_body_or_const(x.kind) {
@@ -1064,7 +1196,7 @@ impl ScopeIndex {
         let (ekey, eval, evis) = (r.ekey.as_slice(), r.eval.as_slice(), r.evis.as_slice());
         let defs = d.defs.as_slice();
         let scan_entries = |lo: usize, hi: usize| -> Vec<(usize, u32, u32)> {
-            let mut hits = Vec::new();
+            let mut hits = Vec::with_capacity((hi - lo) / 32);
             for e in lo..hi {
                 let key = ekey[e];
                 if ((key >> sh) & 3) as u32 != NS_TYPE {
@@ -1313,12 +1445,19 @@ impl ScopeIndex {
 
     /// Whether visibility `vis` (`PUBLIC` or restricting container) is accessible from module `from` (`NONE` matches
     /// `PUBLIC` only).
+    #[inline]
     fn accessible(&self, vis: u32, from: u32) -> bool {
         if vis == PUBLIC {
             return true;
         }
-        let mut cur = from;
-        for _ in 0..64 {
+        if from == NONE {
+            return false;
+        }
+        if vis == from {
+            return true;
+        }
+        let mut cur = self.cont_parent.get(from as usize).copied().unwrap_or(NONE);
+        for _ in 0..63 {
             if cur == NONE {
                 return false;
             }
@@ -1370,43 +1509,60 @@ impl ScopeIndex {
             let root = self.crate_root.get(&kr).copied().unwrap_or(NONE);
             crate_pre.insert(kr, collect_one(p, root));
         }
-        let is_core_alloc: Vec<bool> = d.c.specs.iter().map(|c| c.name == "core" || c.name == "alloc").collect();
+        // Pre-merge each crate's custom `#[prelude_import]` with `core_pre`/`std_pre` ONCE per crate into a flat
+        // `Vec` indexed by `kr` so per-module work does 0 hash lookups and at most 1 linear merge (no temp `Vec`).
+        let n_crates = d
+            .c
+            .specs
+            .len()
+            .max(self.crate_of_module.iter().copied().filter(|&kr| kr != NONE).map(|kr| kr as usize + 1).max().unwrap_or(0));
+        let crate_combined_pre: Vec<Option<Vec<u32>>> = (0..n_crates)
+            .map(|kr| {
+                let cp = crate_pre.get(&(kr as u32)).map(Vec::as_slice);
+                let is_ca = d.c.specs.get(kr).is_some_and(|c| c.name == "core" || c.name == "alloc");
+                let pre = if is_ca { core_pre.as_deref() } else { std_pre.as_deref() };
+                match (cp, pre) {
+                    (None, None) => None,
+                    (Some(a), None) | (None, Some(a)) => Some(a.to_vec()),
+                    (Some(a), Some(b)) => Some(merge_sorted_unique(a, b)),
+                }
+            })
+            .collect();
         let build_chunk = |mods: &[u32]| -> Vec<(u32, Vec<u32>)> {
             let mut local_seen = FxSet::default();
+            let mut local_buf: Vec<u32> = Vec::with_capacity(32);
             let mut chunk_out = Vec::with_capacity(mods.len());
             for &m in mods {
-                let mut set: Vec<u32> = Vec::new();
-                local_seen.clear();
-                self.visible(m, m, m, &mut local_seen, &mut set);
-                let mut need_sort = !set.is_empty();
-                if let Some(kr) = self.crate_of_module.get(m as usize).copied().filter(|&kr| kr != NONE) {
-                    if let Some(p) = crate_pre.get(&kr) {
-                        if set.is_empty() {
-                            set = p.clone();
-                        } else {
-                            set.extend_from_slice(p);
-                            need_sort = true;
+                local_buf.clear();
+                let mu = m as usize;
+                // ~85–90% of modules have no glob imports: skip `local_seen` clear/hash probe completely.
+                if self.globs.get(mu).is_none_or(Vec::is_empty) {
+                    for &(dd, vis) in self.explicit.get(mu).map_or(&[][..], Vec::as_slice) {
+                        if self.accessible(vis, m) {
+                            local_buf.push(dd);
                         }
                     }
-                    let pre = if is_core_alloc.get(kr as usize).copied().unwrap_or(false) {
-                        &core_pre
-                    } else {
-                        &std_pre
-                    };
-                    if let Some(p) = pre {
-                        if set.is_empty() {
-                            // `core_pre` and `std_pre` are already sorted and deduplicated: skip sort/dedup!
-                            set = p.clone();
-                        } else {
-                            set.extend_from_slice(p);
-                            need_sort = true;
-                        }
-                    }
+                } else {
+                    local_seen.clear();
+                    self.visible(m, m, m, &mut local_seen, &mut local_buf);
                 }
-                if need_sort {
-                    set.sort_unstable();
-                    set.dedup();
+                if local_buf.len() > 1 {
+                    local_buf.sort_unstable();
+                    local_buf.dedup();
                 }
+                let pre: Option<&[u32]> = self
+                    .crate_of_module
+                    .get(mu)
+                    .copied()
+                    .filter(|&kr| kr != NONE)
+                    .and_then(|kr| crate_combined_pre.get(kr as usize))
+                    .and_then(Option::as_deref);
+                let set = match (local_buf.is_empty(), pre) {
+                    (true, None) => Vec::new(),
+                    (true, Some(p)) => p.to_vec(),
+                    (false, None) => local_buf.clone(),
+                    (false, Some(p)) => merge_sorted_unique(&local_buf, p),
+                };
                 chunk_out.push((m, set));
             }
             chunk_out
@@ -1438,6 +1594,32 @@ impl ScopeIndex {
         }
         exported
     }
+}
+
+/// Linear merge of two sorted, deduplicated `u32` slices into one sorted, deduplicated `Vec<u32>`.
+fn merge_sorted_unique(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a[i], b[j]);
+        if x < y {
+            out.push(x);
+            i += 1;
+        } else if y < x {
+            out.push(y);
+            j += 1;
+        } else {
+            out.push(x);
+            i += 1;
+            j += 1;
+        }
+    }
+    if i < a.len() {
+        out.extend_from_slice(&a[i..]);
+    } else if j < b.len() {
+        out.extend_from_slice(&b[j..]);
+    }
+    out
 }
 
 /// Segment symbols of a `USE_TREE` leaf from its root tree down, and whether the root starts with `::`.
@@ -1758,5 +1940,90 @@ mod tests {
         assert_eq!(unstable.get(&2).map(String::as_str), Some("feat_m"));
         assert!(!unstable.contains_key(&4));
         assert!(!unstable.contains_key(&6));
+    }
+
+    #[test]
+    fn wave114_merge_sorted_unique_and_accessible_edge_cases() {
+        assert_eq!(merge_sorted_unique(&[], &[]), Vec::<u32>::new());
+        assert_eq!(merge_sorted_unique(&[1, 3, 5], &[]), vec![1, 3, 5]);
+        assert_eq!(merge_sorted_unique(&[], &[2, 4]), vec![2, 4]);
+        assert_eq!(merge_sorted_unique(&[1, 3, 5, 9], &[2, 3, 5, 7, 10]), vec![1, 2, 3, 5, 7, 9, 10]);
+
+        let ix = ScopeIndex {
+            explicit: vec![Vec::new(); 4],
+            globs: vec![Vec::new(); 4],
+            prelude: FxMap::default(),
+            crate_of_module: vec![NONE; 4],
+            crate_root: FxMap::default(),
+            cont_parent: vec![NONE, 0, 1, 0],
+        };
+        assert!(ix.accessible(PUBLIC, NONE));
+        assert!(!ix.accessible(2, NONE), "private visibility from NONE module must be false");
+        assert!(ix.accessible(2, 2), "same-module visibility fast path");
+        assert!(ix.accessible(0, 2), "grandparent visibility");
+        assert!(!ix.accessible(3, 2), "sibling visibility denied");
+    }
+
+    #[test]
+    fn wave131_kind_aux_attr_scan_exact() {
+        use concorde_lex::TokenKind;
+        let src = br#"#[inline(always)] /// doc
+#[unstable(feature = "w131_feat", issue = "none")] #[allow(clippy::all)] fn foo()"#;
+        let out = concorde_lex::cpu::CpuLexer::new(1)
+            .lex_blocking(src, &[0, src.len() as u32])
+            .expect("lex");
+        let p = Toks { kind: out.kind(), aux: out.aux(), lo: out.lo(), hi: out.hi(), src };
+        let unstable_sym = (0..out.symbol_count()).find(|&i| {
+            let lo = out.sym_lo()[i];
+            lo != u32::MAX && &src[lo as usize..out.sym_hi()[i] as usize] == b"unstable"
+        }).map(|i| i as u32);
+        assert!(unstable_sym.is_some());
+
+        // Forward walk from token 0: skips `#[inline(always)]`, doc comment, matches `#[unstable]`, skips `#[allow]`.
+        let mut t = 0usize;
+        let mut toks = Vec::new();
+        let mut feats = Vec::new();
+        while t < out.token_count() {
+            if p.is_doc(t) {
+                t += 1;
+                continue;
+            }
+            if !p.is_punct(t, b'#') {
+                break;
+            }
+            let (next, is_unst) = skip_or_unstable_attr(p, t, out.token_count(), unstable_sym, &mut toks).unwrap();
+            if is_unst {
+                feats.push(unstable_feature(&toks).unwrap());
+            }
+            t = next;
+        }
+        assert_eq!(feats, vec!["w131_feat"]);
+        assert_eq!(p.get(t), b"fn");
+
+        // Backward walk from `fn` finds all three attributes in reverse order and identifies `#[unstable]`.
+        let mut end = t;
+        let mut back_hashes = 0usize;
+        let mut back_feat = None;
+        while end > 0 {
+            if p.is_doc(end - 1) {
+                end -= 1;
+                continue;
+            }
+            if p.kind[end - 1] != TokenKind::CloseBracket as u8 {
+                break;
+            }
+            let hash = attr_before(p, end).unwrap();
+            back_hashes += 1;
+            if p.kind[hash + 1] == TokenKind::OpenBracket as u8
+                && p.kind[hash + 2] == TokenKind::Ident as u8
+                && Some(p.aux[hash + 2]) == unstable_sym
+                && attr_toks(p, hash, out.token_count(), &mut toks).is_some()
+            {
+                back_feat = unstable_feature(&toks);
+            }
+            end = hash;
+        }
+        assert_eq!(back_hashes, 3);
+        assert_eq!(back_feat.as_deref(), Some("w131_feat"));
     }
 }

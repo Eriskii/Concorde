@@ -18,6 +18,65 @@ const MAX_ENV_CLAUSES: usize = 4096;
 /// `env_clauses` walks at most this many defs up the `generics_parent` chain.
 const CHAIN: usize = 8;
 
+/// Insertion-order clause deduplicator: scans `clauses` linearly for small envs (`<= 12` clauses, ~80% of defs in
+/// `EnvPhase`, zero heap `HashMap` allocation) and spills lazily into an `FxMap` only on large envs.
+#[derive(Default)]
+pub(crate) struct ClauseSet {
+    map: FxMap<Clause, ()>,
+}
+
+impl ClauseSet {
+    const SPILL: usize = 12;
+
+    #[inline]
+    pub(crate) fn from_clauses(clauses: &[Clause]) -> Self {
+        let mut s = Self::default();
+        if clauses.len() > Self::SPILL {
+            s.map.reserve(clauses.len() + 8);
+            for &c in clauses {
+                s.map.insert(c, ());
+            }
+        }
+        s
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, clauses: &mut Vec<Clause>, c: Clause) {
+        if self.map.is_empty() {
+            if clauses.contains(&c) {
+                return;
+            }
+            if clauses.len() >= Self::SPILL {
+                self.map.reserve(Self::SPILL * 2);
+                for &x in clauses.iter() {
+                    self.map.insert(x, ());
+                }
+                self.map.insert(c, ());
+            }
+            clauses.push(c);
+        } else if self.map.insert(c, ()).is_none() {
+            clauses.push(c);
+        }
+    }
+
+    pub(crate) fn dedup_in_place(&mut self, clauses: &mut Vec<Clause>) {
+        if clauses.len() <= Self::SPILL {
+            let mut w = 0usize;
+            for r in 0..clauses.len() {
+                let c = clauses[r];
+                if !clauses[..w].contains(&c) {
+                    clauses[w] = c;
+                    w += 1;
+                }
+            }
+            clauses.truncate(w);
+        } else {
+            self.map.clear();
+            clauses.retain(|c| self.map.insert(*c, ()).is_none());
+        }
+    }
+}
+
 impl Solver<'_> {
     /// The param env of `def`: its own and its generics parents' where-clauses and bounds, elaborated.
     pub fn env_of_def(&mut self, def: u32) -> u32 {
@@ -32,7 +91,7 @@ impl Solver<'_> {
             Some(&e) => e,
             None => {
                 let clauses = self.env_clauses(def);
-                let e = self.add_env(clauses);
+                let e = self.add_elaborated_env(clauses);
                 self.contrib_envs.insert(key, e);
                 e
             }
@@ -79,21 +138,17 @@ impl Solver<'_> {
 
     /// The elaborated clauses of `def`'s param env (what `env_of_def` registers), without registering them.
     pub fn env_clauses(&mut self, def: u32) -> Vec<Clause> {
-        let mut chain = Vec::new();
+        let mut chain = [0u32; CHAIN];
+        let mut chain_len = 0usize;
         let mut d = def;
-        while d != crate::consts::NONE && chain.len() < CHAIN {
-            chain.push(d);
+        while d != crate::consts::NONE && chain_len < CHAIN {
+            chain[chain_len] = d;
+            chain_len += 1;
             d = self.w.generics_parent(d);
         }
         let mut clauses: Vec<Clause> = Vec::new();
-        // Set of `clauses`, for de-duplication in insertion order (envs reach hundreds of clauses).
-        let mut seen: FxMap<Clause, ()> = FxMap::default();
-        let push = |c: Clause, v: &mut Vec<Clause>, seen: &mut FxMap<Clause, ()>| {
-            if seen.insert(c, ()).is_none() {
-                v.push(c)
-            }
-        };
-        for &d in chain.iter().rev() {
+        let mut seen = ClauseSet::default();
+        for &d in chain[..chain_len].iter().rev() {
             if self.w.kind(d) == dk::TRAIT {
                 // `Self: Trait<identity args>`, the parameters named as the trait's signatures name them (a `T` with
                 // another name symbol is another type to the solver: `T: Clone` did not hold for the `T` that
@@ -114,8 +169,8 @@ impl Solver<'_> {
                     ident[0] = ty::SELF_PARAM;
                 }
                 for (t, a) in self.elaborate(d, &ident) {
-                    let l = self.tcx.intern_list(&a);
-                    push(Clause::Trait { trait_def: t, args: l }, &mut clauses, &mut seen);
+                    let l = self.tcx.intern_args_list(&a);
+                    seen.push(&mut clauses, Clause::Trait { trait_def: t, args: l });
                     self.push_super_projs(t, &a, &mut clauses, &mut seen);
                 }
             }
@@ -132,12 +187,23 @@ impl Solver<'_> {
                             .iter()
                             .any(|sp| !sp.neg && sp.tags & pk::TAG_SUPER != 0 && (sp.kind == pk::TRAIT || sp.kind == pk::PROJ));
                         if !has_super {
-                            push(Clause::Trait { trait_def: pr.b, args: pr.a }, &mut clauses, &mut seen);
+                            seen.push(&mut clauses, Clause::Trait { trait_def: pr.b, args: pr.a });
                         } else {
-                            let a = self.tcx.list(pr.a).to_vec();
-                            for (idx, (t, a2)) in self.elaborate(pr.b, &a).into_iter().enumerate() {
-                                let l = if idx == 0 { pr.a } else { self.tcx.intern_list(&a2) };
-                                push(Clause::Trait { trait_def: t, args: l }, &mut clauses, &mut seen);
+                            let mut a_stack = [0u32; 8];
+                            let a_heap: Vec<u32>;
+                            let a: &[u32] = {
+                                let l = self.tcx.list(pr.a);
+                                if l.len() <= 8 {
+                                    a_stack[..l.len()].copy_from_slice(l);
+                                    &a_stack[..l.len()]
+                                } else {
+                                    a_heap = l.to_vec();
+                                    &a_heap
+                                }
+                            };
+                            for (idx, (t, a2)) in self.elaborate(pr.b, a).into_iter().enumerate() {
+                                let l = if idx == 0 { pr.a } else { self.tcx.intern_args_list(&a2) };
+                                seen.push(&mut clauses, Clause::Trait { trait_def: t, args: l });
                                 self.push_super_projs(t, &a2, &mut clauses, &mut seen);
                             }
                         }
@@ -145,14 +211,14 @@ impl Solver<'_> {
                     pk::PROJ => {
                         let e = self.tcx.ent(pr.a);
                         if e[0] == crate::consts::tk::ALIAS_PROJ {
-                            push(Clause::Proj { item: e[1], args: e[2], term: pr.b }, &mut clauses, &mut seen);
+                            seen.push(&mut clauses, Clause::Proj { item: e[1], args: e[2], term: pr.b });
                         }
                     }
                     _ => {}
                 }
             }
         }
-        self.add_item_bounds_seen(&mut clauses, &mut seen);
+        self.add_item_bounds_from(&mut clauses, &mut seen, 0);
         clauses
     }
 
@@ -192,12 +258,14 @@ impl Solver<'_> {
     }
 
     /// Pushes `super_projs(t, args)` directly into `clauses`/`seen` without allocating an intermediate `Vec`.
-    fn push_super_projs(&mut self, t: u32, args: &[u32], clauses: &mut Vec<Clause>, seen: &mut FxMap<Clause, ()>) {
-        self.visit_super_projs(t, args, |c| {
-            if seen.insert(c, ()).is_none() {
-                clauses.push(c);
-            }
-        });
+    pub(crate) fn push_super_projs(
+        &mut self,
+        t: u32,
+        args: &[u32],
+        clauses: &mut Vec<Clause>,
+        seen: &mut ClauseSet,
+    ) {
+        self.visit_super_projs(t, args, |c| seen.push(clauses, c));
     }
 
     /// The associated-type bindings of the supertrait bounds of `t` (`trait Int: BitAnd<Output = Self>`) for the trait
@@ -225,23 +293,44 @@ impl Solver<'_> {
         if e[0] != crate::consts::tk::ALIAS_PROJ {
             return None;
         }
-        let al = self.tcx.list(e[2]).to_vec();
-        let sub = self.tcx.subst_all(&al, args);
-        let l = self.tcx.intern_list(&sub);
+        let mut al_stack = [0u32; 8];
+        let al_heap: Vec<u32>;
+        let al: &[u32] = {
+            let l = self.tcx.list(e[2]);
+            if l.len() <= 8 {
+                al_stack[..l.len()].copy_from_slice(l);
+                &al_stack[..l.len()]
+            } else {
+                al_heap = l.to_vec();
+                &al_heap
+            }
+        };
+        let l = if al.len() <= 8 {
+            let mut sub = [0u32; 8];
+            for (k, &x) in al.iter().enumerate() {
+                sub[k] = self.tcx.subst(x, args);
+            }
+            self.tcx.intern_args_list(&sub[..al.len()])
+        } else {
+            let sub = self.tcx.subst_all(al, args);
+            self.tcx.intern_args_list(&sub)
+        };
         let term = self.tcx.subst(pr.b, args);
         Some(Clause::Proj { item: e[1], args: l, term })
     }
 
     /// Item bounds of the associated types of every trait clause (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`):
     /// what rustc's alias-bound candidates provide for rigid projections, elaborated transitively (bounded).
+    #[allow(dead_code)]
     pub(crate) fn add_item_bounds(&mut self, clauses: &mut Vec<Clause>) {
-        let mut seen: FxMap<Clause, ()> = clauses.iter().map(|&c| (c, ())).collect();
-        self.add_item_bounds_seen(clauses, &mut seen);
+        let mut seen = ClauseSet::from_clauses(clauses);
+        self.add_item_bounds_from(clauses, &mut seen, 0);
     }
 
-    /// `add_item_bounds` with `seen` the set of `clauses` (kept up to date).
-    fn add_item_bounds_seen(&mut self, clauses: &mut Vec<Clause>, seen: &mut FxMap<Clause, ()>) {
-        let mut i = 0;
+    /// `add_item_bounds` with `seen` the set of `clauses` (kept up to date), elaborating from index `start` onward
+    /// (callers extending an already-elaborated base env pass `start = base_len` to skip re-elaborating `0..base_len`).
+    pub(crate) fn add_item_bounds_from(&mut self, clauses: &mut Vec<Clause>, seen: &mut ClauseSet, start: usize) {
+        let mut i = start;
         let mut targs_buf: Vec<u32> = Vec::new();
         while i < clauses.len() && clauses.len() < MAX_ENV_CLAUSES {
             let Clause::Trait { trait_def, args } = clauses[i] else {
@@ -252,6 +341,14 @@ impl Solver<'_> {
             let Some(assoc_tys) = self.w.trait_tys.get(&trait_def) else {
                 continue;
             };
+            // Skip copying `args` and computing `proj_depth` for traits whose associated types carry no item bounds
+            // (e.g. `Iterator::Item`, `Deref::Target`, `Add::Output`).
+            if !assoc_tys
+                .iter()
+                .any(|&a| self.preds(a).iter().any(|pr| pr.tags & pk::TAG_BOUND != 0 && !pr.neg && pr.a != 0))
+            {
+                continue;
+            }
             let first = self.tcx.list(args).first().copied().unwrap_or(0);
             // Cap item-bound elaboration at `MAX_BOUND_DEPTH` to avoid cyclic chains (`DInt::H -> HInt::D`).
             if self.proj_depth(first) >= MAX_BOUND_DEPTH {
@@ -266,26 +363,52 @@ impl Solver<'_> {
                     }
                     match pr.kind {
                         pk::TRAIT => {
-                            let elems = self.tcx.list(pr.a).to_vec();
-                            let sub = self.tcx.subst_all(&elems, &targs_buf);
-                            for (t, a2) in self.elaborate(pr.b, &sub) {
-                                let l = self.tcx.intern_list(&a2);
-                                let c = Clause::Trait { trait_def: t, args: l };
-                                if seen.insert(c, ()).is_none() {
-                                    clauses.push(c);
+                            let mut el_stack = [0u32; 8];
+                            let el_heap: Vec<u32>;
+                            let elems: &[u32] = {
+                                let l = self.tcx.list(pr.a);
+                                if l.len() <= 8 {
+                                    el_stack[..l.len()].copy_from_slice(l);
+                                    &el_stack[..l.len()]
+                                } else {
+                                    el_heap = l.to_vec();
+                                    &el_heap
                                 }
-                                // Only for a projection rooted at a type parameter (`<F as Float>::Int`): a
-                                // concrete one normalizes instead.
-                                if self.rooted_at_param(a2[0]) {
-                                    self.push_super_projs(t, &a2, clauses, seen);
+                            };
+                            let mut sub_stack = [0u32; 8];
+                            let sub_heap: Vec<u32>;
+                            let sub: &[u32] = if elems.len() <= 8 {
+                                for (k, &e) in elems.iter().enumerate() {
+                                    sub_stack[k] = self.tcx.subst(e, &targs_buf);
+                                }
+                                &sub_stack[..elems.len()]
+                            } else {
+                                sub_heap = self.tcx.subst_all(elems, &targs_buf);
+                                &sub_heap
+                            };
+                            // Fast path: most item-bound traits (`Sized`, `Clone`, `Copy`, `Debug`, `Hash`, `Send`,
+                            // `Sync`, ...) have no supertrait clauses, avoiding `elaborate`'s `Vec` allocations.
+                            let has_super = self.preds(pr.b).iter().any(|sp| {
+                                !sp.neg && sp.tags & pk::TAG_SUPER != 0 && (sp.kind == pk::TRAIT || sp.kind == pk::PROJ)
+                            });
+                            if !has_super {
+                                let l = self.tcx.intern_args_list(sub);
+                                seen.push(clauses, Clause::Trait { trait_def: pr.b, args: l });
+                            } else {
+                                for (t, a2) in self.elaborate(pr.b, sub) {
+                                    let l = self.tcx.intern_args_list(&a2);
+                                    seen.push(clauses, Clause::Trait { trait_def: t, args: l });
+                                    // Only for a projection rooted at a type parameter (`<F as Float>::Int`): a
+                                    // concrete one normalizes instead.
+                                    if self.rooted_at_param(a2[0]) {
+                                        self.push_super_projs(t, &a2, clauses, seen);
+                                    }
                                 }
                             }
                         }
                         pk::PROJ => {
-                            if let Some(c) = self.proj_clause(pr, &targs_buf)
-                                && seen.insert(c, ()).is_none()
-                            {
-                                clauses.push(c);
+                            if let Some(c) = self.proj_clause(pr, &targs_buf) {
+                                seen.push(clauses, c);
                             }
                         }
                         _ => {}
@@ -298,7 +421,7 @@ impl Solver<'_> {
 
     /// Normalizes `clauses` in-place against projection-free `Clause::Proj` equalities (preserving bare `Self`
     /// projections on `args[0]` so rigid-alias clauses cannot cycle).
-    fn normalize_env_clauses(&mut self, clauses: &mut Vec<Clause>, seen: &mut FxMap<Clause, ()>) {
+    fn normalize_env_clauses(&mut self, clauses: &mut Vec<Clause>, seen: &mut ClauseSet) {
         if !clauses.iter().any(|c| matches!(c, Clause::Proj { .. })) {
             return;
         }
@@ -315,24 +438,52 @@ impl Solver<'_> {
             }
             if x & CONST_TAG == 0 && tcx.kind(x) == tk::ALIAS_PROJ {
                 let e = tcx.ent(x);
-                let orig = tcx.list(e[2]).to_vec();
-                let next: Vec<u32> = orig.iter().map(|&a| fold_ty(tcx, a, projs)).collect();
-                if next != orig { tcx.alias(e[1], &next) } else { x }
+                let l = tcx.list(e[2]);
+                if l.len() <= 8 {
+                    let n = l.len();
+                    let mut orig = [0u32; 8];
+                    orig[..n].copy_from_slice(l);
+                    let mut next = [0u32; 8];
+                    let mut diff = false;
+                    for k in 0..n {
+                        next[k] = fold_ty(tcx, orig[k], projs);
+                        diff |= next[k] != orig[k];
+                    }
+                    if diff { tcx.alias(e[1], &next[..n]) } else { x }
+                } else {
+                    let orig = l.to_vec();
+                    let next: Vec<u32> = orig.iter().map(|&a| fold_ty(tcx, a, projs)).collect();
+                    if next != orig { tcx.alias(e[1], &next) } else { x }
+                }
             } else {
                 fold_ty(tcx, x, projs)
             }
         };
         let fold_args = |tcx: &mut Tcx, args: u32, projs: &FxMap<u32, u32>| -> u32 {
-            if !tcx.list(args).iter().any(|&x| tcx.arg_flags(x) & tf::HAS_PROJ != 0) {
+            let l = tcx.list(args);
+            if !l.iter().any(|&x| tcx.arg_flags(x) & tf::HAS_PROJ != 0) {
                 return args;
             }
-            let orig = tcx.list(args).to_vec();
-            let next: Vec<u32> = orig
-                .iter()
-                .enumerate()
-                .map(|(i, &x)| if i == 0 { fold_self(tcx, x, projs) } else { fold_ty(tcx, x, projs) })
-                .collect();
-            if next != orig { tcx.intern_list(&next) } else { args }
+            if l.len() <= 8 {
+                let n = l.len();
+                let mut orig = [0u32; 8];
+                orig[..n].copy_from_slice(l);
+                let mut next = [0u32; 8];
+                let mut diff = false;
+                for k in 0..n {
+                    next[k] = if k == 0 { fold_self(tcx, orig[k], projs) } else { fold_ty(tcx, orig[k], projs) };
+                    diff |= next[k] != orig[k];
+                }
+                if diff { tcx.intern_args_list(&next[..n]) } else { args }
+            } else {
+                let orig = l.to_vec();
+                let next: Vec<u32> = orig
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| if i == 0 { fold_self(tcx, x, projs) } else { fold_ty(tcx, x, projs) })
+                    .collect();
+                if next != orig { tcx.intern_args_list(&next) } else { args }
+            }
         };
         let contains = |tcx: &Tcx, hay: u32, needle: u32| -> bool {
             hay == needle
@@ -386,8 +537,7 @@ impl Solver<'_> {
             }
         }
         if any_changed {
-            seen.clear();
-            clauses.retain(|c| seen.insert(*c, ()).is_none());
+            seen.dedup_in_place(clauses);
         }
     }
 }
@@ -625,5 +775,36 @@ mod tests {
         let sol = s.project(2, &[t_into_iter], env);
         assert_eq!(sol.ans.status, Status::Ok);
         assert_eq!(s.term(&sol), t_into_item);
+    }
+
+    #[test]
+    fn clause_set_inline_spill_and_dedup_preserve_insertion_order() {
+        let mut clauses = Vec::new();
+        let mut seen = ClauseSet::default();
+        for i in 0..20u32 {
+            let c = Clause::Trait { trait_def: i % 15, args: 100 + (i % 15) };
+            seen.push(&mut clauses, c);
+        }
+        assert_eq!(clauses.len(), 15);
+        for (idx, c) in clauses.iter().enumerate() {
+            assert_eq!(*c, Clause::Trait { trait_def: idx as u32, args: 100 + idx as u32 });
+        }
+        // Small inline dedup_in_place without HashMap allocation.
+        let mut small = vec![
+            Clause::Trait { trait_def: 3, args: 1 },
+            Clause::Trait { trait_def: 1, args: 2 },
+            Clause::Trait { trait_def: 3, args: 1 },
+            Clause::Trait { trait_def: 2, args: 3 },
+        ];
+        let mut small_seen = ClauseSet::default();
+        small_seen.dedup_in_place(&mut small);
+        assert_eq!(
+            small,
+            vec![
+                Clause::Trait { trait_def: 3, args: 1 },
+                Clause::Trait { trait_def: 1, args: 2 },
+                Clause::Trait { trait_def: 2, args: 3 },
+            ]
+        );
     }
 }

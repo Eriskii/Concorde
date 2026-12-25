@@ -249,6 +249,34 @@ struct SymIndex {
     n: usize,
 }
 
+impl SymIndex {
+    /// Doubles the slot table using the 32-bit hash tag already stored in each occupied slot (zero `src` reads,
+    /// zero re-hashing, zero string comparisons) and inserts `new_entry` (guaranteed distinct from existing entries).
+    #[cold]
+    fn grow_and_insert(&mut self, new_entry: u64) {
+        let new_cap = (self.slots.len() * 2).max(4096);
+        let new_mask = new_cap - 1;
+        let mut new_slots = vec![EMPTY_SLOT; new_cap];
+        for &slot in &self.slots {
+            if slot != EMPTY_SLOT {
+                let mut j = ((slot >> 32) as usize) & new_mask;
+                while new_slots[j] != EMPTY_SLOT {
+                    j = (j + 1) & new_mask;
+                }
+                new_slots[j] = slot;
+            }
+        }
+        let mut j = ((new_entry >> 32) as usize) & new_mask;
+        while new_slots[j] != EMPTY_SLOT {
+            j = (j + 1) & new_mask;
+        }
+        new_slots[j] = new_entry;
+        self.slots = new_slots;
+        self.mask = new_mask;
+        self.n += 1;
+    }
+}
+
 const EMPTY_SLOT: u64 = u64::MAX;
 
 #[inline]
@@ -261,9 +289,21 @@ fn text_hash(b: &[u8]) -> u32 {
     }
     let rem = chunks.remainder();
     if !rem.is_empty() {
-        let mut w = [0u8; 8];
-        w[..rem.len()].copy_from_slice(rem);
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(w)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let n = rem.len();
+        let mut w = 0u64;
+        let mut off = 0usize;
+        if n >= 4 {
+            w = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]) as u64;
+            off = 4;
+        }
+        if n - off >= 2 {
+            w |= (u16::from_le_bytes([rem[off], rem[off + 1]]) as u64) << (off * 8);
+            off += 2;
+        }
+        if off < n {
+            w |= (rem[off] as u64) << (off * 8);
+        }
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
     (h ^ (h >> 32)) as u32
 }
@@ -321,6 +361,12 @@ impl Symbols {
     /// Whether `prepare` (or `intern`) has built the lookup index (required for read-only `peek` calls).
     pub fn is_prepared(&self) -> bool {
         self.index.is_some()
+    }
+    /// Detaches the prepared text->id open-addressing hash table (`8–16+ MiB` on large builds) so post-expand
+    /// cleanup can drop it on a background thread once no further `peek`/`find`/`intern` calls will occur.
+    /// Keeps `(lo, hi)` intact for `text(src, id)`; any future `find`/`intern` rebuilds lazily.
+    pub fn release_index(&mut self) -> Option<Vec<u64>> {
+        self.index.take().map(|ix| ix.slots)
     }
     /// Raw open-addressed hash slots and occupied-entry count of the prepared index, for zero-rebuild snapshot
     /// serialization (`FrontSnapshot`).
@@ -436,7 +482,8 @@ impl Symbols {
             if a >= b {
                 return;
             }
-            let est = ((b - a) / PARTS).max(8);
+            let avg = (b - a) / PARTS;
+            let est = (avg + (avg >> 2) + 16).max(16);
             let mut local: [Vec<(u32, u32)>; PARTS] = std::array::from_fn(|_| Vec::with_capacity(est));
             for id in a as u32..b as u32 {
                 let h = text_hash(sym_slice(lo, hi, base, ext, id));
@@ -497,6 +544,7 @@ impl Symbols {
         });
         // SAFETY: all `PARTS` contiguous slices covering `0..cap` were initialized above.
         unsafe { slots.set_len(cap) };
+        drop(chunk_buckets);
         let mut ix = SymIndex { slots, mask, n: part_n.iter().sum() };
 
         // Phase 3: finish any partition-boundary wraparounds serially in ascending `id` order.
@@ -560,18 +608,46 @@ impl Symbols {
         let id = self.lo.len() as u32;
         self.lo.push(lo);
         self.hi.push(hi);
-        let need_grow = {
-            let ix = self.index.as_mut().unwrap();
-            if (ix.n + 1) * 2 > ix.slots.len() {
-                true
-            } else {
-                ix.slots[i] = tag | (id as u64);
-                ix.n += 1;
-                false
+        let ix = self.index.as_mut().unwrap();
+        if (ix.n + 1) * 2 > ix.slots.len() {
+            ix.grow_and_insert(tag | (id as u64));
+        } else {
+            ix.slots[i] = tag | (id as u64);
+            ix.n += 1;
+        }
+        id
+    }
+    /// Id of the symbol whose text already lives immutably at `src.text(lo, hi)` (either in `src.base` or `src.ext`),
+    /// creating the symbol in place with zero heap copy and zero duplicate append to `src.ext`.
+    pub fn intern_at(&mut self, src: &Source, lo: u32, hi: u32) -> u32 {
+        self.ensure_index(src);
+        let text = src.text(lo, hi);
+        let h = text_hash(text);
+        let tag = (h as u64) << 32;
+        let ix = self.index.as_ref().unwrap();
+        let mut i = (h as usize) & ix.mask;
+        loop {
+            let slot = ix.slots[i];
+            if slot == EMPTY_SLOT {
+                break;
             }
-        };
-        if need_grow {
-            self.index = Some(self.build(src));
+            if (slot & 0xFFFF_FFFF_0000_0000) == tag {
+                let id = slot as u32;
+                if self.text(src, id) == text {
+                    return id;
+                }
+            }
+            i = (i + 1) & ix.mask;
+        }
+        let id = self.lo.len() as u32;
+        self.lo.push(lo);
+        self.hi.push(hi);
+        let ix = self.index.as_mut().unwrap();
+        if (ix.n + 1) * 2 > ix.slots.len() {
+            ix.grow_and_insert(tag | (id as u64));
+        } else {
+            ix.slots[i] = tag | (id as u64);
+            ix.n += 1;
         }
         id
     }
@@ -592,10 +668,10 @@ pub fn group_end(v: &TokView, pos: usize, end: usize) -> usize {
     let mut i = pos;
     let kinds = v.kind;
     #[cfg(target_arch = "aarch64")]
-    let (neon, neon_end) = (concorde_cpu::Capabilities::global().has_neon(), end.min(kinds.len()));
+    let neon_end = end.min(kinds.len());
     while i < end {
         #[cfg(target_arch = "aarch64")]
-        if neon && depth > 0 && i + 16 <= neon_end {
+        if depth > 0 && i + 16 <= neon_end && concorde_cpu::Capabilities::global().has_neon() {
             use std::arch::aarch64::*;
             // SAFETY: `i + 16 <= neon_end <= kinds.len()` and NEON is standard on aarch64.
             unsafe {
@@ -604,7 +680,11 @@ pub fn group_end(v: &TokView, pos: usize, end: usize) -> usize {
                 while i + 16 <= neon_end {
                     let blk = vld1q_u8(kinds.as_ptr().add(i));
                     let mask = vcltq_u8(vsubq_u8(blk, lo), lim);
-                    if vmaxvq_u8(mask) != 0 {
+                    // Pack 16 byte-masks (0x00/0xFF) into 16 4-bit nibbles (0x0/0xF) to jump straight to the
+                    // first delimiter lane without re-scanning the 16-byte window on every intervening token.
+                    let bits = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(mask))));
+                    if bits != 0 {
+                        i += (bits.trailing_zeros() >> 2) as usize;
                         break;
                     }
                     i += 16;
@@ -778,5 +858,128 @@ mod tests {
         let mut src2 = src;
         let new_id = restored.intern(&mut src2, b"brand_new_after_restore");
         assert_eq!(restored.peek(&src2, b"brand_new_after_restore"), Some(new_id));
+    }
+
+    #[test]
+    fn wave117_intern_grow_rehashes_from_tags_and_group_end_hits_every_neon_lane() {
+        // 1. Trigger multiple `SymIndex::grow_and_insert` doublings (4096 -> 8192 -> 16384) via `intern`.
+        let mut src = Source::new(Vec::new());
+        let mut syms = Symbols::new(
+            vec![u32::MAX; concorde_lex::sym::PRESEEDED.len()],
+            vec![u32::MAX; concorde_lex::sym::PRESEEDED.len()],
+        );
+        syms.prepare(&src);
+        let cap0 = syms.index.as_ref().unwrap().slots.len();
+        let mut expected = Vec::with_capacity(5000);
+        for i in 0..5000u32 {
+            let name = format!("w117_sym_{i}");
+            let id = syms.intern(&mut src, name.as_bytes());
+            expected.push((name, id));
+        }
+        assert!(syms.index.as_ref().unwrap().slots.len() > cap0, "expected SymIndex to grow");
+        for (name, id) in &expected {
+            assert_eq!(syms.peek(&src, name.as_bytes()), Some(*id));
+            assert_eq!(syms.intern(&mut src, name.as_bytes()), *id);
+        }
+        assert_eq!(syms.peek(&src, b"fn"), Some(concorde_lex::sym::KW_FN));
+        assert_eq!(syms.peek(&src, b"never_interned_w117"), None);
+
+        // 2. Verify `group_end` NEON nibble-movemask hits every lane 0..16, nested groups, and unclosed groups.
+        for lane in 0..=34usize {
+            let mut kinds = vec![kind::IDENT; 64];
+            kinds[0] = kind::OPEN_BRACE;
+            let close_pos = 1 + lane;
+            kinds[close_pos] = kind::CLOSE_BRACE;
+            let flags = vec![0u8; kinds.len()];
+            let aux = vec![0u32; kinds.len()];
+            let view = TokView { kind: &kinds, flags: &flags, aux: &aux };
+            assert_eq!(group_end(&view, 0, kinds.len()), close_pos, "lane={lane}");
+
+            // Nested pair inside each lane position.
+            if close_pos + 3 < kinds.len() {
+                kinds[close_pos] = kind::OPEN_PAREN;
+                kinds[close_pos + 1] = kind::CLOSE_PAREN;
+                kinds[close_pos + 2] = kind::CLOSE_BRACE;
+                let view2 = TokView { kind: &kinds, flags: &flags, aux: &aux };
+                assert_eq!(group_end(&view2, 0, kinds.len()), close_pos + 2, "nested lane={lane}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave129_intern_at_zero_ext_copy_and_matches_intern() {
+        let mut base = Vec::new();
+        let mut base_spans = Vec::new();
+        for i in 0..3000u32 {
+            let s = format!("w129_base_{i}");
+            let lo = base.len() as u32;
+            base.extend_from_slice(s.as_bytes());
+            base_spans.push((lo, base.len() as u32, s));
+        }
+        let mut src_a = Source::new(base.clone());
+        let mut src_b = Source::new(base);
+        let (ext_base, _) = src_a.add(b"w129_ext_alpha w129_ext_beta fn");
+        let _ = src_b.add(b"w129_ext_alpha w129_ext_beta fn");
+
+        let n_pre = concorde_lex::sym::PRESEEDED.len();
+        let mut syms_a = Symbols::new(vec![u32::MAX; n_pre], vec![u32::MAX; n_pre]);
+        let mut syms_b = Symbols::new(vec![u32::MAX; n_pre], vec![u32::MAX; n_pre]);
+
+        let ext_len_before = src_a.ext.len();
+        for &(lo, hi, ref s) in &base_spans {
+            let id_a = syms_a.intern_at(&src_a, lo, hi);
+            let id_b = syms_b.intern(&mut src_b, s.as_bytes());
+            assert_eq!(id_a, id_b);
+            // Re-interning the same span returns the exact same id.
+            assert_eq!(syms_a.intern_at(&src_a, lo, hi), id_a);
+        }
+        // `intern_at` must not duplicate any bytes into `src_a.ext`.
+        assert_eq!(src_a.ext.len(), ext_len_before);
+        assert!(src_b.ext.len() > ext_len_before);
+
+        // `intern_at` on `EXT_BASE` spans + preseeded `"fn"` inside `ext`.
+        for (off, len, expected) in [(0u32, 14u32, b"w129_ext_alpha".as_slice()), (15, 13, b"w129_ext_beta"), (29, 2, b"fn")] {
+            let id_a = syms_a.intern_at(&src_a, ext_base + off, ext_base + off + len);
+            let id_b = syms_b.intern(&mut src_b, expected);
+            assert_eq!(id_a, id_b);
+            assert_eq!(syms_a.text(&src_a, id_a), expected);
+        }
+        assert_eq!(src_a.ext.len(), ext_len_before);
+    }
+
+    #[test]
+    fn wave138_text_hash_exact_parity_and_release_index() {
+        let ref_hash = |b: &[u8]| -> u32 {
+            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ b.len() as u64;
+            let mut chunks = b.chunks_exact(8);
+            for c in chunks.by_ref() {
+                let w = u64::from_le_bytes(c.try_into().unwrap());
+                h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            let rem = chunks.remainder();
+            if !rem.is_empty() {
+                let mut w = [0u8; 8];
+                w[..rem.len()].copy_from_slice(rem);
+                h = (h.rotate_left(5) ^ u64::from_le_bytes(w)).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+            (h ^ (h >> 32)) as u32
+        };
+        for len in 0..=67usize {
+            let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
+            assert_eq!(text_hash(&data), ref_hash(&data), "len={len}");
+        }
+
+        let mut src = Source::new(Vec::new());
+        let n_pre = concorde_lex::sym::PRESEEDED.len();
+        let mut syms = Symbols::new(vec![u32::MAX; n_pre], vec![u32::MAX; n_pre]);
+        let id = syms.intern(&mut src, b"wave138_sym");
+        assert!(syms.is_prepared());
+        let freed = syms.release_index();
+        assert!(freed.is_some());
+        assert!(!syms.is_prepared());
+        // `(lo, hi)` remain intact and `find` rebuilds lazily.
+        assert_eq!(syms.text(&src, id), b"wave138_sym");
+        assert_eq!(syms.find(&src, b"wave138_sym"), Some(id));
+        assert!(syms.is_prepared());
     }
 }

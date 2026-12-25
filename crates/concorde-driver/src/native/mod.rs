@@ -23,7 +23,7 @@ use std::ffi::CString;
 use std::path::Path;
 use tbd::{TbdCache, load_tbd_exports_cached, tbd_target_name};
 
-pub use archive::{find_elf_libs, lib_name};
+pub use archive::{ElfLibs, find_elf_libs, lib_name};
 pub use tbd::{libsystem_tbd_exports, sdk_root};
 
 /// Libraries libSystem re-exports (every Concorde executable links `/usr/lib/libSystem.B.dylib` as ordinal 1).
@@ -227,13 +227,15 @@ impl NativeLibs {
         let tbd_target = tbd_target_name(target.arch);
         let mut tbd_cache = TbdCache::default();
         let host = target.is_host();
-        // Pass 1: shared dylibs & frameworks before static-archive wrappers so `LC_LOAD_DYLIB` initializes shared
-        // dependencies (e.g. `libLLVM.dylib`, `/usr/lib/libc++.1.dylib`) before archive C++ `__mod_init_func` ctors.
+        // Classify library names into dylibs vs static-archive groups upfront so static-archive wrapper builds
+        // (`clang -dynamiclib` / hash checks) overlap concurrently with dylib & framework export-trie reads while
+        // preserving exact `LC_LOAD_DYLIB` ordering (`dylibs -> frameworks -> archives`).
+        let mut dylib_names: Vec<&str> = Vec::new();
         let mut archive_groups: Vec<(std::path::PathBuf, Vec<std::path::PathBuf>)> = Vec::new();
         for name in names.iter().filter(|n| !is_system_lib(n)) {
             let found = find_static_archives(name, dirs);
             if found.is_empty() {
-                self.add_dylib(name, dirs, host, cpu, clang_arch, tbd_target, &mut tbd_cache)?;
+                dylib_names.push(name.as_str());
             } else {
                 // Group sibling archives in the same build output directory (e.g. `luau-build/libluau*.a`) so they
                 // link into one wrapper dylib and resolve direct intra-project `arm64_adrp_lo12` data fixups cleanly.
@@ -252,25 +254,61 @@ impl NativeLibs {
                 }
             }
         }
-        for name in frameworks {
-            self.add_framework(name, framework_dirs, dirs, host, cpu, tbd_target, &mut tbd_cache)?;
-        }
-        // Pass 2: link grouped static archives into cached `.concorde.dylib` wrappers (in parallel when > 1 group,
-        // inserting in deterministic `archive_groups` order so `LC_LOAD_DYLIB` ordinals are bit-exact).
-        let built: Vec<(std::path::PathBuf, Result<String, String>)> = if archive_groups.len() <= 1 {
-            archive_groups
-                .into_iter()
-                .map(|(dir, group)| (dir, static_archives_to_dylib(&group, clang_arch)))
-                .collect()
-        } else {
-            std::thread::scope(|sc| {
-                let hs: Vec<_> = archive_groups
-                    .into_iter()
-                    .map(|(dir, group)| sc.spawn(move || (dir, static_archives_to_dylib(&group, clang_arch))))
-                    .collect();
-                hs.into_iter().map(|h| h.join().expect("static_archives_to_dylib worker panicked")).collect()
-            })
-        };
+        let built: Vec<(std::path::PathBuf, Result<String, String>)> =
+            if !archive_groups.is_empty() && (!dylib_names.is_empty() || !frameworks.is_empty()) {
+                std::thread::scope(|sc| {
+                    let hs: Vec<_> = archive_groups
+                        .into_iter()
+                        .map(|(dir, group)| sc.spawn(move || (dir, static_archives_to_dylib(&group, clang_arch))))
+                        .collect();
+                    let mut p1_err: Option<String> = None;
+                    for name in dylib_names {
+                        if let Err(e) = self.add_dylib(name, dirs, host, cpu, clang_arch, tbd_target, &mut tbd_cache) {
+                            p1_err = Some(e);
+                            break;
+                        }
+                    }
+                    if p1_err.is_none() {
+                        for name in frameworks {
+                            if let Err(e) =
+                                self.add_framework(name, framework_dirs, dirs, host, cpu, tbd_target, &mut tbd_cache)
+                            {
+                                p1_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    let res: Vec<_> = hs
+                        .into_iter()
+                        .map(|h| h.join().expect("static_archives_to_dylib worker panicked"))
+                        .collect();
+                    match p1_err {
+                        Some(e) => Err(e),
+                        None => Ok(res),
+                    }
+                })?
+            } else {
+                for name in dylib_names {
+                    self.add_dylib(name, dirs, host, cpu, clang_arch, tbd_target, &mut tbd_cache)?;
+                }
+                for name in frameworks {
+                    self.add_framework(name, framework_dirs, dirs, host, cpu, tbd_target, &mut tbd_cache)?;
+                }
+                if archive_groups.len() <= 1 {
+                    archive_groups
+                        .into_iter()
+                        .map(|(dir, group)| (dir, static_archives_to_dylib(&group, clang_arch)))
+                        .collect()
+                } else {
+                    std::thread::scope(|sc| {
+                        let hs: Vec<_> = archive_groups
+                            .into_iter()
+                            .map(|(dir, group)| sc.spawn(move || (dir, static_archives_to_dylib(&group, clang_arch))))
+                            .collect();
+                        hs.into_iter().map(|h| h.join().expect("static_archives_to_dylib worker panicked")).collect()
+                    })
+                }
+            };
         for (dir, res) in built {
             self.add_on_disk(res?, false, cpu, InsertAt::Archive)?;
             self.archive_dirs.push(dir);
@@ -489,6 +527,9 @@ impl NativeLibs {
             if reexports.iter().any(|&(ptr, len)| trie_has(ptr, len)) {
                 return u8::try_from(i + 2).ok();
             }
+        }
+        if !self.exports.iter().any(|e| matches!(e, Exports::Shared { direct: None, reexports, .. } if reexports.is_empty())) {
+            return None;
         }
         let c = CString::new(sym.strip_prefix('_').unwrap_or(sym)).ok()?;
         let mut fallback = None;

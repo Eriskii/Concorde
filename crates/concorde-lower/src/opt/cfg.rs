@@ -614,6 +614,66 @@ pub fn tail_call_opt(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize) -> b
                     ops[j] = NOP;
                     ops[k] = NOP;
                     changed = true;
+                } else if rv_ty == TY_I64 {
+                    // Multi-word register return (`W24` / `W32` in `x0..=x3`):
+                    // `OP_CALL + OP_RETVAL(0..n, s_r) + OP_ARG(0..n, s_r) + OP_RET` -> `OP_TAILCALL`.
+                    let mut rv_idx = [0usize; 4];
+                    let mut rv_slots = [0u32; 4];
+                    rv_idx[0] = j;
+                    rv_slots[0] = rv_slot;
+                    let mut n_rv = 1usize;
+                    let mut cur = j;
+                    while n_rv < 4 {
+                        let Some(nx) = next_non_nop(ops, cur + 1) else { break };
+                        if ops[nx].code == OP_RETVAL
+                            && ops[nx].ty == TY_I64
+                            && (ops[nx].flags & 7) as usize == n_rv
+                        {
+                            rv_idx[n_rv] = nx;
+                            rv_slots[n_rv] = ops[nx].d;
+                            n_rv += 1;
+                            cur = nx;
+                        } else {
+                            break;
+                        }
+                    }
+                    if n_rv >= 2 {
+                        let mut arg_idx = [0usize; 4];
+                        let mut ok = true;
+                        for r in 0..n_rv {
+                            let Some(nx) = next_non_nop(ops, cur + 1) else {
+                                ok = false;
+                                break;
+                            };
+                            if ops[nx].code == OP_ARG
+                                && ops[nx].ty == TY_I64
+                                && (ops[nx].flags & 7) as usize == r
+                                && ops[nx].a == rv_slots[r]
+                            {
+                                arg_idx[r] = nx;
+                                cur = nx;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok
+                            && let Some(ret_i) = next_non_nop(ops, cur + 1)
+                            && ops[ret_i].code == OP_RET
+                            && ops[ret_i].ty == TY_I8
+                            && (ops[ret_i].flags & 7) == 0
+                        {
+                            ops[i] = Op { code: OP_TAILCALL, ty: TY_I64, flags: 0, d: 0, a: call.a, b: 0 };
+                            for &idx in &rv_idx[..n_rv] {
+                                ops[idx] = NOP;
+                            }
+                            for &idx in &arg_idx[..n_rv] {
+                                ops[idx] = NOP;
+                            }
+                            ops[ret_i] = NOP;
+                            changed = true;
+                        }
+                    }
                 }
             }
         }

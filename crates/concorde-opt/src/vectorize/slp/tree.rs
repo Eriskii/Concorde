@@ -19,20 +19,61 @@ pub enum Arg {
     Imm(u64),
 }
 
+/// Input to one step of an IEEE-754 bit-exact ordered horizontal float reduction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrdArg {
+    /// Lane `.1` of arg vector `.0` (`0` or `1`).
+    Lane(u8, u8),
+    /// Output of earlier step `.0`.
+    Step(u8),
+}
+
+/// Operation performed at each step of an IEEE-754 bit-exact ordered horizontal float reduction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrdOp {
+    Flt(FltBinOp),
+    /// `Select(FCmp(op, lhs, rhs), tval, fval)` (`swap = false`: `tval=lhs, fval=rhs`; `swap = true`: `tval=rhs, fval=lhs`).
+    FMinMax(FCmpOp, bool),
+}
+
 /// The operation all lanes of a bundle have in common. Lane types are those of the operands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
     Store,
+    /// Dual-vector 32B contiguous store (`2 * one` lanes = `2x V128`, e.g. `4x f64` / `4x i64`), sharing splats/consts.
+    StoreWide2,
+    /// Stride-2 AoS interleaved store (`2 * one` contiguous stores = 32B) via `ZipLo`/`ZipHi` (or SSSE3 `VecTbl`).
+    StoreInterleave2,
+    /// Stride-4 AoS interleaved store (`4 * one` contiguous stores = 64B) via 2-stage 4x4 `ZipLo`/`ZipHi` transpose.
+    StoreInterleave4,
+    /// Horizontal integer reduction (`Add`, `Mul`, `And`, `Or`, `Xor`, `MinS`, `MaxS`, `MinU`, `MaxU`) of `lanes`
+    /// elements (`1x` or `2x V128`) into one scalar. `members[0]` is the root instruction whose `dst` receives the result.
+    Reduce(VecBinOp, u8),
+    /// Bit-exact IEEE-754 ordered horizontal floating-point reduction (`FAdd`/`FMul`/`FMin`/`FMax`) of `lanes`
+    /// (`1x`/`2x V128`) leaves: vectorizes the leaf computations and replays the exact original scalar tree from extracts.
+    OrderedReduce(OrdOp, u8),
     Load,
+    /// Stride-2 or stride-4 AoS deinterleave load (`(stride, field)` with `field < stride`) into 1 full `V128`.
+    LoadStride(u8, u8),
     Bin(VecBinOp),
     Un(VecUnOp),
+    /// Rotate-right by constant `r` bits (`0 < r < elem.bits()`): 1-insn `VecTbl` when `r % 8 == 0`, else `UShr|Shl`.
+    RotImm(u8),
     /// `a + b`, but `a - b` in the lanes of the mask.
     AddSub(u16),
     /// `acc + a * b`, or `acc - a * b`: arguments `a`, `b`, `acc`.
     MulAdd(bool),
     /// Lane masks; `true`: the opposite of what the operation says.
     Cmp(VecBinOp, bool),
-    /// Arguments: a [`Shape::Cmp`], the value where it holds, the other one.
+    /// Bitwise combination (`And` | `Or` | `Xor`) of two condition masks feeding a [`Shape::Select`].
+    MaskBin(VecBinOp),
+    /// Bitwise negation (`Xor(_, 1)`) of a condition mask feeding a [`Shape::Select`].
+    MaskNot,
+    /// Widens a narrower (`from`) all-0s/all-1s lane mask up to `elem` width via `ExtLoS` or `VecTbl`.
+    MaskWiden(VecElem),
+    /// Converts a vector of `I8` boolean bytes (`0` vs non-zero) into an `I8` all-0s/all-1s mask.
+    MaskNonZero,
+    /// Arguments: a [`Shape::Cmp`] (or mask tree), the value where it holds, the other one.
     Select,
     /// Integer lanes of the given type, extended (`true`: with their sign).
     Widen(VecElem, bool),
@@ -79,6 +120,8 @@ pub struct Tree<'a> {
     pub nodes: Vec<Node>,
     /// The node each instruction of the segment is a lane of.
     pub owner: Vec<u32>,
+    /// Exact post-order steps for a `Shape::OrderedReduce` root (empty for all other trees).
+    pub ord_steps: Vec<(OrdArg, OrdArg)>,
     /// The block in front of the loop, for constants and splats.
     pre: Option<BlockId>,
     dom: &'a DomTree,
@@ -145,6 +188,13 @@ fn split(t: &Tree, inst: &Inst) -> Option<Split> {
                 IntBinOp::Shl => (Shape::Un(U::ShlImm(shift?)), 0),
                 IntBinOp::LShr => (Shape::Un(U::UShrImm(shift?)), 0),
                 IntBinOp::AShr => (Shape::Un(U::SShrImm(shift?)), 0),
+                IntBinOp::Ror => {
+                    let r = (imm & (ty.bits() as u64 - 1)) as u8;
+                    if r == 0 {
+                        return None;
+                    }
+                    (Shape::RotImm(r), 0)
+                }
                 _ => return None,
             };
             let mut args = vec![(e(ty)?, V(lhs))];
@@ -159,9 +209,18 @@ fn split(t: &Tree, inst: &Inst) -> Option<Split> {
                 IntUnOp::Not => U::Not,
                 IntUnOp::Clz => U::Clz,
                 IntUnOp::Bswap => U::Bswap,
+                IntUnOp::Popcnt => U::Popcnt,
                 _ => return None,
             };
             (Shape::Un(op), e(ty)?, vec![(e(ty)?, V(src))])
+        }
+        Inst::IntOvf { dst_ovf, ty, op, lhs, rhs, .. } if t.uses[dst_ovf.index()] == 0 => {
+            let op = match op {
+                crate::ir::OvfOp::AddU | crate::ir::OvfOp::AddS => B::Add,
+                crate::ir::OvfOp::SubU | crate::ir::OvfOp::SubS => B::Sub,
+                crate::ir::OvfOp::MulU | crate::ir::OvfOp::MulS => B::Mul,
+            };
+            (Shape::Bin(op), e(ty)?, vec![(e(ty)?, V(lhs)), (e(ty)?, V(rhs))])
         }
         // (With floating-point numbers it rounds once.)
         Inst::MAdd { ty, lhs, rhs, acc, is_sub, .. } if !ty.is_float() => {
@@ -182,7 +241,13 @@ fn split(t: &Tree, inst: &Inst) -> Option<Split> {
             (Shape::Cmp(op, not), e(ty)?, vec![(e(ty)?, V(a)), (e(ty)?, V(b))])
         }
         Inst::Select { ty, cond, tval, fval, .. } => {
-            (Shape::Select, e(ty)?, vec![(VecElem::I8, V(cond)), (e(ty)?, V(tval)), (e(ty)?, V(fval))])
+            if let Some(ab) = abs_select(t, ty, cond, tval, fval) {
+                ab
+            } else if let Some(mm) = min_max_select(t, ty, cond, tval, fval) {
+                mm
+            } else {
+                (Shape::Select, e(ty)?, vec![(VecElem::I8, V(cond)), (e(ty)?, V(tval)), (e(ty)?, V(fval))])
+            }
         }
         Inst::ZExt { dst_ty, src_ty, src, .. } => {
             (Shape::Widen(e(src_ty)?, false), e(dst_ty)?, vec![(e(src_ty)?, V(src))])
@@ -208,6 +273,80 @@ fn split(t: &Tree, inst: &Inst) -> Option<Split> {
     })
 }
 
+fn abs_select(t: &Tree, ty: crate::ir::Ty, cond: Val, tval: Val, fval: Val) -> Option<Split> {
+    use Arg::Val as V;
+    if ty == crate::ir::Ty::Ptr {
+        return None;
+    }
+    let elem = VecElem::of(ty)?;
+    if elem.is_float() || !supports(t.target, VecOp::Un(VecUnOp::Abs), elem) {
+        return None;
+    }
+    let is_neg_of = |cand: Val, x: Val| -> bool {
+        matches!(t.w.defs.inst(t.w.f, cand), Some(&Inst::IntUn { ty: nt, op: IntUnOp::Neg, src, .. }) if nt == ty && src == x)
+    };
+    let is_zero = |v: Val| -> bool {
+        matches!(t.w.defs.inst(t.w.f, v), Some(&Inst::Const { ty: kt, val: 0, .. }) if kt == ty)
+    };
+    let (op, x) = match *t.w.defs.inst(t.w.f, cond)? {
+        Inst::ICmpImm { ty: cty, op, lhs, imm: 0, .. } if cty == ty => (op, lhs),
+        Inst::ICmp { ty: cty, op, lhs, rhs, .. } if cty == ty && is_zero(rhs) => (op, lhs),
+        Inst::ICmp { ty: cty, op, lhs, rhs, .. } if cty == ty && is_zero(lhs) => {
+            let flipped = match op {
+                ICmpOp::SLt => ICmpOp::SGt,
+                ICmpOp::SLe => ICmpOp::SGe,
+                ICmpOp::SGt => ICmpOp::SLt,
+                ICmpOp::SGe => ICmpOp::SLe,
+                _ => return None,
+            };
+            (flipped, rhs)
+        }
+        _ => return None,
+    };
+    let ok = match op {
+        ICmpOp::SLt | ICmpOp::SLe => is_neg_of(tval, x) && fval == x,
+        ICmpOp::SGt | ICmpOp::SGe => tval == x && is_neg_of(fval, x),
+        _ => false,
+    };
+    ok.then(|| (Shape::Un(VecUnOp::Abs), elem, vec![(elem, V(x))]))
+}
+
+fn min_max_select(t: &Tree, ty: crate::ir::Ty, cond: Val, tval: Val, fval: Val) -> Option<Split> {
+    use Arg::{Imm, Val as V};
+    use VecBinOp as B;
+    if ty == crate::ir::Ty::Ptr {
+        return None;
+    }
+    let elem = VecElem::of(ty)?;
+    if elem.is_float() {
+        return None;
+    }
+    let pick = |op: ICmpOp, t_lhs: bool, f_lhs: bool| match (op, t_lhs, f_lhs) {
+        (ICmpOp::SLt | ICmpOp::SLe, true, _) | (ICmpOp::SGt | ICmpOp::SGe, _, true) => Some(B::MinS),
+        (ICmpOp::SGt | ICmpOp::SGe, true, _) | (ICmpOp::SLt | ICmpOp::SLe, _, true) => Some(B::MaxS),
+        (ICmpOp::ULt | ICmpOp::ULe, true, _) | (ICmpOp::UGt | ICmpOp::UGe, _, true) => Some(B::MinU),
+        (ICmpOp::UGt | ICmpOp::UGe, true, _) | (ICmpOp::ULt | ICmpOp::ULe, _, true) => Some(B::MaxU),
+        _ => None,
+    };
+    let (vop, a, b) = match *t.w.defs.inst(t.w.f, cond)? {
+        Inst::ICmp { ty: cty, op, lhs, rhs, .. } if cty == ty => {
+            let vop = pick(op, tval == lhs && fval == rhs, fval == lhs && tval == rhs)?;
+            (vop, V(lhs), V(rhs))
+        }
+        Inst::ICmpImm { ty: cty, op, lhs, imm, .. } if cty == ty => {
+            let k = imm & ty.mask_u64();
+            let konst = |v: Val| match *t.w.defs.inst(t.w.f, v)? {
+                Inst::Const { ty: kt, val, .. } if kt == ty => Some(val & ty.mask_u64()),
+                _ => None,
+            };
+            let vop = pick(op, tval == lhs && konst(fval) == Some(k), fval == lhs && konst(tval) == Some(k))?;
+            (vop, V(lhs), Imm(k))
+        }
+        _ => return None,
+    };
+    supports(t.target, VecOp::Bin(vop), elem).then(|| (Shape::Bin(vop), elem, vec![(elem, a), (elem, b)]))
+}
+
 fn compare(t: &Tree, e: VecElem, op: ICmpOp, a: Arg, b: Arg) -> Option<Split> {
     use VecBinOp as B;
     let (op, swap, not) = match op {
@@ -223,14 +362,16 @@ fn compare(t: &Tree, e: VecElem, op: ICmpOp, a: Arg, b: Arg) -> Option<Split> {
         ICmpOp::UGe => (B::CmGtU, true, true),
     };
     let (a, b) = if swap { (b, a) } else { (a, b) };
-    supports(t.target, VecOp::Bin(op), e).then(|| (Shape::Cmp(op, not), e, vec![(e, a), (e, b)]))
+    let ok = supports(t.target, VecOp::Bin(op), e)
+        || (op == B::CmGtU && e == VecElem::I64 && supports(t.target, VecOp::Bin(B::CmGtS), VecElem::I64));
+    ok.then(|| (Shape::Cmp(op, not), e, vec![(e, a), (e, b)]))
 }
 
 fn commutes(s: Shape) -> bool {
     use VecBinOp as B;
     matches!(
         s,
-        Shape::Bin(B::Add | B::Mul | B::And | B::Or | B::Xor | B::FAdd | B::FMul)
+        Shape::Bin(B::Add | B::Mul | B::And | B::Or | B::Xor | B::FAdd | B::FMul | B::MinS | B::MaxS | B::MinU | B::MaxU)
             | Shape::Cmp(B::CmEq, _)
             | Shape::MulAdd(_)
     )
@@ -256,12 +397,18 @@ impl Order {
         if full && (0..n).all(|k| perm[k] as usize == n - 1 - k) {
             return Order::Reverse;
         }
+        let (lo, hi) = Order::table(perm, elem);
+        Order::Table(lo, hi)
+    }
+
+    pub fn table(perm: &[u8], elem: VecElem) -> (u64, u64) {
+        let (n, size) = (perm.len(), elem.bits() as usize / 8);
         let mut b = [0u8; 16];
         for (i, b) in b.iter_mut().enumerate() {
             *b = perm[i / size % n] * size as u8 + (i % size) as u8;
         }
         let word = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("eight bytes"));
-        Order::Table(word(&b[..8]), word(&b[8..]))
+        (word(&b[..8]), word(&b[8..]))
     }
 }
 
@@ -278,7 +425,17 @@ impl<'a> Tree<'a> {
         target: OptTarget,
         (pre, dom): (Option<BlockId>, &'a DomTree),
     ) -> Tree<'a> {
-        Tree { w, seg, uses, target, nodes: Vec::new(), owner: vec![NONE; seg.len()], pre, dom }
+        Tree {
+            w,
+            seg,
+            uses,
+            target,
+            nodes: Vec::new(),
+            owner: vec![NONE; seg.len()],
+            ord_steps: Vec::new(),
+            pre,
+            dom,
+        }
     }
 
     /// Whether `v` is there before the loop.
@@ -326,23 +483,102 @@ impl<'a> Tree<'a> {
             Shape::FloatNarrow => 64,
             _ => 0,
         };
-        if n * elem.bits().max(widest) as usize > 128 {
+        let max_bits = match shape {
+            Shape::StoreInterleave4 => 512,
+            Shape::Reduce(..) | Shape::OrderedReduce(..) | Shape::StoreWide2 | Shape::StoreInterleave2 => 256,
+            _ => 128,
+        };
+        if n * elem.bits().max(widest) as usize > max_bits {
             return false;
         }
         match shape {
             Shape::Store | Shape::Load => n * elem.bits() as usize == 128 || has(VecOp::Lane, VecElem::F64),
+            Shape::StoreWide2 => n * elem.bits() as usize == 256,
+            Shape::StoreInterleave2 => {
+                n * elem.bits() as usize == 256
+                    && ((has(VecOp::Bin(B::ZipLo), elem) && has(VecOp::Bin(B::ZipHi), elem))
+                        || has(VecOp::Tbl, VecElem::I8))
+            }
+            Shape::StoreInterleave4 => {
+                n * elem.bits() as usize == 512
+                    && ((has(VecOp::Bin(B::ZipLo), elem) && has(VecOp::Bin(B::ZipHi), elem))
+                        || has(VecOp::Tbl, VecElem::I8))
+            }
+            Shape::LoadStride(stride, field) => {
+                (stride == 2 || stride == 4)
+                    && field < stride
+                    && n * elem.bits() as usize == 128
+                    && ((has(VecOp::Bin(B::UnzipEven), elem) && has(VecOp::Bin(B::UnzipOdd), elem))
+                        || has(VecOp::Tbl, VecElem::I8))
+            }
+            Shape::Reduce(op, _) => {
+                let bits = n * elem.bits() as usize;
+                let red_mm = match op {
+                    B::MinS => Some(crate::ir::VecRedOp::MinS),
+                    B::MaxS => Some(crate::ir::VecRedOp::MaxS),
+                    B::MinU => Some(crate::ir::VecRedOp::MinU),
+                    B::MaxU => Some(crate::ir::VecRedOp::MaxU),
+                    _ => None,
+                };
+                let can_combine = has(VecOp::Bin(op), elem)
+                    || (op == B::Mul && elem == VecElem::I8 && has(VecOp::Bin(B::Mul), VecElem::I16));
+                !elem.is_float()
+                    && (bits == 128 || (bits == 256 && can_combine))
+                    && has(VecOp::Lane, elem)
+                    && (op == VecBinOp::Add && has(VecOp::ReduceAdd, elem)
+                        || red_mm.is_some_and(|r| has(VecOp::Reduce(r), elem))
+                        || (can_combine && (has(VecOp::Ext, elem) || has(VecOp::Tbl, VecElem::I8)))
+                        || has(VecOp::Lane, elem))
+            }
+            Shape::OrderedReduce(..) => {
+                let bits = n * elem.bits() as usize;
+                elem.is_float() && (bits == 128 || bits == 256) && has(VecOp::Lane, elem)
+            }
+            Shape::Bin(B::Mul) if elem == VecElem::I8 => {
+                has(VecOp::Bin(B::Mul), VecElem::I8) || has(VecOp::Bin(B::Mul), VecElem::I16)
+            }
             Shape::Bin(op) => has(VecOp::Bin(op), elem),
             Shape::Un(op) => has(VecOp::Un(op), elem),
-            Shape::AddSub(_) if elem.is_float() => has(VecOp::Bin(B::FAdd), elem) && has(VecOp::Const, elem),
-            Shape::AddSub(_) => has(VecOp::Bin(B::Add), elem) && has(VecOp::Const, elem),
+            Shape::RotImm(r) => {
+                let bits = elem.bits() as u8;
+                !elem.is_float()
+                    && r > 0
+                    && r < bits
+                    && ((r % 8 == 0 && has(VecOp::Tbl, VecElem::I8))
+                        || (has(VecOp::Un(VecUnOp::UShrImm(r)), elem)
+                            && has(VecOp::Un(VecUnOp::ShlImm(bits - r)), elem)
+                            && has(VecOp::Bin(B::Or), elem)))
+            }
+            Shape::AddSub(_) if elem.is_float() => {
+                has(VecOp::Bin(B::FAdd), elem) && (has(VecOp::Const, elem) || has(VecOp::Lane, VecElem::I64))
+            }
+            Shape::AddSub(_) => {
+                has(VecOp::Bin(B::Add), elem) && (has(VecOp::Const, elem) || has(VecOp::Lane, VecElem::I64))
+            }
             Shape::MulAdd(_) => has(VecOp::Bin(B::Mul), elem),
+            Shape::Cmp(B::CmGtU, _) if elem == VecElem::I64 => {
+                has(VecOp::Bin(B::CmGtU), VecElem::I64) || has(VecOp::Bin(B::CmGtS), VecElem::I64)
+            }
+            Shape::Cmp(B::CmGeS, _) if elem.is_float() => {
+                has(VecOp::Bin(B::CmGeS), elem)
+                    || (has(VecOp::Bin(B::CmGtS), elem) && has(VecOp::Bin(B::CmEq), elem))
+            }
             Shape::Cmp(op, _) => has(VecOp::Bin(op), elem),
+            Shape::MaskBin(op) => matches!(op, B::And | B::Or | B::Xor) && has(VecOp::Bin(op), VecElem::I8),
+            Shape::MaskNot => has(VecOp::Un(VecUnOp::Not), VecElem::I8),
+            Shape::MaskWiden(from) => {
+                from.bits() < elem.bits()
+                    && (widen(from, true, elem.bits()) || has(VecOp::Tbl, VecElem::I8))
+            }
+            Shape::MaskNonZero => {
+                elem == VecElem::I8 && has(VecOp::Bin(B::CmEq), VecElem::I8) && has(VecOp::Un(VecUnOp::Not), VecElem::I8)
+            }
             Shape::Select => true,
             Shape::Widen(from, signed) => widen(from, signed, elem.bits()),
             Shape::Narrow(from) => {
                 let mut e = elem;
                 while e.bits() < from.bits() {
-                    if !has(VecOp::Bin(B::UnzipEven), e) {
+                    if !has(VecOp::Bin(B::UnzipEven), e) && !has(VecOp::Tbl, VecElem::I8) {
                         return false;
                     }
                     e = e.widen().expect("narrower");
@@ -373,11 +609,172 @@ impl<'a> Tree<'a> {
         Some(())
     }
 
+    /// The tree for `2 * one` contiguous stores (`32B` = `2x V128`, e.g. `4x f64` / `4x i64`), sharing splats & consts.
+    pub fn grow_wide2(&mut self, members: Vec<u32>) -> Option<()> {
+        let elem = self.split(members[0])?.1;
+        let one = 128 / elem.bits() as usize;
+        if members.len() != 2 * one {
+            return None;
+        }
+        let mut lo = Vec::with_capacity(one);
+        let mut hi = Vec::with_capacity(one);
+        for (k, &m) in members.iter().enumerate() {
+            let val = self.split(m)?.2[0].1;
+            if k < one {
+                lo.push(val);
+            } else {
+                hi.push(val);
+            }
+        }
+        let n = self.bundle(Shape::StoreWide2, elem, Vec::new(), members)?;
+        let v0 = self.value(lo, elem, 0);
+        let v1 = self.value(hi, elem, 0);
+        if matches!(self.nodes[v0].kind, Kind::Gather) || matches!(self.nodes[v1].kind, Kind::Gather) {
+            self.cut(n);
+            return None;
+        }
+        self.nodes[n].args.push(v0);
+        self.nodes[n].args.push(v1);
+        Some(())
+    }
+
+    /// The tree for `2 * one` contiguous stores (32B) split into even/odd AoS lanes (`ZipLo`/`ZipHi`).
+    pub fn grow_interleave2(&mut self, members: Vec<u32>) -> Option<()> {
+        let elem = self.split(members[0])?.1;
+        let one = 128 / elem.bits() as usize;
+        if members.len() != 2 * one {
+            return None;
+        }
+        let mut even = Vec::with_capacity(one);
+        let mut odd = Vec::with_capacity(one);
+        for (k, &m) in members.iter().enumerate() {
+            let val = self.split(m)?.2[0].1;
+            if k % 2 == 0 {
+                even.push(val);
+            } else {
+                odd.push(val);
+            }
+        }
+        let n = self.bundle(Shape::StoreInterleave2, elem, Vec::new(), members)?;
+        let ve = self.value(even, elem, 0);
+        let vo = self.value(odd, elem, 0);
+        if matches!(self.nodes[ve].kind, Kind::Gather) && matches!(self.nodes[vo].kind, Kind::Gather) {
+            self.cut(n);
+            return None;
+        }
+        self.nodes[n].args.push(ve);
+        self.nodes[n].args.push(vo);
+        Some(())
+    }
+
+    /// The tree for `4 * one` contiguous stores (64B) split into 4 AoS channels (`x, y, z, w`) via 2-stage 4x4 `ZipLo`/`ZipHi`.
+    pub fn grow_interleave4(&mut self, members: Vec<u32>) -> Option<()> {
+        let elem = self.split(members[0])?.1;
+        let one = 128 / elem.bits() as usize;
+        if members.len() != 4 * one {
+            return None;
+        }
+        let mut ch = [
+            Vec::with_capacity(one),
+            Vec::with_capacity(one),
+            Vec::with_capacity(one),
+            Vec::with_capacity(one),
+        ];
+        for (k, &m) in members.iter().enumerate() {
+            ch[k & 3].push(self.split(m)?.2[0].1);
+        }
+        let n = self.bundle(Shape::StoreInterleave4, elem, Vec::new(), members)?;
+        let mut nodes = Vec::with_capacity(4);
+        let mut gathers = 0usize;
+        for lanes in ch {
+            let v = self.value(lanes, elem, 0);
+            if matches!(self.nodes[v].kind, Kind::Gather) {
+                gathers += 1;
+            }
+            nodes.push(v);
+        }
+        if gathers >= 3 {
+            self.cut(n);
+            return None;
+        }
+        self.nodes[n].args.extend(nodes);
+        Some(())
+    }
+
+    /// The tree for a horizontal integer reduction (`members[0]` is the root instruction; `members` are all internal
+    /// reduction instructions; `leaves` are `128 / elem.bits()` (`1x V128`) or `256 / elem.bits()` (`2x V128`) leaves).
+    pub fn grow_reduce(&mut self, op: VecBinOp, elem: VecElem, members: Vec<u32>, leaves: Vec<Arg>) -> Option<()> {
+        let one = 128 / elem.bits() as usize;
+        if leaves.len() != one && leaves.len() != 2 * one {
+            return None;
+        }
+        let n = self.bundle(Shape::Reduce(op, leaves.len() as u8), elem, Vec::new(), members)?;
+        if leaves.len() == one {
+            let v = self.value(leaves, elem, 0);
+            // Only worthwhile if the leaves actually form a real vector bundle (not a pure scalar gather).
+            if matches!(self.nodes[v].kind, Kind::Gather) {
+                return None;
+            }
+            self.nodes[n].args.push(v);
+        } else {
+            let hi = leaves[one..].to_vec();
+            let lo = leaves[..one].to_vec();
+            let v0 = self.value(lo, elem, 0);
+            let v1 = self.value(hi, elem, 0);
+            if matches!(self.nodes[v0].kind, Kind::Gather) || matches!(self.nodes[v1].kind, Kind::Gather) {
+                return None;
+            }
+            self.nodes[n].args.push(v0);
+            self.nodes[n].args.push(v1);
+        }
+        Some(())
+    }
+
+    /// The tree for a bit-exact IEEE-754 ordered horizontal floating-point reduction (`members[0]` is the root).
+    pub fn grow_ordered_reduce(
+        &mut self,
+        op: OrdOp,
+        elem: VecElem,
+        members: Vec<u32>,
+        leaves: Vec<Arg>,
+        steps: Vec<(OrdArg, OrdArg)>,
+    ) -> Option<()> {
+        let one = 128 / elem.bits() as usize;
+        if leaves.len() != one && leaves.len() != 2 * one {
+            return None;
+        }
+        let n = self.bundle(Shape::OrderedReduce(op, leaves.len() as u8), elem, Vec::new(), members)?;
+        if leaves.len() == one {
+            let v = self.value(leaves, elem, 0);
+            if matches!(self.nodes[v].kind, Kind::Gather) {
+                self.cut(n);
+                return None;
+            }
+            self.nodes[n].args.push(v);
+        } else {
+            let v0 = self.value(leaves[..one].to_vec(), elem, 0);
+            let v1 = self.value(leaves[one..].to_vec(), elem, 0);
+            if matches!(self.nodes[v0].kind, Kind::Gather) || matches!(self.nodes[v1].kind, Kind::Gather) {
+                self.cut(n);
+                return None;
+            }
+            self.nodes[n].args.push(v0);
+            self.nodes[n].args.push(v1);
+        }
+        self.ord_steps = steps;
+        Some(())
+    }
+
     /// Adds a bundle, unless its instructions cannot be done at one time.
     fn bundle(&mut self, shape: Shape, elem: VecElem, lanes: Vec<Arg>, members: Vec<u32>) -> Option<usize> {
         let n = self.nodes.len();
+        let lane_cnt = match shape {
+            Shape::Reduce(_, l) | Shape::OrderedReduce(_, l) => l as usize,
+            _ if !lanes.is_empty() => lanes.len(),
+            _ => members.len(),
+        };
         if n == MAX_NODES
-            || !self.can(shape, elem, members.len())
+            || !self.can(shape, elem, lane_cnt)
             || members.iter().any(|&m| self.owner[m as usize] != NONE)
         {
             return None;
@@ -402,8 +799,29 @@ impl<'a> Tree<'a> {
     fn needs_itself(&self, n: usize) -> bool {
         let mut seen = vec![false; self.seg.len()];
         let mut todo: Vec<u32> = Vec::new();
+        let has_internal = matches!(
+            self.nodes[n].kind,
+            Kind::Bundle(
+                Shape::Reduce(..)
+                    | Shape::OrderedReduce(..)
+                    | Shape::Bin(
+                        VecBinOp::MinS
+                            | VecBinOp::MaxS
+                            | VecBinOp::MinU
+                            | VecBinOp::MaxU
+                            | VecBinOp::FMin
+                            | VecBinOp::FMax
+                    )
+                    | Shape::Un(VecUnOp::Abs)
+            )
+        );
         for &m in &self.nodes[n].members {
-            todo.extend(self.seg.before(m));
+            for &b in self.seg.before(m) {
+                // Internal edges inside a reduction or fused Select(ICmp) bundle are expected; only an external path back is a cycle.
+                if !has_internal || self.owner[b as usize] != n as u32 {
+                    todo.push(b);
+                }
+            }
         }
         while let Some(i) = todo.pop() {
             if std::mem::replace(&mut seen[i as usize], true) {
@@ -430,7 +848,8 @@ impl<'a> Tree<'a> {
         }
         let plain = |kind| Node { kind, elem, lanes: lanes.clone(), members: Vec::new(), args: Vec::new() };
         let same = lanes.iter().all(|&a| self.konst(a) == self.konst(lanes[0]));
-        if lanes.iter().all(|&a| self.konst(a).is_some()) && (same || supports(self.target, VecOp::Const, elem)) {
+        let can_const = same || supports(self.target, VecOp::Const, elem) || supports(self.target, VecOp::Lane, VecElem::I64);
+        if lanes.iter().all(|&a| self.konst(a).is_some()) && can_const {
             self.nodes.push(plain(Kind::Const));
             return self.nodes.len() - 1;
         }
@@ -508,11 +927,66 @@ impl<'a> Tree<'a> {
         if parts.iter().any(|p| p.0 != shape || p.1 != elem) {
             shape = mixed(&parts)?;
         }
-        if matches!(shape, Shape::Store | Shape::Cmp(..)) {
+        if matches!(
+            shape,
+            Shape::Store
+                | Shape::StoreWide2
+                | Shape::StoreInterleave2
+                | Shape::StoreInterleave4
+                | Shape::Reduce(..)
+                | Shape::Cmp(..)
+                | Shape::MaskBin(..)
+                | Shape::MaskNot
+                | Shape::MaskWiden(_)
+                | Shape::MaskNonZero
+        ) {
             return None;
         }
         let start = self.nodes.len();
         let mut args: Vec<Vec<(VecElem, Arg)>> = parts.into_iter().map(|p| p.2).collect();
+        // When `Select(ICmp)` fuses into `Min`/`Max` or `Abs`, absorb any single-use companion `ICmp`/`ICmpImm`
+        // (and `IntUn::Neg` for `Abs`) in `seg` so they disappear cleanly with zero phantom scalar extracts.
+        if matches!(
+            shape,
+            Shape::Bin(
+                VecBinOp::MinS | VecBinOp::MaxS | VecBinOp::MinU | VecBinOp::MaxU | VecBinOp::FMin | VecBinOp::FMax
+            )
+        ) {
+            let n_lanes = members.len();
+            for k in 0..n_lanes {
+                if let Inst::Select { cond, .. } = *self.inst(members[k])
+                    && self.uses[cond.index()] == 1
+                    && let Some(cj) = self.seg.find(self.w.defs, cond)
+                    && !members.contains(&cj)
+                    && self.owner[cj as usize] == NONE
+                {
+                    members.push(cj);
+                }
+            }
+        } else if shape == Shape::Un(VecUnOp::Abs) {
+            let n_lanes = members.len();
+            for k in 0..n_lanes {
+                if let Inst::Select { cond, tval, fval, .. } = *self.inst(members[k]) {
+                    if self.uses[cond.index()] == 1
+                        && let Some(cj) = self.seg.find(self.w.defs, cond)
+                        && !members.contains(&cj)
+                        && self.owner[cj as usize] == NONE
+                    {
+                        members.push(cj);
+                    }
+                    for cand in [tval, fval] {
+                        if self.uses[cand.index()] == 1
+                            && let Some(nj) = self.seg.find(self.w.defs, cand)
+                            && matches!(self.inst(nj), Inst::IntUn { op: IntUnOp::Neg, .. })
+                            && !members.contains(&nj)
+                            && self.owner[nj as usize] == NONE
+                        {
+                            members.push(nj);
+                        }
+                    }
+                }
+            }
+        }
         let n = self.bundle(shape, elem, lanes, members)?;
         self.arrange(shape, &mut args);
         for k in 0..args[0].len() {
@@ -534,33 +1008,152 @@ impl<'a> Tree<'a> {
         Some(n)
     }
 
-    /// The comparisons that decide between lanes as wide as those of `elem`.
+    /// The comparisons or boolean mask trees that decide between lanes as wide as those of `elem`.
     fn condition(&mut self, lanes: Vec<Arg>, elem: VecElem, depth: u32) -> Option<usize> {
-        let mut members = Vec::with_capacity(lanes.len());
-        for a in &lanes {
-            let Arg::Val(v) = *a else { return None };
-            // (The scalar result is 0 or 1, that of the vector all ones: nobody else may read it.)
-            if self.uses[v.index()] != 1 {
-                return None;
-            }
-            members.push(self.seg.find(self.w.defs, v)?);
-        }
-        let parts: Option<Vec<_>> = members.iter().map(|&m| self.split(m)).collect();
-        let parts = parts?;
-        let (shape, e) = (parts[0].0, parts[0].1);
-        if !matches!(shape, Shape::Cmp(..)) || e.bits() != elem.bits() || parts.iter().any(|p| p.0 != shape || p.1 != e)
-        {
+        if depth >= MAX_DEPTH {
             return None;
         }
-        let mut args: Vec<Vec<(VecElem, Arg)>> = parts.into_iter().map(|p| p.2).collect();
-        let n = self.bundle(shape, e, lanes, members)?;
-        self.arrange(shape, &mut args);
-        for k in 0..2 {
-            let column: Vec<Arg> = args.iter().map(|a| a[k].1).collect();
-            let a = self.value(column, e, depth);
-            self.nodes[n].args.push(a);
+        let mut members = Vec::with_capacity(lanes.len());
+        let mut single_use = true;
+        for a in &lanes {
+            let Arg::Val(v) = *a else {
+                single_use = false;
+                break;
+            };
+            // (The scalar result is 0 or 1, that of the vector all ones: nobody else may read it.)
+            if self.uses[v.index()] != 1 {
+                single_use = false;
+                break;
+            }
+            let Some(m) = self.seg.find(self.w.defs, v) else {
+                single_use = false;
+                break;
+            };
+            if members.contains(&m) || self.owner[m as usize] != NONE {
+                single_use = false;
+                break;
+            }
+            members.push(m);
         }
-        Some(n)
+        if single_use {
+            // Compound boolean `And` / `Or` / `Xor` over condition sub-trees.
+            if let Inst::IntBin { ty: crate::ir::Ty::I8, op: op0 @ (IntBinOp::And | IntBinOp::Or | IntBinOp::Xor), .. } =
+                *self.inst(members[0])
+                && members.iter().all(|&m| matches!(*self.inst(m), Inst::IntBin { ty: crate::ir::Ty::I8, op, .. } if op == op0))
+            {
+                let vop = match op0 {
+                    IntBinOp::And => VecBinOp::And,
+                    IntBinOp::Or => VecBinOp::Or,
+                    _ => VecBinOp::Xor,
+                };
+                let (lhs_col, rhs_col): (Vec<Arg>, Vec<Arg>) = members
+                    .iter()
+                    .map(|&m| match *self.inst(m) {
+                        Inst::IntBin { lhs, rhs, .. } => (Arg::Val(lhs), Arg::Val(rhs)),
+                        _ => unreachable!(),
+                    })
+                    .unzip();
+                let start = self.nodes.len();
+                let n = self.bundle(Shape::MaskBin(vop), elem, lanes.clone(), members)?;
+                let (Some(a), Some(b)) =
+                    (self.condition(lhs_col, elem, depth + 1), self.condition(rhs_col, elem, depth + 1))
+                else {
+                    self.cut(start);
+                    return None;
+                };
+                self.nodes[n].args.extend([a, b]);
+                return Some(n);
+            }
+            // Boolean negation `Xor(c, 1)` over a condition sub-tree.
+            if members.iter().all(|&m| {
+                matches!(*self.inst(m), Inst::IntBinImm { ty: crate::ir::Ty::I8, op: IntBinOp::Xor, imm, .. } if (imm & 1) == 1)
+            }) {
+                let lhs_col: Vec<Arg> = members
+                    .iter()
+                    .map(|&m| match *self.inst(m) {
+                        Inst::IntBinImm { lhs, .. } => Arg::Val(lhs),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                let start = self.nodes.len();
+                let n = self.bundle(Shape::MaskNot, elem, lanes.clone(), members)?;
+                let Some(a) = self.condition(lhs_col, elem, depth + 1) else {
+                    self.cut(start);
+                    return None;
+                };
+                self.nodes[n].args.push(a);
+                return Some(n);
+            }
+            // Direct `ICmp` / `ICmpImm` / `FCmp` (same width OR narrower width widened via `MaskWiden`).
+            if let Some(parts) = members.iter().map(|&m| self.split(m)).collect::<Option<Vec<_>>>() {
+                let (shape, e) = (parts[0].0, parts[0].1);
+                if matches!(shape, Shape::Cmp(..))
+                    && parts.iter().all(|p| p.0 == shape && p.1 == e)
+                    && (e.bits() == elem.bits()
+                        || (e.bits() < elem.bits() && self.can(Shape::MaskWiden(e), elem, lanes.len())))
+                {
+                    let mut args: Vec<Vec<(VecElem, Arg)>> = parts.into_iter().map(|p| p.2).collect();
+                    let start = self.nodes.len();
+                    let n = self.bundle(shape, e, lanes, members)?;
+                    self.arrange(shape, &mut args);
+                    for k in 0..2 {
+                        let column: Vec<Arg> = args.iter().map(|a| a[k].1).collect();
+                        let a = self.value(column, e, depth + 1);
+                        self.nodes[n].args.push(a);
+                    }
+                    if e.bits() == elem.bits() {
+                        return Some(n);
+                    }
+                    if self.nodes.len() == MAX_NODES {
+                        self.cut(start);
+                        return None;
+                    }
+                    self.nodes.push(Node {
+                        kind: Kind::Bundle(Shape::MaskWiden(e)),
+                        elem,
+                        lanes: Vec::new(),
+                        members: Vec::new(),
+                        args: vec![n],
+                    });
+                    return Some(self.nodes.len() - 1);
+                }
+            }
+        }
+        // Bare `I8` boolean vector (e.g. `flags: &[bool]` contiguous load) converted via `MaskNonZero` (+ `MaskWiden`).
+        let all_i8 = lanes.iter().all(|a| matches!(*a, Arg::Val(v) if self.w.f.val_ty(v) == crate::ir::Ty::I8));
+        if all_i8
+            && self.can(Shape::MaskNonZero, VecElem::I8, lanes.len())
+            && (elem.bits() == 8 || self.can(Shape::MaskWiden(VecElem::I8), elem, lanes.len()))
+        {
+            let start = self.nodes.len();
+            let v = self.value(lanes, VecElem::I8, depth + 1);
+            if matches!(self.nodes[v].kind, Kind::Gather | Kind::Const | Kind::Splat(_))
+                || self.nodes.len() + 2 > MAX_NODES
+            {
+                self.cut(start);
+                return None;
+            }
+            let nz = self.nodes.len();
+            self.nodes.push(Node {
+                kind: Kind::Bundle(Shape::MaskNonZero),
+                elem: VecElem::I8,
+                lanes: Vec::new(),
+                members: Vec::new(),
+                args: vec![v],
+            });
+            if elem.bits() == 8 {
+                return Some(nz);
+            }
+            self.nodes.push(Node {
+                kind: Kind::Bundle(Shape::MaskWiden(VecElem::I8)),
+                elem,
+                lanes: Vec::new(),
+                members: Vec::new(),
+                args: vec![nz],
+            });
+            return Some(self.nodes.len() - 1);
+        }
+        None
     }
 
     /// Loads of neighbouring places, in any order.
@@ -584,15 +1177,70 @@ impl<'a> Tree<'a> {
         }
         at.sort_unstable();
         let size = elem.bits() as i64 / 8;
-        if at.windows(2).any(|w| w[1].0 != w[0].0.wrapping_add(size)) {
+        let shape = if at.windows(2).all(|w| w[1].0 == w[0].0.wrapping_add(size)) {
+            Shape::Load
+        } else if lanes.len() as i64 * size == 16
+            && let Some(stride) = [2u8, 4].into_iter().find(|&s| {
+                at.windows(2).all(|w| w[1].0 == w[0].0.wrapping_add(s as i64 * size))
+            })
+        {
+            // Stride-2 or stride-4 AoS deinterleave: only legal when the full `stride * 16`-byte window is provably
+            // in-bounds (either inside the stack slot or bracketed by existing accesses to the same base in `seg`).
+            let span = stride as i64 * 16;
+            let base_slot = first.slot.map(|s| &self.w.f.slots[s as usize]);
+            let mut cov_lo = at[0].0;
+            let mut cov_hi = at.last().unwrap().0 + size;
+            for a in &self.seg.accesses {
+                if a.place.slot == first.slot
+                    && let Some(d) = a.place.lin.sub(&first.lin).and_then(|x| x.sconst())
+                {
+                    cov_lo = cov_lo.min(d);
+                    cov_hi = cov_hi.max(d + a.size as i64);
+                }
+            }
+            let in_bounds = |lo: i64, hi: i64| -> bool {
+                if lo >= cov_lo && hi <= cov_hi {
+                    return true;
+                }
+                if let Some(sl) = base_slot
+                    && let Some(c) = first.lin.sconst()
+                    && let Some(s_lo) = c.checked_add(lo)
+                    && let Some(s_hi) = c.checked_add(hi)
+                {
+                    return s_lo >= 0 && (s_hi as u64) <= sl.size as u64;
+                }
+                false
+            };
+            let off_ok = |field: u8| -> bool {
+                let m0 = members[at[0].1];
+                let o0 = match *self.inst(m0) {
+                    Inst::Load { off, .. } => off,
+                    Inst::SlotLoad { off, .. } => off as i32,
+                    _ => 0,
+                };
+                o0.checked_sub(field as i32 * size as i32)
+                    .and_then(|b| b.checked_add((stride as i32 - 1) * 16))
+                    .is_some()
+            };
+            // Prefer the `field` aligning `base_lo` to `cov_lo` (modulo `stride * size`) so sibling `.x/.y/.z/.w`
+            // bundles share identical `VecLoad` offsets for GVN CSE!
+            let pref = ((at[0].0 - cov_lo).rem_euclid(stride as i64 * size) / size) as u8;
+            let field = std::iter::once(pref)
+                .chain((0..stride).filter(|&f| f != pref))
+                .find(|&f| {
+                    let lo = at[0].0 - f as i64 * size;
+                    in_bounds(lo, lo + span) && off_ok(f)
+                })?;
+            Shape::LoadStride(stride, field)
+        } else {
             return None;
-        }
+        };
         if at.iter().enumerate().all(|(i, x)| x.1 == i) {
-            return self.bundle(Shape::Load, elem, lanes, members);
+            return self.bundle(shape, elem, lanes, members);
         }
         let sorted: Vec<Arg> = at.iter().map(|&(_, k)| lanes[k]).collect();
         let start = self.nodes.len();
-        self.bundle(Shape::Load, elem, sorted, at.iter().map(|&(_, k)| members[k]).collect())?;
+        self.bundle(shape, elem, sorted, at.iter().map(|&(_, k)| members[k]).collect())?;
         let Some((n, perm)) = self.reordered(&lanes, elem) else {
             self.cut(start);
             return None;
@@ -653,8 +1301,10 @@ impl<'a> Tree<'a> {
         if p.0 == Shape::Load {
             let (Some(a), Some(b)) = (self.seg.access(i), self.seg.access(j)) else { return 0 };
             let far = (a.place.slot == b.place.slot).then(|| b.place.lin.sub(&a.place.lin)).flatten();
+            let sz = p.1.bits() as i64 / 8;
             return match far.and_then(|d| d.sconst()) {
-                Some(d) if d == p.1.bits() as i64 / 8 => 8,
+                Some(d) if d == sz => 8,
+                Some(d) if d == 2 * sz || d == 4 * sz => 6,
                 Some(d) if d.unsigned_abs() < 16 => 3,
                 _ => 1,
             };
@@ -699,6 +1349,24 @@ impl<'a> Tree<'a> {
                     }
                 }
             }
+            // Extra absorbed companion `ICmp`/`ICmpImm` instructions (fused into `Min`/`Max` or `Reduce(Min/Max)`)
+            // also disappear with this bundle, so their operand uses do not require scalar extracts!
+            let extras = match n.kind {
+                Kind::Bundle(Shape::Reduce(..) | Shape::OrderedReduce(..)) => &n.members[..],
+                _ if !n.lanes.is_empty() && n.members.len() > n.lanes.len() => &n.members[n.lanes.len()..],
+                _ => &[],
+            };
+            for &m in extras {
+                if matches!(
+                    self.inst(m),
+                    Inst::ICmp { .. }
+                        | Inst::ICmpImm { .. }
+                        | Inst::FCmp { .. }
+                        | Inst::IntUn { op: IntUnOp::Neg, .. }
+                ) {
+                    self.inst(m).for_each_use(|v| inside.push((v, 1)));
+                }
+            }
         }
         inside.sort_unstable();
         let mut out = Vec::new();
@@ -722,18 +1390,163 @@ impl<'a> Tree<'a> {
     pub fn gain(&self) -> i32 {
         let mut gain = 0;
         for (i, n) in self.nodes.iter().enumerate() {
-            let count = n.lanes.len().max(n.members.len()) as i32;
-            // Pairs of loads or stores take one instruction, except of the narrow types.
-            let memory = if n.elem.bits() < 32 { 2 * count } else { count };
+            let count = if !n.lanes.is_empty() { n.lanes.len() as i32 } else { n.members.len() as i32 };
+            // ARM64 pairs 32/64-bit scalar loads/stores into `ldp`/`stp`; x86_64 has no load/store pair.
+            let memory = if n.elem.bits() < 32 || self.target.is_x86_64() { 2 * count } else { count };
             gain += match n.kind {
                 Kind::Bundle(s) => match s {
-                    Shape::Store => memory - 2,
+                    Shape::Store => {
+                        // Direct full-128B `2x 64-bit` load->store copy (`VecLoad + VecStore`): frees 2 GPRs on ARM64
+                        // and unlocks +64KB offsets / `ldp q + stp q` pairing even when `memory - 2 == 0`.
+                        let copy128 = !self.target.is_x86_64()
+                            && count == 2
+                            && n.elem.bits() == 64
+                            && self.address_cost(n) == 0
+                            && n.args.first().is_some_and(|&a| {
+                                self.nodes[a].kind == Kind::Bundle(Shape::Load) && self.address_cost(&self.nodes[a]) == 0
+                            });
+                        memory - 2 + i32::from(copy128)
+                    }
+                    Shape::StoreWide2 => {
+                        // On ARM64, two contiguous `VecStore`s pair into 1 `stp q0, q1` (`2` half-insns); x86_64 uses 2 `movups` (`4`).
+                        memory - if self.target.is_x86_64() { 4 } else { 2 } - self.address_cost(n)
+                    }
+                    Shape::StoreInterleave2 => {
+                        let zip = if supports(self.target, VecOp::Bin(VecBinOp::ZipLo), n.elem) { 2 } else { 6 };
+                        memory - (4 + 2 * zip + self.address_cost(n))
+                    }
+                    Shape::StoreInterleave4 => {
+                        let zip = if supports(self.target, VecOp::Bin(VecBinOp::ZipLo), n.elem) { 2 } else { 6 };
+                        memory - (8 + 8 * zip + self.address_cost(n))
+                    }
+                    Shape::Reduce(op, _) => {
+                        let one = (128 / n.elem.bits()) as i32;
+                        let saved = 2 * n.members.len() as i32;
+                        let combine = if n.args.len() == 2 { 2 } else { 0 };
+                        let red_mm = match op {
+                            VecBinOp::MinS => Some(crate::ir::VecRedOp::MinS),
+                            VecBinOp::MaxS => Some(crate::ir::VecRedOp::MaxS),
+                            VecBinOp::MinU => Some(crate::ir::VecRedOp::MinU),
+                            VecBinOp::MaxU => Some(crate::ir::VecRedOp::MaxU),
+                            _ => None,
+                        };
+                        let fold = if op == VecBinOp::Add && supports(self.target, VecOp::ReduceAdd, n.elem) {
+                            4
+                        } else if red_mm.is_some_and(|r| supports(self.target, VecOp::Reduce(r), n.elem)) {
+                            4
+                        } else if supports(self.target, VecOp::Bin(op), n.elem)
+                            && (supports(self.target, VecOp::Ext, n.elem)
+                                || supports(self.target, VecOp::Tbl, VecElem::I8))
+                        {
+                            4 * one.trailing_zeros() as i32 + 2
+                        } else if red_mm.is_some() {
+                            6 * one - 4
+                        } else {
+                            4 * one - 2
+                        };
+                        saved - (combine + fold)
+                    }
+                    Shape::OrderedReduce(_, l) => {
+                        // Scalar `FltBin` ops stay in exact IEEE-754 order; lane 0 of each vector is 0-cost float extract.
+                        // On ARM64, a 2-vector `4x f64` dot/ALU reduction pairs 128-bit `ldp q` across both vectors.
+                        let pair_bonus = if !self.target.is_x86_64()
+                            && n.elem == VecElem::F64
+                            && n.args.len() == 2
+                            && n.args
+                                .iter()
+                                .all(|&a| matches!(self.nodes[a].kind, Kind::Bundle(Shape::Bin(_) | Shape::Un(_))))
+                        {
+                            4
+                        } else {
+                            0
+                        };
+                        -2 * (l as i32 - n.args.len() as i32) + pair_bonus
+                    }
                     Shape::Load => memory - 2 - self.address_cost(n),
+                    Shape::LoadStride(stride, field) => {
+                        let unzip = if supports(self.target, VecOp::Bin(VecBinOp::UnzipEven), n.elem) { 2 } else { 6 };
+                        // Check whether an earlier `LoadStride` node in this tree shares the same aligned base window
+                        // (so `slp/emit.rs` reuses its `VecLoad`s and first-stage `Unzip`s directly!).
+                        let key = |m0: u32, f: u8, e: VecElem| -> Option<(Option<u32>, crate::scev::Lin)> {
+                            let p = self.seg.access(m0)?.place;
+                            let off = (f as i64 * (e.bits() as i64 / 8)) as u64;
+                            Some((p.slot, p.lin.sub(&crate::scev::Lin::konst_of(p.lin.bits, off))?))
+                        };
+                        let my_key = key(n.members[0], field, n.elem);
+                        let mut shared_loads = false;
+                        let mut shared_stage1 = false;
+                        if let Some(mk) = my_key {
+                            for prev in &self.nodes[..i] {
+                                if let Kind::Bundle(Shape::LoadStride(ps, pf)) = prev.kind
+                                    && ps == stride
+                                    && prev.elem.bits() == n.elem.bits()
+                                    && key(prev.members[0], pf, prev.elem) == Some(mk)
+                                {
+                                    shared_loads = true;
+                                    if stride == 4 && (pf & 1) == (field & 1) {
+                                        shared_stage1 = true;
+                                    }
+                                }
+                            }
+                        }
+                        let load_cost = if shared_loads { 0 } else { 2 * stride as i32 + self.address_cost(n) };
+                        let n_unzips = if stride == 2 {
+                            1
+                        } else if shared_stage1 {
+                            1
+                        } else {
+                            3
+                        };
+                        memory - (load_cost + n_unzips * unzip)
+                    }
                     Shape::AddSub(_) => 2 * count - if n.elem.is_float() { 4 } else { 6 },
                     Shape::MulAdd(_) => 2 * count - if self.target.is_x86_64() { 4 } else { 2 },
-                    Shape::Cmp(_, false) | Shape::Bin(_) | Shape::Un(_) | Shape::Select => 2 * count - 2,
+                    Shape::Bin(_) | Shape::Un(VecUnOp::Abs) => 2 * n.members.len() as i32 - 2,
+                    Shape::RotImm(r) => {
+                        let cost = if r % 8 == 0 && supports(self.target, VecOp::Tbl, VecElem::I8) {
+                            if self.pre.is_some() { 2 } else { 4 }
+                        } else {
+                            6
+                        };
+                        2 * count - cost
+                    }
+                    Shape::Cmp(VecBinOp::CmGtU, _)
+                        if n.elem == VecElem::I64
+                            && !supports(self.target, VecOp::Bin(VecBinOp::CmGtU), VecElem::I64) =>
+                    {
+                        2 * count - 6
+                    }
+                    Shape::Cmp(VecBinOp::CmGeS, _)
+                        if n.elem.is_float()
+                            && !supports(self.target, VecOp::Bin(VecBinOp::CmGeS), n.elem) =>
+                    {
+                        2 * count - 6
+                    }
+                    Shape::Cmp(_, false) | Shape::Un(_) | Shape::Select => 2 * count - 2,
                     // The two values of the select change places.
                     Shape::Cmp(_, true) => 2 * count - 2,
+                    Shape::MaskBin(_) => {
+                        let inv_cost: i32 = n
+                            .args
+                            .iter()
+                            .filter(|&&a| self.is_inverted_mask(a))
+                            .count() as i32
+                            * 2;
+                        2 * count - 2 - inv_cost
+                    }
+                    Shape::MaskNot => {
+                        if self.is_inverted_mask(n.args[0]) { 2 * count } else { 2 * count - 2 }
+                    }
+                    Shape::MaskWiden(from) => {
+                        if supports(self.target, VecOp::Un(VecUnOp::ExtLoS), from) {
+                            -2 * steps(from, n.elem) as i32
+                        } else if self.pre.is_some() {
+                            -2
+                        } else {
+                            -4
+                        }
+                    }
+                    Shape::MaskNonZero => -4,
                     Shape::Widen(from, _) => -2 * steps(from, n.elem) as i32,
                     Shape::Narrow(from) => -2 * steps(n.elem, from) as i32,
                     Shape::Bits(from) if from.is_float() != n.elem.is_float() => 2 * count,
@@ -762,7 +1575,24 @@ impl<'a> Tree<'a> {
                     let free = if n.elem.is_float() { 1 } else { 0 };
                     -each * (count - free)
                 }
-                Kind::Whole(_) => 0,
+                Kind::Whole(_) => {
+                    // Single-use `VecExtract` lanes absorbed via a full-width `Whole` disappear (dual of `wanted()`).
+                    if n.lanes.len() * n.elem.bits() as usize == 128 {
+                        let each = if n.elem.is_float() { 2 } else { 4 };
+                        let dead = n
+                            .lanes
+                            .iter()
+                            .enumerate()
+                            .filter(|&(k, a)| {
+                                matches!(*a, Arg::Val(v) if self.uses[v.index()] == 1)
+                                    && !(n.elem.is_float() && k == 0)
+                            })
+                            .count() as i32;
+                        each * dead
+                    } else {
+                        0
+                    }
+                }
                 Kind::Perm(p) => match Order::of(&p[..n.lanes.len()], n.elem) {
                     Order::Turn(_) => -2,
                     Order::Reverse => -4,
@@ -779,6 +1609,15 @@ impl<'a> Tree<'a> {
             };
         }
         gain
+    }
+
+    /// Whether mask node `idx` produces an inverted mask (`Cmp(_, true)`, possibly wrapped in `MaskWiden`).
+    fn is_inverted_mask(&self, idx: usize) -> bool {
+        match self.nodes[idx].kind {
+            Kind::Bundle(Shape::Cmp(_, true)) => true,
+            Kind::Bundle(Shape::MaskWiden(_)) => self.is_inverted_mask(self.nodes[idx].args[0]),
+            _ => false,
+        }
     }
 
     /// Whether a splat is only multiplied with floating-point vectors: `fmul` takes one lane for all.

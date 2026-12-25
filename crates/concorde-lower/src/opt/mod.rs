@@ -1389,4 +1389,344 @@ mod tests {
         assert!(active.iter().any(|o| o.code == OP_FRAMEADDR && o.a == 64), "escaping OP_FRAMEADDR must remain: {active:?}");
         assert!(active.iter().any(|o| o.code == OP_STORE && o.a == 16), "field store into escaping >32B struct must remain: {active:?}");
     }
+
+    #[test]
+    fn wave100_w24_w32_multi_reg_return_tco_and_live_arm64_jit() {
+        // 1. `tail_call_opt` forwards W24 (3 words) & W32 (4 words) register returns into `OP_TAILCALL`.
+        let mut w32_tco = vec![
+            Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 2, a: 96, b: 0 },
+            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 },
+            Op { code: OP_ARG, ty: TY_I64, flags: 0, d: 0, a: 16, b: 0 },
+            Op { code: OP_CALL, ty: TY_I64, flags: 0, d: 0, a: 7, b: 0 },
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 0, d: 32, a: 0, b: 0 },
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 1, d: 40, a: 0, b: 0 },
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 2, d: 48, a: 0, b: 0 },
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 3, d: 56, a: 0, b: 0 },
+            Op { code: OP_ARG, ty: TY_I64, flags: 0, d: 0, a: 32, b: 0 },
+            Op { code: OP_ARG, ty: TY_I64, flags: 1, d: 0, a: 40, b: 0 },
+            Op { code: OP_ARG, ty: TY_I64, flags: 2, d: 0, a: 48, b: 0 },
+            Op { code: OP_ARG, ty: TY_I64, flags: 3, d: 0, a: 56, b: 0 },
+            Op { code: OP_RET, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 },
+        ];
+        assert!(cfg::tail_call_opt(&mut w32_tco, &[], 0), "4-word x0..=x3 forward must become OP_TAILCALL");
+        assert!(w32_tco.iter().any(|o| o.code == OP_TAILCALL && o.a == 7));
+        assert!(!w32_tco.iter().any(|o| matches!(o.code, OP_CALL | OP_RETVAL | OP_RET)));
+
+        // 2. Negative guard: swapped return words (x2 <- s3, x3 <- s2) MUST NOT become `OP_TAILCALL`!
+        let mut swapped = vec![
+            Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 2, a: 96, b: 0 },
+            Op { code: OP_CALL, ty: TY_I64, flags: 0, d: 0, a: 7, b: 0 },
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 0, d: 32, a: 0, b: 0 },
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 1, d: 40, a: 0, b: 0 },
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 2, d: 48, a: 0, b: 0 },
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 3, d: 56, a: 0, b: 0 },
+            Op { code: OP_ARG, ty: TY_I64, flags: 0, d: 0, a: 32, b: 0 },
+            Op { code: OP_ARG, ty: TY_I64, flags: 1, d: 0, a: 40, b: 0 },
+            Op { code: OP_ARG, ty: TY_I64, flags: 2, d: 0, a: 56, b: 0 },
+            Op { code: OP_ARG, ty: TY_I64, flags: 3, d: 0, a: 48, b: 0 },
+            Op { code: OP_RET, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 },
+        ];
+        assert!(!cfg::tail_call_opt(&mut swapped, &[], 0), "swapped x2/x3 return words must NOT become OP_TAILCALL");
+
+        // 3. Live ARM64 JIT test: direct call, indirect `OP_CALLIND`, and tail-called `W32` (`x0..=x3`) 4-word returns.
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::builder::FuncBuilder;
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            use concorde_gpu::MetalContext;
+
+            let ctx = MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 8, blocks: 16 }).unwrap();
+            let f_make = m.declare_func();
+            let f_fwd = m.declare_func();
+            let f_entry = m.declare_func();
+            m.names = vec!["_w32_make".into(), "_w32_fwd".into(), "_w32_entry".into()];
+            m.exports = vec![("_w32_entry".into(), f_entry.0)];
+
+            // `_w32_make(a, b)` -> returns 4 words `[a+1, b+2, a^b, a*3 + b]` in `x0..=x3`.
+            {
+                let mut fb = FuncBuilder::new(&mut m, f_make, 0);
+                let ps = fb.params(&[TY_I64, TY_I64]);
+                let w0 = fb.slot(TY_I64);
+                let w1 = fb.slot(TY_I64);
+                let w2 = fb.slot(TY_I64);
+                let w3 = fb.slot(TY_I64);
+                let t3 = fb.slot(TY_I64);
+                let k3 = fb.konst_new(TY_I64, 3);
+                fb.imm(OP_ADDI, TY_I64, w0, ps[0], 1);
+                fb.imm(OP_ADDI, TY_I64, w1, ps[1], 2);
+                fb.bin(OP_XOR, TY_I64, w2, ps[0], ps[1]);
+                fb.bin(OP_MUL, TY_I64, t3, ps[0], k3);
+                fb.bin(OP_ADD, TY_I64, w3, t3, ps[1]);
+                for (k, &w) in [w0, w1, w2, w3].iter().enumerate() {
+                    fb.op(OP_ARG, TY_I64, k as u16, 0, w, 0);
+                }
+                fb.ret();
+                fb.finish();
+            }
+            // `_w32_fwd(a, b)` -> calls `_w32_make(a, b)` and forwards `x0..=x3` (becomes `OP_TAILCALL`!).
+            {
+                let mut fb = FuncBuilder::new(&mut m, f_fwd, 0);
+                let ps = fb.params(&[TY_I64, TY_I64]);
+                fb.op(OP_ARG, TY_I64, 0, 0, ps[0], 0);
+                fb.op(OP_ARG, TY_I64, 1, 0, ps[1], 0);
+                fb.op(OP_CALL, TY_I64, 0, 0, f_make.0, 0);
+                let dst = fb.slot_bytes(32, 8);
+                for k in 0..4u32 {
+                    fb.op(OP_RETVAL, TY_I64, k as u16, dst + 8 * k, 0, 0);
+                }
+                for k in 0..4u32 {
+                    fb.op(OP_ARG, TY_I64, k as u16, 0, dst + 8 * k, 0);
+                }
+                fb.ret();
+                fb.finish();
+            }
+            // `_w32_entry(a, b)` -> invokes `_w32_fwd` both directly AND indirectly (`OP_CALLIND`) and folds all 8 words.
+            {
+                let mut fb = FuncBuilder::new(&mut m, f_entry, 0);
+                let ps = fb.params(&[TY_I64, TY_I64]);
+                let d1 = fb.slot_bytes(32, 8);
+                fb.op(OP_ARG, TY_I64, 0, 0, ps[0], 0);
+                fb.op(OP_ARG, TY_I64, 1, 0, ps[1], 0);
+                fb.op(OP_CALL, TY_I64, 0, 0, f_fwd.0, 0);
+                for k in 0..4u32 {
+                    fb.op(OP_RETVAL, TY_I64, k as u16, d1 + 8 * k, 0, 0);
+                }
+                let fp = fb.slot(TY_PTR);
+                fb.op(OP_FUNCADDR, TY_PTR, 0, fp, f_make.0, 0);
+                let d2 = fb.slot_bytes(32, 8);
+                fb.op(OP_ARG, TY_I64, 0, 0, ps[1], 0);
+                fb.op(OP_ARG, TY_I64, 1, 0, ps[0], 0);
+                fb.op(OP_CALLIND, TY_I64, 0, 0, fp, 0);
+                for k in 0..4u32 {
+                    fb.op(OP_RETVAL, TY_I64, k as u16, d2 + 8 * k, 0, 0);
+                }
+                // Checksum: `(w0 + w1*5 + w2*7 + w3*11) + (v0 + v1*13 + v2*17 + v3*19)`.
+                let weights = [1u64, 5, 7, 11, 1, 13, 17, 19];
+                let slots = [d1, d1 + 8, d1 + 16, d1 + 24, d2, d2 + 8, d2 + 16, d2 + 24];
+                let mut acc = fb.konst_new(TY_I64, 0);
+                for (&s, &wt) in slots.iter().zip(&weights) {
+                    let kw = fb.konst_new(TY_I64, wt);
+                    let prod = fb.bin_new(OP_MUL, TY_I64, s, kw);
+                    acc = fb.bin_new(OP_ADD, TY_I64, acc, prod);
+                }
+                fb.ret_val(TY_I64, acc);
+                fb.finish();
+            }
+            let mut plan = concorde_codegen::strip::Funcs::reachable(&m);
+            crate::peephole::optimize_and_prune_reachable(
+                &mut m,
+                &mut plan,
+                false,
+                true,
+                true,
+                false,
+                OptCfg::from_mode(opt_mode::O2, false),
+            );
+            let mut jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            for &(a, b) in &[(0i64, 0i64), (7, 19), (-12345, 98765), (0x1122_3344, 0x5566_7788)] {
+                let mk = |x: i64, y: i64| [x.wrapping_add(1), y.wrapping_add(2), x ^ y, x.wrapping_mul(3).wrapping_add(y)];
+                let w = mk(a, b);
+                let v = mk(b, a);
+                let want = w[0]
+                    .wrapping_add(w[1].wrapping_mul(5))
+                    .wrapping_add(w[2].wrapping_mul(7))
+                    .wrapping_add(w[3].wrapping_mul(11))
+                    .wrapping_add(v[0])
+                    .wrapping_add(v[1].wrapping_mul(13))
+                    .wrapping_add(v[2].wrapping_mul(17))
+                    .wrapping_add(v[3].wrapping_mul(19));
+                assert_eq!(jit.call_i64(sym_hash("_w32_entry"), a, b).unwrap(), want);
+            }
+        }
+    }
+
+    #[test]
+    fn wave101_arg_abi_w24_w32_direct_indirect_overflow_and_frameaddr_live_jit() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use crate::abi::{ParamIr, emit_call_for, emit_call_ind_for, emit_params_planned};
+            use concorde_codegen::builder::FuncBuilder;
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            use concorde_gpu::MetalContext;
+
+            let ctx = MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 1024, funcs: 8, blocks: 16 }).unwrap();
+            let f_packed = m.declare_func();
+            let f_overflow = m.declare_func();
+            let f_entry = m.declare_func();
+            m.names = vec!["_arg_packed".into(), "_arg_overflow".into(), "_arg_entry".into()];
+            m.exports = vec![("_arg_entry".into(), f_entry.0)];
+
+            // 1. `_arg_packed(a: W24 [x0..x2], b: W32 [x3..x6], c: W8 [x7]) -> i64`
+            //    Reads `a` directly from `Base::Fr`, takes `&b` via `OP_FRAMEADDR` (testing contiguous 32B frame_obj!),
+            //    and computes `a0 + a1*3 + a2*5 + b0*7 + b1*11 + b2*13 + b3*17 + c*19`.
+            {
+                let mut fb = FuncBuilder::new(&mut m, f_packed, 0);
+                fb.enable_frame_objs();
+                let (ps, _) = emit_params_planned(&mut fb, false, &[ParamIr::Words(3), ParamIr::Words(4), ParamIr::Ty(TY_I64)]);
+                let bp = fb.slot(TY_PTR);
+                fb.frame_addr(bp, ps[1]);
+                let b0 = fb.slot(TY_I64);
+                let b1 = fb.slot(TY_I64);
+                let b2 = fb.slot(TY_I64);
+                let b3 = fb.slot(TY_I64);
+                fb.load(TY_I64, b0, bp, 0);
+                fb.load(TY_I64, b1, bp, 8);
+                fb.load(TY_I64, b2, bp, 16);
+                fb.load(TY_I64, b3, bp, 24);
+                let slots = [ps[0], ps[0] + 8, ps[0] + 16, b0, b1, b2, b3, ps[2]];
+                let weights = [1u64, 3, 5, 7, 11, 13, 17, 19];
+                let mut acc = fb.konst_new(TY_I64, 0);
+                for (&s, &w) in slots.iter().zip(&weights) {
+                    let kw = fb.konst_new(TY_I64, w);
+                    let p = fb.bin_new(OP_MUL, TY_I64, s, kw);
+                    acc = fb.bin_new(OP_ADD, TY_I64, acc, p);
+                }
+                fb.ret_val(TY_I64, acc);
+                fb.finish();
+            }
+
+            // 2. `_arg_overflow(a: W24 [x0..x2], b: W24 [x3..x5], c_ptr: Ind [x6], d: W8 [x7], e_ptr: Ind [stk+0]) -> i64`
+            //    Computes `(a0+a1+a2) + 2*(b0+b1+b2) + 3*(c0+c1+c2) + 5*d + 7*(e0+e1+e2)`.
+            {
+                let mut fb = FuncBuilder::new(&mut m, f_overflow, 0);
+                fb.enable_frame_objs();
+                let (ps, _) = emit_params_planned(
+                    &mut fb,
+                    false,
+                    &[ParamIr::Words(3), ParamIr::Words(3), ParamIr::Ty(TY_PTR), ParamIr::Ty(TY_I64), ParamIr::Ty(TY_PTR)],
+                );
+                let sum3_fr = |fb: &mut FuncBuilder<'_>, base: u32| {
+                    let t = fb.bin_new(OP_ADD, TY_I64, base, base + 8);
+                    fb.bin_new(OP_ADD, TY_I64, t, base + 16)
+                };
+                let sum3_ptr = |fb: &mut FuncBuilder<'_>, ptr: u32| {
+                    let w0 = fb.slot(TY_I64);
+                    let w1 = fb.slot(TY_I64);
+                    let w2 = fb.slot(TY_I64);
+                    fb.load(TY_I64, w0, ptr, 0);
+                    fb.load(TY_I64, w1, ptr, 8);
+                    fb.load(TY_I64, w2, ptr, 16);
+                    let t = fb.bin_new(OP_ADD, TY_I64, w0, w1);
+                    fb.bin_new(OP_ADD, TY_I64, t, w2)
+                };
+                let sa = sum3_fr(&mut fb, ps[0]);
+                let sb = sum3_fr(&mut fb, ps[1]);
+                let sc = sum3_ptr(&mut fb, ps[2]);
+                let se = sum3_ptr(&mut fb, ps[4]);
+                let mut acc = sa;
+                for (s, w) in [(sb, 2u64), (sc, 3), (ps[3], 5), (se, 7)] {
+                    let kw = fb.konst_new(TY_I64, w);
+                    let p = fb.bin_new(OP_MUL, TY_I64, s, kw);
+                    acc = fb.bin_new(OP_ADD, TY_I64, acc, p);
+                }
+                fb.ret_val(TY_I64, acc);
+                fb.finish();
+            }
+
+            // 3. `_arg_entry(x, y)`: invokes `_arg_packed` directly + via `OP_CALLIND`, plus `_arg_overflow` directly.
+            {
+                let mut fb = FuncBuilder::new(&mut m, f_entry, 16);
+                let ps = fb.params(&[TY_I64, TY_I64]);
+                let mk_words = |fb: &mut FuncBuilder<'_>, offs: &[u32]| -> Vec<u32> {
+                    offs.iter()
+                        .map(|&k| {
+                            let s = fb.slot(TY_I64);
+                            let base = if k & 1 == 0 { ps[0] } else { ps[1] };
+                            fb.imm(OP_ADDI, TY_I64, s, base, k);
+                            s
+                        })
+                        .collect()
+                };
+                let a = mk_words(&mut fb, &[1, 2, 3]);
+                let b = mk_words(&mut fb, &[4, 5, 6, 7]);
+                let c = fb.slot(TY_I64);
+                fb.bin(OP_XOR, TY_I64, c, ps[0], ps[1]);
+                let args1 = [
+                    (TY_I64, a[0]), (TY_I64, a[1]), (TY_I64, a[2]),
+                    (TY_I64, b[0]), (TY_I64, b[1]), (TY_I64, b[2]), (TY_I64, b[3]),
+                    (TY_I64, c),
+                ];
+                let r1 = emit_call_for(&mut fb, false, f_packed, &args1, Some(TY_I64)).unwrap();
+
+                let fp = fb.slot(TY_PTR);
+                fb.op(OP_FUNCADDR, TY_PTR, 0, fp, f_packed.0, 0);
+                let args2 = [
+                    (TY_I64, a[2]), (TY_I64, a[1]), (TY_I64, a[0]),
+                    (TY_I64, b[3]), (TY_I64, b[2]), (TY_I64, b[1]), (TY_I64, b[0]),
+                    (TY_I64, c),
+                ];
+                let r2 = emit_call_ind_for(&mut fb, false, fp, &args2, Some(TY_I64)).unwrap();
+
+                // Overflow call: c_obj and e_obj passed by pointer (`x6` and `stack+0`).
+                let c_obj = fb.slot_bytes(24, 8);
+                let e_obj = fb.slot_bytes(24, 8);
+                for (i, &w) in a.iter().enumerate() {
+                    fb.copy(TY_I64, c_obj + 8 * i as u32, w);
+                }
+                for (i, &w) in b[..3].iter().enumerate() {
+                    fb.copy(TY_I64, e_obj + 8 * i as u32, w);
+                }
+                let cp = fb.slot(TY_PTR);
+                let ep = fb.slot(TY_PTR);
+                fb.frame_addr(cp, c_obj);
+                fb.frame_addr(ep, e_obj);
+                let args3 = [
+                    (TY_I64, a[0]), (TY_I64, a[1]), (TY_I64, a[2]),
+                    (TY_I64, b[0]), (TY_I64, b[1]), (TY_I64, b[2]),
+                    (TY_PTR, cp),
+                    (TY_I64, c),
+                    (TY_PTR, ep),
+                ];
+                let r3 = emit_call_for(&mut fb, false, f_overflow, &args3, Some(TY_I64)).unwrap();
+
+                let t12 = fb.bin_new(OP_ADD, TY_I64, r1, r2);
+                let tot = fb.bin_new(OP_ADD, TY_I64, t12, r3);
+                fb.ret_val(TY_I64, tot);
+                fb.finish();
+            }
+
+            let mut plan = concorde_codegen::strip::Funcs::reachable(&m);
+            crate::peephole::optimize_and_prune_reachable(
+                &mut m,
+                &mut plan,
+                false,
+                true,
+                true,
+                false,
+                OptCfg::from_mode(opt_mode::O2, false),
+            );
+            let mut jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            for &(x, y) in &[(0i64, 0i64), (10, 20), (-77, 1234), (0x1234_5678, 0x0F0F_0F0F)] {
+                let a = [y.wrapping_add(1), x.wrapping_add(2), y.wrapping_add(3)];
+                let b = [x.wrapping_add(4), y.wrapping_add(5), x.wrapping_add(6), y.wrapping_add(7)];
+                let c = x ^ y;
+                let packed = |aa: [i64; 3], bb: [i64; 4], cc: i64| {
+                    aa[0]
+                        .wrapping_add(aa[1].wrapping_mul(3))
+                        .wrapping_add(aa[2].wrapping_mul(5))
+                        .wrapping_add(bb[0].wrapping_mul(7))
+                        .wrapping_add(bb[1].wrapping_mul(11))
+                        .wrapping_add(bb[2].wrapping_mul(13))
+                        .wrapping_add(bb[3].wrapping_mul(17))
+                        .wrapping_add(cc.wrapping_mul(19))
+                };
+                let w1 = packed(a, b, c);
+                let w2 = packed([a[2], a[1], a[0]], [b[3], b[2], b[1], b[0]], c);
+                let sa = a[0].wrapping_add(a[1]).wrapping_add(a[2]);
+                let sb = b[0].wrapping_add(b[1]).wrapping_add(b[2]);
+                let w3 = sa
+                    .wrapping_add(sb.wrapping_mul(2))
+                    .wrapping_add(sa.wrapping_mul(3))
+                    .wrapping_add(c.wrapping_mul(5))
+                    .wrapping_add(sb.wrapping_mul(7));
+                assert_eq!(jit.call_i64(sym_hash("_arg_entry"), x, y).unwrap(), w1.wrapping_add(w2).wrapping_add(w3));
+            }
+        }
+    }
 }

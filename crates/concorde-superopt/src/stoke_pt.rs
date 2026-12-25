@@ -20,9 +20,9 @@ use crate::gpu_eval::{
     collect_score_super_unlocked, collect_stoke_mutate_unlocked, score_super_batch_unlocked,
 };
 use crate::isa::{
-    AppleCost, AppleCostModel, MAX_CONST_POOL, MAX_SUPER_OPS, NEON_SEARCH_OPS, SCALAR_SEARCH_OPS, SuperInst,
-    SuperOp, SuperProg, SuperType, Val128, VecBank, eval_prog_cpu, hamming_arith_distance, matches_bank,
-    pack_super_cand, pack_super_vecs, unpack_super_cand,
+    AppleCost, AppleCostModel, MAX_CONST_POOL, MAX_SUPER_OPS, NEON_SEARCH_OPS, SCALAR_SEARCH_OPS, SuperArch,
+    SuperInst, SuperOp, SuperProg, SuperType, Val128, VecBank, X64_SCALAR_SEARCH_OPS, eval_prog_cpu,
+    hamming_arith_distance, matches_bank, pack_super_cand, pack_super_vecs, unpack_super_cand,
 };
 use crate::synth::{SuperProveResult, cegis_verify_and_refine, extract_magic_constants, extract_neon_constants};
 
@@ -261,7 +261,11 @@ impl ParallelTemperingStoke {
             v.push(SuperOp::ConstVec);
             v
         } else {
-            let mut v = SCALAR_SEARCH_OPS.to_vec();
+            let base = match cfg.cost_model.arch {
+                SuperArch::Arm64 => SCALAR_SEARCH_OPS,
+                SuperArch::X86_64 => X64_SCALAR_SEARCH_OPS,
+            };
+            let mut v = base.to_vec();
             v.push(SuperOp::Const);
             v
         };
@@ -381,11 +385,19 @@ impl ParallelTemperingStoke {
         if n_islands == 0 {
             return self.stats.clone();
         }
+        let mut deadline = deadline;
         if self.eval_vecs <= N_FAST_VECS
             && let Some(gpu_ref) = gpu
-            && gpu_ref.lock().is_ok_and(|mut ev| ev.has_gpu())
         {
-            return self.run_gpu_batched_until(bank, deadline, gpu_ref);
+            let probe_start = Instant::now();
+            if gpu_ref.lock().is_ok_and(|mut ev| ev.has_gpu()) {
+                return self.run_gpu_batched_until(bank, deadline, gpu_ref);
+            }
+            // Don't let lazy one-shot Metal device probing starve the CPU fallback deadline!
+            let probe_elapsed = probe_start.elapsed();
+            if probe_elapsed >= Duration::from_millis(5) {
+                deadline += probe_elapsed;
+            }
         }
 
         let swap_iv = self.cfg.swap_interval.max(8);
@@ -691,8 +703,44 @@ impl ParallelTemperingStoke {
         // 1) spec ops -> 2) 12 essential core 1-cycle ALU/imm ops (NEVER starved!) ->
         // 3) matched context family fused ARM64 super-ops -> 4) remaining top universal super-ops up to 36.
         const MAX_CONE_PALETTE: usize = 36;
+        let is_x64 = self.cfg.cost_model.arch == SuperArch::X86_64;
         let mut pal: Vec<u32> = Vec::with_capacity(MAX_CONE_PALETTE);
         let mut push_op = |op: SuperOp| {
+            if is_x64
+                && matches!(
+                    op,
+                    SuperOp::Bic
+                        | SuperOp::Orn
+                        | SuperOp::Eon
+                        | SuperOp::Extr
+                        | SuperOp::SubLsl
+                        | SuperOp::AddLsr
+                        | SuperOp::SubLsr
+                        | SuperOp::AddAsr
+                        | SuperOp::SubAsr
+                        | SuperOp::AndLsl
+                        | SuperOp::AndLsr
+                        | SuperOp::AndAsr
+                        | SuperOp::OrLsl
+                        | SuperOp::OrLsr
+                        | SuperOp::OrAsr
+                        | SuperOp::XorLsl
+                        | SuperOp::XorLsr
+                        | SuperOp::XorAsr
+                        | SuperOp::Ubfx
+                        | SuperOp::Sbfx
+                        | SuperOp::Bfi
+                        | SuperOp::CSInc
+                        | SuperOp::CSInv
+                        | SuperOp::CSNeg
+                        | SuperOp::MAdd
+                        | SuperOp::MSub
+                        | SuperOp::Rbit
+                        | SuperOp::Cls
+                )
+            {
+                return;
+            }
             let code = op.as_u8() as u32;
             if !pal.contains(&code) && pal.len() < MAX_CONE_PALETTE {
                 pal.push(code);
@@ -734,6 +782,13 @@ impl ParallelTemperingStoke {
                     | SuperOp::ICmpSLe
                     | SuperOp::ICmpEq0
                     | SuperOp::ICmpSGe0
+                    | SuperOp::MinS
+                    | SuperOp::MaxS
+                    | SuperOp::MinU
+                    | SuperOp::MaxU
+                    | SuperOp::SatAddU
+                    | SuperOp::SatSubU
+                    | SuperOp::Abs
             ) {
                 has_cmp_or_sel = true;
             }
@@ -805,6 +860,7 @@ impl ParallelTemperingStoke {
                 SuperOp::MaxS,
                 SuperOp::MinU,
                 SuperOp::MaxU,
+                SuperOp::SatAddU,
                 SuperOp::SatSubU,
                 SuperOp::Abs,
             ] {
@@ -819,12 +875,18 @@ impl ParallelTemperingStoke {
                 SuperOp::Ubfx,
                 SuperOp::Sbfx,
                 SuperOp::Bfi,
+                SuperOp::Extr,
                 SuperOp::RorImm,
                 SuperOp::AndLsl,
                 SuperOp::OrLsl,
+                SuperOp::OrLsr,
                 SuperOp::XorLsl,
+                SuperOp::XorLsr,
+                SuperOp::XorAsr,
                 SuperOp::Ctz,
                 SuperOp::Clz,
+                SuperOp::Rbit,
+                SuperOp::Popcnt,
             ] {
                 push_op(op);
             }
@@ -873,6 +935,32 @@ impl ParallelTemperingStoke {
                 }
             }
         }
+        // Wave 99/119: seed complementary masks (`!v & mask`, e.g. `!7` for align-down `x & !7`) and adjacent
+        // offset/bound hints (`-k`, `k - 1`, `k + 1`) so GPU STOKE discovers bit-clear, clamp, & range wins directly!
+        for inst in &self.spec.insts {
+            if matches!(inst.op, SuperOp::AndImm | SuperOp::OrImm | SuperOp::XorImm) {
+                let comp = (!inst.imm) & mask;
+                if (((comp as i32) as i64 as u64) & mask) == comp {
+                    let u = comp as u32;
+                    if !imms.contains(&u) && imms.len() < 16 {
+                        imms.push(u);
+                    }
+                }
+            } else if matches!(inst.op, SuperOp::AddImm | SuperOp::SubImm) {
+                for cand_imm in [
+                    0u64.wrapping_sub(inst.imm) & mask,
+                    inst.imm.wrapping_sub(1) & mask,
+                    inst.imm.wrapping_add(1) & mask,
+                ] {
+                    if (((cand_imm as i32) as i64 as u64) & mask) == cand_imm {
+                        let u = cand_imm as u32;
+                        if !imms.contains(&u) && imms.len() < 16 {
+                            imms.push(u);
+                        }
+                    }
+                }
+            }
+        }
         if imms.is_empty() {
             imms.push(0);
             imms.push(1);
@@ -885,7 +973,8 @@ impl ParallelTemperingStoke {
                 shifts.push(sv);
             }
         }
-        // Seed bitfield `lsb` hints from spec `Ubfx`/`Sbfx` and shifted bitmasks (`AndImm` trailing zeros).
+        // Seed bitfield `lsb` hints from spec `Ubfx`/`Sbfx` and shifted bitmasks (`AndImm` trailing zeros + MSB).
+        let bits = self.spec.ty.bits();
         for inst in &self.spec.insts {
             let hint = match inst.op {
                 SuperOp::Ubfx | SuperOp::Sbfx | SuperOp::Bfi => (inst.imm as u32) & sm,
@@ -893,6 +982,7 @@ impl ParallelTemperingStoke {
                     let v = inst.imm & mask;
                     if v != 0 { v.trailing_zeros() & sm } else { 0 }
                 }
+                SuperOp::ICmpSLt | SuperOp::ICmpSLe | SuperOp::ICmpSGe0 => bits.saturating_sub(1) & sm,
                 _ => 0,
             };
             if hint > 0 && !shifts.contains(&hint) && shifts.len() < 16 {
@@ -2220,6 +2310,80 @@ mod tests {
         assert!(
             !matches_bank(&const_zero, &bank),
             "Const(0) must be rejected immediately by the 64-vector fast bank without needing SAT"
+        );
+    }
+
+    #[test]
+    fn wave108_gpu_stoke_x64_palette_excludes_arm64_ops_and_discovers_native_win() {
+        // `(x ^ y) | x == x | y` — 2 ops -> 1 op native on x86_64!
+        let spec = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::Xor, 0, 1),
+                SuperInst::binary(SuperOp::Or, 2, 0),
+            ],
+            3,
+        );
+        let mut bank = VecBank::generate_for(&spec, N_FAST_VECS, 0x1080_6400);
+        let cfg = StokePtCfg {
+            max_ops: 4,
+            budget_ms: 400,
+            seed: 0x1080_6401,
+            cost_model: AppleCostModel::X64_SPEED,
+            ..StokePtCfg::default()
+        };
+        let mut stoke = ParallelTemperingStoke::new(&spec, &bank, cfg.clone());
+        // Verify x86_64 search palette contains ZERO ARM64-only ops!
+        for &op in &stoke.palette {
+            assert!(
+                op == SuperOp::Const || crate::isa::X64_SCALAR_SEARCH_OPS.contains(&op),
+                "x86_64 STOKE palette leaked non-x64 op {:?}",
+                op
+            );
+            assert!(
+                !matches!(
+                    op,
+                    SuperOp::Bic
+                        | SuperOp::Orn
+                        | SuperOp::Eon
+                        | SuperOp::CSInc
+                        | SuperOp::CSInv
+                        | SuperOp::CSNeg
+                        | SuperOp::Rbit
+                        | SuperOp::Cls
+                        | SuperOp::Bfi
+                        | SuperOp::MAdd
+                        | SuperOp::MSub
+                ),
+                "x86_64 STOKE palette must exclude ARM64-only op {:?}",
+                op
+            );
+        }
+        let report = stoke.run_until(&mut bank, Instant::now() + Duration::from_millis(cfg.budget_ms));
+        let (best, cost) = report.best.expect("x86_64 STOKE must discover a proven win for (x^y)|x");
+        assert!(cost.is_strictly_better_than(AppleCostModel::X64_SPEED.cost(&spec)));
+        assert_eq!(best.insts.len(), 1, "expected 1-op Or on x86_64: {:?}", best.insts);
+        assert_eq!(best.insts[0].op, SuperOp::Or);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&spec, &best, cfg.sat_conflict_budget),
+            SuperProveResult::Proven
+        );
+
+        // Exercise live Metal GPU STOKE (`search_stoke_pt_with_gpu`) with `X64_SPEED` (CPU fallback under no-gpu):
+        let gpu = std::sync::Arc::new(std::sync::Mutex::new(crate::gpu_eval::Evaluator::new(true)));
+        let mut gbank = VecBank::generate_for(&spec, N_FAST_VECS, 0x1080_6402);
+        let grep = search_stoke_pt_with_gpu(&spec, &mut gbank, cfg.clone(), Some(&gpu));
+        let (gbest, gcost) = grep.best.expect("x86_64 GPU STOKE must discover a proven win for (x^y)|x");
+        assert!(gcost.is_strictly_better_than(AppleCostModel::X64_SPEED.cost(&spec)));
+        assert!(
+            gbest.insts.iter().all(|i| crate::isa::X64_SCALAR_SEARCH_OPS.contains(&i.op) || matches!(i.op, SuperOp::Const)),
+            "x86_64 GPU STOKE must emit only x86_64-legal ops: {:?}",
+            gbest.insts
+        );
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&spec, &gbest, cfg.sat_conflict_budget),
+            SuperProveResult::Proven
         );
     }
 }

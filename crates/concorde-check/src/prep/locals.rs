@@ -19,7 +19,7 @@ pub fn path_words(b: &Body, n: u32) -> Option<Vec<u32>> {
     if qself && take == 0 {
         return None;
     }
-    let mut w = vec![];
+    let mut w = Vec::with_capacity(4);
     if b.fl(n) & k::F_GLOBAL != 0 {
         w.push(seg::ROOT);
     }
@@ -169,23 +169,24 @@ impl<'a> Walker<'a> {
                 self.scope.truncate(m);
             }
             k::STMT_LET => {
-                let kids = self.b.kid_list(n);
-                let pat =
-                    kids.iter().copied().find(|&c| (k::PAT_WILD..=k::PAT_CONST).contains(&self.b.kind[c as usize]));
-                for &c in &kids {
+                let pat = self
+                    .b
+                    .children(n)
+                    .find(|&c| (k::PAT_WILD..=k::PAT_CONST).contains(&self.b.kind[c as usize]));
+                self.for_kids(n, |s, c| {
                     if Some(c) != pat {
-                        self.node(c);
+                        s.node(c);
                     }
-                }
+                });
                 if let Some(p) = pat {
                     self.pattern(p);
                 }
             }
             k::E_LET => {
-                let kids = self.b.kid_list(n);
-                if kids.len() == 2 {
-                    self.node(kids[1]);
-                    self.pattern(kids[0]);
+                let mut it = self.b.children(n);
+                if let (Some(c0), Some(c1), None) = (it.next(), it.next(), it.next()) {
+                    self.node(c1);
+                    self.pattern(c0);
                 }
             }
             k::E_PATH => {
@@ -236,7 +237,26 @@ impl<'a> Walker<'a> {
                 _ => s.node(c),
             }),
             k::E_IF => {
-                let cs = self.b.kid_list(n);
+                let mut stack = [0u32; 8];
+                let mut len = 0usize;
+                let mut heap: Option<Vec<u32>> = None;
+                for c in self.b.children(n) {
+                    if let Some(v) = heap.as_mut() {
+                        v.push(c);
+                    } else if len < stack.len() {
+                        stack[len] = c;
+                        len += 1;
+                    } else {
+                        let mut v = Vec::with_capacity(16);
+                        v.extend_from_slice(&stack);
+                        v.push(c);
+                        heap = Some(v);
+                    }
+                }
+                let cs: &[u32] = match heap.as_deref() {
+                    Some(v) => v,
+                    None => &stack[..len],
+                };
                 let has_else = self.b.fl(n) & k::F_HAS_ELSE != 0;
                 let npairs = (cs.len() - has_else as usize) / 2;
                 for i in 0..npairs {
@@ -250,13 +270,15 @@ impl<'a> Walker<'a> {
                 }
             }
             k::E_FOR => {
-                let cs = self.b.kid_list(n);
-                let rest = if self.b.fl(n) & k::F_LABEL != 0 { &cs[1..] } else { &cs[..] };
-                if rest.len() == 3 {
-                    self.node(rest[1]);
+                let mut it = self.b.children(n);
+                if self.b.fl(n) & k::F_LABEL != 0 {
+                    let _ = it.next();
+                }
+                if let (Some(c0), Some(c1), Some(c2), None) = (it.next(), it.next(), it.next(), it.next()) {
+                    self.node(c1);
                     let m = self.scope.len();
-                    self.pattern(rest[0]);
-                    self.node(rest[2]);
+                    self.pattern(c0);
+                    self.node(c2);
                     self.scope.truncate(m);
                 }
             }
@@ -281,5 +303,89 @@ impl<'a> Walker<'a> {
             _ if (k::PAT_WILD..=k::PAT_CONST).contains(&kd) => self.pat(n),
             _ => self.kids_all(n),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::NONE;
+
+    fn add_path(b: &mut Body, par: u32, sym: u32) -> u32 {
+        let p = b.push(k::E_PATH, 0, NONE, par, [0, 0]);
+        let s = b.push(k::PATH_SEG, 0, sym, p, [0, 0]);
+        b.size[s as usize] = 1;
+        b.size[p as usize] = 2;
+        p
+    }
+
+    #[test]
+    fn wave123_walker_zero_alloc_let_if_for_matches_scoping() {
+        const SYM_X: u32 = 10;
+        const SYM_Y: u32 = 11;
+        const SYM_I: u32 = 12;
+
+        let mut b = Body::default();
+        let blk = b.push(k::E_BLOCK, 0, NONE, NONE, [0, 0]);
+
+        // `let x = x_outer;` -> initializer runs BEFORE `x` is bound!
+        let st_let = b.push(k::STMT_LET, 0, NONE, blk, [0, 0]);
+        let pat_x = b.push(k::PAT_IDENT, 0, SYM_X, st_let, [0, 0]);
+        b.size[pat_x as usize] = 1;
+        let init_x = add_path(&mut b, st_let, SYM_X);
+        b.size[st_let as usize] = b.len() as u32 - st_let;
+
+        // `if let y = x { y } else if ... (5 branches = 10 + 1 else = 11 kids > 8 stack spill!)`
+        let e_if = b.push(k::E_IF, k::F_HAS_ELSE, NONE, blk, [0, 0]);
+        let mut if_let_inits = Vec::new();
+        let mut if_let_uses = Vec::new();
+        let mut if_let_pats = Vec::new();
+        for _ in 0..5 {
+            let cond = b.push(k::E_LET, 0, NONE, e_if, [0, 0]);
+            let py = b.push(k::PAT_IDENT, 0, SYM_Y, cond, [0, 0]);
+            b.size[py as usize] = 1;
+            let rhs = add_path(&mut b, cond, SYM_X);
+            b.size[cond as usize] = b.len() as u32 - cond;
+            let body = b.push(k::E_BLOCK, 0, NONE, e_if, [0, 0]);
+            let use_y = add_path(&mut b, body, SYM_Y);
+            b.size[body as usize] = b.len() as u32 - body;
+            if_let_pats.push(py);
+            if_let_inits.push(rhs);
+            if_let_uses.push(use_y);
+        }
+        let else_blk = b.push(k::E_BLOCK, 0, NONE, e_if, [0, 0]);
+        let else_y = add_path(&mut b, else_blk, SYM_Y); // `y` out of scope in `else`!
+        let else_x = add_path(&mut b, else_blk, SYM_X); // `x` in scope in `else`!
+        b.size[else_blk as usize] = b.len() as u32 - else_blk;
+        b.size[e_if as usize] = b.len() as u32 - e_if;
+
+        // `'lbl: for i in x { i }` -> iter runs BEFORE `i` is bound, body sees `i`!
+        let e_for = b.push(k::E_FOR, k::F_LABEL, NONE, blk, [0, 0]);
+        let lbl = b.push(k::LIFETIME, 0, 99, e_for, [0, 0]);
+        b.size[lbl as usize] = 1;
+        let pat_i = b.push(k::PAT_IDENT, 0, SYM_I, e_for, [0, 0]);
+        b.size[pat_i as usize] = 1;
+        let iter_i = add_path(&mut b, e_for, SYM_I); // `i` NOT yet bound in iter expr!
+        let for_blk = b.push(k::E_BLOCK, 0, NONE, e_for, [0, 0]);
+        let for_use_i = add_path(&mut b, for_blk, SYM_I);
+        b.size[for_blk as usize] = b.len() as u32 - for_blk;
+        b.size[e_for as usize] = b.len() as u32 - e_for;
+
+        b.size[blk as usize] = b.len() as u32 - blk;
+
+        let no_consts = |_: u32| false;
+        let mut w = Walker::new(&mut b, &no_consts);
+        w.run();
+
+        assert_eq!(w.b.res[init_x as usize], 0, "let initializer must not see its own binding");
+        assert!(w.queries.iter().any(|q| q.node == init_x));
+        for k in 0..5 {
+            assert_eq!(w.b.res[if_let_inits[k] as usize], res::make(res::LOCAL, pat_x));
+            assert_eq!(w.b.res[if_let_uses[k] as usize], res::make(res::LOCAL, if_let_pats[k]));
+        }
+        assert_eq!(w.b.res[else_y as usize], 0, "if-let binding must not leak into else");
+        assert_eq!(w.b.res[else_x as usize], res::make(res::LOCAL, pat_x));
+        assert_eq!(w.b.res[iter_i as usize], 0, "for-loop iter must not see loop variable");
+        assert_eq!(w.b.res[for_use_i as usize], res::make(res::LOCAL, pat_i));
     }
 }

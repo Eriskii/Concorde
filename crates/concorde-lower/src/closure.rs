@@ -1,7 +1,7 @@
 //! Closures: construction (captures as fields) and closure body instances.
 
 use crate::R;
-use crate::abi::Abi;
+use crate::abi::{ArgAbi, ParamIr, RetAbi};
 use crate::cx::Cx;
 use crate::expr::V;
 use crate::fx::{Base, CloEnv, DropEnt, Fx, Pl};
@@ -166,8 +166,13 @@ impl Fx<'_, '_, '_> {
 
     fn finish_shim_call(mut self, target: Key, vals: &[(V, u32)], ret: u32) -> R<()> {
         self.sret_dst = self.ret_place()?.map(|d| (ret, d));
+        let (mask, cap) = if target.kind == kind::ITEM {
+            self.cx.direct_item_fast_arg(target.def)
+        } else {
+            (if self.cx.fast_reg_arg() { u16::MAX } else { 0 }, 8)
+        };
         let f = self.cx.func_id(self.b.m, target);
-        let v = self.emit_call(crate::call::Target::Direct(f), vals, ret)?;
+        let v = self.emit_call_with_mask(crate::call::Target::Direct(f), vals, ret, mask, cap)?;
         self.sret_dst = None;
         self.emit_return(Some((v, ret)))?;
         self.finish()
@@ -212,6 +217,24 @@ impl Fx<'_, '_, '_> {
         let p = fx.tmp(TY_PTR);
         fx.b.global_addr(p, false, off);
         vals.push((V::Sc(p, TY_PTR), fx.cx.loc_ref_ty()?));
+        fx.finish_shim_call(Key::item(def, key.args), &vals, ret)
+    }
+
+    /// `kind::ABI_SHIM`: indirect-ABI bridge for an item whose direct calls use selective non-escaping
+    /// `ArgAbi::{W24, W32}`: receives standard indirect (`mask = 0`) parameters and forwards to `Key::item`.
+    pub fn lower_abi_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
+        let def = key.def;
+        let tb = cx.body_of(def)?;
+        let mut fx = Fx::new(cx, m, fid, tb.clone(), key.args.clone());
+        let ret = fx.mono(tb.ret)?;
+        fx.ret_ty = ret;
+        let mut pts = tb.params.iter().map(|&p| fx.mono(p)).collect::<R<Vec<_>>>()?;
+        if fx.cx.track_caller(def) {
+            pts.push(fx.cx.loc_ref_ty()?);
+        }
+        let pls = fx.incoming(&pts, ret)?;
+        fx.begin_body();
+        let vals = fx.load_vals(&pls, &pts)?;
         fx.finish_shim_call(Key::item(def, key.args), &vals, ret)
     }
 
@@ -322,30 +345,39 @@ impl Fx<'_, '_, '_> {
         fx.ret_ty = ret;
         let cty = fx.mono(cl.ty)?;
         let ctl = fx.tl(cty)?;
-        let rabi = fx.abi_of_ty(ret)?;
-        let mut ptys = vec![];
-        if rabi == Abi::Ind {
-            ptys.push(TY_PTR);
+        let rabi = fx.ret_abi_of_ty(ret)?;
+        let is_x86 = fx.cx.target.arch == concorde_load::Arch::X86_64;
+        let fast_arg = fx.cx.fast_reg_arg();
+        let mut real: Vec<ParamIr> = Vec::with_capacity(cl.params.len() + 2);
+        let mut next_gpr = 0u32;
+        if rabi == RetAbi::Ind {
+            real.push(ParamIr::Ty(TY_PTR));
+            next_gpr += 1;
         }
-        ptys.push(TY_PTR);
-        let mut pts = vec![];
+        real.push(ParamIr::Ty(TY_PTR));
+        next_gpr += 1;
+        let mut pts = Vec::with_capacity(cl.params.len());
+        let mut pabis = Vec::with_capacity(cl.params.len());
         for &p in &cl.params {
             let t = fx.mono(p)?;
             let tl = fx.tl(t)?;
-            ptys.push(match Abi::of(&tl) {
-                Abi::Zst => 0xFF,
-                Abi::W8 => TY_I64,
-                Abi::W16 => TY_I128,
-                Abi::Ind => TY_PTR,
-            });
+            let a = ArgAbi::next_for_size(tl.size, fast_arg, is_x86, &mut next_gpr);
+            match a {
+                ArgAbi::Zst => {}
+                ArgAbi::W8 => real.push(ParamIr::Ty(TY_I64)),
+                ArgAbi::W16 => real.push(ParamIr::Ty(TY_I128)),
+                ArgAbi::W24 => real.push(ParamIr::Words(3)),
+                ArgAbi::W32 => real.push(ParamIr::Words(4)),
+                ArgAbi::Ind => real.push(ParamIr::Ty(TY_PTR)),
+            }
             pts.push(t);
+            pabis.push(a);
         }
-        let real: Vec<u8> = ptys.iter().copied().filter(|&t| t != 0xFF).collect();
-        let is_x86 = fx.cx.target.arch == concorde_load::Arch::X86_64;
         let from = fx.b.m.n_ops;
-        let slots = crate::abi::emit_params_for(&mut fx.b, is_x86, &real);
+        let (slots, top) = crate::abi::emit_params_planned(&mut fx.b, is_x86, &real);
+        fx.fr_top = fx.fr_top.max(top);
         let mut si = 0;
-        if rabi == Abi::Ind {
+        if rabi == RetAbi::Ind {
             fx.note_ptr(from, slots[si]);
             fx.sret = Some(slots[si]);
             si += 1;
@@ -354,14 +386,29 @@ impl Fx<'_, '_, '_> {
         si += 1;
         if ctl.size > 0 {
             fx.note_ptr(from, env_ptr);
+            if fx.nonnull {
+                if cl.kind == 0 {
+                    if fx.cx.freeze(cty) {
+                        fx.note_param_alias(from, env_ptr, true, true, 0);
+                    } else {
+                        let wf = fx.cx.word_freeze_mask(cty);
+                        fx.note_param_alias(from, env_ptr, false, false, wf);
+                    }
+                } else if fx.cx.unpin_safe(cty) {
+                    fx.note_param_alias(from, env_ptr, true, false, 0);
+                }
+            }
         }
         if fx.nonnull {
             let mut at = si;
-            for &t in &pts {
-                let tl = fx.tl(t)?;
-                let abi = Abi::of(&tl);
-                if abi != Abi::Zst {
-                    fx.note_param(from, slots[at], abi, &tl);
+            for (&t, &a) in pts.iter().zip(&pabis) {
+                if let Some(sa) = a.scalar_abi() {
+                    let tl = fx.tl(t)?;
+                    fx.note_param(from, slots[at], sa, &tl);
+                    let (noalias, readonly, word_freeze) = fx.cx.ptr_param_attrs_full(t, sa, &tl);
+                    fx.note_param_alias(from, slots[at], noalias, readonly, word_freeze);
+                }
+                if a != ArgAbi::Zst {
                     at += 1;
                 }
             }
@@ -381,14 +428,13 @@ impl Fx<'_, '_, '_> {
         let params: Vec<u32> = kids.iter().copied().filter(|&c| fx.nk(c) == k::PARAM).collect();
         // (`F_GEN`: the closure of an `iter!`, a coroutine-closure as an `async` one.)
         let async_cl = fx.fl(node) & (k::F_ASYNC | k::F_GEN) != 0;
-        for (pn, &t) in params.iter().zip(&pts) {
-            let tl = fx.tl(t)?;
-            let pl = match Abi::of(&tl) {
-                Abi::Zst => fx.obj(0, 1),
-                Abi::Ind => Pl { b: Base::Ptr(slots[si]), off: 0, meta: None },
+        for ((pn, &t), &a) in params.iter().zip(&pts).zip(&pabis) {
+            let pl = match a {
+                ArgAbi::Zst => fx.obj(0, 1),
+                ArgAbi::Ind => Pl { b: Base::Ptr(slots[si]), off: 0, meta: None },
                 _ => Pl { b: Base::Fr(slots[si]), off: 0, meta: None },
             };
-            if Abi::of(&tl) != Abi::Zst {
+            if a != ArgAbi::Zst {
                 si += 1;
             }
             // An `async` closure's parameter with a pattern is moved into the future whole.

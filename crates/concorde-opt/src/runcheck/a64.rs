@@ -416,9 +416,14 @@ impl Cpu<'_> {
                 if is_tail {
                     return self.tail(m, Callee::Import(import));
                 }
-                match self.call(m, pc + 2, Callee::Import(import))? {
-                    Next::Go => Ok(Next::Skip(3)),
-                    next => Ok(next),
+                if (words[0] & 0x7C00_0000) == 0x1400_0000 {
+                    // Direct 1-word `bl __stubs` trampoline call.
+                    self.call(m, pc, Callee::Import(import))
+                } else {
+                    match self.call(m, pc + 2, Callee::Import(import))? {
+                        Next::Go => Ok(Next::Skip(3)),
+                        next => Ok(next),
+                    }
                 }
             }
             NativeReloc::FuncAddr { func, .. } => address(self, FUNC + func as u64 * 16),

@@ -54,7 +54,9 @@ impl Cx<'_> {
             }
             i += 1;
         }
-        let mut entries: Vec<(u32, u32, Option<Key>)> = vec![];
+        let mut entries: Vec<(u32, u32, Option<Key>, u64, u64)> = vec![];
+        let vfe_on = self.opt_policy().vfe;
+        let track_devirt = !self.ceval.mode && vfe_on;
         for (tr, dargs) in traits {
             let mut cargs = dargs.clone();
             cargs[0] = t;
@@ -79,6 +81,13 @@ impl Cx<'_> {
                         {
                             Some(Key::new(kind::VSHIM, def, args))
                         }
+                        // A method whose direct calls use selective non-escaping `ArgAbi::{W24, W32}` needs the
+                        // indirect-ABI bridge shim in vtables.
+                        Instance::Item { def, args }
+                            if (def as usize) < self.w.defs.len() && self.fast_arg_mask(def) != 0 =>
+                        {
+                            Some(Key::new(kind::ABI_SHIM, def, args))
+                        }
                         Instance::Item { def, args } => Some(self.item_key(def, args)),
                         // A builtin `Fn*` impl (a fn pointer or fn item; a `call_once` of a closure): a shim.
                         Instance::Shim { method, args, builtin: "fn_ptr" | "closure_once" } => {
@@ -89,7 +98,12 @@ impl Cx<'_> {
                         _ => None,
                     }
                 };
-                entries.push((slot, meth, key));
+                let (h_c, h_d) = if vfe_on && slot >= 3 && key.is_some() {
+                    (self.dyn_method_sig_hash(meth, &cargs), self.dyn_method_sig_hash(meth, &dargs))
+                } else {
+                    (0, 0)
+                };
+                entries.push((slot, meth, key, h_c, h_d));
             }
         }
         // The supertraits' vptrs (rustc's `TraitVPtr`, for upcasting): their vtables are made first (each is a data
@@ -109,19 +123,47 @@ impl Cx<'_> {
         bytes[8..16].copy_from_slice(&(tl.size as u64).to_le_bytes());
         bytes[16..24].copy_from_slice(&(tl.align as u64).to_le_bytes());
         let off = m.add_data(&bytes, 8);
-        self.log_item(off, bytes.len(), 8, crate::merge::ik::CONTENT, 0);
+        self.log_item(off, bytes.len(), 8, crate::merge::ik::CONTENT | crate::merge::ik::IMMUT, 0);
         self.vtable_making();
         if self.needs_drop(t) {
             let f = self.func_id(m, Key::new(kind::DROP, t, vec![]));
             m.add_reloc(off, RelocTarget::Func(f), 0);
         }
-        for (slot, meth, key) in entries {
+        for (slot, meth, key, h_c, h_d) in entries {
             if let Some(key) = key {
                 let f = self.func_id(m, key);
                 let at = off + slot * 8;
                 m.add_reloc(at, RelocTarget::Func(f), 0);
                 if slot >= 3 {
-                    m.vtable_method_relocs.push((at, meth));
+                    if self.ceval.mode {
+                        if vfe_on {
+                            if h_c != 0 && h_c == h_d {
+                                self.sh.mark_vtable_ceval_sig(meth, h_d);
+                            } else if h_c != 0 && h_d != 0 {
+                                self.sh.mark_vtable_ceval_sig(meth, h_c);
+                                self.sh.mark_vtable_ceval_sig(meth, h_d);
+                            } else {
+                                self.sh.mark_vtable_ceval(meth);
+                            }
+                        } else {
+                            self.sh.mark_vtable_ceval(meth);
+                        }
+                    } else {
+                        m.vtable_method_relocs.push((at, meth));
+                        if track_devirt {
+                            if h_c != 0 && h_c == h_d {
+                                m.vtable_method_sigs.push((at, meth, h_d));
+                            } else if h_c != 0 && h_d != 0 {
+                                // Concrete vs dynamic normalization disagreed (e.g. revealed opaque): poison ONLY the
+                                // two affected partitions via `at == u32::MAX` without poisoning unrelated signatures!
+                                m.vtable_method_sigs.push((u32::MAX, meth, h_c));
+                                m.vtable_method_sigs.push((u32::MAX, meth, h_d));
+                            } else {
+                                // Unhashable signature: conservatively poison all partitions of `meth`.
+                                m.vtable_method_sigs.push((at, meth, 0));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -135,6 +177,56 @@ impl Cx<'_> {
 }
 
 impl Cx<'_> {
+    /// Structural, shard-independent, region-erased 64-bit hash of virtual trait method `meth`'s non-`Self`
+    /// monomorphized instantiation (`args[1..]` + declared non-receiver parameter types + return type).
+    /// Invariant under supertrait upcasting (`dyn Sub` -> `dyn Super`) and region subtyping; returns `0` if any
+    /// component fails normalization or contains an unresolved alias/param/infer (poisoning `meth` for devirt).
+    pub fn dyn_method_sig_hash(&mut self, meth: u32, args: &[u32]) -> u64 {
+        let sig = self.w.ty_of.get(meth as usize).copied().unwrap_or(0);
+        if sig == 0 || self.tkind(sig) != tk::FN_PTR {
+            return 0;
+        }
+        let Ok(msig) = self.mono(sig, args) else {
+            return 0;
+        };
+        if self.tkind(msig) != tk::FN_PTR {
+            return 0;
+        }
+        let li = self.ent(msig)[1];
+        let l = self.list(li);
+        if l.len() < 3 {
+            return 0;
+        }
+        let mut h = mix64(0x517c_c1b7_2722_0a95, meth as u64);
+        let targs = args.get(1..).unwrap_or(&[]);
+        h = mix64(h, targs.len() as u64);
+        for &a in targs {
+            if a != concorde_ty::consts::UNSET && (a & concorde_ty::consts::CONST_TAG) != 0 {
+                if !hash_erased_const(self.tcx(), a & !concorde_ty::consts::CONST_TAG, 0, &mut h) {
+                    return 0;
+                }
+            } else {
+                let Ok(na) = self.norm(a) else {
+                    return 0;
+                };
+                if !hash_erased_ty(self.tcx(), na, 0, &mut h) {
+                    return 0;
+                }
+            }
+        }
+        let rest = &l[2..];
+        h = mix64(h, rest.len() as u64);
+        for &t in rest {
+            let Ok(nt) = self.norm(t) else {
+                return 0;
+            };
+            if !hash_erased_ty(self.tcx(), nt, 0, &mut h) {
+                return 0;
+            }
+        }
+        if h == 0 { 1 } else { h }
+    }
+
     /// Whether every non-generic trait `where`-clause on vtable method `meth` holds for concrete receiver args `cargs`.
     /// Leaves unsatisfiable vtable entries (such as `Iterator::__iterator_get_unchecked where Self: TrustedRandomAccessNoCoerce`
     /// on `Skip<Scan<Box<dyn Iterator<Item = u32>>, ...>>`) vacant, matching rustc's `VtblEntry::Vacant`.
@@ -463,5 +555,130 @@ impl Cx<'_> {
         let li = self.ent(s)[1];
         let l = self.list(li);
         l.len() >= 3 && cargs.first() == Some(&l[1])
+    }
+}
+
+#[inline]
+fn mix64(h: u64, v: u64) -> u64 {
+    let x = (h ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    x ^ (x >> 32)
+}
+
+fn hash_erased_const(tcx: &concorde_ty::solve_cpu::Tcx, c: u32, depth: u32, h: &mut u64) -> bool {
+    use concorde_ty::consts::ck;
+    if depth > 16 || c == 0 {
+        return false;
+    }
+    let l = tcx.list(c);
+    if l.len() < 4 || l[0] != ck::VALUE {
+        return false;
+    }
+    *h = mix64(*h, 0xC057);
+    if !hash_erased_ty(tcx, l[1], depth + 1, h) {
+        return false;
+    }
+    *h = mix64(*h, (l[2] as u64) | ((l[3] as u64) << 32));
+    true
+}
+
+fn hash_erased_arg(tcx: &concorde_ty::solve_cpu::Tcx, e: u32, depth: u32, h: &mut u64) -> bool {
+    if e != concorde_ty::consts::UNSET && (e & concorde_ty::consts::CONST_TAG) != 0 {
+        hash_erased_const(tcx, e & !concorde_ty::consts::CONST_TAG, depth, h)
+    } else {
+        hash_erased_ty(tcx, e, depth, h)
+    }
+}
+
+fn hash_erased_ty(tcx: &concorde_ty::solve_cpu::Tcx, t: u32, depth: u32, h: &mut u64) -> bool {
+    if depth > 16 || (t as usize) >= tcx.n_ents() {
+        return false;
+    }
+    let [k, a, b, _] = tcx.ent(t);
+    *h = mix64(*h, k as u64);
+    match k {
+        tk::BOOL..=tk::FLOAT | tk::FOREIGN => {
+            *h = mix64(*h, ((a as u64) << 32) | (b as u64));
+            true
+        }
+        tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => {
+            // Erase regions (`b` on `REF`/`REF_MUT`).
+            hash_erased_ty(tcx, a, depth + 1, h)
+        }
+        tk::ARRAY => {
+            if !hash_erased_ty(tcx, a, depth + 1, h) {
+                return false;
+            }
+            if b == 0 {
+                *h = mix64(*h, 0);
+                true
+            } else {
+                hash_erased_const(tcx, b, depth + 1, h)
+            }
+        }
+        tk::TUPLE => {
+            let elems = tcx.list(a);
+            *h = mix64(*h, elems.len() as u64);
+            for &e in elems {
+                if !hash_erased_ty(tcx, e, depth + 1, h) {
+                    return false;
+                }
+            }
+            true
+        }
+        tk::ADT | tk::CLOSURE | tk::FN_DEF | tk::ALIAS_OPAQUE => {
+            *h = mix64(*h, a as u64);
+            let elems = tcx.list(b);
+            *h = mix64(*h, elems.len() as u64);
+            for &e in elems {
+                if !hash_erased_arg(tcx, e, depth + 1, h) {
+                    return false;
+                }
+            }
+            true
+        }
+        tk::FN_PTR => {
+            // Erase binder (`b`) and `unsafe` bit; hash ABI + variadic + param/ret types.
+            let elems = tcx.list(a);
+            if elems.len() < 2 {
+                return false;
+            }
+            let abi_hdr = elems[0] & !concorde_ty::consts::fnh::UNSAFE;
+            *h = mix64(*h, abi_hdr as u64);
+            *h = mix64(*h, elems.len() as u64);
+            for &e in &elems[1..] {
+                if !hash_erased_ty(tcx, e, depth + 1, h) {
+                    return false;
+                }
+            }
+            true
+        }
+        tk::DYN => {
+            // Erase binder/lifetime (`b`), hash principal + auto traits + args + assoc bindings.
+            let elems = tcx.list(a);
+            if elems.len() < 4 {
+                return false;
+            }
+            let parts = dyn_parts(elems);
+            if parts.binds.end > elems.len() {
+                return false;
+            }
+            *h = mix64(*h, parts.principal as u64);
+            for &w in &elems[..parts.args.start] {
+                *h = mix64(*h, w as u64);
+            }
+            for &e in &elems[parts.args.clone()] {
+                if !hash_erased_arg(tcx, e, depth + 1, h) {
+                    return false;
+                }
+            }
+            for pair in elems[parts.binds].chunks(2) {
+                *h = mix64(*h, pair[0] as u64);
+                if !hash_erased_arg(tcx, pair[1], depth + 1, h) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
     }
 }

@@ -27,7 +27,7 @@ pub struct Item {
     pub who: u32,
 }
 
-/// Item kinds.
+/// Item kinds (low 7 bits) + immutability flag (bit 7).
 pub mod ik {
     /// A byte string in rodata.
     pub const RO: u8 = 0;
@@ -37,6 +37,10 @@ pub mod ik {
     pub const STATIC: u8 = 2;
     /// A promoted constant's room (`who` = the function that made it).
     pub const OWNED: u8 = 3;
+    /// Mask for the item kind (strips [`IMMUT`]).
+    pub const KIND_MASK: u8 = 0x7F;
+    /// Rust-guaranteed immutable data item (compile-time non-`mut` `Freeze` static or immutable const/vtable).
+    pub const IMMUT: u8 = 0x80;
 }
 
 /// One shard's items of one image: shard offset, length and merged offset of each (by shard offset).
@@ -123,10 +127,11 @@ pub fn prepare(m: &ModuleBuf, base: &Base, items: &[Item]) -> Result<Prep, Strin
     let (mut hash, mut rels) = (Vec::with_capacity(items.len()), Vec::with_capacity(items.len()));
     let (mut k, mut last, mut n_ro) = (0, 0, 0usize);
     for it in items {
+        let kind = it.kind & ik::KIND_MASK;
         let mut h = std::hash::BuildHasherDefault::<concorde_ty::solve_cpu::tcx::Fx>::default().build_hasher();
-        it.kind.hash(&mut h);
+        kind.hash(&mut h);
         it.align.hash(&mut h);
-        let img = if it.kind == ik::RO {
+        let img = if kind == ik::RO {
             n_ro += 1;
             &m.rodata
         } else {
@@ -136,7 +141,7 @@ pub fn prepare(m: &ModuleBuf, base: &Base, items: &[Item]) -> Result<Prep, Strin
             img.get(it.off as usize..(it.off + it.len) as usize).ok_or("lowering shards: an item out of its image")?;
         bytes.hash(&mut h);
         let lo = k;
-        if it.kind != ik::RO {
+        if kind != ik::RO {
             if it.off < last {
                 return Err("lowering shards: a shard's data items are out of order".into());
             }
@@ -173,7 +178,7 @@ pub fn rodata(out: &mut ModuleBuf, shards: &[Appendix]) -> Result<Vec<Spots>, St
     let mut of: Vec<Vec<u32>> = Vec::with_capacity(shards.len());
     for sh in shards {
         let mut v = Vec::with_capacity(sh.prep.n_ro);
-        for (it, &h) in sh.items.iter().zip(&sh.prep.hash).filter(|(it, _)| it.kind == ik::RO) {
+        for (it, &h) in sh.items.iter().zip(&sh.prep.hash).filter(|(it, _)| (it.kind & ik::KIND_MASK) == ik::RO) {
             let bytes = &sh.m.rodata[it.off as usize..(it.off + it.len) as usize];
             let next = uniq.len() as u32;
             let id = *ids.entry(Pre(h, (it.align, bytes))).or_insert_with(|| {
@@ -208,7 +213,7 @@ pub fn rodata(out: &mut ModuleBuf, shards: &[Appendix]) -> Result<Vec<Spots>, St
             let mut v: Spots = sh
                 .items
                 .iter()
-                .filter(|it| it.kind == ik::RO)
+                .filter(|it| (it.kind & ik::KIND_MASK) == ik::RO)
                 .zip(ids)
                 .map(|(it, &u)| (it.off, it.len, at[u as usize]))
                 .collect();
@@ -264,7 +269,9 @@ pub fn layout(
     data: &mut Vec<u8>,
     relocs: &mut Vec<Reloc>,
     items: &mut Vec<(u32, u32)>,
+    immut_items: &mut Vec<(u32, u32)>,
     vtable_method_relocs: &mut Vec<(u32, u32)>,
+    vtable_method_sigs: &mut Vec<(u32, u32, u64)>,
     base: &Base,
     shards: &[Appendix],
     shifts: &[Shift],
@@ -285,7 +292,7 @@ pub fn layout(
             .iter()
             .zip(sh_hash)
             .zip(sh_rels)
-            .filter(|((it, _), _)| it.kind != ik::RO)
+            .filter(|((it, _), _)| (it.kind & ik::KIND_MASK) != ik::RO)
             .map(|((it, &h), &r)| (*it, h, r))
             .collect();
         let mut rel: Vec<Rel> = Vec::with_capacity(sh_relocs.len());
@@ -355,6 +362,7 @@ pub fn layout(
     // One of each: statics by def, immutable items by content, promoted constants (each its own).
     let n: usize = dsets.iter().map(|d| d.0.len()).sum();
     let mut uniq: Vec<Uniq> = Vec::with_capacity(n / 2 + 64);
+    let mut uniq_immut: Vec<bool> = Vec::with_capacity(n / 2 + 64);
     let mut static_ids: FxMap<u32, u32> = FxMap::default();
     let mut content_ids: FxMap<Pre<Content>, u32> = FxMap::with_capacity_and_hasher(n / 2 + 64, Default::default());
     let mut ids: Vec<Vec<u32>> = Vec::with_capacity(dsets.len());
@@ -365,38 +373,44 @@ pub fn layout(
         let mut v = Vec::with_capacity(items.len());
         place.clear();
         for (i, &(it, h, r)) in items.iter().enumerate() {
+            let kind = it.kind & ik::KIND_MASK;
+            let is_immut = (it.kind & ik::IMMUT) != 0;
             let next = uniq.len() as u32;
             let at = (s as u32, i as u32);
             let rels = rels_of(s, r);
             // (A static is placed by def; its relocations to new items are written once every item is placed.)
-            if it.kind != ik::STATIC && rels.iter().any(|x| x.1.0 == NEW) {
-                if it.kind != ik::CONTENT {
+            if kind != ik::STATIC && rels.iter().any(|x| x.1.0 == NEW) {
+                if kind != ik::CONTENT {
                     return Err("lowering shards: a mutable data item points at a new one".into());
                 }
                 later.push(at);
                 v.push(u32::MAX);
                 continue;
             }
-            let id = match it.kind {
+            let id = match kind {
                 ik::STATIC => *static_ids.entry(it.who).or_insert_with(|| {
                     uniq.push(Uniq { kind: 0, key: (it.who as u64, 0), at });
+                    uniq_immut.push(is_immut);
                     next
                 }),
                 ik::CONTENT => {
                     let k = Pre(h, (it.align, bytes_of(s, &it), rels));
                     *content_ids.entry(k).or_insert_with(|| {
                         uniq.push(Uniq { kind: 1, key: (h, 0), at });
+                        uniq_immut.push(is_immut);
                         next
                     })
                 }
                 ik::OWNED => {
                     let p = place.entry(it.who).or_default();
                     uniq.push(Uniq { kind: 2, key: (shifts[s].func(it.who) as u64, *p), at });
+                    uniq_immut.push(false);
                     *p += 1;
                     next
                 }
                 _ => return Err("lowering shards: an unknown data item".into()),
             };
+            uniq_immut[id as usize] &= is_immut;
             v.push(id);
         }
         ids.push(v);
@@ -441,6 +455,9 @@ pub fn layout(
         let o = data.len() as u32;
         data.extend_from_slice(bytes_of(s, it));
         items.push((o, it.len));
+        if uniq_immut[u as usize] {
+            immut_items.push((o, it.len));
+        }
         for &(r, t, a) in rels_of(s, *r) {
             if t.0 == NEW {
                 pending.push((o + r, s, t.1, a));
@@ -468,10 +485,12 @@ pub fn layout(
         }
         type Key<'a> = (u64, &'a [u8], u32, Vec<Rel>);
         let mut keys: Vec<Key> = Vec::with_capacity(ready.len());
+        let mut key_immut: Vec<bool> = Vec::with_capacity(ready.len());
         let mut kid: FxMap<u64, Vec<u32>> = FxMap::with_capacity_and_hasher(ready.len(), Default::default());
         let mut of = Vec::with_capacity(ready.len());
         for &(s, i) in &ready {
             let (it, h, r) = &dsets[s as usize].0[i as usize];
+            let is_immut = (it.kind & ik::IMMUT) != 0;
             let mut kh = *h;
             let rels: Vec<Rel> =
                 rels_of(s as usize, *r)
@@ -489,11 +508,13 @@ pub fn layout(
             let k = (*h, bytes_of(s as usize, it), it.align, rels);
             let bucket = kid.entry(kh).or_default();
             let id = if let Some(&id) = bucket.iter().find(|&&id| keys[id as usize] == k) {
+                key_immut[id as usize] &= is_immut;
                 id
             } else {
                 let next = keys.len() as u32;
                 bucket.push(next);
                 keys.push(k);
+                key_immut.push(is_immut);
                 next
             };
             of.push(id);
@@ -507,6 +528,9 @@ pub fn layout(
             let o = data.len() as u32;
             data.extend_from_slice(bytes);
             items.push((o, bytes.len() as u32));
+            if key_immut[k as usize] {
+                immut_items.push((o, bytes.len() as u32));
+            }
             for &(r, t, a) in rels {
                 new_relocs.push(Reloc { at: o + r, target: untarget(t), addend: a });
             }
@@ -537,8 +561,22 @@ pub fn layout(
                 vtable_method_relocs.push((at, meth));
             }
         }
+        for &(shard_at, meth, sig_hash) in &sh.m.vtable_method_sigs {
+            if shard_at == u32::MAX {
+                vtable_method_sigs.push((u32::MAX, meth, sig_hash));
+            } else {
+                let at = mp.data(base, shard_at);
+                if at != u32::MAX {
+                    vtable_method_sigs.push((at, meth, sig_hash));
+                }
+            }
+        }
     }
     finalize_vtable_method_relocs(vtable_method_relocs);
+    if !vtable_method_sigs.is_empty() {
+        vtable_method_sigs.sort_unstable();
+        vtable_method_sigs.dedup();
+    }
     if !new_relocs.is_sorted_by_key(|r| r.at) {
         new_relocs.sort_unstable_by_key(|r| r.at);
     }
@@ -647,5 +685,84 @@ mod tests {
         assert_eq!(out.rodata_items.last().map(|&(o, l, _)| (o + l) as usize), Some(out.rodata.len()));
         assert!(out.rodata_items.contains(&(merged_lay0, 16, 3)));
         assert!(out.rodata_items.contains(&(merged_simd, 16, 4)));
+    }
+
+    #[test]
+    fn wave98_immut_data_items_tracks_freeze_statics_and_intersects_across_shards() {
+        use crate::merge::{Appendix, Base, Shift};
+        use concorde_codegen::ir::{Caps, ModuleBuf, RelocTarget};
+        use concorde_gpu::MetalContext;
+
+        let ctx = MetalContext::host_only();
+        let caps = Caps { ops: 8, funcs: 4, blocks: 4 };
+        let mut out = ModuleBuf::new(&ctx, caps).unwrap();
+        let base_fid = out.declare_func();
+        let base = Base::of(&out);
+
+        // Shard 0:
+        // - static def 10 (`LocalKey<T>`): compile-time Freeze (`ik::STATIC | ik::IMMUT`), carries a `Reloc::Func`
+        // - static def 11 (disputed): `ik::STATIC | ik::IMMUT` in shard 0, mutable in shard 1 -> must NOT be immut!
+        // - vtable content (`ik::CONTENT | ik::IMMUT`)
+        // - promoted mutable (`ik::OWNED`) -> never immut
+        let mut m0 = ModuleBuf::new(&ctx, caps).unwrap();
+        let _ = m0.declare_func();
+        let o0_lk = m0.add_data(&[0u8; 8], 16);
+        m0.add_reloc(o0_lk, RelocTarget::Func(base_fid), 0);
+        let o0_disp = m0.add_data(&[1u8; 8], 16);
+        let o0_vt = m0.add_data(&[2u8; 24], 8);
+        let o0_own = m0.add_data(&[3u8; 8], 8);
+        let items0 = vec![
+            Item { off: o0_lk, len: 8, align: 16, kind: ik::STATIC | ik::IMMUT, who: 10 },
+            Item { off: o0_disp, len: 8, align: 16, kind: ik::STATIC | ik::IMMUT, who: 11 },
+            Item { off: o0_vt, len: 24, align: 8, kind: ik::CONTENT | ik::IMMUT, who: 0 },
+            Item { off: o0_own, len: 8, align: 8, kind: ik::OWNED, who: 0 },
+        ];
+        let prep0 = prepare(&m0, &base, &items0).unwrap();
+
+        // Shard 1:
+        // - static def 10: also `ik::STATIC | ik::IMMUT` -> stays immutable!
+        // - static def 11: plain `ik::STATIC` (mutable) -> intersection clears immutability!
+        let mut m1 = ModuleBuf::new(&ctx, caps).unwrap();
+        let _ = m1.declare_func();
+        let o1_lk = m1.add_data(&[0u8; 8], 16);
+        m1.add_reloc(o1_lk, RelocTarget::Func(base_fid), 0);
+        let o1_disp = m1.add_data(&[1u8; 8], 16);
+        let items1 = vec![
+            Item { off: o1_lk, len: 8, align: 16, kind: ik::STATIC | ik::IMMUT, who: 10 },
+            Item { off: o1_disp, len: 8, align: 16, kind: ik::STATIC, who: 11 },
+        ];
+        let prep1 = prepare(&m1, &base, &items1).unwrap();
+
+        let apps = vec![
+            Appendix { m: m0, funcs: vec![], decl: vec![], items: items0, prep: prep0 },
+            Appendix { m: m1, funcs: vec![], decl: vec![], items: items1, prep: prep1 },
+        ];
+        let shifts = vec![Shift { base_funcs: 0, map: vec![0] }, Shift { base_funcs: 0, map: vec![0] }];
+        let ro = vec![vec![], vec![]];
+        let (_maps, statics) = super::layout(
+            &mut out.data,
+            &mut out.relocs,
+            &mut out.data_items,
+            &mut out.immut_data_items,
+            &mut out.vtable_method_relocs,
+            &mut out.vtable_method_sigs,
+            &base,
+            &apps,
+            &shifts,
+            ro,
+        )
+        .unwrap();
+
+        assert_eq!(out.data_items.len(), 4);
+        assert!(out.immut_data_items.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "must be sorted & non-overlapping");
+        let lk_off = statics[&10];
+        let disp_off = statics[&11];
+        assert!(out.immut_data_items.contains(&(lk_off, 8)), "Freeze LocalKey static must be in immut_data_items");
+        assert!(
+            !out.immut_data_items.iter().any(|&(o, _)| o == disp_off),
+            "disputed static across shards must NOT be in immut_data_items"
+        );
+        assert!(out.immut_data_items.iter().any(|&(_, len)| len == 24), "immutable vtable content must be included");
+        assert_eq!(out.immut_data_items.len(), 2, "only LocalKey static + vtable must be immutable");
     }
 }

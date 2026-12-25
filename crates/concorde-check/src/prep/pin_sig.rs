@@ -17,6 +17,28 @@ fn has_pin(dump: &Dump<'_>, n: u32) -> bool {
     (n..end).any(|i| dump.kind(i) == k::TY_REF && dump.flags(i) & k::F_TY_PIN != 0)
 }
 
+/// Zero-allocation fast pre-check: whether `PARAMS` or the optional return type of fn node `fn_node` contains any
+/// `TY_REF` with `F_TY_PIN`. Rejects >99.9% of functions in `pin_ergonomics` crates without allocating child `Vec`s.
+fn has_pin_in_sig(head: &[u32], size: &[u32], fn_node: u32) -> bool {
+    let end = fn_node as usize + size[fn_node as usize].max(1) as usize;
+    let mut c = fn_node as usize + 1;
+    while c < end && k::kind_of(head[c]) != k::PARAMS {
+        c += size[c].max(1) as usize;
+    }
+    if c >= end {
+        return false;
+    }
+    let p_end = (c + size[c].max(1) as usize).min(end);
+    let sig_end = if p_end < end && (k::TY_PATH..=k::TY_TYPEOF).contains(&k::kind_of(head[p_end])) {
+        (p_end + size[p_end].max(1) as usize).min(end)
+    } else {
+        p_end
+    };
+    head[c..sig_end]
+        .iter()
+        .any(|&h| k::kind_of(h) == k::TY_REF && k::flags_of(h) & k::F_TY_PIN != 0)
+}
+
 /// `t`, the plain lowering of type node `n`, with `Pin<..>` around its pinned references (`n` a chain of references
 /// and parentheses; any other node is left as it is).
 fn pinned(dump: &Dump<'_>, tcx: &mut Tcx, pin: u32, n: u32, t: u32, depth: u32) -> u32 {
@@ -47,8 +69,13 @@ pub(super) fn synth_pin_with(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mu
     if crates.is_empty() || pin == NONE {
         return;
     }
+    let (head, size) = (dump.c.parsed.ast.head.as_slice(), dump.c.parsed.ast.size.as_slice());
     for def in &dump.defs {
-        if !matches!(def.kind, dk::FN | dk::ASSOC_FN) || def.node == NONE || !crates.contains(&def.krate) {
+        if !matches!(def.kind, dk::FN | dk::ASSOC_FN)
+            || def.node == NONE
+            || !crates.contains(&def.krate)
+            || !has_pin_in_sig(head, size, def.node)
+        {
             continue;
         }
         let kids = dump.children(def.node);
@@ -81,5 +108,41 @@ pub(super) fn synth_pin_with(dump: &Dump<'_>, f: &Facts, w: &mut World, tcx: &mu
         }
         let nl = tcx.intern_list(&l);
         w.ty_of[def.id as usize] = tcx.mk(tk::FN_PTR, nl, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_pin_in_sig;
+    use concorde_syntax::ast as k;
+
+    fn node_h(kind: u16, flags: u32) -> u32 {
+        (flags << 16) | kind as u32
+    }
+
+    #[test]
+    fn wave124_has_pin_in_sig_detects_param_and_ret_pins_without_body_false_positives() {
+        // fn f(x: &u8) -> &u8 { let _: &pin mut u8; } -> false (pin only in body)
+        let head = [
+            node_h(k::FN, k::F_HAS_RET),
+            node_h(k::PARAMS, 0),
+            node_h(k::PARAM, 0),
+            node_h(k::TY_REF, 0),
+            node_h(k::TY_REF, 0),
+            node_h(k::FN_BODY, 0),
+            node_h(k::TY_REF, k::F_TY_PIN),
+        ];
+        let size = [7, 3, 2, 1, 1, 2, 1];
+        assert!(!has_pin_in_sig(&head, &size, 0));
+
+        // Pin in param type -> true
+        let mut head_p = head;
+        head_p[3] = node_h(k::TY_REF, k::F_TY_PIN);
+        assert!(has_pin_in_sig(&head_p, &size, 0));
+
+        // Pin in return type -> true
+        let mut head_r = head;
+        head_r[4] = node_h(k::TY_REF, k::F_TY_PIN);
+        assert!(has_pin_in_sig(&head_r, &size, 0));
     }
 }

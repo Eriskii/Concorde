@@ -120,24 +120,32 @@ impl Cols {
     }
 }
 
-/// Copies `c` tokens from `src[s..s + c]` into `dst[d..d + c]`, filling `ctx` with `fill_ctx` if `Some` or copying
-/// `src.ctx` otherwise, using only raw pointers (zero `&[T]`/`&mut [T]` aliasing over a shared `Vec` allocation).
+/// Copies `c` tokens from `src[s..s + c]` into `dst[d..d + c]`, filling `ctx` with `fill_ctx` when `FILL_CTX` is
+/// `true` or copying `src.ctx` otherwise, using only raw pointers (zero `&[T]`/`&mut [T]` aliasing over a shared
+/// `Vec` allocation).
 #[inline(always)]
-unsafe fn copy_run(src: SrcCols, s: usize, dst: &Cols, d: usize, c: usize, fill_ctx: Option<u32>) {
+unsafe fn copy_run<const FILL_CTX: bool>(src: SrcCols, s: usize, dst: &Cols, d: usize, c: usize, fill_ctx: u32) {
     if c == 0 {
         return;
     }
     assert!(s + c <= src.len && d + c <= dst.kind.len());
     // SAFETY: bounds checked above; caller guarantees disjoint ranges and exclusive ownership of `dst[d..d + c]`.
     unsafe {
-        if c <= 8 {
+        if c == 1 {
+            *dst.kind.as_ptr().add(d) = *src.kind.add(s);
+            *dst.flags.as_ptr().add(d) = *src.flags.add(s);
+            *dst.lo.as_ptr().add(d) = *src.lo.add(s);
+            *dst.hi.as_ptr().add(d) = *src.hi.add(s);
+            *dst.aux.as_ptr().add(d) = *src.aux.add(s);
+            *dst.ctx.as_ptr().add(d) = if FILL_CTX { fill_ctx } else { *src.ctx.add(s) };
+        } else if c <= 8 {
             for k in 0..c {
                 *dst.kind.as_ptr().add(d + k) = *src.kind.add(s + k);
                 *dst.flags.as_ptr().add(d + k) = *src.flags.add(s + k);
                 *dst.lo.as_ptr().add(d + k) = *src.lo.add(s + k);
                 *dst.hi.as_ptr().add(d + k) = *src.hi.add(s + k);
                 *dst.aux.as_ptr().add(d + k) = *src.aux.add(s + k);
-                *dst.ctx.as_ptr().add(d + k) = fill_ctx.unwrap_or_else(|| *src.ctx.add(s + k));
+                *dst.ctx.as_ptr().add(d + k) = if FILL_CTX { fill_ctx } else { *src.ctx.add(s + k) };
             }
         } else {
             std::ptr::copy_nonoverlapping(src.kind.add(s), dst.kind.as_ptr().add(d), c);
@@ -145,8 +153,8 @@ unsafe fn copy_run(src: SrcCols, s: usize, dst: &Cols, d: usize, c: usize, fill_
             std::ptr::copy_nonoverlapping(src.lo.add(s), dst.lo.as_ptr().add(d), c);
             std::ptr::copy_nonoverlapping(src.hi.add(s), dst.hi.as_ptr().add(d), c);
             std::ptr::copy_nonoverlapping(src.aux.add(s), dst.aux.as_ptr().add(d), c);
-            if let Some(ctx_val) = fill_ctx {
-                std::slice::from_raw_parts_mut(dst.ctx.as_ptr().add(d), c).fill(ctx_val);
+            if FILL_CTX {
+                std::slice::from_raw_parts_mut(dst.ctx.as_ptr().add(d), c).fill(fill_ctx);
             } else {
                 std::ptr::copy_nonoverlapping(src.ctx.add(s), dst.ctx.as_ptr().add(d), c);
             }
@@ -212,12 +220,21 @@ unsafe fn write_plan_impl(
         let op_ = w0 & 0xFF;
         let d = at + o[5] as usize;
         match op_ {
-            P_COPY_DEF | P_COPY_ARG => {
+            P_COPY_DEF => {
                 let (s, c) = (o[1] as usize, o[2] as usize);
-                let (src, fill_ctx) = if op_ == P_COPY_DEF { (def, Some(remap(o[4]))) } else { (args, None) };
-                // SAFETY: caller guarantees `src[s..s + c]` and `dst[d..d + c]` are in bounds and disjoint.
+                // SAFETY: caller guarantees `def[s..s + c]` and `dst[d..d + c]` are in bounds and disjoint.
                 unsafe {
-                    copy_run(src, s, dst, d, c, fill_ctx);
+                    copy_run::<true>(def, s, dst, d, c, remap(o[4]));
+                    if c > 0 {
+                        finish_flags(dst.flags, d + c - 1, w0, n == last_idx);
+                    }
+                }
+            }
+            P_COPY_ARG => {
+                let (s, c) = (o[1] as usize, o[2] as usize);
+                // SAFETY: caller guarantees `args[s..s + c]` and `dst[d..d + c]` are in bounds and disjoint.
+                unsafe {
+                    copy_run::<false>(args, s, dst, d, c, 0);
                     if c > 0 {
                         finish_flags(dst.flags, d + c - 1, w0, n == last_idx);
                     }
@@ -325,5 +342,83 @@ pub unsafe fn write_plan_raw_kfa(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave129_copy_run_def_and_arg_exact_across_lengths() {
+        let mut t = Toks::default();
+        for i in 0..32u32 {
+            t.push(
+                if i % 3 == 0 { kind::PUNCT } else { kind::IDENT },
+                if i % 2 == 0 { F_JOINT } else { 0 },
+                i * 10,
+                i * 10 + 3,
+                100 + i,
+                700 + i,
+            );
+        }
+        let base = t.len();
+        let mut ops = Vec::new();
+        let mut out_off = 0u32;
+        for &(opc, s, c, ctx, flags_bits) in &[
+            (P_COPY_DEF, 0u32, 0u32, 50u32, 0u32),
+            (P_COPY_DEF, 1, 1, 51, PF_ALONE),
+            (P_COPY_ARG, 2, 1, 99, PF_CONT),
+            (P_COPY_DEF, 3, 4, 52, 0),
+            (P_COPY_ARG, 7, 8, 99, PF_ALONE),
+            (P_COPY_DEF, 10, 12, 53, PF_CONT),
+            (P_COPY_ARG, 15, 13, 99, 0),
+        ] {
+            ops.push([opc | flags_bits, s, c, 0, ctx, out_off, 0, 0]);
+            out_off += c;
+        }
+        let plan = PlanOut { status: PS_OK, n_tok: out_off, ops: ops.clone(), defers: vec![], stack: vec![] };
+        write_plan(&plan, &mut t);
+        assert_eq!(t.len(), base + out_off as usize);
+
+        // Verify every written token's columns, context semantics (fill for DEF, preserve for ARG), and flag RMW.
+        let mut pos = base;
+        // (1) P_COPY_DEF len=1 ctx=51 PF_ALONE (not last)
+        assert_eq!(t.aux[pos], 101);
+        assert_eq!(t.ctx[pos], 51);
+        assert_eq!(t.flags[pos] & F_ALONE, F_ALONE);
+        assert_eq!(t.flags[pos] & F_JOINT, 0);
+        pos += 1;
+        // (2) P_COPY_ARG len=1 PF_CONT (keeps original ctx 702 & F_JOINT)
+        assert_eq!(t.aux[pos], 102);
+        assert_eq!(t.ctx[pos], 702);
+        assert_eq!(t.flags[pos] & F_JOINT, F_JOINT);
+        pos += 1;
+        // (3) P_COPY_DEF len=4 ctx=52
+        for k in 0..4usize {
+            assert_eq!(t.aux[pos + k], 103 + k as u32);
+            assert_eq!(t.ctx[pos + k], 52);
+        }
+        pos += 4;
+        // (4) P_COPY_ARG len=8 PF_ALONE
+        for k in 0..8usize {
+            assert_eq!(t.aux[pos + k], 107 + k as u32);
+            assert_eq!(t.ctx[pos + k], 707 + k as u32);
+        }
+        assert_eq!(t.flags[pos + 7] & F_ALONE, F_ALONE);
+        pos += 8;
+        // (5) P_COPY_DEF len=12 ctx=53 PF_CONT
+        for k in 0..12usize {
+            assert_eq!(t.aux[pos + k], 110 + k as u32);
+            assert_eq!(t.ctx[pos + k], 53);
+        }
+        pos += 12;
+        // (6) P_COPY_ARG len=13 (last op)
+        for k in 0..13usize {
+            assert_eq!(t.aux[pos + k], 115 + k as u32);
+            assert_eq!(t.ctx[pos + k], 715 + k as u32);
+        }
+        assert_eq!(t.flags[pos + 12] & F_JOINT, 0);
+        assert_eq!(pos + 13, t.len());
     }
 }

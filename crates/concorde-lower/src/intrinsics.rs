@@ -765,7 +765,7 @@ impl Fx<'_, '_, '_> {
 
     /// The module goes through the SSA optimizer (`-O1` and up): volatile accesses and `black_box` must say so in the
     /// IR. Unoptimized code runs every access as written, so there they stay plain copies.
-    fn optimizing(&self) -> bool {
+    pub(crate) fn optimizing(&self) -> bool {
         !matches!(self.cx.opt_mode, crate::worklist::opt_mode::DEFAULT | crate::worklist::opt_mode::FAST)
     }
 

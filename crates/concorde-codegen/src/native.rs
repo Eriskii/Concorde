@@ -19,8 +19,8 @@ use crate::cpu::{
     measure_op_at, par_chunks, reloc, sha256, write_file,
 };
 use crate::ir::{
-    FAR_CALL_WORDS, LPAD_CATCH, ModuleBuf, NativeCallSite, NativeFn, NativeReloc, NativeUnwind, Op, RelocTarget,
-    is_near_call, safe_far_reach, with_far_call, with_short_branch,
+    FAR_CALL_WORDS, FN_HINT_COLD, LPAD_CATCH, ModuleBuf, NativeCallSite, NativeFn, NativeReloc, NativeUnwind, Op,
+    RelocTarget, is_near_call, safe_far_reach, with_far_call, with_short_branch,
 };
 use crate::macho_fixups::TLV_DESC;
 use crate::opcodes::*;
@@ -47,6 +47,38 @@ pub(crate) struct Veneer {
     pub callee_fid: u32,
 }
 
+/// One 3-word ARM64 external-call stub (`adrp x16, GOT[import]@PAGE; ldr x16, [x16, #off]; br x16`)
+/// placed in `__TEXT,__stubs` (or a far island) so every call site uses a single 4-byte `bl`/`b` instruction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExtStub {
+    pub word_off: u32,
+    pub import: u32,
+}
+
+/// Returns `true` if `word` is an ARM64 unconditional 26-bit PC-relative branch (`b` or `bl`, 1-word `CallExt`).
+#[inline]
+pub(crate) const fn is_a64_branch26(word: u32) -> bool {
+    (word & 0x7C00_0000) == 0x1400_0000
+}
+
+/// Unreachable `hint #31` marker emitted by `concorde-opt::emit_a64` strictly between a hot function's hot prefix
+/// and its splittable `is_cold` tail (never reached by fallthrough; dropped when splitting into `__TEXT,__text_cold`).
+pub const COLD_SPLIT_MARKER: u32 = 0xD503_23FF;
+
+/// Metadata for a hot function's cold basic-block tail split out into `__TEXT,__text_cold`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SplitColdTail {
+    pub fid: u32,
+    /// Index of `COLD_SPLIT_MARKER` inside `nf.words` (`hot = words[0..marker]`, `cold = words[marker + 1..]`).
+    pub marker: u32,
+    /// Placed word offset of the cold tail inside `__TEXT,__text_cold`.
+    pub cold_word_off: u32,
+    /// Placed word count of the cold tail (`words.len() - marker - 1`).
+    pub cold_word_len: u32,
+    /// Island index of the cold tail (`cold_word_off / island_stride`).
+    pub cold_island: u32,
+}
+
 /// Complete planned layout of a module containing [`NativeFn`]s and/or custom `ModuleBuf::func_order`.
 pub(crate) struct NativeLayout {
     /// Canonical placed functions in strictly ascending `__TEXT.__text` word order (`FuncId.0`).
@@ -63,9 +95,23 @@ pub(crate) struct NativeLayout {
     pub veneers: Vec<Veneer>,
     /// `(island_idx, callee_fid) -> veneer_word_off`.
     pub veneer_map: FxMap<(u32, u32), u32>,
+    /// External-call 3-word trampolines (`__TEXT,__stubs` + optional far-island copies).
+    pub ext_stubs: Vec<ExtStub>,
+    /// `(island_idx_or_u32_max_for_central, import_idx) -> stub_word_off`.
+    pub ext_stub_map: FxMap<(u32, u32), u32>,
     /// Alignment `nop` gaps `(start_word, count_1_to_3)` inserted before `>= 12`-word `NativeFn`s.
     pub align_pads: Vec<(u32, u8)>,
-    /// Total code words including any veneer islands and 16-byte alignment padding.
+    /// Word count of hot `__TEXT,__text` (`[0 .. hot_words)`).
+    pub hot_words: u32,
+    /// Word offset where central `__TEXT,__stubs` starts (`== hot_words`).
+    pub stub_start_word: u32,
+    /// Word count of central `__TEXT,__stubs` (`3 * n_central_stubs`, `0` if none).
+    pub stub_words: u32,
+    /// Word offset where `__TEXT,__text_cold` / `.text.cold` starts (page-aligned when `hot_words >= 1024`).
+    pub cold_start_word: u32,
+    /// Word count of `__TEXT,__text_cold` / `.text.cold` (`0` if no cold split).
+    pub cold_words: u32,
+    /// Total code words including stubs, page-alignment gap, cold section, veneer islands, and 16-byte alignment padding.
     pub total_words: u32,
     /// Word offset of `m.entry_func`.
     pub entry_off: u32,
@@ -77,6 +123,604 @@ pub(crate) struct NativeLayout {
     pub stencil_far_bits: Vec<u32>,
     /// Live `FuncId` mask (indexed by `FuncId.0`).
     pub live_ids: Vec<bool>,
+    /// Cold basic-block tails split out of hot functions into `__TEXT,__text_cold`, strictly ascending by `cold_word_off`.
+    pub split_tails: Vec<SplitColdTail>,
+    /// Per `FuncId`: index into `split_tails` (`u32::MAX` if not split).
+    pub fn_split_tail: Vec<u32>,
+}
+
+impl NativeLayout {
+    /// Returns Mach-O split code section bounds when `__TEXT,__stubs` or `__TEXT,__text_cold` is non-empty.
+    pub(crate) fn code_sects(&self) -> Option<crate::macho::CodeSects> {
+        if self.stub_words == 0 && self.cold_words == 0 {
+            return None;
+        }
+        Some(crate::macho::CodeSects {
+            hot_bytes: self.hot_words.saturating_mul(4),
+            stub_off: self.stub_start_word.saturating_mul(4),
+            stub_bytes: self.stub_words.saturating_mul(4),
+            cold_off: self.cold_start_word.saturating_mul(4),
+            cold_bytes: self.cold_words.saturating_mul(4),
+        })
+    }
+}
+
+/// Substrings matching mangled or demangled truly-cold panic/abort/OOM/diagnostic/fmt/pretty-print symbols that belong
+/// in `__TEXT,__text_cold` / `.text.cold` so hot instruction pages stay compact in L1i/L2/iTLB.
+///
+/// NOTE: Deliberately EXCLUDES active runtime growth/rehash helpers (`grow_one`, `try_grow`, `reserve_rehash`, `grow`)
+/// and generic error-token types (`ErrorGuaranteed`) so hot `Vec`/`HashMap`/`Iterator::try_fold`/`FxHasher` code NEVER
+/// lands in `__TEXT,__text_cold`!
+const COLD_SECTION_NAME_PATTERNS: &[&str] = &[
+    // Panic / abort / OOM / contention slow paths.
+    "panic_nounwind",
+    "panic_cold_explicit",
+    "panic_in_cleanup",
+    "panic_misaligned_pointer_dereference",
+    "panic_null_pointer_dereference",
+    "panic_already_borrowed",
+    "panic_already_mutably_borrowed",
+    "panic_access_error",
+    "9panicking5panic",
+    "::panicking::panic",
+    "panic_bounds_check",
+    "panic_const_",
+    "panic_fmt",
+    "decoder_exhausted",
+    "11rustc_arena7outline",
+    "21rustc_data_structures7outline",
+    "9lock_held",
+    "::lock_held",
+    "precondition_check",
+    "unreachable_unchecked",
+    "begin_panic",
+    "rust_begin_unwind",
+    "expect_failed",
+    "unwrap_failed",
+    "slice_index_order_fail",
+    "slice_end_index_len_fail",
+    "slice_start_index_len_fail",
+    "slice_index_fail",
+    "assert_failed",
+    "capacity_overflow",
+    "handle_alloc_error",
+    "out_of_memory",
+    "abort_internal",
+    "cold_path",
+    "slow_path",
+    "lock_contended",
+    "lock_slow",
+    "unlock_slow",
+    "unlock_contended",
+    "unlock_fair",
+    "unpark_one",
+    "wake_one",
+    "wake_all",
+    "park_slow",
+    // Diagnostic / formatting / pretty-printing / error-reporting emitters.
+    "emit_diagnostic",
+    "emit_lint",
+    "into_diag",
+    "DecorateLint",
+    "Subdiagnostic",
+    "struct_err",
+    "struct_span_err",
+    "DiagCtxt",
+    "DiagInner",
+    "TypeErrCtxt",
+    "error_msg",
+    "DynCompatibilityViolation",
+    "pretty_print",
+    "hir_pretty",
+    "ast_pretty",
+    "5print6pretty",
+    "graphviz",
+    "schemars",
+    "jiff",
+    "strtime",
+    "Debug3fmt",
+    "Display3fmt",
+    "Write9write_fmt",
+    "Write9write_str",
+    "core::fmt",
+    "Debug>::fmt",
+    "Display>::fmt",
+    "span_bug",
+    "bug_fmt",
+];
+
+/// Crate/module cold patterns that must NOT match generic `core::`/`alloc::`/`hashbrown::`/`indexmap::`/`rustc_hash::`
+/// container/iterator/hash instantiations whose type parameters happen to mention diagnostics or errors.
+const COLD_CRATE_PATTERNS: &[&str] = &[
+    "rustc_errors",
+    "rustc_lint",
+    "diagnostics",
+    "error_reporting",
+    "suggestions",
+    "Formatter",
+    // One-shot startup / target-spec JSON / pretty-printing / MIR dump / error-catalog / derive-error visitors.
+    "rustc_target4spec4json",
+    "rustc_target4spec7targets",
+    "annotate_snippets",
+    "rustc_ast_pretty",
+    "rustc_hir_pretty",
+    "dump_mir",
+    "emit_mir",
+    "18rustc_error_codes",
+    "19rustc_error_messages",
+    "AlwaysErrorOnGenericParam",
+    "DetectNonGenericPointeeAttr",
+];
+
+#[inline]
+fn is_generic_core_or_container_symbol(name: &str) -> bool {
+    name.contains("4core4iter")
+        || name.contains("4core6option")
+        || name.contains("4core6result")
+        || name.contains("4core4hash")
+        || name.contains("4core5slice")
+        || name.contains("4core3ptr9drop_glue")
+        || name.contains("5alloc3vec")
+        || name.contains("9hashbrown")
+        || name.contains("8indexmap")
+        || name.contains("10rustc_hash")
+        || name.contains("11rustc_arena")
+        || name.contains("12rustc_middle2ty")
+}
+
+#[inline]
+fn is_cold_section_symbol_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if COLD_SECTION_NAME_PATTERNS.iter().any(|pat| name.contains(pat)) || name.ends_with("::outline") {
+        return true;
+    }
+    if !is_generic_core_or_container_symbol(name) && COLD_CRATE_PATTERNS.iter().any(|pat| name.contains(pat)) {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` if `nf` is a trap-only function (`brk #1` on ARM64 / `ud2` on x86_64 with no `ret`).
+#[inline]
+fn is_trap_only_native(nf: &NativeFn) -> bool {
+    if !nf.words.is_empty() {
+        nf.words.last() == Some(&0xD420_0020) && !nf.words.contains(&0xD65F_03C0)
+    } else if nf.bytes.len() >= 2 {
+        nf.bytes.ends_with(&[0x0F, 0x0B]) && !nf.bytes.contains(&0xC3)
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn is_always_hot_allocator_symbol(name: &str) -> bool {
+    name.contains("__rdl_")
+        || name.contains("__rust_alloc")
+        || name.contains("__rust_dealloc")
+        || name.contains("__rust_realloc")
+}
+
+/// Stably partitions `order` in place into `[hot_order..., cold_order...]` and returns `hot_order.len()`.
+/// Never marks `entry_func`, `exports`, `personality`, or `__rdl_*`/`__rust_*` allocator entrypoints cold;
+/// leaves `order` untouched when all functions are hot or all functions are cold.
+fn partition_hot_cold_order(m: &ModuleBuf, fs: Option<&Funcs>, order: &mut Vec<u32>, alias_of: &[u32]) -> usize {
+    if order.len() < 2 {
+        return order.len();
+    }
+    let n_funcs = m.n_funcs;
+    let mut is_root = vec![false; n_funcs];
+    let mark_root = |fid: u32, is_root: &mut [bool]| {
+        let c = resolve_alias(fid, alias_of) as usize;
+        if c < n_funcs {
+            is_root[c] = true;
+        }
+    };
+    mark_root(m.entry_func, &mut is_root);
+    if let Some((p, _)) = m.personality {
+        mark_root(p.0, &mut is_root);
+    }
+    for &(_, f) in &m.exports {
+        mark_root(f, &mut is_root);
+    }
+    // Pin hot Rust global allocator entrypoints (`__rdl_alloc`, `__rdl_dealloc`, `__rdl_realloc`, `__rdl_alloc_zeroed`,
+    // `__rust_alloc*`, `__rust_dealloc`, `__rust_realloc`) and their ICF canonicals strictly inside `__TEXT,__text`!
+    for (fid, name) in m.names.iter().enumerate().take(n_funcs) {
+        if is_always_hot_allocator_symbol(name) {
+            mark_root(fid as u32, &mut is_root);
+        }
+    }
+
+    // If ANY hot (non-cold) function was ICF-folded into canonical `c`, pin `c` as hot so ICF never drags hot
+    // helpers (`FxHasher::write_u8`, `Option::unwrap_or`, `Ty::new_param`) into `__TEXT,__text_cold`!
+    for (fid, &canon) in alias_of.iter().enumerate().take(n_funcs) {
+        if canon == u32::MAX {
+            continue;
+        }
+        let hint_cold = (m.fn_hint(fid as u32) & FN_HINT_COLD) != 0;
+        let name_cold = m.names.get(fid).is_some_and(|s| is_cold_section_symbol_name(s));
+        let trap_cold = m.native_fns.get(fid).and_then(Option::as_ref).is_some_and(is_trap_only_native);
+        if !hint_cold && !name_cold && !trap_cold {
+            mark_root(canon, &mut is_root);
+        }
+    }
+
+    let mut is_cold = vec![false; n_funcs];
+    let mut any_cold = false;
+    for &fid in order.iter() {
+        let i = fid as usize;
+        if is_root[i] {
+            continue;
+        }
+        let hint_cold = (m.fn_hint(fid) & FN_HINT_COLD) != 0;
+        let name_cold = m.names.get(i).is_some_and(|s| is_cold_section_symbol_name(s));
+        let trap_cold = m.native_fns.get(i).and_then(Option::as_ref).is_some_and(is_trap_only_native);
+        if hint_cold || name_cold || trap_cold {
+            is_cold[i] = true;
+            any_cold = true;
+        }
+    }
+    if !any_cold {
+        return order.len();
+    }
+
+    // On real multi-function programs (`order.len() >= 64`), propagate coldness to non-root, non-address-taken
+    // helpers whose direct callers are ALL cold (pulling cold-only `drop_in_place`/fmt/error builders into cold!).
+    if order.len() >= 64 {
+        let mut has_addr_ref = vec![false; n_funcs];
+        let vfe_dead: &[u32] = fs.map_or(&[], |f| &f.vfe_dead);
+        for r in &m.relocs {
+            if let RelocTarget::Func(f) = r.target
+                && (vfe_dead.is_empty() || vfe_dead.binary_search(&r.at).is_err())
+            {
+                let c = resolve_alias(f.0, alias_of) as usize;
+                if c < n_funcs {
+                    has_addr_ref[c] = true;
+                }
+            }
+        }
+        for r in &m.tdata_relocs {
+            if let RelocTarget::Func(f) = r.target {
+                let c = resolve_alias(f.0, alias_of) as usize;
+                if c < n_funcs {
+                    has_addr_ref[c] = true;
+                }
+            }
+        }
+        let ffo = &m.func_first_op.as_slice()[..n_funcs];
+        let ops = m.ops();
+        let n_ops = m.n_ops;
+        let mut callers_of: Vec<Vec<u32>> = vec![Vec::new(); n_funcs];
+        for &fid in order.iter() {
+            let i = fid as usize;
+            if let Some(Some(nf)) = m.native_fns.get(i) {
+                for &r in &nf.relocs {
+                    match r {
+                        NativeReloc::CallFunc { func, .. } => {
+                            let c = resolve_alias(func, alias_of) as usize;
+                            if c < n_funcs && c != i {
+                                callers_of[c].push(fid);
+                            }
+                        }
+                        NativeReloc::FuncAddr { func, .. } => {
+                            let c = resolve_alias(func, alias_of) as usize;
+                            if c < n_funcs {
+                                has_addr_ref[c] = true;
+                            }
+                        }
+                        NativeReloc::X64Rel32Func { off, func, .. } => {
+                            let c = resolve_alias(func, alias_of) as usize;
+                            if c < n_funcs {
+                                let is_direct = off > 0
+                                    && matches!(nf.bytes.get(off as usize - 1).copied(), Some(0xE8 | 0xE9));
+                                if is_direct {
+                                    if c != i {
+                                        callers_of[c].push(fid);
+                                    }
+                                } else {
+                                    has_addr_ref[c] = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if n_ops > 0
+                && let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fs, i)
+            {
+                for op in &ops[s..e] {
+                    match op.code {
+                        OP_CALL | OP_TAILCALL => {
+                            let c = resolve_alias(op.a, alias_of) as usize;
+                            if c < n_funcs && c != i {
+                                callers_of[c].push(fid);
+                            }
+                        }
+                        OP_FUNCADDR => {
+                            let c = resolve_alias(op.a, alias_of) as usize;
+                            if c < n_funcs {
+                                has_addr_ref[c] = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for _round in 0..3 {
+            let mut changed = false;
+            for &fid in order.iter() {
+                let i = fid as usize;
+                if is_cold[i] || is_root[i] || has_addr_ref[i] {
+                    continue;
+                }
+                // Never propagate coldness into generic core/container/ty helpers (hot ICF aliases are already
+                // pinned in `is_root`), while allowing genuinely cold-only small diagnostic/fmt/panic sub-helpers
+                // to move cleanly into `__TEXT,__text_cold` to keep `__TEXT,__text` compact.
+                if m.names.get(i).is_some_and(|s| is_generic_core_or_container_symbol(s)) {
+                    continue;
+                }
+                let cs = &callers_of[i];
+                if !cs.is_empty() && cs.iter().all(|&caller| is_cold[caller as usize]) {
+                    is_cold[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    let hot_count = order.iter().filter(|&&fid| !is_cold[fid as usize]).count();
+    if hot_count == 0 || hot_count == order.len() {
+        return order.len();
+    }
+    let mut split = Vec::with_capacity(order.len());
+    for &fid in order.iter() {
+        if !is_cold[fid as usize] {
+            split.push(fid);
+        }
+    }
+    for &fid in order.iter() {
+        if is_cold[fid as usize] {
+            split.push(fid);
+        }
+    }
+    *order = split;
+    hot_count
+}
+
+/// Post-ICF Call-Chain Clustering (BOLT C³ / Pettis-Hansen) on the hot slice `hot_order`:
+/// - Scans exact post-ICF `NativeReloc::CallFunc` edges inside the hot prefix (`word < COLD_SPLIT_MARKER`),
+///   ignoring calls in split cold tails (`word >= marker`).
+/// - Scores each hot function by whole-program post-ICF distinct-caller fan-in (`in_deg`), bounded call-site
+///   count, 1-hop hot-dispatcher credit (calling multiple shared `in_deg >= 4` kernels), and a bounded tie-break
+///   bonus from `layout.rs`'s existing `hot_order` position.
+/// - Greedily chains each hot function onto its dominant hot caller (C³) up to `64 KiB` (`16_384` words = 4
+///   Apple Silicon 16 KiB pages), with a density-dilution guard so huge warm callers never trap tiny universal
+///   kernels (`intern_ty`, `mk_args`, `Sharded::lock`) away from the front L1i/iTLB pages.
+/// - Sorts surviving clusters by descending scale-invariant heat density `cluster_heat / (cluster_words + 64)`,
+///   keeping `entry_func` pinned at index `0`.
+fn cluster_hot_order_c3(m: &ModuleBuf, hot_order: &mut [u32], alias_of: &[u32]) {
+    const MAX_CLUSTER_WORDS: u64 = 16_384; // 64 KiB = 4 Apple Silicon 16 KiB iTLB pages
+    let n = hot_order.len();
+    if n < 3 || m.native_fns.is_empty() {
+        return;
+    }
+
+    let n_funcs = m.n_funcs;
+    let mut local_of = vec![u32::MAX; n_funcs];
+    for (idx, &fid) in hot_order.iter().enumerate() {
+        if (fid as usize) < n_funcs {
+            local_of[fid as usize] = idx as u32;
+        }
+    }
+
+    let entry_canon = resolve_alias(m.entry_func, alias_of) as usize;
+    let entry_idx = if entry_canon < n_funcs { local_of[entry_canon] } else { u32::MAX };
+
+    // 1. Measure exact hot word length (excluding any split cold tail after `COLD_SPLIT_MARKER`) and extract
+    //    unique hot-prefix `(callee_idx, sites)` per caller.
+    let mut hot_words = vec![32u64; n];
+    let mut out_edges: Vec<Vec<(u32, u16)>> = vec![Vec::new(); n];
+    let mut in_deg = vec![0u32; n];
+    let mut in_sites = vec![0u32; n];
+    let mut best_caller = vec![u32::MAX; n];
+    let mut best_caller_sites = vec![0u16; n];
+    let mut scratch_callees: Vec<u32> = Vec::new();
+    let mut any_edge = false;
+
+    for (u_idx, &fid) in hot_order.iter().enumerate() {
+        let Some(Some(nf)) = m.native_fns.get(fid as usize) else { continue };
+        let marker = if nf.words.len() >= 12 {
+            nf.words.iter().rposition(|&w| w == COLD_SPLIT_MARKER).filter(|&pos| pos > 0 && pos + 1 < nf.words.len())
+        } else {
+            None
+        };
+        let hot_len = marker.unwrap_or(nf.words.len());
+        hot_words[u_idx] = (hot_len as u64).max(1);
+        let limit_word = marker.map_or(u32::MAX, |p| p as u32);
+
+        scratch_callees.clear();
+        for &r in &nf.relocs {
+            if let NativeReloc::CallFunc { word, func, .. } = r
+                && word < limit_word
+            {
+                let c = resolve_alias(func, alias_of) as usize;
+                if c < n_funcs {
+                    let v = local_of[c];
+                    if v != u32::MAX && v as usize != u_idx {
+                        scratch_callees.push(v);
+                    }
+                }
+            }
+        }
+        if scratch_callees.is_empty() {
+            continue;
+        }
+        scratch_callees.sort_unstable();
+        let mut edges = Vec::new();
+        let mut p = 0usize;
+        while p < scratch_callees.len() {
+            let v = scratch_callees[p];
+            let start = p;
+            while p < scratch_callees.len() && scratch_callees[p] == v {
+                p += 1;
+            }
+            let sites = ((p - start) as u32).min(4) as u16;
+            let vi = v as usize;
+            in_deg[vi] = in_deg[vi].saturating_add(1);
+            in_sites[vi] = in_sites[vi].saturating_add(sites as u32);
+            edges.push((v, sites));
+            any_edge = true;
+        }
+        out_edges[u_idx] = edges;
+    }
+
+    if !any_edge {
+        return;
+    }
+
+    // 2. Compute intrinsic post-ICF heat per hot function (fan-in + hot-dispatcher credit + bounded layout rank).
+    let mut heat = vec![1u64; n];
+    for u in 0..n {
+        let layout_bonus = (((n - u) as u64) * 8) / (n as u64);
+        let mut out_hot: u64 = 0;
+        for &(v, _) in &out_edges[u] {
+            let d = in_deg[v as usize];
+            if d >= 4 {
+                out_hot += (d.min(32)) as u64;
+            }
+        }
+        let dispatcher_credit = (out_hot / 2).min(512);
+        let base = (in_deg[u] as u64) * 24 + (in_sites[u] as u64) * 8 + layout_bonus;
+        heat[u] = (base + dispatcher_credit).max(1);
+    }
+
+    // 3. Record each callee's dominant hot caller (most call sites, tie-broken by caller heat then index).
+    for u in 0..n {
+        if u as u32 == entry_idx {
+            continue;
+        }
+        let hu = heat[u];
+        for &(v, sites) in &out_edges[u] {
+            let vi = v as usize;
+            let prev = best_caller[vi];
+            let prev_sites = best_caller_sites[vi];
+            let better = prev == u32::MAX
+                || sites > prev_sites
+                || (sites == prev_sites && hu > heat[prev as usize]);
+            if better {
+                best_caller[vi] = u as u32;
+                best_caller_sites[vi] = sites;
+            }
+        }
+    }
+
+    // 4. C³ Union-Find chain clustering in descending `heat[v]` order.
+    let mut uf_parent: Vec<u32> = (0..n as u32).collect();
+    let c_head: Vec<u32> = (0..n as u32).collect();
+    let mut c_tail: Vec<u32> = (0..n as u32).collect();
+    let mut next_in_c: Vec<u32> = vec![u32::MAX; n];
+    let mut c_words: Vec<u64> = hot_words;
+    let mut c_heat: Vec<u64> = heat.clone();
+    let mut c_first_pos: Vec<u32> = (0..n as u32).collect();
+    let mut c_alive: Vec<bool> = vec![true; n];
+
+    let find_root = |parent: &mut [u32], mut x: u32| -> u32 {
+        while parent[x as usize] != x {
+            let gp = parent[parent[x as usize] as usize];
+            parent[x as usize] = gp;
+            x = gp;
+        }
+        x
+    };
+
+    let mut visit_order: Vec<u32> = (0..n as u32).collect();
+    visit_order.sort_unstable_by(|&a, &b| heat[b as usize].cmp(&heat[a as usize]).then_with(|| a.cmp(&b)));
+
+    for v in visit_order {
+        if v == entry_idx {
+            continue;
+        }
+        let vi = v as usize;
+        let u = best_caller[vi];
+        if u == u32::MAX || u == entry_idx {
+            continue;
+        }
+        // Do not lock universal kernels (called from >= 16 distinct callers with no single dominant caller)
+        // inside one random caller's cluster — keep them at peak density in the front L1i/iTLB pages.
+        if in_deg[vi] >= 16 && (best_caller_sites[vi] as u32) * 2 < in_sites[vi] {
+            continue;
+        }
+        let ru = find_root(&mut uf_parent, u) as usize;
+        let rv = find_root(&mut uf_parent, v) as usize;
+        if ru == rv {
+            continue;
+        }
+        let merged_words = c_words[ru] + c_words[rv];
+        if merged_words > MAX_CLUSTER_WORDS {
+            continue;
+        }
+        // C³ density-dilution guard: refuse merge if merged density drops > 8x below the hotter cluster.
+        let wu = c_words[ru].max(16) as u128;
+        let wv = c_words[rv].max(16) as u128;
+        let wm = merged_words.max(16) as u128;
+        let hm = (c_heat[ru] + c_heat[rv]) as u128;
+        let hu = c_heat[ru] as u128;
+        let hv = c_heat[rv] as u128;
+        if hm * wu * 8 < hu * wm || hm * wv * 8 < hv * wm {
+            continue;
+        }
+
+        // Append cluster `rv` onto the tail of cluster `ru`.
+        let tail_u = c_tail[ru] as usize;
+        next_in_c[tail_u] = c_head[rv];
+        c_tail[ru] = c_tail[rv];
+        c_words[ru] = merged_words;
+        c_heat[ru] += c_heat[rv];
+        if c_first_pos[rv] < c_first_pos[ru] {
+            c_first_pos[ru] = c_first_pos[rv];
+        }
+        uf_parent[rv] = ru as u32;
+        c_alive[rv] = false;
+    }
+
+    // 5. Sort surviving clusters by descending scale-invariant density `c_heat / (c_words + 64)`,
+    //    keeping `entry_idx` pinned first at index 0.
+    let mut clusters: Vec<u32> = Vec::new();
+    for (r, &alive) in c_alive.iter().enumerate() {
+        if alive && r as u32 != entry_idx {
+            clusters.push(r as u32);
+        }
+    }
+    clusters.sort_unstable_by(|&a, &b| {
+        let ai = a as usize;
+        let bi = b as usize;
+        let lhs = (c_heat[bi] as u128) * ((c_words[ai] + 64) as u128);
+        let rhs = (c_heat[ai] as u128) * ((c_words[bi] + 64) as u128);
+        lhs.cmp(&rhs).then_with(|| c_first_pos[ai].cmp(&c_first_pos[bi]))
+    });
+
+    let mut out: Vec<u32> = Vec::with_capacity(n);
+    if entry_idx != u32::MAX && c_alive[entry_idx as usize] {
+        let mut cur = c_head[entry_idx as usize];
+        while cur != u32::MAX {
+            out.push(hot_order[cur as usize]);
+            cur = next_in_c[cur as usize];
+        }
+    }
+    for r in clusters {
+        let mut cur = c_head[r as usize];
+        while cur != u32::MAX {
+            out.push(hot_order[cur as usize]);
+            cur = next_in_c[cur as usize];
+        }
+    }
+    debug_assert_eq!(out.len(), n);
+    hot_order.copy_from_slice(&out);
 }
 
 /// Computes live `FuncId` mask when `m.n_ops == 0` (pure-`NativeFn` modules with no IR ops).
@@ -624,6 +1268,16 @@ pub(crate) fn plan_native_layout(
     strip: bool,
     fs: Option<&Funcs>,
 ) -> Result<NativeLayout, String> {
+    plan_native_layout_impl(be, m, strip, fs, false)
+}
+
+pub(crate) fn plan_native_layout_impl(
+    be: &CpuBackend,
+    m: &ModuleBuf,
+    strip: bool,
+    fs: Option<&Funcs>,
+    split_cold_tails: bool,
+) -> Result<NativeLayout, String> {
     let n_funcs = m.n_funcs;
     let ffo = &m.func_first_op.as_slice()[..n_funcs];
     let ops = m.ops();
@@ -724,6 +1378,34 @@ pub(crate) fn plan_native_layout(
     // Post-Opt Native ARM64 Machine-Code ICF: fold identical live `NativeFn`s (with address-taken safety).
     fold_identical_native_fns(be.pool, m, fs, &mut order, &mut alias_of);
 
+    // Stably split cold/diagnostic/panic/trap-only functions into `__TEXT,__text_cold` / `.text.cold`
+    // while keeping `order` in strictly ascending address order (`[hot..., cold...]`).
+    let hot_count = partition_hot_cold_order(m, fs, &mut order, &alias_of);
+    let has_cold = hot_count < order.len();
+
+    // Post-ICF C³ / Pettis-Hansen hot clustering: packs universal high-fan-in kernels and tight hot
+    // caller->callee chains into the front Apple Silicon 16 KiB iTLB / L1i pages while ignoring split cold tails.
+    if hot_count >= 64 {
+        cluster_hot_order_c3(m, &mut order[..hot_count], &alias_of);
+    }
+
+    // Collect every unique `import` referenced by a 1-word ARM64 `bl`/`b` `CallExt` so we synthesize a shared
+    // 3-word `__TEXT,__stubs` trampoline right between hot `__text` and `__text_cold` (±64 MiB reach for all!).
+    let mut central_stub_imports: Vec<u32> = Vec::new();
+    for &fid in &order {
+        if let Some(Some(nf)) = m.native_fns.get(fid as usize) {
+            for &r in &nf.relocs {
+                if let NativeReloc::CallExt { word, import, .. } = r
+                    && nf.words.get(word as usize).copied().is_some_and(is_a64_branch26)
+                {
+                    central_stub_imports.push(import);
+                }
+            }
+        }
+    }
+    central_stub_imports.sort_unstable();
+    central_stub_imports.dedup();
+
     let any_stencil = order.iter().any(|&fid| !m.native_fns.get(fid as usize).is_some_and(Option::is_some));
     let stencil_bh = if any_stencil && m.n_ops > 0 { block_heads(be.pool, m, fs) } else { Vec::new() };
     let block_first = &m.block_first_op.as_slice()[..m.n_blocks];
@@ -753,17 +1435,37 @@ pub(crate) fn plan_native_layout(
     };
 
     let mut lens = measure_all(false, &[]);
+    let mut split_marker_of: Vec<u32> = Vec::new();
+    let mut any_split = false;
+    if split_cold_tails && hot_count > 0 {
+        split_marker_of.resize(hot_count, u32::MAX);
+        for k in 0..hot_count {
+            let i = order[k] as usize;
+            if let Some(Some(nf)) = native_fns.get(i)
+                && let Some(pos) = nf.words.iter().rposition(|&w| w == COLD_SPLIT_MARKER)
+                && pos > 0
+                && pos + 1 < nf.words.len()
+            {
+                split_marker_of[k] = pos as u32;
+                lens[k] = pos as u32;
+                any_split = true;
+            }
+        }
+    }
+    let has_cold_section = has_cold || any_split;
     let island_stride = ISLAND_STRIDE_WORDS.min(be.far_threshold.max(1));
     let mut fn_word_off = vec![u32::MAX; n_funcs];
     let mut fn_word_len = vec![0u32; n_funcs];
     let mut fn_island = vec![0u32; n_funcs];
+    let mut fn_split_tail = vec![u32::MAX; n_funcs];
+    let mut split_tails: Vec<SplitColdTail> = Vec::new();
     let mut align_pads: Vec<(u32, u8)> = Vec::new();
     let needs_align16 = |fid: usize, w_len: u32| {
         w_len >= NATIVE_ALIGN16_MIN_WORDS && native_fns.get(fid).is_some_and(Option::is_some)
     };
     let mut acc = 0u32;
-    for (k, &fid) in order.iter().enumerate() {
-        let i = fid as usize;
+    for k in 0..hot_count {
+        let i = order[k] as usize;
         if needs_align16(i, lens[k]) {
             let pad = (4 - (acc & 3)) & 3;
             if pad > 0 {
@@ -775,6 +1477,75 @@ pub(crate) fn plan_native_layout(
         fn_word_len[i] = lens[k];
         fn_island[i] = acc / island_stride;
         acc = acc.checked_add(lens[k]).ok_or("native code size exceeds 16 GiB")?;
+    }
+    if !central_stub_imports.is_empty() || has_cold_section {
+        let pad = (4 - (acc & 3)) & 3;
+        if pad > 0 {
+            align_pads.push((acc, pad as u8));
+            acc = acc.checked_add(pad).ok_or("native code size exceeds 16 GiB")?;
+        }
+    }
+    let mut hot_words = acc;
+    let mut stub_start_word = hot_words;
+    let mut ext_stubs: Vec<ExtStub> = Vec::with_capacity(central_stub_imports.len());
+    let mut ext_stub_map: FxMap<(u32, u32), u32> =
+        FxMap::with_capacity_and_hasher(central_stub_imports.len(), Default::default());
+    for &import in &central_stub_imports {
+        ext_stub_map.insert((u32::MAX, import), acc);
+        ext_stubs.push(ExtStub { word_off: acc, import });
+        acc = acc.checked_add(3).ok_or("native stub overflow")?;
+    }
+    let mut stub_words = acc - stub_start_word;
+    let mut cold_start_word = acc;
+    let mut cold_words = 0u32;
+    if has_cold_section {
+        // Place `__text_cold` on a strictly disjoint 16 KiB Apple Silicon hardware page when `hot_words >= 4 KiB`
+        // (adding a 4 KiB guard above `stub_end` guarantees disjoint 16 KiB pages regardless of Mach-O header `text_off`).
+        cold_start_word = if hot_words >= 1024 {
+            acc.checked_add(1024 + 4095).ok_or("native cold section overflow")? & !4095
+        } else {
+            acc.checked_add(3).ok_or("native cold section overflow")? & !3
+        };
+        acc = cold_start_word;
+        for k in hot_count..order.len() {
+            let i = order[k] as usize;
+            if needs_align16(i, lens[k]) {
+                let pad = (4 - (acc & 3)) & 3;
+                if pad > 0 {
+                    align_pads.push((acc, pad as u8));
+                    acc = acc.checked_add(pad).ok_or("native code size exceeds 16 GiB")?;
+                }
+            }
+            fn_word_off[i] = acc;
+            fn_word_len[i] = lens[k];
+            fn_island[i] = acc / island_stride;
+            acc = acc.checked_add(lens[k]).ok_or("native code size exceeds 16 GiB")?;
+        }
+        if any_split {
+            for k in 0..hot_count {
+                let marker = split_marker_of[k];
+                if marker == u32::MAX {
+                    continue;
+                }
+                let fid = order[k];
+                let total_w = native_fns[fid as usize].as_ref().unwrap().words.len() as u32;
+                let cold_len = total_w - marker - 1;
+                let st_idx = split_tails.len() as u32;
+                fn_split_tail[fid as usize] = st_idx;
+                split_tails.push(SplitColdTail {
+                    fid,
+                    marker,
+                    cold_word_off: acc,
+                    cold_word_len: cold_len,
+                    cold_island: acc / island_stride,
+                });
+                acc = acc.checked_add(cold_len).ok_or("native cold tail overflow")?;
+            }
+        }
+        cold_words = acc - cold_start_word;
+    }
+    if any_split && acc >= be.far_threshold {
+        return plan_native_layout_impl(be, m, strip, fs, false);
     }
     for (i, &canon) in alias_of.iter().enumerate() {
         if canon != u32::MAX {
@@ -793,24 +1564,41 @@ pub(crate) fn plan_native_layout(
         let native_reach = SAFE_B26_WORDS.min(be.far_threshold);
         let n_islands = (acc / island_stride) as usize + 1;
         let mut island_targets: Vec<Vec<u32>> = vec![Vec::new(); n_islands];
-        // 1. Detect any `NativeReloc::CallFunc` exceeding `native_reach`.
+        let mut island_ext_stubs: Vec<Vec<u32>> = vec![Vec::new(); n_islands];
+        // 1. Detect any `NativeReloc::CallFunc` or 1-word `CallExt` exceeding `native_reach`.
         for &fid in &order {
             let i = fid as usize;
             let Some(Some(nf)) = m.native_fns.get(i) else { continue };
             let base = fn_word_off[i];
             let isl = fn_island[i] as usize;
             for r in &nf.relocs {
-                if let NativeReloc::CallFunc { word, func, .. } = *r {
-                    let callee = fn_word_off.get(func as usize).copied().unwrap_or(u32::MAX);
-                    if callee != u32::MAX && callee.abs_diff(base.wrapping_add(word)) >= native_reach {
-                        island_targets[isl].push(func);
+                match *r {
+                    NativeReloc::CallFunc { word, func, .. } => {
+                        let callee = fn_word_off.get(func as usize).copied().unwrap_or(u32::MAX);
+                        if callee != u32::MAX && callee.abs_diff(base.wrapping_add(word)) >= native_reach {
+                            island_targets[isl].push(func);
+                        }
                     }
+                    NativeReloc::CallExt { word, import, .. }
+                        if nf.words.get(word as usize).copied().is_some_and(is_a64_branch26) =>
+                    {
+                        if let Some(&sw) = ext_stub_map.get(&(u32::MAX, import))
+                            && sw.abs_diff(base.wrapping_add(word)) >= native_reach
+                        {
+                            island_ext_stubs[isl].push(import);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         for ts in &mut island_targets {
             ts.sort_unstable();
             ts.dedup();
+        }
+        for es in &mut island_ext_stubs {
+            es.sort_unstable();
+            es.dedup();
         }
         // 2. Detect any stencil-fallback near calls exceeding safe reach.
         if any_stencil && m.n_ops > 0 {
@@ -850,21 +1638,39 @@ pub(crate) fn plan_native_layout(
                 lens = measure_all(stencil_far_calls, &stencil_far_bits);
             }
         }
-        // 3. Re-place all functions inserting 3-word veneer islands right after each island's last function.
+        // 3. Re-place hot functions, central `__stubs`, and cold functions with 3-word veneer/stub islands.
         align_pads.clear();
+        ext_stubs.clear();
+        ext_stub_map.clear();
         acc = 0;
         let mut cur_isl = 0usize;
-        for (k, &fid) in order.iter().enumerate() {
-            let i = fid as usize;
-            let isl = fn_island[i] as usize;
-            while cur_isl < isl {
-                for &callee_fid in &island_targets[cur_isl] {
-                    veneer_map.insert((cur_isl as u32, callee_fid), acc);
-                    veneers.push(Veneer { word_off: acc, callee_fid });
-                    acc = acc.checked_add(3).ok_or("native veneer overflow")?;
+        let flush_island = |cur_isl: &mut usize,
+                            target_isl: usize,
+                            acc: &mut u32,
+                            veneers: &mut Vec<Veneer>,
+                            veneer_map: &mut FxMap<(u32, u32), u32>,
+                            ext_stubs: &mut Vec<ExtStub>,
+                            ext_stub_map: &mut FxMap<(u32, u32), u32>|
+         -> Result<(), String> {
+            while *cur_isl < target_isl {
+                for &callee_fid in &island_targets[*cur_isl] {
+                    veneer_map.insert((*cur_isl as u32, callee_fid), *acc);
+                    veneers.push(Veneer { word_off: *acc, callee_fid });
+                    *acc = acc.checked_add(3).ok_or("native veneer overflow")?;
                 }
-                cur_isl += 1;
+                for &import in &island_ext_stubs[*cur_isl] {
+                    ext_stub_map.insert((*cur_isl as u32, import), *acc);
+                    ext_stubs.push(ExtStub { word_off: *acc, import });
+                    *acc = acc.checked_add(3).ok_or("native stub overflow")?;
+                }
+                *cur_isl += 1;
             }
+            Ok(())
+        };
+        for k in 0..hot_count {
+            let i = order[k] as usize;
+            let isl = fn_island[i] as usize;
+            flush_island(&mut cur_isl, isl, &mut acc, &mut veneers, &mut veneer_map, &mut ext_stubs, &mut ext_stub_map)?;
             if needs_align16(i, lens[k]) {
                 let pad = (4 - (acc & 3)) & 3;
                 if pad > 0 {
@@ -876,13 +1682,85 @@ pub(crate) fn plan_native_layout(
             fn_word_len[i] = lens[k];
             acc = acc.checked_add(lens[k]).ok_or("native code size exceeds 16 GiB")?;
         }
-        while cur_isl < n_islands {
-            for &callee_fid in &island_targets[cur_isl] {
-                veneer_map.insert((cur_isl as u32, callee_fid), acc);
-                veneers.push(Veneer { word_off: acc, callee_fid });
-                acc = acc.checked_add(3).ok_or("native veneer overflow")?;
+        if hot_count > 0 {
+            let last_hot_isl = fn_island[order[hot_count - 1] as usize] as usize;
+            flush_island(
+                &mut cur_isl,
+                (last_hot_isl + 1).min(n_islands),
+                &mut acc,
+                &mut veneers,
+                &mut veneer_map,
+                &mut ext_stubs,
+                &mut ext_stub_map,
+            )?;
+        }
+        if !central_stub_imports.is_empty() || has_cold {
+            let pad = (4 - (acc & 3)) & 3;
+            if pad > 0 {
+                align_pads.push((acc, pad as u8));
+                acc = acc.checked_add(pad).ok_or("native code size exceeds 16 GiB")?;
             }
-            cur_isl += 1;
+        }
+        hot_words = acc;
+        stub_start_word = hot_words;
+        for &import in &central_stub_imports {
+            ext_stub_map.insert((u32::MAX, import), acc);
+            ext_stubs.push(ExtStub { word_off: acc, import });
+            acc = acc.checked_add(3).ok_or("native stub overflow")?;
+        }
+        stub_words = acc - stub_start_word;
+        if has_cold {
+            cold_start_word = if hot_words >= 1024 {
+                acc.checked_add(1024 + 4095).ok_or("native cold section overflow")? & !4095
+            } else {
+                acc.checked_add(3).ok_or("native cold section overflow")? & !3
+            };
+            acc = cold_start_word;
+            for k in hot_count..order.len() {
+                let i = order[k] as usize;
+                let isl = fn_island[i] as usize;
+                flush_island(
+                    &mut cur_isl,
+                    isl,
+                    &mut acc,
+                    &mut veneers,
+                    &mut veneer_map,
+                    &mut ext_stubs,
+                    &mut ext_stub_map,
+                )?;
+                if needs_align16(i, lens[k]) {
+                    let pad = (4 - (acc & 3)) & 3;
+                    if pad > 0 {
+                        align_pads.push((acc, pad as u8));
+                        acc = acc.checked_add(pad).ok_or("native code size exceeds 16 GiB")?;
+                    }
+                }
+                fn_word_off[i] = acc;
+                fn_word_len[i] = lens[k];
+                acc = acc.checked_add(lens[k]).ok_or("native code size exceeds 16 GiB")?;
+            }
+            flush_island(
+                &mut cur_isl,
+                n_islands,
+                &mut acc,
+                &mut veneers,
+                &mut veneer_map,
+                &mut ext_stubs,
+                &mut ext_stub_map,
+            )?;
+            cold_words = acc - cold_start_word;
+        } else {
+            flush_island(
+                &mut cur_isl,
+                n_islands,
+                &mut acc,
+                &mut veneers,
+                &mut veneer_map,
+                &mut ext_stubs,
+                &mut ext_stub_map,
+            )?;
+            cold_start_word = acc;
+            cold_words = 0;
         }
         for (i, &canon) in alias_of.iter().enumerate() {
             if canon != u32::MAX {
@@ -902,13 +1780,22 @@ pub(crate) fn plan_native_layout(
         fn_island,
         veneers,
         veneer_map,
+        ext_stubs,
+        ext_stub_map,
         align_pads,
+        hot_words,
+        stub_start_word,
+        stub_words,
+        cold_start_word,
+        cold_words,
         total_words: acc,
         entry_off,
         stencil_bh,
         stencil_far_calls,
         stencil_far_bits,
         live_ids,
+        split_tails,
+        fn_split_tail,
     })
 }
 
@@ -960,6 +1847,304 @@ pub(crate) enum NativeTlsMode<'a> {
     ElfTlsDesc(&'a [Option<usize>]),
 }
 
+/// Applies one ARM64 `NativeReloc` at shifted word index `word_shift` (`0` for normal functions or hot prefixes,
+/// `marker + 1` for split cold tails) into `out[..nw]` placed at `fn_vaddr`.
+#[allow(clippy::too_many_arguments)]
+fn apply_one_native_reloc(
+    r: NativeReloc,
+    word_shift: u32,
+    fn_vaddr: u64,
+    island: u32,
+    fn_word_off: &[u32],
+    veneer_map: &FxMap<(u32, u32), u32>,
+    ext_stub_map: &FxMap<(u32, u32), u32>,
+    l: &[u64; N_LAYOUT],
+    extra_rodata: Option<(u32, u64)>,
+    tls_mode: NativeTlsMode<'_>,
+    out: &mut [u32],
+) -> Result<(), String> {
+    let nw = out.len();
+    let text_vm = l[LF_TEXT_VM as usize];
+    let rodata_vm = l[LF_RODATA_VM as usize];
+    let got_vm = l[LF_GOT_VM as usize];
+    let data_vm = l[LF_DATA_VM as usize];
+    let tvars_vm = data_vm + l[LF_TVARS_REL as usize];
+
+    match r {
+        NativeReloc::CallFunc { word, func, is_tail: _ } => {
+            let wi = (word - word_shift) as usize;
+            if wi >= nw {
+                return Err(format!("NativeReloc::CallFunc word {wi} OOB (len {nw})"));
+            }
+            let pc = fn_vaddr + 4 * wi as u64;
+            let callee_w = fn_word_off
+                .get(func as usize)
+                .copied()
+                .filter(|&o| o != u32::MAX)
+                .ok_or_else(|| format!("NativeReloc::CallFunc references dead/unknown func {func}"))?;
+            let target = if let Some(&vw) = veneer_map.get(&(island, func)) {
+                text_vm + 4 * vw as u64
+            } else {
+                text_vm + 4 * callee_w as u64
+            };
+            out[wi] = patch_b26(out[wi], target, pc)?;
+        }
+        NativeReloc::CallExt { word, import, is_tail: _ } => {
+            let wi = (word - word_shift) as usize;
+            if wi >= nw {
+                return Err(format!("NativeReloc::CallExt word {wi} OOB (len {nw})"));
+            }
+            let pc = fn_vaddr + 4 * wi as u64;
+            if is_a64_branch26(out[wi]) {
+                let stub_w = ext_stub_map
+                    .get(&(island, import))
+                    .or_else(|| ext_stub_map.get(&(u32::MAX, import)))
+                    .copied()
+                    .ok_or_else(|| format!("NativeReloc::CallExt missing __stubs entry for import {import}"))?;
+                let target = text_vm + 4 * stub_w as u64;
+                out[wi] = patch_b26(out[wi], target, pc)?;
+            } else {
+                if wi + 1 >= nw {
+                    return Err(format!("NativeReloc GOT pair word {wi} OOB (len {nw})"));
+                }
+                let target = got_vm + 8 * import as u64;
+                out[wi] = patch_adrp(out[wi], target, pc)?;
+                out[wi + 1] = patch_pageoff3(out[wi + 1], target)?;
+            }
+        }
+        NativeReloc::ExtDataGot { word, import } => {
+            let wi = (word - word_shift) as usize;
+            if wi + 1 >= nw {
+                return Err(format!("NativeReloc GOT pair word {wi} OOB (len {nw})"));
+            }
+            let pc = fn_vaddr + 4 * wi as u64;
+            let target = got_vm + 8 * import as u64;
+            out[wi] = patch_adrp(out[wi], target, pc)?;
+            out[wi + 1] = patch_pageoff3(out[wi + 1], target)?;
+        }
+        NativeReloc::FuncAddr { word, func } => {
+            let wi = (word - word_shift) as usize;
+            if wi + 1 >= nw {
+                return Err(format!("NativeReloc::FuncAddr word {wi} OOB (len {nw})"));
+            }
+            let pc = fn_vaddr + 4 * wi as u64;
+            let callee_w = fn_word_off
+                .get(func as usize)
+                .copied()
+                .filter(|&o| o != u32::MAX)
+                .ok_or_else(|| format!("NativeReloc::FuncAddr references dead/unknown func {func}"))?;
+            let target = text_vm + 4 * callee_w as u64;
+            out[wi] = patch_adrp(out[wi], target, pc)?;
+            out[wi + 1] = patch_pageoff0(out[wi + 1], target);
+        }
+        NativeReloc::RodataAddr { word, off } | NativeReloc::JumpTable { word, jmptab: off } => {
+            let wi = (word - word_shift) as usize;
+            if wi + 1 >= nw {
+                return Err(format!("NativeReloc::RodataAddr word {wi} OOB (len {nw})"));
+            }
+            let pc = fn_vaddr + 4 * wi as u64;
+            let target = match extra_rodata {
+                Some((base_len, extra_vm)) if off >= base_len => extra_vm + (off - base_len) as u64,
+                _ => rodata_vm + off as u64,
+            };
+            out[wi] = patch_adrp(out[wi], target, pc)?;
+            out[wi + 1] = patch_pageoff0(out[wi + 1], target);
+        }
+        NativeReloc::DataAddr { word, off } => {
+            let wi = (word - word_shift) as usize;
+            if wi + 1 >= nw {
+                return Err(format!("NativeReloc::DataAddr word {wi} OOB (len {nw})"));
+            }
+            let pc = fn_vaddr + 4 * wi as u64;
+            let target = data_vm + off as u64;
+            out[wi] = patch_adrp(out[wi], target, pc)?;
+            out[wi + 1] = patch_pageoff0(out[wi + 1], target);
+        }
+        NativeReloc::TlsAddr { word, tlv } | NativeReloc::Arm64TlsLocalExec { word, tlv } => {
+            let wi = (word - word_shift) as usize;
+            match tls_mode {
+                NativeTlsMode::DarwinTlv => {
+                    if matches!(r, NativeReloc::Arm64TlsLocalExec { .. }) {
+                        return Err("Arm64TlsLocalExec relocation cannot be linked into Darwin Mach-O".into());
+                    }
+                    if wi + 1 >= nw {
+                        return Err(format!("NativeReloc::TlsAddr word {wi} OOB (len {nw})"));
+                    }
+                    let pc = fn_vaddr + 4 * wi as u64;
+                    let target = tvars_vm + 24 * tlv as u64;
+                    out[wi] = patch_adrp(out[wi], target, pc)?;
+                    out[wi + 1] = patch_pageoff0(out[wi + 1], target);
+                }
+                NativeTlsMode::ElfLocalExec(tpoffs) => {
+                    if wi + 3 >= nw {
+                        return Err(format!("ARM64 ELF Local-Exec TLS word {wi} OOB (len {nw})"));
+                    }
+                    let tp = *tpoffs
+                        .get(tlv as usize)
+                        .ok_or_else(|| format!("ARM64 ELF Local-Exec TLS index {tlv} OOB"))?;
+                    out[wi] = 0xD53B_D040; // mrs x0, tpidr_el0
+                    if tp < (1 << 24) {
+                        let hi = (tp >> 12) & 0xFFF;
+                        let lo = tp & 0xFFF;
+                        out[wi + 1] = if hi != 0 { 0x9140_0000 | (hi << 10) } else { ARM64_NOP };
+                        out[wi + 2] = if lo != 0 { 0x9100_0000 | (lo << 10) } else { ARM64_NOP };
+                        out[wi + 3] = ARM64_NOP;
+                    } else {
+                        out[wi + 1] = 0xD280_0010 | ((tp & 0xFFFF) << 5); // movz x16, #lo16
+                        out[wi + 2] = 0xF2A0_0010 | (((tp >> 16) & 0xFFFF) << 5); // movk x16, #hi16, lsl #16
+                        out[wi + 3] = 0x8B10_0000; // add x0, x0, x16
+                    }
+                }
+                NativeTlsMode::ElfTlsDesc(_) => {
+                    return Err("4-word Local-Exec/Darwin TLS NativeFn cannot be linked into ELF .so TLSDESC".into());
+                }
+            }
+        }
+        NativeReloc::Arm64TlsDescGot { word, tlv } => {
+            let NativeTlsMode::ElfTlsDesc(slot_of) = tls_mode else {
+                return Err("Arm64TlsDescGot relocation requires ELF .so TLSDESC mode".into());
+            };
+            let wi = (word - word_shift) as usize;
+            if wi + 2 >= nw {
+                return Err(format!("NativeReloc::Arm64TlsDescGot word {wi} OOB (len {nw})"));
+            }
+            let slot = slot_of
+                .get(tlv as usize)
+                .copied()
+                .flatten()
+                .ok_or_else(|| format!("NativeReloc::Arm64TlsDescGot tlv {tlv} has no GOT descriptor"))?;
+            let pc = fn_vaddr + 4 * wi as u64;
+            let target = got_vm + 8 * slot as u64;
+            out[wi] = patch_adrp(out[wi], target, pc)?;
+            out[wi + 1] = patch_pageoff3(out[wi + 1], target)?;
+            out[wi + 2] = patch_pageoff0(out[wi + 2], target);
+        }
+        NativeReloc::X64Rel32Func { .. }
+        | NativeReloc::X64GotRel32Ext { .. }
+        | NativeReloc::X64Rel32Rodata { .. }
+        | NativeReloc::X64Rel32Data { .. }
+        | NativeReloc::X64Rel32JumpTable { .. }
+        | NativeReloc::X64TlsLocalExec { .. }
+        | NativeReloc::X64TlsDescGot { .. }
+        | NativeReloc::X64TlvDesc { .. } => {
+            return Err(format!("unsupported x86_64 NativeReloc {r:?} in ARM64 linker"));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn reloc_word_of(r: NativeReloc) -> Option<u32> {
+    match r {
+        NativeReloc::CallFunc { word, .. }
+        | NativeReloc::CallExt { word, .. }
+        | NativeReloc::ExtDataGot { word, .. }
+        | NativeReloc::FuncAddr { word, .. }
+        | NativeReloc::RodataAddr { word, .. }
+        | NativeReloc::JumpTable { word, .. }
+        | NativeReloc::DataAddr { word, .. }
+        | NativeReloc::TlsAddr { word, .. }
+        | NativeReloc::Arm64TlsLocalExec { word, .. }
+        | NativeReloc::Arm64TlsDescGot { word, .. } => Some(word),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn patch_split_native_words_tls(
+    nf: &NativeFn,
+    st: SplitColdTail,
+    hot_w0: u32,
+    hot_vaddr: u64,
+    hot_island: u32,
+    cold_vaddr: u64,
+    fn_word_off: &[u32],
+    veneer_map: &FxMap<(u32, u32), u32>,
+    ext_stub_map: &FxMap<(u32, u32), u32>,
+    l: &[u64; N_LAYOUT],
+    extra_rodata: Option<(u32, u64)>,
+    tls_mode: NativeTlsMode<'_>,
+    dst_hot: &mut [u32],
+    dst_cold: &mut [u32],
+) -> Result<(), String> {
+    let marker = st.marker as usize;
+    let cold_start = marker + 1;
+    let cold_len = st.cold_word_len as usize;
+    let total_w = nf.words.len() as i64;
+    dst_hot[..marker].copy_from_slice(&nf.words[..marker]);
+    dst_cold[..cold_len].copy_from_slice(&nf.words[cold_start..cold_start + cold_len]);
+
+    // Rewrite internal cross-boundary `b` (`B26`, `imm != 0`) branches between hot prefix and split cold tail!
+    let delta = (st.cold_word_off as i64 - hot_w0 as i64) - (cold_start as i64);
+    for (wi, slot) in dst_hot[..marker].iter_mut().enumerate() {
+        let w = *slot;
+        if (w & 0xFC00_0000) == 0x1400_0000 {
+            let imm = ((w << 6) as i32 >> 6) as i64;
+            let tgt = wi as i64 + imm;
+            if imm != 0 && tgt >= cold_start as i64 && tgt < total_w {
+                let new_imm = imm + delta;
+                if !(-(1 << 25)..(1 << 25)).contains(&new_imm) {
+                    return Err(format!("split hot->cold B26 out of range: {new_imm}"));
+                }
+                *slot = 0x1400_0000 | ((new_imm as u32) & 0x03FF_FFFF);
+            }
+        }
+    }
+    for (ci, slot) in dst_cold[..cold_len].iter_mut().enumerate() {
+        let w = *slot;
+        if (w & 0xFC00_0000) == 0x1400_0000 {
+            let imm = ((w << 6) as i32 >> 6) as i64;
+            let orig_wi = (cold_start + ci) as i64;
+            let tgt = orig_wi + imm;
+            if imm != 0 && tgt >= 0 && tgt < marker as i64 {
+                let new_imm = imm - delta;
+                if !(-(1 << 25)..(1 << 25)).contains(&new_imm) {
+                    return Err(format!("split cold->hot B26 out of range: {new_imm}"));
+                }
+                *slot = 0x1400_0000 | ((new_imm as u32) & 0x03FF_FFFF);
+            }
+        }
+    }
+
+    for &r in &nf.relocs {
+        let Some(word) = reloc_word_of(r) else {
+            return Err(format!("unsupported x86_64 NativeReloc {r:?} in split ARM64 fn"));
+        };
+        if (word as usize) < marker {
+            apply_one_native_reloc(
+                r,
+                0,
+                hot_vaddr,
+                hot_island,
+                fn_word_off,
+                veneer_map,
+                ext_stub_map,
+                l,
+                extra_rodata,
+                tls_mode,
+                &mut dst_hot[..marker],
+            )?;
+        } else if (word as usize) >= cold_start {
+            apply_one_native_reloc(
+                r,
+                cold_start as u32,
+                cold_vaddr,
+                st.cold_island,
+                fn_word_off,
+                veneer_map,
+                ext_stub_map,
+                l,
+                extra_rodata,
+                tls_mode,
+                &mut dst_cold[..cold_len],
+            )?;
+        } else {
+            return Err(format!("NativeReloc at split marker word {word}"));
+        }
+    }
+    Ok(())
+}
+
 /// Copies `nf.words` into `out` and applies every [`NativeReloc`] against exact live virtual addresses with `tls_mode`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn patch_native_words_tls(
@@ -968,6 +2153,7 @@ pub(crate) fn patch_native_words_tls(
     island: u32,
     fn_word_off: &[u32],
     veneer_map: &FxMap<(u32, u32), u32>,
+    ext_stub_map: &FxMap<(u32, u32), u32>,
     l: &[u64; N_LAYOUT],
     extra_rodata: Option<(u32, u64)>,
     tls_mode: NativeTlsMode<'_>,
@@ -978,150 +2164,20 @@ pub(crate) fn patch_native_words_tls(
         return Err(format!("NativeFn buffer too small: need {nw} words, got {}", out.len()));
     }
     out[..nw].copy_from_slice(&nf.words);
-    let text_vm = l[LF_TEXT_VM as usize];
-    let rodata_vm = l[LF_RODATA_VM as usize];
-    let got_vm = l[LF_GOT_VM as usize];
-    let data_vm = l[LF_DATA_VM as usize];
-    let tvars_vm = data_vm + l[LF_TVARS_REL as usize];
-
     for &r in &nf.relocs {
-        match r {
-            NativeReloc::CallFunc { word, func, is_tail: _ } => {
-                let wi = word as usize;
-                if wi >= nw {
-                    return Err(format!("NativeReloc::CallFunc word {wi} OOB (len {nw})"));
-                }
-                let pc = fn_vaddr + 4 * wi as u64;
-                let callee_w = fn_word_off
-                    .get(func as usize)
-                    .copied()
-                    .filter(|&o| o != u32::MAX)
-                    .ok_or_else(|| format!("NativeReloc::CallFunc references dead/unknown func {func}"))?;
-                let target = if let Some(&vw) = veneer_map.get(&(island, func)) {
-                    text_vm + 4 * vw as u64
-                } else {
-                    text_vm + 4 * callee_w as u64
-                };
-                out[wi] = patch_b26(out[wi], target, pc)?;
-            }
-            NativeReloc::CallExt { word, import, is_tail: _ } | NativeReloc::ExtDataGot { word, import } => {
-                let wi = word as usize;
-                if wi + 1 >= nw {
-                    return Err(format!("NativeReloc GOT pair word {wi} OOB (len {nw})"));
-                }
-                let pc = fn_vaddr + 4 * wi as u64;
-                let target = got_vm + 8 * import as u64;
-                out[wi] = patch_adrp(out[wi], target, pc)?;
-                out[wi + 1] = patch_pageoff3(out[wi + 1], target)?;
-            }
-            NativeReloc::FuncAddr { word, func } => {
-                let wi = word as usize;
-                if wi + 1 >= nw {
-                    return Err(format!("NativeReloc::FuncAddr word {wi} OOB (len {nw})"));
-                }
-                let pc = fn_vaddr + 4 * wi as u64;
-                let callee_w = fn_word_off
-                    .get(func as usize)
-                    .copied()
-                    .filter(|&o| o != u32::MAX)
-                    .ok_or_else(|| format!("NativeReloc::FuncAddr references dead/unknown func {func}"))?;
-                let target = text_vm + 4 * callee_w as u64;
-                out[wi] = patch_adrp(out[wi], target, pc)?;
-                out[wi + 1] = patch_pageoff0(out[wi + 1], target);
-            }
-            NativeReloc::RodataAddr { word, off } | NativeReloc::JumpTable { word, jmptab: off } => {
-                let wi = word as usize;
-                if wi + 1 >= nw {
-                    return Err(format!("NativeReloc::RodataAddr word {wi} OOB (len {nw})"));
-                }
-                let pc = fn_vaddr + 4 * wi as u64;
-                let target = match extra_rodata {
-                    Some((base_len, extra_vm)) if off >= base_len => extra_vm + (off - base_len) as u64,
-                    _ => rodata_vm + off as u64,
-                };
-                out[wi] = patch_adrp(out[wi], target, pc)?;
-                out[wi + 1] = patch_pageoff0(out[wi + 1], target);
-            }
-            NativeReloc::DataAddr { word, off } => {
-                let wi = word as usize;
-                if wi + 1 >= nw {
-                    return Err(format!("NativeReloc::DataAddr word {wi} OOB (len {nw})"));
-                }
-                let pc = fn_vaddr + 4 * wi as u64;
-                let target = data_vm + off as u64;
-                out[wi] = patch_adrp(out[wi], target, pc)?;
-                out[wi + 1] = patch_pageoff0(out[wi + 1], target);
-            }
-            NativeReloc::TlsAddr { word, tlv } | NativeReloc::Arm64TlsLocalExec { word, tlv } => {
-                let wi = word as usize;
-                match tls_mode {
-                    NativeTlsMode::DarwinTlv => {
-                        if matches!(r, NativeReloc::Arm64TlsLocalExec { .. }) {
-                            return Err("Arm64TlsLocalExec relocation cannot be linked into Darwin Mach-O".into());
-                        }
-                        if wi + 1 >= nw {
-                            return Err(format!("NativeReloc::TlsAddr word {wi} OOB (len {nw})"));
-                        }
-                        let pc = fn_vaddr + 4 * wi as u64;
-                        let target = tvars_vm + 24 * tlv as u64;
-                        out[wi] = patch_adrp(out[wi], target, pc)?;
-                        out[wi + 1] = patch_pageoff0(out[wi + 1], target);
-                    }
-                    NativeTlsMode::ElfLocalExec(tpoffs) => {
-                        if wi + 3 >= nw {
-                            return Err(format!("ARM64 ELF Local-Exec TLS word {wi} OOB (len {nw})"));
-                        }
-                        let tp = *tpoffs
-                            .get(tlv as usize)
-                            .ok_or_else(|| format!("ARM64 ELF Local-Exec TLS index {tlv} OOB"))?;
-                        out[wi] = 0xD53B_D040; // mrs x0, tpidr_el0
-                        if tp < (1 << 24) {
-                            let hi = (tp >> 12) & 0xFFF;
-                            let lo = tp & 0xFFF;
-                            out[wi + 1] = if hi != 0 { 0x9140_0000 | (hi << 10) } else { ARM64_NOP };
-                            out[wi + 2] = if lo != 0 { 0x9100_0000 | (lo << 10) } else { ARM64_NOP };
-                            out[wi + 3] = ARM64_NOP;
-                        } else {
-                            out[wi + 1] = 0xD280_0010 | ((tp & 0xFFFF) << 5); // movz x16, #lo16
-                            out[wi + 2] = 0xF2A0_0010 | (((tp >> 16) & 0xFFFF) << 5); // movk x16, #hi16, lsl #16
-                            out[wi + 3] = 0x8B10_0000; // add x0, x0, x16
-                        }
-                    }
-                    NativeTlsMode::ElfTlsDesc(_) => {
-                        return Err("4-word Local-Exec/Darwin TLS NativeFn cannot be linked into ELF .so TLSDESC".into());
-                    }
-                }
-            }
-            NativeReloc::Arm64TlsDescGot { word, tlv } => {
-                let NativeTlsMode::ElfTlsDesc(slot_of) = tls_mode else {
-                    return Err("Arm64TlsDescGot relocation requires ELF .so TLSDESC mode".into());
-                };
-                let wi = word as usize;
-                if wi + 2 >= nw {
-                    return Err(format!("NativeReloc::Arm64TlsDescGot word {wi} OOB (len {nw})"));
-                }
-                let slot = slot_of
-                    .get(tlv as usize)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| format!("NativeReloc::Arm64TlsDescGot tlv {tlv} has no GOT descriptor"))?;
-                let pc = fn_vaddr + 4 * wi as u64;
-                let target = got_vm + 8 * slot as u64;
-                out[wi] = patch_adrp(out[wi], target, pc)?;
-                out[wi + 1] = patch_pageoff3(out[wi + 1], target)?;
-                out[wi + 2] = patch_pageoff0(out[wi + 2], target);
-            }
-            NativeReloc::X64Rel32Func { .. }
-            | NativeReloc::X64GotRel32Ext { .. }
-            | NativeReloc::X64Rel32Rodata { .. }
-            | NativeReloc::X64Rel32Data { .. }
-            | NativeReloc::X64Rel32JumpTable { .. }
-            | NativeReloc::X64TlsLocalExec { .. }
-            | NativeReloc::X64TlsDescGot { .. }
-            | NativeReloc::X64TlvDesc { .. } => {
-                return Err(format!("unsupported x86_64 NativeReloc {r:?} in ARM64 linker"));
-            }
-        }
+        apply_one_native_reloc(
+            r,
+            0,
+            fn_vaddr,
+            island,
+            fn_word_off,
+            veneer_map,
+            ext_stub_map,
+            l,
+            extra_rodata,
+            tls_mode,
+            &mut out[..nw],
+        )?;
     }
     Ok(())
 }
@@ -1177,17 +2233,45 @@ pub(crate) fn emit_native_words_tls(
             // SAFETY: every function in `layout.order` owns a disjoint slice `[w0..w0 + nw)` of `out_text`.
             let dst = unsafe { std::slice::from_raw_parts_mut((out_base as *mut u32).add(w0), nw) };
             if let Some(Some(nf)) = native_fns.get(i) {
-                if let Err(e) = patch_native_words_tls(
-                    nf,
-                    fn_vaddr,
-                    layout.fn_island[i],
-                    &layout.fn_word_off,
-                    &layout.veneer_map,
-                    l,
-                    extra_rodata,
-                    tls_mode,
-                    dst,
-                ) {
+                let st_idx = layout.fn_split_tail.get(i).copied().unwrap_or(u32::MAX);
+                let res = if st_idx != u32::MAX {
+                    let st = layout.split_tails[st_idx as usize];
+                    let cw0 = st.cold_word_off as usize;
+                    let cnw = st.cold_word_len as usize;
+                    let cold_vaddr = text_vm + 4 * cw0 as u64;
+                    // SAFETY: each split cold tail owns a disjoint slice `[cw0..cw0 + cnw)` in `__TEXT,__text_cold`.
+                    let dst_cold = unsafe { std::slice::from_raw_parts_mut((out_base as *mut u32).add(cw0), cnw) };
+                    patch_split_native_words_tls(
+                        nf,
+                        st,
+                        w0 as u32,
+                        fn_vaddr,
+                        layout.fn_island[i],
+                        cold_vaddr,
+                        &layout.fn_word_off,
+                        &layout.veneer_map,
+                        &layout.ext_stub_map,
+                        l,
+                        extra_rodata,
+                        tls_mode,
+                        dst,
+                        dst_cold,
+                    )
+                } else {
+                    patch_native_words_tls(
+                        nf,
+                        fn_vaddr,
+                        layout.fn_island[i],
+                        &layout.fn_word_off,
+                        &layout.veneer_map,
+                        &layout.ext_stub_map,
+                        l,
+                        extra_rodata,
+                        tls_mode,
+                        dst,
+                    )
+                };
+                if let Err(e) = res {
                     let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
                     if g.is_none() {
                         *g = Some(format!("func {fid}: {e}"));
@@ -1253,6 +2337,24 @@ pub(crate) fn emit_native_words_tls(
         for w in &mut out_text[s..s + pad as usize] {
             *w = ARM64_NOP;
         }
+    }
+
+    // Fill the page-alignment gap between `__TEXT,__stubs` and `__TEXT,__text_cold` with ARM64 `nop`s.
+    let stubs_end = layout.stub_start_word + layout.stub_words;
+    if layout.cold_words > 0 && layout.cold_start_word > stubs_end {
+        out_text[stubs_end as usize..layout.cold_start_word as usize].fill(ARM64_NOP);
+    }
+
+    // Emit all 3-word external-call stubs (`__TEXT,__stubs` + optional far-island copies):
+    //   adrp x16, GOT[import]@PAGE; ldr x16, [x16, GOT[import]@PAGEOFF]; br x16
+    let got_vm = l[LF_GOT_VM as usize];
+    for s in &layout.ext_stubs {
+        let w0 = s.word_off as usize;
+        let pc = text_vm + 4 * w0 as u64;
+        let target = got_vm + 8 * s.import as u64;
+        out_text[w0] = patch_adrp(0x9000_0010, target, pc)?;
+        out_text[w0 + 1] = patch_pageoff3(0xF940_0210, target)?;
+        out_text[w0 + 2] = 0xD61F_0200; // br x16
     }
 
     // Emit any synthesized 3-word far-call veneers: `adrp x16; add x16, x16, #lo; br x16`.
@@ -1542,10 +2644,36 @@ pub(crate) fn build_native_unwind(
                 continue;
             }
             let (enc, lsda_opt) = if let Some(Some(nf)) = native_fns.get(i) {
-                let has_lsda = !nf.call_sites.is_empty();
-                let e = nf.unwind.compact_unwind_encoding(has_lsda);
-                let l = has_lsda.then(|| build_native_lsda_bytes_with_scratch(w_len, &nf.call_sites, &mut cs_buf));
-                (e, l)
+                let st_idx = layout.fn_split_tail.get(i).copied().unwrap_or(u32::MAX);
+                if st_idx != u32::MAX {
+                    let st = layout.split_tails[st_idx as usize];
+                    let marker = st.marker;
+                    let cold_start = marker + 1;
+                    let mut hot_cs: Vec<NativeCallSite> = Vec::new();
+                    for &cs in &nf.call_sites {
+                        if cs.call_word < marker {
+                            let mapped_lpad = if cs.lpad_word >= cold_start {
+                                st.cold_word_off - w_off + (cs.lpad_word - cold_start)
+                            } else {
+                                cs.lpad_word
+                            };
+                            hot_cs.push(NativeCallSite {
+                                call_word: cs.call_word,
+                                lpad_word: mapped_lpad,
+                                is_catch: cs.is_catch,
+                            });
+                        }
+                    }
+                    let has_lsda = !hot_cs.is_empty();
+                    let e = nf.unwind.compact_unwind_encoding(has_lsda);
+                    let l = has_lsda.then(|| build_native_lsda_bytes_with_scratch(w_len, &hot_cs, &mut cs_buf));
+                    (e, l)
+                } else {
+                    let has_lsda = !nf.call_sites.is_empty();
+                    let e = nf.unwind.compact_unwind_encoding(has_lsda);
+                    let l = has_lsda.then(|| build_native_lsda_bytes_with_scratch(w_len, &nf.call_sites, &mut cs_buf));
+                    (e, l)
+                }
             } else if let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fs, i) {
                 let (ty, sub) = ops
                     .get(s)
@@ -1591,6 +2719,33 @@ pub(crate) fn build_native_unwind(
         return Err(err);
     }
 
+    // Append compact unwind + LSDA rows for split cold basic-block tails (already strictly sorted after `order`!).
+    if !layout.split_tails.is_empty() {
+        let mut cs_buf = Vec::with_capacity(64);
+        let mut cold_cs: Vec<NativeCallSite> = Vec::new();
+        rows.reserve(layout.split_tails.len());
+        for st in &layout.split_tails {
+            let Some(Some(nf)) = native_fns.get(st.fid as usize) else {
+                continue;
+            };
+            let cold_start = st.marker + 1;
+            cold_cs.clear();
+            for &cs in &nf.call_sites {
+                if cs.call_word >= cold_start && cs.lpad_word >= cold_start {
+                    cold_cs.push(NativeCallSite {
+                        call_word: cs.call_word - cold_start,
+                        lpad_word: cs.lpad_word - cold_start,
+                        is_catch: cs.is_catch,
+                    });
+                }
+            }
+            let has_lsda = !cold_cs.is_empty();
+            let enc = nf.unwind.compact_unwind_encoding(has_lsda);
+            let lsda_opt = has_lsda.then(|| build_native_lsda_bytes_with_scratch(st.cold_word_len, &cold_cs, &mut cs_buf));
+            rows.push(Some((st.cold_word_off, enc, lsda_opt)));
+        }
+    }
+
     // Step 2: Pack compact unwind entries and deduplicate LSDA blobs via zero-Vec-key slice hashing.
     let mut ents: Vec<(u32, u32)> = Vec::with_capacity(n_ord / 2 + 16);
     let mut lsda_entries: Vec<(u32, u32)> = Vec::with_capacity(n_ord / 4 + 16);
@@ -1602,8 +2757,16 @@ pub(crate) fn build_native_unwind(
     };
     let mut lsda_extra: FxMap<u64, Vec<(u32, u32)>> = FxMap::default();
 
+    let need_stub_sentinel = layout.stub_words > 0 || layout.cold_start_word > layout.hot_words;
+    let mut stub_sentinel_emitted = false;
     for row in rows {
         let Some((w_off, enc, lsda_opt)) = row else { continue };
+        if need_stub_sentinel && !stub_sentinel_emitted && w_off >= layout.stub_start_word {
+            stub_sentinel_emitted = true;
+            if ents.last().is_some_and(|e| e.1 != ENC_FRAMELESS && e.0 < layout.stub_start_word) {
+                ents.push((layout.stub_start_word, ENC_FRAMELESS));
+            }
+        }
         if let Some(bytes) = lsda_opt {
             ents.push((w_off, enc));
             let rel = if m.compact_eh {
@@ -1643,6 +2806,12 @@ pub(crate) fn build_native_unwind(
         } else if ents.last().is_none_or(|e| e.1 != enc) {
             ents.push((w_off, enc));
         }
+    }
+    if need_stub_sentinel
+        && !stub_sentinel_emitted
+        && ents.last().is_some_and(|e| e.1 != ENC_FRAMELESS && e.0 < layout.stub_start_word)
+    {
+        ents.push((layout.stub_start_word, ENC_FRAMELESS));
     }
 
     let n_pages = ents.len().div_ceil(PAGE_ENTRIES);
@@ -1721,9 +2890,9 @@ pub(crate) fn compile_native_macho(
     let fs = owned_fs.as_ref();
     tm.strip_ms = t.elapsed().as_secs_f64() * 1e3;
 
-    // 2. Plan unified native + stencil + far-call veneer layout in `m.func_order`.
+    // 2. Plan unified native + stencil + far-call veneer layout in `m.func_order` (splitting hot-fn cold tails into `__text_cold`!).
     let t = Instant::now();
-    let nlayout = plan_native_layout(be, m, be.strip, fs).map_err(CompileError::Other)?;
+    let nlayout = plan_native_layout_impl(be, m, be.strip, fs, true).map_err(CompileError::Other)?;
     tm.funcs = m.n_funcs;
     tm.kept_funcs = nlayout.order.len();
     tm.measure_scan_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -1753,7 +2922,7 @@ pub(crate) fn compile_native_macho(
         (uplan_res, pre)
     });
     let uplan = uplan_res.map_err(CompileError::Other)?;
-    let img_plan = crate::macho::plan_image_for_native(m, ident, pre_plan, uplan);
+    let img_plan = crate::macho::plan_image_for_native(m, ident, pre_plan, uplan, nlayout.code_sects());
     tm.image_ms = t.elapsed().as_secs_f64() * 1e3;
 
     let t = Instant::now();
@@ -1856,12 +3025,34 @@ pub(crate) struct X64NativeLayout {
     pub op_byte_off: Vec<u32>,
     /// Alignment `0x90` NOP gaps `(start_byte, count_1_to_15)` before `>= 16`-byte `NativeFn`s.
     pub align_pads: Vec<(u32, u8)>,
+    /// Byte length of hot `.text` / `__TEXT,__text` (`[0 .. hot_bytes)`).
+    pub hot_bytes: u32,
+    /// Byte offset where `.text.cold` / `__TEXT,__text_cold` starts (4 KiB page-aligned when `hot_bytes >= 4096`).
+    pub cold_start_byte: u32,
+    /// Byte length of `.text.cold` / `__TEXT,__text_cold` (`0` if no cold split).
+    pub cold_bytes: u32,
     /// Exact total emitted code bytes.
     pub total_bytes: u32,
     /// Entry function byte offset relative to `.text` code start.
     pub entry_off: u32,
     /// Live `FuncId` mask (indexed by `FuncId.0`).
     pub live_ids: Vec<bool>,
+}
+
+impl X64NativeLayout {
+    /// Returns Mach-O split code section bounds when `__TEXT,__text_cold` is non-empty.
+    pub(crate) fn code_sects(&self) -> Option<crate::macho::CodeSects> {
+        if self.cold_bytes == 0 {
+            return None;
+        }
+        Some(crate::macho::CodeSects {
+            hot_bytes: self.hot_bytes,
+            stub_off: self.hot_bytes,
+            stub_bytes: 0,
+            cold_off: self.cold_start_byte,
+            cold_bytes: self.cold_bytes,
+        })
+    }
 }
 
 /// Plans unified x86_64 byte-coded `NativeFn` + stencil-fallback `.text` layout with BOLT `m.func_order`,
@@ -1962,6 +3153,10 @@ pub(crate) fn plan_x64_native_layout(
     // Post-Opt Native x86_64 Machine-Code ICF (`fold_identical_native_fns` handles `bytes` + `X64Rel32Func`).
     let _icf_folded = fold_identical_native_fns(pool, m, fs, &mut order, &mut alias_of);
 
+    // Stably split cold/diagnostic/panic/trap-only functions into `.text.cold` / `__TEXT,__text_cold`.
+    let hot_count = partition_hot_cold_order(m, fs, &mut order, &alias_of);
+    let has_cold = hot_count < order.len();
+
     let tab = crate::x86::table::X86Tables::global();
     let mut fn_byte_off = vec![u32::MAX; n_funcs];
     let mut fn_byte_len = vec![0u32; n_funcs];
@@ -1969,35 +3164,57 @@ pub(crate) fn plan_x64_native_layout(
     let mut align_pads: Vec<(u32, u8)> = Vec::new();
     let mut acc = 0u32;
 
-    for &fid in &order {
-        let i = fid as usize;
-        if let Some(Some(nf)) = m.native_fns.get(i) {
-            if !nf.is_byte_code() {
-                return Err(format!("x86_64 ELF linker received non-byte-code NativeFn for func {fid}"));
-            }
-            let len = nf.bytes.len() as u32;
-            if len >= X64_ALIGN16_MIN_BYTES {
-                let pad = (16 - (acc & 15)) & 15;
-                if pad > 0 {
-                    align_pads.push((acc, pad as u8));
-                    acc = acc.checked_add(pad).ok_or("x86_64 native code size exceeds 4 GiB")?;
+    let mut place_range = |range: std::ops::Range<usize>, acc: &mut u32| -> Result<(), String> {
+        for k in range {
+            let fid = order[k];
+            let i = fid as usize;
+            if let Some(Some(nf)) = m.native_fns.get(i) {
+                if !nf.is_byte_code() {
+                    return Err(format!("x86_64 ELF linker received non-byte-code NativeFn for func {fid}"));
                 }
+                let len = nf.bytes.len() as u32;
+                if len >= X64_ALIGN16_MIN_BYTES {
+                    let pad = (16 - (*acc & 15)) & 15;
+                    if pad > 0 {
+                        align_pads.push((*acc, pad as u8));
+                        *acc = acc.checked_add(pad).ok_or("x86_64 native code size exceeds 4 GiB")?;
+                    }
+                }
+                fn_byte_off[i] = *acc;
+                fn_byte_len[i] = len;
+                *acc = acc.checked_add(len).ok_or("x86_64 native code size exceeds 4 GiB")?;
+            } else if n_ops > 0
+                && let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fs, i)
+            {
+                fn_byte_off[i] = *acc;
+                let start = *acc;
+                for idx in s..e {
+                    op_byte_off[idx] = *acc;
+                    let sz = crate::x86::emit::measure_op(tab, &ops[idx]);
+                    *acc = acc.checked_add(sz).ok_or("x86_64 stencil code size exceeds 4 GiB")?;
+                }
+                fn_byte_len[i] = *acc - start;
             }
-            fn_byte_off[i] = acc;
-            fn_byte_len[i] = len;
-            acc = acc.checked_add(len).ok_or("x86_64 native code size exceeds 4 GiB")?;
-        } else if n_ops > 0
-            && let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fs, i)
-        {
-            fn_byte_off[i] = acc;
-            let start = acc;
-            for idx in s..e {
-                op_byte_off[idx] = acc;
-                let sz = crate::x86::emit::measure_op(tab, &ops[idx]);
-                acc = acc.checked_add(sz).ok_or("x86_64 stencil code size exceeds 4 GiB")?;
-            }
-            fn_byte_len[i] = acc - start;
         }
+        Ok(())
+    };
+
+    place_range(0..hot_count, &mut acc)?;
+    let hot_bytes = acc;
+    let cold_start_byte;
+    let cold_bytes;
+    if has_cold {
+        cold_start_byte = if hot_bytes >= 4096 {
+            acc.checked_add(4095).ok_or("x86_64 cold section overflow")? & !4095
+        } else {
+            acc.checked_add(15).ok_or("x86_64 cold section overflow")? & !15
+        };
+        acc = cold_start_byte;
+        place_range(hot_count..order.len(), &mut acc)?;
+        cold_bytes = acc - cold_start_byte;
+    } else {
+        cold_start_byte = acc;
+        cold_bytes = 0;
     }
 
     for i in 0..n_funcs {
@@ -2020,6 +3237,9 @@ pub(crate) fn plan_x64_native_layout(
         reloc_func_off,
         op_byte_off,
         align_pads,
+        hot_bytes,
+        cold_start_byte,
+        cold_bytes,
         total_bytes: acc,
         entry_off,
         live_ids,
@@ -2174,10 +3394,13 @@ pub(crate) fn emit_x64_native_bytes(
         return Err(CompileError::Ops(bad));
     }
 
-    // Fill 16-byte alignment gaps with x86_64 `nop` (`0x90`).
+    // Fill 16-byte alignment gaps and the `.text` -> `.text.cold` page-alignment gap with x86_64 `nop` (`0x90`).
     for &(b0, pad) in &layout.align_pads {
         let s = b0 as usize;
         out_text[s..s + pad as usize].fill(0x90);
+    }
+    if layout.cold_bytes > 0 && layout.cold_start_byte > layout.hot_bytes {
+        out_text[layout.hot_bytes as usize..layout.cold_start_byte as usize].fill(0x90);
     }
     Ok(())
 }
@@ -2603,7 +3826,7 @@ mod tests {
         }
 
         let pre = crate::macho::prepare_native_pre_plan(&m, None, &nlayout.live_ids, &nlayout.fn_word_off);
-        let dir_plan = crate::macho::plan_image_for_native(&m, "test_par", pre, Some(uplan_dir));
+        let dir_plan = crate::macho::plan_image_for_native(&m, "test_par", pre, Some(uplan_dir), None);
         let l_dir = dir_plan.layout(nlayout.total_words as u64, nlayout.entry_off);
         assert_eq!(l_dir, l_ref);
         let mut out_dir = vec![0u8; file_size];
@@ -2615,5 +3838,446 @@ mod tests {
         crate::unwind::apply(&img.unwind_recs, |w| w, &l_ref, out_ref.as_mut_ptr());
         crate::unwind::apply(&unwind_recs_dir, |w| w, &l_dir, out_dir.as_mut_ptr());
         assert_eq!(out_dir, out_ref, "zero-blob NativeImagePlan::write_into_out must match reference bit-for-bit");
+    }
+
+    #[test]
+    fn wave99_macho_text_stubs_text_cold_split_and_elf_text_cold() {
+        let ctx = MetalContext::host_only();
+        // Build a 4-function module:
+        //   0: `_main` (hot entry, calls `_strlen("concorde-w99")` via 1-word `bl #0` + exits with len=12)
+        //   1: `_hot_with_lsda` (hot helper with LSDA call site right before `__stubs`)
+        //   2: `_cold_hint_fn` (`FN_HINT_COLD`, placed in `__TEXT,__text_cold` / `.text.cold`)
+        //   3: `_ZN12rustc_errors8DiagCtxt4emit17h0000000000000000E` (diagnostic symbol name -> `__text_cold`)
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 4, blocks: 2 }).expect("ModuleBuf");
+        m.n_funcs = 4;
+        m.entry_func = 0;
+        let ro_str = m.add_rodata(b"concorde-w99\0", 8);
+        let imp_strlen = m.import("_strlen").0;
+        m.set_personality(crate::ir::FuncId(1));
+
+        // `_main`: stp x29, x30, [sp, #-16]!; mov x29, sp; adrp x0, ro_str; add x0, x0, lo; bl _strlen; ldp x29, x30, [sp], #16; ret
+        let fn_main = NativeFn {
+            words: vec![
+                0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
+                0x9100_03FD, // mov x29, sp
+                0x9000_0000, // adrp x0, ro_str
+                0x9100_0000, // add x0, x0, #lo
+                0x9400_0000, // bl #0 (1-word CallExt -> __TEXT,__stubs!)
+                0xA8C1_7BFD, // ldp x29, x30, [sp], #16
+                0xD65F_03C0, // ret
+            ],
+            bytes: Vec::new(),
+            relocs: vec![
+                NativeReloc::RodataAddr { word: 2, off: ro_str },
+                NativeReloc::CallExt { word: 4, import: imp_strlen, is_tail: false },
+            ],
+            unwind: NativeUnwind { frame_bytes: 16, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: true, frameless: false },
+            call_sites: Vec::new(),
+        };
+        let fn_hot_lsda = NativeFn {
+            words: vec![0xD280_0020, 0xD65F_03C0, ARM64_NOP, 0xD65F_03C0],
+            bytes: Vec::new(),
+            relocs: Vec::new(),
+            unwind: NativeUnwind { frame_bytes: 16, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: true, frameless: false },
+            call_sites: vec![NativeCallSite { call_word: 0, lpad_word: 2, is_catch: true }],
+        };
+        let fn_cold_hint = NativeFn {
+            words: vec![0xD280_0540, 0xD65F_03C0], // mov x0, #42; ret
+            bytes: Vec::new(),
+            relocs: Vec::new(),
+            unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+            call_sites: Vec::new(),
+        };
+        let fn_cold_diag = NativeFn {
+            words: vec![0xD280_0C60, 0xD420_0020], // mov x0, #99; brk #1
+            bytes: Vec::new(),
+            relocs: Vec::new(),
+            unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+            call_sites: Vec::new(),
+        };
+
+        m.native_fns = vec![Some(fn_main), Some(fn_hot_lsda), Some(fn_cold_hint), Some(fn_cold_diag)];
+        m.names = vec![
+            "_main".into(),
+            "_hot_with_lsda".into(),
+            "_cold_hint_fn".into(),
+            "_ZN12rustc_errors8DiagCtxt4emit17h0000000000000000E".into(),
+        ];
+        m.set_fn_hint(2, FN_HINT_COLD);
+        m.func_order = vec![0, 2, 1, 3]; // deliberately interleave cold before hot to verify partitioning!
+
+        let be = CpuBackend::new();
+        let nlayout = plan_native_layout(&be, &m, false, None).expect("plan_native_layout");
+        assert_eq!(nlayout.order, vec![0, 1, 2, 3], "hot functions [0, 1] must precede cold functions [2, 3]");
+        assert_eq!(nlayout.stub_words, 3, "exactly one 3-word __stubs entry for _strlen");
+        assert!(nlayout.cold_words > 0 && nlayout.cold_start_word >= nlayout.stub_start_word + nlayout.stub_words);
+        assert!(nlayout.fn_word_off[2] >= nlayout.cold_start_word && nlayout.fn_word_off[3] >= nlayout.cold_start_word);
+
+        // Compile Mach-O ARM64 executable and verify sections + LC_SYMTAB n_sect + live execution!
+        let (img_opt, _tm) = compile_native_macho(&be, &m, "w99_split", Sink::Memory).expect("compile_native_macho");
+        let bin = img_opt.unwrap().bytes().to_vec();
+        let ncmds = u32::from_le_bytes(bin[16..20].try_into().unwrap());
+        let mut off = 32usize;
+        let mut text_sects: Vec<(String, u64, u64)> = Vec::new();
+        let mut symtab_cmd: Option<(usize, u32, usize)> = None;
+        for _ in 0..ncmds {
+            let cmd = u32::from_le_bytes(bin[off..off + 4].try_into().unwrap());
+            let cmdsize = u32::from_le_bytes(bin[off + 4..off + 8].try_into().unwrap()) as usize;
+            if cmd == 0x19 {
+                let seg = std::str::from_utf8(&bin[off + 8..off + 24]).unwrap().trim_end_matches('\0');
+                if seg == "__TEXT" {
+                    let nsects = u32::from_le_bytes(bin[off + 64..off + 68].try_into().unwrap()) as usize;
+                    for s in 0..nsects {
+                        let so = off + 72 + s * 80;
+                        let sname = std::str::from_utf8(&bin[so..so + 16]).unwrap().trim_end_matches('\0').to_string();
+                        let saddr = u64::from_le_bytes(bin[so + 32..so + 40].try_into().unwrap());
+                        let ssize = u64::from_le_bytes(bin[so + 40..so + 48].try_into().unwrap());
+                        text_sects.push((sname, saddr, ssize));
+                    }
+                }
+            } else if cmd == 2 {
+                let symoff = u32::from_le_bytes(bin[off + 8..off + 12].try_into().unwrap()) as usize;
+                let nsyms = u32::from_le_bytes(bin[off + 12..off + 16].try_into().unwrap());
+                let stroff = u32::from_le_bytes(bin[off + 16..off + 20].try_into().unwrap()) as usize;
+                symtab_cmd = Some((symoff, nsyms, stroff));
+            }
+            off += cmdsize;
+        }
+        assert!(text_sects.len() >= 3, "expected __text, __stubs, __text_cold: {text_sects:?}");
+        assert_eq!(text_sects[0].0, "__text");
+        assert_eq!(text_sects[1].0, "__stubs");
+        assert_eq!(text_sects[1].2, 12, "__stubs must hold one 12-byte trampoline");
+        assert_eq!(text_sects[2].0, "__text_cold");
+        assert!(text_sects[2].2 >= 16);
+
+        let (symoff, nsyms, stroff) = symtab_cmd.expect("LC_SYMTAB");
+        let mut sym_sects: FxMap<String, u8> = FxMap::default();
+        for i in 0..nsyms as usize {
+            let so = symoff + i * 16;
+            let strx = u32::from_le_bytes(bin[so..so + 4].try_into().unwrap()) as usize;
+            let n_sect = bin[so + 5];
+            let end = bin[stroff + strx..].iter().position(|&b| b == 0).unwrap();
+            let name = std::str::from_utf8(&bin[stroff + strx..stroff + strx + end]).unwrap().to_string();
+            sym_sects.insert(name, n_sect);
+        }
+        assert_eq!(sym_sects.get("_main"), Some(&1), "hot _main must have n_sect=1 (__text)");
+        assert_eq!(sym_sects.get("_hot_with_lsda"), Some(&1), "hot _hot_with_lsda must have n_sect=1 (__text)");
+        assert_eq!(sym_sects.get("_cold_hint_fn"), Some(&3), "cold fn must have n_sect=3 (__text_cold)");
+        assert_eq!(
+            sym_sects.get("_ZN12rustc_errors8DiagCtxt4emit17h0000000000000000E"),
+            Some(&3),
+            "cold diag fn must have n_sect=3 (__text_cold)"
+        );
+
+        // Live execution of the Mach-O binary calling `_strlen("concorde-w99")` via `__TEXT,__stubs`!
+        let exe = std::env::temp_dir().join(format!("concorde_w99_stubs_split_{}", std::process::id()));
+        std::fs::write(&exe, &bin).expect("write exe");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let status = std::process::Command::new(&exe).status().expect("run w99 split binary");
+        let _ = std::fs::remove_file(&exe);
+        assert_eq!(status.code(), Some(12), "bl __stubs -> _strlen(\"concorde-w99\") must return exit code 12");
+
+        // Also verify ELF `.text.cold` section & `st_shndx` on x86_64!
+        let mut mx = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 2, blocks: 1 }).expect("ModuleBuf x64");
+        mx.n_funcs = 2;
+        mx.entry_func = 0;
+        mx.native_fns = vec![
+            Some(NativeFn {
+                words: Vec::new(),
+                bytes: vec![0xB8, 0x00, 0x00, 0x00, 0x00, 0xC3], // mov eax, 0; ret
+                relocs: Vec::new(),
+                unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+                call_sites: Vec::new(),
+            }),
+            Some(NativeFn {
+                words: Vec::new(),
+                bytes: vec![0x0F, 0x0B], // ud2 (trap-only cold)
+                relocs: Vec::new(),
+                unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+                call_sites: Vec::new(),
+            }),
+        ];
+        mx.names = vec!["main".into(), "cold_trap".into()];
+        let d_ref = mx.add_data(&[0u8; 8], 8);
+        mx.add_reloc(d_ref, RelocTarget::Func(crate::ir::FuncId(1)), 0);
+        let (elf, _) = crate::elf::compile_bytes(&mut mx, crate::elf::ElfConfig::X86_64_LINUX_GNU).expect("elf x64");
+        let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+        let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+        let shstrndx = u16::from_le_bytes(elf[62..64].try_into().unwrap()) as usize;
+        let shstr_off = u64::from_le_bytes(elf[shoff + shstrndx * shentsize + 24..shoff + shstrndx * shentsize + 32].try_into().unwrap()) as usize;
+        let mut sh_names: Vec<String> = Vec::with_capacity(shnum);
+        for i in 0..shnum {
+            let noff = u32::from_le_bytes(elf[shoff + i * shentsize..shoff + i * shentsize + 4].try_into().unwrap()) as usize;
+            let end = elf[shstr_off + noff..].iter().position(|&b| b == 0).unwrap();
+            sh_names.push(std::str::from_utf8(&elf[shstr_off + noff..shstr_off + noff + end]).unwrap().to_string());
+        }
+        assert!(sh_names.iter().any(|s| s == ".text"), "missing .text: {sh_names:?}");
+        assert!(sh_names.iter().any(|s| s == ".text.cold"), "missing .text.cold: {sh_names:?}");
+    }
+
+    #[test]
+    fn wave100_allocator_symbols_stay_hot_in_text_never_text_cold() {
+        let ctx = MetalContext::host_only();
+        // 3 functions: `_main` (hot), `_cold_caller` (`FN_HINT_COLD` calling `__rdl_dealloc`),
+        // and `__RNvC7___rustc13___rdl_dealloc` (1-word `b _free` with NO hot callers!).
+        // Even if only cold/no callers reach `__rdl_dealloc`, allocator symbols MUST stay in `__TEXT,__text`!
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 3, blocks: 1 }).expect("ModuleBuf");
+        m.n_funcs = 3;
+        m.entry_func = 0;
+        let imp_free = m.import("_free").0;
+        let fn_main = NativeFn {
+            words: vec![0xD280_0000, 0xD65F_03C0], // mov x0, #0; ret
+            bytes: Vec::new(),
+            relocs: Vec::new(),
+            unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+            call_sites: Vec::new(),
+        };
+        let fn_cold = NativeFn {
+            words: vec![0x1400_0000], // b __rdl_dealloc
+            bytes: Vec::new(),
+            relocs: vec![NativeReloc::CallFunc { word: 0, func: 2, is_tail: true }],
+            unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+            call_sites: Vec::new(),
+        };
+        let fn_dealloc = NativeFn {
+            words: vec![0x1400_0000], // b _free (1-word tail stub!)
+            bytes: Vec::new(),
+            relocs: vec![NativeReloc::CallExt { word: 0, import: imp_free, is_tail: true }],
+            unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+            call_sites: Vec::new(),
+        };
+        m.native_fns = vec![Some(fn_main), Some(fn_cold), Some(fn_dealloc)];
+        m.names = vec!["_main".into(), "_cold_caller".into(), "__RNvC7___rustc13___rdl_dealloc".into()];
+        m.set_fn_hint(1, FN_HINT_COLD);
+        let d_ref = m.add_data(&[0u8; 8], 8);
+        m.add_reloc(d_ref, RelocTarget::Func(crate::ir::FuncId(1)), 0);
+
+        let be = CpuBackend::new();
+        let nlayout = plan_native_layout(&be, &m, false, None).expect("plan_native_layout");
+        assert!(
+            nlayout.fn_word_off[2] < nlayout.stub_start_word,
+            "__rdl_dealloc must stay HOT in __TEXT,__text (< stub_start_word {}), got {}",
+            nlayout.stub_start_word,
+            nlayout.fn_word_off[2]
+        );
+        assert!(
+            nlayout.fn_word_off[1] >= nlayout.cold_start_word,
+            "_cold_caller must still land in __TEXT,__text_cold (>= {})",
+            nlayout.cold_start_word
+        );
+    }
+
+    #[test]
+    fn wave101_bb_cold_tail_split_macho_exec_and_hot_helpers_stay_in_text() {
+        let ctx = MetalContext::host_only();
+        // 4 functions:
+        //   0: `_main` (hot entry with `COLD_SPLIT_MARKER`: jumps hot->cold->`_strlen("concorde101")`->hot->ret 11!)
+        //   1: `__RNvXCsaK2rQWaSNCi_10rustc_hashNtB2_8FxHasherNtNtC4core4hash6Hasher8write_u8` (hot, ICF-identical to fn 2!)
+        //   2: `__RNvC12rustc_errors10DiagCtxt4tiny` (cold name, identical code to fn 1 -> ICF canonical MUST stay hot!)
+        //   3: `__RINvMNtC9hashbrown3rawINtB3_8RawTablejE14reserve_rehashuE` (hot runtime rehash -> MUST stay in __text!)
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 4, blocks: 1 }).expect("ModuleBuf");
+        m.n_funcs = 4;
+        m.entry_func = 0;
+        let ro_str = m.add_rodata(b"concorde101\0", 8);
+        let imp_strlen = m.import("_strlen").0;
+
+        // `_main` layout:
+        //   [0] stp x29, x30, [sp, #-16]!
+        //   [1] mov x29, sp
+        //   [2] b +4 (jumps to word 6, right after COLD_SPLIT_MARKER at word 5!)
+        //   [3] ldp x29, x30, [sp], #16   <--- hot return target (word 3)
+        //   [4] ret
+        //   [5] COLD_SPLIT_MARKER (0xD503_23FF, stripped when split into __text_cold!)
+        //   [6] adrp x0, ro_str           <--- cold tail word 0 (reloc RodataAddr word=6)
+        //   [7] add x0, x0, #lo
+        //   [8] bl _strlen                <--- cold tail word 2 (reloc CallExt word=8 -> __stubs!)
+        //   [9] b -6 (jumps back to word 3: ldp x29, x30; ret!)
+        let fn_main = NativeFn {
+            words: vec![
+                0xA9BF_7BFD,               // [0] stp x29, x30, [sp, #-16]!
+                0x9100_03FD,               // [1] mov x29, sp
+                0x1400_0004,               // [2] b +4 -> [6]
+                0xA8C1_7BFD,               // [3] ldp x29, x30, [sp], #16
+                0xD65F_03C0,               // [4] ret
+                COLD_SPLIT_MARKER,         // [5] split marker
+                0x9000_0000,               // [6] adrp x0, ro_str
+                0x9100_0000,               // [7] add x0, x0, #lo
+                0x9400_0000,               // [8] bl _strlen
+                0x17FF_FFFA,               // [9] b -6 -> [3]
+            ],
+            bytes: Vec::new(),
+            relocs: vec![
+                NativeReloc::RodataAddr { word: 6, off: ro_str },
+                NativeReloc::CallExt { word: 8, import: imp_strlen, is_tail: false },
+            ],
+            unwind: NativeUnwind { frame_bytes: 16, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: true, frameless: false },
+            call_sites: Vec::new(),
+        };
+        let tiny_fn = NativeFn {
+            words: vec![0xD280_00E0, 0xD65F_03C0], // mov x0, #7; ret
+            bytes: Vec::new(),
+            relocs: Vec::new(),
+            unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+            call_sites: Vec::new(),
+        };
+        let rehash_fn = NativeFn {
+            words: vec![0xD280_0120, 0xD65F_03C0], // mov x0, #9; ret
+            bytes: Vec::new(),
+            relocs: Vec::new(),
+            unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+            call_sites: Vec::new(),
+        };
+        m.native_fns = vec![Some(fn_main), Some(tiny_fn.clone()), Some(tiny_fn), Some(rehash_fn)];
+        m.names = vec![
+            "_main".into(),
+            "__RNvXCsaK2rQWaSNCi_10rustc_hashNtB2_8FxHasherNtNtC4core4hash6Hasher8write_u8".into(),
+            "__RNvC12rustc_errors10DiagCtxt4tiny".into(),
+            "__RINvMNtC9hashbrown3rawINtB3_8RawTablejE14reserve_rehashuE".into(),
+        ];
+
+        let be = CpuBackend::new();
+        let nlayout = plan_native_layout_impl(&be, &m, false, None, true).expect("plan split");
+        assert_eq!(nlayout.split_tails.len(), 1, "expected _main's cold tail to split out");
+        assert_eq!(nlayout.fn_word_len[0], 5, "_main hot prefix must be exactly 5 words (marker stripped!)");
+        assert_eq!(nlayout.split_tails[0].cold_word_len, 4, "_main cold tail must be 4 words in __text_cold");
+        assert!(
+            nlayout.split_tails[0].cold_word_off >= nlayout.cold_start_word,
+            "cold tail must live inside __TEXT,__text_cold"
+        );
+        // Both hot `FxHasher::write_u8` (even when ICF-folded with `DiagCtxt`!) AND `reserve_rehash` MUST stay hot!
+        assert!(nlayout.fn_word_off[1] < nlayout.stub_start_word, "FxHasher::write_u8 must stay in __text");
+        assert!(nlayout.fn_word_off[3] < nlayout.stub_start_word, "reserve_rehash must stay in __text");
+
+        // Compile and EXECUTE the real Mach-O binary natively on Apple Silicon!
+        let (img_opt, _tm) = compile_native_macho(&be, &m, "w101_bb_split", Sink::Memory).expect("compile_native_macho");
+        let bin = img_opt.unwrap().bytes().to_vec();
+        let exe = std::env::temp_dir().join(format!("concorde_w101_bb_split_{}", std::process::id()));
+        std::fs::write(&exe, &bin).expect("write exe");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let status = std::process::Command::new(&exe).status().expect("run w101 split binary");
+        let _ = std::fs::remove_file(&exe);
+        assert_eq!(status.code(), Some(11), "hot->cold->__stubs(_strlen(\"concorde101\"))->hot must exit 11!");
+    }
+
+    /// Wave 102 (`#2399` §3A & §3B):
+    /// 1. Post-ICF C³ (`cluster_hot_order_c3`) places high-fan-in hot kernels (`intern_ty`) ahead of isolated
+    ///    recursive visitors, chains hot caller->callee pairs (`check_expr -> check_pat`) adjacently, keeps
+    ///    `_main` pinned at index 0, and ignores calls in split cold tails (`word > COLD_SPLIT_MARKER`).
+    /// 2. `partition_hot_cold_order` reclaims `rustc_target4spec4json` AND small (`<= 32`-word) cold-only
+    ///    non-core helpers into `__TEXT,__text_cold`, while keeping `10rustc_hash` helpers hot in `__TEXT,__text`!
+    #[test]
+    fn wave102_c3_post_icf_hot_clustering_and_cold_small_helper_reclaim() {
+        let ctx = MetalContext::host_only();
+
+        // Part 1: C³ post-ICF hot clustering.
+        {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 12, blocks: 1 }).expect("ModuleBuf");
+            m.n_funcs = 12;
+            m.entry_func = 0;
+            let mk_fn = |n_words: usize, relocs: Vec<NativeReloc>| -> Option<NativeFn> {
+                let mut words = vec![0xD503_201F; n_words.saturating_sub(1)];
+                words.push(0xD65F_03C0);
+                Some(NativeFn {
+                    words,
+                    bytes: Vec::new(),
+                    relocs,
+                    unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+                    call_sites: Vec::new(),
+                })
+            };
+            let call = |word: u32, func: u32| NativeReloc::CallFunc { word, func, is_tail: false };
+
+            // fid 0: _main
+            // fid 1 <-> 2: isolated recursive AST visitor (only 1 caller each)
+            // fid 3: universal hot kernel `intern_ty` (called by fids 4..=10 -> in_deg = 7!)
+            // fid 4 -> 5: tight hot caller->callee chain `check_expr -> check_pat` (3 hot call sites) + cold tail calling fid 11!
+            // fid 11: cold-tail callee (only called AFTER COLD_SPLIT_MARKER in fid 4!)
+            let mut f4 = mk_fn(16, vec![call(1, 5), call(2, 5), call(3, 5), call(4, 3), call(13, 11)]).unwrap();
+            f4.words[11] = COLD_SPLIT_MARKER; // words 12..15 are split cold tail!
+            m.native_fns = vec![
+                mk_fn(10, vec![call(1, 4)]),                        // 0: _main
+                mk_fn(20, vec![call(1, 2)]),                        // 1: visitor_a
+                mk_fn(20, vec![call(1, 1)]),                        // 2: visitor_b
+                mk_fn(16, vec![]),                                  // 3: intern_ty (hot kernel!)
+                Some(f4),                                           // 4: check_expr (calls 5 x3, 3 x1; cold tail calls 11)
+                mk_fn(16, vec![call(1, 3)]),                        // 5: check_pat
+                mk_fn(16, vec![call(1, 3)]),                        // 6: caller_6
+                mk_fn(16, vec![call(1, 3)]),                        // 7: caller_7
+                mk_fn(16, vec![call(1, 3)]),                        // 8: caller_8
+                mk_fn(16, vec![call(1, 3)]),                        // 9: caller_9
+                mk_fn(16, vec![call(1, 3)]),                        // 10: caller_10
+                mk_fn(16, vec![]),                                  // 11: cold_tail_callee (only called after COLD_SPLIT_MARKER)
+            ];
+            let alias_of = vec![u32::MAX; 12];
+            // Deliberately place isolated visitors (1, 2) and cold_tail_callee (11) FIRST, and `intern_ty` (3) LAST!
+            let mut hot_order = vec![0, 1, 2, 11, 4, 5, 6, 7, 8, 9, 10, 3];
+            cluster_hot_order_c3(&m, &mut hot_order, &alias_of);
+
+            assert_eq!(hot_order[0], 0, "_main must stay pinned at index 0: {hot_order:?}");
+            let pos = |f: u32| hot_order.iter().position(|&x| x == f).unwrap();
+            assert!(
+                pos(3) < pos(1) && pos(3) < pos(2),
+                "high-fan-in `intern_ty` (3) must outrank isolated recursive visitor (1, 2): {hot_order:?}"
+            );
+            assert_eq!(
+                pos(5),
+                pos(4) + 1,
+                "hot callee `check_pat` (5) must chain immediately after dominant caller `check_expr` (4): {hot_order:?}"
+            );
+            assert!(
+                pos(3) < pos(11),
+                "cold-tail callee (11, called only after COLD_SPLIT_MARKER) must not outrank `intern_ty` (3): {hot_order:?}"
+            );
+        }
+
+        // Part 2: `partition_hot_cold_order` reclaims `rustc_target4spec4json` AND tiny cold-only helpers while keeping `10rustc_hash` hot!
+        {
+            let n = 68usize;
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: n, blocks: 1 }).expect("ModuleBuf");
+            m.n_funcs = n;
+            m.entry_func = 0;
+            let mk_tiny = |id: u32, relocs: Vec<NativeReloc>| -> Option<NativeFn> {
+                Some(NativeFn {
+                    words: vec![0xD280_0000 | ((id & 0xFFFF) << 5), 0xD65F_03C0],
+                    bytes: Vec::new(),
+                    relocs,
+                    unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+                    call_sites: Vec::new(),
+                })
+            };
+            m.native_fns = (0..n as u32).map(|i| mk_tiny(i, Vec::new())).collect();
+            m.names = (0..n).map(|i| format!("hot_fn_{i}").into_boxed_str()).collect();
+            m.names[0] = "_main".into();
+            m.names[1] = "__RNvCs1234_12rustc_errors10DiagCtxt4emit".into();
+            m.names[2] = "tiny_diag_subhelper".into(); // 2 words, called ONLY by cold fn 1 -> MUST move to cold!
+            m.names[3] = "__RNvC10rustc_hash8FxHasher8write_u8".into(); // 2 words, generic core/hash -> MUST stay hot!
+            m.names[4] = "__RNvNtNtC12rustc_target4spec4json6target".into(); // target spec JSON -> MUST move to cold!
+            m.native_fns[1] = mk_tiny(
+                1,
+                vec![
+                    NativeReloc::CallFunc { word: 0, func: 2, is_tail: false },
+                    NativeReloc::CallFunc { word: 0, func: 3, is_tail: false },
+                ],
+            );
+            let mut order: Vec<u32> = (0..n as u32).collect();
+            let alias_of = vec![u32::MAX; n];
+            let hot_count = partition_hot_cold_order(&m, None, &mut order, &alias_of);
+            let hot_slice = &order[..hot_count];
+            let cold_slice = &order[hot_count..];
+            assert!(cold_slice.contains(&1), "DiagCtxt must be cold");
+            assert!(cold_slice.contains(&2), "tiny cold-only non-core helper must be reclaimed into __text_cold");
+            assert!(cold_slice.contains(&4), "rustc_target4spec4json must be in __text_cold");
+            assert!(hot_slice.contains(&3), "10rustc_hash helper must remain hot in __text");
+            assert!(hot_slice.contains(&0), "_main must remain hot in __text");
+        }
     }
 }

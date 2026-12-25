@@ -4,7 +4,7 @@
 //! serial tail, and can put the front's body records onto the bodies there too.
 
 use super::bodies::{
-    BodyBatch, BodySrc, fingerprint, on_threads, par_blocks_on, par_body_leaf_chunks, par_index_on, progress, why,
+    BodyBatch, BodySrc, fingerprint, on_threads, par_body_leaf_chunks, par_index_on, progress, why,
 };
 use super::{WorldRefs, flatten, ms};
 use crate::ast::{Body, k};
@@ -87,7 +87,7 @@ pub fn prepare_flat(
 ) -> Result<Flat, String> {
     let mut p = pick(false, ex, w, &src.fn_by_tok, &sworld.defs, defs, threads);
     let bad = stage(ex, w, src, &mut p)?;
-    Ok(take(false, ex, src.pre.as_ref(), &sworld.defs, p, &bad, threads))
+    Ok(take(false, ex, src.pre.as_ref(), &sworld.defs, p, Some(&bad), threads))
 }
 
 /// `prepare_flat` with the expander read only, for a caller that runs it beside the tables' serial tail (which reads
@@ -116,10 +116,9 @@ pub fn prepare_flat_ahead(
     }
     fingerprint(ex, "parsed");
     fingerprint(ex, "expanded");
-    let bad = vec![false; p.picked.len()];
     let (mut flat, leaf_rec) = std::thread::scope(|s| {
         let ix = records.map(|(br, old)| s.spawn(move || super::records::leaf_index(br, old)));
-        let flat = take(true, ex, src.pre.as_ref(), defs_info, p, &bad, threads);
+        let flat = take(true, ex, src.pre.as_ref(), defs_info, p, None, threads);
         (flat, ix.map(|h| h.join().expect("leaf index thread")))
     });
     if let (Some((br, merged_old)), Some(leaf_rec)) = (records, leaf_rec.as_ref()) {
@@ -167,53 +166,75 @@ fn pick(
 ) -> Picks {
     let mut out = BodyBatch::default();
     let t = Instant::now();
-    enum Pick {
-        NoBody,
-        NoNode,
-        /// A delegated fn (`reuse`): its body is built from the callee (`prep/deleg_body.rs`).
-        Deleg,
-        Leaf(u32, u32, bool),
+    #[derive(Default)]
+    struct PickChunk {
+        picked: Vec<(u32, u32, u32)>,
+        deleg: Vec<u32>,
+        leaves: Vec<u32>,
+        fails: Vec<(u32, &'static str)>,
+        no_body: usize,
     }
     let kind = |d: u32| defs_info.get(d as usize).map_or(0, DefMeta::def_kind);
     let (tok_lo, arena, roots) = (w.corpus.parsed.ast.tok_lo.as_slice(), &ex.arena, &ex.body_root);
-    let found = par_blocks_on(own, defs, threads, PICK_BLOCK, |&d| {
-        let kd = kind(d);
-        let parent = defs_info.get(d as usize).map_or(crate::ast::NONE, DefMeta::def_parent);
-        if !matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD)
-            || kind(parent) == dk::FOREIGN_MOD
-        {
-            return Pick::NoBody;
-        }
-        let node = defs_info[d as usize].def_node();
-        let Some(&fnode) = fn_by_tok.get(&tok_lo[node as usize]) else {
-            return if kd == dk::FIELD { Pick::NoBody } else { Pick::NoNode };
-        };
-        if matches!(arena.kind(fnode as usize), k::REUSE | k::REUSE_ITEM) {
-            return Pick::Deleg;
-        }
-        let want_kind =
-            if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD) { k::CONST_INIT } else { k::FN_BODY };
-        match arena.children(fnode as usize).find(|&c| arena.kind(c) == want_kind) {
-            Some(leaf) => Pick::Leaf(fnode, leaf as u32, roots.contains_key(&(leaf as u32))),
-            None => Pick::NoBody,
-        }
-    });
-    let mut picked: Vec<(u32, u32, u32)> = Vec::with_capacity(defs.len());
-    let mut deleg = vec![];
-    // The leaves the front did not parse, in pick order: what staging copies and parses (it skips the others).
-    let mut leaves: Vec<u32> = vec![];
-    for (&d, f) in defs.iter().zip(found.into_iter().flatten()) {
-        match f {
-            Pick::NoBody => out.no_body += 1,
-            Pick::NoNode => out.fails.push((d, why::NO_NODE)),
-            Pick::Deleg => deleg.push(d),
-            Pick::Leaf(fnode, leaf, rooted) => {
-                picked.push((d, fnode, leaf));
-                if !rooted {
-                    leaves.push(leaf);
+    let n_blocks = defs.len().div_ceil(PICK_BLOCK);
+    let chunks = par_index_on(own, n_blocks, threads, |bi| {
+        let lo = bi * PICK_BLOCK;
+        let hi = (lo + PICK_BLOCK).min(defs.len());
+        let mut ch = PickChunk::default();
+        for &d in &defs[lo..hi] {
+            let kd = kind(d);
+            let parent = defs_info.get(d as usize).map_or(crate::ast::NONE, DefMeta::def_parent);
+            if !matches!(kd, dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD)
+                || kind(parent) == dk::FOREIGN_MOD
+            {
+                ch.no_body += 1;
+                continue;
+            }
+            let node = defs_info[d as usize].def_node();
+            let Some(&fnode) = fn_by_tok.get(&tok_lo[node as usize]) else {
+                if kd == dk::FIELD {
+                    ch.no_body += 1;
+                } else {
+                    ch.fails.push((d, why::NO_NODE));
                 }
+                continue;
+            };
+            if matches!(arena.kind(fnode as usize), k::REUSE | k::REUSE_ITEM) {
+                ch.deleg.push(d);
+                continue;
+            }
+            let want_kind =
+                if matches!(kd, dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD) { k::CONST_INIT } else { k::FN_BODY };
+            match arena.children(fnode as usize).find(|&c| arena.kind(c) == want_kind) {
+                Some(leaf) => {
+                    let leaf = leaf as u32;
+                    ch.picked.push((d, fnode, leaf));
+                    if !roots.contains_key(&leaf) {
+                        ch.leaves.push(leaf);
+                    }
+                }
+                None => ch.no_body += 1,
             }
         }
+        ch
+    });
+    let (mut n_picked, mut n_deleg, mut n_leaves, mut n_fails) = (0usize, 0usize, 0usize, 0usize);
+    for ch in &chunks {
+        n_picked += ch.picked.len();
+        n_deleg += ch.deleg.len();
+        n_leaves += ch.leaves.len();
+        n_fails += ch.fails.len();
+        out.no_body += ch.no_body;
+    }
+    let mut picked: Vec<(u32, u32, u32)> = Vec::with_capacity(n_picked);
+    let mut deleg: Vec<u32> = Vec::with_capacity(n_deleg);
+    let mut leaves: Vec<u32> = Vec::with_capacity(n_leaves);
+    out.fails.reserve(n_fails);
+    for ch in chunks {
+        picked.extend_from_slice(&ch.picked);
+        deleg.extend_from_slice(&ch.deleg);
+        leaves.extend_from_slice(&ch.leaves);
+        out.fails.extend_from_slice(&ch.fails);
     }
     out.with_body = picked.len() + deleg.len() + out.fails.len();
     out.ms.push(("pick [cpu]", ms(t)));
@@ -302,7 +323,7 @@ fn take(
     pre: Option<&super::preflat::PreFlat>,
     defs_info: &[impl DefMeta],
     p: Picks,
-    bad: &[bool],
+    bad: Option<&[bool]>,
     threads: usize,
 ) -> Flat {
     let Picks { mut out, picked, deleg, .. } = p;
@@ -315,96 +336,102 @@ fn take(
             flatten::flatten_fn(exr, fnode, leaf, d)
         }
     };
-    // The batch's vector, at most one body per pick, faulted in on a thread of its own meanwhile.
-    let mut bodies: Vec<Body> = Vec::with_capacity(picked.len());
-    let flat: Vec<Vec<Option<Body>>> = std::thread::scope(|s| {
-        let spare = SendPtr(bodies.as_mut_ptr().cast::<u8>());
-        let bytes = picked.len() * std::mem::size_of::<Body>();
-        // Up to four parts: on one thread the faults (22 MB on the std graph) took longer than the take itself on the
-        // pool (2.2 ms each under load); skip spawning prefault threads for small batches (< 256 KiB, e.g. `build.rs`).
-        let parts = threads.clamp(1, 4);
-        if parts > 1 && bytes >= (256 << 10) {
-            let page = concorde_cpu::page_size();
-            let per = bytes.div_ceil(parts).next_multiple_of(page);
-            for part in 0..parts {
-                let (lo, hi) = ((part * per).min(bytes), ((part + 1) * per).min(bytes));
-                s.spawn(move || {
-                    // SAFETY: spare capacity of `bodies`, which nothing else touches until the scope ends; any byte
-                    // may stand there.
-                    for off in (lo..hi).step_by(page) {
-                        unsafe { std::ptr::write_volatile(spare.get().add(off), 0) };
-                    }
-                });
-            }
-        }
-        let n_blocks = picked.len().div_ceil(TAKE_BLOCK);
-        par_index_on(own, n_blocks, threads, |bi| {
-            let sl = &picked[bi * TAKE_BLOCK..((bi + 1) * TAKE_BLOCK).min(picked.len())];
-            let (mut taken_n, mut missed_n) = (0usize, 0usize);
-            let mut out_blk = Vec::with_capacity(sl.len());
-            for pk in sl {
-                let &(d, fnode, leaf) = pk;
-                let got = match pre {
-                    Some(p) => match p.take_uncounted(fnode, leaf, d) {
-                        Some(b) => {
-                            taken_n += 1;
-                            if p.check {
-                                let f = fresh(pk);
-                                let same = match (&b, &f) {
-                                    (Some(x), Some(y)) => super::preflat::same(x, y),
-                                    (None, None) => true,
-                                    _ => false,
-                                };
-                                assert!(
-                                    same,
-                                    "CONCORDE_EARLY_FLATTEN=check: def {d} (leaf {leaf}) flattened ahead differs"
-                                );
+    // Write every flattened/taken `Body` directly into the output `Vec<Body>` buffer in parallel (faulting pages
+    // as workers write and avoiding the 22+ MB `Vec<Vec<Option<Body>>>` staging buffer + second `move_kept` copy).
+    let n = picked.len();
+    let mut slots = InPlaceBodies::<Body>::new(n);
+    let n_blocks = n.div_ceil(TAKE_BLOCK);
+    if n_blocks > 0 {
+        let base = SendPtr(slots.buf.as_mut_ptr());
+        let present = SendPtr(slots.present.as_mut_ptr());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            loop {
+                let bi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if bi >= n_blocks {
+                    break;
+                }
+                let lo = bi * TAKE_BLOCK;
+                let hi = (lo + TAKE_BLOCK).min(n);
+                let (mut taken_n, mut missed_n) = (0usize, 0usize);
+                for (off, pk) in picked[lo..hi].iter().enumerate() {
+                    let &(d, fnode, leaf) = pk;
+                    let got = match pre {
+                        Some(p) => match p.take_uncounted(fnode, leaf, d) {
+                            Some(b) => {
+                                taken_n += 1;
+                                if p.check {
+                                    let f = fresh(pk);
+                                    let same = match (&b, &f) {
+                                        (Some(x), Some(y)) => super::preflat::same(x, y),
+                                        (None, None) => true,
+                                        _ => false,
+                                    };
+                                    assert!(
+                                        same,
+                                        "CONCORDE_EARLY_FLATTEN=check: def {d} (leaf {leaf}) flattened ahead differs"
+                                    );
+                                }
+                                b
                             }
-                            b
+                            None => {
+                                missed_n += 1;
+                                fresh(pk)
+                            }
+                        },
+                        None => fresh(pk),
+                    };
+                    if let Some(body) = got {
+                        let i = lo + off;
+                        // SAFETY: each index `i` in `lo..hi` is exclusively owned by block `bi`, `< n == capacity`.
+                        unsafe {
+                            base.get().add(i).write(body);
+                            *present.get().add(i) = 1;
                         }
-                        None => {
-                            missed_n += 1;
-                            fresh(pk)
-                        }
-                    },
-                    None => fresh(pk),
-                };
-                out_blk.push(got);
+                    }
+                }
+                if let Some(p) = pre {
+                    p.record_counts(taken_n, missed_n);
+                }
             }
-            if let Some(p) = pre {
-                p.record_counts(taken_n, missed_n);
-            }
-            out_blk
-        })
-    });
+        };
+        if threads.max(1).min(n_blocks) > 1 {
+            on_threads(own, threads, &work);
+        } else {
+            work();
+        }
+    }
     drop(span);
     let span = concorde_cpu::trace::span("prep: collect flat bodies");
-    // Which picks keep their body and where it goes (no body moves here), then one move of each into the batch.
-    let mut flat_leaves = vec![];
-    let mut dst: Vec<Vec<u32>> = Vec::with_capacity(flat.len());
-    for (bi, blk) in flat.iter().enumerate() {
-        let mut to = Vec::with_capacity(blk.len());
-        for (j, b) in blk.iter().enumerate() {
-            let i = bi * TAKE_BLOCK + j;
-            let d = picked[i].0;
-            let mut at = crate::ast::NONE;
-            if !exr.body_root.contains_key(&picked[i].2) {
-                out.fails.push((d, why::NOT_PARSED));
-            } else if bad[i] {
+    // Compact in place: on the normal zero-failure case every pick is kept at `i == w` with zero moves; failed or
+    // `bad` picks drop/skip and shift surviving bodies left without allocating a second buffer.
+    // `present` strictly implies `exr.body_root` contains `picked[i].2` (`flatten_fn`/`flatten_const`/`PreFlat`
+    // all require a `body_root` entry), so checking `present` first skips 100% of serial hash probes on valid bodies.
+    let mut flat_leaves = Vec::with_capacity(n);
+    let bodies = slots.compact(|i, present| {
+        let d = picked[i].0;
+        let is_bad = bad.is_some_and(|b| b[i]);
+        if present {
+            if is_bad {
                 out.fails.push((d, why::PARSE_ERROR));
-            } else if b.is_some() {
-                out.parsed += 1;
-                at = flat_leaves.len() as u32;
-                flat_leaves.push(picked[i].2);
+                false
             } else {
                 out.parsed += 1;
-                out.fails.push((d, why::FLATTEN));
+                flat_leaves.push(picked[i].2);
+                true
             }
-            to.push(at);
+        } else if !exr.body_root.contains_key(&picked[i].2) {
+            out.fails.push((d, why::NOT_PARSED));
+            false
+        } else if is_bad {
+            out.fails.push((d, why::PARSE_ERROR));
+            false
+        } else {
+            out.parsed += 1;
+            out.fails.push((d, why::FLATTEN));
+            false
         }
-        dst.push(to);
-    }
-    move_kept(own, flat, &dst, &mut bodies, flat_leaves.len(), threads);
+    });
     out.bodies = bodies;
     let leaf_of: Vec<u32> = flat_leaves;
     drop(span);
@@ -440,37 +467,127 @@ impl<T> SendPtr<T> {
     }
 }
 
-/// Moves the bodies of `flat` whose `dst` is not `NONE` to that index of `out`, which is empty with room for `n`
-/// (the `dst` indices are `0..n`, each once), on up to `threads` threads; `out` holds `n` bodies after.
-fn move_kept(
-    own: bool,
-    mut flat: Vec<Vec<Option<Body>>>,
-    dst: &[Vec<u32>],
-    out: &mut Vec<Body>,
-    n: usize,
-    threads: usize,
-) {
-    assert!(out.is_empty() && out.capacity() >= n);
-    let base = SendPtr(out.as_mut_ptr());
-    let n_blocks = flat.len();
-    let blocks = std::sync::Mutex::new(flat.iter_mut().zip(dst));
-    let work = || {
-        loop {
-            let Some((blk, to)) = blocks.lock().unwrap().next() else { break };
-            for (b, &at) in blk.iter_mut().zip(to) {
-                if at != crate::ast::NONE {
-                    let body = b.take().expect("a kept pick has its body");
-                    // SAFETY: `at < n <= capacity`, and every index is written exactly once (the caller's `dst`).
-                    unsafe { base.get().add(at as usize).write(body) };
+/// Panic-safe in-place buffer for parallel direct writes into `Vec<T>` spare capacity with 1-byte presence flags.
+/// Drops every initialized slot if unwound before [`Self::compact`], and performs zero moves when all slots are kept.
+struct InPlaceBodies<T> {
+    buf: Vec<T>,
+    present: Vec<u8>,
+}
+
+impl<T> InPlaceBodies<T> {
+    fn new(n: usize) -> Self {
+        Self { buf: Vec::with_capacity(n), present: vec![0u8; n] }
+    }
+
+    fn compact(mut self, mut keep: impl FnMut(usize, bool) -> bool) -> Vec<T> {
+        let n = self.present.len();
+        let ptr = self.buf.as_mut_ptr();
+        let mut w = 0usize;
+        for i in 0..n {
+            let is_present = self.present[i] != 0;
+            if is_present {
+                self.present[i] = 0;
+                if keep(i, true) {
+                    if w != i {
+                        // SAFETY: `i` was initialized and `w < i` is vacant (`w` already moved or never filled).
+                        unsafe {
+                            let v = ptr.add(i).read();
+                            ptr.add(w).write(v);
+                        }
+                    }
+                    w += 1;
+                } else {
+                    // SAFETY: `i` was initialized and is no longer tracked in `present`.
+                    unsafe { ptr.add(i).drop_in_place() };
                 }
+            } else {
+                let _ = keep(i, false);
             }
         }
-    };
-    if threads.max(1).min(n_blocks) > 1 {
-        on_threads(own, threads, &work);
-    } else {
-        work();
+        let mut buf = std::mem::take(&mut self.buf);
+        self.present.clear();
+        // SAFETY: slots `0..w` are initialized and `w <= n <= buf.capacity()`.
+        unsafe { buf.set_len(w) };
+        buf
     }
-    // SAFETY: all `n` slots were written above (a panic in a worker propagates before this point).
-    unsafe { out.set_len(n) };
+}
+
+impl<T> Drop for InPlaceBodies<T> {
+    fn drop(&mut self) {
+        let ptr = self.buf.as_mut_ptr();
+        for (i, &p) in self.present.iter().enumerate() {
+            if p != 0 {
+                // SAFETY: slot `i` was written by a worker and not yet compacted out.
+                unsafe { ptr.add(i).drop_in_place() };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InPlaceBodies;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DropItem<'a> {
+        id: usize,
+        drops: &'a AtomicUsize,
+    }
+
+    impl Drop for DropItem<'_> {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn wave118_in_place_bodies_compaction_and_drop_safety() {
+        let drops = AtomicUsize::new(0);
+
+        // 1. All kept: zero moves, exact order, exact drop count on Vec drop.
+        {
+            let mut s = InPlaceBodies::<DropItem>::new(6);
+            for i in 0..6 {
+                unsafe { s.buf.as_mut_ptr().add(i).write(DropItem { id: i * 10, drops: &drops }) };
+                s.present[i] = 1;
+            }
+            let out = s.compact(|_, present| present);
+            assert_eq!(out.iter().map(|x| x.id).collect::<Vec<_>>(), vec![0, 10, 20, 30, 40, 50]);
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 6);
+
+        // 2. Mixed missing slots and rejected (`bad`) slots: rejected items dropped immediately, survivors compacted.
+        drops.store(0, Ordering::Relaxed);
+        {
+            let mut s = InPlaceBodies::<DropItem>::new(6);
+            for i in [0usize, 2, 3, 5] {
+                unsafe { s.buf.as_mut_ptr().add(i).write(DropItem { id: i, drops: &drops }) };
+                s.present[i] = 1;
+            }
+            let mut seen_missing = Vec::new();
+            let out = s.compact(|i, present| {
+                if !present {
+                    seen_missing.push(i);
+                    return false;
+                }
+                i != 2 // reject slot 2 as `bad`
+            });
+            assert_eq!(seen_missing, vec![1, 4]);
+            assert_eq!(out.iter().map(|x| x.id).collect::<Vec<_>>(), vec![0, 3, 5]);
+            assert_eq!(drops.load(Ordering::Relaxed), 1, "rejected slot 2 must be dropped during compact");
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 4);
+
+        // 3. Unwind/drop before compact drops every initialized slot exactly once without touching vacant slots.
+        drops.store(0, Ordering::Relaxed);
+        {
+            let mut s = InPlaceBodies::<DropItem>::new(5);
+            for i in [1usize, 4] {
+                unsafe { s.buf.as_mut_ptr().add(i).write(DropItem { id: i, drops: &drops }) };
+                s.present[i] = 1;
+            }
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+    }
 }

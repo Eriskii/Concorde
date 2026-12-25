@@ -119,7 +119,7 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
             a,
             "-v" | "-V" | "-vV" | "-Vv" | "-h" | "-g" | "-O" | "--version" | "--verbose" | "--help" | "--test"
                 | "--fast" | "--timings" | "--dump-ir" | "--no-borrowck" | "--precompiled-std" | "--incremental"
-                | "--no-incremental" | "--superopt" | "--superopt-stats" | "--no-superopt-cache" | "--superopt-oracle"
+                | "--no-incremental" | "--superopt" | "--no-superopt" | "--superopt-stats" | "--no-superopt-cache" | "--superopt-oracle"
                 | "--superopt-progress" | "--merge-rodata" | "--compact-eh" | "--in-memory" | "--mem"
         ) {
             i += 1;

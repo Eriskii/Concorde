@@ -36,9 +36,8 @@ impl Bd {
             BodyMode::Eager => format!("{{ {} }}", body()),
             BodyMode::Marker => format!("{{ {} }}", self.body_marker),
             BodyMode::Only => {
-                let t = format!("{{ {} }}", body());
-                self.captured = Some(t.clone());
-                t
+                self.captured = Some(format!("{{ {} }}", body()));
+                String::new()
             }
         }
     }
@@ -159,6 +158,9 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                     format!("match self {{ {} }}", arms.join(", "))
                 }
             };
+            if bd.mode == BodyMode::Only {
+                return Some(bd.fmt(body));
+            }
             let mut out = format!("{} {{ #[inline] fn clone(&self) -> {n}{} {} }}", h.same("clone::Clone"), generic_args(i), bd.fmt(body));
             if has_copy && i.params.is_empty() {
                 let t = h.same("clone::TrivialClone");
@@ -216,6 +218,9 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                     }
                 }
             };
+            if bd.mode == BodyMode::Only {
+                return Some(bd.fmt(body));
+            }
             format!(
                 "{} {{ #[inline] fn eq(&self, other: &{n}{}) -> bool {} }} {} {{}}",
                 h.same("cmp::PartialEq"),
@@ -272,6 +277,9 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                     }
                 }
             };
+            if bd.mode == BodyMode::Only {
+                return Some(bd.fmt(body));
+            }
             let tr = if ord { "cmp::Ord" } else { "cmp::PartialOrd" };
             format!(
                 "{} {{ #[inline] fn {mname}(&self, other: &{n}{}) -> {ret_ty} {} }}",
@@ -309,6 +317,9 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                     format!("{discr}match self {{ {} }}", arms.join(", "))
                 }
             };
+            if bd.mode == BodyMode::Only {
+                return Some(bd.fmt(body));
+            }
             format!(
                 "{} {{ #[inline] fn hash<__H: {C}::hash::Hasher>(&self, state: &mut __H) {} }}",
                 h.same("hash::Hash"),
@@ -349,6 +360,9 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                     format!("match self {{ {} }}", i.variants.iter().map(arm).collect::<Vec<_>>().join(", "))
                 }
             };
+            if bd.mode == BodyMode::Only {
+                return Some(bd.fmt(body));
+            }
             format!(
                 "{} {{ fn fmt(&self, f: &mut {C}::fmt::Formatter<'_>) -> {C}::fmt::Result {} }}",
                 h.same("fmt::Debug"),
@@ -408,6 +422,9 @@ pub fn derive(i: &ItemInfo, name: &str, is_const: bool, has_copy: bool, bd: &mut
                     v.fields[idx].default.clone().unwrap_or_else(|| format!("{C}::default::Default::default()"))
                 })
             };
+            if bd.mode == BodyMode::Only {
+                return Some(bd.fmt(body));
+            }
             let bound = format!("{C}::default::Default");
             format!(
                 "{} {{ #[inline] fn default() -> {n}{} {} }}",

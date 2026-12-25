@@ -1,7 +1,7 @@
 //! Control flow: blocks, `if`, loops, `match`, `return`, `break`, `continue`, conditions with `let`.
 
 use crate::R;
-use crate::abi::Abi;
+use crate::abi::RetAbi;
 use crate::expr::V;
 use crate::fx::{Fx, Pl, TRY_LABEL};
 use crate::ty::TL;
@@ -319,23 +319,63 @@ impl Fx<'_, '_, '_> {
 
     /// `cond` jumps to `t` when true and `f` when false; the current block ends and a fresh one starts.
     pub fn cond_jump(&mut self, c: u32, t: Block, f: Block) -> R<()> {
+        self.cond_jump_inner(c, t, f, None)
+    }
+
+    /// Like [`Self::cond_jump`], when the caller guarantees the immediately following op is `t` (`fall_to_true = true`)
+    /// or `f` (`fall_to_true = false`): eliminates unconditional `OP_BR` and dead unreachable blocks across `if`/`while`
+    /// conditions and `&&`/`||` chains. Emits explicit `OP_BR` inside coroutine bodies as defense-in-depth alongside
+    /// `coro_live.rs`'s implicit fallthrough edge handling.
+    pub fn cond_jump_fall(&mut self, c: u32, t: Block, f: Block, fall_to_true: bool) -> R<()> {
+        let fall = if self.coro.is_some() { None } else { Some(fall_to_true) };
+        self.cond_jump_inner(c, t, f, fall)
+    }
+
+    fn cond_jump_inner(&mut self, c: u32, t: Block, f: Block, fall: Option<bool>) -> R<()> {
         match self.nk(c) {
-            k::E_PAREN => self.cond_jump(self.kids(c)[0], t, f),
-            k::E_BINARY if matches!(self.fl(c) & k::F_OP_MASK, k::B_AND | k::B_OR) => {
+            k::E_PAREN
+                if self.tb.adj.get(&c).is_none_or(Vec::is_empty) && !self.tb.coerce_to.contains_key(&c) =>
+            {
+                self.cond_jump_inner(self.kids(c)[0], t, f, fall)
+            }
+            k::E_BINARY
+                if matches!(self.fl(c) & k::F_OP_MASK, k::B_AND | k::B_OR)
+                    && self.tb.adj.get(&c).is_none_or(Vec::is_empty)
+                    && !self.tb.coerce_to.contains_key(&c) =>
+            {
                 let kids = self.kids(c);
-                let m = self.b.new_block();
-                if self.fl(c) & k::F_OP_MASK == k::B_AND {
-                    self.cond_jump(kids[0], m, f)?;
+                let is_and = (self.fl(c) & k::F_OP_MASK) == k::B_AND;
+                if !self.is_pure_bool_branch(kids[0])? && self.nk(kids[0]) != k::E_LET {
+                    let mark = self.temps.len();
+                    let (v, _) = self.expr_t(kids[0])?;
+                    let s = self.sc(v, TY_I8)?;
+                    self.flush_temps(mark)?;
+                    if is_and {
+                        self.b.jmp_z(s, f);
+                    } else {
+                        self.b.jmp_nz(s, t);
+                    }
+                    self.cond_jump_inner(kids[1], t, f, fall)
                 } else {
-                    self.cond_jump(kids[0], t, m)?;
+                    let m = self.b.new_block();
+                    if is_and {
+                        let f_in = if self.coro.is_some() { None } else { Some(true) };
+                        self.cond_jump_inner(kids[0], m, f, f_in)?;
+                    } else {
+                        let f_in = if self.coro.is_some() { None } else { Some(false) };
+                        self.cond_jump_inner(kids[0], t, m, f_in)?;
+                    }
+                    self.b.place(m);
+                    self.cond_jump_inner(kids[1], t, f, fall)
                 }
-                self.b.place(m);
-                self.cond_jump(kids[1], t, f)
             }
             k::E_UNARY
                 if self.fl(c) & 3 == k::U_NOT && {
                     let kid = self.kids(c)[0];
-                    if self.tb.adj.get(&c).is_none_or(Vec::is_empty) && self.tb.adj.get(&kid).is_none_or(Vec::is_empty)
+                    if self.tb.adj.get(&c).is_none_or(Vec::is_empty)
+                        && self.tb.adj.get(&kid).is_none_or(Vec::is_empty)
+                        && !self.tb.coerce_to.contains_key(&c)
+                        && !self.tb.coerce_to.contains_key(&kid)
                     {
                         let tc = self.nty(c)?;
                         let tk = self.nty(kid)?;
@@ -345,7 +385,7 @@ impl Fx<'_, '_, '_> {
                     }
                 } =>
             {
-                self.cond_jump(self.kids(c)[0], f, t)
+                self.cond_jump_inner(self.kids(c)[0], f, t, fall.map(|ft| !ft))
             }
             k::E_LET => {
                 let kids = self.kids(c);
@@ -356,7 +396,9 @@ impl Fx<'_, '_, '_> {
                     self.forget_variants(*v, path, pat, ty);
                 }
                 self.bind_pat(pat, pl, ty, origin)?;
-                self.goto(t);
+                if fall != Some(true) {
+                    self.goto(t);
+                }
                 Ok(())
             }
             // A condition that binds nothing is a terminating scope (the whole condition, or an operand of `&&` / `||`):
@@ -366,7 +408,11 @@ impl Fx<'_, '_, '_> {
                 let (v, _) = self.expr_t(c)?;
                 let s = self.sc(v, TY_I8)?;
                 self.flush_temps(mark)?;
-                self.branch(s, t, f);
+                match fall {
+                    Some(true) => self.b.jmp_z(s, f),
+                    Some(false) => self.b.jmp_nz(s, t),
+                    None => self.branch(s, t, f),
+                }
                 Ok(())
             }
         }
@@ -402,7 +448,11 @@ impl Fx<'_, '_, '_> {
         t_marks.push(t0);
         for (j, &cl) in clauses.iter().enumerate() {
             let ok_j = if j + 1 == k { t } else { self.b.new_block() };
-            self.cond_jump(cl, ok_j, fails[j])?;
+            if j + 1 < k {
+                self.cond_jump_fall(cl, ok_j, fails[j], true)?;
+            } else {
+                self.cond_jump(cl, ok_j, fails[j])?;
+            }
             s_marks.push(self.scopes.last().unwrap().len());
             t_marks.push(self.temps.len());
             if j + 1 < k {
@@ -702,7 +752,7 @@ impl Fx<'_, '_, '_> {
             let r = if is_let {
                 self.cond_jump_let(cond, then, next, !late)
             } else {
-                self.cond_jump(cond, then, next)
+                self.cond_jump_fall(cond, then, next, true)
             };
             self.extending = ext;
             self.tail_level = None;
@@ -785,7 +835,7 @@ impl Fx<'_, '_, '_> {
                 let r = if is_let {
                     self.cond_jump_let(kids[0], body, done, true)
                 } else {
-                    self.cond_jump(kids[0], body, done)
+                    self.cond_jump_fall(kids[0], body, done, true)
                 };
                 self.tail_level = None;
                 r?;
@@ -922,7 +972,7 @@ impl Fx<'_, '_, '_> {
         }
         let rt = self.ret_ty;
         let rtl = self.tl(rt)?;
-        Ok((Abi::of(&rtl) == Abi::Ind).then(|| self.deref_slot(s)))
+        Ok((self.ret_abi_of(&rtl) == RetAbi::Ind).then(|| self.deref_slot(s)))
     }
 
     /// Stages the result, runs the drops of every open scope, and returns.
@@ -941,8 +991,13 @@ impl Fx<'_, '_, '_> {
         }
         let rt = self.ret_ty;
         let rtl = self.tl(rt)?;
-        let abi = Abi::of(&rtl);
-        let mut staged: Option<(u8, concorde_codegen::ir::Slot)> = None;
+        let abi = self.ret_abi_of(&rtl);
+        enum StagedRet {
+            None,
+            Scalar(u8, concorde_codegen::ir::Slot),
+            Multi([concorde_codegen::ir::Slot; 4], usize),
+        }
+        let mut staged = StagedRet::None;
         // A value being made in the sret place when the function returns early (`return` inside the value returned:
         // `Ok(Foo { x: Bar(..), a: return Err(..) })`) is dropped before the result is stored there.
         let mut late = None;
@@ -950,8 +1005,8 @@ impl Fx<'_, '_, '_> {
             && !(self.temps.is_empty() && self.arg_ents.is_empty() && self.scopes.iter().all(|s| s.is_empty()));
         if let Some((v, _)) = v {
             match abi {
-                Abi::Zst => {}
-                Abi::W8 => {
+                RetAbi::Zst => {}
+                RetAbi::W8 => {
                     if let Some(ty) = rtl.sc && matches!(ty, TY_I8 | TY_I16 | TY_I32 | TY_I64 | TY_PTR) {
                         // `OP_RETI` stencils cover `INT_TYS128` (not `TY_PTR`); `TY_I64` is identical 8-byte width.
                         let reti_ty = if ty == TY_PTR { TY_I64 } else { ty };
@@ -967,7 +1022,16 @@ impl Fx<'_, '_, '_> {
                                 self.ld(p, ty)
                             }
                         };
-                        staged = Some((reti_ty, s));
+                        staged = StagedRet::Scalar(reti_ty, s);
+                    } else if !need_stage
+                        && let V::Mem(p) = v
+                        && p.meta.is_none()
+                        && let crate::fx::Base::Fr(o) = p.b
+                        && rtl.size == 8
+                        && (o + p.off).is_multiple_of(8)
+                        && o + p.off + 8 <= crate::place::reach(TY_I64)
+                    {
+                        staged = StagedRet::Scalar(TY_I64, o + p.off);
                     } else {
                         let w = self.word(v, rtl.size)?;
                         let s = match v {
@@ -978,23 +1042,55 @@ impl Fx<'_, '_, '_> {
                             }
                             _ => w,
                         };
-                        staged = Some((TY_I64, s));
+                        staged = StagedRet::Scalar(TY_I64, s);
                     }
                 }
-                Abi::W16 => {
-                    let w = self.dword(v, rtl.size)?;
-                    let s = match v {
-                        V::Sc(s0, TY_I128) if need_stage && w == s0 => {
-                            let tmp = self.tmp(TY_I128);
-                            self.b.copy(TY_I64, tmp, w);
-                            self.b.copy(TY_I64, tmp + 8, w + 8);
-                            tmp
-                        }
-                        _ => w,
-                    };
-                    staged = Some((TY_I128, s));
+                RetAbi::W16 => {
+                    if !need_stage
+                        && let V::Mem(p) = v
+                        && p.meta.is_none()
+                        && let crate::fx::Base::Fr(o) = p.b
+                        && rtl.size == 16
+                        && (o + p.off).is_multiple_of(8)
+                        && o + p.off + 16 <= crate::place::reach(TY_I64)
+                    {
+                        staged = StagedRet::Scalar(TY_I128, o + p.off);
+                    } else {
+                        let w = self.dword(v, rtl.size)?;
+                        let s = match v {
+                            V::Sc(s0, TY_I128) if need_stage && w == s0 => {
+                                let tmp = self.tmp(TY_I128);
+                                self.b.copy(TY_I64, tmp, w);
+                                self.b.copy(TY_I64, tmp + 8, w + 8);
+                                tmp
+                            }
+                            _ => w,
+                        };
+                        staged = StagedRet::Scalar(TY_I128, s);
+                    }
                 }
-                Abi::Ind => {
+                RetAbi::W24 | RetAbi::W32 => {
+                    let n = abi.words() as usize;
+                    if !need_stage
+                        && let V::Mem(p) = v
+                        && p.meta.is_none()
+                        && let crate::fx::Base::Fr(o) = p.b
+                        && rtl.size == (n as u32) * 8
+                        && (o + p.off).is_multiple_of(8)
+                        && o + p.off + rtl.size <= crate::place::reach(TY_I64)
+                    {
+                        let slot = o + p.off;
+                        let mut ws = [0 as concorde_codegen::ir::Slot; 4];
+                        for (k, w) in ws[..n].iter_mut().enumerate() {
+                            *w = slot + (k as u32) * 8;
+                        }
+                        staged = StagedRet::Multi(ws, n);
+                    } else {
+                        let ws = self.stage_ret_words(v, rtl.size, n)?;
+                        staged = StagedRet::Multi(ws, n);
+                    }
+                }
+                RetAbi::Ind => {
                     let sret = self.sret.ok_or("sret missing")?;
                     let dst = self.deref_slot(sret);
                     if drop && self.parts_in(dst, rtl.size) {
@@ -1004,7 +1100,7 @@ impl Fx<'_, '_, '_> {
                     }
                     // System V AMD64 requires `sret` callees to return the hidden destination pointer in `rax`.
                     if self.cx.target.arch == concorde_load::Arch::X86_64 {
-                        staged = Some((TY_I64, sret));
+                        staged = StagedRet::Scalar(TY_I64, sret);
                     }
                 }
             }
@@ -1016,8 +1112,14 @@ impl Fx<'_, '_, '_> {
             self.store_v(dst, v, &rtl);
         }
         match staged {
-            Some((ty, s)) => self.b.ret_val(ty, s),
-            None => self.b.ret(),
+            StagedRet::Scalar(ty, s) => self.b.ret_val(ty, s),
+            StagedRet::Multi(ws, n) => {
+                for (k, &s) in ws[..n].iter().enumerate() {
+                    self.b.op(OP_ARG, TY_I64, k as u16, 0, s, 0);
+                }
+                self.b.ret();
+            }
+            StagedRet::None => self.b.ret(),
         }
         self.b.block();
         Ok(())
@@ -1123,20 +1225,28 @@ impl Fx<'_, '_, '_> {
         if te[1] != re[1] {
             return Ok(None);
         }
-        let (ok_var, err_var, ok_t, err_t) = match self.cx.path_str(te[1]) {
+        let (ok_var, err_var, ok_t, err_t, is_cf) = match self.cx.path_str(te[1]) {
             "core::option::Option" => {
                 let l = self.cx.list(te[2]);
                 if l.len() != 1 {
                     return Ok(None);
                 }
-                (1usize, 0usize, l[0], None)
+                (1usize, 0usize, l[0], None, false)
             }
             "core::result::Result" => {
                 let (l, rl) = (self.cx.list(te[2]), self.cx.list(re[2]));
                 if l.len() != 2 || rl.len() != 2 || l[1] != rl[1] {
                     return Ok(None);
                 }
-                (0usize, 1usize, l[0], Some(l[1]))
+                (0usize, 1usize, l[0], Some(l[1]), false)
+            }
+            "core::ops::control_flow::ControlFlow" => {
+                let (l, rl) = (self.cx.list(te[2]), self.cx.list(re[2]));
+                if l.len() != 2 || rl.len() != 2 || l[0] != rl[0] {
+                    return Ok(None);
+                }
+                // `ControlFlow<B, C>`: variant 0 = `Continue(C)`, variant 1 = `Break(B)`.
+                (0usize, 1usize, l[1], Some(l[0]), true)
             }
             _ => return Ok(None),
         };
@@ -1154,15 +1264,113 @@ impl Fx<'_, '_, '_> {
         {
             return Ok(None);
         }
+        // Wave 119 fast path: zero-spill `ControlFlow<B, ()>?` (`ContinueNiche` / `UnitBool`) — `rustc`'s `TypeVisitor`
+        // hot path! Zero `v_place`, zero tag-store/load, and direct scalar `Break` pass-through!
+        if is_cf && otl.l.size == 0 {
+            use crate::item::fast::{ControlFlowScalar, control_flow_scalar};
+            match control_flow_scalar(&tl) {
+                Some(ControlFlowScalar::ContinueNiche { ty: vty, cont_val })
+                    if ret_t == t
+                        || matches!(
+                            control_flow_scalar(&ret_tl),
+                            Some(ControlFlowScalar::ContinueNiche { ty: rty, cont_val: rcv })
+                                if rcv == cont_val
+                                    && ret_tl.size == tl.size
+                                    && (rty == vty || (matches!(vty, TY_PTR | TY_I64) && matches!(rty, TY_PTR | TY_I64)))
+                        ) =>
+                {
+                    let rty = ret_tl.sc.unwrap_or(vty);
+                    let s = self.sc(v, vty)?;
+                    let cont = self.b.new_block();
+                    self.jmp_eq_imm(vty, s, cont_val, cont);
+                    let rr = V::Sc(s, rty);
+                    if self.inline_depth > 0 {
+                        self.emit_inline_return_val(Some(rr))?;
+                    } else {
+                        self.emit_return(Some((rr, ret_t)))?;
+                    }
+                    self.b.place(cont);
+                    return Ok(Some(V::Zst));
+                }
+                Some(ControlFlowScalar::UnitBool) => {
+                    let s = self.sc(v, TY_I8)?;
+                    let cont = self.b.new_block();
+                    self.jmp_eq_imm(TY_I8, s, 0, cont);
+                    let rr = match control_flow_scalar(&ret_tl) {
+                        Some(ControlFlowScalar::UnitBool) => V::Sc(self.konst(TY_I8, 1), TY_I8),
+                        Some(ControlFlowScalar::BreakNiche { ty: rty, brk_val }) => {
+                            V::Sc(self.konst(rty, brk_val), rty)
+                        }
+                        _ => {
+                            let rp = self.obj(ret_tl.size, ret_tl.align);
+                            self.set_variant(rp, ret_t, err_var)?;
+                            self.load_v(rp, &ret_tl)
+                        }
+                    };
+                    if self.inline_depth > 0 {
+                        self.emit_inline_return_val(Some(rr))?;
+                    } else {
+                        self.emit_return(Some((rr, ret_t)))?;
+                    }
+                    self.b.place(cont);
+                    return Ok(Some(V::Zst));
+                }
+                _ => {}
+            }
+        }
+        // Wave 117/118 fast path: for scalar niche-encoded `Option<T>? -> Option<U>` AND `Result<T, ZstErr>? -> Result<U, ZstErr>`
+        // (`Option<&T>`, `Result<Ty<'tcx>, ErrorGuaranteed>`, `Result<&T, ()>`, `Option<NonZero>`, `Option<bool>`, etc.),
+        // test the scalar directly with ZERO `v_place` stack allocation, ZERO tag-store/tag-load round-trip, and ZERO
+        // `None`/`Err` stack materialization!
+        let err_is_zst = etl.as_ref().is_none_or(|e| e.size == 0);
+        if err_is_zst
+            && let Some((vty, niche_start)) = crate::item::fast::niche_untagged_scalar(&tl, ok_var, err_var)
+            && otl.size == tl.size
+            && let Some(oty) = otl.sc
+            && (oty == vty || (matches!(vty, TY_PTR | TY_I64) && matches!(oty, TY_PTR | TY_I64)))
+        {
+            let s = self.sc(v, vty)?;
+            let cont = self.b.new_block();
+            self.jmp_ne_imm(vty, s, niche_start, cont);
+            let rr = if ret_tl.l.size == 0 {
+                V::Zst
+            } else if let Some((rty, ret_ns)) = crate::item::fast::niche_untagged_scalar(&ret_tl, ok_var, err_var) {
+                V::Sc(self.konst(rty, ret_ns), rty)
+            } else {
+                let direct_dst = if ret_tl.sc.is_none() {
+                    let cand = if self.inline_depth > 0 {
+                        self.inline_frames[self.inline_depth as usize - 1].ret_dst
+                    } else {
+                        self.ret_place()?
+                    };
+                    cand.filter(|&d| !self.parts_in(d, ret_tl.size))
+                } else {
+                    None
+                };
+                let rp = direct_dst.unwrap_or_else(|| self.obj(ret_tl.size, ret_tl.align));
+                self.set_variant(rp, ret_t, err_var)?;
+                self.load_v(rp, &ret_tl)
+            };
+            if self.inline_depth > 0 {
+                self.emit_inline_return_val(Some(rr))?;
+            } else {
+                self.emit_return(Some((rr, ret_t)))?;
+            }
+            self.b.place(cont);
+            return Ok(Some(V::Sc(s, oty)));
+        }
+
         let cp = self.v_place(v, &tl);
         let vi = self.variant_index(cp, t)?;
         let ok_tag = self.konst(TY_I64, ok_var as u64);
-        let (cont, brk) = (self.b.new_block(), self.b.new_block());
+        let cont = self.b.new_block();
         self.b.jmp_cmp(OP_JMP_EQ, TY_I64, vi, ok_tag, cont);
-        self.goto(brk);
-        self.b.place(brk);
         let rr = if ret_tl.l.size == 0 {
             V::Zst
+        } else if err_is_zst
+            && let Some((rty, ret_ns)) = crate::item::fast::niche_untagged_scalar(&ret_tl, ok_var, err_var)
+        {
+            V::Sc(self.konst(rty, ret_ns), rty)
         } else {
             let direct_dst = if ret_tl.sc.is_none() {
                 let cand = if self.inline_depth > 0 {
@@ -1177,7 +1385,7 @@ impl Fx<'_, '_, '_> {
             let rp = direct_dst.unwrap_or_else(|| self.obj(ret_tl.size, ret_tl.align));
             if let Some(etl) = etl && etl.size > 0 {
                 let src_err = self.field_pl(cp, t, err_var, 0)?;
-                let dst_err = self.field_pl(rp, ret_t, err_var, 0)?;
+                let dst_err = self.field_pl_raw(rp, ret_t, err_var, 0)?;
                 self.copy(dst_err, src_err, etl.size);
             }
             self.set_variant(rp, ret_t, err_var)?;

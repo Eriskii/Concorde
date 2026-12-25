@@ -55,10 +55,9 @@ pub fn overlapped<'a, R>(tasks: Vec<Task<'a>>, main: impl FnOnce() -> R) -> R {
             s.spawn(|| drain(ptr, len, &next));
         }
         let r = main();
-        // Once `main` (`splice`) finishes, drain any remaining chunks across all cores of `shared_pool()` instead of
-        // waiting on 4 helper threads + 1 main thread.
+        // Once `main` (`splice`) finishes, drain any remaining chunks across `shared_pool()` without broadcast tail wait.
         if next.load(Ordering::Relaxed) < len {
-            concorde_cpu::shared_pool().run(&|_| drain(ptr, len, &next));
+            concorde_cpu::shared_pool().run_claimed(&|_| drain(ptr, len, &next));
         }
         r
     })
@@ -66,6 +65,11 @@ pub fn overlapped<'a, R>(tasks: Vec<Task<'a>>, main: impl FnOnce() -> R) -> R {
 
 /// Runs `tasks` in parallel on `concorde_cpu::shared_pool()` (zero OS thread spawns).
 pub fn par(tasks: Vec<Task<'_>>) {
+    par_on(concorde_cpu::shared_pool(), tasks);
+}
+
+/// Runs `tasks` in parallel on `pool` (zero OS thread spawns).
+pub fn par_on(pool: &concorde_cpu::Pool, tasks: Vec<Task<'_>>) {
     if tasks.len() <= 1 {
         for t in tasks {
             t();
@@ -75,7 +79,7 @@ pub fn par(tasks: Vec<Task<'_>>) {
     let mut slots: Vec<Option<Task<'_>>> = tasks.into_iter().map(Some).collect();
     let len = slots.len();
     let ptr = Dst(slots.as_mut_ptr());
-    concorde_cpu::shared_pool().for_each_claimed(len, 0, |i| {
+    pool.for_each_claimed(len, 0, |i| {
         // SAFETY: `for_each_claimed` hands each index `i` in `0..len` to at most one worker.
         if let Some(t) = unsafe { ptr.take(i) } {
             t();
@@ -83,36 +87,102 @@ pub fn par(tasks: Vec<Task<'_>>) {
     });
 }
 
-/// Chunked copies of `src` into `dst` (`f` maps each element).
-pub fn copy_tasks<'a, T: Copy + Send + Sync + 'a>(
-    dst: &'a mut [T],
-    src: &'a [T],
-    f: impl Fn(T) -> T + Send + Sync + Copy + 'a,
-    out: &mut Vec<Task<'a>>,
-) {
-    assert_eq!(dst.len(), src.len());
-    for (d, s) in dst.chunks_mut(CHUNK).zip(src.chunks(CHUNK)) {
-        out.push(Box::new(move || {
-            for (d, s) in d.iter_mut().zip(s) {
-                *d = f(*s);
+/// Copies `src` into `dst`, adding `delta` (wrapping) to every element `x` with `x >= EXT_BASE && x != u32::MAX`
+/// (NEON-vectorized on AArch64 for full DRAM bandwidth on 100+ MB token offset tables).
+#[inline]
+fn copy_rebase_slice(dst: &mut [u32], src: &[u32], delta: u32) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "aarch64")]
+    if concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: NEON is standard on aarch64; `i + 4 <= n` keeps all loads/stores in bounds.
+        unsafe {
+            let v_ext = vdupq_n_u32(EXT_BASE);
+            let v_max = vdupq_n_u32(u32::MAX);
+            let v_delta = vdupq_n_u32(delta);
+            while i + 16 <= n {
+                for off in (0..16).step_by(4) {
+                    let v = vld1q_u32(sp.add(i + off));
+                    let mask = vbicq_u32(vcgeq_u32(v, v_ext), vceqq_u32(v, v_max));
+                    let out = vaddq_u32(v, vandq_u32(mask, v_delta));
+                    vst1q_u32(dp.add(i + off), out);
+                }
+                i += 16;
             }
-        }));
+            while i + 4 <= n {
+                let v = vld1q_u32(sp.add(i));
+                let mask = vbicq_u32(vcgeq_u32(v, v_ext), vceqq_u32(v, v_max));
+                let out = vaddq_u32(v, vandq_u32(mask, v_delta));
+                vst1q_u32(dp.add(i), out);
+                i += 4;
+            }
+        }
+        while i < n {
+            let x = src[i];
+            let is_ext = (x >= EXT_BASE) & (x != u32::MAX);
+            dst[i] = x.wrapping_add(if is_ext { delta } else { 0 });
+            i += 1;
+        }
+        return;
+    }
+    for (d, &x) in dst.iter_mut().zip(src) {
+        let is_ext = (x >= EXT_BASE) & (x != u32::MAX);
+        *d = x.wrapping_add(if is_ext { delta } else { 0 });
     }
 }
 
-/// Chunked plain `memcpy` tasks of `src` into `dst` (~256 KiB per chunk regardless of element width).
-pub fn copy_plain_tasks<'a, T: Copy + Send + Sync + 'a>(dst: &'a mut [T], src: &'a [T], out: &mut Vec<Task<'a>>) {
+/// Chunked NEON-vectorized rebase copies of `src` into `dst` (falls back to plain `memcpy` when `no_ext` is true).
+/// Uses 16 MiB column chunks on freshly allocated Metal buffers (`!prefaulted`) so each column gets an exclusive
+/// worker with zero XNU per-VM-object lock contention, and 2 MiB chunks on prefaulted buffers.
+fn copy_rebase_tasks<'a>(
+    dst: &'a mut [u32],
+    src: &'a [u32],
+    delta: u32,
+    no_ext: bool,
+    prefaulted: bool,
+    out: &mut Vec<Task<'a>>,
+) {
+    if no_ext {
+        copy_plain_tasks_sized(dst, src, prefaulted, out);
+        return;
+    }
     assert_eq!(dst.len(), src.len());
-    let chunk = ((1 << 18) / std::mem::size_of::<T>().max(1)).max(CHUNK);
+    let chunk = if prefaulted { (2 << 20) / std::mem::size_of::<u32>() } else { col_chunk_elems::<u32>(dst.len()) };
+    for (d, s) in dst.chunks_mut(chunk).zip(src.chunks(chunk)) {
+        out.push(Box::new(move || copy_rebase_slice(d, s, delta)));
+    }
+}
+
+/// Chunked plain `memcpy` tasks of `src` into `dst` (16 MiB column chunks on untouched Metal buffers to avoid XNU
+/// per-VM-object page-fault lock contention; 2 MiB chunks on prefaulted buffers).
+fn copy_plain_tasks_sized<'a, T: Copy + Send + Sync + 'a>(
+    dst: &'a mut [T],
+    src: &'a [T],
+    prefaulted: bool,
+    out: &mut Vec<Task<'a>>,
+) {
+    assert_eq!(dst.len(), src.len());
+    if dst.is_empty() {
+        return;
+    }
+    let chunk = if prefaulted {
+        ((2 << 20) / std::mem::size_of::<T>().max(1)).max(CHUNK)
+    } else {
+        col_chunk_elems::<T>(dst.len())
+    };
     for (d, s) in dst.chunks_mut(chunk).zip(src.chunks(chunk)) {
         out.push(Box::new(move || d.copy_from_slice(s)));
     }
 }
 
-/// The token columns of the type stages and the sources, allocated and not yet filled.
+/// The token columns of the type stages and the sources, allocated and not yet filled (`lex.flags` is never read
+/// past `concorde-front` and is omitted to save `1 B/token` = `30–100+ MiB` of wired Metal memory & upload bandwidth).
 pub struct TokBufs {
     pub kind: GpuBuffer<u8>,
-    pub flags: GpuBuffer<u8>,
     pub aux: GpuBuffer<u32>,
     pub lo: GpuBuffer<u32>,
     pub hi: GpuBuffer<u32>,
@@ -121,6 +191,7 @@ pub struct TokBufs {
     pub sym_lo: Option<GpuBuffer<u32>>,
     pub sym_hi: Option<GpuBuffer<u32>>,
     pub base_len: u32,
+    prefaulted: bool,
 }
 
 impl TokBufs {
@@ -128,7 +199,6 @@ impl TokBufs {
     pub fn alloc_cap(ctx: &MetalContext, n: usize, src: usize) -> Result<TokBufs, String> {
         Ok(TokBufs {
             kind: ctx.alloc_buffer(n)?,
-            flags: ctx.alloc_buffer(n)?,
             aux: ctx.alloc_buffer(n)?,
             lo: ctx.alloc_buffer(n)?,
             hi: ctx.alloc_buffer(n)?,
@@ -137,6 +207,7 @@ impl TokBufs {
             sym_lo: None,
             sym_hi: None,
             base_len: 0,
+            prefaulted: false,
         })
     }
 
@@ -146,40 +217,70 @@ impl TokBufs {
 
     /// The u32 columns and the byte columns, for `make_resident`.
     pub fn columns(&self) -> (Vec<&GpuBuffer<u32>>, Vec<&GpuBuffer<u8>>) {
-        (vec![&self.aux, &self.lo, &self.hi, &self.tok_ctx], vec![&self.kind, &self.flags, &self.src])
+        (vec![&self.aux, &self.lo, &self.hi, &self.tok_ctx], vec![&self.kind, &self.src])
     }
 
     /// Exactly the size of `ex`'s tokens, sources, and symbol tables: truncated, or allocated again (only the columns
-    /// that outgrew) so pre-faulted resident buffers are preserved when only `src` or only token columns outgrow.
-    pub fn fit(mut self, ctx: &MetalContext, ex: &Expander) -> Result<TokBufs, String> {
-        let (n, src, n_syms) = (ex.toks.len(), ex.src.base.len() + ex.src.ext.len(), ex.syms.len());
-        if self.kind.len() < n {
-            self.kind = ctx.alloc_buffer(n)?;
-            self.flags = ctx.alloc_buffer(n)?;
-            self.aux = ctx.alloc_buffer(n)?;
-            self.lo = ctx.alloc_buffer(n)?;
-            self.hi = ctx.alloc_buffer(n)?;
-            self.tok_ctx = ctx.alloc_buffer(n)?;
+    /// that outgrew, dropping the undersized Metal buffers BEFORE allocating replacements to avoid 2× peak RSS).
+    pub fn fit(self, ctx: &MetalContext, ex: &Expander) -> Result<TokBufs, String> {
+        let (n, src_len, n_syms) = (ex.toks.len(), ex.src.base.len() + ex.src.ext.len(), ex.syms.len());
+        let TokBufs {
+            mut kind,
+            mut aux,
+            mut lo,
+            mut hi,
+            mut tok_ctx,
+            mut src,
+            mut sym_lo,
+            mut sym_hi,
+            mut prefaulted,
+            ..
+        } = self;
+        if kind.len() < n {
+            drop((kind, aux, lo, hi, tok_ctx));
+            kind = ctx.alloc_buffer(n)?;
+            aux = ctx.alloc_buffer(n)?;
+            lo = ctx.alloc_buffer(n)?;
+            hi = ctx.alloc_buffer(n)?;
+            tok_ctx = ctx.alloc_buffer(n)?;
+            prefaulted = false;
         }
-        if self.src.len() < src {
-            self.src = ctx.alloc_buffer(src)?;
+        if src.len() < src_len {
+            drop(src);
+            src = ctx.alloc_buffer(src_len)?;
+            prefaulted = false;
         }
-        for c in [&mut self.aux, &mut self.lo, &mut self.hi, &mut self.tok_ctx] {
+        for c in [&mut aux, &mut lo, &mut hi, &mut tok_ctx] {
             c.truncate(n);
         }
-        self.kind.truncate(n);
-        self.flags.truncate(n);
-        self.src.truncate(src);
-        match self.sym_lo.as_mut() {
+        kind.truncate(n);
+        src.truncate(src_len);
+        match sym_lo.as_mut() {
             Some(b) if b.len() >= n_syms => b.truncate(n_syms),
-            _ => self.sym_lo = Some(ctx.alloc_buffer(n_syms)?),
+            _ => {
+                drop(sym_lo.take());
+                sym_lo = Some(ctx.alloc_buffer(n_syms)?);
+            }
         }
-        match self.sym_hi.as_mut() {
+        match sym_hi.as_mut() {
             Some(b) if b.len() >= n_syms => b.truncate(n_syms),
-            _ => self.sym_hi = Some(ctx.alloc_buffer(n_syms)?),
+            _ => {
+                drop(sym_hi.take());
+                sym_hi = Some(ctx.alloc_buffer(n_syms)?);
+            }
         }
-        self.base_len = ex.src.base.len() as u32;
-        Ok(self)
+        Ok(TokBufs {
+            kind,
+            aux,
+            lo,
+            hi,
+            tok_ctx,
+            src,
+            sym_lo,
+            sym_hi,
+            base_len: ex.src.base.len() as u32,
+            prefaulted,
+        })
     }
 
     /// Touches the first `n` tokens and `src` source bytes on a single `Qos::Utility` helper thread (during item
@@ -196,11 +297,11 @@ impl TokBufs {
             let mut t = t;
             let b = &mut t.0;
             touch(b.kind.as_mut_slice(), n);
-            touch(b.flags.as_mut_slice(), n);
             for c in [&mut b.aux, &mut b.lo, &mut b.hi, &mut b.tok_ctx] {
                 touch(c.as_mut_slice(), n);
             }
             touch(b.src.as_mut_slice(), src);
+            b.prefaulted = true;
             t
         })))
     }
@@ -208,27 +309,24 @@ impl TokBufs {
     /// The copies that fill the buffers from `ex` (tokens, sources, and symbols must not change until they are done).
     pub fn tasks<'a>(&'a mut self, ex: &'a Expander) -> Vec<Task<'a>> {
         let delta = self.base_len.wrapping_sub(EXT_BASE);
-        let re = move |x: u32| {
-            let is_ext = (x >= EXT_BASE) & (x != u32::MAX);
-            x.wrapping_add(if is_ext { delta } else { 0 })
-        };
+        let no_ext = ex.src.ext.is_empty();
+        let pf = self.prefaulted;
         let (n_tok, n_src, n_sym) = (self.lo.len(), self.src.len(), ex.syms.len());
-        let (mut lo_t, mut hi_t, mut aux_t, mut ctx_t, mut kind_t, mut flags_t, mut src_t, mut sym_t) =
-            (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
-        copy_tasks(self.lo.as_mut_slice(), &ex.toks.lo, re, &mut lo_t);
-        copy_tasks(self.hi.as_mut_slice(), &ex.toks.hi, re, &mut hi_t);
-        copy_plain_tasks(self.aux.as_mut_slice(), &ex.toks.aux, &mut aux_t);
-        copy_plain_tasks(self.tok_ctx.as_mut_slice(), &ex.toks.ctx, &mut ctx_t);
-        copy_plain_tasks(self.kind.as_mut_slice(), &ex.toks.kind, &mut kind_t);
-        copy_plain_tasks(self.flags.as_mut_slice(), &ex.toks.flags, &mut flags_t);
+        let (mut lo_t, mut hi_t, mut aux_t, mut ctx_t, mut kind_t, mut src_t, mut sym_t) =
+            (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+        copy_rebase_tasks(self.lo.as_mut_slice(), &ex.toks.lo, delta, no_ext, pf, &mut lo_t);
+        copy_rebase_tasks(self.hi.as_mut_slice(), &ex.toks.hi, delta, no_ext, pf, &mut hi_t);
+        copy_plain_tasks_sized(self.aux.as_mut_slice(), &ex.toks.aux, pf, &mut aux_t);
+        copy_plain_tasks_sized(self.tok_ctx.as_mut_slice(), &ex.toks.ctx, pf, &mut ctx_t);
+        copy_plain_tasks_sized(self.kind.as_mut_slice(), &ex.toks.kind, pf, &mut kind_t);
         let (b, e) = self.src.as_mut_slice().split_at_mut(ex.src.base.len());
-        copy_plain_tasks(b, &ex.src.base, &mut src_t);
-        copy_plain_tasks(e, &ex.src.ext, &mut src_t);
+        copy_plain_tasks_sized(b, &ex.src.base, pf, &mut src_t);
+        copy_plain_tasks_sized(e, &ex.src.ext, pf, &mut src_t);
         if let Some(slo) = self.sym_lo.as_mut() {
-            copy_tasks(slo.as_mut_slice(), &ex.syms.lo, re, &mut sym_t);
+            copy_rebase_tasks(slo.as_mut_slice(), &ex.syms.lo, delta, no_ext, false, &mut sym_t);
         }
         if let Some(shi) = self.sym_hi.as_mut() {
-            copy_tasks(shi.as_mut_slice(), &ex.syms.hi, re, &mut sym_t);
+            copy_rebase_tasks(shi.as_mut_slice(), &ex.syms.hi, delta, no_ext, false, &mut sym_t);
         }
         // Interleave independent Metal buffers round-robin so concurrent workers touch distinct XNU VM objects.
         interleave(vec![
@@ -238,7 +336,6 @@ impl TokBufs {
             (n_tok * 4, ctx_t),
             (n_src, src_t),
             (n_tok, kind_t),
-            (n_tok, flags_t),
             (n_sym * 8, sym_t),
         ])
     }
@@ -394,6 +491,13 @@ impl<T> Dst<T> {
         // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
         unsafe { *self.0.add(i) = v };
     }
+
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn as_mut(&self, i: usize) -> &mut T {
+        // SAFETY: caller guarantees `i` is in bounds and exclusively accessed by this worker for the reference lifetime.
+        unsafe { &mut *self.0.add(i) }
+    }
 }
 
 impl<T> Dst<Option<T>> {
@@ -401,5 +505,69 @@ impl<T> Dst<Option<T>> {
     pub unsafe fn take(&self, i: usize) -> Option<T> {
         // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
         unsafe { (*self.0.add(i)).take() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neon_copy_rebase_matches_scalar_across_boundaries() {
+        let base_len = 0x00ab_cdefu32;
+        let delta = base_len.wrapping_sub(EXT_BASE);
+        let mut src = vec![
+            0,
+            1,
+            EXT_BASE - 1,
+            EXT_BASE,
+            EXT_BASE + 1,
+            EXT_BASE + 0x12345,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        for i in 0..37u32 {
+            src.push(match i % 4 {
+                0 => i * 17,
+                1 => EXT_BASE + i * 31,
+                2 => u32::MAX,
+                _ => EXT_BASE - 1 - i,
+            });
+        }
+        let mut dst = vec![0u32; src.len()];
+        copy_rebase_slice(&mut dst, &src, delta);
+        let expected: Vec<u32> = src
+            .iter()
+            .map(|&x| {
+                let is_ext = (x >= EXT_BASE) & (x != u32::MAX);
+                x.wrapping_add(if is_ext { delta } else { 0 })
+            })
+            .collect();
+        assert_eq!(dst, expected);
+    }
+
+    #[test]
+    fn wave107_tokbufs_copy_chunking_avoids_vm_object_contention_when_untouched() {
+        // 8 MiB column (`2_097_152` u32s): untouched (`prefaulted == false`) keeps 1 exclusive task per VM object;
+        // prefaulted (`prefaulted == true`) splits cleanly into 2 MiB chunks (`4` tasks).
+        let n = 2_097_152usize;
+        let src: Vec<u32> = (0..n as u32).map(|i| if i & 1 == 0 { i } else { EXT_BASE + i }).collect();
+        let mut dst_fresh = vec![0u32; n];
+        let mut tasks_fresh = Vec::new();
+        copy_rebase_tasks(&mut dst_fresh, &src, 100u32.wrapping_sub(EXT_BASE), false, false, &mut tasks_fresh);
+        assert_eq!(tasks_fresh.len(), 1, "untouched <=16 MiB column must stay on 1 exclusive worker");
+        for t in tasks_fresh {
+            t();
+        }
+        let mut dst_pf = vec![0u32; n];
+        let mut tasks_pf = Vec::new();
+        copy_rebase_tasks(&mut dst_pf, &src, 100u32.wrapping_sub(EXT_BASE), false, true, &mut tasks_pf);
+        assert_eq!(tasks_pf.len(), 4, "prefaulted 8 MiB column should split into four 2 MiB chunks");
+        for t in tasks_pf {
+            t();
+        }
+        assert_eq!(dst_fresh, dst_pf);
+        assert_eq!(dst_fresh[0], 0);
+        assert_eq!(dst_fresh[1], 101);
     }
 }

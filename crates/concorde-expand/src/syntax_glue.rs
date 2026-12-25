@@ -9,9 +9,10 @@ use crate::parse::{FragParser, Parsed, ParsedArena, SynError};
 use crate::tok::Toks;
 use concorde_syntax::cpu::{CpuOptions, CpuParser, Pool, Tokens};
 
-/// Parses of at most this many tokens run on the calling thread: waking the pool and its barriers cost more than
-/// the parse (a 500-token round takes 40 us on one thread and 250 us on eight).
-pub const SMALL_PARSE: usize = 24_000;
+/// Parses of at most this many tokens run on the calling thread via zero-`PageBuf` `FileParser`: avoids waking
+/// `shared_pool()` and allocating/zeroing `PageBuf`s during small-to-medium body/host rounds (`<= 64K`, matching
+/// `GPU_MIN_TOKENS` so host rounds overlapping with main-program expansion never contend on `shared_pool()`).
+pub const SMALL_PARSE: usize = 1 << 16;
 
 pub struct Syn {
     parser: CpuParser<'static>,
@@ -38,6 +39,17 @@ impl Syn {
         Syn::with_pool(PoolRef::Shared)
     }
 
+    /// On a caller-owned `'static` pool (e.g. a dedicated `beside` pool isolated from `shared_pool()` while a
+    /// concurrent proc-macro host build runs on `shared_pool()`).
+    pub fn with_static_pool(pool: &'static Pool) -> Result<Syn, String> {
+        Syn::with_pool(PoolRef::Static(pool))
+    }
+
+    /// Switches subsequent large parses onto `concorde_cpu::shared_pool()` (e.g. once a concurrent host build finishes).
+    pub fn use_shared_pool(&mut self) {
+        self.pool = PoolRef::Shared;
+    }
+
     fn with_pool(pool: PoolRef) -> Result<Syn, String> {
         // The grammar is built once per process and lives as long as it.
         static PROGRAM: std::sync::OnceLock<Result<&'static concorde_syntax::program::Program, String>> =
@@ -50,7 +62,10 @@ impl Syn {
         let mut opts = CpuOptions::exact();
         opts.need_rec = false;
         opts.need_bodies = false;
-        Ok(Syn { parser: CpuParser::new(program)?, program, pool, small: None, fast: None, opts })
+        // Eagerly initialize `FileParser` here (runs on `h_syn` overlapped with `MetalContext::empty()` / `load()`
+        // instead of stalling the first small body parse by ~7-9 ms on every `build.rs` snapshot build).
+        let fast = Some(concorde_syntax::cpu::FileParser::new()?);
+        Ok(Syn { parser: CpuParser::new(program)?, program, pool, small: None, fast, opts })
     }
 
     /// A job that faults in, on `threads` threads of a pool of its own, the memory a parse of about `tokens` tokens in
@@ -75,8 +90,28 @@ impl Syn {
         entries: Vec<u32>,
         threads: usize,
     ) -> std::thread::JoinHandle<Result<Parsed, String>> {
+        self.parse_cols_bg_qos(kind, flags, aux, starts, entries, threads, None)
+    }
+
+    /// Like [`parse_cols_bg`](Self::parse_cols_bg), optionally pinning the background pool's QoS class (e.g.
+    /// `Some(Qos::Utility)` during Pass-2 proc-macro overlap so the background parse runs on E-cores without
+    /// stealing P-cores from a concurrent proc-macro host build).
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_cols_bg_qos(
+        &self,
+        kind: Vec<u8>,
+        flags: Vec<u8>,
+        aux: Vec<u32>,
+        starts: Vec<u32>,
+        entries: Vec<u32>,
+        threads: usize,
+        qos: Option<concorde_cpu::Qos>,
+    ) -> std::thread::JoinHandle<Result<Parsed, String>> {
         let (program, mut opts) = (self.program, self.opts.clone());
         std::thread::spawn(move || {
+            if let Some(q) = qos {
+                q.set_current();
+            }
             let _span = concorde_cpu::trace::span("early bodies on the CPU twin (bg)");
             let n = kind.len();
             let mut fs = starts;
@@ -91,14 +126,21 @@ impl Syn {
             } else if threads <= 6 {
                 static BG_POOL_NARROW: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
                 let pool = BG_POOL_NARROW.get_or_init(|| Pool::new(threads));
+                if let Some(q) = qos {
+                    pool.set_qos_others(q);
+                }
                 parser.parse_deep(pool, &toks, &opts)?.0
             } else {
                 // Separate wide pool so Pass-2 `EarlyCpu` (`pm_cpu_threads = 8`) is never pinned down to Pass-1's
                 // narrower `BG_POOL_NARROW` (`5` threads on 16-core hosts).
                 static BG_POOL_WIDE: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
                 let pool = BG_POOL_WIDE.get_or_init(|| Pool::new(threads));
+                if let Some(q) = qos {
+                    pool.set_qos_others(q);
+                }
                 parser.parse_deep(pool, &toks, &opts)?.0
             };
+            drop((kind, flags, aux, fs));
             let errors = out
                 .errors
                 .iter()
@@ -205,6 +247,7 @@ impl FragParser for Syn {
 enum PoolRef {
     Own(Pool),
     Shared,
+    Static(&'static Pool),
 }
 
 impl PoolRef {
@@ -212,6 +255,7 @@ impl PoolRef {
         match self {
             PoolRef::Own(p) => p,
             PoolRef::Shared => concorde_cpu::shared_pool(),
+            PoolRef::Static(p) => p,
         }
     }
 }

@@ -46,16 +46,42 @@ impl Hasher for Fx {
 /// 64-bit multiply hash for the fingerprints lowering keys by hash alone (`form_hash`, `path_key`, data items).
 pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<concorde_cpu::Fx>>;
 
-/// The key of a list in the interner's list map: its length and elements, a word at a time (equal keys are compared:
-/// `lmore`).
+/// The key of a list in the interner's list map: its length and elements, packed 2× `u32` per `u64` CRC32C word
+/// (equal keys are compared: `lmore`).
 #[inline]
 fn list_hash(elems: &[u32]) -> u64 {
     let mut h = concorde_cpu::Fx::default();
-    h.write_usize(elems.len());
-    for &e in elems {
-        h.write_u32(e);
+    let n = elems.len();
+    match n {
+        1 => h.write_u64((1u64 << 32) | (elems[0] as u64)),
+        2 => {
+            h.write_u64((elems[0] as u64) | ((elems[1] as u64) << 32));
+            h.write_u32(2);
+        }
+        _ => {
+            h.write_usize(n);
+            let mut chunks = elems.chunks_exact(2);
+            for c in &mut chunks {
+                h.write_u64((c[0] as u64) | ((c[1] as u64) << 32));
+            }
+            if let Some(&tail) = chunks.remainder().first() {
+                h.write_u32(tail);
+            }
+        }
     }
     h.finish()
+}
+
+/// Type interner lookup key `(kind, a, b)` hashed as 1× `u64` + 1× `u32` (2 CRC32C ops instead of 3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TyKey(u32, u32, u32);
+
+impl Hash for TyKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64((self.0 as u64) | ((self.1 as u64) << 32));
+        state.write_u32(self.2);
+    }
 }
 
 /// Where the parts of a `DYN` list are: `[principal, #autos, autos.., #args, args.., #binds, (item, term)..]`.
@@ -94,7 +120,7 @@ pub fn dyn_parts(l: &[u32]) -> DynParts {
 /// memory.
 #[derive(Clone, Default)]
 struct Maps {
-    tmap: FxMap<(u32, u32, u32), u32>,
+    tmap: FxMap<TyKey, u32>,
     lmap: FxMap<u64, u32>,
     lmore: FxMap<u64, Vec<u32>>,
 }
@@ -116,6 +142,41 @@ impl Maps {
 
     /// Merges another `Maps` into `self` in-place (preserving existing entries on key collision).
     fn merge(&mut self, other: &Maps) {
+        let work = other.tmap.len() + other.lmap.len();
+        if work >= 8192 && concorde_cpu::Capabilities::global().cpu_threads >= 3 {
+            let tmap = &mut self.tmap;
+            let lmap = &mut self.lmap;
+            let lmore = &mut self.lmore;
+            std::thread::scope(|sc| {
+                let h = sc.spawn(move || {
+                    tmap.reserve(other.tmap.len());
+                    for (&k, &v) in &other.tmap {
+                        tmap.entry(k).or_insert(v);
+                    }
+                });
+                lmap.reserve(other.lmap.len());
+                for (&h, &id) in &other.lmap {
+                    match lmap.entry(h) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(id);
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => lmore.entry(h).or_default().push(id),
+                    }
+                }
+                for (&h, ids) in &other.lmore {
+                    for &id in ids {
+                        match lmap.entry(h) {
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                v.insert(id);
+                            }
+                            std::collections::hash_map::Entry::Occupied(_) => lmore.entry(h).or_default().push(id),
+                        }
+                    }
+                }
+                h.join().unwrap();
+            });
+            return;
+        }
         self.tmap.reserve(other.tmap.len());
         for (&k, &v) in &other.tmap {
             self.tmap.entry(k).or_insert(v);
@@ -194,12 +255,12 @@ impl Clone for Tcx {
                         let ents = if self.own_ents.is_empty() {
                             Arc::clone(&self.base_ents)
                         } else {
-                            Arc::from(self.to_ents_vec())
+                            concat_to_arc(&self.base_ents, &self.own_ents)
                         };
                         let pool = if self.own_pool.is_empty() {
                             Arc::clone(&self.base_pool)
                         } else {
-                            Arc::from(self.to_pool_vec())
+                            concat_to_arc(&self.base_pool, &self.own_pool)
                         };
                         let layer = (!self.own.is_empty()).then(|| Arc::new(Layer { maps: self.own.clone() }));
                         g.insert(Snap { ents, pool, layer })
@@ -250,7 +311,6 @@ impl Tcx {
 
     fn from_slices(src_ents: &[[u32; 4]], src_pool: &[u32], recompute_flags: bool) -> Tcx {
         let n = src_ents.len();
-        let base_pool: Arc<[u32]> = Arc::from(src_pool);
         let build_tmap = |ents: &[[u32; 4]]| {
             let mut tmap = FxMap::default();
             // 1.25x headroom keeps hashbrown's load factor <= ~70% across ~500k–1M types & millions of `mk` probes.
@@ -260,7 +320,7 @@ impl Tcx {
                 if e[0] == tk::INFER {
                     has_infer = true;
                 }
-                tmap.entry((e[0], e[1], e[2])).or_insert(id as u32);
+                tmap.entry(TyKey(e[0], e[1], e[2])).or_insert(id as u32);
             }
             (tmap, has_infer)
         };
@@ -311,16 +371,23 @@ impl Tcx {
             }
             ents
         };
-        let (base_ents, (tmap, layers_have_infer), (lmap, lmore)) =
+        let (base_ents, base_pool, (tmap, layers_have_infer), (lmap, lmore)) =
             if n >= 4096 && concorde_cpu::Capabilities::global().cpu_threads >= 3 {
                 std::thread::scope(|sc| {
-                    let h_l = sc.spawn(|| build_lmap(&base_pool));
+                    let h_l = sc.spawn(|| {
+                        let bp: Arc<[u32]> = Arc::from(src_pool);
+                        let lm = build_lmap(&bp);
+                        (bp, lm)
+                    });
                     let h_t = sc.spawn(|| build_tmap(src_ents));
-                    let be = build_ents(src_ents, &base_pool);
-                    (be, h_t.join().unwrap(), h_l.join().unwrap())
+                    let be = build_ents(src_ents, src_pool);
+                    let (bp, lm) = h_l.join().unwrap();
+                    (be, bp, h_t.join().unwrap(), lm)
                 })
             } else {
-                (build_ents(src_ents, &base_pool), build_tmap(src_ents), build_lmap(&base_pool))
+                let bp: Arc<[u32]> = Arc::from(src_pool);
+                let lm = build_lmap(&bp);
+                (build_ents(src_ents, &bp), bp, build_tmap(src_ents), lm)
             };
         Tcx {
             base_ents,
@@ -374,12 +441,12 @@ impl Tcx {
         let ents = if self.own_ents.is_empty() {
             Arc::clone(&self.base_ents)
         } else {
-            Arc::from(self.to_ents_vec())
+            concat_to_arc(&self.base_ents, &self.own_ents)
         };
         let pool = if self.own_pool.is_empty() {
             Arc::clone(&self.base_pool)
         } else {
-            Arc::from(self.to_pool_vec())
+            concat_to_arc(&self.base_pool, &self.own_pool)
         };
         (ents, pool)
     }
@@ -562,29 +629,52 @@ impl Tcx {
     /// collapses to 1 (avoiding multi-layer hash probes on every miss across check, import, and lower).
     pub fn freeze(&mut self) {
         let grew = !self.own_ents.is_empty() || !self.own_pool.is_empty();
-        merge_arc(&mut self.base_ents, &mut self.own_ents);
-        merge_arc(&mut self.base_pool, &mut self.own_pool);
         self.layers_have_infer |= self.own_has_infer;
         self.own_has_infer = false;
-        if !self.layers.is_empty() && Arc::strong_count(&self.layers[0]) == 1 {
-            let extra: Vec<Arc<Layer>> = self.layers.drain(1..).collect();
-            let own = std::mem::take(&mut self.own);
-            if let Some(base) = Arc::get_mut(&mut self.layers[0]) {
-                for l in extra {
-                    base.maps.merge(&l.maps);
+        let par_tables = grew
+            && (self.base_ents.len() + self.own_ents.len() >= 16_384
+                || self.base_pool.len() + self.own_pool.len() >= 65_536)
+            && concorde_cpu::Capabilities::global().cpu_threads >= 3;
+        let merge_maps_fn = |layers: &mut Vec<Arc<Layer>>, own: &mut Maps| {
+            if !layers.is_empty() && Arc::strong_count(&layers[0]) == 1 {
+                let extra: Vec<Arc<Layer>> = layers.drain(1..).collect();
+                let own_taken = std::mem::take(own);
+                if let Some(base) = Arc::get_mut(&mut layers[0]) {
+                    for l in extra {
+                        base.maps.merge(&l.maps);
+                    }
+                    if !own_taken.is_empty() {
+                        base.maps.merge(&own_taken);
+                    }
+                } else {
+                    layers.extend(extra);
+                    if !own_taken.is_empty() {
+                        layers.push(Arc::new(Layer { maps: own_taken }));
+                    }
                 }
-                if !own.is_empty() {
-                    base.maps.merge(&own);
-                }
-            } else {
-                self.layers.extend(extra);
-                if !own.is_empty() {
-                    self.layers.push(Arc::new(Layer { maps: own }));
-                }
+            } else if !own.is_empty() {
+                let maps = std::mem::take(own);
+                layers.push(Arc::new(Layer { maps }));
             }
-        } else if !self.own.is_empty() {
-            let maps = std::mem::take(&mut self.own);
-            self.layers.push(Arc::new(Layer { maps }));
+        };
+        if par_tables {
+            let base_ents = &mut self.base_ents;
+            let own_ents = &mut self.own_ents;
+            let base_pool = &mut self.base_pool;
+            let own_pool = &mut self.own_pool;
+            let layers = &mut self.layers;
+            let own = &mut self.own;
+            std::thread::scope(|sc| {
+                let h_ents = sc.spawn(move || merge_arc(base_ents, own_ents));
+                let h_pool = sc.spawn(move || merge_arc(base_pool, own_pool));
+                merge_maps_fn(layers, own);
+                h_ents.join().unwrap();
+                h_pool.join().unwrap();
+            });
+        } else {
+            merge_arc(&mut self.base_ents, &mut self.own_ents);
+            merge_arc(&mut self.base_pool, &mut self.own_pool);
+            merge_maps_fn(&mut self.layers, &mut self.own);
         }
         // If `base_ents`/`base_pool` grew while older clones (e.g. `OnDemand::base_tcx`) still hold this
         // `SharedGoalCache` at the smaller base, isolate a fresh cache so new base IDs never leak into older bases.
@@ -612,7 +702,7 @@ impl Tcx {
 
     /// Finds or creates the type `(kind, a, b)`.
     pub fn mk(&mut self, kind: u32, a: u32, b: u32) -> u32 {
-        let key = (kind, a, b);
+        let key = TyKey(kind, a, b);
         let bl = self.base_ents.len();
         let bp = self.base_pool.len();
         let own_only = match kind {
@@ -994,6 +1084,20 @@ fn copy_from<T: Copy>(base: &[T], own: &[T], start: usize) -> Vec<T> {
     out
 }
 
+/// Concatenates `base` and `own` directly into a newly allocated `Arc<[T]>` in one allocation and one copy.
+fn concat_to_arc<T: Copy>(base: &[T], own: &[T]) -> Arc<[T]> {
+    let total = base.len() + own.len();
+    let mut dst = Arc::<[T]>::new_uninit_slice(total);
+    let ptr = Arc::get_mut(&mut dst).expect("fresh Arc is unique").as_mut_ptr().cast::<T>();
+    // SAFETY: `dst` has capacity `total == base.len() + own.len()`, `base` and `own` are valid non-overlapping slices,
+    // and every slot in `0..total` is initialized before `assume_init()`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(base.as_ptr(), ptr, base.len());
+        std::ptr::copy_nonoverlapping(own.as_ptr(), ptr.add(base.len()), own.len());
+        dst.assume_init()
+    }
+}
+
 fn merge_arc<T: Copy>(base: &mut Arc<[T]>, own: &mut Vec<T>) {
     if own.is_empty() {
         return;
@@ -1001,10 +1105,7 @@ fn merge_arc<T: Copy>(base: &mut Arc<[T]>, own: &mut Vec<T>) {
     if base.is_empty() {
         *base = Arc::from(std::mem::take(own));
     } else {
-        let mut v = Vec::with_capacity(base.len() + own.len());
-        v.extend_from_slice(base);
-        v.extend_from_slice(own);
-        *base = Arc::from(v);
+        *base = concat_to_arc(base, own);
         *own = Vec::new();
     }
 }
@@ -1091,5 +1192,34 @@ mod tests {
         assert_eq!(rebuilt.flag_fixups_left(), 0);
         assert_eq!(rebuilt.mk(tk::INFER, 0, 0), inf0);
         assert_eq!(rebuilt.adt(7, &[u32_ty, inf0]), adt_a);
+    }
+
+    #[test]
+    fn parallel_freeze_and_concat_to_arc_preserve_large_tables_and_dedup() {
+        let mut t = Tcx::from_view(TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
+        let u8_ty = t.mk(tk::UINT, 8, 0);
+        t.freeze();
+        // Grow past the 16_384-entry parallel `freeze()` + 8_192-entry parallel `Maps::merge` thresholds.
+        let mut adts = Vec::with_capacity(17_000);
+        for d in 0..17_000u32 {
+            adts.push(t.adt(d + 100, &[u8_ty]));
+        }
+        // Check `frozen_tables` + unfrozen `clone` (`concat_to_arc`) before freezing.
+        let (ents_snap, pool_snap) = t.frozen_tables();
+        assert_eq!(ents_snap.len(), t.n_ents());
+        assert_eq!(pool_snap.len(), t.pool_len());
+        let mut unfrozen_clone = t.clone();
+        assert_eq!(unfrozen_clone.adt(100, &[u8_ty]), adts[0]);
+        assert_eq!(unfrozen_clone.adt(17_099, &[u8_ty]), adts[16_999]);
+        drop(unfrozen_clone);
+
+        // Parallel `freeze()` collapses `own` into `base_ents`/`base_pool`/`layers[0]`.
+        t.freeze();
+        assert!(t.is_frozen());
+        assert_eq!(t.layers.len(), 1);
+        assert_eq!(t.flag_fixups_left(), 0);
+        for (i, &id) in adts.iter().enumerate() {
+            assert_eq!(t.adt(i as u32 + 100, &[u8_ty]), id);
+        }
     }
 }

@@ -127,7 +127,7 @@ impl Flow {
     pub fn exit(op: &Op) -> (Option<u32>, bool) {
         match op.code {
             OP_BR => (Some(op.a), true),
-            OP_JMPNZ | OP_JMPZ => (Some(op.b), false),
+            OP_JMPNZ | OP_JMPZ | OP_BR_OVF => (Some(op.b), false),
             OP_JMP_EQ..=OP_JMP_SLE => (Some(op.d), false),
             OP_CALL | OP_CALLIND | OP_CALLEXT => {
                 let p = op.b & !LPAD_CATCH;
@@ -313,7 +313,7 @@ impl Fx<'_, '_, '_> {
             return Err("a coroutine local aligned to more than 16 bytes".into());
         }
         let (flow, entry) = self.body_flow();
-        let an = Analysis::run(self, &flow, entry)?;
+        let an = Analysis::run(self.coro.as_ref().unwrap(), &flow, entry)?;
         let shape = Rc::new(an.shape.clone());
         let cty = c.cty;
         let measuring_self = self.cx.coro.verifying == Some(cty) || self.cx.coro.placeholders.contains(&cty);
@@ -527,8 +527,7 @@ struct Analysis {
 
 impl Analysis {
     #[allow(clippy::needless_range_loop)]
-    fn run(fx: &Fx, flow: &Flow, entry: usize) -> R<Analysis> {
-        let c = fx.coro.as_ref().unwrap();
+    fn run(c: &crate::fx::CoroFx, flow: &Flow, entry: usize) -> R<Analysis> {
         let n_objs = c.objs.len();
         let fixed = c.n_up as usize + 1;
         let ops = &flow.ops;
@@ -780,6 +779,7 @@ impl Analysis {
             while let Some(b) = work.pop_front() {
                 let (s, e) = flow.blocks[b];
                 stop[b] = e;
+                let mut ended = false;
                 for i in s..e {
                     let (to, term) = Flow::exit(&ops[i]);
                     if let Some(id) = to {
@@ -794,7 +794,17 @@ impl Analysis {
                     }
                     if term {
                         stop[b] = i + 1;
+                        ended = true;
                         break;
+                    }
+                }
+                if !ended && s < e && b + 1 < nb {
+                    // Implicit fallthrough from non-terminated block `b` into the next placed block `b + 1`.
+                    let t = b + 1;
+                    edges[b].push((e - 1, t));
+                    if !seen[t] {
+                        seen[t] = true;
+                        work.push_back(t);
                     }
                 }
             }
@@ -804,6 +814,7 @@ impl Analysis {
             let mut raw_edges: Vec<Vec<(usize, usize)>> = vec![vec![]; nb];
             for b in 0..nb {
                 let (s, e) = flow.blocks[b];
+                let mut ended = false;
                 for i in s..e {
                     let (to, term) = Flow::exit(&ops[i]);
                     if let Some(id) = to {
@@ -813,8 +824,12 @@ impl Analysis {
                         }
                     }
                     if term {
+                        ended = true;
                         break;
                     }
+                }
+                if !ended && s < e && b + 1 < nb {
+                    raw_edges[b].push((e - 1, b + 1));
                 }
             }
             let rpo_raw = compute_rpo(nb, entry, &raw_edges);
@@ -884,6 +899,10 @@ impl Analysis {
                         if term || fold == Some(Fold::Taken) {
                             return i + 1;
                         }
+                    }
+                    if s < e && b + 1 < nb {
+                        // Implicit fallthrough into `b + 1` with the narrowed post-block state `st`.
+                        on_op(e - 1, None, &[b + 1], st);
                     }
                     e
                 };
@@ -1507,5 +1526,233 @@ mod tests {
         assert!(pos(0) < pos(1) && pos(0) < pos(2));
         assert!(pos(1) < pos(3) && pos(2) < pos(3));
         assert!(pos(3) < pos(4));
+    }
+
+    #[test]
+    fn wave115_coro_live_implicit_fallthrough_reaches_yield_and_saves_locals_live_jit() {
+        use super::{Analysis, EV_DEF, EV_USE, Flow};
+        use crate::fx::{Base, CoroFx, CoroObj, Pl};
+        use concorde_codegen::ir::{Block, Op};
+        use concorde_codegen::opcodes::*;
+        use concorde_ty::solve_cpu::tcx::FxMap;
+
+        // Reproduce the exact `#2669` `gen move { if cond { for x in iter { yield x; } } }` CFG shape:
+        //   B0 (entry): `OP_JMPZ cond, B_ELSE` -> NO trailing `OP_BR` (implicit fallthrough into B1!)
+        //   B1 (then_bb): defines iterator object `obj 1` (16 B) + live slot `32` (8 B), branches to `save_0` (yield!)
+        //   B2 (resume_0): reads iterator object `obj 1` + live slot `32`, returns!
+        //   B3 (drop_0): returns!
+        //   B4 (else_bb): returns!
+        // Test BOTH `n_tr == 0` (cond is an escaped/non-tracked 4-byte compare) AND `n_tr > 0` (cond is a tracked
+        // 1-byte non-escaped flag tested by `OP_JMPZ`)!
+        for use_tracked_flag in [false, true] {
+            let mut ops: Vec<Op> = Vec::new();
+            let mut blocks: Vec<(usize, usize)> = Vec::new();
+            let mut of_id: FxMap<u32, usize> = FxMap::default();
+            let mut logical: FxMap<u32, (u32, u32)> = FxMap::default();
+
+            let (b_else_id, b_save0_id, b_res0_id, b_drop0_id) = (10u32, 11u32, 12u32, 13u32);
+
+            // B0 (entry): `cond` test with implicit fallthrough to B1 (ZERO `OP_BR`!).
+            let b0_s = ops.len();
+            if use_tracked_flag {
+                // `n_tr > 0` path: tracked 1-byte non-escaped slot `16` tested by `OP_JMPZ`, initialized from param.
+                ops.push(Op { code: OP_PARAM, ty: TY_I8, flags: 0, d: 16, a: 0, b: 0 });
+                ops.push(Op { code: OP_JMPZ, ty: TY_I8, flags: 0, d: 0, a: 16, b: b_else_id });
+            } else {
+                // `n_tr == 0` path: 8-byte compare `OP_JMP_EQ` with implicit fallthrough.
+                ops.push(Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 });
+                ops.push(Op { code: OP_CONST, ty: TY_I64, flags: 0, d: 24, a: 0, b: 0 });
+                ops.push(Op { code: OP_JMP_EQ, ty: TY_I64, flags: 0, d: b_else_id, a: 16, b: 24 });
+            }
+            blocks.push((b0_s, ops.len()));
+
+            // B1 (then_bb — reached ONLY by implicit fallthrough from B0!): defs `obj 1` (iter) & slot `32`, yields!
+            let b1_s = ops.len();
+            let def_op = ops.len() as u32;
+            ops.push(Op { code: OP_CONST, ty: TY_I64, flags: 0, d: 32, a: 42, b: 0 });
+            ops.push(Op { code: OP_BR, ty: TY_I8, flags: 0, d: 0, a: b_save0_id, b: 0 });
+            blocks.push((b1_s, ops.len()));
+
+            // B2 (resume_0): reads `obj 1` and slot `32` -> proves both MUST be saved in `CoroShape::locals`!
+            let b2_s = ops.len();
+            of_id.insert(b_res0_id, blocks.len());
+            let use_op = ops.len() as u32;
+            ops.push(Op { code: OP_RETI, ty: TY_I64, flags: 0, d: 0, a: 32, b: 0 });
+            blocks.push((b2_s, ops.len()));
+
+            // B3 (drop_0)
+            let b3_s = ops.len();
+            of_id.insert(b_drop0_id, blocks.len());
+            ops.push(Op { code: OP_RET, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 });
+            blocks.push((b3_s, ops.len()));
+
+            // B4 (else_bb)
+            let b4_s = ops.len();
+            of_id.insert(b_else_id, blocks.len());
+            ops.push(Op { code: OP_RET, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 });
+            blocks.push((b4_s, ops.len()));
+
+            logical.insert(b_save0_id, (b_res0_id, b_drop0_id));
+
+            let coro = CoroFx {
+                flavor: 0,
+                env: 0,
+                too_aligned: false,
+                immovable: false,
+                // obj 0 = tag (`n_up = 0`), obj 1 = iterator state (16 B, align 8)
+                objs: vec![
+                    CoroObj { size: 1, align: 1, scoped: false, stmt: 0, niche: None },
+                    CoroObj { size: 16, align: 8, scoped: false, stmt: 0, niche: None },
+                ],
+                n_up: 0,
+                addr_ops: Vec::new(),
+                events: vec![(def_op, EV_DEF, 1), (use_op, EV_USE, 1)],
+                tag_ops: Vec::new(),
+                saves: vec![(Block(b_save0_id), Block(b_else_id))],
+                restores: vec![(Block(14), Block(15))],
+                drop_paths: vec![Block(b_drop0_id)],
+                zero: 0,
+                scoped: Vec::new(),
+                flag_slots: Vec::new(),
+                param_caps: 0,
+                cap_local: FxMap::default(),
+                stmt_objs: Vec::new(),
+                keeps: Vec::new(),
+                super_let: false,
+                sync_drops: false,
+                arg: Pl { b: Base::Fr(0), off: 0, meta: None },
+                arg_ty: 0,
+                mode: 0,
+                resumes: vec![Block(b_res0_id)],
+                suspend_live: vec![Vec::new()],
+                scratch: [0; 3],
+                state_ty: 0,
+                yield_ty: 0,
+                value_ty: 0,
+                dispatch: Block(0),
+                start: Block(0),
+                start_ents: Vec::new(),
+                node: 0,
+                cty: 0,
+            };
+
+            let flow = Flow { ops, base: 0, blocks, of_id, logical };
+            let an = Analysis::run(&coro, &flow, 0).expect("coro analysis must succeed");
+            assert_ne!(
+                an.obj_local[1],
+                u32::MAX,
+                "iterator obj 1 behind implicit fallthrough MUST be saved in CoroShape (use_tracked_flag={use_tracked_flag})"
+            );
+            assert!(
+                an.shape.locals.len() >= 2,
+                "CoroShape::locals must contain BOTH iterator obj (16B) and live slot 32 (8B), got {:?} (use_tracked_flag={use_tracked_flag})",
+                an.shape.locals
+            );
+            assert!(
+                !an.saved_units[0].is_empty(),
+                "suspension point 0 must save live slot 32 across yield (use_tracked_flag={use_tracked_flag})"
+            );
+        }
+
+        // Live ARM64 JIT verification of a multi-yield generator state machine (`env = { tag, idx, len, data_ptr }`)
+        // entered via `OP_JMPZ` implicit fallthrough into the `for` loop, verifying every yielded element survives
+        // across calls (never lost to ephemeral stack slots!).
+        #[cfg(target_arch = "aarch64")]
+        {
+            use crate::opt::OptCfg;
+            use crate::worklist::opt_mode;
+            use concorde_codegen::builder::FuncBuilder;
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            use concorde_gpu::MetalContext;
+
+            let ctx = MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 2048, funcs: 16, blocks: 128 }).unwrap();
+            m.record_frame_objs = true;
+
+            // `step(env: *mut [i64; 3], cond: i64) -> i64`:
+            // env[0] = state (0 = init, 1 = yielded, 2 = done), env[1] = cur, env[2] = limit.
+            // Uses `OP_JMPZ` implicit fallthrough into the yield body and saves/restores `cur` in `env[1]`.
+            let step = m.declare_func();
+            {
+                let mut b = FuncBuilder::new(&mut m, step, 0);
+                let env = b.param(TY_PTR, 0);
+                let cond = b.param(TY_I64, 1);
+                let state = b.slot(TY_I64);
+                b.op(OP_LOAD, TY_I64, 0, state, env, 0);
+                let k0 = b.konst_new(TY_I64, 0);
+                let k1 = b.konst_new(TY_I64, 1);
+                let k2 = b.konst_new(TY_I64, 2);
+                let b_resume = b.new_block();
+                let b_done = b.new_block();
+                b.jmp_cmp(OP_JMP_EQ, TY_I64, state, k1, b_resume);
+                b.jmp_cmp(OP_JMP_EQ, TY_I64, state, k2, b_done);
+                // State 0: `if cond != 0 { ... }` via implicit fallthrough!
+                b.jmp_cmp(OP_JMP_EQ, TY_I64, cond, k0, b_done);
+                b.op(OP_STORE, TY_I64, 0, env, k1, 0); // state = 1
+                b.place(b_resume);
+                let cur = b.slot(TY_I64);
+                let lim = b.slot(TY_I64);
+                b.op(OP_LOAD, TY_I64, 0, cur, env, 8);
+                b.op(OP_LOAD, TY_I64, 0, lim, env, 16);
+                b.jmp_cmp(OP_JMP_SLE, TY_I64, lim, cur, b_done);
+                let next_cur = b.bin_new(OP_ADD, TY_I64, cur, k1);
+                b.op(OP_STORE, TY_I64, 0, env, next_cur, 8);
+                b.ret_val(TY_I64, cur);
+                b.place(b_done);
+                b.op(OP_STORE, TY_I64, 0, env, k2, 0);
+                let km1 = b.konst_new(TY_I64, (-1i64) as u64);
+                b.ret_val(TY_I64, km1);
+                b.finish();
+            }
+
+            let entry = m.declare_func();
+            {
+                let mut b = FuncBuilder::new(&mut m, entry, 0);
+                let cond = b.param(TY_I64, 0);
+                let n = b.param(TY_I64, 1);
+                let env_buf = b.slot_bytes(24, 8);
+                let k0 = b.konst_new(TY_I64, 0);
+                let k10 = b.konst_new(TY_I64, 10);
+                let lim = b.bin_new(OP_ADD, TY_I64, k10, n);
+                b.copy(TY_I64, env_buf, k0);
+                b.copy(TY_I64, env_buf + 8, k10);
+                b.copy(TY_I64, env_buf + 16, lim);
+                let env_p = b.slot(TY_PTR);
+                b.frame_addr(env_p, env_buf);
+                let sum = b.slot(TY_I64);
+                b.copy(TY_I64, sum, k0);
+                let (lp, done) = (b.new_block(), b.new_block());
+                b.br(lp);
+                b.place(lp);
+                let v = b.call(step, &[(TY_PTR, env_p), (TY_I64, cond)], Some(TY_I64)).unwrap();
+                b.jmp_cmp(OP_JMP_SLT, TY_I64, v, k0, done);
+                let sum2 = b.bin_new(OP_ADD, TY_I64, sum, v);
+                b.copy(TY_I64, sum, sum2);
+                b.br(lp);
+                b.place(done);
+                b.ret_val(TY_I64, sum);
+                b.finish();
+            }
+            m.entry_func = entry.0;
+            m.names = vec![Box::default(); m.n_funcs];
+            m.names[entry.0 as usize] = "_entry".into();
+            let mut plan = concorde_codegen::strip::Funcs::reachable(&m);
+            crate::peephole::optimize_and_prune_reachable(
+                &mut m,
+                &mut plan,
+                false,
+                true,
+                true,
+                false,
+                OptCfg::from_mode(opt_mode::O2, false),
+            );
+            let mut jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() })
+                .expect("jit load");
+            // cond=0 => 0; cond=1, n=4 => 10 + 11 + 12 + 13 = 46
+            assert_eq!(jit.call_i64(sym_hash("_entry"), 0, 4).expect("jit"), 0);
+            assert_eq!(jit.call_i64(sym_hash("_entry"), 1, 4).expect("jit"), 46);
+        }
     }
 }

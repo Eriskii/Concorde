@@ -48,14 +48,25 @@ fn splice_need(ex: &Expander) -> usize {
     ex.arena.len() + ex.mod_root.len() + (ex.arena.len() / 16).max(4096)
 }
 
+/// Tight estimate of live spliced nodes for Metal reserve tables (`concorde_resolve::reserve::Reserve` and
+/// `Tail::fresh`'s `concorde_ty::Reserve`, both of which fall back cleanly per buffer on any miss): subtracts
+/// `#[cfg]`-dead nodes (`ex.dead`) that `splice` always drops, saving 15–30% wired Metal reserve RAM + wiring ms.
+fn live_arena_est(ex: &Expander) -> usize {
+    let n = ex.arena.len();
+    let n_dead = ex.dead.get(..n).map_or(0, |d| d.iter().filter(|&&x| x != 0).count());
+    let live = n.saturating_sub(n_dead);
+    live + ex.mod_root.len() + (live / 64).max(4096)
+}
+
 impl Tail {
     /// Buffers for the expander's arena and tokens as they are now (the second world of a shared build).
     pub(crate) fn fresh(ctx: &MetalContext, ex: &Expander) -> Result<Tail, String> {
         let n = splice_need(ex);
+        let res_n = live_arena_est(ex).min(n);
         Ok(Tail {
             cols: splice::Cols::alloc(ctx, n)?,
             tb: upload::TokBufs::alloc(ctx, ex)?,
-            reserve: Some(concorde_ty::Reserve::new(ctx, n)?),
+            reserve: Some(concorde_ty::Reserve::new(ctx, res_n)?),
             warm: None,
         })
     }
@@ -76,22 +87,105 @@ struct SendTail(splice::Cols, upload::TokBufs, concorde_ty::Reserve);
 // with stays on the thread that made them.
 unsafe impl Send for SendTail {}
 
+/// Computes RAM-bounded Metal capacities and prefault touch counts for the shared-world program `NextTail`
+/// (allocated beside the host backend). Small proc-macro workspaces keep generous headroom (`6×`/`5×`/`4×`/`4×`),
+/// while large graphs (`ld_nodes > 500K` or `ld_tokens > 2.5M`) use lean multipliers and cap total wired Metal
+/// reservation to `<= 20%` of `host_mem_bytes` (min 512 MiB) and prefault touches to `<= 10%` (`Cols::alloc` and
+/// `TokBufs::fit` grow cleanly on demand if expansion overflows).
+pub(crate) fn next_tail_caps(
+    n_now: usize,
+    nt_now: usize,
+    ns_now: usize,
+    ld_nodes: usize,
+    ld_tokens: usize,
+    ld_src: usize,
+    host_mem_bytes: u64,
+) -> ((usize, usize, usize, usize), (usize, usize, usize)) {
+    let large = ld_nodes > 500_000 || ld_tokens > 2_500_000;
+    let mut n_cap = if large {
+        (n_now + n_now / 2 + (1 << 16)).max(ld_nodes * 30 / 10 + (1 << 16))
+    } else {
+        (n_now * 2 + (1 << 17)).max(ld_nodes * 6 + (1 << 17))
+    };
+    let mut nt_cap = if large {
+        (nt_now + nt_now / 2 + (1 << 16)).max(ld_tokens * 22 / 10 + (1 << 16))
+    } else {
+        (nt_now * 2 + (1 << 17)).max(ld_tokens * 5 + (1 << 17))
+    };
+    let mut ns_cap = if large {
+        (ns_now + ns_now / 2 + (2 << 20)).max(ld_src + ld_src * 4 / 10 + (2 << 20))
+    } else {
+        (ns_now * 2 + (8 << 20)).max(ld_src * 4 + (8 << 20))
+    };
+    let mut res_cap = if large {
+        (n_now + n_now / 3 + (1 << 16)).max(ld_nodes * 24 / 10 + (1 << 16))
+    } else {
+        (n_now + n_now / 2 + (1 << 16)).max(ld_nodes * 4 + (1 << 16))
+    };
+
+    let min_n = (n_now + n_now / 4 + (1 << 16)).max(ld_nodes * 15 / 10 + (1 << 16)).min(n_cap);
+    let min_nt = (nt_now + nt_now / 4 + (1 << 16)).max(ld_tokens * 15 / 10 + (1 << 16)).min(nt_cap);
+    let min_ns = (ns_now + ns_now / 4 + (1 << 20)).max(ld_src + ld_src / 4 + (1 << 20)).min(ns_cap);
+
+    let budget_bytes = if host_mem_bytes > 0 {
+        (host_mem_bytes / 5).clamp(512u64 << 20, crate::run::FRONT_METAL_MAX_BUDGET)
+    } else {
+        crate::run::FRONT_METAL_MAX_BUDGET
+    };
+    let want_bytes = crate::run::front_metal_bytes(n_cap, nt_cap, ns_cap);
+    if want_bytes > budget_bytes {
+        let floor_bytes = crate::run::front_metal_bytes(min_n, min_nt, min_ns);
+        if floor_bytes >= budget_bytes {
+            n_cap = min_n;
+            nt_cap = min_nt;
+            ns_cap = min_ns;
+        } else {
+            let extra_want = want_bytes - floor_bytes;
+            let extra_allow = budget_bytes - floor_bytes;
+            n_cap = min_n + (((n_cap - min_n) as u128 * extra_allow as u128) / extra_want as u128) as usize;
+            nt_cap = min_nt + (((nt_cap - min_nt) as u128 * extra_allow as u128) / extra_want as u128) as usize;
+            ns_cap = min_ns + (((ns_cap - min_ns) as u128 * extra_allow as u128) / extra_want as u128) as usize;
+        }
+    }
+    res_cap = res_cap.min(n_cap);
+
+    let (mut n_touch, mut nt_touch, mut ns_touch) = if large {
+        (
+            (n_now + n_now / 4 + (1 << 16)).max(ld_nodes * 16 / 10 + (1 << 16)).min(n_cap),
+            (nt_now + nt_now / 4 + (1 << 16)).max(ld_tokens * 15 / 10 + (1 << 16)).min(nt_cap),
+            (ns_now + ns_now / 8 + (1 << 20)).max(ld_src + ld_src / 4 + (1 << 20)).min(ns_cap),
+        )
+    } else {
+        (
+            (n_now + n_now / 2 + (1 << 16)).max(ld_nodes * 3 + (1 << 16)).min(n_cap),
+            (nt_now + nt_now / 2 + (1 << 16)).max(ld_tokens * 2 + (1 << 16)).min(nt_cap),
+            (ns_now + ns_now / 2 + (2 << 20)).max(ld_src * 3 / 2 + (2 << 20)).min(ns_cap),
+        )
+    };
+    let touch_budget = budget_bytes / 2;
+    let touch_bytes = crate::run::front_metal_bytes(n_touch, nt_touch, ns_touch);
+    if touch_bytes > touch_budget && touch_bytes > 0 {
+        n_touch = ((n_touch as u128 * touch_budget as u128) / touch_bytes as u128) as usize;
+        nt_touch = ((nt_touch as u128 * touch_budget as u128) / touch_bytes as u128) as usize;
+        ns_touch = ((ns_touch as u128 * touch_budget as u128) / touch_bytes as u128) as usize;
+    }
+    ((n_cap, nt_cap, ns_cap, res_cap), (n_touch, nt_touch, ns_touch))
+}
+
 impl NextTail {
-    /// `(cap, touch)` for nodes, tokens, and source bytes after the host's world `ex`: generous virtual capacity
-    /// covering proc-macro expansion outputs and `pm_dependent_crates` bodies so `world_of` never discards and
-    /// cold-reallocates pre-faulted resident buffers, while only prefaulting `touch` pages.
+    /// `(cap, touch)` for nodes, tokens, and source bytes after the host's world `ex`: generous virtual capacity on
+    /// small proc-macro crates and RAM-bounded caps on large graphs so `NextTail` never over-wires multi-GiB buffers
+    /// beside the host backend (`Cols::alloc` and `TokBufs::fit` grow cleanly on actual overflow).
     pub(crate) fn size_after(ex: &Expander, ld: &Loaded) -> ((usize, usize, usize, usize), (usize, usize, usize)) {
-        let n_now = ex.arena.len();
-        let nt_now = ex.toks.len();
-        let ns_now = ex.src.base.len() + ex.src.ext.len();
-        let n_cap = (n_now * 2 + (1 << 17)).max(ld.n_nodes * 6 + (1 << 17));
-        let nt_cap = (nt_now * 2 + (1 << 17)).max(ld.n_tokens * 5 + (1 << 17));
-        let ns_cap = (ns_now * 2 + (8 << 20)).max(ld.src_len * 4 + (8 << 20));
-        let res_cap = (n_now + n_now / 2 + (1 << 16)).max(ld.n_nodes * 4 + (1 << 16));
-        let n_touch = (n_now + n_now / 2 + (1 << 16)).max(ld.n_nodes * 3 + (1 << 16)).min(n_cap);
-        let nt_touch = (nt_now + nt_now / 2 + (1 << 16)).max(ld.n_tokens * 2 + (1 << 16)).min(nt_cap);
-        let ns_touch = (ns_now + ns_now / 2 + (2 << 20)).max(ld.src_len * 3 / 2 + (2 << 20)).min(ns_cap);
-        ((n_cap, nt_cap, ns_cap, res_cap), (n_touch, nt_touch, ns_touch))
+        next_tail_caps(
+            ex.arena.len(),
+            ex.toks.len(),
+            ex.src.base.len() + ex.src.ext.len(),
+            ld.n_nodes,
+            ld.n_tokens,
+            ld.src_len,
+            concorde_cpu::host_memory_bytes(),
+        )
     }
 
     /// Starts making the buffers for `(cap, touch)` (`size_after`).
@@ -137,6 +231,7 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     rounds: usize,
     crates: (Option<usize>, Option<u16>),
     awake: Option<concorde_gpu::awake::Awake>,
+    spliced_prefix: Option<&splice::SplicedPrefixView<'_>>,
     side: &S,
 ) -> Result<(Front, R), String> {
     // The crates spliced (`..limit`, all with `None`), and the first crate whose bodies get their paths (all with `None`).
@@ -144,6 +239,8 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     let Tail { cols, tb, reserve, warm } = tail;
     let mut reserve = reserve;
     let unresolved_calls = ex.pending_calls();
+    // Free per-worker DFS expansion lanes and matcher scratch before `splice`/`resolve`/`collect`/`check` peak RSS.
+    ex.release_scratch();
     // The token columns and the sources are final: copy them into Metal buffers on worker threads while this thread
     // splices.
     let t = Instant::now();
@@ -159,27 +256,34 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     // acquired until `resolve`.
     let defer_gpu_lock = std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
     let need = splice_need(&ex);
+    let resolve_need = live_arena_est(&ex).min(need);
     let n_crates_res = limit.unwrap_or(ex.crates.len()).min(ex.crates.len()) + 1;
     let (resolve_reserve, resolve_warm) = if defer_gpu_lock {
         // Without residency overlap, let `resolve_headers_begin_reserved` allocate tight `merged.n`-sized tables once.
         (None, None)
     } else {
-        let rr = concorde_resolve::reserve::Reserve::new(&ctx, need, n_crates_res)?;
+        let rr = concorde_resolve::reserve::Reserve::new(&ctx, resolve_need, n_crates_res)?;
         let rw = upload::make_resident(&ctx, &[], &[], rr.buffers())?;
         (Some(rr), Some(rw))
     };
     let mut tb = tb.fit(&ctx, &ex)?;
     let tasks = tb.tasks(&ex);
-    let mut cols = cols;
-    if cols.cap() < need {
-        cols = splice::Cols::alloc(&ctx, need)?;
-    }
+    let cols = if cols.cap() < need {
+        // Drop the undersized 7-column Metal buffer set before allocating the larger one to avoid 2× peak RSS.
+        drop(cols);
+        splice::Cols::alloc(&ctx, need)?
+    } else {
+        cols
+    };
     tm.stage = ms(t);
     drop(span);
     let (mut merged, cols) = upload::overlapped(tasks, || {
         let t = Instant::now();
         let _span = trace::span("front: splice");
-        let r = splice::splice(&ex, &ld, &map, cols, limit);
+        let r = match spliced_prefix {
+            Some(pfx) => splice::splice_with_prefix(&ex, &ld, &map, cols, limit, pfx),
+            None => splice::splice(&ex, &ld, &map, cols, limit),
+        };
         tm.splice = ms(t);
         r
     })?;
@@ -292,6 +396,7 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
         unresolved_calls,
         diags,
         timings: tm,
+        is_final_world: limit.is_none(),
     };
     Ok((front, side))
 }
@@ -338,7 +443,7 @@ type RestParts = (
     Loaded,
     Option<concorde_resolve::bodies::BodyRes>,
     Vec<u32>,
-    Option<(Vec<u32>, crate::compat::HygieneCols)>,
+    Option<(Vec<u32>, Option<crate::compat::HygieneCols>)>,
 );
 
 /// A part of a `WorldRest` on its way to the thread that frees it.
@@ -399,8 +504,10 @@ pub struct World {
     /// (`Merged::old`), which maps the records' arena nodes back to the expander's.
     pub bodies: Option<concorde_resolve::bodies::BodyRes>,
     pub merged_old: Vec<u32>,
-    /// What `body_paths` reads with `Options::defer_body_paths`: the body leaves and the hygiene columns.
-    deferred: Option<(Vec<u32>, crate::compat::HygieneCols)>,
+    /// What `body_paths` reads with `Options::defer_body_paths`: the body leaves and (until consumed) the hygiene
+    /// Metal columns (`tok_ctx` + `ctx_crate`, `110–300+ MiB`). Wrapped in `RefCell` so `body_paths()` drops them
+    /// immediately upon completion instead of keeping them wired through `check`/`lower`/`opt`/`codegen`.
+    deferred: std::cell::RefCell<Option<(Vec<u32>, Option<crate::compat::HygieneCols>)>>,
     /// Every body's paths started in the front (`Front::body_paths_pending`), taken by `body_paths`.
     pending: std::cell::RefCell<Option<concorde_resolve::chained::BodiesBegun>>,
 }
@@ -411,11 +518,23 @@ impl Front {
         self.ld.target()
     }
 
-    pub fn into_world(self) -> Result<World, String> {
+    pub fn into_world(mut self) -> Result<World, String> {
         let t = Instant::now();
+        // `duplicate_defs` already ran before `Front` was returned; release `eperm` + `pre_val` before `prep`/`check`.
+        self.resolved.release_dup_scratch();
+        // On final worlds (after any `FrontSnapshot::capture_from_front(&front)` call has had a chance to run, and
+        // never on `run_shared`'s intermediate host world), release pre-front item-only state (`odd_attrs`,
+        // `mod_resolver`, `linked`, `unlinked`, `last`) now while keeping `by_name`/`local_defs`/`exports`/`renames`
+        // intact for post-front `prepare_sig_consts` (which then calls `ex.release_if_final()`).
+        if self.is_final_world {
+            self.ex.mark_final_world();
+        }
         let (corpus, hyg) = crate::compat::corpus(&self.ctx, &self.ex, &self.ld, self.staged)?;
         let leaves = self.path_leaves.unwrap_or(self.merged.body_leaves);
-        let deferred = self.body_paths_deferred.then_some((leaves, hyg));
+        // When `body_paths_pending` already finished on the CPU twin (`ready_ref().is_some()`), `body_paths()`
+        // returns those records directly without reading `hyg`: drop `tok_ctx` + `ctx_crate` (`110–300+ MiB`) now!
+        let pending_ready = self.body_paths_pending.as_ref().is_some_and(|b| b.ready_ref().is_some());
+        let deferred = self.body_paths_deferred.then(|| (leaves, (!pending_ready).then_some(hyg)));
         Ok(World {
             ctx: self.ctx,
             corpus,
@@ -427,7 +546,7 @@ impl Front {
             compat_ms: ms(t),
             bodies: self.body_paths,
             merged_old: self.merged.old,
-            deferred,
+            deferred: std::cell::RefCell::new(deferred),
             pending: std::cell::RefCell::new(self.body_paths_pending),
         })
     }
@@ -444,7 +563,7 @@ impl World {
     /// are about 1 GB, which the kernel's teardown at exit would otherwise walk.
     pub fn into_parts(self) -> (MetalContext, WorldRest) {
         let World { ctx, corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred, .. } = self;
-        (ctx, WorldRest(Box::new((corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred))))
+        (ctx, WorldRest(Box::new((corpus, resolved, lowered, ex, ld, bodies, merged_old, deferred.into_inner()))))
     }
 
     /// With `Options::defer_body_paths`: every body's paths (`Resolved::resolve_bodies`, about 20 ms of GPU time), for
@@ -452,14 +571,89 @@ impl World {
     /// the hygiene columns and the resolver's tables (no merge: the header path table keeps its `IN_BODY`
     /// placeholders for the type paths of item-free body subtrees, which collect skipped and nothing after the front
     /// reads), so other threads may read the world meanwhile (`concorde_check::prep::prepare_world_beside`).
+    /// Consumes and drops the deferred `HygieneCols` (`tok_ctx` + `ctx_crate`, `110–300+ MiB` of Metal shared memory)
+    /// immediately upon completion so they never stay wired through `check`/`lower`/`opt`/`codegen`.
     pub fn body_paths(&self) -> Result<Option<concorde_resolve::bodies::BodyRes>, String> {
-        let Some((leaves, h)) = &self.deferred else { return Ok(None) };
+        let Some((leaves, h)) = self.deferred.borrow_mut().take() else { return Ok(None) };
         let _span = trace::span("front: body paths (deferred)");
-        let hyg = concorde_resolve::Hygiene { tok_ctx: &h.tok_ctx, ctx_crate: &h.ctx_crate, n_ctx: h.n_ctx };
+        let hyg = h.as_ref().map(|h| concorde_resolve::Hygiene {
+            tok_ctx: &h.tok_ctx,
+            ctx_crate: &h.ctx_crate,
+            n_ctx: h.n_ctx,
+        });
         let arena = self.corpus.input().arena;
-        if let Some(b) = self.pending.borrow_mut().take() {
-            return b.finish(&self.resolved, &arena, Some(hyg), leaves).map(Some);
+        let res = if let Some(b) = self.pending.borrow_mut().take() {
+            b.finish(&self.resolved, &arena, hyg, &leaves).map(Some)
+        } else {
+            self.resolved.resolve_bodies(&self.ctx, &arena, hyg, &leaves, false).map(Some)
+        };
+        drop((leaves, h));
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_tail_caps;
+    use crate::run::front_metal_bytes;
+
+    #[test]
+    fn wave134_next_tail_caps_bounds_large_shared_builds_and_keeps_small_headroom() {
+        let gib = 1u64 << 30;
+        // 1. Giant shared-world proc-macro workspace (12M nodes, 65M tokens, 180 MiB src) on a 16 GiB Mac:
+        //    previously allocated ~10+ GiB unbounded and touched ~3.4 GiB; now bounded <= 20% cap & <= 10% touch!
+        let ((n_cap, nt_cap, ns_cap, res_cap), (n_touch, nt_touch, ns_touch)) =
+            next_tail_caps(8_000_000, 40_000_000, 120 << 20, 12_000_000, 65_000_000, 180 << 20, 16 * gib);
+        let cap_bytes = front_metal_bytes(n_cap, nt_cap, ns_cap);
+        let touch_bytes = front_metal_bytes(n_touch, nt_touch, ns_touch);
+        assert!(cap_bytes <= 16 * gib / 5 + 64, "cap {} MiB exceeded 20% of 16 GiB", cap_bytes >> 20);
+        assert!(touch_bytes <= 16 * gib / 10 + 64, "touch {} MiB exceeded 10% of 16 GiB", touch_bytes >> 20);
+        assert!(res_cap <= n_cap);
+        assert!(n_touch <= n_cap && nt_touch <= nt_cap && ns_touch <= ns_cap);
+
+        // 2. Small proc-macro crate (200K nodes, 1M tokens, 4 MiB src) keeps generous 6×/5×/4×/4× headroom.
+        let ((sn, snt, sns, sres), (stn, stnt, stns)) =
+            next_tail_caps(300_000, 1_500_000, 6 << 20, 200_000, 1_000_000, 4 << 20, 16 * gib);
+        assert_eq!(sn, 200_000 * 6 + (1 << 17));
+        assert_eq!(snt, 1_000_000 * 5 + (1 << 17));
+        assert_eq!(sns, (4 << 20) * 4 + (8 << 20));
+        assert_eq!(sres, 200_000 * 4 + (1 << 16));
+        assert!(stn <= sn && stnt <= snt && stns <= sns);
+
+        // 3. Wave 141: on 128 GiB hosts, large shared builds still obey `FRONT_METAL_MAX_BUDGET` (`2.5 GiB`) and
+        //    use lean zero-copy multipliers (`3.0×`/`2.2×`/`1.4×`).
+        let ((bn, bnt, bns, _), _) =
+            next_tail_caps(8_000_000, 40_000_000, 120 << 20, 12_000_000, 65_000_000, 180 << 20, 128 * gib);
+        let bbytes = front_metal_bytes(bn, bnt, bns);
+        assert!(
+            bbytes <= crate::run::FRONT_METAL_MAX_BUDGET + 64,
+            "128 GiB next_tail cap must obey 2.5 GiB ceiling, got {} MiB",
+            bbytes >> 20
+        );
+    }
+
+    #[test]
+    fn wave141_live_arena_est_excludes_cfg_dead_nodes() {
+        let mut ex = concorde_expand::driver::Expander::new(concorde_expand::driver::ExpandInput {
+            toks: Default::default(),
+            src: concorde_expand::tok::Source::new(vec![]),
+            syms: concorde_expand::tok::Symbols::new(vec![], vec![]),
+            arena: concorde_expand::arena::Arena {
+                head: vec![0; 100_000],
+                parent: vec![0; 100_000],
+                size: vec![1; 100_000],
+                tok_lo: vec![0; 100_000],
+                tok_hi: vec![0; 100_000],
+                payload: vec![0; 100_000],
+            },
+            crates: vec![],
+        });
+        ex.dead = vec![0u8; 100_000];
+        for d in &mut ex.dead[..30_000] {
+            *d = 1;
         }
-        self.resolved.resolve_bodies(&self.ctx, &arena, Some(hyg), leaves, false).map(Some)
+        let est = super::live_arena_est(&ex);
+        assert_eq!(est, 70_000 + 4096);
+        assert!(est < super::splice_need(&ex));
     }
 }

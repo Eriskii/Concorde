@@ -90,7 +90,7 @@ fn take_bracket_list<'a>(rest: &mut &'a str) -> Vec<&'a str> {
 fn parse_tbd(text: &str, want_target: &str) -> TbdEntry {
     let mut first_install: Option<String> = None;
     let mut inline_installs: FxSet<String> = FxSet::default();
-    let mut syms: FxSet<String> = FxSet::default();
+    let mut syms: FxSet<String> = FxSet::with_capacity_and_hasher(text.len() / 24, Default::default());
     let mut reexports: Vec<String> = vec![];
     let target_ok = |targets: &[&str]| {
         targets.iter().any(|t| *t == want_target || (want_target == "arm64" && matches!(*t, "arm64-macos" | "arm64e-macos")))
@@ -210,14 +210,13 @@ fn is_libsystem_install(install: &str) -> bool {
     install == "/usr/lib/libSystem.B.dylib" || install.starts_with("/usr/lib/system/libsystem_")
 }
 
-fn tbd_get(path: &Path, want_target: &str, cache: &mut TbdCache) -> Option<TbdEntry> {
-    if let Some(hit) = cache.get(path) {
-        return Some(hit.clone());
+fn tbd_get<'a>(path: &Path, want_target: &str, cache: &'a mut TbdCache) -> Option<&'a TbdEntry> {
+    if !cache.contains_key(path) {
+        let text = std::fs::read_to_string(path).ok()?;
+        let parsed = parse_tbd(&text, want_target);
+        cache.insert(path.to_path_buf(), parsed);
     }
-    let text = std::fs::read_to_string(path).ok()?;
-    let parsed = parse_tbd(&text, want_target);
-    cache.insert(path.to_path_buf(), parsed.clone());
-    Some(parsed)
+    cache.get(path)
 }
 
 pub(super) fn load_tbd_exports_cached(
@@ -226,7 +225,10 @@ pub(super) fn load_tbd_exports_cached(
     want_target: &str,
     cache: &mut TbdCache,
 ) -> Option<(Option<String>, FxSet<String>)> {
-    let (install, mut syms, mut queue) = tbd_get(path, want_target, cache)?;
+    let (install, mut syms, mut queue) = {
+        let entry = tbd_get(path, want_target, cache)?;
+        (entry.0.clone(), entry.1.clone(), entry.2.clone())
+    };
     let skip_libsystem = install.as_deref() != Some("/usr/lib/libSystem.B.dylib");
     let mut visited: FxSet<String> = install.iter().cloned().collect();
     while let Some(reexp) = queue.pop() {
@@ -236,8 +238,9 @@ pub(super) fn load_tbd_exports_cached(
         if let Some(p) = sdk_tbd_for_install(sdk, &reexp)
             && let Some((_, more_syms, more_re)) = tbd_get(&p, want_target, cache)
         {
-            syms.extend(more_syms);
-            queue.extend(more_re);
+            syms.reserve(more_syms.len());
+            syms.extend(more_syms.iter().cloned());
+            queue.extend(more_re.iter().cloned());
         }
     }
     Some((install, syms))

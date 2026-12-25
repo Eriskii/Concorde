@@ -409,7 +409,7 @@ fn run(
             T_CONCAT => {
                 let Some(intern) = host.as_mut() else { return PS_NEEDS_HOST };
                 // Pieces: identifiers, literals and `$x`, separated by commas.
-                let mut name = String::new();
+                let mut name: Vec<u8> = Vec::with_capacity(32);
                 let mut k = i[1] as usize;
                 let end = k + i[2] as usize;
                 while k < end {
@@ -421,17 +421,17 @@ fn run(
                             Err(e) => return lookup_err(e),
                         };
                         for q in lo..hi {
-                            name.push_str(&piece_text(t, src, q as usize));
+                            push_piece_text(t, src, q as usize, &mut name);
                         }
                         k += 2;
                     } else if def.kind[k] == kind::PUNCT && def.aux[k] == b',' as u32 {
                         k += 1;
                     } else {
-                        name.push_str(&piece_text(def, src, k));
+                        push_piece_text(def, src, k, &mut name);
                         k += 1;
                     }
                 }
-                let sym = intern(name.as_bytes());
+                let sym = intern(&name);
                 let first = i[1] as usize;
                 ok!(p.emit(kind::IDENT, 0, def.lo[first], def.hi[first], sym, ctx_base + i[3]));
             }

@@ -194,7 +194,9 @@ impl<'m> Fx<'_, '_, 'm> {
                 let t = self.nty(a)?;
                 let tl = self.tl(t)?;
                 if lt == t
-                    && (self.loops.is_empty() || self.cx.needs_drop(t))
+                    && (self.loops.is_empty()
+                        || self.cx.needs_drop(t)
+                        || is_local_inside_all_enclosing_loops(&self.tb.body, a, v))
                     && crate::abi::Abi::of(&tl) == crate::abi::Abi::Ind
                 {
                     let (val, vt) = self.expr_t(a)?;
@@ -414,6 +416,26 @@ impl<'m> Fx<'_, '_, 'm> {
     }
 }
 
+/// Returns `true` iff every loop (`E_LOOP | E_WHILE | E_FOR`) enclosing expression `use_node` also encloses binding
+/// `v` (so `v` is freshly initialized on every iteration and single-use `built_args` forwarding cannot corrupt a
+/// subsequent iteration).
+fn is_local_inside_all_enclosing_loops(body: &concorde_check::ast::Body, mut use_node: u32, v: u32) -> bool {
+    use concorde_check::ast::{NONE, k};
+    for _ in 0..64 {
+        let p = body.parent.get(use_node as usize).copied().unwrap_or(NONE);
+        if p == NONE || (p as usize) >= body.len() {
+            return true;
+        }
+        if matches!(body.kind[p as usize], k::E_LOOP | k::E_WHILE | k::E_FOR)
+            && !(v > p && v < body.end(p))
+        {
+            return false;
+        }
+        use_node = p;
+    }
+    false
+}
+
 /// Returns `true` iff local/param binding `v` has no or-pattern alias and is referenced by `E_PATH`/`E_FIELD_INIT`
 /// exactly once in `body` (bounded at 2048 nodes to keep cold `-O0` lowering O(1) on giant tables).
 fn is_single_use_local(body: &concorde_check::ast::Body, v: u32) -> bool {
@@ -478,5 +500,31 @@ mod tests {
         // Zero references -> false.
         let b0 = mk_body(&[(k::PAT_IDENT, 0, NONE)]);
         assert!(!is_single_use_local(&b0, 0));
+    }
+
+    #[test]
+    fn is_local_inside_all_enclosing_loops_allows_loop_local_and_rejects_outer_local() {
+        use super::is_local_inside_all_enclosing_loops;
+
+        let mut b = Body::default();
+        let root = b.push(k::E_BLOCK, 0, 0, NONE, [0, 0]);
+        let outer_var = b.push(k::PAT_IDENT, 0, 0, root, [0, 0]);
+        let lp = b.push(k::E_LOOP, 0, 0, root, [0, 0]);
+        let inner_var = b.push(k::PAT_IDENT, 0, 0, lp, [0, 0]);
+        let use_in_loop = b.push(k::E_PATH, 0, 0, lp, [0, 0]);
+        let use_outside = b.push(k::E_PATH, 0, 0, root, [0, 0]);
+        let n = b.len();
+        for i in 0..n {
+            b.size[i] = 1;
+        }
+        for i in (1..n).rev() {
+            let p = b.parent[i] as usize;
+            if p < n {
+                b.size[p] += b.size[i];
+            }
+        }
+        assert!(is_local_inside_all_enclosing_loops(&b, use_in_loop, inner_var), "loop-local binding is safe");
+        assert!(!is_local_inside_all_enclosing_loops(&b, use_in_loop, outer_var), "outer binding in loop is unsafe");
+        assert!(is_local_inside_all_enclosing_loops(&b, use_outside, outer_var), "outside any loop is safe");
     }
 }

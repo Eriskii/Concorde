@@ -1259,6 +1259,9 @@ pub struct LoweredDirtyFn {
     pub extra_rodata: Vec<u8>,
     /// Byte length of `base_mod.rodata`; offsets `< base_rodata_len` stay in the live image's `__const` section.
     pub base_rodata_len: u32,
+    /// True when this function is a newly introduced helper/closure callee (`fid >= base_mod.n_funcs`) to be emitted
+    /// into the `__TEXT` code cave rather than patching an existing entry in `PatchMap`.
+    pub is_new: bool,
 }
 
 impl LoweredDirtyFn {
@@ -1407,8 +1410,8 @@ pub fn lower_dirty_fns_pack_only<'a>(
         return Err("lower_dirty_fns_pack_only: dirty body interned divergent type(s) vs Prior::tcx".into());
     }
     let use_tcx = if env_ents.len() >= prior_ents.len() { env.tcx } else { prior.tcx.clone() };
-    let (targets, by_def) = resolve_dirty_targets(on_prior, base_mod, dirty)?;
-    sess.fill_shared(by_def, FxMap::default());
+    let (targets, by_def, closures) = resolve_dirty_targets(on_prior, base_mod, dirty)?;
+    sess.fill_shared(by_def, closures);
 
     let hcx = HeaderCx::with_table_no_dump(env.sworld, use_tcx, Arc::clone(adts));
     let sh = Arc::new(Shared::new(env.sworld.defs.len(), 0));
@@ -1425,17 +1428,18 @@ pub fn lower_dirty_fns_pack_only<'a>(
         ..Cx::new_pack_only(env.facts, env.sworld, sess, hcx, sh)
     };
     cx.init_krate_table();
-    lower_dirty_fns_with_cx(&mut cx, on_prior, base_mod, targets, opt_mode, env.target)
+    lower_dirty_fns_with_cx(&mut cx, on_prior, base_mod, targets, opt_mode, env.target, true)
 }
 
 fn resolve_dirty_targets(
     on_prior: &OnPrior,
     base_mod: &ModuleBuf,
     dirty: Vec<(u32, Arc<TypedBody>)>,
-) -> R<(Vec<(u32, u32, String)>, FxMap<u32, Arc<TypedBody>>)> {
+) -> R<(Vec<(u32, u32, String)>, FxMap<u32, Arc<TypedBody>>, FxMap<u32, (u32, u32)>)> {
     let prior = &on_prior.prior;
     let mut targets: Vec<(u32, u32, String)> = Vec::with_capacity(dirty.len());
     let mut by_def: FxMap<u32, Arc<TypedBody>> = FxMap::default();
+    let mut closures: FxMap<u32, (u32, u32)> = FxMap::default();
     by_def.reserve(dirty.len());
     for (def, tb) in dirty {
         let fid = on_prior
@@ -1447,10 +1451,13 @@ fn resolve_dirty_targets(
             .get(fid as usize)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("lower_dirty_fns: prior fid {fid} (def {def}) has no symbol in base_mod"))?;
+        for c in &tb.closures {
+            closures.insert(c.def, (def, c.node));
+        }
         targets.push((def, fid, sym.to_string()));
         by_def.insert(def, tb);
     }
-    Ok((targets, by_def))
+    Ok((targets, by_def, closures))
 }
 
 /// Incrementally re-lowers ONLY the `K` modified monomorphic functions in `dirty` against a resident `(on_prior,
@@ -1471,8 +1478,8 @@ pub fn lower_dirty_fns<'a>(
     if dirty.is_empty() {
         return Ok(Vec::new());
     }
-    let (targets, by_def) = resolve_dirty_targets(on_prior, base_mod, dirty)?;
-    sess.fill_shared(by_def, FxMap::default());
+    let (targets, by_def, closures) = resolve_dirty_targets(on_prior, base_mod, dirty)?;
+    sess.fill_shared(by_def, closures);
 
     let hcx = match env.adts {
         Some(t) => HeaderCx::with_adts(env.dump, env.sworld, env.tcx, t),
@@ -1491,8 +1498,11 @@ pub fn lower_dirty_fns<'a>(
         ..Cx::new(env.facts, env.sworld, sess, prov, hcx)
     };
     cx.init_krate_table();
-    lower_dirty_fns_with_cx(&mut cx, on_prior, base_mod, targets, opt_mode, target)
+    lower_dirty_fns_with_cx(&mut cx, on_prior, base_mod, targets, opt_mode, target, false)
 }
+
+/// Maximum newly introduced helper/closure callees drained into `__TEXT` code cave during pack-only incremental patch.
+const MAX_NEW_DIRTY_CALLEES: usize = 32;
 
 fn lower_dirty_fns_with_cx<'a>(
     cx: &mut Cx<'a>,
@@ -1501,6 +1511,7 @@ fn lower_dirty_fns_with_cx<'a>(
     targets: Vec<(u32, u32, String)>,
     opt_mode: u8,
     target: TargetSpec,
+    allow_new_callees: bool,
 ) -> R<Vec<LoweredDirtyFn>> {
     let prior = &on_prior.prior;
     // Build a lightweight scratch `ModuleBuf` mirroring `base_mod`'s existing tables (`FuncId`s, rodata, data,
@@ -1549,20 +1560,7 @@ fn lower_dirty_fns_with_cx<'a>(
     let is_x86 = target.arch == concorde_load::Arch::X86_64;
     let mut out = Vec::with_capacity(targets.len());
 
-    for (def, fid, symbol) in targets {
-        let op_start = scratch_mod.n_ops;
-        let raw_start = scratch_mod.raw_a64.len();
-        scratch_mod.rodata.truncate(base_rodata_len);
-        Fx::lower_key(cx, &mut scratch_mod, &Key::item(def, vec![]), FuncId(fid))?;
-
-        // Bail cleanly if the edited body introduced any brand-new entity outside the live binary image
-        // (genuinely new `rodata` bytes are carried in `extra_rodata` for cave placement!).
-        if scratch_mod.n_funcs > base_n_funcs {
-            return Err(format!(
-                "lower_dirty_fns: `{symbol}` introduced {} new callee/instance(s)",
-                scratch_mod.n_funcs - base_n_funcs
-            ));
-        }
+    let check_side_effects = |scratch_mod: &ModuleBuf, symbol: &str| -> R<()> {
         if scratch_mod.data.len() > base_data_len
             || scratch_mod.tdata.len() > base_tdata_len
             || scratch_mod.imports.len() > base_imports_len
@@ -1580,7 +1578,17 @@ fn lower_dirty_fns_with_cx<'a>(
                 scratch_mod.tdata_relocs.len(),
             ));
         }
+        Ok(())
+    };
 
+    let finish_one = |scratch_mod: &mut ModuleBuf,
+                      def: u32,
+                      fid: u32,
+                      symbol: String,
+                      op_start: usize,
+                      raw_start: usize,
+                      is_new: bool|
+     -> R<LoweredDirtyFn> {
         let op_end = scratch_mod.n_ops;
         if scratch_mod.has_nonnull {
             // (Patched functions come from the stencils.)
@@ -1602,7 +1610,11 @@ fn lower_dirty_fns_with_cx<'a>(
         } else {
             Vec::new()
         };
-        let mut block_first = localize_fn_blocks(&mut fops, &scratch_mod.block_first_op.as_slice()[..scratch_mod.n_blocks], op_start)?;
+        let mut block_first = localize_fn_blocks(
+            &mut fops,
+            &scratch_mod.block_first_op.as_slice()[..scratch_mod.n_blocks],
+            op_start,
+        )?;
         if policy.peephole && fops.len() > 2 {
             let fn_blocks: Vec<u32> = (0..block_first.len() as u32).collect();
             let new_len = crate::peephole::optimize_single_fn(
@@ -1618,7 +1630,7 @@ fn lower_dirty_fns_with_cx<'a>(
         }
         let raw_a64 = scratch_mod.raw_a64[raw_start..].to_vec();
         let sh = sym_hash(&symbol);
-        out.push(LoweredDirtyFn {
+        Ok(LoweredDirtyFn {
             def,
             fid,
             symbol,
@@ -1628,7 +1640,55 @@ fn lower_dirty_fns_with_cx<'a>(
             raw_a64,
             extra_rodata,
             base_rodata_len: base_rodata_len as u32,
-        });
+            is_new,
+        })
+    };
+
+    for (def, fid, symbol) in targets {
+        let op_start = scratch_mod.n_ops;
+        let raw_start = scratch_mod.raw_a64.len();
+        scratch_mod.rodata.truncate(base_rodata_len);
+        Fx::lower_key(cx, &mut scratch_mod, &Key::item(def, vec![]), FuncId(fid))?;
+
+        let new_cnt = scratch_mod.n_funcs.saturating_sub(base_n_funcs);
+        if new_cnt > 0 && (!allow_new_callees || new_cnt > MAX_NEW_DIRTY_CALLEES) {
+            let names: Vec<String> = cx.queue.iter().take(6).map(|k| crate::worklist::describe(cx, k)).collect();
+            return Err(format!(
+                "lower_dirty_fns: `{symbol}` introduced {new_cnt} new callee/instance(s) [{}]",
+                names.join(", "),
+            ));
+        }
+        check_side_effects(&scratch_mod, &symbol)?;
+        out.push(finish_one(&mut scratch_mod, def, fid, symbol, op_start, raw_start, false)?);
+    }
+
+    // Drain up to `MAX_NEW_DIRTY_CALLEES` newly queued helper/closure callees (`fid >= base_n_funcs`) so
+    // `patch_macho_ir_fns` can place them directly into the `__TEXT` code cave.
+    let mut qi = 0usize;
+    while qi < cx.queue.len() {
+        let key = cx.queue[qi].clone();
+        qi += 1;
+        let Some(&fid) = cx.fids.get(&key) else {
+            return Err(format!("lower_dirty_fns: queued callee `{}` missing FuncId", crate::worklist::describe(cx, &key)));
+        };
+        if (fid.0 as usize) < base_n_funcs {
+            continue;
+        }
+        let symbol = format!("__inc_new_{}_{}", fid.0, crate::worklist::describe(cx, &key));
+        let op_start = scratch_mod.n_ops;
+        let raw_start = scratch_mod.raw_a64.len();
+        scratch_mod.rodata.truncate(base_rodata_len);
+        Fx::lower_key(cx, &mut scratch_mod, &key, fid)?;
+        let new_cnt = scratch_mod.n_funcs.saturating_sub(base_n_funcs);
+        if new_cnt > MAX_NEW_DIRTY_CALLEES {
+            let names: Vec<String> = cx.queue.iter().take(6).map(|k| crate::worklist::describe(cx, k)).collect();
+            return Err(format!(
+                "lower_dirty_fns: `{symbol}` exceeded {MAX_NEW_DIRTY_CALLEES} new callees ({new_cnt}) [{}]",
+                names.join(", "),
+            ));
+        }
+        check_side_effects(&scratch_mod, &symbol)?;
+        out.push(finish_one(&mut scratch_mod, key.def, fid.0, symbol, op_start, raw_start, true)?);
     }
 
     Ok(out)
@@ -1676,6 +1736,7 @@ mod tests {
             raw_a64: Vec::new(),
             extra_rodata: Vec::new(),
             base_rodata_len: 0,
+            is_new: false,
         };
         let patched = dirty.as_patched();
         assert_eq!(patched.sym_hash, dirty.sym_hash);
@@ -1723,6 +1784,7 @@ mod tests {
                 raw_a64: Vec::new(),
                 extra_rodata: extra_ro,
                 base_rodata_len: base_ro,
+                is_new: false,
             };
             let p_ro = dirty_ro.as_patched();
             assert_eq!(p_ro.extra_rodata.len(), 8);

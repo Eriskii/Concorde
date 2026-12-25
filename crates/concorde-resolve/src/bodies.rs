@@ -94,7 +94,10 @@ impl BodyRes {
 /// each group holds one body of every size class. Each group takes as long as its longest thread, and threads of
 /// similar size diverge on every branch: on the std graph this order takes 13.8 ms of GPU time, the arena order 20
 /// ms and largest-first 52 ms. A part of the paths pass (`part_range`) is a range of this order: every size class.
-fn dispatch_order(part: &[u32], sizes: &[u32]) -> Vec<u32> {
+/// Writes the interleaved dispatch order of `part` directly into `dst` (`dst.len() == part.len()`), avoiding an
+/// intermediate `Vec<u32>` when writing straight into a Metal `leaves` buffer.
+fn dispatch_order_into(part: &[u32], sizes: &[u32], dst: &mut [u32]) {
+    debug_assert_eq!(dst.len(), part.len());
     // Sizes read once (the comparisons of a sort by a key read the arena column 2 million times: 2 to 3 ms), ties
     // in list order as in a stable sort.
     let mut keyed: Vec<(std::cmp::Reverse<u32>, u32)> =
@@ -102,14 +105,22 @@ fn dispatch_order(part: &[u32], sizes: &[u32]) -> Vec<u32> {
     keyed.sort_unstable();
     let n = keyed.len();
     let rows = n.div_ceil(32);
-    let mut order = Vec::with_capacity(n);
+    let mut w = 0usize;
     for r in 0..rows {
         for lane in 0..32 {
             if let Some(&(_, t)) = keyed.get(lane * rows + r) {
-                order.push(t);
+                dst[w] = t;
+                w += 1;
             }
         }
     }
+    debug_assert_eq!(w, n);
+}
+
+#[cfg(test)]
+fn dispatch_order(part: &[u32], sizes: &[u32]) -> Vec<u32> {
+    let mut order = vec![0u32; part.len()];
+    dispatch_order_into(part, sizes, &mut order);
     order
 }
 
@@ -140,20 +151,24 @@ fn unpack_recs(src: &[[u32; 4]]) -> Vec<[u32; 3]> {
     out
 }
 
-/// Packs `[u32; 3]` body path records into GPU `[u32; 4]` rows, parallelizing large batches across `shared_pool()`.
-fn pack_recs(src: &[[u32; 3]]) -> Vec<[u32; 4]> {
+/// Packs `[u32; 3]` body path records directly into `out` (`out.len() == src.len()`, e.g. Metal shared storage),
+/// parallelizing large batches across `shared_pool()` with zero intermediate heap `Vec<[u32; 4]>`.
+fn pack_recs_into(src: &[[u32; 3]], out: &mut [[u32; 4]]) {
     let n = src.len();
+    debug_assert_eq!(out.len(), n);
     const PAR_MIN: usize = 65_536;
     const CHUNK: usize = 16_384;
     if n < PAR_MIN || concorde_cpu::Capabilities::global().cpu_threads <= 2 {
-        return src.iter().map(|r| [r[0], r[1], r[2], 0]).collect();
+        for (d, r) in out.iter_mut().zip(src) {
+            *d = [r[0], r[1], r[2], 0];
+        }
+        return;
     }
-    let mut out: Vec<[u32; 4]> = Vec::with_capacity(n);
     let dst = concorde_cpu::RawSlice::new(out.as_mut_ptr(), n);
     concorde_cpu::shared_pool().for_each_claimed(n.div_ceil(CHUNK), 0, |c| {
         let lo = c * CHUNK;
         let hi = (lo + CHUNK).min(n);
-        // SAFETY: chunks `lo..hi` are disjoint across workers and within `out`'s reserved capacity `n`.
+        // SAFETY: chunks `lo..hi` are disjoint across workers and within `out`.
         unsafe {
             let p = dst.as_ptr().add(lo);
             for (k, r) in src[lo..hi].iter().enumerate() {
@@ -161,8 +176,12 @@ fn pack_recs(src: &[[u32; 3]]) -> Vec<[u32; 4]> {
             }
         }
     });
-    // SAFETY: every index in `0..n` was initialized by exactly one chunk above.
-    unsafe { out.set_len(n) };
+}
+
+#[cfg(test)]
+fn pack_recs(src: &[[u32; 3]]) -> Vec<[u32; 4]> {
+    let mut out = vec![[0u32; 4]; src.len()];
+    pack_recs_into(src, &mut out);
     out
 }
 
@@ -409,8 +428,9 @@ impl Resolved {
             return Ok(0.0);
         }
         let n = b.recs.len();
-        let recs = pack_recs(&b.recs);
-        let bout = ctx.upload_slice(&recs)?;
+        // Pack directly into Metal shared storage in parallel (eliminates intermediate `Vec<[u32; 4]>` + serial memcpy).
+        let mut bout = ctx.alloc_buffer::<[u32; 4]>(n)?;
+        pack_recs_into(&b.recs, bout.as_mut_slice());
         // About 2.2 steps a record on the std graph; split into <= TARGET_MS parts on large graphs.
         let share = (pool::MARGIN * pool::MERGE).saturating_mul(n as u64).div_ceil(pool::BODY_RECS).max(pool::MIN);
         let k = Gpu::parts_for(cap::MERGE, share);
@@ -525,9 +545,14 @@ pub(crate) fn count_bufs(
 ) -> Result<(CountBufs, u32, u32), String> {
     let nb = bodies.len();
     let sizes = arena.size.as_slice();
-    let mut list = Vec::with_capacity(2 * nb);
-    list.extend_from_slice(bodies);
-    list.extend(dispatch_order(bodies, sizes));
+    // Write `bodies` and `dispatch_order` directly into Metal shared storage (zero intermediate `list` / `order` Vecs).
+    let mut leaves = ctx.alloc_buffer::<u32>((2 * nb).max(1))?;
+    if nb > 0 {
+        let ls = leaves.as_mut_slice();
+        ls[..nb].copy_from_slice(bodies);
+        dispatch_order_into(bodies, sizes, &mut ls[nb..2 * nb]);
+    }
+    leaves.truncate(2 * nb);
     let head_nodes = body_nodes(bodies, sizes);
     let nodes = if heads.is_some() {
         // `pool::HEAD_COUNT` / `pool::HEAD_PATHS` are calibrated against `pool::BODY_NODES` (~60% of the arena), so
@@ -547,7 +572,7 @@ pub(crate) fn count_bufs(
     let k = Gpu::parts_for(capv, share);
     let value = pool_of(share.div_ceil(k as u64), pool_max).max(1);
     let b = CountBufs {
-        leaves: ctx.upload_slice(&list)?,
+        leaves,
         counts: ctx.alloc_zeroed::<u32>(2 * nb + 2)?,
         cstat: ctx.upload_slice(&[0u32, value, value])?,
         value,
@@ -662,24 +687,33 @@ impl PathsBegun {
             return Err(e);
         }
         let n_recs = bufs.counts.as_slice()[nb] as usize;
-        if n_recs > out_cap && bufs.cstat.as_slice()[0] == 0 {
+        let cstat0 = bufs.cstat.as_slice()[0];
+        if n_recs > out_cap && cstat0 == 0 {
             return Err(format!(
                 "body resolver, header pass: {n_recs} records, more than the bound of {out_cap} it was given"
             ));
         }
         let n_recs = n_recs.min(out_cap);
         let off: Vec<u32> = bufs.counts.as_slice()[..nb + 1].to_vec();
-        let b = bout.as_slice();
+        // Drop counting Metal buffers before `unpack_recs` allocates the output record Vec (cuts transient peak RSS).
+        drop(bufs);
+        let (recs, status) = {
+            let b = bout.as_slice();
+            let recs = unpack_recs(&b[..n_recs]);
+            let status: Vec<u32> = b[out_cap..out_cap + nb].iter().map(|r| r[0]).collect();
+            (recs, status)
+        };
+        drop(bout);
         let out = BodyRes {
             bodies: bodies.to_vec(),
-            recs: unpack_recs(&b[..n_recs]),
+            recs,
             off,
-            status: b[out_cap..out_cap + nb].iter().map(|r| r[0]).collect(),
+            status,
             gpu_ms,
             fuel,
             ..Default::default()
         };
-        out.check(bufs.cstat.as_slice()[0])?;
+        out.check(cstat0)?;
         Ok(out)
     }
 

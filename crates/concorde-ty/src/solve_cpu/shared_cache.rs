@@ -17,9 +17,9 @@ use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-const SLOTS: usize = 65_536;
+const SLOTS: usize = 131_072;
 const SLOT_MASK: usize = SLOTS - 1;
-const MAX_PROBE: usize = 8;
+const MAX_PROBE: usize = 12;
 
 const EMPTY: u8 = 0;
 const CLAIMED: u8 = 1;
@@ -92,6 +92,11 @@ unsafe impl Sync for SharedGoalCache {}
 impl SharedGoalCache {
     pub(crate) fn new() -> Self {
         SharedGoalCache { slots: OnceLock::new() }
+    }
+
+    #[inline]
+    pub(crate) fn is_nonempty(&self) -> bool {
+        self.slots.get().is_some()
     }
 
     /// Full 64-bit hash with avalanche across both low bucket bits and full tag bits.

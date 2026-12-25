@@ -76,6 +76,7 @@ struct NodeInfo {
     fpr_def: u32,
     reads_flags: bool,
     writes_flags: bool,
+    is_prefetch: bool,
     mem: MemAccess,
     lat: u16,
     pipe: Pipe,
@@ -117,10 +118,15 @@ fn is_barrier(inst: &MInst, slot_offs: &[u32]) -> bool {
         | MInst::AtomicRmw { .. }
         | MInst::AtomicCas { .. }
         | MInst::Fence { .. }
-        | MInst::IntOvf { .. }
-        | MInst::LdpPost { .. }
-        | MInst::LdrPost { .. }
-        | MInst::StrPost { .. } => true,
+        | MInst::IntOvf { .. } => true,
+        // Post-index loads/stores are NOT scheduling barriers for normal physical base GPRs: `analyze_node` models
+        // both `use_gpr(base)` and `def_gpr(base)` plus `MemAccess::General`, so same-base ops stay strictly ordered
+        // via RAW/WAR on `base` while multi-stream SIMD loops (`ldp [x0], #64` + `ldp [x1], #64` + `fmla`/`smin`)
+        // stay in ONE unified window and interleave across all Apple Silicon load & ASIMD pipes!
+        MInst::LdpPost { base, .. }
+        | MInst::LdrPost { base, .. }
+        | MInst::StrPost { base, .. }
+        | MInst::StpPost { base, .. } => !base.is_phys() || base.phys_num() >= 31,
         // Guard against out-of-range offsets whose `emit_a64` expansion clobbers implicit scratch GPRs (`x15..x17`).
         MInst::LdrImm { size, off, .. }
         | MInst::StrImm { size, off, .. }
@@ -142,13 +148,14 @@ fn is_barrier(inst: &MInst, slot_offs: &[u32]) -> bool {
 }
 
 /// Extracts exact physical register uses/defs, NZCV flags, memory alias class, Apple M-series latency, and pipe.
-fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
+fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32, slot_addr_taken: &[bool]) -> NodeInfo {
     let mut gpr_use = 0u32;
     let mut gpr_def = 0u32;
     let mut fpr_use = 0u32;
     let mut fpr_def = 0u32;
     let mut reads_flags = false;
     let mut writes_flags = false;
+    let mut is_prefetch = false;
     let mut mem = MemAccess::None;
     let mut lat = 1u16;
     let mut pipe = Pipe::Alu;
@@ -229,9 +236,15 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
             use_gpr(lhs);
             def_gpr(dst);
         }
-        MInst::ShiftReg { dst, lhs, rhs, .. } => {
+        MInst::ShiftReg { dst, lhs, rhs, .. }
+        | MInst::Extr { dst, hi: lhs, lo: rhs, .. } => {
             use_gpr(lhs);
             use_gpr(rhs);
+            def_gpr(dst);
+        }
+        MInst::BitfieldInsert { dst, src, .. } => {
+            use_gpr(dst);
+            use_gpr(src);
             def_gpr(dst);
         }
         MInst::Mul { dst, lhs, rhs, .. } => {
@@ -263,13 +276,13 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
             lat = 10;
             pipe = Pipe::MulDiv;
         }
-        MInst::AddSubFlags { dst, lhs, rhs, .. } => {
+        MInst::AddSubFlags { dst, lhs, rhs, .. } | MInst::AndsReg { dst, lhs, rhs, .. } => {
             use_gpr(lhs);
             use_gpr(rhs);
             def_gpr(dst);
             writes_flags = true;
         }
-        MInst::AddSubImmFlags { dst, lhs, .. } => {
+        MInst::AddSubImmFlags { dst, lhs, .. } | MInst::AndsImm { dst, lhs, .. } => {
             use_gpr(lhs);
             def_gpr(dst);
             writes_flags = true;
@@ -288,6 +301,17 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
         }
         MInst::CmpImm { lhs, .. } | MInst::TstImm { lhs, .. } => {
             use_gpr(lhs);
+            writes_flags = true;
+        }
+        MInst::CCmpReg { lhs, rhs, .. } => {
+            use_gpr(lhs);
+            use_gpr(rhs);
+            reads_flags = true;
+            writes_flags = true;
+        }
+        MInst::CCmpImm { lhs, .. } => {
+            use_gpr(lhs);
+            reads_flags = true;
             writes_flags = true;
         }
         MInst::Cset { dst, .. } => {
@@ -424,7 +448,8 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
                 def_fpr(dst);
             }
             let sp_off = slot_offs[slot.index()] as i32 + off;
-            mem = MemAccess::SpFixed { off: sp_off, len: mem_bytes(size), is_store: false, is_spill: false };
+            let private = !slot_addr_taken.get(slot.index()).copied().unwrap_or(true);
+            mem = MemAccess::SpFixed { off: sp_off, len: mem_bytes(size), is_store: false, is_spill: private };
             lat = 4;
             pipe = Pipe::Load;
         }
@@ -435,7 +460,8 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
                 use_fpr(src);
             }
             let sp_off = slot_offs[slot.index()] as i32 + off;
-            mem = MemAccess::SpFixed { off: sp_off, len: mem_bytes(size), is_store: true, is_spill: false };
+            let private = !slot_addr_taken.get(slot.index()).copied().unwrap_or(true);
+            mem = MemAccess::SpFixed { off: sp_off, len: mem_bytes(size), is_store: true, is_spill: private };
             pipe = Pipe::Store;
         }
         MInst::LdrSpill { dst, size, off } => {
@@ -506,6 +532,20 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
             lat = 2;
             pipe = Pipe::Vec;
         }
+        MInst::VecLd1r { dst, elem, base } => {
+            use_gpr(base);
+            def_fpr(dst);
+            let len = elem.scalar_ty().bytes() as i32;
+            mem = if base.is_phys() && base.phys_num() == PHYS_SP {
+                MemAccess::SpFixed { off: 0, len, is_store: false, is_spill: false }
+            } else if base.is_phys() && base.phys_num() < 31 {
+                MemAccess::BaseOff { base: base.phys_num(), off: 0, len, is_store: false }
+            } else {
+                MemAccess::General { is_store: false }
+            };
+            lat = 4;
+            pipe = Pipe::Load;
+        }
         MInst::VecBin { dst, lhs, rhs, .. } => {
             use_fpr(lhs);
             use_fpr(rhs);
@@ -548,6 +588,56 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
         MInst::VecMovi { dst, .. } => {
             def_fpr(dst);
             pipe = Pipe::Vec;
+        }
+        MInst::Prefetch { base, off, .. } => {
+            use_gpr(base);
+            let fits = (off >= 0 && (off & 7) == 0 && off <= 32760) || (-256..=255).contains(&off);
+            if !fits {
+                gpr_def |= crate::isel::SCRATCH_GPR_MASK;
+            }
+            is_prefetch = true;
+            lat = 4;
+            pipe = Pipe::Load;
+        }
+        MInst::VecTernary { dst, a, b, c, .. } => {
+            use_fpr(a);
+            use_fpr(b);
+            use_fpr(c);
+            def_fpr(dst);
+            lat = 2;
+            pipe = Pipe::Vec;
+        }
+        MInst::VecXar { dst, lhs, rhs, .. } => {
+            use_fpr(lhs);
+            use_fpr(rhs);
+            def_fpr(dst);
+            lat = 2;
+            pipe = Pipe::Vec;
+        }
+        MInst::VecPmull { dst, lhs, rhs } => {
+            use_fpr(lhs);
+            use_fpr(rhs);
+            def_fpr(dst);
+            lat = 3;
+            pipe = Pipe::Vec;
+        }
+        MInst::VecDot { dst, acc, lhs, rhs, .. } => {
+            use_fpr(acc);
+            use_fpr(lhs);
+            use_fpr(rhs);
+            def_fpr(dst);
+            if dst != acc {
+                fpr_def |= SCRATCH_FPR_MASK;
+            }
+            lat = 3;
+            pipe = Pipe::Vec;
+        }
+        MInst::Crc32 { dst, acc, val, .. } => {
+            use_gpr(acc);
+            use_gpr(val);
+            def_gpr(dst);
+            lat = 2;
+            pipe = Pipe::MulDiv;
         }
         MInst::VecBsl { dst, mask, tval, fval } => {
             use_fpr(mask);
@@ -597,6 +687,56 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
             lat = 4;
             pipe = Pipe::Vec;
         }
+        MInst::LdpPost { dst1, dst2, size, base, .. } => {
+            use_gpr(base);
+            def_gpr(base);
+            if size.class() == RegClass::Gpr {
+                def_gpr(dst1);
+                def_gpr(dst2);
+            } else {
+                def_fpr(dst1);
+                def_fpr(dst2);
+            }
+            mem = MemAccess::General { is_store: false };
+            lat = 4;
+            pipe = Pipe::Load;
+        }
+        MInst::LdrPost { dst, size, base, .. } => {
+            use_gpr(base);
+            def_gpr(base);
+            if size.class() == RegClass::Gpr {
+                def_gpr(dst);
+            } else {
+                def_fpr(dst);
+            }
+            mem = MemAccess::General { is_store: false };
+            lat = 4;
+            pipe = Pipe::Load;
+        }
+        MInst::StpPost { src1, src2, size, base, .. } => {
+            use_gpr(base);
+            def_gpr(base);
+            if size.class() == RegClass::Gpr {
+                use_gpr(src1);
+                use_gpr(src2);
+            } else {
+                use_fpr(src1);
+                use_fpr(src2);
+            }
+            mem = MemAccess::General { is_store: true };
+            pipe = Pipe::Store;
+        }
+        MInst::StrPost { src, size, base, .. } => {
+            use_gpr(base);
+            def_gpr(base);
+            if size.class() == RegClass::Gpr {
+                use_gpr(src);
+            } else {
+                use_fpr(src);
+            }
+            mem = MemAccess::General { is_store: true };
+            pipe = Pipe::Store;
+        }
         // Barriers (unreachable inside scheduled windows, kept exhaustive for compiler safety).
         MInst::Call { target, .. } | MInst::TailCall { target, .. } => {
             if let MCallTarget::Indirect(r) = target {
@@ -613,9 +753,6 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
         | MInst::AtomicRmw { .. }
         | MInst::AtomicCas { .. }
         | MInst::Fence { .. }
-        | MInst::LdpPost { .. }
-        | MInst::LdrPost { .. }
-        | MInst::StrPost { .. }
         | MInst::Jump(_)
         | MInst::BCond { .. }
         | MInst::Cbz { .. }
@@ -624,7 +761,7 @@ fn analyze_node(inst: &MInst, slot_offs: &[u32], slots_end: i32) -> NodeInfo {
         | MInst::Trap => {}
     }
 
-    NodeInfo { gpr_use, gpr_def, fpr_use, fpr_def, reads_flags, writes_flags, mem, lat, pipe }
+    NodeInfo { gpr_use, gpr_def, fpr_use, fpr_def, reads_flags, writes_flags, is_prefetch, mem, lat, pipe }
 }
 
 #[inline]
@@ -665,9 +802,19 @@ fn mem_may_alias(a: MemAccess, b: MemAccess, same_base_unmodified: bool) -> bool
 }
 
 /// Schedules a single barrier-free instruction slice `window` (`len in 3..=MAX_WINDOW`) in place using
-/// critical-path-first Apple Silicon list scheduling, prioritizing loads/ops feeding `tail_use_gprs` (the
-/// immediately-following branch/cmp/call/ret barrier) to hide 3–4 cycle L1D load-use stalls.
-fn schedule_window(window: &mut [MInst], slot_offs: &[u32], slots_end: i32, tail_use_gprs: u32) {
+/// critical-path-first Apple Silicon list scheduling, prioritizing:
+/// - `MInst::Prefetch` early hoisting (maximize DRAM MLP overlap!),
+/// - loads/ops feeding `tail_use_gprs`/`tail_use_fprs` (`+4` cycles, matching Apple Silicon L1D load-use latency!),
+/// - non-escaping `LdrSlot`/`StrSlot` disambiguation vs heap accesses (`slot_addr_taken`),
+/// - same-base load/store pairing affinity so Pass 5.5 (`pair_adjacent_ldp_stp`) pairs adjacent `[base, #k]` ops!
+fn schedule_window(
+    window: &mut [MInst],
+    slot_offs: &[u32],
+    slots_end: i32,
+    slot_addr_taken: &[bool],
+    tail_use_gprs: u32,
+    tail_use_fprs: u32,
+) {
     let n = window.len();
     if n <= 2 {
         return;
@@ -680,14 +827,15 @@ fn schedule_window(window: &mut [MInst], slot_offs: &[u32], slots_end: i32, tail
         fpr_def: 0,
         reads_flags: false,
         writes_flags: false,
+        is_prefetch: false,
         mem: MemAccess::None,
         lat: 1,
         pipe: Pipe::Alu,
     }; MAX_WINDOW];
     let mut has_any_high_lat = false;
     for i in 0..n {
-        info[i] = analyze_node(&window[i], slot_offs, slots_end);
-        if info[i].lat >= 3 {
+        info[i] = analyze_node(&window[i], slot_offs, slots_end, slot_addr_taken);
+        if info[i].lat >= 3 || info[i].is_prefetch {
             has_any_high_lat = true;
         }
     }
@@ -744,11 +892,20 @@ fn schedule_window(window: &mut [MInst], slot_offs: &[u32], slots_end: i32, tail
     }
 
     // Compute critical-path height `height[i]` from DAG sinks (backward pass).
-    // Give any final producer of a GPR read by the immediately-following barrier (`cmp`/`cbz`/`tbz`/`call`/`ret`)
-    // a `+2` critical-path boost so branch-feeding loads hoist to the very top of the window!
+    // Give any final producer of a GPR/FPR read by the immediately-following barrier (`cmp`/`fcmp`/`cbz`/`tbz`/`call`/`ret`)
+    // a `+4` critical-path boost (matching Apple Silicon's 4-cycle L1D load-use latency!) and boost `Prefetch` by `+6`
+    // so software prefetches issue at the very top of the window as soon as their base pointer is ready!
     let mut height = [0u16; MAX_WINDOW];
     for i in (0..n).rev() {
-        let tail_boost = if (info[i].gpr_def & tail_use_gprs) != 0 && raw_mask[i] == 0 { 2 } else { 0 };
+        let feeds_tail = ((info[i].gpr_def & tail_use_gprs) != 0 || (info[i].fpr_def & tail_use_fprs) != 0)
+            && raw_mask[i] == 0;
+        let tail_boost = if info[i].is_prefetch {
+            6
+        } else if feeds_tail {
+            4
+        } else {
+            0
+        };
         let mut h = info[i].lat.saturating_add(tail_boost);
         let mut m = succ_mask[i];
         while m != 0 {
@@ -776,6 +933,16 @@ fn schedule_window(window: &mut [MInst], slot_offs: &[u32], slots_end: i32, tail
     let mut issued_in_cycle = 0u8;
     let mut pipe_used = [0u8; 5];
     let mut changed = false;
+    // Track `(base_reg, is_store)` of the last scheduled single load/store so adjacent same-base ops schedule
+    // back-to-back and automatically pair into 1-cycle `ldp`/`stp` in Pass 5.5 (`pair_adjacent_ldp_stp`)!
+    let mut last_mem_key: Option<(u8, bool)> = None;
+    let mem_pair_key = |m: MemAccess| -> Option<(u8, bool)> {
+        match m {
+            MemAccess::SpFixed { is_store, .. } => Some((PHYS_SP, is_store)),
+            MemAccess::BaseOff { base, is_store, .. } => Some((base, is_store)),
+            _ => None,
+        }
+    };
 
     for step in 0..n {
         // Find minimum ready cycle among currently ready nodes; advance `cur_cycle` if all ready nodes are stalled.
@@ -798,11 +965,12 @@ fn schedule_window(window: &mut [MInst], slot_offs: &[u32], slots_end: i32, tail
         //   1) Ready at `cur_cycle` (`ready_cycle <= cur_cycle`)
         //   2) Pipe slot available in `cur_cycle`
         //   3) Highest critical-path `height`
-        //   4) Loads prioritized on tie (hoist memory latency early!)
-        //   5) Lower pipe contention in `cur_cycle`
-        //   6) Original index (preserves original order on ties -> zero gratuitous churn!)
+        //   4) Same-base load/store pairing affinity (groups `[base, #0]` + `[base, #8]` for `ldp`/`stp`!)
+        //   5) Loads/prefetches prioritized on tie (hoist memory latency early!)
+        //   6) Lower pipe contention in `cur_cycle`
+        //   7) Original index (preserves original order on ties -> zero gratuitous churn!)
         let mut best_i = usize::MAX;
-        let mut best_key = (0u8, 0u8, 0u16, 0u8, 0u8, 0usize);
+        let mut best_key = (0u8, 0u8, 0u16, 0u8, 0u8, 0u8, 0usize);
         let mut m = ready_mask;
         while m != 0 {
             let i = m.trailing_zeros() as usize;
@@ -817,9 +985,10 @@ fn schedule_window(window: &mut [MInst], slot_offs: &[u32], slots_end: i32, tail
                 Pipe::Vec => 4,
             };
             let pipe_ok = u8::from(pipe_used[p] < cap);
+            let pair_aff = u8::from(last_mem_key.is_some() && mem_pair_key(info[i].mem) == last_mem_key);
             let is_load = u8::from(info[i].pipe == Pipe::Load);
             let spare_pipe = cap.saturating_sub(pipe_used[p]);
-            let key = (ready_now, pipe_ok, height[i], is_load, spare_pipe, usize::MAX - i);
+            let key = (ready_now, pipe_ok, height[i], pair_aff, is_load, spare_pipe, usize::MAX - i);
             if best_i == usize::MAX || key > best_key {
                 best_i = i;
                 best_key = key;
@@ -831,6 +1000,7 @@ fn schedule_window(window: &mut [MInst], slot_offs: &[u32], slots_end: i32, tail
             changed = true;
         }
         ready_mask &= !(1u64 << best_i);
+        last_mem_key = mem_pair_key(info[best_i].mem);
 
         let p = info[best_i].pipe as usize;
         pipe_used[p] = pipe_used[p].saturating_add(1);
@@ -881,56 +1051,102 @@ fn is_pinned_bcond_setter(insts: &[MInst], i: usize) -> bool {
             insts[i],
             MInst::AddSubFlags { .. }
                 | MInst::AddSubImmFlags { .. }
+                | MInst::AndsImm { .. }
+                | MInst::AndsReg { .. }
                 | MInst::CmpImm { .. }
                 | MInst::CmpReg { .. }
+                | MInst::CCmpImm { .. }
+                | MInst::CCmpReg { .. }
                 | MInst::TstImm { .. }
                 | MInst::TstReg { .. }
                 | MInst::FCmp { .. }
         )
 }
 
-/// Extracts physical GPRs read by the barrier/pinned-setter instruction immediately following a scheduling window.
+/// Extracts physical `(GPR, FPR)` masks read by the barrier/pinned-setter immediately following a scheduling window.
 #[inline]
-fn tail_barrier_use_gprs(inst: &MInst) -> u32 {
-    let mut m = 0u32;
-    let mut add = |v: VReg| {
+fn tail_barrier_use_regs(inst: &MInst) -> (u32, u32) {
+    let mut mg = 0u32;
+    let mut mf = 0u32;
+    let mut add_g = |v: VReg| {
         if v.is_phys() && v.phys_num() < 31 {
-            m |= 1u32 << v.phys_num();
+            mg |= 1u32 << v.phys_num();
+        }
+    };
+    let mut add_f = |v: VReg| {
+        if v.is_phys() {
+            mf |= 1u32 << v.phys_num();
         }
     };
     match *inst {
         MInst::Cbz { reg, .. }
         | MInst::Tbz { reg, .. }
         | MInst::CmpImm { lhs: reg, .. }
+        | MInst::CCmpImm { lhs: reg, .. }
         | MInst::TstImm { lhs: reg, .. }
-        | MInst::AddSubImmFlags { lhs: reg, .. } => add(reg),
+        | MInst::AddSubImmFlags { lhs: reg, .. }
+        | MInst::AndsImm { lhs: reg, .. } => add_g(reg),
         MInst::CmpReg { lhs, rhs, .. }
+        | MInst::CCmpReg { lhs, rhs, .. }
         | MInst::TstReg { lhs, rhs, .. }
-        | MInst::AddSubFlags { lhs, rhs, .. } => {
-            add(lhs);
-            add(rhs);
+        | MInst::AddSubFlags { lhs, rhs, .. }
+        | MInst::AndsReg { lhs, rhs, .. } => {
+            add_g(lhs);
+            add_g(rhs);
         }
-        MInst::Ret { ret_gpr_mask, .. } => m |= ret_gpr_mask as u32,
-        MInst::Call { target, arg_gpr_mask, .. } | MInst::TailCall { target, arg_gpr_mask, .. } => {
+        MInst::FCmp { lhs, rhs, .. } => {
+            add_f(lhs);
+            add_f(rhs);
+        }
+        MInst::Ret { ret_gpr_mask, ret_fpr_mask } => {
+            mg |= ret_gpr_mask as u32;
+            mf |= ret_fpr_mask as u32;
+        }
+        MInst::Call { target, arg_gpr_mask, arg_fpr_mask, .. }
+        | MInst::TailCall { target, arg_gpr_mask, arg_fpr_mask } => {
             if let MCallTarget::Indirect(r) = target {
-                add(r);
+                add_g(r);
             }
-            m |= arg_gpr_mask as u32;
+            mg |= arg_gpr_mask;
+            mf |= arg_fpr_mask as u32;
         }
         _ => {}
     }
-    m
+    (mg, mf)
 }
 
 /// Schedules all non-cold blocks (`insts.len() >= 4`) of `mf` for Apple Silicon out-of-order execution.
 pub fn schedule_func(mf: &mut MFunc) {
-    // Compute `slots_end`: upper byte bound of all `SsaFn::slots` (everything `>= slots_end` is a private spill slot!).
+    // Compute `slots_end`: upper byte bound of all `SsaFn::slots` (everything `>= slots_end` is a private spill slot!),
+    // AND `slot_addr_taken`: any local `StackSlot` whose address is NEVER taken via `SlotAddr`/`SlotCopy` is provably
+    // disjoint from all heap pointers (`BaseOff`/`General`), unlocking load/store hoisting across local slots!
     let mut slots_end = mf.out_args.next_multiple_of(8) as i32;
     for (si, &(size, _, dead)) in mf.slots.iter().enumerate() {
         if !dead && size > 0 && si < mf.slot_offs.len() {
             let end = (mf.slot_offs[si] + size) as i32;
             if end > slots_end {
                 slots_end = end;
+            }
+        }
+    }
+    let mut slot_addr_taken = vec![false; mf.slots.len()];
+    for blk in &mf.blocks {
+        for inst in &blk.insts {
+            match *inst {
+                MInst::SlotAddr { slot, .. } => {
+                    if slot.index() < slot_addr_taken.len() {
+                        slot_addr_taken[slot.index()] = true;
+                    }
+                }
+                MInst::SlotCopy { dst_slot, src_slot, .. } => {
+                    if dst_slot.index() < slot_addr_taken.len() {
+                        slot_addr_taken[dst_slot.index()] = true;
+                    }
+                    if src_slot.index() < slot_addr_taken.len() {
+                        slot_addr_taken[src_slot.index()] = true;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -956,8 +1172,8 @@ pub fn schedule_func(mf: &mut MFunc) {
                 hi += 1;
             }
             if hi - lo >= 3 {
-                let tail_uses = blk.insts.get(hi).map_or(0, tail_barrier_use_gprs);
-                schedule_window(&mut blk.insts[lo..hi], slot_offs, slots_end, tail_uses);
+                let (tail_g, tail_f) = blk.insts.get(hi).map_or((0, 0), tail_barrier_use_regs);
+                schedule_window(&mut blk.insts[lo..hi], slot_offs, slots_end, &slot_addr_taken, tail_g, tail_f);
             }
             lo = hi;
         }
@@ -1185,5 +1401,115 @@ mod tests {
             let got = jit.call_i64(sym_hash("_w90_sched_5insn"), slot.as_ptr() as i64, b).unwrap();
             assert_eq!(got, b + 7 + 11 + mem_v);
         }
+    }
+
+    #[test]
+    fn wave109_sched_a64_hoists_private_slot_load_past_heap_store_prefetch_and_same_base_affinity() {
+        use crate::ir::SlotId;
+        let (x0, x1, x2, x3, x4, x5) =
+            (VReg::phys(0), VReg::phys(1), VReg::phys(2), VReg::phys(3), VReg::phys(4), VReg::phys(5));
+
+        // 1. Non-escaping `LdrSlot(slot 0)` (no `SlotAddr` anywhere in fn) MUST hoist past heap `StrImm [x0]`!
+        // 2. `MInst::Prefetch [x1, #64]` MUST hoist ahead of independent ALU/stores!
+        let mut mf = MFunc {
+            func_id: 0,
+            blocks: vec![MBlock {
+                insts: vec![
+                    MInst::StrImm { src: x2, size: MemSize::U64, base: x0, off: 0 },
+                    MInst::AddSubImm { dst: x3, is64: true, is_sub: false, lhs: x2, imm12: 1, shift12: false },
+                    MInst::LdrSlot { dst: x4, size: MemSize::U64, slot: SlotId(0), off: 0 },
+                    MInst::Prefetch { base: x1, off: 64, write: false, locality: 1 },
+                    MInst::AluShift {
+                        dst: x5,
+                        is64: true,
+                        op: AluOp::Add,
+                        lhs: x4,
+                        rhs: x3,
+                        shift: ShiftKind::Lsl,
+                        amt: 0,
+                    },
+                    MInst::Ret { ret_gpr_mask: 1 << 5, ret_fpr_mask: 0 },
+                ],
+                succs: vec![],
+                loop_depth: 1,
+                is_cold: false,
+            }],
+            vreg_class: vec![],
+            vreg_hint: vec![],
+            slots: vec![(8, 8, false)],
+            slot_offs: vec![0],
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 16,
+            local_bytes: 16,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: true,
+        };
+        schedule_func(&mut mf);
+        let pos_str = mf.blocks[0].insts.iter().position(|i| matches!(i, MInst::StrImm { .. })).unwrap();
+        let pos_ldr = mf.blocks[0].insts.iter().position(|i| matches!(i, MInst::LdrSlot { .. })).unwrap();
+        let pos_pf = mf.blocks[0].insts.iter().position(|i| matches!(i, MInst::Prefetch { .. })).unwrap();
+        assert!(
+            pos_ldr < pos_str && pos_pf < pos_str,
+            "non-escaping LdrSlot and Prefetch must BOTH hoist ahead of heap StrImm: {:?}",
+            mf.blocks[0].insts
+        );
+    }
+
+    #[test]
+    fn wave112_ldppost_not_barrier_hoists_second_stream_and_preserves_base_order() {
+        let (x0, x1) = (VReg::phys(0), VReg::phys(1));
+        let (v0, v1, v2, v3, v4, v5) =
+            (VReg::phys(0), VReg::phys(1), VReg::phys(2), VReg::phys(3), VReg::phys(4), VReg::phys(5));
+        let mut mf = MFunc {
+            func_id: 2,
+            blocks: vec![MBlock {
+                insts: vec![
+                    MInst::LdpPost { dst1: v0, dst2: v1, size: MemSize::V128, base: x0, inc: 64 },
+                    MInst::LdpImm { dst1: v2, dst2: v3, size: MemSize::V128, base: x0, off: -32 },
+                    MInst::VecBin { dst: v4, op: crate::ir::VecBinOp::Add, elem: VecElem::I32, lhs: v4, rhs: v0 },
+                    MInst::VecBin { dst: v5, op: crate::ir::VecBinOp::Sub, elem: VecElem::I32, lhs: v5, rhs: v1 },
+                    MInst::LdpPost { dst1: v0, dst2: v1, size: MemSize::V128, base: x1, inc: 64 },
+                    MInst::VecBin { dst: v4, op: crate::ir::VecBinOp::Add, elem: VecElem::I32, lhs: v4, rhs: v2 },
+                    MInst::VecBin { dst: v5, op: crate::ir::VecBinOp::Sub, elem: VecElem::I32, lhs: v5, rhs: v3 },
+                    MInst::VecBin { dst: v4, op: crate::ir::VecBinOp::Add, elem: VecElem::I32, lhs: v4, rhs: v0 },
+                    MInst::VecBin { dst: v5, op: crate::ir::VecBinOp::Sub, elem: VecElem::I32, lhs: v5, rhs: v1 },
+                    MInst::Ret { ret_gpr_mask: 0, ret_fpr_mask: (1 << 4) | (1 << 5) },
+                ],
+                succs: vec![],
+                loop_depth: 1,
+                is_cold: false,
+            }],
+            vreg_class: vec![],
+            vreg_hint: vec![],
+            slots: vec![],
+            slot_offs: vec![],
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: true,
+        };
+        schedule_func(&mut mf);
+        let ins = &mf.blocks[0].insts;
+        let pos_p0 = ins.iter().position(|i| matches!(i, MInst::LdpPost { base, .. } if *base == x0)).unwrap();
+        let pos_imm0 = ins.iter().position(|i| matches!(i, MInst::LdpImm { base, .. } if *base == x0)).unwrap();
+        let pos_p1 = ins.iter().position(|i| matches!(i, MInst::LdpPost { base, .. } if *base == x1)).unwrap();
+        let first_v2 = ins
+            .iter()
+            .position(|i| matches!(i, MInst::VecBin { op: crate::ir::VecBinOp::Add, rhs, .. } if *rhs == v2))
+            .unwrap();
+        assert!(pos_p0 < pos_imm0, "RAW on x0 must keep LdpPost(x0) before LdpImm(x0, #-32): {ins:?}");
+        assert!(
+            pos_p1 < first_v2,
+            "second stream LdpPost(x1) must hoist above independent NEON compute in unified window: {ins:?}"
+        );
     }
 }

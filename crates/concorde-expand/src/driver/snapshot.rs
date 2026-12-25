@@ -172,6 +172,7 @@ impl Expander {
             mod_root: p.mod_root,
             lexer: None,
             lexer1: None,
+            derive_lexer: std::sync::Mutex::new(None),
             pm: None,
             attr_rule_names: p.attr_rule_names,
             derive_rule_names: p.derive_rule_names,
@@ -183,6 +184,8 @@ impl Expander {
             item_epoch: p.item_epoch,
             quiescent_epoch: p.quiescent_epoch,
             odd_attrs: Default::default(),
+            loc_cache: Default::default(),
+            final_world: false,
         };
         ex.restore_uses(p.uses);
         ex

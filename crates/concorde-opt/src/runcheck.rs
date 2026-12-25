@@ -1359,7 +1359,7 @@ impl Run<'_, '_> {
                 vals[dst_old.index()] = old;
                 (dst_ok, ok)
             }
-            Inst::Fence { .. } => return Ok(Then::Go),
+            Inst::Fence { .. } | Inst::Prefetch { .. } => return Ok(Then::Go),
             Inst::VecSplat { dst, elem, src } => {
                 let v = get(src);
                 (dst, lanes(elem, |_| v))

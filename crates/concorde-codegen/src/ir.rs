@@ -207,6 +207,8 @@ pub const FN_HINT_INLINE_NEVER: u8 = 1 << 2;
 pub const FN_HINT_COLD: u8 = 1 << 3;
 /// Hidden `sret` return pointer passed as `OP_PARAM(TY_PTR, sub=0)` (`AbiReg::Gpr(0)`).
 pub const FN_HINT_SRET: u8 = 1 << 4;
+/// Internal Rust function whose Rust return type is `bool` (value strictly `0` or `1` in `Gpr(0)`).
+pub const FN_HINT_RET_BOOL: u8 = 1 << 5;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Caps {
@@ -256,6 +258,11 @@ pub struct ModuleBuf {
     /// does). A dead-stripping back end (`strip.rs`) then keeps a function a relocation points at only when kept code
     /// addresses that relocation's item; relocations outside every listed item always count.
     pub data_items: Vec<(u32, u32)>,
+    /// Subset of `data_items` (`(offset, length)`, sorted non-overlapping) guaranteed immutable by Rust language
+    /// semantics (compile-time evaluated non-`mut`, non-`extern`, non-exported `Freeze` statics such as `LocalKey<T>`,
+    /// plus immutable vtables / `Location` / const blobs). Used by `concorde-opt` (`ReadOnlyData`) to devirtualize
+    /// function pointers even when `&S` is passed to non-readonly helpers like `LocalKey::with`.
+    pub immut_data_items: Vec<(u32, u32)>,
     /// What a frontend measured of the functions while it wrote their ops (lowering's merge does), so the back end
     /// need not read those ops before it emits them (`Measured`).
     pub measured: Option<Box<Measured>>,
@@ -287,6 +294,13 @@ pub struct ModuleBuf {
     /// Indexed by `trait_method_def`: whether any code in the closed program invokes or reifies that virtual trait
     /// method. Empty when VFE is inactive.
     pub virt_called: Vec<bool>,
+    /// Vtable method signature entries `(data_reloc_off, trait_method_def, sig_hash)` for closed-world per-instantiation
+    /// single-impl vtable devirtualization (keeps cross-trait content-dedup collisions intact; `sig_hash == 0` poisons
+    /// `trait_method_def`). Empty when VFE is inactive or after devirt consumes it.
+    pub vtable_method_sigs: Vec<(u32, u32, u64)>,
+    /// Virtual call sites `(op_idx, trait_method_def, sig_hash)` recorded during lowering when closed-world VFE is
+    /// active, consumed by single-implementation vtable devirtualization before reachability/peephole/`concorde-opt`.
+    pub virt_call_sites: Vec<(u32, u32, u64)>,
     /// Table of raw ARM64 instruction words referenced by `OP_RAW_A64` (`op.a = start`, `op.b = len`).
     /// Uploaded to Metal GPU on demand (zero overhead when empty).
     pub raw_a64: Vec<u32>,
@@ -318,6 +332,19 @@ pub struct ModuleBuf {
     /// Per-function Rust attribute hints (`FN_HINT_INLINE*` / `FN_HINT_COLD`), indexed by `FuncId.0`.
     /// Empty on `-O0` / `--fast` (`0` bytes / `0` ns overhead).
     pub fn_hints: Vec<u8>,
+    /// Per-function `noalias` parameter bitmasks indexed by `FuncId.0`: bit `r` (`0..16`, GPR `r` of `OP_PARAM`)
+    /// marks `&mut T`, `Box<T>`, or freeze `&T` with non-ZST pointee (memory aliasing only; never fold ptr equality).
+    /// Empty on `-O0` / `--fast` (`0` bytes / `0` ns overhead).
+    pub param_noalias: Vec<u16>,
+    /// Per-function `readonly` parameter bitmasks indexed by `FuncId.0`: bit `r` (`0..16`, GPR `r` of `OP_PARAM`)
+    /// marks `&T` where `T: Freeze` (`!contains_unsafe_cell(T)`) and non-ZST pointee (immutable across call).
+    /// Empty on `-O0` / `--fast` (`0` bytes / `0` ns overhead).
+    pub param_readonly: Vec<u16>,
+    /// Sparse per-field word-freeze bitmasks `(fid, gpr_r, word_mask)` for `&T` (and single-field struct wrappers
+    /// around `&T`, e.g. `TyCtxt<'tcx>`) where `T` is `!Freeze` (e.g. `GlobalCtxt`, `FnCtxt`, `InferCtxt`):
+    /// sorted by `(fid, gpr_r)`. Bit `k` (`0..64`) is `1` iff ALL 8 bytes `[8*k .. 8*k+8)` of `*param` lie strictly
+    /// inside `Freeze` fields with zero `UnsafeCell`/`UnsafePinned` overlap. Empty on `-O0` / `--fast`.
+    pub param_word_freeze: Vec<(u32, u8, u64)>,
     /// Whether some op may carry `FLAG_NONNULL`. `false` on `-O0` / `--fast`.
     pub has_nonnull: bool,
 }
@@ -394,6 +421,7 @@ impl ModuleBuf {
             tbss_len: 0,
             personality: None,
             data_items: Vec::new(),
+            immut_data_items: Vec::new(),
             measured: None,
             names: Vec::new(),
             exports: Vec::new(),
@@ -403,6 +431,8 @@ impl ModuleBuf {
             strip_plan: None,
             vtable_method_relocs: Vec::new(),
             virt_called: Vec::new(),
+            vtable_method_sigs: Vec::new(),
+            virt_call_sites: Vec::new(),
             raw_a64: Vec::new(),
             rodata_items: Vec::new(),
             compact_eh: false,
@@ -412,6 +442,9 @@ impl ModuleBuf {
             func_frame_objs: Vec::new(),
             record_frame_objs: false,
             fn_hints: Vec::new(),
+            param_noalias: Vec::new(),
+            param_readonly: Vec::new(),
+            param_word_freeze: Vec::new(),
             has_nonnull: false,
         })
     }
@@ -458,6 +491,54 @@ impl ModuleBuf {
     #[inline]
     pub fn fn_hint(&self, fid: u32) -> u8 {
         self.fn_hints.get(fid as usize).copied().unwrap_or(0)
+    }
+
+    /// Records Rust pointer parameter alias/immutability bitmasks (`bit r` = `AbiReg::Gpr(r)`) for `fid`
+    /// (zero allocation when both masks are `0`).
+    #[inline]
+    pub fn set_param_attrs(&mut self, fid: u32, noalias: u16, readonly: u16) {
+        let fi = fid as usize;
+        if noalias != 0 {
+            if self.param_noalias.len() <= fi {
+                self.param_noalias.resize(fi + 1, 0);
+            }
+            self.param_noalias[fi] |= noalias;
+        }
+        if readonly != 0 {
+            if self.param_readonly.len() <= fi {
+                self.param_readonly.resize(fi + 1, 0);
+            }
+            self.param_readonly[fi] |= readonly;
+        }
+    }
+
+    /// Returns the `noalias` GPR parameter bitmask for `fid` (`0` when unrecorded).
+    #[inline]
+    pub fn param_noalias_mask(&self, fid: u32) -> u16 {
+        self.param_noalias.get(fid as usize).copied().unwrap_or(0)
+    }
+
+    /// Returns the `readonly` GPR parameter bitmask for `fid` (`0` when unrecorded).
+    #[inline]
+    pub fn param_readonly_mask(&self, fid: u32) -> u16 {
+        self.param_readonly.get(fid as usize).copied().unwrap_or(0)
+    }
+
+    /// Records a sparse per-field 8-byte word-freeze mask (`bit k` = `[8*k..8*k+8)` is strictly `Freeze`) for
+    /// `OP_PARAM` `AbiReg::Gpr(reg)` of `fid` (zero-alloc when `word_mask == 0`).
+    #[inline]
+    pub fn add_param_word_freeze(&mut self, fid: u32, reg: u8, word_mask: u64) {
+        if word_mask != 0 && reg < 8 {
+            self.param_word_freeze.push((fid, reg, word_mask));
+        }
+    }
+
+    /// Looks up the sparse per-field word-freeze mask for `(fid, reg)` in a sorted `param_word_freeze` table (`0` if absent).
+    #[inline]
+    pub fn param_word_freeze_mask(&self, fid: u32, reg: u8) -> u64 {
+        self.param_word_freeze
+            .binary_search_by_key(&(fid, reg), |&(f, r, _)| (f, r))
+            .map_or(0, |i| self.param_word_freeze[i].2)
     }
 
     /// Records exact stack-frame object boundaries `(off, size)` and final prologue frame size for `fid`.

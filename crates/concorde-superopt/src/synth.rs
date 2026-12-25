@@ -114,10 +114,17 @@ fn canonicalize_const_div_rem(prog: &SuperProg) -> Option<(Vec<RawSuperInst>, u8
     let n_in = prog.n_inputs;
     let total_orig = n_in as usize + prog.insts.len();
 
-    // Count uses of each original reg (and how many of those uses are `ICmpEq0`) so dead `URem`/`SRem`
-    // that only feed a Lemire `ICmpEq0` test don't emit unused `UMulH`/`SMulH` instructions.
+    // Pre-pass: identify `Const(0)` registers and count uses of each original reg (including Lemire
+    // `ICmpEq0` / `ICmpEq(_, 0)` / `ICmpNe(_, 0)` uses) so dead `URem`/`SRem` that only feed a Lemire
+    // divisibility test don't emit unused `UMulH`/`SMulH` instructions.
+    let mut is_zero_const = vec![false; total_orig];
+    for (idx, inst) in prog.insts.iter().enumerate() {
+        if inst.op == SuperOp::Const && (inst.imm & mask) == 0 {
+            is_zero_const[n_in as usize + idx] = true;
+        }
+    }
     let mut total_uses = vec![0u32; total_orig];
-    let mut eq0_uses = vec![0u32; total_orig];
+    let mut lemire_uses = vec![0u32; total_orig];
     if (prog.out_reg as usize) < total_orig {
         total_uses[prog.out_reg as usize] += 1;
     }
@@ -126,11 +133,18 @@ fn canonicalize_const_div_rem(prog: &SuperProg) -> Option<(Vec<RawSuperInst>, u8
         if arity >= 1 && (inst.a as usize) < total_orig {
             total_uses[inst.a as usize] += 1;
             if inst.op == SuperOp::ICmpEq0 {
-                eq0_uses[inst.a as usize] += 1;
+                lemire_uses[inst.a as usize] += 1;
             }
         }
         if arity >= 2 && (inst.b as usize) < total_orig {
             total_uses[inst.b as usize] += 1;
+            if matches!(inst.op, SuperOp::ICmpEq | SuperOp::ICmpNe) {
+                if (inst.a as usize) < total_orig && is_zero_const[inst.b as usize] {
+                    lemire_uses[inst.a as usize] += 1;
+                } else if (inst.a as usize) < total_orig && is_zero_const[inst.a as usize] {
+                    lemire_uses[inst.b as usize] += 1;
+                }
+            }
         }
         if arity >= 3 && (inst.c as usize) < total_orig {
             total_uses[inst.c as usize] += 1;
@@ -154,6 +168,65 @@ fn canonicalize_const_div_rem(prog: &SuperProg) -> Option<(Vec<RawSuperInst>, u8
         }
         out.push(RawSuperInst { op: op as u8, a, b, c, imm, imm_hi });
         Some(idx as u8)
+    };
+
+    // Wave 117: Shared exact Lemire divisibility emitter for BOTH `== 0` (`is_ne = false`) AND
+    // `!= 0` (`is_ne = true`), covering unsigned & signed odd + even non-pow2 divisors `d >= 3`!
+    let emit_lemire_zero_cmp = |out: &mut Vec<RawSuperInst>,
+                                rem_orig: usize,
+                                is_ne: bool,
+                                remap: &[u8],
+                                urem_const: &[Option<(u8, u64)>],
+                                srem_const: &[Option<(u8, i64)>]|
+     -> Option<u8> {
+        if let Some((a_orig, d)) = urem_const[rem_orig]
+            && d >= 3
+            && !d.is_power_of_two()
+        {
+            let tz = d.trailing_zeros();
+            let odd = d >> tz;
+            let inv = mod_inv_2k(odd, bits)?;
+            let ra = remap[a_orig as usize];
+            let bound = (mask / d) & mask;
+            let ki = push_raw(out, SuperOp::Const, 0, 0, 0, inv & mask, 0)?;
+            let mut prod = push_raw(out, SuperOp::Mul, ra, ki, 0, 0, 0)?;
+            if tz > 0 {
+                prod = push_raw(out, SuperOp::RorImm, prod, 0, 0, tz as u64, 0)?;
+            }
+            let kb = push_raw(out, SuperOp::Const, 0, 0, 0, bound, 0)?;
+            return if is_ne {
+                push_raw(out, SuperOp::ICmpULt, kb, prod, 0, 0, 0)
+            } else {
+                push_raw(out, SuperOp::ICmpULe, prod, kb, 0, 0, 0)
+            };
+        }
+        if let Some((a_orig, d)) = srem_const[rem_orig]
+            && d >= 3
+            && (d as u64) < sign
+            && !(d as u64).is_power_of_two()
+        {
+            let du = d as u64;
+            let tz = du.trailing_zeros();
+            let odd = du >> tz;
+            let inv = mod_inv_2k(odd, bits)?;
+            let ra = remap[a_orig as usize];
+            let half_b = ((sign - 1) / du) & mask;
+            let full_b = half_b.wrapping_mul(2) & mask;
+            let ki = push_raw(out, SuperOp::Const, 0, 0, 0, inv & mask, 0)?;
+            let prod = push_raw(out, SuperOp::Mul, ra, ki, 0, 0, 0)?;
+            let kh = push_raw(out, SuperOp::Const, 0, 0, 0, half_b.wrapping_shl(tz) & mask, 0)?;
+            let mut shifted = push_raw(out, SuperOp::Add, prod, kh, 0, 0, 0)?;
+            if tz > 0 {
+                shifted = push_raw(out, SuperOp::RorImm, shifted, 0, 0, tz as u64, 0)?;
+            }
+            let kf = push_raw(out, SuperOp::Const, 0, 0, 0, full_b, 0)?;
+            return if is_ne {
+                push_raw(out, SuperOp::ICmpULt, kf, shifted, 0, 0, 0)
+            } else {
+                push_raw(out, SuperOp::ICmpULe, shifted, kf, 0, 0, 0)
+            };
+        }
+        None
     };
 
     let emit_udiv_gm = |out: &mut Vec<RawSuperInst>, ra: u8, d: u64| -> Option<u8> {
@@ -211,47 +284,29 @@ fn canonicalize_const_div_rem(prog: &SuperProg) -> Option<(Vec<RawSuperInst>, u8
         }
         let new_reg = match inst.op {
             SuperOp::ICmpEq0 => {
-                if let Some((a_orig, d)) = urem_const[inst.a as usize]
-                    && d >= 3
-                    && !d.is_power_of_two()
-                {
-                    let tz = d.trailing_zeros();
-                    let odd = d >> tz;
-                    if let Some(inv) = mod_inv_2k(odd, bits) {
-                        let ra = remap[a_orig as usize];
-                        let bound = (mask / d) & mask;
-                        let ki = push_raw(&mut out, SuperOp::Const, 0, 0, 0, inv & mask, 0)?;
-                        let mut prod = push_raw(&mut out, SuperOp::Mul, ra, ki, 0, 0, 0)?;
-                        if tz > 0 {
-                            prod = push_raw(&mut out, SuperOp::RorImm, prod, 0, 0, tz as u64, 0)?;
-                        }
-                        let kb = push_raw(&mut out, SuperOp::Const, 0, 0, 0, bound, 0)?;
-                        changed = true;
-                        push_raw(&mut out, SuperOp::ICmpULe, prod, kb, 0, 0, 0)?
-                    } else {
-                        push_raw(&mut out, inst.op, remap[inst.a as usize], 0, 0, inst.imm, inst.imm_hi)?
-                    }
-                } else if let Some((a_orig, d)) = srem_const[inst.a as usize]
-                    && d >= 3
-                    && (d & 1) == 1
-                    && (d as u64) < sign
-                {
-                    if let Some(inv) = mod_inv_2k(d as u64, bits) {
-                        let ra = remap[a_orig as usize];
-                        let half_b = ((sign - 1) / (d as u64)) & mask;
-                        let full_b = half_b.wrapping_mul(2) & mask;
-                        let ki = push_raw(&mut out, SuperOp::Const, 0, 0, 0, inv & mask, 0)?;
-                        let prod = push_raw(&mut out, SuperOp::Mul, ra, ki, 0, 0, 0)?;
-                        let kh = push_raw(&mut out, SuperOp::Const, 0, 0, 0, half_b, 0)?;
-                        let shifted = push_raw(&mut out, SuperOp::Add, prod, kh, 0, 0, 0)?;
-                        let kf = push_raw(&mut out, SuperOp::Const, 0, 0, 0, full_b, 0)?;
-                        changed = true;
-                        push_raw(&mut out, SuperOp::ICmpULe, shifted, kf, 0, 0, 0)?
-                    } else {
-                        push_raw(&mut out, inst.op, remap[inst.a as usize], 0, 0, inst.imm, inst.imm_hi)?
-                    }
+                if let Some(r) = emit_lemire_zero_cmp(&mut out, inst.a as usize, false, &remap, &urem_const, &srem_const) {
+                    changed = true;
+                    r
                 } else {
                     push_raw(&mut out, inst.op, remap[inst.a as usize], 0, 0, inst.imm, inst.imm_hi)?
+                }
+            }
+            SuperOp::ICmpEq | SuperOp::ICmpNe => {
+                let is_ne = inst.op == SuperOp::ICmpNe;
+                let rem_side = if const_val[inst.b as usize] == Some(0) {
+                    Some(inst.a as usize)
+                } else if const_val[inst.a as usize] == Some(0) {
+                    Some(inst.b as usize)
+                } else {
+                    None
+                };
+                if let Some(rem_r) = rem_side
+                    && let Some(r) = emit_lemire_zero_cmp(&mut out, rem_r, is_ne, &remap, &urem_const, &srem_const)
+                {
+                    changed = true;
+                    r
+                } else {
+                    push_raw(&mut out, inst.op, remap[inst.a as usize], remap[inst.b as usize], 0, inst.imm, inst.imm_hi)?
                 }
             }
             SuperOp::UDiv => {
@@ -273,7 +328,7 @@ fn canonicalize_const_div_rem(prog: &SuperProg) -> Option<(Vec<RawSuperInst>, u8
                     let only_lemire = !d.is_power_of_two()
                         && d >= 3
                         && total_uses[orig_reg] > 0
-                        && total_uses[orig_reg] == eq0_uses[orig_reg];
+                        && total_uses[orig_reg] == lemire_uses[orig_reg];
                     if only_lemire {
                         changed = true;
                         remap[inst.a as usize]
@@ -313,9 +368,9 @@ fn canonicalize_const_div_rem(prog: &SuperProg) -> Option<(Vec<RawSuperInst>, u8
                     if d >= 2 && (d as u64) < sign {
                         srem_const[orig_reg] = Some((inst.a, d));
                         let only_lemire = d >= 3
-                            && (d & 1) == 1
+                            && !(d as u64).is_power_of_two()
                             && total_uses[orig_reg] > 0
-                            && total_uses[orig_reg] == eq0_uses[orig_reg];
+                            && total_uses[orig_reg] == lemire_uses[orig_reg];
                         if only_lemire {
                             changed = true;
                             remap[inst.a as usize]
@@ -378,9 +433,481 @@ pub fn prove_super_equiv(orig: &SuperProg, cand: &SuperProg, conflict_budget: u3
 
 /// Bit-width-tiered formal equivalence proof (`8b` fast disproof when width-polymorphic -> exact full-width
 /// AIG + 1-UIP CDCL SAT proof). `Proven` is returned ONLY after full-width formal `UNSAT` or exhaustive proof!
+/// Exact `O(n)` symbolic equivalence prover for affine forms over the ring `Z / 2^W Z`:
+/// `f(x_0..x_{n-1}) = c_0 + sum_i c_i * x_i (mod 2^W)`.
+///
+/// Covers `Const`, `Copy`, `Add`, `Sub`, `Neg`, `Not` (`!x == -1 - x mod 2^W`), `AddImm`, `SubImm`,
+/// `ShlImm`, `AddLsl`, `SubLsl`, and constant-multiplier `Mul`/`MAdd`/`MSub`. Proves 64-bit stride
+/// & `AddLsl`/`lea` strength reductions (e.g. `x * 45`, `(x + 1) * 24`) in ~50ns with ZERO SAT timeouts,
+/// and produces an immediate concrete counterexample whenever any coefficient differs!
+fn try_prove_affine_ring(orig: &SuperProg, cand: &SuperProg) -> Option<SuperProveResult> {
+    if !orig.ty.is_scalar() || orig.ty != cand.ty || orig.n_inputs != cand.n_inputs {
+        return None;
+    }
+    let n_in = orig.n_inputs as usize;
+    if n_in > MAX_SUPER_INPUTS {
+        return None;
+    }
+    let mask = orig.ty.scalar_mask();
+    let sm = orig.ty.shift_mask();
+
+    // Wave 118: Degree-2 modular ring polynomial over `(Z / 2^W Z)[x_0, ..., x_{n-1}]`
+    // (`c0 + sum_i coeff[i]*x_i + sum_{i<=j} quad[i][j]*x_i*x_j`): proves ALL affine AND
+    // degree-2 ring identities (`Mul(-a, -b) == Mul(a, b)`, `MAdd(-a, -b, c) == MAdd(a, b, c)`,
+    // `(a + b)*(a - b) == a*a - b*b`, `(a + k1)*(b + k2)`) across `2^(64*n)` in ~40ns with 0 CDCL!
+    #[derive(Clone, Copy)]
+    struct Aff {
+        c0: u64,
+        coeff: [u64; MAX_SUPER_INPUTS],
+        quad: [[u64; MAX_SUPER_INPUTS]; MAX_SUPER_INPUTS],
+        has_quad: bool,
+    }
+    impl Aff {
+        fn zero() -> Self {
+            Self {
+                c0: 0,
+                coeff: [0; MAX_SUPER_INPUTS],
+                quad: [[0; MAX_SUPER_INPUTS]; MAX_SUPER_INPUTS],
+                has_quad: false,
+            }
+        }
+        fn konst(v: u64, mask: u64) -> Self {
+            let mut r = Self::zero();
+            r.c0 = v & mask;
+            r
+        }
+        fn input(i: usize) -> Self {
+            let mut a = Self::zero();
+            a.coeff[i] = 1;
+            a
+        }
+        fn is_const(&self, n_in: usize) -> bool {
+            !self.has_quad && self.coeff[..n_in].iter().all(|&c| c == 0)
+        }
+        fn add(self, o: Self, n_in: usize, mask: u64) -> Self {
+            let mut r = Self::zero();
+            r.c0 = self.c0.wrapping_add(o.c0) & mask;
+            for i in 0..n_in {
+                r.coeff[i] = self.coeff[i].wrapping_add(o.coeff[i]) & mask;
+            }
+            if self.has_quad || o.has_quad {
+                for i in 0..n_in {
+                    for j in i..n_in {
+                        let q = self.quad[i][j].wrapping_add(o.quad[i][j]) & mask;
+                        r.quad[i][j] = q;
+                        if q != 0 {
+                            r.has_quad = true;
+                        }
+                    }
+                }
+            }
+            r
+        }
+        fn sub(self, o: Self, n_in: usize, mask: u64) -> Self {
+            let mut r = Self::zero();
+            r.c0 = self.c0.wrapping_sub(o.c0) & mask;
+            for i in 0..n_in {
+                r.coeff[i] = self.coeff[i].wrapping_sub(o.coeff[i]) & mask;
+            }
+            if self.has_quad || o.has_quad {
+                for i in 0..n_in {
+                    for j in i..n_in {
+                        let q = self.quad[i][j].wrapping_sub(o.quad[i][j]) & mask;
+                        r.quad[i][j] = q;
+                        if q != 0 {
+                            r.has_quad = true;
+                        }
+                    }
+                }
+            }
+            r
+        }
+        fn scale(self, k: u64, n_in: usize, mask: u64) -> Self {
+            let k = k & mask;
+            let mut r = Self::zero();
+            r.c0 = self.c0.wrapping_mul(k) & mask;
+            for i in 0..n_in {
+                r.coeff[i] = self.coeff[i].wrapping_mul(k) & mask;
+            }
+            if self.has_quad && k != 0 {
+                for i in 0..n_in {
+                    for j in i..n_in {
+                        let q = self.quad[i][j].wrapping_mul(k) & mask;
+                        r.quad[i][j] = q;
+                        if q != 0 {
+                            r.has_quad = true;
+                        }
+                    }
+                }
+            }
+            r
+        }
+        fn mul(self, o: Self, n_in: usize, mask: u64) -> Option<Self> {
+            if self.is_const(n_in) {
+                return Some(o.scale(self.c0, n_in, mask));
+            }
+            if o.is_const(n_in) {
+                return Some(self.scale(o.c0, n_in, mask));
+            }
+            if self.has_quad || o.has_quad {
+                return None;
+            }
+            let mut r = Self::zero();
+            r.c0 = self.c0.wrapping_mul(o.c0) & mask;
+            for i in 0..n_in {
+                let lin = self
+                    .c0
+                    .wrapping_mul(o.coeff[i])
+                    .wrapping_add(o.c0.wrapping_mul(self.coeff[i]))
+                    & mask;
+                r.coeff[i] = lin;
+            }
+            for i in 0..n_in {
+                let ai = self.coeff[i];
+                if ai == 0 {
+                    continue;
+                }
+                for j in 0..n_in {
+                    let bj = o.coeff[j];
+                    if bj == 0 {
+                        continue;
+                    }
+                    let (lo, hi) = if i <= j { (i, j) } else { (j, i) };
+                    let q = r.quad[lo][hi].wrapping_add(ai.wrapping_mul(bj)) & mask;
+                    r.quad[lo][hi] = q;
+                }
+            }
+            for i in 0..n_in {
+                for j in i..n_in {
+                    if r.quad[i][j] != 0 {
+                        r.has_quad = true;
+                    }
+                }
+            }
+            Some(r)
+        }
+        fn neg(self, n_in: usize, mask: u64) -> Self {
+            Self::zero().sub(self, n_in, mask)
+        }
+        fn bitnot(self, n_in: usize, mask: u64) -> Self {
+            Self::konst(mask, mask).sub(self, n_in, mask)
+        }
+        fn eq_poly(&self, o: &Self, n_in: usize) -> bool {
+            if self.c0 != o.c0 || self.coeff[..n_in] != o.coeff[..n_in] {
+                return false;
+            }
+            if !self.has_quad && !o.has_quad {
+                return true;
+            }
+            for i in 0..n_in {
+                for j in i..n_in {
+                    if self.quad[i][j] != o.quad[i][j] {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    }
+
+    let eval_aff = |prog: &SuperProg| -> Option<Aff> {
+        let mut regs = Vec::with_capacity(n_in + prog.insts.len());
+        for i in 0..n_in {
+            regs.push(Aff::input(i));
+        }
+        for inst in &prog.insts {
+            let v = match inst.op {
+                SuperOp::Nop => Aff::zero(),
+                SuperOp::Const => Aff::konst(inst.imm, mask),
+                SuperOp::Copy => *regs.get(inst.a as usize)?,
+                SuperOp::Add => regs.get(inst.a as usize)?.add(*regs.get(inst.b as usize)?, n_in, mask),
+                SuperOp::Sub => regs.get(inst.a as usize)?.sub(*regs.get(inst.b as usize)?, n_in, mask),
+                SuperOp::Neg => regs.get(inst.a as usize)?.neg(n_in, mask),
+                SuperOp::Not => regs.get(inst.a as usize)?.bitnot(n_in, mask),
+                SuperOp::AddImm => regs.get(inst.a as usize)?.add(Aff::konst(inst.imm, mask), n_in, mask),
+                SuperOp::SubImm => regs.get(inst.a as usize)?.sub(Aff::konst(inst.imm, mask), n_in, mask),
+                SuperOp::ShlImm => {
+                    let k = 1u64.wrapping_shl((inst.imm as u32) & sm) & mask;
+                    regs.get(inst.a as usize)?.scale(k, n_in, mask)
+                }
+                SuperOp::AddLsl => {
+                    let k = 1u64.wrapping_shl((inst.imm as u32) & sm) & mask;
+                    let rhs = regs.get(inst.b as usize)?.scale(k, n_in, mask);
+                    regs.get(inst.a as usize)?.add(rhs, n_in, mask)
+                }
+                SuperOp::SubLsl => {
+                    let k = 1u64.wrapping_shl((inst.imm as u32) & sm) & mask;
+                    let rhs = regs.get(inst.b as usize)?.scale(k, n_in, mask);
+                    regs.get(inst.a as usize)?.sub(rhs, n_in, mask)
+                }
+                SuperOp::Mul => {
+                    let a = *regs.get(inst.a as usize)?;
+                    let b = *regs.get(inst.b as usize)?;
+                    a.mul(b, n_in, mask)?
+                }
+                SuperOp::MAdd | SuperOp::MSub => {
+                    let a = *regs.get(inst.a as usize)?;
+                    let b = *regs.get(inst.b as usize)?;
+                    let c = *regs.get(inst.c as usize)?;
+                    let prod = a.mul(b, n_in, mask)?;
+                    if inst.op == SuperOp::MAdd {
+                        c.add(prod, n_in, mask)
+                    } else {
+                        c.sub(prod, n_in, mask)
+                    }
+                }
+                _ => return None,
+            };
+            regs.push(v);
+        }
+        regs.get(prog.out_reg as usize).copied()
+    };
+
+    let oa = eval_aff(orig)?;
+    let ca = eval_aff(cand)?;
+    if oa.eq_poly(&ca, n_in) {
+        return Some(SuperProveResult::Proven);
+    }
+    let mut cex = [Val128::ZERO; MAX_SUPER_INPUTS];
+    if oa.c0 == ca.c0 {
+        let mut found = false;
+        for i in 0..n_in {
+            if oa.coeff[i] != ca.coeff[i] {
+                cex[i] = Val128::from_u64(1);
+                found = true;
+                break;
+            }
+        }
+        if !found && (oa.has_quad || ca.has_quad) {
+            'q: for i in 0..n_in {
+                for j in i..n_in {
+                    if oa.quad[i][j] != ca.quad[i][j] {
+                        cex[i] = Val128::from_u64(1);
+                        cex[j] = Val128::from_u64(1);
+                        break 'q;
+                    }
+                }
+            }
+        }
+    }
+    if eval_prog_cpu(orig, &cex[..n_in]) != eval_prog_cpu(cand, &cex[..n_in]) {
+        Some(SuperProveResult::Counterexample(cex))
+    } else {
+        None
+    }
+}
+
+/// Exact `O(2^n)` truth-table equivalence prover for pure bit-position-independent programs
+/// (`n_inputs <= 6`) across all scalar widths (`I8..I64`) and 128-bit NEON (`V128`).
+///
+/// Because no instruction transfers information between bit positions `k` and `k'`, `orig(x) == cand(x)`
+/// for all `2^(W * n)` inputs iff they agree on all `2^n` (`<= 64`) all-zeros/all-ones input corners!
+fn try_prove_bitwise_truth_table(orig: &SuperProg, cand: &SuperProg) -> Option<SuperProveResult> {
+    if orig.ty != cand.ty || orig.n_inputs != cand.n_inputs {
+        return None;
+    }
+    let n_in = orig.n_inputs as usize;
+    if n_in > 6 || n_in > MAX_SUPER_INPUTS {
+        return None;
+    }
+    let is_pure_bitwise = |op: SuperOp| -> bool {
+        matches!(
+            op,
+            SuperOp::Nop
+                | SuperOp::Copy
+                | SuperOp::Const
+                | SuperOp::ConstVec
+                | SuperOp::And
+                | SuperOp::Or
+                | SuperOp::Xor
+                | SuperOp::Not
+                | SuperOp::Bic
+                | SuperOp::Orn
+                | SuperOp::Eon
+                | SuperOp::AndImm
+                | SuperOp::OrImm
+                | SuperOp::XorImm
+                | SuperOp::VecAnd
+                | SuperOp::VecOr
+                | SuperOp::VecXor
+                | SuperOp::VecNot
+                | SuperOp::VecBic
+                | SuperOp::VecBsl
+                | SuperOp::VecBit
+                | SuperOp::VecBif
+                | SuperOp::VecEor3
+        )
+    };
+    if !orig.insts.iter().all(|i| is_pure_bitwise(i.op))
+        || !cand.insts.iter().all(|i| is_pure_bitwise(i.op))
+    {
+        return None;
+    }
+    let ones = if orig.ty == SuperType::V128 {
+        Val128::ALL_ONES
+    } else {
+        Val128::from_u64(orig.ty.scalar_mask())
+    };
+    let n_corners = 1usize << n_in;
+    for mask_bits in 0..n_corners {
+        let mut inp = [Val128::ZERO; MAX_SUPER_INPUTS];
+        for i in 0..n_in {
+            if ((mask_bits >> i) & 1) != 0 {
+                inp[i] = ones;
+            }
+        }
+        if eval_prog_cpu(orig, &inp[..n_in]) != eval_prog_cpu(cand, &inp[..n_in]) {
+            return Some(SuperProveResult::Counterexample(inp));
+        }
+    }
+    Some(SuperProveResult::Proven)
+}
+
+/// Exact 256-point lane-parallel equivalence prover for 1-input 16×8-bit NEON (`V128`) programs:
+/// every op operates independently on each byte lane `j ∈ 0..16`, so testing all 256 splatted bytes
+/// `splat_u8(v)` exhaustively verifies every lane across all `2^128` inputs in ~4 microseconds!
+fn try_prove_v128_byte_lane_1in(orig: &SuperProg, cand: &SuperProg) -> Option<SuperProveResult> {
+    if orig.ty != SuperType::V128 || cand.ty != SuperType::V128 || orig.n_inputs != 1 || cand.n_inputs != 1 {
+        return None;
+    }
+    let is_byte_lane_op = |op: SuperOp| -> bool {
+        matches!(
+            op,
+            SuperOp::Nop
+                | SuperOp::Copy
+                | SuperOp::ConstVec
+                | SuperOp::VecAdd16B
+                | SuperOp::VecSub16B
+                | SuperOp::VecSMin16B
+                | SuperOp::VecSMax16B
+                | SuperOp::VecUMin16B
+                | SuperOp::VecUMax16B
+                | SuperOp::VecCmEq16B
+                | SuperOp::VecCnt
+                | SuperOp::VecAnd
+                | SuperOp::VecOr
+                | SuperOp::VecXor
+                | SuperOp::VecNot
+                | SuperOp::VecBic
+                | SuperOp::VecBsl
+                | SuperOp::VecBit
+                | SuperOp::VecBif
+                | SuperOp::VecEor3
+        )
+    };
+    if !orig.insts.iter().all(|i| is_byte_lane_op(i.op))
+        || !cand.insts.iter().all(|i| is_byte_lane_op(i.op))
+    {
+        return None;
+    }
+    for b in 0u8..=255u8 {
+        let word = (b as u64).wrapping_mul(0x0101_0101_0101_0101);
+        let mut inp = [Val128::ZERO; MAX_SUPER_INPUTS];
+        inp[0] = Val128::new(word, word);
+        if eval_prog_cpu(orig, &inp[..1]) != eval_prog_cpu(cand, &inp[..1]) {
+            return Some(SuperProveResult::Counterexample(inp));
+        }
+    }
+    Some(SuperProveResult::Proven)
+}
+
+/// Wave 111 Exact Bit-Permutation `Popcnt` / `ICmpEq0` Fast Prover (~20ns):
+/// Raw CDCL bit-blasting of 64-bit `Popcnt(Rev64(x)) == Popcnt(x)` or `Popcnt(RorImm(x, k)) == Popcnt(x)`
+/// creates symmetric 64-bit adder trees that can hit conflict budgets. Because `Rev64`/`Rev32`/`Rev16`/
+/// `Rbit`/`RorImm`/`Ror` are exact bit bijections on `0..bits` (and `Not` complements every bit), their
+/// `Popcnt` and `ICmpEq0` invariants are 100% exact across all `2^bits` inputs without invoking CDCL!
+fn try_prove_bit_perm_invariance(orig: &SuperProg, cand: &SuperProg) -> Option<SuperProveResult> {
+    if !orig.ty.is_scalar() || orig.ty != cand.ty || orig.n_inputs != cand.n_inputs {
+        return None;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PermForm {
+        BitPerm { input: u8, complemented: bool },
+        Popcnt { input: u8, negated: bool },
+        IsZero { input: u8, all_ones: bool },
+        ConstBits,
+    }
+    let bits = orig.ty.bits() as u64;
+    let mask = orig.ty.scalar_mask();
+    let analyze = |p: &SuperProg| -> Option<PermForm> {
+        let n_in = p.n_inputs as usize;
+        let mut vals: Vec<Option<PermForm>> = Vec::with_capacity(n_in + p.insts.len());
+        for i in 0..p.n_inputs {
+            vals.push(Some(PermForm::BitPerm { input: i, complemented: false }));
+        }
+        for inst in &p.insts {
+            let get = |r: u8| vals.get(r as usize).copied().flatten();
+            let v = match inst.op {
+                SuperOp::Const if (inst.imm & mask) == bits => Some(PermForm::ConstBits),
+                SuperOp::Copy => get(inst.a),
+                SuperOp::Not => match get(inst.a) {
+                    Some(PermForm::BitPerm { input, complemented }) => {
+                        Some(PermForm::BitPerm { input, complemented: !complemented })
+                    }
+                    _ => None,
+                },
+                SuperOp::Rev64
+                | SuperOp::Rev32
+                | SuperOp::Rev16
+                | SuperOp::Rbit
+                | SuperOp::RorImm
+                | SuperOp::Ror => match get(inst.a) {
+                    Some(f @ PermForm::BitPerm { .. }) => Some(f),
+                    _ => None,
+                },
+                SuperOp::Popcnt => match get(inst.a) {
+                    Some(PermForm::BitPerm { input, complemented }) => {
+                        Some(PermForm::Popcnt { input, negated: complemented })
+                    }
+                    _ => None,
+                },
+                SuperOp::Sub => match (get(inst.a), get(inst.b)) {
+                    (Some(PermForm::ConstBits), Some(PermForm::Popcnt { input, negated })) => {
+                        Some(PermForm::Popcnt { input, negated: !negated })
+                    }
+                    _ => None,
+                },
+                SuperOp::ICmpEq0 => match get(inst.a) {
+                    Some(PermForm::BitPerm { input, complemented }) => {
+                        Some(PermForm::IsZero { input, all_ones: complemented })
+                    }
+                    Some(PermForm::Popcnt { input, negated }) => {
+                        Some(PermForm::IsZero { input, all_ones: negated })
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            vals.push(v);
+        }
+        vals.get(p.out_reg as usize).copied().flatten()
+    };
+    match (analyze(orig)?, analyze(cand)?) {
+        (a @ PermForm::Popcnt { .. }, b @ PermForm::Popcnt { .. }) if a == b => {
+            Some(SuperProveResult::Proven)
+        }
+        (a @ PermForm::IsZero { .. }, b @ PermForm::IsZero { .. }) if a == b => {
+            Some(SuperProveResult::Proven)
+        }
+        _ => None,
+    }
+}
+
 pub fn prove_super_equiv_tiered(orig: &SuperProg, cand: &SuperProg, conflict_budget: u32) -> SuperProveResult {
     if orig.ty != cand.ty || orig.n_inputs != cand.n_inputs || !orig.is_valid() || !cand.is_valid() {
         return SuperProveResult::Unknown;
+    }
+    if let Some(res) = try_prove_affine_ring(orig, cand) {
+        return res;
+    }
+    if let Some(res) = try_prove_bitwise_truth_table(orig, cand) {
+        return res;
+    }
+    if let Some(res) = try_prove_v128_byte_lane_1in(orig, cand) {
+        return res;
+    }
+    if let Some(res) = try_prove_bit_perm_invariance(orig, cand) {
+        return res;
     }
     if let Some(res) = check_small_exhaustive(orig, cand) {
         return res;
@@ -2314,5 +2841,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wave106_fast_algebraic_provers_affine_bitwise_and_v128_byte_lanes() {
+        // 1. Exact `Z / 2^64 Z` affine-ring prover: proves `((x + 3) * 45) - (!y)` == `AddLsl(AddLsl(x,x,2),..,3) + y + 136`
+        //    in nanoseconds (zero SAT) and rejects a 1-bit constant error with a concrete counterexample!
+        let aff_orig = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::AddImm, 0, 3),
+                SuperInst::konst(45),
+                SuperInst::binary(SuperOp::Mul, 2, 3),
+                SuperInst::unary(SuperOp::Not, 1),
+                SuperInst::binary(SuperOp::Sub, 4, 5),
+            ],
+            6,
+        );
+        let aff_cand = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::shifted(SuperOp::AddLsl, 0, 0, 2),
+                SuperInst::shifted(SuperOp::AddLsl, 2, 2, 3),
+                SuperInst::binary(SuperOp::Add, 3, 1),
+                SuperInst::reg_imm(SuperOp::AddImm, 4, 136),
+            ],
+            5,
+        );
+        let aff_bad = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::shifted(SuperOp::AddLsl, 0, 0, 2),
+                SuperInst::shifted(SuperOp::AddLsl, 2, 2, 3),
+                SuperInst::binary(SuperOp::Add, 3, 1),
+                SuperInst::reg_imm(SuperOp::AddImm, 4, 137),
+            ],
+            5,
+        );
+        assert_eq!(try_prove_affine_ring(&aff_orig, &aff_cand), Some(SuperProveResult::Proven));
+        assert!(matches!(try_prove_affine_ring(&aff_orig, &aff_bad), Some(SuperProveResult::Counterexample(_))));
+
+        // 2. Exact `GF(2)^128` bitwise truth-table prover: proves 128-bit NEON `(m & a) | (!m & b) == VecBsl(m, a, b)`
+        //    across all `2^384` inputs in 8 evaluations (zero SAT) and catches 1-bit difference!
+        let bw_orig = SuperProg::new(
+            SuperType::V128,
+            3,
+            vec![
+                SuperInst::binary(SuperOp::VecAnd, 0, 1),
+                SuperInst::binary(SuperOp::VecBic, 2, 0),
+                SuperInst::binary(SuperOp::VecOr, 3, 4),
+            ],
+            5,
+        );
+        let bw_cand = SuperProg::new(SuperType::V128, 3, vec![SuperInst::ternary(SuperOp::VecBsl, 0, 1, 2)], 3);
+        let bw_bad = SuperProg::new(SuperType::V128, 3, vec![SuperInst::ternary(SuperOp::VecBsl, 0, 2, 1)], 3);
+        assert_eq!(try_prove_bitwise_truth_table(&bw_orig, &bw_cand), Some(SuperProveResult::Proven));
+        assert!(matches!(try_prove_bitwise_truth_table(&bw_orig, &bw_bad), Some(SuperProveResult::Counterexample(_))));
+
+        // 3. Exact 256-point 16×8-bit NEON byte-lane prover: proves `VecCmEq16B(VecXor(x, K1), K2) == VecCmEq16B(x, K1^K2)`
+        //    for arbitrary NON-splatted 128-bit constants across all `2^128` inputs in ~4us!
+        let k1 = Val128::new(0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210);
+        let k2 = Val128::new(0x1122_3344_5566_7788, 0x8877_6655_4433_2211);
+        let lane_orig = SuperProg::new(
+            SuperType::V128,
+            1,
+            vec![
+                SuperInst::konst_vec(k1.lo, k1.hi),
+                SuperInst::binary(SuperOp::VecXor, 0, 1),
+                SuperInst::konst_vec(k2.lo, k2.hi),
+                SuperInst::binary(SuperOp::VecCmEq16B, 2, 3),
+            ],
+            4,
+        );
+        let lane_cand = SuperProg::new(
+            SuperType::V128,
+            1,
+            vec![
+                SuperInst::konst_vec(k1.lo ^ k2.lo, k1.hi ^ k2.hi),
+                SuperInst::binary(SuperOp::VecCmEq16B, 0, 1),
+            ],
+            2,
+        );
+        let lane_bad = SuperProg::new(
+            SuperType::V128,
+            1,
+            vec![
+                SuperInst::konst_vec((k1.lo ^ k2.lo) ^ 1, k1.hi ^ k2.hi),
+                SuperInst::binary(SuperOp::VecCmEq16B, 0, 1),
+            ],
+            2,
+        );
+        assert_eq!(try_prove_v128_byte_lane_1in(&lane_orig, &lane_cand), Some(SuperProveResult::Proven));
+        assert!(matches!(try_prove_v128_byte_lane_1in(&lane_orig, &lane_bad), Some(SuperProveResult::Counterexample(_))));
     }
 }

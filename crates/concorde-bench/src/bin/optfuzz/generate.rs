@@ -735,16 +735,19 @@ impl Gen {
                     }
                 }
                 55..=62 if deep < 2 => self.dense(),
-                63..=78 if deep < 2 => Some(self.a_loop()),
+                63..=74 if deep < 2 => Some(self.a_loop()),
+                75..=78 if deep < 2 => self.branch_cfg(),
                 79..=82 if deep < 2 => self.library(),
-                83..=86 => self.special(),
-                87..=90 if deep < 2 => self.raw(),
-                91 | 92 if deep > 0 => {
+                83..=85 => self.special(),
+                86..=89 if deep < 2 => self.sroa_abi(),
+                90..=92 if deep < 2 => self.alien_stress(),
+                93 | 94 if deep < 2 => self.raw(),
+                95 if deep > 0 => {
                     let c = self.ex(T::Bool, 2);
                     let word = if self.loops[deep - 1] && self.r.chance(50) { "continue" } else { "break" };
                     Some(st(&format!("if @ {{ {word}; }}"), [c]))
                 }
-                93 if self.ret.is_some() => {
+                96 | 97 if self.ret.is_some() => {
                     let c = self.ex(T::Bool, 2);
                     let x = self.result();
                     Some(st("if @ { return @; }", [c, x]))
@@ -1046,7 +1049,7 @@ impl Gen {
         // (Inside a loop it would print too much.)
         let quiet = !self.loops.is_empty();
         let show = |v: &str| if quiet { format!("bb({v});") } else { format!("put(\"{v}\", &{v});") };
-        Some(match self.r.below(12) {
+        Some(match self.r.below(18) {
             // Stores of which the second hides the first, sometimes.
             0..=2 => {
                 let mut of = outer.clone();
@@ -1141,7 +1144,7 @@ impl Gen {
                 }
             }
             // Searches in a part of the slice; what is looked for often lies right before or behind it.
-            _ => {
+            10 | 11 => {
                 let (from, to) = (self.r.below(3), self.r.below(3));
                 let wanted = self.lane(t, &outer, 0);
                 let near = self.r.pick(&["to", "from.wrapping_sub(1)", "from", "to.wrapping_sub(1)"]);
@@ -1165,6 +1168,189 @@ impl Gen {
                     .replace("position(|&v| v > w) as usize", "position(|&v| v > w).unwrap_or(999)"),
                     [wanted],
                 )
+            }
+            // Bitwise reductions, 2-slice dot products, and 2-accumulator unrolled reductions (NEON/SSE2/f32/f64).
+            12 | 13 => {
+                let shown = show(&z);
+                if t.float() {
+                    let (f0, f1) = (self.lit(t), self.lit(t));
+                    let n = t.name();
+                    if let Some((b, u)) = &other
+                        && *u == t
+                    {
+                        st(
+                            &format!(
+                                "let mut {z}: {n} = @; let {i} = {a}.len().min({b}.len()); \
+                                 for {x} in 0..{i} {{ {z} += {a}[{x}] * {b}[{x}]; }} \
+                                 let mut {y}: {n} = @; for &v in {a}.iter() {{ {y} = ({y} + v).min({y}) + 0.0; }} \
+                                 {z} += {y}; {shown}"
+                            ),
+                            [f0, f1],
+                        )
+                    } else {
+                        st(
+                            &format!(
+                                "let mut {z}: {n} = @; let mut {y}: {n} = @; \
+                                 for {x} in 0..{a}.len() {{ if {x} & 1 == 0 {{ {z} += {a}[{x}]; }} else {{ {y} += {a}[{x}]; }} }} \
+                                 {z} += {y}; {shown}"
+                            ),
+                            [f0, f1],
+                        )
+                    }
+                } else if t != T::Bool {
+                    let n = t.name();
+                    let init = self.lit(t);
+                    if let Some((b, u)) = &other
+                        && *u == t
+                    {
+                        st(
+                            &format!(
+                                "let mut {z}: {n} = @; let {i} = {a}.len().min({b}.len()); \
+                                 for {x} in 0..{i} {{ {z} = {z}.wrapping_add({a}[{x}].wrapping_mul({b}[{x}])); }} {shown}"
+                            ),
+                            [init],
+                        )
+                    } else {
+                        let op = self.r.pick(&["^=", "|=", "&="]);
+                        st(
+                            &format!(
+                                "let mut {z}: {n} = @; let mut {y}: {n} = {z}; \
+                                 for {i} in 0..{a}.len() {{ let v = {a}[{i}]; {z} {op} v; \
+                                 if {i} & 1 == 0 {{ {y} = {y}.wrapping_add(v); }} else {{ {y} = {y}.wrapping_sub(v); }} }} \
+                                 {z} ^= {y}; {shown}"
+                            ),
+                            [init],
+                        )
+                    }
+                } else {
+                    let init = self.lit(T::Usize);
+                    st(
+                        &format!(
+                            "let mut {z}: usize = @; for &{x} in {a}.iter() {{ if {x} {{ {z} = {z}.wrapping_add(1); }} }} {shown}"
+                        ),
+                        [init],
+                    )
+                }
+            }
+            // Explicit index early-exit scans (memchr / memcmp / range-scan for SIMD umaxv/pmovmskb).
+            14 | 15 => {
+                let shown = show(&z);
+                if let Some((b, u)) = &other
+                    && *u == t
+                    && self.r.chance(45)
+                {
+                    st(
+                        &format!(
+                            "let {i} = {a}.len().min({b}.len()); let mut {z}: usize = {i}; \
+                             for {x} in 0..{i} {{ if {a}[{x}] != {b}[{x}] {{ {z} = {x}; break; }} }} {shown}"
+                        ),
+                        [],
+                    )
+                } else if !t.float() && t != T::Bool && self.r.chance(40) {
+                    let (lo, hi) = (self.lit(t), self.lit(t));
+                    st(
+                        &format!(
+                            "let {z}: usize = {{ let ({x}, {y}) = (@, @); \
+                             let (lo, hi) = if {x} <= {y} {{ ({x}, {y}) }} else {{ ({y}, {x}) }}; \
+                             let mut hit = {a}.len(); \
+                             for {i} in 0..{a}.len() {{ let v = {a}[{i}]; if v >= lo && v <= hi {{ hit = {i}; break; }} }} hit }}; {shown}"
+                        ),
+                        [lo, hi],
+                    )
+                } else {
+                    let wanted = self.lit(t);
+                    let probe = self.r.pick(&["0", "15", "16", "31", "32", "len.saturating_sub(1)", "len / 2", "len"]);
+                    st(
+                        &format!(
+                            "let {z}: usize = {{ let len = {a}.len(); let w = {a}.get({probe}).copied().unwrap_or(@); \
+                             let mut hit = usize::MAX; \
+                             for {i} in 0..len {{ if {a}[{i}] == w {{ hit = {i}; break; }} }} hit }}; {shown}"
+                        ),
+                        [wanted],
+                    )
+                }
+            }
+            // SLP straight-line 4-lane / 2-lane vectorizable blocks + aliasing dependency-chain hazard.
+            _ => {
+                let shown = show(&z);
+                let slp_t = if t != T::Bool && t.bits() <= 64 {
+                    t
+                } else {
+                    self.r.pick(&[T::U32, T::I32, T::F32, T::U64, T::F64, T::U16, T::U8])
+                };
+                let sn = slp_t.name();
+                let (e0, e1, e2, e3) = (
+                    self.lane(slp_t, &outer, 1),
+                    self.lane(slp_t, &outer, 1),
+                    self.lane(slp_t, &outer, 1),
+                    self.lane(slp_t, &outer, 1),
+                );
+                let k = self.lane(slp_t, &outer, 1);
+                if slp_t == t && !t.float() && self.r.chance(50) {
+                    // Runtime slice-backed 4-lane SLP load/ALU/store (and 4-lane alias hazard).
+                    let op = self.r.pick(&["wrapping_add", "wrapping_sub", "wrapping_mul"]);
+                    if self.r.chance(30) {
+                        st(
+                            &format!(
+                                "let {y}: {sn} = @; if {a}.len() >= 5 {{ \
+                                 {a}[1] = {a}[0].{op}({y}); {a}[2] = {a}[1].{op}({y}); \
+                                 {a}[3] = {a}[2].{op}({y}); {a}[4] = {a}[3].{op}({y}); }}"
+                            ),
+                            [k],
+                        )
+                    } else {
+                        st(
+                            &format!(
+                                "let {y}: {sn} = @; let mut {z}: [{sn}; 4] = [0; 4]; \
+                                 if {a}.len() >= 4 {{ \
+                                 {z}[0] = {a}[0].{op}({y}) ^ 1; {z}[1] = {a}[1].{op}({y}) ^ 2; \
+                                 {z}[2] = {a}[2].{op}({y}) ^ 3; {z}[3] = {a}[3].{op}({y}) ^ 4; \
+                                 {a}[0] = {z}[0]; {a}[1] = {z}[1]; {a}[2] = {z}[2]; {a}[3] = {z}[3]; }} {shown}"
+                            ),
+                            [k],
+                        )
+                    }
+                } else if slp_t.float() {
+                    if self.r.chance(30) {
+                        st(
+                            &format!(
+                                "let mut {z}: [{sn}; 4] = [bb(@), bb(@), bb(@), bb(@)]; let {y}: {sn} = bb(@); \
+                                 {z}[1] = {z}[0] + {y}; {z}[2] = {z}[1] * {y}; {z}[3] = {z}[2] - {y}; {shown}"
+                            ),
+                            [e0, e1, e2, e3, k],
+                        )
+                    } else {
+                        st(
+                            &format!(
+                                "let {x}: [{sn}; 4] = [bb(@), bb(@), bb(@), bb(@)]; let {y}: {sn} = bb(@); \
+                                 let mut {z}: [{sn}; 4] = [0.0; 4]; \
+                                 {z}[0] = {x}[0] * {y} + 1.0; {z}[1] = {x}[1] * {y} + 2.0; \
+                                 {z}[2] = {x}[2] * {y} + 3.0; {z}[3] = {x}[3] * {y} + 4.0; {shown}"
+                            ),
+                            [e0, e1, e2, e3, k],
+                        )
+                    }
+                } else if self.r.chance(30) {
+                    st(
+                        &format!(
+                            "let mut {z}: [{sn}; 4] = [bb(@), bb(@), bb(@), bb(@)]; let {y}: {sn} = bb(@); \
+                             {z}[1] = {z}[0].wrapping_add({y}); {z}[2] = {z}[1].wrapping_add({y}); \
+                             {z}[3] = {z}[2].wrapping_add({y}); {shown}"
+                        ),
+                        [e0, e1, e2, e3, k],
+                    )
+                } else {
+                    let op = self.r.pick(&["wrapping_add", "wrapping_sub", "wrapping_mul"]);
+                    st(
+                        &format!(
+                            "let {x}: [{sn}; 4] = [bb(@), bb(@), bb(@), bb(@)]; let {y}: {sn} = bb(@); \
+                             let mut {z}: [{sn}; 4] = [0; 4]; \
+                             {z}[0] = {x}[0].{op}({y}) ^ 1; {z}[1] = {x}[1].{op}({y}) ^ 2; \
+                             {z}[2] = {x}[2].{op}({y}) ^ 3; {z}[3] = {x}[3].{op}({y}) ^ 4; {shown}"
+                        ),
+                        [e0, e1, e2, e3, k],
+                    )
+                }
             }
         })
     }
@@ -1325,7 +1511,12 @@ impl Gen {
     fn raw(&mut self) -> Option<Node> {
         let Var { name: a, v: V::Slice(t, _) } = self.one(|v| matches!(v, V::Slice(_, true)))? else { return None };
         let (x, n) = (self.fresh("x"), t.name());
-        let (k1, k2) = (self.r.below(9), self.r.below(9));
+        let offs = [0usize, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32];
+        let (k1, k2) = if self.r.chance(50) {
+            (self.r.below(9), self.r.below(9))
+        } else {
+            (self.r.pick(&offs), self.r.pick(&offs))
+        };
         let most = k1.max(k2).to_string();
         let with = [
             ("$a", a.as_str()),
@@ -1347,8 +1538,8 @@ impl Gen {
             g.vars = old;
             body
         };
-        Some(match self.r.below(6) {
-            // One buffer, two pointers into it a few elements apart.
+        Some(match self.r.below(8) {
+            // One buffer, two pointers into it a few elements apart (tests runtime alias checks).
             0 | 1 => {
                 let body = scalars(self, &[(&x, t)], t);
                 let walk = self.r.pick(&[
@@ -1363,8 +1554,29 @@ impl Gen {
                 );
                 st(&fill(&text, &with), [body])
             }
+            // Three-pointer overlapping binary-op loop (classic SIMD runtime alias disambiguation trap!).
+            2 if t != T::Bool => {
+                let k3 = self.r.pick(&offs);
+                let m3 = k1.max(k2).max(k3);
+                let expr = if t.float() {
+                    self.r.pick(&["va + vb", "va * vb - va", "va - vb"])
+                } else {
+                    self.r.pick(&[
+                        "va.wrapping_add(vb)",
+                        "va.wrapping_sub(vb)",
+                        "va.wrapping_mul(vb)",
+                        "va ^ vb",
+                    ])
+                };
+                let text = format!(
+                    "if {a}.len() > {m3} {{ let n = {a}.len() - {m3}; let p = {a}.as_mut_ptr(); unsafe {{ \
+                     let (s1, s2, d) = (p.add({k1}) as *const {n}, p.add({k2}) as *const {n}, p.add({k3})); \
+                     for i in 0..n {{ let (va, vb) = (*s1.add(i), *s2.add(i)); *d.add(i) = {expr}; }} }} }}"
+                );
+                st(&text, [])
+            }
             // Its bytes, read as another type at any alignment.
-            2 | 3 if t != T::Bool => {
+            3 | 4 if t != T::Bool => {
                 let u = self.r.pick(&[T::U8, T::U16, T::U32, T::U64, T::I32, T::I64, T::U128]);
                 let v = self.fresh("v");
                 self.push(&v, V::S(u, true));
@@ -1383,7 +1595,7 @@ impl Gen {
                 st(&fill(&fill(&text, &[("$v", &v), ("$u", u.name())]), &with), [body])
             }
             // An unaligned store and what it did to the elements.
-            4 if t.int() => {
+            5 if t.int() => {
                 let u = self.r.pick(&[T::U16, T::U32, T::U64, T::U128]);
                 let val = self.ex(u, 1);
                 let text = "{ let size = std::mem::size_of_val(&$a[..]); if size >= $1 + 16 { unsafe { \
@@ -1396,6 +1608,752 @@ impl Gen {
                 let text = "if $a.len() > $m { let n = @ % ($a.len() - $m + 1); let p = $a.as_mut_ptr(); \
                             unsafe { std::ptr::copy(p.add($1), p.add($2), n); } }";
                 st(&fill(text, &with), [k])
+            }
+        })
+    }
+
+    /// Branch-heavy & CFG-heavy patterns: ccmp/csel/cmov chains, correlated jump-threading,
+    /// loop unswitching/peeling, dense+sparse multi-way enum switches, and inner catch_unwind + drops.
+    fn branch_cfg(&mut self) -> Option<Node> {
+        let quiet = !self.loops.is_empty();
+        let show = |v: &str| if quiet { format!("bb({v});") } else { format!("put(\"{v}\", &{v});") };
+        Some(match self.r.below(6) {
+            // Compound &&/|| nested if-else chain (ccmp + csel/cmov synthesis target).
+            0 => {
+                let t = self.r.pick(&[T::I32, T::U32, T::I64, T::U64, T::U8, T::I16]);
+                let n = t.name();
+                let (a, b, c, d, x, y, z) = (
+                    self.ex(t, 1),
+                    self.ex(t, 1),
+                    self.ex(t, 1),
+                    self.ex(t, 1),
+                    self.ex(t, 1),
+                    self.ex(t, 1),
+                    self.ex(t, 1),
+                );
+                let r = self.fresh("bc");
+                self.push(&r, V::S(t, true));
+                st(
+                    &format!(
+                        "let mut {r}: {n} = {{ let (ba, bb_, bc_, bd): ({n}, {n}, {n}, {n}) = (@, @, @, @); \
+                         if (ba < bb_ && bc_ != bd) || (ba == bc_ && bb_ >= bd) {{ @ }} \
+                         else if ba > bb_ && (bc_ & 1) == 0 && bd != 0 {{ @ }} \
+                         else if (ba ^ bb_) == 0 || bc_ < bd {{ @ }} \
+                         else {{ ba.wrapping_add(bd) }} }};"
+                    ),
+                    [a, b, c, d, x, y, z],
+                )
+            }
+            // Correlated merge tag -> jump-threading & hot-merge tail-duplication target.
+            1 => {
+                let (c1, c2) = (self.ex(T::Bool, 2), self.ex(T::Bool, 2));
+                let (e1, e2, e3) = (self.ex(T::U64, 1), self.ex(T::U64, 1), self.ex(T::U64, 1));
+                let r = self.fresh("jt");
+                self.push(&r, V::S(T::U64, true));
+                st(
+                    &format!(
+                        "let mut {r}: u64 = {{ let mut acc: u64 = @; \
+                         let tag: u8 = if @ {{ acc = acc.wrapping_add(@); 1 }} \
+                         else if @ {{ acc = acc.wrapping_mul(3) ^ (@); 2 }} \
+                         else {{ acc = acc.rotate_left(7); 0 }}; \
+                         if tag == 1 {{ acc ^= 0x55aa; }} \
+                         else if tag == 2 {{ acc = acc.wrapping_sub(19); }} \
+                         else {{ acc = acc.wrapping_add(7); }} acc }};"
+                    ),
+                    [e1, c1, e2, c2, e3],
+                )
+            }
+            // Loop unswitching (loop-invariant condition) + first-iteration loop peeling (i == 0).
+            2 => {
+                let Var { name: s, v: V::Slice(t, _) } = self.one(|v| matches!(v, V::Slice(_, true)))? else {
+                    return None;
+                };
+                if t == T::Bool {
+                    return None;
+                }
+                let flag = self.ex(T::Bool, 1);
+                let (k1, k2) = (self.ex(t, 1), self.ex(t, 1));
+                let (i, acc) = (self.fresh("i"), self.fresh("acc"));
+                let n = t.name();
+                let (op1, op2) = if t.float() {
+                    ("{s}[{i}] = {s}[{i}] + fk1; acc += {s}[{i}];", "{s}[{i}] = {s}[{i}] - fk2; acc -= {s}[{i}];")
+                } else {
+                    (
+                        "{s}[{i}] = {s}[{i}].wrapping_add(fk1); acc = acc.wrapping_add({s}[{i}]);",
+                        "{s}[{i}] = {s}[{i}].wrapping_sub(fk2); acc = acc ^ {s}[{i}];",
+                    )
+                };
+                let op1 = op1.replace("{s}", &s).replace("{i}", &i);
+                let op2 = op2.replace("{s}", &s).replace("{i}", &i);
+                let init = if t.float() { "0.0" } else { "0" };
+                let shown = show(&acc);
+                if self.r.chance(50) {
+                    st(
+                        &format!(
+                            "let {acc}: {n} = {{ let flg = @; let (fk1, fk2): ({n}, {n}) = (@, @); let mut acc: {n} = {init}; \
+                             for {i} in 0..{s}.len() {{ if flg {{ {op1} }} else {{ {op2} }} }} acc }}; {shown}"
+                        ),
+                        [flag, k1, k2],
+                    )
+                } else {
+                    st(
+                        &format!(
+                            "let {acc}: {n} = {{ let (fk1, fk2): ({n}, {n}) = (@, @); let mut acc: {n} = {init}; \
+                             for {i} in 0..{s}.len() {{ if {i} == 0 {{ {op1} }} else {{ {op2} }} }} acc }}; {shown}"
+                        ),
+                        [k1, k2],
+                    )
+                }
+            }
+            // Sparse #[repr(u8)] multi-way discriminant switch (E3) + jump-table switch (E2).
+            3 | 4 => {
+                let idx = self.ex(T::U64, 1);
+                let x = self.ex(T::U64, 1);
+                let r = self.fresh("sw");
+                self.push(&r, V::S(T::U64, true));
+                if self.r.chance(50) {
+                    st(
+                        &format!(
+                            "let mut {r}: u64 = {{ let e3 = E3::from_idx(@); let x0: u64 = @; \
+                             match e3 {{ \
+                             E3::V0 => x0.wrapping_add(1), \
+                             E3::V1 => x0.wrapping_mul(3), \
+                             E3::V2 => x0 ^ 0x1234, \
+                             E3::V3 => x0.rotate_left(5), \
+                             E3::V4 => x0.wrapping_sub(77), \
+                             E3::V5 => !x0, \
+                             E3::V6 => x0.swap_bytes(), \
+                             E3::V7 => x0.wrapping_add(x0 >> 3), \
+                             }} }};"
+                        ),
+                        [idx, x],
+                    )
+                } else {
+                    st(
+                        &format!(
+                            "let mut {r}: u64 = {{ let e2 = E2::from_idx(@, @); \
+                             match e2 {{ \
+                             E2::V0 => 11, \
+                             E2::V1(a) => (a as u64).wrapping_mul(5), \
+                             E2::V2(a, b) => a.wrapping_add(b as u64), \
+                             E2::V3(a, b) => ((a as u64) << 16) | (b as u64), \
+                             E2::V4(a) => (a as u64) ^ 0xdeadbeef, \
+                             E2::V5 => 99, \
+                             E2::V6(a) => a.rotate_right(9), \
+                             }} }};"
+                        ),
+                        [idx, x],
+                    )
+                }
+            }
+            // Inner catch_unwind + live drop guard G + callee-saved live values across unwind.
+            _ => {
+                let cond = self.ex(T::Bool, 1);
+                let (k1, k2) = (self.ex(T::U64, 1), self.ex(T::U64, 1));
+                let r = self.fresh("uw");
+                self.push(&r, V::S(T::U64, true));
+                st(
+                    &format!(
+                        "let mut {r}: u64 = {{ let ulog = Cell::new(1u64); let (uk1, uk2): (u64, u64) = (@, @); let ucond = @; \
+                         let ures = catch_unwind(AssertUnwindSafe(|| {{ \
+                             let _g1 = G(&ulog, 13); \
+                             let mut acc = uk1; \
+                             for j in 0..5u64 {{ \
+                                 let _g2 = G(&ulog, 100 + j); \
+                                 acc = acc.wrapping_add(uk2 ^ j); \
+                                 if ucond && j == 2 {{ panic!(\"uw\"); }} \
+                             }} \
+                             acc \
+                         }})); \
+                         ures.unwrap_or(0xface).wrapping_add(ulog.get()) }};"
+                    ),
+                    [k1, k2, cond],
+                )
+            }
+        })
+    }
+
+    /// Exact Escaped-Interval SROA, 17..=32B struct ABI + PartialEq SIMD,
+    /// 1-impl/2-impl/4-impl/const/static/supertrait-upcast dyn Trait devirt, and ArgSpec/IPSCCP.
+    fn sroa_abi(&mut self) -> Option<Node> {
+        let quiet = !self.loops.is_empty();
+        let show = |v: &str| if quiet { format!("bb({v});") } else { format!("put(\"{v}\", &{v});") };
+        Some(match self.r.below(6) {
+            // Exact Escaped-Interval SROA: local S24/S32 + adjacent local + escaping &mut middle field + MemCpy + volatile + sret!
+            0 | 1 => {
+                let (a, b, c, d) = (
+                    self.ex(T::U64, 1),
+                    self.ex(T::U64, 1),
+                    self.ex(T::U64, 1),
+                    self.ex(T::U64, 1),
+                );
+                let r = self.fresh("sr");
+                self.push(&r, V::S(T::U64, true));
+                if self.r.chance(50) {
+                    st(
+                        &format!(
+                            "let mut {r}: u64 = {{ let mut adj: u64 = @; \
+                             let mut s32 = S32 {{ f0: @, f1: @, f2: @, f3: adj ^ 7 }}; \
+                             let old1 = abi_touch_u64(&mut s32.f1, adj); \
+                             s32.f0 = s32.f0.wrapping_add(old1); \
+                             let snap = s32; \
+                             let vol = unsafe {{ std::ptr::read_volatile(&s32.f2) }}; \
+                             let rt = abi_roundtrip_s32(snap, &s32, vol); \
+                             let eq = (rt == snap) as u64; \
+                             adj.wrapping_add(rt.f0 ^ rt.f1 ^ rt.f2 ^ rt.f3 ^ eq) }};"
+                        ),
+                        [a, b, c, d],
+                    )
+                } else {
+                    st(
+                        &format!(
+                            "let mut {r}: u64 = {{ let mut s24 = S24 {{ f0: @, f1: @, f2: @ }}; \
+                             let s20 = S20 {{ f0: s24.f0, f1: s24.f1, f2: @ as u32 }}; \
+                             let prev = abi_touch_u64(&mut s24.f1, s24.f0); \
+                             let c24 = s24; \
+                             let r24 = abi_roundtrip_s24(c24, &s24, prev); \
+                             let r20 = abi_roundtrip_s20(s20, &s20, r24.f2); \
+                             let eq = ((r24 == c24) as u64) | (((r20 == s20) as u64) << 1); \
+                             r24.f0 ^ r24.f1 ^ r24.f2 ^ r20.f0 ^ r20.f1 ^ (r20.f2 as u64) ^ eq }};"
+                        ),
+                        [a, b, c, d],
+                    )
+                }
+            }
+            // 1-impl & static vtable devirtualization (DevOne).
+            2 => {
+                let (x, y) = (self.ex(T::U32, 1), self.ex(T::U32, 1));
+                let r = self.fresh("d1");
+                self.push(&r, V::S(T::U32, true));
+                st(
+                    &format!(
+                        "let mut {r}: u32 = {{ let v0: u32 = @; let v1: u32 = @; \
+                         let loc = DOne(v0); \
+                         let d_a: &dyn DevOne = &loc; \
+                         let d_b: &dyn DevOne = S_DEV_ONE; \
+                         let d_c: Box<dyn DevOne> = mk_dev_one(v1); \
+                         d_a.go(v1).wrapping_add(d_b.go(v0)).wrapping_add(d_c.go(v0 ^ v1)) }};"
+                    ),
+                    [x, y],
+                )
+            }
+            // 2-impl exact closed-world guarded polymorphic devirtualization (DevTwo) + const vtable array in loop!
+            3 => {
+                let (x, y) = (self.ex(T::U32, 1), self.ex(T::U32, 1));
+                let r = self.fresh("d2");
+                self.push(&r, V::S(T::U32, true));
+                let shown = show(&r);
+                st(
+                    &format!(
+                        "let mut {r}: u32 = {{ let v0: u32 = @; let mut acc: u32 = @; \
+                         let bx: Box<dyn DevTwo> = mk_dev_two(v0); \
+                         for j in 0..6u32 {{ \
+                             let d: &dyn DevTwo = if (j & 1) == 0 {{ C_DEV_TWO[(v0.wrapping_add(j) as usize) & 1] }} else {{ &*bx }}; \
+                             acc = acc.wrapping_add(d.go(acc ^ j)); \
+                         }} acc }}; {shown}"
+                    ),
+                    [x, y],
+                )
+            }
+            // 4-impl negative control (DevMany) + Supertrait upcasting (&dyn DevSub as &dyn DevBase).
+            4 => {
+                let (x, y) = (self.ex(T::U32, 1), self.ex(T::U32, 1));
+                let r = self.fresh("ds");
+                self.push(&r, V::S(T::U32, true));
+                st(
+                    &format!(
+                        "let mut {r}: u32 = {{ let v0: u32 = @; let v1: u32 = @; \
+                         let dm: Box<dyn DevMany> = mk_dev_many(v0); \
+                         let sub: Box<dyn DevSub> = mk_dev_sub(v1); \
+                         let up: &dyn DevBase = &*sub; \
+                         dm.go(v1) ^ sub.ext(v0) ^ dev_call_base(up, v0.wrapping_add(v1)) }};"
+                    ),
+                    [x, y],
+                )
+            }
+            // Constant-arg specialization (ArgSpec) + IPSCCP + read-only <=16B Freeze &S16 arg promotion.
+            _ => {
+                let (a, b, c) = (self.ex(T::U64, 1), self.ex(T::U32, 1), self.ex(T::U64, 1));
+                let r = self.fresh("sp");
+                self.push(&r, V::S(T::U64, true));
+                st(
+                    &format!(
+                        "let mut {r}: u64 = {{ let s16 = S16 {{ f0: @, f1: @, f2: 0x1234, f3: 7, f4: 19 }}; \
+                         let sx: u64 = @; \
+                         h_spec(true, 0, &s16, sx) \
+                             .wrapping_add(h_spec(false, 1, &s16, sx ^ 5)) \
+                             .wrapping_add(h_spec(true, 2, &s16, sx.rotate_left(3))) }};"
+                    ),
+                    [a, b, c],
+                )
+            }
+        })
+    }
+
+    /// Alien Wave 106-111 torture generators:
+    /// I-05b pointer-tagged enums (clean + Box + negative ref-borrow control),
+    /// I-07/I-08/I-09 slab alloc + SBO + guarded atomics + cross-thread MT flip,
+    /// I-10 IndexVec<u32> indirect gather + I-12b 256B nibble-LUT byte scan,
+    /// I-13/I-14 exotic ISA bit-hacks + Rosetta tzcnt/lzcnt zero-input guard,
+    /// I-17 Futamura partial eval (const-&str FNV-1a, 2-arg LUT, stride-1 multi-version),
+    /// and const_spec fn-ptr callbacks + single-const-return + 4-term short-circuit &&/||.
+    fn alien_stress(&mut self) -> Option<Node> {
+        let quiet = !self.loops.is_empty();
+        let show = |v: &str| if quiet { format!("bb({v});") } else { format!("put(\"{v}\", &{v});") };
+        Some(match self.r.below(6) {
+            // I-05b: Pointer-tagged enums (clean &T/&U + Option<PtrTagClean> + Box Drop + negative ref-borrow control).
+            0 => {
+                let (a, b, k) = (self.ex(T::U64, 1), self.ex(T::U32, 1), self.ex(T::U64, 1));
+                let r = self.fresh("pt");
+                self.push(&r, V::S(T::U64, true));
+                st(
+                    &format!(
+                        "let mut {r}: u64 = {{ let pa: u64 = @; let pb: u32 = @; let pk: u64 = @; \
+                         let opt_clean: Option<PtrTagClean<'_>> = match pk & 3 {{ \
+                             0 => Some(PtrTagClean::A(&pa)), \
+                             1 => Some(PtrTagClean::B(&pb)), \
+                             2 => Some(PtrTagClean::Empty), \
+                             _ => None, \
+                         }}; \
+                         let v1 = match opt_clean {{ \
+                             Some(PtrTagClean::A(p)) => (*p).wrapping_add(1), \
+                             Some(PtrTagClean::B(p)) => (*p as u64).wrapping_mul(3), \
+                             Some(PtrTagClean::Empty) => 17, \
+                             None => 31, \
+                         }}; \
+                         let pbox = match (pk >> 2) % 3 {{ \
+                             0 => PtrTagBox::L(Box::new(pa ^ 0xaa)), \
+                             1 => PtrTagBox::R(Box::new((pa, pb as u64))), \
+                             _ => PtrTagBox::Z, \
+                         }}; \
+                         let v2 = match pbox {{ \
+                             PtrTagBox::L(bx) => *bx, \
+                             PtrTagBox::R(bx) => bx.0.wrapping_add(bx.1), \
+                             PtrTagBox::Z => 55, \
+                         }}; \
+                         let pbrw = if (pk & 8) == 0 {{ PtrTagBorrowed::A(&pa) }} else {{ PtrTagBorrowed::B(&pb) }}; \
+                         let v3 = match pbrw {{ \
+                             PtrTagBorrowed::A(ref p) => (**p).wrapping_add((bb(p as *const &u64) as usize & 0) as u64), \
+                             PtrTagBorrowed::B(ref p) => (**p as u64).wrapping_add((bb(p as *const &u32) as usize & 0) as u64), \
+                         }}; \
+                         let s16_p = S16 {{ f0: pa, f1: pb, f2: 7, f3: 3, f4: 1 }}; \
+                         let s24_p = S24 {{ f0: pa ^ 5, f1: pk, f2: pb as u64 }}; \
+                         let nr4: Option<NodeRef4<'_>> = match (pk >> 4) % 5 {{ \
+                             0 => Some(NodeRef4::Leaf(&pa)), \
+                             1 => Some(NodeRef4::Branch(&s16_p)), \
+                             2 => Some(NodeRef4::Meta(&s24_p)), \
+                             3 => Some(NodeRef4::Empty), \
+                             _ => None, \
+                         }}; \
+                         let v4 = match nr4 {{ \
+                             Some(NodeRef4::Leaf(p)) => *p, \
+                             Some(NodeRef4::Branch(s)) => s.f0.wrapping_add(s.f1 as u64), \
+                             Some(NodeRef4::Meta(s)) => s.f0 ^ s.f2, \
+                             Some(NodeRef4::Empty) => 71, \
+                             None => 83, \
+                         }}; \
+                         let v5 = catch_unwind(AssertUnwindSafe(|| {{ \
+                             let nb4 = match (pk >> 7) & 3 {{ \
+                                 0 => NodeBox4::L(Box::new(pa ^ 0x55)), \
+                                 1 => NodeBox4::B(Box::new(s16_p)), \
+                                 2 => NodeBox4::M(Box::new(s24_p)), \
+                                 _ => NodeBox4::E, \
+                             }}; \
+                             if (pk & 16) != 0 {{ panic!(\"pt4\"); }} \
+                             match nb4 {{ NodeBox4::L(b) => *b, NodeBox4::B(b) => b.f0, NodeBox4::M(b) => b.f1, NodeBox4::E => 97 }} \
+                         }})).unwrap_or(0x777); \
+                         v1 ^ v2 ^ v3 ^ v4 ^ v5 }};"
+                    ),
+                    [a, b, k],
+                )
+            }
+            // I-07 / I-08 / I-09: Slab alloc (16..2048B) + zeroed + SBO Box/Vec + optional MT thread::scope atomic/slab test.
+            1 => {
+                let (a, b) = (self.ex(T::U64, 1), self.ex(T::U64, 1));
+                let r = self.fresh("al");
+                self.push(&r, V::S(T::U64, true));
+                if self.loops.is_empty() && self.r.chance(35) {
+                    // Deterministic multi-thread atomic + std::thread::spawn + cross-thread Box alloc/free + unwind
+                    // (tests MT: 0 -> 1 guard, guarded atomics CAS/RMW, slab spinlock, and unwind drops!).
+                    st(
+                        &format!(
+                            "let mut {r}: u64 = {{ let v0: u64 = @; let v1: u64 = @; \
+                             let cnt = std::sync::Arc::new(AtomicU64::new(v0)); \
+                             cnt.fetch_add(1, AcqRel); \
+                             let b_send = Box::new(v1 ^ 0x1234); \
+                             let c1 = std::sync::Arc::clone(&cnt); \
+                             let th = std::thread::spawn(move || {{ \
+                                 let mut s = *b_send; \
+                                 for j in 0..8u64 {{ \
+                                     c1.fetch_add(1, AcqRel); \
+                                     let _ = c1.compare_exchange(0, 0, SeqCst, Acquire); \
+                                     std::sync::atomic::fence(SeqCst); \
+                                     let t = Box::new([s, j, s ^ j, s.wrapping_add(j)]); \
+                                     s = s.wrapping_add(t[0] ^ t[3]); \
+                                 }} \
+                                 let _ = catch_unwind(AssertUnwindSafe(|| {{ \
+                                     let _live_b = Box::new([s; 8]); \
+                                     let _live_v = vec![s; 24]; \
+                                     if (s & 1) == 0 {{ panic!(\"mt_uw\"); }} \
+                                 }})); \
+                                 Box::new(s) \
+                             }}); \
+                             let got2 = std::thread::scope(|sc| {{ \
+                                 let (tx, rx) = std::sync::mpsc::channel(); \
+                                 let h_prod = sc.spawn(move || {{ \
+                                     let mut acc = 0u64; \
+                                     for j in 0..16u64 {{ \
+                                         let b16 = Box::new([v0 ^ j, v1.wrapping_add(j)]); \
+                                         let b64 = Box::new([v1 ^ j; 8]); \
+                                         let b256 = Box::new([v0.wrapping_add(j); 32]); \
+                                         acc = acc.wrapping_add(b16[0] ^ b64[7] ^ b256[31]); \
+                                         tx.send((b16, b64, b256)).unwrap(); \
+                                     }} \
+                                     acc \
+                                 }}); \
+                                 let h_cons = sc.spawn(move || {{ \
+                                     let mut s = 0u64; \
+                                     for (b16, b64, b256) in rx {{ \
+                                         s = s.wrapping_add(b16[1] ^ b64[0] ^ b256[15]); \
+                                         drop(b16); drop(b64); drop(b256); \
+                                     }} \
+                                     s \
+                                 }}); \
+                                 let h2 = sc.spawn(|| {{ \
+                                     for _ in 0..8u64 {{ cnt.fetch_add(2, AcqRel); }} \
+                                     let mut v = Vec::with_capacity(2); \
+                                     for j in 0..540u64 {{ v.push(v0.wrapping_add(j.wrapping_mul(v1 | 1))); }} \
+                                     v[0].wrapping_add(v[539]) \
+                                 }}); \
+                                 h_prod.join().unwrap().wrapping_add(h_cons.join().unwrap()).wrapping_add(h2.join().unwrap()) \
+                             }}); \
+                             let got1 = *th.join().unwrap(); \
+                             let mut reuse = 0u64; \
+                             for j in 0..8u64 {{ let rb = Box::new([got1 ^ j; 8]); reuse = reuse.wrapping_add(rb[3]); }} \
+                             cnt.load(Acquire).wrapping_add(got1).wrapping_add(got2).wrapping_add(reuse) }};"
+                        ),
+                        [a, b],
+                    )
+                } else {
+                    // Single-threaded I-07/I-08: hot direct-class Box alloc/free (16..256B), alloc_zeroed,
+                    // NO_CAPTURE callee, aligned 32B/64B, 16..4096B slab classes, and unwind drops.
+                    st(
+                        &format!(
+                            "let mut {r}: u64 = {{ let v0: u64 = @; let v1: u64 = @; \
+                             let bx = Box::new((v0, v1)); \
+                             let b32 = Box::new(Align32(v0, v1)); \
+                             let b64 = Box::new(Align64(v0 ^ 3, v1 ^ 5)); \
+                             assert_eq!(((&*b32 as *const Align32 as usize) & 31), 0); \
+                             assert_eq!(((&*b64 as *const Align64 as usize) & 63), 0); \
+                             let mut zv = vec![0u64; 8]; \
+                             zv[0] = bx.0 ^ b32.0; zv[7] = bx.1 ^ b64.1; \
+                             let nc = nocap_sum(&zv); \
+                             let mut hot = 0u64; \
+                             for j in 0..16u64 {{ \
+                                 let h16 = Box::new([v0 ^ j, v1.wrapping_add(j)]); \
+                                 let h24 = Box::new([v0 ^ j, v1 ^ j, j]); \
+                                 let h48 = Box::new([j; 6]); \
+                                 let h64 = Box::new([j; 8]); \
+                                 let h96 = Box::new([v0.wrapping_add(j); 12]); \
+                                 let h192 = Box::new([v1.wrapping_add(j); 24]); \
+                                 let h256 = Box::new([v1 ^ j; 32]); \
+                                 let opt_b: Option<Box<[u64; 4]>> = if ((v0 ^ j) & 1) == 0 {{ Some(Box::new([j, v0, v1, j ^ 7])) }} else {{ None }}; \
+                                 let dyn_n = 1usize + (((v0.wrapping_add(j) as usize) * 13) & 31); \
+                                 let mut dv = Vec::with_capacity(dyn_n); dv.resize(dyn_n, v1 ^ j); \
+                                 let ov = opt_b.as_ref().map(|b| b[3]).unwrap_or_default(); \
+                                 hot = hot.wrapping_add(h16[0] ^ h24[2] ^ h48[5] ^ h64[7] ^ h96[11] ^ h192[23] ^ h256[31] ^ ov ^ dv[dyn_n - 1]); \
+                             }} \
+                             let bd1 = Box::new([v0 ^ 1; 8]); let bd2 = Box::new([v1 ^ 2; 8]); let bd3 = Box::new([v0 ^ v1; 8]); \
+                             let bd_sum = bd1[0] ^ bd2[3] ^ bd3[7]; \
+                             drop(bd1); drop(bd2); drop(bd3); \
+                             let bd_re = Box::new([bd_sum; 8]); \
+                             let mut rv = [v0, v1, v0 ^ v1].to_vec(); \
+                             rv.reserve_exact(5); rv.push(bd_re[4]); rv.reserve_exact(16); rv.push(v0.wrapping_add(9)); rv.shrink_to_fit(); \
+                             let mut st_s = String::from(\"concorde_slab\"); st_s.push_str(\"_w123\"); \
+                             hot = hot.wrapping_add(bd_sum ^ bd_re[7] ^ rv[rv.len() - 1] ^ (st_s.len() as u64)); \
+                             let mut fl = [0u8; 40]; fl.fill((v0 as u8) ^ 0x5a); \
+                             let z24 = vec![0u8; 24]; let z48 = vec![0u8; 48]; let z128 = vec![0u8; 128]; \
+                             let z8k = vec![0u8; 8192]; let z16k = vec![0u8; 16384]; \
+                             assert_eq!(z24[23] | z48[47] | z128[127] | z8k[8191] | z16k[16383], 0); \
+                             assert_eq!(fl[0] ^ fl[39], 0); \
+                             for &zsz in &[1usize, 3, 5, 7, 9, 15, 16, 17, 23, 31, 47, 63, 64, 95, 127, 128, 129] {{ \
+                                 let mut dirty = Vec::with_capacity(zsz); dirty.resize(zsz, 0xAAu8); bb(&dirty); drop(dirty); \
+                                 let fresh = vec![0u8; zsz]; \
+                                 assert!(fresh.iter().all(|&b| b == 0)); \
+                             }} \
+                             let uw_al = catch_unwind(AssertUnwindSafe(|| {{ \
+                                 let _b = Box::new([v0; 16]); \
+                                 let _z = vec![0u8; 64]; \
+                                 if (v0 & 3) == 1 {{ panic!(\"al_uw\"); }} \
+                                 v1 \
+                             }})).unwrap_or(0x444); \
+                             let mut gv = Vec::with_capacity(4); \
+                             for j in 0..1100u64 {{ gv.push(v0.wrapping_add(j.wrapping_mul(v1 | 1))); }} \
+                             gv.extend_from_slice(&[v0, v1, v0 ^ v1, v0.wrapping_add(v1)]); \
+                             let mut cp = [0u64; 4]; cp.copy_from_slice(&gv[gv.len() - 4..]); \
+                             gv.truncate(64); \
+                             let mut acc = zv[0] ^ zv[3] ^ zv[7] ^ nc ^ hot ^ uw_al ^ cp[0] ^ cp[3]; \
+                             for x in &gv {{ acc = acc.wrapping_add(*x); }} \
+                             gv.clear(); assert!(gv.is_empty()); \
+                             acc }};"
+                        ),
+                        [a, b],
+                    )
+                }
+            }
+            // I-17: Futamura partial eval (const-&str FNV-1a, 2-arg LUT, static rodata RegLutPlan/VecTbl/Pow2Shift,
+            // str_eq/starts_with/ends_with/memchr/is_ascii, stride-1 multi-version, and multi-arg constant-pair const_spec).
+            2 => {
+                let (a, b, c) = (self.ex(T::U8, 1), self.ex(T::Bool, 1), self.ex(T::U64, 1));
+                let r = self.fresh("pe");
+                self.push(&r, V::S(T::U64, true));
+                st(
+                    &format!(
+                        "let mut {r}: u64 = {{ let pa: u8 = @; let pb: bool = @; let pc: u64 = @; \
+                         let h_str = pe_fnv1a(\"concorde_alien\") ^ pe_fnv1a(\"rustc_hot\"); \
+                         let lut = pe_lut2(pa & 15, pb) as u64; \
+                         let rl = pe_static_luts(pa) as u64; \
+                         let seq = pe_str_eq_probe(pa, pb); \
+                         let pfx = pe_prefix_memchr_probe(pa, pb); \
+                         let kw30 = pe_kw30_probe(pa); \
+                         let mp = pe_pair_spec(1, 0, pc) ^ pe_pair_spec(2, 1, pc) ^ pe_pair_spec(3, 0, pc ^ 5); \
+                         let data = [pc, pc ^ 1, pc.wrapping_add(3), pc.wrapping_mul(5), pc ^ 9, pc.wrapping_add(11), pc.rotate_left(4), !pc]; \
+                         let s1 = pe_strided(&data, 1); \
+                         let s2 = pe_strided(&data, if pb {{ 1 }} else {{ 2 }}); \
+                         h_str ^ lut ^ rl ^ seq ^ pfx ^ kw30 ^ mp ^ s1 ^ s2 }};"
+                    ),
+                    [a, b, c],
+                )
+            }
+            // I-10 IndexVec<u32> indirect gather + I-12b 256B nibble-LUT byte scan + Wave 110-111 SIMD
+            // (stride-2 AoS Complex<f32> ZipLo/ZipHi, indexed 4-lane vec4_slp FltBinMem, i32/u32 clamp + min/max reductions).
+            3 => {
+                let seed = self.ex(T::U64, 1);
+                let r = self.fresh("ml");
+                self.push(&r, V::S(T::U64, true));
+                let shown = show(&r);
+                st(
+                    &format!(
+                        "let mut {r}: u64 = {{ let sd: u64 = @; \
+                         let mut vals = [0u64; 32]; let mut idx = [0u32; 40]; \
+                         for j in 0..32usize {{ vals[j] = sd.wrapping_mul((j as u64) + 1) ^ ((j as u64) << 7); }} \
+                         for j in 0..40usize {{ idx[j] = (((j as u64).wrapping_mul(7).wrapping_add(sd)) & 31) as u32; }} \
+                         let mut gacc = 0u64; \
+                         for j in 0..idx.len() {{ gacc = gacc.wrapping_add(vals[idx[j] as usize]); }} \
+                         let mut buf = [0u8; 67]; \
+                         for j in 0..67usize {{ buf[j] = (sd.wrapping_add((j as u64).wrapping_mul(13))) as u8; }} \
+                         let mut cls = 0u64; \
+                         for &ch in &buf {{ \
+                             let ws = matches!(ch, b' ' | b'\\t' | b'\\n' | b'\\r'); \
+                             let st_ = matches!(ch, b'{{' | b'}}' | b'[' | b']' | b':' | b','); \
+                             if ws {{ cls = cls.wrapping_add(1); }} else if st_ {{ cls = cls.wrapping_add(3); }} \
+                         }} \
+                         let mut aos_a = [(0.0f32, 0.0f32); 32]; \
+                         let mut aos_b = [(0.0f32, 0.0f32); 32]; \
+                         let mut aos_out = [(0.0f32, 0.0f32); 32]; \
+                         for j in 0..32usize {{ \
+                             let t = ((sd.wrapping_add(j as u64) & 15) as i32 - 8) as f32; \
+                             let u = ((sd.wrapping_mul(3).wrapping_add(j as u64) & 15) as i32 - 8) as f32; \
+                             aos_a[j] = (t, u); aos_b[j] = (u, -t); \
+                         }} \
+                         for j in 0..32usize {{ \
+                             let (ar, ai) = aos_a[j]; let (br, bi) = aos_b[j]; \
+                             aos_out[j] = (ar * br - ai * bi, ar * bi + ai * br); \
+                         }} \
+                         let mut v4 = [[0.0f32; 4]; 32]; \
+                         for j in 0..32usize {{ \
+                             let k = ((sd.wrapping_add(j as u64) & 7) as i32 - 4) as f32; \
+                             v4[j] = [k, k + 1.0, k - 2.0, k + 3.0]; \
+                         }} \
+                         let mut v4_out = [[0.0f32; 4]; 32]; \
+                         for j in 0..32usize {{ \
+                             let a4 = v4[j]; let b4 = v4[31 - j]; \
+                             v4_out[j] = [a4[0] + b4[0] * 2.0, a4[1] - b4[1], a4[2] * b4[2], a4[3] + b4[3] * 3.0]; \
+                         }} \
+                         let pick = ((sd as usize) & 31) | 16; \
+                         let fsum = (aos_out[pick].0 + aos_out[pick].1 + v4_out[pick][3] * 4.0) as i64 as u64; \
+                         let mut iv = [0i32; 35]; \
+                         for j in 0..35usize {{ iv[j] = ((sd.wrapping_mul((j as u64) + 3) ^ (j as u64 * 17)) as i32) >> 20; }} \
+                         let sub_len = 16 + ((sd as usize) % 20); \
+                         let (mut imn, mut imx, mut csum) = (i32::MAX, i32::MIN, 0i64); \
+                         for j in 0..sub_len {{ \
+                             let c = iv[j].clamp(-120, 140); \
+                             iv[j] = c; \
+                             imn = imn.min(c); imx = imx.max(c); csum = csum.wrapping_add(c as i64); \
+                         }} \
+                         let mut c4: [u32; 4] = [sd as u32, (sd >> 32) as u32, (sd as u32) ^ 0x9e37, !((sd >> 16) as u32)]; \
+                         c4[0] = c4[0].wrapping_add(c4[1]); c4[3] = (c4[3] ^ c4[0]).rotate_left(16); \
+                         c4[2] = c4[2].wrapping_add(c4[3]); c4[1] = (c4[1] ^ c4[2]).rotate_left(12); \
+                         let chacha = (c4[0] as u64) ^ ((c4[1] as u64) << 16) ^ ((c4[2] as u64) << 32) ^ (c4[3] as u64); \
+                         let mut ptrs: [*const u64; 32] = [std::ptr::null(); 32]; \
+                         for j in 0..32usize {{ ptrs[j] = &vals[(j * 7 + 3) & 31] as *const u64; }} \
+                         let mut p2hop = 0u64; \
+                         let mut rfo_cnt = [0u64; 32]; \
+                         for j in 0..idx.len() {{ \
+                             let slot = (idx[j] as usize) & 31; \
+                             p2hop = p2hop.wrapping_add(unsafe {{ *ptrs[slot] }}); \
+                             rfo_cnt[slot] = rfo_cnt[slot].wrapping_add(1); \
+                         }} \
+                         let mut s24_tbl = [S24 {{ f0: 0, f1: 0, f2: 0 }}; 32]; \
+                         for j in 0..32usize {{ s24_tbl[j] = S24 {{ f0: vals[j], f1: vals[j] ^ 3, f2: j as u64 }}; }} \
+                         let mut ref_vec: Vec<&u64> = Vec::with_capacity(32); \
+                         for j in 0..32usize {{ ref_vec.push(&vals[(j * 5 + 1) & 31]); }} \
+                         let mut iter2p = 0u64; \
+                         for &len_edge in &[0usize, 1, 2, 7, 15, 16, 17, 32] {{ \
+                             for &ix in &idx[..len_edge] {{ iter2p = iter2p.wrapping_add(s24_tbl[ix as usize].f0 ^ s24_tbl[ix as usize].f2); }} \
+                             for &rp in &ref_vec[..len_edge] {{ iter2p = iter2p.wrapping_add(*rp); }} \
+                         }} \
+                         let rfo_sum = rfo_cnt[0].wrapping_add(rfo_cnt[15]).wrapping_add(rfo_cnt[31]); \
+                         gacc ^ cls ^ fsum ^ chacha ^ p2hop ^ iter2p ^ rfo_sum ^ (imn as u64) ^ ((imx as u64) << 16) ^ (csum as u64) }}; {shown}"
+                    ),
+                    [seed],
+                )
+            }
+            // I-13 / I-14: Exotic ISA bit-hacks (prefix-XOR pmull, eor3, bcax, 16B LUT, funnel shift,
+            // Lemire exact divisibility, Granlund-Montgomery div/rem 10 & 7, SWAR zero-byte, 4-elem sortnet, Rosetta tzcnt/lzcnt(0)).
+            4 => {
+                let (a, b, c) = (self.ex(T::U64, 1), self.ex(T::U64, 1), self.ex(T::U64, 1));
+                let r = self.fresh("ex");
+                self.push(&r, V::S(T::U64, true));
+                st(
+                    &format!(
+                        "let mut {r}: u64 = {{ let mut px: u64 = @; let eb: u64 = @; let ec: u64 = @; \
+                         px ^= px << 1; px ^= px << 2; px ^= px << 4; px ^= px << 8; px ^= px << 16; px ^= px << 32; \
+                         let e3 = px ^ eb ^ ec; \
+                         let bc = px ^ (eb & !ec); \
+                         const LUT16: [u8; 16] = [0x0, 0x8, 0x4, 0xc, 0x2, 0xa, 0x6, 0xe, 0x1, 0x9, 0x5, 0xd, 0x3, 0xb, 0x7, 0xf]; \
+                         let lu = LUT16[(e3 & 15) as usize] as u64; \
+                         let funnel = (eb << 51) | (ec >> 13); \
+                         let lem = ((eb % 3 == 0) as u64) | (((eb % 10 == 0) as u64) << 1) | (((ec % 12 == 0) as u64) << 2); \
+                         let gm = (eb / 10).wrapping_add(eb % 10).wrapping_add(ec / 7).wrapping_add(ec % 7); \
+                         let swar = ((eb.wrapping_sub(0x0101_0101_0101_0101u64)) & !eb) & 0x8080_8080_8080_8080u64; \
+                         let (mut s0, mut s1, mut s2, mut s3) = (px as i32, eb as i32, ec as i32, (e3 >> 32) as i32); \
+                         let (t0, t1) = (s0.min(s1), s0.max(s1)); s0 = t0; s1 = t1; \
+                         let (t2, t3) = (s2.min(s3), s2.max(s3)); s2 = t2; s3 = t3; \
+                         let (t0, t2) = (s0.min(s2), s0.max(s2)); s0 = t0; s2 = t2; \
+                         let (t1, t3) = (s1.min(s3), s1.max(s3)); s1 = t1; s3 = t3; \
+                         let (t1, t2) = (s1.min(s2), s1.max(s2)); s1 = t1; s2 = t2; \
+                         let sn = ((s0 as u64) << 1) ^ ((s1 as u64) << 2) ^ ((s2 as u64) << 3) ^ (s3 as u64); \
+                         let z0 = bb(0u64).trailing_zeros() as u64; \
+                         let z1 = bb(0u32).leading_zeros() as u64; \
+                         let z2 = (px & 0xff).trailing_zeros() as u64; \
+                         let z3 = (eb as u32).leading_zeros() as u64; \
+                         let (c_sum, c_ovf) = px.overflowing_add(eb); \
+                         let c_hi = ec.wrapping_add(c_ovf as u64).wrapping_sub((px < eb) as u64); \
+                         let w128 = ((px as u128) | ((eb as u128) << 64)).wrapping_add((ec as u128) | ((e3 as u128) << 64)); \
+                         let msmall = px.wrapping_mul(3) ^ eb.wrapping_mul(5) ^ ec.wrapping_mul(7) ^ px.wrapping_mul(9) ^ eb.wrapping_mul(15) ^ ec.wrapping_mul(17) ^ e3.wrapping_mul(31); \
+                         let mut gray = eb; gray ^= gray >> 1; gray ^= gray >> 2; gray ^= gray >> 4; gray ^= gray >> 8; gray ^= gray >> 16; gray ^= gray >> 32; \
+                         let spread = |mut v: u64| -> u64 {{ v &= 0xffff_ffff; v = (v | (v << 16)) & 0x0000_ffff_0000_ffff; v = (v | (v << 8)) & 0x00ff_00ff_00ff_00ff; v = (v | (v << 4)) & 0x0f0f_0f0f_0f0f_0f0f; v = (v | (v << 2)) & 0x3333_3333_3333_3333; (v | (v << 1)) & 0x5555_5555_5555_5555 }}; \
+                         let morton = spread(px) | (spread(eb) << 1); \
+                         let mid = (px & eb).wrapping_add((px ^ eb) >> 1); \
+                         let sat = (px.saturating_add(eb) ^ px.saturating_sub(ec)) ^ (((px as i32).saturating_add(eb as i32)) as u64) ^ (((px as u8).saturating_sub(eb as u8)) as u64); \
+                         let zz_in = px as i64; \
+                         let zz_enc = ((zz_in << 1) ^ (zz_in >> 63)) as u64; \
+                         let zz_dec = ((zz_enc >> 1) ^ (-((zz_enc & 1) as i64) as u64)) as i64; \
+                         let sgn = zz_in.signum() as u64 ^ zz_in.abs_diff(eb as i64) ^ px.abs_diff(ec); \
+                         let bf = (px & !(0xfffu64 << 8)) | ((eb & 0xfff) << 8); \
+                         let hx = ((px as u8).is_ascii_hexdigit() as u64) | (((eb as u8).is_ascii_alphabetic() as u64) << 1); \
+                         let il2 = ((px | 1).ilog2() as u64) ^ ((((eb as u32) | 1).ilog2() as u64) << 8) ^ (1u64.ilog2() as u64) ^ (u64::MAX.ilog2() as u64); \
+                         let rbits = px.reverse_bits() ^ ((eb as u32).reverse_bits() as u64) ^ ec.swap_bytes(); \
+                         let compact = |mut v: u64| -> u64 {{ v &= 0x5555_5555_5555_5555; v = (v | (v >> 1)) & 0x3333_3333_3333_3333; v = (v | (v >> 2)) & 0x0f0f_0f0f_0f0f_0f0f; v = (v | (v >> 4)) & 0x00ff_00ff_00ff_00ff; v = (v | (v >> 8)) & 0x0000_ffff_0000_ffff; (v | (v >> 16)) & 0xffff_ffff }}; \
+                         assert_eq!(compact(morton), px & 0xffff_ffff); assert_eq!(compact(morton >> 1), eb & 0xffff_ffff); \
+                         let nib = (px & 15) as u8; let hex_c = if nib < 10 {{ b'0' + nib }} else {{ b'a' + (nib - 10) }}; \
+                         let asc_c = ((px as u8).to_ascii_lowercase() as u64) ^ (((eb as u8).to_ascii_uppercase() as u64) << 8) ^ (((ec as u8).is_ascii_alphanumeric() as u64) << 16) ^ (((px as u8).is_ascii_whitespace() as u64) << 17); \
+                         let ones = (px.leading_ones() as u64) ^ ((eb.trailing_ones() as u64) << 8); \
+                         let rk = (ec & 63) as u32; let mrot = (px << rk) | (px >> (rk.wrapping_neg() & 63)); \
+                         let sgn_t = (((px as i64) < 0) as u64) ^ (if (eb as i64) < 0 {{ !ec }} else {{ ec }}); \
+                         let utf_b = (((px as u8) as i8 >= -64) as u64) | ((px.is_power_of_two() as u64) << 1) | (((eb as u32).is_power_of_two() as u64) << 2); \
+                         let gm2 = (px / 3).wrapping_add(px % 3).wrapping_add(eb / 12).wrapping_add(eb % 12).wrapping_add(ec / 100).wrapping_add(ec % 100); \
+                         let csm = (if (px & 1) == 0 {{ !0u64 }} else {{ 0u64 }}) ^ (if (eb & 2) != 0 {{ px }} else {{ ec.wrapping_neg() }}); \
+                         let p16 = (bb(px) as i16) | 148; \
+                         let nsh = ((p16.rotate_left(p16 as u32) / -215) as u64) ^ ((p16.rotate_right(eb as u32)) as u64) ^ (((px as u8).rotate_left(eb as u32)) as u64) ^ (((px as i8).wrapping_shl(ec as u32)) as u64); \
+                         let (mut sv0, mut sv1, mut sv2, mut sv3) = (px ^ 0x736f6d6570736575, eb ^ 0x646f72616e646f6d, ec ^ 0x6c7967656e657261, e3 ^ 0x7465646279746573); \
+                         sv0 = sv0.wrapping_add(sv1); sv1 = sv1.rotate_left(13) ^ sv0; sv0 = sv0.rotate_left(32); \
+                         sv2 = sv2.wrapping_add(sv3); sv3 = sv3.rotate_left(16) ^ sv2; \
+                         sv0 = sv0.wrapping_add(sv3); sv3 = sv3.rotate_left(21) ^ sv0; \
+                         sv2 = sv2.wrapping_add(sv1); sv1 = sv1.rotate_left(17) ^ sv2; sv2 = sv2.rotate_left(32); \
+                         let sip = sv0 ^ sv1 ^ sv2 ^ sv3; \
+                         e3 ^ bc ^ lu ^ funnel ^ lem ^ gm ^ gm2 ^ swar ^ sn ^ c_sum ^ c_hi ^ (w128 as u64) ^ ((w128 >> 64) as u64) ^ msmall ^ gray ^ morton ^ mid ^ sat ^ (zz_dec as u64) ^ sgn ^ bf ^ hx ^ il2 ^ rbits ^ (hex_c as u64) ^ asc_c ^ ones ^ mrot ^ sgn_t ^ utf_b ^ csm ^ nsh ^ sip ^ (z0 << 16) ^ (z1 << 8) ^ z2 ^ z3 }};"
+                    ),
+                    [a, b, c],
+                )
+            }
+            // const_spec fn-ptr callback + LPAD_CATCH + single-const-return + 4-term short-circuit &&/|| with guards.
+            _ => {
+                let (a, b, flag) = (self.ex(T::U64, 1), self.ex(T::U64, 1), self.ex(T::Bool, 1));
+                let r = self.fresh("cs");
+                self.push(&r, V::S(T::U64, true));
+                st(
+                    &format!(
+                        "let mut {r}: u64 = {{ let ca: u64 = @; let cb: u64 = @; let flg: bool = @; \
+                         let r1 = catch_unwind(AssertUnwindSafe(|| cb_apply(cb_mix1, ca, flg))).unwrap_or(0x1111); \
+                         let r2 = cb_apply(cb_mix2, cb, false); \
+                         let cr = const_ret_probe(ca ^ cb); \
+                         let dirty_b: u8 = (((ca as u32) << 8) | ((cb & 1) as u32)) as u8; \
+                         let ip_b = ip_bool_param(dirty_b, ca); \
+                         let sc = (ca != 0) && (cb != 0) && ((ca & 7) < 6) && (ca.wrapping_add(cb) != 0); \
+                         let sc2 = (ca == 0) || (cb == 0) || ((cb & 3) == 1) || flg; \
+                         let mut lacc = ca; \
+                         let mut lbuf = [ca, cb, ca ^ cb, ca.wrapping_add(cb), 7, 13, 29, 41]; \
+                         promo_accum(&lbuf, &mut lacc); \
+                         let mut sp_s32 = S32 {{ f0: ca, f1: cb, f2: ca ^ 7, f3: cb.wrapping_add(11) }}; \
+                         let sp_r = sparse_s32_read(&sp_s32, ca); \
+                         let n64 = Nested64 {{ pad0: ca ^ 0x11, sub: sp_s32, tail: cb ^ 0x22, flag: (ca as u32) ^ 5, extra: cb as u32 }}; \
+                         let raw_dec = [ca as u8, (ca >> 8) as u8, cb as u8, (cb >> 8) as u8, 17, 31, 63, 127]; \
+                         let mut dec_acc = 0u64; \
+                         for (idx_d, item_d) in (MiniDecodeIter {{ data: &raw_dec, pos: 0, end: raw_dec.len(), ctx: &n64 }}).enumerate() {{ \
+                             dec_acc = dec_acc.wrapping_add(item_d ^ (idx_d as u64)); \
+                         }} \
+                         let cw = CellWrap {{ c: Cell::new(ca), k: cb }}; \
+                         let cw_r = cell_wrap_touch(&cw, ca ^ 7).wrapping_add(cw.c.get()); \
+                         let ap_r = sparse_ro3(&n64, ca, cb, ca ^ cb, ca.wrapping_add(1)) \
+                             ^ sparse_ro2_with_frame(&n64, cb).f1 \
+                             ^ sparse_cond_ro2(&n64, flg, ca) \
+                             ^ sparse_dead_and_ro(ca ^ 99, &n64, cb) \
+                             ^ dec_acc ^ cw_r; \
+                         let cp_s24 = S24 {{ f0: ca ^ 3, f1: cb ^ 9, f2: ca.wrapping_add(cb) }}; \
+                         let cp_s16 = S16 {{ f0: cb, f1: ca as u32, f2: 19, f3: 5, f4: 2 }}; \
+                         let cp_r = ctx_pin_tiny(&sp_s32, ca ^ cb) \
+                             ^ ctx_stack_arg(ca, cb, ca ^ 1, cb ^ 2, ca ^ 3, cb ^ 4, ca ^ 5, cb ^ 6, ca ^ cb, &sp_s32) \
+                             ^ large_niche_probe(ca, cb, flg) \
+                             ^ catch_unwind(AssertUnwindSafe(|| ctx3_root(&sp_s32, &cp_s24, &cp_s16, ca, flg))).unwrap_or(0x3333); \
+                         let sw_bm = match (ca as u8) & 63 {{ 1 | 4 | 9 | 16 | 25 | 36 | 49 | 60 => ca ^ 0x33, _ => cb.wrapping_add(9) }}; \
+                         let jt16 = match (cb as u8) & 15 {{ \
+                             0 => ca ^ 1, 1 => ca.wrapping_add(3), 2 => ca.wrapping_sub(5), 3 => ca.wrapping_mul(7), \
+                             4 => ca.rotate_left(4), 5 => !ca, 6 => ca ^ cb, 7 => cb.wrapping_add(11), \
+                             8 => ca >> 3, 9 => cb << 2, 10 => ca.wrapping_add(cb), 11 => ca.wrapping_sub(cb), \
+                             12 => (ca ^ 0xaa).wrapping_mul(3), 13 => cb.rotate_right(5), 14 => (ca | 1) ^ cb, _ => ca.wrapping_add(99) }}; \
+                         let mut rng_acc = 0u64; \
+                         for &u in &[ca & 255, 0, 9, 10, 200, 201, u64::MAX] {{ \
+                             let in_u = if u >= 10 && u <= 200 {{ 1u64 }} else {{ 0u64 }}; \
+                             let out_u = if u < 10 || u > 200 {{ 2u64 }} else {{ 0u64 }}; \
+                             rng_acc = rng_acc.wrapping_mul(31).wrapping_add(in_u | out_u); \
+                         }} \
+                         for &si in &[(ca as i32) >> 24, i32::MIN, -11, -10, 0, 10, 11, i32::MAX] {{ \
+                             let in_s = if si >= -10 && si <= 10 {{ 4u64 }} else {{ 0u64 }}; \
+                             let out_s = if si < -10 || si > 10 {{ 8u64 }} else {{ 0u64 }}; \
+                             rng_acc = rng_acc.wrapping_mul(31).wrapping_add(in_s | out_s); \
+                         }} \
+                         let mut mf = 0u64; \
+                         for j in 0..8u64 {{ \
+                             let v = ca.wrapping_add(j.wrapping_mul(19)); \
+                             if v != 0 && (v & 15) != 7 && (v & 31) <= 24 && (v ^ cb) != 0 && ((v >> 2) & 7) != 3 && (v & 63) >= 2 {{ \
+                                 mf = mf.wrapping_add(v ^ j); \
+                             }} \
+                         }} \
+                         let nsel = if (ca & 1) != 0 {{ if (cb & 2) != 0 {{ ca ^ 0x77 }} else {{ cb }} }} else {{ cb }}; \
+                         let arr32 = [sp_s32, S32 {{ f0: ca ^ 1, f1: cb, f2: ca ^ 7, f3: cb.wrapping_add(11) }}, sp_s32, S32 {{ f0: ca, f1: cb ^ 2, f2: ca ^ 7, f3: cb.wrapping_add(11) }}]; \
+                         let mut eq32 = 0u64; \
+                         for it in &arr32 {{ if *it == sp_s32 {{ eq32 += 1; }} }} \
+                         let mut rev_a = [0u64; 16]; \
+                         for j in (0..16usize).rev() {{ rev_a[j] = ca.wrapping_add((j as u64).wrapping_mul(cb | 1)); }} \
+                         let rev_res = rev_a[0] ^ rev_a[15]; \
+                         let coro_r = coro_poll_probe(ca, cb, flg) ^ coro_poll_probe(cb, ca, !flg); \
+                         let lnp = lower_niche_probe(&lbuf, ca ^ cb).unwrap_or(0x999); \
+                         r1 ^ r2 ^ cr ^ ip_b ^ lacc ^ sp_r ^ ap_r ^ cp_r ^ sw_bm ^ jt16 ^ rng_acc ^ mf ^ nsel ^ eq32 ^ rev_res ^ coro_r ^ lnp ^ (sc as u64) ^ ((sc2 as u64) << 1) }};"
+                    ),
+                    [a, b, flag],
+                )
             }
         })
     }
@@ -1475,6 +2433,399 @@ impl Gen {
             self.items.push(Item { name, node: fixed("") });
             self.vars.clear();
         }
+        self.abi_and_devirt_types();
+    }
+
+    fn abi_and_devirt_types(&mut self) {
+        // Exact ABI boundary structs: 16B (<=16B Freeze &T promo + SIMD PartialEq), 20B/24B/32B (17..=32B ABI + sret + SROA).
+        let s16 = "#[derive(Clone, Copy, PartialEq)] #[repr(C)] struct S16 { f0: u64, f1: u32, f2: u16, f3: u8, f4: u8 }\n\
+            impl Arb for S16 { fn arb(r: &mut R) -> S16 { S16 { f0: Arb::arb(r), f1: Arb::arb(r), f2: Arb::arb(r), f3: Arb::arb(r), f4: Arb::arb(r) } } }\n\
+            impl Show for S16 { fn show(&self, o: &mut String) { o.push('{'); self.f0.show(o); o.push(';'); self.f1.show(o); o.push(';'); self.f2.show(o); o.push(';'); self.f3.show(o); o.push(';'); self.f4.show(o); o.push('}'); } }";
+        self.items.push(Item { name: "S16".into(), node: fixed(s16) });
+        self.structs.push(Struct {
+            name: "S16".into(),
+            fields: vec![(T::U64, 0), (T::U32, 0), (T::U16, 0), (T::U8, 0), (T::U8, 0)],
+        });
+
+        let s20 = "#[derive(Clone, Copy, PartialEq)] #[repr(C)] struct S20 { f0: u64, f1: u64, f2: u32 }\n\
+            impl Arb for S20 { fn arb(r: &mut R) -> S20 { S20 { f0: Arb::arb(r), f1: Arb::arb(r), f2: Arb::arb(r) } } }\n\
+            impl Show for S20 { fn show(&self, o: &mut String) { o.push('{'); self.f0.show(o); o.push(';'); self.f1.show(o); o.push(';'); self.f2.show(o); o.push('}'); } }";
+        self.items.push(Item { name: "S20".into(), node: fixed(s20) });
+        self.structs.push(Struct { name: "S20".into(), fields: vec![(T::U64, 0), (T::U64, 0), (T::U32, 0)] });
+
+        let s24 = "#[derive(Clone, Copy, PartialEq)] #[repr(C)] struct S24 { f0: u64, f1: u64, f2: u64 }\n\
+            impl Arb for S24 { fn arb(r: &mut R) -> S24 { S24 { f0: Arb::arb(r), f1: Arb::arb(r), f2: Arb::arb(r) } } }\n\
+            impl Show for S24 { fn show(&self, o: &mut String) { o.push('{'); self.f0.show(o); o.push(';'); self.f1.show(o); o.push(';'); self.f2.show(o); o.push('}'); } }";
+        self.items.push(Item { name: "S24".into(), node: fixed(s24) });
+        self.structs.push(Struct { name: "S24".into(), fields: vec![(T::U64, 0), (T::U64, 0), (T::U64, 0)] });
+
+        let s32 = "#[derive(Clone, Copy, PartialEq)] #[repr(C)] struct S32 { f0: u64, f1: u64, f2: u64, f3: u64 }\n\
+            impl Arb for S32 { fn arb(r: &mut R) -> S32 { S32 { f0: Arb::arb(r), f1: Arb::arb(r), f2: Arb::arb(r), f3: Arb::arb(r) } } }\n\
+            impl Show for S32 { fn show(&self, o: &mut String) { o.push('{'); self.f0.show(o); o.push(';'); self.f1.show(o); o.push(';'); self.f2.show(o); o.push(';'); self.f3.show(o); o.push('}'); } }";
+        self.items.push(Item { name: "S32".into(), node: fixed(s32) });
+        self.structs
+            .push(Struct { name: "S32".into(), fields: vec![(T::U64, 0), (T::U64, 0), (T::U64, 0), (T::U64, 0)] });
+
+        // ABI & SROA escape helpers (sret + by-value 20B/24B/32B + escaping &mut field + constant-arg specialization).
+        self.items.push(Item {
+            name: "abi_touch_u64".into(),
+            node: fixed(
+                "#[inline(never)] fn abi_touch_u64(p: &mut u64, k: u64) -> u64 { \
+                 let o = *p; *p = o.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(k ^ 1); o }",
+            ),
+        });
+        self.items.push(Item {
+            name: "abi_roundtrip_s20".into(),
+            node: fixed(
+                "#[inline(never)] fn abi_roundtrip_s20(mut a: S20, b: &S20, k: u64) -> S20 { \
+                 a.f0 = a.f0.wrapping_add(b.f1 ^ k); a.f1 = a.f1.wrapping_sub(b.f0); a.f2 = a.f2.wrapping_add(b.f2 ^ (k as u32)); a }",
+            ),
+        });
+        self.items.push(Item {
+            name: "abi_roundtrip_s24".into(),
+            node: fixed(
+                "#[inline(never)] fn abi_roundtrip_s24(mut a: S24, b: &S24, k: u64) -> S24 { \
+                 a.f0 = a.f0.wrapping_add(b.f2 ^ k); a.f1 = a.f1 ^ b.f0; a.f2 = a.f2.wrapping_add(b.f1); a }",
+            ),
+        });
+        self.items.push(Item {
+            name: "abi_roundtrip_s32".into(),
+            node: fixed(
+                "#[inline(never)] fn abi_roundtrip_s32(mut a: S32, b: &S32, k: u64) -> S32 { \
+                 a.f0 = a.f0.wrapping_add(b.f3 ^ k); a.f1 = a.f1.wrapping_sub(b.f2); a.f2 = a.f2 ^ b.f1; a.f3 = a.f3.wrapping_add(b.f0); a }",
+            ),
+        });
+        let spec_hint = self.r.pick(&["", "#[inline(never)] "]);
+        self.items.push(Item {
+            name: "h_spec".into(),
+            node: fixed(&format!(
+                "{spec_hint}fn h_spec(flag: bool, mode: u8, st: &S16, x: u64) -> u64 {{ \
+                 let base = st.f0.wrapping_add(st.f1 as u64).wrapping_add((st.f2 as u64) << 8).wrapping_add(st.f3 as u64); \
+                 if flag {{ match mode {{ 0 => base.wrapping_add(x), 1 => base ^ x.rotate_left(7), _ => base.wrapping_mul(x | 1) }} }} \
+                 else {{ base.wrapping_sub(x).wrapping_add(st.f4 as u64) }} }}"
+            )),
+        });
+
+        // Multi-way dense (7-variant E2) & sparse #[repr(u8)] (8-variant E3) enums.
+        let e2 = "#[derive(Clone, Copy)] enum E2 { V0, V1(u32), V2(u64, u8), V3(u16, u16), V4(i32), V5, V6(u64) }\n\
+            impl E2 { fn from_idx(k: u64, x: u64) -> E2 { match k % 7 { \
+            0 => E2::V0, 1 => E2::V1(x as u32), 2 => E2::V2(x, (x >> 8) as u8), 3 => E2::V3(x as u16, (x >> 16) as u16), \
+            4 => E2::V4(x as i32), 5 => E2::V5, _ => E2::V6(x) } } }\n\
+            impl Arb for E2 { fn arb(r: &mut R) -> E2 { let k = r.next(); let x = r.next(); E2::from_idx(k, x) } }";
+        self.items.push(Item { name: "E2".into(), node: fixed(e2) });
+        self.enums.push(Enum {
+            name: "E2".into(),
+            variants: vec![
+                vec![],
+                vec![T::U32],
+                vec![T::U64, T::U8],
+                vec![T::U16, T::U16],
+                vec![T::I32],
+                vec![],
+                vec![T::U64],
+            ],
+        });
+
+        let e3 = "#[derive(Clone, Copy)] #[repr(u8)] enum E3 { V0 = 0, V1 = 1, V2 = 2, V3 = 5, V4 = 11, V5 = 23, V6 = 64, V7 = 200 }\n\
+            impl E3 { fn from_idx(k: u64) -> E3 { match k % 8 { \
+            0 => E3::V0, 1 => E3::V1, 2 => E3::V2, 3 => E3::V3, 4 => E3::V4, 5 => E3::V5, 6 => E3::V6, _ => E3::V7 } } }\n\
+            impl Arb for E3 { fn arb(r: &mut R) -> E3 { E3::from_idx(r.next()) } }";
+        self.items.push(Item { name: "E3".into(), node: fixed(e3) });
+        self.enums.push(Enum {
+            name: "E3".into(),
+            variants: vec![vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]],
+        });
+
+        // 1-impl trait (DevOne) + static vtable, 2-impl trait (DevTwo) + const vtable array,
+        // 4-impl trait (DevMany), and supertrait upcast pair (DevBase / DevSub).
+        let h1 = self.r.pick(&["", "#[inline(never)] "]);
+        let dev_one = format!(
+            "trait DevOne: Sync {{ fn go(&self, x: u32) -> u32; }}\n\
+             struct DOne(u32);\n\
+             impl DevOne for DOne {{ {h1}fn go(&self, x: u32) -> u32 {{ x.wrapping_mul(3).wrapping_add(self.0 ^ 0x55) }} }}\n\
+             static S_DEV_ONE: &dyn DevOne = &DOne(17);\n\
+             fn mk_dev_one(x: u32) -> Box<dyn DevOne> {{ Box::new(DOne(x)) }}"
+        );
+        self.items.push(Item { name: "DevOne".into(), node: fixed(&dev_one) });
+
+        let (h2a, h2b) = (self.r.pick(&["", "#[inline(never)] "]), self.r.pick(&["", "#[inline(never)] "]));
+        let dev_two = format!(
+            "trait DevTwo {{ fn go(&self, x: u32) -> u32; }}\n\
+             struct DTwo0(u32); struct DTwo1(u32);\n\
+             impl DevTwo for DTwo0 {{ {h2a}fn go(&self, x: u32) -> u32 {{ x.wrapping_add(self.0).rotate_left(3) }} }}\n\
+             impl DevTwo for DTwo1 {{ {h2b}fn go(&self, x: u32) -> u32 {{ (x ^ self.0).wrapping_mul(5).wrapping_add(1) }} }}\n\
+             const C_DEV_TWO: [&dyn DevTwo; 2] = [&DTwo0(3), &DTwo1(9)];\n\
+             fn mk_dev_two(x: u32) -> Box<dyn DevTwo> {{ if (x & 1) == 0 {{ Box::new(DTwo0(x)) }} else {{ Box::new(DTwo1(x)) }} }}"
+        );
+        self.items.push(Item { name: "DevTwo".into(), node: fixed(&dev_two) });
+
+        let dev_many = "trait DevMany { fn go(&self, x: u32) -> u32; }\n\
+            struct DMany0(u32); struct DMany1(u32); struct DMany2(u32); struct DMany3(u32);\n\
+            impl DevMany for DMany0 { fn go(&self, x: u32) -> u32 { x.wrapping_add(self.0) } }\n\
+            impl DevMany for DMany1 { fn go(&self, x: u32) -> u32 { x.wrapping_sub(self.0) } }\n\
+            impl DevMany for DMany2 { fn go(&self, x: u32) -> u32 { x ^ self.0.rotate_left(5) } }\n\
+            impl DevMany for DMany3 { #[inline(never)] fn go(&self, x: u32) -> u32 { x.wrapping_mul(self.0 | 1) } }\n\
+            fn mk_dev_many(x: u32) -> Box<dyn DevMany> { match x & 3 { \
+            0 => Box::new(DMany0(x)), 1 => Box::new(DMany1(x)), 2 => Box::new(DMany2(x)), _ => Box::new(DMany3(x)) } }";
+        self.items.push(Item { name: "DevMany".into(), node: fixed(dev_many) });
+
+        let dev_sub = "trait DevBase { fn base(&self, x: u32) -> u32; }\n\
+            trait DevSub: DevBase { fn ext(&self, x: u32) -> u32; }\n\
+            struct DSub0(u32); struct DSub1(u32);\n\
+            impl DevBase for DSub0 { fn base(&self, x: u32) -> u32 { x.wrapping_add(self.0 ^ 11) } }\n\
+            impl DevSub for DSub0 { fn ext(&self, x: u32) -> u32 { x.wrapping_mul(7).wrapping_add(self.0) } }\n\
+            impl DevBase for DSub1 { #[inline(never)] fn base(&self, x: u32) -> u32 { x.wrapping_sub(self.0).rotate_right(4) } }\n\
+            impl DevSub for DSub1 { fn ext(&self, x: u32) -> u32 { (x ^ self.0).wrapping_add(29) } }\n\
+            #[inline(never)] fn dev_call_base(b: &dyn DevBase, x: u32) -> u32 { b.base(x) }\n\
+            fn mk_dev_sub(x: u32) -> Box<dyn DevSub> { if (x & 2) == 0 { Box::new(DSub0(x)) } else { Box::new(DSub1(x)) } }";
+        self.items.push(Item { name: "DevSub".into(), node: fixed(dev_sub) });
+
+        // Alien Wave 106-111 helper items (I-05b ptr-tagged enums, I-07 aligned structs, I-17 Futamura partial eval, const_spec callbacks, arg_promo const-ret).
+        self.items.push(Item {
+            name: "Align32".into(),
+            node: fixed(
+                "#[repr(align(32))] struct Align32(u64, u64);\n\
+                 #[repr(align(64))] struct Align64(u64, u64);\n\
+                 #[inline(never)] fn nocap_sum(xs: &[u64]) -> u64 { let mut s = 0u64; for &x in xs { s = s.wrapping_add(x ^ 0x55); } s }",
+            ),
+        });
+        self.items.push(Item {
+            name: "PtrTagClean".into(),
+            node: fixed(
+                "enum PtrTagClean<'a> { A(&'a u64), B(&'a u32), Empty }\n\
+                 enum PtrTagBox { L(Box<u64>), R(Box<(u64, u64)>), Z }\n\
+                 enum PtrTagBorrowed<'a> { A(&'a u64), B(&'a u32) }\n\
+                 enum NodeRef4<'a> { Leaf(&'a u64), Branch(&'a S16), Meta(&'a S24), Empty }\n\
+                 enum NodeBox4 { L(Box<u64>), B(Box<S16>), M(Box<S24>), E }",
+            ),
+        });
+        self.items.push(Item {
+            name: "pe_fnv1a".into(),
+            node: fixed(
+                "static PE_LUT_BOOL: [u8; 32] = [1,0,1,1,0,0,1,0, 1,1,0,1,0,1,0,0, 0,1,1,0,1,0,0,1, 1,0,0,1,0,1,1,0];\n\
+                 static PE_LUT_NIB: [u8; 16] = [3,7,1,14,9,0,12,5, 2,15,8,4,11,6,13,10];\n\
+                 static PE_LUT_FULL: [u8; 16] = [0x91,0xa2,0x33,0x44,0xf5,0x66,0x17,0x88, 0x29,0xba,0x0b,0xcc,0x7d,0xee,0x5f,0xd0];\n\
+                 static PE_LUT32: [u8; 32] = [11,22,33,44,55,66,77,88, 99,110,121,132,143,154,165,176, 187,198,209,220,231,242,253,5, 16,27,38,49,60,71,82,93];\n\
+                 static PE_POW2_LUT: [u64; 16] = [1<<0,1<<1,1<<2,1<<3,1<<4,1<<5,1<<6,1<<7, 1<<8,1<<9,1<<10,1<<11,1<<12,1<<13,1<<14,1<<15];\n\
+                 fn pe_static_luts(x: u8) -> u64 { \
+                 let a = PE_LUT_BOOL[(x & 31) as usize] as u64; \
+                 let b = PE_LUT_NIB[(x & 15) as usize] as u64; \
+                 let c = (if (x as usize) < 16 { PE_LUT_FULL[x as usize] } else { PE_LUT_FULL[(x & 15) as usize] }) as u64; \
+                 let e = PE_LUT32[(x & 31) as usize] as u64; \
+                 let d = PE_POW2_LUT[(x & 15) as usize]; \
+                 let mut hit5 = 0u64; for &m in &[3u8, 17, 42, 99, 201] { if x == m { hit5 = 1; break; } } \
+                 let ct = (PE_LUT32.contains(&x) as u64) | (([3u8, 17, 42, 99, 201, 250].contains(&x) as u64) << 1); \
+                 let idc = (matches!(x, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_') as u64) << 2; \
+                 a.wrapping_add(b).wrapping_add(c).wrapping_add(e) ^ d ^ (hit5 << 20) ^ ((ct | idc) << 24) }\n\
+                 #[inline(never)] fn pe_kw30_probe(k: u8) -> u64 { \
+                 const TABS: [&str; 36] = [ \
+                     \"as\", \"fn\", \"if\", \"in\", \"do\", \"for\", \"let\", \"mod\", \"mut\", \"pub\", \"ref\", \"use\", \
+                     \"else\", \"enum\", \"impl\", \"loop\", \"move\", \"self\", \"true\", \"type\", \
+                     \"async\", \"await\", \"break\", \"const\", \"crate\", \"false\", \"match\", \"trait\", \"where\", \"while\", \
+                     \"continue\", \"return\", \"\", \"\\0\", \"\\x01\", \"zzzz\"]; \
+                 let s = TABS[(k as usize) % TABS.len()]; \
+                 let v1: u64 = match s { \
+                     \"as\" => 1, \"fn\" => 2, \"if\" => 3, \"in\" => 4, \"do\" => 5, \
+                     \"for\" => 6, \"let\" => 7, \"mod\" => 8, \"mut\" => 9, \"pub\" => 10, \"ref\" => 11, \"use\" => 12, \
+                     \"else\" => 13, \"enum\" => 14, \"impl\" => 15, \"loop\" => 16, \"move\" => 17, \"self\" => 18, \"true\" => 19, \"type\" => 20, \
+                     \"async\" => 21, \"await\" => 22, \"break\" => 23, \"const\" => 24, \"crate\" => 25, \"false\" => 26, \"match\" => 27, \"trait\" => 28, \"where\" => 29, \"while\" => 30, \
+                     \"continue\" => 31, \"return\" => 32, \"\" => 33, _ => 99 }; \
+                 const METHODS: [&str; 12] = [\"get\", \"POST\", \"Put\", \"DELETE\", \"patch\", \"HEAD\", \"g@t\", \"P[ST\", \"`et\", \"Content-Type\", \"Content-Security-Policy-27B\", \"Content-Security-Policy-27@\"]; \
+                 let m = METHODS[(k as usize) % METHODS.len()]; \
+                 let v2: u64 = if m.eq_ignore_ascii_case(\"GET\") { 1 } else if m.eq_ignore_ascii_case(\"POST\") { 2 } \
+                     else if m.eq_ignore_ascii_case(\"PUT\") { 3 } else if m.eq_ignore_ascii_case(\"DELETE\") { 4 } \
+                     else if m.eq_ignore_ascii_case(\"PATCH\") { 5 } else if m.eq_ignore_ascii_case(\"content-type\") { 6 } \
+                     else if m.eq_ignore_ascii_case(\"content-security-policy-27b\") { 7 } \
+                     else if m.eq_ignore_ascii_case(\"g`t\") { 8 } else if m.eq_ignore_ascii_case(\"p{st\") { 9 } else { 10 }; \
+                 v1 ^ (v2 << 8) }\n\
+                 fn pe_fnv1a(s: &str) -> u64 { \
+                 let mut h = 0xcbf29ce484222325u64; \
+                 for &b in s.as_bytes() { h = (h ^ (b as u64)).wrapping_mul(0x100000001b3); } h }\n\
+                 fn pe_lut2(a: u8, b: bool) -> u8 { \
+                 let k = a & 15; \
+                 if b { match k { 0 | 3 | 6 | 9 => 11, 1 | 4 | 7 => 22, 2 | 5 => 33, _ => k.wrapping_mul(3) } } \
+                 else { match k { 0..=4 => k + 7, 5..=10 => k ^ 0x2a, _ => 99 } } }\n\
+                 fn pe_strided(s: &[u64], stride: usize) -> u64 { \
+                 let mut acc = 0u64; let mut i = 0usize; \
+                 while i < s.len() { acc = acc.wrapping_add(s[i]); i += stride; } acc }\n\
+                 fn pe_str_eq_probe(k: u8, flip: bool) -> u64 { \
+                 let mut b = *b\"rustc_span_symbol_concorde_32byt\"; \
+                 if flip { b[(k as usize) & 31] ^= 1; } \
+                 let s = std::str::from_utf8(&b).unwrap_or(\"\"); \
+                 let sub = &s[..(k as usize % 33)]; \
+                 ((sub == \"r\") as u64) \
+                 | (((sub == \"rus\") as u64) << 1) \
+                 | (((sub == \"rustc_s\") as u64) << 2) \
+                 | (((sub == \"rustc_sp\") as u64) << 3) \
+                 | (((sub == \"rustc_span_s\") as u64) << 4) \
+                 | (((sub == \"rustc_span_symbo\") as u64) << 5) \
+                 | (((sub == \"rustc_span_symbol_concorde_32byt\") as u64) << 6) \
+                 | (((s == \"rustc_span_symbol_concorde_32byt\") as u64) << 7) \
+                 | (((b[..7].cmp(b\"rustc_s\") as i8) as u64) << 8) }\n\
+                 fn pe_prefix_memchr_probe(k: u8, flip: bool) -> u64 { \
+                 let mut b = *b\"concorde_simd_memchr_prefix_32by\"; \
+                 if flip { b[(k as usize) & 31] ^= 0x80; } \
+                 let ascii = b.is_ascii() as u64; \
+                 let pos = b.iter().position(|&c| c == b'_').unwrap_or(99) as u64; \
+                 let sw = (b.starts_with(b\"c\") as u64) | ((b.starts_with(b\"concorde\") as u64) << 1) | ((b.starts_with(b\"concorde_simd_me\") as u64) << 2); \
+                 let ew = (b.ends_with(b\"y\") as u64) | ((b.ends_with(b\"_32by\") as u64) << 1) | ((b.ends_with(b\"memchr_prefix_32by\") as u64) << 2); \
+                 let st = std::str::from_utf8(&b).unwrap_or(\"a::b->c/d\"); \
+                 let sp_c = (st.contains(\"::\") as u64) | ((st.find(\"->\").unwrap_or(0) as u64) << 1) | ((st.strip_prefix(\"concorde_\").is_some() as u64) << 6) | ((st.strip_suffix(\"_32by\").is_some() as u64) << 7); \
+                 let (so_l, so_r) = st.split_once('_').unwrap_or((\"\", \"\")); \
+                 let (rso_l, rso_r) = st.rsplit_once('_').unwrap_or((\"\", \"\")); \
+                 let pad_s = format!(\"{:>8}|{:<6}|{:^7}|{:.3}|{:8.3}\", \"hi\", \"abc\", \"x\", \"abcdef\", \"abcdef\"); \
+                 let prs = \"12345\".parse::<u64>().unwrap_or(0); \
+                 ascii | (pos << 4) | (sw << 12) | (ew << 16) ^ (sp_c << 20) ^ ((so_l.len() ^ so_r.len() ^ rso_l.len() ^ rso_r.len() ^ pad_s.len()) as u64) ^ (pad_s.as_bytes()[0] as u64) ^ prs }\n\
+                 #[inline(never)] fn pe_pair_spec(mode: u8, sel: u8, x: u64) -> u64 { \
+                 match (mode, sel) { (1, 0) => x.wrapping_mul(3) ^ 0x11, (2, 1) => x.rotate_left(9).wrapping_add(7), (3, 0) => !x ^ (x >> 5), _ => x.wrapping_add(mode as u64) } }",
+            ),
+        });
+        self.items.push(Item {
+            name: "cb_apply".into(),
+            node: fixed(
+                "#[inline(never)] fn cb_mix1(x: u64) -> u64 { x.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(13) }\n\
+                 #[inline(never)] fn cb_mix2(x: u64) -> u64 { (x ^ 0x55aa_55aa).wrapping_add(x >> 7) }\n\
+                 fn cb_apply(f: fn(u64) -> u64, x: u64, do_panic: bool) -> u64 { \
+                 let a = f(x); if do_panic && (x & 3) == 3 { panic!(\"cb\"); } f(a ^ 7) }\n\
+                 fn const_ret_probe(x: u64) -> u64 { \
+                 if (x & 1) == 0 { 0x5a5a_1234 } else if (x & 2) == 0 { 0x5a5a_1234 } else { 0x5a5a_1234 } }\n\
+                 #[inline(never)] fn ip_bool_param(b: u8, x: u64) -> u64 { \
+                 let ext = b as u64; if b != 0 { x.wrapping_add(ext) } else { x ^ ext ^ 0x1234 } }\n\
+                 #[inline(never)] fn promo_accum(xs: &[u64], acc: &mut u64) { \
+                 for &x in xs { *acc = acc.wrapping_add(x); if (x & 3) == 1 { *acc ^= 0x55; } } }\n\
+                 #[inline(never)] fn sparse_s32_read(s: &S32, k: u64) -> u64 { s.f0.wrapping_add(s.f3 ^ k) }\n\
+                 #[repr(C)] struct Nested64 { pad0: u64, sub: S32, tail: u64, flag: u32, extra: u32 }\n\
+                 #[inline(never)] fn sparse_ro3(n: &Nested64, k: u64, m: u64, p: u64, q: u64) -> u64 { \
+                 n.pad0.wrapping_add(n.sub.f2 ^ k).wrapping_add((n.flag as u64).wrapping_mul(m | 1)) ^ p ^ q }\n\
+                 #[inline(never)] fn sparse_ro2_with_frame(n: &Nested64, k: u64) -> S24 { \
+                 let mut loc = [k, n.sub.f1, n.tail, k ^ 7, n.sub.f1 ^ n.tail, k.wrapping_add(3)]; \
+                 for j in 0..6 { loc[j] = loc[j].wrapping_add(j as u64); } \
+                 S24 { f0: loc[0] ^ loc[1], f1: loc[2].wrapping_add(loc[3]), f2: loc[4] ^ loc[5] } }\n\
+                 #[inline(never)] fn sparse_cond_ro2(n: &Nested64, cond: bool, k: u64) -> u64 { \
+                 if cond { n.sub.f1.wrapping_add(n.tail ^ k) } else { n.pad0 ^ k.rotate_left(3) } }\n\
+                 #[inline(never)] fn sparse_dead_and_ro(_dead: u64, n: &Nested64, k: u64) -> u64 { \
+                 n.sub.f0.wrapping_add(n.sub.f3 ^ k) }\n\
+                 struct MiniDecodeIter<'a> { data: &'a [u8], pos: usize, end: usize, ctx: &'a Nested64 }\n\
+                 impl<'a> Iterator for MiniDecodeIter<'a> { type Item = u64; \
+                 #[inline(never)] fn next(&mut self) -> Option<u64> { \
+                 if self.pos >= self.end { return None; } \
+                 let b = self.data[self.pos] as u64; self.pos += 1; \
+                 Some(b.wrapping_add(self.ctx.pad0 ^ self.ctx.sub.f2).wrapping_add(self.ctx.tail ^ (self.ctx.flag as u64))) } }\n\
+                 struct CellWrap { c: Cell<u64>, k: u64 }\n\
+                 #[inline(never)] fn cell_wrap_touch(w: &CellWrap, x: u64) -> u64 { \
+                 let o = w.c.get(); w.c.set(o.wrapping_add(x ^ w.k)); o }\n\
+                 #[inline(never)] fn ctx_pin_leaf(ctx: &S32, x: u64) -> u64 { ctx.f0.wrapping_add(ctx.f2).wrapping_add(x ^ ctx.f1) }\n\
+                 #[inline(never)] fn ctx_pin_mid(x: u64, ctx: &S32) -> u64 { ctx_pin_leaf(ctx, x.wrapping_mul(3) ^ ctx.f3) }\n\
+                 #[inline(never)] fn ctx_pin_root(ctx: &S32, x: u64) -> u64 { let a = ctx_pin_mid(x, ctx); ctx_pin_leaf(ctx, a ^ 7) }\n\
+                 #[inline(never)] fn ctx_pin_tiny(ctx: &S32, x: u64) -> u64 { ctx_pin_root(ctx, x) }\n\
+                 #[inline(never)] fn ctx_stack_arg(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, ctx: &S32) -> u64 { \
+                 ctx_pin_leaf(ctx, a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7 ^ a8) }\n\
+                 struct LargeNiche48 { nz: std::num::NonZeroU64, data: [u64; 5] }\n\
+                 #[inline(never)] fn large_niche_probe(a: u64, b: u64, flag: bool) -> u64 { \
+                 let opt: Option<LargeNiche48> = if flag { std::num::NonZeroU64::new(a | 1).map(|nz| LargeNiche48 { nz, data: [a, b, a ^ b, a.wrapping_add(b), b ^ 0x55] }) } else { None }; \
+                 match opt { Some(v) => v.nz.get() ^ v.data[0] ^ v.data[4], None => b ^ 0xaa } }\n\
+                 #[inline(never)] fn ctx3_leaf(c0: &S32, c1: &S24, c2: &S16, x: u64, pan: bool) -> u64 { \
+                 if pan && (x & 7) == 5 { panic!(\"ctx3\"); } \
+                 c0.f0.wrapping_add(c1.f1).wrapping_add(c2.f0) ^ x.wrapping_add(c1.f2) }\n\
+                 #[inline(never)] fn ctx3_mid(x: u64, c0: &S32, c1: &S24, c2: &S16, pan: bool) -> u64 { \
+                 ctx3_leaf(c0, c1, c2, x.wrapping_mul(5) ^ c0.f3 ^ (c2.f1 as u64), pan) }\n\
+                 #[inline(never)] fn ctx3_root(c0: &S32, c1: &S24, c2: &S16, x: u64, pan: bool) -> u64 { \
+                 let a = ctx3_mid(x, c0, c1, c2, pan); ctx3_leaf(c0, c1, c2, a ^ 13, false) }\n\
+                 struct YieldOnce(bool);\n\
+                 impl std::future::Future for YieldOnce { type Output = (); \
+                 fn poll(mut self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<()> { \
+                 if self.0 { std::task::Poll::Ready(()) } else { self.0 = true; std::task::Poll::Pending } } }\n\
+                 #[inline(never)] fn coro_clobber_stack(k: u64) -> u64 { \
+                 let mut junk = [k ^ 0xdead_beef_cafe_babe; 64]; bb(&mut junk); junk[(k as usize) & 63] }\n\
+                 fn coro_run<F: std::future::Future<Output = u64>>(fut: F) -> u64 { \
+                 let mut fut = Box::pin(fut); let w = std::task::Waker::noop(); let mut cx = std::task::Context::from_waker(w); \
+                 let mut step = 1u64; \
+                 loop { match fut.as_mut().poll(&mut cx) { \
+                     std::task::Poll::Ready(v) => return v, \
+                     std::task::Poll::Pending => { bb(coro_clobber_stack(step)); step += 1; } \
+                 } } }\n\
+                 #[inline(never)] fn coro_poll_probe(a: u64, b: u64, cond: bool) -> u64 { \
+                 coro_run(async move { \
+                 let mut arr = [a, b, a ^ b, a.wrapping_add(b)]; let mut acc = a ^ 0x55aa; \
+                 if cond { for j in 0..4usize { YieldOnce(false).await; arr[j] = arr[j].wrapping_add(acc ^ (j as u64)); acc = acc.wrapping_mul(3).wrapping_add(arr[j]); } } \
+                 else if (a & 1) == 0 && (b & 2) != 0 { let saved = S24 { f0: a ^ 7, f1: b ^ 11, f2: acc }; YieldOnce(false).await; acc = acc.wrapping_add(saved.f0 ^ saved.f1 ^ saved.f2); } \
+                 acc ^ arr[0] ^ arr[3] }) }\n\
+                 #[inline(never)] fn lower_niche_res(xs: &[u64], k: u64) -> Result<u64, ()> { \
+                 let p = xs.get((k as usize) & 15).ok_or(())?; Ok((*p).wrapping_add(k)) }\n\
+                 #[inline(never)] fn lower_cf_probe(xs: &[u64], ys: &[u64], k: u64) -> std::ops::ControlFlow<u64, u64> { \
+                 let mut acc = k; \
+                 for (&a, &b) in xs.iter().zip(ys.iter()) { \
+                     acc = acc.wrapping_add(a ^ b); \
+                     if (acc & 31) == 13 { return std::ops::ControlFlow::Break(acc ^ 0xaa); } \
+                 } \
+                 for ch in xs.chunks_exact(4) { acc = acc.wrapping_add(ch[0] ^ ch[1] ^ ch[2] ^ ch[3]); } \
+                 std::ops::ControlFlow::Continue(acc) }\n\
+                 #[inline(never)] fn kw_match_probe(k: u8) -> u64 { \
+                 const KWS: [&str; 9] = [\"fn\", \"let\", \"pub\", \"struct\", \"impl\", \"match\", \"return\", \"where\", \"other\"]; \
+                 match KWS[(k as usize) % KWS.len()] { \
+                     \"fn\" => 11, \"let\" => 22, \"pub\" => 33, \"struct\" => 44, \
+                     \"impl\" => 55, \"match\" => 66, \"return\" => 77, \"where\" => 88, _ => 99 } }\n\
+                 #[inline(never)] fn lower_niche_probe(xs: &[u64], k: u64) -> Option<u64> { \
+                 let g = *xs.get((k as usize) & 7)?; \
+                 let nz = std::num::NonZeroU64::new(g).or(std::num::NonZeroU64::new(k | 1)); \
+                 let a = nz.and(std::num::NonZeroU64::new(g ^ 3)).map(|v| v.get().wrapping_add(1)).unwrap_or(77); \
+                 let b = lower_niche_res(xs, k).unwrap_or(55); \
+                 let cf = match lower_cf_probe(xs, xs, k) { std::ops::ControlFlow::Break(v) | std::ops::ControlFlow::Continue(v) => v }; \
+                 let mut s = g ^ a ^ b ^ cf ^ kw_match_probe(k as u8); \
+                 for (i, &x) in xs.iter().enumerate() { s = s.wrapping_add(x ^ (i as u64)); } \
+                 for &x in xs.iter().rev() { s = s.rotate_left(3) ^ x; } \
+                 let mut pv: Vec<u64> = Vec::with_capacity(4); \
+                 for &x in xs { pv.push(x ^ k); } \
+                 let sr_v = if pv.len() >= 3 { pv.swap_remove(1) ^ pv.remove(0) } else { 0 }; \
+                 pv.retain(|&x| (x & 3) != 0); \
+                 if pv.is_empty() { pv.push(g ^ k); } \
+                 let (sp_l, sp_r) = xs.split_at(xs.len() / 2); \
+                 let sp_sum = (sp_l.iter().count() as u64) ^ ((sp_r.iter().count() as u64) << 4) ^ xs.get(0).copied().unwrap_or(0); \
+                 let ox = std::num::NonZeroU64::new(g).xor(std::num::NonZeroU64::new(k)).map(|v| v.get()).unwrap_or(11); \
+                 let rerr = lower_niche_res(xs, k).map_err(|_| 37u64).err().unwrap_or(19); \
+                 let arc_v = *std::sync::Arc::new([g, k, g ^ k]); \
+                 let col_v: Vec<u64> = xs.iter().copied().collect(); \
+                 let map_v: Vec<u64> = xs.iter().map(|&x| x ^ k).collect(); \
+                 let it_sum: u64 = xs.iter().map(|&x| x & 0xffff).sum(); \
+                 let it_mn = xs.iter().copied().min().unwrap_or(0); \
+                 let it_mx = xs.iter().copied().max().unwrap_or(0); \
+                 let it_prod: u64 = xs.iter().take(4).map(|&x| (x & 7) + 1).product(); \
+                 let pairs = [(1u8, g & 0xffff), (2u8, k & 0xffff), (3u8, (g ^ k) & 0xffff)]; \
+                 let sum_ref: u64 = pairs.iter().map(|(_, s)| s).sum(); \
+                 let prod_ref: u64 = [(1u8, (g & 7) + 1), (2u8, (k & 7) + 1)].iter().map(|(_, s)| s).product(); \
+                 let flt_c = xs.iter().filter(|&&x| (x & 3) == 1).count() as u64; \
+                 let mut win_s = 0u64; for w in xs.windows(2) { win_s = win_s.wrapping_add(w[0] ^ w[1]); } \
+                 let rng_v: Vec<u64> = (0u64..12).map(|j| j.wrapping_mul(3) ^ k).collect(); \
+                 let mut dr_v = rng_v.clone(); dr_v.drain(..); assert!(dr_v.is_empty()); \
+                 let rng_s: u64 = (0u64..12).filter(|&j| (j & 1) == 0).sum(); \
+                 let sb_c = \"concorde::fast->simd/bytes\".bytes().filter(|&b| b == b':').count() as u64; \
+                 let sb_p = \"concorde::fast->simd/bytes\".bytes().position(|b| b == b'>').unwrap_or(99) as u64; \
+                 let sk_s: u64 = xs.iter().skip(1).take(5).map(|&x| x & 0xffff).sum(); \
+                 let mut app_a = vec![g, k]; let mut app_b = vec![g ^ k, g.wrapping_add(1)]; app_a.append(&mut app_b); assert!(app_b.is_empty()); \
+                 let mut rch_s = 0u64; for ch in xs.rchunks_exact(2) { rch_s = rch_s.wrapping_add(ch[0] ^ ch[1]); } \
+                 let mut best_v = 0u64; let mut best_i = 0usize; \
+                 for (idx_a, &xv) in xs.iter().enumerate() { if xv > best_v { best_v = xv; best_i = idx_a; } } \
+                 let col_s = col_v.last().copied().unwrap_or(0) ^ map_v.first().copied().unwrap_or(0) ^ it_sum ^ it_mn ^ it_mx ^ it_prod ^ sum_ref ^ prod_ref ^ (flt_c << 16) ^ win_s ^ rng_v[11] ^ rng_s ^ sb_c ^ (sb_p << 8) ^ sk_s ^ app_a[3] ^ rch_s ^ best_v ^ (best_i as u64); \
+                 let mut cnt_if = 0usize; \
+                 for &x in &pv { cnt_if += ((x & 3) == 1) as usize; } \
+                 let mut sorted = [0u64; 16]; \
+                 for j in 0..16usize { sorted[j] = (j as u64).wrapping_mul(7).wrapping_add(3); } \
+                 let bs = sorted.binary_search(&((k & 127))).unwrap_or_else(|e| e) as u64; \
+                 let mut it = xs.iter(); \
+                 let any_h = it.any(|&x| (x & 3) == 1) as u64; \
+                 let rem_c = it.count() as u64; \
+                 let all_h = xs.iter().all(|&x| x != u64::MAX) as u64; \
+                 let pos_h = xs.iter().position(|&x| (x & 7) == 5).unwrap_or(99) as u64; \
+                 let fnd_h = xs.iter().find(|&&x| (x & 3) == 2).copied().unwrap_or(13); \
+                 let fld_h = xs.iter().fold(k, |acc, &x| acc.wrapping_add(x ^ 0x33)); \
+                 let mut fe_h = 0u64; xs.iter().for_each(|&x| fe_h = fe_h.wrapping_add(x.rotate_right(1))); \
+                 let okr = std::num::NonZeroU64::new(g).ok_or(7u64).map(|v| v.get()).unwrap_or_else(|e| e); \
+                 let okr2 = std::num::NonZeroU64::new(g ^ 1).ok_or_else(|| k ^ 3).map(|v| v.get()).unwrap_or_else(|e| e); \
+                 let d = (k | 3).min(97); let (q, rm) = (g / d, g % d); \
+                 let wmul = (g as u128).wrapping_mul(k as u128); \
+                 Some(s ^ sr_v ^ sp_sum ^ ox ^ rerr ^ arc_v[2] ^ col_s ^ (cnt_if as u64) ^ bs ^ pv[pv.len() - 1] ^ any_h ^ (rem_c << 4) ^ (all_h << 8) ^ (pos_h << 12) ^ fnd_h ^ fld_h ^ fe_h ^ okr ^ okr2 ^ q ^ rm ^ (wmul as u64) ^ ((wmul >> 64) as u64)) }",
+            ),
+        });
     }
 
     fn helper(&mut self) {
@@ -1680,6 +3031,15 @@ impl Gen {
         self.ret = Some(ret);
         self.left = 5 + self.r.below(22);
         let mut b = vec![];
+        // Entry shrink-wrap fast-path early return guards (before heavy calls/loops).
+        if self.r.chance(30) {
+            let guards = 1 + self.r.below(2);
+            for _ in 0..guards {
+                let c = self.ex(T::Bool, 1);
+                let x = self.result();
+                b.push(st("if @ { return @; }", [c, x]));
+            }
+        }
         for _ in 0..self.r.below(3) {
             b.push(self.let_scalar());
         }

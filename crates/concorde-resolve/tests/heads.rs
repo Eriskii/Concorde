@@ -208,3 +208,48 @@ fn the_chained_header_pass_equals_the_two_buffer_one() {
     assert!(valid);
     assert_eq!(hb.finish(&r3, &input.arena, input.hygiene, &fbuf).unwrap().recs, g2.recs);
 }
+
+/// Unresolved and cyclic imports finish in CB #1 via inline `res_pend_collect` + `res_import_final`, keeping the
+/// speculative chain valid (`valid == true`) and producing bit-exact header tables compared to two-buffer GPU and
+/// CPU-twin `resolve_body_heads_cpu`.
+#[test]
+fn chained_inline_lenient_pass_keeps_chain_valid_with_unresolved_and_cyclic_imports() {
+    let src = format!(
+        "{}
+        use nonexistent_mod::Missing;
+        mod cyc_a {{ pub use super::cyc_b::LoopItem; }}
+        mod cyc_b {{ pub use super::cyc_a::LoopItem; }}
+        use cyc_a::LoopItem;",
+        small_crate_src()
+    );
+    let stack = Stack::new().unwrap();
+    let corpus = corpus(&stack, &src, true);
+    let nodes = corpus.body_nodes();
+    let input = corpus.input();
+    let a = &corpus.parsed.ast;
+    let (head, size) = (&a.head.as_slice()[..a.n_nodes], &a.size.as_slice()[..a.n_nodes]);
+    let flags = not_header(head, &a.parent.as_slice()[..a.n_nodes], size, &nodes);
+    let cap = head_cap(head, size, &flags, &nodes);
+    let fbuf = stack.ctx.upload_slice(&flags).unwrap();
+
+    let (r1, begun) = resolve_headers_begin(&stack.ctx, &input).unwrap();
+    let hb = r1.body_heads_begin(&stack.ctx, &input.arena, input.hygiene, &fbuf, &nodes, cap).unwrap();
+    let (r1, valid) = begun.finish(&stack.ctx, &input, r1).unwrap();
+    assert!(valid, "inline res_pend_collect + res_import_final must keep chain valid on <=1024 cyclic/unresolved imports");
+    let g1 = hb.finish(&r1, &input.arena, input.hygiene, &fbuf).unwrap();
+
+    let r2 = resolve_headers(&stack.ctx, &input).unwrap();
+    let g2 = r2.resolve_body_heads(&stack.ctx, &input.arena, input.hygiene, &fbuf, &nodes).unwrap();
+    assert_eq!(g1.off, g2.off);
+    assert_eq!(g1.recs, g2.recs);
+    assert_eq!(g1.status, g2.status);
+    let np = r2.n(concorde_resolve::consts::slot::PATHS);
+    assert_eq!(r1.pres.as_slice()[..np], r2.pres.as_slice()[..np]);
+    assert_eq!(r1.pflags.as_slice()[..np], r2.pflags.as_slice()[..np]);
+
+    // CPU-twin header pass (`resolve_body_heads_cpu`) must match GPU `resolve_body_heads` bit-for-bit.
+    let r3 = resolve_headers(&stack.ctx, &input).unwrap();
+    r3.resolve_body_heads_cpu(&input.arena, input.hygiene, &fbuf, &nodes, 2).unwrap();
+    assert_eq!(r3.pres.as_slice()[..np], r2.pres.as_slice()[..np]);
+    assert_eq!(r3.pflags.as_slice()[..np], r2.pflags.as_slice()[..np]);
+}

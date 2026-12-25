@@ -16,9 +16,6 @@ pub(crate) enum Piece {
     Attr { pound: usize, content: (usize, usize) },
 }
 
-/// An edit of a macro's input: tokens `.0..1` replaced by attributes around the token ranges `.2`.
-type Edit = (usize, usize, Vec<(usize, usize)>);
-
 /// `kind` of a literal token as the bridge's `LitKind`.
 pub(super) fn lit_kind(k: u8) -> u8 {
     match k {
@@ -231,8 +228,20 @@ impl Expander {
         let no_derive = deep;
         let a = &self.arena;
         let (lo, hi) = (a.tok_lo[node] as usize, a.tok_hi[node] as usize);
-        // (first token, end token, replacement attributes) of each edit, in token order.
-        let mut edits: Vec<Edit> = vec![];
+        let mut pieces: Vec<Piece> = Vec::with_capacity(4);
+        let mut at = lo;
+        let emit_edit = |pieces: &mut Vec<Piece>, at: &mut usize, tl: usize, th: usize, repl: &[(usize, usize)]| {
+            if tl < *at {
+                return;
+            }
+            if *at < tl {
+                pieces.push(Piece::Run(*at, tl));
+            }
+            for &c in repl {
+                pieces.push(Piece::Attr { pound: tl, content: c });
+            }
+            *at = th;
+        };
         let end = a.end(node);
         let mut n = node;
         while n < end {
@@ -247,7 +256,7 @@ impl Expander {
                 if th < hi && self.toks.kind[th] == kind::PUNCT && self.toks.aux[th] == b',' as u32 {
                     th += 1;
                 }
-                edits.push((tl, th, vec![]));
+                emit_edit(&mut pieces, &mut at, tl, th, &[]);
                 n = a.end(n).max(n + 1);
                 continue;
             }
@@ -258,7 +267,7 @@ impl Expander {
                 if n as u32 == drop_attr
                     || (no_derive && a.parent[n] as usize == node && !is_cfg_attr && self.derive_head(clo, chi).is_some())
                 {
-                    edits.push((tl, th, vec![]));
+                    emit_edit(&mut pieces, &mut at, tl, th, &[]);
                 } else if is_cfg_attr {
                     let eff = self.attr_effective(n);
                     if no_derive
@@ -266,29 +275,15 @@ impl Expander {
                         && !eff.is_empty()
                         && eff.iter().all(|&(x, y)| self.derive_head(x, y).is_some())
                     {
-                        edits.push((tl, th, vec![]));
+                        emit_edit(&mut pieces, &mut at, tl, th, &[]);
                     } else {
-                        edits.push((tl, th, eff));
+                        emit_edit(&mut pieces, &mut at, tl, th, &eff);
                     }
                 }
                 n = a.end(n).max(n + 1);
                 continue;
             }
             n += 1;
-        }
-        let mut pieces = vec![];
-        let mut at = lo;
-        for (tl, th, repl) in edits {
-            if tl < at {
-                continue;
-            }
-            if at < tl {
-                pieces.push(Piece::Run(at, tl));
-            }
-            for c in repl {
-                pieces.push(Piece::Attr { pound: tl, content: c });
-            }
-            at = th;
         }
         if at < hi {
             pieces.push(Piece::Run(at, hi));

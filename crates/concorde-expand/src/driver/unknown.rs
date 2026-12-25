@@ -107,15 +107,60 @@ impl Expander {
             }
         }
         let cx = CfgCx { t: &self.toks, src: &self.src, syms: &self.syms };
-        let mut reg_cache: FxMap<usize, (FxSet<u32>, FxSet<u32>)> = FxMap::default();
-        let mut eii_names: Option<FxSet<u32>> = None;
-        for &attr in self.odd_attrs.found.iter().filter(|&&a| checked(a)) {
-            let (lo, hi) = self.attr_content(attr as usize);
-            let mut parts = vec![];
-            self.push_attr(&cx, self.crate_of(attr) as usize, lo, hi, &mut parts);
-            for (lo, hi) in parts {
-                if let Some((tok, path)) = self.unknown_attr(attr, lo, hi, &cx, &mut reg_cache, &mut eii_names) {
-                    out.push((tok, format!("cannot find attribute `{path}` in this scope")));
+        let eii_names: std::sync::OnceLock<FxSet<u32>> = std::sync::OnceLock::new();
+        let found = &self.odd_attrs.found;
+        if found.len() >= 128 && self.pool.threads() > 1 {
+            const CHUNK: usize = 64;
+            let n_chunks = found.len().div_ceil(CHUNK);
+            let mut per_chunk: Vec<Vec<(u32, String)>> = vec![Vec::new(); n_chunks];
+            let slot_ptr = super::jobs::SyncSlotPtr::new(per_chunk.as_mut_ptr());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            self.par(n_chunks * 8, &|_| {
+                let mut reg_cache: FxMap<usize, (FxSet<u32>, FxSet<u32>)> = FxMap::default();
+                let mut parts = Vec::new();
+                loop {
+                    let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if c >= n_chunks {
+                        break;
+                    }
+                    let lo_i = c * CHUNK;
+                    let hi_i = (lo_i + CHUNK).min(found.len());
+                    let mut local = Vec::new();
+                    for &attr in &found[lo_i..hi_i] {
+                        if !checked(attr) {
+                            continue;
+                        }
+                        let (lo, hi) = self.attr_content(attr as usize);
+                        parts.clear();
+                        self.push_attr(&cx, self.crate_of(attr) as usize, lo, hi, &mut parts);
+                        for &(plo, phi) in &parts {
+                            if let Some((tok, path)) =
+                                self.unknown_attr(attr, plo, phi, &cx, &mut reg_cache, &eii_names)
+                            {
+                                local.push((tok, format!("cannot find attribute `{path}` in this scope")));
+                            }
+                        }
+                    }
+                    if !local.is_empty() {
+                        // SAFETY: each chunk index `c` in `0..n_chunks` is claimed at most once.
+                        unsafe { slot_ptr.write(c, local) };
+                    }
+                }
+            });
+            for chunk in per_chunk {
+                out.extend(chunk);
+            }
+        } else {
+            let mut reg_cache: FxMap<usize, (FxSet<u32>, FxSet<u32>)> = FxMap::default();
+            let mut parts = Vec::new();
+            for &attr in found.iter().filter(|&&a| checked(a)) {
+                let (lo, hi) = self.attr_content(attr as usize);
+                parts.clear();
+                self.push_attr(&cx, self.crate_of(attr) as usize, lo, hi, &mut parts);
+                for &(plo, phi) in &parts {
+                    if let Some((tok, path)) = self.unknown_attr(attr, plo, phi, &cx, &mut reg_cache, &eii_names) {
+                        out.push((tok, format!("cannot find attribute `{path}` in this scope")));
+                    }
                 }
             }
         }
@@ -154,10 +199,14 @@ impl Expander {
         hi: usize,
         cx: &CfgCx,
         reg_cache: &mut FxMap<usize, (FxSet<u32>, FxSet<u32>)>,
-        eii_names: &mut Option<FxSet<u32>>,
+        eii_names: &std::sync::OnceLock<FxSet<u32>>,
     ) -> Option<(u32, String)> {
         let (segs, global, end) = self.pm_attr_path(lo, hi);
-        let first = self.syms.text(&self.src, segs.first()?.0);
+        let first_sym = segs.first()?.0;
+        if segs.len() == 1 && !global && !self.odd_attrs.odd(first_sym) {
+            return None;
+        }
+        let first = self.syms.text(&self.src, first_sym);
         let first = std::str::from_utf8(first).ok()?;
         let krate = self.crate_of(attr) as usize;
         if segs.len() == 1 && !global {
@@ -172,11 +221,11 @@ impl Expander {
                 }
                 return Some((lo as u32, "unsafe".to_string()));
             }
-            if is_builtin(first) || self.is_helper(attr, segs[0].0, first) {
+            if is_builtin(first) || self.is_helper(attr, first_sym, first) {
                 return None;
             }
             let (_, reg_attrs) = reg_cache.entry(krate).or_insert_with(|| self.registered_in_crate(krate, cx));
-            if reg_attrs.contains(&segs[0].0) {
+            if reg_attrs.contains(&first_sym) {
                 return None;
             }
         } else if !global {
@@ -184,14 +233,14 @@ impl Expander {
                 return None;
             }
             let (reg_tools, _) = reg_cache.entry(krate).or_insert_with(|| self.registered_in_crate(krate, cx));
-            if reg_tools.contains(&segs[0].0) {
+            if reg_tools.contains(&first_sym) {
                 return None;
             }
         }
         if self.resolve_path(attr, &segs, global).is_some() {
             return None;
         }
-        let eiis = eii_names.get_or_insert_with(|| self.collect_eii_names());
+        let eiis = eii_names.get_or_init(|| self.collect_eii_names());
         if eiis.contains(&segs[segs.len() - 1].0) {
             return None;
         }

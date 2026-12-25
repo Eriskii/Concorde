@@ -69,4 +69,12 @@ pub trait TyCx {
     fn shared_index(&self, _t: Self::Ty) -> Option<usize> {
         None
     }
+    /// Optional per-field access heat hints for `I-04a` hot/cold reordering on struct `t`.
+    fn field_heats(&mut self, _t: Self::Ty) -> Option<Vec<crate::optimize::FieldHeat>> {
+        None
+    }
+    /// Optional closed-world soundness certificate for `I-05b` `TagEncoding::LowBitPtr` pointer tagging on enum `t`.
+    fn ptr_tag_cert(&mut self, _t: Self::Ty) -> Option<crate::optimize::ClosedWorldCert> {
+        None
+    }
 }

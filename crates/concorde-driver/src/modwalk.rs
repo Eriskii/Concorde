@@ -536,6 +536,7 @@ pub fn crate_files_filtered(root: &Path, include_tests: bool) -> Vec<(PathBuf, S
 /// Streams every source file in the crate rooted at `root` (reusing `root_src` without cloning or buffering all
 /// module texts in memory), invoking `on_file(&path, &src)` once per visited source file and returning
 /// `(source_files, data_files)` for `.d` dep-info in a single disk pass.
+#[cfg(test)]
 pub fn walk_crate_stream(
     root: &Path,
     root_src: &str,
@@ -578,9 +579,9 @@ pub fn walk_crate_stream(
     (files, data)
 }
 
-/// Like [`walk_crate_stream`], processing BFS waves of `>= 12` files in parallel across up to 4 scoped threads
-/// (speeding up giant Cargo library manifests like `rustc_middle`/`rustc_hir`/`rustc_ast` on Cargo's serial `.rmeta`
-/// pipeline chain with zero thread spawn on small crates and 100% deterministic BFS file/data/result ordering).
+/// Like [`walk_crate_stream`], processing BFS waves of `>= 12` files in parallel across up to `cpu_threads.clamp(1, 8)`
+/// scoped threads (speeding up giant Cargo library manifests like `rustc_middle`/`rustc_hir`/`rustc_ast` on Cargo's
+/// serial `.rmeta` pipeline chain with zero thread spawn on small crates and 100% deterministic BFS ordering).
 pub fn walk_crate_stream_par<R: Send>(
     root: &Path,
     root_src: &str,
@@ -612,9 +613,10 @@ pub fn walk_crate_stream_par<R: Send>(
         let (next, more_data) = children(file_dir, mod_dir, &src, include_tests);
         Some((file.clone(), r, next, more_data))
     };
+    let max_workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 8);
     while !wave.is_empty() {
-        let done: Vec<WaveItem<R>> = if wave.len() >= 12 {
-            let workers = 4usize.min(wave.len().div_ceil(4));
+        let done: Vec<WaveItem<R>> = if wave.len() >= 12 && max_workers >= 2 {
+            let workers = max_workers.min(wave.len().div_ceil(4));
             let per = wave.len().div_ceil(workers);
             let proc_ref = &process_one;
             let parts: Vec<Vec<WaveItem<R>>> = std::thread::scope(|sc| {
@@ -653,9 +655,15 @@ pub fn walk_crate_stream_par<R: Send>(
 /// dep-info without invoking `concorde_load::Loader`. Reuses `root_src` when already read by the caller.
 pub fn crate_files_with_data(root: &Path, root_src: Option<&str>, include_tests: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
     match root_src {
-        Some(s) => walk_crate_stream(root, s, include_tests, |_, _| {}),
+        Some(s) => {
+            let (files, data, _) = walk_crate_stream_par(root, s, include_tests, |_, _| ());
+            (files, data)
+        }
         None => match std::fs::read_to_string(root) {
-            Ok(s) => walk_crate_stream(root, &s, include_tests, |_, _| {}),
+            Ok(s) => {
+                let (files, data, _) = walk_crate_stream_par(root, &s, include_tests, |_, _| ());
+                (files, data)
+            }
             Err(_) => (vec![], vec![]),
         },
     }

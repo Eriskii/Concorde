@@ -167,6 +167,11 @@ impl Merged {
 /// expansions see the locals in scope where they are declared (`inputs::ctx_tables`). Each walk up is bounded by the
 /// arena size.
 pub fn local_rules(ex: &Expander) -> Vec<u32> {
+    local_rules_from(ex, 0)
+}
+
+/// Like [`local_rules`], scanning only `ex.macros[start_macro..]`.
+pub fn local_rules_from(ex: &Expander, start_macro: usize) -> Vec<u32> {
     let a = &ex.arena;
     let in_body = |node: u32| {
         let mut p = a.parent[node as usize];
@@ -181,7 +186,8 @@ pub fn local_rules(ex: &Expander) -> Vec<u32> {
         }
         false
     };
-    ex.macros
+    let macros = &ex.macros[start_macro.min(ex.macros.len())..];
+    macros
         .iter()
         .filter(|mi| mi.def_node != NONE && a.kind(mi.def_node as usize) == k::MACRO_RULES && in_body(mi.def_node))
         .map(|mi| mi.def_node)

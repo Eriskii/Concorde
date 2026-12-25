@@ -16,8 +16,16 @@ pub mod op {
     pub const SPEC: u32 = 6;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Key(pub [u32; 4]);
+
+impl std::hash::Hash for Key {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0[0] as u64 | ((self.0[1] as u64) << 32));
+        state.write_u64(self.0[2] as u64 | ((self.0[3] as u64) << 32));
+    }
+}
 
 impl Key {
     pub fn op(&self) -> u32 {

@@ -56,14 +56,24 @@ pub(crate) fn encode_rounds(g: &Gpu, r: &Resolved, first: usize) -> Result<usize
     Ok(n)
 }
 
+/// Collects pending import indices (`istate[ik] == 0`) into `r.s_glob` (dead after `res_glob_emit`) for `encode_final`.
+/// When `last_round != NONE`, skips automatically unless `CHANGED0[last_round] == 0 && PEND0[last_round] != 0`.
+pub(crate) fn encode_pend_collect(g: &Gpu, r: &Resolved, last_round: u32) -> Result<(), String> {
+    g.dispatch("res_pend_collect", slot::IMPORTS, 0, 0, |b| {
+        bind!(b; &r.istate, &r.s_glob, &r.status, (bytes &last_round));
+    })
+}
+
 /// Encodes one command buffer's share of the lenient pass (`res_import_final`, resumable: `st::FIN_*`).
-pub(crate) fn encode_final(g: &Gpu, r: &Resolved) -> Result<(), String> {
-    let mut params = r.params;
-    params.pool = g.pool_word() as u32;
+/// When `last_round != NONE`, runs inline right after `encode_rounds` if `CHANGED0[last_round] == 0 && PEND0[last_round] != 0`.
+pub(crate) fn encode_final(g: &Gpu, r: &Resolved, last_round: u32) -> Result<(), String> {
     g.single("res_import_final", cap::FINAL, pool::FINAL, |b| {
+        let mut params = r.params;
+        params.pool = g.pool_word() as u32;
         bind_tab(b, r);
         bind!(b, 17; &r.imp0, &r.imp1, &r.segw, &r.istate, &r.epos, &r.gp_of_imp, &r.status,
-            (bytes &params), (at_buf 26, &r.counts));
+            (bytes &params), (at_buf 25, &r.s_glob), (at_buf 26, &r.counts));
+        b.set_bytes(27, &last_round);
     })
 }
 

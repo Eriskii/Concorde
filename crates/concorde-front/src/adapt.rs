@@ -62,6 +62,19 @@ pub fn expander(ld: &Loaded, map: &CrateMap) -> Expander {
 /// Like [`expander`], reserving virtual capacity for `tok_cap` tokens and `node_cap` arena nodes up front so body
 /// staging and parsing never trigger multi-hundred-megabyte serial `Vec` reallocations.
 pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: usize) -> Expander {
+    expander_with_cap_on_pool(ld, map, tok_cap, node_cap, concorde_cpu::shared_pool())
+}
+
+/// Like [`expander_with_cap`], running its parallel column copies and symbol-table indexing on `pool` instead of
+/// `shared_pool()` (used by `beside = true` front runs so a concurrent proc-macro host build never stalls on
+/// `shared_pool().job_lock`).
+pub fn expander_with_cap_on_pool(
+    ld: &Loaded,
+    map: &CrateMap,
+    tok_cap: usize,
+    node_cap: usize,
+    pool: &concorde_cpu::Pool,
+) -> Expander {
     let (n, na) = (ld.n_tokens, ld.n_nodes);
     let tok_cap = tok_cap.max(n);
     let node_cap = node_cap.max(na);
@@ -95,15 +108,20 @@ pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: 
         (n, t_kind),
         (n, t_flags),
     ]);
-    let mut syms = Symbols::new(ld.sym_lo().to_vec(), ld.sym_hi().to_vec());
+    let mut sym_lo = Vec::new();
+    let mut sym_hi = Vec::new();
     let text = ld.src();
     let mut crates = Vec::new();
     let mut files = Vec::new();
     let mut resolver = None;
-    // Run crate/file metadata and mod-resolver construction on `shared_pool()` alongside the column copies (zero OS
-    // thread spawns), then build the symbol text index in parallel across all cores (`prepare_over_par`) so 400K-symbol
-    // graphs never tail-straggle on one thread.
-    let mut all_tasks: Vec<upload::Task<'_>> = Vec::with_capacity(tasks.len() + 2);
+    // Run crate/file metadata, symbol offset copies, and mod-resolver construction on `pool` alongside the column
+    // copies (zero OS thread spawns), then build the symbol text index in parallel across all cores (`prepare_over_par`)
+    // so 400K-symbol graphs never tail-straggle on one thread.
+    let mut all_tasks: Vec<upload::Task<'_>> = Vec::with_capacity(tasks.len() + 3);
+    all_tasks.push(Box::new(|| {
+        sym_lo = ld.sym_lo().to_vec();
+        sym_hi = ld.sym_hi().to_vec();
+    }));
     all_tasks.push(Box::new(|| {
         crates = map
             .to_load
@@ -136,8 +154,9 @@ pub fn expander_with_cap(ld: &Loaded, map: &CrateMap, tok_cap: usize, node_cap: 
         resolver = Some(ModResolver::new(mod_resolver(ld)));
     }));
     all_tasks.extend(tasks);
-    upload::par(all_tasks);
-    syms.prepare_over_par(text, concorde_cpu::shared_pool());
+    upload::par_on(pool, all_tasks);
+    let mut syms = Symbols::new(sym_lo, sym_hi);
+    syms.prepare_over_par(text, pool);
     let resolver = resolver.expect("adapt mod resolver");
     let toks = Toks {
         kind: kind.finish(),
@@ -220,7 +239,9 @@ pub(crate) fn mod_resolver(ld: &Loaded) -> impl FnMut(&Expander, u32) -> Option<
     let file_node = ld.file_node.clone();
     move |ex: &Expander, node: u32| {
         let a = &ex.arena;
-        let mut inline: Vec<u32> = vec![];
+        let mut stack = [0u32; 8];
+        let mut slen = 0usize;
+        let mut heap: Option<Vec<u32>> = None;
         let mut n = a.parent[node as usize];
         let mut module = None;
         while n != NONE {
@@ -229,11 +250,26 @@ pub(crate) fn mod_resolver(ld: &Loaded) -> impl FnMut(&Expander, u32) -> Option<
                 break;
             }
             if a.kind(n as usize) == k::MOD {
-                inline.push(a.payload[n as usize]);
+                let name = a.payload[n as usize];
+                if let Some(v) = heap.as_mut() {
+                    v.push(name);
+                } else if slen < stack.len() {
+                    stack[slen] = name;
+                    slen += 1;
+                } else {
+                    let mut v = Vec::with_capacity(16);
+                    v.extend_from_slice(&stack);
+                    v.push(name);
+                    heap = Some(v);
+                }
             }
             n = a.parent[n as usize];
         }
         let mut m = module?;
+        let inline: &[u32] = match heap.as_deref() {
+            Some(v) => v,
+            None => &stack[..slen],
+        };
         for &name in inline.iter().rev() {
             m = *child.get(&(m, name))?;
         }
@@ -293,9 +329,10 @@ pub fn room(ex: &mut Expander, toks: usize, nodes: usize) -> Room {
         return Room(None);
     }
     let caps = concorde_cpu::Capabilities::global();
-    // On pinned <= 2-thread concurrent builds (e.g. parallel Cargo `build.rs`), reserve capacity without spawning
-    // extra background page-fault threads that oversubscribe cores and contend on XNU's `vm_map` lock.
-    if caps.pinned && caps.cpu_threads <= 2 {
+    // On pinned <= 2-thread concurrent builds (e.g. parallel Cargo `build.rs`) or while running `beside` a
+    // critical-path proc-macro host build, reserve capacity without spawning extra normal-QoS page-fault threads
+    // that oversubscribe P-cores, bloat simultaneous RSS, and contend on XNU's `vm_map` lock.
+    if (caps.pinned && caps.cpu_threads <= 2) || concorde_cpu::is_beside() {
         return Room(None);
     }
     Room(Some(std::thread::spawn(move || {

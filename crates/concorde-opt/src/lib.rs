@@ -37,6 +37,7 @@ impl<T> DisjointMut<T> {
     }
 }
 
+pub mod alloc_opt;
 pub mod attrs;
 pub mod classes;
 pub mod clone;
@@ -70,7 +71,9 @@ pub mod mem2reg;
 pub mod mem_opt;
 #[cfg(test)]
 mod nonnull_tests;
+pub mod partial_eval;
 pub mod peep_a64;
+pub mod prefetch;
 pub mod regalloc;
 pub mod runcheck;
 pub mod sccp;
@@ -271,11 +274,27 @@ where
     let rodata_opt = (!bisect.skip_rodata && !m.rodata.is_empty()).then_some(m.rodata.as_slice());
     let mem_ids = mem_opt::MemImportIds::from_module(m);
     let mut fns: Vec<Option<SsaFn>> = vec![None; n_funcs];
+    // Wave 118 (`#2735` §2): Longest-Processing-Time-First (LPT) scheduling across Stages 1, 1.6, 2, 3, & 5
+    // starts the largest `rustc` functions first with zero `ModuleBuf` `fid` remapping!
+    let lpt_order: Vec<usize> = {
+        let mut order: Vec<usize> = (0..n_funcs).collect();
+        if n_funcs >= 32 {
+            let ranges = &lift_view.fn_ranges;
+            order.sort_unstable_by(|&a, &b| {
+                let la = ranges.get(a).map_or(0u32, |&(s, e)| e.saturating_sub(s));
+                let lb = ranges.get(b).map_or(0u32, |&(s, e)| e.saturating_sub(s));
+                lb.cmp(&la)
+            });
+        }
+        order
+    };
+    let lpt_ref: &[usize] = &lpt_order;
     let lifted_cnt = AtomicUsize::new(0);
     let sroa_cnt = AtomicUsize::new(0);
     let prom_cnt = AtomicUsize::new(0);
     let fns_raw = DisjointMut::new(&mut fns);
-    pool.for_each_claimed(n_funcs, 8, |fid| {
+    pool.for_each_claimed(n_funcs, 8, |idx| {
+        let fid = lpt_ref[idx];
         let t = timing::scope("lift");
         let lifted = lift::lift_fn_from_view(&lift_view, fid as u32);
         drop(t);
@@ -327,10 +346,13 @@ where
     timing::phase("1 lift, clean up", t_lift);
     timing::census("lifted", &fns);
     let t_attrs = Instant::now();
-    // Reuse `LiftView`'s precomputed `fn_ranges` across `ReadOnlyData`, `inline`, and `layout` (saving 5-6 full
-    // scans of `m.ops`), while immediately releasing the immutable borrow on `m`!
+    // Reuse `LiftView`'s precomputed `fn_ranges` and ICF-safe `ret_bool_safe` across Stage 1.6..Stage 5
+    // while immediately releasing the immutable borrow on `m`!
     let fn_ranges = lift_view.fn_ranges;
     let fn_ranges_ref: &[(u32, u32)] = &fn_ranges;
+    let ret_bool_safe = lift_view.ret_bool_safe;
+    let any_ret_bool = ret_bool_safe.iter().any(|&b| b);
+    let ret_bool_ref: &[bool] = &ret_bool_safe;
 
     // Stage 1.5: Whole-program interprocedural `FnAttrs` (`NO_UNWIND`/`READ_ONLY`/`NO_MEM`/`PURE`) +
     // dead landing-pad pruning BEFORE inlining (skip alias summaries until right before Stage 3!).
@@ -340,6 +362,16 @@ where
         let (a, _, p) = attrs::analyze_and_prune_tracking_opts(&mut fns, m, false);
         (a, p)
     };
+
+    // Wave 118 (`#2795` §3) + Wave 125 (`#3076`): Mark the 4 leaf `__rdl_*` shims `FN_HINT_INLINE_NEVER` BEFORE
+    // Stage 2 inlining whenever `I-07` slab is active (default-ON at `-O3`+, opt-in at `-O2` via `CONCORDE_SLAB_ALLOC=1`,
+    // opt-out via `CONCORDE_SLAB_ALLOC=0|off|false` or `CONCORDE_NO_SLAB_ALLOC=1`) so `inline.rs` never inlines
+    // `__rdl_alloc -> _malloc` while `Global::alloc_impl` & `RawTableInner::new_uninitialized` still inline freely.
+    if cfg.opt_mode >= 2 {
+        alloc_opt::mark_slab_rdl_noinline(&fns, m, cfg.opt_mode, cfg.elf_lib);
+    }
+
+    let rodata_opt = (!bisect.skip_rodata && !m.rodata.is_empty()).then_some(m.rodata.as_slice());
 
     // Stage 1.6: Whole-program sound read-only `m.data` constant folding BEFORE inlining (`-O2`+ only; skipped at
     // `-O1` for fast dev-opt builds!). Folds immutable `const LAYOUT: Layout`, tables, and statics in `m.data`.
@@ -352,7 +384,8 @@ where
         let fn_attrs_opt = (!bisect.skip_attrs).then_some(fn_attrs.as_slice());
         let ro_ref = Some(ro_data);
         let fns_raw = DisjointMut::new(&mut fns);
-        pool.for_each_claimed(n_funcs, 16, |fid| {
+        pool.for_each_claimed(n_funcs, 16, |idx| {
+            let fid = lpt_ref[idx];
             // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
             let slot = unsafe { fns_raw.get_mut(fid) };
             let Some(f) = slot.as_mut() else { return };
@@ -408,7 +441,8 @@ where
             let cgscc_simp_ref: &[bool] = &cgscc_simp;
             let pruned_s15_ref: &[bool] = &pruned_s15;
             let fns_raw = DisjointMut::new(&mut fns);
-            pool.for_each_claimed(n_funcs, 8, |fid| {
+            pool.for_each_claimed(n_funcs, 8, |idx| {
+                let fid = lpt_ref[idx];
                 // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
                 let slot = unsafe { fns_raw.get_mut(fid) };
                 let Some(f) = slot.as_mut() else { return };
@@ -453,6 +487,12 @@ where
                     let has_ind_call = f.blocks.iter().any(|b| {
                         b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if matches!(ci.target, ir::CallTarget::Indirect(_))))
                     });
+                    if has_ind_call && !bisect.skip_mem_opt && mem_opt::run_with_attrs_and_ro(f, fn_attrs_opt, ro_mid_opt) {
+                        mid_ch = true;
+                        if !bisect.skip_sccp {
+                            sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
+                        }
+                    }
                     if !bisect.skip_gvn && (has_ind_call || f.inst_count() <= 384) {
                         if f.blocks.len() >= 12 {
                             mid_ch |= gvn::fold_switch_chains(f);
@@ -462,8 +502,34 @@ where
                             sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
                         }
                     }
+                } else if inlined_r1_ref[fid]
+                    && !f.is_cold
+                    && !inline::is_cold_diag_caller_name(&f.name)
+                    && !bisect.skip_mem_opt
+                    && f.blocks.iter().any(|b| {
+                        b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if matches!(ci.target, ir::CallTarget::Indirect(_))))
+                    })
+                    && mem_opt::run_with_attrs_and_ro(f, fn_attrs_opt, ro_mid_opt)
+                    && !bisect.skip_sccp
+                {
+                    sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
                 }
             });
+            // Wave 106 (`#2453` §2): Whole-program IPSCCP between Round 1 and Round 2 — propagates constant
+            // args, GlobalAddr fn-ptrs/vtables, nonnull, and bool01 across the closed call graph BEFORE Round 2!
+            let ipsccp_mid = if !bisect.skip_sccp {
+                sccp::run_ipsccp(
+                    &mut fns,
+                    m,
+                    Some(fn_ranges_ref),
+                    vt_opt,
+                    rodata_opt,
+                    ro_mid_opt,
+                    if cfg.opt_mode >= 3 { 3 } else { 2 },
+                )
+            } else {
+                0
+            };
             // Re-analyze `FnAttrs` & prune newly-`NO_UNWIND` cleanup landing pads BEFORE Round-2 inlining so
             // callers (`intern_predicate`/`intern_ty`/`mk_args`/`mk_type_list`) shed dead lpads and inline cleanly!
             timing::phase("2 clean up", t_mid);
@@ -486,11 +552,91 @@ where
                 skip_gvn: bisect.skip_gvn,
                 skip_mem_opt: bisect.skip_mem_opt,
             };
-            let (inl2, mod2) = inline::run_round2_with_cgscc(&mut fns, m, &cfg, Some(fn_ranges_ref), Some(&cgscc_r2));
+            let (inl2, mut mod2) =
+                inline::run_round2_with_cgscc(&mut fns, m, &cfg, Some(fn_ranges_ref), Some(&cgscc_r2));
             stats.inlined_calls += inl2;
             timing::phase("2 inline, round 2", t_r2);
+
+            // Wave 106 (`#2453` §2): Round-3 iterative CGSCC cleanup + surgical hot-loop inline at `-O3`/`-O4`!
+            // Cleans up ONLY Round-2-modified functions (`sroa -> mem2reg -> mem_opt -> sccp -> gvn(1)`), runs
+            // a second `ipsccp` sweep, then runs Round 3 to inline any newly devirtualized or shrunk hot callees!
+            if (inl2 > 0 || ipsccp_mid > 0) && matches!(cfg.opt_mode, 3 | 4) {
+                let t_r3 = Instant::now();
+                let fn_attrs_opt = (!bisect.skip_attrs).then_some(fn_attrs.as_slice());
+                let mod2_ref: &[bool] = &mod2;
+                let fns_raw = DisjointMut::new(&mut fns);
+                pool.for_each_claimed(n_funcs, 8, |idx| {
+                    let fid = lpt_ref[idx];
+                    if !mod2_ref[fid] {
+                        return;
+                    }
+                    // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
+                    let Some(f) = (unsafe { fns_raw.get_mut(fid) }).as_mut() else { return };
+                    if f.is_cold || inline::is_cold_diag_caller_name(&f.name) {
+                        return;
+                    }
+                    let has_live_slots = f.slots.iter().any(|s| !s.dead);
+                    if !bisect.skip_mem2reg && has_live_slots {
+                        mem2reg::run(f);
+                    }
+                    if !bisect.skip_mem_opt {
+                        mem_opt::lower_mem_intrinsics(f, mem_ids, cfg.opt_mode);
+                    }
+                    if !bisect.skip_sroa && has_live_slots {
+                        for _ in 0..2 {
+                            if sroa::run_with_attrs(f, fn_attrs_opt) == 0 {
+                                break;
+                            }
+                            if bisect.skip_mem2reg || mem2reg::run(f) == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if !bisect.skip_sccp {
+                        sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
+                    }
+                    if !bisect.skip_mem_opt {
+                        mem_opt::run_with_attrs_and_ro(f, fn_attrs_opt, ro_mid_opt);
+                    }
+                    if !bisect.skip_gvn && f.inst_count() <= 1600 {
+                        if gvn::run_with_attrs(f, 1, fn_attrs_opt) && !bisect.skip_sccp {
+                            sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
+                        }
+                    }
+                });
+                if !bisect.skip_sccp {
+                    sccp::run_ipsccp(&mut fns, m, Some(fn_ranges_ref), vt_opt, rodata_opt, ro_mid_opt, 2);
+                }
+                if !bisect.skip_attrs {
+                    let (r3_attrs, _, _) = attrs::analyze_and_prune_tracking_opts(&mut fns, m, false);
+                    fn_attrs = r3_attrs;
+                }
+                let cgscc_r3 = inline::CgsccCtx {
+                    vt_opt,
+                    rodata_opt,
+                    ro_data_opt: ro_mid_opt,
+                    fn_attrs_opt: (!bisect.skip_attrs).then_some(fn_attrs.as_slice()),
+                    mem_ids,
+                    opt_mode: cfg.opt_mode,
+                    full_cgscc: false,
+                    skip_mem2reg: bisect.skip_mem2reg,
+                    skip_sroa: bisect.skip_sroa,
+                    skip_sccp: bisect.skip_sccp,
+                    skip_gvn: bisect.skip_gvn,
+                    skip_mem_opt: bisect.skip_mem_opt,
+                };
+                let (inl3, mod3) =
+                    inline::run_round2_with_cgscc(&mut fns, m, &cfg, Some(fn_ranges_ref), Some(&cgscc_r3));
+                stats.inlined_calls += inl3;
+                for (m2, m3) in mod2.iter_mut().zip(mod3.iter()) {
+                    *m2 |= *m3;
+                }
+                timing::phase("2 inline, round 3", t_r3);
+            }
             inlined_r1_vec = inlined_r1;
             inlined_r2 = mod2;
+        } else if cfg.opt_mode == 2 && !bisect.skip_sccp {
+            sccp::run_ipsccp(&mut fns, m, Some(fn_ranges_ref), vt_opt, rodata_opt, ro_mid_opt, 2);
         }
     }
     stats.inline_ms = t_inl.elapsed().as_secs_f64() * 1000.0;
@@ -511,11 +657,59 @@ where
     let vec_cnt = AtomicUsize::new(0);
     let bce_cnt = AtomicUsize::new(0);
     let tce_cnt = AtomicUsize::new(0);
-    // Reuse `ro_data_init` directly (inlining copies existing bodies and never introduces new writes to `m.data`!),
-    // eliminating a redundant serial whole-module `ReadOnlyData::analyze_with_ranges` scan on 100k+ functions!
-    let ro_data_post = ro_data_init;
+    // Wave 118 (`#2733` §3): Detach `ro_data_init` (O(1), zero-rescan) and run `I-07`/`I-09c` setup
+    // (`alloc_opt::run_pre_rodata`) STRICTLY POST-INLINING so `CONCORDE_SLAB_ALLOC=1` never blocks Stage 2
+    // inlining (recovers all `11,732` inlines on `rustc`!), while keeping newly appended mutable slab/MT bytes
+    // strictly outside `ro_data_post`'s immutable `ro_items`!
+    let ro_parts = ro_data_init.map(sccp::ReadOnlyData::into_parts);
+    let pre_alloc = if cfg.opt_mode >= 2 {
+        alloc_opt::run_pre_rodata(&mut fns, m, cfg.opt_mode, cfg.target, cfg.elf_lib)
+    } else {
+        alloc_opt::PreAllocCtx::default()
+    };
+    let rodata_opt = (!bisect.skip_rodata && !m.rodata.is_empty()).then_some(m.rodata.as_slice());
+    let ro_data_post = ro_parts.map(|p| p.bind(m.data.as_slice()));
     let ro_post_opt = ro_data_post.as_ref().filter(|d| !d.is_empty());
     let fn_attrs_opt = (!bisect.skip_attrs).then_some(fn_attrs.as_slice());
+    // Stage 2.74 (`I-12b`): 32B/iter (`2× V128`) `VecTbl` SIMD DFA Byte-Scan Loop Rewriter!
+    // Runs BEFORE Stage 2.75 `partial_eval` (which collapses multi-range byte-class cascades into 128-bit
+    // shift masks) so `rustc_lexer` / JSON / ident / comment byte-scan loops get rewritten straight into
+    // 32B/iter NEON `tbl` / SSSE3 `pshufb` FIRST, while `partial_eval` still optimizes the `<= 15B` scalar tail!
+    if !bisect.skip_loop_opt && cfg.opt_mode >= 2 && cfg.vectorize {
+        let supports_vectbl = cfg.target != OptTarget::X86_64Linux;
+        if supports_vectbl {
+            let fns_dfa_raw = DisjointMut::new(&mut fns);
+            pool.for_each_claimed(n_funcs, 8, |idx| {
+                let fid = lpt_ref[idx];
+                // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
+                let slot = unsafe { fns_dfa_raw.get_mut(fid) };
+                let Some(f) = slot.as_mut() else { return };
+                if f.is_cold {
+                    return;
+                }
+                let dfa = check::pass(f, "simd_dfa.pre", |f| {
+                    prefetch::rewrite_byte_scan_loops_to_simd_dfa_for_target(f, true)
+                });
+                if dfa.loops_rewritten > 0 {
+                    vec_cnt.fetch_add(dfa.loops_rewritten, Ordering::Relaxed);
+                    mark_simd_dfa_tails_vec_done(f);
+                }
+            });
+        }
+    }
+    // Stage 2.75 (`I-17` + `I-07`/`I-08`/`I-09`): Futamura Partial Evaluation + Compiler-Allocator Co-Design
+    // (heap-to-stack promotion, dynamic SBO fast-path, & thread-escape atomic elision BEFORE Stage 3 SROA/Mem2Reg!).
+    let (_pe_stats, pe_pending_ro) = if cfg.opt_mode >= 2 {
+        partial_eval::run_pre_stage3_for_target(&mut fns, fn_attrs_opt, rodata_opt, ro_post_opt, cfg.opt_mode >= 3, cfg.target)
+    } else {
+        (Default::default(), Vec::new())
+    };
+    let alloc_st = if cfg.opt_mode >= 2 {
+        alloc_opt::run_pre_stage3(&mut fns, m, fn_attrs_opt, cfg.opt_mode, cfg.elf_lib, pre_alloc)
+    } else {
+        Default::default()
+    };
+    let slab_pin_meta = alloc_st.slab_pin_meta;
     let inlined_r1_ref: &[bool] = &inlined_r1_vec;
     let pruned_s15_ref: &[bool] = &pruned_s15;
     let inlined_r2_ref: &[bool] = &inlined_r2;
@@ -529,12 +723,47 @@ where
         .collect();
     let cold_fns_ref: &[bool] = &cold_fns;
     let imports_ref: &[String] = &m.imports;
+    // Wave 125 (`#3076`): `I-10` ROB-aware automatic prefetching is ON BY DEFAULT at `-O3`+ (opt-out via
+    // `CONCORDE_PREFETCH=0|off|false|no` or `CONCORDE_NO_PREFETCH=1`; opt-in at `-O2` via `CONCORDE_PREFETCH=1`).
+    let run_prefetch = alloc_opt::prefetch_enabled_for_opt_mode(cfg.opt_mode);
     let fns_raw = DisjointMut::new(&mut fns);
-    pool.for_each_claimed(n_funcs, 4, |fid| {
+    pool.for_each_claimed(n_funcs, 4, |idx| {
+        let fid = lpt_ref[idx];
         // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
         let slot = unsafe { fns_raw.get_mut(fid) };
         let Some(f) = slot.as_mut() else { return };
         let _t = timing::function("3: middle", f);
+        let stamp_ret_bools = |f: &mut SsaFn| {
+            if !any_ret_bool && fn_attrs_opt.is_none() {
+                return;
+            }
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    if let Inst::Call(ci) = inst
+                        && let ir::CallTarget::Direct(cid) = ci.target
+                    {
+                        if any_ret_bool && ret_bool_ref.get(cid as usize).copied().unwrap_or(false) {
+                            for &(reg, rty, rv) in &ci.rets {
+                                if reg == ir::AbiReg::Gpr(0) && matches!(rty, ir::Ty::I8 | ir::Ty::I32 | ir::Ty::I64) {
+                                    f.ret_bool_vals.insert(rv);
+                                }
+                            }
+                        }
+                        if fn_attrs_opt
+                            .and_then(|a| a.get(cid as usize))
+                            .is_some_and(|ca| ca.returns_nonnull())
+                        {
+                            for &(reg, rty, rv) in &ci.rets {
+                                if reg == ir::AbiReg::Gpr(0) && matches!(rty, ir::Ty::Ptr | ir::Ty::I64) {
+                                    f.nonnull.insert(rv);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        stamp_ret_bools(f);
         // Post-inline `mem2reg -> lower_mem_intrinsics -> (sroa(with copy-elision) -> mem2reg)x2` eliminates
         // `Arena::alloc` 56B/64B stack bounces AND unlocks cross-crate struct/slice/Option/Iter scalarization!
         // Only treat mid-round work as already done when `fid` actually ran mid-round (`touched_mid`) AND was not
@@ -583,7 +812,13 @@ where
                 prom_cnt.fetch_add(p_tot, Ordering::Relaxed);
             }
         }
-        let rounds = if cfg.opt_mode >= 3 && !f.is_cold { 2 } else { 1 };
+        let rounds = if cfg.opt_mode >= 3 && !f.is_cold {
+            3
+        } else if cfg.opt_mode == 2 && !f.is_cold {
+            2
+        } else {
+            1
+        };
         let mut need_final_cleanup = false;
         for r in 0..rounds {
             let mut ch = false;
@@ -602,7 +837,7 @@ where
                 ch |= gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
             }
             let mem_ch = if !bisect.skip_mem_opt && cfg.opt_mode >= 2 {
-                mem_opt::run_with_attrs(f, fn_attrs_opt)
+                mem_opt::run_with_attrs_and_ro(f, fn_attrs_opt, ro_post_opt)
             } else {
                 false
             };
@@ -645,10 +880,24 @@ where
             if cfg.opt_mode >= 2 && check::pass(f, "ub.arms", |f| ub::run(f, true)) {
                 post_mem_ch |= sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
             }
+            // Wave 123 (`#3011` §1): I-12b 32B/iter (`2× V128`) `VecTbl` SIMD DFA byte-scan loop rewriter!
+            // Runs right before `loop_opt` (after `gvn`/`ranges`/`ub` clean up bounds checks, before `rotate`
+            // turns top-tested byte-scan loops into bottom-tested form; strictly idempotent).
+            if !bisect.skip_loop_opt && cfg.opt_mode >= 2 && cfg.vectorize && !f.is_cold {
+                let supports_vectbl = cfg.target != OptTarget::X86_64Linux;
+                let dfa = check::pass(f, "simd_dfa", |f| {
+                    prefetch::rewrite_byte_scan_loops_to_simd_dfa_for_target(f, supports_vectbl)
+                });
+                if dfa.loops_rewritten > 0 {
+                    vec_cnt.fetch_add(dfa.loops_rewritten, Ordering::Relaxed);
+                    mark_simd_dfa_tails_vec_done(f);
+                    post_mem_ch = true;
+                }
+            }
             dump::stage(f, "before loop_opt");
             let mut ls_changed = false;
             if !bisect.skip_loop_opt && cfg.opt_mode >= 2 {
-                let ls = loop_opt::run_with_attrs(f, &cfg, fn_attrs_opt);
+                let ls = loop_opt::run_with_attrs_and_ro(f, &cfg, fn_attrs_opt, ro_post_opt);
                 ls_changed = ls.changed;
                 vec_cnt.fetch_add(ls.vectorized_loops, Ordering::Relaxed);
                 bce_cnt.fetch_add(ls.bce_removed, Ordering::Relaxed);
@@ -661,12 +910,15 @@ where
                     }
                     if sroa::run_with_attrs(f, fn_attrs_opt) > 0 {
                         mem2reg::run(f);
+                        if !bisect.skip_sccp {
+                            sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
+                        }
                     }
                 }
             }
             let post_gvn_ch = mem_ch || post_mem_ch || ls_changed;
             ch |= post_gvn_ch;
-            need_final_cleanup = ls_changed || (r > 0 && mem_ch);
+            need_final_cleanup |= post_gvn_ch;
             if !ch || (!ls_changed && !post_mem_ch) || (!post_gvn_ch && f.blocks.len() == 1) {
                 break;
             }
@@ -678,22 +930,51 @@ where
             if !bisect.skip_sccp {
                 sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
             }
-            if !bisect.skip_gvn {
-                gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
+            stamp_ret_bools(f);
+            if !bisect.skip_gvn && gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt) {
+                if !bisect.skip_sccp && sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt) {
+                    gvn::fold_const_terminators(f);
+                    gvn::dce(f);
+                }
             }
         }
-        if cfg.vectorize && cfg.opt_mode >= 2 && !f.is_cold {
-            vectorize::run_straight(f, cfg.target);
+        if cfg.vectorize && cfg.opt_mode >= 2 && !f.is_cold && vectorize::run_straight(f, cfg.target) > 0 && !bisect.skip_loop_opt {
+            // Wave 118 (`#2755` §2): Hoist SLP-generated loop-invariant `VecSplat`/`VecConst`/`VecInsert`
+            // (e.g. `dup.16b v17, w22` in `hashbrown` SwissTable probe loops!) straight into the preheader!
+            loop_opt::licm_only(f, fn_attrs_opt, ro_post_opt);
+        }
+        // `I-10` Automatic Software-Pipelined & Group Prefetching (default-ON at `-O3`+, opt-in at `-O2` via `CONCORDE_PREFETCH=1`).
+        if run_prefetch && !f.is_cold {
+            let pf_target = match cfg.target {
+                OptTarget::Arm64Macos => prefetch::PrefetchTarget::Arm64Apple,
+                OptTarget::Arm64Linux => prefetch::PrefetchTarget::Arm64Generic,
+                OptTarget::X86_64Linux | OptTarget::X86_64Macos => prefetch::PrefetchTarget::X86_64,
+            };
+            let pf_cfg = prefetch::PrefetchConfig::for_target(pf_target);
+            prefetch::emit_ssa_prefetches_for_fn(f, &pf_cfg, fn_attrs_opt, |ptr, off, acc, loc| {
+                Some(ir::Inst::Prefetch {
+                    ptr,
+                    off,
+                    write: matches!(acc, prefetch::PrefetchAccess::Write),
+                    locality: loc.as_u8(),
+                })
+            });
         }
         // Last of all: nothing below reads what a comparison is about.
-        if cfg.opt_mode >= 2 && !f.is_cold {
-            classes::finish(f);
+        if cfg.opt_mode >= 2 && !f.is_cold && classes::finish(f) && !bisect.skip_gvn {
+            if gvn::fold_const_terminators(f) {
+                gvn::dce(f);
+            }
         }
+        stamp_ret_bools(f);
         if !bisect.skip_layout {
             layout::order_blocks_with_cold(f, cold_fns_ref, imports_ref);
         }
     });
     drop(ro_data_post);
+    if !pe_pending_ro.is_empty() {
+        partial_eval::commit_rodata_luts(&mut fns, m, pe_pending_ro);
+    }
     stats.sroa_slots = sroa_cnt.load(Ordering::Relaxed);
     stats.promoted_slots = prom_cnt.load(Ordering::Relaxed);
     stats.vectorized_loops = vec_cnt.load(Ordering::Relaxed);
@@ -717,51 +998,172 @@ where
     let t_back = Instant::now();
     let mut native: Vec<Option<NativeFn>> = vec![None; n_funcs];
     let native_cnt = AtomicUsize::new(0);
-    let fns_ref: &[Option<SsaFn>] = &fns;
-    let nat_raw = DisjointMut::new(&mut native);
     let target = cfg.target;
     let run_peep = !bisect.skip_peep;
     let run_sched = !bisect.skip_sched && cfg.opt_mode >= 2;
-    // Small callees first, so that a caller's register allocation knows what their code overwrites.
-    // Only x86-64 consumes `Clobbers` today; skip the call-graph order and wavefront barriers on ARM64.
-    let ipra = (cfg.opt_mode >= 2 && target.is_x86_64()).then(|| {
-        let canon = inline::compute_canon_of(m, fns_ref);
-        let order = ipra::Order::of_program(pool, fns_ref, &canon);
+    // Compute `canon` ONCE for both IPRA and `I-02` Context Pinning (zero duplicate 236k-fn scan!).
+    let canon_opt = (cfg.opt_mode >= 2).then(|| inline::compute_canon_of(m, &fns));
+    // `I-02` Interprocedural Triple-Register Context Register Pinning (ARM64 `x28`/`x27`/`x26` + x86_64 `r15`/`r14`/`r13`):
+    // Wave 118 (`#2766`): ON BY DEFAULT at `-O3`+ (`~32 ms` on 236k fns via `analyze_context_pinning_multi_with_pool`,
+    // `-4.03M` insns!), opt-out via `CONCORDE_CONTEXT_PIN=0`, opt-in at `-O2` via `CONCORDE_CONTEXT_PIN=1`!
+    let enable_ctx_pin = match std::env::var("CONCORDE_CONTEXT_PIN").ok().as_deref() {
+        Some(s)
+            if s.eq_ignore_ascii_case("0")
+                || s.eq_ignore_ascii_case("false")
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        Some(_) => cfg.opt_mode >= 2,
+        None => cfg.opt_mode >= 3,
+    };
+    let mut ctx_pin_state = canon_opt.as_deref().filter(|_| enable_ctx_pin).map(|canon| {
+        use concorde_codegen::ir::RelocTarget;
+        use concorde_codegen::opcodes::{OP_CALL, OP_FUNCADDR, OP_TAILCALL};
+        let mut exports: Vec<u32> = Vec::with_capacity(m.exports.len() + 2);
+        exports.push(m.entry_func);
+        for &(_, fid) in &m.exports {
+            exports.push(fid);
+        }
+        if let Some((pfid, _)) = m.personality {
+            exports.push(pfid.0);
+        }
+        let mut addr_taken: Vec<u32> = Vec::new();
+        for rel in m.relocs.iter().chain(m.tdata_relocs.iter()) {
+            if let RelocTarget::Func(fid) = rel.target {
+                addr_taken.push(fid.0);
+            }
+        }
+        for fid in 0..n_funcs {
+            if !bisect.allow_native_fid(fid) {
+                addr_taken.push(fid as u32);
+            }
+            if canon[fid] as usize != fid {
+                addr_taken.push(fid as u32);
+                addr_taken.push(canon[fid]);
+            }
+            if fns[fid].is_none()
+                && let Some(&(st, en)) = fn_ranges_ref.get(fid)
+                && en > st
+            {
+                for op in &m.ops.as_slice()[st as usize..en as usize] {
+                    if matches!(op.code, OP_CALL | OP_TAILCALL | OP_FUNCADDR) && (op.a as usize) < n_funcs {
+                        addr_taken.push(op.a);
+                        addr_taken.push(canon[op.a as usize]);
+                    }
+                }
+            }
+        }
+        let pin_regs = match target {
+            OptTarget::Arm64Macos | OptTarget::Arm64Linux => prefetch::PinnedAbiReg::triple_arm64(),
+            OptTarget::X86_64Linux | OptTarget::X86_64Macos => prefetch::PinnedAbiReg::triple_x64(),
+        };
+        let p = prefetch::analyze_context_pinning_with_slab(
+            Some(pool),
+            &fns,
+            &exports,
+            &addr_taken,
+            &pin_regs,
+            slab_pin_meta,
+        );
+        p.print_stats_if_env();
+        (p, exports, addr_taken, pin_regs, canon.to_vec())
+    });
+    // Small callees first, so that a caller's register allocation knows what their code overwrites (ARM64 + x86-64 IPRA).
+    let ipra = canon_opt.map(|canon| {
+        let order = ipra::Order::of_program(pool, &fns, &canon);
         let clobbers = ipra::Clobbers::new(&order, canon);
         (order, clobbers)
     });
     let clobbers = ipra.as_ref().map(|(_, c)| c);
-    let compile = |fid: usize| {
-        if !bisect.allow_native_fid(fid) {
-            return;
-        }
-        let Some(f) = fns_ref[fid].as_ref() else { return };
+    let compile_one = |f: &SsaFn, pin_opt: Option<&prefetch::ContextPinPlan>| -> Option<NativeFn> {
         let _t = timing::function("5: back end", f);
-        let compiled = match target {
+        match target {
             OptTarget::Arm64Macos => {
-                emit_a64::compile_fn_for_target_with_opts(f, emit_a64::A64Target::Macos, run_peep, run_sched, clobbers)
+                if let Some(pin) = pin_opt {
+                    emit_a64::compile_fn_for_target_with_context_pin(
+                        f,
+                        emit_a64::A64Target::Macos,
+                        run_peep,
+                        run_sched,
+                        clobbers,
+                        Some(pin),
+                    )
+                } else {
+                    emit_a64::compile_fn_for_target_with_opts(f, emit_a64::A64Target::Macos, run_peep, run_sched, clobbers)
+                }
             }
             OptTarget::Arm64Linux => {
                 let t = if cfg.elf_lib { emit_a64::A64Target::LinuxLib } else { emit_a64::A64Target::Linux };
-                emit_a64::compile_fn_for_target_with_opts(f, t, run_peep, run_sched, clobbers)
+                if let Some(pin) = pin_opt {
+                    emit_a64::compile_fn_for_target_with_context_pin(f, t, run_peep, run_sched, clobbers, Some(pin))
+                } else {
+                    emit_a64::compile_fn_for_target_with_opts(f, t, run_peep, run_sched, clobbers)
+                }
             }
             OptTarget::X86_64Linux | OptTarget::X86_64Macos => {
                 let macos = target == OptTarget::X86_64Macos;
                 let t = x64::X64Target { macos, lib: cfg.elf_lib && !macos, features: cfg.x64_features };
-                x64::compile_fn_with(f, &t, clobbers)
-            }
-        };
-        if let Some(nf) = compiled {
-            native_cnt.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
-            unsafe {
-                *nat_raw.get_mut(fid) = Some(nf);
+                if let Some(pin) = pin_opt {
+                    x64::compile_fn_with_context_pin(f, &t, clobbers, Some(pin))
+                } else {
+                    x64::compile_fn_with(f, &t, clobbers)
+                }
             }
         }
     };
-    match &ipra {
-        Some((order, _)) => order.run(pool, |fid| compile(fid as usize)),
-        None => pool.for_each_claimed(n_funcs, 4, compile),
+    {
+        let fns_ref: &[Option<SsaFn>] = &fns;
+        let nat_raw = DisjointMut::new(&mut native);
+        let ctx_pin_ref = ctx_pin_state.as_ref().map(|(p, ..)| p);
+        let compile = |fid: usize| {
+            if !bisect.allow_native_fid(fid) {
+                return;
+            }
+            let Some(f) = fns_ref[fid].as_ref() else { return };
+            if let Some(nf) = compile_one(f, ctx_pin_ref) {
+                native_cnt.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
+                unsafe {
+                    *nat_raw.get_mut(fid) = Some(nf);
+                }
+            }
+        };
+        match &ipra {
+            Some((order, _)) => order.run(pool, |fid| compile(fid as usize)),
+            None => pool.for_each_claimed(n_funcs, 4, |idx| compile(lpt_ref[idx])),
+        }
+    }
+    // Wave 122 (`#2980`): `I-02 × Stencil-Fallback` ABI soundness fixed-point!
+    // Functions where `fns[fid].is_some()` but the native backend returned `None` fall back to standard-ABI
+    // stencils (`x0..x7` / `rdi..r9`) and NEVER read/set `I-02` pinned regs (`x28/x27/x26` / `r15/r14/r13`).
+    // If ANY fallback `fid` received a non-`Unpinned` role (or calls a `PinnedCallee` via its stencil ops),
+    // mask all fallback `fid`s out (zero-clone), add them + their direct targets to `addr_taken`, re-run
+    // `analyze_context_pinning_with_slab`, recompile ONLY the affected native functions (plus any IPRA callers
+    // whose callee clobber mask grew), and assert the hard post-condition `native[fid].is_none() => Unpinned`!
+    if let Some((ref mut plan, ref exports, ref mut addr_taken, ref pin_regs, ref canon)) = ctx_pin_state {
+        repair_ctx_pin_for_stencil_fallbacks(
+            pool,
+            m,
+            &fn_ranges,
+            &mut fns,
+            &mut native,
+            &native_cnt,
+            plan,
+            exports,
+            addr_taken,
+            pin_regs,
+            canon,
+            slab_pin_meta,
+            clobbers,
+            &|fid, f, pin| {
+                if !bisect.allow_native_fid(fid) {
+                    return None;
+                }
+                compile_one(f, Some(pin))
+            },
+        );
     }
     stats.native_fns = native_cnt.load(Ordering::Relaxed);
     stats.fallback_fns = n_funcs.saturating_sub(stats.native_fns);
@@ -778,8 +1180,8 @@ where
         check::machine_code(m, &fns, &native, &check::Backend {
             stages: &emit_a64::STAGES,
             up_to: &|f, n| emit_a64::compile_stages(f, arm, n),
-            of: &|_, _| runcheck::Kept::default(),
-            own: &|_| runcheck::Kept::default(),
+            of: &|a, b| clobbers.map_or_else(runcheck::Kept::default, |c| emit_a64::ipra_kept(c.of_call(a, b))),
+            own: &|f| clobbers.map_or_else(runcheck::Kept::default, |c| emit_a64::ipra_kept(c.of_own(f))),
         });
     }
 
@@ -831,6 +1233,378 @@ where
     }
 
     stats
+}
+
+/// Marks scalar tail loop header Phis (immediately following a `VecFirstTrue` SIMD DFA join block) as already
+/// vectorized (`f.vec_done`) so `vectorize::run` keeps the `<= 15B` scalar tail tiny instead of emitting a
+/// redundant second vector loop behind the 32B/iter `VecTbl` fast path!
+fn mark_simd_dfa_tails_vec_done(f: &mut SsaFn) {
+    let nb = f.blocks.len();
+    let mut has_vft = vec![false; nb];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        has_vft[bi] = b.insts.iter().any(|i| matches!(i, ir::Inst::VecFirstTrue { .. }));
+    }
+    let mut is_dfa_join = vec![false; nb];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if has_vft[bi]
+            && let ir::Terminator::Jump(tgt) = b.term
+            && tgt.index() < nb
+        {
+            is_dfa_join[tgt.index()] = true;
+        }
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if is_dfa_join[bi]
+            && let ir::Terminator::Jump(hdr) = b.term
+            && hdr.index() < nb
+        {
+            for phi in &f.blocks[hdr.index()].phis {
+                if !f.vec_done.contains(&phi.dst) {
+                    f.vec_done.push(phi.dst);
+                }
+            }
+        }
+    }
+}
+
+/// Checks whether `fid` has ANY non-`Unpinned` role in either `plan.roles` or `plan.global_bases.roles`.
+#[inline]
+fn ctx_pin_has_any_role(plan: &prefetch::ContextPinPlan, fid: usize) -> bool {
+    !matches!(plan.roles.get(fid), None | Some(prefetch::FnContextRole::Unpinned))
+        || !matches!(plan.global_bases.roles.get(fid), None | Some(prefetch::GlobalBaseRole::Unpinned))
+}
+
+/// Checks whether `fid` is a `PinnedCallee` in either `plan.roles` or `plan.global_bases.roles`.
+#[inline]
+fn ctx_pin_is_pinned_callee(plan: &prefetch::ContextPinPlan, fid: usize) -> bool {
+    matches!(plan.roles.get(fid), Some(prefetch::FnContextRole::PinnedCallee { .. }))
+        || matches!(plan.global_bases.roles.get(fid), Some(prefetch::GlobalBaseRole::PinnedCallee { .. }))
+}
+
+/// Compares the exact backend-observable `ContextPinPlan` state for `fid` (independent of arbitrary `cluster_id`
+/// renumbering so removing one broken cluster never triggers spurious recompiles of unrelated clusters!).
+fn ctx_pin_fn_lowering_changed(
+    old: &prefetch::ContextPinPlan,
+    new: &prefetch::ContextPinPlan,
+    fid: usize,
+    f: &SsaFn,
+) -> bool {
+    if !ctx_pin_has_any_role(old, fid) && !ctx_pin_has_any_role(new, fid) {
+        return false;
+    }
+    let role_eq = match (old.roles.get(fid), new.roles.get(fid)) {
+        (None | Some(prefetch::FnContextRole::Unpinned), None | Some(prefetch::FnContextRole::Unpinned)) => true,
+        (
+            Some(prefetch::FnContextRole::PinnedCallee { reg: r1, param_gpr: p1, ctx_param_val: v1, .. }),
+            Some(prefetch::FnContextRole::PinnedCallee { reg: r2, param_gpr: p2, ctx_param_val: v2, .. }),
+        ) => r1 == r2 && p1 == p2 && v1 == v2,
+        (
+            Some(prefetch::FnContextRole::BoundaryRoot { setup_sites: s1 }),
+            Some(prefetch::FnContextRole::BoundaryRoot { setup_sites: s2 }),
+        ) => {
+            s1.len() == s2.len()
+                && s1.iter().zip(s2.iter()).all(|(a, b)| {
+                    a.block == b.block
+                        && a.inst_idx == b.inst_idx
+                        && a.callee == b.callee
+                        && a.callee_param_gpr == b.callee_param_gpr
+                        && a.reg == b.reg
+                        && a.ctx_arg == b.ctx_arg
+                })
+        }
+        _ => false,
+    };
+    if !role_eq {
+        return true;
+    }
+    let g_eq = match (old.global_bases.roles.get(fid), new.global_bases.roles.get(fid)) {
+        (None | Some(prefetch::GlobalBaseRole::Unpinned), None | Some(prefetch::GlobalBaseRole::Unpinned)) => true,
+        (
+            Some(prefetch::GlobalBaseRole::PinnedCallee { reg: r1, global: g1, .. }),
+            Some(prefetch::GlobalBaseRole::PinnedCallee { reg: r2, global: g2, .. }),
+        ) => r1 == r2 && g1 == g2,
+        (
+            Some(prefetch::GlobalBaseRole::BoundaryRoot { setup_sites: s1 }),
+            Some(prefetch::GlobalBaseRole::BoundaryRoot { setup_sites: s2 }),
+        ) => {
+            s1.len() == s2.len()
+                && s1.iter().zip(s2.iter()).all(|(a, b)| {
+                    a.block == b.block
+                        && a.inst_idx == b.inst_idx
+                        && a.callee == b.callee
+                        && a.reg == b.reg
+                        && a.global == b.global
+                })
+        }
+        _ => false,
+    };
+    if !g_eq {
+        return true;
+    }
+    let caller = fid as u32;
+    let call_changed = |callee: u32| -> bool {
+        if old.should_drop_arg(caller, callee) != new.should_drop_arg(caller, callee) {
+            return true;
+        }
+        let og = old.global_base_info_for(callee);
+        let ng = new.global_base_info_for(callee);
+        og.pinned_global != ng.pinned_global || og.reserved_gpr_mask != ng.reserved_gpr_mask
+    };
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let ir::Inst::Call(ci) = inst
+                && let ir::CallTarget::Direct(callee) = ci.target
+                && call_changed(callee)
+            {
+                return true;
+            }
+        }
+        if let ir::Terminator::TailCall { target: ir::CallTarget::Direct(callee), .. } = b.term
+            && call_changed(callee)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Wave 122 (`#2980`): Post-compile `I-02 × Stencil-Fallback` ABI soundness fixed-point!
+///
+/// Any function whose SSA lifted (`fns[fid].is_some()`) but whose native backend returned `None` falls back to
+/// standard-ABI stencils (`x0..x7` / `rdi..r9`). If such a function received a non-`Unpinned` role (or calls a
+/// `PinnedCallee` via its stencil body), we:
+/// 1. Mask every stencil-fallback `fid` out of `fns` (zero-clone via `std::mem::take` into `saved_fallbacks`),
+/// 2. Add every fallback `fid`, `canon[fid]`, and all stencil-op + SSA direct call/funcaddr targets to `addr_taken`,
+/// 3. Re-run `prefetch::analyze_context_pinning_with_slab`,
+/// 4. Recompile ONLY native functions whose backend-observable `ContextPinPlan` state changed (plus any IPRA callers
+///    whose callee's clobber mask grew, publishing `ipra::RegSet::ALL` for any newly fallen-back function),
+/// 5. Restore `saved_fallbacks` and assert `native[fid].is_none() => Unpinned` for every `fid`.
+#[allow(clippy::too_many_arguments)]
+fn repair_ctx_pin_for_stencil_fallbacks(
+    pool: &concorde_cpu::Pool,
+    m: &ModuleBuf,
+    fn_ranges: &[(u32, u32)],
+    fns: &mut [Option<SsaFn>],
+    native: &mut [Option<NativeFn>],
+    native_cnt: &AtomicUsize,
+    plan: &mut prefetch::ContextPinPlan,
+    exports: &[u32],
+    addr_taken: &mut Vec<u32>,
+    pin_regs: &[prefetch::PinnedAbiReg],
+    canon: &[u32],
+    slab_pin_meta: Option<alloc_opt::SlabPinMeta>,
+    clobbers: Option<&ipra::Clobbers>,
+    compile_one: &dyn Fn(usize, &SsaFn, &prefetch::ContextPinPlan) -> Option<NativeFn>,
+) {
+    use concorde_codegen::opcodes::{OP_CALL, OP_FUNCADDR, OP_TAILCALL};
+
+    let n_funcs = fns.len();
+    let ops = m.ops.as_slice();
+    let mut saved_fallbacks: Vec<(usize, SsaFn)> = Vec::new();
+    let mut rev_callers: Option<Vec<Vec<usize>>> = None;
+
+    loop {
+        // Fast check: does ANY unmasked stencil-fallback `fid` hold a pinned role or reference a `PinnedCallee`?
+        let mut need_repair = false;
+        for fid in 0..n_funcs {
+            if fns[fid].is_some() && native[fid].is_none() {
+                if ctx_pin_has_any_role(plan, fid) {
+                    need_repair = true;
+                    break;
+                }
+                if let Some(&(st, en)) = fn_ranges.get(fid)
+                    && en > st
+                {
+                    for op in &ops[st as usize..en as usize] {
+                        if matches!(op.code, OP_CALL | OP_TAILCALL | OP_FUNCADDR) && (op.a as usize) < n_funcs {
+                            let t = op.a as usize;
+                            let ct = canon.get(t).copied().unwrap_or(op.a) as usize;
+                            if ctx_pin_is_pinned_callee(plan, t) || ctx_pin_is_pinned_callee(plan, ct) {
+                                need_repair = true;
+                                break;
+                            }
+                        }
+                    }
+                    if need_repair {
+                        break;
+                    }
+                }
+            }
+        }
+        if !need_repair {
+            break;
+        }
+
+        // Mask ALL current stencil-fallback `fid`s out of `fns` (zero-clone!) and poison `addr_taken` with every
+        // fallback `fid`, its canonical target, and every direct call/funcaddr target in both its stencil ops & SSA.
+        for fid in 0..n_funcs {
+            if fns[fid].is_some() && native[fid].is_none() {
+                let f = fns[fid].take().unwrap();
+                addr_taken.push(fid as u32);
+                if let Some(&cf) = canon.get(fid) {
+                    addr_taken.push(cf);
+                }
+                if let Some(&(st, en)) = fn_ranges.get(fid)
+                    && en > st
+                {
+                    for op in &ops[st as usize..en as usize] {
+                        if matches!(op.code, OP_CALL | OP_TAILCALL | OP_FUNCADDR) && (op.a as usize) < n_funcs {
+                            addr_taken.push(op.a);
+                            if let Some(&ct) = canon.get(op.a as usize) {
+                                addr_taken.push(ct);
+                            }
+                        }
+                    }
+                }
+                for b in &f.blocks {
+                    for inst in &b.insts {
+                        match *inst {
+                            ir::Inst::Call(ref ci) => {
+                                if let ir::CallTarget::Direct(t) = ci.target
+                                    && (t as usize) < n_funcs
+                                {
+                                    addr_taken.push(t);
+                                    if let Some(&ct) = canon.get(t as usize) {
+                                        addr_taken.push(ct);
+                                    }
+                                }
+                            }
+                            ir::Inst::GlobalAddr { kind: ir::GlobalKind::Func(t), .. } if (t as usize) < n_funcs => {
+                                addr_taken.push(t);
+                                if let Some(&ct) = canon.get(t as usize) {
+                                    addr_taken.push(ct);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let ir::Terminator::TailCall { target: ir::CallTarget::Direct(t), .. } = b.term
+                        && (t as usize) < n_funcs
+                    {
+                        addr_taken.push(t);
+                        if let Some(&ct) = canon.get(t as usize) {
+                            addr_taken.push(ct);
+                        }
+                    }
+                }
+                saved_fallbacks.push((fid, f));
+            }
+        }
+
+        let new_plan = prefetch::analyze_context_pinning_with_slab(
+            Some(pool),
+            fns,
+            exports,
+            addr_taken,
+            pin_regs,
+            slab_pin_meta,
+        );
+
+        let mut dirty: Vec<usize> = Vec::new();
+        for fid in 0..n_funcs {
+            if native[fid].is_some()
+                && let Some(ref f) = fns[fid]
+                && ctx_pin_fn_lowering_changed(plan, &new_plan, fid, f)
+            {
+                dirty.push(fid);
+            }
+        }
+
+        *plan = new_plan;
+
+        // Recompile `dirty` native functions (and propagate to any IPRA callers whose callee clobber mask grew!).
+        let mut wave = dirty;
+        while !wave.is_empty() {
+            let mut grew: Vec<usize> = Vec::new();
+            for &fid in &wave {
+                let Some(ref f) = fns[fid] else { continue };
+                let old_clob = clobbers.map(|c| c.of_own(fid as u32));
+                if let Some(nf) = compile_one(fid, f, plan) {
+                    native[fid] = Some(nf);
+                } else {
+                    if native[fid].take().is_some() {
+                        native_cnt.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    if let Some(c) = clobbers {
+                        c.publish(fid as u32, ipra::RegSet::ALL);
+                    }
+                }
+                if let (Some(c), Some(old_c)) = (clobbers, old_clob) {
+                    let new_c = c.of_own(fid as u32);
+                    if (new_c.gpr & !old_c.gpr) != 0 || (new_c.fpr & !old_c.fpr) != 0 {
+                        grew.push(fid);
+                    }
+                }
+            }
+            if grew.is_empty() {
+                break;
+            }
+            let Some(c) = clobbers else { break };
+            let callers_map = rev_callers.get_or_insert_with(|| {
+                let mut rev = vec![Vec::new(); n_funcs];
+                for caller in 0..n_funcs {
+                    let Some(ref f) = fns[caller] else { continue };
+                    for b in &f.blocks {
+                        for inst in &b.insts {
+                            if let ir::Inst::Call(ci) = inst
+                                && let ir::CallTarget::Direct(callee) = ci.target
+                                && (callee as usize) < n_funcs
+                            {
+                                let cc = canon.get(callee as usize).copied().unwrap_or(callee) as usize;
+                                if cc < n_funcs {
+                                    rev[cc].push(caller);
+                                }
+                            }
+                        }
+                        if let ir::Terminator::TailCall { target: ir::CallTarget::Direct(callee), .. } = b.term
+                            && (callee as usize) < n_funcs
+                        {
+                            let cc = canon.get(callee as usize).copied().unwrap_or(callee) as usize;
+                            if cc < n_funcs {
+                                rev[cc].push(caller);
+                            }
+                        }
+                    }
+                }
+                for v in &mut rev {
+                    v.sort_unstable();
+                    v.dedup();
+                }
+                rev
+            });
+            let mut next_wave: Vec<usize> = Vec::new();
+            for &callee in &grew {
+                for &caller in &callers_map[callee] {
+                    if native[caller].is_some()
+                        && fns[caller].is_some()
+                        && c.of_call(caller as u32, callee as u32) != ipra::RegSet::ALL
+                    {
+                        next_wave.push(caller);
+                    }
+                }
+            }
+            next_wave.sort_unstable();
+            next_wave.dedup();
+            wave = next_wave;
+        }
+    }
+
+    // Restore masked fallback `SsaFn`s so post-backend debug checks see the original `fns` slice intact.
+    for (fid, f) in saved_fallbacks {
+        fns[fid] = Some(f);
+    }
+
+    // Hard post-condition invariant: NO stencil-fallback function may retain ANY non-`Unpinned` `I-02` role!
+    for fid in 0..n_funcs {
+        if native[fid].is_none() {
+            assert!(
+                !ctx_pin_has_any_role(plan, fid),
+                "I-02 soundness bug: stencil-fallback fid={fid} still has non-Unpinned role (role={:?}, global={:?})",
+                plan.roles.get(fid),
+                plan.global_bases.roles.get(fid),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1477,6 +2251,369 @@ mod tests {
                 "-O{mode} must eliminate redundant loop bounds-check trap (0 `brk` insns)! words={:08x?}",
                 nf.words
             );
+        }
+    }
+
+    /// Wave 122 (`#2980`): `I-02 × Stencil-Fallback` ABI soundness regression test!
+    /// Simulates BOTH real `rustc-main` crashes on a 4-function context-pinned call tree (`main -> a -> b -> c`):
+    /// - Case 1 (Crash #1): `b` (`PinnedCallee`) falls back to stencil while `a` is native.
+    /// - Case 2 (Crash #2): `main` (`BoundaryRoot`) falls back to stencil while `a`/`b`/`c` are native.
+    /// Verifies `repair_ctx_pin_for_stencil_fallbacks` demotes affected roles, recompiles affected callers/callees,
+    /// satisfies `native[fid].is_none() => Unpinned`, AND executes the MIXED native+stencil image bit-exact on `MAP_JIT`!
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn wave122_ctx_pin_stencil_fallback_repair_both_callee_and_root_live_jit() {
+        use concorde_codegen::jit::{JitConfig, JitImage};
+        use concorde_codegen::patch::sym_hash;
+        use std::sync::atomic::AtomicUsize;
+
+        let ctx = MetalContext::host_only();
+        // Helper builds a 4-function module (`f0=main`, `f1=a`, `f2=b`, `f3=c`) where `ctx_ptr` flows through
+        // `Gpr(0)` across 3 internal hops (each reading a distinct offset from `ctx_ptr` so `I-02` pins `f1,f2,f3`!).
+        let build_tree = || {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 8, blocks: 32 }).unwrap();
+            let f0 = m.declare_func();
+            let f1 = m.declare_func();
+            let f2 = m.declare_func();
+            let f3 = m.declare_func();
+            m.entry_func = f0.0;
+            m.names = vec![
+                "_w122_ctx_tree".into(),
+                "_w122_f1".into(),
+                "_w122_f2".into(),
+                "_w122_f3".into(),
+            ];
+            m.add_export("_w122_ctx_tree", f0);
+
+            // f3(ctx: *const u64, x: u64) -> *ctx.add(2) + x
+            {
+                let mut b = FuncBuilder::new(&mut m, f3, 0);
+                let p = b.param(TY_PTR, 0);
+                let x = b.param(TY_I64, 1);
+                let v = b.slot(TY_I64);
+                b.load(TY_I64, v, p, 16);
+                let s = b.bin_new(OP_ADD, TY_I64, v, x);
+                b.ret_val(TY_I64, s);
+                b.finish();
+            }
+            // f2(ctx: *const u64, x: u64) -> *ctx.add(1) + f3(ctx, x) + f3(ctx, x+1)
+            {
+                let mut b = FuncBuilder::new(&mut m, f2, 0);
+                let p = b.param(TY_PTR, 0);
+                let x = b.param(TY_I64, 1);
+                let v = b.slot(TY_I64);
+                b.load(TY_I64, v, p, 8);
+                let r1 = b.call(f3, &[(TY_PTR, p), (TY_I64, x)], Some(TY_I64)).unwrap();
+                let x1 = b.slot(TY_I64);
+                b.imm(OP_ADDI, TY_I64, x1, x, 1);
+                let r2 = b.call(f3, &[(TY_PTR, p), (TY_I64, x1)], Some(TY_I64)).unwrap();
+                let s1 = b.bin_new(OP_ADD, TY_I64, v, r1);
+                let s2 = b.bin_new(OP_ADD, TY_I64, s1, r2);
+                b.ret_val(TY_I64, s2);
+                b.finish();
+            }
+            // f1(ctx: *const u64, x: u64) -> *ctx.add(0) + f2(ctx, x) + f2(ctx, x+2)
+            {
+                let mut b = FuncBuilder::new(&mut m, f1, 0);
+                let p = b.param(TY_PTR, 0);
+                let x = b.param(TY_I64, 1);
+                let v = b.slot(TY_I64);
+                b.load(TY_I64, v, p, 0);
+                let r1 = b.call(f2, &[(TY_PTR, p), (TY_I64, x)], Some(TY_I64)).unwrap();
+                let x2 = b.slot(TY_I64);
+                b.imm(OP_ADDI, TY_I64, x2, x, 2);
+                let r2 = b.call(f2, &[(TY_PTR, p), (TY_I64, x2)], Some(TY_I64)).unwrap();
+                let s1 = b.bin_new(OP_ADD, TY_I64, v, r1);
+                let s2 = b.bin_new(OP_ADD, TY_I64, s1, r2);
+                b.ret_val(TY_I64, s2);
+                b.finish();
+            }
+            // f0(ctx: *const u64, x: u64) -> f1(ctx, x) + f1(ctx, x+3)
+            {
+                let mut b = FuncBuilder::new(&mut m, f0, 0);
+                let p = b.param(TY_PTR, 0);
+                let x = b.param(TY_I64, 1);
+                let r1 = b.call(f1, &[(TY_PTR, p), (TY_I64, x)], Some(TY_I64)).unwrap();
+                let x3 = b.slot(TY_I64);
+                b.imm(OP_ADDI, TY_I64, x3, x, 3);
+                let r2 = b.call(f1, &[(TY_PTR, p), (TY_I64, x3)], Some(TY_I64)).unwrap();
+                let s = b.bin_new(OP_ADD, TY_I64, r1, r2);
+                b.ret_val(TY_I64, s);
+                b.finish();
+            }
+            m
+        };
+
+        let expected = |data: &[u64; 3], x: u64| -> u64 {
+            let f3 = |x: u64| data[2].wrapping_add(x);
+            let f2 = |x: u64| data[1].wrapping_add(f3(x)).wrapping_add(f3(x + 1));
+            let f1 = |x: u64| data[0].wrapping_add(f2(x)).wrapping_add(f2(x + 2));
+            f1(x).wrapping_add(f1(x + 3))
+        };
+
+        let pool = concorde_cpu::Pool::new(1);
+        let pin_regs = crate::prefetch::PinnedAbiReg::triple_arm64();
+        let data = [100u64, 200u64, 300u64];
+
+        // Test BOTH Crash #1 (`fallback_fid = 2`, a `PinnedCallee`) AND Crash #2 (`fallback_fid = 0`, `BoundaryRoot`)!
+        for fallback_fid in [2usize, 0usize] {
+            let mut m = build_tree();
+            let n_funcs = m.n_funcs as usize;
+            let fn_ranges = lift::LiftView::from_module(&m).fn_ranges;
+            let mut fns: Vec<Option<SsaFn>> = (0..n_funcs as u32)
+                .map(|fid| {
+                    let mut f = lift::lift_fn(&m, fid).expect("lift");
+                    mem2reg::run(&mut f);
+                    Some(f)
+                })
+                .collect();
+            let exports = vec![0u32];
+            let mut addr_taken: Vec<u32> = Vec::new();
+            let canon: Vec<u32> = (0..n_funcs as u32).collect();
+            let mut plan = crate::prefetch::analyze_context_pinning_with_slab(
+                Some(&pool),
+                &fns,
+                &exports,
+                &addr_taken,
+                &pin_regs,
+                None,
+            );
+            assert!(
+                crate::ctx_pin_has_any_role(&plan, fallback_fid),
+                "precondition: fid={fallback_fid} must initially have a pinned role (plan={:?})",
+                plan.roles
+            );
+
+            // Initial compile pass: simulate backend stencil fallback ONLY on `fallback_fid`!
+            let mut native: Vec<Option<concorde_codegen::ir::NativeFn>> = vec![None; n_funcs];
+            let native_cnt = AtomicUsize::new(0);
+            for fid in 0..n_funcs {
+                if fid == fallback_fid {
+                    continue;
+                }
+                let nf = crate::emit_a64::compile_fn_for_target_with_context_pin(
+                    fns[fid].as_ref().unwrap(),
+                    crate::emit_a64::A64Target::Macos,
+                    true,
+                    true,
+                    None,
+                    Some(&plan),
+                )
+                .expect("native compile");
+                native[fid] = Some(nf);
+                native_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+
+            crate::repair_ctx_pin_for_stencil_fallbacks(
+                &pool,
+                &m,
+                &fn_ranges,
+                &mut fns,
+                &mut native,
+                &native_cnt,
+                &mut plan,
+                &exports,
+                &mut addr_taken,
+                &pin_regs,
+                &canon,
+                None,
+                None,
+                &|fid, f, p| {
+                    if fid == fallback_fid {
+                        return None;
+                    }
+                    crate::emit_a64::compile_fn_for_target_with_context_pin(
+                        f,
+                        crate::emit_a64::A64Target::Macos,
+                        true,
+                        true,
+                        None,
+                        Some(p),
+                    )
+                },
+            );
+
+            assert!(native[fallback_fid].is_none(), "fallback_fid={fallback_fid} must stay stencil-compiled");
+            assert!(
+                !crate::ctx_pin_has_any_role(&plan, fallback_fid),
+                "repaired plan must leave fallback_fid={fallback_fid} strictly Unpinned!"
+            );
+
+            m.native_fns = native;
+            let jit = JitImage::load(&m, JitConfig::default()).expect("mixed native+stencil JIT load");
+            let addr = jit.fn_addr(sym_hash("_w122_ctx_tree")).expect("_w122_ctx_tree");
+            let func: extern "C" fn(*const u64, u64) -> u64 = unsafe { std::mem::transmute(addr as *const ()) };
+            for x in [0u64, 7, 42, 1000] {
+                assert_eq!(
+                    func(data.as_ptr(), x),
+                    expected(&data, x),
+                    "mixed native+stencil execution mismatch for fallback_fid={fallback_fid}, x={x}"
+                );
+            }
+        }
+    }
+
+    /// Wave 123 (`#3011` §1): End-to-end `optimize_module` live wiring of `I-12b` 32B/iter (`2× V128`) `VecTbl`
+    /// SIMD DFA byte-scan loop rewriter on a 2-pointer Rust `slice::Iter<u8>` identifier scanner (`a..=z | A..=Z | 0..=9 | _`),
+    /// verifying NEON `tbl` emission AND bit-exact live Apple Silicon `MAP_JIT` execution across lengths `0..=100`!
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn wave123_optimize_module_simd_dfa_byte_scan_32b_vectbl_live_jit() {
+        use concorde_codegen::jit::{JitConfig, JitImage};
+        use concorde_codegen::patch::sym_hash;
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 32 }).unwrap();
+        let f_scan = m.declare_func();
+        m.entry_func = f_scan.0;
+        m.names = vec!["_w123_eat_ident".into()];
+        m.add_export("_w123_eat_ident", f_scan);
+
+        // 2-pointer Rust `slice::Iter<u8>` ident scanner: `while cur < end { let b = *cur; if is_ident(b) { cur += 1 } else { break } } return cur - ptr;`
+        {
+            let mut b = FuncBuilder::new(&mut m, f_scan, 0);
+            let ptr = b.param(TY_PTR, 0);
+            let len = b.param(TY_I64, 1);
+            let end = b.bin_new(OP_ADD, TY_PTR, ptr, len);
+            let cur = b.slot(TY_PTR);
+            b.copy(TY_PTR, cur, ptr);
+
+            let hdr = b.new_block();
+            let body = b.new_block();
+            let chk_upper = b.new_block();
+            let chk_digit = b.new_block();
+            let chk_under = b.new_block();
+            let step = b.new_block();
+            let exit = b.new_block();
+
+            b.br(hdr);
+            b.place(hdr);
+            b.jmp_cmp(OP_JMP_ULT, TY_PTR, cur, end, body);
+            b.br(exit);
+
+            b.place(body);
+            let ch = b.slot(TY_I8);
+            b.load(TY_I8, ch, cur, 0);
+            let d_lo = b.slot(TY_I8);
+            b.imm(OP_SUBI, TY_I8, d_lo, ch, b'a' as u32);
+            let k25 = b.konst_new(TY_I8, 25);
+            b.jmp_cmp(OP_JMP_ULE, TY_I8, d_lo, k25, step);
+            b.br(chk_upper);
+
+            b.place(chk_upper);
+            let d_hi = b.slot(TY_I8);
+            b.imm(OP_SUBI, TY_I8, d_hi, ch, b'A' as u32);
+            b.jmp_cmp(OP_JMP_ULE, TY_I8, d_hi, k25, step);
+            b.br(chk_digit);
+
+            b.place(chk_digit);
+            let d_dig = b.slot(TY_I8);
+            b.imm(OP_SUBI, TY_I8, d_dig, ch, b'0' as u32);
+            let k9 = b.konst_new(TY_I8, 9);
+            b.jmp_cmp(OP_JMP_ULE, TY_I8, d_dig, k9, step);
+            b.br(chk_under);
+
+            b.place(chk_under);
+            let k_us = b.konst_new(TY_I8, b'_' as u64);
+            b.jmp_cmp(OP_JMP_EQ, TY_I8, ch, k_us, step);
+            b.br(exit);
+
+            b.place(step);
+            b.imm(OP_ADDI, TY_PTR, cur, cur, 1);
+            b.br(hdr);
+
+            b.place(exit);
+            let diff = b.bin_new(OP_SUB, TY_I64, cur, ptr);
+            b.ret_val(TY_I64, diff);
+            b.finish();
+        }
+
+        let stats = crate::optimize_module(&mut m, crate::OptConfig::for_mode(3));
+        assert!(
+            stats.vectorized_loops >= 1,
+            "Wave 123 I-12b SIMD DFA must rewrite 2-pointer ident scanner (stats={stats:?})"
+        );
+        let nf = m.native_fns[f_scan.0 as usize].as_ref().expect("native compile _w123_eat_ident");
+        // ARM64 `tbl.16b vd, {vn.16b}, vm.16b` encoding: `0x4E00_0000` (mask `0xFFE0_FC00`).
+        let tbl_cnt = nf.words.iter().filter(|&&w| (w & 0xFFE0_FC00) == 0x4E00_0000).count();
+        assert!(
+            tbl_cnt >= 2,
+            "32B/iter SIMD DFA must emit NEON `tbl` instructions (got {tbl_cnt}); words={:08x?}",
+            nf.words
+        );
+
+        let jit = JitImage::load(&m, JitConfig::default()).expect("JIT load");
+        let addr = jit.fn_addr(sym_hash("_w123_eat_ident")).expect("_w123_eat_ident");
+        let f_jit: extern "C" fn(*const u8, usize) -> usize = unsafe { std::mem::transmute(addr as *const ()) };
+
+        for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 64, 99, 100] {
+            let buf = vec![b'a'; len];
+            assert_eq!(f_jit(buf.as_ptr(), len), len, "all-ident len={len}");
+            for brk in [0usize, 1, 15, 16, 17, 31, 32, 33, len.saturating_sub(1)] {
+                if brk < len {
+                    let mut b2 = vec![b'Z'; len];
+                    b2[brk] = b' ';
+                    assert_eq!(f_jit(b2.as_ptr(), len), brk, "break at {brk} in len={len}");
+                }
+            }
+        }
+    }
+
+    /// Wave 125 (`#3076`): Verify BOTH `CONCORDE_SLAB_ALLOC` (`I-07` MT-TLS `mimalloc` slab) and
+    /// `CONCORDE_PREFETCH` (`I-10` ROB-aware prefetch) are **DEFAULT-ON at `-O3`+**, cleanly opt-out via
+    /// `=0|off|false|no` or `CONCORDE_NO_*=1`, and stay opt-in at `-O2` (and always OFF at `-O0`/`-O1`).
+    #[test]
+    fn wave125_slab_alloc_and_prefetch_default_on_at_o3_with_opt_outs_and_o2_opt_in() {
+        use crate::alloc_opt::{env_default_on_at_o3, prefetch_enabled_for_opt_mode, slab_alloc_enabled_for_opt_mode};
+
+        // 1. Default (no env vars): OFF at -O0/-O1/-O2, ON at -O3/-O4!
+        assert!(!env_default_on_at_o3(0, None, None));
+        assert!(!env_default_on_at_o3(1, None, None));
+        assert!(!env_default_on_at_o3(2, None, None));
+        assert!(env_default_on_at_o3(3, None, None));
+        assert!(env_default_on_at_o3(4, None, None));
+
+        // 2. Explicit opt-in (`=1`/`true`/`on`): works at -O2 and -O3+, still OFF at -O0/-O1.
+        for on in ["1", "true", "on", "yes"] {
+            assert!(!env_default_on_at_o3(0, Some(on), None));
+            assert!(!env_default_on_at_o3(1, Some(on), None));
+            assert!(env_default_on_at_o3(2, Some(on), None), "opt-in {on} at -O2");
+            assert!(env_default_on_at_o3(3, Some(on), None), "opt-in {on} at -O3");
+        }
+
+        // 3. Explicit opt-out (`=0|off|false|no`, case-insensitive): OFF even at -O3/-O4!
+        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO"] {
+            assert!(!env_default_on_at_o3(2, Some(off), None), "opt-out {off} at -O2");
+            assert!(!env_default_on_at_o3(3, Some(off), None), "opt-out {off} at -O3");
+            assert!(!env_default_on_at_o3(4, Some(off), None), "opt-out {off} at -O4");
+        }
+
+        // 4. `CONCORDE_NO_*` kill-switch overrides BOTH default-ON and explicit `=1` (unless falsy `=0`).
+        for kill in ["1", "true", ""] {
+            assert!(!env_default_on_at_o3(3, None, Some(kill)));
+            assert!(!env_default_on_at_o3(3, Some("1"), Some(kill)));
+            assert!(!env_default_on_at_o3(2, Some("1"), Some(kill)));
+        }
+        assert!(env_default_on_at_o3(3, None, Some("0")));
+        assert!(env_default_on_at_o3(3, None, Some("false")));
+
+        // 5. Live process-default check (when test runner has none of those env vars set).
+        if std::env::var_os("CONCORDE_SLAB_ALLOC").is_none()
+            && std::env::var_os("CONCORDE_NO_SLAB_ALLOC").is_none()
+            && std::env::var_os("CONCORDE_NO_ALLOC_OPT").is_none()
+        {
+            assert!(!slab_alloc_enabled_for_opt_mode(0));
+            assert!(!slab_alloc_enabled_for_opt_mode(1));
+            assert!(!slab_alloc_enabled_for_opt_mode(2));
+            assert!(slab_alloc_enabled_for_opt_mode(3));
+            assert!(slab_alloc_enabled_for_opt_mode(4));
+        }
+        if std::env::var_os("CONCORDE_PREFETCH").is_none() && std::env::var_os("CONCORDE_NO_PREFETCH").is_none() {
+            assert!(!prefetch_enabled_for_opt_mode(0));
+            assert!(!prefetch_enabled_for_opt_mode(1));
+            assert!(!prefetch_enabled_for_opt_mode(2));
+            assert!(prefetch_enabled_for_opt_mode(3));
+            assert!(prefetch_enabled_for_opt_mode(4));
         }
     }
 }

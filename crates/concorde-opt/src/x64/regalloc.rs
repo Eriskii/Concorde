@@ -16,11 +16,11 @@
 //! - Zero-byte frameless leaf promotion (`frame_bytes = 0`, 0 prologue insns) + SysV AMD64 16-byte stack
 //!   alignment and `X64Unwind` metadata matching DWARF `.eh_frame`.
 
-use crate::ir::{AtomicRmwOp, FltBinOp, GlobalKind, SlotId, VecBinOp};
+use crate::ir::{AtomicRmwOp, FltBinOp, FltUnOp, GlobalKind, SlotId, VecBinOp};
 use crate::x64::mir::{
-    ALLOC_XMMS, CALLEE_SAVED_GPRS, CALLER_SAVED_GPR_MASK, CALLER_SAVED_XMM_MASK, R10, R12, R13, R14, R15, R8, R9, RAX,
-    RBP, RBX, RCX, RDI, RDX, RSI, RSP, SCRATCH_GPR, SCRATCH_XMM, X64AluOp, X64CallTarget, X64CopyMove, X64Func,
-    X64Inst, X64Mem, X64MemSize, X64Reg, X64RegClass, X64UnaryOp, callee_saved_bit,
+    ALLOC_XMMS, CALLEE_SAVED_GPRS, CALLEE_SAVED_GPR_MASK, CALLER_SAVED_GPR_MASK, CALLER_SAVED_XMM_MASK, R10, R12, R13,
+    R14, R15, R8, R9, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP, SCRATCH_GPR, SCRATCH_XMM, X64AluOp, X64CallTarget,
+    X64CopyMove, X64Func, X64Inst, X64Mem, X64MemSize, X64Reg, X64RegClass, X64UnaryOp, callee_saved_bit,
 };
 
 /// Allocatable caller-saved GPRs (`r10, r9, r8` scratch/high-arg first, `rsi, rdi, rax` hottest ABI arg/ret regs
@@ -31,13 +31,16 @@ const CALLEE_GPRS: &[u8] = &CALLEE_SAVED_GPRS;
 /// Emergency GPR temp preference order (excludes `RSP`, `RBP`, `R11`; caller-saved first).
 const EMER_GPR_ORDER: [u8; 13] = [R10, R9, R8, RDI, RSI, RCX, RDX, RAX, RBX, R12, R13, R14, R15];
 
-/// Rematerializable constant, stack/param address, or RIP-relative global address (recomputed in 1 insn instead of spilling).
+/// Rematerializable constant, stack/param address, RIP-relative global address, or zero/all-ones XMM vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum RematDef {
     MovImm { is64: bool, val: u64 },
     LeaSlot { slot: SlotId, disp: i32 },
     LeaStackParam { off: u32 },
+    LeaBaseDisp { base: u8, disp: i32 },
     GlobalAddr { kind: GlobalKind },
+    TlsAddr { tlv: u32 },
+    VecConst { all_ones: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -45,6 +48,73 @@ enum Loc {
     Reg(u8),
     Spill(i32),
     Remat(RematDef),
+}
+
+#[inline]
+fn remat_clobbers_flags(rd: RematDef) -> bool {
+    matches!(rd, RematDef::MovImm { is64, val } if val == 0 || (!is64 && val as u32 == 0))
+}
+
+#[inline]
+fn inst_reads_flags_x64(inst: &X64Inst) -> bool {
+    matches!(
+        inst,
+        X64Inst::CMov { .. }
+            | X64Inst::CMovMem { .. }
+            | X64Inst::SetCc { .. }
+            | X64Inst::SetFcc { .. }
+            | X64Inst::Jcc { .. }
+            | X64Inst::JmpFcc { .. }
+            | X64Inst::AdcSbb { .. }
+            | X64Inst::AdcSbbImm { .. }
+    )
+}
+
+/// Exact match with `check::flags_after`: instructions that leave RFLAGS intact.
+#[inline]
+fn inst_preserves_flags_x64(inst: &X64Inst) -> bool {
+    match inst {
+        X64Inst::MovImm { is64, val, .. } if *val == 0 || (!*is64 && *val as u32 == 0) => false,
+        X64Inst::Nop
+        | X64Inst::MovImm { .. }
+        | X64Inst::Mov { .. }
+        | X64Inst::ParCopy(_)
+        | X64Inst::Lea { .. }
+        | X64Inst::GlobalAddr { .. }
+        | X64Inst::TlsAddr { .. }
+        | X64Inst::Extend { .. }
+        | X64Inst::BmiShift { .. }
+        | X64Inst::Rorx { .. }
+        | X64Inst::Unary { op: X64UnaryOp::Not | X64UnaryOp::Bswap, .. }
+        | X64Inst::SetCc { .. }
+        | X64Inst::CMov { .. }
+        | X64Inst::CMovMem { .. }
+        | X64Inst::Jcc { .. }
+        | X64Inst::JmpFcc { .. }
+        | X64Inst::FltBin { .. }
+        | X64Inst::FltBinMem { .. }
+        | X64Inst::FltMinMax { .. }
+        | X64Inst::FltMinMaxMem { .. }
+        | X64Inst::FltUn { op: FltUnOp::FSqrt, .. }
+        | X64Inst::FpCvt { .. }
+        | X64Inst::IntToFlt { signed: true, .. }
+        | X64Inst::MovGprXmm { .. }
+        | X64Inst::Load { .. }
+        | X64Inst::Store { .. }
+        | X64Inst::StoreImm { .. }
+        | X64Inst::Prefetch { .. }
+        | X64Inst::VecConst { .. }
+        | X64Inst::VecSplat { .. }
+        | X64Inst::VecBin { .. }
+        | X64Inst::VecBinMem { .. }
+        | X64Inst::VecUn { .. }
+        | X64Inst::VecBsl { .. }
+        | X64Inst::VecBlendv { .. }
+        | X64Inst::VecExtract { .. }
+        | X64Inst::VecInsert { .. }
+        | X64Inst::VecTbl { .. } => true,
+        _ => false,
+    }
 }
 
 #[inline]
@@ -68,8 +138,20 @@ fn emit_remat(dst: u8, rd: RematDef, out: &mut Vec<X64Inst>) {
         RematDef::LeaStackParam { off } => {
             out.push(X64Inst::Lea { dst: X64Reg::phys(dst), mem: X64Mem::StackParam { off } });
         }
+        RematDef::LeaBaseDisp { base, disp } => {
+            out.push(X64Inst::Lea {
+                dst: X64Reg::phys(dst),
+                mem: X64Mem::BaseDisp { base: X64Reg::phys(base), disp },
+            });
+        }
         RematDef::GlobalAddr { kind } => {
             out.push(X64Inst::GlobalAddr { dst: X64Reg::phys(dst), kind });
+        }
+        RematDef::TlsAddr { tlv } => {
+            out.push(X64Inst::TlsAddr { dst: X64Reg::phys(dst), tlv });
+        }
+        RematDef::VecConst { all_ones } => {
+            out.push(X64Inst::VecConst { dst: X64Reg::phys(dst), all_ones });
         }
     }
 }
@@ -205,7 +287,11 @@ fn for_each_phys_use(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
                 f(*class == X64RegClass::Gpr, src.phys_num());
             }
         }
-        X64Inst::FltBin { lhs, rhs, .. } | X64Inst::UComi { lhs, rhs, .. } | X64Inst::VecBin { lhs, rhs, .. } => {
+        X64Inst::FltBin { lhs, rhs, .. }
+        | X64Inst::FltMinMax { lhs, rhs, .. }
+        | X64Inst::UComi { lhs, rhs, .. }
+        | X64Inst::VecBin { lhs, rhs, .. }
+        | X64Inst::VecTbl { table: lhs, idx: rhs, .. } => {
             if lhs.is_phys() {
                 f(false, lhs.phys_num());
             }
@@ -213,12 +299,28 @@ fn for_each_phys_use(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
                 f(false, rhs.phys_num());
             }
         }
+        X64Inst::FltBinMem { lhs, mem, .. }
+        | X64Inst::FltMinMaxMem { lhs, mem, .. }
+        | X64Inst::UComiMem { lhs, mem, .. }
+        | X64Inst::VecBinMem { lhs, mem, .. } => {
+            if lhs.is_phys() {
+                f(false, lhs.phys_num());
+            }
+            mem.for_each_use(|r| {
+                if r.is_phys() {
+                    f(true, r.phys_num());
+                }
+            });
+        }
         X64Inst::FltUn { src, .. }
         | X64Inst::FltToInt { src, .. }
         | X64Inst::FpCvt { src, .. }
         | X64Inst::VecUn { src, .. }
         | X64Inst::VecExtract { vec: src, .. }
-        | X64Inst::VecReduceAdd { vec: src, .. } => {
+        | X64Inst::VecReduceAdd { vec: src, .. }
+        | X64Inst::VecAnyTrue { vec: src, .. }
+        | X64Inst::VecFirstTrue { mask: src, .. }
+        | X64Inst::PTest { vec: src } => {
             if src.is_phys() {
                 f(false, src.phys_num());
             }
@@ -309,16 +411,21 @@ fn for_each_phys_def(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
             }
         }
         X64Inst::FltBin { dst, .. }
+        | X64Inst::FltBinMem { dst, .. }
+        | X64Inst::FltMinMax { dst, .. }
+        | X64Inst::FltMinMaxMem { dst, .. }
         | X64Inst::FltUn { dst, .. }
         | X64Inst::IntToFlt { dst, .. }
         | X64Inst::FpCvt { dst, .. }
         | X64Inst::VecConst { dst, .. }
         | X64Inst::VecSplat { dst, .. }
         | X64Inst::VecBin { dst, .. }
+        | X64Inst::VecBinMem { dst, .. }
         | X64Inst::VecUn { dst, .. }
         | X64Inst::VecBsl { dst, .. }
         | X64Inst::VecBlendv { dst, .. }
-        | X64Inst::VecInsert { dst, .. } => {
+        | X64Inst::VecInsert { dst, .. }
+        | X64Inst::VecTbl { dst, .. } => {
             if dst.is_phys() {
                 f(false, dst.phys_num());
             }
@@ -614,7 +721,9 @@ fn is_sinkable_pure_vreg_alu(inst: &X64Inst) -> bool {
             | X64Inst::Alu { .. }
             | X64Inst::AluImm { .. }
             | X64Inst::Imul { .. }
+            | X64Inst::ImulMem { .. }
             | X64Inst::ImulImm { .. }
+            | X64Inst::ImulMemImm { .. }
             | X64Inst::ShiftImm { .. }
             | X64Inst::Extend { .. }
             | X64Inst::Unary { op: X64UnaryOp::Neg | X64UnaryOp::Not | X64UnaryOp::Bswap | X64UnaryOp::Bswap16, .. }
@@ -654,11 +763,18 @@ fn is_sink_barrier(inst: &X64Inst) -> bool {
                 | X64Inst::CmpMemImm { .. }
                 | X64Inst::Test { .. }
                 | X64Inst::TestImm { .. }
+                | X64Inst::TestMemImm { .. }
+                | X64Inst::Bt { .. }
+                | X64Inst::BtImm { .. }
+                | X64Inst::PTest { .. }
                 | X64Inst::UComi { .. }
+                | X64Inst::UComiMem { .. }
                 | X64Inst::SetCc { .. }
                 | X64Inst::SetFcc { .. }
                 | X64Inst::CMov { .. }
+                | X64Inst::CMovMem { .. }
                 | X64Inst::AdcSbb { .. }
+                | X64Inst::AdcSbbImm { .. }
                 | X64Inst::IntOvf { .. }
         )
 }
@@ -1251,6 +1367,14 @@ fn push_range_merged(segs: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
 ///
 /// Returns `true` on success, or `false` if the function exceeds the 16 MiB stack frame cap (clean stencil fallback).
 pub fn allocate(mf: &mut X64Func) -> bool {
+    allocate_with_reserved(mf, 0, 0)
+}
+
+/// [`allocate`] with I-02 Context Register Pinning support:
+/// - `reserved_gpr_mask`: hardware GPR bitmask (`1 << r`) excluded from register allocation & emergency temps.
+/// - `pinned_save_gpr_mask`: subset of callee-saved GPRs (`r15`/`r14`) that MUST be saved/restored in the normal
+///   prologue/epilogue + DWARF unwind (non-zero for `BoundaryRoot`, `0` for `PinnedCallee`!).
+pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_save_gpr_mask: u16) -> bool {
     let n_vregs = mf.vreg_class.len();
     let n_blocks = mf.blocks.len();
     if n_blocks == 0 {
@@ -1303,6 +1427,9 @@ pub fn allocate(mf: &mut X64Func) -> bool {
     // 4. Build exact hole-aware live-range segments (`vreg_ranges`), per-physical-register fixed live ranges,
     //    exact CFG-aware `crosses_call`, `forbidden_gpr` masks, RFLAGS-safety flags, and remat candidates!
     let loop_depths = compute_loop_depths(mf);
+    for (bi, blk) in mf.blocks.iter_mut().enumerate() {
+        blk.loop_depth = blk.loop_depth.max(loop_depths[bi]);
+    }
     let mut iv_start = vec![u32::MAX; n_vregs];
     let mut iv_end = vec![0u32; n_vregs];
     let mut iv_weight = vec![0.0f64; n_vregs];
@@ -1334,7 +1461,7 @@ pub fn allocate(mf: &mut X64Func) -> bool {
         let w_factor = if is_cold_blk {
             0.01
         } else {
-            10.0f64.powi(loop_depths[bi].min(3) as i32)
+            16.0f64.powi(loop_depths[bi].min(4) as i32)
         };
 
         // Forward pass: weights, def_count, remat candidates, fixed-reg forbidden masks, and flag-consumer uses.
@@ -1349,10 +1476,23 @@ pub fn allocate(mf: &mut X64Func) -> bool {
                 X64Inst::Lea { dst, mem: X64Mem::StackParam { off } } if !dst.is_phys() => {
                     remat_cand[dst.index()] = Some(RematDef::LeaStackParam { off });
                 }
+                X64Inst::Lea { dst, mem: X64Mem::BaseDisp { base, disp } }
+                    if !dst.is_phys()
+                        && base.is_phys()
+                        && (mf.pinned_entry_gpr_mask & (1u16 << base.phys_num())) != 0 =>
+                {
+                    remat_cand[dst.index()] = Some(RematDef::LeaBaseDisp { base: base.phys_num(), disp });
+                }
                 X64Inst::GlobalAddr { dst, kind }
                     if !dst.is_phys() && !matches!(kind, GlobalKind::ExtDataGot(_)) =>
                 {
                     remat_cand[dst.index()] = Some(RematDef::GlobalAddr { kind });
+                }
+                X64Inst::TlsAddr { dst, tlv } if !dst.is_phys() => {
+                    remat_cand[dst.index()] = Some(RematDef::TlsAddr { tlv });
+                }
+                X64Inst::VecConst { dst, all_ones } if !dst.is_phys() => {
+                    remat_cand[dst.index()] = Some(RematDef::VecConst { all_ones });
                 }
                 X64Inst::DivMod { rhs, .. } | X64Inst::MulHi { rhs, .. } => {
                     if !rhs.is_phys() && rhs.is_valid() {
@@ -1380,20 +1520,6 @@ pub fn allocate(mf: &mut X64Func) -> bool {
                             if !r.is_phys() && r.is_valid() {
                                 forbidden_gpr[r.index()] |= 1 << RAX;
                             }
-                        }
-                    }
-                }
-                X64Inst::CMov { fval, tval, .. } => {
-                    for r in [fval, tval] {
-                        if !r.is_phys() && r.is_valid() {
-                            used_by_flag_consumer[r.index()] = true;
-                        }
-                    }
-                }
-                X64Inst::AdcSbb { lhs, rhs, .. } => {
-                    for r in [lhs, rhs] {
-                        if !r.is_phys() && r.is_valid() {
-                            used_by_flag_consumer[r.index()] = true;
                         }
                     }
                 }
@@ -1433,9 +1559,23 @@ pub fn allocate(mf: &mut X64Func) -> bool {
 
         let mut phys_gpr_end = [u32::MAX; 16];
         let mut phys_xmm_end = [u32::MAX; 16];
+        let mut rflags_live = false;
 
         for (ii, inst) in blk.insts.iter().enumerate().rev() {
             let pos = b_lo + ii as u32;
+            // Exact backward RFLAGS-liveness scan: any vreg read by ANY instruction inside a live-RFLAGS span
+            // (including flag-preserving `Lea`/`Load`/`Store`/`Mov`/`Extend`/`ParCopy` between `Cmp` and `CMov`/`Jcc`)
+            // MUST NOT rematerialize `MovImm(0)` (`xor r32, r32`), which would clobber RFLAGS right before the reader!
+            let rflags_live_before = inst_reads_flags_x64(inst) || (rflags_live && inst_preserves_flags_x64(inst));
+            if rflags_live_before {
+                for_each_vreg_use(inst, |v| {
+                    let vi = v.index();
+                    if vi < n_vregs {
+                        used_by_flag_consumer[vi] = true;
+                    }
+                });
+            }
+            rflags_live = rflags_live_before;
 
             // Landing pad liveness: any vreg live into `lpad` is live across this `Call`!
             if let X64Inst::Call { lpad: Some(lp), .. } = *inst {
@@ -1608,38 +1748,49 @@ pub fn allocate(mf: &mut X64Func) -> bool {
         iv_end[v] = segs[segs.len() - 1].1;
     }
 
-    // Finalize rematerialization candidates (single-def, non-entry-live GPRs; protect `MovImm(0)` from RFLAGS consumers!).
+    // Finalize rematerialization candidates (single-def, non-entry-live GPRs + XMM `VecConst`; protect `MovImm(0)` from RFLAGS consumers!).
     let mut remat_def: Vec<Option<RematDef>> = vec![None; n_vregs];
     let raw_weight = iv_weight.clone();
     for v in 0..n_vregs {
         let live_in_entry = (live_in[v >> 6] & (1u64 << (v & 63))) != 0;
         if def_count[v] == 1
             && !live_in_entry
-            && mf.vreg_class[v] == X64RegClass::Gpr
             && let Some(rd) = remat_cand[v]
+            && (mf.vreg_class[v] == X64RegClass::Gpr
+                || (mf.vreg_class[v] == X64RegClass::Xmm && matches!(rd, RematDef::VecConst { .. })))
         {
-            if matches!(rd, RematDef::MovImm { val: 0, .. }) && used_by_flag_consumer[v] {
+            if remat_clobbers_flags(rd) && used_by_flag_consumer[v] {
                 continue;
             }
             remat_def[v] = Some(rd);
             let use_d = max_use_loop_depth[v];
-            let cap = if use_d >= 1 && !matches!(rd, RematDef::MovImm { val: 0, .. }) {
+            let cap = if use_d >= 1 && !remat_clobbers_flags(rd) {
                 // Keep loop-invariant constants (especially 10-byte `movabs` 64-bit hash/SWAR constants) in a
                 // register across inner loops instead of letting depth-0 temps evict them, while still yielding
                 // to real same-depth loop variables (`>= 12.5 * 10^(d-1)`)!
-                let scale = 10.0f64.powi((use_d.min(3) - 1) as i32);
+                let scale = 16.0f64.powi((use_d.min(4) - 1) as i32);
                 match rd {
                     RematDef::MovImm { is64, val } if !is_small_imm32(val, is64) => 10.0 * scale,
-                    RematDef::LeaSlot { .. } | RematDef::LeaStackParam { .. } | RematDef::GlobalAddr { .. } => {
+                    RematDef::LeaSlot { .. }
+                    | RematDef::LeaStackParam { .. }
+                    | RematDef::LeaBaseDisp { .. }
+                    | RematDef::GlobalAddr { .. }
+                    | RematDef::TlsAddr { .. } => {
                         5.0 * scale
                     }
+                    RematDef::VecConst { .. } => 2.0 * scale,
                     RematDef::MovImm { .. } => 4.0 * scale,
                 }
             } else {
                 match rd {
-                    RematDef::MovImm { val: 0, .. } => 0.5,
+                    _ if remat_clobbers_flags(rd) => 0.5,
+                    RematDef::VecConst { .. } => 0.5,
                     RematDef::MovImm { is64, val } if is_small_imm32(val, is64) => 1.0,
-                    RematDef::LeaSlot { .. } | RematDef::LeaStackParam { .. } | RematDef::GlobalAddr { .. } => 1.5,
+                    RematDef::LeaSlot { .. }
+                    | RematDef::LeaStackParam { .. }
+                    | RematDef::LeaBaseDisp { .. }
+                    | RematDef::GlobalAddr { .. }
+                    | RematDef::TlsAddr { .. } => 1.5,
                     // 10-byte `movabs` 64-bit constants (e.g. `FxHash` `0x517cc1b727220a95`) are expensive to re-emit.
                     RematDef::MovImm { .. } => 4.0,
                 }
@@ -1762,7 +1913,7 @@ pub fn allocate(mf: &mut X64Func) -> bool {
         // (never eagerly rematerializing 10-byte `movabs` or loop-used constants!).
         if let Some(rd) = remat_def[v] {
             let is_movabs = matches!(rd, RematDef::MovImm { is64, val } if !is_small_imm32(val, is64));
-            if matches!(rd, RematDef::MovImm { val: 0, .. })
+            if remat_clobbers_flags(rd)
                 || (xcall && !used_in_hot[v])
                 || (xcall && max_use_loop_depth[v] == 0 && !is_movabs && raw_weight[v] <= 2.5)
             {
@@ -1809,13 +1960,46 @@ pub fn allocate(mf: &mut X64Func) -> bool {
     // 5. Run hole-aware Linear-Scan allocation on GPR (13 regs: 8 caller + 5 callee) and XMM (15 caller regs).
     let mut spill_bytes: Vec<(u32, u32)> = Vec::new();
     let mut used_callee_gpr = 0u16; // bits 0..=4 -> [RBX, R12, R13, R14, R15]
+    if pinned_save_gpr_mask != 0 {
+        for &r in CALLEE_GPRS {
+            if (pinned_save_gpr_mask & (1u16 << r)) != 0
+                && let Some(bit) = callee_saved_bit(r)
+            {
+                used_callee_gpr |= 1u16 << bit;
+            }
+        }
+    }
+    let mut caller_buf = [0u8; 8];
+    let mut caller_len = 0usize;
+    for &r in CALLER_GPRS {
+        if (reserved_gpr_mask & (1u16 << r)) == 0 {
+            caller_buf[caller_len] = r;
+            caller_len += 1;
+        }
+    }
+    let mut callee_buf = [0u8; 5];
+    let mut callee_len = 0usize;
+    for &r in CALLEE_GPRS {
+        if (reserved_gpr_mask & (1u16 << r)) == 0 {
+            callee_buf[callee_len] = r;
+            callee_len += 1;
+        }
+    }
+    if reserved_gpr_mask != 0 {
+        for iv in &mut gpr_ivs {
+            if iv.hint < 16 && (reserved_gpr_mask & (1u16 << iv.hint)) != 0 {
+                iv.hint = u8::MAX;
+            }
+            iv.forbidden_mask |= reserved_gpr_mask;
+        }
+    }
 
     linear_scan_bank(
         &mut gpr_ivs,
         &all_ranges,
         &fixed_gpr_ranges,
-        CALLER_GPRS,
-        CALLEE_GPRS,
+        &caller_buf[..caller_len],
+        &callee_buf[..callee_len],
         &buddy,
         &mut alloc,
         &mut spill_bytes,
@@ -1895,6 +2079,42 @@ pub fn allocate(mf: &mut X64Func) -> bool {
         }
     }
 
+    // Identify caller-saved GPRs and XMMs that are completely unused anywhere in the function so `take_temp` /
+    // `emit_loc_move` can borrow them directly with ZERO stack spill and ZERO emergency stack frame!
+    let mut ever_used_gpr: u16 = (1 << RSP)
+        | (1 << RBP)
+        | (1 << SCRATCH_GPR)
+        | reserved_gpr_mask
+        | mf.pinned_entry_gpr_mask
+        | CALLEE_SAVED_GPR_MASK;
+    let mut ever_used_xmm: u16 = 1 << SCRATCH_XMM;
+    for blk in &mf.blocks {
+        for inst in &blk.insts {
+            for_each_phys_use(inst, |is_gpr, r| {
+                if is_gpr {
+                    ever_used_gpr |= 1u16 << r;
+                } else {
+                    ever_used_xmm |= 1u16 << r;
+                }
+            });
+            for_each_phys_def(inst, |is_gpr, r| {
+                if is_gpr {
+                    ever_used_gpr |= 1u16 << r;
+                } else {
+                    ever_used_xmm |= 1u16 << r;
+                }
+            });
+        }
+    }
+    for (v, loc) in alloc.iter().enumerate() {
+        if let Some(Loc::Reg(r)) = *loc {
+            match mf.vreg_class[v] {
+                X64RegClass::Gpr => ever_used_gpr |= 1u16 << r,
+                X64RegClass::Xmm => ever_used_xmm |= 1u16 << r,
+            }
+        }
+    }
+
     // Reserve lazy emergency save-slot offsets (allocated into `cur_off` ONLY if any instruction needs them!).
     let emer_gpr_base = cur_off.next_multiple_of(8);
     let emer_xmm_base = (emer_gpr_base + 24).next_multiple_of(16);
@@ -1903,14 +2123,18 @@ pub fn allocate(mf: &mut X64Func) -> bool {
         xmm_base: emer_xmm_base as i32,
         max_gpr: 0,
         max_xmm: 0,
+        reserved_gpr: reserved_gpr_mask,
+        free_temp_gpr: !ever_used_gpr,
+        free_temp_xmm: !ever_used_xmm,
     };
 
     // 7. Rewrite every instruction: virtual -> physical regs, 2-address lowering, `ParCopy` resolution, spills!
+    let features = mf.features;
     for blk in &mut mf.blocks {
         let old = std::mem::take(&mut blk.insts);
         let mut new_insts = Vec::with_capacity(old.len() + 4);
         for inst in old {
-            rewrite_inst(inst, &alloc, &mf.vreg_class, &mut emer_state, &mut new_insts);
+            rewrite_inst(inst, &alloc, &mf.vreg_class, features, &mut emer_state, &mut new_insts);
         }
         blk.insts = new_insts;
     }
@@ -2305,6 +2529,9 @@ struct EmerState {
     xmm_base: i32,
     max_gpr: u32,
     max_xmm: u32,
+    reserved_gpr: u16,
+    free_temp_gpr: u16,
+    free_temp_xmm: u16,
 }
 
 impl EmerState {
@@ -2335,6 +2562,16 @@ fn pick_clean_xmm(avoid_mask: u16) -> u8 {
         }
     }
     14
+}
+
+#[inline]
+fn pick_free_temp(free_mask: u16, avoid_mask: u16) -> Option<u8> {
+    let avail = free_mask & !avoid_mask;
+    if avail != 0 {
+        Some(avail.trailing_zeros() as u8)
+    } else {
+        None
+    }
 }
 
 /// Resolves a simultaneous parallel copy group (including arbitrary `Reg`/`Spill`/`Remat` cycles!) using
@@ -2386,13 +2623,32 @@ fn emit_loc_move(
             if !scratch_busy {
                 emit_remat(scratch, rd, out);
                 out.push(X64Inst::Store { src: X64Reg::phys(scratch), size: sz, mem: X64Mem::Spill { off } });
+            } else if class == X64RegClass::Gpr {
+                let avoid = avoid_mask | emer.reserved_gpr | (1 << scratch) | (1 << RSP) | (1 << RBP);
+                if let Some(tmp) = pick_free_temp(emer.free_temp_gpr, avoid) {
+                    emit_remat(tmp, rd, out);
+                    out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off } });
+                } else {
+                    let tmp = pick_clean_gpr(avoid);
+                    let eslot = emer.gpr_slot(0);
+                    out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: X64MemSize::U64, mem: X64Mem::Spill { off: eslot } });
+                    emit_remat(tmp, rd, out);
+                    out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off } });
+                    out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: X64MemSize::U64, mem: X64Mem::Spill { off: eslot } });
+                }
             } else {
-                let tmp = pick_clean_gpr(avoid_mask | (1 << scratch) | (1 << RSP) | (1 << RBP));
-                let eslot = emer.gpr_slot(0);
-                out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: X64MemSize::U64, mem: X64Mem::Spill { off: eslot } });
-                emit_remat(tmp, rd, out);
-                out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off } });
-                out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: X64MemSize::U64, mem: X64Mem::Spill { off: eslot } });
+                let avoid = avoid_mask | (1 << scratch);
+                if let Some(tmp) = pick_free_temp(emer.free_temp_xmm, avoid) {
+                    emit_remat(tmp, rd, out);
+                    out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off } });
+                } else {
+                    let tmp = pick_clean_xmm(avoid);
+                    let eslot = emer.xmm_slot(0);
+                    out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: X64MemSize::V128, mem: X64Mem::Spill { off: eslot } });
+                    emit_remat(tmp, rd, out);
+                    out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off } });
+                    out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: X64MemSize::V128, mem: X64Mem::Spill { off: eslot } });
+                }
             }
         }
         (Loc::Spill(od), Loc::Spill(os)) if od != os => {
@@ -2400,19 +2656,31 @@ fn emit_loc_move(
                 out.push(X64Inst::Load { dst: X64Reg::phys(scratch), size: sz, mem: X64Mem::Spill { off: os } });
                 out.push(X64Inst::Store { src: X64Reg::phys(scratch), size: sz, mem: X64Mem::Spill { off: od } });
             } else if class == X64RegClass::Gpr {
-                let tmp = pick_clean_gpr(avoid_mask | (1 << scratch) | (1 << RSP) | (1 << RBP));
-                let eslot = emer.gpr_slot(0);
-                out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: X64MemSize::U64, mem: X64Mem::Spill { off: eslot } });
-                out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: os } });
-                out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: od } });
-                out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: X64MemSize::U64, mem: X64Mem::Spill { off: eslot } });
+                let avoid = avoid_mask | emer.reserved_gpr | (1 << scratch) | (1 << RSP) | (1 << RBP);
+                if let Some(tmp) = pick_free_temp(emer.free_temp_gpr, avoid) {
+                    out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: os } });
+                    out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: od } });
+                } else {
+                    let tmp = pick_clean_gpr(avoid);
+                    let eslot = emer.gpr_slot(0);
+                    out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: X64MemSize::U64, mem: X64Mem::Spill { off: eslot } });
+                    out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: os } });
+                    out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: od } });
+                    out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: X64MemSize::U64, mem: X64Mem::Spill { off: eslot } });
+                }
             } else {
-                let tmp = pick_clean_xmm(avoid_mask | (1 << scratch));
-                let eslot = emer.xmm_slot(0);
-                out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: X64MemSize::V128, mem: X64Mem::Spill { off: eslot } });
-                out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: os } });
-                out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: od } });
-                out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: X64MemSize::V128, mem: X64Mem::Spill { off: eslot } });
+                let avoid = avoid_mask | (1 << scratch);
+                if let Some(tmp) = pick_free_temp(emer.free_temp_xmm, avoid) {
+                    out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: os } });
+                    out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: od } });
+                } else {
+                    let tmp = pick_clean_xmm(avoid);
+                    let eslot = emer.xmm_slot(0);
+                    out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: X64MemSize::V128, mem: X64Mem::Spill { off: eslot } });
+                    out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: os } });
+                    out.push(X64Inst::Store { src: X64Reg::phys(tmp), size: sz, mem: X64Mem::Spill { off: od } });
+                    out.push(X64Inst::Load { dst: X64Reg::phys(tmp), size: X64MemSize::V128, mem: X64Mem::Spill { off: eslot } });
+                }
             }
         }
         _ => {}
@@ -2492,7 +2760,7 @@ impl<'a> RewriteCx<'a> {
         avoid_scratch_gpr: bool,
         avoid_scratch_xmm: bool,
     ) -> Self {
-        let mut avoid_gpr_mask: u16 = (1 << RSP) | (1 << RBP) | (1 << SCRATCH_GPR);
+        let mut avoid_gpr_mask: u16 = (1 << RSP) | (1 << RBP) | (1 << SCRATCH_GPR) | emer.reserved_gpr;
         let mut avoid_xmm_mask: u16 = 1 << SCRATCH_XMM;
         avoid_gpr_mask |= inst.clobber_gpr_mask();
         // Mark every physical register already allocated to any operand (use or def) of `inst` so an emergency
@@ -2567,12 +2835,17 @@ impl<'a> RewriteCx<'a> {
     }
 
     /// Allocates a clean physical temporary register of `cls` (`SCRATCH_GPR`/`SCRATCH_XMM` first if free,
-    /// otherwise saves a clean victim register to a lazy emergency slot and schedules its restore after the inst!).
+    /// then any unused caller-saved GPR / XMM with ZERO stack traffic, and only as a last resort saves a
+    /// clean victim register to a lazy emergency slot and schedules its restore after the inst!).
     fn take_temp(&mut self, cls: X64RegClass) -> u8 {
         if cls == X64RegClass::Gpr {
             if self.scratch_gpr_free {
                 self.scratch_gpr_free = false;
                 return SCRATCH_GPR;
+            }
+            if let Some(r) = pick_free_temp(self.emer.free_temp_gpr, self.avoid_gpr_mask) {
+                self.avoid_gpr_mask |= 1u16 << r;
+                return r;
             }
             let r = pick_clean_gpr(self.avoid_gpr_mask);
             self.avoid_gpr_mask |= 1u16 << r;
@@ -2593,6 +2866,10 @@ impl<'a> RewriteCx<'a> {
             if self.scratch_xmm_free {
                 self.scratch_xmm_free = false;
                 return SCRATCH_XMM;
+            }
+            if let Some(r) = pick_free_temp(self.emer.free_temp_xmm, self.avoid_xmm_mask) {
+                self.avoid_xmm_mask |= 1u16 << r;
+                return r;
             }
             let r = pick_clean_xmm(self.avoid_xmm_mask);
             self.avoid_xmm_mask |= 1u16 << r;
@@ -2658,19 +2935,36 @@ impl<'a> RewriteCx<'a> {
                 }
             }
             Loc::Remat(rd) => {
-                for &(prev, phys) in &self.loaded_gpr[..self.loaded_gpr_len] {
-                    if prev == v {
-                        return phys;
+                let cls = self.class_of(v);
+                if cls == X64RegClass::Gpr {
+                    for &(prev, phys) in &self.loaded_gpr[..self.loaded_gpr_len] {
+                        if prev == v {
+                            return phys;
+                        }
                     }
+                    let tr = self.take_temp(X64RegClass::Gpr);
+                    let phys = X64Reg::phys(tr);
+                    emit_remat(tr, rd, &mut self.pre);
+                    if self.loaded_gpr_len < 4 {
+                        self.loaded_gpr[self.loaded_gpr_len] = (v, phys);
+                        self.loaded_gpr_len += 1;
+                    }
+                    phys
+                } else {
+                    for &(prev, phys) in &self.loaded_xmm[..self.loaded_xmm_len] {
+                        if prev == v {
+                            return phys;
+                        }
+                    }
+                    let tr = self.take_temp(X64RegClass::Xmm);
+                    let phys = X64Reg::phys(tr);
+                    emit_remat(tr, rd, &mut self.pre);
+                    if self.loaded_xmm_len < 4 {
+                        self.loaded_xmm[self.loaded_xmm_len] = (v, phys);
+                        self.loaded_xmm_len += 1;
+                    }
+                    phys
                 }
-                let tr = self.take_temp(X64RegClass::Gpr);
-                let phys = X64Reg::phys(tr);
-                emit_remat(tr, rd, &mut self.pre);
-                if self.loaded_gpr_len < 4 {
-                    self.loaded_gpr[self.loaded_gpr_len] = (v, phys);
-                    self.loaded_gpr_len += 1;
-                }
-                phys
             }
         }
     }
@@ -2683,6 +2977,11 @@ impl<'a> RewriteCx<'a> {
                     && let Some(tot) = sdisp.checked_add(disp)
                 {
                     X64Mem::Slot { slot, disp: tot }
+                } else if !base.is_phys()
+                    && let Loc::Remat(RematDef::LeaBaseDisp { base: pbase, disp: sdisp }) = loc_of(base, self.alloc)
+                    && let Some(tot) = sdisp.checked_add(disp)
+                {
+                    X64Mem::BaseDisp { base: X64Reg::phys(pbase), disp: tot }
                 } else {
                     X64Mem::BaseDisp { base: self.r(base), disp }
                 }
@@ -2712,7 +3011,7 @@ impl<'a> RewriteCx<'a> {
                 phys
             }
             Loc::Remat(_) => {
-                let tr = self.take_temp(X64RegClass::Gpr);
+                let tr = self.take_temp(self.class_of(v));
                 X64Reg::phys(tr)
             }
         }
@@ -2865,10 +3164,33 @@ fn mem_reg_mask(mem: &X64Mem) -> u16 {
     m
 }
 
+pub(super) fn can_fold_vec_bin_mem(features: super::X64Features, elem: crate::ir::VecElem, op: VecBinOp) -> bool {
+    use crate::ir::VecElem;
+    let sse41 = features.has(super::X64Features::SSE41);
+    let sse42 = features.has(super::X64Features::SSE42);
+    match (op, elem) {
+        (VecBinOp::Add | VecBinOp::Sub, VecElem::I8 | VecElem::I16 | VecElem::I32 | VecElem::I64)
+        | (VecBinOp::And | VecBinOp::Or | VecBinOp::Xor, _)
+        | (VecBinOp::Mul, VecElem::I16)
+        | (VecBinOp::CmEq | VecBinOp::CmGtS, VecElem::I8 | VecElem::I16 | VecElem::I32)
+        | (VecBinOp::MinS | VecBinOp::MaxS, VecElem::I16 | VecElem::F32 | VecElem::F64)
+        | (VecBinOp::FMin | VecBinOp::FMax, VecElem::F32 | VecElem::F64)
+        | (VecBinOp::MinU | VecBinOp::MaxU, VecElem::I8)
+        | (VecBinOp::FAdd | VecBinOp::FSub | VecBinOp::FMul | VecBinOp::FDiv, VecElem::F32 | VecElem::F64) => true,
+        (VecBinOp::Mul, VecElem::I32)
+        | (VecBinOp::CmEq, VecElem::I64)
+        | (VecBinOp::MinS | VecBinOp::MaxS, VecElem::I8 | VecElem::I32)
+        | (VecBinOp::MinU | VecBinOp::MaxU, VecElem::I16 | VecElem::I32) => sse41,
+        (VecBinOp::CmGtS, VecElem::I64) => sse42,
+        _ => false,
+    }
+}
+
 fn rewrite_inst(
     mut inst: X64Inst,
     alloc: &[Option<Loc>],
     classes: &[X64RegClass],
+    features: super::X64Features,
     emer: &mut EmerState,
     out: &mut Vec<X64Inst>,
 ) {
@@ -2880,8 +3202,10 @@ fn rewrite_inst(
     // Drop pure rematerialized definitions completely (recomputed directly at each use site!).
     match &inst {
         X64Inst::MovImm { dst, .. }
-        | X64Inst::Lea { dst, mem: X64Mem::Slot { .. } | X64Mem::StackParam { .. } }
+        | X64Inst::Lea { dst, mem: X64Mem::Slot { .. } | X64Mem::StackParam { .. } | X64Mem::BaseDisp { .. } }
         | X64Inst::GlobalAddr { dst, .. }
+        | X64Inst::TlsAddr { dst, .. }
+        | X64Inst::VecConst { dst, .. }
             if matches!(loc_of(*dst, alloc), Loc::Remat(_)) =>
         {
             return;
@@ -2899,7 +3223,12 @@ fn rewrite_inst(
         _ => {}
     }
 
-    let (avoid_sg, avoid_sx) = inst.scratch_use();
+    let (avoid_sg, avoid_sx) = match inst {
+        // `lower_inst` satisfies `VecBin`'s 2-address tie via `prepare_tied`, so single-insn SSE ops never touch
+        // `SCRATCH_XMM` and can borrow `xmm15` cleanly instead of allocating an emergency stack spill slot!
+        X64Inst::VecBin { elem, op, .. } => (false, X64Inst::vec_bin_always_uses_scratch_xmm(elem, op)),
+        _ => inst.scratch_use(),
+    };
     let mut cx = RewriteCx::new(&inst, alloc, classes, emer, avoid_sg, avoid_sx);
 
     let rewritten = match inst {
@@ -2943,16 +3272,37 @@ fn rewrite_inst(
             X64Inst::AluMem { dst: d, is64, op, lhs: d, mem: m }
         }
         X64Inst::Imul { dst, is64, mut lhs, mut rhs } => {
-            if loc_of(dst, alloc) != loc_of(lhs, alloc) && loc_of(dst, alloc) == loc_of(rhs, alloc) {
+            let dl = loc_of(dst, alloc);
+            let ll = loc_of(lhs, alloc);
+            let rl = loc_of(rhs, alloc);
+            if (dl != ll && dl == rl) || (matches!(ll, Loc::Spill(_)) && matches!(rl, Loc::Reg(_))) {
                 std::mem::swap(&mut lhs, &mut rhs);
             }
-            let r_phys = cx.r(rhs);
-            let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 1u16 << r_phys.phys_num());
-            X64Inst::Imul { dst: d, is64, lhs: d, rhs: r_phys }
+            if let Loc::Spill(rhs_off) = loc_of(rhs, alloc) {
+                let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 0);
+                X64Inst::ImulMem { dst: d, is64, lhs: d, mem: X64Mem::Spill { off: rhs_off } }
+            } else {
+                let r_phys = cx.r(rhs);
+                let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 1u16 << r_phys.phys_num());
+                X64Inst::Imul { dst: d, is64, lhs: d, rhs: r_phys }
+            }
+        }
+        X64Inst::ImulMem { dst, is64, lhs, mem } => {
+            let m = cx.r_mem(mem);
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, mem_reg_mask(&m));
+            X64Inst::ImulMem { dst: d, is64, lhs: d, mem: m }
         }
         X64Inst::ImulImm { dst, is64, src, imm } => {
-            let s = cx.r(src);
-            X64Inst::ImulImm { dst: cx.w(dst), is64, src: s, imm }
+            if let Loc::Spill(src_off) = loc_of(src, alloc) {
+                X64Inst::ImulMemImm { dst: cx.w(dst), is64, mem: X64Mem::Spill { off: src_off }, imm }
+            } else {
+                let s = cx.r(src);
+                X64Inst::ImulImm { dst: cx.w(dst), is64, src: s, imm }
+            }
+        }
+        X64Inst::ImulMemImm { dst, is64, mem, imm } => {
+            let m = cx.r_mem(mem);
+            X64Inst::ImulMemImm { dst: cx.w(dst), is64, mem: m, imm }
         }
         X64Inst::MulHi { is64, signed, rhs } => X64Inst::MulHi { is64, signed, rhs: cx.r(rhs) },
         X64Inst::DivMod { is64, signed, rhs } => X64Inst::DivMod { is64, signed, rhs: cx.r(rhs) },
@@ -2963,6 +3313,25 @@ fn rewrite_inst(
         X64Inst::ShiftCl { dst, is64, op, lhs } => {
             let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 1u16 << RCX);
             X64Inst::ShiftCl { dst: d, is64, op, lhs: d }
+        }
+        X64Inst::Andn { dst, is64, not_lhs, rhs } => {
+            let n = cx.r(not_lhs);
+            let rh = cx.r(rhs);
+            X64Inst::Andn { dst: cx.w(dst), is64, not_lhs: n, rhs: rh }
+        }
+        X64Inst::BmiShift { dst, is64, op, lhs, rhs } => {
+            let l = cx.r(lhs);
+            let rh = cx.r(rhs);
+            X64Inst::BmiShift { dst: cx.w(dst), is64, op, lhs: l, rhs: rh }
+        }
+        X64Inst::Rorx { dst, is64, src, amt } => {
+            let s = cx.r(src);
+            X64Inst::Rorx { dst: cx.w(dst), is64, src: s, amt }
+        }
+        X64Inst::ShldShrdImm { dst, is64, is_right, lhs, src, amt } => {
+            let s_phys = cx.r(src);
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 1u16 << s_phys.phys_num());
+            X64Inst::ShldShrdImm { dst: d, is64, is_right, lhs: d, src: s_phys, amt }
         }
         X64Inst::Unary { dst, is64, op, src } => {
             if matches!(op, X64UnaryOp::Neg | X64UnaryOp::Not | X64UnaryOp::Bswap | X64UnaryOp::Bswap16) {
@@ -2985,6 +3354,10 @@ fn rewrite_inst(
             let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 1u16 << r_phys.phys_num());
             X64Inst::AdcSbb { dst: d, is64, is_sub, lhs: d, rhs: r_phys }
         }
+        X64Inst::AdcSbbImm { dst, is64, is_sub, lhs, imm } => {
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Gpr, 0);
+            X64Inst::AdcSbbImm { dst: d, is64, is_sub, lhs: d, imm }
+        }
         X64Inst::IntOvf { dst_val, dst_ovf, ty, op, mut lhs, mut rhs } => {
             let comm = matches!(op, crate::ir::OvfOp::AddU | crate::ir::OvfOp::AddS | crate::ir::OvfOp::MulU | crate::ir::OvfOp::MulS);
             if comm && loc_of(dst_val, alloc) != loc_of(lhs, alloc) && loc_of(dst_val, alloc) == loc_of(rhs, alloc) {
@@ -3001,6 +3374,12 @@ fn rewrite_inst(
             X64Inst::IntOvf { dst_val: d_val, dst_ovf: ovf_phys, ty, op, lhs: d_val, rhs: r_phys }
         }
 
+        X64Inst::AluToMem { size, op, mem, src } => {
+            let s = cx.r(src);
+            let m = cx.r_mem(mem);
+            X64Inst::AluToMem { size, op, mem: m, src: s }
+        }
+        X64Inst::AluToMemImm { size, op, mem, imm } => X64Inst::AluToMemImm { size, op, mem: cx.r_mem(mem), imm },
         // ---- Compare & Conditional ----
         X64Inst::Cmp { is64, lhs, rhs } => {
             if let Loc::Spill(rhs_off) = loc_of(rhs, alloc) {
@@ -3012,7 +3391,17 @@ fn rewrite_inst(
                 X64Inst::Cmp { is64, lhs: l, rhs: r }
             }
         }
-        X64Inst::CmpImm { is64, lhs, imm } => X64Inst::CmpImm { is64, lhs: cx.r(lhs), imm },
+        X64Inst::CmpImm { is64, lhs, imm } => {
+            if let Loc::Spill(off) = loc_of(lhs, alloc) {
+                X64Inst::CmpMemImm {
+                    size: if is64 { X64MemSize::U64 } else { X64MemSize::U32 },
+                    mem: X64Mem::Spill { off },
+                    imm,
+                }
+            } else {
+                X64Inst::CmpImm { is64, lhs: cx.r(lhs), imm }
+            }
+        }
         X64Inst::CmpMem { is64, lhs, mem } => {
             let l = cx.r(lhs);
             let m = cx.r_mem(mem);
@@ -3020,40 +3409,122 @@ fn rewrite_inst(
         }
         X64Inst::CmpMemImm { size, mem, imm } => X64Inst::CmpMemImm { size, mem: cx.r_mem(mem), imm },
         X64Inst::Test { is64, lhs, rhs } => {
-            let l = cx.r(lhs);
-            let r = cx.r(rhs);
-            X64Inst::Test { is64, lhs: l, rhs: r }
+            if lhs == rhs
+                && let Loc::Spill(off) = loc_of(lhs, alloc)
+            {
+                X64Inst::CmpMemImm {
+                    size: if is64 { X64MemSize::U64 } else { X64MemSize::U32 },
+                    mem: X64Mem::Spill { off },
+                    imm: 0,
+                }
+            } else {
+                let l = cx.r(lhs);
+                let r = cx.r(rhs);
+                X64Inst::Test { is64, lhs: l, rhs: r }
+            }
         }
-        X64Inst::TestImm { is64, lhs, imm } => X64Inst::TestImm { is64, lhs: cx.r(lhs), imm },
+        X64Inst::TestImm { is64, lhs, imm } => {
+            if let Loc::Spill(off) = loc_of(lhs, alloc) {
+                X64Inst::TestMemImm {
+                    size: if is64 { X64MemSize::U64 } else { X64MemSize::U32 },
+                    mem: X64Mem::Spill { off },
+                    imm,
+                }
+            } else {
+                X64Inst::TestImm { is64, lhs: cx.r(lhs), imm }
+            }
+        }
+        X64Inst::TestMemImm { size, mem, imm } => X64Inst::TestMemImm { size, mem: cx.r_mem(mem), imm },
+        X64Inst::Bt { is64, lhs, bit } => {
+            let l = cx.r(lhs);
+            let b = cx.r(bit);
+            X64Inst::Bt { is64, lhs: l, bit: b }
+        }
+        X64Inst::BtImm { is64, lhs, bit } => X64Inst::BtImm { is64, lhs: cx.r(lhs), bit },
+        X64Inst::PTest { vec } => X64Inst::PTest { vec: cx.r(vec) },
         X64Inst::SetCc { dst, cc } => X64Inst::SetCc { dst: cx.w(dst), cc },
         X64Inst::CMov { dst, is64, mut cc, mut fval, mut tval } => {
             // If `dst == tval` and `dst != fval`, invert `cc` and swap `(fval, tval)` for ZERO extra `mov`s!
-            if loc_of(dst, alloc) != loc_of(fval, alloc) && loc_of(dst, alloc) == loc_of(tval, alloc) {
+            // Also prefer keeping a spilled operand as `tval` so it folds directly into 1-insn `CMovMem`!
+            let dl = loc_of(dst, alloc);
+            let fl = loc_of(fval, alloc);
+            let tl = loc_of(tval, alloc);
+            if (dl != fl && dl == tl) || (dl != fl && matches!(fl, Loc::Spill(_)) && matches!(tl, Loc::Reg(_))) {
                 cc = cc.invert();
                 std::mem::swap(&mut fval, &mut tval);
             }
-            let t_phys = cx.r(tval);
-            let d = cx.prepare_tied(dst, fval, X64RegClass::Gpr, 1u16 << t_phys.phys_num());
-            X64Inst::CMov { dst: d, is64, cc, fval: d, tval: t_phys }
+            if let Loc::Spill(t_off) = loc_of(tval, alloc) {
+                let d = cx.prepare_tied(dst, fval, X64RegClass::Gpr, 0);
+                X64Inst::CMovMem { dst: d, is64, cc, fval: d, mem: X64Mem::Spill { off: t_off } }
+            } else {
+                let t_phys = cx.r(tval);
+                let d = cx.prepare_tied(dst, fval, X64RegClass::Gpr, 1u16 << t_phys.phys_num());
+                X64Inst::CMov { dst: d, is64, cc, fval: d, tval: t_phys }
+            }
+        }
+        X64Inst::CMovMem { dst, is64, cc, fval, mem } => {
+            let m = cx.r_mem(mem);
+            let d = cx.prepare_tied(dst, fval, X64RegClass::Gpr, mem_reg_mask(&m));
+            X64Inst::CMovMem { dst: d, is64, cc, fval: d, mem: m }
         }
 
         // ---- Floating-Point (SSE2 / SSE4.1) ----
         X64Inst::FltBin { dst, is64, op, mut lhs, mut rhs } => {
-            if is_commutative_flt(op) && loc_of(dst, alloc) != loc_of(lhs, alloc) && loc_of(dst, alloc) == loc_of(rhs, alloc) {
-                std::mem::swap(&mut lhs, &mut rhs);
+            if is_commutative_flt(op) {
+                let dl = loc_of(dst, alloc);
+                let ll = loc_of(lhs, alloc);
+                let rl = loc_of(rhs, alloc);
+                if (dl != ll && dl == rl) || (matches!(ll, Loc::Spill(_)) && matches!(rl, Loc::Reg(_))) {
+                    std::mem::swap(&mut lhs, &mut rhs);
+                }
             }
-            let r_phys = cx.r(rhs);
-            let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 1u16 << r_phys.phys_num());
-            X64Inst::FltBin { dst: d, is64, op, lhs: d, rhs: r_phys }
+            if let Loc::Spill(rhs_off) = loc_of(rhs, alloc) {
+                let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 0);
+                X64Inst::FltBinMem { dst: d, is64, op, lhs: d, mem: X64Mem::Spill { off: rhs_off } }
+            } else {
+                let r_phys = cx.r(rhs);
+                let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 1u16 << r_phys.phys_num());
+                X64Inst::FltBin { dst: d, is64, op, lhs: d, rhs: r_phys }
+            }
+        }
+        X64Inst::FltBinMem { dst, is64, op, lhs, mem } => {
+            let m = cx.r_mem(mem);
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 0);
+            X64Inst::FltBinMem { dst: d, is64, op, lhs: d, mem: m }
+        }
+        X64Inst::FltMinMax { dst, is64, is_max, lhs, rhs } => {
+            // NON-commutative (`minsd/maxsd dst, src` returns `src` on NaN or ±0.0 == ±0.0): NEVER swap!
+            if let Loc::Spill(rhs_off) = loc_of(rhs, alloc) {
+                let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 0);
+                X64Inst::FltMinMaxMem { dst: d, is64, is_max, lhs: d, mem: X64Mem::Spill { off: rhs_off } }
+            } else {
+                let r_phys = cx.r(rhs);
+                let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 1u16 << r_phys.phys_num());
+                X64Inst::FltMinMax { dst: d, is64, is_max, lhs: d, rhs: r_phys }
+            }
+        }
+        X64Inst::FltMinMaxMem { dst, is64, is_max, lhs, mem } => {
+            let m = cx.r_mem(mem);
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 0);
+            X64Inst::FltMinMaxMem { dst: d, is64, is_max, lhs: d, mem: m }
         }
         X64Inst::FltUn { dst, is64, op, src } => {
             let s = cx.r(src);
             X64Inst::FltUn { dst: cx.w(dst), is64, op, src: s }
         }
         X64Inst::UComi { is64, lhs, rhs } => {
+            if let Loc::Spill(rhs_off) = loc_of(rhs, alloc) {
+                X64Inst::UComiMem { is64, lhs: cx.r(lhs), mem: X64Mem::Spill { off: rhs_off } }
+            } else {
+                let l = cx.r(lhs);
+                let r = cx.r(rhs);
+                X64Inst::UComi { is64, lhs: l, rhs: r }
+            }
+        }
+        X64Inst::UComiMem { is64, lhs, mem } => {
             let l = cx.r(lhs);
-            let r = cx.r(rhs);
-            X64Inst::UComi { is64, lhs: l, rhs: r }
+            let m = cx.r_mem(mem);
+            X64Inst::UComiMem { is64, lhs: l, mem: m }
         }
         X64Inst::SetFcc { dst, op } => X64Inst::SetFcc { dst: cx.w(dst), op },
         X64Inst::IntToFlt { dst, dst_64, src_64, signed, src } => {
@@ -3079,10 +3550,37 @@ fn rewrite_inst(
             X64Inst::Load { dst: cx.w(dst), size, mem: m }
         }
         X64Inst::Store { src, size, mem } => {
-            let s = cx.r(src);
-            let m = cx.r_mem(mem);
-            X64Inst::Store { src: s, size, mem: m }
+            if matches!(size, X64MemSize::U8 | X64MemSize::U16 | X64MemSize::U32 | X64MemSize::U64)
+                && let Loc::Remat(RematDef::MovImm { is64, val }) = loc_of(src, alloc)
+            {
+                let imm_ok = match size {
+                    X64MemSize::U8 => Some((val as i8) as i32),
+                    X64MemSize::U16 => Some((val as i16) as i32),
+                    X64MemSize::U32 => Some(val as i32),
+                    X64MemSize::U64 => {
+                        let s = if is64 { val as i64 } else { (val as u32) as i64 };
+                        if s >= i32::MIN as i64 && s <= i32::MAX as i64 {
+                            Some(s as i32)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(imm) = imm_ok {
+                    X64Inst::StoreImm { size, mem: cx.r_mem(mem), imm }
+                } else {
+                    let s = cx.r(src);
+                    let m = cx.r_mem(mem);
+                    X64Inst::Store { src: s, size, mem: m }
+                }
+            } else {
+                let s = cx.r(src);
+                let m = cx.r_mem(mem);
+                X64Inst::Store { src: s, size, mem: m }
+            }
         }
+        X64Inst::StoreImm { size, mem, imm } => X64Inst::StoreImm { size, mem: cx.r_mem(mem), imm },
         X64Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
             X64Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len }
         }
@@ -3091,6 +3589,7 @@ fn rewrite_inst(
             let s = cx.r(src);
             X64Inst::MemCpy { dst: d, src: s, len }
         }
+        X64Inst::Prefetch { mem, access, locality } => X64Inst::Prefetch { mem: cx.r_mem(mem), access, locality },
 
         // ---- Atomics ----
         X64Inst::AtomicLoad { dst, ty, ord, ptr } => {
@@ -3121,6 +3620,17 @@ fn rewrite_inst(
             X64Inst::VecSplat { dst: cx.w(dst), elem, src: s }
         }
         X64Inst::VecBin { dst, elem, op, mut lhs, mut rhs } => {
+            if matches!(
+                op,
+                VecBinOp::MulWideLoU
+                    | VecBinOp::MulWideHiU
+                    | VecBinOp::MulWideLoS
+                    | VecBinOp::MulWideHiS
+            ) {
+                let l_phys = cx.r(lhs);
+                let r_phys = cx.r(rhs);
+                X64Inst::VecBin { dst: cx.w(dst), elem, op, lhs: l_phys, rhs: r_phys }
+            } else {
             let swapped_2addr = (op == VecBinOp::CmLtS
                 && matches!(
                     elem,
@@ -3131,20 +3641,45 @@ fn rewrite_inst(
                 ))
                 || (op == VecBinOp::CmGtS && matches!(elem, crate::ir::VecElem::F32 | crate::ir::VecElem::F64));
             if swapped_2addr {
-                let l_phys = cx.r(lhs);
-                let d = cx.prepare_tied(dst, rhs, X64RegClass::Xmm, 1u16 << l_phys.phys_num());
-                X64Inst::VecBin { dst: d, elem, op, lhs: l_phys, rhs: d }
-            } else {
-                if is_commutative_vec(op)
-                    && loc_of(dst, alloc) != loc_of(lhs, alloc)
-                    && loc_of(dst, alloc) == loc_of(rhs, alloc)
+                if op == VecBinOp::CmLtS
+                    && can_fold_vec_bin_mem(features, elem, VecBinOp::CmGtS)
+                    && let Loc::Spill(lhs_off) = loc_of(lhs, alloc)
+                    && (lhs_off & 15) == 0
                 {
-                    std::mem::swap(&mut lhs, &mut rhs);
+                    let d = cx.prepare_tied(dst, rhs, X64RegClass::Xmm, 0);
+                    X64Inst::VecBinMem { dst: d, elem, op: VecBinOp::CmGtS, lhs: d, mem: X64Mem::Spill { off: lhs_off } }
+                } else {
+                    let l_phys = cx.r(lhs);
+                    let d = cx.prepare_tied(dst, rhs, X64RegClass::Xmm, 1u16 << l_phys.phys_num());
+                    X64Inst::VecBin { dst: d, elem, op, lhs: l_phys, rhs: d }
                 }
-                let r_phys = cx.r(rhs);
-                let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 1u16 << r_phys.phys_num());
-                X64Inst::VecBin { dst: d, elem, op, lhs: d, rhs: r_phys }
+            } else {
+                if is_commutative_vec(op) {
+                    let dl = loc_of(dst, alloc);
+                    let ll = loc_of(lhs, alloc);
+                    let rl = loc_of(rhs, alloc);
+                    if (dl != ll && dl == rl) || (matches!(ll, Loc::Spill(_)) && matches!(rl, Loc::Reg(_))) {
+                        std::mem::swap(&mut lhs, &mut rhs);
+                    }
+                }
+                if can_fold_vec_bin_mem(features, elem, op)
+                    && let Loc::Spill(rhs_off) = loc_of(rhs, alloc)
+                    && (rhs_off & 15) == 0
+                {
+                    let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 0);
+                    X64Inst::VecBinMem { dst: d, elem, op, lhs: d, mem: X64Mem::Spill { off: rhs_off } }
+                } else {
+                    let r_phys = cx.r(rhs);
+                    let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 1u16 << r_phys.phys_num());
+                    X64Inst::VecBin { dst: d, elem, op, lhs: d, rhs: r_phys }
+                }
             }
+            }
+        }
+        X64Inst::VecBinMem { dst, elem, op, lhs, mem } => {
+            let m = cx.r_mem(mem);
+            let d = cx.prepare_tied(dst, lhs, X64RegClass::Xmm, 0);
+            X64Inst::VecBinMem { dst: d, elem, op, lhs: d, mem: m }
         }
         X64Inst::VecUn { dst, elem, op, src } => {
             let d = cx.prepare_tied(dst, src, X64RegClass::Xmm, 0);
@@ -3185,6 +3720,19 @@ fn rewrite_inst(
             let v = cx.r(vec);
             X64Inst::VecReduceAdd { dst: cx.w(dst), elem, vec: v }
         }
+        X64Inst::VecAnyTrue { dst, vec, is_mask } => {
+            let v = cx.r(vec);
+            X64Inst::VecAnyTrue { dst: cx.w(dst), vec: v, is_mask }
+        }
+        X64Inst::VecFirstTrue { dst, elem, mask } => {
+            let m = cx.r(mask);
+            X64Inst::VecFirstTrue { dst: cx.w(dst), elem, mask: m }
+        }
+        X64Inst::VecTbl { dst, table, idx, idx_lt16 } => {
+            let i_phys = cx.r(idx);
+            let d = cx.prepare_tied(dst, table, X64RegClass::Xmm, 1u16 << i_phys.phys_num());
+            X64Inst::VecTbl { dst: d, table: d, idx: i_phys, idx_lt16 }
+        }
 
         // ---- Calls & Control Flow ----
         X64Inst::Call { target: X64CallTarget::Indirect(v), .. } => {
@@ -3223,7 +3771,7 @@ fn rewrite_inst(
         X64Inst::Jmp(t) => X64Inst::Jmp(t),
         X64Inst::Jcc { cc, target } => X64Inst::Jcc { cc, target },
         X64Inst::JmpFcc { op, target } => X64Inst::JmpFcc { op, target },
-        X64Inst::JmpTable { idx, targets } => X64Inst::JmpTable { idx: cx.r(idx), targets },
+        X64Inst::JmpTable { idx, tmp, targets } => X64Inst::JmpTable { idx: cx.r(idx), tmp, targets },
         X64Inst::Ret { ret_gpr_mask, ret_xmm_mask } => X64Inst::Ret { ret_gpr_mask, ret_xmm_mask },
         X64Inst::Trap => X64Inst::Trap,
     };
@@ -3252,6 +3800,8 @@ mod tests {
             saved_gpr_mask: 0,
             has_fp: false,
             frameless: false,
+            pinned_entry_gpr_mask: 0,
+            features: super::super::X64Features::LINUX,
         }
     }
 
@@ -3741,5 +4291,79 @@ mod tests {
             let first = matches!(mf.blocks[1].insts[0], X64Inst::Lea { .. });
             assert_eq!(first, lpad.is_some(), "{:?}", mf.blocks[1].insts);
         }
+    }
+
+    #[test]
+    fn wave119_remat_protects_rflags_across_intervening_lea_before_cmov() {
+        // Exact reproducer for the `MachHeader64::parse` / `ArchiveFile::parse` `#3045` bug:
+        // `MovImm(zero, 0)` used by a flag-preserving `Lea(Sib { base, idx: zero })` sitting between `CmpImm`
+        // and `CMov` MUST NOT rematerialize `xor r, r` right before `Lea` and clobber RFLAGS!
+        let mut mf = empty_fn();
+        let base = mf.new_vreg(X64RegClass::Gpr);
+        let len = mf.new_vreg(X64RegClass::Gpr);
+        let zero = mf.new_vreg(X64RegClass::Gpr);
+        let zero32 = mf.new_vreg(X64RegClass::Gpr);
+        let ptr = mf.new_vreg(X64RegClass::Gpr);
+        let res = mf.new_vreg(X64RegClass::Gpr);
+        mf.blocks.push(X64Block {
+            insts: vec![
+                X64Inst::Mov { dst: base, src: X64Reg::phys(RDI), class: X64RegClass::Gpr },
+                X64Inst::Mov { dst: len, src: X64Reg::phys(RSI), class: X64RegClass::Gpr },
+                X64Inst::MovImm { dst: zero, is64: true, val: 0 },
+                X64Inst::MovImm { dst: zero32, is64: false, val: 0x1_0000_0000 },
+                X64Inst::CmpImm { is64: true, lhs: len, imm: 0 },
+                X64Inst::Lea { dst: ptr, mem: X64Mem::Sib { base, idx: zero, scale: 1, disp: 8 } },
+                X64Inst::CMov { dst: res, is64: true, cc: crate::x64::mir::X64Cc::Ae, fval: zero32, tval: ptr },
+                X64Inst::Mov { dst: X64Reg::phys(RAX), src: res, class: X64RegClass::Gpr },
+                X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
+            ],
+            succs: vec![],
+            loop_depth: 0,
+            is_cold: false,
+        });
+        assert!(allocate(&mut mf));
+        assert_all_phys_and_tied(&mf);
+        assert_eq!(
+            super::super::check::lost_flags(&mf),
+            None,
+            "MovImm(0) remat must never clobber RFLAGS across intervening Lea before CMov: {:?}",
+            mf.blocks[0].insts
+        );
+    }
+
+    #[test]
+    fn wave119_take_temp_uses_free_xmm_without_emergency_frame() {
+        // `VecBsl` reserves `SCRATCH_XMM` (`xmm15`) internally; when `tval` is a rematerialized `VecConst`,
+        // `take_temp(Xmm)` must borrow an unused caller-saved XMM register with ZERO emergency stack spill and
+        // ZERO stack frame (`frame_bytes == 0`)!
+        let mut mf = empty_fn();
+        let mask = mf.new_vreg(X64RegClass::Xmm);
+        let fval = mf.new_vreg(X64RegClass::Xmm);
+        let zvec = mf.new_vreg(X64RegClass::Xmm);
+        let dst = mf.new_vreg(X64RegClass::Xmm);
+        mf.blocks.push(X64Block {
+            insts: vec![
+                X64Inst::Mov { dst: mask, src: X64Reg::phys(0), class: X64RegClass::Xmm },
+                X64Inst::Mov { dst: fval, src: X64Reg::phys(1), class: X64RegClass::Xmm },
+                X64Inst::VecConst { dst: zvec, all_ones: false },
+                X64Inst::VecBsl { dst, mask, tval: zvec, fval },
+                X64Inst::Mov { dst: X64Reg::phys(0), src: dst, class: X64RegClass::Xmm },
+                X64Inst::Ret { ret_gpr_mask: 0, ret_xmm_mask: 1 },
+            ],
+            succs: vec![],
+            loop_depth: 0,
+            is_cold: false,
+        });
+        assert!(allocate(&mut mf));
+        assert_all_phys_and_tied(&mf);
+        assert_eq!(mf.frame_bytes, 0, "frameless VecBsl must not allocate emergency stack frame: {:?}", mf.blocks[0].insts);
+        assert!(
+            !mf.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, X64Inst::Store { mem: X64Mem::Spill { .. }, .. })),
+            "take_temp must borrow free XMM instead of spilling to stack: {:?}",
+            mf.blocks[0].insts
+        );
     }
 }

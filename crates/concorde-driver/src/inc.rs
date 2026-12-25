@@ -124,6 +124,14 @@ impl FileStamp {
         Ok(Self { path: path.to_path_buf(), len, mtime_ns, content_hash })
     }
 
+    /// Like [`FileStamp::from_path`], reusing already-read file `bytes` when their length matches disk `stat`
+    /// (avoiding a redundant `fs::read` on hot `--incremental` comment/body-only edits).
+    pub fn from_path_and_bytes(path: &Path, bytes: &[u8]) -> Result<Self, String> {
+        let (len, mtime_ns) = stat_len_mtime(path)?;
+        let content_hash = if len == bytes.len() as u64 { hash_bytes_128(bytes) } else { hash_file_128(path)? };
+        Ok(Self { path: path.to_path_buf(), len, mtime_ns, content_hash })
+    }
+
     /// Fast O(1) stamp for an output executable (hashes `len` + Mach-O header 64 KiB + `LC_CODE_SIGNATURE` tail 64 KiB).
     pub fn from_output(path: &Path) -> Result<Self, String> {
         let (len, mtime_ns) = stat_len_mtime(path)?;
@@ -175,20 +183,29 @@ impl FileStamp {
     }
 }
 
-/// Stamps `paths` in parallel using the shared CPU pool when `paths.len() >= 16` (inline sequential otherwise).
+/// Stamps `paths` in parallel using the shared CPU pool (chunked by 16 files to eliminate atomic counter contention)
+/// when `paths.len() >= 16` (inline sequential otherwise).
 pub fn stamp_files_parallel(paths: &[PathBuf]) -> Result<Vec<FileStamp>, String> {
     if paths.len() < 16 {
         return paths.iter().map(|p| FileStamp::from_path(p)).collect();
     }
     let slots: Vec<std::sync::OnceLock<Result<FileStamp, String>>> =
         (0..paths.len()).map(|_| std::sync::OnceLock::new()).collect();
-    concorde_cpu::shared_pool().for_each_claimed(paths.len(), 16, |i| {
-        let _ = slots[i].set(FileStamp::from_path(&paths[i]));
+    const CHUNK: usize = 16;
+    let n_chunks = paths.len().div_ceil(CHUNK);
+    let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16);
+    concorde_cpu::shared_pool().for_each_claimed(n_chunks, workers, |ci| {
+        let lo = ci * CHUNK;
+        let hi = (lo + CHUNK).min(paths.len());
+        for i in lo..hi {
+            let _ = slots[i].set(FileStamp::from_path(&paths[i]));
+        }
     });
     slots.into_iter().map(|s| s.into_inner().unwrap()).collect()
 }
 
-/// Checks `stamps` in parallel, returning the paths that are missing or modified.
+/// Checks `stamps` in parallel (chunked by 32 files into compact `AtomicU8` flags to eliminate per-file atomic
+/// counter bouncing on 1,500+ file workspaces), returning the paths that are missing or modified.
 pub fn diff_stamps_parallel(stamps: &[FileStamp]) -> Vec<PathBuf> {
     if stamps.len() < 16 {
         return stamps
@@ -197,15 +214,24 @@ pub fn diff_stamps_parallel(stamps: &[FileStamp]) -> Vec<PathBuf> {
             .map(|s| s.path.clone())
             .collect();
     }
-    let slots: Vec<std::sync::OnceLock<StampCheck>> =
-        (0..stamps.len()).map(|_| std::sync::OnceLock::new()).collect();
-    concorde_cpu::shared_pool().for_each_claimed(stamps.len(), 16, |i| {
-        let _ = slots[i].set(stamps[i].check_disk());
+    use std::sync::atomic::AtomicU8;
+    let dirty: Vec<AtomicU8> = (0..stamps.len()).map(|_| AtomicU8::new(0)).collect();
+    const CHUNK: usize = 32;
+    let n_chunks = stamps.len().div_ceil(CHUNK);
+    let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16);
+    concorde_cpu::shared_pool().for_each_claimed(n_chunks, workers, |ci| {
+        let lo = ci * CHUNK;
+        let hi = (lo + CHUNK).min(stamps.len());
+        for i in lo..hi {
+            if matches!(stamps[i].check_disk(), StampCheck::Modified | StampCheck::Missing) {
+                dirty[i].store(1, Ordering::Relaxed);
+            }
+        }
     });
     stamps
         .iter()
-        .zip(slots)
-        .filter(|(_, c)| matches!(c.get().copied(), Some(StampCheck::Modified | StampCheck::Missing)))
+        .zip(dirty)
+        .filter(|(_, d)| d.load(Ordering::Relaxed) != 0)
         .map(|(s, _)| s.path.clone())
         .collect()
 }
@@ -346,9 +372,59 @@ impl Drop for FileLock {
     }
 }
 
+/// Codegen/optimizer/layout environment variables that alter generated machine code or layout (telemetry-only vars
+/// like `CONCORDE_*_STATS`, `CONCORDE_TRACE`, `CONCORDE_UNITS` are intentionally excluded so they never bust cache).
+const CODEGEN_ENV_KEYS: &[&str] = &[
+    "CONCORDE_SLAB_ALLOC",
+    "CONCORDE_NO_SLAB_ALLOC",
+    "CONCORDE_SLAB_INLINE",
+    "CONCORDE_GUARDED_ATOMICS",
+    "CONCORDE_NO_GUARDED_ATOMICS",
+    "CONCORDE_CONTEXT_PIN",
+    "CONCORDE_PTR_TAG_ENUM",
+    "CONCORDE_PREFETCH",
+    "CONCORDE_LAYOUT_OPT",
+    "CONCORDE_NO_LAYOUT_OPT",
+    "CONCORDE_FAST_REG_ARG",
+    "CONCORDE_STRIP_SYMS",
+    "CONCORDE_NO_SSA_OPT",
+    "CONCORDE_NO_O3_SUPEROPT",
+    "CONCORDE_NO_ALLOC_OPT",
+    "CONCORDE_NO_PARTIAL_EVAL",
+    "CONCORDE_NO_CONST_SPEC",
+    "CONCORDE_NO_ARG_PROMO",
+    "CONCORDE_OPT_NONNULL",
+    "CONCORDE_OPT_SKIP",
+    "CONCORDE_OPT_FID_RANGE",
+    "CONCORDE_OPT_BISECT",
+    "CONCORDE_OPT_BUILD_SCRIPTS",
+    "CONCORDE_SUPEROPT_BUILD_SCRIPTS",
+    "CONCORDE_OPT_NO_ICF",
+    "CONCORDE_OPT_NO_INLINE",
+    "CONCORDE_OPT_NO_VECTORIZE",
+    "CONCORDE_OPT_NO_SLP",
+    "CONCORDE_OPT_NO_UNROLL",
+    "CONCORDE_OPT_NO_PARTIAL_EVAL",
+    "CONCORDE_OPT_NO_ALLOC_OPT",
+    "CONCORDE_OPT_NO_PREFETCH",
+    "CONCORDE_OPT_NO_DEVIRT",
+    "CONCORDE_OPT_NO_CONST_SPEC",
+    "CONCORDE_OPT_NO_ARG_PROMO",
+];
+
 /// Computes a deterministic 128-bit configuration fingerprint covering every compiler flag, target setting, sysroot,
-/// output kind, and Cargo build environment variable that can affect generated code or diagnostics.
+/// output kind, codegen-affecting `CONCORDE_*` env knob, and Cargo build environment variable that can affect
+/// generated code or diagnostics.
 pub fn build_key(cfg: &Cfg) -> u128 {
+    let cg_envs: Vec<(&str, String)> = CODEGEN_ENV_KEYS
+        .iter()
+        .filter_map(|&k| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| (k, v)))
+        .collect();
+    let cg_refs: Vec<(&str, &str)> = cg_envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    build_key_with_codegen_envs(cfg, &cg_refs)
+}
+
+fn build_key_with_codegen_envs(cfg: &Cfg, codegen_envs: &[(&str, &str)]) -> u128 {
     let mut buf = Vec::with_capacity(512);
     let mut put = |tag: u8, s: &[u8]| {
         buf.push(tag);
@@ -382,7 +458,9 @@ pub fn build_key(cfg: &Cfg) -> u128 {
         | ((cfg.compact_eh as u16) << 10)
         | ((cfg.precompiled_std as u16) << 11)
         | ((cfg.check_only as u16) << 12)
-        | ((cfg.in_memory as u16) << 13);
+        | ((cfg.in_memory as u16) << 13)
+        | ((cfg.no_superopt as u16) << 14)
+        | ((cfg.superopt_explicit as u16) << 15);
     put(7, &flags.to_le_bytes());
     put(8, &[cfg.opt_mode]);
     put(9, &[match cfg.strip_mode {
@@ -392,6 +470,14 @@ pub fn build_key(cfg: &Cfg) -> u128 {
         StripMode::None => 3,
     }]);
     put(10, &cfg.superopt_budget_ms.unwrap_or(0).to_le_bytes());
+    if let Some(spec) = cfg.superopt_budget {
+        match spec {
+            concorde_superopt::BudgetSpec::Infinite => put(33, &[1]),
+            concorde_superopt::BudgetSpec::Duration(d) => {
+                put(34, &(d.as_nanos() as u128).to_le_bytes());
+            }
+        }
+    }
     put(11, &[match cfg.test {
         None => 0,
         Some(false) => 1,
@@ -466,14 +552,22 @@ pub fn build_key(cfg: &Cfg) -> u128 {
         let mut feats = cfg.target_features_on.clone();
         feats.sort();
         for f in &feats {
-            put(31, f.as_bytes());
+            put(35, f.as_bytes());
         }
     }
     if !cfg.target_features_off.is_empty() {
         let mut feats = cfg.target_features_off.clone();
         feats.sort();
         for f in &feats {
-            put(32, f.as_bytes());
+            put(36, f.as_bytes());
+        }
+    }
+    if !codegen_envs.is_empty() {
+        let mut sorted: Vec<(&str, &str)> = codegen_envs.to_vec();
+        sorted.sort_unstable();
+        for (k, v) in sorted {
+            put(37, k.as_bytes());
+            put(38, v.as_bytes());
         }
     }
     hash_bytes_128(&buf)
@@ -923,11 +1017,21 @@ pub fn try_incremental_fast_path(cfg: &Cfg) -> Result<Option<(Vec<PathBuf>, &'st
             return Ok(Some((sess.user_files, "incremental check no-op (cached)")));
         }
         let cname = if sess.crate_name.is_empty() { crate_name_for_cfg(cfg) } else { sess.crate_name.clone() };
-        if let Some((edit, modified)) = crate::inc_patch::classify_disk_changes(&inc_dir, key, &cname, &changed) {
+        if let Some((edit, modified, prev_fps)) =
+            crate::inc_patch::classify_disk_changes_with_fps(&inc_dir, key, &cname, &changed)
+        {
             match edit {
                 concorde_front::IncEdit::NoOp => {
                     for st in &mut sess.inputs {
-                        if changed.iter().any(|c| c == &st.path)
+                        if let Some(m) = modified.iter().find(|m| m.path == st.path) {
+                            let fresh = match m.content.as_deref() {
+                                Some(b) => FileStamp::from_path_and_bytes(&st.path, b),
+                                None => FileStamp::from_path(&st.path),
+                            };
+                            if let Ok(fresh) = fresh {
+                                *st = fresh;
+                            }
+                        } else if changed.iter().any(|c| c == &st.path)
                             && let Ok(fresh) = FileStamp::from_path(&st.path)
                         {
                             *st = fresh;
@@ -940,14 +1044,27 @@ pub fn try_incremental_fast_path(cfg: &Cfg) -> Result<Option<(Vec<PathBuf>, &'st
                     match crate::inc_patch::check_disk_body_only(&sess, cfg, &changed_fns, &modified)? {
                         crate::inc_patch::DiskCheckResult::Clean => {
                             for st in &mut sess.inputs {
-                                if changed.iter().any(|c| c == &st.path)
+                                if let Some(m) = modified.iter().find(|m| m.path == st.path) {
+                                    let fresh = match m.content.as_deref() {
+                                        Some(b) => FileStamp::from_path_and_bytes(&st.path, b),
+                                        None => FileStamp::from_path(&st.path),
+                                    };
+                                    if let Ok(fresh) = fresh {
+                                        *st = fresh;
+                                    }
+                                } else if changed.iter().any(|c| c == &st.path)
                                     && let Ok(fresh) = FileStamp::from_path(&st.path)
                                 {
                                     *st = fresh;
                                 }
                             }
-                            crate::inc_patch::update_disk_fingerprints(&inc_dir, key, &modified);
-                            let _ = sess.save_atomic(&sp);
+                            std::thread::scope(|s| {
+                                let h_fp = s.spawn(|| {
+                                    crate::inc_patch::update_disk_fingerprints_loaded(&inc_dir, key, prev_fps, &modified);
+                                });
+                                let _ = sess.save_atomic(&sp);
+                                let _ = h_fp.join();
+                            });
                             return Ok(Some((sess.user_files, "incremental check body-only (zero-gpu)")));
                         }
                         crate::inc_patch::DiskCheckResult::Fallback(why) => {
@@ -1012,7 +1129,9 @@ pub fn try_incremental_fast_path(cfg: &Cfg) -> Result<Option<(Vec<PathBuf>, &'st
         return Ok(Some((sess.user_files, "incremental no-op (cached)")));
     }
     let cname = if sess.crate_name.is_empty() { crate_name_for_cfg(cfg) } else { sess.crate_name.clone() };
-    if let Some((edit, modified)) = crate::inc_patch::classify_disk_changes(&inc_dir, key, &cname, &changed) {
+    if let Some((edit, modified, prev_fps)) =
+        crate::inc_patch::classify_disk_changes_with_fps(&inc_dir, key, &cname, &changed)
+    {
         match edit {
             concorde_front::IncEdit::NoOp => {
                 // Comment or whitespace edit only: restore `cfg.out` via O(1) APFS `clonefile` if Cargo unlinked it,
@@ -1029,7 +1148,15 @@ pub fn try_incremental_fast_path(cfg: &Cfg) -> Result<Option<(Vec<PathBuf>, &'st
                     }
                 }
                 for st in &mut sess.inputs {
-                    if changed.iter().any(|c| c == &st.path)
+                    if let Some(m) = modified.iter().find(|m| m.path == st.path) {
+                        let fresh = match m.content.as_deref() {
+                            Some(b) => FileStamp::from_path_and_bytes(&st.path, b),
+                            None => FileStamp::from_path(&st.path),
+                        };
+                        if let Ok(fresh) = fresh {
+                            *st = fresh;
+                        }
+                    } else if changed.iter().any(|c| c == &st.path)
                         && let Ok(fresh) = FileStamp::from_path(&st.path)
                     {
                         *st = fresh;
@@ -1040,22 +1167,49 @@ pub fn try_incremental_fast_path(cfg: &Cfg) -> Result<Option<(Vec<PathBuf>, &'st
             }
             concorde_front::IncEdit::BodyOnly(changed_fns) => {
                 match crate::inc_patch::patch_disk_body_only(&sess, cfg, &base_bin, &changed_fns, &modified)? {
-                    crate::inc_patch::DiskPatchResult::Patched(_rep) => {
-                        // Keep O(1) APFS `clonefile` backup updated for the next Cargo build (`0.05 ms`, 0 blocks!),
-                        // refresh output stamp, ONLY changed input stamps, and ONLY modified `.rs` fingerprints.
-                        let _ = clonefile_or_copy(out_path, &backup);
-                        if let Ok(out_st) = FileStamp::from_output(out_path) {
-                            sess.output = out_st;
-                        }
-                        for st in &mut sess.inputs {
-                            if changed.iter().any(|c| c == &st.path)
-                                && let Ok(fresh) = FileStamp::from_path(&st.path)
-                            {
-                                *st = fresh;
+                    crate::inc_patch::DiskPatchResult::Patched(_rep, patch_map) => {
+                        // Overlap ALL post-patch persistence in parallel: updated `PatchMap`, `FileFingerprint` refresh,
+                        // O(1) APFS `clonefile` backup, output stamp, and `IncSession` write (reusing in-memory
+                        // `modified` bytes to avoid re-reading `.rs` files).
+                        let pm_path = sess.patch_map.clone();
+                        std::thread::scope(|s| {
+                            let h_pm = pm_path.as_deref().map(|p| {
+                                let pm_ref = &*patch_map;
+                                s.spawn(move || {
+                                    let _ = pm_ref.save(p);
+                                })
+                            });
+                            let h_fp = s.spawn(|| {
+                                crate::inc_patch::update_disk_fingerprints_loaded(&inc_dir, key, prev_fps, &modified);
+                            });
+                            let _ = clonefile_or_copy(out_path, &backup);
+                            if let Ok(out_st) = FileStamp::from_output(out_path) {
+                                sess.output = out_st;
                             }
+                            for st in &mut sess.inputs {
+                                if let Some(m) = modified.iter().find(|m| m.path == st.path) {
+                                    let fresh = match m.content.as_deref() {
+                                        Some(b) => FileStamp::from_path_and_bytes(&st.path, b),
+                                        None => FileStamp::from_path(&st.path),
+                                    };
+                                    if let Ok(fresh) = fresh {
+                                        *st = fresh;
+                                    }
+                                } else if changed.iter().any(|c| c == &st.path)
+                                    && let Ok(fresh) = FileStamp::from_path(&st.path)
+                                {
+                                    *st = fresh;
+                                }
+                            }
+                            let _ = sess.save_atomic(&sp);
+                            let _ = h_fp.join();
+                            if let Some(h) = h_pm {
+                                let _ = h.join();
+                            }
+                        });
+                        if !cfg.pm_host && !cfg.in_memory {
+                            std::mem::forget(patch_map);
                         }
-                        crate::inc_patch::update_disk_fingerprints(&inc_dir, key, &modified);
-                        let _ = sess.save_atomic(&sp);
                         return Ok(Some((sess.user_files, "incremental body-only APFS patch")));
                     }
                     crate::inc_patch::DiskPatchResult::Fallback(why) => {
@@ -1101,25 +1255,56 @@ pub fn record_success_with_capture(
     // Keep an O(1) APFS CoW `clonefile` backup of `cfg.out` (`0.05 ms`, 0 extra disk blocks!) so Cargo unlinking
     // `target/debug/deps/<bin>-<hash>` before re-invoking `concorde` never invalidates `CommentOnly`/`BodyOnly`!
     let _ = clonefile_or_copy(Path::new(&cfg.out), &cached_out_path(&inc_dir, key));
-    // Deduplicate tracked inputs deterministically before parallel stamping.
-    let mut uniq: Vec<PathBuf> = Vec::with_capacity(tracked_inputs.len());
-    let mut seen: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
-    for p in tracked_inputs {
-        if seen.insert(p.clone()) {
-            uniq.push(p.clone());
+    let pre = capture.and_then(|c| c.pre_saved.as_ref());
+    let mut uniq_opt: Option<Vec<PathBuf>> = None;
+    let inputs = match pre.and_then(|p| p.stamped_inputs.as_ref()) {
+        Some(stamped) => stamped.clone(),
+        None => {
+            // Deduplicate tracked inputs deterministically before parallel stamping.
+            let mut uniq: Vec<PathBuf> = Vec::with_capacity(tracked_inputs.len());
+            let mut seen: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
+            for p in tracked_inputs {
+                if seen.insert(p.clone()) {
+                    uniq.push(p.clone());
+                }
+            }
+            uniq.sort();
+            let stamped = stamp_files_parallel(&uniq)?;
+            uniq_opt = Some(uniq);
+            stamped
         }
-    }
-    uniq.sort();
-    let inputs = stamp_files_parallel(&uniq)?;
-    let pm_ref = patch_map.or_else(|| capture.and_then(|c| c.patch_map.as_ref()));
-    let patch_map_path = if let Some(pm) = pm_ref {
-        let p = inc_dir.join(format!("patch-{key:032x}.cmap"));
-        pm.save(&p)?;
-        Some(p)
-    } else {
-        None
     };
-    let (sig_arena_path, checked_pack_path, prior_pack_path) = if let Some(cap) = capture {
+    let pm_ref = patch_map.or_else(|| capture.and_then(|c| c.patch_map.as_ref()));
+    let cname = crate_name_for_cfg(cfg);
+    let fp_path = inc_dir.join(format!("fp-{key:032x}.ccfp"));
+    let cap_own_files: Option<&[(PathBuf, String, String)]> =
+        capture.filter(|c| !c.own_files.is_empty()).map(|c| c.own_files.as_slice());
+    let uniq_ref = uniq_opt.as_deref();
+    let write_fps = || {
+        // Save item-level AST fingerprints ONLY for `own` workspace `.rs` files (with their real `crate_name` and
+        // `mod_path`), avoiding re-lexing 3,500+ registry files on multi-hundred-crate Bevy workspaces!
+        let fp_inputs: Vec<(PathBuf, String, String, Vec<u8>)> = match cap_own_files {
+            Some(own_files) => own_files
+                .iter()
+                .filter_map(|(p, cn, mp)| std::fs::read(p).ok().map(|b| (p.clone(), cn.clone(), mp.clone(), b)))
+                .collect(),
+            None => {
+                let fallback_slice: &[PathBuf] = uniq_ref.unwrap_or(tracked_inputs);
+                fallback_slice
+                    .iter()
+                    .filter(|p| p.extension().is_some_and(|e| e == "rs") && !crate::libs::in_registry(p))
+                    .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), cname.clone(), String::new(), b)))
+                    .collect()
+            }
+        };
+        if let Ok(fps) = concorde_front::inc_diff::fingerprint_files(&fp_inputs) {
+            let _ = concorde_front::FileFingerprint::save_all(&fp_path, &fps);
+        }
+    };
+    let need_fp = !pre.is_some_and(|p| p.fp_saved);
+    let pre_ast = pre.and_then(|p| p.sig_arena_path.clone());
+    let (patch_map_path, sig_arena_path, checked_pack_path, prior_pack_path) = if let Some(cap) = capture {
+        let pm_p = pm_ref.map(|_| inc_dir.join(format!("patch-{key:032x}.cmap")));
         let ap = inc_dir.join(format!("ast-{key:032x}.ccast"));
         let cp = inc_dir.join(format!("checked-{key:032x}.cckp"));
         let pp = inc_dir.join(format!("prior-{key:032x}.ccpr"));
@@ -1128,43 +1313,54 @@ pub fn record_success_with_capture(
         let (a_head, a_size, a_pay) =
             (&ast.head.as_slice()[..n], &ast.size.as_slice()[..n], &ast.payload.as_slice()[..n]);
         let checked = &cap.checked_pack;
-        let (a_opt, c_opt, p_ok) = std::thread::scope(|s| {
-            let h_a = s.spawn({
-                let ap = ap.clone();
-                move || crate::inc_patch::save_sig_arena_slices(&ap, a_head, a_size, a_pay).is_ok().then_some(ap)
+        let (pm_res, a_opt, c_opt, p_ok) = std::thread::scope(|s| {
+            let h_fp = need_fp.then(|| s.spawn(write_fps));
+            let h_pm = pm_ref.zip(pm_p).map(|(pm, p)| {
+                s.spawn(move || pm.save(&p).map(|()| p))
             });
+            let h_a = if pre_ast.is_none() {
+                let ap = ap.clone();
+                Some(s.spawn(move || crate::inc_patch::save_sig_arena_slices(&ap, a_head, a_size, a_pay).is_ok().then_some(ap)))
+            } else {
+                None
+            };
             let h_c = s.spawn({
                 let cp = cp.clone();
                 move || checked.save(&cp).is_ok().then_some(cp)
             });
             let p_ok = concorde_lower::PriorPack::save(&pp, &cap.on_prior.prior, &cap.base_mod).is_ok();
-            let a_opt = h_a.join().ok().flatten();
+            let a_opt = match pre_ast {
+                Some(p) => Some(p),
+                None => h_a.and_then(|h| h.join().ok().flatten()),
+            };
             let c_opt = h_c.join().ok().flatten();
-            (a_opt, c_opt, p_ok)
+            let pm_res = match h_pm {
+                Some(h) => match h.join() {
+                    Ok(Ok(p)) => Ok(Some(p)),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err("patch_map save thread panicked".into()),
+                },
+                None => Ok(None),
+            };
+            if let Some(h) = h_fp {
+                let _ = h.join();
+            }
+            (pm_res, a_opt, c_opt, p_ok)
         });
-        (a_opt, c_opt, p_ok.then_some(pp))
+        (pm_res?, a_opt, c_opt, p_ok.then_some(pp))
     } else {
-        (None, None, None)
+        let pm_opt = if let Some(pm) = pm_ref {
+            let p = inc_dir.join(format!("patch-{key:032x}.cmap"));
+            pm.save(&p)?;
+            Some(p)
+        } else {
+            None
+        };
+        if need_fp {
+            write_fps();
+        }
+        (pm_opt, None, None, None)
     };
-    // Save item-level AST fingerprints ONLY for `own` workspace `.rs` files (with their real `crate_name` and
-    // `mod_path`), avoiding re-lexing 3,500+ registry files on multi-hundred-crate Bevy workspaces!
-    let cname = crate_name_for_cfg(cfg);
-    let fp_inputs: Vec<(PathBuf, String, String, Vec<u8>)> = match capture.filter(|c| !c.own_files.is_empty()) {
-        Some(cap) => cap
-            .own_files
-            .iter()
-            .filter_map(|(p, cn, mp)| std::fs::read(p).ok().map(|b| (p.clone(), cn.clone(), mp.clone(), b)))
-            .collect(),
-        None => uniq
-            .iter()
-            .filter(|p| p.extension().is_some_and(|e| e == "rs") && !crate::libs::in_registry(p))
-            .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), cname.clone(), String::new(), b)))
-            .collect(),
-    };
-    if let Ok(fps) = concorde_front::inc_diff::fingerprint_files(&fp_inputs) {
-        let fp_path = inc_dir.join(format!("fp-{key:032x}.ccfp"));
-        let _ = concorde_front::FileFingerprint::save_all(&fp_path, &fps);
-    }
     let user_krate = capture.map_or(concorde_load::graph::STD_GRAPH.len() as u32, |c| c.user_krate);
     let own_krates = capture.map_or_else(|| vec![user_krate], |c| c.own_krates.clone());
     let user_file = capture.map_or_else(|| cfg.shown_path(&cfg.file), |c| c.user_file.clone());
@@ -2486,6 +2682,95 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(infer_cargo_build_script_pack_dir(&wrong_parent_cfg), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_key_distinguishes_o3_superopt_opt_out_and_budget_specs() {
+        let mk = |extra: &[&str]| {
+            let owned: Vec<String> = extra.iter().map(|s| (*s).to_string()).collect();
+            crate::cli::cfg_of(&owned, 2021, TargetSpec::HOST)
+        };
+        let o3 = mk(&["-O3", "a.rs"]);
+        let o3_no = mk(&["-O3", "--no-superopt", "a.rs"]);
+        let o3_explicit = mk(&["-O3", "--superopt", "a.rs"]);
+        let o4_1s = mk(&["-O4", "--superopt-budget=1s", "a.rs"]);
+        let o4_60s = mk(&["-O4", "--superopt-budget=60s", "a.rs"]);
+        let o4_inf = mk(&["-O4", "--superopt-budget=inf", "a.rs"]);
+        assert_ne!(build_key(&o3), build_key(&o3_no));
+        assert_ne!(build_key(&o3), build_key(&o3_explicit));
+        assert_ne!(build_key(&o4_1s), build_key(&o4_60s));
+        assert_ne!(build_key(&o4_60s), build_key(&o4_inf));
+    }
+
+    #[test]
+    fn build_key_distinguishes_codegen_env_knobs_and_target_features() {
+        let base = Cfg { file: "a.rs".into(), out: "a".into(), opt_mode: concorde_lower::opt_mode::O3, ..Default::default() };
+        let k0 = build_key_with_codegen_envs(&base, &[]);
+        let k_slab = build_key_with_codegen_envs(&base, &[("CONCORDE_SLAB_ALLOC", "1")]);
+        let k_atom = build_key_with_codegen_envs(&base, &[("CONCORDE_GUARDED_ATOMICS", "1")]);
+        let k_pin = build_key_with_codegen_envs(&base, &[("CONCORDE_CONTEXT_PIN", "1")]);
+        let k_tag = build_key_with_codegen_envs(&base, &[("CONCORDE_PTR_TAG_ENUM", "1")]);
+        let k_pf = build_key_with_codegen_envs(&base, &[("CONCORDE_PREFETCH", "1")]);
+        let k_slab_no_in = build_key_with_codegen_envs(&base, &[("CONCORDE_SLAB_INLINE", "0")]);
+        let k_no_alloc = build_key_with_codegen_envs(&base, &[("CONCORDE_NO_ALLOC_OPT", "1")]);
+        let k_fast_reg = build_key_with_codegen_envs(&base, &[("CONCORDE_FAST_REG_ARG", "0")]);
+        let k_strip_syms = build_key_with_codegen_envs(&base, &[("CONCORDE_STRIP_SYMS", "1")]);
+        let k_combo_ab = build_key_with_codegen_envs(
+            &base,
+            &[("CONCORDE_SLAB_ALLOC", "1"), ("CONCORDE_CONTEXT_PIN", "1")],
+        );
+        let k_combo_ba = build_key_with_codegen_envs(
+            &base,
+            &[("CONCORDE_CONTEXT_PIN", "1"), ("CONCORDE_SLAB_ALLOC", "1")],
+        );
+        assert_ne!(k0, k_slab);
+        assert_ne!(k0, k_atom);
+        assert_ne!(k0, k_pin);
+        assert_ne!(k0, k_tag);
+        assert_ne!(k0, k_pf);
+        assert_ne!(k0, k_slab_no_in);
+        assert_ne!(k0, k_no_alloc);
+        assert_ne!(k0, k_fast_reg);
+        assert_ne!(k0, k_strip_syms);
+        assert_ne!(k_no_alloc, k_fast_reg);
+        assert_ne!(k_pf, k_tag);
+        assert_ne!(k_slab, k_atom);
+        assert_ne!(k_slab, k_combo_ab);
+        assert_eq!(k_combo_ab, k_combo_ba, "codegen env key hashing must be order-independent");
+
+        let feat_on = Cfg {
+            file: "a.rs".into(),
+            out: "a".into(),
+            opt_mode: concorde_lower::opt_mode::O3,
+            target_features_on: vec!["avx2".into()],
+            ..Default::default()
+        };
+        let feat_off = Cfg {
+            file: "a.rs".into(),
+            out: "a".into(),
+            opt_mode: concorde_lower::opt_mode::O3,
+            target_features_off: vec!["avx2".into()],
+            ..Default::default()
+        };
+        assert_ne!(build_key_with_codegen_envs(&feat_on, &[]), build_key_with_codegen_envs(&feat_off, &[]));
+    }
+
+    #[test]
+    fn file_stamp_from_path_and_bytes_matches_disk_and_falls_back_on_len_mismatch() {
+        let dir = std::env::temp_dir().join(format!("concorde-stamp-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("sample.rs");
+        let body = b"fn main() { println!(\"hello\"); }\n";
+        std::fs::write(&p, body).unwrap();
+
+        let from_disk = FileStamp::from_path(&p).unwrap();
+        let from_mem = FileStamp::from_path_and_bytes(&p, body).unwrap();
+        let from_stale = FileStamp::from_path_and_bytes(&p, b"short").unwrap();
+        assert_eq!(from_mem, from_disk);
+        assert_eq!(from_stale, from_disk, "mismatched length must fall back to hashing disk contents");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

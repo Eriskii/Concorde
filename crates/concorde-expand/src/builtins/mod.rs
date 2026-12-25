@@ -22,7 +22,7 @@ mod panics;
 mod quote;
 pub mod types;
 pub use emit::{BuiltinPlan, Emit, PTok, split_commas, unquote};
-pub(crate) use emit::emit;
+pub(crate) use emit::{emit, push_quoted_str_bytes};
 pub use format::FormatArgs;
 pub(crate) use items::read_include;
 

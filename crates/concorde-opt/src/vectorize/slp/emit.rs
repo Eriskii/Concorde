@@ -3,8 +3,8 @@
 use concorde_cpu::FxMap;
 
 use super::segment::{Segment, View};
-use super::tree::{Arg, Kind, NONE, Node, Order, Shape, Tree, steps};
-use crate::ir::{BlockId, Inst, IntBinOp, SsaFn, Ty, Val, VecBinOp, VecElem, VecUnOp};
+use super::tree::{Arg, Kind, NONE, Node, OrdArg, OrdOp, Order, Shape, Tree, steps};
+use crate::ir::{BlockId, ICmpOp, Inst, IntBinOp, SsaFn, Ty, Val, VecBinOp, VecElem, VecRedOp, VecUnOp};
 use crate::scev::Defs;
 use crate::vectorize::target::{VecOp, supports};
 
@@ -12,14 +12,26 @@ use crate::vectorize::target::{VecOp, supports};
 pub struct Plan {
     nodes: Vec<Node>,
     owner: Vec<u32>,
+    ord_steps: Vec<(OrdArg, OrdArg)>,
     /// Lanes that are also needed as scalars.
     wanted: Vec<(usize, usize)>,
     consts: Vec<Option<(u64, u64)>>,
     /// Splats of values from outside the loop.
     outside: Vec<bool>,
-    /// The target has [`Inst::VecConst`], [`Inst::VecLow`].
+    /// The target's direct vector op capabilities.
     has_const: bool,
     has_low: bool,
+    has_reduce_add: bool,
+    has_reduce_mm: bool,
+    has_ext: bool,
+    has_tbl: bool,
+    has_rev: bool,
+    has_unzip: bool,
+    has_zip: bool,
+    has_mul_i8: bool,
+    has_cmgtu_i64: bool,
+    has_fcmge: bool,
+    has_ext_lo_s: bool,
 }
 
 pub fn plan(t: Tree) -> Plan {
@@ -28,7 +40,39 @@ pub fn plan(t: Tree) -> Plan {
     let outside = t.nodes.iter().map(outside).collect();
     let has_const = supports(t.target, VecOp::Const, VecElem::I8);
     let has_low = supports(t.target, VecOp::Low, VecElem::F64);
-    Plan { wanted: t.wanted(), consts, outside, has_const, has_low, nodes: t.nodes, owner: t.owner }
+    let has_reduce_add = supports(t.target, VecOp::ReduceAdd, VecElem::I32);
+    let has_reduce_mm = supports(t.target, VecOp::Reduce(VecRedOp::MinS), VecElem::I32);
+    let has_ext = supports(t.target, VecOp::Ext, VecElem::I8);
+    let has_tbl = supports(t.target, VecOp::Tbl, VecElem::I8);
+    let has_rev = supports(t.target, VecOp::Un(VecUnOp::Reverse), VecElem::I8);
+    let has_unzip = supports(t.target, VecOp::Bin(VecBinOp::UnzipEven), VecElem::I32);
+    let has_zip = supports(t.target, VecOp::Bin(VecBinOp::ZipLo), VecElem::I32)
+        && supports(t.target, VecOp::Bin(VecBinOp::ZipHi), VecElem::I32);
+    let has_mul_i8 = supports(t.target, VecOp::Bin(VecBinOp::Mul), VecElem::I8);
+    let has_cmgtu_i64 = supports(t.target, VecOp::Bin(VecBinOp::CmGtU), VecElem::I64);
+    let has_fcmge = supports(t.target, VecOp::Bin(VecBinOp::CmGeS), VecElem::F32);
+    let has_ext_lo_s = supports(t.target, VecOp::Un(VecUnOp::ExtLoS), VecElem::I8);
+    Plan {
+        wanted: t.wanted(),
+        consts,
+        outside,
+        has_const,
+        has_low,
+        has_reduce_add,
+        has_reduce_mm,
+        has_ext,
+        has_tbl,
+        has_rev,
+        has_unzip,
+        has_zip,
+        has_mul_i8,
+        has_cmgtu_i64,
+        has_fcmge,
+        has_ext_lo_s,
+        nodes: t.nodes,
+        owner: t.owner,
+        ord_steps: t.ord_steps,
+    }
 }
 
 struct Writer<'a> {
@@ -45,6 +89,9 @@ struct Writer<'a> {
     has_early: bool,
     /// `base + (idx << scale)`
     addrs: FxMap<(Val, Val, u8), Val>,
+    /// Shared `VecLoad`s and `Unzip`s across sibling `Shape::LoadStride` bundles in the same tree.
+    vloads: FxMap<(Val, i32), Val>,
+    unzips: FxMap<(VecElem, bool, Val, Val), Val>,
 }
 
 /// Replaces the tree's scalar instructions. Constants go to the end of `pre`, if there is a block before the loop.
@@ -61,6 +108,8 @@ pub fn write(f: &mut SsaFn, w: (&Defs, &[Vec<BlockId>]), seg: &Segment, p: &Plan
         early: Vec::new(),
         has_early: pre.is_some(),
         addrs: FxMap::default(),
+        vloads: FxMap::default(),
+        unzips: FxMap::default(),
     };
     for i in 0..seg.len() as u32 {
         match p.owner[i as usize] {
@@ -99,7 +148,89 @@ impl Writer<'_> {
     }
 
     fn bin(&mut self, elem: VecElem, op: VecBinOp, lhs: Val, rhs: Val) -> Val {
+        if elem == VecElem::I8 && op == VecBinOp::Mul && !self.p.has_mul_i8 {
+            let lo = self.vec(|dst| Inst::VecBin { dst, elem: VecElem::I16, op: VecBinOp::Mul, lhs, rhs });
+            let a_hi = self.un(VecElem::I16, VecUnOp::UShrImm(8), lhs);
+            let b_hi = self.un(VecElem::I16, VecUnOp::UShrImm(8), rhs);
+            let hi = self.vec(|dst| Inst::VecBin { dst, elem: VecElem::I16, op: VecBinOp::Mul, lhs: a_hi, rhs: b_hi });
+            let hi = self.un(VecElem::I16, VecUnOp::ShlImm(8), hi);
+            let m = self.konst(VecElem::I16, 0x00FF_00FF_00FF_00FF, 0x00FF_00FF_00FF_00FF);
+            let lo = self.vec(|dst| Inst::VecBin { dst, elem: VecElem::I16, op: VecBinOp::And, lhs: lo, rhs: m });
+            return self.vec(|dst| Inst::VecBin { dst, elem: VecElem::I16, op: VecBinOp::Or, lhs: lo, rhs: hi });
+        }
         self.vec(|dst| Inst::VecBin { dst, elem, op, lhs, rhs })
+    }
+
+    fn unzip(&mut self, elem: VecElem, odd: bool, lhs: Val, rhs: Val) -> Val {
+        if let Some(&v) = self.unzips.get(&(elem, odd, lhs, rhs)) {
+            return v;
+        }
+        let v = if self.p.has_unzip {
+            let op = if odd { VecBinOp::UnzipOdd } else { VecBinOp::UnzipEven };
+            self.bin(elem, op, lhs, rhs)
+        } else {
+            let sz = (elem.bits() / 8) as usize;
+            let o = usize::from(odd);
+            let make = |second: bool| {
+                let mut b = [0xFFu8; 16];
+                let range = if second { 8..16 } else { 0..8 };
+                for i in range {
+                    let k = i - if second { 8 } else { 0 };
+                    b[i] = ((2 * (k / sz) + o) * sz + (k % sz)) as u8;
+                }
+                let lo = u64::from_le_bytes(b[..8].try_into().unwrap());
+                let hi = u64::from_le_bytes(b[8..].try_into().unwrap());
+                (lo, hi)
+            };
+            let (la, ha) = make(false);
+            let (lb, hb) = make(true);
+            let idx_a = self.konst(VecElem::I8, la, ha);
+            let idx_b = self.konst(VecElem::I8, lb, hb);
+            let a = self.vec(|dst| Inst::VecTbl { dst, table: lhs, idx: idx_a });
+            let b = self.vec(|dst| Inst::VecTbl { dst, table: rhs, idx: idx_b });
+            self.bin(VecElem::I8, VecBinOp::Or, a, b)
+        };
+        self.unzips.insert((elem, odd, lhs, rhs), v);
+        v
+    }
+
+    fn zip(&mut self, elem: VecElem, hi: bool, lhs: Val, rhs: Val) -> Val {
+        if self.p.has_zip {
+            let op = if hi { VecBinOp::ZipHi } else { VecBinOp::ZipLo };
+            return self.bin(elem, op, lhs, rhs);
+        }
+        let sz = (elem.bits() / 8) as usize;
+        let half = 8 / sz;
+        let base = if hi { half } else { 0 };
+        let make = |right: bool| {
+            let mut b = [0xFFu8; 16];
+            for k in 0..half {
+                let dst_lane = 2 * k + usize::from(right);
+                let src_lane = base + k;
+                for j in 0..sz {
+                    b[dst_lane * sz + j] = (src_lane * sz + j) as u8;
+                }
+            }
+            let lo = u64::from_le_bytes(b[..8].try_into().unwrap());
+            let hi = u64::from_le_bytes(b[8..].try_into().unwrap());
+            (lo, hi)
+        };
+        let (la, ha) = make(false);
+        let (lb, hb) = make(true);
+        let idx_a = self.konst(VecElem::I8, la, ha);
+        let idx_b = self.konst(VecElem::I8, lb, hb);
+        let a = self.vec(|dst| Inst::VecTbl { dst, table: lhs, idx: idx_a });
+        let b = self.vec(|dst| Inst::VecTbl { dst, table: rhs, idx: idx_b });
+        self.bin(VecElem::I8, VecBinOp::Or, a, b)
+    }
+
+    fn vload_cached(&mut self, ptr: Val, off: i32) -> Val {
+        if let Some(&v) = self.vloads.get(&(ptr, off)) {
+            return v;
+        }
+        let v = self.vec(|dst| Inst::VecLoad { dst, ptr, off });
+        self.vloads.insert((ptr, off), v);
+        v
     }
 
     /// An instruction in front of the loop, if there is one.
@@ -116,6 +247,9 @@ impl Writer<'_> {
         }
         self.needs(i);
         let inst = self.inst(i);
+        if inst.may_write_mem() {
+            self.vloads.clear();
+        }
         self.out.push(inst);
     }
 
@@ -160,8 +294,29 @@ impl Writer<'_> {
         }
         let p = self.p;
         let node = &p.nodes[n];
+        let has_internal = matches!(
+            node.kind,
+            Kind::Bundle(
+                Shape::Reduce(..)
+                    | Shape::OrderedReduce(..)
+                    | Shape::Bin(
+                        VecBinOp::MinS
+                            | VecBinOp::MaxS
+                            | VecBinOp::MinU
+                            | VecBinOp::MaxU
+                            | VecBinOp::FMin
+                            | VecBinOp::FMax
+                    )
+                    | Shape::Un(VecUnOp::Abs)
+            )
+        );
         for &m in &node.members {
-            self.needs(m);
+            for k in 0..self.seg.before(m).len() {
+                let b = self.seg.before(m)[k];
+                if !has_internal || self.p.owner[b as usize] != n as u32 {
+                    self.ready(b);
+                }
+            }
         }
         let args: Vec<Val> = node.args.iter().map(|&a| self.node(a)).collect();
         // (Something that needed a lane may have come by here.)
@@ -192,9 +347,10 @@ impl Writer<'_> {
             Kind::Perm(perm) => {
                 let v = args[0];
                 match Order::of(&perm[..node.lanes.len()], e) {
-                    Order::Turn(amt) => self.vec(|dst| Inst::VecExt { dst, lo: v, hi: v, amt }),
-                    Order::Reverse => self.un(e, VecUnOp::Reverse, v),
-                    Order::Table(lo, hi) => {
+                    Order::Turn(amt) if self.p.has_ext => self.vec(|dst| Inst::VecExt { dst, lo: v, hi: v, amt }),
+                    Order::Reverse if self.p.has_rev => self.un(e, VecUnOp::Reverse, v),
+                    _ => {
+                        let (lo, hi) = Order::table(&perm[..node.lanes.len()], e);
                         let idx = self.konst(VecElem::I8, lo, hi);
                         self.vec(|dst| Inst::VecTbl { dst, table: v, idx })
                     }
@@ -220,6 +376,19 @@ impl Writer<'_> {
         } else {
             self.vec(|dst| Inst::VecSplat { dst, elem, src: val })
         }
+    }
+
+    /// Whether mask node `idx` produces an inverted mask (`Cmp(_, true)`, possibly wrapped in `MaskWiden`).
+    fn is_inverted(&self, idx: usize) -> bool {
+        match self.p.nodes[idx].kind {
+            Kind::Bundle(Shape::Cmp(_, true)) => true,
+            Kind::Bundle(Shape::MaskWiden(_)) => self.is_inverted(self.p.nodes[idx].args[0]),
+            _ => false,
+        }
+    }
+
+    fn resolve_mask(&mut self, arg_idx: usize, val: Val, e: VecElem) -> Val {
+        if self.is_inverted(arg_idx) { self.un(e.to_int(), VecUnOp::Not, val) } else { val }
     }
 
     /// Integer lanes of `from` as wide as those of `to`.
@@ -248,6 +417,22 @@ impl Writer<'_> {
                     }
                 }
             }
+            Shape::LoadStride(stride, field) => {
+                let (ptr, off0) = self.address(node.members[0]);
+                let base_off = off0 - field as i32 * (e.bits() as i32 / 8);
+                let v0 = self.vload_cached(ptr, base_off);
+                let v1 = self.vload_cached(ptr, base_off + 16);
+                if stride == 2 {
+                    self.unzip(e, field & 1 != 0, v0, v1)
+                } else {
+                    let v2 = self.vload_cached(ptr, base_off + 32);
+                    let v3 = self.vload_cached(ptr, base_off + 48);
+                    let odd0 = field & 1 != 0;
+                    let t0 = self.unzip(e, odd0, v0, v1);
+                    let t1 = self.unzip(e, odd0, v2, v3);
+                    self.unzip(e, (field >> 1) & 1 != 0, t0, t1)
+                }
+            }
             Shape::Store => {
                 let (ptr, off) = self.address(node.members[0]);
                 match part(bytes) {
@@ -259,10 +444,198 @@ impl Writer<'_> {
                         self.out.push(Inst::Store { ty, ptr, off, val });
                     }
                 }
+                self.vloads.clear();
+                a[0]
+            }
+            Shape::StoreWide2 => {
+                let half = node.members.len() / 2;
+                let (p0, o0) = self.address(node.members[0]);
+                let (p1, o1) = self.address(node.members[half]);
+                self.out.push(Inst::VecStore { ptr: p0, off: o0, val: a[0] });
+                self.out.push(Inst::VecStore { ptr: p1, off: o1, val: a[1] });
+                self.vloads.clear();
+                a[0]
+            }
+            Shape::StoreInterleave2 => {
+                let half = node.members.len() / 2;
+                let lo = self.zip(e, false, a[0], a[1]);
+                let hi = self.zip(e, true, a[0], a[1]);
+                let (p0, o0) = self.address(node.members[0]);
+                let (p1, o1) = self.address(node.members[half]);
+                self.out.push(Inst::VecStore { ptr: p0, off: o0, val: lo });
+                self.out.push(Inst::VecStore { ptr: p1, off: o1, val: hi });
+                self.vloads.clear();
+                lo
+            }
+            Shape::StoreInterleave4 => {
+                let q = node.members.len() / 4;
+                let xz_lo = self.zip(e, false, a[0], a[2]);
+                let xz_hi = self.zip(e, true, a[0], a[2]);
+                let yw_lo = self.zip(e, false, a[1], a[3]);
+                let yw_hi = self.zip(e, true, a[1], a[3]);
+                let v0 = self.zip(e, false, xz_lo, yw_lo);
+                let v1 = self.zip(e, true, xz_lo, yw_lo);
+                let v2 = self.zip(e, false, xz_hi, yw_hi);
+                let v3 = self.zip(e, true, xz_hi, yw_hi);
+                for (k, val) in [v0, v1, v2, v3].into_iter().enumerate() {
+                    let (ptr, off) = self.address(node.members[k * q]);
+                    self.out.push(Inst::VecStore { ptr, off, val });
+                }
+                self.vloads.clear();
+                v0
+            }
+            Shape::Reduce(op, _) => {
+                let dst = self.inst(node.members[0]).dst().expect("reduce root has dst");
+                let ty = self.f.val_ty(dst);
+                let vec = if a.len() == 2 { self.bin(e, op, a[0], a[1]) } else { a[0] };
+                let red_mm = match op {
+                    B::MinS => Some(VecRedOp::MinS),
+                    B::MaxS => Some(VecRedOp::MaxS),
+                    B::MinU => Some(VecRedOp::MinU),
+                    B::MaxU => Some(VecRedOp::MaxU),
+                    _ => None,
+                };
+                let can_vec_bin = !(op == B::Mul && e == VecElem::I64) && !(red_mm.is_some() && e == VecElem::I64);
+                if op == B::Add && self.p.has_reduce_add {
+                    self.out.push(Inst::VecReduceAdd { dst, dst_ty: ty, elem: e, vec });
+                } else if let Some(rop) = red_mm
+                    && self.p.has_reduce_mm
+                    && e != VecElem::I64
+                {
+                    self.out.push(Inst::VecReduce { dst, elem: e, op: rop, vec });
+                } else if (self.p.has_ext || self.p.has_tbl) && can_vec_bin {
+                    let mut v = vec;
+                    let mut shift = 8u8;
+                    while shift >= e.bits() as u8 / 8 {
+                        let w = if self.p.has_ext {
+                            self.vec(|d| Inst::VecExt { dst: d, lo: v, hi: v, amt: shift })
+                        } else {
+                            let mut b = [0u8; 16];
+                            for (i, slot) in b.iter_mut().enumerate() {
+                                *slot = ((i + shift as usize) & 15) as u8;
+                            }
+                            let lo = u64::from_le_bytes(b[..8].try_into().unwrap());
+                            let hi = u64::from_le_bytes(b[8..].try_into().unwrap());
+                            let idx = self.konst(VecElem::I8, lo, hi);
+                            self.vec(|d| Inst::VecTbl { dst: d, table: v, idx })
+                        };
+                        v = self.bin(e, op, v, w);
+                        shift /= 2;
+                    }
+                    self.out.push(Inst::VecExtract { dst, dst_ty: ty, elem: e, vec: v, lane: 0 });
+                } else if let Some(rop) = red_mm {
+                    let cmp = match rop {
+                        VecRedOp::MinS => ICmpOp::SLt,
+                        VecRedOp::MaxS => ICmpOp::SGt,
+                        VecRedOp::MinU => ICmpOp::ULt,
+                        VecRedOp::MaxU => ICmpOp::UGt,
+                    };
+                    let lanes = e.lanes();
+                    let mut cur = self.push(ty, |d| Inst::VecExtract { dst: d, dst_ty: ty, elem: e, vec, lane: 0 });
+                    for lane in 1..lanes {
+                        let rhs = self.push(ty, |d| Inst::VecExtract { dst: d, dst_ty: ty, elem: e, vec, lane });
+                        let lhs = cur;
+                        let cond = self.push(Ty::I8, |d| Inst::ICmp { dst: d, ty, op: cmp, lhs, rhs });
+                        if lane + 1 == lanes {
+                            self.out.push(Inst::Select { dst, ty, cond, tval: lhs, fval: rhs });
+                        } else {
+                            cur = self.push(ty, |d| Inst::Select { dst: d, ty, cond, tval: lhs, fval: rhs });
+                        }
+                    }
+                } else {
+                    let sop = match op {
+                        B::Add => IntBinOp::Add,
+                        B::Mul => IntBinOp::Mul,
+                        B::And => IntBinOp::And,
+                        B::Or => IntBinOp::Or,
+                        _ => IntBinOp::Xor,
+                    };
+                    let lanes = e.lanes();
+                    let mut cur = self.push(ty, |d| Inst::VecExtract { dst: d, dst_ty: ty, elem: e, vec, lane: 0 });
+                    for lane in 1..lanes {
+                        let rhs = self.push(ty, |d| Inst::VecExtract { dst: d, dst_ty: ty, elem: e, vec, lane });
+                        let lhs = cur;
+                        if lane + 1 == lanes {
+                            self.out.push(Inst::IntBin { dst, ty, op: sop, lhs, rhs });
+                        } else {
+                            cur = self.push(ty, |d| Inst::IntBin { dst: d, ty, op: sop, lhs, rhs });
+                        }
+                    }
+                }
+                vec
+            }
+            Shape::OrderedReduce(op, _) => {
+                let dst = self.inst(node.members[0]).dst().expect("ordered reduce root has dst");
+                let ty = self.f.val_ty(dst);
+                let mut ext: [[Option<Val>; 4]; 2] = [[None; 4]; 2];
+                let mut get_ext = |g: &mut Self, vi: u8, lane: u8| -> Val {
+                    if let Some(v) = ext[vi as usize][lane as usize] {
+                        return v;
+                    }
+                    let vec = a[vi as usize];
+                    let v = g.push(ty, |d| Inst::VecExtract { dst: d, dst_ty: ty, elem: e, vec, lane });
+                    ext[vi as usize][lane as usize] = Some(v);
+                    v
+                };
+                let mut step_vals: Vec<Val> = Vec::with_capacity(self.p.ord_steps.len());
+                let last = self.p.ord_steps.len() - 1;
+                for (idx, &(la, ra)) in self.p.ord_steps.iter().enumerate() {
+                    let lhs = match la {
+                        OrdArg::Lane(vi, l) => get_ext(self, vi, l),
+                        OrdArg::Step(s) => step_vals[s as usize],
+                    };
+                    let rhs = match ra {
+                        OrdArg::Lane(vi, l) => get_ext(self, vi, l),
+                        OrdArg::Step(s) => step_vals[s as usize],
+                    };
+                    let out_v = match op {
+                        OrdOp::Flt(fop) => {
+                            if idx == last {
+                                self.out.push(Inst::FltBin { dst, ty, op: fop, lhs, rhs });
+                                dst
+                            } else {
+                                self.push(ty, |d| Inst::FltBin { dst: d, ty, op: fop, lhs, rhs })
+                            }
+                        }
+                        OrdOp::FMinMax(cmp, swap) => {
+                            let cond = self.push(Ty::I8, |d| Inst::FCmp { dst: d, ty, op: cmp, lhs, rhs });
+                            let (tval, fval) = if swap { (rhs, lhs) } else { (lhs, rhs) };
+                            if idx == last {
+                                self.out.push(Inst::Select { dst, ty, cond, tval, fval });
+                                dst
+                            } else {
+                                self.push(ty, |d| Inst::Select { dst: d, ty, cond, tval, fval })
+                            }
+                        }
+                    };
+                    step_vals.push(out_v);
+                }
                 a[0]
             }
             Shape::Bin(op) => self.bin(e, op, a[0], a[1]),
             Shape::Un(op) => self.un(e, op, a[0]),
+            Shape::RotImm(r) => {
+                let bits = e.bits() as u8;
+                if r % 8 == 0 && self.p.has_tbl {
+                    let sz = (bits / 8) as usize;
+                    let shift = (r / 8) as usize;
+                    let mut b = [0u8; 16];
+                    for lane in 0..(16 / sz) {
+                        let base = lane * sz;
+                        for j in 0..sz {
+                            b[base + j] = (base + (j + shift) % sz) as u8;
+                        }
+                    }
+                    let lo = u64::from_le_bytes(b[..8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(b[8..].try_into().unwrap());
+                    let idx = self.konst(VecElem::I8, lo, hi);
+                    self.vec(|dst| Inst::VecTbl { dst, table: a[0], idx })
+                } else {
+                    let hi = self.un(e, U::UShrImm(r), a[0]);
+                    let lo = self.un(e, U::ShlImm(bits - r), a[0]);
+                    self.bin(e, B::Or, hi, lo)
+                }
+            }
             Shape::AddSub(m) if e.is_float() => {
                 // Subtracting is adding the number with the other sign.
                 let sign = self.lanes(node, |k| (m >> k & 1) as u64 * (1 << (e.bits() - 1)));
@@ -279,9 +652,55 @@ impl Writer<'_> {
                 let m = self.bin(e, B::Mul, a[0], a[1]);
                 self.bin(e, if sub { B::Sub } else { B::Add }, a[2], m)
             }
-            Shape::Cmp(op, _) => self.bin(e, op, a[0], a[1]),
+            Shape::Cmp(op, _) => {
+                if op == B::CmGtU && e == VecElem::I64 && !self.p.has_cmgtu_i64 {
+                    let sign = self.konst(VecElem::I64, 1u64 << 63, 1u64 << 63);
+                    let lhs = self.bin(VecElem::I64, B::Xor, a[0], sign);
+                    let rhs = self.bin(VecElem::I64, B::Xor, a[1], sign);
+                    self.bin(VecElem::I64, B::CmGtS, lhs, rhs)
+                } else if op == B::CmGeS && e.is_float() && !self.p.has_fcmge {
+                    let gt = self.bin(e, B::CmGtS, a[0], a[1]);
+                    let eq = self.bin(e, B::CmEq, a[0], a[1]);
+                    self.bin(e.to_int(), B::Or, gt, eq)
+                } else {
+                    self.bin(e, op, a[0], a[1])
+                }
+            }
+            Shape::MaskBin(op) => {
+                let lhs = self.resolve_mask(node.args[0], a[0], e);
+                let rhs = self.resolve_mask(node.args[1], a[1], e);
+                self.bin(e.to_int(), op, lhs, rhs)
+            }
+            Shape::MaskNot => {
+                if self.is_inverted(node.args[0]) {
+                    a[0]
+                } else {
+                    self.un(e.to_int(), U::Not, a[0])
+                }
+            }
+            Shape::MaskNonZero => {
+                let zero = self.konst(VecElem::I8, 0, 0);
+                let eq = self.bin(VecElem::I8, B::CmEq, a[0], zero);
+                self.un(VecElem::I8, U::Not, eq)
+            }
+            Shape::MaskWiden(from) => {
+                if self.p.has_ext_lo_s {
+                    self.widen(from, e.to_int(), true, a[0])
+                } else {
+                    let src_sz = (from.bits() / 8) as usize;
+                    let dst_sz = (e.bits() / 8) as usize;
+                    let mut b = [0u8; 16];
+                    for (i, slot) in b.iter_mut().enumerate() {
+                        *slot = ((i / dst_sz) * src_sz) as u8;
+                    }
+                    let lo = u64::from_le_bytes(b[..8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(b[8..].try_into().unwrap());
+                    let idx = self.konst(VecElem::I8, lo, hi);
+                    self.vec(|dst| Inst::VecTbl { dst, table: a[0], idx })
+                }
+            }
             Shape::Select => {
-                let not = matches!(self.p.nodes[node.args[0]].kind, Kind::Bundle(Shape::Cmp(_, true)));
+                let not = self.is_inverted(node.args[0]);
                 let (t, f) = if not { (a[2], a[1]) } else { (a[1], a[2]) };
                 self.vec(|dst| Inst::VecBsl { dst, mask: a[0], tval: t, fval: f })
             }
@@ -289,7 +708,7 @@ impl Writer<'_> {
             Shape::Narrow(from) => {
                 let (mut v, mut to) = (a[0], halved(from));
                 loop {
-                    v = self.bin(to, B::UnzipEven, v, v);
+                    v = self.unzip(to, false, v, v);
                     if to == e {
                         return v;
                     }
@@ -316,14 +735,20 @@ impl Writer<'_> {
         self.konst(node.elem, all as u64, (all >> 64) as u64)
     }
 
-    /// A constant; without [`Inst::VecConst`] one with the same lanes of `elem` everywhere.
+    /// A constant; without [`Inst::VecConst`] materialize via `VecSplat(I64)` (+ `VecInsert(I64, 1)` when `lo != hi`).
     fn konst(&mut self, elem: VecElem, lo: u64, hi: u64) -> Val {
         if self.p.has_const {
             return self.before(Ty::V128, |dst| Inst::VecConst { dst, lo, hi });
         }
-        let ty = elem.scalar_ty();
-        let src = self.before(ty, |dst| Inst::Const { dst, ty, val: lo & ty.mask_u64() });
-        self.before(Ty::V128, |dst| Inst::VecSplat { dst, elem, src })
+        let _ = elem;
+        let c_lo = self.before(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: lo });
+        let vec = self.before(Ty::V128, |dst| Inst::VecSplat { dst, elem: VecElem::I64, src: c_lo });
+        if hi == lo {
+            vec
+        } else {
+            let c_hi = self.before(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: hi });
+            self.before(Ty::V128, |dst| Inst::VecInsert { dst, elem: VecElem::I64, vec, lane: 1, val: c_hi })
+        }
     }
 
     /// The address of a load or store as pointer and offset.

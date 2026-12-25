@@ -13,7 +13,12 @@ pub struct Import<'a> {
     src: &'a Tcx,
     n0: u32,
     p0: u32,
-    tys: FxMap<u32, u32>,
+    /// Flat direct-indexed map for new type IDs `t >= n0` (`tys[(t - n0) as usize]`, `UNSET` if not imported yet).
+    tys: Vec<u32>,
+    /// Flat direct-indexed map for `tag == 0` generic argument lists `l >= p0` (`args[(l - p0) as usize]`, `UNSET`
+    /// if not imported yet), handling ~98% of all list lookups with zero hash probes.
+    args: Vec<u32>,
+    /// Sparse map for non-`args` lists (`tag != 0`: consts, fn-ptr signatures, dyn trait lists).
     lists: FxMap<(u32, u8), u32>,
     pub depth_max: u32,
 }
@@ -22,12 +27,20 @@ pub struct Import<'a> {
 pub struct Memo {
     n0: u32,
     p0: u32,
-    tys: FxMap<u32, u32>,
+    tys: Vec<u32>,
+    args: Vec<u32>,
     lists: FxMap<(u32, u8), u32>,
 }
 
 impl Memo {
+    /// True when the memo carries no remapped types or lists (every clause ID is already `< n0` / `< p0`).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tys.is_empty() && self.args.is_empty() && self.lists.is_empty()
+    }
+
     /// `Import::imported_arg`.
+    #[inline]
     pub fn imported_arg(&self, e: u32) -> Option<u32> {
         if e == UNSET || e == 0 {
             Some(e)
@@ -37,28 +50,44 @@ impl Memo {
         } else if e < self.n0 {
             Some(e)
         } else {
-            self.tys.get(&e).copied()
+            self.tys.get((e - self.n0) as usize).copied().filter(|&x| x != UNSET)
         }
     }
 
     /// `Import::imported_args`.
+    #[inline]
     pub fn imported_args(&self, l: u32) -> Option<u32> {
-        if l == 0 || l == UNSET || l < self.p0 { Some(l) } else { self.lists.get(&(l, 0)).copied() }
+        if l == 0 || l == UNSET || l < self.p0 {
+            Some(l)
+        } else {
+            self.args.get((l - self.p0) as usize).copied().filter(|&x| x != UNSET)
+        }
     }
 }
 
 impl<'a> Import<'a> {
     /// What the import made, for lookups without the source (`Memo`).
     pub fn into_memo(self) -> Memo {
-        Memo { n0: self.n0, p0: self.p0, tys: self.tys, lists: self.lists }
+        Memo { n0: self.n0, p0: self.p0, tys: self.tys, args: self.args, lists: self.lists }
     }
 
     /// `src` was cloned from a base with `n0` entries and `p0` pool words.
     pub fn new(src: &'a Tcx, n0: usize, p0: usize) -> Import<'a> {
-        Import { src, n0: n0 as u32, p0: p0 as u32, tys: FxMap::default(), lists: FxMap::default(), depth_max: 0 }
+        let extra_ty = src.n_ents().saturating_sub(n0);
+        let extra_pool = src.pool_len().saturating_sub(p0);
+        Import {
+            src,
+            n0: n0 as u32,
+            p0: p0 as u32,
+            tys: vec![UNSET; extra_ty],
+            args: vec![UNSET; extra_pool],
+            lists: FxMap::default(),
+            depth_max: 0,
+        }
     }
 
     /// A generic argument: a type, or `CONST_TAG | const list`.
+    #[inline]
     pub fn arg(&mut self, dst: &mut Tcx, e: u32, d: u32) -> u32 {
         if e == UNSET || e == 0 {
             e
@@ -73,7 +102,10 @@ impl<'a> Import<'a> {
         if t < self.n0 || t == UNSET {
             return t;
         }
-        if let Some(&x) = self.tys.get(&t) {
+        let idx = (t - self.n0) as usize;
+        if let Some(&x) = self.tys.get(idx)
+            && x != UNSET
+        {
             return x;
         }
         self.depth_max = self.depth_max.max(d);
@@ -116,11 +148,15 @@ impl<'a> Import<'a> {
             }
             _ => dst.mk(k, a, b),
         };
-        self.tys.insert(t, x);
+        if idx >= self.tys.len() {
+            self.tys.resize(idx + 1, UNSET);
+        }
+        self.tys[idx] = x;
         x
     }
 
     /// A list of generic arguments (0 / `UNSET` kept).
+    #[inline]
     pub fn args(&mut self, dst: &mut Tcx, l: u32, d: u32) -> u32 {
         if l == 0 || l == UNSET {
             return l;
@@ -145,17 +181,32 @@ impl<'a> Import<'a> {
         if let Some(&x) = self.lists.get(&(l, 3)) {
             return x;
         }
-        let mut out = self.src.list(l).to_vec();
-        let p = 2 + out[1] as usize;
-        let nargs = out[p] as usize;
-        let q = p + 1 + nargs;
-        for (i, slot) in out.iter_mut().enumerate() {
-            let is_arg = (i > p && i <= p + nargs) || (i > q && (i - q).is_multiple_of(2));
-            if is_arg {
-                *slot = self.arg(dst, *slot, d);
+        let src = self.src.list(l);
+        let n = src.len();
+        let x = if n <= 16 {
+            let mut buf = [0u32; 16];
+            buf[..n].copy_from_slice(src);
+            let p = 2 + buf[1] as usize;
+            let nargs = buf[p] as usize;
+            let q = p + 1 + nargs;
+            for (i, slot) in buf[..n].iter_mut().enumerate() {
+                if (i > p && i <= p + nargs) || (i > q && (i - q).is_multiple_of(2)) {
+                    *slot = self.arg(dst, *slot, d);
+                }
             }
-        }
-        let x = dst.intern_list(&out);
+            dst.intern_list(&buf[..n])
+        } else {
+            let mut out = src.to_vec();
+            let p = 2 + out[1] as usize;
+            let nargs = out[p] as usize;
+            let q = p + 1 + nargs;
+            for (i, slot) in out.iter_mut().enumerate() {
+                if (i > p && i <= p + nargs) || (i > q && (i - q).is_multiple_of(2)) {
+                    *slot = self.arg(dst, *slot, d);
+                }
+            }
+            dst.intern_list(&out)
+        };
         self.lists.insert((l, 3), x);
         x
     }
@@ -172,26 +223,40 @@ impl<'a> Import<'a> {
         if l < self.p0 {
             return l;
         }
-        if let Some(&x) = self.lists.get(&(l, tag)) {
+        if tag == 0 {
+            let idx = (l - self.p0) as usize;
+            if let Some(&x) = self.args.get(idx)
+                && x != UNSET
+            {
+                return x;
+            }
+        } else if let Some(&x) = self.lists.get(&(l, tag)) {
             return x;
         }
         let src = self.src.list(l);
         let n = src.len();
         let x = if n <= 8 {
             let mut buf = [0u32; 8];
-            buf[..n].copy_from_slice(src);
-            for (i, slot) in buf[..n].iter_mut().enumerate() {
-                *slot = f(self, dst, i, *slot);
+            for (i, (slot, &e)) in buf[..n].iter_mut().zip(src).enumerate() {
+                *slot = f(self, dst, i, e);
             }
             dst.intern_list(&buf[..n])
         } else {
-            let mut out = src.to_vec();
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = f(self, dst, i, *slot);
+            let mut out = Vec::with_capacity(n);
+            for (i, &e) in src.iter().enumerate() {
+                out.push(f(self, dst, i, e));
             }
             dst.intern_list(&out)
         };
-        self.lists.insert((l, tag), x);
+        if tag == 0 {
+            let idx = (l - self.p0) as usize;
+            if idx >= self.args.len() {
+                self.args.resize(idx + 1, UNSET);
+            }
+            self.args[idx] = x;
+        } else {
+            self.lists.insert((l, tag), x);
+        }
         x
     }
 }

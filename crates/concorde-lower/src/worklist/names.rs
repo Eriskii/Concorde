@@ -17,7 +17,26 @@ pub(super) fn symbols(
     keep: bool,
 ) {
     let policy = cx.opt_policy();
+    let mut spec_origins: Vec<(u32, u32)> = Vec::new();
     if policy.vfe && !keep && cx.prior.is_none() {
+        if entry.is_some() {
+            let _s = concorde_cpu::trace::span("lower: vtable devirt + const_spec + arg_promo");
+            let ceval_sigs = cx.sh.snapshot_ceval_vtable_sigs();
+            super::devirt::devirt_vtable_calls(
+                m,
+                |meth| cx.sh.vtable_in_ceval(meth),
+                &ceval_sigs,
+                policy.mid_opt.any(),
+            );
+            if policy.mid_opt.any() {
+                let aggressive_spec = matches!(
+                    cx.opt_mode,
+                    super::opt_mode::O3 | super::opt_mode::INTENSE_MIN..=250
+                );
+                spec_origins = super::const_spec::specialize_const_arg_calls(m, aggressive_spec);
+                super::arg_promo::promote_dead_and_readonly_args(m, cx.target.arch == concorde_load::Arch::X86_64);
+            }
+        }
         crate::merge_data::finalize_vtable_method_relocs(&mut m.vtable_method_relocs);
         m.virt_called = cx.sh.snapshot_virt_called();
     } else {
@@ -67,6 +86,14 @@ pub(super) fn symbols(
                 *k = true;
             }
         }
+        // Ensure original callees of kept constant-specialized clones are mangled so we can name `{orig}$spec{fid}`.
+        for &(spec_fid, orig_fid) in &spec_origins {
+            if kept.get(spec_fid as usize) == Some(&true)
+                && let Some(k) = kept.get_mut(orig_fid as usize)
+            {
+                *k = true;
+            }
+        }
         let mine: Vec<(Key, u32)> =
             cx.fids.iter().filter(|(_, f)| kept[f.0 as usize]).map(|(k, f)| (k.clone(), f.0)).collect();
         // This context's functions (the base's: few, mangled in one shared SymCx without per-fn Arc clones),
@@ -98,6 +125,13 @@ pub(super) fn symbols(
                 cx.lc.tcx.solver.tcx.freeze();
                 let shared = crate::shards::SymShared::of(cx);
                 shared.mangle_prior(p, &cx.lc.tcx.solver.tcx, &missing, &mut names);
+            }
+        }
+        for &(spec_fid, orig_fid) in &spec_origins {
+            if names.get(spec_fid as usize).is_some_and(|s| s.is_empty())
+                && let Some(orig_name) = names.get(orig_fid as usize).filter(|s| !s.is_empty())
+            {
+                names[spec_fid as usize] = format!("{orig_name}$spec{spec_fid}").into_boxed_str();
             }
         }
     }

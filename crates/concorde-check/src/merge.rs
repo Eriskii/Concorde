@@ -99,9 +99,10 @@ impl Memo {
     }
 
     #[inline]
-    fn put(tab: &mut Vec<(u32, u32)>, stamp: u32, i: usize, v: u32) {
+    fn put(tab: &mut Vec<(u32, u32)>, stamp: u32, i: usize, v: u32, max_len: usize) {
         if tab.len() <= i {
-            tab.resize((i + 1).max(2 * tab.len()), (0, 0));
+            let grow = (tab.len() + (tab.len() >> 1)).max(i + 1).min(max_len.max(i + 1));
+            tab.resize(grow, (0, 0));
         }
         tab[i] = (stamp, v);
     }
@@ -123,6 +124,18 @@ pub struct Export<'a> {
     touched: bool,
 }
 
+/// Maximum number of `(stamp, virtual_id)` entries retained per worker thread in TLS `MEMO.{tys,lists}` after
+/// `Export::finish` (`262_144 * 8 B = 2 MiB` each), keeping normal chunks 100% warm while preventing giant worker
+/// `Tcx` runs from permanently pinning `16–32+ MiB/thread` across persistent pool threads into `lower`/`codegen`.
+const MEMO_KEEP_MAX: usize = 262_144;
+/// Maximum capacity retained in per-body scratch buffers (`stack`, `keys`, `seen`, `vars`) inside TLS `MEMO`.
+const MEMO_SCRATCH_MAX: usize = 4096;
+
+/// Drops the current thread's cached `merge::Export` TLS memo immediately.
+pub fn clear_current_worker_memo() {
+    MEMO.with(|m| *m.borrow_mut() = Memo::default());
+}
+
 impl<'a> Export<'a> {
     pub fn new(tcx: &'a Tcx, base: Base) -> Export<'a> {
         let d = Delta { base: Some(base), ..Default::default() };
@@ -136,9 +149,28 @@ impl<'a> Export<'a> {
         Export { tcx, base, memo, d, closure_min: u32::MAX, touched: false }
     }
 
-    /// The delta; the memo goes back to the thread for its next export.
+    /// The delta; the memo goes back to the thread for its next export, trimming oversized spike allocations so
+    /// persistent worker threads never retain multi-MiB TLS buffers past `check`.
     pub fn finish(self) -> Delta {
-        let Export { memo, d, .. } = self;
+        let Export { mut memo, d, .. } = self;
+        if memo.tys.capacity() > MEMO_KEEP_MAX {
+            memo.tys = Vec::new();
+        }
+        if memo.lists.capacity() > MEMO_KEEP_MAX {
+            memo.lists = Vec::new();
+        }
+        if memo.stack.capacity() > MEMO_SCRATCH_MAX {
+            memo.stack = Vec::new();
+        }
+        if memo.keys.capacity() > MEMO_SCRATCH_MAX {
+            memo.keys = Vec::new();
+        }
+        if memo.seen.capacity() > MEMO_SCRATCH_MAX {
+            memo.seen = Vec::new();
+        }
+        if memo.vars.capacity() > MEMO_SCRATCH_MAX {
+            memo.vars = FxMap::default();
+        }
         MEMO.with(|m| *m.borrow_mut() = memo);
         d
     }
@@ -211,7 +243,8 @@ impl<'a> Export<'a> {
         }
         let v = self.base.n_types + self.d.tys.len() as u32;
         self.d.tys.push([k, a, b]);
-        Memo::put(&mut self.memo.tys, self.memo.stamp, i, v);
+        let max_tys = self.tcx.n_ents().saturating_sub(self.base.n_types as usize);
+        Memo::put(&mut self.memo.tys, self.memo.stamp, i, v, max_tys);
         v
     }
 
@@ -230,7 +263,8 @@ impl<'a> Export<'a> {
             let w0 = self.d.words.len() as u32;
             self.d.words.extend_from_slice(src);
             self.d.lists.push((lk, w0, src.len() as u32));
-            Memo::put(&mut self.memo.lists, self.memo.stamp, i, v);
+            let max_lists = tcx.pool_len().saturating_sub(self.base.pool as usize);
+            Memo::put(&mut self.memo.lists, self.memo.stamp, i, v, max_lists);
             return v;
         }
         // The elements go on the stack (lists nested in them push above and pop again), then into the delta.
@@ -282,7 +316,8 @@ impl<'a> Export<'a> {
         self.d.words.extend_from_slice(&self.memo.stack[at..]);
         self.d.lists.push((lk, w0, (self.memo.stack.len() - at) as u32));
         self.memo.stack.truncate(at);
-        Memo::put(&mut self.memo.lists, self.memo.stamp, i, v);
+        let max_lists = self.tcx.pool_len().saturating_sub(self.base.pool as usize);
+        Memo::put(&mut self.memo.lists, self.memo.stamp, i, v, max_lists);
         v
     }
 
@@ -295,11 +330,10 @@ impl<'a> Export<'a> {
         let mut keys = std::mem::take(&mut self.memo.keys);
         rewrite_ordered_with_base(tb, &mut keys, base_n, &mut |t| self.ty(t));
         self.memo.keys = keys;
-        let c0 = self.d.closures.len();
         self.d.closures.extend(tb.closures.iter().map(|c| c.def));
         for i in s0..self.memo.seen.len() {
             let c = self.memo.seen[i];
-            if !self.d.closures[c0..].contains(&c) && !self.d.closures[..c0].contains(&c) {
+            if !self.d.closures.contains(&c) {
                 self.d.closures.push(c);
             }
         }
@@ -325,8 +359,8 @@ fn rewrite_vecs(tb: &mut TypedBody, f: &mut impl FnMut(u32) -> u32) {
 }
 
 /// Applies `f` to every type id a typed body holds, walking maps in sorted node order using `keys`.
-/// When `base_n > 0`, maps whose entries are all `< base_n` (or `UNSET`) skip key sorting and hash lookups because
-/// `Export::ty` is the identity on base types.
+/// When `base_n > 0`, collects only keys whose entries contain a non-base type (`>= base_n && != UNSET`) in a single
+/// pass, skipping sorting and `get_mut` probes for every base-only entry because `Export::ty` is the identity on them.
 fn rewrite_ordered_with_base(tb: &mut TypedBody, keys: &mut Vec<u32>, base_n: u32, f: &mut impl FnMut(u32) -> u32) {
     rewrite_vecs(tb, f);
     if tb.callee.len() <= 1 {
@@ -335,13 +369,25 @@ fn rewrite_ordered_with_base(tb: &mut TypedBody, keys: &mut Vec<u32>, base_n: u3
                 *a = f(*a);
             }
         }
-    } else if base_n == 0 || tb.callee.values().any(|c| c.1.iter().any(|&a| a >= base_n && a != UNSET)) {
+    } else {
         keys.clear();
-        keys.extend(tb.callee.keys().copied());
-        keys.sort_unstable();
-        for k in keys.iter() {
-            for a in tb.callee.get_mut(k).map_or(&mut [][..], |c| &mut c.1[..]) {
-                *a = f(*a);
+        if base_n == 0 {
+            keys.extend(tb.callee.keys().copied());
+        } else {
+            for (&k, c) in &tb.callee {
+                if c.1.iter().any(|&a| a >= base_n && a != UNSET) {
+                    keys.push(k);
+                }
+            }
+        }
+        if !keys.is_empty() {
+            if keys.len() > 1 {
+                keys.sort_unstable();
+            }
+            for k in keys.iter() {
+                for a in tb.callee.get_mut(k).map_or(&mut [][..], |c| &mut c.1[..]) {
+                    *a = f(*a);
+                }
             }
         }
     }
@@ -349,13 +395,25 @@ fn rewrite_ordered_with_base(tb: &mut TypedBody, keys: &mut Vec<u32>, base_n: u3
         for t in tb.coerce_to.values_mut() {
             *t = f(*t);
         }
-    } else if base_n == 0 || tb.coerce_to.values().any(|&t| t >= base_n && t != UNSET) {
+    } else {
         keys.clear();
-        keys.extend(tb.coerce_to.keys().copied());
-        keys.sort_unstable();
-        for k in keys.iter() {
-            if let Some(t) = tb.coerce_to.get_mut(k) {
-                *t = f(*t);
+        if base_n == 0 {
+            keys.extend(tb.coerce_to.keys().copied());
+        } else {
+            for (&k, &t) in &tb.coerce_to {
+                if t >= base_n && t != UNSET {
+                    keys.push(k);
+                }
+            }
+        }
+        if !keys.is_empty() {
+            if keys.len() > 1 {
+                keys.sort_unstable();
+            }
+            for k in keys.iter() {
+                if let Some(t) = tb.coerce_to.get_mut(k) {
+                    *t = f(*t);
+                }
             }
         }
     }
@@ -544,7 +602,17 @@ impl<'a> Import<'a> {
     pub fn chunk(&mut self, d: &Delta) -> Map {
         let own = d.base.unwrap_or(self.base);
         let base = std::mem::replace(&mut self.base, own);
-        let m = self.chunk_at(d, None);
+        let m = self.chunk_at(d, None, None);
+        self.base = base;
+        m
+    }
+
+    /// Like [`Import::chunk`], reusing existing closure stand-in DefIds from `reuse` (`worker_cl_def -> prior_cl_def`)
+    /// before allocating fresh IDs from `next_closure` (for incremental body rechecks with unchanged closures).
+    pub fn chunk_with_closure_reuse(&mut self, d: &Delta, reuse: &FxMap<u32, u32>) -> Map {
+        let own = d.base.unwrap_or(self.base);
+        let base = std::mem::replace(&mut self.base, own);
+        let m = self.chunk_at(d, None, Some(reuse));
         self.base = base;
         m
     }
@@ -554,7 +622,7 @@ impl<'a> Import<'a> {
         let own = d.base.unwrap_or(self.base);
         let base = std::mem::replace(&mut self.base, own);
         let needs = std::mem::take(&mut d.body_needs_fix);
-        let m = self.chunk_at(d, Some(needs));
+        let m = self.chunk_at(d, Some(needs), None);
         self.base = base;
         m
     }
@@ -586,13 +654,21 @@ impl<'a> Import<'a> {
     }
 
     fn alloc_closures(&mut self, src: &[u32]) -> FxMap<u32, u32> {
+        self.alloc_closures_with_reuse(src, None)
+    }
+
+    fn alloc_closures_with_reuse(&mut self, src: &[u32], reuse: Option<&FxMap<u32, u32>>) -> FxMap<u32, u32> {
         if src.is_empty() {
             return FxMap::default();
         }
         let mut closures = FxMap::with_capacity_and_hasher(src.len(), Default::default());
         for &c in src {
-            closures.insert(c, self.next_closure);
-            self.next_closure += 1;
+            if let Some(&old) = reuse.and_then(|r| r.get(&c)) {
+                closures.insert(c, old);
+            } else {
+                closures.insert(c, self.next_closure);
+                self.next_closure += 1;
+            }
         }
         closures
     }
@@ -617,7 +693,7 @@ impl<'a> Import<'a> {
         }
     }
 
-    fn chunk_at(&mut self, d: &Delta, taken_needs: Option<Vec<bool>>) -> Map {
+    fn chunk_at(&mut self, d: &Delta, taken_needs: Option<Vec<bool>>, reuse: Option<&FxMap<u32, u32>>) -> Map {
         if d.is_empty() {
             return Map {
                 base: self.base,
@@ -631,7 +707,7 @@ impl<'a> Import<'a> {
             base: self.base,
             tys: vec![UNSET; d.tys.len()],
             lists: vec![UNSET; d.lists.len()],
-            closures: self.alloc_closures(&d.closures),
+            closures: self.alloc_closures_with_reuse(&d.closures, reuse),
             body_needs_fix: taken_needs.unwrap_or_else(|| d.body_needs_fix.clone()),
         };
         self.fill_map(d, &mut m);
@@ -664,17 +740,21 @@ impl<'a> Import<'a> {
             tk::FN_PTR | tk::DYN => (self.list(d, m, a), self.list(d, m, b)),
             tk::ARRAY => (self.ty(d, m, a), self.list(d, m, b)),
             tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => (self.ty(d, m, a), b),
-            // A closure type whose stand-in def the chunk did not list (a closure of a body that gave up) is
-            // renumbered too, on first use: the process-wide numbers depend on thread timing.
-            tk::CLOSURE if a >= self.closure_base => {
-                let next = &mut self.next_closure;
-                let a = *m.closures.entry(a).or_insert_with(|| {
-                    *next += 1;
-                    *next - 1
-                });
-                (a, self.list(d, m, b))
+            tk::CLOSURE => {
+                let mapped = if let Some(&d) = m.closures.get(&a) {
+                    d
+                } else if a >= self.closure_base {
+                    // A closure type whose stand-in def the chunk did not list (a closure of a body that gave up) is
+                    // renumbered too, on first use: the process-wide numbers depend on thread timing.
+                    let d = self.next_closure;
+                    self.next_closure += 1;
+                    m.closures.insert(a, d);
+                    d
+                } else {
+                    a
+                };
+                (mapped, self.list(d, m, b))
             }
-            tk::CLOSURE => (a, self.list(d, m, b)),
             tk::FN_DEF | tk::ADT | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
                 (a, self.list(d, m, b))
             }
@@ -700,52 +780,68 @@ impl<'a> Import<'a> {
 
     fn list_at(&mut self, d: &Delta, m: &mut Map, i: usize) -> u32 {
         let (lk, src) = d.list(i);
-        let direct = match lk {
-            Lk::Words => true,
-            Lk::Args => src.iter().all(|&e| e < self.base.n_types || e == UNSET),
-            Lk::FnPtr => src[1..].iter().all(|&e| e < self.base.n_types || e == UNSET),
-            Lk::Const => match src.first().copied() {
-                Some(ck::VALUE) if src.len() > 1 => src[1] < self.base.n_types || src[1] == UNSET,
-                Some(ck::UNEVAL) if src.len() > 2 => src[2] <= self.base.pool || src[2] == UNSET,
-                _ => true,
-            },
-            Lk::Dyn => false,
-        };
-        if direct {
-            let r = self.dst.intern_list(src);
-            m.lists[i] = r;
-            return r;
-        }
-        if lk == Lk::Args && src.len() <= 8 {
-            let mut buf = [0u32; 8];
-            for (j, &e) in src.iter().enumerate() {
-                buf[j] = self.ty(d, m, e);
+        match lk {
+            Lk::Words => {
+                let r = self.dst.intern_list(src);
+                m.lists[i] = r;
+                return r;
             }
-            let r = self.dst.intern_list(&buf[..src.len()]);
-            m.lists[i] = r;
-            return r;
-        }
-        if lk == Lk::FnPtr && !src.is_empty() && src.len() <= 8 {
-            let mut buf = [0u32; 8];
-            buf[0] = src[0];
-            for (j, &e) in src[1..].iter().enumerate() {
-                buf[1 + j] = self.ty(d, m, e);
+            Lk::Args if src.len() <= 8 => {
+                let mut buf = [0u32; 8];
+                for (j, &e) in src.iter().enumerate() {
+                    buf[j] = self.ty(d, m, e);
+                }
+                let r = self.dst.intern_list(&buf[..src.len()]);
+                m.lists[i] = r;
+                return r;
             }
-            let r = self.dst.intern_list(&buf[..src.len()]);
-            m.lists[i] = r;
-            return r;
-        }
-        if lk == Lk::Const && src.len() <= 4 {
-            let mut buf = [0u32; 4];
-            buf[..src.len()].copy_from_slice(src);
-            match src.first().copied() {
-                Some(ck::VALUE) if src.len() > 1 => buf[1] = self.ty(d, m, src[1]),
-                Some(ck::UNEVAL) if src.len() > 2 => buf[2] = self.list(d, m, src[2]),
-                _ => {}
+            Lk::FnPtr if !src.is_empty() && src.len() <= 8 => {
+                let mut buf = [0u32; 8];
+                buf[0] = src[0];
+                for (j, &e) in src[1..].iter().enumerate() {
+                    buf[1 + j] = self.ty(d, m, e);
+                }
+                let r = self.dst.intern_list(&buf[..src.len()]);
+                m.lists[i] = r;
+                return r;
             }
-            let r = self.dst.intern_list(&buf[..src.len()]);
-            m.lists[i] = r;
-            return r;
+            Lk::Const if src.len() <= 4 => {
+                let mut buf = [0u32; 4];
+                buf[..src.len()].copy_from_slice(src);
+                match src.first().copied() {
+                    Some(ck::VALUE) if src.len() > 1 => buf[1] = self.ty(d, m, src[1]),
+                    Some(ck::UNEVAL) if src.len() > 2 => buf[2] = self.list(d, m, src[2]),
+                    _ => {}
+                }
+                let r = self.dst.intern_list(&buf[..src.len()]);
+                m.lists[i] = r;
+                return r;
+            }
+            Lk::Dyn if src.len() <= 16 => {
+                let mut buf = [0u32; 16];
+                buf[..src.len()].copy_from_slice(src);
+                let p = dyn_parts(src);
+                for j in p.args.clone() {
+                    buf[j] = self.ty(d, m, src[j]);
+                }
+                for j in p.binds.clone().step_by(2) {
+                    buf[j + 1] = self.ty(d, m, src[j + 1]);
+                }
+                let r = self.dst.intern_list(&buf[..src.len()]);
+                m.lists[i] = r;
+                return r;
+            }
+            Lk::Args if src.iter().all(|&e| e < self.base.n_types || e == UNSET) => {
+                let r = self.dst.intern_list(src);
+                m.lists[i] = r;
+                return r;
+            }
+            Lk::FnPtr if src[1..].iter().all(|&e| e < self.base.n_types || e == UNSET) => {
+                let r = self.dst.intern_list(src);
+                m.lists[i] = r;
+                return r;
+            }
+            _ => {}
         }
         let at = self.stack.len();
         match lk {
@@ -969,5 +1065,93 @@ mod tests {
         assert_eq!(dst_bat.to_ents_vec(), dst_sep.to_ents_vec());
         assert_eq!(dst_bat.to_pool_vec(), dst_sep.to_pool_vec());
         assert_ne!(b1_bat.ty[1], b1_bat.ty[2], "body 1's var 0 and var 5 must stay distinct");
+    }
+
+    #[test]
+    fn wave126_export_single_pass_callee_coerce_filter_and_dyn_import_exact() {
+        let ents = [[0; 4], [tk::BOOL, 0, 0, 0], [tk::UINT, 0, 0, 0]];
+        let base_tcx = Tcx::from_view(TyView { ents: &ents, pool: &[0], n_types: ents.len() }, 1);
+        let base = Base::of(&base_tcx);
+        let mut w = base_tcx.clone();
+        let ref_u8 = w.mk(tk::REF, 2, 0);
+        let ref_bool = w.mk(tk::REF, 1, 0);
+        // `dyn Trait<ref_u8, Assoc = ref_bool>`: `[principal=10, n_auto=0, n_args=1, ref_u8, n_binds=1, 20, ref_bool]`
+        let dyn_l = w.intern_list(&[10, 0, 1, ref_u8, 1, 20, ref_bool]);
+        let dyn_t = w.mk(tk::DYN, dyn_l, 0);
+
+        // Mix base-only entries (`1`, `2`, `UNSET`) with sparse non-base entries (`ref_u8`, `dyn_t`) in unsorted keys.
+        let mut tb = TypedBody { ty: vec![1, 2], ret: 1, ..Default::default() };
+        tb.callee.insert(50, (7, vec![1, 2]));
+        tb.callee.insert(10, (8, vec![dyn_t, 1]));
+        tb.callee.insert(30, (9, vec![UNSET]));
+        tb.callee.insert(20, (11, vec![ref_u8]));
+        tb.coerce_to.insert(40, 2);
+        tb.coerce_to.insert(5, dyn_t);
+        tb.coerce_to.insert(15, UNSET);
+        tb.coerce_to.insert(25, ref_bool);
+
+        let mut tb_ref = tb.clone();
+        let mut ex = Export::new(&w, base);
+        ex.body(&mut tb);
+        let d = ex.finish();
+
+        // Compare against unconditional sorted-key walk (`base_n = 0`).
+        let mut ex_ref = Export::new(&w, base);
+        let mut keys = Vec::new();
+        rewrite_ordered_with_base(&mut tb_ref, &mut keys, 0, &mut |t| ex_ref.ty(t));
+        let d_ref = ex_ref.finish();
+
+        assert_eq!(d.tys, d_ref.tys);
+        assert_eq!(d.words, d_ref.words);
+        assert_eq!(tb.callee, tb_ref.callee);
+        assert_eq!(tb.coerce_to, tb_ref.coerce_to);
+
+        // Import into destination with decoy type so remapped IDs differ from virtual IDs; verify `Lk::Dyn` stack path.
+        let mut dst = base_tcx.clone();
+        dst.mk(tk::PTR_CONST, 1, 0);
+        let m = Import::new(&mut dst, base, 500).chunk(&d);
+        m.body(&mut tb);
+        let mapped_dyn = tb.callee[&10].1[0];
+        let mapped_ref_u8 = tb.callee[&20].1[0];
+        let mapped_ref_bool = tb.coerce_to[&25];
+        assert_eq!(dst.ent(mapped_dyn)[0], tk::DYN);
+        let l = dst.list(dst.ent(mapped_dyn)[1]);
+        assert_eq!(l, &[10, 0, 1, mapped_ref_u8, 1, 20, mapped_ref_bool]);
+        assert_eq!(tb.coerce_to[&5], mapped_dyn);
+        assert_eq!(tb.callee[&50].1, vec![1, 2]);
+        assert_eq!(tb.coerce_to[&40], 2);
+    }
+
+    #[test]
+    fn wave135_export_finish_bounds_tls_memo_and_clear_works() {
+        let base_tcx = Tcx::from_frozen_tables(&[], &[]);
+        let base = Base::of(&base_tcx);
+        // Prime TLS `MEMO` with oversized spike allocations and verify `Export::finish` trims them while retaining
+        // moderate working buffers.
+        MEMO.with(|m| {
+            let mut memo = m.borrow_mut();
+            memo.tys = Vec::with_capacity(MEMO_KEEP_MAX + 128);
+            memo.lists = Vec::with_capacity(128);
+            memo.stack = Vec::with_capacity(MEMO_SCRATCH_MAX + 64);
+            memo.keys = Vec::with_capacity(64);
+            memo.seen = Vec::with_capacity(MEMO_SCRATCH_MAX + 64);
+        });
+        let ex = Export::new(&base_tcx, base);
+        let _ = ex.finish();
+        MEMO.with(|m| {
+            let memo = m.borrow();
+            assert_eq!(memo.tys.capacity(), 0, "oversized tys should be trimmed");
+            assert!(memo.lists.capacity() >= 128, "moderate lists should stay cached");
+            assert_eq!(memo.stack.capacity(), 0, "oversized stack should be trimmed");
+            assert!(memo.keys.capacity() >= 64, "moderate keys should stay cached");
+            assert_eq!(memo.seen.capacity(), 0, "oversized seen should be trimmed");
+        });
+        clear_current_worker_memo();
+        MEMO.with(|m| {
+            let memo = m.borrow();
+            assert_eq!(memo.lists.capacity(), 0);
+            assert_eq!(memo.keys.capacity(), 0);
+            assert_eq!(memo.stamp, 0);
+        });
     }
 }

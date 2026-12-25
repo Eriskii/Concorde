@@ -33,11 +33,66 @@ fn edition_panic(ex: &Expander, m: u32) -> bool {
     }
     let a = &ex.arena;
     a.children(node as usize).any(|c| {
-        a.kind(c) == crate::arena::k::ATTR && ex.sym_text(a.payload[c]) == "allow_internal_unstable" && {
-            let (lo, hi) = ex.attr_content(c);
-            (lo..hi).any(|i| ex.toks.kind[i] == kind::IDENT && ex.sym_text(ex.toks.aux[i]) == "edition_panic")
-        }
+        a.kind(c) == crate::arena::k::ATTR
+            && ex.syms.text(&ex.src, a.payload[c]) == b"allow_internal_unstable"
+            && {
+                let (lo, hi) = ex.attr_content(c);
+                (lo..hi).any(|i| {
+                    ex.toks.kind[i] == kind::IDENT
+                        && ex.syms.text(&ex.src, ex.toks.aux[i]) == b"edition_panic"
+                })
+            }
     })
+}
+
+/// If `lo..hi` (after trimming an optional trailing comma and invisible macro-arg parens) is a single string literal
+/// with no `{` or `}` formatting characters, returns its token index so `panic!` / `assert!` / `unreachable!` can call
+/// `$crate::panicking::panic` directly without a `const_format_args!` expansion round.
+fn plain_no_brace_str(ex: &Expander, lo: usize, mut hi: usize) -> Option<usize> {
+    let t = &ex.toks;
+    if hi > lo + 1 && t.kind[hi - 1] == kind::PUNCT && t.aux[hi - 1] == b',' as u32 {
+        hi -= 1;
+    }
+    let (lo, hi) = ex.strip_invis_parens(lo, hi);
+    if hi != lo + 1 || !matches!(t.kind[lo], kind::LIT_STR | kind::LIT_RAW_STR) {
+        return None;
+    }
+    let raw = ex.src.text(t.lo[lo], t.hi[lo]);
+    if raw.contains(&b'{') || raw.contains(&b'}') {
+        return None;
+    }
+    Some(lo)
+}
+
+/// Whether `tpl` contains only positional/escaped format placeholders (no implicit named captures like `{x}` or
+/// `{:w$}` that depend on the template token's syntax context), and no malformed unmatched braces.
+fn template_has_no_implicit_captures(tpl: &str) -> bool {
+    let b = tpl.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'{' if b.get(i + 1) == Some(&b'{') => i += 2,
+            b'}' if b.get(i + 1) == Some(&b'}') => i += 2,
+            b'}' => return false,
+            b'{' => {
+                let Some(rel) = b[i + 1..].iter().position(|&c| c == b'}') else {
+                    return false;
+                };
+                let body = &b[i + 1..i + 1 + rel];
+                let (arg, spec) = match body.iter().position(|&c| c == b':') {
+                    Some(c) => (&body[..c], &body[c + 1..]),
+                    None => (body, &[][..]),
+                };
+                let arg = arg.trim_ascii();
+                if (!arg.is_empty() && !arg.iter().all(|c| c.is_ascii_digit())) || spec.contains(&b'$') {
+                    return false;
+                }
+                i += 2 + rel;
+            }
+            _ => i += 1,
+        }
+    }
+    true
 }
 
 /// `panic!` before edition 2021 (std's and core's `panic_2015`): one argument is the payload itself, not a format
@@ -93,11 +148,14 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
             let mut e = Emit::new(ex, p, call, m);
             if lo == hi {
                 emit!(e; @crate::panicking::panic(@str("explicit panic")));
+            } else if let Some(lit) = plain_no_brace_str(ex, lo, hi) {
+                emit!(e; @crate::panicking::panic(@copy(lit, lit + 1)));
             } else {
                 panic_fmt(&mut e, lo, hi, None);
             }
         }
         BI_UNREACHABLE => {
+            const PREFIX: &str = "internal error: entered unreachable code: ";
             let parts = split_exprs(&ex.toks, lo, hi);
             let mut e = Emit::new(ex, p, call, m);
             if parts.len() == 1 && call_edition(ex, call) < 2021 {
@@ -105,8 +163,28 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
                 emit!(e; { @crate::panicking::unreachable_display(&@copy(parts[0].0, parts[0].1)); });
             } else if lo == hi {
                 emit!(e; @crate::panicking::panic(@str("internal error: entered unreachable code")));
+            } else if parts.len() == 1
+                && let Some(lit) = plain_no_brace_str(ex, parts[0].0, parts[0].1)
+                && let Some(msg) = unquote(ex.src.text(ex.toks.lo[lit], ex.toks.hi[lit]), ex.toks.kind[lit])
+            {
+                emit!(e; @crate::panicking::panic(@str(&format!("{PREFIX}{msg}"))));
+            } else if let Some(&(p0, p1)) = parts.first()
+                && let (f0, f1) = ex.strip_invis_parens(p0, p1)
+                && f1 == f0 + 1
+                && matches!(ex.toks.kind[f0], kind::LIT_STR | kind::LIT_RAW_STR)
+                && let Some(tpl) = unquote(ex.src.text(ex.toks.lo[f0], ex.toks.hi[f0]), ex.toks.kind[f0])
+                && template_has_no_implicit_captures(&tpl)
+            {
+                // Fold the prefix directly into the template so `const_format_args!` does not wrap a nested
+                // `$crate::format_args!` (eliminates the serial `eager_format_args` fallback and extra round).
+                let combined = format!("{PREFIX}{tpl}");
+                if parts.len() == 1 {
+                    emit!(e; @crate::panicking::panic_fmt(@crate::const_format_args!(@str(&combined))));
+                } else {
+                    emit!(e; @crate::panicking::panic_fmt(@crate::const_format_args!(@str(&combined), @copy(parts[1].0, hi))));
+                }
             } else {
-                panic_fmt(&mut e, lo, hi, Some("internal error: entered unreachable code: "));
+                panic_fmt(&mut e, lo, hi, Some(PREFIX));
             }
         }
         BI_ASSERT => {
@@ -116,16 +194,20 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
                 super::asserting::expand(ex, p, m, call, cond, call_edition(ex, call) < 2021);
                 return Ok(());
             }
-            let text = crate::print_expr::expr_to_string(&ex.toks, &ex.src, &ex.syms, cond.0, cond.1);
             let mut e = Emit::new(ex, p, call, m);
             emit!(e; if !(@copy(cond.0, cond.1)) { @{
                 if parts.len() == 1 {
+                    let text = crate::print_expr::expr_to_string(&ex.toks, &ex.src, &ex.syms, cond.0, cond.1);
                     emit!(e; @crate::panicking::panic(@str(&format!("assertion failed: {text}"))));
                 } else if call_edition(ex, call) < 2021 {
                     // Before 2021 the message goes to the `panic!` in scope at the call (std's or core's), which takes
                     // one argument as it is (`assert!(c, "{}",)` panics with `{}`).
                     e.ident_in("panic", e.call_ctx);
                     emit!(e; !(@copy(parts[1].0, hi)););
+                } else if parts.len() == 2
+                    && let Some(lit) = plain_no_brace_str(ex, parts[1].0, parts[1].1)
+                {
+                    emit!(e; @crate::panicking::panic(@copy(lit, lit + 1)));
                 } else {
                     panic_fmt(&mut e, parts[1].0, hi, None);
                 }

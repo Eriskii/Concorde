@@ -37,11 +37,12 @@ pub use body::{BodyStats, LazyBody, StagedBodies};
 pub use defer::{DeferKind, Deferred, TokRow};
 pub use files::FileMeta;
 pub use harness::HarnessCfg;
+pub use merge::{copy_add_u32, copy_rebase_payload_u32, copy_shift_parents_u32};
 pub(crate) use outs::{LastExpand, Out};
 pub use round::RoundStats;
 pub use scope::SavedUses;
 pub use snapshot::{ExpanderPrivateRef, ExpanderSnapshotParts};
-pub use stage::{DerivedLexed, DerivedTexts, StagePart, StagePlan};
+pub use stage::{DeferredPlans, DerivedLexed, DerivedTexts, StagePart, StagePlan};
 
 #[derive(Clone)]
 pub struct CrateInfo {
@@ -235,6 +236,9 @@ pub struct Expander {
     /// For derive text and `include!`: created on first use; `lexer1` (one thread, no pool job) for small texts.
     pub(crate) lexer: Option<concorde_lex::cpu::CpuLexer>,
     pub(crate) lexer1: Option<concorde_lex::cpu::CpuLexer>,
+    /// Lazy parallel `CpuLexer` for `stage::lex_derived_texts` (runs beside `ex.pool` without contending on
+    /// `ex.pool.job_lock`, and released by `release_scratch` so its `~48 MiB` arenas + threads never leak past front).
+    pub(crate) derive_lexer: std::sync::Mutex<Option<concorde_lex::cpu::CpuLexer>>,
     /// Proc macros (`crate::procmacro`): the host and the stub crates, when the program has any.
     pub pm: Option<Box<crate::procmacro::ProcMacros>>,
     /// Names of the `macro_rules!` with attribute rules and with derive rules (`attrs.rs`: a quick test before
@@ -258,6 +262,12 @@ pub struct Expander {
     pub(crate) quiescent_epoch: u64,
     /// The attributes that are not built in (`unknown.rs`).
     pub(crate) odd_attrs: unknown::OddAttrs,
+    /// Lazy caches for O(1) `line!()`, `file!()`, and `module_path!()` expansion (`files.rs`). Not serialized.
+    pub(crate) loc_cache: files::LocCache,
+    /// True once `Front::into_world()` has committed a final world (`limit.is_none()`), allowing
+    /// `prepare_sig_consts` to release all macro lookup tables (`renames`, `by_name`, `local_defs`, `exports`, etc.)
+    /// as soon as signature anon-const expansion finishes. Not serialized.
+    pub(crate) final_world: bool,
 }
 
 /// Joinable background helper threads (memory drops, prefaults); joined automatically when dropped so no detached
@@ -373,6 +383,7 @@ impl Expander {
             mod_root: Default::default(),
             lexer: None,
             lexer1: None,
+            derive_lexer: std::sync::Mutex::new(None),
             pm: None,
             attr_rule_names: Default::default(),
             derive_rule_names: Default::default(),
@@ -384,6 +395,8 @@ impl Expander {
             item_epoch: 1,
             quiescent_epoch: 0,
             odd_attrs: Default::default(),
+            loc_cache: Default::default(),
+            final_world: false,
         }
     }
 
@@ -491,6 +504,7 @@ impl Expander {
             mod_root: Default::default(),
             lexer: None,
             lexer1: None,
+            derive_lexer: std::sync::Mutex::new(None),
             pm: None,
             attr_rule_names: Default::default(),
             derive_rule_names: Default::default(),
@@ -502,6 +516,8 @@ impl Expander {
             item_epoch: 1,
             quiescent_epoch: 0,
             odd_attrs: Default::default(),
+            loc_cache: Default::default(),
+            final_world: false,
         }
     }
 

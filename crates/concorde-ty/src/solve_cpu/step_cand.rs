@@ -10,14 +10,150 @@ use super::tcx::Tcx;
 use super::unify::{UState, unify_tgt};
 use crate::consts::{CONST_TAG, EMPTY_LIST, UNSET, pk, tf, tk};
 
+/// Inline-small argument list for [`Obl::Trait`]: avoids a heap `Vec<u32>` on 99.9% of trait obligations (`len <= 4`).
+#[derive(Clone, Debug)]
+pub(crate) enum OblArgs {
+    Inline([u32; 4], u8),
+    Heap(Vec<u32>),
+}
+
+impl OblArgs {
+    #[inline]
+    pub(crate) fn one(a0: u32) -> Self {
+        Self::Inline([a0, 0, 0, 0], 1)
+    }
+
+    #[inline]
+    pub(crate) fn from_vec(v: Vec<u32>) -> Self {
+        if v.len() <= 4 {
+            let mut buf = [0u32; 4];
+            buf[..v.len()].copy_from_slice(&v);
+            Self::Inline(buf, v.len() as u8)
+        } else {
+            Self::Heap(v)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_subst(tcx: &mut Tcx, elems: &[u32], subst: &[u32]) -> Self {
+        if elems.len() <= 4 {
+            let mut buf = [0u32; 4];
+            for (k, &e) in elems.iter().enumerate() {
+                buf[k] = tcx.subst(e, subst);
+            }
+            Self::Inline(buf, elems.len() as u8)
+        } else {
+            Self::Heap(tcx.subst_all(elems, subst))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline(buf, n) => &buf[..*n as usize],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Obl {
     /// `args[0]: def<args[1..]>`
-    Trait { def: u32, args: Vec<u32> },
+    Trait { def: u32, args: OblArgs },
     /// `alias == term`
     Proj { alias: u32, term: u32 },
     /// The two types are equal (after normalization).
     Eq(u32, u32),
+}
+
+/// Inline 64-bit completion mask for [`CandWork`]: zero heap allocations for `<= 64` obligations (~99.99% of impls)
+/// and O(1) `all_done()` bitmask check.
+pub(crate) struct DoneBits {
+    lo: u64,
+    hi: Vec<bool>,
+    len: usize,
+}
+
+impl DoneBits {
+    #[inline]
+    pub(crate) fn new(len: usize) -> Self {
+        Self { lo: 0, hi: if len > 64 { vec![false; len - 64] } else { Vec::new() }, len }
+    }
+
+    #[inline]
+    pub(crate) fn is_done(&self, i: usize) -> bool {
+        if i < 64 { (self.lo >> i) & 1 != 0 } else { self.hi[i - 64] }
+    }
+
+    #[inline]
+    pub(crate) fn set_done(&mut self, i: usize) {
+        if i < 64 {
+            self.lo |= 1u64 << i;
+        } else {
+            self.hi[i - 64] = true;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_false(&mut self) {
+        if self.len >= 64 {
+            self.hi.push(false);
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn all_done(&self) -> bool {
+        if self.len == 0 {
+            true
+        } else if self.len <= 64 {
+            self.lo == (u64::MAX >> (64 - self.len))
+        } else {
+            self.lo == u64::MAX && self.hi.iter().all(|&b| b)
+        }
+    }
+}
+
+/// Inline 4-slot child-key tracker for [`CandWork`]: zero heap allocations for `<= 4` obligations (~95% of impls).
+pub(crate) enum OblLast {
+    Inline([[Option<Key>; 2]; 4], u8),
+    Heap(Vec<[Option<Key>; 2]>),
+}
+
+impl OblLast {
+    #[inline]
+    pub(crate) fn new(len: usize) -> Self {
+        if len <= 4 {
+            Self::Inline([[None, None]; 4], len as u8)
+        } else {
+            Self::Heap(vec![[None, None]; len])
+        }
+    }
+
+    #[inline]
+    pub(crate) fn slot_mut(&mut self, i: usize, s: usize) -> &mut Option<Key> {
+        match self {
+            Self::Inline(buf, _) => &mut buf[i][s],
+            Self::Heap(v) => &mut v[i][s],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_empty(&mut self) {
+        match self {
+            Self::Inline(buf, n) if (*n as usize) < 4 => {
+                buf[*n as usize] = [None, None];
+                *n += 1;
+            }
+            Self::Inline(buf, n) => {
+                let mut v = Vec::with_capacity(8);
+                v.extend_from_slice(&buf[..*n as usize]);
+                v.push([None, None]);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push([None, None]),
+        }
+    }
 }
 
 pub(crate) struct CandWork {
@@ -25,8 +161,8 @@ pub(crate) struct CandWork {
     pub np: u32,
     pub st: UState,
     pub obls: Vec<Obl>,
-    pub done: Vec<bool>,
-    pub last: Vec<[Option<Key>; 2]>,
+    pub done: DoneBits,
+    pub last: OblLast,
     pub cand: Cand,
     pub env: u32,
 }
@@ -44,17 +180,38 @@ enum OblRes {
 }
 
 impl Solver<'_> {
+    /// Whether impl `def` declares any active where-clause obligation (`pk::TRAIT` or `pk::PROJ`).
+    #[inline]
+    pub(crate) fn impl_has_obls(&self, def: u32) -> bool {
+        self.preds(def).iter().any(|pr| {
+            pr.tags & pk::TAG_PRED != 0
+                && !pr.neg
+                && ((pr.kind == pk::TRAIT && pr.a != 0 && pr.a != UNSET) || pr.kind == pk::PROJ)
+        })
+    }
+
     /// The where-clauses of impl `def` (its `pred` rows) as obligations, its parameters replaced by `fresh`.
     fn impl_obls(&mut self, def: u32, fresh: &[u32]) -> Vec<Obl> {
-        let mut obls = Vec::new();
+        let mut obls = Vec::with_capacity(self.preds(def).len().min(8));
         for &pr in self.preds(def) {
             if pr.tags & pk::TAG_PRED == 0 || pr.neg {
                 continue;
             }
             match pr.kind {
                 pk::TRAIT if pr.a != 0 && pr.a != UNSET => {
-                    let el = self.tcx.list(pr.a).to_vec();
-                    let args = self.tcx.subst_all(&el, fresh);
+                    let mut el_stack = [0u32; 8];
+                    let el_heap: Vec<u32>;
+                    let el: &[u32] = {
+                        let l = self.tcx.list(pr.a);
+                        if l.len() <= 8 {
+                            el_stack[..l.len()].copy_from_slice(l);
+                            &el_stack[..l.len()]
+                        } else {
+                            el_heap = l.to_vec();
+                            &el_heap
+                        }
+                    };
+                    let args = OblArgs::from_subst(&mut self.tcx, el, fresh);
                     obls.push(Obl::Trait { def: pr.b, args });
                 }
                 pk::PROJ => {
@@ -112,58 +269,132 @@ impl Solver<'_> {
         classes
     }
 
-    fn init_cand(&mut self, g: u32) -> Result<Box<CandWork>, Answer> {
+    fn init_cand(&mut self, g: u32) -> Result<CandWork, Answer> {
         let key = self.nodes[g as usize].key;
         let pg = key.0[1];
         let cand = Cand::unpack(key.0[2]);
         let tkey = self.nodes[pg as usize].key;
         let (tr, env) = (tkey.def(), tkey.0[2]);
-        let goal = self.tcx.list(tkey.0[1]).to_vec();
-        let ng = self.max_var(&goal);
-        let mut w =
-            CandWork { ng, np: 0, st: UState::new(0), obls: Vec::new(), done: Vec::new(), last: Vec::new(), cand, env };
+        let mut goal_stack = [0u32; 8];
+        let goal_heap: Vec<u32>;
+        let goal: &[u32] = {
+            let l = self.tcx.list(tkey.0[1]);
+            if l.len() <= 8 {
+                goal_stack[..l.len()].copy_from_slice(l);
+                &goal_stack[..l.len()]
+            } else {
+                goal_heap = l.to_vec();
+                &goal_heap
+            }
+        };
+        let ng = self.max_var(goal);
+        let mut w = CandWork {
+            ng,
+            np: 0,
+            st: UState::new(0),
+            obls: Vec::new(),
+            done: DoneBits::new(0),
+            last: OblLast::new(0),
+            cand,
+            env,
+        };
         match cand.kind {
             CandKind::Impl => {
-                let Some(mut st) = self.match_impl(cand.id, &goal) else { return Err(Answer::of(Status::No)) };
                 let im = self.w.impls[cand.id as usize];
+                let has_obls = self.impl_has_obls(im.def);
                 let np = self.w.gen_total[im.def as usize];
-                let fresh = self.fresh_params(np, ng, &st.pbind);
-                st.ivar.resize((ng + np) as usize, UNSET);
-                for k in 0..ng as usize {
-                    if st.ivar[k] != UNSET && st.is_pat(k) {
-                        st.ivar[k] = self.tcx.subst(st.ivar[k], &fresh);
+                let mut ivar = Vec::new();
+                let mut obls = Vec::new();
+                // Single-unification pass: resolves unconditional impls (0 where-clauses, 0 deferred equalities, all
+                // params bound) and failed header matches with zero heap allocations, and otherwise extracts `ivar` +
+                // `obls` directly from the same `UState` without re-matching the impl header.
+                let quick: Option<Answer> = super::unify::with_ustate(0, |st| {
+                    if !self.match_impl_into(cand.id, goal, st) {
+                        return Some(Answer::of(Status::No));
                     }
-                }
-                for p in 0..np as usize {
-                    st.ivar[ng as usize + p] = st.pbind[p];
-                }
-                let obls = self.impl_obls(im.def, &fresh);
-                w.obls.extend(obls);
-                for (p, t, from_pat) in std::mem::take(&mut st.deferred) {
-                    let l = if from_pat { self.tcx.subst(p, &fresh) } else { p };
-                    w.obls.push(Obl::Eq(l, t));
+                    if !has_obls && st.deferred.is_empty() && !st.pbind.contains(&UNSET) {
+                        let args = if st.pbind.is_empty() {
+                            EMPTY_LIST
+                        } else {
+                            self.tcx.intern_args_list(&st.pbind)
+                        };
+                        let binds = self.header_binds(st, ng as usize);
+                        return Some(Answer {
+                            status: Status::Ok,
+                            cand: CandKind::Impl,
+                            rec: cand.id,
+                            args,
+                            binds,
+                            flags: af::EVALUATED,
+                            ..Default::default()
+                        });
+                    }
+                    let mut fresh_stack = [0u32; 8];
+                    let fresh_heap: Vec<u32>;
+                    let fresh: &[u32] = if np <= 8 {
+                        for p in 0..np as usize {
+                            fresh_stack[p] = match st.pbind.get(p) {
+                                Some(&c) if c != UNSET && c & CONST_TAG != 0 => c,
+                                _ => self.tcx.infer(ng + p as u32, 0),
+                            };
+                        }
+                        &fresh_stack[..np as usize]
+                    } else {
+                        fresh_heap = self.fresh_params(np, ng, &st.pbind);
+                        &fresh_heap
+                    };
+                    let total_vars = (ng + np) as usize;
+                    if total_vars > 0 {
+                        ivar.resize(total_vars, UNSET);
+                        let copy_n = st.ivar.len().min(ng as usize);
+                        for k in 0..copy_n {
+                            let v = st.ivar[k];
+                            if v != UNSET {
+                                ivar[k] = if st.is_pat(k) { self.tcx.subst(v, fresh) } else { v };
+                            }
+                        }
+                        for p in 0..np as usize {
+                            ivar[ng as usize + p] = st.pbind[p];
+                        }
+                    }
+                    if has_obls {
+                        obls = self.impl_obls(im.def, fresh);
+                    }
+                    for &(p, t, from_pat) in &st.deferred {
+                        let l = if from_pat { self.tcx.subst(p, fresh) } else { p };
+                        obls.push(Obl::Eq(l, t));
+                    }
+                    None
+                });
+                if let Some(ans) = quick {
+                    return Err(ans);
                 }
                 w.np = np;
-                w.st = st;
+                w.st.ivar = ivar;
+                w.obls = obls;
             }
             CandKind::Builtin => {
                 if self.w.kind(tr) == concorde_resolve::consts::dk::TRAIT_ALIAS {
-                    w.obls = self.trait_alias_obls(tr, &goal);
+                    w.obls = self.trait_alias_obls(tr, goal);
                 } else {
                     let lkind = self.w.lk(tr);
-                    match self.builtin_cand(lkind, &goal) {
+                    match self.builtin_cand(lkind, goal) {
                         Some(o) => w.obls = o,
                         None => return Err(Answer::of(Status::No)),
                     }
                 }
-                w.st.ivar = vec![UNSET; ng as usize];
+                if ng > 0 {
+                    w.st.ivar = vec![UNSET; ng as usize];
+                }
             }
             CandKind::Auto => {
                 match self.auto_cand(tr, goal[0]) {
                     Some(o) => w.obls = o,
                     None => return Err(Answer::of(Status::No)),
                 }
-                w.st.ivar = vec![UNSET; ng as usize];
+                if ng > 0 {
+                    w.st.ivar = vec![UNSET; ng as usize];
+                }
             }
             CandKind::Env => {
                 let Clause::Trait { args, .. } =
@@ -171,40 +402,57 @@ impl Solver<'_> {
                 else {
                     return Err(Answer { status: Status::Ok, cand: cand.kind, rec: cand.id, ..Default::default() });
                 };
-                let mut st = UState::new(0);
-                if !super::unify::unify_args(&self.tcx, self.tcx.list(args), &goal, &mut st, true) {
+                let mut ivar = Vec::new();
+                let matched = super::unify::with_ustate(0, |st| {
+                    if !super::unify::unify_args(&self.tcx, self.tcx.list(args), goal, st, true) {
+                        return false;
+                    }
+                    if ng > 0 {
+                        ivar.resize(ng as usize, UNSET);
+                        let copy_n = st.ivar.len().min(ng as usize);
+                        ivar[..copy_n].copy_from_slice(&st.ivar[..copy_n]);
+                    }
+                    for &(p, t, _) in &st.deferred {
+                        w.obls.push(Obl::Eq(p, t));
+                    }
+                    true
+                });
+                if !matched {
                     return Err(Answer::of(Status::No));
                 }
-                st.ivar.resize(ng as usize, UNSET);
-                for &(p, t, _) in &st.deferred {
-                    w.obls.push(Obl::Eq(p, t));
-                }
-                st.deferred.clear();
-                w.st = st;
+                w.st.ivar = ivar;
             }
             _ => return Err(Answer { status: Status::Ok, cand: cand.kind, rec: cand.id, ..Default::default() }),
         }
-        w.done = vec![false; w.obls.len()];
-        w.last = vec![[None, None]; w.obls.len()];
-        Ok(Box::new(w))
+        w.done = DoneBits::new(w.obls.len());
+        w.last = OblLast::new(w.obls.len());
+        Ok(w)
     }
 
     pub(crate) fn step_cand(&mut self, g: u32) -> Step {
         if self.nodes[g as usize].key.op() == op::SPEC {
             return self.step_spec(g);
         }
-        let mut w = match std::mem::replace(&mut self.nodes[g as usize].work, Work::None) {
-            Work::Cand(w) => w,
-            _ => match self.init_cand(g) {
-                Ok(w) => w,
-                Err(a) => return Step::Done(a),
+        match std::mem::replace(&mut self.nodes[g as usize].work, Work::None) {
+            Work::Cand(mut w) => match self.run_cand(g, &mut w) {
+                Some(a) => Step::Done(a),
+                None => {
+                    self.nodes[g as usize].work = Work::Cand(w);
+                    Step::Wait
+                }
             },
-        };
-        match self.run_cand(g, &mut w) {
-            Some(a) => Step::Done(a),
-            None => {
-                self.nodes[g as usize].work = Work::Cand(w);
-                Step::Wait
+            _ => {
+                let mut w = match self.init_cand(g) {
+                    Ok(w) => w,
+                    Err(a) => return Step::Done(a),
+                };
+                match self.run_cand(g, &mut w) {
+                    Some(a) => Step::Done(a),
+                    None => {
+                        self.nodes[g as usize].work = Work::Cand(Box::new(w));
+                        Step::Wait
+                    }
+                }
             }
         }
     }
@@ -216,12 +464,12 @@ impl Solver<'_> {
         loop {
             let (mut progress, mut waiting, mut bound) = (false, false, false);
             for i in 0..w.obls.len() {
-                if w.done[i] {
+                if w.done.is_done(i) {
                     continue;
                 }
                 match self.obl_step(g, w, i) {
                     OblRes::Done => {
-                        w.done[i] = true;
+                        w.done.set_done(i);
                         progress = true;
                     }
                     OblRes::Stuck => {}
@@ -233,7 +481,7 @@ impl Solver<'_> {
             if waiting {
                 return None;
             }
-            if w.done.iter().all(|&d| d) {
+            if w.done.all_done() {
                 return Some(self.cand_answer(w, Status::Ok));
             }
             if bound && !progress {
@@ -248,85 +496,117 @@ impl Solver<'_> {
 
     fn cand_answer(&mut self, w: &CandWork, status: Status) -> Answer {
         let vt = &w.st.ivar;
-        let mut resolved = Vec::with_capacity(w.ng as usize);
-        for k in 0..w.ng as usize {
-            let t = vt.get(k).copied().unwrap_or(UNSET);
-            resolved.push(if t == UNSET { UNSET } else { self.tcx.resolve(t, vt) });
-        }
-        // If a goal var `k` resolved directly to a local var `v >= w.ng`, map `v -> k` so any other goal var
-        // referencing `v` expresses it in terms of `?k` instead of allocating a fresh existential var.
-        let mut local_to_goal: Vec<(u32, u32)> = Vec::new();
-        for (k, &r) in resolved.iter().enumerate() {
-            if let Some((v, c)) = self.tcx.as_infer(r)
-                && v >= w.ng
-                && c == 0
-                && !local_to_goal.iter().any(|&(lv, _)| lv == v)
-            {
-                local_to_goal.push((v, k as u32));
-            }
-        }
-        // Renumber remaining existential candidate vars (`>= w.ng`) inside structural bindings (e.g. `?0 = [?fresh; 3]`
-        // for `[u8; 3]: Normalize<?0>`) into canonical response vars `w.ng + 0, w.ng + 1, ...` instantiated by callers
-        // (`apply_binds` and `Solver::bindings_with`). Bare existential vars convey no structure and stay `UNSET`.
-        struct Renumber<'a> {
-            ng: u32,
-            to_goal: &'a [(u32, u32)],
-            resp: Vec<u32>,
-        }
-        impl Folder for Renumber<'_> {
-            fn mask(&self) -> u32 {
-                tf::HAS_INFER
-            }
-            fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
-                if let Some((v, c)) = tcx.as_infer(t)
-                    && v >= self.ng
-                {
-                    if let Some(&(_, gk)) = self.to_goal.iter().find(|&&(lv, _)| lv == v) {
-                        return Fold::Replace(tcx.infer(gk, c));
-                    }
-                    let idx = match self.resp.iter().position(|&rv| rv == v) {
-                        Some(i) => i,
-                        None => {
-                            self.resp.push(v);
-                            self.resp.len() - 1
-                        }
-                    };
-                    return Fold::Replace(tcx.infer(self.ng + idx as u32, c));
+        let binds_l = if w.ng == 0 {
+            0
+        } else {
+            let mut res_stack = [UNSET; 8];
+            let mut res_heap: Vec<u32>;
+            let resolved: &[u32] = if w.ng <= 8 {
+                for k in 0..w.ng as usize {
+                    let t = vt.get(k).copied().unwrap_or(UNSET);
+                    res_stack[k] = if t == UNSET { UNSET } else { self.tcx.resolve(t, vt) };
                 }
-                Fold::Keep
-            }
-        }
-        let mut ren = Renumber { ng: w.ng, to_goal: &local_to_goal, resp: Vec::new() };
-        let mut binds = Vec::with_capacity(w.ng as usize);
-        for (k, &r) in resolved.iter().enumerate() {
-            if r == UNSET {
-                binds.push(UNSET);
-            } else if !self.has_local_var(r, w.ng) {
-                binds.push(r);
-            } else if self.tcx.as_infer(r).is_some() {
-                // Bare local var: only emit if it equates this goal var to another goal var `gk != k`.
-                let folded = self.tcx.fold(r, &mut ren);
-                binds.push(match self.tcx.as_infer(folded) {
-                    Some((v, _)) if v < w.ng && v != k as u32 => folded,
-                    _ => UNSET,
-                });
+                &res_stack[..w.ng as usize]
             } else {
-                binds.push(self.tcx.fold(r, &mut ren));
+                res_heap = Vec::with_capacity(w.ng as usize);
+                for k in 0..w.ng as usize {
+                    let t = vt.get(k).copied().unwrap_or(UNSET);
+                    res_heap.push(if t == UNSET { UNSET } else { self.tcx.resolve(t, vt) });
+                }
+                &res_heap
+            };
+            if !resolved.iter().any(|&r| self.has_local_var(r, w.ng)) {
+                if resolved.iter().all(|&b| b == UNSET) { 0 } else { self.tcx.intern_args_list(resolved) }
+            } else {
+                // If a goal var `k` resolved directly to a local var `v >= w.ng`, map `v -> k` so any other goal var
+                // referencing `v` expresses it in terms of `?k` instead of allocating a fresh existential var.
+                let mut local_to_goal: Vec<(u32, u32)> = Vec::new();
+                for (k, &r) in resolved.iter().enumerate() {
+                    if let Some((v, c)) = self.tcx.as_infer(r)
+                        && v >= w.ng
+                        && c == 0
+                        && !local_to_goal.iter().any(|&(lv, _)| lv == v)
+                    {
+                        local_to_goal.push((v, k as u32));
+                    }
+                }
+                // Renumber remaining existential candidate vars (`>= w.ng`) inside structural bindings (e.g. `?0 = [?fresh; 3]`
+                // for `[u8; 3]: Normalize<?0>`) into canonical response vars `w.ng + 0, w.ng + 1, ...` instantiated by callers
+                // (`apply_binds` and `Solver::bindings_with`). Bare existential vars convey no structure and stay `UNSET`.
+                struct Renumber<'a> {
+                    ng: u32,
+                    to_goal: &'a [(u32, u32)],
+                    resp: Vec<u32>,
+                }
+                impl Folder for Renumber<'_> {
+                    fn mask(&self) -> u32 {
+                        tf::HAS_INFER
+                    }
+                    fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
+                        if let Some((v, c)) = tcx.as_infer(t)
+                            && v >= self.ng
+                        {
+                            if let Some(&(_, gk)) = self.to_goal.iter().find(|&&(lv, _)| lv == v) {
+                                return Fold::Replace(tcx.infer(gk, c));
+                            }
+                            let idx = match self.resp.iter().position(|&rv| rv == v) {
+                                Some(i) => i,
+                                None => {
+                                    self.resp.push(v);
+                                    self.resp.len() - 1
+                                }
+                            };
+                            return Fold::Replace(tcx.infer(self.ng + idx as u32, c));
+                        }
+                        Fold::Keep
+                    }
+                }
+                let mut ren = Renumber { ng: w.ng, to_goal: &local_to_goal, resp: Vec::new() };
+                let mut binds = Vec::with_capacity(w.ng as usize);
+                for (k, &r) in resolved.iter().enumerate() {
+                    if r == UNSET {
+                        binds.push(UNSET);
+                    } else if !self.has_local_var(r, w.ng) {
+                        binds.push(r);
+                    } else if self.tcx.as_infer(r).is_some() {
+                        // Bare local var: only emit if it equates this goal var to another goal var `gk != k`.
+                        let folded = self.tcx.fold(r, &mut ren);
+                        binds.push(match self.tcx.as_infer(folded) {
+                            Some((v, _)) if v < w.ng && v != k as u32 => folded,
+                            _ => UNSET,
+                        });
+                    } else {
+                        binds.push(self.tcx.fold(r, &mut ren));
+                    }
+                }
+                if binds.iter().all(|&b| b == UNSET) { 0 } else { self.tcx.intern_args_list(&binds) }
             }
-        }
-        let binds_l = if w.ng == 0 || binds.iter().all(|&b| b == UNSET) { 0 } else { self.tcx.intern_list(&binds) };
-        let mut args = Vec::with_capacity(w.np as usize);
-        for p in 0..w.np as usize {
-            let t = vt[w.ng as usize + p];
-            let r = if t == UNSET { UNSET } else { self.tcx.resolve(t, vt) };
-            args.push(if r == UNSET || self.has_local_var(r, w.ng) { UNSET } else { r });
-        }
+        };
+        let mut args_stack = [UNSET; 8];
+        let mut args_heap: Vec<u32>;
+        let args: &[u32] = if w.np <= 8 {
+            for p in 0..w.np as usize {
+                let t = vt[w.ng as usize + p];
+                let r = if t == UNSET { UNSET } else { self.tcx.resolve(t, vt) };
+                args_stack[p] = if r == UNSET || self.has_local_var(r, w.ng) { UNSET } else { r };
+            }
+            &args_stack[..w.np as usize]
+        } else {
+            args_heap = Vec::with_capacity(w.np as usize);
+            for p in 0..w.np as usize {
+                let t = vt[w.ng as usize + p];
+                let r = if t == UNSET { UNSET } else { self.tcx.resolve(t, vt) };
+                args_heap.push(if r == UNSET || self.has_local_var(r, w.ng) { UNSET } else { r });
+            }
+            &args_heap
+        };
         // Open impl params: ambiguous if goal has vars (docs/TYPES.md rule 700), else `Why::Unbound`.
-        let status = if status == Status::Ok && args.contains(&UNSET) && w.ng > 0 { Status::Ambig } else { status };
-        if status == Status::Ok && args.contains(&UNSET) {
+        let has_unset = args.contains(&UNSET);
+        let status = if status == Status::Ok && has_unset && w.ng > 0 { Status::Ambig } else { status };
+        if status == Status::Ok && has_unset {
             return Answer::err(Why::Unbound);
         }
-        let args_l = if args.is_empty() { EMPTY_LIST } else { self.tcx.intern_list(&args) };
+        let args_l = if args.is_empty() { EMPTY_LIST } else { self.tcx.intern_args_list(args) };
         Answer {
             status,
             cand: w.cand.kind,
@@ -344,8 +624,19 @@ impl Solver<'_> {
         if ans.binds == 0 || ans.binds == UNSET || vars.is_empty() {
             return true;
         }
-        let b = self.tcx.list(ans.binds).to_vec();
-        let ex = self.existential_classes(&b, vars.len() as u32);
+        let mut b_stack = [0u32; 8];
+        let b_heap: Vec<u32>;
+        let b: &[u32] = {
+            let l = self.tcx.list(ans.binds);
+            if l.len() <= 8 {
+                b_stack[..l.len()].copy_from_slice(l);
+                &b_stack[..l.len()]
+            } else {
+                b_heap = l.to_vec();
+                &b_heap
+            }
+        };
+        let ex = self.existential_classes(b, vars.len() as u32);
         let ext: Vec<u32>;
         let map: &[u32] = if ex.is_empty() {
             vars
@@ -389,7 +680,7 @@ impl Solver<'_> {
         let (canon, vars) = self.tcx.canonicalize_one(t);
         let env = self.child_env(w.env, &[canon]);
         let key = Key([op::NORM << 24, canon, env, 0]);
-        match self.child(g, key, &mut w.last[i][1])? {
+        match self.child(g, key, w.last.slot_mut(i, 1))? {
             (_, a) if matches!(a.status, Status::Ok | Status::Rigid) => Some(self.tcx.uncanon(a.term, &vars)),
             _ => Some(t),
         }
@@ -433,6 +724,7 @@ impl Solver<'_> {
             let mut elems_heap: Vec<u32>;
             let elems: &mut [u32] = {
                 let Obl::Trait { args, .. } = &w.obls[i] else { unreachable!() };
+                let args = args.as_slice();
                 if args.len() <= 8 {
                     for (j, &a) in args.iter().enumerate() {
                         elems_stack[j] = self.tcx.resolve(a, &w.st.ivar);
@@ -459,11 +751,11 @@ impl Solver<'_> {
             if matches!(self.tcx.as_infer(elems[0]), Some((_, 0))) || self.open_alias(elems[0]) {
                 return OblRes::Stuck;
             }
-            let (canon, vars) = self.tcx.canonicalize_cow(elems);
-            let list = self.tcx.intern_list(&canon);
-            let env = self.child_env(w.env, &canon);
+            let vars = self.tcx.canonicalize_in_place(elems);
+            let list = self.tcx.intern_args_list(elems);
+            let env = self.child_env(w.env, elems);
             let key = Key([op::EVAL << 24 | def & 0xFF_FFFF, list, env, 0]);
-            return match self.child(g, key, &mut w.last[i][0]) {
+            return match self.child(g, key, w.last.slot_mut(i, 0)) {
                 None => OblRes::Wait,
                 Some((_, a)) => match a.status {
                     Status::Ok | Status::Rigid => {
@@ -527,11 +819,11 @@ impl Solver<'_> {
             if self.tcx.as_infer(elems[0]).is_some() || self.open_alias(elems[0]) {
                 return OblRes::Stuck;
             }
-            let (canon, vars) = self.tcx.canonicalize_cow(elems);
-            let list = self.tcx.intern_list(&canon);
-            let env = self.child_env(w.env, &canon);
+            let vars = self.tcx.canonicalize_in_place(elems);
+            let list = self.tcx.intern_args_list(elems);
+            let env = self.child_env(w.env, elems);
             let key = Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, list, env, 0]);
-            return match self.child(g, key, &mut w.last[i][0]) {
+            return match self.child(g, key, w.last.slot_mut(i, 0)) {
                 None => OblRes::Wait,
                 Some((_, a)) => match a.status {
                     Status::Ok | Status::Rigid => {
@@ -559,7 +851,7 @@ impl Solver<'_> {
                 let (canon, vars) = self.tcx.canonicalize_one(side[s]);
                 let env = self.child_env(w.env, &[canon]);
                 let key = Key([op::NORM << 24, canon, env, 0]);
-                match self.child(g, key, &mut w.last[i][s]) {
+                match self.child(g, key, w.last.slot_mut(i, s)) {
                     None => return OblRes::Wait,
                     Some((_, a)) if a.status == Status::Ok || a.status == Status::Rigid => {
                         side[s] = self.tcx.uncanon(a.term, &vars)
@@ -596,8 +888,8 @@ impl Solver<'_> {
             };
             if gained_binding(dx, x) || gained_binding(dy, y) {
                 w.obls.push(Obl::Eq(x, y));
-                w.done.push(false);
-                w.last.push([None, None]);
+                w.done.push_false();
+                w.last.push_empty();
                 continue;
             }
             if self.rigid_against_other(x, y) || self.rigid_against_other(y, x) {
@@ -637,8 +929,8 @@ impl Solver<'_> {
                     np,
                     st,
                     obls,
-                    done: vec![false; n],
-                    last: vec![[None, None]; n],
+                    done: DoneBits::new(n),
+                    last: OblLast::new(n),
                     cand: Cand { kind: CandKind::Impl, id: key.0[2] },
                     env,
                 })
@@ -1388,5 +1680,40 @@ mod tests {
 
         assert_eq!(s.eval(2, &[int_var], 0).ans.status, Status::No);
         assert_eq!(s.eval(2, &[ref_int], 0).ans.status, Status::No);
+    }
+
+    #[test]
+    fn done_bits_and_obl_last_handle_inline_and_spill_boundaries() {
+        let mut d0 = DoneBits::new(0);
+        assert!(d0.all_done());
+        d0.push_false();
+        assert!(!d0.all_done());
+        d0.set_done(0);
+        assert!(d0.all_done());
+
+        let mut d64 = DoneBits::new(64);
+        assert!(d64.hi.is_empty());
+        for i in 0..64 {
+            assert!(!d64.is_done(i));
+            d64.set_done(i);
+            assert!(d64.is_done(i));
+        }
+        assert!(d64.all_done());
+        d64.push_false();
+        assert!(!d64.all_done());
+        assert!(!d64.is_done(64));
+        d64.set_done(64);
+        assert!(d64.all_done());
+
+        let mut last = OblLast::new(4);
+        assert!(matches!(last, OblLast::Inline(_, 4)));
+        let k0 = Key([1, 2, 3, 4]);
+        let k4 = Key([5, 6, 7, 8]);
+        *last.slot_mut(0, 1) = Some(k0);
+        last.push_empty();
+        assert!(matches!(last, OblLast::Heap(_)));
+        assert_eq!(*last.slot_mut(0, 1), Some(k0));
+        *last.slot_mut(4, 0) = Some(k4);
+        assert_eq!(*last.slot_mut(4, 0), Some(k4));
     }
 }

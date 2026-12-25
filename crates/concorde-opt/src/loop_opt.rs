@@ -109,10 +109,24 @@ pub fn run(f: &mut SsaFn, cfg: &OptConfig) -> LoopOptStats {
 /// Runs TCE, loop analysis, attr-aware LICM (`READ_ONLY`/`NO_MEM` calls do not block load hoisting), BCE,
 /// NEON auto-vectorization, and loop unrolling on `f`.
 pub fn run_with_attrs(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>) -> LoopOptStats {
-    crate::check::pass(f, "loop_opt", |f| run_with_attrs_pass(f, cfg, attrs))
+    run_with_attrs_and_ro(f, cfg, attrs, None)
 }
 
-fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>) -> LoopOptStats {
+pub(crate) fn run_with_attrs_and_ro(
+    f: &mut SsaFn,
+    cfg: &OptConfig,
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+) -> LoopOptStats {
+    crate::check::pass(f, "loop_opt", |f| run_with_attrs_pass(f, cfg, attrs, ro_data))
+}
+
+fn run_with_attrs_pass(
+    f: &mut SsaFn,
+    cfg: &OptConfig,
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+) -> LoopOptStats {
     let mut stats = LoopOptStats::default();
     if f.blocks.is_empty() || f.inst_count() > MAX_LOOP_OPT_INSTS {
         let _ = find_loops(f);
@@ -155,11 +169,11 @@ fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>
     if loops.is_empty() {
         return stats;
     }
-    if cfg.opt_mode >= 1 && loops.len() <= MAX_LICM_LOOPS && run_licm(f, &mut loops, attrs) {
+    if cfg.opt_mode >= 1 && loops.len() <= MAX_LICM_LOOPS && run_licm_with_ro(f, &mut loops, attrs, ro_data) {
         stats.changed = true;
         // What moved out may have been loaded in the loop's first test already.
         if rotated {
-            crate::mem_opt::run_with_attrs(f, attrs);
+            crate::mem_opt::run_with_attrs_and_ro(f, attrs, ro_data);
         }
     }
     if cfg.opt_mode < 2 {
@@ -167,8 +181,86 @@ fn run_with_attrs_pass(f: &mut SsaFn, cfg: &OptConfig, attrs: Option<&[FnAttrs]>
         return stats;
     }
 
+    // 3b. Wave 106 (`#2453` §2): Loop Unswitching — hoists loop-invariant conditional branches out of hot loops
+    //     into a single preheader guard (`if inv { L_true } else { L_false }`), unlocking LICM, BCE, & vectorization!
+    if unswitch_loops(f, &loops) > 0 {
+        stats.changed = true;
+        crate::sccp::run(f);
+        loops = find_loops(f);
+        if !loops.is_empty() && loops.len() <= MAX_LICM_LOOPS && run_licm_with_ro(f, &mut loops, attrs, ro_data) {
+            crate::mem_opt::run_with_attrs_and_ro(f, attrs, ro_data);
+        }
+    }
+
+    // 3c. Wave 106/107: First-Iteration Loop Peeling (`-O3`/`-O4`) — peels iteration 0 when a header Phi transitions
+    //     from a first-iter constant (`first = true`, `prev = None`) to a steady-state constant (`false`) or
+    //     `NonNull` value tested in the loop body, eliminating `if first` branches & unlocking LICM/vectorization!
+    if cfg.opt_mode >= 3 && peel_loops(f, &loops) > 0 {
+        stats.changed = true;
+        crate::sccp::run(f);
+        loops = find_loops(f);
+        if !loops.is_empty() && loops.len() <= MAX_LICM_LOOPS && run_licm_with_ro(f, &mut loops, attrs, ro_data) {
+            crate::mem_opt::run_with_attrs_and_ro(f, attrs, ro_data);
+        }
+    }
+
+    // 3e. Wave 110: Loop-Invariant Scalar Register Promotion (`LICM::promoteLoopAccessesToScalars`) — promotes
+    //     non-aliasing `&mut T` / uncaptured-slot accumulators (`*acc += x`, `if cond { self.hits += 1; }`) out of
+    //     innermost loops into pure register `Phi`s BEFORE `vectorize` & `unroll`, breaking store-to-load stalls
+    //     and unlocking NEON/SSE2 auto-vectorization of memory-accumulating reductions!
+    if cfg.opt_mode >= 2 && promote_loop_scalars(f, attrs, ro_data) > 0 {
+        stats.changed = true;
+        loops = find_loops(f);
+    }
+
     // 4. Bounds checks, overflow checks and comparisons that value ranges decide.
-    decide(f, &mut stats);
+    if decide(f, &mut stats) {
+        loops = find_loops(f);
+        if cfg.opt_mode >= 2 && !loops.is_empty() && loops.len() <= MAX_LICM_LOOPS
+            && run_licm_with_ro(f, &mut loops, attrs, ro_data)
+        {
+            crate::mem_opt::run_with_attrs_and_ro(f, attrs, ro_data);
+            loops = find_loops(f);
+        }
+    }
+
+    // 4b. Wave 108 + Wave 117 (`#2525` / `#2675` §2): Conditional-Block Invariant Load Hoisting (`&target.b/.c/.d`
+    //     including `AddImm(target, 8/16/24)` pointers!) + 100%-Sound Strided-Element Conditional Load Hoisting
+    //     (peels the single final iteration of counted 16B/32B scan loops so `[elem_ptr + 8/16/24]` hoists cleanly
+    //     into `hdr`, unlocking `gvn::fold_eq_chains_to_xor_or` + `2× V128` NEON/SSE2!). Runs AFTER `decide` so
+    //     bounds-check elimination has already removed `panic_bounds_check` and merged `hdr + body`!
+    if cfg.opt_mode >= 2 && hoist_cond_inv_loads(f, &loops, attrs, ro_data) > 0 {
+        stats.changed = true;
+        crate::sccp::run(f);
+        loops = find_loops(f);
+    }
+    if cfg.opt_mode >= 2 && hoist_cond_strided_elem_loads(f, &loops) > 0 {
+        stats.changed = true;
+        crate::sccp::run(f);
+        decide(f, &mut stats);
+        // Wave 120 (#B, `#2852` §3): Immediately fold all 4 fields (`a, b, c, d`) of counted 16B/32B
+        // struct-eq loops into `2× V128` (`VecLoad + VecXor + VecOr + VecAnyTrue`) and hoist invariant
+        // `VecInsert` target vectors out of the loop BEFORE `vectorize::run` (eliminating 8× `uzp` AoS transpose!).
+        if crate::gvn::fold_eq_chains_and_v128(f) {
+            loops = find_loops(f);
+            if !loops.is_empty() && loops.len() <= MAX_LICM_LOOPS {
+                run_licm_with_ro(f, &mut loops, attrs, ro_data);
+            }
+        }
+        loops = find_loops(f);
+    }
+
+    // 4c. Wave 119 (#C): Dominating `i < len` loop bounds-check elimination (also handles large functions with
+    //     `> 64` loops where `ranges.rs` skips loop facts, bottom-tested `i + 1 != len` loops, and `min(len, n)`!).
+    if cfg.opt_mode >= 2 && !loops.is_empty() {
+        let dom_bce = elim_dom_loop_bounds_checks(f, &loops);
+        if dom_bce > 0 {
+            stats.bce_removed += dom_bce;
+            stats.changed = true;
+            crate::sccp::simplify_cfg(f);
+            let _ = find_loops(f);
+        }
+    }
 
     // 5. Vectorization (`-O2`/`-O3`/`-O4`), of loops that are innermost once bits are counted without one.
     if cfg.vectorize {
@@ -230,6 +322,18 @@ pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
     let x64 = cfg.target.is_x86_64();
     set_loop_depths(f);
     stats.changed |= check::pass(f, "loop_opt.addresses", |f| crate::lsr::addresses(f, x64)) > 0;
+
+    // 8b. Wave 119 (#C): Pointer Induction-Variable Strength Reduction (`i * stride -> ptr += stride`)
+    //     Handles remaining `Add(base: Ptr, Shl/Mul(iv + k, stride))`, `PtrIdx(base, iv, scale)`, and strided
+    //     shadow-IV pointer adds (including 4×-unrolled loops, `Call(&arr[i])`, `MemCpy`, `Atomic*`, `Prefetch`,
+    //     and single-access loops skipped by `lsr::addresses`), also exposing dead `iv` to `lsr::countdown`!
+    {
+        let mut ptr_loops = find_loops(f);
+        if !ptr_loops.is_empty() && ptr_loops.len() <= MAX_LOOPS {
+            let empty_skip: FxSet<u32> = FxSet::default();
+            stats.changed |= run_ptr_ivsr(f, &mut ptr_loops, &empty_skip);
+        }
+    }
 
     // 9. Countdown Trip-Counter Transform (`-O2`/`-O3`/`-O4`):
     //    Rewrites bottom-tested counted loops whose IV is dead in the body (`iv = phi(init, iv +/- 1);
@@ -701,15 +805,2151 @@ fn is_licm_pure(inst: &Inst) -> bool {
         | Inst::FpTrunc { .. }
         | Inst::Bitcast { .. }
         | Inst::PtrIdx { .. }
-        | Inst::VecSplat { .. } => true,
+        | Inst::VecSplat { .. }
+        | Inst::VecInsert { .. }
+        | Inst::VecLow { .. }
+        | Inst::VecConst { .. } => true,
         Inst::IntBin { op, .. } => !matches!(op, IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem),
         Inst::IntBinImm { ty, op, imm, .. } => !op.may_trap_by(ty, imm),
         _ => false,
     }
 }
 
+/// Standalone LICM pass for post-SLP (`vectorize::run_straight`) cleanup in `lib.rs` (hoists newly emitted
+/// loop-invariant `VecSplat`/`VecConst`/`VecInsert` constants out of SwissTable probe & SIMD loops!).
+pub(crate) fn licm_only(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+) -> bool {
+    if f.blocks.len() < 2 || f.inst_count() > MAX_LOOP_OPT_INSTS {
+        return false;
+    }
+    let mut loops = find_loops(f);
+    if loops.is_empty() || loops.len() > MAX_LICM_LOOPS {
+        return false;
+    }
+    run_licm_with_ro(f, &mut loops, attrs, ro_data)
+}
+
+#[allow(dead_code)]
 fn run_licm(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAttrs]>) -> bool {
-    crate::check::pass(f, "loop_opt.licm", |f| run_licm_pass(f, loops, attrs))
+    run_licm_with_ro(f, loops, attrs, None)
+}
+
+fn run_licm_with_ro(
+    f: &mut SsaFn,
+    loops: &mut [NaturalLoop],
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+) -> bool {
+    crate::check::pass(f, "loop_opt.licm", |f| run_licm_pass(f, loops, attrs, ro_data))
+}
+
+/// Wave 106 (`#2453` §2): True Loop Unswitching using `crate::clone::{clone_blocks, edge_removed, definitions, repair}`.
+/// Hoists loop-invariant internal branches (`BrIf` / `BrICmpImm` / `BrICmp` whose operands strictly dominate the loop
+/// header and whose `then_bb`/`else_bb` both lie in the loop) into a single preheader guard selecting between two
+/// specialized dead-branch-folded loop copies (`L_true` and `L_false`).
+fn unswitch_loops(f: &mut SsaFn, initial_loops: &[NaturalLoop]) -> usize {
+    if initial_loops.is_empty() || f.blocks.len() > 256 {
+        return 0;
+    }
+    crate::check::pass(f, "loop_opt.unswitch", |f| unswitch_loops_pass(f))
+}
+
+fn unswitch_loops_pass(f: &mut SsaFn) -> usize {
+    const MAX_UNSWITCHES_PER_FN: usize = 4;
+    const MAX_UNSWITCH_BLOCKS: usize = 12;
+    const MAX_UNSWITCH_INSTS: usize = 56;
+
+    let mut unswitched = 0usize;
+    for _ in 0..MAX_UNSWITCHES_PER_FN {
+        if f.blocks.len() > 256 {
+            break;
+        }
+        let loops = find_loops(f);
+        if loops.is_empty() {
+            break;
+        }
+        let (dom, preds) = DomTree::compute_with_preds(f);
+        let nv = f.val_ty.len();
+        let mut def_block: Vec<Option<BlockId>> = vec![None; nv];
+        let mut is_lpad = vec![false; f.blocks.len()];
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            let bid = BlockId(bi as u32);
+            for phi in &blk.phis {
+                def_block[phi.dst.index()] = Some(bid);
+            }
+            for inst in &blk.insts {
+                inst.for_each_def(|d| def_block[d.index()] = Some(bid));
+                if let Inst::Call(ci) = inst
+                    && let Some(lp) = ci.lpad
+                {
+                    is_lpad[lp.index()] = true;
+                }
+            }
+        }
+
+        let mut cand: Option<(BlockId, Vec<BlockId>, BlockId, Terminator, BlockId, BlockId, Vec<BlockId>)> = None;
+        for lp in &loops {
+            let hdr = lp.header;
+            if hdr == BlockId::ENTRY
+                || is_lpad[hdr.index()]
+                || !dom.is_reachable(hdr)
+                || lp.body.len() > MAX_UNSWITCH_BLOCKS
+                || lp.body.len() < 2
+            {
+                continue;
+            }
+            let mut total_insts = 0usize;
+            let mut bad = false;
+            for &bi in &lp.body {
+                let b = &f.blocks[bi as usize];
+                total_insts += b.insts.len() + b.phis.len();
+                if total_insts > MAX_UNSWITCH_INSTS || matches!(b.term, Terminator::Switch { .. }) {
+                    bad = true;
+                    break;
+                }
+                if b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some())) {
+                    bad = true;
+                    break;
+                }
+            }
+            if bad {
+                continue;
+            }
+            let pre_preds: Vec<BlockId> = preds[hdr.index()]
+                .iter()
+                .copied()
+                .filter(|p| !lp.body.contains(&p.0) && dom.is_reachable(*p))
+                .collect();
+            if pre_preds.is_empty() {
+                continue;
+            }
+            let is_inv = |v: Val| -> bool {
+                v.is_valid()
+                    && def_block[v.index()].is_some_and(|db| {
+                        db != hdr && !lp.body.contains(&db.0) && dom.dominates(db, hdr)
+                    })
+            };
+            let mut body_blocks: Vec<BlockId> = lp.body.iter().map(|&b| BlockId(b)).collect();
+            body_blocks.sort_unstable_by_key(|b| b.0);
+            if let Some(pos) = body_blocks.iter().position(|&b| b == hdr) {
+                body_blocks.swap(0, pos);
+            }
+            for &bb in &body_blocks {
+                let term = f.blocks[bb.index()].term.clone();
+                let found = match term {
+                    Terminator::BrIf { cond, then_bb, else_bb }
+                        if then_bb != else_bb
+                            && lp.body.contains(&then_bb.0)
+                            && lp.body.contains(&else_bb.0)
+                            && is_inv(cond) =>
+                    {
+                        Some((then_bb, else_bb))
+                    }
+                    Terminator::BrICmpImm { lhs, then_bb, else_bb, .. }
+                        if then_bb != else_bb
+                            && lp.body.contains(&then_bb.0)
+                            && lp.body.contains(&else_bb.0)
+                            && is_inv(lhs) =>
+                    {
+                        Some((then_bb, else_bb))
+                    }
+                    Terminator::BrICmp { lhs, rhs, then_bb, else_bb, .. }
+                        if then_bb != else_bb
+                            && lp.body.contains(&then_bb.0)
+                            && lp.body.contains(&else_bb.0)
+                            && is_inv(lhs)
+                            && is_inv(rhs) =>
+                    {
+                        Some((then_bb, else_bb))
+                    }
+                    _ => None,
+                };
+                if let Some((then_bb, else_bb)) = found {
+                    cand = Some((hdr, body_blocks, bb, term, then_bb, else_bb, pre_preds));
+                    break;
+                }
+            }
+            if cand.is_some() {
+                break;
+            }
+        }
+
+        let Some((hdr, body_blocks, br_bb, inv_term, then_bb, else_bb, pre_preds)) = cand else {
+            break;
+        };
+
+        let guard_bb = f.new_block();
+        f.blocks[guard_bb.index()].loop_depth = f.blocks[hdr.index()].loop_depth.saturating_sub(1);
+        f.blocks[guard_bb.index()].is_cold = f.blocks[hdr.index()].is_cold;
+
+        let cl = crate::clone::clone_blocks(f, &body_blocks);
+        let hdr_false = cl.block(hdr);
+
+        // Redirect all outside predecessors from `hdr` to `guard_bb`.
+        for &p in &pre_preds {
+            f.blocks[p.index()].term.remap_succs(|s| {
+                if *s == hdr {
+                    *s = guard_bb;
+                }
+            });
+        }
+
+        // Thread `hdr`'s outside-loop Phi inputs through `guard_bb` into BOTH `hdr` and `hdr_false`!
+        let n_phis = f.blocks[hdr.index()].phis.len();
+        for pi in 0..n_phis {
+            let ty = f.blocks[hdr.index()].phis[pi].ty;
+            let mut outside_args: Vec<(BlockId, Val)> = Vec::new();
+            f.blocks[hdr.index()].phis[pi].args.retain(|&(pr, v)| {
+                if pre_preds.contains(&pr) {
+                    outside_args.push((pr, v));
+                    false
+                } else {
+                    true
+                }
+            });
+            let incoming_v = if outside_args.len() == 1 {
+                outside_args[0].1
+            } else {
+                let gv = f.new_val(ty);
+                f.blocks[guard_bb.index()].phis.push(Phi { dst: gv, ty, args: outside_args });
+                gv
+            };
+            f.blocks[hdr.index()].phis[pi].args.push((guard_bb, incoming_v));
+            f.blocks[hdr_false.index()].phis[pi].args.push((guard_bb, incoming_v));
+        }
+
+        // Install the loop-invariant guard terminator on `guard_bb`.
+        f.blocks[guard_bb.index()].term = match inv_term {
+            Terminator::BrIf { cond, .. } => Terminator::BrIf { cond, then_bb: hdr, else_bb: hdr_false },
+            Terminator::BrICmpImm { ty, op, lhs, imm, .. } => {
+                Terminator::BrICmpImm { ty, op, lhs, imm, then_bb: hdr, else_bb: hdr_false }
+            }
+            Terminator::BrICmp { ty, op, lhs, rhs, .. } => {
+                Terminator::BrICmp { ty, op, lhs, rhs, then_bb: hdr, else_bb: hdr_false }
+            }
+            _ => unreachable!(),
+        };
+
+        // Fold the invariant branch in both specialized loops!
+        f.blocks[br_bb.index()].term = Terminator::Jump(then_bb);
+        crate::clone::edge_removed(f, br_bb, else_bb);
+        let br_false = cl.block(br_bb);
+        f.blocks[br_false.index()].term = Terminator::Jump(cl.block(else_bb));
+        crate::clone::edge_removed(f, br_false, cl.block(then_bb));
+
+        // Repair SSA dominance for all cloned values + drop unreachable dead halves!
+        let defs = crate::clone::definitions(&[cl]);
+        crate::clone::repair(f, &defs);
+        crate::sccp::simplify_cfg(f);
+        unswitched += 1;
+    }
+
+    unswitched
+}
+
+/// First-Iteration Loop Peeling: peels iteration 0 out of compact single-latch loops whose header Phi
+/// transitions from a first-iteration constant (`first = true` / `prev = None`) to a steady-state constant
+/// (`false`) or `NonNull` value branched on inside the loop body!
+fn peel_loops(f: &mut SsaFn, loops: &[NaturalLoop]) -> usize {
+    if loops.is_empty() || loops.len() > MAX_LOOPS || f.blocks.len() > 256 {
+        return 0;
+    }
+    crate::check::pass(f, "loop_opt.peel", peel_loops_pass)
+}
+
+fn peel_loops_pass(f: &mut SsaFn) -> usize {
+    const MAX_PEELS_PER_FN: usize = 2;
+    const MAX_PEEL_BLOCKS: usize = 8;
+    const MAX_PEEL_INSTS: usize = 40;
+
+    let mut peeled = 0usize;
+    let mut peeled_hdrs: FxSet<u32> = FxSet::default();
+
+    for _ in 0..MAX_PEELS_PER_FN {
+        if f.blocks.len() > 256 {
+            break;
+        }
+        let loops = find_loops(f);
+        if loops.is_empty() {
+            break;
+        }
+        let (dom, preds) = DomTree::compute_with_preds(f);
+        let nv = f.val_ty.len();
+        let mut const_val: Vec<Option<u64>> = vec![None; nv];
+        let mut is_nonnull_def = vec![false; nv];
+        let mut is_lpad = vec![false; f.blocks.len()];
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            for inst in &blk.insts {
+                match *inst {
+                    Inst::Const { dst, ty, val } => {
+                        let m = val & ty.mask_u64();
+                        const_val[dst.index()] = Some(m);
+                        if m != 0 {
+                            is_nonnull_def[dst.index()] = true;
+                        }
+                    }
+                    Inst::StackAddr { dst, .. }
+                    | Inst::ParamAddr { dst, .. }
+                    | Inst::GlobalAddr {
+                        dst,
+                        kind:
+                            crate::ir::GlobalKind::Data(_)
+                            | crate::ir::GlobalKind::Rodata(_)
+                            | crate::ir::GlobalKind::Func(_)
+                            | crate::ir::GlobalKind::Tls(_),
+                    } => {
+                        is_nonnull_def[dst.index()] = true;
+                    }
+                    Inst::Call(ref ci) => {
+                        if let Some(lp) = ci.lpad {
+                            is_lpad[lp.index()] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let _ = bi;
+        }
+
+        let mut cand: Option<(NaturalLoop, BlockId)> = None;
+        for lp in &loops {
+            let hdr = lp.header;
+            if hdr == BlockId::ENTRY
+                || peeled_hdrs.contains(&hdr.0)
+                || is_lpad[hdr.index()]
+                || !dom.is_reachable(hdr)
+                || lp.latches.len() != 1
+                || lp.body.len() > MAX_PEEL_BLOCKS
+                || f.blocks[hdr.index()].phis.is_empty()
+            {
+                continue;
+            }
+            let latch = lp.latches[0];
+            // Require every in-loop predecessor of `hdr` to be the single `latch` (clean single back-edge).
+            let in_loop_preds = preds[hdr.index()].iter().filter(|p| lp.body.contains(&p.0)).count();
+            if in_loop_preds != 1 {
+                continue;
+            }
+            // Require at least one reachable outside predecessor.
+            let has_out = preds[hdr.index()]
+                .iter()
+                .any(|p| !lp.body.contains(&p.0) && dom.is_reachable(*p));
+            if !has_out {
+                continue;
+            }
+            // Size + side-effect / call / switch / lpad guard.
+            let mut total_insts = 0usize;
+            let mut bad = false;
+            for &bi in &lp.body {
+                let b = &f.blocks[bi as usize];
+                total_insts += b.insts.len() + b.phis.len();
+                if total_insts > MAX_PEEL_INSTS || matches!(b.term, Terminator::Switch { .. }) {
+                    bad = true;
+                    break;
+                }
+                if b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some() || !b.is_cold)) {
+                    bad = true;
+                    break;
+                }
+            }
+            if bad {
+                continue;
+            }
+
+            // Look for a profitable header Phi:
+            //   (A) `init = Const(c0)`, `latch = Const(c1)` with `c0 != c1`, tested in loop body, OR
+            //   (B) `init = Const(0)`, `latch` proven non-zero (`f.nonnull` or `is_nonnull_def`), tested `== 0`/`!= 0` in body!
+            let mut profitable = false;
+            for phi in &f.blocks[hdr.index()].phis {
+                let mut init_c: Option<Option<u64>> = None;
+                let mut latch_v: Option<Val> = None;
+                for &(pr, v) in &phi.args {
+                    if pr == latch {
+                        latch_v = Some(v);
+                    } else if !lp.body.contains(&pr.0) && dom.is_reachable(pr) {
+                        let c = const_val[v.index()];
+                        match init_c {
+                            None => init_c = Some(c),
+                            Some(prev) if prev == c => {}
+                            Some(_) => init_c = Some(None),
+                        }
+                    }
+                }
+                let (Some(Some(c0)), Some(lv)) = (init_c, latch_v) else { continue };
+                let is_const_flip = const_val[lv.index()].is_some_and(|c1| c1 != c0);
+                let is_zero_to_nz = c0 == 0 && (is_nonnull_def[lv.index()] || f.nonnull.contains(lv));
+                if !is_const_flip && !is_zero_to_nz {
+                    continue;
+                }
+                // Confirm `phi.dst` actually drives a branch or select inside `lp.body`.
+                let pv = phi.dst;
+                let tested = lp.body.iter().any(|&bi| {
+                    let b = &f.blocks[bi as usize];
+                    let term_hit = match b.term {
+                        Terminator::BrIf { cond, .. } => cond == pv,
+                        Terminator::BrICmpImm { lhs, imm, .. } => {
+                            lhs == pv && (is_const_flip || imm == 0)
+                        }
+                        Terminator::BrICmp { lhs, rhs, .. } => is_const_flip && (lhs == pv || rhs == pv),
+                        _ => false,
+                    };
+                    term_hit
+                        || b.insts.iter().any(|i| match *i {
+                            Inst::ICmpImm { lhs, imm, .. } => lhs == pv && (is_const_flip || imm == 0),
+                            Inst::ICmp { lhs, rhs, .. } => is_const_flip && (lhs == pv || rhs == pv),
+                            Inst::Select { cond, .. } => cond == pv,
+                            _ => false,
+                        })
+                });
+                if tested {
+                    profitable = true;
+                    break;
+                }
+            }
+            if profitable {
+                cand = Some((lp.clone(), latch));
+                break;
+            }
+        }
+
+        let Some((lp, latch)) = cand else {
+            break;
+        };
+        let hdr = lp.header;
+        let Some(pre) = ensure_preheader(f, &lp) else {
+            peeled_hdrs.insert(hdr.0);
+            continue;
+        };
+
+        let mut body_blocks: Vec<BlockId> = lp.body.iter().map(|&b| BlockId(b)).collect();
+        body_blocks.sort_unstable_by_key(|b| b.0);
+        if let Some(pos) = body_blocks.iter().position(|&b| b == hdr) {
+            body_blocks.swap(0, pos);
+        }
+
+        let cl = crate::clone::clone_blocks(f, &body_blocks);
+        let peel_hdr = cl.block(hdr);
+        let peel_latch = cl.block(latch);
+
+        // Decrease `loop_depth` on peeled blocks (they now execute outside the loop!).
+        for &(_, pb) in &cl.blocks {
+            f.blocks[pb.index()].loop_depth = f.blocks[pb.index()].loop_depth.saturating_sub(1);
+        }
+
+        // Redirect `pre -> hdr` to `pre -> peel_hdr`.
+        f.blocks[pre.index()].term.remap_succs(|s| {
+            if *s == hdr {
+                *s = peel_hdr;
+            }
+        });
+
+        // Redirect `peel_latch`'s back-edge from `peel_hdr` to `hdr`.
+        f.blocks[peel_latch.index()].term.remap_succs(|s| {
+            if *s == peel_hdr {
+                *s = hdr;
+            }
+        });
+
+        // Rewire `peel_hdr` Phis (now single-pred from `pre`) and `hdr` Phis (now `(peel_latch, cl.val(lv))` + `(latch, lv)`).
+        let n_phis = f.blocks[hdr.index()].phis.len();
+        for pi in 0..n_phis {
+            let init_v = f.blocks[hdr.index()].phis[pi]
+                .args
+                .iter()
+                .find(|&&(pr, _)| pr == pre)
+                .map(|&(_, v)| v);
+            let latch_v = f.blocks[hdr.index()].phis[pi]
+                .args
+                .iter()
+                .find(|&&(pr, _)| pr == latch)
+                .map(|&(_, v)| v);
+            let (Some(iv), Some(lv)) = (init_v, latch_v) else {
+                continue;
+            };
+            f.blocks[peel_hdr.index()].phis[pi].args = vec![(pre, iv)];
+            let peeled_lv = cl.val(lv);
+            for (pr, v) in &mut f.blocks[hdr.index()].phis[pi].args {
+                if *pr == pre {
+                    *pr = peel_latch;
+                    *v = peeled_lv;
+                }
+            }
+        }
+
+        // Repair SSA dominance for all cloned values + fold single-pred Phis & dead branches!
+        let defs = crate::clone::definitions(&[cl]);
+        crate::clone::repair(f, &defs);
+        crate::sccp::simplify_cfg(f);
+        peeled_hdrs.insert(hdr.0);
+        peeled += 1;
+    }
+
+    peeled
+}
+
+/// True iff `[off .. off + bytes)` relative to entry parameter `p` is covered by `f.param_word_freeze`
+/// (which `concorde-lower` strictly guarantees lies inside the sized prefix `lay.size` of `*p` AND is `Freeze`,
+/// making speculative hoisting from conditional loop blocks 100% fault-free and alias-free!).
+#[inline]
+fn param_word_freeze_covers(f: &SsaFn, p: Val, off: i64, bytes: u32) -> bool {
+    if f.param_word_freeze.is_empty() || off < 0 || bytes == 0 {
+        return false;
+    }
+    let Some(hi) = off.checked_add(bytes as i64) else {
+        return false;
+    };
+    if hi > 512 {
+        return false;
+    }
+    let Some(&(_, mask)) = f.param_word_freeze.iter().find(|&&(pv, _)| pv == p) else {
+        return false;
+    };
+    let w_lo = (off as u64) >> 3;
+    let w_hi = ((hi - 1) as u64) >> 3;
+    let span = w_hi - w_lo + 1;
+    let need = if span >= 64 { u64::MAX } else { ((1u64 << span) - 1) << w_lo };
+    (mask & need) == need
+}
+
+/// Wave 108 (`#2525` / `#2464` §1): Hoists conditional-block loop-invariant field loads (`[p, off]` for
+/// `0 < off && off + size <= 64`, e.g., `&target.b/.c/.d` in `struct32_eq_scan`) into a fast preheader
+/// when `[p, 0..8)` ALREADY executes unconditionally on every loop entry (`always_runs` in `hdr`), guarded
+/// by ONE predicted-taken same-4KiB-page check `((p & 4095) <= (4096 - max_end))` with a cold fallback loop!
+fn hoist_cond_inv_loads(
+    f: &mut SsaFn,
+    loops: &[NaturalLoop],
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData>,
+) -> usize {
+    if loops.is_empty() || loops.len() > MAX_LOOPS || f.blocks.len() > 256 {
+        return 0;
+    }
+    crate::check::pass(f, "loop_opt.hoist_cond_loads", |f| {
+        hoist_cond_inv_loads_pass(f, attrs, ro_data)
+    })
+}
+
+/// Maps each pointer SSA value derived via `Copy`/`Bitcast`/`IntBinImm(Add|Sub)` to `(root_ptr, byte_off)`
+/// where `root_ptr` has `Ty::Ptr`.
+fn build_ptr_base_off(f: &SsaFn, rpo: &[BlockId]) -> Vec<Option<(Val, i64)>> {
+    let mut base_off: Vec<Option<(Val, i64)>> = vec![None; f.val_ty.len()];
+    for &bid in rpo {
+        for inst in &f.blocks[bid.index()].insts {
+            match *inst {
+                Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. }
+                    if f.val_ty[dst.index()] == Ty::Ptr && f.val_ty[src.index()] == Ty::Ptr =>
+                {
+                    base_off[dst.index()] = base_off[src.index()].or(Some((src, 0)));
+                }
+                Inst::IntBinImm { dst, op: IntBinOp::Add | IntBinOp::Sub, lhs, imm, .. }
+                    if f.val_ty[dst.index()] == Ty::Ptr && f.val_ty[lhs.index()] == Ty::Ptr =>
+                {
+                    let is_sub = matches!(*inst, Inst::IntBinImm { op: IntBinOp::Sub, .. });
+                    let raw_d = imm as i64;
+                    if let Some(d) = if is_sub { raw_d.checked_neg() } else { Some(raw_d) } {
+                        let (bp, bo) = base_off[lhs.index()].unwrap_or((lhs, 0));
+                        if let Some(tot) = bo.checked_add(d) {
+                            base_off[dst.index()] = Some((bp, tot));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    base_off
+}
+
+#[inline]
+fn resolve_ptr_off(base_off: &[Option<(Val, i64)>], ptr: Val, off: i32) -> Option<(Val, i64)> {
+    let (bp, bo) = base_off.get(ptr.index()).copied().flatten().unwrap_or((ptr, 0));
+    Some((bp, bo.checked_add(off as i64)?))
+}
+
+fn hoist_cond_inv_loads_pass(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData>,
+) -> usize {
+    const MAX_VERSIONS_PER_FN: usize = 2;
+    const MAX_VER_BLOCKS: usize = 10;
+    const MAX_VER_INSTS: usize = 48;
+    const MAX_FIELD_END: i64 = 64;
+
+    let mut hoisted_loops = 0usize;
+    let mut done_hdrs: FxSet<u32> = FxSet::default();
+
+    for _ in 0..MAX_VERSIONS_PER_FN {
+        if f.blocks.len() > 256 {
+            break;
+        }
+        let loops = find_loops(f);
+        if loops.is_empty() {
+            break;
+        }
+        let (dom, preds) = DomTree::compute_with_preds(f);
+        let ptrs = crate::mem_opt::PtrTable::build_with_rpo_and_ro(f, &dom.rpo, ro_data);
+        let na_info = crate::mem_opt::NoaliasParamInfo::build(f, &dom.rpo, attrs);
+        let slot_min_cap = crate::mem_opt::compute_slot_min_cap_off(f, &ptrs, attrs);
+        let ptr_base_off = build_ptr_base_off(f, &dom.rpo);
+
+        let nv = f.val_ty.len();
+        let mut is_lpad = vec![false; f.blocks.len()];
+        let mut def_block: Vec<Option<BlockId>> = vec![None; nv];
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            let bid = BlockId(bi as u32);
+            for phi in &blk.phis {
+                def_block[phi.dst.index()] = Some(bid);
+            }
+            for inst in &blk.insts {
+                inst.for_each_def(|d| def_block[d.index()] = Some(bid));
+                if let Inst::Call(ci) = inst
+                    && let Some(lp) = ci.lpad
+                {
+                    is_lpad[lp.index()] = true;
+                }
+            }
+        }
+
+        // Candidate: `(lp, ptr_val, max_end, loads: Vec<(BlockId, usize, Val, Ty, i32)>, pre_preds)`.
+        let mut cand: Option<(NaturalLoop, Val, i64, Vec<(BlockId, usize, Val, Ty, i32)>, Vec<BlockId>)> = None;
+
+        for lp in &loops {
+            let hdr = lp.header;
+            if hdr == BlockId::ENTRY
+                || done_hdrs.contains(&hdr.0)
+                || f.blocks[hdr.index()].is_cold
+                || is_lpad[hdr.index()]
+                || !dom.is_reachable(hdr)
+                || lp.body.len() < 2
+                || lp.body.len() > MAX_VER_BLOCKS
+            {
+                continue;
+            }
+            let pre_preds: Vec<BlockId> = preds[hdr.index()]
+                .iter()
+                .copied()
+                .filter(|p| !lp.body.contains(&p.0) && dom.is_reachable(*p))
+                .collect();
+            if pre_preds.is_empty() {
+                continue;
+            }
+            let mut total_insts = 0usize;
+            let mut bad = false;
+            let mut loop_has_write_or_call = false;
+            let mut loop_writes: Vec<crate::mem_opt::MemLoc> = Vec::new();
+            for &bi in &lp.body {
+                let b = &f.blocks[bi as usize];
+                total_insts += b.insts.len() + b.phis.len();
+                if total_insts > MAX_VER_INSTS || matches!(b.term, Terminator::Switch { .. }) {
+                    bad = true;
+                    break;
+                }
+                for inst in &b.insts {
+                    match *inst {
+                        Inst::Call(ref ci) => {
+                            if ci.lpad.is_some() {
+                                bad = true;
+                                break;
+                            }
+                            let ro_call = match ci.target {
+                                CallTarget::Direct(cid) => attrs
+                                    .and_then(|a| a.get(cid as usize))
+                                    .is_some_and(|a| a.is_readonly() || a.is_nomem()),
+                                _ => false,
+                            };
+                            if !ro_call {
+                                loop_has_write_or_call = true;
+                            }
+                        }
+                        Inst::Store { ty, ptr, off, .. } => {
+                            loop_writes.push(ptrs.loc_of_ptr(ptr, off, ty.bytes()));
+                        }
+                        Inst::VecStore { ptr, off, .. } => {
+                            loop_writes.push(ptrs.loc_of_ptr(ptr, off, 16));
+                        }
+                        Inst::StoreIdx { .. }
+                        | Inst::MemCpy { .. }
+                        | Inst::AtomicStore { .. }
+                        | Inst::AtomicRmw { .. }
+                        | Inst::AtomicCas { .. }
+                        | Inst::Fence { .. } => {
+                            loop_has_write_or_call = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if bad {
+                    break;
+                }
+            }
+            if bad {
+                continue;
+            }
+
+            // Determine `hdr_sure`: prefix of `hdr.insts` guaranteed to execute on every loop entry.
+            let hdr_sure = f.blocks[hdr.index()]
+                .insts
+                .iter()
+                .position(|i| matches!(i, Inst::Call(_) | Inst::IntBin { op: IntBinOp::SDiv | IntBinOp::UDiv | IntBinOp::SRem | IntBinOp::URem, .. }))
+                .unwrap_or(f.blocks[hdr.index()].insts.len());
+
+            let is_inv_ptr = |p: Val| -> bool {
+                p.is_valid()
+                    && f.val_ty[p.index()] == Ty::Ptr
+                    && def_block[p.index()].is_some_and(|db| {
+                        db != hdr && !lp.body.contains(&db.0) && dom.dominates(db, hdr)
+                    })
+            };
+
+            // Collect loop-invariant pointers unconditionally dereferenced at `[p, 0..)` in `hdr[..hdr_sure]`
+            // OR already LICM-hoisted into a dominating preheader / dominator block (`param_readonly` params
+            // cannot be freed/mutated for the duration of `f`; for general pointers check immediate single preheader
+            // after its last Call, which is exactly where `run_licm_with_ro` hoists `[target + 0]`).
+            let mut hdr_deref_ptrs: Vec<Val> = Vec::new();
+            let mut note_deref_load = |ptr: Val, off: i32| {
+                if let Some((rp, tot_off)) = resolve_ptr_off(&ptr_base_off, ptr, off)
+                    && tot_off == 0
+                    && is_inv_ptr(rp)
+                    && !hdr_deref_ptrs.contains(&rp)
+                {
+                    hdr_deref_ptrs.push(rp);
+                }
+            };
+            for inst in &f.blocks[hdr.index()].insts[..hdr_sure] {
+                if let Inst::Load { ptr, off, .. } | Inst::VecLoad { ptr, off, .. } = *inst {
+                    note_deref_load(ptr, off);
+                }
+            }
+            if pre_preds.len() == 1 {
+                let pre = pre_preds[0];
+                let after_call = f.blocks[pre.index()]
+                    .insts
+                    .iter()
+                    .rposition(|i| matches!(i, Inst::Call(_)))
+                    .map_or(0, |p| p + 1);
+                for inst in &f.blocks[pre.index()].insts[after_call..] {
+                    if let Inst::Load { ptr, off, .. } | Inst::VecLoad { ptr, off, .. } = *inst {
+                        note_deref_load(ptr, off);
+                    }
+                }
+            }
+            if !f.param_readonly.is_empty() {
+                for &db in &dom.rpo {
+                    if db == hdr || lp.body.contains(&db.0) || !dom.dominates(db, hdr) {
+                        continue;
+                    }
+                    for inst in &f.blocks[db.index()].insts {
+                        if let Inst::Load { ptr, off, .. } | Inst::VecLoad { ptr, off, .. } = *inst
+                            && let Some((rp, tot_off)) = resolve_ptr_off(&ptr_base_off, ptr, off)
+                            && tot_off == 0
+                            && f.param_readonly.contains(rp)
+                            && is_inv_ptr(rp)
+                            && !hdr_deref_ptrs.contains(&rp)
+                        {
+                            hdr_deref_ptrs.push(rp);
+                        }
+                    }
+                }
+            }
+            if hdr_deref_ptrs.is_empty() {
+                continue;
+            }
+
+            // Track values used outside `lp.body` so we only hoist loads whose results stay inside `lp.body`.
+            let mut used_outside = vec![false; nv];
+            for (bi, b) in f.blocks.iter().enumerate() {
+                if lp.body.contains(&(bi as u32)) {
+                    continue;
+                }
+                for phi in &b.phis {
+                    for &(_, v) in &phi.args {
+                        used_outside[v.index()] = true;
+                    }
+                }
+                for inst in &b.insts {
+                    inst.for_each_use(|v| used_outside[v.index()] = true);
+                }
+                b.term.for_each_use(|v| used_outside[v.index()] = true);
+            }
+
+            for &cand_ptr in &hdr_deref_ptrs {
+                let mut loads: Vec<(BlockId, usize, Val, Ty, i32)> = Vec::new();
+                let mut max_end = 0i64;
+                for &bi in &lp.body {
+                    let b = &f.blocks[bi as usize];
+                    for (ii, inst) in b.insts.iter().enumerate() {
+                        if bi == hdr.0 && ii < hdr_sure {
+                            continue;
+                        }
+                        let Inst::Load { dst, ty, ptr, off } = *inst else { continue };
+                        let Some((rp, tot_off)) = resolve_ptr_off(&ptr_base_off, ptr, off) else { continue };
+                        if rp != cand_ptr || tot_off <= 0 || used_outside[dst.index()] {
+                            continue;
+                        }
+                        let Ok(tot_off32) = i32::try_from(tot_off) else { continue };
+                        let end = tot_off.saturating_add(ty.bytes() as i64);
+                        if end > MAX_FIELD_END {
+                            continue;
+                        }
+                        let loc = ptrs.loc_of_ptr(cand_ptr, tot_off32, ty.bytes());
+                        let readonly_or_unmod = ptrs.is_readonly_loc(f, loc)
+                            || (!loop_has_write_or_call
+                                && !loop_writes
+                                    .iter()
+                                    .any(|&w| na_info.may_alias_loc(f, loc, w, &slot_min_cap)));
+                        if !readonly_or_unmod {
+                            continue;
+                        }
+                        max_end = max_end.max(end);
+                        loads.push((BlockId(bi), ii, dst, ty, tot_off32));
+                    }
+                }
+                if !loads.is_empty() && max_end <= MAX_FIELD_END {
+                    cand = Some((lp.clone(), cand_ptr, max_end, loads, pre_preds));
+                    break;
+                }
+            }
+            if cand.is_some() {
+                break;
+            }
+        }
+
+        let Some((lp, cand_ptr, max_end, loads, pre_preds)) = cand else {
+            break;
+        };
+        let hdr = lp.header;
+        let mut body_blocks: Vec<BlockId> = lp.body.iter().map(|&b| BlockId(b)).collect();
+        body_blocks.sort_unstable_by_key(|b| b.0);
+        if let Some(pos) = body_blocks.iter().position(|&b| b == hdr) {
+            body_blocks.swap(0, pos);
+        }
+
+        let guard_bb = f.new_block();
+        let fast_pre = f.new_block();
+        let slow_pre = f.new_block();
+        let outer_depth = f.blocks[hdr.index()].loop_depth.saturating_sub(1);
+        f.blocks[guard_bb.index()].loop_depth = outer_depth;
+        f.blocks[guard_bb.index()].is_cold = f.blocks[hdr.index()].is_cold;
+        f.blocks[fast_pre.index()].loop_depth = outer_depth;
+        f.blocks[fast_pre.index()].is_cold = f.blocks[hdr.index()].is_cold;
+        f.blocks[slow_pre.index()].loop_depth = outer_depth;
+        f.blocks[slow_pre.index()].is_cold = true;
+
+        // Clone original loop as the cold 0.8% page-straddling fallback BEFORE modifying the fast loop!
+        let cl = crate::clone::clone_blocks(f, &body_blocks);
+        let slow_hdr = cl.block(hdr);
+        for &(_, sb) in &cl.blocks {
+            f.blocks[sb.index()].is_cold = true;
+        }
+
+        // Redirect all outside predecessors from `hdr` to `guard_bb`.
+        for &p in &pre_preds {
+            f.blocks[p.index()].term.remap_succs(|s| {
+                if *s == hdr {
+                    *s = guard_bb;
+                }
+            });
+        }
+
+        // Thread `hdr`'s outside Phi args through `guard_bb` into BOTH `hdr` (via `fast_pre`) and `slow_hdr` (via `slow_pre`)!
+        let n_phis = f.blocks[hdr.index()].phis.len();
+        for pi in 0..n_phis {
+            let ty = f.blocks[hdr.index()].phis[pi].ty;
+            let mut outside_args: Vec<(BlockId, Val)> = Vec::new();
+            f.blocks[hdr.index()].phis[pi].args.retain(|&(pr, v)| {
+                if pre_preds.contains(&pr) {
+                    outside_args.push((pr, v));
+                    false
+                } else {
+                    true
+                }
+            });
+            let incoming_v = if outside_args.len() == 1 {
+                outside_args[0].1
+            } else {
+                let gv = f.new_val(ty);
+                f.blocks[guard_bb.index()].phis.push(Phi { dst: gv, ty, args: outside_args });
+                gv
+            };
+            f.blocks[hdr.index()].phis[pi].args.push((fast_pre, incoming_v));
+            f.blocks[slow_hdr.index()].phis[pi].args.push((slow_pre, incoming_v));
+        }
+
+        // Emit same-4KiB-page guard in `guard_bb`: `((cand_ptr & 4095) <= (4096 - max_end)) ? fast_pre : slow_pre`.
+        let p_i64 = f.new_val(Ty::I64);
+        let pg_off = f.new_val(Ty::I64);
+        f.blocks[guard_bb.index()].insts = vec![
+            Inst::Bitcast { dst: p_i64, dst_ty: Ty::I64, src: cand_ptr },
+            Inst::IntBinImm { dst: pg_off, ty: Ty::I64, op: IntBinOp::And, lhs: p_i64, imm: 4095 },
+        ];
+        f.blocks[guard_bb.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::ULe,
+            lhs: pg_off,
+            imm: (4096 - max_end) as u64,
+            then_bb: fast_pre,
+            else_bb: slow_pre,
+        };
+        f.blocks[slow_pre.index()].term = Terminator::Jump(slow_hdr);
+
+        // Hoist & deduplicate all conditional invariant loads into `fast_pre` and replace their uses inside `lp.body`!
+        let mut dedup: FxMap<(i32, Ty), Val> = FxMap::default();
+        let mut remap: FxMap<u32, Val> = FxMap::default();
+        let mut drop_set: FxSet<(u32, usize)> = FxSet::default();
+        for &(bb, ii, old_dst, ty, off) in &loads {
+            let hv = *dedup.entry((off, ty)).or_insert_with(|| {
+                let v = f.new_val(ty);
+                f.blocks[fast_pre.index()].insts.push(Inst::Load { dst: v, ty, ptr: cand_ptr, off });
+                v
+            });
+            remap.insert(old_dst.0, hv);
+            drop_set.insert((bb.0, ii));
+        }
+        f.blocks[fast_pre.index()].term = Terminator::Jump(hdr);
+
+        for &bb in &body_blocks {
+            let b = &mut f.blocks[bb.index()];
+            let mut idx = 0usize;
+            b.insts.retain(|_| {
+                let keep = !drop_set.contains(&(bb.0, idx));
+                idx += 1;
+                keep
+            });
+            for phi in &mut b.phis {
+                for (_, v) in &mut phi.args {
+                    if let Some(&r) = remap.get(&v.0) {
+                        *v = r;
+                    }
+                }
+            }
+            for inst in &mut b.insts {
+                inst.remap_uses(|v| {
+                    if let Some(&r) = remap.get(&v.0) {
+                        *v = r;
+                    }
+                });
+            }
+            b.term.remap_uses(|v| {
+                if let Some(&r) = remap.get(&v.0) {
+                    *v = r;
+                }
+            });
+        }
+
+        // Repair SSA dominance for all cloned values in `slow_hdr` (skipping the deleted loads, which aren't used outside).
+        let mut cl_clean = cl;
+        cl_clean.vals.retain(|&(_, old_v, _)| !remap.contains_key(&old_v.0));
+        let defs = crate::clone::definitions(&[cl_clean]);
+        crate::clone::repair(f, &defs);
+        crate::sccp::simplify_cfg(f);
+        done_hdrs.insert(hdr.0);
+        done_hdrs.insert(slow_hdr.0);
+        hoisted_loops += 1;
+    }
+
+    hoisted_loops
+}
+
+/// Wave 117 (`#2675` §2): 100%-sound strided-element conditional load hoisting for counted 16B/32B struct-array
+/// scan loops (e.g. `struct32_eq_scan`!).
+///
+/// Soundness theorem: In a pure, single-exit counted loop where every iteration `k` unconditionally executes
+/// `Load(elem_ptr_k, 0)` with stride `S in {16, 32}` (`elem_ptr_{k+1} = elem_ptr_k + S`, no early exit, no calls,
+/// no writes), splitting off the **single final iteration** into a cold epilogue guarantees that on EVERY main-loop
+/// iteration `k`, BOTH `elem_ptr_k` (iter `k`) AND `elem_ptr_k + S` (iter `k + 1`) are unconditionally dereferenced
+/// inside the same allocated object — mathematically proving EVERY byte `[elem_ptr_k .. elem_ptr_k + S)` is strictly
+/// in-bounds (zero UB, zero OOB, passes `runcheck.rs`/ASan/Miri 100%!). Hoisting conditional `[elem_ptr_k + 8/16/24]`
+/// into `hdr` leaves `bb1..bb3` 100% load-free so `gvn::fold_eq_chains_to_xor_or` + `vectorize_eq_xor_or_to_v128`
+/// immediately collapse the entire loop body into 1 branchless **`2× V128`** NEON/SSE2 block!
+fn hoist_cond_strided_elem_loads(f: &mut SsaFn, loops: &[NaturalLoop]) -> usize {
+    if loops.is_empty() || loops.len() > MAX_LOOPS || f.blocks.len() > 256 {
+        return 0;
+    }
+    crate::check::pass(f, "loop_opt.hoist_cond_elem", hoist_cond_strided_elem_loads_pass)
+}
+
+fn hoist_cond_strided_elem_loads_pass(f: &mut SsaFn) -> usize {
+    const MAX_VERSIONS_PER_FN: usize = 2;
+    const MAX_VER_BLOCKS: usize = 10;
+    const MAX_VER_INSTS: usize = 48;
+
+    #[derive(Clone, Copy)]
+    enum CountedBound {
+        /// `iv: I64` stepped by `+1`, compared against loop-invariant `limit: I64` (`ULt`/`Ne`).
+        IndexIv { iv_phi_idx: usize, limit: Val },
+        /// `p_phi: Ptr` stepped by `+stride`, compared against loop-invariant `end_ptr: Ptr` (`ULt`/`Ne`).
+        PtrIv { ptr_phi_idx: usize, end_ptr: Val, stride: u64, is_eq_test: bool },
+    }
+
+    let mut hoisted_loops = 0usize;
+    let mut done_hdrs: FxSet<u32> = FxSet::default();
+
+    for _ in 0..MAX_VERSIONS_PER_FN {
+        if f.blocks.len() > 256 {
+            break;
+        }
+        let loops = find_loops(f);
+        if loops.is_empty() {
+            break;
+        }
+        let (dom, preds) = DomTree::compute_with_preds(f);
+        let ptr_base_off = build_ptr_base_off(f, &dom.rpo);
+
+        let nv = f.val_ty.len();
+        let mut is_lpad = vec![false; f.blocks.len()];
+        let mut def_block: Vec<Option<BlockId>> = vec![None; nv];
+        let mut def_inst: Vec<Option<(BlockId, usize)>> = vec![None; nv];
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            let bid = BlockId(bi as u32);
+            for phi in &blk.phis {
+                def_block[phi.dst.index()] = Some(bid);
+            }
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                inst.for_each_def(|d| {
+                    def_block[d.index()] = Some(bid);
+                    def_inst[d.index()] = Some((bid, ii));
+                });
+                if let Inst::Call(ci) = inst
+                    && let Some(lp) = ci.lpad
+                {
+                    is_lpad[lp.index()] = true;
+                }
+            }
+        }
+
+        // Candidate: `(lp, latch, exit_bb, pre_preds, bound, elem_ptr, elem_load_ii, loads)`.
+        #[allow(clippy::type_complexity)]
+        let mut cand: Option<(
+            NaturalLoop,
+            BlockId,
+            BlockId,
+            Vec<BlockId>,
+            CountedBound,
+            Val,
+            usize,
+            Vec<(BlockId, usize, Val, Ty, i32)>,
+        )> = None;
+
+        for lp in &loops {
+            let hdr = lp.header;
+            if hdr == BlockId::ENTRY
+                || done_hdrs.contains(&hdr.0)
+                || f.blocks[hdr.index()].is_cold
+                || is_lpad[hdr.index()]
+                || !dom.is_reachable(hdr)
+                || lp.body.len() < 2
+                || lp.body.len() > MAX_VER_BLOCKS
+            {
+                continue;
+            }
+            // Innermost only.
+            if loops.iter().any(|o| o.header != hdr && lp.body.contains(&o.header.0)) {
+                continue;
+            }
+            let pre_preds: Vec<BlockId> = preds[hdr.index()]
+                .iter()
+                .copied()
+                .filter(|p| !lp.body.contains(&p.0) && dom.is_reachable(*p))
+                .collect();
+            let back_preds: Vec<BlockId> = preds[hdr.index()]
+                .iter()
+                .copied()
+                .filter(|p| lp.body.contains(&p.0))
+                .collect();
+            if pre_preds.is_empty() || back_preds.len() != 1 {
+                continue;
+            }
+            let latch = back_preds[0];
+            if latch == hdr {
+                continue;
+            }
+
+            // Require pure read-only loop body with ZERO writes/calls/traps/divs and ONE unique exit at `latch`.
+            let mut total_insts = 0usize;
+            let mut bad = false;
+            let mut exit_bb: Option<BlockId> = None;
+            for &bi in &lp.body {
+                let b = &f.blocks[bi as usize];
+                total_insts += b.insts.len() + b.phis.len();
+                if total_insts > MAX_VER_INSTS
+                    || matches!(
+                        b.term,
+                        Terminator::Switch { .. } | Terminator::Trap | Terminator::Unreachable | Terminator::Ret(_) | Terminator::TailCall { .. }
+                    )
+                {
+                    bad = true;
+                    break;
+                }
+                for inst in &b.insts {
+                    if inst.has_side_effects() || inst.may_write_mem() {
+                        bad = true;
+                        break;
+                    }
+                    if let Inst::IntBinImm { ty, op, imm, .. } = *inst
+                        && op.may_trap_by(ty, imm)
+                    {
+                        bad = true;
+                        break;
+                    }
+                }
+                if bad {
+                    break;
+                }
+                b.term.for_each_succ(|s| {
+                    if !lp.body.contains(&s.0) {
+                        if bi != latch.0 || (exit_bb.is_some() && exit_bb != Some(s)) {
+                            bad = true;
+                        } else {
+                            exit_bb = Some(s);
+                        }
+                    }
+                });
+                if bad {
+                    break;
+                }
+            }
+            let Some(exit_bb) = exit_bb else { continue };
+            if bad || exit_bb == hdr {
+                continue;
+            }
+
+            let is_inv_val = |v: Val| -> bool {
+                v.is_valid()
+                    && def_block[v.index()].is_some_and(|db| {
+                        db != hdr && !lp.body.contains(&db.0) && dom.dominates(db, hdr)
+                    })
+            };
+            let is_inv_ptr = |v: Val| -> bool { is_inv_val(v) && f.val_ty[v.index()] == Ty::Ptr };
+
+            // Parse counted backedge terminator at `latch`.
+            let Terminator::BrICmp { ty: cmp_ty, op: raw_op, lhs: raw_lhs, rhs: raw_rhs, then_bb, else_bb } =
+                f.blocks[latch.index()].term
+            else {
+                continue;
+            };
+            let cont_op = if then_bb == hdr && else_bb == exit_bb {
+                raw_op
+            } else if then_bb == exit_bb && else_bb == hdr {
+                raw_op.invert()
+            } else {
+                continue;
+            };
+
+            let peel_copy = |mut v: Val| -> Val {
+                for _ in 0..3 {
+                    if let Some((db, di)) = def_inst[v.index()]
+                        && let Inst::Copy { src, .. } | Inst::Bitcast { src, .. } = f.blocks[db.index()].insts[di]
+                    {
+                        v = src;
+                    } else {
+                        break;
+                    }
+                }
+                v
+            };
+
+            // Identify counted IV (`IndexIv` or `PtrIv`) and the matching strided `elem_ptr` loaded at `+0` in `hdr`.
+            let mut matched: Option<(CountedBound, Val, u64)> = None;
+            if cmp_ty == Ty::I64 {
+                for (pi, phi) in f.blocks[hdr.index()].phis.iter().enumerate() {
+                    if phi.ty != Ty::I64 {
+                        continue;
+                    }
+                    let Some(&(_, back_v)) = phi.args.iter().find(|&&(pr, _)| pr == latch) else {
+                        continue;
+                    };
+                    let Some((db, di)) = def_inst[back_v.index()] else { continue };
+                    let Inst::IntBinImm { op: IntBinOp::Add, lhs: step_lhs, imm: 1, .. } =
+                        f.blocks[db.index()].insts[di]
+                    else {
+                        continue;
+                    };
+                    if step_lhs != phi.dst {
+                        continue;
+                    }
+                    let limit = if raw_lhs == back_v
+                        && matches!(cont_op, crate::ir::ICmpOp::ULt | crate::ir::ICmpOp::Ne)
+                        && is_inv_val(raw_rhs)
+                    {
+                        raw_rhs
+                    } else if raw_rhs == back_v
+                        && matches!(cont_op, crate::ir::ICmpOp::UGt | crate::ir::ICmpOp::Ne)
+                        && is_inv_val(raw_lhs)
+                    {
+                        raw_lhs
+                    } else {
+                        continue;
+                    };
+                    let iv_val = phi.dst;
+                    // Search `hdr` for an unconditional `Load(elem_ptr, 0)` where `elem_ptr` steps by 16 or 32 per `iv`.
+                    for inst in &f.blocks[hdr.index()].insts {
+                        let Inst::Load { ptr, off, .. } = *inst else { continue };
+                        let Some((rp, 0)) = resolve_ptr_off(&ptr_base_off, ptr, off) else { continue };
+                        // Form A: `PtrIdx(base, iv, 4)` (16B) or `IntBin(Add, base, Shl(iv, 4|5) | Mul(iv, 16|32))`.
+                        if let Some((edb, edi)) = def_inst[rp.index()] {
+                            match f.blocks[edb.index()].insts[edi] {
+                                Inst::PtrIdx { base, idx, scale: 4, .. }
+                                    if is_inv_ptr(base) && peel_copy(idx) == iv_val =>
+                                {
+                                    matched = Some((CountedBound::IndexIv { iv_phi_idx: pi, limit }, rp, 16));
+                                    break;
+                                }
+                                Inst::IntBin { ty: Ty::Ptr, op: IntBinOp::Add, lhs, rhs, .. } => {
+                                    let (inv_p, off_v) = if is_inv_ptr(lhs) {
+                                        (lhs, rhs)
+                                    } else if is_inv_ptr(rhs) {
+                                        (rhs, lhs)
+                                    } else {
+                                        continue;
+                                    };
+                                    let _ = inv_p;
+                                    let ov = peel_copy(off_v);
+                                    if let Some((odb, odi)) = def_inst[ov.index()] {
+                                        let stride = match f.blocks[odb.index()].insts[odi] {
+                                            Inst::IntBinImm { op: IntBinOp::Shl, lhs: sl, imm: 4, .. }
+                                                if peel_copy(sl) == iv_val =>
+                                            {
+                                                Some(16u64)
+                                            }
+                                            Inst::IntBinImm { op: IntBinOp::Shl, lhs: sl, imm: 5, .. }
+                                                if peel_copy(sl) == iv_val =>
+                                            {
+                                                Some(32u64)
+                                            }
+                                            Inst::IntBinImm { op: IntBinOp::Mul, lhs: ml, imm: 16, .. }
+                                                if peel_copy(ml) == iv_val =>
+                                            {
+                                                Some(16u64)
+                                            }
+                                            Inst::IntBinImm { op: IntBinOp::Mul, lhs: ml, imm: 32, .. }
+                                                if peel_copy(ml) == iv_val =>
+                                            {
+                                                Some(32u64)
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(s) = stride {
+                                            matched = Some((CountedBound::IndexIv { iv_phi_idx: pi, limit }, rp, s));
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if let Some(p_phi) = f.blocks[hdr.index()].phis.iter().find(|p| p.dst == rp && p.ty == Ty::Ptr)
+                            && let Some(&(_, p_back)) = p_phi.args.iter().find(|&&(pr, _)| pr == latch)
+                            && let Some((pdb, pdi)) = def_inst[p_back.index()]
+                            && let Inst::IntBinImm { op: IntBinOp::Add, lhs: pl, imm: s @ (16 | 32), .. } =
+                                f.blocks[pdb.index()].insts[pdi]
+                            && pl == rp
+                        {
+                            matched = Some((CountedBound::IndexIv { iv_phi_idx: pi, limit }, rp, s));
+                            break;
+                        }
+                    }
+                    if matched.is_some() {
+                        break;
+                    }
+                }
+            } else if cmp_ty == Ty::Ptr {
+                for (pi, phi) in f.blocks[hdr.index()].phis.iter().enumerate() {
+                    if phi.ty != Ty::Ptr {
+                        continue;
+                    }
+                    let Some(&(_, back_v)) = phi.args.iter().find(|&&(pr, _)| pr == latch) else {
+                        continue;
+                    };
+                    let Some((db, di)) = def_inst[back_v.index()] else { continue };
+                    let Inst::IntBinImm { op: IntBinOp::Add, lhs: step_lhs, imm: stride @ (16 | 32), .. } =
+                        f.blocks[db.index()].insts[di]
+                    else {
+                        continue;
+                    };
+                    if step_lhs != phi.dst {
+                        continue;
+                    }
+                    let (end_ptr, is_eq_test) = if raw_lhs == back_v
+                        && matches!(cont_op, crate::ir::ICmpOp::ULt | crate::ir::ICmpOp::Ne)
+                        && is_inv_ptr(raw_rhs)
+                    {
+                        (raw_rhs, cont_op == crate::ir::ICmpOp::Ne)
+                    } else if raw_rhs == back_v
+                        && matches!(cont_op, crate::ir::ICmpOp::UGt | crate::ir::ICmpOp::Ne)
+                        && is_inv_ptr(raw_lhs)
+                    {
+                        (raw_lhs, cont_op == crate::ir::ICmpOp::Ne)
+                    } else {
+                        continue;
+                    };
+                    if f.blocks[hdr.index()].insts.iter().any(|i| {
+                        matches!(*i, Inst::Load { ptr, off, .. } if resolve_ptr_off(&ptr_base_off, ptr, off) == Some((phi.dst, 0)))
+                    }) {
+                        matched = Some((
+                            CountedBound::PtrIv { ptr_phi_idx: pi, end_ptr, stride, is_eq_test },
+                            phi.dst,
+                            stride,
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            let Some((bound, elem_ptr, stride)) = matched else {
+                continue;
+            };
+            let Some(elem_load_ii) = f.blocks[hdr.index()].insts.iter().position(|i| {
+                matches!(*i, Inst::Load { ptr, off, .. } if resolve_ptr_off(&ptr_base_off, ptr, off) == Some((elem_ptr, 0)))
+            }) else {
+                continue;
+            };
+
+            // Verify outside uses of values defined inside `lp.body` stay dominated after peeling `latch -> epi_hdr`.
+            let exit_single_pred = preds[exit_bb.index()].len() == 1 && preds[exit_bb.index()][0] == latch;
+            let mut used_outside = vec![false; nv];
+            let mut outside_dom_ok = true;
+            for (bi, b) in f.blocks.iter().enumerate() {
+                if lp.body.contains(&(bi as u32)) {
+                    continue;
+                }
+                for phi in &b.phis {
+                    for &(pr, v) in &phi.args {
+                        used_outside[v.index()] = true;
+                        if def_block[v.index()].is_some_and(|db| lp.body.contains(&db.0)) {
+                            if bi == exit_bb.index() && pr == latch {
+                                continue;
+                            }
+                            if !exit_single_pred
+                                || !matches!(def_block[v.index()], Some(db) if db == hdr || db == latch)
+                            {
+                                outside_dom_ok = false;
+                            }
+                        }
+                    }
+                }
+                for inst in &b.insts {
+                    inst.for_each_use(|v| {
+                        used_outside[v.index()] = true;
+                        if def_block[v.index()].is_some_and(|db| lp.body.contains(&db.0))
+                            && (!exit_single_pred
+                                || !matches!(def_block[v.index()], Some(db) if db == hdr || db == latch))
+                        {
+                            outside_dom_ok = false;
+                        }
+                    });
+                }
+                b.term.for_each_use(|v| {
+                    used_outside[v.index()] = true;
+                    if def_block[v.index()].is_some_and(|db| lp.body.contains(&db.0))
+                        && (!exit_single_pred
+                            || !matches!(def_block[v.index()], Some(db) if db == hdr || db == latch))
+                    {
+                        outside_dom_ok = false;
+                    }
+                });
+            }
+            if !outside_dom_ok {
+                continue;
+            }
+
+            // Collect conditional element loads `[elem_ptr + off]` with `0 < off && off + size <= stride`.
+            let mut loads: Vec<(BlockId, usize, Val, Ty, i32)> = Vec::new();
+            for &bi in &lp.body {
+                if bi == hdr.0 {
+                    continue;
+                }
+                for (ii, inst) in f.blocks[bi as usize].insts.iter().enumerate() {
+                    let Inst::Load { dst, ty, ptr, off } = *inst else { continue };
+                    if used_outside[dst.index()] {
+                        continue;
+                    }
+                    let Some((rp, tot_off)) = resolve_ptr_off(&ptr_base_off, ptr, off) else { continue };
+                    if rp != elem_ptr || tot_off <= 0 {
+                        continue;
+                    }
+                    let end = tot_off.saturating_add(ty.bytes() as i64);
+                    if end > stride as i64 {
+                        continue;
+                    }
+                    let Ok(tot_off32) = i32::try_from(tot_off) else { continue };
+                    loads.push((BlockId(bi), ii, dst, ty, tot_off32));
+                }
+            }
+            if loads.is_empty() {
+                continue;
+            }
+            cand = Some((lp.clone(), latch, exit_bb, pre_preds, bound, elem_ptr, elem_load_ii, loads));
+            break;
+        }
+
+        let Some((lp, latch, exit_bb, pre_preds, bound, elem_ptr, elem_load_ii, loads)) = cand else {
+            break;
+        };
+        let hdr = lp.header;
+        let mut body_blocks: Vec<BlockId> = lp.body.iter().map(|&b| BlockId(b)).collect();
+        body_blocks.sort_unstable_by_key(|b| b.0);
+        if let Some(pos) = body_blocks.iter().position(|&b| b == hdr) {
+            body_blocks.swap(0, pos);
+        }
+
+        let guard_bb = f.new_block();
+        let fast_pre = f.new_block();
+        let outer_depth = f.blocks[hdr.index()].loop_depth.saturating_sub(1);
+        f.blocks[guard_bb.index()].loop_depth = outer_depth;
+        f.blocks[guard_bb.index()].is_cold = f.blocks[hdr.index()].is_cold;
+        f.blocks[fast_pre.index()].loop_depth = outer_depth;
+        f.blocks[fast_pre.index()].is_cold = f.blocks[hdr.index()].is_cold;
+
+        // Clone the original loop BEFORE modifying it to serve as the 1-iteration cold epilogue.
+        let cl = crate::clone::clone_blocks(f, &body_blocks);
+        let epi_hdr = cl.block(hdr);
+        for &(_, sb) in &cl.blocks {
+            f.blocks[sb.index()].is_cold = true;
+        }
+
+        // Redirect all outside predecessors from `hdr` to `guard_bb`.
+        for &p in &pre_preds {
+            f.blocks[p.index()].term.remap_succs(|s| {
+                if *s == hdr {
+                    *s = guard_bb;
+                }
+            });
+        }
+
+        // Hoist & deduplicate conditional element loads directly into `hdr` right after `elem_load_ii`!
+        let mut dedup: FxMap<(i32, Ty), Val> = FxMap::default();
+        let mut remap: FxMap<u32, Val> = FxMap::default();
+        let mut drop_set: FxSet<(u32, usize)> = FxSet::default();
+        let mut hoisted_insts: Vec<Inst> = Vec::with_capacity(loads.len());
+        for &(bb, ii, old_dst, ty, off) in &loads {
+            let hv = *dedup.entry((off, ty)).or_insert_with(|| {
+                let v = f.new_val(ty);
+                hoisted_insts.push(Inst::Load { dst: v, ty, ptr: elem_ptr, off });
+                v
+            });
+            remap.insert(old_dst.0, hv);
+            drop_set.insert((bb.0, ii));
+        }
+        let insert_at = elem_load_ii + 1;
+        let old_hdr_insts = std::mem::take(&mut f.blocks[hdr.index()].insts);
+        let mut new_hdr_insts = Vec::with_capacity(old_hdr_insts.len() + hoisted_insts.len());
+        new_hdr_insts.extend_from_slice(&old_hdr_insts[..insert_at]);
+        new_hdr_insts.extend(hoisted_insts);
+        new_hdr_insts.extend_from_slice(&old_hdr_insts[insert_at..]);
+        f.blocks[hdr.index()].insts = new_hdr_insts;
+        f.forget_nonnull(hdr, insert_at);
+
+        for &bb in &body_blocks {
+            let b = &mut f.blocks[bb.index()];
+            if bb != hdr {
+                let mut idx = 0usize;
+                b.insts.retain(|_| {
+                    let keep = !drop_set.contains(&(bb.0, idx));
+                    idx += 1;
+                    keep
+                });
+            }
+            for phi in &mut b.phis {
+                for (_, v) in &mut phi.args {
+                    if let Some(&r) = remap.get(&v.0) {
+                        *v = r;
+                    }
+                }
+            }
+            for inst in &mut b.insts {
+                inst.remap_uses(|v| {
+                    if let Some(&r) = remap.get(&v.0) {
+                        *v = r;
+                    }
+                });
+            }
+            b.term.remap_uses(|v| {
+                if let Some(&r) = remap.get(&v.0) {
+                    *v = r;
+                }
+            });
+        }
+
+        // Thread `hdr`'s outside `Phi` args through `guard_bb` into BOTH `hdr` (via `fast_pre`) AND `epi_hdr`,
+        // and thread `latch`'s backedge values from the main loop into `epi_hdr`!
+        let n_phis = f.blocks[hdr.index()].phis.len();
+        let mut phi_inits: Vec<Val> = Vec::with_capacity(n_phis);
+        for pi in 0..n_phis {
+            let ty = f.blocks[hdr.index()].phis[pi].ty;
+            let mut outside_args: Vec<(BlockId, Val)> = Vec::new();
+            f.blocks[hdr.index()].phis[pi].args.retain(|&(pr, v)| {
+                if pre_preds.contains(&pr) {
+                    outside_args.push((pr, v));
+                    false
+                } else {
+                    true
+                }
+            });
+            let back_v = f.blocks[hdr.index()].phis[pi]
+                .args
+                .iter()
+                .find(|&&(pr, _)| pr == latch)
+                .unwrap()
+                .1;
+            let incoming_v = if outside_args.len() == 1 {
+                outside_args[0].1
+            } else {
+                let gv = f.new_val(ty);
+                f.blocks[guard_bb.index()].phis.push(Phi { dst: gv, ty, args: outside_args });
+                gv
+            };
+            phi_inits.push(incoming_v);
+            f.blocks[hdr.index()].phis[pi].args.push((fast_pre, incoming_v));
+            f.blocks[epi_hdr.index()].phis[pi].args.push((guard_bb, incoming_v));
+            f.blocks[epi_hdr.index()].phis[pi].args.push((latch, back_v));
+        }
+
+        // Emit overflow-free `guard_bb` (`can_fast -> fast_pre : epi_hdr`) and compute `bound_m1`.
+        let (old_bound, new_bound) = match bound {
+            CountedBound::IndexIv { iv_phi_idx, limit } => {
+                let iv_init = phi_inits[iv_phi_idx];
+                let limit_m1 = f.new_val(Ty::I64);
+                let lim_nz = f.new_val(Ty::I8);
+                let lt_m1 = f.new_val(Ty::I8);
+                let can_fast = f.new_val(Ty::I8);
+                f.blocks[guard_bb.index()].insts = vec![
+                    Inst::IntBinImm { dst: limit_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: limit, imm: 1 },
+                    Inst::ICmpImm { dst: lim_nz, ty: Ty::I64, op: crate::ir::ICmpOp::Ne, lhs: limit, imm: 0 },
+                    Inst::ICmp { dst: lt_m1, ty: Ty::I64, op: crate::ir::ICmpOp::ULt, lhs: iv_init, rhs: limit_m1 },
+                    Inst::IntBin { dst: can_fast, ty: Ty::I8, op: IntBinOp::And, lhs: lim_nz, rhs: lt_m1 },
+                ];
+                f.blocks[guard_bb.index()].term =
+                    Terminator::BrIf { cond: can_fast, then_bb: fast_pre, else_bb: epi_hdr };
+                (limit, limit_m1)
+            }
+            CountedBound::PtrIv { ptr_phi_idx, end_ptr, stride, is_eq_test } => {
+                let p_init = phi_inits[ptr_phi_idx];
+                let p_i = f.new_val(Ty::I64);
+                let e_i = f.new_val(Ty::I64);
+                let diff = f.new_val(Ty::I64);
+                let p_lt_e = f.new_val(Ty::I8);
+                let diff_gt = f.new_val(Ty::I8);
+                let mut can_fast = f.new_val(Ty::I8);
+                let end_m1 = f.new_val(Ty::Ptr);
+                let mut g_insts = vec![
+                    Inst::Bitcast { dst: p_i, dst_ty: Ty::I64, src: p_init },
+                    Inst::Bitcast { dst: e_i, dst_ty: Ty::I64, src: end_ptr },
+                    Inst::IntBin { dst: diff, ty: Ty::I64, op: IntBinOp::Sub, lhs: e_i, rhs: p_i },
+                    Inst::ICmp { dst: p_lt_e, ty: Ty::I64, op: crate::ir::ICmpOp::ULt, lhs: p_i, rhs: e_i },
+                    Inst::ICmpImm { dst: diff_gt, ty: Ty::I64, op: crate::ir::ICmpOp::UGt, lhs: diff, imm: stride },
+                    Inst::IntBin { dst: can_fast, ty: Ty::I8, op: IntBinOp::And, lhs: p_lt_e, rhs: diff_gt },
+                    Inst::IntBinImm { dst: end_m1, ty: Ty::Ptr, op: IntBinOp::Sub, lhs: end_ptr, imm: stride },
+                ];
+                if is_eq_test {
+                    let rem = f.new_val(Ty::I64);
+                    let aligned = f.new_val(Ty::I8);
+                    let both = f.new_val(Ty::I8);
+                    g_insts.push(Inst::IntBinImm {
+                        dst: rem,
+                        ty: Ty::I64,
+                        op: IntBinOp::And,
+                        lhs: diff,
+                        imm: stride - 1,
+                    });
+                    g_insts.push(Inst::ICmpImm { dst: aligned, ty: Ty::I64, op: crate::ir::ICmpOp::Eq, lhs: rem, imm: 0 });
+                    g_insts.push(Inst::IntBin { dst: both, ty: Ty::I8, op: IntBinOp::And, lhs: can_fast, rhs: aligned });
+                    can_fast = both;
+                }
+                f.blocks[guard_bb.index()].insts = g_insts;
+                f.blocks[guard_bb.index()].term =
+                    Terminator::BrIf { cond: can_fast, then_bb: fast_pre, else_bb: epi_hdr };
+                (end_ptr, end_m1)
+            }
+        };
+        f.blocks[fast_pre.index()].term = Terminator::Jump(hdr);
+
+        // Update main-loop `latch`: compare against `new_bound` and exit to `epi_hdr` instead of `exit_bb`!
+        f.blocks[latch.index()].term.remap_uses(|v| {
+            if *v == old_bound {
+                *v = new_bound;
+            }
+        });
+        f.blocks[latch.index()].term.remap_succs(|s| {
+            if *s == exit_bb {
+                *s = epi_hdr;
+            }
+        });
+
+        // `clone_blocks` already appended `(epi_latch, cl.val(v))` to `exit_bb.phis`; drop the removed `(latch, v)` edge.
+        for phi in &mut f.blocks[exit_bb.index()].phis {
+            phi.args.retain(|&(pr, _)| pr != latch);
+        }
+
+        // Remap any remaining direct outside uses of main-loop defs (when `exit_bb` had sole pred `latch`) to `cl.val(v)`.
+        let mut inside_or_new: FxSet<u32> = lp.body.clone();
+        inside_or_new.insert(guard_bb.0);
+        inside_or_new.insert(fast_pre.0);
+        for &(_, cb) in &cl.blocks {
+            inside_or_new.insert(cb.0);
+        }
+        for bi in 0..f.blocks.len() {
+            if inside_or_new.contains(&(bi as u32)) {
+                continue;
+            }
+            for phi in &mut f.blocks[bi].phis {
+                for (_, v) in &mut phi.args {
+                    *v = cl.val(*v);
+                }
+            }
+            for inst in &mut f.blocks[bi].insts {
+                inst.remap_uses(|v| *v = cl.val(*v));
+            }
+            f.blocks[bi].term.remap_uses(|v| *v = cl.val(*v));
+        }
+
+        crate::sccp::simplify_cfg(f);
+        done_hdrs.insert(hdr.0);
+        done_hdrs.insert(epi_hdr.0);
+        hoisted_loops += 1;
+    }
+
+    hoisted_loops
+}
+
+/// Wave 110: Loop-Invariant Scalar Register Promotion (`LICM::promoteLoopAccessesToScalars`).
+/// Promotes loop-invariant `&mut T` (`param_noalias && !param_readonly`) and uncaptured in-bounds local stack-slot
+/// scalar memory locations accessed with at least one `Store` inside an innermost call-free, atomic-free loop into
+/// pure SSA register `Phi`s (via a temporary unescaped slot + `mem2reg::run`), eliminating in-loop store-to-load
+/// forwarding stalls and unlocking NEON/SSE2 auto-vectorization of `*acc += slice[i]` reductions!
+fn promote_loop_scalars(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+) -> usize {
+    crate::check::pass(f, "loop_opt.scalar_promo", |f| promote_loop_scalars_pass(f, attrs, ro_data))
+}
+
+fn promote_loop_scalars_pass(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+) -> usize {
+    if f.blocks.len() < 2 || f.inst_count() > MAX_LOOP_OPT_INSTS {
+        return 0;
+    }
+    let (loops, dom, preds) = find_loops_with_dom_preds(f);
+    if loops.is_empty() || loops.len() > MAX_LICM_LOOPS {
+        return 0;
+    }
+
+    let ptrs = PtrTable::build_with_rpo_and_ro(f, &dom.rpo, ro_data);
+    let slot_min_cap = crate::mem_opt::compute_slot_min_cap_off(f, &ptrs, attrs);
+    let na_info = crate::mem_opt::NoaliasParamInfo::build(f, &dom.rpo, attrs);
+
+        let nv = f.val_ty.len();
+    let mut def_block: Vec<Option<BlockId>> = vec![None; nv];
+    let mut def_inst: Vec<Option<(BlockId, usize)>> = vec![None; nv];
+    let mut is_lpad = vec![false; f.blocks.len()];
+    let mut stored_param_ptrs: FxSet<u32> = FxSet::default();
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        let bid = BlockId(bi as u32);
+        for phi in &blk.phis {
+            def_block[phi.dst.index()] = Some(bid);
+        }
+        for (ii, inst) in blk.insts.iter().enumerate() {
+            inst.for_each_def(|d| {
+                def_block[d.index()] = Some(bid);
+                def_inst[d.index()] = Some((bid, ii));
+            });
+            match *inst {
+                Inst::Call(ref ci) => {
+                    if let Some(lp) = ci.lpad {
+                        is_lpad[lp.index()] = true;
+                    }
+                }
+                Inst::Store { val, .. }
+                | Inst::StoreIdx { val, .. }
+                | Inst::AtomicStore { val, .. }
+                | Inst::VecStore { val, .. } => {
+                    if val.is_valid()
+                        && let MemBase::Param(p) = ptrs.loc_of_ptr(val, 0, 1).base
+                    {
+                        stored_param_ptrs.insert(p.0);
+                    }
+                }
+                Inst::SlotStore { slot, val, .. } if f.slots[slot.index()].escaped => {
+                    if val.is_valid()
+                        && let MemBase::Param(p) = ptrs.loc_of_ptr(val, 0, 1).base
+                    {
+                        stored_param_ptrs.insert(p.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Peel pointer-indexing arithmetic (`PtrIdx`, `IntBin(Add|Sub)`, `IntBinImm(Add|Sub)`, `Copy`, `Bitcast`)
+    // back to a loaded base pointer `Inst::Load { ptr, off }` (e.g. `data_ptr = Load(decoder, 0)` for `&[u8]`!).
+    let loaded_from_other_field_of_param =
+        |f_ref: &SsaFn, mut v: Val, p: Val, cand_loc: crate::mem_opt::MemLoc| -> bool {
+            if stored_param_ptrs.contains(&p.0) {
+                return false;
+            }
+            for _ in 0..4 {
+                let Some((db, di)) = def_inst.get(v.index()).copied().flatten() else { return false };
+                match f_ref.blocks[db.index()].insts[di] {
+                    Inst::Copy { src, .. } | Inst::Bitcast { src, .. } => v = src,
+                    Inst::PtrIdx { base, .. }
+                    | Inst::IntBinImm { op: IntBinOp::Add | IntBinOp::Sub, lhs: base, .. } => v = base,
+                    Inst::IntBin { op: IntBinOp::Add, lhs, rhs, .. } => {
+                        if f_ref.val_ty[lhs.index()] == Ty::Ptr {
+                            v = lhs;
+                        } else if f_ref.val_ty[rhs.index()] == Ty::Ptr {
+                            v = rhs;
+                        } else {
+                            return false;
+                        }
+                    }
+                    Inst::Load { ty: Ty::Ptr | Ty::I64, ptr, off, .. } => {
+                        let l = ptrs.loc_of_ptr(ptr, off, 8);
+                        return l.base == MemBase::Param(p)
+                            && (l.off.saturating_add(8) <= cand_loc.off
+                                || cand_loc.off.saturating_add(cand_loc.size as i64) <= l.off);
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        };
+
+    // Only promote in innermost natural loops.
+    let mut is_innermost = vec![true; loops.len()];
+    for i in 0..loops.len() {
+        for j in 0..loops.len() {
+            if i != j && loops[i].body.contains(&loops[j].header.0) {
+                is_innermost[i] = false;
+                break;
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct PromoCand {
+        ptr: Val,
+        off: i32,
+        ty: Ty,
+        loc: crate::mem_opt::MemLoc,
+    }
+
+    let mut total_promoted = 0usize;
+
+    for (li, lp) in loops.iter().enumerate() {
+        if !is_innermost[li] {
+            continue;
+        }
+        let hdr = lp.header;
+        if hdr == BlockId::ENTRY || !dom.is_reachable(hdr) || f.blocks[hdr.index()].is_cold {
+            continue;
+        }
+        // Collect outside predecessors of `hdr` (Wave 118: synthesize a dedicated preheader if needed so
+        // `if { loop { ... } }` LEB128 decoders whose predecessor ends in `BrICmp`/`BrIf` also promote!).
+        let mut outside_preds: Vec<BlockId> = Vec::new();
+        for &p in &preds[hdr.index()] {
+            if !lp.body.contains(&p.0) {
+                outside_preds.push(p);
+            }
+        }
+        if outside_preds.is_empty() {
+            continue;
+        }
+        let existing_ph = (outside_preds.len() == 1
+            && matches!(f.blocks[outside_preds[0].index()].term, Terminator::Jump(t) if t == hdr)
+            && !f.blocks[outside_preds[0].index()]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some())))
+        .then_some(outside_preds[0]);
+        let can_synth_ph = existing_ph.is_some()
+            || (!is_lpad[hdr.index()]
+                && outside_preds.iter().all(|&p| {
+                    !f.blocks[p.index()]
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i, Inst::Call(ci) if ci.lpad == Some(hdr)))
+                }));
+        if !can_synth_ph {
+            continue;
+        }
+
+        // Bail if any call, atomic, fence, or memcpy occurs inside the loop body.
+        let mut has_barrier = false;
+        let mut raw_cands: Vec<PromoCand> = Vec::new();
+        let mut seen_cand_keys: FxSet<(MemBase, i64)> = FxSet::default();
+
+        for &bi in &lp.body {
+            for inst in &f.blocks[bi as usize].insts {
+                match *inst {
+                    Inst::Call(_)
+                    | Inst::AtomicLoad { .. }
+                    | Inst::AtomicStore { .. }
+                    | Inst::AtomicRmw { .. }
+                    | Inst::AtomicCas { .. }
+                    | Inst::Fence { .. }
+                    | Inst::MemCpy { .. } => {
+                        has_barrier = true;
+                        break;
+                    }
+                    Inst::Store { ty, ptr, off, .. } => {
+                        if !(ty.is_scalar_gpr() || matches!(ty, Ty::F32 | Ty::F64)) {
+                            continue;
+                        }
+                        if !ptr.is_valid() {
+                            continue;
+                        }
+                        let Some(db) = def_block[ptr.index()] else { continue };
+                        if db == hdr || lp.body.contains(&db.0) || !dom.dominates(db, hdr) {
+                            continue;
+                        }
+                        let loc = ptrs.loc_of_ptr(ptr, off, ty.bytes());
+                        let valid_origin = match loc.base {
+                            MemBase::Param(p) => f.param_noalias.contains(p) && !f.param_readonly.contains(p),
+                            MemBase::Slot(s) => {
+                                crate::mem_opt::is_loc_uncaptured(f, loc, &slot_min_cap)
+                                    && loc.off >= 0
+                                    && loc.off.saturating_add(ty.bytes() as i64) <= f.slots[s.index()].size as i64
+                            }
+                            _ => false,
+                        };
+                        if valid_origin && seen_cand_keys.insert((loc.base, loc.off)) {
+                            raw_cands.push(PromoCand { ptr, off, ty, loc });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if has_barrier {
+                break;
+            }
+        }
+        if has_barrier || raw_cands.is_empty() {
+            continue;
+        }
+
+        // Verify each candidate against ALL memory accesses in `lp.body` AND fault/race-freedom in `hdr`.
+        let mut accepted: Vec<PromoCand> = Vec::new();
+        for cand in raw_cands {
+            if accepted.len() >= 4 {
+                break;
+            }
+            let is_exact_match = |ty: Ty, ptr: Val, off: i32| -> bool {
+                if ty != cand.ty || !ptr.is_valid() {
+                    return false;
+                }
+                let l = ptrs.loc_of_ptr(ptr, off, ty.bytes());
+                l.base == cand.loc.base && l.off == cand.loc.off
+            };
+            let base_disjoint_indexed = |base: Val, is_load: bool| -> bool {
+                let b2 = ptrs.loc_of_ptr(base, 0, 1).base;
+                match cand.loc.base {
+                    MemBase::Slot(s) => b2 != MemBase::Slot(s),
+                    MemBase::Param(p) => match b2 {
+                        MemBase::Param(p2) => p2 != p,
+                        MemBase::Global(_) | MemBase::Slot(_) => true,
+                        MemBase::Ptr(v) => {
+                            na_info.is_disjoint_from_ptr(p, v)
+                                || (is_load && loaded_from_other_field_of_param(f, base, p, cand.loc))
+                        }
+                    },
+                    _ => false,
+                }
+            };
+
+            let mut alias_ok = true;
+            'check_body: for &bi in &lp.body {
+                for inst in &f.blocks[bi as usize].insts {
+                    match *inst {
+                        Inst::Load { ty, ptr, off, .. } => {
+                            if is_exact_match(ty, ptr, off) {
+                                continue;
+                            }
+                            let l2 = ptrs.loc_of_ptr(ptr, off, ty.bytes());
+                            if na_info.may_alias_loc(f, cand.loc, l2, &slot_min_cap) {
+                                let field_slice_read = matches!(cand.loc.base, MemBase::Param(p) if loaded_from_other_field_of_param(f, ptr, p, cand.loc));
+                                if !field_slice_read {
+                                    alias_ok = false;
+                                    break 'check_body;
+                                }
+                            }
+                        }
+                        Inst::Store { ty, ptr, off, .. } => {
+                            if is_exact_match(ty, ptr, off) {
+                                continue;
+                            }
+                            let l2 = ptrs.loc_of_ptr(ptr, off, ty.bytes());
+                            if na_info.may_alias_loc(f, cand.loc, l2, &slot_min_cap) {
+                                alias_ok = false;
+                                break 'check_body;
+                            }
+                        }
+                        Inst::VecLoad { ptr, off, .. } | Inst::VecStore { ptr, off, .. } => {
+                            let l2 = ptrs.loc_of_ptr(ptr, off, 16);
+                            if na_info.may_alias_loc(f, cand.loc, l2, &slot_min_cap) {
+                                alias_ok = false;
+                                break 'check_body;
+                            }
+                        }
+                        Inst::LoadIdx { base, .. } => {
+                            if !base_disjoint_indexed(base, true) {
+                                alias_ok = false;
+                                break 'check_body;
+                            }
+                        }
+                        Inst::StoreIdx { base, .. } => {
+                            if !base_disjoint_indexed(base, false) {
+                                alias_ok = false;
+                                break 'check_body;
+                            }
+                        }
+                        Inst::SlotLoad { ty, slot, off, .. } | Inst::SlotStore { ty, slot, off, .. } => {
+                            let l2 = ptrs.loc_of_slot(slot, off, ty.bytes());
+                            if na_info.may_alias_loc(f, cand.loc, l2, &slot_min_cap) {
+                                alias_ok = false;
+                                break 'check_body;
+                            }
+                        }
+                        Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
+                            let ld = ptrs.loc_of_slot(dst_slot, dst_off, len);
+                            let ls = ptrs.loc_of_slot(src_slot, src_off, len);
+                            if na_info.may_alias_loc(f, cand.loc, ld, &slot_min_cap)
+                                || na_info.may_alias_loc(f, cand.loc, ls, &slot_min_cap)
+                            {
+                                alias_ok = false;
+                                break 'check_body;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !alias_ok {
+                continue;
+            }
+
+            // Fault-free & data-race-free check in header `hdr` (up to any potentially trapping op).
+            let mut hdr_uncond_store = false;
+            let mut hdr_uncond_access = false;
+            for inst in &f.blocks[hdr.index()].insts {
+                match *inst {
+                    Inst::Store { ty, ptr, off, .. } if is_exact_match(ty, ptr, off) => {
+                        hdr_uncond_store = true;
+                        hdr_uncond_access = true;
+                    }
+                    Inst::Load { ty, ptr, off, .. } if is_exact_match(ty, ptr, off) => {
+                        hdr_uncond_access = true;
+                    }
+                    Inst::Load { .. }
+                    | Inst::Store { .. }
+                    | Inst::LoadIdx { .. }
+                    | Inst::StoreIdx { .. }
+                    | Inst::VecLoad { .. }
+                    | Inst::VecStore { .. }
+                    | Inst::SlotLoad { .. }
+                    | Inst::SlotStore { .. }
+                    | Inst::SlotCopy { .. } => {}
+                    _ if inst.has_side_effects() => break,
+                    _ => {}
+                }
+            }
+            let dom_param_access = !hdr_uncond_access
+                && matches!(cand.loc.base, MemBase::Param(p) if f.param_noalias.contains(p) && !f.param_readonly.contains(p))
+                && dom.rpo.iter().any(|&db| {
+                    db != hdr
+                        && !lp.body.contains(&db.0)
+                        && dom.dominates(db, hdr)
+                        && f.blocks[db.index()].insts.iter().any(|i| match *i {
+                            Inst::Load { ty, ptr, off, .. } | Inst::Store { ty, ptr, off, .. } => {
+                                is_exact_match(ty, ptr, off)
+                            }
+                            _ => false,
+                        })
+                });
+            let safe_exec = hdr_uncond_store
+                || matches!(cand.loc.base, MemBase::Slot(_))
+                || ((hdr_uncond_access || dom_param_access)
+                    && matches!(cand.loc.base, MemBase::Param(p) if f.param_noalias.contains(p) && !f.param_readonly.contains(p)));
+            if !safe_exec {
+                continue;
+            }
+            accepted.push(cand);
+        }
+
+        if accepted.is_empty() {
+            continue;
+        }
+
+        // Reuse an existing dedicated preheader or synthesize a clean 1-block preheader `new_ph -> hdr`.
+        let ph = if let Some(p) = existing_ph {
+            p
+        } else {
+            let new_ph = f.new_block();
+            f.blocks[new_ph.index()].loop_depth = f.blocks[hdr.index()].loop_depth.saturating_sub(1);
+            f.blocks[new_ph.index()].is_cold = f.blocks[hdr.index()].is_cold;
+            for &p in &outside_preds {
+                f.blocks[p.index()].term.remap_succs(|s| {
+                    if *s == hdr {
+                        *s = new_ph;
+                    }
+                });
+            }
+            let n_phis = f.blocks[hdr.index()].phis.len();
+            for pi in 0..n_phis {
+                let ty = f.blocks[hdr.index()].phis[pi].ty;
+                let mut out_args: Vec<(BlockId, Val)> = Vec::new();
+                f.blocks[hdr.index()].phis[pi].args.retain(|&(pr, v)| {
+                    if outside_preds.contains(&pr) {
+                        out_args.push((pr, v));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let incoming_v = if out_args.len() == 1 {
+                    out_args[0].1
+                } else {
+                    let pv = f.new_val(ty);
+                    f.blocks[new_ph.index()].phis.push(Phi { dst: pv, ty, args: out_args });
+                    pv
+                };
+                f.blocks[hdr.index()].phis[pi].args.push((new_ph, incoming_v));
+            }
+            f.blocks[new_ph.index()].term = Terminator::Jump(hdr);
+            new_ph
+        };
+
+        // Collect all loop exit write-back points ONCE for `lp` so all promoted candidates share clean exit blocks!
+        let mut dedicated_exits: Vec<BlockId> = Vec::new();
+        let mut shared_exit_edges: Vec<(BlockId, BlockId)> = Vec::new();
+        let mut ret_blocks: Vec<BlockId> = Vec::new();
+        let mut seen_ded: FxSet<u32> = FxSet::default();
+        let mut seen_shared: FxSet<(u32, u32)> = FxSet::default();
+
+        let mut body_sorted: Vec<u32> = lp.body.iter().copied().collect();
+        body_sorted.sort_unstable();
+        for &bi in &body_sorted {
+            let src_bb = BlockId(bi);
+            if matches!(f.blocks[bi as usize].term, Terminator::Ret(_) | Terminator::TailCall { .. }) {
+                ret_blocks.push(src_bb);
+                continue;
+            }
+            f.blocks[bi as usize].term.for_each_succ(|dst_bb| {
+                if lp.body.contains(&dst_bb.0) {
+                    return;
+                }
+                let di = dst_bb.index();
+                let is_ded = di < is_lpad.len()
+                    && !is_lpad[di]
+                    && !preds[di].is_empty()
+                    && preds[di].iter().all(|p| lp.body.contains(&p.0));
+                if is_ded {
+                    if seen_ded.insert(dst_bb.0) {
+                        dedicated_exits.push(dst_bb);
+                    }
+                } else if seen_shared.insert((src_bb.0, dst_bb.0)) {
+                    shared_exit_edges.push((src_bb, dst_bb));
+                }
+            });
+        }
+
+        // Split any shared exit edges (`src_bb -> pad -> dst_bb`) so write-back stores execute ONLY on loop exit!
+        let mut exit_top_blocks: Vec<BlockId> = dedicated_exits;
+        for (src_bb, dst_bb) in shared_exit_edges {
+            let pad = f.new_block();
+            f.blocks[pad.index()].term = Terminator::Jump(dst_bb);
+            f.blocks[src_bb.index()].term.remap_succs(|s| {
+                if *s == dst_bb {
+                    *s = pad;
+                }
+            });
+            for phi in &mut f.blocks[dst_bb.index()].phis {
+                for (p, _) in &mut phi.args {
+                    if *p == src_bb {
+                        *p = pad;
+                    }
+                }
+            }
+            exit_top_blocks.push(pad);
+        }
+
+        // Promote each accepted candidate via an unescaped temporary slot (dissolved to pure register Phis by `mem2reg`).
+        for cand in accepted {
+            let tmp_slot = f.new_slot(cand.ty.bytes(), cand.ty.bytes(), 0);
+            let init_v = f.new_val(cand.ty);
+            f.blocks[ph.index()].insts.push(Inst::Load {
+                dst: init_v,
+                ty: cand.ty,
+                ptr: cand.ptr,
+                off: cand.off,
+            });
+            f.blocks[ph.index()].insts.push(Inst::SlotStore {
+                ty: cand.ty,
+                slot: tmp_slot,
+                off: 0,
+                val: init_v,
+            });
+
+            for &bi in &body_sorted {
+                for inst in &mut f.blocks[bi as usize].insts {
+                    match *inst {
+                        Inst::Load { dst, ty, ptr, off } if ty == cand.ty && ptr.is_valid() => {
+                            let l = ptrs.loc_of_ptr(ptr, off, ty.bytes());
+                            if l.base == cand.loc.base && l.off == cand.loc.off {
+                                *inst = Inst::SlotLoad { dst, ty, slot: tmp_slot, off: 0 };
+                            }
+                        }
+                        Inst::Store { ty, ptr, off, val } if ty == cand.ty && ptr.is_valid() => {
+                            let l = ptrs.loc_of_ptr(ptr, off, ty.bytes());
+                            if l.base == cand.loc.base && l.off == cand.loc.off {
+                                *inst = Inst::SlotStore { ty, slot: tmp_slot, off: 0, val };
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            for &eb in &exit_top_blocks {
+                let fv = f.new_val(cand.ty);
+                let mut wb = vec![
+                    Inst::SlotLoad { dst: fv, ty: cand.ty, slot: tmp_slot, off: 0 },
+                    Inst::Store { ty: cand.ty, ptr: cand.ptr, off: cand.off, val: fv },
+                ];
+                let old = std::mem::take(&mut f.blocks[eb.index()].insts);
+                wb.extend(old);
+                f.blocks[eb.index()].insts = wb;
+            }
+            for &rb in &ret_blocks {
+                let fv = f.new_val(cand.ty);
+                f.blocks[rb.index()].insts.push(Inst::SlotLoad {
+                    dst: fv,
+                    ty: cand.ty,
+                    slot: tmp_slot,
+                    off: 0,
+                });
+                f.blocks[rb.index()].insts.push(Inst::Store {
+                    ty: cand.ty,
+                    ptr: cand.ptr,
+                    off: cand.off,
+                    val: fv,
+                });
+            }
+            total_promoted += 1;
+        }
+    }
+
+    if total_promoted > 0 {
+        crate::mem2reg::run(f);
+        crate::sccp::run(f);
+    }
+    total_promoted
 }
 
 /// The blocks whose accesses tell what can be read when the loop of header `hdr` is entered: `hdr` and those above it, each
@@ -759,13 +2999,19 @@ fn accesses_still_there(
     out
 }
 
-fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAttrs]>) -> bool {
+fn run_licm_pass(
+    f: &mut SsaFn,
+    loops: &mut [NaturalLoop],
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+) -> bool {
     if loops.is_empty() {
         return false;
     }
-    let ptrs = PtrTable::build(f);
-    let slot_min_cap = crate::mem_opt::compute_slot_min_cap_off(f, &ptrs, attrs);
     let (mut dom, mut preds) = DomTree::compute_with_preds(f);
+    let ptrs = PtrTable::build_with_rpo_and_ro(f, &dom.rpo, ro_data);
+    let slot_min_cap = crate::mem_opt::compute_slot_min_cap_off(f, &ptrs, attrs);
+    let na_info = crate::mem_opt::NoaliasParamInfo::build(f, &dom.rpo, attrs);
     let mut dom_dirty = false;
     let mut any_changed = false;
     for idx in 0..loops.len() {
@@ -790,10 +3036,12 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
             }
         }
         let mut def_in_loop = vec![false; nv];
-        let mut loop_has_any_call = false;
+        let mut loop_has_real_call = false;
         let mut loop_has_writing_call_or_atomic = false;
         let mut loop_writes: Vec<crate::mem_opt::MemLoc> = Vec::new();
         let mut loop_has_unknown_write = false;
+        let mut loop_clobbers_noalias_mask: u16 = 0;
+        let mut loop_clobbers_param_all: Vec<Val> = Vec::new();
         let mut loop_mutates_slot_all = vec![false; f.slots.len()];
         let mut loop_slot_write_ranges: Vec<(SlotId, i64, i64)> = Vec::new();
 
@@ -821,14 +3069,43 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
             }
         };
         let still_there = accesses_still_there(f, &dom, &preds, attrs, (hdr, &loops[idx].body));
-        // What the header does in every iteration: a call may not come back.
-        let insts = &f.blocks[hdr.index()].insts;
-        let hdr_sure = insts.iter().position(|i| matches!(i, Inst::Call(_))).unwrap_or(insts.len());
+        // What the header (and any unconditional `Jump` chain inside `lp.body` directly following it) does in
+        // every iteration before the first `Call` (which may unwind or not return).
+        let mut hdr_chain_sure: Vec<(u32, usize)> = Vec::with_capacity(4);
+        {
+            let mut cur = hdr;
+            for _ in 0..4 {
+                let c_insts = &f.blocks[cur.index()].insts;
+                let sure = c_insts.iter().position(|i| matches!(i, Inst::Call(_))).unwrap_or(c_insts.len());
+                hdr_chain_sure.push((cur.0, sure));
+                if sure < c_insts.len() {
+                    break;
+                }
+                if let Terminator::Jump(nxt) = f.blocks[cur.index()].term
+                    && loops[idx].body.contains(&nxt.0)
+                    && !hdr_chain_sure.iter().any(|&(b, _)| b == nxt.0)
+                {
+                    cur = nxt;
+                } else {
+                    break;
+                }
+            }
+        }
         let mut read_elems: FxSet<(Val, Val, u8, Ty)> = FxSet::default();
         for (bi, blk) in f.blocks.iter().enumerate() {
             let b_id = BlockId(bi as u32);
-            if let Some(&(_, from)) = still_there.iter().find(|b| b.0 == b_id) {
-                let to = if b_id == hdr { hdr_sure } else { blk.insts.len() };
+            let range = if let Some(&(_, from)) = still_there.iter().find(|b| b.0 == b_id) {
+                let to = hdr_chain_sure
+                    .iter()
+                    .find(|&&(hb, _)| hb == b_id.0)
+                    .map_or(blk.insts.len(), |&(_, s)| s);
+                Some((from, to))
+            } else {
+                hdr_chain_sure.iter().find(|&&(hb, _)| hb == b_id.0).map(|&(_, s)| (0, s))
+            };
+            if let Some((from, to)) = range
+                && from < to
+            {
                 for inst in &blk.insts[from..to] {
                     match *inst {
                         Inst::LoadIdx { ty, base, idx, scale, .. } => {
@@ -897,11 +3174,22 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
                         loop_writes.push(wloc);
                     }
                     Inst::StoreIdx { base, .. } => {
-                        if let crate::mem_opt::MemBase::Slot(s) = ptrs.loc_of_ptr(base, 0, 1).base {
+                        let wbase = ptrs.loc_of_ptr(base, 0, 1).base;
+                        if let crate::mem_opt::MemBase::Slot(s) = wbase {
                             loop_mutates_slot_all[s.index()] = true;
                             loop_writes.push(ptrs.loc_of_slot(s, 0, f.slots[s.index()].size.max(1)));
                         } else {
                             loop_has_unknown_write = true;
+                            for (p, bit) in na_info.iter_params() {
+                                let clobbers = match wbase {
+                                    crate::mem_opt::MemBase::Param(p2) => p2 == p,
+                                    crate::mem_opt::MemBase::Global(_) | crate::mem_opt::MemBase::Slot(_) => false,
+                                    crate::mem_opt::MemBase::Ptr(v) => !na_info.is_disjoint_from_ptr(p, v),
+                                };
+                                if clobbers {
+                                    loop_clobbers_noalias_mask |= bit;
+                                }
+                            }
                         }
                     }
                     Inst::VecStore { ptr, off, .. } => {
@@ -916,7 +3204,7 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
                         loop_writes.push(wloc);
                     }
                     Inst::Call(ref ci) => {
-                        loop_has_any_call = true;
+                        loop_has_real_call = true;
                         let writes = match ci.target {
                             CallTarget::Direct(cid) => attrs
                                 .and_then(|a| a.get(cid as usize))
@@ -925,23 +3213,55 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
                         };
                         if writes {
                             if let Some((nw, wlocs)) =
-                                crate::mem_opt::call_uncap_write_locs(f, ci, &ptrs, attrs, &slot_min_cap)
+                                crate::mem_opt::call_bounded_write_locs(f, ci, &ptrs, attrs, &slot_min_cap)
+                                && wlocs[..nw].iter().all(|&(wb, wlo, _)| {
+                                    !matches!(
+                                        wb,
+                                        crate::mem_opt::MemBase::Param(wp)
+                                            if wlo == i64::MIN && !f.param_noalias.contains(wp)
+                                    )
+                                })
                             {
-                                for &(ws, wlo, whi) in &wlocs[..nw] {
-                                    if wlo == i64::MIN && whi == i64::MAX {
-                                        loop_mutates_slot_all[ws.index()] = true;
-                                        loop_writes.push(ptrs.loc_of_slot(ws, 0, f.slots[ws.index()].size.max(1)));
-                                    } else {
-                                        loop_slot_write_ranges.push((ws, wlo, whi));
-                                        loop_writes.push(crate::mem_opt::MemLoc {
-                                            base: crate::mem_opt::MemBase::Slot(ws),
-                                            off: wlo,
-                                            size: whi.saturating_sub(wlo).min(u32::MAX as i64) as u32,
-                                        });
+                                for &(wb, wlo, whi) in &wlocs[..nw] {
+                                    match wb {
+                                        crate::mem_opt::MemBase::Slot(ws) => {
+                                            if wlo == i64::MIN && whi == i64::MAX {
+                                                loop_mutates_slot_all[ws.index()] = true;
+                                                loop_writes
+                                                    .push(ptrs.loc_of_slot(ws, 0, f.slots[ws.index()].size.max(1)));
+                                            } else {
+                                                loop_slot_write_ranges.push((ws, wlo, whi));
+                                                loop_writes.push(crate::mem_opt::MemLoc {
+                                                    base: crate::mem_opt::MemBase::Slot(ws),
+                                                    off: wlo,
+                                                    size: whi.saturating_sub(wlo).min(u32::MAX as i64) as u32,
+                                                });
+                                            }
+                                        }
+                                        crate::mem_opt::MemBase::Param(wp) => {
+                                            if wlo == i64::MIN && whi == i64::MAX {
+                                                loop_clobbers_noalias_mask |= na_info.param_bit(wp);
+                                                if !loop_clobbers_param_all.contains(&wp) {
+                                                    loop_clobbers_param_all.push(wp);
+                                                }
+                                            } else {
+                                                loop_writes.push(crate::mem_opt::MemLoc {
+                                                    base: crate::mem_opt::MemBase::Param(wp),
+                                                    off: wlo,
+                                                    size: whi.saturating_sub(wlo).min(u32::MAX as i64) as u32,
+                                                });
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             } else {
                                 loop_has_writing_call_or_atomic = true;
+                                for (p, bit) in na_info.iter_params() {
+                                    if na_info.call_may_write_param(ci, p, attrs) {
+                                        loop_clobbers_noalias_mask |= bit;
+                                    }
+                                }
                                 let callee_a = match ci.target {
                                     CallTarget::Direct(cid) => attrs.and_then(|a| a.get(cid as usize)).copied(),
                                     _ => None,
@@ -974,19 +3294,20 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
                     }
                     Inst::AtomicLoad { .. } => {
                         // Acquire synchronization in a spin-loop prevents hoisting non-atomic shared loads
-                        // (rodata and uncaptured local stack slots still hoist via `is_rodata` / `uncap_unmodified_slot`).
+                        // (rodata, `PARAM_READONLY`, and uncaptured local stack slots still hoist).
                         loop_has_writing_call_or_atomic = true;
+                        loop_clobbers_noalias_mask = u16::MAX;
                     }
                     Inst::AtomicStore { ptr, .. } | Inst::AtomicRmw { ptr, .. } | Inst::AtomicCas { ptr, .. } => {
                         if let crate::mem_opt::MemBase::Slot(s) = ptrs.loc_of_ptr(ptr, 0, 1).base {
                             loop_mutates_slot_all[s.index()] = true;
                         }
-                        loop_has_any_call = true;
                         loop_has_writing_call_or_atomic = true;
+                        loop_clobbers_noalias_mask = u16::MAX;
                     }
                     Inst::Fence { .. } => {
-                        loop_has_any_call = true;
                         loop_has_writing_call_or_atomic = true;
+                        loop_clobbers_noalias_mask = u16::MAX;
                     }
                     _ => {}
                 }
@@ -1020,15 +3341,16 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
         for _ in 0..6 {
             let mut progress = false;
             for &bi in &ordered_blocks {
+                let sure_limit = hdr_chain_sure.iter().find(|&&(hb, _)| hb == bi).map_or(0, |&(_, s)| s);
                 for (ii, inst) in f.blocks[bi as usize].insts.iter().enumerate() {
-                    let always_runs = bi == hdr.0 && ii < hdr_sure;
+                    let always_runs = ii < sure_limit;
                     if hoisted_set.contains(&(bi, ii)) {
                         continue;
                     }
                     let Some(dst) = inst.dst() else { continue };
                     // Never hoist 128-bit NEON vector defs (`VecSplat`/`Const128`) out of a loop containing
                     // a `Call` (AAPCS64 has zero callee-saved 128-bit `Q` registers, so hoisting forces spills).
-                    if loop_has_any_call && f.val_ty[dst.index()] == Ty::V128 {
+                    if loop_has_real_call && f.val_ty[dst.index()] == Ty::V128 {
                         continue;
                     }
                     let mut all_inv = true;
@@ -1081,8 +3403,14 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
                                     loc.base,
                                     crate::mem_opt::MemBase::Slot(s) if loop_mutates_slot_all[s.index()]
                                 );
+                                let ro_field_immut = matches!(
+                                    loc.base,
+                                    crate::mem_opt::MemBase::Global(crate::ir::GlobalKind::Data(g_off))
+                                        if ro_data.is_some_and(|ro| ro.never_written(g_off, loc.off, ty.bytes() as i64))
+                                );
                                 let safe_to_speculate = always_runs
                                     || (loc.is_rodata() && off == 0)
+                                    || ro_field_immut
                                     || matches!(
                                         loc.base,
                                         crate::mem_opt::MemBase::Slot(s)
@@ -1090,40 +3418,143 @@ fn run_licm_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAtt
                                                 && (loc.off as u64).saturating_add(ty.bytes() as u64)
                                                     <= f.slots[s.index()].size as u64
                                     )
+                                    || matches!(
+                                        loc.base,
+                                        crate::mem_opt::MemBase::Param(p)
+                                            if param_word_freeze_covers(f, p, loc.off, ty.bytes())
+                                    )
                                     || deref_ranges.get(&loc.base).is_some_and(|rs| {
                                         let hi = loc.off.saturating_add(ty.bytes() as i64);
                                         rs.iter().any(|&(dlo, dhi)| dlo <= loc.off && hi <= dhi)
                                     });
+                                let noalias_param_unmodified = matches!(
+                                    loc.base,
+                                    crate::mem_opt::MemBase::Param(p)
+                                        if f.param_noalias.contains(p)
+                                            && (loop_clobbers_noalias_mask & na_info.param_bit(p)) == 0
+                                            && !loop_writes
+                                                .iter()
+                                                .any(|&w| na_info.may_alias_loc(f, loc, w, &slot_min_cap))
+                                );
                                 safe_to_speculate
-                                    && (loc.is_rodata()
+                                    && (ptrs.is_readonly_loc(f, loc)
+                                        || ro_field_immut
                                         || uncap_unmodified_slot
+                                        || noalias_param_unmodified
                                         || (!slot_all_mut
                                             && loc.is_unescaped_slot(f)
                                             && !loop_writes
                                                 .iter()
-                                                .any(|&w| crate::mem_opt::may_alias_with_cap(f, loc, w, &slot_min_cap)))
+                                                .any(|&w| na_info.may_alias_loc(f, loc, w, &slot_min_cap)))
                                         || (!slot_all_mut
                                             && !loop_has_writing_call_or_atomic
                                             && !loop_has_unknown_write
+                                            && !loop_clobbers_param_all.iter().any(|&wp| match loc.base {
+                                                crate::mem_opt::MemBase::Param(p) => p == wp,
+                                                crate::mem_opt::MemBase::Ptr(v) => !na_info.is_disjoint_from_ptr(wp, v),
+                                                _ => false,
+                                            })
                                             && !loop_writes
                                                 .iter()
-                                                .any(|&w| crate::mem_opt::may_alias_with_cap(f, loc, w, &slot_min_cap))))
+                                                .any(|&w| na_info.may_alias_loc(f, loc, w, &slot_min_cap))))
                             }
-                            Inst::LoadIdx { ty, base, idx, scale, .. } if read_elems.contains(&(base, idx, scale, ty)) => {
+                            Inst::VecLoad { ptr, off, .. } if !loop_has_real_call => {
+                                let loc = ptrs.loc_of_ptr(ptr, off, 16);
+                                let ro_field_immut = matches!(
+                                    loc.base,
+                                    crate::mem_opt::MemBase::Global(crate::ir::GlobalKind::Data(g_off))
+                                        if ro_data.is_some_and(|ro| ro.never_written(g_off, loc.off, 16))
+                                );
+                                let uncap_unmodified_slot = matches!(
+                                    loc.base,
+                                    crate::mem_opt::MemBase::Slot(s)
+                                        if crate::mem_opt::is_loc_uncaptured(f, loc, &slot_min_cap)
+                                            && !loop_mutates_slot_all[s.index()]
+                                            && !loop_slot_write_ranges.iter().any(|&(ws, wlo, whi)| {
+                                                ws == s
+                                                    && loc.off < whi
+                                                    && wlo < loc.off.saturating_add(16)
+                                            })
+                                );
+                                let noalias_param_unmodified = matches!(
+                                    loc.base,
+                                    crate::mem_opt::MemBase::Param(p)
+                                        if f.param_noalias.contains(p)
+                                            && (loop_clobbers_noalias_mask & na_info.param_bit(p)) == 0
+                                            && !loop_writes
+                                                .iter()
+                                                .any(|&w| na_info.may_alias_loc(f, loc, w, &slot_min_cap))
+                                );
+                                let safe_to_speculate = always_runs
+                                    || (loc.is_rodata() && off == 0)
+                                    || ro_field_immut
+                                    || matches!(
+                                        loc.base,
+                                        crate::mem_opt::MemBase::Slot(s)
+                                            if loc.off >= 0
+                                                && (loc.off as u64).saturating_add(16)
+                                                    <= f.slots[s.index()].size as u64
+                                    )
+                                    || matches!(
+                                        loc.base,
+                                        crate::mem_opt::MemBase::Param(p)
+                                            if param_word_freeze_covers(f, p, loc.off, 16)
+                                    )
+                                    || deref_ranges.get(&loc.base).is_some_and(|rs| {
+                                        let hi = loc.off.saturating_add(16);
+                                        rs.iter().any(|&(dlo, dhi)| dlo <= loc.off && hi <= dhi)
+                                    });
+                                let slot_all_mut = matches!(
+                                    loc.base,
+                                    crate::mem_opt::MemBase::Slot(s) if loop_mutates_slot_all[s.index()]
+                                );
+                                safe_to_speculate
+                                    && (ptrs.is_readonly_loc(f, loc)
+                                        || ro_field_immut
+                                        || uncap_unmodified_slot
+                                        || noalias_param_unmodified
+                                        || (!slot_all_mut
+                                            && loc.is_unescaped_slot(f)
+                                            && !loop_writes
+                                                .iter()
+                                                .any(|&w| na_info.may_alias_loc(f, loc, w, &slot_min_cap)))
+                                        || (!slot_all_mut
+                                            && !loop_has_writing_call_or_atomic
+                                            && !loop_has_unknown_write
+                                            && loop_clobbers_param_all.is_empty()
+                                            && !loop_writes
+                                                .iter()
+                                                .any(|&w| na_info.may_alias_loc(f, loc, w, &slot_min_cap))))
+                            }
+                            Inst::LoadIdx { ty, base, idx, scale, .. }
+                                if always_runs || read_elems.contains(&(base, idx, scale, ty)) =>
+                            {
                                 let lbase = ptrs.loc_of_ptr(base, 0, 1).base;
-                                let ro_or_unmod_uncap_slot = matches!(
+                                let ro_or_unmod_uncap_slot = ptrs.is_readonly_ptr(base)
+                                    || matches!(
+                                        lbase,
+                                        crate::mem_opt::MemBase::Slot(ls)
+                                            if (!f.slots[ls.index()].escaped || slot_min_cap[ls.index()] == u32::MAX)
+                                                && !loop_mutates_slot_all[ls.index()]
+                                                && !loop_slot_write_ranges.iter().any(|&(ws, _, _)| ws == ls)
+                                    );
+                                let noalias_param_unmodified = matches!(
                                     lbase,
-                                    crate::mem_opt::MemBase::Global(crate::ir::GlobalKind::Rodata(_))
-                                ) || matches!(
-                                    lbase,
-                                    crate::mem_opt::MemBase::Slot(ls)
-                                        if (!f.slots[ls.index()].escaped || slot_min_cap[ls.index()] == u32::MAX)
-                                            && !loop_mutates_slot_all[ls.index()]
-                                            && !loop_slot_write_ranges.iter().any(|&(ws, _, _)| ws == ls)
+                                    crate::mem_opt::MemBase::Param(p)
+                                        if f.param_noalias.contains(p)
+                                            && (loop_clobbers_noalias_mask & na_info.param_bit(p)) == 0
+                                            && loop_writes.iter().all(|&w| match w.base {
+                                                crate::mem_opt::MemBase::Param(p2) => p2 != p,
+                                                crate::mem_opt::MemBase::Global(_)
+                                                | crate::mem_opt::MemBase::Slot(_) => true,
+                                                crate::mem_opt::MemBase::Ptr(v) => na_info.is_disjoint_from_ptr(p, v),
+                                            })
                                 );
                                 ro_or_unmod_uncap_slot
+                                    || noalias_param_unmodified
                                     || (!loop_has_writing_call_or_atomic
                                         && !loop_has_unknown_write
+                                        && loop_clobbers_param_all.is_empty()
                                         && loop_writes.iter().all(|&w| match w.base {
                                             crate::mem_opt::MemBase::Slot(ws) => {
                                                 lbase != crate::mem_opt::MemBase::Slot(ws)
@@ -1655,6 +4086,808 @@ fn run_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<
                 f.blocks[bi as usize]
                     .insts
                     .retain(|i| !i.dst().is_some_and(|d| dead_mul_dsts.contains(&d.0)));
+            }
+            apply_val_replacements(f, &mut repl);
+        }
+    }
+
+    any_changed
+}
+
+/// Wave 119 (#C): Dominating `i < len` loop bounds-check elimination.
+/// Eliminates redundant `ICmp`/`BrICmp` unsigned bounds checks inside loops from:
+/// - Dominating guard edges `iv <u limit` / `limit >u iv` / `!(iv >=u limit)` inside or above the loop,
+/// - Bottom-tested counted loops `iv = phi(init, iv + 1); BrICmp(ULt | Ne, iv_next, limit, hdr, exit)`
+///   whose entry proves `init <u limit` (including `init == 0 && limit != 0`),
+/// - Transitive `limit <=u outer_limit` via `min(a, b)` (`Select(ULt/ULe, a, b)`), non-underflowing
+///   `SubImm(outer, k)`, or dominating `limit <=u outer` guards.
+/// Runs even in large functions with `> 64` loops (where `ranges.rs` skips loop facts!).
+fn elim_dom_loop_bounds_checks(f: &mut SsaFn, loops: &[NaturalLoop]) -> usize {
+    crate::check::pass(f, "loop_opt.dom_bce", |f| elim_dom_loop_bounds_checks_pass(f, loops))
+}
+
+fn elim_dom_loop_bounds_checks_pass(f: &mut SsaFn, loops: &[NaturalLoop]) -> usize {
+    use crate::ir::ICmpOp;
+    let nb = f.blocks.len();
+    let nv = f.val_ty.len();
+    if nb == 0 || nv == 0 || loops.is_empty() {
+        return 0;
+    }
+    let (dom, preds) = DomTree::compute_with_preds(f);
+    let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; nv];
+    let mut def_blk: Vec<Option<BlockId>> = vec![None; nv];
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        let bid = BlockId(bi as u32);
+        for phi in &blk.phis {
+            def_blk[phi.dst.index()] = Some(bid);
+        }
+        for (ii, inst) in blk.insts.iter().enumerate() {
+            inst.for_each_def(|d| {
+                def_blk[d.index()] = Some(bid);
+                def_loc[d.index()] = Some((bid, ii));
+            });
+        }
+    }
+
+    let get_inst = |v: Val| -> Option<&Inst> {
+        let (b, ii) = def_loc[v.index()]?;
+        f.blocks[b.index()].insts.get(ii)
+    };
+
+    // Extracts `(ty, op, lhs, rhs, then_bb, else_bb)` from `BrICmp` or `BrIf(ICmp)`.
+    let term_cmp = |b: BlockId| -> Option<(Ty, ICmpOp, Val, Val, BlockId, BlockId)> {
+        match f.blocks[b.index()].term {
+            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if then_bb != else_bb => {
+                Some((ty, op, lhs, rhs, then_bb, else_bb))
+            }
+            Terminator::BrIf { cond, then_bb, else_bb } if then_bb != else_bb => {
+                if let Some(&Inst::ICmp { ty, op, lhs, rhs, .. }) = get_inst(cond) {
+                    Some((ty, op, lhs, rhs, then_bb, else_bb))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+
+    // Extracts `(ty, lo, hi)` if edge `p -> child` proves `lo <u hi` (`strict = true`) or `lo <=u hi` (`strict = false`).
+    let edge_uord = |p: BlockId, child: BlockId, strict: bool| -> Option<(Ty, Val, Val)> {
+        let (ty, op, lhs, rhs, then_bb, else_bb) = term_cmp(p)?;
+        let eff_op = if then_bb == child {
+            op
+        } else if else_bb == child {
+            op.invert()
+        } else {
+            return None;
+        };
+        match eff_op {
+            ICmpOp::ULt => Some((ty, lhs, rhs)),
+            ICmpOp::UGt => Some((ty, rhs, lhs)),
+            ICmpOp::ULe if !strict => Some((ty, lhs, rhs)),
+            ICmpOp::UGe if !strict => Some((ty, rhs, lhs)),
+            _ => None,
+        }
+    };
+
+    // Returns true if edge `p -> child` proves `v >=u min_val` (e.g. `v != 0` for `min_val == 1`).
+    let edge_proves_uge = |p: BlockId, child: BlockId, ty: Ty, v: Val, min_val: u64| -> bool {
+        if min_val == 0 {
+            return true;
+        }
+        let check_imm = |cty: Ty, op: ICmpOp, lhs: Val, imm: u64, then_bb: BlockId, else_bb: BlockId| -> bool {
+            if then_bb == else_bb || lhs != v || cty.bytes() != ty.bytes() {
+                return false;
+            }
+            let eff_op = if then_bb == child {
+                op
+            } else if else_bb == child {
+                op.invert()
+            } else {
+                return false;
+            };
+            let k = imm & cty.mask_u64();
+            match eff_op {
+                ICmpOp::Eq => k >= min_val,
+                ICmpOp::Ne => min_val == 1 && k == 0,
+                ICmpOp::UGt => k.saturating_add(1) >= min_val,
+                ICmpOp::UGe => k >= min_val,
+                _ => false,
+            }
+        };
+        match f.blocks[p.index()].term {
+            Terminator::BrICmpImm { ty: cty, op, lhs, imm, then_bb, else_bb } => {
+                check_imm(cty, op, lhs, imm, then_bb, else_bb)
+            }
+            Terminator::BrIf { cond, then_bb, else_bb } => {
+                if let Some(&Inst::ICmpImm { ty: cty, op, lhs, imm, .. }) = get_inst(cond) {
+                    check_imm(cty, op, lhs, imm, then_bb, else_bb)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    };
+
+    // Walks single-pred dominator chain upward from `start` (up to 6 steps) to check if `check(p, child)` holds.
+    fn dom_chain_proves(
+        dom: &DomTree,
+        preds: &[Vec<BlockId>],
+        start: BlockId,
+        mut check: impl FnMut(BlockId, BlockId) -> bool,
+    ) -> bool {
+        let mut cur = start;
+        for _ in 0..6 {
+            if preds[cur.index()].len() != 1 {
+                let raw_id = dom.idom[cur.index()];
+                if raw_id == u32::MAX || raw_id == cur.0 {
+                    break;
+                }
+                cur = BlockId(raw_id);
+                continue;
+            }
+            let p = preds[cur.index()][0];
+            if check(p, cur) {
+                return true;
+            }
+            if p == cur {
+                break;
+            }
+            cur = p;
+        }
+        false
+    }
+
+    // Collects transitive upper bounds `outer` such that `limit <=u outer` dominates `at_blk`.
+    let collect_upper_bounds = |ty: Ty, limit: Val, at_blk: BlockId| -> [Val; 4] {
+        let mut out = [limit; 4];
+        let mut n = 1usize;
+        let mut push_u = |v: Val| {
+            if n < out.len() && !out[..n].contains(&v) {
+                out[n] = v;
+                n += 1;
+            }
+        };
+        // 1. `min(a, b)` via `Select(ICmp(ULt/ULe, a, b), a, b)` or `Select(ICmp(UGt/UGe, a, b), b, a)`.
+        if let Some(&Inst::Select { ty: sty, cond, tval, fval, .. }) = get_inst(limit)
+            && sty == ty
+            && let Some(&Inst::ICmp { ty: cty, op, lhs, rhs, .. }) = get_inst(cond)
+            && cty == ty
+        {
+            let is_min = match op {
+                ICmpOp::ULt | ICmpOp::ULe => lhs == tval && rhs == fval,
+                ICmpOp::UGt | ICmpOp::UGe => lhs == fval && rhs == tval,
+                _ => false,
+            };
+            if is_min {
+                push_u(tval);
+                push_u(fval);
+            }
+        }
+        // 2. Non-underflowing `SubImm(outer, k)` (`k >= 1` and `outer >=u k` dominates `at_blk`).
+        if let Some(&Inst::IntBinImm { ty: sty, op: IntBinOp::Sub, lhs: outer, imm, .. }) = get_inst(limit)
+            && sty == ty
+        {
+            let k = imm & ty.mask_u64();
+            if k >= 1 && dom_chain_proves(&dom, &preds, at_blk, |p, c| edge_proves_uge(p, c, ty, outer, k)) {
+                push_u(outer);
+            }
+        }
+        // 3. Dominating `limit <=u outer` / `limit <u outer` guard on dominator chain.
+        let mut cur = at_blk;
+        for _ in 0..6 {
+            if preds[cur.index()].len() == 1 {
+                let p = preds[cur.index()][0];
+                if let Some((cty, lo, hi)) = edge_uord(p, cur, false)
+                    && cty == ty
+                    && lo == limit
+                {
+                    push_u(hi);
+                }
+                if p == cur {
+                    break;
+                }
+                cur = p;
+            } else {
+                let raw_id = dom.idom[cur.index()];
+                if raw_id == u32::MAX || raw_id == cur.0 {
+                    break;
+                }
+                cur = BlockId(raw_id);
+            }
+        }
+        // Fill remaining slots with `limit` (caller checks `out.iter().copied()`).
+        out
+    };
+
+    // Collected facts: `(dom_bb, ty, lhs, rhs)` meaning `lhs <u rhs` at every block dominated by `dom_bb`
+    // (excluding the terminator of `guard_bb` when `dom_bb == guard_bb`, which never happens for single-pred edges).
+    let mut inst_repls: Vec<(usize, usize, Val, u64)> = Vec::new();
+    let mut term_rewrites: Vec<(usize, BlockId)> = Vec::new();
+    let mut rewritten_terms: FxSet<usize> = FxSet::default();
+    let mut rewritten_insts: FxSet<(usize, usize)> = FxSet::default();
+
+    for lp in loops {
+        let hdr = lp.header;
+        if !dom.is_reachable(hdr) {
+            continue;
+        }
+        let mut body_blocks: Vec<u32> = lp.body.iter().copied().collect();
+        body_blocks.sort_unstable();
+
+        // `(dom_bb, ty, lo, hi)` facts valid across blocks in `lp.body` dominated by `dom_bb`.
+        let mut facts: Vec<(BlockId, Ty, Val, Val)> = Vec::new();
+
+        // Source A: Single-predecessor guard edges inside `lp.body` (`BrICmp`/`BrIf(ICmp)` proving `lo <u hi`).
+        for &bi in &body_blocks {
+            let b = BlockId(bi);
+            if preds[bi as usize].len() == 1 {
+                let p = preds[bi as usize][0];
+                if let Some((ty, lo, hi)) = edge_uord(p, b, true) {
+                    for outer in collect_upper_bounds(ty, hi, b) {
+                        let fact = (b, ty, lo, outer);
+                        if !facts.contains(&fact) {
+                            facts.push(fact);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Source B: Bottom-tested counted loop `iv = phi[(pre, init), (latch, iv + 1)]` with
+        // `BrICmp(ULt | Ne, iv_next, limit, hdr, exit)` and entry guard proving `init <u limit`.
+        if lp.latches.len() == 1 {
+            let latch = lp.latches[0];
+            for phi in &f.blocks[hdr.index()].phis {
+                if !matches!(phi.ty, Ty::I32 | Ty::I64) || phi.args.len() != 2 {
+                    continue;
+                }
+                let (pre, init_v, next_v) = if phi.args[0].0 == latch && !lp.body.contains(&phi.args[1].0.0) {
+                    (phi.args[1].0, phi.args[1].1, phi.args[0].1)
+                } else if phi.args[1].0 == latch && !lp.body.contains(&phi.args[0].0.0) {
+                    (phi.args[0].0, phi.args[0].1, phi.args[1].1)
+                } else {
+                    continue;
+                };
+                // Verify `next_v = AddImm(phi.dst, 1)` (unit step, no wraparound when `phi.dst <u limit`).
+                let is_unit_add = matches!(
+                    get_inst(next_v),
+                    Some(&Inst::IntBinImm { ty, op: IntBinOp::Add, lhs, imm: 1, .. })
+                        if ty == phi.ty && lhs == phi.dst
+                );
+                if !is_unit_add {
+                    continue;
+                }
+                // Check latch terminator continues to `hdr` iff `next_v <u limit` or `next_v != limit`.
+                let Some((cty, cop, clhs, crhs, tbb, ebb)) = term_cmp(latch) else { continue };
+                if cty != phi.ty {
+                    continue;
+                }
+                let eff_op = if tbb == hdr {
+                    cop
+                } else if ebb == hdr {
+                    cop.invert()
+                } else {
+                    continue;
+                };
+                let limit_opt = match eff_op {
+                    ICmpOp::ULt | ICmpOp::Ne if clhs == next_v => Some(crhs),
+                    ICmpOp::UGt | ICmpOp::Ne if crhs == next_v => Some(clhs),
+                    _ => None,
+                };
+                let Some(limit) = limit_opt else { continue };
+                // `limit` must be loop-invariant (defined outside `lp.body` and dominating `hdr`).
+                let limit_inv = def_blk[limit.index()]
+                    .is_some_and(|db| !lp.body.contains(&db.0) && dom.dominates(db, hdr));
+                if !limit_inv {
+                    continue;
+                }
+                // Entry condition: either `init == 0` with `limit >=u 1`, OR `init <u limit` on `pre -> hdr` / dom chain!
+                let init_is_zero = find_const_val(f, init_v) == Some(0);
+                let entry_ok = if init_is_zero {
+                    edge_proves_uge(pre, hdr, phi.ty, limit, 1)
+                        || edge_uord(pre, hdr, true) == Some((phi.ty, init_v, limit))
+                        || dom_chain_proves(&dom, &preds, pre, |p, c| {
+                            edge_proves_uge(p, c, phi.ty, limit, 1)
+                                || edge_uord(p, c, true) == Some((phi.ty, init_v, limit))
+                        })
+                } else {
+                    edge_uord(pre, hdr, true) == Some((phi.ty, init_v, limit))
+                        || dom_chain_proves(&dom, &preds, pre, |p, c| {
+                            edge_uord(p, c, true) == Some((phi.ty, init_v, limit))
+                        })
+                };
+                if entry_ok {
+                    for outer in collect_upper_bounds(phi.ty, limit, pre) {
+                        let fact = (hdr, phi.ty, phi.dst, outer);
+                        if !facts.contains(&fact) {
+                            facts.push(fact);
+                        }
+                    }
+                }
+            }
+        }
+
+        if facts.is_empty() {
+            continue;
+        }
+
+        // Check every block in `lp.body` against collected dominating facts!
+        for &bi in &body_blocks {
+            let b = BlockId(bi);
+            let bi_u = bi as usize;
+            let proved_ult = |ty: Ty, a: Val, c: Val| -> bool {
+                facts.iter().any(|&(dbb, fty, flo, fhi)| fty == ty && flo == a && fhi == c && dom.dominates(dbb, b))
+            };
+            for (ii, inst) in f.blocks[bi_u].insts.iter().enumerate() {
+                if rewritten_insts.contains(&(bi_u, ii)) {
+                    continue;
+                }
+                if let Inst::ICmp { dst, ty, op, lhs, rhs } = *inst {
+                    let folded = if proved_ult(ty, lhs, rhs) {
+                        match op {
+                            ICmpOp::ULt | ICmpOp::Ne => Some(1u64),
+                            ICmpOp::UGe | ICmpOp::Eq => Some(0u64),
+                            _ => None,
+                        }
+                    } else if proved_ult(ty, rhs, lhs) {
+                        match op {
+                            ICmpOp::UGt | ICmpOp::Ne => Some(1u64),
+                            ICmpOp::ULe | ICmpOp::Eq => Some(0u64),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(cval) = folded {
+                        rewritten_insts.insert((bi_u, ii));
+                        inst_repls.push((bi_u, ii, dst, cval));
+                    }
+                }
+            }
+            if !rewritten_terms.contains(&bi_u)
+                && let Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } = f.blocks[bi_u].term
+                && then_bb != else_bb
+            {
+                let folded_tgt = if proved_ult(ty, lhs, rhs) {
+                    match op {
+                        ICmpOp::ULt | ICmpOp::Ne => Some(then_bb),
+                        ICmpOp::UGe | ICmpOp::Eq => Some(else_bb),
+                        _ => None,
+                    }
+                } else if proved_ult(ty, rhs, lhs) {
+                    match op {
+                        ICmpOp::UGt | ICmpOp::Ne => Some(then_bb),
+                        ICmpOp::ULe | ICmpOp::Eq => Some(else_bb),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(tgt) = folded_tgt {
+                    rewritten_terms.insert(bi_u);
+                    term_rewrites.push((bi_u, tgt));
+                }
+            }
+        }
+    }
+
+    let mut removed = 0usize;
+    for (bi, ii, dst, cval) in inst_repls {
+        f.blocks[bi].insts[ii] = Inst::Const { dst, ty: Ty::I8, val: cval };
+        removed += 1;
+    }
+    for (bi, tgt) in term_rewrites {
+        f.blocks[bi].term = Terminator::Jump(tgt);
+        removed += 1;
+    }
+    removed
+}
+
+/// Wave 119 (#C): Pointer Induction-Variable Strength Reduction (`i * stride -> ptr += stride`).
+/// Replaces loop-body pointer indexing `Add(base: Ptr, Shl/Mul(iv, stride))`, `PtrIdx(base, iv, scale)`,
+/// and strided shadow-IV pointer adds (`Add(base: Ptr, s)` where `s = phi(0, s + stride)`) with a direct
+/// `Ty::Ptr` shadow IV `ptr = phi(base + init * stride, ptr +/- step * stride)`.
+/// Runs right after `lsr::addresses` and before `lsr::countdown` so remaining strided pointer loops
+/// (`Call(&arr[i])`, `MemCpy`, `Atomic*`, `Prefetch`, single-access strided loops) lose both shift/mul + add
+/// AND expose dead `iv` for `lsr::countdown`!
+fn run_ptr_ivsr(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<u32>) -> bool {
+    crate::check::pass(f, "loop_opt.ptr_ivsr", |f| run_ptr_ivsr_pass(f, loops, skip_headers))
+}
+
+fn run_ptr_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<u32>) -> bool {
+    const MAX_PTR_SHADOW_IVS_PER_LOOP: usize = 4;
+    let mut any_changed = false;
+
+    for idx in 0..loops.len() {
+        let hdr = loops[idx].header;
+        if skip_headers.contains(&hdr.0) || loops[idx].latches.len() != 1 {
+            continue;
+        }
+        let latch = loops[idx].latches[0];
+        let dom = DomTree::compute(f);
+        if !dom.is_reachable(hdr) {
+            continue;
+        }
+
+        let nv = f.val_ty.len();
+        let mut def_block: Vec<Option<BlockId>> = vec![None; nv];
+        let mut def_inst: Vec<Option<(BlockId, usize)>> = vec![None; nv];
+        let mut use_cnt: Vec<u32> = vec![0; nv];
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            let bid = BlockId(bi as u32);
+            for phi in &blk.phis {
+                def_block[phi.dst.index()] = Some(bid);
+                for &(_, v) in &phi.args {
+                    use_cnt[v.index()] = use_cnt[v.index()].saturating_add(1);
+                }
+            }
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                inst.for_each_def(|d| {
+                    def_block[d.index()] = Some(bid);
+                    def_inst[d.index()] = Some((bid, ii));
+                });
+                inst.for_each_use(|u| use_cnt[u.index()] = use_cnt[u.index()].saturating_add(1));
+            }
+            blk.term.for_each_use(|u| use_cnt[u.index()] = use_cnt[u.index()].saturating_add(1));
+        }
+
+        let mut def_in_loop = vec![false; nv];
+        for &bi in &loops[idx].body {
+            let b = &f.blocks[bi as usize];
+            for phi in &b.phis {
+                def_in_loop[phi.dst.index()] = true;
+            }
+            for inst in &b.insts {
+                inst.for_each_def(|d| def_in_loop[d.index()] = true);
+            }
+        }
+
+        let is_inv_ptr = |v: Val| -> bool {
+            f.val_ty[v.index()] == Ty::Ptr
+                && !def_in_loop[v.index()]
+                && def_block[v.index()].is_some_and(|db| db != hdr && dom.dominates(db, hdr))
+        };
+
+        #[derive(Clone, Copy)]
+        struct PtrBasicIv {
+            iv: Val,
+            next: Val,
+            next_blk: BlockId,
+            is_sub: bool,
+            step: u64,
+        }
+
+        let mut basic_ivs: Vec<PtrBasicIv> = Vec::new();
+        // Maps any `Val` in an `AddImm`/`SubImm` chain from `biv.iv` (including 2×/4×/8× unrolled chains
+        // `iv -> iv+1 -> iv+2 -> iv+3 -> iv+4`!) to `(biv_index, signed_step_delta_from_iv)`.
+        let mut iv_chain: FxMap<u32, (usize, i64)> = FxMap::default();
+        let body_blocks: Vec<u32> = {
+            let mut v: Vec<u32> = loops[idx].body.iter().copied().collect();
+            v.sort_unstable();
+            v
+        };
+
+        for phi in &f.blocks[hdr.index()].phis {
+            if phi.ty != Ty::I64 || phi.args.len() < 2 {
+                continue;
+            }
+            let mut latch_val = None;
+            let mut has_outside = false;
+            let mut bad_in = false;
+            for &(p, v) in &phi.args {
+                if p == latch {
+                    if latch_val.is_some() {
+                        bad_in = true;
+                    }
+                    latch_val = Some(v);
+                } else if loops[idx].body.contains(&p.0) {
+                    bad_in = true;
+                } else {
+                    has_outside = true;
+                }
+            }
+            let (Some(next), true, false) = (latch_val, has_outside, bad_in) else { continue };
+            let Some(nb) = def_block[next.index()] else { continue };
+            if !loops[idx].body.contains(&nb.0) || !dom.dominates(nb, latch) {
+                continue;
+            }
+            // Walk up to 8 `AddImm`/`SubImm` steps from `next` back to `phi.dst` to support both
+            // rolled (`next = iv + step`) and unrolled (`iv -> iv+1 -> ... -> iv+4`) induction chains!
+            let mut chain_nodes: [(Val, i64); 9] = [(Val(0), 0); 9];
+            let mut n_chain = 0usize;
+            let mut cur = next;
+            let mut reached = false;
+            let mut rev_deltas: [i64; 8] = [0; 8];
+            for step_i in 0..8 {
+                let Some((ib, ii)) = def_inst[cur.index()] else { break };
+                if !loops[idx].body.contains(&ib.0) {
+                    break;
+                }
+                let Inst::IntBinImm { dst, ty: Ty::I64, op, lhs, imm } = f.blocks[ib.index()].insts[ii] else {
+                    break;
+                };
+                if dst != cur || imm == 0 {
+                    break;
+                }
+                let delta: i64 = match op {
+                    IntBinOp::Add => {
+                        let neg = imm.wrapping_neg();
+                        if neg > 0 && neg <= 64 { -(neg as i64) } else if imm <= 4096 { imm as i64 } else { break }
+                    }
+                    IntBinOp::Sub if imm <= 4096 => -(imm as i64),
+                    _ => break,
+                };
+                chain_nodes[n_chain] = (cur, 0);
+                rev_deltas[step_i] = delta;
+                n_chain += 1;
+                cur = lhs;
+                if cur == phi.dst {
+                    reached = true;
+                    break;
+                }
+            }
+            if !reached || n_chain == 0 {
+                continue;
+            }
+            let total_delta: i64 = rev_deltas[..n_chain].iter().sum();
+            if total_delta == 0 {
+                continue;
+            }
+            let (is_sub, step) = if total_delta < 0 { (true, total_delta.unsigned_abs()) } else { (false, total_delta as u64) };
+            let biv_i = basic_ivs.len();
+            basic_ivs.push(PtrBasicIv { iv: phi.dst, next, next_blk: nb, is_sub, step });
+            iv_chain.insert(phi.dst.0, (biv_i, 0));
+            // `chain_nodes[n_chain - 1]` is closest to `phi.dst`, `chain_nodes[0]` is `next`.
+            let mut acc_delta: i64 = 0;
+            for k in (0..n_chain).rev() {
+                acc_delta = acc_delta.saturating_add(rev_deltas[k]);
+                iv_chain.insert(chain_nodes[k].0.0, (biv_i, acc_delta));
+            }
+        }
+
+        if basic_ivs.is_empty() {
+            continue;
+        }
+
+        // Match `off_v` to `(biv_i, stride, iv_delta, optional_off_val_to_prune)`.
+        let match_scaled_iv = |off_v: Val| -> Option<(usize, u64, i64, Option<Val>)> {
+            // Direct shadow IV `Add(base, iv + delta)` (e.g. `s = phi(0, s + 24)` from `run_ivsr`!)
+            if let Some(&(biv_i, delta)) = iv_chain.get(&off_v.0) {
+                let biv = basic_ivs[biv_i];
+                if biv.step >= 2 || use_cnt[off_v.index()] <= 2 {
+                    return Some((biv_i, 1, delta, None));
+                }
+            }
+            let (ob, oii) = def_inst[off_v.index()]?;
+            if !loops[idx].body.contains(&ob.0) {
+                return None;
+            }
+            let (inner_v, stride) = match f.blocks[ob.index()].insts[oii] {
+                Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::Shl, lhs, imm, .. } if (1..=12).contains(&imm) => {
+                    (lhs, 1u64 << imm)
+                }
+                Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::Mul, lhs, imm, .. } if (2..=4096).contains(&imm) => {
+                    (lhs, imm)
+                }
+                _ => return None,
+            };
+            let &(biv_i, delta) = iv_chain.get(&inner_v.0)?;
+            Some((biv_i, stride, delta, Some(off_v)))
+        };
+
+        // Key: `(biv_i, base, stride)` -> list of `(elem_ptr_dst, elem_blk, iv_delta, opt_off_v)`.
+        let mut cand_order: Vec<(usize, Val, u64)> = Vec::new();
+        let mut cand_uses: FxMap<(usize, Val, u64), Vec<(Val, BlockId, i64, Option<Val>)>> = FxMap::default();
+        for &bi in &body_blocks {
+            let bid = BlockId(bi);
+            for inst in &f.blocks[bi as usize].insts {
+                match *inst {
+                    Inst::IntBin { dst, ty: Ty::Ptr, op: IntBinOp::Add, lhs, rhs } => {
+                        let (base, off_v) = if is_inv_ptr(lhs) && f.val_ty[rhs.index()] == Ty::I64 {
+                            (lhs, rhs)
+                        } else if is_inv_ptr(rhs) && f.val_ty[lhs.index()] == Ty::I64 {
+                            (rhs, lhs)
+                        } else {
+                            continue;
+                        };
+                        let Some((biv_i, stride, delta, opt_off)) = match_scaled_iv(off_v) else { continue };
+                        let Some(byte_step) = basic_ivs[biv_i].step.checked_mul(stride) else { continue };
+                        if byte_step == 0 || byte_step > 4096 {
+                            continue;
+                        }
+                        if delta != 0 && (delta.unsigned_abs().saturating_mul(stride)) > 4096 {
+                            continue;
+                        }
+                        let key = (biv_i, base, stride);
+                        if !cand_uses.contains_key(&key) {
+                            if cand_order.len() >= MAX_PTR_SHADOW_IVS_PER_LOOP {
+                                continue;
+                            }
+                            cand_order.push(key);
+                        }
+                        cand_uses.entry(key).or_default().push((dst, bid, delta, opt_off));
+                    }
+                    Inst::PtrIdx { dst, base, idx: idx_v, scale } if (1..=4).contains(&scale) && is_inv_ptr(base) => {
+                        // `PtrIdx::scale` is a shift count in `0..=4` (`base + (idx << scale)`), NOT bytes!
+                        let stride = 1u64 << scale;
+                        let Some(&(biv_i, delta)) = iv_chain.get(&idx_v.0) else { continue };
+                        let Some(byte_step) = basic_ivs[biv_i].step.checked_mul(stride) else { continue };
+                        if byte_step == 0 || byte_step > 4096 {
+                            continue;
+                        }
+                        if delta != 0 && (delta.unsigned_abs().saturating_mul(stride)) > 4096 {
+                            continue;
+                        }
+                        let key = (biv_i, base, stride);
+                        if !cand_uses.contains_key(&key) {
+                            if cand_order.len() >= MAX_PTR_SHADOW_IVS_PER_LOOP {
+                                continue;
+                            }
+                            cand_order.push(key);
+                        }
+                        cand_uses.entry(key).or_default().push((dst, bid, delta, None));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if cand_order.is_empty() {
+            continue;
+        }
+
+        let before_blocks = f.blocks.len();
+        let Some(pre) = ensure_preheader(f, &loops[idx]) else { continue };
+        if f.blocks.len() > before_blocks {
+            for other in &mut loops[idx + 1..] {
+                if other.body.contains(&hdr.0) {
+                    other.body.insert(pre.0);
+                }
+            }
+        }
+        let pre_unwinds = matches!(f.blocks[pre.index()].insts.last(), Some(Inst::Call(c)) if c.lpad.is_some());
+
+        let mut repl: Vec<Val> = (0..f.val_ty.len() as u32).map(Val).collect();
+        let mut dead_dsts: FxSet<u32> = FxSet::default();
+        let mut off_replaced_uses: FxMap<u32, u32> = FxMap::default();
+
+        for (biv_i, base, stride) in cand_order {
+            let biv = basic_ivs[biv_i];
+            let Some(init_v) = f.blocks[hdr.index()]
+                .phis
+                .iter()
+                .find(|p| p.dst == biv.iv)
+                .and_then(|p| p.args.iter().find(|&&(pred, _)| pred == pre).map(|&(_, v)| v))
+            else {
+                continue;
+            };
+            let init_const = find_const_val(f, init_v);
+            if init_const != Some(0) && pre_unwinds {
+                continue;
+            }
+            let ptr_init = if init_const == Some(0) {
+                base
+            } else if let Some(c0) = init_const {
+                let byte_off = c0.wrapping_mul(stride);
+                if byte_off == 0 {
+                    base
+                } else {
+                    let v = f.new_val(Ty::Ptr);
+                    repl.push(v);
+                    f.blocks[pre.index()].insts.push(Inst::IntBinImm {
+                        dst: v,
+                        ty: Ty::Ptr,
+                        op: IntBinOp::Add,
+                        lhs: base,
+                        imm: byte_off,
+                    });
+                    v
+                }
+            } else {
+                let off0 = if stride == 1 {
+                    init_v
+                } else if stride.is_power_of_two() {
+                    let v = f.new_val(Ty::I64);
+                    repl.push(v);
+                    f.blocks[pre.index()].insts.push(Inst::IntBinImm {
+                        dst: v,
+                        ty: Ty::I64,
+                        op: IntBinOp::Shl,
+                        lhs: init_v,
+                        imm: stride.trailing_zeros() as u64,
+                    });
+                    v
+                } else {
+                    let v = f.new_val(Ty::I64);
+                    repl.push(v);
+                    f.blocks[pre.index()].insts.push(Inst::IntBinImm {
+                        dst: v,
+                        ty: Ty::I64,
+                        op: IntBinOp::Mul,
+                        lhs: init_v,
+                        imm: stride,
+                    });
+                    v
+                };
+                let p0 = f.new_val(Ty::Ptr);
+                repl.push(p0);
+                f.blocks[pre.index()].insts.push(Inst::IntBin {
+                    dst: p0,
+                    ty: Ty::Ptr,
+                    op: IntBinOp::Add,
+                    lhs: base,
+                    rhs: off0,
+                });
+                p0
+            };
+
+            let byte_step = biv.step.wrapping_mul(stride);
+            let step_op = if biv.is_sub { IntBinOp::Sub } else { IntBinOp::Add };
+            let ptr_phi = f.new_val(Ty::Ptr);
+            repl.push(ptr_phi);
+            let ptr_next = f.new_val(Ty::Ptr);
+            repl.push(ptr_next);
+
+            f.blocks[hdr.index()].phis.push(Phi {
+                dst: ptr_phi,
+                ty: Ty::Ptr,
+                args: vec![(pre, ptr_init), (latch, ptr_next)],
+            });
+
+            let insert_pos = f.blocks[biv.next_blk.index()]
+                .insts
+                .iter()
+                .position(|i| i.dst() == Some(biv.next))
+                .map_or(f.blocks[biv.next_blk.index()].insts.len(), |p| p + 1);
+            f.blocks[biv.next_blk.index()].insts.insert(
+                insert_pos,
+                Inst::IntBinImm { dst: ptr_next, ty: Ty::Ptr, op: step_op, lhs: ptr_phi, imm: byte_step },
+            );
+
+            let next_signed: i64 = if biv.is_sub { -(biv.step as i64) } else { biv.step as i64 };
+            for &(elem_dst, elem_blk, delta, opt_off) in &cand_uses[&(biv_i, base, stride)] {
+                if delta == 0 {
+                    repl[elem_dst.index()] = ptr_phi;
+                    dead_dsts.insert(elem_dst.0);
+                } else if delta == next_signed && dom.dominates(biv.next_blk, elem_blk) {
+                    repl[elem_dst.index()] = ptr_next;
+                    dead_dsts.insert(elem_dst.0);
+                } else {
+                    // Rewrite `elem_dst = Add(base, Shl/Mul(iv + delta, stride))` in-place to
+                    // `elem_dst = IntBinImm(Add/Sub, ptr_phi, |delta| * stride)` (zero shift/mul)!
+                    let byte_off = delta.unsigned_abs().wrapping_mul(stride);
+                    let off_op = if delta < 0 { IntBinOp::Sub } else { IntBinOp::Add };
+                    if let Some(pos) = f.blocks[elem_blk.index()].insts.iter().position(|i| i.dst() == Some(elem_dst)) {
+                        f.blocks[elem_blk.index()].insts[pos] = Inst::IntBinImm {
+                            dst: elem_dst,
+                            ty: Ty::Ptr,
+                            op: off_op,
+                            lhs: ptr_phi,
+                            imm: byte_off,
+                        };
+                    }
+                }
+                if let Some(ov) = opt_off {
+                    *off_replaced_uses.entry(ov.0).or_insert(0) += 1;
+                }
+            }
+            any_changed = true;
+        }
+
+        // Also prune any intermediate `Shl`/`Mul` offset instruction whose uses were ALL replaced!
+        for (ov, rcnt) in off_replaced_uses {
+            if use_cnt[ov as usize] == rcnt {
+                dead_dsts.insert(ov);
+            }
+        }
+
+        if !dead_dsts.is_empty() {
+            for &bi in &body_blocks {
+                f.blocks[bi as usize]
+                    .insts
+                    .retain(|i| !i.dst().is_some_and(|d| dead_dsts.contains(&d.0)));
             }
             apply_val_replacements(f, &mut repl);
         }
@@ -2350,7 +5583,12 @@ mod tests {
         let st_tce = optimize_o3(&mut f_tce);
         assert_eq!(st_tce.tce_applied, 1);
         let nf_tce = compile_fn(&f_tce).expect("compile tce_sum");
-        assert!(nf_tce.unwind.frameless, "TCE loop must be a 0-frame frameless leaf!");
+        assert!(
+            nf_tce.unwind.saved_gpr_mask == 0 && (nf_tce.unwind.frameless || st_tce.vectorized_loops >= 1),
+            "TCE loop must be a zero-call leaf with 0 GPR saves (and 0-frame if scalar)! unwind={:?}\n{}",
+            nf_tce.unwind,
+            crate::dump::text(&f_tce)
+        );
 
         // 5. Granlund-Montgomery constant div/mod: `(u / 10) * 1000 + (u % 10) + (s / 7) * 10 + (s % 7)`.
         let mut f_div = SsaFn::new(4, "_mid_magic_div".into());
@@ -4156,8 +7394,8 @@ mod tests {
             .count();
         assert_eq!(n_stores, 1, "unknown-trip memory store loop must NOT duplicate stores via unrolling!");
 
-        // 2. Unknown-trip non-associative slice-hash loop (`for i in 0..n { h = (h ^ src[i]) * K; }`):
-        //    MUST NOT 4x-unroll!
+        // 2. Unknown-trip tight slice-hash loop (`for i in 0..n { h = (h ^ src[i]) * K; }`):
+        //    Wave 115 `unroll.rs` intentionally 4x-unrolls tight `size <= 10, w <= 4` scalar FxHash loops (`4 + 1 = 5` muls).
         let mut f_hash = SsaFn::new(1, "_w88_short_slice_hash".into());
         {
             let pre = f_hash.new_block();
@@ -4205,7 +7443,7 @@ mod tests {
             .flat_map(|b| &b.insts)
             .filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. }))
             .count();
-        assert_eq!(n_muls, 1, "unknown-trip slice-hash loop must NOT 4x-unroll!");
+        assert_eq!(n_muls, 5, "Wave 115 unroll.rs 4x-unrolls tight FxHash loop (4 main + 1 remainder)!");
 
         // 3. Known-large constant-trip (`0..64`) memory store loop: MUST vectorize (`VecStore`) or 4x-unroll!
         let mut f_const = SsaFn::new(2, "_w88_const64_store".into());
@@ -4523,5 +7761,1474 @@ mod tests {
             !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::IntOvf { .. }))),
             "IntOvf(SubU, a_len, iv) must fold to plain Sub!"
         );
+    }
+
+    #[test]
+    fn wave98_licm_hoists_param_readonly_and_noalias_loads_and_jit() {
+        // Loop writing `StoreIdx(out_buf, iv, 3, k + m)` where:
+        // - `p_ro` (`PARAM_READONLY`): `k = Load(p_ro, 0)` MUST hoist even with `StoreIdx(out_buf)`!
+        // - `p_na` (`PARAM_NOALIAS`): `m = Load(p_na, 0)` MUST hoist even with `StoreIdx(out_buf)` AND `Store(p_na, 8, iv)`!
+        // - `p_raw` (neither): `r = Load(p_raw, 0)` MUST stay inside the loop (may alias `out_buf`)!
+        let build_loop = |mark_ro: bool, mark_na: bool| -> SsaFn {
+            let mut f = SsaFn::new(0, "_w98_licm_alias".into());
+            let entry = f.new_block();
+            let hdr = f.new_block();
+            let body = f.new_block();
+            let exit = f.new_block();
+            let p_ro = f.new_val(Ty::Ptr);
+            let p_na = f.new_val(Ty::Ptr);
+            let out_buf = f.new_val(Ty::Ptr);
+            let n = f.new_val(Ty::I64);
+            let c0 = f.new_val(Ty::I64);
+            let iv = f.new_val(Ty::I64);
+            let acc = f.new_val(Ty::I64);
+            let k = f.new_val(Ty::I64);
+            let m_val = f.new_val(Ty::I64);
+            let km = f.new_val(Ty::I64);
+            let acc1 = f.new_val(Ty::I64);
+            let iv1 = f.new_val(Ty::I64);
+            f.params = vec![
+                (AbiReg::Gpr(0), Ty::Ptr, p_ro),
+                (AbiReg::Gpr(1), Ty::Ptr, p_na),
+                (AbiReg::Gpr(2), Ty::Ptr, out_buf),
+                (AbiReg::Gpr(3), Ty::I64, n),
+            ];
+            if mark_ro {
+                f.param_readonly.insert(p_ro);
+                f.param_noalias.insert(p_ro);
+            }
+            if mark_na {
+                f.param_noalias.insert(p_na);
+                f.param_noalias.insert(out_buf);
+            }
+            f.blocks[entry.index()].insts = vec![
+                Inst::Param { dst: p_ro, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: p_na, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: out_buf, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+                Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+                Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+            ];
+            f.blocks[entry.index()].term = Terminator::Jump(hdr);
+            f.blocks[hdr.index()].phis = vec![
+                Phi { dst: iv, ty: Ty::I64, args: vec![(entry, c0), (body, iv1)] },
+                Phi { dst: acc, ty: Ty::I64, args: vec![(entry, c0), (body, acc1)] },
+            ];
+            // Unconditional header loads (`always_runs`) so fault-safety holds without speculation!
+            f.blocks[hdr.index()].insts = vec![
+                Inst::Load { dst: k, ty: Ty::I64, ptr: p_ro, off: 0 },
+                Inst::Load { dst: m_val, ty: Ty::I64, ptr: p_na, off: 0 },
+            ];
+            f.blocks[hdr.index()].term =
+                Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n, then_bb: body, else_bb: exit };
+            f.blocks[body.index()].insts = vec![
+                Inst::IntBin { dst: km, ty: Ty::I64, op: IntBinOp::Add, lhs: k, rhs: m_val },
+                Inst::StoreIdx { ty: Ty::I64, base: out_buf, idx: iv, scale: 3, val: km },
+                Inst::Store { ty: Ty::I64, ptr: p_na, off: 8, val: iv },
+                Inst::IntBin { dst: acc1, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: km },
+                Inst::IntBinImm { dst: iv1, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+            ];
+            f.blocks[body.index()].term = Terminator::Jump(hdr);
+            f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+            f.verify().unwrap();
+            f
+        };
+
+        // Positive case: both `Load(p_ro, 0)` and `Load(p_na, 0)` hoist out of `hdr`!
+        let mut f_pos = build_loop(true, true);
+        let mut loops_pos = find_loops(&mut f_pos);
+        assert!(run_licm(&mut f_pos, &mut loops_pos, None), "LICM must hoist PARAM_READONLY + PARAM_NOALIAS loads");
+        f_pos.verify().unwrap();
+        let hdr_loads_pos = f_pos.blocks[1].insts.iter().filter(|i| matches!(i, Inst::Load { .. })).count();
+        assert_eq!(hdr_loads_pos, 0, "both PARAM_READONLY and disjoint PARAM_NOALIAS loads must leave loop header: {:?}", f_pos.blocks[1].insts);
+
+        // Negative case: without `param_readonly` / `param_noalias`, NEITHER load may hoist past `StoreIdx(out_buf)`!
+        let mut f_neg = build_loop(false, false);
+        let mut loops_neg = find_loops(&mut f_neg);
+        run_licm(&mut f_neg, &mut loops_neg, None);
+        f_neg.verify().unwrap();
+        let hdr_loads_neg = f_neg.blocks[1].insts.iter().filter(|i| matches!(i, Inst::Load { .. })).count();
+        assert_eq!(hdr_loads_neg, 2, "unannotated Loads MUST NOT hoist past potentially aliasing StoreIdx!");
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::builder::FuncBuilder;
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::opcodes::{OP_RET, TY_I8};
+            use concorde_codegen::patch::sym_hash;
+            use concorde_gpu::MetalContext;
+
+            let nf = crate::emit_a64::compile_fn(&f_pos).expect("compile _w98_licm_alias");
+            let ctx = MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 32, funcs: 1, blocks: 4 }).unwrap();
+            let fid = m.declare_func();
+            let mut fb = FuncBuilder::new(&mut m, fid, 0);
+            fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            fb.finish();
+            m.names = vec!["_w98_licm_alias".into()];
+            m.native_fns = vec![Some(nf)];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+
+            let ro_val: u64 = 17;
+            let mut na_pair: [u64; 2] = [25, 0];
+            let mut out: [u64; 4] = [0; 4];
+            let addr = jit.fn_addr(sym_hash("_w98_licm_alias")).expect("jit addr");
+            let f4: extern "C" fn(i64, i64, i64, i64) -> i64 = unsafe { std::mem::transmute(addr) };
+            let got = f4(
+                (&ro_val as *const u64) as i64,
+                na_pair.as_mut_ptr() as i64,
+                out.as_mut_ptr() as i64,
+                4,
+            );
+            assert_eq!(got, 4 * (17 + 25), "hoisted LICM live ARM64 sum mismatch");
+            assert_eq!(out, [42, 42, 42, 42], "out_buf writes mismatch");
+            assert_eq!(na_pair[1], 3, "p_na[1] store mismatch");
+        }
+    }
+
+    #[test]
+    fn wave99_licm_hoists_word_freeze_fields_and_keeps_refcell_in_loop() {
+        // `!Freeze` `&Ctx` (`param_word_freeze = 0b01`: word 0 `sess` frozen, word 1 `lock: RefCell<u64>` mutable!)
+        // in a loop with an opaque writing `Call`: word 0 MUST hoist out, word 1 MUST stay in the loop!
+        let mut f = SsaFn::new(0, "_w99_licm_wf".into());
+        let entry = f.new_block();
+        let hdr = f.new_block();
+        let body = f.new_block();
+        let exit = f.new_block();
+        let ctx = f.new_val(Ty::Ptr);
+        let n = f.new_val(Ty::I64);
+        let c0 = f.new_val(Ty::I64);
+        let iv = f.new_val(Ty::I64);
+        let acc = f.new_val(Ty::I64);
+        let sess = f.new_val(Ty::I64);
+        let lock_v = f.new_val(Ty::I64);
+        let s1 = f.new_val(Ty::I64);
+        let acc1 = f.new_val(Ty::I64);
+        let iv1 = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, ctx), (AbiReg::Gpr(1), Ty::I64, n)];
+        f.param_word_freeze.push((ctx, 0b01));
+        f.blocks[entry.index()].insts = vec![
+            Inst::Param { dst: ctx, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[entry.index()].term = Terminator::Jump(hdr);
+        f.blocks[hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(entry, c0), (body, iv1)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(entry, c0), (body, acc1)] },
+        ];
+        f.blocks[hdr.index()].insts = vec![
+            Inst::Load { dst: sess, ty: Ty::I64, ptr: ctx, off: 0 },
+            Inst::Load { dst: lock_v, ty: Ty::I64, ptr: ctx, off: 8 },
+        ];
+        f.blocks[hdr.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n, then_bb: body, else_bb: exit };
+        f.blocks[body.index()].insts = vec![
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Ext(0),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, ctx)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: sess, rhs: lock_v },
+            Inst::IntBin { dst: acc1, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: s1 },
+            Inst::IntBinImm { dst: iv1, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[body.index()].term = Terminator::Jump(hdr);
+        f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+        f.verify().unwrap();
+
+        let mut loops = find_loops(&mut f);
+        assert!(run_licm(&mut f, &mut loops, None));
+        f.verify().unwrap();
+        assert!(
+            !f.blocks[hdr.index()].insts.iter().any(|i| matches!(*i, Inst::Load { off: 0, .. })),
+            "frozen word 0 (sess) must hoist out of loop header: {:?}",
+            f.blocks[hdr.index()].insts
+        );
+        assert!(
+            f.blocks[hdr.index()].insts.iter().any(|i| matches!(*i, Inst::Load { off: 8, .. })),
+            "RefCell word 1 (lock) MUST remain in loop header: {:?}",
+            f.blocks[hdr.index()].insts
+        );
+    }
+
+    #[test]
+    fn wave104_licm_writes_g0_g8_only_param_hoists_disjoint_field_and_heap_ptr() {
+        // Loop calling `next_id(&mut self)` (`WRITES_G0_G8_ONLY`, writes `[g0+0..g0+8)`, `no_capture`) on
+        // `param_noalias` `self` (`Gpr(0)`):
+        // - `Load(self, 208)` (disjoint `self.tcx`) MUST hoist!
+        // - `Load(heap_p, 0)` (loaded from disjoint `param_noalias` `other` `Gpr(1)`) MUST hoist!
+        // - `Load(self, 0)` (overlaps `[0..8)` written by `next_id`) MUST stay in loop!
+        let mut next_id_a = FnAttrs::from_bits(FnAttrs::WRITES_G0_G8_ONLY | FnAttrs::NO_UNWIND);
+        next_id_a.no_capture = FnAttrs::ALL_NC_MASK;
+        next_id_a.arg_write_bounds = 2; // code 2 -> (2-1)*8 = 8B write bound on Gpr(0)
+        let attrs = vec![next_id_a];
+
+        let mut f = SsaFn::new(1, "_w104_licm_g0_param".into());
+        let entry = f.new_block();
+        let hdr = f.new_block();
+        let body = f.new_block();
+        let exit = f.new_block();
+        let p_self = f.new_val(Ty::Ptr);
+        let p_other = f.new_val(Ty::Ptr);
+        let n = f.new_val(Ty::I64);
+        let c0 = f.new_val(Ty::I64);
+        let heap_p = f.new_val(Ty::Ptr);
+        let iv = f.new_val(Ty::I64);
+        let acc = f.new_val(Ty::I64);
+        let tcx = f.new_val(Ty::I64);
+        let cur_id = f.new_val(Ty::I64);
+        let hv = f.new_val(Ty::I64);
+        let s1 = f.new_val(Ty::I64);
+        let s2 = f.new_val(Ty::I64);
+        let acc1 = f.new_val(Ty::I64);
+        let iv1 = f.new_val(Ty::I64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, p_self),
+            (AbiReg::Gpr(1), Ty::Ptr, p_other),
+            (AbiReg::Gpr(2), Ty::I64, n),
+        ];
+        f.param_noalias.insert(p_self);
+        f.param_noalias.insert(p_other);
+        f.blocks[entry.index()].insts = vec![
+            Inst::Param { dst: p_self, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_other, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+            Inst::Load { dst: heap_p, ty: Ty::Ptr, ptr: p_other, off: 0 },
+        ];
+        f.blocks[entry.index()].term = Terminator::Jump(hdr);
+        f.blocks[hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(entry, c0), (body, iv1)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(entry, c0), (body, acc1)] },
+        ];
+        f.blocks[hdr.index()].insts = vec![
+            Inst::Load { dst: tcx, ty: Ty::I64, ptr: p_self, off: 208 },
+            Inst::Load { dst: cur_id, ty: Ty::I64, ptr: p_self, off: 0 },
+            Inst::Load { dst: hv, ty: Ty::I64, ptr: heap_p, off: 0 },
+        ];
+        f.blocks[hdr.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n, then_bb: body, else_bb: exit };
+        f.blocks[body.index()].insts = vec![
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_self)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: tcx, rhs: cur_id },
+            Inst::IntBin { dst: s2, ty: Ty::I64, op: IntBinOp::Add, lhs: s1, rhs: hv },
+            Inst::IntBin { dst: acc1, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: s2 },
+            Inst::IntBinImm { dst: iv1, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[body.index()].term = Terminator::Jump(hdr);
+        f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+        f.verify().unwrap();
+
+        let mut loops = find_loops(&mut f);
+        assert!(run_licm(&mut f, &mut loops, Some(&attrs)));
+        f.verify().unwrap();
+        assert!(
+            !f.blocks[hdr.index()].insts.iter().any(|i| matches!(*i, Inst::Load { off: 208, .. })),
+            "disjoint Load(self, 208) must hoist past WRITES_G0_G8_ONLY [0..8): {:?}",
+            f.blocks[hdr.index()].insts
+        );
+        assert!(
+            !f.blocks[hdr.index()].insts.iter().any(|i| matches!(*i, Inst::Load { ptr, .. } if ptr == heap_p)),
+            "disjoint Load(heap_p, 0) must hoist past WRITES_G0_G8_ONLY on noalias self: {:?}",
+            f.blocks[hdr.index()].insts
+        );
+        assert!(
+            f.blocks[hdr.index()].insts.iter().any(|i| matches!(*i, Inst::Load { off: 0, ptr, .. } if ptr == p_self)),
+            "overlapping Load(self, 0) MUST remain in loop: {:?}",
+            f.blocks[hdr.index()].insts
+        );
+    }
+
+    #[test]
+    fn wave106_loop_unswitching_hoists_invariant_branch_out_of_loop() {
+        // Loop: `for i in 0..n { if flag != 0 { acc += 3 } else { acc += 7 } }`
+        // Loop unswitching must hoist `flag != 0` out of the loop into a preheader guard selecting
+        // between two branch-free specialized loops!
+        let mut f = SsaFn::new(0, "_w106_unswitch".into());
+        let entry = f.new_block();
+        let hdr = f.new_block();
+        let body = f.new_block();
+        let b_t = f.new_block();
+        let b_f = f.new_block();
+        let latch = f.new_block();
+        let exit = f.new_block();
+        let n = f.new_val(Ty::I64);
+        let flag = f.new_val(Ty::I64);
+        let c0 = f.new_val(Ty::I64);
+        let iv = f.new_val(Ty::I64);
+        let acc = f.new_val(Ty::I64);
+        let a_t = f.new_val(Ty::I64);
+        let a_f = f.new_val(Ty::I64);
+        let acc_m = f.new_val(Ty::I64);
+        let iv1 = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::I64, n), (AbiReg::Gpr(1), Ty::I64, flag)];
+        f.blocks[entry.index()].insts = vec![
+            Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: flag, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[entry.index()].term = Terminator::Jump(hdr);
+        f.blocks[hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(entry, c0), (latch, iv1)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(entry, c0), (latch, acc_m)] },
+        ];
+        f.blocks[hdr.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n, then_bb: body, else_bb: exit };
+        f.blocks[body.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: flag, imm: 0, then_bb: b_t, else_bb: b_f };
+        f.blocks[b_t.index()].insts = vec![Inst::IntBinImm { dst: a_t, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, imm: 3 }];
+        f.blocks[b_t.index()].term = Terminator::Jump(latch);
+        f.blocks[b_f.index()].insts = vec![Inst::IntBinImm { dst: a_f, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, imm: 7 }];
+        f.blocks[b_f.index()].term = Terminator::Jump(latch);
+        f.blocks[latch.index()].phis = vec![Phi { dst: acc_m, ty: Ty::I64, args: vec![(b_t, a_t), (b_f, a_f)] }];
+        f.blocks[latch.index()].insts = vec![Inst::IntBinImm { dst: iv1, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+        f.blocks[latch.index()].term = Terminator::Jump(hdr);
+        f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+        f.verify().unwrap();
+
+        let loops = find_loops(&mut f);
+        assert_eq!(unswitch_loops(&mut f, &loops), 1, "invariant flag branch must unswitch!");
+        f.verify().unwrap();
+        let after_loops = find_loops(&mut f);
+        assert_eq!(after_loops.len(), 2, "must produce 2 specialized loops: {}", crate::dump::text(&f));
+        for lp in &after_loops {
+            for &bi in &lp.body {
+                assert!(
+                    !matches!(f.blocks[bi as usize].term, Terminator::BrICmpImm { lhs, .. } if lhs == flag),
+                    "invariant flag branch must NOT remain inside either specialized loop: {}",
+                    crate::dump::text(&f)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave106_loop_peeling_eliminates_first_iter_branch() {
+        // Classic `first = true; for i in 0..n { if first { first = false; acc += 100 } else { acc += 1 } }`:
+        // Peeling iteration 0 must collapse `first` to constant `0` inside the remaining loop!
+        let mut f = SsaFn::new(0, "_w106_peel_first".into());
+        let entry = f.new_block();
+        let hdr = f.new_block();
+        let body = f.new_block();
+        let b_first = f.new_block();
+        let b_rest = f.new_block();
+        let latch = f.new_block();
+        let exit = f.new_block();
+        let n = f.new_val(Ty::I64);
+        let c0 = f.new_val(Ty::I64);
+        let c1_b = f.new_val(Ty::I8);
+        let c0_b = f.new_val(Ty::I8);
+        let iv = f.new_val(Ty::I64);
+        let first = f.new_val(Ty::I8);
+        let acc = f.new_val(Ty::I64);
+        let a_f = f.new_val(Ty::I64);
+        let a_r = f.new_val(Ty::I64);
+        let acc_m = f.new_val(Ty::I64);
+        let iv1 = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::I64, n)];
+        f.blocks[entry.index()].insts = vec![
+            Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: c1_b, ty: Ty::I8, val: 1 },
+            Inst::Const { dst: c0_b, ty: Ty::I8, val: 0 },
+        ];
+        f.blocks[entry.index()].term = Terminator::Jump(hdr);
+        f.blocks[hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(entry, c0), (latch, iv1)] },
+            Phi { dst: first, ty: Ty::I8, args: vec![(entry, c1_b), (latch, c0_b)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(entry, c0), (latch, acc_m)] },
+        ];
+        f.blocks[hdr.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n, then_bb: body, else_bb: exit };
+        f.blocks[body.index()].term = Terminator::BrIf { cond: first, then_bb: b_first, else_bb: b_rest };
+        f.blocks[b_first.index()].insts =
+            vec![Inst::IntBinImm { dst: a_f, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, imm: 100 }];
+        f.blocks[b_first.index()].term = Terminator::Jump(latch);
+        f.blocks[b_rest.index()].insts =
+            vec![Inst::IntBinImm { dst: a_r, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, imm: 1 }];
+        f.blocks[b_rest.index()].term = Terminator::Jump(latch);
+        f.blocks[latch.index()].phis = vec![Phi { dst: acc_m, ty: Ty::I64, args: vec![(b_first, a_f), (b_rest, a_r)] }];
+        f.blocks[latch.index()].insts = vec![Inst::IntBinImm { dst: iv1, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+        f.blocks[latch.index()].term = Terminator::Jump(hdr);
+        f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+        f.verify().unwrap();
+
+        let loops = find_loops(&mut f);
+        assert_eq!(peel_loops(&mut f, &loops), 1, "first-iter flag loop must peel!");
+        crate::sccp::run(&mut f);
+        f.verify().unwrap();
+        let after_loops = find_loops(&mut f);
+        assert_eq!(after_loops.len(), 1, "expected 1 remaining hot loop: {}", crate::dump::text(&f));
+        assert!(
+            after_loops[0].body.len() <= 2,
+            "if-first branch must be folded completely out of the remaining hot loop: {}",
+            crate::dump::text(&f)
+        );
+    }
+
+    #[test]
+    fn wave108_cond_inv_load_hoisting_param_word_freeze_and_same_page_guard_live_jit() {
+        // 1. Zero-guard `param_word_freeze` LICM: conditional `[ctx + 16]` inside loop body hoists straight into preheader!
+        {
+            let mut f = SsaFn::new(0, "_w108_wf_licm".into());
+            let pre = f.new_block();
+            let hdr = f.new_block();
+            let cond = f.new_block();
+            let latch = f.new_block();
+            let exit = f.new_block();
+            let ctx = f.new_val(Ty::Ptr);
+            let n = f.new_val(Ty::I64);
+            let z0 = f.new_val(Ty::I64);
+            let iv = f.new_val(Ty::I64);
+            let acc = f.new_val(Ty::I64);
+            let f2 = f.new_val(Ty::I64);
+            let a1 = f.new_val(Ty::I64);
+            let acc_m = f.new_val(Ty::I64);
+            let iv1 = f.new_val(Ty::I64);
+            f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, ctx), (AbiReg::Gpr(1), Ty::I64, n)];
+            f.param_word_freeze.push((ctx, 0b101)); // words 0 & 2 frozen & dereferenceable!
+            f.blocks[pre.index()].insts = vec![
+                Inst::Param { dst: ctx, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+            ];
+            f.blocks[pre.index()].term = Terminator::Jump(hdr);
+            f.blocks[hdr.index()].phis = vec![
+                Phi { dst: iv, ty: Ty::I64, args: vec![(pre, z0), (latch, iv1)] },
+                Phi { dst: acc, ty: Ty::I64, args: vec![(pre, z0), (latch, acc_m)] },
+            ];
+            f.blocks[hdr.index()].term =
+                Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n, then_bb: cond, else_bb: exit };
+            f.blocks[cond.index()].insts = vec![
+                Inst::Load { dst: f2, ty: Ty::I64, ptr: ctx, off: 16 },
+                Inst::IntBin { dst: a1, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: f2 },
+            ];
+            f.blocks[cond.index()].term = Terminator::Jump(latch);
+            f.blocks[latch.index()].phis = vec![Phi { dst: acc_m, ty: Ty::I64, args: vec![(cond, a1)] }];
+            f.blocks[latch.index()].insts = vec![Inst::IntBinImm { dst: iv1, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+            f.blocks[latch.index()].term = Terminator::Jump(hdr);
+            f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+            f.verify().unwrap();
+
+            let mut loops = find_loops(&mut f);
+            assert!(run_licm_with_ro(&mut f, &mut loops, None, None));
+            f.verify().unwrap();
+            assert!(moved_out(&f, f2), "param_word_freeze conditional load [ctx+16] must hoist with zero guard!");
+        }
+
+        // 2. Same-4KiB-page conditional invariant load hoisting (`struct32_eq_scan` `&target.b`):
+        //    `[target, 0]` executes unconditionally in `hdr`, `[target, 8]` executes conditionally in `b1`.
+        //    Must hoist `[target, 8]` into `fast_pre` behind `(target & 4095) <= 4080` and execute bit-exact on MAP_JIT!
+        let mut f = SsaFn::new(1, "_w108_same_page_hoist".into());
+        let entry = f.new_block();
+        let hdr = f.new_block();
+        let b1 = f.new_block();
+        let latch = f.new_block();
+        let exit = f.new_block();
+        let arr = f.new_val(Ty::Ptr);
+        let n = f.new_val(Ty::I64);
+        let target = f.new_val(Ty::Ptr);
+        let z0 = f.new_val(Ty::I64);
+        let iv = f.new_val(Ty::I64);
+        let cnt = f.new_val(Ty::I64);
+        let elem_p = f.new_val(Ty::Ptr);
+        let a0 = f.new_val(Ty::I64);
+        let t0 = f.new_val(Ty::I64);
+        let a1 = f.new_val(Ty::I64);
+        let t1 = f.new_val(Ty::I64);
+        let eq1 = f.new_val(Ty::I8);
+        let eq1_z = f.new_val(Ty::I64);
+        let cnt_inc = f.new_val(Ty::I64);
+        let cnt_m = f.new_val(Ty::I64);
+        let iv1 = f.new_val(Ty::I64);
+        let off16 = f.new_val(Ty::I64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, arr),
+            (AbiReg::Gpr(1), Ty::I64, n),
+            (AbiReg::Gpr(2), Ty::Ptr, target),
+        ];
+        f.param_readonly.insert(target);
+        f.blocks[entry.index()].insts = vec![
+            Inst::Param { dst: arr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: target, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[entry.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: n, imm: 0, then_bb: hdr, else_bb: exit };
+        f.blocks[hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(entry, z0), (latch, iv1)] },
+            Phi { dst: cnt, ty: Ty::I64, args: vec![(entry, z0), (latch, cnt_m)] },
+        ];
+        f.blocks[hdr.index()].insts = vec![
+            Inst::IntBinImm { dst: off16, ty: Ty::I64, op: IntBinOp::Shl, lhs: iv, imm: 4 },
+            Inst::PtrIdx { dst: elem_p, base: arr, idx: off16, scale: 0 },
+            Inst::Load { dst: a0, ty: Ty::I64, ptr: elem_p, off: 0 },
+            Inst::Load { dst: t0, ty: Ty::I64, ptr: target, off: 0 },
+        ];
+        f.blocks[hdr.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: a0, rhs: t0, then_bb: b1, else_bb: latch };
+        f.blocks[b1.index()].insts = vec![
+            Inst::Load { dst: a1, ty: Ty::I64, ptr: elem_p, off: 8 },
+            Inst::Load { dst: t1, ty: Ty::I64, ptr: target, off: 8 },
+            Inst::ICmp { dst: eq1, ty: Ty::I64, op: ICmpOp::Eq, lhs: a1, rhs: t1 },
+            Inst::ZExt { dst: eq1_z, dst_ty: Ty::I64, src_ty: Ty::I8, src: eq1 },
+            Inst::IntBin { dst: cnt_inc, ty: Ty::I64, op: IntBinOp::Add, lhs: cnt, rhs: eq1_z },
+        ];
+        f.blocks[b1.index()].term = Terminator::Jump(latch);
+        f.blocks[latch.index()].phis = vec![Phi { dst: cnt_m, ty: Ty::I64, args: vec![(hdr, cnt), (b1, cnt_inc)] }];
+        f.blocks[latch.index()].insts = vec![Inst::IntBinImm { dst: iv1, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+        f.blocks[latch.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv1, rhs: n, then_bb: hdr, else_bb: exit };
+        let res = f.new_val(Ty::I64);
+        f.blocks[exit.index()].phis = vec![Phi { dst: res, ty: Ty::I64, args: vec![(entry, z0), (latch, cnt_m)] }];
+        f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
+        f.verify().unwrap();
+
+        let loops = find_loops(&mut f);
+        assert_eq!(hoist_cond_inv_loads(&mut f, &loops, None, None), 1, "conditional [target, 8] must hoist behind same-page guard!");
+        f.verify().unwrap();
+        let after_loops = find_loops(&mut f);
+        assert_eq!(after_loops.len(), 2, "must have hot fast loop + cold page-straddling fallback loop!");
+        let hot_lp = after_loops.iter().find(|lp| !f.blocks[lp.header.index()].is_cold).expect("hot loop");
+        let hot_has_target_load8 = hot_lp.body.iter().any(|&bi| {
+            f.blocks[bi as usize]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::Load { ptr, off: 8, .. } if *ptr == target))
+        });
+        assert!(!hot_has_target_load8, "hot loop must have ZERO [target, 8] reloads!: {}", crate::dump::text(&f));
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 4 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w108_same_page_hoist".into()];
+            let nf = crate::emit_a64::compile_fn(&f).expect("compile_fn");
+            m.native_fns = vec![Some(nf)];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let scan_fn: extern "C" fn(*const [u64; 2], usize, *const [u64; 2]) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w108_same_page_hoist")).unwrap() as usize) };
+            let data: Vec<[u64; 2]> = vec![[1, 2], [1, 9], [3, 4], [1, 2], [7, 8], [1, 2]];
+            let tgt = [1u64, 2u64];
+            assert_eq!(scan_fn(data.as_ptr(), data.len(), &tgt), 3);
+            assert_eq!(scan_fn(data.as_ptr(), 0, &tgt), 0);
+            // Force page-straddling target across a 4096-byte boundary inside an 8192-byte buffer!
+            let mut page_buf = vec![0u8; 8192 + 64];
+            let base = page_buf.as_mut_ptr() as usize;
+            let boundary = (base + 4095) & !4095;
+            let straddle_ptr = (boundary - 8) as *mut [u64; 2];
+            unsafe { std::ptr::write_unaligned(straddle_ptr, tgt); }
+            assert_eq!(scan_fn(data.as_ptr(), data.len(), straddle_ptr), 3, "page-straddling cold fallback must execute exact!");
+        }
+    }
+
+    #[test]
+    fn wave110_promote_loop_scalars_unlocks_neon_vectorization_conditional_accum_and_alias_safety_live_jit() {
+        use crate::ir::ICmpOp;
+
+        // Helper: builds `fn sum_into(acc: &mut u64, xs: *const u64, n: usize)` with `*acc += xs[i]` in loop.
+        let build_accum = |name: &str, noalias_acc: bool, conditional: bool| -> SsaFn {
+            let mut f = SsaFn::new(0, name.into());
+            let entry = f.new_block();
+            let ph = f.new_block();
+            let hdr = f.new_block();
+            let b_then = if conditional { Some(f.new_block()) } else { None };
+            let b_latch = if conditional { Some(f.new_block()) } else { None };
+            let exit = f.new_block();
+            let acc = f.new_val(Ty::Ptr);
+            let xs = f.new_val(Ty::Ptr);
+            let n = f.new_val(Ty::I64);
+            let z0 = f.new_val(Ty::I64);
+            let iv = f.new_val(Ty::I64);
+            let iv1 = f.new_val(Ty::I64);
+            let x = f.new_val(Ty::I64);
+            let cur = f.new_val(Ty::I64);
+            let sum = f.new_val(Ty::I64);
+            f.params = vec![
+                (AbiReg::Gpr(0), Ty::Ptr, acc),
+                (AbiReg::Gpr(1), Ty::Ptr, xs),
+                (AbiReg::Gpr(2), Ty::I64, n),
+            ];
+            if noalias_acc {
+                f.param_noalias.insert(acc);
+            }
+            f.blocks[entry.index()].insts = vec![
+                Inst::Param { dst: acc, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: xs, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+            ];
+            f.blocks[entry.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64, op: ICmpOp::Eq, lhs: n, imm: 0, then_bb: exit, else_bb: ph,
+            };
+            f.blocks[ph.index()].term = Terminator::Jump(hdr);
+            if !conditional {
+                f.blocks[hdr.index()].phis = vec![Phi { dst: iv, ty: Ty::I64, args: vec![(ph, z0), (hdr, iv1)] }];
+                f.blocks[hdr.index()].insts = vec![
+                    Inst::Load { dst: cur, ty: Ty::I64, ptr: acc, off: 0 },
+                    Inst::LoadIdx { dst: x, ty: Ty::I64, base: xs, idx: iv, scale: 3 },
+                    Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: cur, rhs: x },
+                    Inst::Store { ty: Ty::I64, ptr: acc, off: 0, val: sum },
+                    Inst::IntBinImm { dst: iv1, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+                ];
+                f.blocks[hdr.index()].term = Terminator::BrICmp {
+                    ty: Ty::I64, op: ICmpOp::ULt, lhs: iv1, rhs: n, then_bb: hdr, else_bb: exit,
+                };
+            } else {
+                let bt = b_then.unwrap();
+                let bl = b_latch.unwrap();
+                f.blocks[hdr.index()].phis = vec![Phi { dst: iv, ty: Ty::I64, args: vec![(ph, z0), (bl, iv1)] }];
+                f.blocks[hdr.index()].insts = vec![
+                    Inst::Load { dst: cur, ty: Ty::I64, ptr: acc, off: 0 },
+                    Inst::LoadIdx { dst: x, ty: Ty::I64, base: xs, idx: iv, scale: 3 },
+                ];
+                f.blocks[hdr.index()].term = Terminator::BrICmpImm {
+                    ty: Ty::I64, op: ICmpOp::UGt, lhs: x, imm: 10, then_bb: bt, else_bb: bl,
+                };
+                f.blocks[bt.index()].insts = vec![
+                    Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: cur, rhs: x },
+                    Inst::Store { ty: Ty::I64, ptr: acc, off: 0, val: sum },
+                ];
+                f.blocks[bt.index()].term = Terminator::Jump(bl);
+                f.blocks[bl.index()].insts = vec![
+                    Inst::IntBinImm { dst: iv1, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+                ];
+                f.blocks[bl.index()].term = Terminator::BrICmp {
+                    ty: Ty::I64, op: ICmpOp::ULt, lhs: iv1, rhs: n, then_bb: hdr, else_bb: exit,
+                };
+            }
+            f.blocks[exit.index()].term = Terminator::Ret(vec![]);
+            f.verify().unwrap();
+            f
+        };
+
+        // 1. Direct `&mut u64` accumulator: promotes out of loop AND unlocks NEON auto-vectorization!
+        let mut f_vec = build_accum("_w110_accum_vec", true, false);
+        let cfg = OptConfig::for_mode(3);
+        let st = run_with_attrs_and_ro(&mut f_vec, &cfg, None, None);
+        f_vec.verify().unwrap();
+        assert!(
+            st.vectorized_loops >= 1,
+            "promoting `*acc += xs[i]` must unlock NEON auto-vectorization!:\n{}",
+            crate::dump::text(&f_vec)
+        );
+        let lps = find_loops(&mut f_vec);
+        for lp in &lps {
+            let has_store = lp.body.iter().any(|&bi| {
+                f_vec.blocks[bi as usize].insts.iter().any(|i| matches!(i, Inst::Store { .. }))
+            });
+            assert!(!has_store, "promoted loop must have ZERO in-loop Stores!:\n{}", crate::dump::text(&f_vec));
+        }
+
+        // 2. Conditional `&mut u64` accumulator (`if x > 10 { *acc += x; }`): promotes to pure register Phi!
+        let mut f_cond = build_accum("_w110_accum_cond", true, true);
+        assert_eq!(promote_loop_scalars(&mut f_cond, None, None), 1, "conditional `&mut u64` accum must promote!");
+        f_cond.verify().unwrap();
+        let clps = find_loops(&mut f_cond);
+        assert_eq!(clps.len(), 1);
+        for &bi in &clps[0].body {
+            assert!(
+                !f_cond.blocks[bi as usize].insts.iter().any(|i| matches!(i, Inst::Store { .. } | Inst::Load { .. })),
+                "conditional accum loop must have ZERO scalar Load/Store on `acc` inside loop!:\n{}",
+                crate::dump::text(&f_cond)
+            );
+        }
+
+        // 3. Negative soundness check: WITHOUT `param_noalias`, `*mut u64` could alias `xs` -> MUST NOT promote!
+        let mut f_alias = build_accum("_w110_accum_alias", false, false);
+        assert_eq!(promote_loop_scalars(&mut f_alias, None, None), 0, "possibly-aliasing raw `*mut u64` MUST NOT promote!");
+
+        // 4. Live Apple Silicon `MAP_JIT` execution of BOTH promoted+vectorized `f_vec` AND promoted `f_cond`!
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 2, blocks: 8 }).unwrap();
+            m.n_funcs = 2;
+            m.names = vec!["_w110_accum_vec".into(), "_w110_accum_cond".into()];
+            let nf0 = crate::emit_a64::compile_fn(&f_vec).expect("compile f_vec");
+            let nf1 = crate::emit_a64::compile_fn(&f_cond).expect("compile f_cond");
+            m.native_fns = vec![Some(nf0), Some(nf1)];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let fn_vec: extern "C" fn(*mut u64, *const u64, usize) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w110_accum_vec")).unwrap() as usize) };
+            let fn_cond: extern "C" fn(*mut u64, *const u64, usize) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w110_accum_cond")).unwrap() as usize) };
+
+            let data: Vec<u64> = (0u64..100).map(|i| (i * 7) % 23).collect();
+            for &len in &[0usize, 1, 2, 3, 7, 16, 17, 100] {
+                let mut a_vec = 42u64;
+                fn_vec(&mut a_vec, data.as_ptr(), len);
+                let exp_vec: u64 = 42 + data[..len].iter().sum::<u64>();
+                assert_eq!(a_vec, exp_vec, "f_vec mismatch at len={len}");
+
+                let mut a_cond = 100u64;
+                fn_cond(&mut a_cond, data.as_ptr(), len);
+                let exp_cond: u64 = 100 + data[..len].iter().filter(|&&x| x > 10).sum::<u64>();
+                assert_eq!(a_cond, exp_cond, "f_cond mismatch at len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave117_struct32_eq_scan_end_to_end_2x_v128_hoist_and_live_jit() {
+        // Wave 117 (`#2675` §2): Exact `struct32_eq_scan(items: &[Rec32], target: &Rec32) -> u64` shape:
+        //   - `target` is `param_readonly` ONLY (NO `param_word_freeze`!), accessed via pre-hoisted
+        //     `AddImm(target, 8/16/24)` pointers and `t0 = Load(target, 0)` already in `pre`!
+        //   - `items[i]` uses `Add(items_ptr, Shl(i, 5))` + `AddImm(elem, 8/16/24)`!
+        //   - 4th field feeds `Select(ICmp(Eq, a3, t3), hits + (i + 1), hits)`!
+        // Must hoist `target.b/.c/.d` via `hoist_cond_inv_loads`, peel 1 final iteration & hoist `items[i].b/.c/.d`
+        // via `hoist_cond_strided_elem_loads`, collapse all 4 branches via `gvn::fold_eq_chains_to_xor_or` Form 4,
+        // emit `2× V128` via `vectorize_eq_xor_or_to_v128`, hoist `VecSplat`+`VecInsert` via LICM, and execute
+        // 100% bit-exact on Apple Silicon `MAP_JIT` across len = 0, 1, 2, 3, 7, 64!
+        let mut f = SsaFn::new(0, "_w117_struct32_eq_scan".into());
+        let b_ent = f.new_block();
+        let b_pre = f.new_block();
+        let b_hdr = f.new_block();
+        let b_c1 = f.new_block();
+        let b_c2 = f.new_block();
+        let b_c3 = f.new_block();
+        let b_lat = f.new_block();
+        let b_exit = f.new_block();
+
+        let items = f.new_val(Ty::Ptr);
+        let len = f.new_val(Ty::I64);
+        let target = f.new_val(Ty::Ptr);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, items),
+            (AbiReg::Gpr(1), Ty::I64, len),
+            (AbiReg::Gpr(2), Ty::Ptr, target),
+        ];
+        f.param_readonly.insert(items);
+        f.param_readonly.insert(target);
+
+        let zero = f.new_val(Ty::I64);
+        f.blocks[b_ent.index()].insts = vec![
+            Inst::Param { dst: items, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: target, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: zero, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[b_ent.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::Eq,
+            lhs: len,
+            imm: 0,
+            then_bb: b_exit,
+            else_bb: b_pre,
+        };
+
+        // Preheader: `t0 = Load(target, 0)` ALREADY hoisted by LICM + `tb/tc/td = Add(target, 8/16/24)`!
+        let t0 = f.new_val(Ty::I64);
+        let tb_p = f.new_val(Ty::Ptr);
+        let tc_p = f.new_val(Ty::Ptr);
+        let td_p = f.new_val(Ty::Ptr);
+        f.blocks[b_pre.index()].insts = vec![
+            Inst::Load { dst: t0, ty: Ty::I64, ptr: target, off: 0 },
+            Inst::IntBinImm { dst: tb_p, ty: Ty::Ptr, op: IntBinOp::Add, lhs: target, imm: 8 },
+            Inst::IntBinImm { dst: tc_p, ty: Ty::Ptr, op: IntBinOp::Add, lhs: target, imm: 16 },
+            Inst::IntBinImm { dst: td_p, ty: Ty::Ptr, op: IntBinOp::Add, lhs: target, imm: 24 },
+        ];
+        f.blocks[b_pre.index()].term = Terminator::Jump(b_hdr);
+
+        let i_phi = f.new_val(Ty::I64);
+        let hits_phi = f.new_val(Ty::I64);
+        let i_next = f.new_val(Ty::I64);
+        let hits_next = f.new_val(Ty::I64);
+        f.blocks[b_hdr.index()].phis = vec![
+            Phi { dst: i_phi, ty: Ty::I64, args: vec![(b_pre, zero), (b_lat, i_next)] },
+            Phi { dst: hits_phi, ty: Ty::I64, args: vec![(b_pre, zero), (b_lat, hits_next)] },
+        ];
+        let shl = f.new_val(Ty::I64);
+        let elem = f.new_val(Ty::Ptr);
+        let a0 = f.new_val(Ty::I64);
+        f.blocks[b_hdr.index()].insts = vec![
+            Inst::IntBinImm { dst: shl, ty: Ty::I64, op: IntBinOp::Shl, lhs: i_phi, imm: 5 },
+            Inst::IntBin { dst: elem, ty: Ty::Ptr, op: IntBinOp::Add, lhs: items, rhs: shl },
+            Inst::Load { dst: a0, ty: Ty::I64, ptr: elem, off: 0 },
+            Inst::IntBinImm { dst: i_next, ty: Ty::I64, op: IntBinOp::Add, lhs: i_phi, imm: 1 },
+        ];
+        f.blocks[b_hdr.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::Eq,
+            lhs: a0,
+            rhs: t0,
+            then_bb: b_c1,
+            else_bb: b_lat,
+        };
+
+        let (e1, a1, t1) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64), f.new_val(Ty::I64));
+        f.blocks[b_c1.index()].insts = vec![
+            Inst::IntBinImm { dst: e1, ty: Ty::Ptr, op: IntBinOp::Add, lhs: elem, imm: 8 },
+            Inst::Load { dst: a1, ty: Ty::I64, ptr: e1, off: 0 },
+            Inst::Load { dst: t1, ty: Ty::I64, ptr: tb_p, off: 0 },
+        ];
+        f.blocks[b_c1.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::Eq,
+            lhs: a1,
+            rhs: t1,
+            then_bb: b_c2,
+            else_bb: b_lat,
+        };
+
+        let (e2, a2, t2) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64), f.new_val(Ty::I64));
+        f.blocks[b_c2.index()].insts = vec![
+            Inst::IntBinImm { dst: e2, ty: Ty::Ptr, op: IntBinOp::Add, lhs: elem, imm: 16 },
+            Inst::Load { dst: a2, ty: Ty::I64, ptr: e2, off: 0 },
+            Inst::Load { dst: t2, ty: Ty::I64, ptr: tc_p, off: 0 },
+        ];
+        f.blocks[b_c2.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::Eq,
+            lhs: a2,
+            rhs: t2,
+            then_bb: b_c3,
+            else_bb: b_lat,
+        };
+
+        let (e3, a3, t3, eq3, hit_val, sel_val) = (
+            f.new_val(Ty::Ptr),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I8),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+        );
+        f.blocks[b_c3.index()].insts = vec![
+            Inst::IntBinImm { dst: e3, ty: Ty::Ptr, op: IntBinOp::Add, lhs: elem, imm: 24 },
+            Inst::Load { dst: a3, ty: Ty::I64, ptr: e3, off: 0 },
+            Inst::Load { dst: t3, ty: Ty::I64, ptr: td_p, off: 0 },
+            Inst::ICmp { dst: eq3, ty: Ty::I64, op: crate::ir::ICmpOp::Eq, lhs: a3, rhs: t3 },
+            Inst::IntBin { dst: hit_val, ty: Ty::I64, op: IntBinOp::Add, lhs: hits_phi, rhs: i_next },
+            Inst::Select { dst: sel_val, ty: Ty::I64, cond: eq3, tval: hit_val, fval: hits_phi },
+        ];
+        f.blocks[b_c3.index()].term = Terminator::Jump(b_lat);
+
+        f.blocks[b_lat.index()].phis = vec![Phi {
+            dst: hits_next,
+            ty: Ty::I64,
+            args: vec![(b_hdr, hits_phi), (b_c1, hits_phi), (b_c2, hits_phi), (b_c3, sel_val)],
+        }];
+        f.blocks[b_lat.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::ULt,
+            lhs: i_next,
+            rhs: len,
+            then_bb: b_hdr,
+            else_bb: b_exit,
+        };
+
+        let res = f.new_val(Ty::I64);
+        f.blocks[b_exit.index()].phis = vec![Phi { dst: res, ty: Ty::I64, args: vec![(b_ent, zero), (b_lat, hits_next)] }];
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
+        f.verify().unwrap();
+
+        // Run Stage 3 loop_opt + gvn rounds (matching `lib.rs` `-O3`!).
+        let mut cfg = OptConfig::for_mode(3);
+        cfg.vectorize = false;
+        for _ in 0..3 {
+            crate::sccp::run(&mut f);
+            crate::gvn::run(&mut f, 3);
+            run(&mut f, &cfg);
+        }
+        crate::sccp::run(&mut f);
+        crate::gvn::run(&mut f, 3);
+        f.verify().unwrap();
+
+        let loops = find_loops(&mut f);
+        let hot_loop = loops
+            .iter()
+            .find(|lp| !f.blocks[lp.header.index()].is_cold)
+            .expect("must have hot fast loop");
+        let hot_vloads: usize = hot_loop
+            .body
+            .iter()
+            .flat_map(|&bi| &f.blocks[bi as usize].insts)
+            .filter(|i| matches!(i, Inst::VecLoad { .. }))
+            .count();
+        let hot_any_true = hot_loop
+            .body
+            .iter()
+            .flat_map(|&bi| &f.blocks[bi as usize].insts)
+            .any(|i| matches!(i, Inst::VecAnyTrue { .. }));
+        let hot_vsplats = hot_loop
+            .body
+            .iter()
+            .flat_map(|&bi| &f.blocks[bi as usize].insts)
+            .any(|i| matches!(i, Inst::VecSplat { .. } | Inst::VecInsert { .. }));
+        assert!(
+            hot_vloads >= 2 && hot_any_true,
+            "hot struct32_eq_scan loop must emit 2× V128 (VecLoad + VecAnyTrue)!:\n{}",
+            crate::dump::text(&f)
+        );
+        assert!(
+            !hot_vsplats,
+            "VecSplat/VecInsert of target fields must hoist out of hot loop into preheader!:\n{}",
+            crate::dump::text(&f)
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 16 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w117_struct32_eq_scan".into()];
+            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).expect("compile _w117_struct32_eq_scan"))];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let f_jit: extern "C" fn(*const [u64; 4], usize, *const [u64; 4]) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w117_struct32_eq_scan")).unwrap() as usize) };
+
+            let target = [0xAA00_1111u64, 0xBB00_2222, 0xCC00_3333, 0xDD00_4444];
+            let mut arr: Vec<[u64; 4]> = (0..64)
+                .map(|i| {
+                    let mut r = target;
+                    match i % 5 {
+                        0 => {} // full match!
+                        1 => r[0] ^= 1,
+                        2 => r[1] ^= 1,
+                        3 => r[2] ^= 1,
+                        _ => r[3] ^= 1,
+                    }
+                    r
+                })
+                .collect();
+            arr[63] = target; // force match on the single peeled last element too!
+            for &n in &[0usize, 1, 2, 3, 5, 7, 16, 63, 64] {
+                let got = f_jit(arr.as_ptr(), n, &target);
+                let exp: u64 = (0..n).filter(|&i| arr[i] == target).map(|i| (i as u64) + 1).sum();
+                assert_eq!(got, exp, "struct32_eq_scan mismatch at n={n}");
+            }
+            // Also test single-element mismatch (len = 1, epilogue path) and 2-element match at index 1 only!
+            let two = [[0, 0, 0, 0], target];
+            assert_eq!(f_jit(two.as_ptr(), 1, &target), 0);
+            assert_eq!(f_jit(two.as_ptr(), 2, &target), 2);
+        }
+    }
+
+    #[test]
+    fn wave118_memdecoder_leb128_cursor_promotion_and_slp_vecsplat_licm_live_jit() {
+        // 1. Wave 118 (`#2755` §2 / `#2756` §1 #B): `MemDecoder { data: *const u8 (+0), position: usize (+8) }`
+        //    LEB128 decode loop entered from a conditional `BrICmpImm` (`if tag != 0 { loop { ... } }`)!
+        //    Must synthesize a preheader, promote `[dec + 8]` across `LoadIdx(Load(dec, 0), pos, 0)` into a pure
+        //    register Phi + single exit Store (0 `Load`/`Store` on `dec` inside loop!), and execute bit-exact on JIT!
+        let mut f = SsaFn::new(0, "_w118_leb128_cursor".into());
+        let b_ent = f.new_block();
+        let b_hdr = f.new_block();
+        let b_exit = f.new_block();
+
+        let dec = f.new_val(Ty::Ptr);
+        let tag = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, dec), (AbiReg::Gpr(1), Ty::I64, tag)];
+        f.param_noalias.insert(dec);
+
+        let zero = f.new_val(Ty::I64);
+        let data_ptr = f.new_val(Ty::Ptr);
+        f.blocks[b_ent.index()].insts = vec![
+            Inst::Param { dst: dec, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: zero, ty: Ty::I64, val: 0 },
+            Inst::Load { dst: data_ptr, ty: Ty::Ptr, ptr: dec, off: 0 },
+        ];
+        // Conditional jump directly into `b_hdr` (no preheader block!).
+        f.blocks[b_ent.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::Eq,
+            lhs: tag,
+            imm: 0,
+            then_bb: b_exit,
+            else_bb: b_hdr,
+        };
+
+        let acc_phi = f.new_val(Ty::I64);
+        let sh_phi = f.new_val(Ty::I64);
+        let acc_next = f.new_val(Ty::I64);
+        let sh_next = f.new_val(Ty::I64);
+        f.blocks[b_hdr.index()].phis = vec![
+            Phi { dst: acc_phi, ty: Ty::I64, args: vec![(b_ent, zero), (b_hdr, acc_next)] },
+            Phi { dst: sh_phi, ty: Ty::I64, args: vec![(b_ent, zero), (b_hdr, sh_next)] },
+        ];
+        let pos = f.new_val(Ty::I64);
+        let pos1 = f.new_val(Ty::I64);
+        let b8 = f.new_val(Ty::I8);
+        let b64 = f.new_val(Ty::I64);
+        let lo7 = f.new_val(Ty::I64);
+        let shifted = f.new_val(Ty::I64);
+        let cont = f.new_val(Ty::I64);
+        f.blocks[b_hdr.index()].insts = vec![
+            Inst::Load { dst: pos, ty: Ty::I64, ptr: dec, off: 8 },
+            Inst::LoadIdx { dst: b8, ty: Ty::I8, base: data_ptr, idx: pos, scale: 0 },
+            Inst::IntBinImm { dst: pos1, ty: Ty::I64, op: IntBinOp::Add, lhs: pos, imm: 1 },
+            Inst::Store { ty: Ty::I64, ptr: dec, off: 8, val: pos1 },
+            Inst::ZExt { dst: b64, dst_ty: Ty::I64, src_ty: Ty::I8, src: b8 },
+            Inst::IntBinImm { dst: lo7, ty: Ty::I64, op: IntBinOp::And, lhs: b64, imm: 0x7F },
+            Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::Shl, lhs: lo7, rhs: sh_phi },
+            Inst::IntBin { dst: acc_next, ty: Ty::I64, op: IntBinOp::Or, lhs: acc_phi, rhs: shifted },
+            Inst::IntBinImm { dst: sh_next, ty: Ty::I64, op: IntBinOp::Add, lhs: sh_phi, imm: 7 },
+            Inst::IntBinImm { dst: cont, ty: Ty::I64, op: IntBinOp::And, lhs: b64, imm: 0x80 },
+        ];
+        f.blocks[b_hdr.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::Ne,
+            lhs: cont,
+            imm: 0,
+            then_bb: b_hdr,
+            else_bb: b_exit,
+        };
+
+        let res = f.new_val(Ty::I64);
+        f.blocks[b_exit.index()].phis =
+            vec![Phi { dst: res, ty: Ty::I64, args: vec![(b_ent, zero), (b_hdr, acc_next)] }];
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
+        f.verify().unwrap();
+
+        assert_eq!(promote_loop_scalars(&mut f, None, None), 1, "MemDecoder::position cursor must promote!");
+        f.verify().unwrap();
+        let lps = find_loops(&mut f);
+        assert_eq!(lps.len(), 1);
+        for &bi in &lps[0].body {
+            assert!(
+                !f.blocks[bi as usize].insts.iter().any(|i| matches!(i, Inst::Store { .. } | Inst::Load { .. })),
+                "promoted LEB128 loop must have ZERO scalar Load/Store on MemDecoder::position!:\n{}",
+                crate::dump::text(&f)
+            );
+        }
+
+        // 2. Wave 118 (`#2755` §2 / `#2756` §1 #A): `licm_only` hoists `VecSplat` (`dup.16b v17, w22`) out of
+        //    a SwissTable-style loop even when the loop contains a `Fence`/`AtomicLoad` (no real `Call`)!
+        let mut f_vec = SsaFn::new(1, "_w118_vecsplat_licm".into());
+        let ve = f_vec.new_block();
+        let vh = f_vec.new_block();
+        let vx = f_vec.new_block();
+        let p_ctrl = f_vec.new_val(Ty::Ptr);
+        let h2 = f_vec.new_val(Ty::I8);
+        let n_lim = f_vec.new_val(Ty::I64);
+        f_vec.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, p_ctrl),
+            (AbiReg::Gpr(1), Ty::I8, h2),
+            (AbiReg::Gpr(2), Ty::I64, n_lim),
+        ];
+        let z0 = f_vec.new_val(Ty::I64);
+        f_vec.blocks[ve.index()].insts = vec![
+            Inst::Param { dst: p_ctrl, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: h2, ty: Ty::I8, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: n_lim, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ];
+        f_vec.blocks[ve.index()].term = Terminator::Jump(vh);
+
+        let idx = f_vec.new_val(Ty::I64);
+        let idx1 = f_vec.new_val(Ty::I64);
+        f_vec.blocks[vh.index()].phis = vec![Phi { dst: idx, ty: Ty::I64, args: vec![(ve, z0), (vh, idx1)] }];
+        let splat = f_vec.new_val(Ty::V128);
+        let grp = f_vec.new_val(Ty::V128);
+        let cmp = f_vec.new_val(Ty::V128);
+        let any = f_vec.new_val(Ty::I64);
+        f_vec.blocks[vh.index()].insts = vec![
+            Inst::Fence { ord: crate::ir::AtomicOrd::Acquire },
+            Inst::VecSplat { dst: splat, elem: crate::ir::VecElem::I8, src: h2 },
+            Inst::VecLoad { dst: grp, ptr: p_ctrl, off: 0 },
+            Inst::VecBin { dst: cmp, elem: crate::ir::VecElem::I8, op: crate::ir::VecBinOp::CmEq, lhs: grp, rhs: splat },
+            Inst::VecAnyTrue { dst: any, vec: cmp },
+            Inst::IntBinImm { dst: idx1, ty: Ty::I64, op: IntBinOp::Add, lhs: idx, imm: 1 },
+        ];
+        f_vec.blocks[vh.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::ULt,
+            lhs: idx1,
+            rhs: n_lim,
+            then_bb: vh,
+            else_bb: vx,
+        };
+        f_vec.blocks[vx.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, any)]);
+        f_vec.verify().unwrap();
+        assert!(licm_only(&mut f_vec, None, None), "licm_only must hoist VecSplat out of Fence-containing loop!");
+        f_vec.verify().unwrap();
+        assert!(
+            !f_vec.blocks[vh.index()].insts.iter().any(|i| matches!(i, Inst::VecSplat { .. })),
+            "VecSplat must be hoisted out of loop header:\n{}",
+            crate::dump::text(&f_vec)
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            #[repr(C)]
+            struct MemDec {
+                data: *const u8,
+                pos: usize,
+            }
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 8 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w118_leb128_cursor".into()];
+            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).expect("compile _w118_leb128_cursor"))];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let f_jit: extern "C" fn(*mut MemDec, u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w118_leb128_cursor")).unwrap() as usize) };
+            // Encoded LEB128 sequence: 0x05 (5), 0x80 0x01 (128), 0xE5 0x8E 0x26 (624485)
+            let bytes: [u8; 6] = [0x05, 0x80, 0x01, 0xE5, 0x8E, 0x26];
+            let mut dec = MemDec { data: bytes.as_ptr(), pos: 0 };
+            assert_eq!(f_jit(&mut dec, 0), 0);
+            assert_eq!(dec.pos, 0, "tag=0 must not advance position");
+            assert_eq!(f_jit(&mut dec, 1), 5);
+            assert_eq!(dec.pos, 1);
+            assert_eq!(f_jit(&mut dec, 1), 128);
+            assert_eq!(dec.pos, 3);
+            assert_eq!(f_jit(&mut dec, 1), 624485);
+            assert_eq!(dec.pos, 6);
+        }
+    }
+
+    /// Wave 119 (#C): Pointer IV strength reduction (`i * stride -> ptr += stride`, incl. loops with `AtomicLoad`
+    /// skipped by `lsr::addresses` + unlocking `lsr::countdown`) AND dominating `i < len` loop bounds-check
+    /// elimination (`min(len_a, len_b)` + bottom-tested `i + 1 != n`), verified live on Apple Silicon `MAP_JIT`!
+    #[test]
+    fn wave119_ptr_ivsr_strided_struct_and_dom_loop_bce_live_jit() {
+        use crate::ir::AtomicOrd;
+
+        // Part 1: Strided 32-byte `AtomicLoad` scan loop (`base + (iv << 5)` + bottom-tested `iv + 1 != n` with
+        // redundant `iv < len_a` & `iv < len_b` bounds checks where `n = min(len_a, len_b)`).
+        let mut f = SsaFn::new(0, "_w119_ptr_ivsr_bce".into());
+        let b_entry = f.new_block();
+        let b_pre = f.new_block();
+        let b_hdr = f.new_block();
+        let b_ok1 = f.new_block();
+        let b_ok2 = f.new_block();
+        let b_exit = f.new_block();
+        let b_trap = f.new_block();
+
+        let base = f.new_val(Ty::Ptr);
+        let len_a = f.new_val(Ty::I64);
+        let len_b = f.new_val(Ty::I64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, base),
+            (AbiReg::Gpr(1), Ty::I64, len_a),
+            (AbiReg::Gpr(2), Ty::I64, len_b),
+        ];
+        let cmp_min = f.new_val(Ty::I8);
+        let n_min = f.new_val(Ty::I64);
+        let zero = f.new_val(Ty::I64);
+        f.blocks[b_entry.index()].insts = vec![
+            Inst::Param { dst: base, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: len_a, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: len_b, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::ICmp { dst: cmp_min, ty: Ty::I64, op: ICmpOp::ULt, lhs: len_a, rhs: len_b },
+            Inst::Select { dst: n_min, ty: Ty::I64, cond: cmp_min, tval: len_a, fval: len_b },
+            Inst::Const { dst: zero, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[b_entry.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: n_min, imm: 0, then_bb: b_exit, else_bb: b_pre };
+        f.blocks[b_pre.index()].term = Terminator::Jump(b_hdr);
+
+        let iv = f.new_val(Ty::I64);
+        let iv_next = f.new_val(Ty::I64);
+        let acc = f.new_val(Ty::I64);
+        let acc_next = f.new_val(Ty::I64);
+        f.blocks[b_hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(b_pre, zero), (b_ok2, iv_next)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(b_pre, zero), (b_ok2, acc_next)] },
+        ];
+        // Redundant bounds check 1: `iv < len_a`
+        f.blocks[b_hdr.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: len_a, then_bb: b_ok1, else_bb: b_trap };
+        // Redundant bounds check 2: `iv < len_b`
+        f.blocks[b_ok1.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: len_b, then_bb: b_ok2, else_bb: b_trap };
+
+        let off = f.new_val(Ty::I64);
+        let elem = f.new_val(Ty::Ptr);
+        let loaded = f.new_val(Ty::I64);
+        f.blocks[b_ok2.index()].insts = vec![
+            Inst::IntBinImm { dst: off, ty: Ty::I64, op: IntBinOp::Shl, lhs: iv, imm: 5 },
+            Inst::IntBin { dst: elem, ty: Ty::Ptr, op: IntBinOp::Add, lhs: base, rhs: off },
+            Inst::AtomicLoad { dst: loaded, ty: Ty::I64, ptr: elem, ord: AtomicOrd::Relaxed },
+            Inst::IntBin { dst: acc_next, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: loaded },
+            Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[b_ok2.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Ne, lhs: iv_next, rhs: n_min, then_bb: b_hdr, else_bb: b_exit };
+
+        let res_phi = f.new_val(Ty::I64);
+        f.blocks[b_exit.index()].phis = vec![Phi {
+            dst: res_phi,
+            ty: Ty::I64,
+            args: vec![(b_entry, zero), (b_ok2, acc_next)],
+        }];
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res_phi)]);
+        f.blocks[b_trap.index()].term = Terminator::Trap;
+
+        f.verify().unwrap();
+        // Verify our direct `elim_dom_loop_bounds_checks` pass removes BOTH bounds checks on its own!
+        let loops0 = find_loops(&mut f);
+        let dom_bce_removed = elim_dom_loop_bounds_checks(&mut f, &loops0);
+        assert_eq!(
+            dom_bce_removed, 2,
+            "elim_dom_loop_bounds_checks must remove both iv < len_a and iv < len_b checks:\n{}",
+            crate::dump::text(&f)
+        );
+        crate::sccp::simplify_cfg(&mut f);
+        f.verify().unwrap();
+        assert!(
+            !f.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "both bounds-check Trap blocks must be gone:\n{}",
+            crate::dump::text(&f)
+        );
+
+        // Now run `finish()` (includes `lsr::addresses` -> `run_ptr_ivsr` -> `lsr::countdown`)!
+        let cfg = crate::OptConfig::for_mode(3);
+        assert!(finish(&mut f, &cfg));
+        f.verify().unwrap();
+
+        let has_loop_shl = f
+            .blocks
+            .iter()
+            .filter(|b| b.loop_depth > 0)
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, Inst::IntBinImm { op: IntBinOp::Shl, .. }));
+        assert!(
+            !has_loop_shl,
+            "run_ptr_ivsr must replace `base + (iv << 5)` with `ptr_phi += 32` inside the AtomicLoad loop:\n{}",
+            crate::dump::text(&f)
+        );
+        let has_ptr_step_32 = f
+            .blocks
+            .iter()
+            .filter(|b| b.loop_depth > 0)
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, Inst::IntBinImm { ty: Ty::Ptr, op: IntBinOp::Add, imm: 32, .. }));
+        assert!(
+            has_ptr_step_32,
+            "loop must step pointer directly by `imm: 32`:\n{}",
+            crate::dump::text(&f)
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 8 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w119_ptr_ivsr_bce".into()];
+            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).expect("compile _w119_ptr_ivsr_bce"))];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let f_jit: extern "C" fn(*const [u64; 4], u64, u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w119_ptr_ivsr_bce")).unwrap() as usize) };
+            let arr: [[u64; 4]; 5] = [
+                [10, 1, 2, 3],
+                [20, 4, 5, 6],
+                [30, 7, 8, 9],
+                [40, 10, 11, 12],
+                [50, 13, 14, 15],
+            ];
+            assert_eq!(f_jit(arr.as_ptr(), 0, 5), 0);
+            assert_eq!(f_jit(arr.as_ptr(), 5, 0), 0);
+            assert_eq!(f_jit(arr.as_ptr(), 3, 5), 60);
+            assert_eq!(f_jit(arr.as_ptr(), 5, 4), 100);
+            assert_eq!(f_jit(arr.as_ptr(), 5, 5), 150);
+        }
+
+        // Part 2 (Regression guard for `#2908`): `PtrIdx { base, idx, scale: 4 }` (`base + (idx << 4)` = 16B stride!)
+        // MUST step by `1u64 << 4 == 16` bytes (NOT `4` bytes!) and execute bit-exact on Apple Silicon `MAP_JIT`!
+        let mut f2 = SsaFn::new(1, "_w119_ptridx_scale4".into());
+        let p_e = f2.new_block();
+        let p_h = f2.new_block();
+        let p_x = f2.new_block();
+        let b2 = f2.new_val(Ty::Ptr);
+        let n2 = f2.new_val(Ty::I64);
+        let z2 = f2.new_val(Ty::I64);
+        f2.params = vec![(AbiReg::Gpr(0), Ty::Ptr, b2), (AbiReg::Gpr(1), Ty::I64, n2)];
+        f2.blocks[p_e.index()].insts = vec![
+            Inst::Param { dst: b2, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: n2, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: z2, ty: Ty::I64, val: 0 },
+        ];
+        f2.blocks[p_e.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: n2, imm: 0, then_bb: p_x, else_bb: p_h };
+        let i2 = f2.new_val(Ty::I64);
+        let i2_n = f2.new_val(Ty::I64);
+        let a2 = f2.new_val(Ty::I64);
+        let a2_n = f2.new_val(Ty::I64);
+        let ep2 = f2.new_val(Ty::Ptr);
+        let v2 = f2.new_val(Ty::I64);
+        f2.blocks[p_h.index()].phis = vec![
+            Phi { dst: i2, ty: Ty::I64, args: vec![(p_e, z2), (p_h, i2_n)] },
+            Phi { dst: a2, ty: Ty::I64, args: vec![(p_e, z2), (p_h, a2_n)] },
+        ];
+        f2.blocks[p_h.index()].insts = vec![
+            Inst::PtrIdx { dst: ep2, base: b2, idx: i2, scale: 4 },
+            Inst::AtomicLoad { dst: v2, ty: Ty::I64, ptr: ep2, ord: AtomicOrd::Relaxed },
+            Inst::IntBin { dst: a2_n, ty: Ty::I64, op: IntBinOp::Add, lhs: a2, rhs: v2 },
+            Inst::IntBinImm { dst: i2_n, ty: Ty::I64, op: IntBinOp::Add, lhs: i2, imm: 1 },
+        ];
+        f2.blocks[p_h.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: i2_n, rhs: n2, then_bb: p_h, else_bb: p_x };
+        let r2 = f2.new_val(Ty::I64);
+        f2.blocks[p_x.index()].phis = vec![Phi { dst: r2, ty: Ty::I64, args: vec![(p_e, z2), (p_h, a2_n)] }];
+        f2.blocks[p_x.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r2)]);
+
+        let mut lps2 = find_loops(&mut f2);
+        let empty_skip: FxSet<u32> = FxSet::default();
+        assert!(run_ptr_ivsr(&mut f2, &mut lps2, &empty_skip));
+        f2.verify().unwrap();
+        assert!(
+            f2.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(
+                i,
+                Inst::IntBinImm { ty: Ty::Ptr, op: IntBinOp::Add, imm: 16, .. }
+            )),
+            "PtrIdx scale=4 MUST step pointer by 16 bytes (1<<4), NOT 4 bytes:\n{}",
+            crate::dump::text(&f2)
+        );
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 8 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w119_ptridx_scale4".into()];
+            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f2).expect("compile _w119_ptridx_scale4"))];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let f_jit: extern "C" fn(*const [u64; 2], u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w119_ptridx_scale4")).unwrap() as usize) };
+            let arr2: [[u64; 2]; 4] = [[100, 999], [200, 999], [300, 999], [400, 999]];
+            assert_eq!(f_jit(arr2.as_ptr(), 4), 1000, "PtrIdx scale=4 must read [0], [16], [32], [48]!");
+        }
+    }
+
+    /// Wave 123 (`#3011` §1): Invariant read-only `VecLoad` + split-header `Load` LICM!
+    /// Verifies that:
+    /// 1. An invariant `VecLoad` from a `noalias` param hoists out of a loop writing to a disjoint `out: &mut [u64]`
+    ///    via `StoreIdx`, AND
+    /// 2. An invariant `Load` in a split-header unconditional `hdr -> Jump(hdr2)` block hoists out of the loop!
+    #[test]
+    fn wave123_licm_hoists_noalias_vecload_and_split_hdr_ro_load_live_jit() {
+        use crate::ir::{ICmpOp, VecElem};
+
+        let mut f = SsaFn::new(0, "_w123_licm_ro".into());
+        let b_ent = f.new_block();
+        let b_hdr = f.new_block();
+        let b_hdr2 = f.new_block();
+        let b_exit = f.new_block();
+
+        let p_vec = f.new_val(Ty::Ptr);
+        let p_ro = f.new_val(Ty::Ptr);
+        let p_out = f.new_val(Ty::Ptr);
+        let n = f.new_val(Ty::I64);
+        let zero = f.new_val(Ty::I64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, p_vec),
+            (AbiReg::Gpr(1), Ty::Ptr, p_ro),
+            (AbiReg::Gpr(2), Ty::Ptr, p_out),
+            (AbiReg::Gpr(3), Ty::I64, n),
+        ];
+        f.param_noalias.insert(p_vec);
+        f.param_noalias.insert(p_out);
+        f.param_readonly.insert(p_ro);
+
+        f.blocks[b_ent.index()].insts = vec![
+            Inst::Param { dst: p_vec, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_ro, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p_out, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+            Inst::Const { dst: zero, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[b_ent.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: n, imm: 0, then_bb: b_exit, else_bb: b_hdr };
+
+        // Split header: `b_hdr` -> unconditional `Jump(b_hdr2)` -> `BrICmp` back to `b_hdr`!
+        let iv = f.new_val(Ty::I64);
+        let iv_next = f.new_val(Ty::I64);
+        let acc = f.new_val(Ty::I64);
+        let acc_next = f.new_val(Ty::I64);
+        let v128 = f.new_val(Ty::V128);
+        let lane0 = f.new_val(Ty::I64);
+        let ro_val = f.new_val(Ty::I64);
+        let sum_v = f.new_val(Ty::I64);
+        f.blocks[b_hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(b_ent, zero), (b_hdr2, iv_next)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(b_ent, zero), (b_hdr2, acc_next)] },
+        ];
+        f.blocks[b_hdr.index()].insts = vec![
+            Inst::VecLoad { dst: v128, ptr: p_vec, off: 0 },
+            Inst::VecExtract { dst: lane0, dst_ty: Ty::I64, elem: VecElem::I64, vec: v128, lane: 0 },
+        ];
+        f.blocks[b_hdr.index()].term = Terminator::Jump(b_hdr2);
+
+        f.blocks[b_hdr2.index()].insts = vec![
+            Inst::Load { dst: ro_val, ty: Ty::I64, ptr: p_ro, off: 0 },
+            Inst::IntBin { dst: sum_v, ty: Ty::I64, op: IntBinOp::Add, lhs: lane0, rhs: ro_val },
+            Inst::StoreIdx { ty: Ty::I64, base: p_out, idx: iv, scale: 3, val: sum_v },
+            Inst::IntBin { dst: acc_next, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: sum_v },
+            Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[b_hdr2.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_next, rhs: n, then_bb: b_hdr, else_bb: b_exit };
+
+        let ret_v = f.new_val(Ty::I64);
+        f.blocks[b_exit.index()].phis = vec![Phi { dst: ret_v, ty: Ty::I64, args: vec![(b_ent, zero), (b_hdr2, acc_next)] }];
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret_v)]);
+
+        f.verify().unwrap();
+        let mut loops = find_loops(&mut f);
+        assert!(run_licm_with_ro(&mut f, &mut loops, None, None));
+        f.verify().unwrap();
+
+        // Both `VecLoad` (from `noalias p_vec`) AND `Load` (from `b_hdr2` unconditional chain on `p_ro`) MUST hoist!
+        assert!(
+            !f.blocks[b_hdr.index()].insts.iter().any(|i| matches!(i, Inst::VecLoad { .. })),
+            "invariant VecLoad from noalias param must hoist out of loop:\n{}",
+            crate::dump::text(&f)
+        );
+        assert!(
+            !f.blocks[b_hdr2.index()].insts.iter().any(|i| matches!(i, Inst::Load { .. })),
+            "invariant Load in split-header unconditional block must hoist out of loop:\n{}",
+            crate::dump::text(&f)
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 8 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w123_licm_ro".into()];
+            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).expect("compile _w123_licm_ro"))];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let f_jit: extern "C" fn(*const [u64; 2], *const u64, *mut u64, u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w123_licm_ro")).unwrap() as usize) };
+            let v = [13u64, 99u64];
+            let ro = 29u64;
+            let mut out = [0u64; 4];
+            assert_eq!(f_jit(&v, &ro, out.as_mut_ptr(), 4), 4 * (13 + 29));
+            assert_eq!(out, [42, 42, 42, 42]);
+            assert_eq!(f_jit(std::ptr::null(), std::ptr::null(), out.as_mut_ptr(), 0), 0);
+        }
     }
 }

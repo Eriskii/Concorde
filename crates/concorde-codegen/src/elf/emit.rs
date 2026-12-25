@@ -9,13 +9,13 @@ use concorde_gpu::MetalContext;
 
 use crate::cpu::{CompileError, CpuBackend, CpuTimes, par_chunks, write_file};
 use crate::elf_link::{LinkLayout, LinkedArchives, SharedLib, link_archives, read_shared_lib};
-use crate::ir::{ModuleBuf, NativeReloc, RelocTarget};
+use crate::ir::{FN_HINT_COLD, ModuleBuf, NativeCallSite, NativeFn, NativeReloc, RelocTarget};
 use crate::macho::check_ids_opt;
 use crate::macho_fixups::par_copy_bytes;
 use crate::native::{
     NativeTlsMode, aarch64_cfi_for_native, build_native_lsda_bytes, build_stencil_lsda_bytes,
-    emit_native_words_tls, emit_x64_native_bytes, plan_native_layout, plan_x64_native_layout, stencil_op_range,
-    x64_eh_tables,
+    emit_native_words_tls, emit_x64_native_bytes, plan_native_layout_impl, plan_x64_native_layout,
+    stencil_op_range, x64_eh_tables,
 };
 use crate::strip::Funcs;
 use crate::unwind::{lsda_shape_eq, lsda_shape_hash, push_lsda_bounded};
@@ -38,6 +38,464 @@ use super::*;
 enum DynExport {
     Func(u32),
     Data(u32),
+}
+
+/// Bit 31 marker on `fid` inside `native_eh` identifying an ARM64 basic-block split cold tail
+/// placed in `.text.cold` (so `.symtab` emits `<name>.cold` in `.text.cold`).
+const COLD_TAIL_FID_BIT: u32 = 0x8000_0000;
+
+/// RAII guard restoring `m.func_order` after temporarily installing a C³-clustered x86_64 hot order.
+struct FuncOrderRestoreGuard<'a> {
+    m: &'a mut ModuleBuf,
+    saved: Option<Vec<u32>>,
+}
+
+impl<'a> FuncOrderRestoreGuard<'a> {
+    fn install(m: &'a mut ModuleBuf, new_order: Option<Vec<u32>>) -> Self {
+        let saved = new_order.map(|ord| std::mem::replace(&mut m.func_order, ord));
+        Self { m, saved }
+    }
+}
+
+impl Drop for FuncOrderRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(old) = self.saved.take() {
+            self.m.func_order = old;
+        }
+    }
+}
+
+/// Truly-cold panic/abort/OOM/diagnostic/formatting symbol patterns kept at the cold tail of x86_64 ELF `.text`
+/// so hot instruction pages stay compact in L1i/L2/iTLB (mirrors `native.rs::COLD_SECTION_NAME_PATTERNS`).
+const X64_COLD_NAME_PATTERNS: &[&str] = &[
+    "panic_cold_explicit",
+    "panic_bounds_check",
+    "panic_cannot_unwind",
+    "panic_const_",
+    "panic_explicit",
+    "panic_fmt",
+    "panic_in_cleanup",
+    "panic_invalid_enum",
+    "panic_misaligned",
+    "panic_nounwind",
+    "panic_null_pointer",
+    "panic_str",
+    "begin_panic",
+    "rust_begin_unwind",
+    "rust_panic",
+    "rust_eh_personality",
+    "handle_alloc_error",
+    "capacity_overflow",
+    "slice_index_order_fail",
+    "slice_start_index_len_fail",
+    "slice_end_index_len_fail",
+    "slice_index_fail",
+    "unwrap_failed",
+    "expect_failed",
+    "assert_failed",
+    "cold_path",
+    "10panicking",
+    "9panicking",
+    "fmt5Debug",
+    "fmt7Display",
+];
+
+#[inline]
+fn is_x64_cold_symbol_name(name: &str) -> bool {
+    !name.is_empty()
+        && (X64_COLD_NAME_PATTERNS.iter().any(|pat| name.contains(pat)) || name.ends_with("::outline"))
+}
+
+#[inline]
+fn is_x64_trap_only_native(nf: &NativeFn) -> bool {
+    nf.bytes.len() >= 2 && nf.bytes.ends_with(&[0x0F, 0x0B]) && !nf.bytes.contains(&0xC3)
+}
+
+#[inline]
+fn is_x64_always_hot_allocator(name: &str) -> bool {
+    name.contains("__rdl_")
+        || name.contains("__rust_alloc")
+        || name.contains("__rust_dealloc")
+        || name.contains("__rust_realloc")
+}
+
+/// Post-ICF C³ call-chain hot function clustering + cold-tail segregation for x86_64 Linux ELF `.text`.
+///
+/// Mirrors `native.rs::cluster_hot_order_c3` + `partition_hot_cold_order` over `NativeReloc::X64Rel32Func`:
+/// 1. Deduplicates identical byte-coded `NativeFn` bodies so post-ICF fan-in aggregates across folded aliases.
+/// 2. Segregates `FN_HINT_COLD`, panic/unwind/fmt, and `ud2`-only trap functions (never dragging ICF-folded hot
+///    aliases, entrypoints, exports, personality, or allocators cold) so `panic_bounds_check` never pollutes page 0.
+/// 3. Computes intrinsic heat (`in_deg`, `in_sites`, hot-only dispatcher credit, and incoming `m.func_order` rank).
+/// 4. Greedily merges each callee onto its dominant same-temperature caller in descending heat order subject to a
+///    64 KiB cluster cap (16 x86_64 4 KiB iTLB pages), universal-kernel fan-in guard (`in_deg >= 16`), and 8×
+///    density-dilution guard.
+/// 5. Emits `[entry_cluster, hot_clusters..., cold_clusters..., folded_aliases...]` sorted by descending density.
+pub(super) fn cluster_x64_hot_order_c3(m: &ModuleBuf, fr: Option<&Funcs>, strip: bool) -> Vec<u32> {
+    const MAX_CLUSTER_BYTES: u64 = 65_536; // 64 KiB = 16 x86_64 4 KiB iTLB pages
+    let n_funcs = m.n_funcs;
+    if n_funcs < 3 || !m.has_native_fns() {
+        return Vec::new();
+    }
+
+    // 1. Determine live canonical candidate list preserving any incoming `m.func_order` rank.
+    let mut live_ids = vec![false; n_funcs];
+    if m.n_ops == 0 {
+        for (fid, slot) in live_ids.iter_mut().enumerate() {
+            *slot = m.native_fns.get(fid).is_some_and(Option::is_some);
+        }
+    } else if strip && let Some(f) = fr {
+        for (fid, slot) in live_ids.iter_mut().enumerate() {
+            let nl = f.native_live.get(fid).copied().unwrap_or(false);
+            let r = f.of_id.get(fid).copied().unwrap_or(u32::MAX);
+            *slot = nl || (r != u32::MAX && f.live[r as usize]);
+        }
+    } else {
+        let ffo = &m.func_first_op.as_slice()[..n_funcs];
+        for (fid, slot) in live_ids.iter_mut().enumerate() {
+            *slot = m.native_fns.get(fid).is_some_and(Option::is_some) || (ffo[fid] as usize) < m.n_ops;
+        }
+    }
+
+    let mut base_order: Vec<u32> = Vec::with_capacity(n_funcs);
+    let mut seen = vec![false; n_funcs];
+    for &fid in &m.func_order {
+        let i = fid as usize;
+        if i < n_funcs && live_ids[i] && !seen[i] {
+            seen[i] = true;
+            base_order.push(fid);
+        }
+    }
+    for fid in 0..n_funcs as u32 {
+        let i = fid as usize;
+        if live_ids[i] && !seen[i] {
+            seen[i] = true;
+            base_order.push(fid);
+        }
+    }
+    if base_order.len() < 3 {
+        return Vec::new();
+    }
+
+    // 2. Fast post-ICF body dedup across byte-coded `NativeFn`s so fan-in aggregates onto canonical bodies.
+    let mut alias_of = vec![u32::MAX; n_funcs];
+    let mut canon_order: Vec<u32> = Vec::with_capacity(base_order.len());
+    let mut folded_aliases: Vec<u32> = Vec::new();
+    let mut by_body: FxMap<(&[u8], usize), Vec<u32>> = FxMap::default();
+    for &fid in &base_order {
+        let i = fid as usize;
+        if let Some(Some(nf)) = m.native_fns.get(i)
+            && nf.is_byte_code()
+            && fid != m.entry_func
+        {
+            let key = (nf.bytes.as_slice(), nf.relocs.len());
+            if let Some(bucket) = by_body.get(&key)
+                && let Some(&canon) = bucket.iter().find(|&&c| {
+                    m.native_fns.get(c as usize).and_then(Option::as_ref).is_some_and(|cn| {
+                        cn.relocs == nf.relocs && cn.call_sites == nf.call_sites && cn.unwind == nf.unwind
+                    })
+                })
+            {
+                alias_of[i] = canon;
+                folded_aliases.push(fid);
+                continue;
+            }
+            by_body.entry(key).or_default().push(fid);
+        }
+        canon_order.push(fid);
+    }
+
+    let n = canon_order.len();
+    if n < 3 {
+        return Vec::new();
+    }
+
+    let resolve = |fid: u32| -> u32 {
+        let i = fid as usize;
+        if i < n_funcs && alias_of[i] != u32::MAX {
+            alias_of[i]
+        } else {
+            fid
+        }
+    };
+
+    let mut local_of = vec![u32::MAX; n_funcs];
+    for (idx, &fid) in canon_order.iter().enumerate() {
+        local_of[fid as usize] = idx as u32;
+    }
+
+    let entry_canon = resolve(m.entry_func) as usize;
+    let entry_idx = if entry_canon < n_funcs { local_of[entry_canon] } else { u32::MAX };
+
+    // 2b. Classify cold canonical functions (`FN_HINT_COLD`, panic/fmt/unwind names, `ud2`-only traps) while
+    //     pinning entrypoints, exports, personality, allocator entrypoints, and hot ICF aliases as strictly hot!
+    let mut is_pinned_hot = vec![false; n_funcs];
+    if entry_canon < n_funcs {
+        is_pinned_hot[entry_canon] = true;
+    }
+    for &(_, ef) in &m.exports {
+        let c = resolve(ef) as usize;
+        if c < n_funcs {
+            is_pinned_hot[c] = true;
+        }
+    }
+    if let Some((pf, _)) = m.personality {
+        let c = resolve(pf.0) as usize;
+        if c < n_funcs {
+            is_pinned_hot[c] = true;
+        }
+    }
+    let fn_is_cold_raw = |fid: usize| -> bool {
+        let name = m.names.get(fid).map(AsRef::as_ref).unwrap_or("");
+        if is_x64_always_hot_allocator(name) {
+            return false;
+        }
+        let hint_cold = (m.fn_hint(fid as u32) & FN_HINT_COLD) != 0;
+        let name_cold = is_x64_cold_symbol_name(name);
+        let trap_cold = m.native_fns.get(fid).and_then(Option::as_ref).is_some_and(is_x64_trap_only_native);
+        hint_cold || name_cold || trap_cold
+    };
+    for &fid in &base_order {
+        let i = fid as usize;
+        if !fn_is_cold_raw(i) {
+            let c = resolve(fid) as usize;
+            if c < n_funcs {
+                is_pinned_hot[c] = true;
+            }
+        }
+    }
+    let mut is_cold_local = vec![false; n];
+    let mut any_cold = false;
+    let mut any_hot = false;
+    for (u_idx, &fid) in canon_order.iter().enumerate() {
+        let c = fid as usize;
+        let cold = !is_pinned_hot[c] && fn_is_cold_raw(c);
+        is_cold_local[u_idx] = cold;
+        any_cold |= cold;
+        any_hot |= !cold;
+    }
+
+    // 3. Measure exact x86_64 code bytes and extract unique `(callee_idx, sites)` per caller.
+    let mut fn_bytes = vec![128u64; n];
+    let mut out_edges: Vec<Vec<(u32, u16)>> = vec![Vec::new(); n];
+    let mut in_deg = vec![0u32; n];
+    let mut in_sites = vec![0u32; n];
+    let mut best_caller = vec![u32::MAX; n];
+    let mut best_caller_sites = vec![0u16; n];
+    let mut scratch_callees: Vec<u32> = Vec::new();
+    let mut any_edge = false;
+
+    for (u_idx, &fid) in canon_order.iter().enumerate() {
+        let Some(Some(nf)) = m.native_fns.get(fid as usize) else { continue };
+        if !nf.is_byte_code() {
+            continue;
+        }
+        fn_bytes[u_idx] = (nf.bytes.len() as u64).max(1);
+        scratch_callees.clear();
+        for &r in &nf.relocs {
+            if let NativeReloc::X64Rel32Func { func, .. } = r {
+                let c = resolve(func) as usize;
+                if c < n_funcs {
+                    let v = local_of[c];
+                    if v != u32::MAX && v as usize != u_idx {
+                        scratch_callees.push(v);
+                    }
+                }
+            }
+        }
+        if scratch_callees.is_empty() {
+            continue;
+        }
+        scratch_callees.sort_unstable();
+        let mut edges = Vec::new();
+        let mut p = 0usize;
+        while p < scratch_callees.len() {
+            let v = scratch_callees[p];
+            let start = p;
+            while p < scratch_callees.len() && scratch_callees[p] == v {
+                p += 1;
+            }
+            let sites = ((p - start) as u32).min(4) as u16;
+            let vi = v as usize;
+            in_deg[vi] = in_deg[vi].saturating_add(1);
+            in_sites[vi] = in_sites[vi].saturating_add(sites as u32);
+            edges.push((v, sites));
+            any_edge = true;
+        }
+        out_edges[u_idx] = edges;
+    }
+
+    if !any_edge {
+        if any_cold && any_hot {
+            let mut out: Vec<u32> = Vec::with_capacity(base_order.len());
+            for (u_idx, &fid) in canon_order.iter().enumerate() {
+                if !is_cold_local[u_idx] {
+                    out.push(fid);
+                }
+            }
+            for (u_idx, &fid) in canon_order.iter().enumerate() {
+                if is_cold_local[u_idx] {
+                    out.push(fid);
+                }
+            }
+            out.extend_from_slice(&folded_aliases);
+            return out;
+        }
+        return Vec::new();
+    }
+
+    // 4. Intrinsic post-ICF heat per function (fan-in + hot-only dispatcher credit + bounded layout rank).
+    let mut heat = vec![1u64; n];
+    for u in 0..n {
+        let layout_bonus = (((n - u) as u64) * 8) / (n as u64);
+        let mut out_hot: u64 = 0;
+        for &(v, _) in &out_edges[u] {
+            if is_cold_local[v as usize] {
+                continue;
+            }
+            let d = in_deg[v as usize];
+            if d >= 4 {
+                out_hot += (d.min(32)) as u64;
+            }
+        }
+        let dispatcher_credit = (out_hot / 2).min(512);
+        let base = (in_deg[u] as u64) * 24 + (in_sites[u] as u64) * 8 + layout_bonus;
+        heat[u] = (base + dispatcher_credit).max(1);
+    }
+
+    // 5. Dominant same-temperature caller per callee (never merge hot callers with cold callees!).
+    for u in 0..n {
+        if u as u32 == entry_idx {
+            continue;
+        }
+        let hu = heat[u];
+        let u_cold = is_cold_local[u];
+        for &(v, sites) in &out_edges[u] {
+            let vi = v as usize;
+            if is_cold_local[vi] != u_cold {
+                continue;
+            }
+            let prev = best_caller[vi];
+            let prev_sites = best_caller_sites[vi];
+            let better = prev == u32::MAX
+                || sites > prev_sites
+                || (sites == prev_sites && hu > heat[prev as usize]);
+            if better {
+                best_caller[vi] = u as u32;
+                best_caller_sites[vi] = sites;
+            }
+        }
+    }
+
+    // 6. C³ Union-Find chain clustering in descending `heat[v]` order.
+    let mut uf_parent: Vec<u32> = (0..n as u32).collect();
+    let c_head: Vec<u32> = (0..n as u32).collect();
+    let mut c_tail: Vec<u32> = (0..n as u32).collect();
+    let mut next_in_c: Vec<u32> = vec![u32::MAX; n];
+    let mut c_bytes: Vec<u64> = fn_bytes;
+    let mut c_heat: Vec<u64> = heat.clone();
+    let mut c_first_pos: Vec<u32> = (0..n as u32).collect();
+    let mut c_alive: Vec<bool> = vec![true; n];
+
+    let find_root = |parent: &mut [u32], mut x: u32| -> u32 {
+        while parent[x as usize] != x {
+            let gp = parent[parent[x as usize] as usize];
+            parent[x as usize] = gp;
+            x = gp;
+        }
+        x
+    };
+
+    let mut visit_order: Vec<u32> = (0..n as u32).collect();
+    visit_order.sort_unstable_by(|&a, &b| heat[b as usize].cmp(&heat[a as usize]).then_with(|| a.cmp(&b)));
+
+    for v in visit_order {
+        if v == entry_idx {
+            continue;
+        }
+        let vi = v as usize;
+        let u = best_caller[vi];
+        if u == u32::MAX || u == entry_idx {
+            continue;
+        }
+        // Keep universal kernels (called from >= 16 distinct callers with no single dominant caller)
+        // free to float to peak density in the front L1i/iTLB pages.
+        if in_deg[vi] >= 16 && (best_caller_sites[vi] as u32) * 2 < in_sites[vi] {
+            continue;
+        }
+        let ru = find_root(&mut uf_parent, u) as usize;
+        let rv = find_root(&mut uf_parent, v) as usize;
+        if ru == rv {
+            continue;
+        }
+        let merged_bytes = c_bytes[ru] + c_bytes[rv];
+        if merged_bytes > MAX_CLUSTER_BYTES {
+            continue;
+        }
+        // C³ density-dilution guard: refuse merge if merged density drops > 8x below the hotter cluster.
+        let bu = c_bytes[ru].max(64) as u128;
+        let bv = c_bytes[rv].max(64) as u128;
+        let bm = merged_bytes.max(64) as u128;
+        let hm = (c_heat[ru] + c_heat[rv]) as u128;
+        let hu = c_heat[ru] as u128;
+        let hv = c_heat[rv] as u128;
+        if hm * bu * 8 < hu * bm || hm * bv * 8 < hv * bm {
+            continue;
+        }
+
+        let tail_u = c_tail[ru] as usize;
+        next_in_c[tail_u] = c_head[rv];
+        c_tail[ru] = c_tail[rv];
+        c_bytes[ru] = merged_bytes;
+        c_heat[ru] += c_heat[rv];
+        if c_first_pos[rv] < c_first_pos[ru] {
+            c_first_pos[ru] = c_first_pos[rv];
+        }
+        uf_parent[rv] = ru as u32;
+        c_alive[rv] = false;
+    }
+
+    // 7. Sort surviving clusters by descending density `c_heat / (c_bytes + 256)`, emitting hot clusters first and
+    //    segregating cold clusters strictly at the tail so panic/fmt/unwind code never pollutes hot L1i/iTLB pages!
+    let mut hot_clusters: Vec<u32> = Vec::new();
+    let mut cold_clusters: Vec<u32> = Vec::new();
+    for (r, &alive) in c_alive.iter().enumerate() {
+        if alive && r as u32 != entry_idx {
+            if is_cold_local[r] {
+                cold_clusters.push(r as u32);
+            } else {
+                hot_clusters.push(r as u32);
+            }
+        }
+    }
+    let sort_by_density = |list: &mut Vec<u32>| {
+        list.sort_unstable_by(|&a, &b| {
+            let ai = a as usize;
+            let bi = b as usize;
+            let lhs = (c_heat[bi] as u128) * ((c_bytes[ai] + 256) as u128);
+            let rhs = (c_heat[ai] as u128) * ((c_bytes[bi] + 256) as u128);
+            lhs.cmp(&rhs).then_with(|| c_first_pos[ai].cmp(&c_first_pos[bi]))
+        });
+    };
+    sort_by_density(&mut hot_clusters);
+    sort_by_density(&mut cold_clusters);
+
+    let mut out: Vec<u32> = Vec::with_capacity(base_order.len());
+    if entry_idx != u32::MAX && c_alive[entry_idx as usize] {
+        let mut cur = c_head[entry_idx as usize];
+        while cur != u32::MAX {
+            out.push(canon_order[cur as usize]);
+            cur = next_in_c[cur as usize];
+        }
+    }
+    for r in hot_clusters.into_iter().chain(cold_clusters) {
+        let mut cur = c_head[r as usize];
+        while cur != u32::MAX {
+            out.push(canon_order[cur as usize]);
+            cur = next_in_c[cur as usize];
+        }
+    }
+    out.extend_from_slice(&folded_aliases);
+    out
 }
 
 pub(super) fn compile_inner(
@@ -67,13 +525,34 @@ pub(super) fn compile_inner(
     let tbss_size = align16(m.tbss_len);
     let has_tls = !m.tlvs.is_empty() || tdata_size > 0 || tbss_size > 0;
 
+    // 1b. Post-ICF C³ call-chain clustering for x86_64 native Linux ELF `.text` (runs when no small explicit
+    //     test `func_order` is provided, or on real-sized modules >= 64 funcs). Restored on drop.
+    let clustered_x64 = if is_x86 && m.has_native_fns() && (m.func_order.is_empty() || m.n_funcs >= 64) {
+        let fr_pre = if cfg.dead_strip && m.n_ops > 0 {
+            owned_funcs.as_ref().or(m.strip_plan.as_deref())
+        } else {
+            None
+        };
+        let ord = cluster_x64_hot_order_c3(m, fr_pre, cfg.dead_strip);
+        (!ord.is_empty()).then_some(ord)
+    } else {
+        None
+    };
+    let func_order_guard = FuncOrderRestoreGuard::install(m, clustered_x64);
+
     // 2. Lower Darwin OP_TLSADDR (flags=0, a=tlv_idx) -> Linux Local-Exec (executables, flags=1/2, a=tpoff)
     //    or ELF TLSDESC (SharedLib `.so`, flags=3, a=got_slot of 16-byte descriptor).
     let (tls_guard, tlsdesc_entries) = if is_shared {
-        let first_got_slot = m.imports.len();
-        TlsRestoreGuard::lower_tlsdesc(m, owned_funcs.as_ref(), cfg.dead_strip, tdata_size, first_got_slot)
+        let first_got_slot = func_order_guard.m.imports.len();
+        TlsRestoreGuard::lower_tlsdesc(
+            func_order_guard.m,
+            owned_funcs.as_ref(),
+            cfg.dead_strip,
+            tdata_size,
+            first_got_slot,
+        )
     } else {
-        (TlsRestoreGuard::lower_local_exec(m, cfg.arch, tdata_size, tbss_size), Vec::new())
+        (TlsRestoreGuard::lower_local_exec(func_order_guard.m, cfg.arch, tdata_size, tbss_size), Vec::new())
     };
     let tls_tpoffs = &tls_guard.tpoffs;
     let tlsdesc_slot_of = &tls_guard.tlsdesc_slot_of;
@@ -94,7 +573,8 @@ pub(super) fn compile_inner(
     let t = Instant::now();
     let be = CpuBackend::new().dead_strip(cfg.dead_strip);
     let arm_native = if use_native && !is_x86 {
-        let nl = plan_native_layout(&be, m, cfg.dead_strip, fr).map_err(CompileError::Other)?;
+        // Enable ARM64 basic-block `.text.cold` tail splitting (`COLD_SPLIT_MARKER`) on Linux ELF!
+        let nl = plan_native_layout_impl(&be, m, cfg.dead_strip, fr, true).map_err(CompileError::Other)?;
         tm.funcs = m.n_funcs;
         tm.kept_funcs = nl.order.len();
         Some(nl)
@@ -175,7 +655,25 @@ pub(super) fn compile_inner(
             mark_imports(&ops[..pre], &mut live_imp);
         }
         let mut lsda_dedup: FxMap<Vec<u8>, u32> = FxMap::default();
-        native_eh.reserve(nl.order.len());
+        let mut push_lsda = |lsda_opt: Option<Vec<u8>>| -> u32 {
+            let Some(bytes) = lsda_opt else { return u32::MAX };
+            if m.compact_eh {
+                if let Some(&existing) = lsda_dedup.get(&bytes) {
+                    existing
+                } else {
+                    let pos = gcc_except_tab.len() as u32;
+                    gcc_except_tab.extend_from_slice(&bytes);
+                    lsda_dedup.insert(bytes, pos);
+                    pos
+                }
+            } else {
+                let pos = gcc_except_tab.len() as u32;
+                gcc_except_tab.extend_from_slice(&bytes);
+                pos
+            }
+        };
+        native_eh.reserve(nl.order.len() + nl.split_tails.len());
+        let mut hot_cs: Vec<NativeCallSite> = Vec::new();
         for &fid in &nl.order {
             let i = fid as usize;
             let w_off = nl.fn_word_off[i];
@@ -185,8 +683,34 @@ pub(super) fn compile_inner(
             }
             let (cfi, lsda_opt) = if let Some(Some(nf)) = m.native_fns.get(i) {
                 mark_native_imports(&nf.relocs, &mut live_imp);
-                let lsda = (has_pers && !nf.call_sites.is_empty())
-                    .then(|| build_native_lsda_bytes(w_len, &nf.call_sites));
+                let st_idx = nl.fn_split_tail.get(i).copied().unwrap_or(u32::MAX);
+                let lsda = if has_pers && !nf.call_sites.is_empty() {
+                    if st_idx != u32::MAX {
+                        let st = nl.split_tails[st_idx as usize];
+                        let marker = st.marker;
+                        let cold_start = marker + 1;
+                        hot_cs.clear();
+                        for &cs in &nf.call_sites {
+                            if cs.call_word < marker {
+                                let mapped_lpad = if cs.lpad_word >= cold_start {
+                                    st.cold_word_off - w_off + (cs.lpad_word - cold_start)
+                                } else {
+                                    cs.lpad_word
+                                };
+                                hot_cs.push(NativeCallSite {
+                                    call_word: cs.call_word,
+                                    lpad_word: mapped_lpad,
+                                    is_catch: cs.is_catch,
+                                });
+                            }
+                        }
+                        (!hot_cs.is_empty()).then(|| build_native_lsda_bytes(w_len, &hot_cs))
+                    } else {
+                        Some(build_native_lsda_bytes(w_len, &nf.call_sites))
+                    }
+                } else {
+                    None
+                };
                 (aarch64_cfi_for_native(nf.unwind), lsda)
             } else if n_ops > 0
                 && let Some((s, e)) = stencil_op_range(ffo, ops, n_ops, fr, i)
@@ -201,25 +725,39 @@ pub(super) fn compile_inner(
             } else {
                 continue;
             };
-            let lsda_off = if let Some(bytes) = lsda_opt {
-                if m.compact_eh {
-                    if let Some(&existing) = lsda_dedup.get(&bytes) {
-                        existing
-                    } else {
-                        let pos = gcc_except_tab.len() as u32;
-                        gcc_except_tab.extend_from_slice(&bytes);
-                        lsda_dedup.insert(bytes, pos);
-                        pos
-                    }
-                } else {
-                    let pos = gcc_except_tab.len() as u32;
-                    gcc_except_tab.extend_from_slice(&bytes);
-                    pos
-                }
-            } else {
-                u32::MAX
-            };
+            let lsda_off = push_lsda(lsda_opt);
             native_eh.push((4 * w_off as u64, 4 * w_len as u64, cfi, lsda_off, fid));
+        }
+        // Append DWARF FDE + LSDA entries for split ARM64 cold basic-block tails (strictly sorted after `nl.order`!).
+        if !nl.split_tails.is_empty() {
+            let mut cold_cs: Vec<NativeCallSite> = Vec::new();
+            for st in &nl.split_tails {
+                let Some(Some(nf)) = m.native_fns.get(st.fid as usize) else {
+                    continue;
+                };
+                let cold_start = st.marker + 1;
+                cold_cs.clear();
+                if has_pers {
+                    for &cs in &nf.call_sites {
+                        if cs.call_word >= cold_start && cs.lpad_word >= cold_start {
+                            cold_cs.push(NativeCallSite {
+                                call_word: cs.call_word - cold_start,
+                                lpad_word: cs.lpad_word - cold_start,
+                                is_catch: cs.is_catch,
+                            });
+                        }
+                    }
+                }
+                let lsda_opt = (!cold_cs.is_empty()).then(|| build_native_lsda_bytes(st.cold_word_len, &cold_cs));
+                let lsda_off = push_lsda(lsda_opt);
+                native_eh.push((
+                    4 * st.cold_word_off as u64,
+                    4 * st.cold_word_len as u64,
+                    aarch64_cfi_for_native(nf.unwind),
+                    lsda_off,
+                    st.fid | COLD_TAIL_FID_BIT,
+                ));
+            }
         }
     } else if let Some(nl) = &x64_native {
         if let Some(fs) = fr {
@@ -838,10 +1376,17 @@ pub(super) fn compile_inner(
     if !cfg.strip_syms {
         if use_native {
             for (idx, &(_, _, _, _, fid)) in native_eh.iter().enumerate() {
-                if let Some(name) = m.names.get(fid as usize)
+                let is_cold_tail = (fid & COLD_TAIL_FID_BIT) != 0;
+                let real_fid = (fid & !COLD_TAIL_FID_BIT) as usize;
+                if let Some(name) = m.names.get(real_fid)
                     && !name.is_empty()
                 {
-                    let off = strtab.add(name.as_ref());
+                    let off = if is_cold_tail {
+                        let cold_name = format!("{name}.cold");
+                        strtab.add(&cold_name)
+                    } else {
+                        strtab.add(name.as_ref())
+                    };
                     local_syms.push((off, idx));
                 }
             }
@@ -932,7 +1477,44 @@ pub(super) fn compile_inner(
     if gcc_except_size > 0 {
         add_shdr(&mut shdrs, ".gcc_except_table", Shdr::new(SHT_PROGBITS, SHF_ALLOC, gcc_except_vaddr, gcc_except_off, gcc_except_size, 4));
     }
-    let text_shndx = add_shdr(&mut shdrs, ".text", Shdr::new(SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text_vaddr, text_off, text_size, 16));
+    let text_cold_split: Option<(u64, u64)> = if let Some(p) = &arm_native {
+        (p.cold_words > 0).then(|| (4 * (p.stub_start_word + p.stub_words) as u64, 4 * p.cold_start_word as u64))
+    } else if let Some(p) = &x64_native {
+        (p.cold_bytes > 0).then(|| (p.hot_bytes as u64, p.cold_start_byte as u64))
+    } else {
+        None
+    };
+    let (text_shndx, text_cold_shndx, text_cold_vaddr) = if let Some((hot_end, cold_rel)) = text_cold_split {
+        let hot_size = stub_bytes + hot_end;
+        let cold_off = code_off + cold_rel;
+        let cold_va = code_vaddr + cold_rel;
+        let cold_size = (text_off + text_size).saturating_sub(cold_off);
+        let t_idx = add_shdr(
+            &mut shdrs,
+            ".text",
+            Shdr::new(SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text_vaddr, text_off, hot_size, 16),
+        );
+        let tc_idx = add_shdr(
+            &mut shdrs,
+            ".text.cold",
+            Shdr::new(SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, cold_va, cold_off, cold_size, 16),
+        );
+        (t_idx, tc_idx, cold_va)
+    } else {
+        let t_idx = add_shdr(
+            &mut shdrs,
+            ".text",
+            Shdr::new(SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text_vaddr, text_off, text_size, 16),
+        );
+        (t_idx, 0, u64::MAX)
+    };
+    let code_shndx = |va: u64| -> u16 {
+        if text_cold_shndx != 0 && va >= text_cold_vaddr {
+            text_cold_shndx as u16
+        } else {
+            text_shndx as u16
+        }
+    };
     if has_tls {
         add_shdr(&mut shdrs, ".tdata", Shdr::new(SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, tdata_vaddr, tdata_off, tdata_size as u64, TLS_ALIGN as u64));
         if tbss_size > 0 {
@@ -1260,7 +1842,10 @@ pub(super) fn compile_inner(
             let sym_idx = symoffset as usize + i;
             let at = dynsym_off as usize + sym_idx * SYM_SIZE as usize;
             let (stt, shndx, addr) = match kind {
-                DynExport::Func(fid) => (STT_FUNC, text_shndx as u16, code_vaddr + func_byte(fid)),
+                DynExport::Func(fid) => {
+                    let va = code_vaddr + func_byte(fid);
+                    (STT_FUNC, code_shndx(va), va)
+                }
                 DynExport::Data(off) => (STT_OBJECT, data_shndx as u16, data_vaddr + off as u64),
             };
             write_sym(&mut out[at..at + SYM_SIZE as usize], name_off, STB_GLOBAL, stt, shndx, addr, 0);
@@ -1404,28 +1989,43 @@ pub(super) fn compile_inner(
         }
     };
     let rel_relative = cfg.arch.rel_relative();
+    let mut relative_relas: Vec<(u64, i64)> = if is_dyn { Vec::with_capacity(n_relative) } else { Vec::new() };
     for (relocs, base_file, base_va) in [(&data_relocs, data_off, data_vaddr), (&tdata_relocs, tdata_off, tdata_vaddr)] {
         for r in relocs {
             let target = resolve_target(r);
             let sf = base_file as usize + r.at as usize;
             out[sf..sf + 8].copy_from_slice(&target.to_le_bytes());
-            push_rela(out, &mut r_at, base_va + r.at as u64, 0, rel_relative, target as i64);
+            if is_dyn {
+                relative_relas.push((base_va + r.at as u64, target as i64));
+            }
         }
     }
-    for &(slot_vaddr, target) in &linked_data_relatives {
-        push_rela(out, &mut r_at, slot_vaddr, 0, rel_relative, target as i64);
+    if is_dyn {
+        for &(slot_vaddr, target) in &linked_data_relatives {
+            relative_relas.push((slot_vaddr, target as i64));
+        }
     }
     for (i, &target) in loader_fns.iter().enumerate() {
         let at = lists_at + 8 * i as u64;
         let sf = (data_off + at) as usize;
         out[sf..sf + 8].copy_from_slice(&target.to_le_bytes());
-        push_rela(out, &mut r_at, data_vaddr + at, 0, rel_relative, target as i64);
+        if is_dyn {
+            relative_relas.push((data_vaddr + at, target as i64));
+        }
     }
     if need_dso_handle {
         let sf = data_off as usize + dso_handle_off as usize;
         out[sf..sf + 8].copy_from_slice(&dso_handle_vaddr.to_le_bytes());
-        push_rela(out, &mut r_at, dso_handle_vaddr, 0, rel_relative, dso_handle_vaddr as i64);
+        if is_dyn {
+            relative_relas.push((dso_handle_vaddr, dso_handle_vaddr as i64));
+        }
     }
+    // O(1) export lookup table for statically-resolved GOT slots (`got_static`).
+    let live_export_map: FxMap<&str, DynExport> = if got_static.is_empty() {
+        FxMap::default()
+    } else {
+        live_exports.iter().copied().collect()
+    };
     // Populate statically-resolved GOT slots (`elf_link`, Concorde exports, `__dso_handle`, musl `_Unwind_*`)
     // and emit `R_*_RELATIVE` in `ET_DYN`.
     for (slot, name) in &got_static {
@@ -1439,7 +2039,7 @@ pub(super) fn compile_inner(
                 } else if let Some(k) = dso_call(name) {
                     Some(dso_call_vaddr(k))
                 } else {
-                    live_exports.iter().find(|&&(n, _)| n == name.as_str()).map(|&(_, kind)| match kind {
+                    live_export_map.get(name.as_str()).map(|&kind| match kind {
                         DynExport::Func(fid) => code_vaddr + func_byte(fid),
                         DynExport::Data(off) => data_vaddr + off as u64,
                     })
@@ -1448,9 +2048,16 @@ pub(super) fn compile_inner(
             .ok_or_else(|| CompileError::Other(format!("elf_link: static GOT target `{name}` vanished")))?;
         let gf = got_off as usize + 8 * *slot;
         out[gf..gf + 8].copy_from_slice(&target.to_le_bytes());
-        push_rela(out, &mut r_at, got_vaddr + 8 * *slot as u64, 0, rel_relative, target as i64);
+        if is_dyn {
+            relative_relas.push((got_vaddr + 8 * *slot as u64, target as i64));
+        }
     }
     if is_dyn {
+        // Sort `R_*_RELATIVE` entries by ascending `r_offset` for sequential cache-line streaming in `ld.so` / `musl`!
+        relative_relas.sort_unstable_by_key(|&(off, _)| off);
+        for (off, addend) in relative_relas {
+            push_rela(out, &mut r_at, off, 0, rel_relative, addend);
+        }
         for (slot, &sym_idx) in got_dynsym.iter().enumerate() {
             if sym_idx != 0 {
                 push_rela(out, &mut r_at, got_vaddr + 8 * slot as u64, sym_idx, cfg.arch.rel_glob_dat(), 0);
@@ -1537,7 +2144,7 @@ pub(super) fn compile_inner(
                     let slot = unsafe {
                         std::slice::from_raw_parts_mut((sym_base as *mut u8).add((1 + i) * SYM_SIZE as usize), 24)
                     };
-                    write_sym(slot, name_off, STB_LOCAL, STT_FUNC, text_shndx as u16, addr, sz);
+                    write_sym(slot, name_off, STB_LOCAL, STT_FUNC, code_shndx(addr), addr, sz);
                 }
             });
             s_idx += local_syms.len();
@@ -1545,7 +2152,7 @@ pub(super) fn compile_inner(
             for &(name_off, fn_idx) in &local_syms {
                 let (addr, sz) = live_fn_bounds(fn_idx);
                 let at = symtab_off as usize + s_idx * SYM_SIZE as usize;
-                write_sym(&mut out[at..at + SYM_SIZE as usize], name_off, STB_LOCAL, STT_FUNC, text_shndx as u16, addr, sz);
+                write_sym(&mut out[at..at + SYM_SIZE as usize], name_off, STB_LOCAL, STT_FUNC, code_shndx(addr), addr, sz);
                 s_idx += 1;
             }
         }
@@ -1556,7 +2163,10 @@ pub(super) fn compile_inner(
         }
         for &(name_off, kind) in &sym_exports {
             let (stt, shndx, addr) = match kind {
-                DynExport::Func(fid) => (STT_FUNC, text_shndx as u16, code_vaddr + func_byte(fid)),
+                DynExport::Func(fid) => {
+                    let va = code_vaddr + func_byte(fid);
+                    (STT_FUNC, code_shndx(va), va)
+                }
                 DynExport::Data(off) => (STT_OBJECT, data_shndx as u16, data_vaddr + off as u64),
             };
             let at = symtab_off as usize + s_idx * SYM_SIZE as usize;

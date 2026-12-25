@@ -18,7 +18,7 @@ use crate::expand::{ExpandCaps, ExpandError, ExpandScratch, with_worker_scratch}
 use crate::isa::{MS_OK, PS_OK};
 use crate::matcher::match_arm;
 use super::jobs::SyncSlotPtr;
-use crate::plan::{Cols, DeferRec, Entry, PlanOut, plan_entry, write_plan_raw};
+use crate::plan::{Cols, DeferRec, Entry, PlanOut, plan_entry_into, write_plan_raw};
 use concorde_lex::cpu::CpuLexer;
 
 /// What one staged leaf is made of.
@@ -63,7 +63,6 @@ pub struct DerivedLexed {
     which: Vec<usize>,
     n_texts: usize,
     bytes: Vec<u8>,
-    fs: Vec<u32>,
     crate_markers: Vec<std::borrow::Cow<'static, str>>,
     out: Option<concorde_lex::cpu::CpuLexOutput>,
     sym_known: Vec<Option<u32>>,
@@ -97,13 +96,36 @@ fn group_runs<T, K: PartialEq>(items: &[T], key: impl Fn(&T) -> K) -> Vec<(usize
     groups
 }
 
+/// Dense storage for deferred `macro_rules!` body plans (`Expander::plan_deferred_bodies`): stores only the
+/// `n_deferred` actual `PlanOut`s (instead of a sparse `Vec<Option<PlanOut>>` of `pieces.len() * ~96 B`), plus a
+/// compact `u32` piece-to-slot index (`4 B` per piece) and ascending `piece_idx` list for O(`n_deferred`) iteration.
+#[derive(Default)]
+pub struct DeferredPlans {
+    plans: Vec<PlanOut>,
+    piece_idx: Vec<u32>,
+    slot_of: Vec<u32>,
+}
+
+impl DeferredPlans {
+    #[inline]
+    fn get(&self, piece_idx: usize) -> Option<&PlanOut> {
+        let s = *self.slot_of.get(piece_idx)?;
+        (s != u32::MAX).then(|| &self.plans[s as usize])
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.plans.len()
+    }
+}
+
 /// A batch of leaves planned for staging (`Expander::plan_stage`): what each piece is made of and how many tokens it
 /// takes, so that a caller can size the parser's buffers before the tokens are written (`Expander::write_stage`). The
 /// token buffer must not change in between.
 pub struct StagePlan {
     st: StagedBodies,
     pieces: Vec<Piece>,
-    plans: Vec<Option<PlanOut>>,
+    plans: DeferredPlans,
     lexed: Option<LexedStage>,
     /// First token of each piece, and the end.
     at: Vec<usize>,
@@ -137,25 +159,20 @@ impl StagePlan {
 pub struct StagePart {
     st: StagedBodies,
     pieces: Vec<Piece>,
-    plans: Vec<Option<PlanOut>>,
+    plans: DeferredPlans,
     /// The serial path staged everything already.
     done: Option<StagePlan>,
 }
 
 impl StagePart {
     /// Puts in the deferred template bodies' plans (`Expander::plan_deferred_bodies`).
-    pub fn set_plans(&mut self, plans: Vec<Option<PlanOut>>) {
+    pub fn set_plans(&mut self, plans: DeferredPlans) {
         self.plans = plans;
     }
 
     /// The deferred template bodies, in piece order, with `plans` not put in yet.
-    pub fn deferred_with<'a>(&'a self, plans: &'a [Option<PlanOut>]) -> Vec<(u32, &'a PlanOut)> {
-        self.pieces
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| matches!(p, Piece::Plan(_)))
-            .filter_map(|(i, _)| plans[i].as_ref().map(|plan| (self.st.order[i], plan)))
-            .collect()
+    pub fn deferred_with<'a>(&'a self, plans: &'a DeferredPlans) -> Vec<(u32, &'a PlanOut)> {
+        plans.piece_idx.iter().zip(&plans.plans).map(|(&pi, plan)| (self.st.order[pi as usize], plan)).collect()
     }
 }
 
@@ -182,9 +199,9 @@ impl Expander {
 
     /// The deferred template bodies' plans of `part` (`stage_pieces`), for `StagePart::set_plans`: read-only, so the
     /// derived bodies can be generated and lexed meanwhile (`derived_lexed`).
-    pub fn plan_deferred_bodies(&self, part: &StagePart) -> Result<Vec<Option<PlanOut>>, String> {
+    pub fn plan_deferred_bodies(&self, part: &StagePart) -> Result<DeferredPlans, String> {
         if part.done.is_some() {
-            return Ok(vec![]);
+            return Ok(DeferredPlans::default());
         }
         let _span = concorde_cpu::trace::span("stage: plan deferred bodies");
         self.plan_deferred(&part.pieces)
@@ -193,8 +210,9 @@ impl Expander {
     /// The pieces of `plan_stage_part`, without the deferred template bodies' plans (`plan_deferred_bodies`).
     pub fn stage_pieces(&mut self, leaves: &[u32], settle: &mut dyn FnMut()) -> Result<StagePart, String> {
         let serial = |st: StagedBodies| {
-            let plan = StagePlan { st, pieces: vec![], plans: vec![], lexed: None, at: vec![], done: true };
-            StagePart { st: StagedBodies::default(), pieces: vec![], plans: vec![], done: Some(plan) }
+            let plan =
+                StagePlan { st, pieces: vec![], plans: DeferredPlans::default(), lexed: None, at: vec![], done: true };
+            StagePart { st: StagedBodies::default(), pieces: vec![], plans: DeferredPlans::default(), done: Some(plan) }
         };
         let span = concorde_cpu::trace::span("stage: pieces");
         let mut st = StagedBodies { lo: self.toks.len(), ..Default::default() };
@@ -254,7 +272,7 @@ impl Expander {
             pieces.push(piece);
         }
         drop(span);
-        Ok(StagePart { st, pieces, plans: vec![], done: None })
+        Ok(StagePart { st, pieces, plans: DeferredPlans::default(), done: None })
     }
 
     /// `plan_stage_rest` with the derived bodies generated and lexed already (`derived_lexed`, which may run on
@@ -274,7 +292,7 @@ impl Expander {
             at.push(end);
             end += match *p {
                 Piece::Copy(a, b) => (b - a) as usize,
-                Piece::Plan(_) => plans[i].as_ref().map_or(0, |p| p.n_tok as usize),
+                Piece::Plan(_) => plans.get(i).map_or(0, |p| p.n_tok as usize),
                 Piece::Lexed { t0, t1, .. } => t1 - t0,
             };
         }
@@ -338,7 +356,7 @@ impl Expander {
             match *p {
                 Piece::Copy(a, b) => ranges.push((a, b)),
                 Piece::Plan(_) => {
-                    let len = plans[i].as_ref().map_or(0, |p| p.n_tok as usize);
+                    let len = plans.get(i).map_or(0, |p| p.n_tok as usize);
                     def_indices.push(i);
                     def_at.push(end);
                     ranges.push((end as u32, (end + len) as u32));
@@ -357,7 +375,7 @@ impl Expander {
         let total = end - base;
         if total > 0 {
             let span = concorde_cpu::trace::span("stage: write deferred");
-            self.write_selected_pieces(&pieces, &def_indices, &plans, lexed.as_ref(), &def_at, total);
+            self.write_selected_pieces(&pieces, Some(&def_indices), &plans, lexed.as_ref(), &def_at, total);
             drop(span);
         }
         let _span = concorde_cpu::trace::span("stage: record");
@@ -376,61 +394,70 @@ impl Expander {
         (st, ranges)
     }
 
-    /// The plans of the deferred template bodies among `pieces` (`None` for the other pieces), on the pool: one job
-    /// per expansion, which matches its arguments once and plans each of its bodies.
-    fn plan_deferred(&self, pieces: &[Piece]) -> Result<Vec<Option<PlanOut>>, String> {
-        let mut jobs: Vec<(u32, usize)> = pieces
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| match *p {
-                Piece::Plan(d) => Some((self.deferred[d].exp, i)),
-                _ => None,
-            })
-            .collect();
+    /// The plans of the deferred template bodies among `pieces`, stored densely in `DeferredPlans` on the pool: one job
+    /// per expansion, which matches its arguments once and plans each of its bodies directly into its dense slot.
+    fn plan_deferred(&self, pieces: &[Piece]) -> Result<DeferredPlans, String> {
+        let mut jobs: Vec<(u32, usize, usize)> = Vec::new();
+        let mut piece_idx: Vec<u32> = Vec::new();
+        for (i, p) in pieces.iter().enumerate() {
+            if let Piece::Plan(d) = *p {
+                let slot = piece_idx.len();
+                piece_idx.push(i as u32);
+                jobs.push((self.deferred[d].exp, i, slot));
+            }
+        }
+        if jobs.is_empty() {
+            // No `Piece::Plan` in `pieces`: zero allocations.
+            return Ok(DeferredPlans::default());
+        }
+        let mut slot_of = vec![u32::MAX; pieces.len()];
+        for (slot, &pi) in piece_idx.iter().enumerate() {
+            slot_of[pi as usize] = slot as u32;
+        }
         jobs.sort_unstable();
         let mut groups = group_runs(&jobs, |j| j.0);
         // Largest expansion groups first so mega-macros (e.g. Bevy `all_tuples!`, `glam`) do not become tail stragglers.
         groups.sort_unstable_by_key(|&(lo, hi)| std::cmp::Reverse(hi - lo));
         const GROUP_BLOCK: usize = 8;
         let n_blocks = groups.len().div_ceil(GROUP_BLOCK);
-        let blocks = self.par_map_blocks(n_blocks, 1, groups.len(), |b| {
+        let mut out: Vec<Option<PlanOut>> = (0..piece_idx.len()).map(|_| None).collect();
+        let out_ptr = SyncSlotPtr::new(out.as_mut_ptr());
+        let first_err: std::sync::Mutex<Option<(usize, String)>> = std::sync::Mutex::new(None);
+        self.par_each(n_blocks, groups.len(), |b| {
             with_worker_scratch(|scr| {
                 let g_lo = b * GROUP_BLOCK;
                 let g_hi = (g_lo + GROUP_BLOCK).min(groups.len());
-                let cap: usize = groups[g_lo..g_hi].iter().map(|&(lo, hi)| hi - lo).sum();
-                let mut local = Vec::with_capacity(cap);
                 for &(lo, hi) in &groups[g_lo..g_hi] {
                     let e = self.expansions[jobs[lo].0 as usize];
                     let tab = self.match_expansion(&e, scr);
-                    for &(_, i) in &jobs[lo..hi] {
+                    for &(_, i, slot) in &jobs[lo..hi] {
                         let Piece::Plan(d) = pieces[i] else { unreachable!() };
                         let r = match &tab {
                             Ok(()) => self.plan_region(d, &e, &scr.tab),
                             Err(msg) => Err(msg.clone()),
                         };
-                        local.push((i, r));
-                    }
-                }
-                local
-            })
-        });
-        let mut out: Vec<Option<PlanOut>> = (0..pieces.len()).map(|_| None).collect();
-        let mut first_err: Option<(usize, String)> = None;
-        for blk in blocks {
-            for (i, r) in blk {
-                match r {
-                    Ok(p) => out[i] = Some(p),
-                    Err(msg) => {
-                        if first_err.as_ref().is_none_or(|f| i < f.0) {
-                            first_err = Some((i, msg));
+                        match r {
+                            Ok(p) => {
+                                // SAFETY: every job in `jobs` has a distinct dense `slot` in `0..piece_idx.len()`.
+                                unsafe { out_ptr.write(slot, Some(p)) };
+                            }
+                            Err(msg) => {
+                                let mut guard = first_err.lock().unwrap();
+                                if guard.as_ref().is_none_or(|f| i < f.0) {
+                                    *guard = Some((i, msg));
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-        match first_err {
+            })
+        });
+        match first_err.into_inner().unwrap() {
             Some((_, msg)) => Err(msg),
-            None => Ok(out),
+            None => {
+                let plans: Vec<PlanOut> = out.into_iter().map(|p| p.expect("every deferred plan built")).collect();
+                Ok(DeferredPlans { plans, piece_idx, slot_of })
+            }
         }
     }
 
@@ -452,7 +479,21 @@ impl Expander {
         let stk = &self.defer_stack[stack as usize..(stack + 2 * depth) as usize];
         let entry = Entry::region(&rec, stk);
         let caps = ExpandCaps::default();
-        let plan = plan_entry(&self.prog, e.arm, tab, &self.toks, &self.src, e.ctx_base, caps.ops, None, false, &entry);
+        let mut plan = PlanOut { ops: Vec::with_capacity((n as usize).max(4)), ..Default::default() };
+        plan_entry_into(
+            &self.prog,
+            e.arm,
+            tab,
+            &self.toks,
+            &self.toks,
+            &self.src,
+            e.ctx_base,
+            caps.ops,
+            None,
+            false,
+            &entry,
+            &mut plan,
+        );
         if plan.status != PS_OK {
             return Err(deferred_err(ExpandError::Plan(plan.status)));
         }
@@ -519,7 +560,6 @@ impl Expander {
                 which,
                 n_texts: 0,
                 bytes: vec![],
-                fs: vec![],
                 crate_markers: vec![],
                 out: None,
                 sym_known: vec![],
@@ -541,11 +581,11 @@ impl Expander {
         // capacity at `bytes.len() / 2` so `lex_blocking_with` finishes in 1 pass instead of overflowing and re-lexing.
         let mut limits = concorde_lex::LexLimits::for_source(bytes.len());
         limits.token_capacity = (bytes.len() / 2).max(4096);
-        let out = if self.pool.threads() <= 1 {
+        let out = if bytes.len() < 16_384 || self.pool.threads() <= 1 {
             CpuLexer::new(1).lex_blocking_with(&bytes, &fs, limits)?
         } else {
-            static DERIVE_LEXER: std::sync::OnceLock<CpuLexer> = std::sync::OnceLock::new();
-            let lexer = DERIVE_LEXER.get_or_init(|| {
+            let mut guard = self.derive_lexer.lock().unwrap_or_else(|e| e.into_inner());
+            let lexer = guard.get_or_insert_with(|| {
                 let n = concorde_cpu::Capabilities::global().cpu_threads.div_ceil(2).clamp(1, LEX_THREADS);
                 let l = CpuLexer::new(n);
                 l.pool().set_qos_others(concorde_cpu::after_boot());
@@ -595,14 +635,14 @@ impl Expander {
             }
             unknowns
         };
-        Ok(DerivedLexed { which, n_texts, bytes, fs, crate_markers, out: Some(out), sym_known, unknowns })
+        Ok(DerivedLexed { which, n_texts, bytes, crate_markers, out: Some(out), sym_known, unknowns })
     }
 
     /// Adds the derived bodies' text and new symbols in piece order (as `derive_body_tokens` does one body at a
     /// time) and prepares `LexedStage` so `write_pieces` writes tokens directly into `self.toks` with no intermediate
     /// copy. Sets the text and token range of each `Piece::Lexed`.
     fn lex_derived(&mut self, pieces: &mut [Piece], lexed: DerivedLexed) -> Result<Option<LexedStage>, String> {
-        let DerivedLexed { which, n_texts, bytes, fs, crate_markers, out, sym_known, unknowns } = lexed;
+        let DerivedLexed { which, n_texts, bytes, crate_markers, out, sym_known, unknowns } = lexed;
         let Some(out) = out else { return Ok(None) };
         let n_syms = out.symbol_count();
         let mut map: Vec<u32> = (0..n_syms as u32).collect();
@@ -621,46 +661,38 @@ impl Expander {
             shift_ctx.push((0, self.expansions[self.deferred[d].exp as usize].ctx_base));
             pieces[wi] = Piece::Lexed { d, text: j, t0, t1 };
         }
-        let add_run = |src: &mut Source, shift_ctx: &mut [(u32, u32)], lo: usize, hi: usize| {
-            let (run_base, _) = src.add(&bytes[fs[lo] as usize..fs[hi] as usize]);
-            let run_shift = run_base - fs[lo];
-            for s in &mut shift_ctx[lo..hi] {
-                s.0 = run_shift;
-            }
-        };
-        if unknowns.is_empty() {
-            add_run(&mut self.src, &mut shift_ctx, 0, n_texts);
-        } else {
-            // Reserve once so `self.src.ext` never reallocates; batch contiguous runs of texts that intern no new
-            // symbol into one `src.add`, preserving byte-for-byte identical source offsets and symbol ids.
-            self.src.ext.reserve(bytes.len());
-            let mut run_lo = 0usize;
-            for (j, unk) in unknowns.iter().enumerate() {
-                if !unk.iter().any(|&a| !interned[a as usize]) {
-                    continue;
-                }
-                add_run(&mut self.src, &mut shift_ctx, run_lo, j + 1);
+        let (run_base, _) = self.src.add(&bytes);
+        for s in &mut shift_ctx {
+            s.0 = run_base;
+        }
+        if !unknowns.is_empty() {
+            let (slo, shi) = (out.sym_lo(), out.sym_hi());
+            for unk in &unknowns {
                 for &a in unk {
-                    if !interned[a as usize] {
-                        interned[a as usize] = true;
-                        let s = &bytes[out.sym_lo()[a as usize] as usize..out.sym_hi()[a as usize] as usize];
-                        map[a as usize] = self.syms.intern(&mut self.src, s);
+                    let ai = a as usize;
+                    if !interned[ai] {
+                        interned[ai] = true;
+                        map[ai] = self.syms.intern_at(&self.src, run_base + slo[ai], run_base + shi[ai]);
                     }
                 }
-                run_lo = j + 1;
-            }
-            if run_lo < n_texts {
-                add_run(&mut self.src, &mut shift_ctx, run_lo, n_texts);
             }
         }
         let default_crate_sym = self.syms.find(&self.src, crate::derive::DEFAULT_CRATE_MARKER.as_bytes());
+        let mut last_non_default: Option<(&str, Option<u32>)> = None;
         let crate_syms: Vec<Option<u32>> = crate_markers
             .iter()
             .map(|m| {
-                if m == crate::derive::DEFAULT_CRATE_MARKER {
+                let s = m.as_ref();
+                if s == crate::derive::DEFAULT_CRATE_MARKER {
                     default_crate_sym
+                } else if let Some((prev, sym)) = last_non_default
+                    && prev == s
+                {
+                    sym
                 } else {
-                    self.syms.find(&self.src, m.as_bytes())
+                    let sym = self.syms.find(&self.src, s.as_bytes());
+                    last_non_default = Some((s, sym));
+                    sym
                 }
             })
             .collect();
@@ -671,45 +703,46 @@ impl Expander {
     fn write_pieces(
         &mut self,
         pieces: &[Piece],
-        plans: &[Option<PlanOut>],
+        plans: &DeferredPlans,
         lexed: Option<&LexedStage>,
         at: &[usize],
         total: usize,
     ) {
-        let indices: Vec<usize> = (0..pieces.len()).collect();
-        self.write_selected_pieces(pieces, &indices, plans, lexed, at, total);
+        self.write_selected_pieces(pieces, None, plans, lexed, at, total);
     }
 
-    /// Writes `pieces[indices[k]]` at `at[k]` (`total` tokens from the end of the buffer on), in parallel.
+    /// Writes `pieces[indices[k]]` (or all `0..pieces.len()` when `indices` is `None`) at `at[k]` (`total` tokens from
+    /// the end of the buffer on), in parallel.
     fn write_selected_pieces(
         &mut self,
         pieces: &[Piece],
-        indices: &[usize],
-        plans: &[Option<PlanOut>],
+        indices: Option<&[usize]>,
+        plans: &DeferredPlans,
         lexed: Option<&LexedStage>,
         at: &[usize],
         total: usize,
     ) {
-        if indices.is_empty() || total == 0 {
+        let count = indices.map_or(pieces.len(), <[usize]>::len);
+        if count == 0 || total == 0 {
             return;
         }
         let base = self.toks.len();
         let (src, cols) = Cols::spare_with_src(&mut self.toks, total);
-        let n_blocks = indices.len().div_ceil(WRITE_BLOCK);
+        let n_blocks = count.div_ceil(WRITE_BLOCK);
         // Schedule heaviest token blocks first so large functions never tail-straggle on one core.
         let mut order: Vec<usize> = (0..n_blocks).collect();
         if n_blocks >= 4 {
             order.sort_unstable_by_key(|&blk| {
                 let lo = blk * WRITE_BLOCK;
-                let hi = (lo + WRITE_BLOCK).min(indices.len());
+                let hi = (lo + WRITE_BLOCK).min(count);
                 std::cmp::Reverse(at[hi] - at[lo])
             });
         }
         let weight = n_blocks.max(total / 256);
         self.par_each(n_blocks, weight, |k| {
             let blk = order[k];
-            for s in blk * WRITE_BLOCK..((blk + 1) * WRITE_BLOCK).min(indices.len()) {
-                let i = indices[s];
+            for s in blk * WRITE_BLOCK..((blk + 1) * WRITE_BLOCK).min(count) {
+                let i = indices.map_or(s, |ix| ix[s]);
                 let d = at[s] - base;
                 // SAFETY: piece `s` owns `d..at[s + 1] - base` in `cols`, disjoint from `src` (`0..base`).
                 unsafe {
@@ -719,7 +752,7 @@ impl Expander {
                             src.copy_to(&cols, a, d, b - a);
                         }
                         Piece::Plan(_) => {
-                            if let Some(p) = &plans[i] {
+                            if let Some(p) = plans.get(i) {
                                 write_plan_raw(&p.ops, src, &cols, d);
                             }
                         }

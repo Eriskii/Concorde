@@ -61,14 +61,18 @@ impl<'a> Flattener<'a> {
         self.span(i)
     }
 
-    fn span(&self, i: usize) -> [u32; 2] {
-        let a = self.arena();
-        let t = self.toks();
+    #[inline(always)]
+    fn span_with(a: &Arena, t: &Toks, i: usize) -> [u32; 2] {
         let (lo, hi) = (a.tok_lo[i] as usize, a.tok_hi[i] as usize);
-        match (t.lo.get(lo), hi.checked_sub(1).and_then(|h| t.hi.get(h))) {
-            (Some(&l), Some(&h)) => [l, h],
-            _ => [NONE, NONE],
+        if lo < t.lo.len() && hi > 0 && hi <= t.hi.len() {
+            [t.lo[lo], t.hi[hi - 1]]
+        } else {
+            [NONE, NONE]
         }
+    }
+
+    fn span(&self, i: usize) -> [u32; 2] {
+        Self::span_with(self.arena(), self.toks(), i)
     }
 
     fn lit_class(&self, tok: u32) -> (u8, u32) {
@@ -234,9 +238,11 @@ impl<'a> Flattener<'a> {
         }
         let a = self.arena();
         let toks = self.toks();
-        let kd = a.kind(i);
-        if kd == k::E_FOR && a.flags(i) & k::F_FOR_AWAIT != 0 {
-            if a.flags(i) & k::F_LABEL != 0 {
+        let head = a.head[i];
+        let kd = (head & 0xFFFF) as u16;
+        let fl = head >> 16;
+        if kd == k::E_FOR && fl & k::F_FOR_AWAIT != 0 {
+            if fl & k::F_LABEL != 0 {
                 self.has_labeled = true;
             }
             self.for_await(i, parent);
@@ -246,55 +252,61 @@ impl<'a> Flattener<'a> {
             self.yeet(i, parent);
             return;
         }
-        // `field_of!(T, f)`: a `TY_MACRO` over the container type, its field path in `payload` (the field) and
-        // `litval` (the variant, `u64::MAX` for none): a symbol, or a tuple index with `FIELD_INDEX` (`lower_ty`).
-        if !is_lazy
-            && kd == xk::TY_MACRO
-            && let Some(&e) = ex.exp_of.get(&(i as u32))
-            && ex.macros.get(ex.expansions[e as usize].macro_id as usize).is_some_and(|m| m.builtin == BI_FIELD_OF)
-        {
-            use concorde_expand::builtins::types::{Member, field_of_path};
-            let code = |m: Member| match m {
-                Member::Name(s) => s,
-                Member::Index(n) => n | crate::ast::FIELD_INDEX,
-            };
-            let path = field_of_path(ex, i);
-            let sp = self.span(i);
-            let me = self.b.push(kd, 0, path.map_or(NONE, |p| code(p.1)), parent, sp);
-            self.b.old[me as usize] = i as u32;
-            self.b.litval[me as usize] = path.and_then(|p| p.0).map_or(u64::MAX, |v| code(v) as u64);
-            self.emit_exp_roots_from(i, ex.expansions[e as usize].root, me);
-            self.b.size[me as usize] = self.b.len() as u32 - me;
-            return;
-        }
-        // `type_ascribe!(e, T)` expanded to `(e) as T`: an `E_PAREN` flagged `F_ASCRIBE` over `(e)` and `T`.
-        if !is_lazy
-            && kd == xk::E_MACRO
-            && let Some(&e) = ex.exp_of.get(&(i as u32))
-            && ex.macros.get(ex.expansions[e as usize].macro_id as usize).is_some_and(|m| m.builtin == BI_TYPE_ASCRIBE)
-        {
-            let r0 = ex.expansions[e as usize].root;
-            let single_cast = r0 != NONE
-                && (r0 as usize) < a.len()
-                && a.parent[r0 as usize] == i as u32
-                && a.size[r0 as usize] != 0
-                && a.kind(r0 as usize) == k::E_CAST
-                && {
-                    let r1 = r0.saturating_add(a.size[r0 as usize]);
-                    r1 == NONE || (r1 as usize) >= a.len() || a.parent[r1 as usize] != i as u32 || a.size[r1 as usize] == 0
+        if matches!(kd, xk::E_MACRO | xk::STMT_MACRO | xk::PAT_MACRO | xk::TY_MACRO) {
+            // `field_of!(T, f)`: a `TY_MACRO` over the container type, its field path in `payload` (the field) and
+            // `litval` (the variant, `u64::MAX` for none): a symbol, or a tuple index with `FIELD_INDEX` (`lower_ty`).
+            if !is_lazy
+                && kd == xk::TY_MACRO
+                && let Some(&e) = ex.exp_of.get(&(i as u32))
+                && ex.macros.get(ex.expansions[e as usize].macro_id as usize).is_some_and(|m| m.builtin == BI_FIELD_OF)
+            {
+                use concorde_expand::builtins::types::{Member, field_of_path};
+                let code = |m: Member| match m {
+                    Member::Name(s) => s,
+                    Member::Index(n) => n | crate::ast::FIELD_INDEX,
                 };
-            if single_cast {
-                let cast = r0 as usize;
-                let me = self.b.push(k::E_PAREN, k::F_ASCRIBE, NONE, parent, self.span(i));
-                self.b.old[me as usize] = r0;
-                for c in a.children(cast) {
-                    self.emit(c, me);
-                }
+                let path = field_of_path(ex, i);
+                let sp = self.span(i);
+                let me = self.b.push(kd, 0, path.map_or(NONE, |p| code(p.1)), parent, sp);
+                self.b.old[me as usize] = i as u32;
+                self.b.litval[me as usize] = path.and_then(|p| p.0).map_or(u64::MAX, |v| code(v) as u64);
+                self.emit_exp_roots_from(i, ex.expansions[e as usize].root, me);
                 self.b.size[me as usize] = self.b.len() as u32 - me;
                 return;
             }
-        }
-        if matches!(kd, xk::E_MACRO | xk::STMT_MACRO | xk::PAT_MACRO | xk::TY_MACRO) {
+            // `type_ascribe!(e, T)` expanded to `(e) as T`: an `E_PAREN` flagged `F_ASCRIBE` over `(e)` and `T`.
+            if !is_lazy
+                && kd == xk::E_MACRO
+                && let Some(&e) = ex.exp_of.get(&(i as u32))
+                && ex
+                    .macros
+                    .get(ex.expansions[e as usize].macro_id as usize)
+                    .is_some_and(|m| m.builtin == BI_TYPE_ASCRIBE)
+            {
+                let r0 = ex.expansions[e as usize].root;
+                let single_cast = r0 != NONE
+                    && (r0 as usize) < a.len()
+                    && a.parent[r0 as usize] == i as u32
+                    && a.size[r0 as usize] != 0
+                    && a.kind(r0 as usize) == k::E_CAST
+                    && {
+                        let r1 = r0.saturating_add(a.size[r0 as usize]);
+                        r1 == NONE
+                            || (r1 as usize) >= a.len()
+                            || a.parent[r1 as usize] != i as u32
+                            || a.size[r1 as usize] == 0
+                    };
+                if single_cast {
+                    let cast = r0 as usize;
+                    let me = self.b.push(k::E_PAREN, k::F_ASCRIBE, NONE, parent, self.span(i));
+                    self.b.old[me as usize] = r0;
+                    for c in a.children(cast) {
+                        self.emit(c, me);
+                    }
+                    self.b.size[me as usize] = self.b.len() as u32 - me;
+                    return;
+                }
+            }
             let before = self.b.len();
             if self.emit_exp_roots(i, parent) {
                 // `m!(..);`: its last statement has the semicolon (rustc's `MacStmtStyle::Semicolon`), so an
@@ -378,183 +390,207 @@ impl<'a> Flattener<'a> {
             return;
         }
         // `m!(..);` as a statement: the expansion is a list of statements that replaces this statement.
-        if !is_lazy && matches!(kd, k::STMT_SEMI | k::STMT_EXPR) {
-            let mut inner = None;
-            let mut n_inner = 0usize;
-            for c in a.children(i) {
-                if a.kind(c) != k::ATTR {
-                    n_inner += 1;
-                    if n_inner > 1 {
-                        break;
+        if !is_lazy && matches!(kd, k::STMT_SEMI | k::STMT_EXPR) && !ex.exp_of.is_empty() {
+            let sz = a.size[i] as usize;
+            // Fast-reject >99% of statements whose first direct child is neither `ATTR` nor `E_MACRO`.
+            let maybe_macro = sz > 1 && matches!(a.kind(i + 1), k::ATTR | xk::E_MACRO);
+            if maybe_macro {
+                let mut inner = None;
+                let mut n_inner = 0usize;
+                for c in a.children(i) {
+                    if a.kind(c) != k::ATTR {
+                        n_inner += 1;
+                        if n_inner > 1 {
+                            break;
+                        }
+                        inner = Some(c);
                     }
-                    inner = Some(c);
                 }
-            }
-            if n_inner == 1
-                && let Some(c0) = inner
-                && a.kind(c0) == xk::E_MACRO
-                && let Some(&e) = ex.exp_of.get(&(c0 as u32))
-            {
-                let r0 = ex.expansions[e as usize].root;
-                let mut r = r0;
-                let mut all_stmt_or_item = true;
-                while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == c0 as u32 && a.size[r as usize] != 0
+                if n_inner == 1
+                    && let Some(c0) = inner
+                    && a.kind(c0) == xk::E_MACRO
+                    && let Some(&e) = ex.exp_of.get(&(c0 as u32))
                 {
-                    let rk = a.kind(r as usize);
-                    if !is_stmt(rk) && !is_item(rk) {
-                        all_stmt_or_item = false;
-                        break;
+                    let r0 = ex.expansions[e as usize].root;
+                    let mut r = r0;
+                    let mut all_stmt_or_item = true;
+                    while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == c0 as u32 && a.size[r as usize] != 0
+                    {
+                        let rk = a.kind(r as usize);
+                        if !is_stmt(rk) && !is_item(rk) {
+                            all_stmt_or_item = false;
+                            break;
+                        }
+                        r = r.saturating_add(a.size[r as usize]);
                     }
-                    r = r.saturating_add(a.size[r as usize]);
-                }
-                if all_stmt_or_item {
-                    let before = self.b.len();
-                    self.emit_exp_roots_from(c0, r0, parent);
-                    // The last statement of a `m!(..);` is a statement with a semicolon.
-                    if kd == k::STMT_SEMI {
-                        self.semi_last(before, parent);
+                    if all_stmt_or_item {
+                        let before = self.b.len();
+                        self.emit_exp_roots_from(c0, r0, parent);
+                        // The last statement of a `m!(..);` is a statement with a semicolon.
+                        if kd == k::STMT_SEMI {
+                            self.semi_last(before, parent);
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         }
-        let sp = self.span(i);
+        let sp = Self::span_with(a, toks, i);
         let mut pl = a.payload[i];
         if kd == k::PATH_SEG && pl == concorde_expand::tok::DOLLAR_CRATE {
             let ctx = toks.ctx[a.tok_lo[i] as usize];
             let c = ex.hyg.dollar_crate_macro(ctx).map_or(0, |m| ex.macros[m as usize].crate_id as u32);
             pl = concorde_resolve::consts::seg::DOLLAR | c;
         }
-        let fl = a.flags(i);
         let me = self.b.push(kd, fl, pl, parent, sp);
         self.b.tok[me as usize] = a.tok_lo[i];
         self.b.old[me as usize] = if is_lazy { NONE } else { i as u32 };
-        if kd == k::E_CLOSURE && fl & k::F_ASYNC != 0 {
-            self.has_async_closure = true;
-        } else if (matches!(kd, k::E_LOOP | k::E_WHILE | k::E_FOR) && fl & k::F_LABEL != 0)
-            || (kd == k::E_BLOCK && fl & k::F_BLOCK_LABEL != 0)
-        {
-            self.has_labeled = true;
-        }
-        if kd == k::E_TUPLE_FIELD {
-            let tok = a.payload[i];
-            let bytes = self.src_text(toks.lo[tok as usize], toks.hi[tok as usize]);
-            let fl = a.flags(i);
-            let part = match bytes.iter().position(|&b| b == b'.') {
-                Some(dot) => {
-                    if fl & k::F_TF_SECOND != 0 {
-                        &bytes[dot + 1..]
-                    } else {
-                        &bytes[..dot]
+        let mut wrap = None;
+        match kd {
+            k::E_CLOSURE => {
+                if fl & k::F_ASYNC != 0 {
+                    self.has_async_closure = true;
+                    // An `async` closure whose body is not a block (`async |x| x + 1`): the body is the tail of an
+                    // `async` block, as a block body is one (`mark_async_closures`).
+                    wrap = a.children(i).filter(|&c| a.kind(c) != k::ATTR).last().filter(|&c| a.kind(c) != k::E_BLOCK);
+                }
+            }
+            k::E_LOOP | k::E_WHILE | k::E_FOR => {
+                if fl & k::F_LABEL != 0 {
+                    self.has_labeled = true;
+                }
+            }
+            k::E_BLOCK => {
+                if fl & k::F_BLOCK_LABEL != 0 {
+                    self.has_labeled = true;
+                }
+            }
+            k::E_TUPLE_FIELD => {
+                let tok = a.payload[i];
+                let bytes = self.src_text(toks.lo[tok as usize], toks.hi[tok as usize]);
+                let part = match bytes.iter().position(|&b| b == b'.') {
+                    Some(dot) => {
+                        if fl & k::F_TF_SECOND != 0 {
+                            &bytes[dot + 1..]
+                        } else {
+                            &bytes[..dot]
+                        }
+                    }
+                    None => bytes,
+                };
+                let end = part.iter().rposition(|b| b.is_ascii_digit()).map_or(0, |p| p + 1);
+                self.b.litval[me as usize] =
+                    std::str::from_utf8(&part[..end]).ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
+            }
+            // A numeric field name (`S { 1: x }`, the pattern `S { 0: a, .. }`): its number plus one (`Body::field_pos`).
+            k::E_FIELD_INIT if fl & k::F_FI_NUMERIC != 0 => {
+                let t = a.payload[i];
+                if toks.kind.get(t as usize) == Some(&2) {
+                    let txt = self.src_text(toks.lo[t as usize], toks.hi[t as usize]);
+                    if let Ok(v) = std::str::from_utf8(txt).unwrap_or("").parse::<u64>() {
+                        self.b.litval[me as usize] = v + 1;
                     }
                 }
-                None => bytes,
-            };
-            let end = part.iter().rposition(|b| b.is_ascii_digit()).map_or(0, |p| p + 1);
-            self.b.litval[me as usize] =
-                std::str::from_utf8(&part[..end]).ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
-        }
-        // A numeric field name (`S { 1: x }`, the pattern `S { 0: a, .. }`): its number plus one (`Body::field_pos`).
-        let num_tok = match kd {
-            k::E_FIELD_INIT if a.flags(i) & k::F_FI_NUMERIC != 0 => Some(a.payload[i]),
-            k::PAT_FIELD if a.flags(i) & k::F_SHORTHAND == 0 => Some(a.tok_lo[i]),
-            _ => None,
-        };
-        if let Some(t) = num_tok
-            && toks.kind.get(t as usize) == Some(&2)
-        {
-            let txt = self.src_text(toks.lo[t as usize], toks.hi[t as usize]);
-            if let Ok(v) = std::str::from_utf8(txt).unwrap_or("").parse::<u64>() {
-                self.b.litval[me as usize] = v + 1;
             }
-        }
-        if kd == k::PAT_LIT {
-            let mut t = a.tok_lo[i];
-            let mut neg = false;
-            if toks.kind[t as usize] == 12 {
-                t += 1;
-                neg = true;
-            }
-            let (c, s) = self.lit_class(t);
-            self.b.lit[me as usize] = c;
-            self.b.suffix[me as usize] = s;
-            let v = self.lit_value(t, c);
-            // A float's negation flips its sign bit (its value is the `f64` bit pattern).
-            self.b.litval[me as usize] = match (neg, c) {
-                (true, crate::ast::lit::FLOAT) => v ^ (1 << 63),
-                (true, _) => v.wrapping_neg(),
-                (false, _) => v,
-            };
-        }
-        // An ABI string (`extern "C"`): its code plus one (`concorde_ty::consts::ABI_NAMES`, "other" when unknown), as
-        // the header kernels read it; 0 for a bare `extern`.
-        if kd == k::ABI && a.payload[i] != NONE {
-            let t = a.payload[i] as usize;
-            let txt = self.src_text(toks.lo[t], toks.hi[t]);
-            let inner = txt.get(1..txt.len().saturating_sub(1)).unwrap_or_default();
-            let names = &concorde_ty::consts::ABI_NAMES;
-            let code = names[..names.len() - 1].iter().position(|n| n.as_bytes() == inner).unwrap_or(names.len() - 1);
-            self.b.litval[me as usize] = code as u64 + 1;
-        }
-        if kd == k::E_LIT {
-            let (c, s) = self.lit_class(a.payload[i]);
-            self.b.lit[me as usize] = c;
-            self.b.suffix[me as usize] = s;
-            self.b.litval[me as usize] = self.lit_value(a.payload[i], c);
-        }
-        if kd == k::E_FORMAT_ARGS
-            && a.payload[i] != NONE
-            && let Some(rec) = self.ex.formats.get(a.payload[i] as usize)
-        {
-            use concorde_expand::builtins::format::{Count, FmtTrait, Piece};
-            let mut push_req = |arg: u32, code: u8| {
-                let entry = (me, arg as u16, code);
-                if !self.b.fmt_reqs.contains(&entry) {
-                    self.b.fmt_reqs.push(entry);
+            k::PAT_FIELD if fl & k::F_SHORTHAND == 0 => {
+                let t = a.tok_lo[i];
+                if toks.kind.get(t as usize) == Some(&2) {
+                    let txt = self.src_text(toks.lo[t as usize], toks.hi[t as usize]);
+                    if let Ok(v) = std::str::from_utf8(txt).unwrap_or("").parse::<u64>() {
+                        self.b.litval[me as usize] = v + 1;
+                    }
                 }
-            };
-            for piece in &rec.pieces {
-                if let Piece::Arg(p) = piece {
-                    let code = match p.trait_ {
-                        FmtTrait::Display => 0,
-                        FmtTrait::Debug => 1,
-                        FmtTrait::LowerExp => 2,
-                        FmtTrait::UpperExp => 3,
-                        FmtTrait::Octal => 4,
-                        FmtTrait::Pointer => 5,
-                        FmtTrait::Binary => 6,
-                        FmtTrait::LowerHex => 7,
-                        FmtTrait::UpperHex => 8,
+            }
+            k::PAT_LIT => {
+                let mut t = a.tok_lo[i];
+                let mut neg = false;
+                if toks.kind[t as usize] == 12 {
+                    t += 1;
+                    neg = true;
+                }
+                let (c, s) = self.lit_class(t);
+                self.b.lit[me as usize] = c;
+                self.b.suffix[me as usize] = s;
+                let v = self.lit_value(t, c);
+                // A float's negation flips its sign bit (its value is the `f64` bit pattern).
+                self.b.litval[me as usize] = match (neg, c) {
+                    (true, crate::ast::lit::FLOAT) => v ^ (1 << 63),
+                    (true, _) => v.wrapping_neg(),
+                    (false, _) => v,
+                };
+            }
+            // An ABI string (`extern "C"`): its code plus one (`concorde_ty::consts::ABI_NAMES`, "other" when unknown),
+            // as the header kernels read it; 0 for a bare `extern`.
+            k::ABI if a.payload[i] != NONE => {
+                let t = a.payload[i] as usize;
+                let txt = self.src_text(toks.lo[t], toks.hi[t]);
+                let inner = txt.get(1..txt.len().saturating_sub(1)).unwrap_or_default();
+                let names = &concorde_ty::consts::ABI_NAMES;
+                let code = names[..names.len() - 1].iter().position(|n| n.as_bytes() == inner).unwrap_or(names.len() - 1);
+                self.b.litval[me as usize] = code as u64 + 1;
+            }
+            k::E_LIT => {
+                let (c, s) = self.lit_class(a.payload[i]);
+                self.b.lit[me as usize] = c;
+                self.b.suffix[me as usize] = s;
+                self.b.litval[me as usize] = self.lit_value(a.payload[i], c);
+            }
+            k::E_FORMAT_ARGS if a.payload[i] != NONE => {
+                if let Some(rec) = self.ex.formats.get(a.payload[i] as usize) {
+                    use concorde_expand::builtins::format::{Count, FmtTrait, Piece};
+                    let mut push_req = |arg: u32, code: u8| {
+                        let entry = (me, arg as u16, code);
+                        if !self.b.fmt_reqs.contains(&entry) {
+                            self.b.fmt_reqs.push(entry);
+                        }
                     };
-                    push_req(p.arg, code);
-                    if let Count::Arg(w) = p.width {
-                        push_req(w, crate::ast::FMT_USIZE);
-                    }
-                    if let Count::Arg(pr) = p.precision {
-                        push_req(pr, crate::ast::FMT_USIZE);
+                    for piece in &rec.pieces {
+                        if let Piece::Arg(p) = piece {
+                            let code = match p.trait_ {
+                                FmtTrait::Display => 0,
+                                FmtTrait::Debug => 1,
+                                FmtTrait::LowerExp => 2,
+                                FmtTrait::UpperExp => 3,
+                                FmtTrait::Octal => 4,
+                                FmtTrait::Pointer => 5,
+                                FmtTrait::Binary => 6,
+                                FmtTrait::LowerHex => 7,
+                                FmtTrait::UpperHex => 8,
+                            };
+                            push_req(p.arg, code);
+                            if let Count::Arg(w) = p.width {
+                                push_req(w, crate::ast::FMT_USIZE);
+                            }
+                            if let Count::Arg(pr) = p.precision {
+                                push_req(pr, crate::ast::FMT_USIZE);
+                            }
+                        }
                     }
                 }
             }
+            _ => {}
         }
-        // An `async` closure whose body is not a block (`async |x| x + 1`): the body is the tail of an `async` block,
-        // as a block body is one (`mark_async_closures`).
-        let wrap = (kd == k::E_CLOSURE && a.flags(i) & k::F_ASYNC != 0)
-            .then(|| a.children(i).filter(|&c| a.kind(c) != k::ATTR).last())
-            .flatten()
-            .filter(|&c| a.kind(c) != k::E_BLOCK);
-        for c in a.children(i) {
-            if Some(c) == wrap {
-                let sp = self.span(c);
-                let blk = self.b.push(k::E_BLOCK, k::F_ASYNC, NONE, me, sp);
-                let st = self.b.push(k::STMT_EXPR, 0, NONE, blk, sp);
-                self.emit(c, st);
-                self.b.size[st as usize] = self.b.len() as u32 - st;
-                self.b.size[blk as usize] = self.b.len() as u32 - blk;
-                continue;
+        if a.size[i] > 1 {
+            if let Some(w) = wrap {
+                for c in a.children(i) {
+                    if c == w {
+                        let sp = Self::span_with(a, toks, c);
+                        let blk = self.b.push(k::E_BLOCK, k::F_ASYNC, NONE, me, sp);
+                        let st = self.b.push(k::STMT_EXPR, 0, NONE, blk, sp);
+                        self.emit(c, st);
+                        self.b.size[st as usize] = self.b.len() as u32 - st;
+                        self.b.size[blk as usize] = self.b.len() as u32 - blk;
+                        continue;
+                    }
+                    self.emit(c, me);
+                }
+            } else {
+                for c in a.children(i) {
+                    self.emit(c, me);
+                }
             }
-            self.emit(c, me);
+            self.b.size[me as usize] = self.b.len() as u32 - me;
         }
-        self.b.size[me as usize] = self.b.len() as u32 - me;
         // Macro-generated invisible parens (`vec![ #[cfg(false)] expr ]` -> `[ ($x) ]`) or statements whose
         // expression was stripped by `#[cfg]` must not leave a 0-child `E_PAREN` / `STMT_EXPR` / `STMT_SEMI` behind.
         if matches!(kd, k::E_PAREN | k::STMT_EXPR | k::STMT_SEMI)
@@ -619,6 +655,34 @@ fn emit_fn_header(f: &mut Flattener<'_>, fnode: u32) {
     }
 }
 
+/// Reclaims dead spare capacity across all 14 per-node columns (`55 B/node`) of a flattened [`Body`] when macro
+/// expansion doubled its vectors or `#[cfg]` stripped dead subtrees (`cap >= 64 && slack >= max(len/2, 32)` ≈ `>= 1.8 KiB`).
+/// Exact-fit non-macro bodies exit in two integer comparisons with zero overhead.
+#[inline]
+fn shrink_body_if_slack(b: &mut Body) {
+    let len = b.kind.len();
+    let cap = b.kind.capacity();
+    if cap >= 64 && cap.saturating_sub(len) >= (len >> 1).max(32) {
+        b.kind.shrink_to_fit();
+        b.flags.shrink_to_fit();
+        b.payload.shrink_to_fit();
+        b.size.shrink_to_fit();
+        b.parent.shrink_to_fit();
+        b.span.shrink_to_fit();
+        b.tok.shrink_to_fit();
+        b.res.shrink_to_fit();
+        b.rest.shrink_to_fit();
+        b.lit.shrink_to_fit();
+        b.suffix.shrink_to_fit();
+        b.litval.shrink_to_fit();
+        b.alias.shrink_to_fit();
+        b.old.shrink_to_fit();
+    }
+    if b.lits.capacity().saturating_sub(b.lits.len()) >= 128 {
+        b.lits.shrink_to_fit();
+    }
+}
+
 fn finish_fn(
     ex: &Expander,
     toks: &Toks,
@@ -641,11 +705,32 @@ fn finish_fn(
     if has_labeled {
         label_hygiene(toks, b);
     }
+    shrink_body_if_slack(b);
+}
+
+/// Exact node count emitted by [`emit_fn_header`] (excluding parameter types, generics, and attributes inside `PARAMS`).
+fn fn_header_nodes(ex: &Expander, fnode: u32) -> usize {
+    let a = &ex.arena;
+    let mut n = 1usize; // FN
+    if let Some(ps) = a.children(fnode as usize).find(|&c| a.kind(c) == k::PARAMS) {
+        n += 1; // PARAMS
+        for p in a.children(ps) {
+            if ex.dead.get(p).is_some_and(|&d| d != 0) {
+                continue;
+            }
+            n += 1; // SELF_PARAM or PARAM
+            if a.kind(p) != k::SELF_PARAM
+                && let Some(pat) = a.children(p).find(|&c| (k::PAT_WILD..=k::PAT_CONST).contains(&a.kind(c)))
+            {
+                n += a.size[pat] as usize;
+            }
+        }
+    }
+    n
 }
 
 fn flatten_fn_inner(ex: &Expander, fnode: u32, def: u32, body_cap: usize, lazy: Option<&LazyBody>, root: usize) -> Body {
-    let params = ex.arena.children(fnode as usize).find(|&c| ex.arena.kind(c) == k::PARAMS);
-    let extra = params.map_or(0, |p| ex.arena.size[p] as usize);
+    let extra = fn_header_nodes(ex, fnode);
     let mut f = Flattener::new(ex, body_with_cap(def, body_cap + extra), false);
     emit_fn_header(&mut f, fnode);
     let body = f.b.len() as u32;
@@ -662,12 +747,12 @@ fn flatten_fn_inner(ex: &Expander, fnode: u32, def: u32, body_cap: usize, lazy: 
 pub fn flatten_fn(ex: &Expander, fnode: u32, leaf: u32, def: u32) -> Option<Body> {
     let root = *ex.body_root.get(&leaf)?;
     let s = ex.arena.size.get(root as usize).map_or(0, |&s| s as usize);
-    Some(flatten_fn_inner(ex, fnode, def, s + (s >> 2) + 8, None, root as usize))
+    Some(flatten_fn_inner(ex, fnode, def, s, None, root as usize))
 }
 
 /// Flattens one function whose body was parsed on demand into a standalone [`LazyBody`] (`Options::lazy_std_bodies`).
 pub fn flatten_fn_lazy(ex: &Expander, fnode: u32, lb: &LazyBody, def: u32) -> Option<Body> {
-    (!lb.arena.is_empty()).then(|| flatten_fn_inner(ex, fnode, def, lb.arena.len() + 4, Some(lb), 0))
+    (!lb.arena.is_empty()).then(|| flatten_fn_inner(ex, fnode, def, lb.arena.len(), Some(lb), 0))
 }
 
 /// Labels are hygienic (rustc compares them with their syntax contexts): a `break 'x` from a macro's call site
@@ -828,7 +913,13 @@ pub(crate) fn unescape_one(b: &[u8]) -> (u32, usize) {
         if first < 0x80 {
             return (first as u32, 1);
         }
-        let s = String::from_utf8_lossy(&b[..b.len().min(4)]);
+        let slice = &b[..b.len().min(4)];
+        if let Ok(s) = std::str::from_utf8(slice)
+            && let Some(ch) = s.chars().next()
+        {
+            return (ch as u32, ch.len_utf8().min(b.len()).max(1));
+        }
+        let s = String::from_utf8_lossy(slice);
         let ch = s.chars().next().unwrap_or('\0');
         let n = ch.len_utf8().min(b.len());
         return (ch as u32, n.max(1));
@@ -840,16 +931,51 @@ pub(crate) fn unescape_one(b: &[u8]) -> (u32, usize) {
         Some(b'0') => (0, 2),
         Some(b'x') => {
             let Some(hex) = b.get(2..4) else { return (0, b.len().max(1)) };
-            let h = std::str::from_utf8(hex).unwrap_or("0");
-            (u32::from_str_radix(h, 16).unwrap_or(0), 4)
+            let hex_d = |c: u8| -> Option<u32> {
+                match c {
+                    b'0'..=b'9' => Some((c - b'0') as u32),
+                    b'a'..=b'f' => Some((c - b'a' + 10) as u32),
+                    b'A'..=b'F' => Some((c - b'A' + 10) as u32),
+                    _ => None,
+                }
+            };
+            let v = match (hex_d(hex[0]), hex_d(hex[1])) {
+                (Some(hi), Some(lo)) => (hi << 4) | lo,
+                _ => 0,
+            };
+            (v, 4)
         }
         Some(b'u') => {
             let close = b.iter().position(|&x| x == b'}').unwrap_or(b.len().saturating_sub(1));
             if close < 3 || b.get(2) != Some(&b'{') {
                 return (0, (close + 1).min(b.len()).max(1));
             }
-            let h: String = String::from_utf8_lossy(&b[3..close]).replace('_', "");
-            (u32::from_str_radix(&h, 16).unwrap_or(0), close + 1)
+            let mut val = 0u32;
+            let mut any = false;
+            let mut ok = true;
+            for &c in &b[3..close] {
+                if c == b'_' {
+                    continue;
+                }
+                let d = match c {
+                    b'0'..=b'9' => (c - b'0') as u32,
+                    b'a'..=b'f' => (c - b'a' + 10) as u32,
+                    b'A'..=b'F' => (c - b'A' + 10) as u32,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                };
+                any = true;
+                match val.checked_mul(16).and_then(|v| v.checked_add(d)) {
+                    Some(next) => val = next,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            (if ok && any { val } else { 0 }, close + 1)
         }
         Some(&c) => (c as u32, 2),
         None => (92, 1),
@@ -884,7 +1010,108 @@ fn flatten_const_inner(
     if f.has_labeled {
         label_hygiene(toks, &mut f.b);
     }
+    shrink_body_if_slack(&mut f.b);
     f.b
+}
+
+/// Fast-path flattener for trivial literal signature consts (`ARRAY_LEN`, `CONST_ARG`, `DISCR`) whose token span is a
+/// single literal (`4`, `32usize`, `true`, `'a'`, `b'a'`) or negated integer (`-1`, `-0x10`): emits the exact same
+/// flat `Body` as `expand_bodies` + `flatten_const` without staging, parsing, scanning, or path-resolving the leaf.
+pub fn try_flatten_const_lit(ex: &Expander, item: u32, leaf: u32, def: u32) -> Option<Body> {
+    if ex.body_root.contains_key(&leaf) || ex.dead.get(leaf as usize).copied().unwrap_or(1) != 0 {
+        return None;
+    }
+    let a = &ex.arena;
+    let t = &ex.toks;
+    let lo = a.tok_lo[leaf as usize] as usize;
+    let hi = a.tok_hi[leaf as usize] as usize;
+    if lo >= hi || hi > t.len() {
+        return None;
+    }
+    let (neg, lit_tok) = if hi == lo + 1 {
+        let kd = t.kind[lo];
+        let ok = matches!(kd, 2 | 4 | 5)
+            || (kd == 0
+                && (t.flags[lo] & concorde_expand::tok::F_RAW) == 0
+                && matches!(t.aux[lo], concorde_lex::sym::KW_TRUE | concorde_lex::sym::KW_FALSE));
+        if !ok {
+            return None;
+        }
+        (false, lo)
+    } else if hi == lo + 2 && t.kind[lo] == 12 && t.aux[lo] == b'-' as u32 && t.kind[lo + 1] == 2 {
+        (true, lo + 1)
+    } else {
+        return None;
+    };
+    let cap = if neg { 6 } else { 5 };
+    let mut f = Flattener::new(ex, body_with_cap(def, cap), true);
+    let sp = f.span(item as usize);
+    f.b.push(k::FN, 0, a.payload[item as usize], NONE, sp);
+    let pn = f.b.push(k::PARAMS, 0, NONE, 0, sp);
+    f.b.size[pn as usize] = 1;
+    let blk = f.b.push(k::E_BLOCK, 0, NONE, 0, sp);
+    let st = f.b.push(k::STMT_EXPR, 0, NONE, blk, sp);
+    let lit_parent = if neg {
+        let usp = [t.lo[lo], t.hi[lit_tok]];
+        let un = f.b.push(k::E_UNARY, k::U_NEG, NONE, st, usp);
+        f.b.tok[un as usize] = lo as u32;
+        un
+    } else {
+        st
+    };
+    let lsp = [t.lo[lit_tok], t.hi[lit_tok]];
+    let me = f.b.push(k::E_LIT, 0, lit_tok as u32, lit_parent, lsp);
+    f.b.tok[me as usize] = lit_tok as u32;
+    let (c, s) = f.lit_class(lit_tok as u32);
+    f.b.lit[me as usize] = c;
+    f.b.suffix[me as usize] = s;
+    f.b.litval[me as usize] = f.lit_value(lit_tok as u32, c);
+    f.b.size[me as usize] = 1;
+    if neg {
+        f.b.size[lit_parent as usize] = f.b.len() as u32 - lit_parent;
+    }
+    f.b.size[st as usize] = f.b.len() as u32 - st;
+    f.b.size[blk as usize] = f.b.len() as u32 - blk;
+    f.b.size[0] = f.b.len() as u32;
+    Some(f.b)
+}
+
+/// Fast-path flattener for single-identifier signature consts (`[u8; N]`, `Foo<N>`, `Variant = CONST`): emits the
+/// exact same 6-node `FN -> PARAMS -> E_BLOCK -> STMT_EXPR -> E_PATH -> PATH_SEG` flat `Body` as `expand_bodies` +
+/// `flatten_const` without staging, parsing, or scanning the leaf (still resolved via `resolve_bodies`).
+pub fn try_flatten_const_ident(ex: &Expander, item: u32, leaf: u32, def: u32) -> Option<Body> {
+    if ex.body_root.contains_key(&leaf) || ex.dead.get(leaf as usize).copied().unwrap_or(1) != 0 {
+        return None;
+    }
+    let a = &ex.arena;
+    let t = &ex.toks;
+    let lo = a.tok_lo[leaf as usize] as usize;
+    let hi = a.tok_hi[leaf as usize] as usize;
+    if hi != lo + 1 || hi > t.len() || t.kind[lo] != 0 || (t.flags[lo] & concorde_expand::tok::F_RAW) != 0 {
+        return None;
+    }
+    let sym = t.aux[lo];
+    if sym < concorde_lex::sym::FIRST_DYNAMIC || sym == concorde_expand::tok::DOLLAR_CRATE || sym == NONE {
+        return None;
+    }
+    let mut f = Flattener::new(ex, body_with_cap(def, 6), true);
+    let sp = f.span(item as usize);
+    f.b.push(k::FN, 0, a.payload[item as usize], NONE, sp);
+    let pn = f.b.push(k::PARAMS, 0, NONE, 0, sp);
+    f.b.size[pn as usize] = 1;
+    let blk = f.b.push(k::E_BLOCK, 0, NONE, 0, sp);
+    let st = f.b.push(k::STMT_EXPR, 0, NONE, blk, sp);
+    let psp = [t.lo[lo], t.hi[lo]];
+    let ep = f.b.push(k::E_PATH, 0, NONE, st, psp);
+    f.b.tok[ep as usize] = lo as u32;
+    let seg = f.b.push(k::PATH_SEG, 0, sym, ep, psp);
+    f.b.tok[seg as usize] = lo as u32;
+    f.b.size[seg as usize] = 1;
+    f.b.size[ep as usize] = 2;
+    f.b.size[st as usize] = 3;
+    f.b.size[blk as usize] = 4;
+    f.b.size[0] = 6;
+    Some(f.b)
 }
 
 /// A const or static initializer as a body: a synthetic `FN` root with an empty parameter list and a block whose tail
@@ -892,12 +1119,12 @@ fn flatten_const_inner(
 pub fn flatten_const(ex: &Expander, item: u32, leaf: u32, def: u32) -> Option<Body> {
     let root = *ex.body_root.get(&leaf)?;
     let s = ex.arena.size.get(root as usize).map_or(0, |&s| s as usize);
-    Some(flatten_const_inner(ex, item, leaf, def, s + (s >> 2) + 12, None, root as usize))
+    Some(flatten_const_inner(ex, item, leaf, def, s + 4, None, root as usize))
 }
 
 /// Like [`flatten_const`], for a `CONST_INIT` parsed on demand into a standalone [`LazyBody`] (`Options::lazy_std_bodies`).
 pub fn flatten_const_lazy(ex: &Expander, item: u32, leaf: u32, lb: &LazyBody, def: u32) -> Option<Body> {
-    (!lb.arena.is_empty()).then(|| flatten_const_inner(ex, item, leaf, def, lb.arena.len() + 6, Some(lb), 0))
+    (!lb.arena.is_empty()).then(|| flatten_const_inner(ex, item, leaf, def, lb.arena.len() + 4, Some(lb), 0))
 }
 
 #[cfg(test)]
@@ -1318,5 +1545,100 @@ pub fn user_macro_type_err() {
         f2.emit(b2, NONE);
         assert!(!f2.has_async_closure);
         assert!(!f2.has_labeled);
+    }
+
+    #[test]
+    fn wave109_flatten_body_capacity_excludes_param_types_and_slack() {
+        let mut a = Arena::default();
+        let file = push_arena(&mut a, k::FILE, 0, NONE);
+        // `fn f(&self, a: BigGenericType<...40 type nodes...>) { x }`
+        let fnode = push_arena(&mut a, k::FN, 0, file as u32);
+        let params = push_arena(&mut a, k::PARAMS, 0, fnode as u32);
+        let _self_p = push_arena(&mut a, k::SELF_PARAM, 0, params as u32);
+        let p1 = push_arena(&mut a, k::PARAM, 0, params as u32);
+        let _pat = push_arena(&mut a, k::PAT_IDENT, 0, p1 as u32);
+        let ty = push_arena(&mut a, k::TY_PATH, 0, p1 as u32);
+        for _ in 0..40 {
+            let _seg = push_arena(&mut a, k::PATH_SEG, 0, ty as u32);
+        }
+        close_arena(&mut a, ty);
+        close_arena(&mut a, p1);
+        close_arena(&mut a, params);
+        let fn_leaf = push_arena(&mut a, k::FN_BODY, 0, fnode as u32);
+        close_arena(&mut a, fnode);
+
+        let cnode = push_arena(&mut a, k::CONST, 0, file as u32);
+        let const_leaf = push_arena(&mut a, k::CONST_INIT, 0, cnode as u32);
+        close_arena(&mut a, cnode);
+        close_arena(&mut a, file);
+
+        // Parsed body block (3 nodes) & parsed const expr (2 nodes) attached out-of-line via `body_root`.
+        let fn_root = push_arena(&mut a, k::E_BLOCK, 0, fn_leaf as u32);
+        let st = push_arena(&mut a, k::STMT_EXPR, 0, fn_root as u32);
+        let _ep = push_arena(&mut a, k::E_PATH, 0, st as u32);
+        close_arena(&mut a, st);
+        close_arena(&mut a, fn_root);
+
+        let c_root = push_arena(&mut a, k::E_PATH, 0, const_leaf as u32);
+        let _cseg = push_arena(&mut a, k::PATH_SEG, 0, c_root as u32);
+        close_arena(&mut a, c_root);
+
+        let mut ex = Expander::new(ExpandInput {
+            toks: Toks::default(),
+            src: Source::new(vec![]),
+            syms: Symbols::new(vec![], vec![]),
+            arena: a,
+            crates: vec![],
+        });
+        ex.body_root.insert(fn_leaf as u32, fn_root as u32);
+        ex.body_root.insert(const_leaf as u32, c_root as u32);
+
+        let fb = flatten_fn(&ex, fnode as u32, fn_leaf as u32, 7).expect("flatten_fn");
+        // FN + PARAMS + SELF_PARAM + PARAM + PAT_IDENT (5 header) + E_BLOCK + STMT_EXPR + E_PATH (3 body) = 8 nodes.
+        assert_eq!(fb.len(), 8);
+        assert_eq!(fb.kind.capacity(), 8, "tight capacity must exclude the 41 parameter type nodes and 25% slack");
+
+        let cb = flatten_const(&ex, cnode as u32, const_leaf as u32, 9).expect("flatten_const");
+        // FN + PARAMS + E_BLOCK + STMT_EXPR (4 header) + E_PATH + PATH_SEG (2 init) = 6 nodes.
+        assert_eq!(cb.len(), 6);
+        assert_eq!(cb.kind.capacity(), 6, "tight const capacity must match exact header + init size");
+    }
+
+    #[test]
+    fn wave128_shrink_body_if_slack_and_zero_alloc_unescape_exact() {
+        // 1. Over-allocated Body (simulating macro doubling or #[cfg] pruning: cap=256, len=40) shrinks cleanly.
+        let mut b = body_with_cap(1, 256);
+        for i in 0..40u32 {
+            b.push(k::E_LIT, 0, i, NONE, [0, 0]);
+        }
+        b.lits.reserve(512);
+        b.lits.extend_from_slice(b"hello");
+        assert!(b.kind.capacity() >= 256);
+        shrink_body_if_slack(&mut b);
+        assert_eq!(b.kind.len(), 40);
+        assert!(b.kind.capacity() < 256 && b.litval.capacity() < 256 && b.old.capacity() < 256);
+        assert!(b.lits.capacity() < 512);
+        assert_eq!(&b.lits, b"hello");
+
+        // 2. Exact-fit Body is untouched.
+        let mut exact = body_with_cap(2, 100);
+        for i in 0..100u32 {
+            exact.push(k::E_LIT, 0, i, NONE, [0, 0]);
+        }
+        let cap_before = exact.kind.capacity();
+        shrink_body_if_slack(&mut exact);
+        assert_eq!(exact.kind.capacity(), cap_before);
+
+        // 3. Zero-alloc `unescape_one` across ASCII, valid UTF-8, `\x`, and `\u{...}` with underscores & bad escapes.
+        assert_eq!(unescape_one(b"a"), (b'a' as u32, 1));
+        assert_eq!(unescape_one("€x".as_bytes()), ('€' as u32, 3));
+        assert_eq!(unescape_one("😀".as_bytes()), ('😀' as u32, 4));
+        assert_eq!(unescape_one(b"\\n"), (10, 2));
+        assert_eq!(unescape_one(b"\\x7f"), (0x7f, 4));
+        assert_eq!(unescape_one(b"\\xZZ"), (0, 4));
+        assert_eq!(unescape_one(b"\\u{1_F6_00}rest"), (0x1F600, 11));
+        assert_eq!(unescape_one(b"\\u{0041}"), (0x41, 8));
+        assert_eq!(unescape_one(b"\\u{}"), (0, 4));
+        assert_eq!(unescape_one(b"\\u{gggg}"), (0, 8));
     }
 }

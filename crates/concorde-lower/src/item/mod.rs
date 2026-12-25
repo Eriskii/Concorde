@@ -1,7 +1,7 @@
 //! Fn instances (entry ABI, parameters), constructor functions, consts and statics.
 
 use crate::R;
-use crate::abi::Abi;
+use crate::abi::{ArgAbi, ParamIr, RetAbi};
 use crate::cx::Cx;
 use crate::expr::V;
 use crate::fx::{Base, Fx, Pl};
@@ -13,7 +13,7 @@ use concorde_resolve::consts::dk;
 use concorde_ty::consts::tk;
 
 
-mod fast;
+pub(crate) mod fast;
 mod special;
 
 impl Cx<'_> {
@@ -153,6 +153,8 @@ impl<'a> Cx<'a> {
             user_file: &'b str,
             panic_abort: bool,
             user_ovf: bool,
+            layout_policy: concorde_layout::LayoutPolicy,
+            ptr_tag_certs: Option<std::sync::Arc<concorde_cpu::FxMap<u32, concorde_layout::optimize::ClosedWorldCert>>>,
             panic_handler: Option<u32>,
             prefix: crate::canon::Prefix,
             todo: &'b [u32],
@@ -187,6 +189,8 @@ impl<'a> Cx<'a> {
             user_file: &self.user_file,
             panic_abort: self.panic_abort,
             user_ovf: self.user_ovf,
+            layout_policy: self.lc.policy(),
+            ptr_tag_certs: self.lc.tcx.ptr_tag_certs.clone(),
             panic_handler: self.panic_handler,
             prefix,
             todo: &todo,
@@ -198,7 +202,8 @@ impl<'a> Cx<'a> {
         };
 
         let work = |env: &TlsEnv<'_, '_>| {
-            let hcx = concorde_layout::HeaderCx::with_table(env.dump, env.w, env.tcx.clone(), env.table.clone());
+            let mut hcx = concorde_layout::HeaderCx::with_table(env.dump, env.w, env.tcx.clone(), env.table.clone());
+            hcx.ptr_tag_certs = env.ptr_tag_certs.clone();
             let mut cx = Cx {
                 user_krate: env.user_krate,
                 libs: env.libs.clone(),
@@ -210,6 +215,7 @@ impl<'a> Cx<'a> {
                 panic_handler: env.panic_handler,
                 ..Cx::new_with_shared(env.f, env.w, env.sess.share(), env.prov, hcx, env.sh.clone())
             };
+            cx.lc.set_policy(env.layout_policy);
             if let Some(sm) = env.mods.lock().unwrap_or_else(|e| e.into_inner()).pop() {
                 cx.ceval.modules.push(sm.0);
             }
@@ -285,9 +291,14 @@ impl<'a> Cx<'a> {
 }
 
 impl Fx<'_, '_, '_> {
-    pub fn abi_of_ty(&mut self, t: u32) -> R<Abi> {
+    #[inline]
+    pub fn ret_abi_of(&self, tl: &crate::ty::TL) -> RetAbi {
+        RetAbi::of(tl, self.cx.fast_reg_ret())
+    }
+
+    pub fn ret_abi_of_ty(&mut self, t: u32) -> R<RetAbi> {
         let tl = self.tl(t)?;
-        Ok(Abi::of(&tl))
+        Ok(self.ret_abi_of(&tl))
     }
 
     /// The `VaList` of a C-variadic definition whose named parameters have types `pts`: the address of its variadic
@@ -323,68 +334,97 @@ impl Fx<'_, '_, '_> {
 
     /// Reads the incoming parameters of the given types (after an optional sret pointer), as places.
     pub fn incoming(&mut self, tys: &[u32], ret: u32) -> R<Vec<Pl>> {
-        let rabi = self.abi_of_ty(ret)?;
+        let mask = if self.cx.fast_reg_arg() { u16::MAX } else { 0 };
+        self.incoming_with_mask(tys, ret, mask, 8)
+    }
+
+    /// Like [`Fx::incoming`], enabling `ArgAbi::{W24, W32}` selectively for parameter index `i < 16` when bit `i`
+    /// is set in `fast_mask` (and `!needs_drop(t)` in selective mode), capped at `fast_max_gprs` GPRs.
+    pub fn incoming_with_mask(&mut self, tys: &[u32], ret: u32, fast_mask: u16, fast_max_gprs: u32) -> R<Vec<Pl>> {
+        let rabi = self.ret_abi_of_ty(ret)?;
+        let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
         let n = tys.len();
-        let mut ir_arr = [0u8; 16];
+        let mut ir_arr = [ParamIr::Ty(0); 16];
         let mut ir_len = 0usize;
         let mut ir_vec = Vec::new();
-        let mut push_ir = |ty: u8| {
+        let mut push_ir = |p: ParamIr| {
             if ir_vec.is_empty() && ir_len < ir_arr.len() {
-                ir_arr[ir_len] = ty;
+                ir_arr[ir_len] = p;
                 ir_len += 1;
             } else {
                 if ir_vec.is_empty() {
                     ir_vec.reserve(n + 1);
                     ir_vec.extend_from_slice(&ir_arr[..ir_len]);
                 }
-                ir_vec.push(ty);
+                ir_vec.push(p);
             }
         };
-        if rabi == Abi::Ind {
-            push_ir(TY_PTR);
+        let mut next_gpr = 0u32;
+        if rabi == RetAbi::Ind {
+            push_ir(ParamIr::Ty(TY_PTR));
+            next_gpr = 1;
         }
-        let mut abi_arr = [Abi::Zst; 16];
+        let mut abi_arr = [ArgAbi::Zst; 16];
         let mut abi_vec = Vec::new();
         if n > abi_arr.len() {
             abi_vec.reserve(n);
         }
         for (i, &t) in tys.iter().enumerate() {
-            let a = self.abi_of_ty(t)?;
+            let sz = self.tl(t)?.size;
+            let fast_arg = if fast_mask == u16::MAX {
+                true
+            } else {
+                i < 16 && ((fast_mask >> i) & 1) != 0 && !self.cx.needs_drop(t)
+            };
+            let a = ArgAbi::next_for_size_capped(sz, fast_arg, is_x86, fast_max_gprs, &mut next_gpr);
             if n <= abi_arr.len() {
                 abi_arr[i] = a;
             } else {
                 abi_vec.push(a);
             }
             match a {
-                Abi::Zst => {}
-                Abi::W8 => push_ir(TY_I64),
-                Abi::W16 => push_ir(TY_I128),
-                Abi::Ind => push_ir(TY_PTR),
+                ArgAbi::Zst => {}
+                ArgAbi::W8 => push_ir(ParamIr::Ty(TY_I64)),
+                ArgAbi::W16 => push_ir(ParamIr::Ty(TY_I128)),
+                ArgAbi::W24 => push_ir(ParamIr::Words(3)),
+                ArgAbi::W32 => push_ir(ParamIr::Words(4)),
+                ArgAbi::Ind => push_ir(ParamIr::Ty(TY_PTR)),
             }
         }
-        let irtys: &[u8] = if ir_vec.is_empty() { &ir_arr[..ir_len] } else { &ir_vec };
-        let abis: &[Abi] = if n <= abi_arr.len() { &abi_arr[..n] } else { &abi_vec };
-        let is_x86 = self.cx.target.arch == concorde_load::Arch::X86_64;
+        let irtys: &[ParamIr] = if ir_vec.is_empty() { &ir_arr[..ir_len] } else { &ir_vec };
+        let abis: &[ArgAbi] = if n <= abi_arr.len() { &abi_arr[..n] } else { &abi_vec };
         let from = self.b.m.n_ops;
-        let slots = crate::abi::emit_params_for(&mut self.b, is_x86, irtys);
+        let (slots, top) = crate::abi::emit_params_planned(&mut self.b, is_x86, irtys);
+        self.fr_top = self.fr_top.max(top);
         let mut si = 0;
-        if rabi == Abi::Ind {
+        if rabi == RetAbi::Ind {
             self.note_ptr(from, slots[0]);
             self.sret = Some(slots[0]);
             si = 1;
         }
         let mut out = Vec::with_capacity(n);
-        for (&a, &t) in abis.iter().zip(tys) {
-            if self.nonnull && a != Abi::Zst {
+        for (pi, (&a, &t)) in abis.iter().zip(tys).enumerate() {
+            if self.nonnull
+                && let Some(sa) = a.scalar_abi()
+            {
                 let tl = self.tl(t)?;
-                self.note_param(from, slots[si], a, &tl);
+                self.note_param(from, slots[si], sa, &tl);
+                let erased = if pi < 64 {
+                    ((self.poly_erased_params >> pi) & 1) != 0
+                } else {
+                    self.poly_erased_params != 0
+                };
+                if !erased {
+                    let (noalias, readonly, word_freeze) = self.cx.ptr_param_attrs_full(t, sa, &tl);
+                    self.note_param_alias(from, slots[si], noalias, readonly, word_freeze);
+                }
             }
             let pl = match a {
-                Abi::Zst => self.obj(0, 1),
-                Abi::Ind => Pl { b: Base::Ptr(slots[si]), off: 0, meta: None },
+                ArgAbi::Zst => self.obj(0, 1),
+                ArgAbi::Ind => Pl { b: Base::Ptr(slots[si]), off: 0, meta: None },
                 _ => Pl { b: Base::Fr(slots[si]), off: 0, meta: None },
             };
-            if a != Abi::Zst {
+            if a != ArgAbi::Zst {
                 si += 1;
             }
             out.push(pl);
@@ -411,6 +451,11 @@ impl Fx<'_, '_, '_> {
         let (pts, ret) = (l[1..l.len() - 1].to_vec(), l[l.len() - 1]);
         fx.ret_ty = ret;
         fx.c_abi = fx.cx.is_c_abi_def(def);
+        if fx.nonnull && fx.c_abi && pts.is_empty() {
+            // 0-param C shims (e.g. `objc2::ffi::objc_msgSend`) may be transmuted to multi-arg C signatures
+            // and called indirectly; keep them out-of-line as a `br x16` trampoline so caller args stay intact.
+            fx.b.m.set_fn_hint(fid.0, concorde_codegen::ir::FN_HINT_INLINE_NEVER);
+        }
         let pls = if fx.c_abi { fx.incoming_c(&pts, ret)? } else { fx.incoming(&pts, ret)? };
         fx.begin_body();
         let mut vals = vec![];
@@ -441,12 +486,35 @@ impl Fx<'_, '_, '_> {
         let ret = fx.mono(tb.ret)?;
         fx.ret_ty = ret;
         let mut pts = tb.params.iter().map(|&p| fx.mono(p)).collect::<R<Vec<_>>>()?;
+        if fx.nonnull && key.kind == crate::inst::kind::ITEM {
+            let poly_mask = fx.cx.poly_param_mask(def) & crate::inline::POLY_PARAM_BITS;
+            if poly_mask != 0 {
+                let mut erased_params = 0u64;
+                for (i, &raw_p) in tb.params.iter().enumerate() {
+                    if fx.cx.ty_mentions_erased_param(raw_p, poly_mask) {
+                        if i < 64 {
+                            erased_params |= 1u64 << i;
+                        } else {
+                            erased_params = u64::MAX;
+                        }
+                    }
+                }
+                fx.poly_erased_params = erased_params;
+            }
+        }
         // `#[track_caller]`: the caller's `&'static Location` comes last.
         let tracks = key.kind == crate::inst::kind::ITEM && fx.cx.track_caller(def);
         if tracks {
             pts.push(fx.cx.loc_ref_ty()?);
         }
-        let pls = if fx.c_abi { fx.incoming_c(&pts, ret)? } else { fx.incoming(&pts, ret)? };
+        let pls = if fx.c_abi {
+            fx.incoming_c(&pts, ret)?
+        } else if key.kind == crate::inst::kind::ITEM {
+            let (mask, cap) = fx.cx.direct_item_fast_arg(def);
+            fx.incoming_with_mask(&pts, ret, mask, cap)?
+        } else {
+            fx.incoming(&pts, ret)?
+        };
         if tracks {
             let p = fx.ld(pls[pls.len() - 1], TY_PTR);
             fx.caller_loc = Some(p);
@@ -913,7 +981,7 @@ impl Fx<'_, '_, '_> {
         for &(f, off, t) in inits {
             let tl = self.tl(t)?;
             let dst = Pl { b: Base::Ptr(p), off: 0, meta: None };
-            if Abi::of(&tl) == Abi::Ind {
+            if self.ret_abi_of(&tl) == RetAbi::Ind {
                 self.b.global_addr(p, false, off);
                 self.sret_dst = Some((t, dst));
                 let _ = self.emit_call(crate::call::Target::Direct(f), &[], t)?;

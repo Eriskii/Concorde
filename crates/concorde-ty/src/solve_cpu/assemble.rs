@@ -5,12 +5,101 @@ use super::consts::dyf;
 use super::goal::*;
 use super::solver::Solver;
 use super::tcx::{Tcx, dyn_parts};
-use super::unify::{UState, clause_matches, header_cycle, unify_args};
+use super::unify::{UState, clause_matches, header_cycle, unify_args, with_ustate};
 use crate::consts::{UNSET, pk, tf, tk};
 use crate::index::iflag;
 
+/// Inline-small candidate list for [`Assembled`]: avoids heap `Vec<Cand>` allocation on ~99% of trait goals (`len <= 4`).
+pub(crate) enum CandList {
+    Inline([Cand; 4], u8),
+    Heap(Vec<Cand>),
+}
+
+impl CandList {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::Inline([Cand { kind: CandKind::None, id: 0 }; 4], 0)
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, c: Cand) {
+        match self {
+            Self::Inline(buf, n) if (*n as usize) < 4 => {
+                buf[*n as usize] = c;
+                *n += 1;
+            }
+            Self::Inline(buf, n) => {
+                let mut v = Vec::with_capacity(8);
+                v.extend_from_slice(&buf[..*n as usize]);
+                v.push(c);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(c),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn retain(&mut self, mut f: impl FnMut(&Cand) -> bool) {
+        match self {
+            Self::Inline(buf, n) => {
+                let len = *n as usize;
+                let mut w = 0usize;
+                for r in 0..len {
+                    if f(&buf[r]) {
+                        buf[w] = buf[r];
+                        w += 1;
+                    }
+                }
+                *n = w as u8;
+            }
+            Self::Heap(v) => v.retain(f),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dedup(&mut self) {
+        match self {
+            Self::Inline(buf, n) => {
+                let len = *n as usize;
+                if len < 2 {
+                    return;
+                }
+                let mut w = 1usize;
+                for r in 1..len {
+                    if buf[r] != buf[w - 1] {
+                        buf[w] = buf[r];
+                        w += 1;
+                    }
+                }
+                *n = w as u8;
+            }
+            Self::Heap(v) => v.dedup(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(self) -> Vec<Cand> {
+        match self {
+            Self::Inline(buf, n) => buf[..n as usize].to_vec(),
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+impl std::ops::Deref for CandList {
+    type Target = [Cand];
+
+    #[inline]
+    fn deref(&self) -> &[Cand] {
+        match self {
+            Self::Inline(buf, n) => &buf[..*n as usize],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
 pub(crate) struct Assembled {
-    pub cands: Vec<Cand>,
+    pub cands: CandList,
     /// A negative impl matched: the goal does not hold.
     pub neg: bool,
     /// A reservation impl matched: ambiguous.
@@ -73,31 +162,44 @@ impl Solver<'_> {
     pub fn elaborate(&mut self, tr: u32, args: &[u32]) -> Vec<(u32, Vec<u32>)> {
         let mut out: Vec<(u32, Vec<u32>)> = vec![(tr, args.to_vec())];
         // (Hierarchies are short: a trait ref already listed is found by a scan, no set is built.)
-        let (mut a, mut elems) = (Vec::new(), Vec::new());
+        let (mut a_heap, mut elems_heap) = (Vec::new(), Vec::new());
         let mut i = 0;
         while i < out.len() && out.len() < 256 {
             let t = out[i].0;
-            a.clear();
-            a.extend_from_slice(&out[i].1);
+            let mut a_stack = [0u32; 8];
+            let a_len = out[i].1.len();
+            let a: &[u32] = if a_len <= 8 {
+                a_stack[..a_len].copy_from_slice(&out[i].1);
+                &a_stack[..a_len]
+            } else {
+                a_heap.clear();
+                a_heap.extend_from_slice(&out[i].1);
+                &a_heap
+            };
             i += 1;
             for &pr in self.preds(t) {
                 if pr.kind != pk::TRAIT || pr.neg || pr.tags & pk::TAG_SUPER == 0 {
                     continue;
                 }
-                elems.clear();
-                elems.extend_from_slice(self.tcx.list(pr.a));
-                let sub = self.tcx.subst_all(&elems, &a);
+                let mut el_stack = [0u32; 8];
+                let elems: &[u32] = {
+                    let l = self.tcx.list(pr.a);
+                    if l.len() <= 8 {
+                        el_stack[..l.len()].copy_from_slice(l);
+                        &el_stack[..l.len()]
+                    } else {
+                        elems_heap.clear();
+                        elems_heap.extend_from_slice(l);
+                        &elems_heap
+                    }
+                };
+                let sub = self.tcx.subst_all(elems, a);
                 if !out.iter().any(|(t2, a2)| *t2 == pr.b && *a2 == sub) {
                     out.push((pr.b, sub));
                 }
             }
         }
         out
-    }
-
-    pub(crate) fn match_impl(&self, rec: u32, goal: &[u32]) -> Option<UState> {
-        let mut st = UState::new(0);
-        self.match_impl_into(rec, goal, &mut st).then_some(st)
     }
 
     #[inline]
@@ -113,34 +215,87 @@ impl Solver<'_> {
 
     /// The arguments of the declared bound of the associated type `goal[0]` projects that matches `goal[0]: tr<..>`.
     pub(crate) fn alias_bound_args(&mut self, tr: u32, goal: &[u32]) -> Option<Vec<u32>> {
-        self.find_alias_bound(tr, goal[0], |tcx, a2| clause_matches(tcx, a2, goal, &mut UState::new(0)))
+        self.find_alias_bound(tr, goal[0], |tcx, a2| with_ustate(0, |st| clause_matches(tcx, a2, goal, st)))
     }
 
     /// Whether the clause `args[0]: tr<args[1..]>` (`args` a list id) is one of the declared bounds of the associated
     /// type `args[0]` projects, elaborated, exactly as `env.rs` adds them (not a where-clause).
     fn is_alias_bound(&mut self, tr: u32, args: u32) -> bool {
-        let want = self.tcx.list(args).to_vec();
-        self.find_alias_bound(tr, want.first().copied().unwrap_or(0), |_, a2| a2 == want.as_slice()).is_some()
+        let mut want_stack = [0u32; 8];
+        let want_heap: Vec<u32>;
+        let want: &[u32] = {
+            let l = self.tcx.list(args);
+            if l.len() <= 8 {
+                want_stack[..l.len()].copy_from_slice(l);
+                &want_stack[..l.len()]
+            } else {
+                want_heap = l.to_vec();
+                &want_heap
+            }
+        };
+        self.find_alias_bound(tr, want.first().copied().unwrap_or(0), |_, a2| a2 == want).is_some()
     }
 
-    fn alias_proj_parts(&self, g0: u32) -> Option<(u32, Vec<u32>)> {
-        if g0 == 0 || g0 == UNSET || g0 & crate::consts::CONST_TAG != 0 || self.tcx.kind(g0) != tk::ALIAS_PROJ {
+    #[inline]
+    fn alias_proj_head(&self, g0: u32) -> Option<(u32, u32)> {
+        if g0 == 0 || g0 == UNSET || g0 & crate::consts::CONST_TAG != 0 {
             return None;
         }
         let e = self.tcx.ent(g0);
-        Some((e[1], self.tcx.list(e[2]).to_vec()))
+        (e[0] == tk::ALIAS_PROJ).then_some((e[1], e[2]))
     }
 
     /// First declared bound of the associated type `g0` projects (elaborated) for `tr` accepted by `hit` (cap 64).
     fn find_alias_bound(&mut self, tr: u32, g0: u32, hit: impl Fn(&Tcx, &[u32]) -> bool) -> Option<Vec<u32>> {
-        let (item, pargs) = self.alias_proj_parts(g0)?;
+        let (item, pargs_id) = self.alias_proj_head(g0)?;
+        if !self
+            .preds(item)
+            .iter()
+            .take(64)
+            .any(|pr| pr.tags & pk::TAG_BOUND != 0 && !pr.neg && pr.a != 0 && pr.kind == pk::TRAIT)
+        {
+            return None;
+        }
+        let mut pa_stack = [0u32; 8];
+        let pa_heap: Vec<u32>;
+        let pargs: &[u32] = {
+            let l = self.tcx.list(pargs_id);
+            if l.len() <= 8 {
+                pa_stack[..l.len()].copy_from_slice(l);
+                &pa_stack[..l.len()]
+            } else {
+                pa_heap = l.to_vec();
+                &pa_heap
+            }
+        };
         for &pr in self.preds(item).iter().take(64) {
             if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 || pr.kind != pk::TRAIT {
                 continue;
             }
-            let elems = self.tcx.list(pr.a).to_vec();
-            let sub = self.tcx.subst_all(&elems, &pargs);
-            for (t, a2) in self.elaborate(pr.b, &sub) {
+            let mut el_stack = [0u32; 8];
+            let el_heap: Vec<u32>;
+            let elems: &[u32] = {
+                let l = self.tcx.list(pr.a);
+                if l.len() <= 8 {
+                    el_stack[..l.len()].copy_from_slice(l);
+                    &el_stack[..l.len()]
+                } else {
+                    el_heap = l.to_vec();
+                    &el_heap
+                }
+            };
+            let mut sub_stack = [0u32; 8];
+            let sub_heap: Vec<u32>;
+            let sub: &[u32] = if elems.len() <= 8 {
+                for (k, &x) in elems.iter().enumerate() {
+                    sub_stack[k] = self.tcx.subst(x, pargs);
+                }
+                &sub_stack[..elems.len()]
+            } else {
+                sub_heap = self.tcx.subst_all(elems, pargs);
+                &sub_heap
+            };
+            for (t, a2) in self.elaborate(pr.b, sub) {
                 if t == tr && hit(&self.tcx, &a2) {
                     return Some(a2);
                 }
@@ -151,7 +306,22 @@ impl Solver<'_> {
 
     /// Term of `<args[0] as Tr>::item` from the bounds of the associated type `args[0]` projects, or `None` (rigid).
     pub(crate) fn alias_bound_proj(&mut self, item: u32, args: &[u32]) -> Option<u32> {
-        let (aitem, pargs) = self.alias_proj_parts(args[0])?;
+        let (aitem, pargs_id) = self.alias_proj_head(args[0])?;
+        if !self.preds(aitem).iter().take(64).any(|pr| pr.tags & pk::TAG_BOUND != 0 && !pr.neg && pr.a != 0) {
+            return None;
+        }
+        let mut pa_stack = [0u32; 8];
+        let pa_heap: Vec<u32>;
+        let pargs: &[u32] = {
+            let l = self.tcx.list(pargs_id);
+            if l.len() <= 8 {
+                pa_stack[..l.len()].copy_from_slice(l);
+                &pa_stack[..l.len()]
+            } else {
+                pa_heap = l.to_vec();
+                &pa_heap
+            }
+        };
         let mut clauses = vec![];
         for &pr in self.preds(aitem).iter().take(64) {
             if pr.tags & pk::TAG_BOUND == 0 || pr.neg || pr.a == 0 {
@@ -159,9 +329,30 @@ impl Solver<'_> {
             }
             match pr.kind {
                 pk::TRAIT => {
-                    let elems = self.tcx.list(pr.a).to_vec();
-                    let sub = self.tcx.subst_all(&elems, &pargs);
-                    for (t, a2) in self.elaborate(pr.b, &sub) {
+                    let mut el_stack = [0u32; 8];
+                    let el_heap: Vec<u32>;
+                    let elems: &[u32] = {
+                        let l = self.tcx.list(pr.a);
+                        if l.len() <= 8 {
+                            el_stack[..l.len()].copy_from_slice(l);
+                            &el_stack[..l.len()]
+                        } else {
+                            el_heap = l.to_vec();
+                            &el_heap
+                        }
+                    };
+                    let mut sub_stack = [0u32; 8];
+                    let sub_heap: Vec<u32>;
+                    let sub: &[u32] = if elems.len() <= 8 {
+                        for (k, &x) in elems.iter().enumerate() {
+                            sub_stack[k] = self.tcx.subst(x, pargs);
+                        }
+                        &sub_stack[..elems.len()]
+                    } else {
+                        sub_heap = self.tcx.subst_all(elems, pargs);
+                        &sub_heap
+                    };
+                    for (t, a2) in self.elaborate(pr.b, sub) {
                         clauses.extend(self.super_projs(t, &a2));
                     }
                 }
@@ -169,53 +360,97 @@ impl Solver<'_> {
                 _ => {}
             }
         }
-        clauses.into_iter().find_map(|c| match c {
-            Clause::Proj { item: it, args: a, term }
-                if it == item && clause_matches(&self.tcx, self.tcx.list(a), args, &mut UState::new(0)) =>
-            {
-                Some(term)
-            }
-            _ => None,
+        with_ustate(0, |st| {
+            clauses.into_iter().find_map(|c| match c {
+                Clause::Proj { item: it, args: a, term } if it == item => {
+                    st.reset(0);
+                    clause_matches(&self.tcx, self.tcx.list(a), args, st).then_some(term)
+                }
+                _ => None,
+            })
         })
     }
 
     pub(crate) fn assemble(&mut self, tr: u32, goal: &[u32], env: u32) -> Assembled {
-        let mut a = Assembled { cands: Vec::new(), neg: false, reserved: false };
-        let mut st = UState::new(0);
-        // where-clauses
-        for (i, c) in super::solver::env_clauses(self.table.envs, &self.envs, env).iter().enumerate() {
-            // Clauses of other traits are skipped before their types are read (envs reach hundreds of clauses).
-            if let Clause::Trait { trait_def, args } = *c
-                && trait_def == tr
-            {
-                // Skip clauses on abstract/open projections for concrete goals, or concrete-head clauses for rigid
-                // param-rooted projections (docs/TYPES.md rule 664). Only purely concrete normalizable projections
-                // (no param/infer/opaque/free-alias/error, e.g. `<Vec<Kind> as Archive>::Archived`) are kept and
-                // verified via `CANDEVAL`.
-                const ABSTRACT_PROJ: u32 =
-                    tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
-                let al = self.tcx.list(args);
-                let (c0, g0) = (al[0], self.tcx.kind(goal[0]));
-                if self.tcx.kind(c0) == tk::ALIAS_PROJ
-                    && !matches!(g0, tk::ALIAS_PROJ | tk::INFER | tk::ERROR)
-                    && self.tcx.flags(c0) & ABSTRACT_PROJ != 0
+        let mut a = Assembled { cands: CandList::new(), neg: false, reserved: false };
+        // where-clauses: skip TLS `with_ustate` completely when env is empty (~50% of goals) or only exact matches hit.
+        let env_cls = super::solver::env_clauses(self.table.envs, &self.envs, env);
+        if !env_cls.is_empty() {
+            const ABSTRACT_PROJ: u32 =
+                tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
+            let g0 = self.tcx.kind(goal[0]);
+            let mut slow_idx: [u32; 8] = [0; 8];
+            let mut slow_n = 0usize;
+            let mut slow_heap: Vec<u32> = Vec::new();
+            for (i, c) in env_cls.iter().enumerate() {
+                // Clauses of other traits are skipped before their types are read (envs reach hundreds of clauses).
+                if let Clause::Trait { trait_def, args } = *c
+                    && trait_def == tr
                 {
-                    continue;
+                    let al = self.tcx.list(args);
+                    if al.len() != goal.len() {
+                        continue;
+                    }
+                    if al == goal {
+                        a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });
+                        continue;
+                    }
+                    let c0 = al[0];
+                    let ck0 = self.tcx.kind(c0);
+                    // Zero-reset fast reject for mismatched concrete self-type heads in rigid where-clause matching.
+                    if c0 != goal[0]
+                        && c0 != 0
+                        && c0 != UNSET
+                        && goal[0] != 0
+                        && goal[0] != UNSET
+                        && (c0 | goal[0]) & crate::consts::CONST_TAG == 0
+                        && !matches!(g0, tk::INFER | tk::ALIAS_PROJ | tk::ERROR)
+                        && !matches!(ck0, tk::INFER | tk::ALIAS_PROJ | tk::ERROR)
+                        && (ck0 != g0
+                            || ck0 == tk::PARAM
+                            || (ck0 == tk::ADT && self.tcx.ent(c0)[1] != self.tcx.ent(goal[0])[1]))
+                    {
+                        continue;
+                    }
+                    if ck0 == tk::ALIAS_PROJ
+                        && !matches!(g0, tk::ALIAS_PROJ | tk::INFER | tk::ERROR)
+                        && self.tcx.flags(c0) & ABSTRACT_PROJ != 0
+                    {
+                        continue;
+                    }
+                    if g0 == tk::ALIAS_PROJ
+                        && !matches!(
+                            ck0,
+                            tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::INFER | tk::ERROR | tk::PARAM
+                        )
+                        && self.tcx.flags(goal[0]) & crate::consts::tf::HAS_INFER == 0
+                        && self.rooted_at_param_ref(goal[0])
+                    {
+                        continue;
+                    }
+                    if slow_heap.is_empty() && slow_n < 8 {
+                        slow_idx[slow_n] = i as u32;
+                        slow_n += 1;
+                    } else {
+                        if slow_heap.is_empty() {
+                            slow_heap.extend_from_slice(&slow_idx[..slow_n]);
+                        }
+                        slow_heap.push(i as u32);
+                    }
                 }
-                if g0 == tk::ALIAS_PROJ
-                    && !matches!(
-                        self.tcx.kind(c0),
-                        tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::INFER | tk::ERROR | tk::PARAM
-                    )
-                    && self.tcx.flags(goal[0]) & crate::consts::tf::HAS_INFER == 0
-                    && self.rooted_at_param_ref(goal[0])
-                {
-                    continue;
-                }
-                st.reset(0);
-                if clause_matches(&self.tcx, al, goal, &mut st) {
-                    a.cands.push(Cand { kind: CandKind::Env, id: i as u32 });
-                }
+            }
+            if slow_n > 0 || !slow_heap.is_empty() {
+                let slow: &[u32] = if slow_heap.is_empty() { &slow_idx[..slow_n] } else { &slow_heap };
+                with_ustate(0, |st| {
+                    for &id in slow {
+                        if let Clause::Trait { args, .. } = env_cls[id as usize] {
+                            st.reset(0);
+                            if clause_matches(&self.tcx, self.tcx.list(args), goal, st) {
+                                a.cands.push(Cand { kind: CandKind::Env, id });
+                            }
+                        }
+                    }
+                });
             }
         }
         // Item bounds on associated types (`type State: Send + Sync` elaborated as `<&T as WorldQuery>::State: Send`)
@@ -263,13 +498,21 @@ impl Solver<'_> {
                     })
                     .collect()
             };
-            let exact: Vec<bool> = args
-                .iter()
-                .map(|&l| {
-                    let mut st = UState::new(0);
-                    l != 0 && clause_matches(&self.tcx, self.tcx.list(l), goal, &mut st) && st.deferred.is_empty()
-                })
-                .collect();
+            let exact: Vec<bool> = with_ustate(0, |st| {
+                args.iter()
+                    .map(|&l| {
+                        if l == 0 {
+                            return false;
+                        }
+                        let al = self.tcx.list(l);
+                        if al == goal {
+                            return true;
+                        }
+                        st.reset(0);
+                        clause_matches(&self.tcx, al, goal, st) && st.deferred.is_empty()
+                    })
+                    .collect()
+            });
             let keep_exact = exact.contains(&true) && exact.contains(&false);
             let from_bound: Vec<bool> = args
                 .iter()
@@ -298,78 +541,136 @@ impl Solver<'_> {
             let nested = self.trait_alias_has_obls(tr);
             a.cands.push(Cand { kind: CandKind::Builtin, id: nested as u32 });
         } else if lkind != 0
-            && let Some(nested) = self.builtin_cand(lkind, goal).map(|o| !o.is_empty())
+            && let Some(nested) = self.builtin_cand_has_nested(lkind, goal)
         {
             a.cands.push(Cand { kind: CandKind::Builtin, id: nested as u32 });
         }
-        // object
+        // object: zero-alloc fast paths for direct auto-trait hit, direct principal hit, and supertrait-less miss.
         if self.tcx.kind(goal[0]) == tk::DYN {
-            for (t, args) in self.object_traits(goal[0]) {
-                if t == tr && unify_args(&self.tcx, &args, goal, &mut UState::new(0), true) {
-                    a.cands.push(Cand { kind: CandKind::Object, id: 0 });
-                    break;
+            let dl = self.tcx.ent(goal[0])[1];
+            let fast = {
+                let l = self.tcx.list(dl);
+                let p = dyn_parts(l);
+                if goal.len() == 1 && l[p.autos].contains(&tr) {
+                    Some(true)
+                } else if p.principal == u32::MAX {
+                    Some(false)
+                } else {
+                    let pa = &l[p.args];
+                    let direct_hit = p.principal == tr
+                        && 1 + pa.len() == goal.len()
+                        && (pa == &goal[1..] || {
+                            let mut buf = [0u32; 8];
+                            let heap: Vec<u32>;
+                            let cand_args: &[u32] = if 1 + pa.len() <= 8 {
+                                buf[0] = goal[0];
+                                buf[1..1 + pa.len()].copy_from_slice(pa);
+                                &buf[..1 + pa.len()]
+                            } else {
+                                let mut v = Vec::with_capacity(1 + pa.len());
+                                v.push(goal[0]);
+                                v.extend_from_slice(pa);
+                                heap = v;
+                                &heap
+                            };
+                            with_ustate(0, |st| unify_args(&self.tcx, cand_args, goal, st, true))
+                        });
+                    if direct_hit {
+                        Some(true)
+                    } else if !self
+                        .preds(p.principal)
+                        .iter()
+                        .any(|pr| pr.kind == pk::TRAIT && !pr.neg && pr.tags & pk::TAG_SUPER != 0)
+                    {
+                        Some(false)
+                    } else {
+                        None
+                    }
                 }
+            };
+            let matched = match fast {
+                Some(b) => b,
+                None => {
+                    let traits = self.object_traits(goal[0]);
+                    with_ustate(0, |st| {
+                        traits.iter().any(|(t, args)| {
+                            if *t != tr {
+                                return false;
+                            }
+                            st.reset(0);
+                            unify_args(&self.tcx, args, goal, st, true)
+                        })
+                    })
+                }
+            };
+            if matched {
+                a.cands.push(Cand { kind: CandKind::Object, id: 0 });
             }
         }
-        // impls: exact simplified type, then blanket (zero heap allocation via reusable `st`).
+        // impls: exact simplified type, then blanket (skip TLS `with_ustate` when no impls exist for this trait/simp).
         let simp = simp_of(&self.tcx, goal[0]);
         let (exact, blanket) = self.w.impls_for(tr, simp);
-        let try_impl = |j: usize, a: &mut Assembled, st: &mut UState| {
-            let rec = self.w.tent[j][2];
-            if let Some(k) = self.cur_krate
-                && !self.w.impl_visible(k, rec)
-            {
-                return;
-            }
-            let im = self.w.impls[rec as usize];
-            if im.flags & iflag::ERROR != 0 {
-                return;
-            }
-            if self.match_impl_into(rec, goal, st) {
-                if im.reservation {
-                    if st.deferred.is_empty() {
-                        a.reserved = true;
-                    }
-                } else if im.flags & iflag::NEG != 0 {
-                    // Negative impl rejects only on exact match (no deferred proj or constrained goal infer var).
-                    if st.deferred.is_empty() && st.ivar.iter().all(|&v| v == UNSET) {
-                        a.neg = true;
-                    }
-                } else {
-                    if self.impl_violates_fn_ptr_bound(im.def, &st.pbind) {
+        let ge = self.tcx.ent(goal[0]);
+        let is_class_var = ge[0] == tk::INFER && matches!(ge[2], 1 | 2);
+        if !exact.is_empty() || !blanket.is_empty() || is_class_var {
+            with_ustate(0, |st| {
+                let try_impl = |j: usize, a: &mut Assembled, st: &mut UState| {
+                    let rec = self.w.tent[j][2];
+                    if let Some(k) = self.cur_krate
+                        && !self.w.impl_visible(k, rec)
+                    {
                         return;
                     }
-                    a.cands.push(Cand { kind: CandKind::Impl, id: rec });
+                    let im = self.w.impls[rec as usize];
+                    if im.flags & iflag::ERROR != 0 {
+                        return;
+                    }
+                    if self.match_impl_into(rec, goal, st) {
+                        if im.reservation {
+                            if st.deferred.is_empty() {
+                                a.reserved = true;
+                            }
+                        } else if im.flags & iflag::NEG != 0 {
+                            // Negative impl rejects only on exact match (no deferred proj or constrained goal infer var).
+                            if st.deferred.is_empty() && st.ivar.iter().all(|&v| v == UNSET) {
+                                a.neg = true;
+                            }
+                        } else {
+                            if self.impl_violates_fn_ptr_bound(im.def, &st.pbind) {
+                                return;
+                            }
+                            a.cands.push(Cand { kind: CandKind::Impl, id: rec });
+                        }
+                    }
+                };
+                for j in exact.chain(blanket) {
+                    try_impl(j, &mut a, st);
                 }
-            }
-        };
-        for j in exact.chain(blanket) {
-            try_impl(j, &mut a, &mut st);
-        }
-        // An integer / float variable (`{integer}`) can still be any integer / float type: the impls of each.
-        let ge = self.tcx.ent(goal[0]);
-        if ge[0] == tk::INFER && matches!(ge[2], 1 | 2) {
-            const INT_SIMPS: [u32; 12] = [
-                5 << 24,
-                6 << 24,
-                (5 << 24) | 1,
-                (6 << 24) | 1,
-                (5 << 24) | 2,
-                (6 << 24) | 2,
-                (5 << 24) | 3,
-                (6 << 24) | 3,
-                (5 << 24) | 4,
-                (6 << 24) | 4,
-                (5 << 24) | 5,
-                (6 << 24) | 5,
-            ];
-            const FLOAT_SIMPS: [u32; 4] = [7 << 24, (7 << 24) | 1, (7 << 24) | 2, (7 << 24) | 3];
-            let simps: &[u32] = if ge[2] == 1 { &INT_SIMPS } else { &FLOAT_SIMPS };
-            for &sp in simps {
-                for j in self.w.impls_for(tr, sp).0 {
-                    try_impl(j, &mut a, &mut st);
+                // An integer / float variable (`{integer}`) can still be any integer / float type: the impls of each.
+                if is_class_var {
+                    const INT_SIMPS: [u32; 12] = [
+                        5 << 24,
+                        6 << 24,
+                        (5 << 24) | 1,
+                        (6 << 24) | 1,
+                        (5 << 24) | 2,
+                        (6 << 24) | 2,
+                        (5 << 24) | 3,
+                        (6 << 24) | 3,
+                        (5 << 24) | 4,
+                        (6 << 24) | 4,
+                        (5 << 24) | 5,
+                        (6 << 24) | 5,
+                    ];
+                    const FLOAT_SIMPS: [u32; 4] = [7 << 24, (7 << 24) | 1, (7 << 24) | 2, (7 << 24) | 3];
+                    let simps: &[u32] = if ge[2] == 1 { &INT_SIMPS } else { &FLOAT_SIMPS };
+                    for &sp in simps {
+                        for j in self.w.impls_for(tr, sp).0 {
+                            try_impl(j, &mut a, st);
+                        }
+                    }
                 }
-            }
+            });
         }
         // Drop global (parameter/alias-free) where-bounds without assoc bindings when an impl matches (docs/TYPES.md rule 666).
         if a.cands.iter().any(|c| c.kind == CandKind::Impl) && a.cands.iter().any(|c| c.kind == CandKind::Env) {
@@ -380,21 +681,12 @@ impl Solver<'_> {
             };
             const NON_GLOBAL: u32 =
                 tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_PROJ | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
-            let global: Vec<bool> = a
-                .cands
-                .iter()
-                .map(|c| {
-                    c.kind == CandKind::Env
-                        && matches!(cl.get(c.id as usize), Some(&Clause::Trait { args, .. }) if !bound(args)
-                            && self.tcx.list(args).iter().all(|&x| {
-                                x != 0 && x & crate::consts::CONST_TAG == 0 && self.tcx.flags(x) & NON_GLOBAL == 0
-                            }))
-                })
-                .collect();
-            let mut k = 0;
-            a.cands.retain(|_| {
-                k += 1;
-                !global[k - 1]
+            a.cands.retain(|c| {
+                !(c.kind == CandKind::Env
+                    && matches!(cl.get(c.id as usize), Some(&Clause::Trait { args, .. }) if !bound(args)
+                        && self.tcx.list(args).iter().all(|&x| {
+                            x != 0 && x & crate::consts::CONST_TAG == 0 && self.tcx.flags(x) & NON_GLOBAL == 0
+                        })))
             });
         }
         // Default structural auto-trait impl: applies only when no explicit impl (positive or negative), reservation
@@ -419,25 +711,35 @@ impl Solver<'_> {
         else {
             return false;
         };
-        let mut st = UState::new(0);
-        if !clause_matches(&self.tcx, self.tcx.list(args), goal, &mut st) || st.deferred.is_empty() {
+        let al = self.tcx.list(args);
+        // Fast path: `unify_args` only pushes to `st.deferred` on `tk::ALIAS_PROJ` (which propagates `tf::HAS_PROJ`),
+        // and identical slices `al == goal` short-circuit with zero deferred pairs in rigid `Mode::Tgt`.
+        if al == goal
+            || (!al.iter().any(|&x| self.tcx.arg_flags(x) & tf::HAS_PROJ != 0)
+                && !goal.iter().any(|&x| self.tcx.arg_flags(x) & tf::HAS_PROJ != 0))
+        {
             return false;
         }
-        const ABSTRACT_PROJ: u32 =
-            tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
-        let concrete_proj = |x: u32| {
-            x != 0
-                && x != UNSET
-                && x & crate::consts::CONST_TAG == 0
-                && self.tcx.kind(x) == tk::ALIAS_PROJ
-                && self.tcx.flags(x) & ABSTRACT_PROJ == 0
-        };
-        st.deferred.iter().any(|&(p, t, _)| concrete_proj(p) || concrete_proj(t))
+        with_ustate(0, |st| {
+            if !clause_matches(&self.tcx, al, goal, st) || st.deferred.is_empty() {
+                return false;
+            }
+            const ABSTRACT_PROJ: u32 =
+                tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
+            let concrete_proj = |x: u32| {
+                x != 0
+                    && x != UNSET
+                    && x & crate::consts::CONST_TAG == 0
+                    && self.tcx.kind(x) == tk::ALIAS_PROJ
+                    && self.tcx.flags(x) & ABSTRACT_PROJ == 0
+            };
+            st.deferred.iter().any(|&(p, t, _)| concrete_proj(p) || concrete_proj(t))
+        })
     }
 
     /// Static candidate winnowing: exact env > trivial builtin > object > impl > non-trivial builtin.
     /// An `Env` candidate with an unverified concrete deferred projection does not statically drop other candidates.
-    fn winnow_static(&self, c: &mut Vec<Cand>, goal: &[u32], env: u32) {
+    fn winnow_static(&self, c: &mut CandList, goal: &[u32], env: u32) {
         if c.len() < 2 {
             return;
         }
@@ -461,10 +763,10 @@ impl Solver<'_> {
     /// `FnPtr` is a sealed compiler-only trait (`#[rustc_deny_explicit_impl]`), so blanket `core::ptr` impls
     /// (`impl<F: FnPtr> Debug/PartialEq/Hash/... for F`) can never apply to concrete ADTs, primitives, or `FN_DEF`s.
     fn impl_violates_fn_ptr_bound(&self, impl_def: u32, pbind: &[u32]) -> bool {
-        let fn_ptr_tr = self.w.lang_def[super::consts::lk::FN_PTR_TRAIT as usize - 1];
-        if fn_ptr_tr == crate::consts::NONE || pbind.is_empty() {
+        if pbind.is_empty() || !self.w.has_fn_ptr_bound(impl_def) {
             return false;
         }
+        let fn_ptr_tr = self.w.lang_def[super::consts::lk::FN_PTR_TRAIT as usize - 1];
         for &pr in self.preds(impl_def) {
             if pr.kind != pk::TRAIT || pr.neg || pr.tags & pk::TAG_PRED == 0 || pr.b != fn_ptr_tr || pr.a == 0 {
                 continue;
@@ -794,5 +1096,30 @@ mod tests {
         // must not suppress structural `Auto` fallback for an unrelated concrete struct `Other: Send`.
         let env_explicit = s.add_env(vec![Clause::Trait { trait_def: 1, args: explicit_proj_send }]);
         assert_eq!(s.eval(1, &[other], env_explicit).ans.status, Status::Ok);
+    }
+
+    #[test]
+    fn cand_list_inline_heap_and_work_size_stay_compact() {
+        assert!(std::mem::size_of::<super::super::solver::Work>() <= 16);
+        let mut c = CandList::new();
+        assert!(matches!(c, CandList::Inline(_, 0)));
+        let a = Cand { kind: CandKind::Impl, id: 1 };
+        let b = Cand { kind: CandKind::Env, id: 2 };
+        c.push(a);
+        c.push(a);
+        c.push(b);
+        c.push(b);
+        assert!(matches!(c, CandList::Inline(_, 4)));
+        c.dedup();
+        assert_eq!(&*c, &[a, b]);
+        c.retain(|x| x.kind == CandKind::Impl);
+        assert_eq!(&*c, &[a]);
+        for id in 10..15 {
+            c.push(Cand { kind: CandKind::Impl, id });
+        }
+        assert!(matches!(c, CandList::Heap(_)));
+        assert_eq!(c.len(), 6);
+        c.retain(|x| x.id % 2 == 0);
+        assert_eq!(c.into_vec().iter().map(|x| x.id).collect::<Vec<_>>(), vec![10, 12, 14]);
     }
 }

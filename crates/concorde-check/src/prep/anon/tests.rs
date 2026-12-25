@@ -200,3 +200,35 @@ fn fold_prim_layout_only_folds_std_core_mem_paths() {
     let method_call = s(&["x", ".", "size_of", ":", ":", "<", "u32", ">", "(", ")"]);
     assert_eq!(fold_prim_layout(&method_call), method_call);
 }
+
+/// Transitive glob re-exports (`mod inner -> mod mid -> root`) resolve const symbols in `find_const_sym_in_mod`
+/// via O(1) `Resolved::gseg` ranges.
+#[test]
+fn anon_const_glob_reexport_resolves_via_gseg() {
+    let src = r#"#![no_std]
+mod inner {
+    pub const BASE: usize = 8;
+}
+mod mid {
+    pub use super::inner::*;
+}
+use mid::*;
+pub struct S;
+impl S {
+    pub fn buf() -> [u8; BASE + 1] {
+        [0u8; BASE + 1]
+    }
+}
+pub type Arr = [u8; BASE + 1];
+"#;
+    let world = run_temp_front("anon_gseg_test", src, false);
+    let dump = crate::prep::dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
+    let prep = crate::prep::prepare_world(&world, &dump, &[], 1);
+    let arr = prep.facts.def("anon_gseg_test::Arr").expect("Arr def");
+    let ty = prep.sworld.ty_of[arr as usize];
+    assert_eq!(prep.tcx.kind(ty), tk::ARRAY, "Arr must be an array type");
+    let len_c = prep.tcx.ent(ty)[2];
+    let len_list = prep.tcx.list(len_c);
+    assert_eq!(len_list[0], ck::VALUE, "Arr len must evaluate via gseg to VALUE, got {len_list:?}");
+    assert_eq!(len_list[2], 9, "BASE + 1 must evaluate to 9");
+}

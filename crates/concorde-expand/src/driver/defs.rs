@@ -637,8 +637,13 @@ impl Expander {
     /// else `dir/name.rs`, else `dir/name/mod.rs`, with `dir` the directory of the module the declaration is in (rustc
     /// resolves a macro's `mod name;` at its expansion site). Returns whether any file was added.
     pub(crate) fn load_macro_mods(&mut self, syn: &mut dyn crate::parse::FragParser) -> Result<bool, String> {
-        let mut any = false;
-        for node in std::mem::take(&mut self.unlinked) {
+        let unlinked = std::mem::take(&mut self.unlinked);
+        if unlinked.is_empty() {
+            return Ok(false);
+        }
+        let _span = concorde_cpu::trace::span("expand: load_macro_mods");
+        let mut resolved: Vec<(u32, std::path::PathBuf, u16)> = Vec::with_capacity(unlinked.len());
+        for node in unlinked {
             if self.dead[node as usize] != 0
                 || self.arena.children(node as usize).any(|c| self.arena.kind(c) == k::FILE)
             {
@@ -659,8 +664,33 @@ impl Expander {
                     .push(Diag { node, msg: format!("file not found for module `{name}` (in {})", dir.display()) });
                 continue;
             };
-            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let (lo, hi) = self.add_source(path, bytes)?;
+            let edition = self.crates[self.crate_of(node) as usize].edition;
+            resolved.push((node, path, edition));
+        }
+        if resolved.is_empty() {
+            return Ok(false);
+        }
+        // Read all newly discovered module files in parallel on `self.pool`.
+        let read_results: Vec<Result<Vec<u8>, String>> = if resolved.len() >= 2 && self.pool.threads() > 1 {
+            self.par_map_blocks(resolved.len(), 1, resolved.len() * 32, |i| {
+                let path = &resolved[i].1;
+                std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+            })
+        } else {
+            resolved
+                .iter()
+                .map(|(_, path, _)| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display())))
+                .collect()
+        };
+        let mut batch: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::with_capacity(resolved.len());
+        for ((_, path, _), res) in resolved.iter().zip(read_results) {
+            batch.push((path.clone(), res?));
+        }
+        // Lex the entire batch in one parallel pass and append source bytes + tokens in exact `unlinked` order.
+        let ranges = self.add_sources_batch(batch)?;
+        let mut non_empty: Vec<(u32, usize, usize)> = Vec::with_capacity(resolved.len());
+        let mut starts: Vec<u32> = Vec::with_capacity(resolved.len());
+        for (&(node, _, edition), (lo, hi)) in resolved.iter().zip(ranges) {
             if lo == hi {
                 let base = self.arena.len() as u32;
                 self.arena.head.push(k::FILE as u32);
@@ -671,27 +701,36 @@ impl Expander {
                 self.arena.payload.push(0);
                 self.dead.push(0);
                 self.mod_root.insert(node, base);
-                any = true;
-                continue;
+            } else {
+                let t = &mut self.toks;
+                concorde_lex::mark_edition(&t.kind[lo..hi], &mut t.flags[lo..hi], &t.aux[lo..hi], edition);
+                non_empty.push((node, lo, hi));
+                starts.push(lo as u32);
             }
-            let edition = self.crates[self.crate_of(node) as usize].edition;
-            let t = &mut self.toks;
-            concorde_lex::mark_edition(&t.kind[lo..hi], &mut t.flags[lo..hi], &t.aux[lo..hi], edition);
-            let parsed = syn.parse_items(&self.toks, lo, hi, &[lo as u32])?;
+        }
+        if !non_empty.is_empty() {
+            let batch_lo = non_empty[0].1;
+            let batch_hi = non_empty.last().unwrap().2;
+            let parsed = syn.parse_items(&self.toks, batch_lo, batch_hi, &starts)?;
             for e in &parsed.errors {
-                self.syntax_errors.push(SyntaxError {
-                    token: e.token + lo as u32,
-                    call: node,
-                    message: e.message.clone(),
-                });
+                let node = non_empty.get(e.file).map_or(NONE, |x| x.0);
+                let token = e.token + batch_lo as u32;
+                self.syntax_errors.push(SyntaxError { token, call: node, message: e.message.clone() });
                 self.diags.push(Diag { node, msg: format!("parse error in module file: {}", e.message) });
             }
-            let base = self.append_parsed(parsed.arena.seg(), lo as u32, node);
-            self.mod_root.insert(node, base as u32);
+            let base = self.append_parsed(parsed.arena.seg(), batch_lo as u32, NONE);
+            let mut piece = super::body::Piece::default();
+            let mut i = base;
+            while i < self.arena.len() {
+                let j = piece.of(&starts, self.arena.tok_lo[i]);
+                let node = non_empty[j].0;
+                self.arena.parent[i] = node;
+                self.mod_root.insert(node, i as u32);
+                i += (self.arena.size[i] as usize).max(1);
+            }
             self.kill_scan(vec![(base, self.arena.len())]);
-            any = true;
         }
-        Ok(any)
+        Ok(true)
     }
 
     /// The directory the `mod name;` files of the module holding `node` are in, matching `concorde-load::modpath`:

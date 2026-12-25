@@ -35,20 +35,32 @@ impl ExpandScratch {
     }
 }
 
+thread_local! {
+    static WORKER_SCR: std::cell::RefCell<Option<ExpandScratch>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Runs `f` with a thread-local reusable `ExpandScratch` (avoiding per-round heap allocations and `stamp` zeroing on
 /// persistent pool workers), falling back to a fresh scratch only if re-entrantly borrowed.
 pub fn with_worker_scratch<R>(f: impl FnOnce(&mut ExpandScratch) -> R) -> R {
-    thread_local! {
-        static WORKER_SCR: std::cell::RefCell<ExpandScratch> = std::cell::RefCell::new(ExpandScratch::default());
-    }
     WORKER_SCR.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
-            f(&mut guard)
+            let scr = guard.get_or_insert_with(ExpandScratch::default);
+            f(scr)
         } else {
             let mut scr = ExpandScratch::default();
             f(&mut scr)
         }
     })
+}
+
+/// Releases the current thread's `WORKER_SCR` (`MatchScratch`, `Tables`, `PlanOut`) so macro-expansion scratch does
+/// not stay pinned in persistent `shared_pool()` workers' TLS across `check`/`lower`/`opt`/`codegen`.
+pub fn clear_current_worker_scratch() {
+    WORKER_SCR.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            *guard = None;
+        }
+    });
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,9 +108,8 @@ pub fn expand_rules(
     ctx_base: u32,
     scr: &mut MatchScratch,
 ) -> Result<Expansion, ExpandError> {
-    let empty = MatchScratch::new(MatchCaps::default());
     let mut es = ExpandScratch {
-        matcher: std::mem::replace(scr, empty),
+        matcher: std::mem::replace(scr, MatchScratch::empty()),
         tab: Tables::default(),
         order: vec![],
         statuses: vec![],

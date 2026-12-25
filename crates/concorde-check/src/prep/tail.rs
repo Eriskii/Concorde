@@ -82,6 +82,7 @@ pub(super) fn collect_def_sites(
     let mut deleg_s = Vec::new();
     let mut discr_s = Vec::new();
     let (mut impls, mut ret_impls) = (Vec::new(), Vec::new());
+    let mut tait_leaves = Vec::new();
     let mut discr_toks = Vec::new();
     for (i, def) in dump.defs.iter().enumerate() {
         let n = def.node;
@@ -98,17 +99,17 @@ pub(super) fn collect_def_sites(
                 super::synth::check_impl_trait_fn(dump, head, size, def.id, n, h, &mut impls, &mut ret_impls, &mut impl_s);
             }
             dk::TY_ALIAS => {
-                let mut leaves = Vec::new();
-                super::synth::impl_nodes(dump, n, &mut leaves);
-                if !leaves.is_empty() {
-                    tait_raw.push((def.id, def.parent, def.name, leaves, false));
+                tait_leaves.clear();
+                super::synth::impl_nodes(dump, n, &mut tait_leaves);
+                if !tait_leaves.is_empty() {
+                    tait_raw.push((def.id, def.parent, def.name, std::mem::take(&mut tait_leaves), false));
                 }
             }
             dk::ASSOC_TY if def.parent != NONE && dump.defs[def.parent as usize].kind == dk::IMPL => {
-                let mut leaves = Vec::new();
-                super::synth::impl_nodes(dump, n, &mut leaves);
-                if !leaves.is_empty() {
-                    tait_raw.push((def.id, def.parent, def.name, leaves, true));
+                tait_leaves.clear();
+                super::synth::impl_nodes(dump, n, &mut tait_leaves);
+                if !tait_leaves.is_empty() {
+                    tait_raw.push((def.id, def.parent, def.name, std::mem::take(&mut tait_leaves), true));
                 }
             }
             dk::VARIANT => {

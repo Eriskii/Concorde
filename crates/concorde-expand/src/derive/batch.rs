@@ -55,7 +55,16 @@ pub(crate) fn generate_with_custom(
             body_marker: Cow::Borrowed(DEFAULT_BODY_MARKER),
         }));
     }
-    let info = item_info(ex, item as usize);
+    let need_from = list.iter().enumerate().any(|(k, (n, _))| n == "From" && !custom.contains(&(k as u32)));
+    let need_default = list.iter().enumerate().any(|(k, (n, _))| n == "Default" && !custom.contains(&(k as u32)));
+    let need = ItemInfoNeed {
+        header_clauses: true,
+        variants: mode == BodyMode::Eager || need_from,
+        field_tys: need_from,
+        field_defaults: mode == BodyMode::Eager && need_default,
+        check_enum_default: need_default,
+    };
+    let info = item_info_with(ex, item as usize, need);
     let crate_marker = info.fresh_marker(DEFAULT_CRATE_MARKER);
     let body_marker = info.fresh_marker(DEFAULT_BODY_MARKER);
     let has_copy = list.iter().any(|(n, _)| n == "Copy");
@@ -438,7 +447,19 @@ impl Expander {
         list_idxs: &[u32],
     ) -> Vec<Result<(String, Cow<'static, str>), String>> {
         let list = derive_list(self, item as usize);
-        let info = item_info(self, item as usize);
+        let need_defaults =
+            list_idxs.iter().any(|&idx| list.get(idx as usize).is_some_and(|(n, _)| n == "Default"));
+        let info = item_info_with(
+            self,
+            item as usize,
+            ItemInfoNeed {
+                header_clauses: false,
+                variants: true,
+                field_tys: false,
+                field_defaults: need_defaults,
+                check_enum_default: need_defaults,
+            },
+        );
         let crate_marker = info.fresh_marker(DEFAULT_CRATE_MARKER);
         let body_marker = Cow::Borrowed(DEFAULT_BODY_MARKER);
         let has_copy = list.iter().any(|(n, _)| n == "Copy");

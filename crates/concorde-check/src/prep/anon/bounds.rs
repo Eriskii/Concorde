@@ -1,6 +1,6 @@
 //! Rewriting anonymous consts inside item `where`/generic bounds and RPIT opaque bounds.
 
-use super::const_eval::{identity_args, last_path_seg, paren_bound_arg_tys, seg_type_args};
+use super::const_eval::{last_path_seg, paren_bound_arg_tys, seg_type_args};
 use super::{Rw, is_cand_arg_memo, is_type, valid_list};
 use super::super::synth::PathRes;
 use concorde_resolve::consts::{dk, res};
@@ -187,7 +187,6 @@ pub(super) fn pred_bound_consts(
         if bounds.is_empty() {
             continue;
         }
-        let args = identity_args(facts, w, tcx, def.id);
         let mut rw = Rw {
             d: dump,
             paths,
@@ -196,7 +195,8 @@ pub(super) fn pred_bound_consts(
             def: def.id,
             sites: vec![],
             values_only: def.kind == dk::IMPL,
-            args,
+            args_def: Some(def.id),
+            args_cache: None,
             impl_self,
             memo,
         };
@@ -289,7 +289,6 @@ pub(super) fn opaque_bound_consts(
         if !any {
             continue;
         }
-        let args = identity_args(facts, w, tcx, fd);
         let bounds: Vec<u32> = dump.children(node).into_iter().filter(|&c| dump.kind(c) == k::TRAIT_BOUND).collect();
         // (No impl's `Self` in a fn's opaque bounds.)
         let no_impls = concorde_cpu::FxMap::default();
@@ -301,7 +300,8 @@ pub(super) fn opaque_bound_consts(
             def: fd,
             sites: vec![],
             values_only: false,
-            args,
+            args_def: Some(fd),
+            args_cache: None,
             impl_self: &no_impls,
             memo,
         };

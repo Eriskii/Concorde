@@ -634,6 +634,34 @@ fn main() {
             f_snap.resolved.n(concorde_resolve::consts::slot::DEFS),
             f_fresh.resolved.n(concorde_resolve::consts::slot::DEFS)
         );
+        // Verify Win #7 `splice_with_prefix` matches full `splice` bit-for-bit on every column and `Merged` field!
+        let full_cols = concorde_front::splice::Cols::alloc(&f_snap.ctx, f_snap.ex.arena.len() + 4096).expect("cols");
+        let (full_m, full_cols) =
+            concorde_front::splice::splice(&f_snap.ex, &f_snap.ld, &f_snap.map, full_cols, None).expect("full splice");
+        assert_eq!(f_snap.merged.n, full_m.n);
+        assert_eq!(f_snap.merged.old, full_m.old);
+        assert_eq!(f_snap.merged.range, full_m.range);
+        assert_eq!(f_snap.merged.root, full_m.root);
+        assert_eq!(f_snap.merged.files, full_m.files);
+        assert_eq!(f_snap.merged.mod_files.len(), full_m.mod_files.len());
+        for (a, b) in f_snap.merged.mod_files.iter().zip(&full_m.mod_files) {
+            assert_eq!((a.decl_node, a.file_node), (b.decl_node, b.file_node));
+        }
+        assert_eq!(f_snap.merged.n_dead_dropped, full_m.n_dead_dropped);
+        assert_eq!(f_snap.merged.bodies, full_m.bodies);
+        assert_eq!(f_snap.merged.body_leaves, full_m.body_leaves);
+        assert_eq!(f_snap.merged.head_leaves, full_m.head_leaves);
+        assert_eq!(f_snap.merged.head_cap, full_m.head_cap);
+        assert_eq!(f_snap.merged.opaque_defs, full_m.opaque_defs);
+        assert_eq!(f_snap.merged.local_rules, full_m.local_rules);
+        assert_eq!(f_snap.merged.local_rules_defs, full_m.local_rules_defs);
+        assert_eq!(f_snap.staged.head.as_slice(), full_cols.head.as_slice());
+        assert_eq!(f_snap.staged.parent.as_slice(), full_cols.parent.as_slice());
+        assert_eq!(f_snap.staged.size.as_slice(), full_cols.size.as_slice());
+        assert_eq!(f_snap.staged.tok_lo.as_slice(), full_cols.tok_lo.as_slice());
+        assert_eq!(f_snap.staged.tok_hi.as_slice(), full_cols.tok_hi.as_slice());
+        assert_eq!(f_snap.staged.payload.as_slice(), full_cols.payload.as_slice());
+        assert_eq!(f_snap.staged.node_flags.as_slice(), full_cols.flags.as_slice());
         let _w = f_snap.into_world().expect("std-only into_world");
     }
 

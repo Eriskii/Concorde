@@ -120,7 +120,7 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
     let resolve_one = |b: u32,
                        locals: &mut Vec<[u32; 4]>,
                        out: &mut Vec<[u32; 3]>,
-                       nc: &mut scope::NameCache<64>,
+                       nc: &mut scope::NameCache<{ scope::FAST_NAME_CACHE }>,
                        mc: &mut paths::ModCache,
                        count_status: &mut u32|
      -> u32 {
@@ -144,7 +144,7 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
             meters: Vec::new(),
         };
         let mut locals = Vec::new();
-        let mut nc = scope::NameCache::<64>::new();
+        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
         let mut mc = paths::ModCache::new();
         for &b in bodies {
             out.off.push(out.recs.len() as u32);
@@ -185,9 +185,9 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
     let mut blocks: Vec<Option<BlockOut>> = (0..n_tasks).map(|_| None).collect();
     let slot = SyncSlot(blocks.as_mut_ptr());
     let next = std::sync::atomic::AtomicUsize::new(0);
-    concorde_cpu::shared_pool().run(&|_| {
+    concorde_cpu::shared_pool().run_claimed(&|_| {
         let mut locals = Vec::new();
-        let mut nc = scope::NameCache::<64>::new();
+        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
         let mut mc = paths::ModCache::new();
         loop {
             let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -195,9 +195,11 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
                 break;
             }
             let ti = order[k];
-            let (lo, hi, _) = tasks[ti];
+            let (lo, hi, weight) = tasks[ti];
             let len = hi - lo;
-            let mut recs = Vec::with_capacity(len * 8);
+            // ~1 record per 4 arena nodes (std: 387k recs / 1.46M body nodes): sizes both small blocks and huge
+            // 1-body tasks in a single allocation without geometric realloc churn.
+            let mut recs = Vec::with_capacity(((weight as usize) >> 2).max(len * 4));
             let mut lens = Vec::with_capacity(len);
             let mut status = Vec::with_capacity(len);
             let mut count_status = 0u32;
@@ -214,13 +216,13 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
         }
     });
 
-    let blocks: Vec<BlockOut> = blocks.into_iter().map(Option::unwrap).collect();
     let mut off = Vec::with_capacity(nb + 1);
     let mut status = Vec::with_capacity(nb);
     let mut count_status = 0u32;
     let mut total_recs = 0usize;
     let mut blk_rec_off = Vec::with_capacity(blocks.len());
-    for blk in &blocks {
+    for blk in &mut blocks {
+        let blk = blk.as_mut().unwrap();
         blk_rec_off.push(total_recs);
         count_status |= blk.count_status;
         for &l in &blk.lens {
@@ -228,10 +230,13 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
             total_recs += l as usize;
         }
         status.extend_from_slice(&blk.status);
+        // Release consumed per-block metadata before allocating the flat `recs` buffer.
+        blk.lens = Vec::new();
+        blk.status = Vec::new();
     }
     off.push(total_recs as u32);
 
-    let recs = flatten_block_recs(&blocks, &blk_rec_off, total_recs);
+    let recs = flatten_block_recs(&mut blocks, &blk_rec_off, total_recs);
     TwinOut { recs, off, status, count_status, meters: Vec::new() }
 }
 
@@ -256,8 +261,13 @@ fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32]
     let n_defs = r.n(crate::consts::slot::DEFS);
     let (d0, crates) = (&r.d0.as_slice()[..n_defs], r.crates.as_slice());
     let nb = bodies.len();
-    let resolve_one = |b: u32, out: &mut Vec<[u32; 3]>, mc: &mut paths::ModCache, count_status: &mut u32| -> u32 {
-        if let Some(st) = heads::head_paths_single_pass(&tab, arena, flags, d0, crates, b, out, mc) {
+    let resolve_one = |b: u32,
+                       out: &mut Vec<[u32; 3]>,
+                       nc: &mut scope::NameCache<{ scope::FAST_NAME_CACHE }>,
+                       mc: &mut paths::ModCache,
+                       count_status: &mut u32|
+     -> u32 {
+        if let Some(st) = heads::head_paths_single_pass(&tab, arena, flags, d0, crates, b, out, nc, mc) {
             return st;
         }
         let (mut m, mut o) = (Meter::default(), 0u32);
@@ -276,10 +286,11 @@ fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32]
             count_status: 0,
             meters: Vec::new(),
         };
+        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
         let mut mc = paths::ModCache::new();
         for &b in bodies {
             out.off.push(out.recs.len() as u32);
-            let st = resolve_one(b, &mut out.recs, &mut mc, &mut out.count_status);
+            let st = resolve_one(b, &mut out.recs, &mut nc, &mut mc, &mut out.count_status);
             out.status.push(st);
         }
         out.off.push(out.recs.len() as u32);
@@ -314,7 +325,8 @@ fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32]
     let mut blocks: Vec<Option<BlockOut>> = (0..n_tasks).map(|_| None).collect();
     let slot = SyncSlot(blocks.as_mut_ptr());
     let next = std::sync::atomic::AtomicUsize::new(0);
-    concorde_cpu::shared_pool().run(&|_| {
+    concorde_cpu::shared_pool().run_claimed(&|_| {
+        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
         let mut mc = paths::ModCache::new();
         loop {
             let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -330,7 +342,7 @@ fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32]
             let mut count_status = 0u32;
             for &b in &bodies[lo..hi] {
                 let before = recs.len();
-                let st = resolve_one(b, &mut recs, &mut mc, &mut count_status);
+                let st = resolve_one(b, &mut recs, &mut nc, &mut mc, &mut count_status);
                 lens.push((recs.len() - before) as u32);
                 status.push(st);
             }
@@ -341,13 +353,13 @@ fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32]
         }
     });
 
-    let blocks: Vec<BlockOut> = blocks.into_iter().map(Option::unwrap).collect();
     let mut off = Vec::with_capacity(nb + 1);
     let mut status = Vec::with_capacity(nb);
     let mut count_status = 0u32;
     let mut total_recs = 0usize;
     let mut blk_rec_off = Vec::with_capacity(blocks.len());
-    for blk in &blocks {
+    for blk in &mut blocks {
+        let blk = blk.as_mut().unwrap();
         blk_rec_off.push(total_recs);
         count_status |= blk.count_status;
         for &l in &blk.lens {
@@ -355,31 +367,39 @@ fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32]
             total_recs += l as usize;
         }
         status.extend_from_slice(&blk.status);
+        blk.lens = Vec::new();
+        blk.status = Vec::new();
     }
     off.push(total_recs as u32);
 
-    let recs = flatten_block_recs(&blocks, &blk_rec_off, total_recs);
+    let recs = flatten_block_recs(&mut blocks, &blk_rec_off, total_recs);
     TwinOut { recs, off, status, count_status, meters: Vec::new() }
 }
 
-/// Flattens per-block `[u32; 3]` record slices into one contiguous `Vec`, scattering in parallel across
-/// `shared_pool()` when `total_recs >= 16_384` so multi-million-record outputs never fault pages on one thread.
-fn flatten_block_recs(blocks: &[BlockOut], blk_rec_off: &[usize], total_recs: usize) -> Vec<[u32; 3]> {
+/// Flattens per-block `[u32; 3]` record slices into one contiguous `Vec`, freeing each block immediately after
+/// copying (in parallel across `shared_pool()` for multi-megabyte outputs `>= 262_144` records ≈ 3 MiB when not
+/// running `is_beside()`).
+fn flatten_block_recs(blocks: &mut [Option<BlockOut>], blk_rec_off: &[usize], total_recs: usize) -> Vec<[u32; 3]> {
     let mut recs: Vec<[u32; 3]> = Vec::with_capacity(total_recs);
-    if total_recs < 16_384 || blocks.len() <= 1 {
-        for blk in blocks {
+    if total_recs < 262_144 || blocks.len() <= 1 || concorde_cpu::is_beside() {
+        for blk in blocks.iter_mut() {
+            let blk = blk.take().unwrap();
             recs.extend_from_slice(&blk.recs);
         }
         return recs;
     }
     let dst = concorde_cpu::RawSlice::new(recs.as_mut_ptr(), total_recs);
+    let slot = SyncSlot(blocks.as_mut_ptr());
     concorde_cpu::shared_pool().for_each_claimed(blocks.len(), 0, |bi| {
-        let src = &blocks[bi].recs;
-        if !src.is_empty() {
+        // SAFETY: `for_each_claimed` visits each `bi` in `0..blocks.len()` at most once; taking moves `BlockOut`
+        // exclusively onto this worker so `blk.recs` is copied and freed in parallel.
+        let blk = unsafe { slot.take(bi).unwrap() };
+        if !blk.recs.is_empty() {
             let lo = blk_rec_off[bi];
-            // SAFETY: block `bi` exclusively owns `[lo, lo + src.len())` inside `recs`'s reserved capacity.
-            unsafe { dst.slice_mut(lo, lo + src.len()).copy_from_slice(src) };
+            // SAFETY: block `bi` exclusively owns `[lo, lo + blk.recs.len())` inside `recs`'s reserved capacity.
+            unsafe { dst.slice_mut(lo, lo + blk.recs.len()).copy_from_slice(&blk.recs) };
         }
+        drop(blk);
     });
     // SAFETY: disjoint block ranges cover `0..total_recs`.
     unsafe { recs.set_len(total_recs) };
@@ -417,6 +437,13 @@ impl<T> SyncSlot<T> {
     unsafe fn write(&self, i: usize, v: T) {
         // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
         unsafe { *self.0.add(i) = v };
+    }
+}
+impl<T> SyncSlot<Option<T>> {
+    #[inline]
+    unsafe fn take(&self, i: usize) -> Option<T> {
+        // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
+        unsafe { (*self.0.add(i)).take() }
     }
 }
 
@@ -464,7 +491,7 @@ fn run(
     let mut blocks: Vec<Option<BlockOut>> = (0..n_blocks).map(|_| None).collect();
     let slot = SyncSlot(blocks.as_mut_ptr());
     let next = std::sync::atomic::AtomicUsize::new(0);
-    concorde_cpu::shared_pool().run(&|_| {
+    concorde_cpu::shared_pool().run_claimed(&|_| {
         let mut locals = Vec::new();
         loop {
             let bi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -497,13 +524,13 @@ fn run(
         }
     });
 
-    let blocks: Vec<BlockOut> = blocks.into_iter().map(Option::unwrap).collect();
     let mut off = Vec::with_capacity(nb + 1);
     let mut status = Vec::with_capacity(nb);
     let mut meters = if keep_meters { Vec::with_capacity(nb) } else { Vec::new() };
     let mut count_status = 0u32;
     let mut total_recs = 0usize;
     for blk in &blocks {
+        let blk = blk.as_ref().unwrap();
         count_status |= blk.count_status;
         for &l in &blk.lens {
             off.push(total_recs as u32);
@@ -521,7 +548,7 @@ fn run(
     // 18 pool threads simultaneously serializes on XNU's `vm_map` lock (2.8 ms sys time) and stalls concurrent side
     // jobs (`flatten ahead`), whereas one thread faults + copies linearly in ~0.4 ms with zero contention.
     for blk in &blocks {
-        recs.extend_from_slice(&blk.recs);
+        recs.extend_from_slice(&blk.as_ref().unwrap().recs);
     }
     TwinOut { recs, off, status, count_status, meters }
 }
@@ -711,9 +738,10 @@ mod tests {
             dyn_cap: 0,
             sb,
             n_ext: 0,
+            prim_bloom: Tab::compute_prim_bloom(&wk_tab),
         };
 
-        let mut nc = scope::NameCache::<64>::new();
+        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
         let mut mc = paths::ModCache::new();
         let mut locals_fast = Vec::new();
         let mut locals_ref = Vec::new();
@@ -847,9 +875,10 @@ mod tests {
             dyn_cap: 0,
             sb,
             n_ext: 0,
+            prim_bloom: Tab::compute_prim_bloom(&wk_tab),
         };
 
-        let mut nc = scope::NameCache::<64>::new();
+        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
         let mut mc = paths::ModCache::new();
         let mut locals = Vec::new();
         let mut out = Vec::new();
@@ -943,8 +972,10 @@ mod tests {
             dyn_cap: 0,
             sb,
             n_ext: 0,
+            prim_bloom: Tab::compute_prim_bloom(&wk_tab),
         };
 
+        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
         let mut mc = paths::ModCache::new();
         for b in [2u32, 8u32] {
             let (mut m, mut o) = (Meter::default(), 0u32);
@@ -952,11 +983,127 @@ mod tests {
             let cnt = head_count(&arena, &flags, b, &mut m, &mut o);
             let ref_st = head_paths(&tab, &arena, &flags, &d0, &crates, b, cnt, &mut ref_out, &mut m);
             let mut fast_out = Vec::new();
-            let fast_st = heads::head_paths_single_pass(&tab, &arena, &flags, &d0, &crates, b, &mut fast_out, &mut mc)
-                .expect("single-pass head_paths succeeds");
+            let fast_st =
+                heads::head_paths_single_pass(&tab, &arena, &flags, &d0, &crates, b, &mut fast_out, &mut nc, &mut mc)
+                    .expect("single-pass head_paths succeeds");
             assert_eq!(fast_st, ref_st, "status mismatch for body {b}");
             assert_eq!(fast_out, ref_out, "records mismatch for body {b}");
         }
+    }
+
+    #[test]
+    fn wave118_look_in_fast_path_and_prim_bloom_match_reference_meters() {
+        use crate::consts::wk;
+        use look::{LK_ABSENT, LK_FOUND, LK_INDET};
+
+        let mut wk_tab = vec![NONE; 32];
+        for i in 0..19 {
+            wk_tab[wk::PRIM0 + i] = 500 + (i as u32) * 37;
+        }
+        let sb = 16u32;
+        let ent_key = |c: u32, ns: u32, name: u32| -> u64 {
+            ((c as u64) << (sb + 2)) | ((ns as u64) << sb) | name as u64
+        };
+        // Containers: 0 (root, glob -> 1), 1 (child of 0, glob -> 2), 2 (child of 1, no globs).
+        let cinfo = vec![[0, NONE, dk::MOD, 0], [1, 0, dk::MOD, 0], [2, 1, dk::MOD, 0]];
+        let d1 = vec![[0, 0, 0, 0]; 8];
+        // Entries:
+        // c=0: sym 10 (explicit public), sym 11 (pending public)
+        // c=1: sym 20 (explicit vis=1), sym 21 (explicit public)
+        // c=2: sym 30 (explicit public)
+        let ekey = vec![
+            ent_key(0, NS_TYPE, 10),
+            ent_key(0, NS_TYPE, 11),
+            ent_key(1, NS_TYPE, 20),
+            ent_key(1, NS_TYPE, 21),
+            ent_key(2, NS_TYPE, 30),
+        ];
+        let eval = vec![
+            res::make(res::DEF, 1),
+            0, // pending
+            res::make(res::DEF, 2),
+            res::make(res::DEF, 3),
+            res::make(res::DEF, 4),
+        ];
+        let evis = vec![PUBLIC, PUBLIC, 1, PUBLIC, PUBLIC];
+        let seg_tab = vec![[0, 2], [2, 4], [4, 5]];
+        let glob0 = vec![[0, PUBLIC, 0, 0], [1, PUBLIC, 0, 0]];
+        let gtarget = vec![2, 3]; // target+1 -> c=1, c=2
+        let gseg = vec![[0, 1], [1, 2], [2, 2]];
+        let cprelude = vec![NONE];
+        let croot = vec![0];
+        let croot_def = vec![0];
+        let tab = Tab {
+            d1: &d1,
+            cinfo: &cinfo,
+            ekey: &ekey,
+            eval: &eval,
+            evis: &evis,
+            seg: &seg_tab,
+            glob0: &glob0,
+            gtarget: &gtarget,
+            gseg: &gseg,
+            cprelude: &cprelude,
+            croot: &croot,
+            croot_def: &croot_def,
+            ext_key: &[],
+            ext_val: &[],
+            wk: &wk_tab,
+            dyn_ext: &[],
+            dyn_n: 0,
+            dyn_cap: 0,
+            sb,
+            n_ext: 0,
+            prim_bloom: Tab::compute_prim_bloom(&wk_tab),
+        };
+
+        // 1. Primitive bloom filter: exact match for all 19 primitives, 0 for all others and NONE.
+        for i in 0..19 {
+            let sym = wk_tab[wk::PRIM0 + i];
+            assert_eq!(tab.prim_of(sym), res::make(res::PRIM, i as u32));
+        }
+        assert_eq!(tab.prim_of(NONE), 0);
+        for s in 0..2000u32 {
+            if !wk_tab[wk::PRIM0..wk::PRIM0 + 19].contains(&s) {
+                assert_eq!(tab.prim_of(s), 0, "false positive prim_of({s})");
+            }
+        }
+
+        // 2. Visibility fast paths preserve exact Meter::CONTS.
+        let (mut m, mut o) = (Meter::default(), 0u32);
+        assert!(tab.vis_accessible(PUBLIC, 2, &mut o, &mut m));
+        assert_eq!(m.sum[class::CONTS], 0);
+        assert!(tab.vis_accessible(1, 1, &mut o, &mut m));
+        assert_eq!(m.sum[class::CONTS], 1);
+        assert!(tab.vis_ge(1, 1, &mut o, &mut m));
+        assert_eq!(m.sum[class::CONTS], 2);
+        assert!(tab.vis_accessible(1, 2, &mut o, &mut m));
+        assert_eq!(m.sum[class::CONTS], 4);
+        assert!(!tab.vis_accessible(2, 1, &mut o, &mut m));
+
+        // 3. `look_in` explicit hit, zero-glob miss, pending, and 2-hop glob resolution + exact LOOK fuel.
+        let none3 = [NONE; 3];
+        let (mut m, mut o) = (Meter::default(), 0u32);
+        let r = tab.look_in(0, NS_TYPE, 10, NONE, none3, 0, &mut o, &mut m);
+        assert_eq!((r.status, r.res), (LK_FOUND, res::make(res::DEF, 1)));
+        assert_eq!(m.sum[class::LOOK], 2); // 1 top + 1 explicit entry
+
+        let (mut m, mut o) = (Meter::default(), 0u32);
+        let r = tab.look_in(0, NS_TYPE, 11, NONE, none3, 0, &mut o, &mut m);
+        assert_eq!(r.status, LK_INDET);
+        assert_eq!(m.sum[class::LOOK], 2);
+
+        let (mut m, mut o) = (Meter::default(), 0u32);
+        let r = tab.look_in(2, NS_TYPE, 999, NONE, none3, 2, &mut o, &mut m);
+        assert_eq!(r.status, LK_ABSENT);
+        assert_eq!(m.sum[class::LOOK], 1); // zero-glob fast path
+
+        let (mut m, mut o) = (Meter::default(), 0u32);
+        let r = tab.look_in(0, NS_TYPE, 30, NONE, none3, 0, &mut o, &mut m);
+        assert_eq!((r.status, r.res), (LK_FOUND, res::make(res::DEF, 4)));
+        assert_eq!(o, 0);
+        // 1 (sp=0 top) + 1 (glob 0->1) + 1 (sp=1 top) + 1 (glob 1->2) + 1 (sp=2 top) + 1 (entry 30) + 1 (sp=1 pop) + 1 (sp=0 pop) = 8
+        assert_eq!(m.sum[class::LOOK], 8);
     }
 
     #[test]
@@ -1003,5 +1150,597 @@ mod tests {
             assert_eq!(pres_b, pres_a);
             assert_eq!(pflags_b, pflags_a);
         }
+    }
+
+    #[test]
+    fn wave122_block_globs_and_name_cache_match_two_pass() {
+        use crate::consts::{NONE, NS_TYPE, NS_VALUE, PUBLIC, dk, res};
+        use concorde_syntax::ast as k;
+
+        // Containers: 0 = root mod, 1 = EnumA, 2 = EnumB.
+        // Defs: 0 = root mod, 1 = EnumA, 2 = EnumB, 3 = fn f, 4 = EnumA::V1, 5 = EnumA::V2,
+        //       6 = EnumA::Dual (ty), 7 = EnumA::Dual (val), 8 = EnumB::V1, 9 = EnumB::V3.
+        let sym_ea = 50u32;
+        let sym_eb = 51u32;
+        let sym_v1 = 100u32;
+        let sym_v2 = 101u32;
+        let sym_dual = 102u32;
+        let sym_v3 = 103u32;
+        let sb = 10u32;
+        let ekey_of = |c: u32, ns: u32, name: u32| -> u64 { ((c as u64) << (sb + 2)) | ((ns as u64) << sb) | name as u64 };
+        let ekey = vec![
+            // c = 0 (root mod): EnumA, EnumB in NS_TYPE
+            ekey_of(0, NS_TYPE, sym_ea),
+            ekey_of(0, NS_TYPE, sym_eb),
+            // c = 1 (EnumA): Dual in NS_TYPE; V1, V2, Dual in NS_VALUE
+            ekey_of(1, NS_TYPE, sym_dual),
+            ekey_of(1, NS_VALUE, sym_v1),
+            ekey_of(1, NS_VALUE, sym_v2),
+            ekey_of(1, NS_VALUE, sym_dual),
+            // c = 2 (EnumB): V1, V3 in NS_VALUE
+            ekey_of(2, NS_VALUE, sym_v1),
+            ekey_of(2, NS_VALUE, sym_v3),
+        ];
+        let eval = vec![
+            res::make(res::DEF, 1),
+            res::make(res::DEF, 2),
+            res::make(res::DEF, 6),
+            res::make(res::DEF, 4),
+            res::make(res::DEF, 5),
+            res::make(res::DEF, 7),
+            res::make(res::DEF, 8),
+            res::make(res::DEF, 9),
+        ];
+        let evis = vec![PUBLIC; eval.len()];
+        let seg = vec![[0, 2], [2, 6], [6, 8]];
+        let gseg = vec![[0, 0]; 3];
+        let cinfo = vec![[0, NONE, dk::MOD, 0], [1, 0, dk::ENUM, 0], [2, 0, dk::ENUM, 0]];
+        let d1 = vec![
+            [NONE, 0, 0, 0], // 0: root mod
+            [0, 1, 0, 0],    // 1: EnumA -> cont 1
+            [0, 2, 0, 0],    // 2: EnumB -> cont 2
+            [0, NONE, 0, 0], // 3: fn f in mod 0
+            [1, NONE, 0, 0],
+            [1, NONE, 0, 0],
+            [1, NONE, 0, 0],
+            [1, NONE, 0, 0],
+            [2, NONE, 0, 0],
+            [2, NONE, 0, 0],
+        ];
+        let wk = vec![NONE; 32];
+        let tab = Tab {
+            d1: &d1,
+            cinfo: &cinfo,
+            ekey: &ekey,
+            eval: &eval,
+            evis: &evis,
+            seg: &seg,
+            glob0: &[],
+            gtarget: &[],
+            gseg: &gseg,
+            cprelude: &[NONE],
+            croot: &[0],
+            croot_def: &[0],
+            ext_key: &[],
+            ext_val: &[],
+            wk: &wk,
+            dyn_ext: &[],
+            dyn_n: 0,
+            dyn_cap: 0,
+            sb,
+            n_ext: 0,
+            prim_bloom: Tab::compute_prim_bloom(&wk),
+        };
+
+        // Build a synthetic AST arena for `fn f() { { use EnumA::*; V1; V2; Dual; Dual(ty); V3; V1; } { use EnumB::*; V1; V3; V2; } }`.
+        let mut head = Vec::<u32>::new();
+        let mut parent = Vec::<u32>::new();
+        let mut size = Vec::<u32>::new();
+        let mut payload = Vec::<u32>::new();
+        let push = |h: &mut Vec<u32>, p: &mut Vec<u32>, s: &mut Vec<u32>, pl: &mut Vec<u32>, kd: u16, fl: u32, par: u32, pay: u32| -> u32 {
+            let idx = h.len() as u32;
+            h.push((fl << 16) | kd as u32);
+            p.push(par);
+            s.push(1);
+            pl.push(pay);
+            idx
+        };
+        let finish = |s: &mut Vec<u32>, idx: u32| {
+            s[idx as usize] = (s.len() as u32) - idx;
+        };
+        let add_path = |h: &mut Vec<u32>, p: &mut Vec<u32>, s: &mut Vec<u32>, pl: &mut Vec<u32>, par: u32, kd: u16, sym: u32| {
+            let pn = push(h, p, s, pl, kd, 0, par, 0);
+            push(h, p, s, pl, k::PATH_SEG, 0, pn, sym);
+            finish(s, pn);
+        };
+        let add_glob = |h: &mut Vec<u32>, p: &mut Vec<u32>, s: &mut Vec<u32>, pl: &mut Vec<u32>, par: u32, sym: u32| {
+            let u = push(h, p, s, pl, k::USE, 0, par, 0);
+            let ut = push(h, p, s, pl, k::USE_TREE, k::F_GLOB, u, NONE);
+            push(h, p, s, pl, k::PATH_SEG, 0, ut, sym);
+            finish(s, ut);
+            finish(s, u);
+        };
+
+        let fn_node = push(&mut head, &mut parent, &mut size, &mut payload, k::FN, 0, NONE, 999);
+        let body_node = push(&mut head, &mut parent, &mut size, &mut payload, k::FN_BODY, 0, fn_node, 0);
+        // Sibling block 1: `use EnumA::*;`
+        let b1 = push(&mut head, &mut parent, &mut size, &mut payload, k::E_BLOCK, 0, body_node, 0);
+        add_glob(&mut head, &mut parent, &mut size, &mut payload, b1, sym_ea);
+        add_path(&mut head, &mut parent, &mut size, &mut payload, b1, k::E_PATH, sym_v1);
+        add_path(&mut head, &mut parent, &mut size, &mut payload, b1, k::E_PATH, sym_v2);
+        add_path(&mut head, &mut parent, &mut size, &mut payload, b1, k::TY_PATH, sym_dual);
+        add_path(&mut head, &mut parent, &mut size, &mut payload, b1, k::E_PATH, sym_dual);
+        add_path(&mut head, &mut parent, &mut size, &mut payload, b1, k::E_PATH, sym_v3);
+        add_path(&mut head, &mut parent, &mut size, &mut payload, b1, k::E_PATH, sym_v1);
+        finish(&mut size, b1);
+        // Sibling block 2 (reuses the same `blocks[0]` slot!): `use EnumB::*;`
+        let b2 = push(&mut head, &mut parent, &mut size, &mut payload, k::E_BLOCK, 0, body_node, 0);
+        add_glob(&mut head, &mut parent, &mut size, &mut payload, b2, sym_eb);
+        add_path(&mut head, &mut parent, &mut size, &mut payload, b2, k::E_PATH, sym_v1);
+        add_path(&mut head, &mut parent, &mut size, &mut payload, b2, k::E_PATH, sym_v3);
+        add_path(&mut head, &mut parent, &mut size, &mut payload, b2, k::E_PATH, sym_v2);
+        finish(&mut size, b2);
+        finish(&mut size, body_node);
+        finish(&mut size, fn_node);
+
+        let tok_lo = vec![0u32; head.len()];
+        let arena = Arena {
+            head: &head,
+            parent: &parent,
+            size: &size,
+            tok_lo: &tok_lo,
+            payload: &payload,
+            tok_ctx: &[],
+            ctx_crate: &[],
+            ctx_site: &[],
+            ctx_strip: &[],
+            ctx_def: &[],
+        };
+        let d0_sorted = vec![
+            [fn_node, dk::FN, 999, NONE],
+            [1000, dk::ENUM, sym_ea, NONE],
+            [1001, dk::ENUM, sym_eb, NONE],
+            [1002, dk::VARIANT, sym_v1, 1],
+            [1003, dk::VARIANT, sym_v2, 1],
+            [1004, dk::STRUCT, sym_dual, 1],
+            [1005, dk::CONST, sym_dual, 1],
+            [1006, dk::VARIANT, sym_v1, 2],
+            [1007, dk::VARIANT, sym_v3, 2],
+        ];
+        let d1_sorted = vec![
+            [0, NONE, 0, 0], // 0: fn f in mod 0
+            [0, 1, 0, 0],    // 1: EnumA -> cont 1
+            [0, 2, 0, 0],    // 2: EnumB -> cont 2
+            [1, NONE, 0, 0], // 3: EnumA::V1
+            [1, NONE, 0, 0], // 4: EnumA::V2
+            [1, NONE, 0, 0], // 5: EnumA::Dual (ty)
+            [1, NONE, 0, 0], // 6: EnumA::Dual (val)
+            [2, NONE, 0, 0], // 7: EnumB::V1
+            [2, NONE, 0, 0], // 8: EnumB::V3
+        ];
+        let eval_sorted = vec![
+            res::make(res::DEF, 1),
+            res::make(res::DEF, 2),
+            res::make(res::DEF, 5),
+            res::make(res::DEF, 3),
+            res::make(res::DEF, 4),
+            res::make(res::DEF, 6),
+            res::make(res::DEF, 7),
+            res::make(res::DEF, 8),
+        ];
+        let tab = Tab { d1: &d1_sorted, eval: &eval_sorted, ..tab };
+        let crates = [[0, 0, 0, 0]];
+
+        let (mut m_ref, mut o_ref) = (Meter::default(), 0u32);
+        let (cnt, nloc) = body_count(&arena, body_node, &mut m_ref, &mut o_ref);
+        let mut ref_recs = Vec::new();
+        let mut ref_locals = Vec::new();
+        let ref_st = bodies::body_paths_with(
+            &tab,
+            &arena,
+            &d0_sorted,
+            &crates,
+            body_node,
+            cnt,
+            nloc as usize,
+            &mut ref_locals,
+            &mut ref_recs,
+            &mut m_ref,
+        );
+
+        let mut fast_recs = Vec::new();
+        let mut fast_locals = Vec::new();
+        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
+        let mut mc = paths::ModCache::new();
+        let fast_st = bodies::body_paths_single_pass(
+            &tab,
+            &arena,
+            &d0_sorted,
+            &crates,
+            body_node,
+            &mut fast_locals,
+            &mut fast_recs,
+            &mut nc,
+            &mut mc,
+        )
+        .expect("single-pass must succeed");
+
+        assert_eq!(fast_st, ref_st);
+        assert_eq!(fast_recs, ref_recs);
+        // Spot-check key resolutions: b1 has EnumA::V1 (def 3), Dual(ty=5, val=6); b2 has EnumB::V1 (def 7), V3 (def 8).
+        assert_eq!(fast_recs[1][1], res::make(res::DEF, 3)); // b1 V1 -> EnumA::V1
+        assert_eq!(fast_recs[3][1], res::make(res::DEF, 5)); // b1 Dual (ty) -> EnumA::Dual (ty)
+        assert_eq!(fast_recs[4][1], res::make(res::DEF, 6)); // b1 Dual (val) -> EnumA::Dual (val)
+        assert_eq!(fast_recs[8][1], res::make(res::DEF, 7)); // b2 V1 -> EnumB::V1 (not stale EnumA::V1!)
+        assert_eq!(fast_recs[9][1], res::make(res::DEF, 8)); // b2 V3 -> EnumB::V3
+    }
+
+    #[test]
+    fn wave125_local_bloom_matches_two_pass_across_shadowing_or_pats_and_globals() {
+        use crate::consts::{NONE, NS_VALUE, PUBLIC, dk, res};
+        use concorde_syntax::ast as k;
+
+        // Build a synthetic fn with:
+        //  - 40 distinct local bindings (`let x0 = g0; ...; let x39 = g19;`)
+        //  - an inner block that shadows `x0` and expires before a later use of `x0`
+        //  - an or-pattern (`match x2 { p | p => p }`) sharing one binding node
+        //  - 20 global value references (module-level fns never bound as locals, exercising bloom fast-reject)
+        let mut head: Vec<u32> = Vec::new();
+        let mut parent: Vec<u32> = Vec::new();
+        let mut size: Vec<u32> = Vec::new();
+        let mut payload: Vec<u32> = Vec::new();
+        macro_rules! push {
+            ($kind:expr, $flags:expr, $par:expr, $pay:expr) => {{
+                let id = head.len() as u32;
+                head.push(($kind as u32) | (($flags as u32) << 16));
+                parent.push($par);
+                size.push(1);
+                payload.push($pay);
+                id
+            }};
+        }
+
+        let fn_node = push!(k::FN, k::F_HAS_BODY, NONE, 999);
+        let body_node = push!(k::FN_BODY, 0, fn_node, 0);
+        let blk_main = push!(k::E_BLOCK, 0, body_node, 0);
+
+        let sym_local = |idx: u32| 100 + idx;
+        let sym_global = |idx: u32| 500 + idx;
+
+        // 40 `let x_i = g_i;` statements (each tests bloom miss on fresh `PAT_IDENT` + bloom miss on global `E_PATH`).
+        let mut local_pats = Vec::new();
+        for idx in 0..40u32 {
+            let stmt = push!(k::STMT_LET, 0, blk_main, 0);
+            let pat = push!(k::PAT_IDENT, 0, stmt, sym_local(idx));
+            local_pats.push(pat);
+            let e_path = push!(k::E_PATH, 0, stmt, 0);
+            let _ = push!(k::PATH_SEG, 0, e_path, sym_global(idx % 20));
+            size[e_path as usize] = 2;
+            size[stmt as usize] = 4;
+        }
+
+        // Inner block shadowing `x0`, then referencing `x0` (must resolve to inner `pat_inner`).
+        let blk_inner = push!(k::E_BLOCK, 0, blk_main, 0);
+        let stmt_sh = push!(k::STMT_LET, 0, blk_inner, 0);
+        let pat_inner = push!(k::PAT_IDENT, 0, stmt_sh, sym_local(0));
+        let e_sh_init = push!(k::E_PATH, 0, stmt_sh, 0);
+        let _ = push!(k::PATH_SEG, 0, e_sh_init, sym_local(1));
+        size[e_sh_init as usize] = 2;
+        size[stmt_sh as usize] = 4;
+        let e_inner_use = push!(k::E_PATH, 0, blk_inner, 0);
+        let _ = push!(k::PATH_SEG, 0, e_inner_use, sym_local(0));
+        size[e_inner_use as usize] = 2;
+        size[blk_inner as usize] = 1 + 4 + 2;
+
+        // After inner block ends, `x0` must resolve back to outer `local_pats[0]` (expired inner local popped).
+        let e_outer_use = push!(k::E_PATH, 0, blk_main, 0);
+        let _ = push!(k::PATH_SEG, 0, e_outer_use, sym_local(0));
+        size[e_outer_use as usize] = 2;
+
+        // Match arm with or-pattern `p | p => p` (tests duplicate or-pattern binding check with bloom hit).
+        let e_match = push!(k::E_MATCH, 0, blk_main, 0);
+        let e_scrut = push!(k::E_PATH, 0, e_match, 0);
+        let _ = push!(k::PATH_SEG, 0, e_scrut, sym_local(2));
+        size[e_scrut as usize] = 2;
+        let arm = push!(k::ARM, 0, e_match, 0);
+        let pat_or = push!(k::PAT_OR, 0, arm, 0);
+        let p_sym = 300u32;
+        let pat_p1 = push!(k::PAT_IDENT, 0, pat_or, p_sym);
+        let pat_p2 = push!(k::PAT_IDENT, 0, pat_or, p_sym);
+        size[pat_or as usize] = 3;
+        let e_arm_body = push!(k::E_PATH, 0, arm, 0);
+        let _ = push!(k::PATH_SEG, 0, e_arm_body, p_sym);
+        size[e_arm_body as usize] = 2;
+        size[arm as usize] = 1 + 3 + 2;
+        size[e_match as usize] = 1 + 2 + 6;
+
+        let total_nodes = head.len() as u32;
+        size[blk_main as usize] = total_nodes - blk_main;
+        size[body_node as usize] = total_nodes - body_node;
+        size[fn_node as usize] = total_nodes - fn_node;
+
+        let tok_lo = vec![0u32; head.len()];
+        let arena = Arena {
+            head: &head,
+            parent: &parent,
+            size: &size,
+            tok_lo: &tok_lo,
+            payload: &payload,
+            tok_ctx: &[],
+            ctx_crate: &[],
+            ctx_site: &[],
+            ctx_strip: &[],
+            ctx_def: &[],
+        };
+
+        // Module 0 defines 20 global fns `sym_global(0..20)`.
+        let sb = 12u32;
+        let ekey_of = |c: u32, ns: u32, name: u32| -> u64 { ((c as u64) << (sb + 2)) | ((ns as u64) << sb) | name as u64 };
+        let mut d0 = vec![[fn_node, dk::FN, 999, NONE]];
+        let mut d1 = vec![[0u32, NONE, 0, 0]];
+        let mut ekey = Vec::new();
+        let mut eval = Vec::new();
+        for idx in 0..20u32 {
+            let def_id = d0.len() as u32;
+            d0.push([1000 + idx, dk::FN, sym_global(idx), NONE]);
+            d1.push([0, NONE, 0, 0]);
+            ekey.push(ekey_of(0, NS_VALUE, sym_global(idx)));
+            eval.push(res::make(res::DEF, def_id));
+        }
+        let evis = vec![PUBLIC; eval.len()];
+        let seg = vec![[0u32, ekey.len() as u32]];
+        let gseg = vec![[0u32, 0]];
+        let cinfo = vec![[0u32, NONE, dk::MOD, 0]];
+        let wk = vec![NONE; crate::consts::N_WK];
+        let crates = [[0u32, 0, 0, 0]];
+        let tab = Tab {
+            d1: &d1,
+            cinfo: &cinfo,
+            ekey: &ekey,
+            eval: &eval,
+            evis: &evis,
+            seg: &seg,
+            glob0: &[],
+            gtarget: &[],
+            gseg: &gseg,
+            cprelude: &[NONE],
+            croot: &[0],
+            croot_def: &[0],
+            ext_key: &[],
+            ext_val: &[],
+            wk: &wk,
+            dyn_ext: &[],
+            dyn_n: 0,
+            dyn_cap: 0,
+            sb,
+            n_ext: 0,
+            prim_bloom: Tab::compute_prim_bloom(&wk),
+        };
+
+        let (mut m_ref, mut o_ref) = (Meter::default(), 0u32);
+        let (cnt, nloc) = body_count(&arena, body_node, &mut m_ref, &mut o_ref);
+        let mut ref_recs = Vec::new();
+        let mut ref_locals = Vec::new();
+        let ref_st = bodies::body_paths_with(
+            &tab, &arena, &d0, &crates, body_node, cnt, nloc as usize, &mut ref_locals, &mut ref_recs, &mut m_ref,
+        );
+
+        let mut fast_recs = Vec::new();
+        let mut fast_locals = Vec::new();
+        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
+        let mut mc = paths::ModCache::new();
+        let fast_st = bodies::body_paths_single_pass(
+            &tab, &arena, &d0, &crates, body_node, &mut fast_locals, &mut fast_recs, &mut nc, &mut mc,
+        )
+        .expect("single-pass must succeed");
+
+        assert_eq!(fast_st, ref_st);
+        assert_eq!(fast_recs, ref_recs);
+        // Verify inner shadow, outer restore after block exit, and or-pattern deduplication.
+        let find_res = |node: u32| fast_recs.iter().find(|r| r[0] == node).expect("record present")[1];
+        assert_eq!(find_res(e_inner_use), res::make(res::LOCAL, pat_inner));
+        assert_eq!(find_res(e_outer_use), res::make(res::LOCAL, local_pats[0]));
+        assert_eq!(find_res(pat_p1), res::make(res::LOCAL, pat_p1));
+        assert_eq!(find_res(pat_p2), res::make(res::LOCAL, pat_p1));
+        assert_eq!(find_res(e_arm_body), res::make(res::LOCAL, pat_p1));
+    }
+
+    #[test]
+    fn wave138_single_pass_binding_and_local_fast_paths_bit_exact() {
+        use crate::consts::{PUBLIC, dk};
+        use concorde_lex::sym;
+        use concorde_syntax::ast as k;
+
+        let mut head = Vec::new();
+        let mut parent = Vec::new();
+        let mut size = Vec::new();
+        let mut payload = Vec::new();
+        macro_rules! push {
+            ($kd:expr, $fl:expr, $par:expr, $pl:expr) => {{
+                let id = head.len() as u32;
+                head.push(($kd as u32) | (($fl as u32) << 16));
+                parent.push($par);
+                size.push(1);
+                payload.push($pl);
+                id
+            }};
+        }
+
+        let sym_const = 200u32;
+        let sym_struct = 201u32;
+        let sym_mut = 300u32;
+        let sym_ref = 301u32;
+        let sym_sub = 302u32;
+        let sym_field = 303u32;
+        let sym_plain = 304u32;
+
+        let file = push!(k::FILE, 0, NONE, NONE);
+        let fn_node = push!(k::FN, k::F_HAS_BODY, file, 100);
+        let body_node = push!(k::FN_BODY, 0, fn_node, NONE);
+        let blk = push!(k::E_BLOCK, 0, body_node, NONE);
+
+        // 1. `let mut m = C;` (`!pbc` PAT_IDENT with `F_PAT_MUT` + single-seg global E_PATH)
+        let s1 = push!(k::STMT_LET, 0, blk, NONE);
+        let pat_mut = push!(k::PAT_IDENT, k::F_PAT_MUT, s1, sym_mut);
+        let e_c1 = push!(k::E_PATH, 0, s1, 0);
+        let _ = push!(k::PATH_SEG, 0, e_c1, sym_const);
+        size[e_c1 as usize] = head.len() as u32 - e_c1;
+        size[s1 as usize] = head.len() as u32 - s1;
+
+        // 2. `let ref r = m;` (`!pbc` PAT_IDENT with `F_PAT_REF` + single-seg local E_PATH hit)
+        let s2 = push!(k::STMT_LET, 0, blk, NONE);
+        let pat_ref = push!(k::PAT_IDENT, k::F_PAT_REF, s2, sym_ref);
+        let e_m_use = push!(k::E_PATH, 0, s2, 0);
+        let _ = push!(k::PATH_SEG, 0, e_m_use, sym_mut);
+        size[e_m_use as usize] = head.len() as u32 - e_m_use;
+        size[s2 as usize] = head.len() as u32 - s2;
+
+        // 3. `let sub @ _ = r;` (`!pbc` PAT_IDENT with `F_HAS_SUB` + `_` PAT_IDENT)
+        let s3 = push!(k::STMT_LET, 0, blk, NONE);
+        let pat_sub = push!(k::PAT_IDENT, k::F_HAS_SUB, s3, sym_sub);
+        let pat_under = push!(k::PAT_IDENT, k::F_PAT_MUT, s3, sym::UNDERSCORE);
+        let e_r_use = push!(k::E_PATH, 0, s3, 0);
+        let _ = push!(k::PATH_SEG, 0, e_r_use, sym_ref);
+        size[e_r_use as usize] = head.len() as u32 - e_r_use;
+        size[s3 as usize] = head.len() as u32 - s3;
+
+        // 4. `let S { f, _ } = sub;` (PAT_STRUCT + shorthand PAT_FIELD + non-shorthand PAT_FIELD + TY_PATH)
+        let s4 = push!(k::STMT_LET, 0, blk, NONE);
+        let pat_st = push!(k::PAT_STRUCT, 0, s4, NONE);
+        let pat_st_path = push!(k::PAT_PATH, 0, pat_st, 0);
+        let _ = push!(k::PATH_SEG, 0, pat_st_path, sym_struct);
+        size[pat_st_path as usize] = head.len() as u32 - pat_st_path;
+        let pat_fld_sh = push!(k::PAT_FIELD, k::F_SHORTHAND, pat_st, sym_field);
+        let pat_fld_under = push!(k::PAT_FIELD, k::F_SHORTHAND, pat_st, sym::UNDERSCORE);
+        let _pat_fld_non_sh = push!(k::PAT_FIELD, 0, pat_st, sym_plain);
+        size[pat_st as usize] = head.len() as u32 - pat_st;
+        let ty_ann = push!(k::TY_PATH, 0, s4, 0);
+        let _ = push!(k::PATH_SEG, 0, ty_ann, sym_struct);
+        size[ty_ann as usize] = head.len() as u32 - ty_ann;
+        size[s4 as usize] = head.len() as u32 - s4;
+
+        // 5. `let C = f;` (plain `pbc` PAT_IDENT matching module const `sym_const` — MUST stay DEF, not LOCAL!)
+        let s5 = push!(k::STMT_LET, 0, blk, NONE);
+        let pat_const = push!(k::PAT_IDENT, 0, s5, sym_const);
+        let e_f_use = push!(k::E_PATH, 0, s5, 0);
+        let _ = push!(k::PATH_SEG, 0, e_f_use, sym_field);
+        size[e_f_use as usize] = head.len() as u32 - e_f_use;
+        size[s5 as usize] = head.len() as u32 - s5;
+
+        // 6. `S { f, ..m }` (E_STRUCT first child E_PATH => NS_TYPE, E_FIELD_INIT shorthand, base E_PATH => NS_VALUE)
+        let e_st = push!(k::E_STRUCT, 0, blk, NONE);
+        let e_st_ty = push!(k::E_PATH, 0, e_st, 0);
+        let _ = push!(k::PATH_SEG, 0, e_st_ty, sym_struct);
+        size[e_st_ty as usize] = head.len() as u32 - e_st_ty;
+        let e_fi = push!(k::E_FIELD_INIT, k::F_FI_SHORTHAND, e_st, sym_field);
+        let e_st_base = push!(k::E_PATH, 0, e_st, 0);
+        let _ = push!(k::PATH_SEG, 0, e_st_base, sym_mut);
+        size[e_st_base as usize] = head.len() as u32 - e_st_base;
+        size[e_st as usize] = head.len() as u32 - e_st;
+
+        size[blk as usize] = head.len() as u32 - blk;
+        size[body_node as usize] = head.len() as u32 - body_node;
+        size[fn_node as usize] = head.len() as u32 - fn_node;
+        size[file as usize] = head.len() as u32 - file;
+
+        let tok_lo = vec![0u32; head.len()];
+        let arena = Arena {
+            head: &head,
+            parent: &parent,
+            size: &size,
+            tok_lo: &tok_lo,
+            payload: &payload,
+            tok_ctx: &[],
+            ctx_crate: &[],
+            ctx_site: &[],
+            ctx_strip: &[],
+            ctx_def: &[],
+        };
+
+        let d0 = vec![
+            [file, dk::MOD, NONE, NONE],
+            [fn_node, dk::FN, 100, 0],
+            [1000, dk::CONST, sym_const, 0],
+            [1001, dk::STRUCT, sym_struct, 0],
+        ];
+        let d1 = vec![
+            [NONE, 0, 0, 0],
+            [0, NONE, 0, 0],
+            [0, NONE, 0, 0],
+            [0, NONE, 0, 0],
+        ];
+        let sb = 10u32;
+        let ent = |ns: u32, name: u32| (ns as u64) << sb | name as u64;
+        let mut entries = vec![
+            (ent(NS_TYPE, sym_struct), res::make(res::DEF, 3)),
+            (ent(NS_VALUE, sym_const), res::make(res::DEF, 2)),
+        ];
+        entries.sort_by_key(|&(k, _)| k);
+        let ekey: Vec<u64> = entries.iter().map(|&(k, _)| k).collect();
+        let eval: Vec<u32> = entries.iter().map(|&(_, v)| v).collect();
+        let evis = vec![PUBLIC; eval.len()];
+        let seg = vec![[0u32, ekey.len() as u32]];
+        let gseg = vec![[0u32, 0]];
+        let cinfo = vec![[0u32, NONE, dk::MOD, 0]];
+        let wk = vec![NONE; crate::consts::N_WK];
+        let crates = [[0u32, 0, 0, 0]];
+        let tab = Tab {
+            d1: &d1,
+            cinfo: &cinfo,
+            ekey: &ekey,
+            eval: &eval,
+            evis: &evis,
+            seg: &seg,
+            glob0: &[],
+            gtarget: &[],
+            gseg: &gseg,
+            cprelude: &[NONE],
+            croot: &[0],
+            croot_def: &[0],
+            ext_key: &[],
+            ext_val: &[],
+            wk: &wk,
+            dyn_ext: &[],
+            dyn_n: 0,
+            dyn_cap: 0,
+            sb,
+            n_ext: 0,
+            prim_bloom: Tab::compute_prim_bloom(&wk),
+        };
+
+        let (mut m_ref, mut o_ref) = (Meter::default(), 0u32);
+        let (cnt, nloc) = body_count(&arena, body_node, &mut m_ref, &mut o_ref);
+        let mut ref_recs = Vec::new();
+        let mut ref_locals = Vec::new();
+        let ref_st = bodies::body_paths_with(
+            &tab, &arena, &d0, &crates, body_node, cnt, nloc as usize, &mut ref_locals, &mut ref_recs, &mut m_ref,
+        );
+
+        let mut fast_recs = Vec::new();
+        let mut fast_locals = Vec::new();
+        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
+        let mut mc = paths::ModCache::new();
+        let fast_st = bodies::body_paths_single_pass(
+            &tab, &arena, &d0, &crates, body_node, &mut fast_locals, &mut fast_recs, &mut nc, &mut mc,
+        )
+        .expect("single-pass must succeed");
+
+        assert_eq!(fast_st, ref_st);
+        assert_eq!(fast_recs, ref_recs);
+        let find_res = |node: u32| fast_recs.iter().find(|r| r[0] == node).expect("record present")[1];
+        assert_eq!(find_res(pat_mut), res::make(res::LOCAL, pat_mut));
+        assert_eq!(find_res(pat_ref), res::make(res::LOCAL, pat_ref));
+        assert_eq!(find_res(pat_sub), res::make(res::LOCAL, pat_sub));
+        assert_eq!(find_res(pat_under), res::make(res::ERR, 0));
+        assert_eq!(find_res(pat_fld_sh), res::make(res::LOCAL, pat_fld_sh));
+        assert_eq!(find_res(pat_fld_under), res::make(res::ERR, 0));
+        assert_eq!(find_res(pat_const), res::make(res::DEF, 2));
+        assert_eq!(find_res(e_m_use), res::make(res::LOCAL, pat_mut));
+        assert_eq!(find_res(e_r_use), res::make(res::LOCAL, pat_ref));
+        assert_eq!(find_res(e_f_use), res::make(res::LOCAL, pat_fld_sh));
+        assert_eq!(find_res(ty_ann), res::make(res::DEF, 3));
+        assert_eq!(find_res(e_st_ty), res::make(res::DEF, 3));
+        assert_eq!(find_res(e_fi), res::make(res::LOCAL, pat_fld_sh));
+        assert_eq!(find_res(e_st_base), res::make(res::LOCAL, pat_mut));
     }
 }

@@ -220,7 +220,7 @@ impl Corpus {
             arena: ArenaView::of(&self.parsed.ast),
             crates: &self.crates,
             mod_files: &self.mod_files,
-            dead: Some(&self.dead),
+            dead: (self.n_dead_roots > 0 || self.dead.len() >= self.parsed.ast.n_nodes).then_some(&self.dead),
             hygiene: None,
             wk: &self.wk,
             n_symbols: self.parsed.lex.symbol_count() + self.crate_sym_names.len(),

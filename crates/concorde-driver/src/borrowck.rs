@@ -23,6 +23,85 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+/// Chunk size used by `concorde_borrowck::check_all_qos` for atomic work claiming.
+const BORROWCK_CHUNK: usize = 16;
+
+/// Plans a strided-LPT ordering over active `(orig_index, weight)` bodies so `concorde_borrowck::check_all_qos`'s
+/// fixed 16-body chunks distribute mega-bodies evenly across all `threads` workers first while pushing tiny bodies to
+/// the dynamic tail (eliminating both single-thread tail stragglers and naive chunk-0 heavy pileup).
+pub(crate) fn plan_strided_lpt_indices(
+    active: &[(usize, usize)],
+    threads: usize,
+    chunk: usize,
+) -> Vec<usize> {
+    let n = active.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(usize, usize)> = active.to_vec();
+    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let chunk = chunk.max(1);
+    let lanes = threads.max(1).min(n.div_ceil(chunk));
+    if lanes <= 1 {
+        return ranked.into_iter().map(|(idx, _)| idx).collect();
+    }
+    let band = (lanes * chunk).min(n);
+    let mut out = vec![0usize; n];
+    // Deal the heaviest `band` bodies round-robin across the leading `lanes` chunks (so every worker's first chunk
+    // receives 1 of the top-`lanes` mega-bodies and near-identical total AST node weight).
+    let mut sizes = vec![0usize; lanes];
+    for r in 0..band {
+        sizes[r % lanes] += 1;
+    }
+    let mut offs = vec![0usize; lanes];
+    let mut acc = 0usize;
+    for l in 0..lanes {
+        offs[l] = acc;
+        acc += sizes[l];
+    }
+    for (r, &(orig_idx, _)) in ranked[..band].iter().enumerate() {
+        let l = r % lanes;
+        out[offs[l]] = orig_idx;
+        offs[l] += 1;
+    }
+    for (k, &(orig_idx, _)) in ranked[band..].iter().enumerate() {
+        out[band + k] = orig_idx;
+    }
+    out
+}
+
+/// Runs `check_all_qos` with compacted strided-LPT ordering when multiple threads or sparse `which` masks benefit,
+/// remapping `BodyErrors::index` and `Stats::skipped` back to exact original `list` coordinates.
+fn run_borrowck_lpt(
+    cx: &Cx<'_>,
+    list: &[Arc<TypedBody>],
+    which: &[bool],
+    threads: usize,
+    done_flag: &AtomicBool,
+) -> (Vec<BodyErrors>, Stats) {
+    let active: Vec<(usize, usize)> = list
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| which.get(i).copied().unwrap_or(false))
+        .map(|(i, tb)| (i, tb.body.kind.len()))
+        .collect();
+    let compact_or_lpt = (threads > 1 && active.len() > BORROWCK_CHUNK) || active.len() * 2 < list.len();
+    if !compact_or_lpt {
+        return concorde_borrowck::check_all_qos(cx, list, which, threads, Some(done_flag));
+    }
+    let orig_idx = plan_strided_lpt_indices(&active, threads, BORROWCK_CHUNK);
+    let ordered_bodies: Vec<Arc<TypedBody>> = orig_idx.iter().map(|&i| list[i].clone()).collect();
+    let all_true = vec![true; ordered_bodies.len()];
+    let (mut errors, mut stats) =
+        concorde_borrowck::check_all_qos(cx, &ordered_bodies, &all_true, threads, Some(done_flag));
+    for be in &mut errors {
+        be.index = orig_idx[be.index];
+    }
+    errors.sort_by_key(|e| e.index);
+    stats.skipped += list.len().saturating_sub(ordered_bodies.len());
+    (errors, stats)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Off,
@@ -204,9 +283,24 @@ pub(crate) fn start(
             let t = Instant::now();
             let _s = trace::span("borrowck");
             let (ents, pool) = (snap.ents(), snap.pool());
-            let copy_impls = tyq::copy_impls(refs.sw, ents);
-            let drop_adts = tyq::drop_adts(refs.sw, ents, &refs.facts.lifetimes);
-            let (fn_calls, boxed) = Cx::fn_calls_and_boxed(refs.facts);
+            let (copy_impls, drop_adts, (fn_calls, boxed)) = if threads >= 2 {
+                std::thread::scope(|sc| {
+                    let h_copy = sc.spawn(|| tyq::copy_impls(refs.sw, ents));
+                    let h_drop = sc.spawn(|| tyq::drop_adts(refs.sw, ents, &refs.facts.lifetimes));
+                    let fns = Cx::fn_calls_and_boxed(refs.facts);
+                    (
+                        h_copy.join().expect("borrowck copy_impls thread"),
+                        h_drop.join().expect("borrowck drop_adts thread"),
+                        fns,
+                    )
+                })
+            } else {
+                (
+                    tyq::copy_impls(refs.sw, ents),
+                    tyq::drop_adts(refs.sw, ents, &refs.facts.lifetimes),
+                    Cx::fn_calls_and_boxed(refs.facts),
+                )
+            };
             let tys = tyq::Tys {
                 ents,
                 pool,
@@ -241,7 +335,7 @@ pub(crate) fn start(
                     );
                 }
             }
-            let (errors, stats) = concorde_borrowck::check_all_qos(&cx, &list, &which, threads, Some(&done_flag));
+            let (errors, stats) = run_borrowck_lpt(&cx, &list, &which, threads, &done_flag);
             Done { errors, bodies: list, stats, snap_ms, check_ms: crate::pipeline::ms(t) }
         })
     else {
@@ -343,7 +437,7 @@ pub(crate) fn finish(
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, check_all_bodies_with, mode_from};
+    use super::{Mode, check_all_bodies_with, mode_from, plan_strided_lpt_indices};
 
     #[test]
     fn borrowck_defaults_to_own_crates_unless_keep_going_or_env_all() {
@@ -364,5 +458,38 @@ mod tests {
         assert_eq!(mode_from(Some("silent"), false), Mode::Silent);
         assert_eq!(mode_from(None, true), Mode::Report);
         assert_eq!(mode_from(Some("1"), true), Mode::On);
+    }
+
+    #[test]
+    fn strided_lpt_borrowck_distributes_mega_bodies_evenly_and_pushes_tiny_to_tail() {
+        // 80 active bodies with 4 mega-bodies (weights 10_000..10_003) deliberately placed at the END of the list.
+        let mut active: Vec<(usize, usize)> = (0..76).map(|i| (i * 2, 10 + (i % 20))).collect();
+        active.push((200, 10_000));
+        active.push((201, 10_003));
+        active.push((202, 10_001));
+        active.push((203, 10_002));
+        let order = plan_strided_lpt_indices(&active, 4, 16);
+        assert_eq!(order.len(), active.len());
+        // Exact 1-to-1 permutation of original active indices.
+        let mut got_sorted = order.clone();
+        got_sorted.sort_unstable();
+        let mut want_sorted: Vec<usize> = active.iter().map(|&(idx, _)| idx).collect();
+        want_sorted.sort_unstable();
+        assert_eq!(got_sorted, want_sorted);
+        // Each of the 4 leading chunks (`0..16`, `16..32`, `32..48`, `48..64`) starts with exactly 1 mega-body!
+        assert_eq!(order[0], 201);
+        assert_eq!(order[16], 203);
+        assert_eq!(order[32], 202);
+        assert_eq!(order[48], 200);
+        // Tail chunk (`64..80`) contains only small bodies (weight <= 29).
+        let weight_of = |idx: usize| active.iter().find(|&&(i, _)| i == idx).unwrap().1;
+        assert!(order[64..].iter().all(|&idx| weight_of(idx) <= 29));
+        // Partial band (`n < lanes * chunk`) also preserves 1-to-1 permutation without holes.
+        let partial = plan_strided_lpt_indices(&active[..25], 4, 16);
+        let mut p_sorted = partial.clone();
+        p_sorted.sort_unstable();
+        let mut pw_sorted: Vec<usize> = active[..25].iter().map(|&(idx, _)| idx).collect();
+        pw_sorted.sort_unstable();
+        assert_eq!(p_sorted, pw_sorted);
     }
 }

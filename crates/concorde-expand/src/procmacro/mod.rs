@@ -24,6 +24,7 @@ use concorde_cpu::{FxMap, FxSet};
 
 pub(crate) use input::Piece;
 pub use input::literal_parts;
+pub(crate) use invoke::HeldItems;
 pub(crate) use output::StagedPmOut;
 pub use output::lit_text;
 pub use services::span_text;
@@ -242,6 +243,8 @@ pub struct ProcMacros {
     /// Resolved proc-macro bang calls parked once item expansion quiesces under `hold == true`, restored on
     /// `pm_hold(false)`.
     pub(crate) pm_call_pending: Vec<u32>,
+    /// Incremental cache for `pm_held_items`: avoids re-resolving held `attr_pending` items on every item round.
+    pub(crate) held_cache: invoke::HeldCache,
     /// Text of output tokens added to the source (`(lo, hi)` in `Source::ext`) and their span, in order: a token
     /// keeps its span when it goes to another macro, and its place is its span's (`site_of`).
     pub ext_pos: Vec<(u32, u32, PmSpan)>,
@@ -325,6 +328,7 @@ impl crate::driver::Expander {
             held_attrs: vec![],
             pm_derive_pending: vec![],
             pm_call_pending: vec![],
+            held_cache: Default::default(),
             ext_pos: vec![],
         };
         let mut ids: Vec<u16> = pm.crates.keys().copied().collect();
@@ -394,6 +398,9 @@ impl crate::driver::Expander {
                 }
             }
             self.attr_pending = keep_a;
+            if let Some(pm) = self.pm.as_mut() {
+                pm.held_cache.clear();
+            }
             let pm = self.pm.as_mut().unwrap();
             pm.held_calls = park_c;
             pm.held_derives = park_d;

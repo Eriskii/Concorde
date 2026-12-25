@@ -255,6 +255,8 @@ pub enum X64Mem {
     StackParam { off: u32 },
     /// Outgoing call stack argument (`[rsp + off]`).
     StackArg { off: u32 },
+    /// Linux x86_64 Local-Exec direct `%fs:[-tpoff]` memory access (1-insn frameless TLS, zero GPRs, `off == 0`).
+    TlsLocalExec { tlv: u32 },
 }
 
 impl X64Mem {
@@ -266,7 +268,11 @@ impl X64Mem {
                 f(base);
                 f(idx);
             }
-            X64Mem::Slot { .. } | X64Mem::Spill { .. } | X64Mem::StackParam { .. } | X64Mem::StackArg { .. } => {}
+            X64Mem::Slot { .. }
+            | X64Mem::Spill { .. }
+            | X64Mem::StackParam { .. }
+            | X64Mem::StackArg { .. }
+            | X64Mem::TlsLocalExec { .. } => {}
         }
     }
 
@@ -278,7 +284,11 @@ impl X64Mem {
                 f(base);
                 f(idx);
             }
-            X64Mem::Slot { .. } | X64Mem::Spill { .. } | X64Mem::StackParam { .. } | X64Mem::StackArg { .. } => {}
+            X64Mem::Slot { .. }
+            | X64Mem::Spill { .. }
+            | X64Mem::StackParam { .. }
+            | X64Mem::StackArg { .. }
+            | X64Mem::TlsLocalExec { .. } => {}
         }
     }
 }
@@ -309,6 +319,7 @@ pub enum X64UnaryOp {
     Bswap16,
     Lzcnt,
     Tzcnt,
+    Popcnt,
     BitRev,
 }
 
@@ -409,10 +420,18 @@ pub enum X64Inst {
     AluImm { dst: X64Reg, is64: bool, op: X64AluOp, lhs: X64Reg, imm: i32 },
     /// 2-address `op dst, [mem]` (fused memory operand, tied `dst == lhs`).
     AluMem { dst: X64Reg, is64: bool, op: X64AluOp, lhs: X64Reg, mem: X64Mem },
+    /// Direct memory read-modify-write `op [mem], src` (`add/sub/and/or/xor [mem], reg`; 1/2/4/8B).
+    AluToMem { size: X64MemSize, op: X64AluOp, mem: X64Mem, src: X64Reg },
+    /// Direct memory immediate read-modify-write `op [mem], imm` (`add/sub/and/or/xor [mem], imm`; 1/2/4/8B).
+    AluToMemImm { size: X64MemSize, op: X64AluOp, mem: X64Mem, imm: i32 },
     /// 2-address `imul dst, rhs` (tied `dst == lhs`).
     Imul { dst: X64Reg, is64: bool, lhs: X64Reg, rhs: X64Reg },
+    /// 2-address memory-folded `imul dst, [mem]` (tied `dst == lhs`; folds spilled rhs or single-use load!).
+    ImulMem { dst: X64Reg, is64: bool, lhs: X64Reg, mem: X64Mem },
     /// 3-address `imul dst, src, imm32` (NOT tied!).
     ImulImm { dst: X64Reg, is64: bool, src: X64Reg, imm: i32 },
+    /// 3-address memory-folded `imul dst, [mem], imm32` (NOT tied; folds spilled src or single-use load!).
+    ImulMemImm { dst: X64Reg, is64: bool, mem: X64Mem, imm: i32 },
     /// Single-operand `mul`/`imul rhs`: implicitly reads `RAX` + `rhs`, writes `RAX` (lo) and `RDX` (hi).
     MulHi { is64: bool, signed: bool, rhs: X64Reg },
     /// Single-operand `div`/`idiv rhs`: implicitly reads `RAX` + `rhs` (zero/sign-extends `RAX -> RDX:RAX`),
@@ -422,12 +441,22 @@ pub enum X64Inst {
     ShiftImm { dst: X64Reg, is64: bool, op: X64ShiftOp, lhs: X64Reg, amt: u8 },
     /// 2-address variable shift/rotate `shl/shr/sar/rol/ror dst, cl` (tied `dst == lhs`, implicitly reads `RCX`!).
     ShiftCl { dst: X64Reg, is64: bool, op: X64ShiftOp, lhs: X64Reg },
+    /// BMI1 3-operand non-destructive `andn dst, not_lhs, rhs` (`!not_lhs & rhs`, strictly `+bmi1` gated!).
+    Andn { dst: X64Reg, is64: bool, not_lhs: X64Reg, rhs: X64Reg },
+    /// BMI2 3-operand non-destructive `shlx/shrx/sarx dst, lhs, rhs` (zero `RCX` clobber, preserves flags; strictly `+bmi2` gated!).
+    BmiShift { dst: X64Reg, is64: bool, op: X64ShiftOp, lhs: X64Reg, rhs: X64Reg },
+    /// BMI2 3-operand non-destructive `rorx dst, src, imm8` (preserves flags; strictly `+bmi2` gated!).
+    Rorx { dst: X64Reg, is64: bool, src: X64Reg, amt: u8 },
+    /// 2-address double-precision funnel shift `shld/shrd dst, src, imm8` (tied `dst == lhs`; baseline x86_64!).
+    ShldShrdImm { dst: X64Reg, is64: bool, is_right: bool, lhs: X64Reg, src: X64Reg, amt: u8 },
     /// Unary integer op (`Neg`/`Not`/`Bswap`/`Bswap16` are tied `dst == src`; `Lzcnt`/`Tzcnt`/`BitRev` are untied).
     Unary { dst: X64Reg, is64: bool, op: X64UnaryOp, src: X64Reg },
     /// Sign/zero extend `src` from `src_bits` (`8|16|32`) into 32/64-bit `dst` (`movzx`/`movsx`/`movsxd`/`mov r32`).
     Extend { dst: X64Reg, dst_64: bool, src_bits: u8, signed: bool, src: X64Reg },
     /// 2-address `adc`/`sbb dst, rhs` (tied `dst == lhs`, consumes CF from immediately preceding `Alu(Add/Sub)`).
     AdcSbb { dst: X64Reg, is64: bool, is_sub: bool, lhs: X64Reg, rhs: X64Reg },
+    /// 2-address `adc`/`sbb dst, imm32` (tied `dst == lhs`, e.g. `adc d, 0` / `sbb d, 0` for branchless carry add/sub!).
+    AdcSbbImm { dst: X64Reg, is64: bool, is_sub: bool, lhs: X64Reg, imm: i32 },
     /// Atomic overflow-checked arithmetic writing `(dst_val, dst_ovf)` (tied `dst_val == lhs`; `dst_val != dst_ovf`).
     IntOvf { dst_val: X64Reg, dst_ovf: X64Reg, ty: Ty, op: OvfOp, lhs: X64Reg, rhs: X64Reg },
 
@@ -440,18 +469,36 @@ pub enum X64Inst {
     CmpMemImm { size: X64MemSize, mem: X64Mem, imm: i32 },
     Test { is64: bool, lhs: X64Reg, rhs: X64Reg },
     TestImm { is64: bool, lhs: X64Reg, imm: i32 },
+    /// `test [mem], imm` on 1, 2, 4, or 8 bytes (`size` is unsigned).
+    TestMemImm { size: X64MemSize, mem: X64Mem, imm: i32 },
+    /// `bt lhs, bit` (sets `CF = bit`, baseline x86_64; zero `rcx` clobber!).
+    Bt { is64: bool, lhs: X64Reg, bit: X64Reg },
+    /// `bt lhs, imm8` (sets `CF = bit`, 5 bytes vs 13B `movabs + test` for bits `31..=63`!).
+    BtImm { is64: bool, lhs: X64Reg, bit: u8 },
+    /// SSE4.1 `ptest vec, vec` (sets `ZF = 1` iff all 128 bits are 0; strictly `+sse4.1` gated, Rosetta-safe!).
+    PTest { vec: X64Reg },
     /// `setcc dst8; movzx dst32, dst8` (writes 0 or 1 to GPR `dst`).
     SetCc { dst: X64Reg, cc: X64Cc },
     /// 2-address `cmovcc dst, tval` (tied `dst == fval`: if `cc` then `dst = tval` else keep `fval`).
     CMov { dst: X64Reg, is64: bool, cc: X64Cc, fval: X64Reg, tval: X64Reg },
+    /// 2-address memory-folded `cmovcc dst, [mem]` (tied `dst == fval`; emitted ONLY for trap-safe `[rsp + off]` spills!).
+    CMovMem { dst: X64Reg, is64: bool, cc: X64Cc, fval: X64Reg, mem: X64Mem },
 
     // ---- Floating-Point (SSE2 / SSE4.1) ----
     /// 2-address `addsd/subsd/mulsd/divsd` or `ss` (tied `dst == lhs`).
     FltBin { dst: X64Reg, is64: bool, op: FltBinOp, lhs: X64Reg, rhs: X64Reg },
+    /// 2-address memory-folded `addsd/subsd/mulsd/divsd dst, [mem]` or `ss` (tied `dst == lhs`; baseline SSE2!).
+    FltBinMem { dst: X64Reg, is64: bool, op: FltBinOp, lhs: X64Reg, mem: X64Mem },
+    /// 2-address IEEE-754 exact `minss/minsd`/`maxss/maxsd` (`dst = (lhs <|> rhs) ? lhs : rhs`; tied `dst == lhs`, NON-commutative!).
+    FltMinMax { dst: X64Reg, is64: bool, is_max: bool, lhs: X64Reg, rhs: X64Reg },
+    /// 2-address memory-folded `minss/minsd`/`maxss/maxsd dst, [mem]` (tied `dst == lhs`, NON-commutative!).
+    FltMinMaxMem { dst: X64Reg, is64: bool, is_max: bool, lhs: X64Reg, mem: X64Mem },
     /// Unary FP (`Sqrt`, `Neg`, `Abs`, `Floor`, `Ceil`, `Trunc`, `Nearest`).
     FltUn { dst: X64Reg, is64: bool, op: FltUnOp, src: X64Reg },
     /// `ucomiss`/`ucomisd lhs, rhs` (sets ZF, PF, CF for `SetFcc`/`JmpFcc`).
     UComi { is64: bool, lhs: X64Reg, rhs: X64Reg },
+    /// Memory-folded `ucomiss`/`ucomisd lhs, [mem]` (baseline SSE2!).
+    UComiMem { is64: bool, lhs: X64Reg, mem: X64Mem },
     /// NaN-exact IEEE 754 float comparison result (`0`/`1` into GPR `dst`) consuming flags from `UComi`.
     SetFcc { dst: X64Reg, op: FCmpOp },
     IntToFlt { dst: X64Reg, dst_64: bool, src_64: bool, signed: bool, src: X64Reg },
@@ -463,10 +510,18 @@ pub enum X64Inst {
     // ---- Memory ----
     Load { dst: X64Reg, size: X64MemSize, mem: X64Mem },
     Store { src: X64Reg, size: X64MemSize, mem: X64Mem },
+    /// Direct immediate store `mov [mem], imm` (`1/2/4/8` bytes; zero GPR pressure!).
+    StoreImm { size: X64MemSize, mem: X64Mem, imm: i32 },
     /// Bulk copy between two local `StackSlot`s (uses `SCRATCH_GPR`/`SCRATCH_XMM` only).
     SlotCopy { dst_slot: SlotId, dst_off: u32, src_slot: SlotId, src_off: u32, len: u32 },
     /// Bulk copy between two pointer registers (uses `SCRATCH_GPR`/`SCRATCH_XMM` only).
     MemCpy { dst: X64Reg, src: X64Reg, len: u32 },
+    /// Non-faulting software cache prefetch (`prefetcht0/t1/t2/nta` `0F 18 /r` or `prefetchw` `0F 0D /1`; SSE1 baseline!).
+    Prefetch {
+        mem: X64Mem,
+        access: crate::prefetch::PrefetchAccess,
+        locality: crate::prefetch::PrefetchLocality,
+    },
 
     // ---- Atomics ----
     AtomicLoad { dst: X64Reg, ty: Ty, ord: AtomicOrd, ptr: X64Reg },
@@ -483,6 +538,8 @@ pub enum X64Inst {
     VecSplat { dst: X64Reg, elem: VecElem, src: X64Reg },
     /// 2-address vector binary op (tied `dst == lhs`).
     VecBin { dst: X64Reg, elem: VecElem, op: VecBinOp, lhs: X64Reg, rhs: X64Reg },
+    /// 2-address 16B-aligned memory-folded vector binary op `op dst, [mem]` (tied `dst == lhs`; folds `[rsp+off]` spills!).
+    VecBinMem { dst: X64Reg, elem: VecElem, op: VecBinOp, lhs: X64Reg, mem: X64Mem },
     /// 2-address vector unary op (tied `dst == src`).
     VecUn { dst: X64Reg, elem: VecElem, op: VecUnOp, src: X64Reg },
     /// 2-address per-bit select `(mask & tval) | (!mask & fval)` (tied `dst == fval`; uses `SCRATCH_XMM`).
@@ -495,6 +552,12 @@ pub enum X64Inst {
     VecInsert { dst: X64Reg, elem: VecElem, vec: X64Reg, lane: u8, val: X64Reg },
     /// Horizontal sum reduction across all lanes of `vec` into scalar `dst` (GPR for int, XMM for float).
     VecReduceAdd { dst: X64Reg, elem: VecElem, vec: X64Reg },
+    /// `dst` (GPR) = `0` iff every bit of `vec` (XMM) is 0, else non-zero (`is_mask`: `vec` is byte-uniform `0x00`/`0xFF`).
+    VecAnyTrue { dst: X64Reg, vec: X64Reg, is_mask: bool },
+    /// `dst` (GPR) = index of lowest true lane of `elem` in byte-uniform `mask` (XMM), or lane count if none.
+    VecFirstTrue { dst: X64Reg, elem: VecElem, mask: X64Reg },
+    /// SSSE3 16-byte hardware table lookup (`pshufb`, tied `dst == table`; exact ARM64 `tbl` 0-on-OOB when `!idx_lt16`).
+    VecTbl { dst: X64Reg, table: X64Reg, idx: X64Reg, idx_lt16: bool },
 
     // ---- Calls & Control Flow ----
     /// Function call. Live ABI arg regs are placed right before via `ParCopy`; returns copied out right after.
@@ -519,8 +582,9 @@ pub enum X64Inst {
     Jcc { cc: X64Cc, target: u32 },
     /// NaN-exact float conditional branch consuming flags from immediately preceding `UComi`.
     JmpFcc { op: FCmpOp, target: u32 },
-    /// Dense O(1) inline PIE PC-relative 32-bit jump table (`idx` is bounds-checked `0..targets.len()`).
-    JmpTable { idx: X64Reg, targets: Vec<u32> },
+    /// Dense O(1) inline PIE PC-relative 32-bit jump table (`idx` is provably zero-extended `0..targets.len()`).
+    /// `tmp` is `X64Reg::INVALID` pre-peep; `peep` assigns a dead caller-saved GPR to eliminate `push`/`pop`!
+    JmpTable { idx: X64Reg, tmp: X64Reg, targets: Vec<u32> },
     /// Function return (epilogue + `ret`; return values already placed in `RAX`/`RDX`/`XMM0`/`XMM1`).
     Ret { ret_gpr_mask: u16, ret_xmm_mask: u16 },
     /// Tail call (epilogue + `jmp target` / `jmp reg`).
@@ -545,17 +609,32 @@ impl X64Inst {
             {
                 Some((dst, rhs))
             }
+            X64Inst::VecBin {
+                op: VecBinOp::MulWideLoU
+                    | VecBinOp::MulWideHiU
+                    | VecBinOp::MulWideLoS
+                    | VecBinOp::MulWideHiS,
+                ..
+            } => None,
             X64Inst::Alu { dst, lhs, .. }
             | X64Inst::AluImm { dst, lhs, .. }
             | X64Inst::AluMem { dst, lhs, .. }
             | X64Inst::Imul { dst, lhs, .. }
+            | X64Inst::ImulMem { dst, lhs, .. }
             | X64Inst::ShiftImm { dst, lhs, .. }
             | X64Inst::ShiftCl { dst, lhs, .. }
+            | X64Inst::ShldShrdImm { dst, lhs, .. }
             | X64Inst::AdcSbb { dst, lhs, .. }
+            | X64Inst::AdcSbbImm { dst, lhs, .. }
             | X64Inst::FltBin { dst, lhs, .. }
-            | X64Inst::VecBin { dst, lhs, .. } => Some((dst, lhs)),
+            | X64Inst::FltBinMem { dst, lhs, .. }
+            | X64Inst::FltMinMax { dst, lhs, .. }
+            | X64Inst::FltMinMaxMem { dst, lhs, .. }
+            | X64Inst::VecBin { dst, lhs, .. }
+            | X64Inst::VecBinMem { dst, lhs, .. } => Some((dst, lhs)),
             X64Inst::IntOvf { dst_val, lhs, .. } => Some((dst_val, lhs)),
             X64Inst::CMov { dst, fval, .. }
+            | X64Inst::CMovMem { dst, fval, .. }
             | X64Inst::VecBsl { dst, fval, .. }
             | X64Inst::VecBlendv { dst, fval, .. } => Some((dst, fval)),
             X64Inst::Unary { dst, op, src, .. }
@@ -565,6 +644,7 @@ impl X64Inst {
             }
             X64Inst::VecUn { dst, src, .. } => Some((dst, src)),
             X64Inst::VecInsert { dst, vec, .. } => Some((dst, vec)),
+            X64Inst::VecTbl { dst, table, .. } => Some((dst, table)),
             _ => None,
         }
     }
@@ -628,6 +708,45 @@ impl X64Inst {
         }
     }
 
+    /// Whether emitting `VecBin { elem, op, .. }` (once 2-address tied) unconditionally clobbers `SCRATCH_XMM`.
+    #[inline]
+    pub fn vec_bin_always_uses_scratch_xmm(elem: VecElem, op: VecBinOp) -> bool {
+        match (op, elem) {
+            (
+                VecBinOp::MulWideLoU
+                | VecBinOp::MulWideHiU
+                | VecBinOp::MulWideLoS
+                | VecBinOp::MulWideHiS
+                | VecBinOp::CmGtU,
+                _,
+            ) => true,
+            (VecBinOp::CmEq | VecBinOp::CmGtS | VecBinOp::CmLtS, VecElem::I64) => true,
+            (
+                VecBinOp::Add
+                | VecBinOp::Sub
+                | VecBinOp::Mul
+                | VecBinOp::And
+                | VecBinOp::Or
+                | VecBinOp::Xor
+                | VecBinOp::MinS
+                | VecBinOp::MaxS
+                | VecBinOp::MinU
+                | VecBinOp::MaxU
+                | VecBinOp::CmEq
+                | VecBinOp::CmGtS
+                | VecBinOp::CmLtS
+                | VecBinOp::FAdd
+                | VecBinOp::FSub
+                | VecBinOp::FMul
+                | VecBinOp::FDiv
+                | VecBinOp::FMin
+                | VecBinOp::FMax,
+                _,
+            ) => false,
+            _ => true,
+        }
+    }
+
     /// Whether the emitted form of this instruction overwrites `SCRATCH_GPR` / `SCRATCH_XMM`. None of its operands may
     /// then be in that register, and what the register held is gone afterwards.
     pub fn scratch_use(&self) -> (bool, bool) {
@@ -647,10 +766,44 @@ impl X64Inst {
             | X64Inst::SetFcc { op: FCmpOp::Eq | FCmpOp::Ne | FCmpOp::Lt | FCmpOp::Le, .. }
             | X64Inst::IntToFlt { signed: false, .. } => (true, false),
             X64Inst::DivMod { rhs, .. } => (rhs == X64Reg::phys(RDX), false),
-            X64Inst::VecBin { .. } | X64Inst::VecBsl { .. } => (false, true),
+            X64Inst::VecBin { dst, elem, op, lhs, rhs } => {
+                let needs_sx = if Self::vec_bin_always_uses_scratch_xmm(elem, op) {
+                    true
+                } else if (op == VecBinOp::CmLtS && matches!(elem, VecElem::I8 | VecElem::I16 | VecElem::I32))
+                    || (op == VecBinOp::CmGtS && matches!(elem, VecElem::F32 | VecElem::F64))
+                {
+                    dst.is_phys() && dst != rhs && dst == lhs
+                } else if matches!(
+                    op,
+                    VecBinOp::Sub
+                        | VecBinOp::CmGtS
+                        | VecBinOp::CmLtS
+                        | VecBinOp::FSub
+                        | VecBinOp::FDiv
+                        | VecBinOp::FMin
+                        | VecBinOp::FMax
+                ) {
+                    dst.is_phys() && dst != lhs && dst == rhs
+                } else {
+                    false
+                };
+                (false, needs_sx)
+            }
+            X64Inst::VecBsl { .. } => (false, true),
             X64Inst::VecExtract { elem: VecElem::I64, lane, .. } => (false, lane & 1 != 0),
+            X64Inst::VecAnyTrue { is_mask, .. } => (false, !is_mask),
+            X64Inst::VecFirstTrue { .. } => (true, false),
             X64Inst::VecBlendv { dst, fval, tval } => (false, dst != fval && dst == tval),
-            X64Inst::VecInsert { dst, vec, val, .. } => (false, dst != vec && dst == val),
+            X64Inst::VecInsert { dst, elem, vec, val, .. } => {
+                (false, elem == VecElem::I64 || (dst != vec && dst == val))
+            }
+            X64Inst::VecTbl { dst, table, idx, idx_lt16 } => {
+                if idx_lt16 {
+                    (false, dst != table && dst == idx)
+                } else {
+                    (true, true)
+                }
+            }
             _ => (false, false),
         }
     }
@@ -701,10 +854,13 @@ impl X64Inst {
             | X64Inst::AluImm { lhs: src, .. }
             | X64Inst::ImulImm { src, .. }
             | X64Inst::ShiftImm { lhs: src, .. }
+            | X64Inst::Rorx { src, .. }
             | X64Inst::Unary { src, .. }
             | X64Inst::Extend { src, .. }
+            | X64Inst::AdcSbbImm { lhs: src, .. }
             | X64Inst::CmpImm { lhs: src, .. }
             | X64Inst::TestImm { lhs: src, .. }
+            | X64Inst::BtImm { lhs: src, .. }
             | X64Inst::FltUn { src, .. }
             | X64Inst::IntToFlt { src, .. }
             | X64Inst::FltToInt { src, .. }
@@ -715,30 +871,53 @@ impl X64Inst {
             | X64Inst::VecUn { src, .. }
             | X64Inst::VecExtract { vec: src, .. }
             | X64Inst::VecReduceAdd { vec: src, .. }
+            | X64Inst::VecAnyTrue { vec: src, .. }
+            | X64Inst::VecFirstTrue { mask: src, .. }
+            | X64Inst::PTest { vec: src }
             | X64Inst::JmpTable { idx: src, .. } => f(*src),
             X64Inst::ParCopy(moves) => {
                 for m in moves {
                     f(m.src);
                 }
             }
-            X64Inst::Lea { mem, .. } | X64Inst::Load { mem, .. } | X64Inst::CmpMemImm { mem, .. } => mem.for_each_use(f),
-            X64Inst::Store { src, mem, .. } => {
+            X64Inst::Lea { mem, .. }
+            | X64Inst::Load { mem, .. }
+            | X64Inst::ImulMemImm { mem, .. }
+            | X64Inst::AluToMemImm { mem, .. }
+            | X64Inst::CmpMemImm { mem, .. }
+            | X64Inst::TestMemImm { mem, .. }
+            | X64Inst::StoreImm { mem, .. }
+            | X64Inst::Prefetch { mem, .. } => mem.for_each_use(f),
+            X64Inst::Store { src, mem, .. } | X64Inst::AluToMem { src, mem, .. } => {
                 f(*src);
                 mem.for_each_use(f);
             }
-            X64Inst::AluMem { lhs, mem, .. } | X64Inst::CmpMem { lhs, mem, .. } => {
+            X64Inst::AluMem { lhs, mem, .. }
+            | X64Inst::ImulMem { lhs, mem, .. }
+            | X64Inst::CmpMem { lhs, mem, .. }
+            | X64Inst::CMovMem { fval: lhs, mem, .. }
+            | X64Inst::FltBinMem { lhs, mem, .. }
+            | X64Inst::FltMinMaxMem { lhs, mem, .. }
+            | X64Inst::UComiMem { lhs, mem, .. }
+            | X64Inst::VecBinMem { lhs, mem, .. } => {
                 f(*lhs);
                 mem.for_each_use(f);
             }
             X64Inst::Alu { lhs, rhs, .. }
+            | X64Inst::Andn { not_lhs: lhs, rhs, .. }
+            | X64Inst::BmiShift { lhs, rhs, .. }
+            | X64Inst::ShldShrdImm { lhs, src: rhs, .. }
             | X64Inst::Imul { lhs, rhs, .. }
             | X64Inst::AdcSbb { lhs, rhs, .. }
             | X64Inst::IntOvf { lhs, rhs, .. }
             | X64Inst::Cmp { lhs, rhs, .. }
             | X64Inst::Test { lhs, rhs, .. }
+            | X64Inst::Bt { lhs, bit: rhs, .. }
             | X64Inst::FltBin { lhs, rhs, .. }
+            | X64Inst::FltMinMax { lhs, rhs, .. }
             | X64Inst::UComi { lhs, rhs, .. }
-            | X64Inst::VecBin { lhs, rhs, .. } => {
+            | X64Inst::VecBin { lhs, rhs, .. }
+            | X64Inst::VecTbl { table: lhs, idx: rhs, .. } => {
                 f(*lhs);
                 f(*rhs);
             }
@@ -837,10 +1016,13 @@ impl X64Inst {
             | X64Inst::DivMod { rhs: src, .. }
             | X64Inst::ShiftImm { lhs: src, .. }
             | X64Inst::ShiftCl { lhs: src, .. }
+            | X64Inst::Rorx { src, .. }
             | X64Inst::Unary { src, .. }
             | X64Inst::Extend { src, .. }
+            | X64Inst::AdcSbbImm { lhs: src, .. }
             | X64Inst::CmpImm { lhs: src, .. }
             | X64Inst::TestImm { lhs: src, .. }
+            | X64Inst::BtImm { lhs: src, .. }
             | X64Inst::FltUn { src, .. }
             | X64Inst::IntToFlt { src, .. }
             | X64Inst::FltToInt { src, .. }
@@ -851,32 +1033,53 @@ impl X64Inst {
             | X64Inst::VecUn { src, .. }
             | X64Inst::VecExtract { vec: src, .. }
             | X64Inst::VecReduceAdd { vec: src, .. }
+            | X64Inst::VecAnyTrue { vec: src, .. }
+            | X64Inst::VecFirstTrue { mask: src, .. }
+            | X64Inst::PTest { vec: src }
             | X64Inst::JmpTable { idx: src, .. } => f(src),
             X64Inst::ParCopy(moves) => {
                 for m in moves {
                     f(&mut m.src);
                 }
             }
-            X64Inst::Lea { mem, .. } | X64Inst::Load { mem, .. } | X64Inst::CmpMemImm { mem, .. } => {
-                mem.for_each_use_mut(f)
-            }
-            X64Inst::Store { src, mem, .. } => {
+            X64Inst::Lea { mem, .. }
+            | X64Inst::Load { mem, .. }
+            | X64Inst::ImulMemImm { mem, .. }
+            | X64Inst::AluToMemImm { mem, .. }
+            | X64Inst::CmpMemImm { mem, .. }
+            | X64Inst::TestMemImm { mem, .. }
+            | X64Inst::StoreImm { mem, .. }
+            | X64Inst::Prefetch { mem, .. } => mem.for_each_use_mut(f),
+            X64Inst::Store { src, mem, .. } | X64Inst::AluToMem { src, mem, .. } => {
                 f(src);
                 mem.for_each_use_mut(f);
             }
-            X64Inst::AluMem { lhs, mem, .. } | X64Inst::CmpMem { lhs, mem, .. } => {
+            X64Inst::AluMem { lhs, mem, .. }
+            | X64Inst::ImulMem { lhs, mem, .. }
+            | X64Inst::CmpMem { lhs, mem, .. }
+            | X64Inst::CMovMem { fval: lhs, mem, .. }
+            | X64Inst::FltBinMem { lhs, mem, .. }
+            | X64Inst::FltMinMaxMem { lhs, mem, .. }
+            | X64Inst::UComiMem { lhs, mem, .. }
+            | X64Inst::VecBinMem { lhs, mem, .. } => {
                 f(lhs);
                 mem.for_each_use_mut(f);
             }
             X64Inst::Alu { lhs, rhs, .. }
+            | X64Inst::Andn { not_lhs: lhs, rhs, .. }
+            | X64Inst::BmiShift { lhs, rhs, .. }
+            | X64Inst::ShldShrdImm { lhs, src: rhs, .. }
             | X64Inst::Imul { lhs, rhs, .. }
             | X64Inst::AdcSbb { lhs, rhs, .. }
             | X64Inst::IntOvf { lhs, rhs, .. }
             | X64Inst::Cmp { lhs, rhs, .. }
             | X64Inst::Test { lhs, rhs, .. }
+            | X64Inst::Bt { lhs, bit: rhs, .. }
             | X64Inst::FltBin { lhs, rhs, .. }
+            | X64Inst::FltMinMax { lhs, rhs, .. }
             | X64Inst::UComi { lhs, rhs, .. }
-            | X64Inst::VecBin { lhs, rhs, .. } => {
+            | X64Inst::VecBin { lhs, rhs, .. }
+            | X64Inst::VecTbl { table: lhs, idx: rhs, .. } => {
                 f(lhs);
                 f(rhs);
             }
@@ -921,16 +1124,25 @@ impl X64Inst {
     pub fn for_each_def(&self, mut f: impl FnMut(X64Reg)) {
         match self {
             X64Inst::Nop
+            | X64Inst::AluToMem { .. }
+            | X64Inst::AluToMemImm { .. }
             | X64Inst::Cmp { .. }
             | X64Inst::CmpImm { .. }
             | X64Inst::CmpMem { .. }
             | X64Inst::CmpMemImm { .. }
             | X64Inst::Test { .. }
             | X64Inst::TestImm { .. }
+            | X64Inst::TestMemImm { .. }
+            | X64Inst::Bt { .. }
+            | X64Inst::BtImm { .. }
+            | X64Inst::PTest { .. }
             | X64Inst::UComi { .. }
+            | X64Inst::UComiMem { .. }
             | X64Inst::Store { .. }
+            | X64Inst::StoreImm { .. }
             | X64Inst::SlotCopy { .. }
             | X64Inst::MemCpy { .. }
+            | X64Inst::Prefetch { .. }
             | X64Inst::AtomicStore { .. }
             | X64Inst::Fence { .. }
             | X64Inst::Jmp(_)
@@ -949,15 +1161,26 @@ impl X64Inst {
             | X64Inst::AluImm { dst, .. }
             | X64Inst::AluMem { dst, .. }
             | X64Inst::Imul { dst, .. }
+            | X64Inst::ImulMem { dst, .. }
             | X64Inst::ImulImm { dst, .. }
+            | X64Inst::ImulMemImm { dst, .. }
             | X64Inst::ShiftImm { dst, .. }
             | X64Inst::ShiftCl { dst, .. }
+            | X64Inst::Andn { dst, .. }
+            | X64Inst::BmiShift { dst, .. }
+            | X64Inst::Rorx { dst, .. }
+            | X64Inst::ShldShrdImm { dst, .. }
             | X64Inst::Unary { dst, .. }
             | X64Inst::Extend { dst, .. }
             | X64Inst::AdcSbb { dst, .. }
+            | X64Inst::AdcSbbImm { dst, .. }
             | X64Inst::SetCc { dst, .. }
             | X64Inst::CMov { dst, .. }
+            | X64Inst::CMovMem { dst, .. }
             | X64Inst::FltBin { dst, .. }
+            | X64Inst::FltBinMem { dst, .. }
+            | X64Inst::FltMinMax { dst, .. }
+            | X64Inst::FltMinMaxMem { dst, .. }
             | X64Inst::FltUn { dst, .. }
             | X64Inst::SetFcc { dst, .. }
             | X64Inst::IntToFlt { dst, .. }
@@ -970,12 +1193,16 @@ impl X64Inst {
             | X64Inst::VecConst { dst, .. }
             | X64Inst::VecSplat { dst, .. }
             | X64Inst::VecBin { dst, .. }
+            | X64Inst::VecBinMem { dst, .. }
             | X64Inst::VecUn { dst, .. }
             | X64Inst::VecBsl { dst, .. }
             | X64Inst::VecBlendv { dst, .. }
             | X64Inst::VecExtract { dst, .. }
             | X64Inst::VecInsert { dst, .. }
-            | X64Inst::VecReduceAdd { dst, .. } => f(*dst),
+            | X64Inst::VecReduceAdd { dst, .. }
+            | X64Inst::VecAnyTrue { dst, .. }
+            | X64Inst::VecFirstTrue { dst, .. }
+            | X64Inst::VecTbl { dst, .. } => f(*dst),
             X64Inst::ParCopy(moves) => {
                 for m in moves {
                     f(m.dst);
@@ -1014,16 +1241,25 @@ impl X64Inst {
             X64Inst::Nop
             | X64Inst::MulHi { .. }
             | X64Inst::DivMod { .. }
+            | X64Inst::AluToMem { .. }
+            | X64Inst::AluToMemImm { .. }
             | X64Inst::Cmp { .. }
             | X64Inst::CmpImm { .. }
             | X64Inst::CmpMem { .. }
             | X64Inst::CmpMemImm { .. }
             | X64Inst::Test { .. }
             | X64Inst::TestImm { .. }
+            | X64Inst::TestMemImm { .. }
+            | X64Inst::Bt { .. }
+            | X64Inst::BtImm { .. }
+            | X64Inst::PTest { .. }
             | X64Inst::UComi { .. }
+            | X64Inst::UComiMem { .. }
             | X64Inst::Store { .. }
+            | X64Inst::StoreImm { .. }
             | X64Inst::SlotCopy { .. }
             | X64Inst::MemCpy { .. }
+            | X64Inst::Prefetch { .. }
             | X64Inst::AtomicStore { .. }
             | X64Inst::Fence { .. }
             | X64Inst::Call { .. }
@@ -1043,15 +1279,26 @@ impl X64Inst {
             | X64Inst::AluImm { dst, .. }
             | X64Inst::AluMem { dst, .. }
             | X64Inst::Imul { dst, .. }
+            | X64Inst::ImulMem { dst, .. }
             | X64Inst::ImulImm { dst, .. }
+            | X64Inst::ImulMemImm { dst, .. }
             | X64Inst::ShiftImm { dst, .. }
             | X64Inst::ShiftCl { dst, .. }
+            | X64Inst::Andn { dst, .. }
+            | X64Inst::BmiShift { dst, .. }
+            | X64Inst::Rorx { dst, .. }
+            | X64Inst::ShldShrdImm { dst, .. }
             | X64Inst::Unary { dst, .. }
             | X64Inst::Extend { dst, .. }
             | X64Inst::AdcSbb { dst, .. }
+            | X64Inst::AdcSbbImm { dst, .. }
             | X64Inst::SetCc { dst, .. }
             | X64Inst::CMov { dst, .. }
+            | X64Inst::CMovMem { dst, .. }
             | X64Inst::FltBin { dst, .. }
+            | X64Inst::FltBinMem { dst, .. }
+            | X64Inst::FltMinMax { dst, .. }
+            | X64Inst::FltMinMaxMem { dst, .. }
             | X64Inst::FltUn { dst, .. }
             | X64Inst::SetFcc { dst, .. }
             | X64Inst::IntToFlt { dst, .. }
@@ -1065,12 +1312,16 @@ impl X64Inst {
             | X64Inst::VecConst { dst, .. }
             | X64Inst::VecSplat { dst, .. }
             | X64Inst::VecBin { dst, .. }
+            | X64Inst::VecBinMem { dst, .. }
             | X64Inst::VecUn { dst, .. }
             | X64Inst::VecBsl { dst, .. }
             | X64Inst::VecBlendv { dst, .. }
             | X64Inst::VecExtract { dst, .. }
             | X64Inst::VecInsert { dst, .. }
-            | X64Inst::VecReduceAdd { dst, .. } => f(dst),
+            | X64Inst::VecReduceAdd { dst, .. }
+            | X64Inst::VecAnyTrue { dst, .. }
+            | X64Inst::VecFirstTrue { dst, .. }
+            | X64Inst::VecTbl { dst, .. } => f(dst),
             X64Inst::ParCopy(moves) => {
                 for m in moves {
                     f(&mut m.dst);
@@ -1120,6 +1371,9 @@ pub struct X64Func {
     pub saved_gpr_mask: u16,
     pub has_fp: bool,
     pub frameless: bool,
+    /// Hardware GPR bitmask (`1 << r`) live-in at function entry via I-02 Context Register Pinning (`r15`/`r14`).
+    pub pinned_entry_gpr_mask: u16,
+    pub features: super::X64Features,
 }
 
 impl X64Func {

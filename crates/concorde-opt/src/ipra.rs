@@ -76,24 +76,36 @@ impl Calls {
     /// The calls of `f`; `canon[g]` is the function whose code runs when `g` is called.
     pub fn of(f: &SsaFn, canon: &[u32]) -> Calls {
         let mut out = Calls::default();
-        for (b, returns) in f.blocks.iter().zip(can_return(f)) {
-            let mut call = |t: &CallTarget| match t {
-                CallTarget::Direct(g) if (*g as usize) < canon.len() => {
-                    out.all.push(canon[*g as usize]);
-                    if returns {
-                        out.returning.push(canon[*g as usize]);
+        let can_ret = can_return(f);
+        for (b, &returns) in f.blocks.iter().zip(&can_ret) {
+            let mut extra_unknown = false;
+            {
+                let mut call = |t: &CallTarget| match t {
+                    CallTarget::Direct(g) if (*g as usize) < canon.len() => {
+                        out.all.push(canon[*g as usize]);
+                        if returns {
+                            out.returning.push(canon[*g as usize]);
+                        }
+                    }
+                    _ => out.unknown |= returns,
+                };
+                for i in &b.insts {
+                    match i {
+                        Inst::Call(c) => {
+                            call(&c.target);
+                            if returns && c.lpad.is_some_and(|lp| can_ret.get(lp.index()).copied().unwrap_or(true)) {
+                                extra_unknown = true;
+                            }
+                        }
+                        Inst::GlobalAddr { kind: crate::ir::GlobalKind::Tls(_), .. } => extra_unknown |= returns,
+                        _ => {}
                     }
                 }
-                _ => out.unknown |= returns,
-            };
-            for i in &b.insts {
-                if let Inst::Call(c) = i {
-                    call(&c.target);
+                if let Terminator::TailCall { target, .. } = &b.term {
+                    call(target);
                 }
             }
-            if let Terminator::TailCall { target, .. } = &b.term {
-                call(target);
-            }
+            out.unknown |= extra_unknown;
         }
         for v in [&mut out.all, &mut out.returning] {
             v.sort_unstable();
@@ -192,10 +204,17 @@ impl Order {
         let wait: Vec<AtomicU32> = wait.into_iter().map(AtomicU32::new).collect();
         // The functions in the order they became ready, plus one (0: not known yet). Every function gets there once, so
         // a thread takes the next place and waits until it is filled: some other thread is running what fills it.
-        let ready: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
-        let (taken, filled) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let mut ready_init = vec![0u32; n];
+        let mut init_filled = 0usize;
+        for g in 0..n as u32 {
+            if wait[g as usize].load(Ordering::Relaxed) == 0 {
+                ready_init[init_filled] = g + 1;
+                init_filled += 1;
+            }
+        }
+        let ready: Vec<AtomicU32> = ready_init.into_iter().map(AtomicU32::new).collect();
+        let (taken, filled) = (AtomicUsize::new(0), AtomicUsize::new(init_filled));
         let push = |g: u32| ready[filled.fetch_add(1, Ordering::Relaxed)].store(g + 1, Ordering::Release);
-        (0..n as u32).filter(|&g| wait[g as usize].load(Ordering::Relaxed) == 0).for_each(&push);
         pool.run_claimed(&|_| {
             while let Some(place) = ready.get(taken.fetch_add(1, Ordering::Relaxed)) {
                 let mut spins = 0;
@@ -242,9 +261,20 @@ impl Clobbers {
         }
     }
 
+    /// What callers of `f` may count on `f` overwriting (returns [`RegSet::ALL`] if `f` is opaque/uncompiled).
+    pub fn of_own(&self, f: u32) -> RegSet {
+        let i = f as usize;
+        match self.level.get(i) {
+            Some(&lv) if lv != OPAQUE => RegSet::unpack(self.set[i].load(Ordering::Acquire)),
+            _ => RegSet::ALL,
+        }
+    }
+
     /// Records that a call of `f` overwrites `regs` and nothing else.
     pub fn publish(&self, f: u32, regs: RegSet) {
-        self.set[f as usize].store(regs.pack(), Ordering::Release);
+        if let Some(slot) = self.set.get(f as usize) {
+            slot.store(regs.pack(), Ordering::Release);
+        }
     }
 }
 

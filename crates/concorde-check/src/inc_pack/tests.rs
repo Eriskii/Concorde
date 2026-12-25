@@ -469,6 +469,15 @@ pub fn compute(x: u32, opt: Option<u32>) -> u32 {
     assert!(tb_ok.errors.is_empty());
     assert_eq!(tb_ok.closures.len(), 1, "new closure inside edited body must be checked");
 
+    // 1b. Newly introduced `std::` re-exports (`core::hint::black_box` & `alloc::vec::Vec::new`, both relative and `::std::`)!
+    let std_reexp_src = b"{ let mut v: std::vec::Vec<u32> = std::vec::Vec::new(); v.push(::std::hint::black_box(x)); let y = std::hint::black_box(x); match opt { Some(z) => y + z + v.len() as u32, None => y } }";
+    let rep_std = concorde_front::inc_diff::reparse_body_tokens(std_reexp_src, (0, std_reexp_src.len() as u32))
+        .expect("reparse std re-export");
+    let tb_std = pack
+        .recheck_reparsed_body(compute_def, &rep_std)
+        .expect("std::hint::black_box and std::vec::Vec::new must resolve via core/alloc re-export fallback");
+    assert!(tb_std.errors.is_empty());
+
     // 2. Real type-error edit (`bool` returned for `-> u32`) -> `RecheckError::TypeErrors` with `E0308`!
     let bad_src = b"{ let _ = (x, opt); true }";
     let rep_bad = concorde_front::inc_diff::reparse_body_tokens(bad_src, (0, bad_src.len() as u32)).expect("reparse bad");

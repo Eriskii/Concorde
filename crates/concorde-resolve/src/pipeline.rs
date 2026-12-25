@@ -13,10 +13,10 @@
 //! kernels on the same input give the same tables. Only a wide run that runs out fails (`Limits::redo` off: any run).
 
 use crate::bound::{self, is_fuel};
-use crate::consts::{cap, pool, slot, st};
+use crate::consts::{NONE, cap, pool, slot, st};
 use crate::gpu::Gpu;
 use crate::input::ResolveInput;
-use crate::rounds::{ROUNDS, bind, encode_final, encode_paths, encode_rounds};
+use crate::rounds::{ROUNDS, bind, encode_final, encode_paths, encode_pend_collect, encode_rounds};
 use crate::submit::{At, Sent, wait_all};
 use crate::tables::{Limits, Resolved, bits};
 use concorde_gpu::{Len, MetalContext, ops, radix, scan};
@@ -56,6 +56,7 @@ fn resolve_from(
         match r {
             Ok((mut r, true)) => {
                 r.stats.retries = retry;
+                r.release_scratch();
                 return Ok(r);
             }
             Ok((_, false)) => {
@@ -124,7 +125,10 @@ impl ResolveBegun {
         let lim = self.lim;
         let r = finish(ctx, input, r, self.begun).and_then(|(r, more)| verdict(&r).map(|fits| (r, more, fits)));
         match r {
-            Ok((r, more, true)) => Ok((r, !more)),
+            Ok((mut r, more, true)) => {
+                r.release_scratch();
+                Ok((r, !more))
+            }
             Ok((_, _, false)) => Ok((resolve_from(ctx, input, lim.doubled(), 1)?, false)),
             Err(e) => Ok((resolve_from(ctx, input, widen(lim, e)?, 0)?, false)),
         }
@@ -348,6 +352,11 @@ fn begin(
 
     // ---- 7. the import fixpoint --------------------------------------------------------------------------------------
     let done_rounds = encode_rounds(&g, &r, 0)?;
+    // If the fixpoint stalled with pending imports (e.g. genuinely unresolved imports), resolve them leniently right
+    // here before `encode_paths` so the chained header-paths + collect command buffers remain valid!
+    let last_round = (done_rounds - 1) as u32;
+    encode_pend_collect(&g, &r, last_round)?;
+    encode_final(&g, &r, last_round)?;
     // ---- 8. header paths ---------------------------------------------------------------------------------------------
     encode_paths(&g, &r, input)?;
     let sent = g.finish()?;
@@ -364,12 +373,15 @@ fn finish(ctx: &MetalContext, input: &ResolveInput, mut r: Resolved, begun: Begu
     let mut more = false;
     // Continue until a round changes nothing; then resolve what is blocked leniently.
     loop {
-        let (changed, pending) = {
+        let (changed, pending, fin_done) = {
             let s = r.status.as_slice();
             let last = done_rounds - 1;
-            (s[st::CHANGED0 + last], s[st::PEND0 + last])
+            (s[st::CHANGED0 + last], s[st::PEND0 + last], s[st::FIN_DONE])
         };
-        if pending == 0 {
+        if pending == 0 || fin_done != 0 {
+            if pending != 0 {
+                r.stats.lenient_pass = true;
+            }
             break;
         }
         more = true;
@@ -377,6 +389,9 @@ fn finish(ctx: &MetalContext, input: &ResolveInput, mut r: Resolved, begun: Begu
         if changed != 0 && done_rounds + ROUNDS <= st::ROUNDS_MAX {
             let g = Gpu::begin(ctx, &r)?;
             let n = encode_rounds(&g, &r, done_rounds)?;
+            let last_round = (done_rounds + n - 1) as u32;
+            encode_pend_collect(&g, &r, last_round)?;
+            encode_final(&g, &r, last_round)?;
             encode_paths(&g, &r, input)?;
             let sent = g.finish()?;
             wait_all(&mut r, sent, t1)?;
@@ -384,6 +399,12 @@ fn finish(ctx: &MetalContext, input: &ResolveInput, mut r: Resolved, begun: Begu
         } else {
             // The lenient pass, one thread, a command buffer at a time until it is done: each one takes at least one
             // import (or fails), so there are at most 64 passes of every import.
+            if r.status.as_slice()[st::FIN_SORTED] == 0 {
+                let g = Gpu::begin(ctx, &r)?;
+                encode_pend_collect(&g, &r, NONE)?;
+                let sent = g.finish()?;
+                wait_all(&mut r, sent, t1)?;
+            }
             let most = 64 * (r.n(slot::IMPORTS) + 2);
             for k in 0.. {
                 if r.status.as_slice()[st::FIN_DONE] != 0 {
@@ -393,7 +414,7 @@ fn finish(ctx: &MetalContext, input: &ResolveInput, mut r: Resolved, begun: Begu
                     return Err(format!("resolver: the lenient pass did not end after {most} command buffers"));
                 }
                 let g = Gpu::begin(ctx, &r)?;
-                encode_final(&g, &r)?;
+                encode_final(&g, &r, NONE)?;
                 let sent = g.finish()?;
                 wait_all(&mut r, sent, t1)?;
             }

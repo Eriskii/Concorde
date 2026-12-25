@@ -121,6 +121,61 @@ fn wants_gpu() -> bool {
     concorde_cpu::Capabilities::global().has_gpu()
 }
 
+/// Whether this CLI invocation may satisfy `--incremental` via `try_incremental_fast_path` (100% zero-GPU NoOp /
+/// CommentOnly / BodyOnly APFS patch / check), so we should keep `concorde_gpu::boot`'s Metal shader boot gate closed
+/// until `try_incremental_fast_path` misses — eliminating Metal device init, shader compilation CPU contention, and
+/// `concorde-gpu.lock` acquisition on hot incremental hits while keeping cold builds (`false`) 100% eagerly booted.
+fn defer_gpu_boot_for_incremental(args: &[String], env_inc: Option<&str>) -> bool {
+    if args.get(1).is_some_and(|m| matches!(m.as_str(), "run" | "watch" | "scoreboard" | "precompile-std" | "precompile"))
+    {
+        return false;
+    }
+    let mut explicit_inc = false;
+    let mut explicit_off = false;
+    let mut has_cg_inc = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "--in-memory" || a == "--mem" || a == "--dump-ir" {
+            return false;
+        }
+        if a == "--no-incremental" {
+            explicit_inc = false;
+            explicit_off = true;
+        } else if a == "--incremental" || a.starts_with("--incremental=") {
+            explicit_inc = true;
+            explicit_off = false;
+        } else if a == "-C" {
+            if let Some(next) = args.get(i + 1)
+                && next.starts_with("incremental=")
+                && next.len() > "incremental=".len()
+            {
+                has_cg_inc = true;
+            }
+            i += 1;
+        } else if let Some(rest) = a.strip_prefix("-C")
+            && rest.starts_with("incremental=")
+            && rest.len() > "incremental=".len()
+        {
+            has_cg_inc = true;
+        }
+        i += 1;
+    }
+    if explicit_off {
+        return false;
+    }
+    if explicit_inc {
+        return true;
+    }
+    if env_inc == Some("0") {
+        return false;
+    }
+    has_cg_inc || env_inc == Some("1")
+}
+
 /// Whether this invocation stops after typeck + NLL borrowck (skipping lowering and codegen GPU shader boot).
 fn is_check_only_invocation(args: &[String]) -> bool {
     if args.get(1).is_some_and(|a| a == "check") {
@@ -131,9 +186,15 @@ fn is_check_only_invocation(args: &[String]) -> bool {
 
 /// Returns `(need_cg_specs, need_awake_spec)` for Metal boot-thread shader compilation.
 /// Native SSA optimization builds (`-O1..-O4`, `-Os`, `-Oz`) never run GPU stencil codegen on the target binary
-/// (only an in-process shared-world proc-macro host can, which requires `--extern`), and builds without GPU codegen,
-/// GPU merge, or `--superopt` never start `concorde_gpu::awake::Awake`.
-fn boot_shader_flags(args: &[String], no_ssa_env: bool, lower_merge_gpu: bool) -> (bool, bool) {
+/// (only an in-process shared-world proc-macro host can, which requires `--extern`), while `-O3` (fast GPU+E-Graph
+/// superopt tier unless `--no-superopt` / `CONCORDE_NO_O3_SUPEROPT=1`) and `-O4`/`--superopt` keep `awake::SPEC`
+/// compiled for Metal GPU superoptimization.
+fn boot_shader_flags_with(
+    args: &[String],
+    no_ssa_env: bool,
+    lower_merge_gpu: bool,
+    no_o3_superopt_env: bool,
+) -> (bool, bool) {
     if is_check_only_invocation(args) {
         return (false, false);
     }
@@ -143,20 +204,22 @@ fn boot_shader_flags(args: &[String], no_ssa_env: bool, lower_merge_gpu: bool) -
     let ssa_target = matches!(
         (target.arch, target.os),
         (concorde_load::Arch::Aarch64, concorde_load::Os::MacOs | concorde_load::Os::Linux | concorde_load::Os::None)
-            | (concorde_load::Arch::X86_64, concorde_load::Os::Linux)
+            | (concorde_load::Arch::X86_64, concorde_load::Os::Linux | concorde_load::Os::MacOs)
     );
     let run_ssa_opt = !no_ssa_env && ssa_target && generate::ssa_opt_mode(opt_mode) > 0;
-    let wants_superopt = args.iter().any(|a| {
-        matches!(a.as_str(), "--superopt" | "--superopt-oracle" | "--superopt-progress")
-            || a.starts_with("--superopt-budget")
-            || a.starts_with("--superopt-cache")
-    }) || matches!(opt_mode, concorde_lower::opt_mode::INTENSE_MIN..=250);
+    let (superopt, superopt_explicit, _) = cli::resolve_superopt_flags(args, opt_mode, no_o3_superopt_env);
+    let wants_superopt = if run_ssa_opt { superopt } else { superopt_explicit };
     let in_memory = args.iter().any(|a| a == "--in-memory" || a == "--mem");
     let arm64_elf = !target.is_macho() && target.arch == concorde_load::Arch::Aarch64;
     let has_extern = args.iter().any(|a| a == "--extern" || a.starts_with("--extern="));
     let need_cg = !in_memory && !arm64_elf && (!run_ssa_opt || has_extern);
     let need_awake = lower_merge_gpu || wants_superopt || (!run_ssa_opt && !in_memory && !arm64_elf);
     (need_cg, need_awake)
+}
+
+#[cfg(test)]
+fn boot_shader_flags(args: &[String], no_ssa_env: bool, lower_merge_gpu: bool) -> (bool, bool) {
+    boot_shader_flags_with(args, no_ssa_env, lower_merge_gpu, false)
 }
 
 /// The front half's libraries plus only the optional GPU stages enabled for this build, compiled on boot threads.
@@ -166,8 +229,9 @@ fn boot_specs() -> Vec<concorde_gpu::LibrarySpec<'static>> {
     }
     let no_ssa = std::env::var_os("CONCORDE_NO_SSA_OPT").is_some();
     let lower_merge_gpu = std::env::var_os("CONCORDE_LOWER_MERGE").as_deref() == Some(std::ffi::OsStr::new("gpu"));
+    let no_o3_superopt = cli::no_o3_superopt_env();
     let (need_cg, need_awake) = match cached_args().as_ref() {
-        Ok(a) => boot_shader_flags(a, no_ssa, lower_merge_gpu),
+        Ok(a) => boot_shader_flags_with(a, no_ssa, lower_merge_gpu, no_o3_superopt),
         Err(_) => (true, true),
     };
     let check_only = cached_args().as_ref().is_ok_and(|a| is_check_only_invocation(a));
@@ -297,7 +361,10 @@ fn main() {
     cli::apply_units(args);
     let strip_args = rustc_args.unwrap_or(args);
     cli::apply_strip_symbols(strip_args, rustc_args.is_some() && cli::is_cargo_build_script(strip_args));
-    concorde_gpu::boot::main_entered();
+    let env_inc = std::env::var("CONCORDE_INCREMENTAL").ok();
+    if !defer_gpu_boot_for_incremental(args, env_inc.as_deref()) {
+        concorde_gpu::boot::main_entered();
+    }
     let t0 = std::time::Instant::now();
     concorde_cpu::crash::install();
     concorde_cpu::trace::mark("main");
@@ -554,7 +621,7 @@ fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::boot_shader_flags;
+    use super::{boot_shader_flags, boot_shader_flags_with, defer_gpu_boot_for_incremental};
 
     fn args(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| (*s).to_string()).collect()
@@ -566,22 +633,76 @@ mod tests {
         assert_eq!(boot_shader_flags(&args(&["concorde", "check", "a.rs"]), false, false), (false, false));
         // Default `-O0` on host ARM64 macOS uses GPU stencil codegen + awake.
         assert_eq!(boot_shader_flags(&args(&["concorde", "build", "a.rs"]), false, false), (true, true));
-        // Standalone `-O3` on host uses native SSA backend (no GPU stencil codegen, no awake).
-        assert_eq!(boot_shader_flags(&args(&["concorde", "build", "-O3", "a.rs"]), false, false), (false, false));
-        // `-O3` with `--extern` keeps GPU codegen specs ready for an in-process shared-world proc-macro host,
+        // Standalone `-O2` on host uses native SSA backend (no GPU stencil codegen, no awake).
+        assert_eq!(boot_shader_flags(&args(&["concorde", "build", "-O2", "a.rs"]), false, false), (false, false));
+        // `-O2` with `--extern` keeps GPU codegen specs ready for an in-process shared-world proc-macro host,
         // while still skipping unused `awake::SPEC`.
         assert_eq!(
-            boot_shader_flags(&args(&["concorde", "build", "-O3", "--extern", "m=libm.rlib", "a.rs"]), false, false),
+            boot_shader_flags(&args(&["concorde", "build", "-O2", "--extern", "m=libm.rlib", "a.rs"]), false, false),
             (true, false)
         );
-        // `-O4` / `--superopt` keeps `awake::SPEC` active for Metal GPU superoptimization.
+        // Wave 106 `-O3` auto-enables fast GPU+E-Graph superopt (`need_awake = true`, still no GPU stencil codegen).
+        assert_eq!(boot_shader_flags(&args(&["concorde", "build", "-O3", "a.rs"]), false, false), (false, true));
+        assert_eq!(
+            boot_shader_flags(&args(&["concorde", "build", "-O3", "--extern", "m=libm.rlib", "a.rs"]), false, false),
+            (true, true)
+        );
+        // `--no-superopt` or `CONCORDE_NO_O3_SUPEROPT=1` disables `-O3`'s GPU awake shader cleanly.
+        assert_eq!(
+            boot_shader_flags(&args(&["concorde", "build", "-O3", "--no-superopt", "a.rs"]), false, false),
+            (false, false)
+        );
+        assert_eq!(
+            boot_shader_flags_with(&args(&["concorde", "build", "-O3", "a.rs"]), false, false, true),
+            (false, false)
+        );
+        // `-O4` / `--superopt` keeps `awake::SPEC` active for Metal GPU superoptimization unless `--no-superopt`.
         assert_eq!(boot_shader_flags(&args(&["concorde", "build", "-O4", "a.rs"]), false, false), (false, true));
+        assert_eq!(
+            boot_shader_flags(&args(&["concorde", "build", "-O4", "--no-superopt", "a.rs"]), false, false),
+            (false, false)
+        );
         // `CONCORDE_NO_SSA_OPT=1` restores GPU stencil codegen + awake at `-O3`.
         assert_eq!(boot_shader_flags(&args(&["concorde", "build", "-O3", "a.rs"]), true, false), (true, true));
-        // ARM64 Linux ELF never runs GPU stencil codegen.
+        // ARM64 Linux ELF never runs GPU stencil codegen; `-O3` keeps awake for host Metal GPU superopt.
         assert_eq!(
             boot_shader_flags(&args(&["concorde", "build", "--target", "aarch64-unknown-linux-gnu", "a.rs"]), false, false),
             (false, false)
         );
+        assert_eq!(
+            boot_shader_flags(
+                &args(&["concorde", "build", "-O3", "--target", "x86_64-apple-darwin", "a.rs"]),
+                false,
+                false
+            ),
+            (false, true)
+        );
+        assert_eq!(
+            boot_shader_flags(
+                &args(&["concorde", "build", "-O2", "--target", "x86_64-apple-darwin", "a.rs"]),
+                false,
+                false
+            ),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn defer_gpu_boot_gate_on_incremental_fast_path_only() {
+        // Cold builds eagerly open the Metal boot gate immediately at `main()`.
+        assert!(!defer_gpu_boot_for_incremental(&args(&["concorde", "build", "a.rs"]), None));
+        assert!(!defer_gpu_boot_for_incremental(&args(&["concorde", "build", "-O3", "a.rs"]), None));
+        assert!(!defer_gpu_boot_for_incremental(&args(&["concorde", "run", "--incremental", "a.rs"]), None));
+        assert!(!defer_gpu_boot_for_incremental(&args(&["concorde", "build", "--incremental", "--in-memory", "a.rs"]), None));
+        assert!(!defer_gpu_boot_for_incremental(&args(&["concorde", "build", "--incremental", "--no-incremental", "a.rs"]), None));
+        assert!(!defer_gpu_boot_for_incremental(&args(&["concorde", "build", "-C", "incremental=/tmp/inc", "a.rs"]), Some("0")));
+
+        // Incremental invocations keep the GPU boot gate closed until `try_incremental_fast_path` misses!
+        assert!(defer_gpu_boot_for_incremental(&args(&["concorde", "build", "--incremental", "a.rs"]), None));
+        assert!(defer_gpu_boot_for_incremental(&args(&["concorde", "build", "--incremental=/tmp/inc", "a.rs"]), None));
+        assert!(defer_gpu_boot_for_incremental(&args(&["concorde", "check", "--incremental", "a.rs"]), None));
+        assert!(defer_gpu_boot_for_incremental(&args(&["concorde", "a.rs", "-C", "incremental=/tmp/inc"]), None));
+        assert!(defer_gpu_boot_for_incremental(&args(&["concorde", "a.rs", "-Cincremental=/tmp/inc"]), None));
+        assert!(defer_gpu_boot_for_incremental(&args(&["concorde", "build", "a.rs"]), Some("1")));
     }
 }

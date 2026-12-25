@@ -41,6 +41,20 @@ impl MatchScratch {
     pub fn new(caps: MatchCaps) -> Self {
         MatchScratch { caps, cur: vec![], nxt: vec![], stk: vec![], stamp: vec![0; ARM_MAX_PC], epoch: 0, log: vec![] }
     }
+
+    /// Zero-allocation placeholder for temporarily swapping a live `MatchScratch` out and back.
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        MatchScratch {
+            caps: MatchCaps::default(),
+            cur: Vec::new(),
+            nxt: Vec::new(),
+            stk: Vec::new(),
+            stamp: Vec::new(),
+            epoch: 0,
+            log: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,8 +231,27 @@ pub fn match_arm_in(
                 return fail(MS_FAIL);
             }
         }
+        M_TOKLT => {
+            if pos == hi || t.kind[pos] != kind::LIFETIME || t.aux[pos] != i0[1] {
+                return fail(MS_FAIL);
+            }
+        }
+        M_TOKL => {
+            let d = i0[1] as usize;
+            if pos == hi
+                || t.kind[pos] != def.kind[d]
+                || src.text(t.lo[pos], t.hi[pos]) != src.text(def.lo[d], def.hi[d])
+            {
+                return fail(MS_FAIL);
+            }
+        }
         M_OPEN => {
             if pos == hi || t.kind[pos] != kind::OPEN_PAREN + 2 * i0[1] as u8 || t.flags[pos] & F_INVIS != 0 {
+                return fail(MS_FAIL);
+            }
+        }
+        M_CLOSE => {
+            if pos == hi || t.kind[pos] != kind::CLOSE_PAREN + 2 * i0[1] as u8 || t.flags[pos] & F_INVIS != 0 {
                 return fail(MS_FAIL);
             }
         }
@@ -233,6 +266,7 @@ pub fn match_arm_in(
             }
             FK_LIFETIME if pos == hi || t.kind[pos] != kind::LIFETIME => return fail(MS_FAIL),
             FK_BLOCK if pos == hi || t.kind[pos] != kind::OPEN_BRACE => return fail(MS_FAIL),
+            FK_TT if pos == hi || kind::is_close(t.kind[pos]) => return fail(MS_FAIL),
             _ => {}
         },
         _ => {}

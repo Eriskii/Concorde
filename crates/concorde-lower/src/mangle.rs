@@ -599,10 +599,15 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
                 self.ident(0, "");
             }
             kind::REIFY => self.reify(key),
-            kind::TRACK | kind::VIRT | kind::VSHIM => {
+            kind::TRACK | kind::VIRT | kind::VSHIM | kind::ABI_SHIM => {
                 self.sc.out.push_str("NS");
                 self.path(key.def, &key.args);
-                self.ident(0, if key.kind == kind::VSHIM { "vtable" } else { "reify" });
+                let tag = match key.kind {
+                    kind::VSHIM => "vtable",
+                    kind::ABI_SHIM => "abi",
+                    _ => "reify",
+                };
+                self.ident(0, tag);
             }
             kind::ONCE
                 if self.cx.def_name(key.def) == "call_once"

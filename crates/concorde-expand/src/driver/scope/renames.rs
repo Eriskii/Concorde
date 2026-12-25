@@ -63,7 +63,7 @@ pub struct Renames {
     before: Option<Box<Before>>,
     upto: usize,
     /// Monotonic revision incremented whenever a new `use`, `mod`, or `extern crate` entry is inserted.
-    pub(super) rev: u64,
+    pub(crate) rev: u64,
     pub(super) map: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
     pub(super) plain: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
     pub(super) globs: concorde_cpu::FxMap<u16, Vec<u32>>,
@@ -218,6 +218,17 @@ impl Expander {
                     if mod_node == NONE {
                         mod_node = p;
                     }
+                    let cached = memo.get(&p).copied().or_else(|| {
+                        if !cache_file {
+                            return None;
+                        }
+                        let v = self.use_walk_raw(p, memo, false);
+                        memo.insert(p, v);
+                        Some(v)
+                    });
+                    if let Some((cr, _, _)) = cached {
+                        return (cr, anchor, mod_node);
+                    }
                 }
                 k::E_BLOCK if anchor == NONE => anchor = p,
                 k::FILE => {
@@ -354,6 +365,44 @@ impl Expander {
         }
         let (cr, anchor, _) = walk(self, memo)?;
         Some(UseEntry::Plain { cr, anchor, name, node: i as u32 })
+    }
+
+    /// Pre-reserves `Renames` hash maps from exact batch counts and commits every extracted `UseEntry`, avoiding
+    /// repeated serial rehashes on large `rustc`-scale crate graphs (`100k+` `use` / `mod` entries).
+    fn insert_uses_batch(&self, r: &mut Renames, batches: Vec<Vec<UseEntry>>) {
+        let (mut n_plain, mut n_ren, mut n_glob, mut n_mod) = (0usize, 0usize, 0usize, 0usize);
+        for batch in &batches {
+            for e in batch {
+                match e {
+                    UseEntry::Plain { .. } => n_plain += 1,
+                    UseEntry::Renamed { .. } => n_ren += 1,
+                    UseEntry::Glob { .. } => n_glob += 1,
+                    UseEntry::Mod { .. } => n_mod += 1,
+                    UseEntry::Extern { .. } => {}
+                }
+            }
+        }
+        if n_plain > 0 {
+            r.plain.reserve(n_plain / 2);
+            r.scoped_plain.reserve(n_plain);
+        }
+        if n_ren > 0 {
+            r.map.reserve(n_ren);
+            r.scoped_ren.reserve(n_ren);
+            r.alias_names.reserve(n_ren);
+        }
+        if n_glob > 0 {
+            r.scoped_globs.reserve(n_glob);
+            r.globs_by_mod.reserve(n_glob);
+        }
+        if n_mod > 0 {
+            r.submods.reserve(n_mod);
+        }
+        for batch in batches {
+            for e in batch {
+                self.insert_use(r, e);
+            }
+        }
     }
 
     /// Commits one extracted `UseEntry` into `Renames`.
@@ -531,17 +580,16 @@ impl Expander {
             let extracted = self.par_map_blocks(relink_chunks.len(), 1, 256, |ch| {
                 let (lo, hi) = relink_chunks[ch];
                 let mut memo = Default::default();
-                a.head[lo..hi]
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, h)| matches!((**h & 0xFFFF) as u16, k::EXTERN_CRATE | k::MOD | USE_TREE))
-                    .filter_map(|(off, _)| self.extract_use(lo + off, &mut memo))
-                    .collect::<Vec<_>>()
+                let mut out = Vec::new();
+                scan_use_kinds(&a.head[lo..hi], |off| {
+                    if let Some(u) = self.extract_use(lo + off, &mut memo) {
+                        out.push(u);
+                    }
+                });
+                out
             });
             let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
-            for e in extracted.into_iter().flatten() {
-                self.insert_use(&mut r, e);
-            }
+            self.insert_uses_batch(&mut r, extracted);
         }
         if !pending_cands.is_empty() {
             const CAND_CHUNK: usize = 512;
@@ -552,9 +600,7 @@ impl Expander {
                 pending_cands[lo..hi].iter().filter_map(|&i| self.extract_use(i as usize, &mut memo)).collect::<Vec<_>>()
             });
             let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
-            for e in extracted.into_iter().flatten() {
-                self.insert_use(&mut r, e);
-            }
+            self.insert_uses_batch(&mut r, extracted);
             r.upto = r.upto.max(start);
         }
         if n >= start + PRESCAN_MIN {
@@ -563,12 +609,13 @@ impl Expander {
                 let lo = start + ch * PRESCAN_CHUNK;
                 let hi = (lo + PRESCAN_CHUNK).min(n);
                 let mut memo = Default::default();
-                a.head[lo..hi]
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, h)| matches!((**h & 0xFFFF) as u16, k::EXTERN_CRATE | k::MOD | USE_TREE))
-                    .filter_map(|(off, _)| self.extract_use(lo + off, &mut memo))
-                    .collect::<Vec<_>>()
+                let mut out = Vec::new();
+                scan_use_kinds(&a.head[lo..hi], |off| {
+                    if let Some(u) = self.extract_use(lo + off, &mut memo) {
+                        out.push(u);
+                    }
+                });
+                out
             });
             let mut r = self.renames.write().unwrap_or_else(|e| e.into_inner());
             let mut memo = Default::default();
@@ -577,12 +624,89 @@ impl Expander {
                     self.insert_use(&mut r, e);
                 }
             }
-            for e in found.into_iter().flatten() {
-                self.insert_use(&mut r, e);
-            }
+            self.insert_uses_batch(&mut r, found);
             r.upto = r.upto.max(n);
             r.ahead = r.ahead.max(n);
         }
         self.with_renames(|_| ());
+    }
+}
+
+/// Whether any of the 16 `head` words at `heads[off..off + 16]` has AST kind in `{MOD(2), EXTERN_CRATE(4), USE_TREE(6)}`.
+#[inline(always)]
+fn has_use_kind_16(heads: &[u32], off: usize) -> bool {
+    const _: () = assert!(k::MOD == 2 && k::EXTERN_CRATE == 4 && USE_TREE == 6);
+    #[cfg(target_arch = "aarch64")]
+    if concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        // SAFETY: caller guarantees `off + 16 <= heads.len()` and NEON is verified.
+        unsafe {
+            let p = heads.as_ptr().add(off);
+            let v_lo16 = vdupq_n_u32(0xFFFF);
+            let v_2 = vdupq_n_u32(2);
+            let v_4 = vdupq_n_u32(4);
+            let v_1 = vdupq_n_u32(1);
+            let mut acc = vdupq_n_u32(0);
+            for lane_off in (0..16).step_by(4) {
+                let kd = vandq_u32(vld1q_u32(p.add(lane_off)), v_lo16);
+                // `kd in {2, 4, 6}` iff `(kd - 2) <=u 4` AND `(kd & 1) == 0`.
+                let hit = vbicq_u32(vcleq_u32(vsubq_u32(kd, v_2), v_4), vtstq_u32(kd, v_1));
+                acc = vorrq_u32(acc, hit);
+            }
+            return vmaxvq_u32(acc) != 0;
+        }
+    }
+    let mut any = false;
+    for &h in &heads[off..off + 16] {
+        any |= matches!((h & 0xFFFF) as u16, k::EXTERN_CRATE | k::MOD | USE_TREE);
+    }
+    any
+}
+
+/// Calls `on_hit(off)` for every `off` in `0..heads.len()` whose kind is `MOD | EXTERN_CRATE | USE_TREE`, skipping
+/// clean 16-node blocks via AArch64 NEON.
+#[inline]
+fn scan_use_kinds(heads: &[u32], mut on_hit: impl FnMut(usize)) {
+    let len = heads.len();
+    let mut off = 0usize;
+    while off < len {
+        while off + 16 <= len && !has_use_kind_16(heads, off) {
+            off += 16;
+        }
+        let end = (off + 16).min(len);
+        while off < end {
+            if matches!((heads[off] & 0xFFFF) as u16, k::EXTERN_CRATE | k::MOD | USE_TREE) {
+                on_hit(off);
+            }
+            off += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave140_scan_use_kinds_neon_matches_scalar_across_lanes_and_boundaries() {
+        for n in 0..=67usize {
+            let mut heads: Vec<u32> = (0..n).map(|i| ((i as u32) << 16) | ((i % 13) as u32)).collect();
+            let mut got = Vec::new();
+            scan_use_kinds(&heads, |off| got.push(off));
+            let expected: Vec<usize> = heads
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| matches!((**h & 0xFFFF) as u16, k::EXTERN_CRATE | k::MOD | USE_TREE))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(got, expected, "n={n}");
+            // Verify negative boundaries (0, 1, 3, 5, 7, 8) never false-positive.
+            for (i, h) in heads.iter_mut().enumerate() {
+                *h = (0xCAFE << 16) | [0u32, 1, 3, 5, 7, 8][i % 6];
+            }
+            got.clear();
+            scan_use_kinds(&heads, |off| got.push(off));
+            assert!(got.is_empty(), "unexpected hit on non-use kinds n={n}");
+        }
     }
 }

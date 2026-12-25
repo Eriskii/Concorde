@@ -420,6 +420,36 @@ struct UnwindSects {
     lsda_len: u32,
 }
 
+/// Optional split code sections inside `__TEXT` (all byte offsets relative to `LF_TEXT_OFF`/`LF_TEXT_VM`):
+/// `__text` (`[0 .. hot_bytes)`), optional `__stubs` (`[stub_off .. stub_off + stub_bytes)`),
+/// and optional `__text_cold` (`[cold_off .. cold_off + cold_bytes)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CodeSects {
+    pub hot_bytes: u32,
+    pub stub_off: u32,
+    pub stub_bytes: u32,
+    pub cold_off: u32,
+    pub cold_bytes: u32,
+}
+
+impl CodeSects {
+    #[inline]
+    pub(crate) const fn has_stubs(self) -> bool {
+        self.stub_bytes > 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_cold(self) -> bool {
+        self.cold_bytes > 0
+    }
+
+    /// 1-based Mach-O section ordinal of `__TEXT,__text_cold` when `has_cold()` is true.
+    #[inline]
+    pub(crate) const fn cold_sect_idx(self) -> u8 {
+        1 + self.has_stubs() as u8 + 1
+    }
+}
+
 struct W {
     buf: Vec<u8>,
     base: usize,
@@ -534,6 +564,7 @@ fn got_pages(m: &ModuleBuf) -> u32 {
 /// GOT entries per page: chains of binds end at page boundaries.
 const GOT_PER_PAGE: u64 = PAGE as u64 / 8;
 
+#[allow(clippy::too_many_arguments)]
 fn header(
     m: &ModuleBuf,
     w: &mut W,
@@ -541,10 +572,12 @@ fn header(
     exports_len: u32,
     d: &DataPlan,
     u: Option<UnwindSects>,
+    code_sects: Option<CodeSects>,
     nsyms: u32,
     strsize: u32,
 ) {
     let ro = !m.rodata.is_empty();
+    let n_extra_code = code_sects.map_or(0, |cs| cs.has_stubs() as u32 + cs.has_cold() as u32);
     // `__unwind_info`, and `__gcc_except_tab` when some function has an LSDA.
     let n_usect = u.map_or(0, |u| 1 + (u.lsda_len > 0) as u32);
     let n_dsect =
@@ -556,7 +589,7 @@ fn header(
     // `LC_LOAD_DYLIB` of each further library: the command, then its install name padded to 8 bytes.
     let extra_len = |p: &String| 24 + (p.len() as u32 + 1).next_multiple_of(8);
     let extra: u32 = m.dylibs.iter().map(extra_len).sum();
-    let nsect = 1 + ro as u32 + n_usect + (got > 0) as u32 + n_dsect;
+    let nsect = 1 + n_extra_code + ro as u32 + n_usect + (got > 0) as u32 + n_dsect;
     let size_cmds = 72 * 5 + 80 * nsect + 16 + 16 * has_exports + 24 + 80 + 32 + 24 + 24 + 24 + dylib_len + extra + 16;
     w.u32(0xFEED_FACF);
     w.u32(0x0100_000C);
@@ -568,9 +601,37 @@ fn header(
     w.u32(0);
     let lc_start = w.buf.len();
     segment(w, "__PAGEZERO", 0, 0, 0, [V::Fixed(0), V::Fixed(VM_BASE), V::Fixed(0), V::Fixed(0)]);
-    let ntext = 1 + ro as u32 + n_usect;
+    let ntext = 1 + n_extra_code + ro as u32 + n_usect;
     segment(w, "__TEXT", ntext, 0, 5, [V::Fixed(VM_BASE), V::Field(LF_TS), V::Fixed(0), V::Field(LF_TS)]);
-    section(w, "__text", "__TEXT", (LF_TEXT_VM, 0), Err(LF_TEXT_SECT_SIZE), Some((LF_TEXT_OFF, 0)), 2, 0x8000_0400);
+    if let Some(cs) = code_sects {
+        section(w, "__text", "__TEXT", (LF_TEXT_VM, 0), Ok(cs.hot_bytes as u64), Some((LF_TEXT_OFF, 0)), 4, 0x8000_0400);
+        if cs.has_stubs() {
+            section(
+                w,
+                "__stubs",
+                "__TEXT",
+                (LF_TEXT_VM, cs.stub_off),
+                Ok(cs.stub_bytes as u64),
+                Some((LF_TEXT_OFF, cs.stub_off)),
+                2,
+                0x8000_0400,
+            );
+        }
+        if cs.has_cold() {
+            section(
+                w,
+                "__text_cold",
+                "__TEXT",
+                (LF_TEXT_VM, cs.cold_off),
+                Ok(cs.cold_bytes as u64),
+                Some((LF_TEXT_OFF, cs.cold_off)),
+                4,
+                0x8000_0400,
+            );
+        }
+    } else {
+        section(w, "__text", "__TEXT", (LF_TEXT_VM, 0), Err(LF_TEXT_SECT_SIZE), Some((LF_TEXT_OFF, 0)), 2, 0x8000_0400);
+    }
     if ro {
         section(w, "__const", "__TEXT", (LF_RODATA_VM, 0), Ok(m.rodata.len() as u64), Some((LF_RO_OFF, 0)), 4, 0);
     }
@@ -1146,7 +1207,7 @@ fn plan_image_with_far_inner(
     let le_len = fixups_len + exports_len + sym_plan.total_bytes as u32;
     let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
     let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    header(m, &mut wh, fixups_len, exports_len, &plan, usects, sym_plan.nsyms, sym_plan.strsize);
+    header(m, &mut wh, fixups_len, exports_len, &plan, usects, None, sym_plan.nsyms, sym_plan.strsize);
     let text_off = ((wh.buf.len() as u32) + 15) & !15;
     let ro_pad = match &uplan {
         Some(u) => (ubase + u.bytes.len() as u32 + 15) & !15,
@@ -1259,6 +1320,7 @@ pub(crate) struct NativePrePlan {
 pub(crate) struct NativeImagePlan {
     pre: NativePrePlan,
     uplan: Option<crate::unwind::Plan>,
+    code_sects: Option<CodeSects>,
     wh: W,
     wc: W,
     ubase: u32,
@@ -1316,12 +1378,13 @@ pub(crate) fn prepare_native_pre_plan(
     NativePrePlan { it_ordinal, plan, wf, ex, sym_items, nsyms, strsize, sym_total_bytes }
 }
 
-/// Combines `pre` and `uplan` into a zero-blob [`NativeImagePlan`].
+/// Combines `pre`, `uplan`, and optional split code sections into a zero-blob [`NativeImagePlan`].
 pub(crate) fn plan_image_for_native(
     m: &ModuleBuf,
     ident: &str,
     pre: NativePrePlan,
     uplan: Option<crate::unwind::Plan>,
+    code_sects: Option<CodeSects>,
 ) -> NativeImagePlan {
     assert!(ident.len() < IDENT_MAX);
     let fixups_len = pre.wf.buf.len() as u32;
@@ -1340,13 +1403,27 @@ pub(crate) fn plan_image_for_native(
     let le_len = fixups_len + exports_len + pre.sym_total_bytes as u32;
     let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
     let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    header(m, &mut wh, fixups_len, exports_len, &pre.plan, usects, pre.nsyms, pre.strsize);
+    header(m, &mut wh, fixups_len, exports_len, &pre.plan, usects, code_sects, pre.nsyms, pre.strsize);
     let text_off = ((wh.buf.len() as u32) + 15) & !15;
     wh.pad_to(4);
     let mut wc = W { buf: Vec::new(), base: 0, patches: Vec::new() };
     codedir(ident, hash_off, &mut wc);
     let data_pad = pre.plan.total;
-    NativeImagePlan { pre, uplan, wh, wc, ubase, text_off, ro_pad, data_pad, fixups_len, le_len, hash_off, got_size }
+    NativeImagePlan {
+        pre,
+        uplan,
+        code_sects,
+        wh,
+        wc,
+        ubase,
+        text_off,
+        ro_pad,
+        data_pad,
+        fixups_len,
+        le_len,
+        hash_off,
+        got_size,
+    }
 }
 
 impl NativeImagePlan {
@@ -1364,8 +1441,9 @@ impl NativeImagePlan {
     /// Writes all static Mach-O sections directly into `out` (zero intermediate `blob` copy) and returns
     /// `(data_relocs, unwind_recs)` ready for `reloc::apply` and `unwind::apply`.
     pub(crate) fn write_into_out(self, m: &ModuleBuf, l: &[u64; N_LAYOUT], out: &mut [u8]) -> (Vec<[u32; 4]>, Vec<[u32; 4]>) {
-        let Self { mut pre, uplan, mut wh, mut wc, ubase, ro_pad, data_pad, fixups_len, .. } = self;
+        let Self { mut pre, uplan, code_sects, mut wh, mut wc, ubase, ro_pad, data_pad, fixups_len, .. } = self;
         let exports_len = pre.ex.bytes.len() as u32;
+        let cold_split = code_sects.filter(|cs| cs.has_cold()).map(|cs| (cs.cold_off, cs.cold_sect_idx()));
 
         // 1. Mach-O header at file offset 0.
         crate::cpu::link::image_patch(&mut wh.buf, &wh.patches, l);
@@ -1391,7 +1469,10 @@ impl NativeImagePlan {
                 let mut e = [0u8; 16];
                 e[0..4].copy_from_slice(&sx.to_le_bytes());
                 e[4] = 0x0E; // N_SECT
-                e[5] = 1; // __text
+                e[5] = match cold_split {
+                    Some((cold_off, cold_sect)) if word_off.saturating_mul(4) >= cold_off => cold_sect,
+                    _ => 1, // __text
+                };
                 let n_val_lo = (text_off + 4 * word_off as u64) as u32;
                 e[8..12].copy_from_slice(&n_val_lo.to_le_bytes());
                 e[12..16].copy_from_slice(&vm_hi);
@@ -1543,7 +1624,7 @@ pub(crate) fn build_image_for_native(
     let le_len = fixups_len + exports_len + sym_total_bytes as u32;
     let hash_off = (88 + ident.len() as u32 + 1 + 3) & !3;
     let mut wh = W { buf: Vec::new(), base: 0, patches: Vec::new() };
-    header(m, &mut wh, fixups_len, exports_len, &plan, usects, nsyms, strsize);
+    header(m, &mut wh, fixups_len, exports_len, &plan, usects, None, nsyms, strsize);
     let text_off = ((wh.buf.len() as u32) + 15) & !15;
     wh.pad_to(4);
 

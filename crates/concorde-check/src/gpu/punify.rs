@@ -61,15 +61,16 @@ pub struct POut {
     pub why: [u64; 4],
 }
 
-struct Px<'t, 'a> {
+struct Px<'t, 'a, 'b> {
     tys: &'t Tys<'t>,
     ivar: &'a mut [u32],
     fuel: u32,
     steps: u32,
     max_chain: u32,
     mismatch: bool,
-    /// Variables this thread bound to a type (for the cycle check after the passes).
-    bound: Vec<u32>,
+    body: u32,
+    /// Shared `(var, body)` buffer for variables bound to a type (cycle check after the passes; zero per-pair alloc).
+    bound: &'b mut Vec<(u32, u32)>,
 }
 
 /// What one step did.
@@ -102,7 +103,7 @@ fn key(class: u32, v: u32) -> u64 {
     ((class == 0) as u64) << 32 | v as u64
 }
 
-impl Px<'_, '_> {
+impl Px<'_, '_, '_> {
     fn take(&mut self) -> bool {
         if self.steps == self.fuel {
             return false;
@@ -218,7 +219,7 @@ impl Px<'_, '_> {
                     return Step::Again;
                 }
                 if self.tys.flags(other) & tf::HAS_INFER != 0 {
-                    self.bound.push(v[1]);
+                    self.bound.push((v[1], self.body));
                 }
                 return Step::Done;
             }
@@ -323,7 +324,8 @@ pub fn drain_par(tys: &Tys, ivar: &mut [u32], pairs: &[(u32, u32, u32)], caps: P
     let mut cur: Vec<(u32, u32, u32, bool)> = pairs.iter().map(|&(a, b, body)| (a, b, body, false)).collect();
     let mut next: Vec<(u32, u32, u32, bool)> = vec![];
     let mut bound: Vec<(u32, u32)> = vec![];
-    let (mut stack, mut occ): (Vec<(u32, u32, bool)>, Vec<u32>) = (vec![], vec![]);
+    let (mut stack, mut occ): (Vec<(u32, u32, bool)>, Vec<u32>) =
+        (Vec::with_capacity((caps.stack as usize).min(64)), Vec::with_capacity(32));
     while !cur.is_empty() {
         if o.passes == caps.passes {
             o.status |= st::PASSES;
@@ -332,7 +334,8 @@ pub fn drain_par(tys: &Tys, ivar: &mut [u32], pairs: &[(u32, u32, u32)], caps: P
         o.passes += 1;
         // Thread `i` takes pair `i` (the twin runs them in order).
         for &(a, b, body, via0) in &cur {
-            let mut px = Px { tys, ivar, fuel: caps.fuel, steps: 0, max_chain: 0, mismatch: false, bound: vec![] };
+            let mut px =
+                Px { tys, ivar, fuel: caps.fuel, steps: 0, max_chain: 0, mismatch: false, body, bound: &mut bound };
             stack.clear();
             stack.push((a, b, via0));
             while let Some((p, t, via)) = stack.pop() {
@@ -371,7 +374,6 @@ pub fn drain_par(tys: &Tys, ivar: &mut [u32], pairs: &[(u32, u32, u32)], caps: P
             if px.mismatch {
                 o.marked.push(body);
             }
-            bound.extend(px.bound.iter().map(|&v| (v, body)));
             o.steps += px.steps as u64;
             o.max_steps = o.max_steps.max(px.steps);
             o.max_chain = o.max_chain.max(px.max_chain);

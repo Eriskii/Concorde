@@ -4,15 +4,15 @@
 //! constant branches/switches to unconditional jumps, removes unreachable blocks, eliminates
 //! trivial `Phi` nodes, threads empty jump trampolines, and merges single-predecessor chains.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use concorde_codegen::ir::{ModuleBuf, RelocTarget};
-use concorde_codegen::opcodes::OP_GLOBALADDR;
+use concorde_codegen::opcodes::{OP_CALL, OP_FUNCADDR, OP_GLOBALADDR, OP_TAILCALL};
 use crate::attrs::FnAttrs;
-use crate::inline::compute_fn_op_ranges;
+use crate::inline::{compute_canon_of, compute_fn_op_ranges};
 use crate::ir::{
-    Block, BlockId, CallTarget, FCmpOp, FltBinOp, FltUnOp, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, OvfOp, SsaFn,
-    Terminator, Ty, Val,
+    AbiReg, Block, BlockId, CallTarget, FCmpOp, FltBinOp, FltUnOp, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp,
+    OvfOp, SsaFn, Terminator, Ty, Val,
 };
 use concorde_cpu::{FxMap, FxSet, shared_pool};
 
@@ -402,7 +402,26 @@ pub(crate) struct ReadOnlyData<'a> {
     fn_slots: Vec<(u32, u32)>,
 }
 
+/// Owned [`ReadOnlyData`] tables detached from `&m.data` so post-inline passes (e.g. `I-07`/`I-09c`)
+/// can append new globals to `m.data` in O(1) without rescanning or folding newly appended mutable bytes!
+pub(crate) struct ReadOnlyDataParts {
+    ro_ranges: Vec<(u32, u32)>,
+    ro_items: Vec<(u32, u32)>,
+    fn_slots: Vec<(u32, u32)>,
+}
+
+impl ReadOnlyDataParts {
+    #[inline]
+    pub(crate) fn bind(self, data: &[u8]) -> ReadOnlyData<'_> {
+        ReadOnlyData { data, ro_ranges: self.ro_ranges, ro_items: self.ro_items, fn_slots: self.fn_slots }
+    }
+}
+
 impl<'a> ReadOnlyData<'a> {
+    #[inline]
+    pub(crate) fn into_parts(self) -> ReadOnlyDataParts {
+        ReadOnlyDataParts { ro_ranges: self.ro_ranges, ro_items: self.ro_items, fn_slots: self.fn_slots }
+    }
     #[allow(dead_code)]
     pub(crate) fn analyze(m: &'a ModuleBuf, fns: &[Option<SsaFn>], fn_attrs: Option<&[FnAttrs]>) -> Self {
         let fn_ranges = compute_fn_op_ranges(m);
@@ -504,55 +523,73 @@ impl<'a> ReadOnlyData<'a> {
             if off < o.saturating_add(l) { Some(i - 1) } else { None }
         };
 
+        let is_immut_item = |lo: u32, len: u32| -> bool {
+            if m.immut_data_items.is_empty() || len == 0 {
+                return false;
+            }
+            let hi = lo.saturating_add(len);
+            let p = m.immut_data_items.partition_point(|&(io, _)| io <= lo);
+            p > 0 && {
+                let (io, ilen) = m.immut_data_items[p - 1];
+                hi <= io.saturating_add(ilen)
+            }
+        };
+        let immut_item: Vec<bool> = items.iter().map(|&(lo, len)| is_immut_item(lo, len)).collect();
+
         let mutable: Vec<AtomicBool> = (0..items.len()).map(|_| AtomicBool::new(false)).collect();
         let abort_all = AtomicBool::new(false);
-        let mark_mut_off = |off: u32| {
+        let mark_mut_off = |off: u32, force: bool| {
             if let Some(idx) = find_item(off) {
-                mutable[idx].store(true, Ordering::Relaxed);
+                if force || !immut_item[idx] {
+                    mutable[idx].store(true, Ordering::Relaxed);
+                }
             } else {
                 abort_all.store(true, Ordering::Relaxed);
             }
         };
 
-        // 2. Mark exported data symbols, personality slot, and any `RelocTarget::Data` targets mutable.
+        // 2. Mark exported data symbols, personality slot, and any non-`immut_data_items` `RelocTarget::Data` targets mutable.
         for &(_, off) in &m.data_exports {
-            mark_mut_off(off);
+            mark_mut_off(off, true);
         }
         if let Some((_, off)) = m.personality {
-            mark_mut_off(off);
+            mark_mut_off(off, true);
         }
         for r in m.relocs.iter().chain(m.tdata_relocs.iter()) {
             if let RelocTarget::Data(off) = r.target {
-                mark_mut_off(off);
+                mark_mut_off(off, false);
                 if r.addend != 0
                     && let Some(adj) = off.checked_add(r.addend)
                     && adj < data_len_u32
                 {
-                    mark_mut_off(adj);
+                    mark_mut_off(adj, false);
                 }
             }
         }
-        if abort_all.load(Ordering::Relaxed) {
+        if abort_all.load(Ordering::Relaxed) && m.immut_data_items.is_empty() {
             return Self { data, ro_ranges: Vec::new(), ro_items: Vec::new(), fn_slots: Vec::new() };
         }
 
         // 3. Parallel scan across ALL lifted & unlifted functions in the closed program.
         let fn_ranges_ref: &[(u32, u32)] = &fn_ranges;
         let mutable_ref: &[AtomicBool] = &mutable;
+        let immut_ref: &[bool] = &immut_item;
         let abort_ref = &abort_all;
         shared_pool().for_each_claimed(n_funcs, 32, |fid| {
             if abort_ref.load(Ordering::Relaxed) {
                 return;
             }
             let Some(f) = fns[fid].as_ref() else {
-                // Unlifted fallback function: conservatively mark every referenced `Data` item mutable.
+                // Unlifted fallback function: conservatively mark every referenced non-immutable `Data` item mutable.
                 if let Some(&(st, en)) = fn_ranges_ref.get(fid)
                     && en > st
                 {
                     for op in &ops[st as usize..en as usize] {
                         if op.code == OP_GLOBALADDR && (op.flags & 7) == 0 {
                             if let Some(idx) = find_item(op.a) {
-                                mutable_ref[idx].store(true, Ordering::Relaxed);
+                                if !immut_ref[idx] {
+                                    mutable_ref[idx].store(true, Ordering::Relaxed);
+                                }
                             } else {
                                 abort_ref.store(true, Ordering::Relaxed);
                                 return;
@@ -607,7 +644,7 @@ impl<'a> ReadOnlyData<'a> {
             for (root_val, off) in roots {
                 let item_idx = find_item(off);
                 if let Some(idx) = item_idx
-                    && mutable_ref[idx].load(Ordering::Relaxed)
+                    && (immut_ref[idx] || mutable_ref[idx].load(Ordering::Relaxed))
                 {
                     continue;
                 }
@@ -703,7 +740,8 @@ impl<'a> ReadOnlyData<'a> {
             }
         });
 
-        if abort_all.load(Ordering::Relaxed) {
+        let aborted = abort_all.load(Ordering::Relaxed);
+        if aborted && m.immut_data_items.is_empty() {
             return Self { data, ro_ranges: Vec::new(), ro_items: Vec::new(), fn_slots: Vec::new() };
         }
 
@@ -719,7 +757,7 @@ impl<'a> ReadOnlyData<'a> {
         let mut ro_ranges: Vec<(u32, u32)> = Vec::new();
         let mut ro_items: Vec<(u32, u32)> = Vec::new();
         for (i, &(lo, len)) in items.iter().enumerate() {
-            if len == 0 || mutable[i].load(Ordering::Relaxed) {
+            if len == 0 || mutable[i].load(Ordering::Relaxed) || (aborted && !immut_item[i]) {
                 continue;
             }
             let hi = lo.saturating_add(len).min(data_len_u32);
@@ -769,6 +807,13 @@ impl<'a> ReadOnlyData<'a> {
         let Some(hi) = lo.checked_add(len) else { return false };
         let k = self.ro_items.partition_point(|i| i.0 as i64 <= lo);
         k > 0 && hi <= self.ro_items[k - 1].1 as i64
+    }
+
+    /// Whether the entire `m.data` item containing `base` is proven never written anywhere in the module.
+    #[inline]
+    pub(crate) fn item_never_written(&self, base: u32) -> bool {
+        let k = self.ro_items.partition_point(|i| i.0 <= base);
+        k > 0 && base < self.ro_items[k - 1].1
     }
 
     /// The function whose address `base + off` holds, always.
@@ -1090,8 +1135,17 @@ fn run_sccp(
                     (Lat::RodataAddr(a), Lat::RodataAddr(b)) if matches!(op, ICmpOp::Eq | ICmpOp::Ne) => {
                         Lat::Const(u64::from(if op == ICmpOp::Eq { a == b } else { a != b }))
                     }
-                    (s, Lat::Const(0)) | (Lat::Const(0), s)
-                        if s.is_nonnull_sym() && matches!(op, ICmpOp::Eq | ICmpOp::Ne) && matches!(ty, Ty::Ptr | Ty::I64) =>
+                    (s, Lat::Const(0))
+                        if (s.is_nonnull_sym() || (!matches!(s, Lat::Top | Lat::Const(_)) && f.nonnull.contains(lhs)))
+                            && matches!(op, ICmpOp::Eq | ICmpOp::Ne)
+                            && matches!(ty, Ty::Ptr | Ty::I64) =>
+                    {
+                        Lat::Const(u64::from(op == ICmpOp::Ne))
+                    }
+                    (Lat::Const(0), s)
+                        if (s.is_nonnull_sym() || (!matches!(s, Lat::Top | Lat::Const(_)) && f.nonnull.contains(rhs)))
+                            && matches!(op, ICmpOp::Eq | ICmpOp::Ne)
+                            && matches!(ty, Ty::Ptr | Ty::I64) =>
                     {
                         Lat::Const(u64::from(op == ICmpOp::Ne))
                     }
@@ -1103,7 +1157,11 @@ fn run_sccp(
                 let l = match lat[lhs.index()] {
                     Lat::Top => Lat::Top,
                     Lat::Const(a) => fold_icmp(ty, op, a, imm).map_or(Lat::Overdefined, Lat::Const),
-                    s if s.is_nonnull_sym() && imm == 0 && matches!(op, ICmpOp::Eq | ICmpOp::Ne) && matches!(ty, Ty::Ptr | Ty::I64) => {
+                    s if (s.is_nonnull_sym() || f.nonnull.contains(lhs))
+                        && imm == 0
+                        && matches!(op, ICmpOp::Eq | ICmpOp::Ne)
+                        && matches!(ty, Ty::Ptr | Ty::I64) =>
+                    {
                         Lat::Const(u64::from(op == ICmpOp::Ne))
                     }
                     _ => Lat::Overdefined,
@@ -1353,7 +1411,11 @@ fn run_sccp(
                         mark_edge(src, else_bb.0, exec_edges, cfg_wl);
                     }
                 }
-                s if s.is_nonnull_sym() && *imm == 0 && matches!(*op, ICmpOp::Eq | ICmpOp::Ne) && matches!(*ty, Ty::Ptr | Ty::I64) => {
+                s if (s.is_nonnull_sym() || f.nonnull.contains(*lhs))
+                    && *imm == 0
+                    && matches!(*op, ICmpOp::Eq | ICmpOp::Ne)
+                    && matches!(*ty, Ty::Ptr | Ty::I64) =>
+                {
                     let target = if *op == ICmpOp::Ne { then_bb.0 } else { else_bb.0 };
                     mark_edge(src, target, exec_edges, cfg_wl);
                 }
@@ -1519,7 +1581,8 @@ fn run_sccp(
                     Some(Terminator::Jump(*then_bb))
                 } else if let Lat::Const(a) = lat[lhs.index()] {
                     fold_icmp(*ty, *op, a, *imm).map(|c| Terminator::Jump(if c != 0 { *then_bb } else { *else_bb }))
-                } else if lat[lhs.index()].is_nonnull_sym()
+                } else if (lat[lhs.index()].is_nonnull_sym()
+                    || (!matches!(lat[lhs.index()], Lat::Top | Lat::Const(_)) && f.nonnull.contains(*lhs)))
                     && *imm == 0
                     && matches!(*op, ICmpOp::Eq | ICmpOp::Ne)
                     && matches!(*ty, Ty::Ptr | Ty::I64)
@@ -1535,7 +1598,7 @@ fn run_sccp(
                     let target = cases.iter().find(|&&(cv, _)| (cv & ty.mask_u64()) == k).map_or(*default, |&(_, b)| b);
                     Some(Terminator::Jump(target))
                 }
-                _ if cases.is_empty() => Some(Terminator::Jump(*default)),
+                _ if cases.is_empty() || cases.iter().all(|&(_, b)| b == *default) => Some(Terminator::Jump(*default)),
                 _ => None,
             },
             _ => None,
@@ -1842,8 +1905,9 @@ fn merge_single_pred_blocks(f: &mut SsaFn) -> bool {
         if preds[bi].len() != 1 || preds[bi][0].index() != ai {
             continue;
         }
-        // A call that can unwind stays the last instruction of its block (`SsaFn::cut_after_unwinding_calls`).
-        if matches!(f.blocks[ai].insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some()) {
+        // A call that can unwind must never be merged with a successor block (`SsaFn::cut_after_unwinding_calls`
+        // and landing-pad Phi predecessor uniqueness require checking the entire `insts` slice, not just `.last()`!).
+        if f.blocks[ai].insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some())) {
             continue;
         }
 
@@ -1891,6 +1955,1567 @@ fn merge_single_pred_blocks(f: &mut SsaFn) -> bool {
         compact_unreachable_blocks(f);
     }
     changed
+}
+
+/// Wave 109 (`#2546` §4): Interprocedural Unsigned Value-Range `[lo..=hi]` + Known-Bits `(z0, o1)` domain.
+///
+/// Invariants for scalar integer/pointer types of width `bits` (`mask = ty.mask_u64()`):
+/// - `lo <= hi <= mask`: every dynamic unsigned value `v & mask` satisfies `lo <= v <= hi`.
+/// - `z0`: bit `i` is `1` iff bit `i` of `v` is guaranteed `0` (all bits above `ty.bits()` are guaranteed `0`).
+/// - `o1`: bit `i` is `1` iff bit `i` of `v` is guaranteed `1` (`o1 & !mask == 0`).
+/// - `z0 & o1 == 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IpBitsRange {
+    lo: u64,
+    hi: u64,
+    z0: u64,
+    o1: u64,
+}
+
+impl IpBitsRange {
+    const OVERDEFINED: Self = Self { lo: 0, hi: u64::MAX, z0: 0, o1: 0 };
+
+    #[inline]
+    fn any(mask: u64) -> Self {
+        Self { lo: 0, hi: mask, z0: !mask, o1: 0 }
+    }
+
+    #[inline]
+    fn constant(c: u64, mask: u64) -> Self {
+        let v = c & mask;
+        Self { lo: v, hi: v, z0: !v, o1: v }
+    }
+
+    #[inline]
+    fn nonnull(mask: u64) -> Self {
+        Self::from_raw(1, mask, !mask, 0, mask)
+    }
+
+    #[inline]
+    fn bool01() -> Self {
+        Self { lo: 0, hi: 1, z0: !1u64, o1: 0 }
+    }
+
+    #[inline]
+    fn from_raw(mut lo: u64, mut hi: u64, mut z0: u64, mut o1: u64, mask: u64) -> Self {
+        z0 |= !mask;
+        o1 &= mask;
+        if (z0 & o1) != 0 {
+            return Self::any(mask);
+        }
+        lo = lo.max(o1);
+        hi = hi.min(!z0).min(mask);
+        if lo > hi {
+            return Self::any(mask);
+        }
+        let diff = lo ^ hi;
+        if diff == 0 {
+            o1 = lo;
+            z0 = !lo;
+        } else {
+            let lz = diff.leading_zeros();
+            if lz > 0 {
+                let pm = !0u64 << (64 - lz);
+                o1 |= lo & pm;
+                z0 |= (!lo) & pm;
+            }
+        }
+        if (z0 & o1) != 0 {
+            return Self::any(mask);
+        }
+        Self { lo, hi, z0, o1 }
+    }
+
+    #[inline]
+    fn is_overdefined(self, mask: u64) -> bool {
+        self.lo == 0 && self.hi >= mask && (self.z0 & mask) == 0 && self.o1 == 0
+    }
+
+    #[inline]
+    fn is_const(self) -> Option<u64> {
+        (self.lo == self.hi).then_some(self.lo)
+    }
+
+    #[inline]
+    fn is_nonnull(self) -> bool {
+        self.lo >= 1 || self.o1 != 0
+    }
+
+    #[inline]
+    fn is_bool01(self) -> bool {
+        self.hi <= 1
+    }
+
+    #[inline]
+    fn meet(self, other: Self, mask: u64) -> Self {
+        Self::from_raw(self.lo.min(other.lo), self.hi.max(other.hi), self.z0 & other.z0, self.o1 & other.o1, mask)
+    }
+
+    #[inline]
+    fn intersect(self, other: Self, mask: u64) -> Option<Self> {
+        let z0 = self.z0 | other.z0 | !mask;
+        let o1 = (self.o1 | other.o1) & mask;
+        if (z0 & o1) != 0 {
+            return None;
+        }
+        let lo = self.lo.max(other.lo).max(o1);
+        let hi = self.hi.min(other.hi).min(!z0).min(mask);
+        if lo > hi {
+            return None;
+        }
+        Some(Self::from_raw(lo, hi, z0, o1, mask))
+    }
+
+    #[inline]
+    fn truncate_to(self, ty: Ty) -> Self {
+        if !ty.is_scalar_gpr() {
+            return Self::OVERDEFINED;
+        }
+        let mask = ty.mask_u64();
+        let z0 = (self.z0 & mask) | !mask;
+        let o1 = self.o1 & mask;
+        let (lo, hi) = if self.hi <= mask { (self.lo, self.hi) } else { (0, mask) };
+        Self::from_raw(lo, hi, z0, o1, mask)
+    }
+
+    #[inline]
+    fn zext_to(self, src_ty: Ty, dst_ty: Ty) -> Self {
+        if !src_ty.is_scalar_gpr() || !dst_ty.is_scalar_gpr() {
+            return Self::OVERDEFINED;
+        }
+        let sm = src_ty.mask_u64();
+        let dm = dst_ty.mask_u64();
+        let t = self.truncate_to(src_ty);
+        Self::from_raw(t.lo, t.hi, (t.z0 & sm) | !sm, t.o1 & sm, dm)
+    }
+
+    #[inline]
+    fn contains_const(self, c: u64, mask: u64) -> bool {
+        let v = c & mask;
+        v >= self.lo && v <= self.hi && (v & self.z0) == 0 && ((!v) & self.o1) == 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IpKind {
+    Unreached,
+    Global(GlobalKind),
+    Int(IpBitsRange),
+}
+
+impl IpKind {
+    #[inline]
+    fn bits_range(self, mask: u64) -> IpBitsRange {
+        match self {
+            IpKind::Unreached => IpBitsRange::any(mask),
+            IpKind::Global(_) => IpBitsRange::nonnull(mask),
+            IpKind::Int(br) => IpBitsRange::from_raw(br.lo, br.hi, br.z0, br.o1, mask),
+        }
+    }
+
+    #[inline]
+    fn meet(self, other: Self, mask: u64) -> Self {
+        match (self, other) {
+            (IpKind::Unreached, x) | (x, IpKind::Unreached) => x,
+            (IpKind::Global(a), IpKind::Global(b)) => {
+                if a == b {
+                    IpKind::Global(a)
+                } else {
+                    IpKind::Int(IpBitsRange::nonnull(mask))
+                }
+            }
+            (a, b) => IpKind::Int(a.bits_range(mask).meet(b.bits_range(mask), mask)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IpSlot {
+    kind: IpKind,
+    min_bytes: u8,
+}
+
+impl IpSlot {
+    const UNREACHED: Self = Self { kind: IpKind::Unreached, min_bytes: u8::MAX };
+    const OVERDEFINED: Self = Self { kind: IpKind::Int(IpBitsRange::OVERDEFINED), min_bytes: 0 };
+
+    #[inline]
+    fn meet(self, other: Self) -> Self {
+        if self.kind == IpKind::Unreached {
+            return other;
+        }
+        if other.kind == IpKind::Unreached {
+            return self;
+        }
+        let min_bytes = self.min_bytes.min(other.min_bytes);
+        if min_bytes == 0 {
+            return Self::OVERDEFINED;
+        }
+        let mask = match min_bytes {
+            1 => 0xFFu64,
+            2 => 0xFFFFu64,
+            4 => 0xFFFF_FFFFu64,
+            _ => u64::MAX,
+        };
+        Self { kind: self.kind.meet(other.kind, mask), min_bytes }
+    }
+
+    #[inline]
+    fn for_ty(self, ty: Ty) -> Option<IpKind> {
+        if !ty.is_scalar_gpr() || self.kind == IpKind::Unreached || (ty.bytes() as u8) > self.min_bytes {
+            return None;
+        }
+        match self.kind {
+            IpKind::Unreached => None,
+            IpKind::Global(k) if ty == Ty::Ptr => Some(IpKind::Global(k)),
+            IpKind::Global(_) => Some(IpKind::Int(IpBitsRange::nonnull(ty.mask_u64()))),
+            IpKind::Int(br) => Some(IpKind::Int(br.truncate_to(ty))),
+        }
+    }
+}
+
+#[inline]
+fn invert_icmp_op(op: ICmpOp) -> ICmpOp {
+    match op {
+        ICmpOp::Eq => ICmpOp::Ne,
+        ICmpOp::Ne => ICmpOp::Eq,
+        ICmpOp::ULt => ICmpOp::UGe,
+        ICmpOp::ULe => ICmpOp::UGt,
+        ICmpOp::UGt => ICmpOp::ULe,
+        ICmpOp::UGe => ICmpOp::ULt,
+        ICmpOp::SLt => ICmpOp::SGe,
+        ICmpOp::SLe => ICmpOp::SGt,
+        ICmpOp::SGt => ICmpOp::SLe,
+        ICmpOp::SGe => ICmpOp::SLt,
+    }
+}
+
+fn eval_icmp_ranges(ty: Ty, op: ICmpOp, a: IpBitsRange, b: IpBitsRange) -> Option<bool> {
+    if !ty.is_scalar_gpr() {
+        return None;
+    }
+    let a = a.truncate_to(ty);
+    let b = b.truncate_to(ty);
+    match op {
+        ICmpOp::Eq => {
+            if a.lo == a.hi && b.lo == b.hi {
+                Some(a.lo == b.lo)
+            } else if a.hi < b.lo || b.hi < a.lo || (a.o1 & b.z0) != 0 || (a.z0 & b.o1) != 0 {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpOp::Ne => eval_icmp_ranges(ty, ICmpOp::Eq, a, b).map(|v| !v),
+        ICmpOp::ULt => {
+            if a.hi < b.lo {
+                Some(true)
+            } else if a.lo >= b.hi {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpOp::ULe => {
+            if a.hi <= b.lo {
+                Some(true)
+            } else if a.lo > b.hi {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        ICmpOp::UGt => eval_icmp_ranges(ty, ICmpOp::ULt, b, a),
+        ICmpOp::UGe => eval_icmp_ranges(ty, ICmpOp::ULe, b, a),
+        ICmpOp::SLt | ICmpOp::SLe | ICmpOp::SGt | ICmpOp::SGe => {
+            let sign_bit = 1u64 << (ty.bits() - 1);
+            let a_pos = (a.z0 & sign_bit) != 0;
+            let a_neg = (a.o1 & sign_bit) != 0;
+            let b_pos = (b.z0 & sign_bit) != 0;
+            let b_neg = (b.o1 & sign_bit) != 0;
+            if (a_pos && b_pos) || (a_neg && b_neg) {
+                let uop = match op {
+                    ICmpOp::SLt => ICmpOp::ULt,
+                    ICmpOp::SLe => ICmpOp::ULe,
+                    ICmpOp::SGt => ICmpOp::UGt,
+                    _ => ICmpOp::UGe,
+                };
+                eval_icmp_ranges(ty, uop, a, b)
+            } else if a_neg && b_pos {
+                Some(matches!(op, ICmpOp::SLt | ICmpOp::SLe))
+            } else if a_pos && b_neg {
+                Some(matches!(op, ICmpOp::SGt | ICmpOp::SGe))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn refine_by_icmp_imm(ty: Ty, op: ICmpOp, cur: IpBitsRange, imm: u64) -> Option<IpBitsRange> {
+    if !ty.is_scalar_gpr() {
+        return None;
+    }
+    let mask = ty.mask_u64();
+    let sign_bit = 1u64 << (ty.bits() - 1);
+    let c = imm & mask;
+    let cur = cur.truncate_to(ty);
+    let constraint = match op {
+        ICmpOp::Eq => IpBitsRange::constant(c, mask),
+        ICmpOp::Ne if c == 0 => IpBitsRange::nonnull(mask),
+        ICmpOp::Ne if c == mask && mask > 0 => IpBitsRange::from_raw(0, mask - 1, !mask, 0, mask),
+        ICmpOp::ULt => {
+            if c == 0 {
+                return None;
+            }
+            IpBitsRange::from_raw(0, c - 1, !mask, 0, mask)
+        }
+        ICmpOp::ULe => IpBitsRange::from_raw(0, c, !mask, 0, mask),
+        ICmpOp::UGt => {
+            if c >= mask {
+                return None;
+            }
+            IpBitsRange::from_raw(c + 1, mask, !mask, 0, mask)
+        }
+        ICmpOp::UGe => IpBitsRange::from_raw(c, mask, !mask, 0, mask),
+        ICmpOp::SLt if (c & sign_bit) == 0 && (cur.z0 & sign_bit) != 0 && c > 0 => {
+            IpBitsRange::from_raw(0, c - 1, !mask, 0, mask)
+        }
+        ICmpOp::SLe if (c & sign_bit) == 0 && (cur.z0 & sign_bit) != 0 => {
+            IpBitsRange::from_raw(0, c, !mask, 0, mask)
+        }
+        ICmpOp::SGe if c == 0 => IpBitsRange::from_raw(0, sign_bit - 1, sign_bit | !mask, 0, mask),
+        ICmpOp::SGt if c == 0 && sign_bit > 1 => IpBitsRange::from_raw(1, sign_bit - 1, sign_bit | !mask, 0, mask),
+        _ => return None,
+    };
+    cur.intersect(constraint, mask)
+}
+
+fn eval_int_bin_range(ty: Ty, op: IntBinOp, a: IpBitsRange, b: IpBitsRange) -> IpBitsRange {
+    if !ty.is_scalar_gpr() {
+        return IpBitsRange::OVERDEFINED;
+    }
+    let mask = ty.mask_u64();
+    let bits = ty.bits();
+    let a = a.truncate_to(ty);
+    let b = b.truncate_to(ty);
+    if let (Some(ca), Some(cb)) = (a.is_const(), b.is_const())
+        && let Some(res) = fold_int_bin(ty, op, ca, cb)
+    {
+        return IpBitsRange::constant(res, mask);
+    }
+    match op {
+        IntBinOp::And => {
+            let z0 = a.z0 | b.z0 | !mask;
+            let o1 = (a.o1 & b.o1) & mask;
+            let hi = a.hi.min(b.hi).min(!z0);
+            IpBitsRange::from_raw(o1, hi, z0, o1, mask)
+        }
+        IntBinOp::Or => {
+            let z0 = (a.z0 & b.z0) | !mask;
+            let o1 = (a.o1 | b.o1) & mask;
+            let lo = a.lo.max(b.lo).max(o1);
+            let hi = a.hi.saturating_add(b.hi).min(!z0).min(mask);
+            IpBitsRange::from_raw(lo, hi, z0, o1, mask)
+        }
+        IntBinOp::Xor => {
+            let z0 = ((a.z0 & b.z0) | (a.o1 & b.o1)) | !mask;
+            let o1 = ((a.z0 & b.o1) | (a.o1 & b.z0)) & mask;
+            IpBitsRange::from_raw(o1, (!z0) & mask, z0, o1, mask)
+        }
+        IntBinOp::Add => {
+            let (lo, hi) = if (a.hi as u128) + (b.hi as u128) <= mask as u128 {
+                (a.lo + b.lo, a.hi + b.hi)
+            } else {
+                (0, mask)
+            };
+            let tz = a.z0.trailing_ones().min(b.z0.trailing_ones()).min(bits);
+            let low_z = if tz == 0 { 0 } else if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 };
+            // Carry-free add (`(!a.z0 & !b.z0) == 0`) equals bitwise OR.
+            if (((!a.z0) & (!b.z0)) & mask) == 0 {
+                let z0 = (a.z0 & b.z0) | !mask;
+                let o1 = (a.o1 | b.o1) & mask;
+                IpBitsRange::from_raw(lo.max(o1), hi.min(!z0), z0, o1, mask)
+            } else {
+                IpBitsRange::from_raw(lo, hi, low_z | !mask, 0, mask)
+            }
+        }
+        IntBinOp::Sub => {
+            let (lo, hi) = if a.lo >= b.hi { (a.lo - b.hi, a.hi - b.lo) } else { (0, mask) };
+            let tz = a.z0.trailing_ones().min(b.z0.trailing_ones()).min(bits);
+            let low_z = if tz == 0 { 0 } else if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 };
+            IpBitsRange::from_raw(lo, hi, low_z | !mask, 0, mask)
+        }
+        IntBinOp::Mul => {
+            let (lo, hi) = if (a.hi as u128) * (b.hi as u128) <= mask as u128 {
+                (a.lo * b.lo, a.hi * b.hi)
+            } else {
+                (0, mask)
+            };
+            let tz = a.z0.trailing_ones().saturating_add(b.z0.trailing_ones()).min(bits);
+            let low_z = if tz == 0 { 0 } else if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 };
+            IpBitsRange::from_raw(lo, hi, low_z | !mask, 0, mask)
+        }
+        IntBinOp::Shl => {
+            if let Some(sh) = b.is_const() {
+                let s = (sh as u32) & (bits - 1);
+                if s == 0 {
+                    return a;
+                }
+                let low_z = (1u64 << s) - 1;
+                let z0 = ((a.z0 << s) | low_z) | !mask;
+                let o1 = (a.o1 << s) & mask;
+                let (lo, hi) = if ((a.hi as u128) << s) <= mask as u128 {
+                    (a.lo << s, a.hi << s)
+                } else {
+                    (o1, (!z0) & mask)
+                };
+                IpBitsRange::from_raw(lo, hi, z0, o1, mask)
+            } else {
+                IpBitsRange::any(mask)
+            }
+        }
+        IntBinOp::LShr => {
+            if let Some(sh) = b.is_const() {
+                let s = (sh as u32) & (bits - 1);
+                if s == 0 {
+                    return a;
+                }
+                let z0 = ((a.z0 & mask) >> s) | !(mask >> s);
+                let o1 = (a.o1 & mask) >> s;
+                IpBitsRange::from_raw(a.lo >> s, a.hi >> s, z0, o1, mask)
+            } else {
+                IpBitsRange::from_raw(0, a.hi, !mask, 0, mask)
+            }
+        }
+        IntBinOp::AShr => {
+            let sign_bit = 1u64 << (bits - 1);
+            if (a.z0 & sign_bit) != 0 {
+                eval_int_bin_range(ty, IntBinOp::LShr, a, b)
+            } else {
+                IpBitsRange::any(mask)
+            }
+        }
+        IntBinOp::URem => {
+            if b.hi > 0 {
+                IpBitsRange::from_raw(0, a.hi.min(b.hi - 1), !mask, 0, mask)
+            } else {
+                IpBitsRange::any(mask)
+            }
+        }
+        IntBinOp::UDiv => {
+            if b.lo >= 1 {
+                IpBitsRange::from_raw(a.lo / b.hi, a.hi / b.lo, !mask, 0, mask)
+            } else {
+                IpBitsRange::from_raw(0, a.hi, !mask, 0, mask)
+            }
+        }
+        _ => IpBitsRange::any(mask),
+    }
+}
+
+/// Computes sound per-`Val` `IpKind` + per-block single-pred edge refinements in 1–2 linear RPO passes.
+/// Starting every unknown value at `ANY(ty)` and refining downward guarantees a sound post-fixpoint
+/// even on reducible/irreducible loops!
+fn analyze_fn_ip_vals(
+    f: &SsaFn,
+    param_facts: Option<&[IpSlot; 8]>,
+    ret_facts: Option<(&[[IpSlot; 8]], &[u32])>,
+) -> (Vec<IpKind>, Vec<Option<(Val, IpBitsRange)>>) {
+    let nb = f.blocks.len();
+    let nv = f.val_ty.len();
+    let mut vals: Vec<IpKind> = (0..nv)
+        .map(|v| {
+            let ty = f.val_ty[v];
+            if ty.is_scalar_gpr() {
+                IpKind::Int(IpBitsRange::any(ty.mask_u64()))
+            } else {
+                IpKind::Int(IpBitsRange::OVERDEFINED)
+            }
+        })
+        .collect();
+    let mut edge_fact: Vec<Option<(Val, IpBitsRange)>> = vec![None; nb];
+    if nb == 0 {
+        return (vals, edge_fact);
+    }
+
+    // Iterative RPO traversal from entry block 0.
+    let mut visited = vec![false; nb];
+    let mut post = Vec::with_capacity(nb);
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(nb);
+    stack.push((0, false));
+    visited[0] = true;
+    while let Some((bi, expanded)) = stack.pop() {
+        if expanded {
+            post.push(bi);
+            continue;
+        }
+        stack.push((bi, true));
+        for inst in &f.blocks[bi].insts {
+            if let Inst::Call(ci) = inst
+                && let Some(lp) = ci.lpad
+            {
+                let li = lp.index();
+                if li < nb && !visited[li] {
+                    visited[li] = true;
+                    stack.push((li, false));
+                }
+            }
+        }
+        f.blocks[bi].term.for_each_succ(|s| {
+            let si = s.index();
+            if si < nb && !visited[si] {
+                visited[si] = true;
+                stack.push((si, false));
+            }
+        });
+    }
+    post.reverse();
+    let rpo = post;
+    let preds = f.preds();
+    let has_phis = rpo.iter().any(|&bi| !f.blocks[bi].phis.is_empty());
+    let n_passes = if has_phis { 2 } else { 1 };
+
+    let apply_meta = |v: Val, kind: IpKind| -> IpKind {
+        let ty = f.val_ty[v.index()];
+        if !ty.is_scalar_gpr() {
+            return kind;
+        }
+        let mask = ty.mask_u64();
+        let mut br = match kind {
+            IpKind::Global(g) => return IpKind::Global(g),
+            IpKind::Unreached => IpBitsRange::any(mask),
+            IpKind::Int(b) => b.truncate_to(ty),
+        };
+        if matches!(ty, Ty::Ptr | Ty::I64)
+            && f.nonnull.contains(v)
+            && let Some(n) = br.intersect(IpBitsRange::nonnull(mask), mask)
+        {
+            br = n;
+        }
+        if f.ret_bool_vals.contains(v)
+            && let Some(n) = br.intersect(IpBitsRange::bool01(), mask)
+        {
+            br = n;
+        }
+        IpKind::Int(br)
+    };
+
+    for _pass in 0..n_passes {
+        for &bi in &rpo {
+            // Compute single-predecessor edge refinement for block `bi`.
+            edge_fact[bi] = None;
+            if bi != 0 && preds[bi].len() == 1 {
+                let pi = preds[bi][0].index();
+                let b_id = BlockId(bi as u32);
+                match &f.blocks[pi].term {
+                    Terminator::Jump(t) if *t == b_id => {
+                        edge_fact[bi] = edge_fact[pi];
+                    }
+                    Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb }
+                        if then_bb != else_bb && (*then_bb == b_id || *else_bb == b_id) =>
+                    {
+                        if lhs.is_valid() && f.val_ty[lhs.index()] == *ty {
+                            let eff_op = if *then_bb == b_id { *op } else { invert_icmp_op(*op) };
+                            let base = match edge_fact[pi] {
+                                Some((ev, ebr)) if ev == *lhs => ebr,
+                                _ => vals[lhs.index()].bits_range(ty.mask_u64()),
+                            };
+                            if let Some(refd) = refine_by_icmp_imm(*ty, eff_op, base, *imm) {
+                                edge_fact[bi] = Some((*lhs, refd));
+                            }
+                        }
+                    }
+                    Terminator::BrIf { cond, then_bb, else_bb }
+                        if then_bb != else_bb && (*then_bb == b_id || *else_bb == b_id) =>
+                    {
+                        if cond.is_valid() && f.val_ty[cond.index()] == Ty::I8 {
+                            if *else_bb == b_id {
+                                edge_fact[bi] = Some((*cond, IpBitsRange::constant(0, 0xFF)));
+                            } else {
+                                let base = match edge_fact[pi] {
+                                    Some((ev, ebr)) if ev == *cond => ebr,
+                                    _ => vals[cond.index()].bits_range(0xFF),
+                                };
+                                let nz = IpBitsRange::from_raw(1, 0xFF, !0xFF, 0, 0xFF);
+                                if let Some(refd) = base.intersect(nz, 0xFF) {
+                                    edge_fact[bi] = Some((*cond, refd));
+                                }
+                            }
+                        }
+                    }
+                    Terminator::Switch { ty, val, default, cases }
+                        if val.is_valid() && f.val_ty[val.index()] == *ty && ty.is_scalar_gpr() =>
+                    {
+                        let mask = ty.mask_u64();
+                        if *default != b_id {
+                            let mut acc: Option<IpBitsRange> = None;
+                            for &(cv, tb) in cases {
+                                if tb == b_id {
+                                    let cbr = IpBitsRange::constant(cv, mask);
+                                    acc = Some(match acc {
+                                        None => cbr,
+                                        Some(prev) => prev.meet(cbr, mask),
+                                    });
+                                }
+                            }
+                            if let Some(refd) = acc {
+                                edge_fact[bi] = Some((*val, refd));
+                            }
+                        } else if !cases.iter().any(|&(_, tb)| tb == b_id) {
+                            let base = match edge_fact[pi] {
+                                Some((ev, ebr)) if ev == *val => ebr,
+                                _ => vals[val.index()].bits_range(mask),
+                            };
+                            let mut lo = base.lo;
+                            let mut hi = base.hi;
+                            for _ in 0..8 {
+                                let prev = (lo, hi);
+                                if lo < hi && cases.iter().any(|&(cv, _)| (cv & mask) == lo) {
+                                    lo = lo.saturating_add(1);
+                                }
+                                if hi > lo && cases.iter().any(|&(cv, _)| (cv & mask) == hi) {
+                                    hi = hi.saturating_sub(1);
+                                }
+                                if (lo, hi) == prev {
+                                    break;
+                                }
+                            }
+                            if (lo != base.lo || hi != base.hi)
+                                && let Some(refd) = base.intersect(IpBitsRange::from_raw(lo, hi, !mask, 0, mask), mask)
+                            {
+                                edge_fact[bi] = Some((*val, refd));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let lookup_br = |v: Val, at_bi: usize, vals: &[IpKind], ef: &[Option<(Val, IpBitsRange)>]| -> IpBitsRange {
+                if !v.is_valid() {
+                    return IpBitsRange::OVERDEFINED;
+                }
+                let ty = f.val_ty[v.index()];
+                if !ty.is_scalar_gpr() {
+                    return IpBitsRange::OVERDEFINED;
+                }
+                let mask = ty.mask_u64();
+                let base = vals[v.index()].bits_range(mask);
+                if let Some((ev, ebr)) = ef[at_bi]
+                    && ev == v
+                    && let Some(inter) = base.intersect(ebr, mask)
+                {
+                    return inter;
+                }
+                base
+            };
+
+            let lookup_kind = |v: Val, at_bi: usize, vals: &[IpKind], ef: &[Option<(Val, IpBitsRange)>]| -> IpKind {
+                if !v.is_valid() {
+                    return IpKind::Int(IpBitsRange::OVERDEFINED);
+                }
+                let k = vals[v.index()];
+                if matches!(k, IpKind::Global(_)) {
+                    return k;
+                }
+                let ty = f.val_ty[v.index()];
+                if !ty.is_scalar_gpr() {
+                    return k;
+                }
+                IpKind::Int(lookup_br(v, at_bi, vals, ef))
+            };
+
+            // Evaluate Phis (meet over ALL incoming edges).
+            for phi in &f.blocks[bi].phis {
+                if !phi.ty.is_scalar_gpr() || phi.args.is_empty() {
+                    continue;
+                }
+                let mask = phi.ty.mask_u64();
+                let mut acc = IpKind::Unreached;
+                for &(pred, v) in &phi.args {
+                    let arg_k = lookup_kind(v, pred.index(), &vals, &edge_fact);
+                    acc = acc.meet(arg_k, mask);
+                }
+                if acc != IpKind::Unreached {
+                    vals[phi.dst.index()] = apply_meta(phi.dst, acc);
+                }
+            }
+
+            // Evaluate instructions.
+            for inst in &f.blocks[bi].insts {
+                match *inst {
+                    Inst::Param { dst, ty, reg: AbiReg::Gpr(r) } => {
+                        let k = if let Some(pf) = param_facts
+                            && (r as usize) < 8
+                            && let Some(sk) = pf[r as usize].for_ty(ty)
+                        {
+                            sk
+                        } else if ty.is_scalar_gpr() {
+                            IpKind::Int(IpBitsRange::any(ty.mask_u64()))
+                        } else {
+                            IpKind::Int(IpBitsRange::OVERDEFINED)
+                        };
+                        vals[dst.index()] = apply_meta(dst, k);
+                    }
+                    Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => {
+                        vals[dst.index()] = IpKind::Int(IpBitsRange::constant(val, ty.mask_u64()));
+                    }
+                    Inst::GlobalAddr { dst, kind } => {
+                        vals[dst.index()] = IpKind::Global(kind);
+                    }
+                    Inst::StackAddr { dst, .. } => {
+                        vals[dst.index()] = IpKind::Int(IpBitsRange::nonnull(u64::MAX));
+                    }
+                    Inst::ICmp { dst, ty, op, lhs, rhs } => {
+                        let a = lookup_br(lhs, bi, &vals, &edge_fact);
+                        let b = lookup_br(rhs, bi, &vals, &edge_fact);
+                        let br = match eval_icmp_ranges(ty, op, a, b) {
+                            Some(res) => IpBitsRange::constant(u64::from(res), f.val_ty[dst.index()].mask_u64()),
+                            None => IpBitsRange::bool01(),
+                        };
+                        vals[dst.index()] = IpKind::Int(br);
+                    }
+                    Inst::ICmpImm { dst, ty, op, lhs, imm } => {
+                        let a = lookup_br(lhs, bi, &vals, &edge_fact);
+                        let b = IpBitsRange::constant(imm, ty.mask_u64());
+                        let br = match eval_icmp_ranges(ty, op, a, b) {
+                            Some(res) => IpBitsRange::constant(u64::from(res), f.val_ty[dst.index()].mask_u64()),
+                            None => IpBitsRange::bool01(),
+                        };
+                        vals[dst.index()] = IpKind::Int(br);
+                    }
+                    Inst::FCmp { dst, .. } => {
+                        vals[dst.index()] = IpKind::Int(IpBitsRange::bool01());
+                    }
+                    Inst::Copy { dst, ty, src } if ty.is_scalar_gpr() => {
+                        let sk = lookup_kind(src, bi, &vals, &edge_fact);
+                        let k = match sk {
+                            IpKind::Global(g) if matches!(ty, Ty::Ptr | Ty::I64) => IpKind::Global(g),
+                            _ => IpKind::Int(sk.bits_range(ty.mask_u64()).truncate_to(ty)),
+                        };
+                        vals[dst.index()] = apply_meta(dst, k);
+                    }
+                    Inst::Bitcast { dst, dst_ty, src }
+                        if dst_ty.is_scalar_gpr()
+                            && f.val_ty[src.index()].is_scalar_gpr()
+                            && dst_ty.bits() == f.val_ty[src.index()].bits() =>
+                    {
+                        let sk = lookup_kind(src, bi, &vals, &edge_fact);
+                        let k = match sk {
+                            IpKind::Global(g) if matches!(dst_ty, Ty::Ptr | Ty::I64) => IpKind::Global(g),
+                            _ => IpKind::Int(sk.bits_range(dst_ty.mask_u64()).truncate_to(dst_ty)),
+                        };
+                        vals[dst.index()] = apply_meta(dst, k);
+                    }
+                    Inst::ZExt { dst, dst_ty, src_ty, src } if src_ty.is_scalar_gpr() && dst_ty.is_scalar_gpr() => {
+                        let sbr = lookup_br(src, bi, &vals, &edge_fact);
+                        vals[dst.index()] = apply_meta(dst, IpKind::Int(sbr.zext_to(src_ty, dst_ty)));
+                    }
+                    Inst::Trunc { dst, dst_ty, src_ty, src } if src_ty.is_scalar_gpr() && dst_ty.is_scalar_gpr() => {
+                        let sbr = lookup_br(src, bi, &vals, &edge_fact);
+                        vals[dst.index()] = apply_meta(dst, IpKind::Int(sbr.truncate_to(dst_ty)));
+                    }
+                    Inst::IntBin { dst, ty, op, lhs, rhs } if ty.is_scalar_gpr() => {
+                        let a = lookup_br(lhs, bi, &vals, &edge_fact);
+                        let b = lookup_br(rhs, bi, &vals, &edge_fact);
+                        vals[dst.index()] = apply_meta(dst, IpKind::Int(eval_int_bin_range(ty, op, a, b)));
+                    }
+                    Inst::IntBinImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
+                        let a = lookup_br(lhs, bi, &vals, &edge_fact);
+                        let b = IpBitsRange::constant(imm, ty.mask_u64());
+                        vals[dst.index()] = apply_meta(dst, IpKind::Int(eval_int_bin_range(ty, op, a, b)));
+                    }
+                    Inst::IntUn { dst, ty, op, src } if ty.is_scalar_gpr() => {
+                        let mask = ty.mask_u64();
+                        let a = lookup_br(src, bi, &vals, &edge_fact).truncate_to(ty);
+                        let br = if let Some(ca) = a.is_const()
+                            && let Some(res) = fold_int_un(ty, op, ca)
+                        {
+                            IpBitsRange::constant(res, mask)
+                        } else {
+                            match op {
+                                IntUnOp::Not => {
+                                    IpBitsRange::from_raw(mask - a.hi, mask - a.lo, a.o1 | !mask, a.z0 & mask, mask)
+                                }
+                                IntUnOp::Clz | IntUnOp::Popcnt => {
+                                    IpBitsRange::from_raw(0, ty.bits() as u64, !mask, 0, mask)
+                                }
+                                _ => IpBitsRange::any(mask),
+                            }
+                        };
+                        vals[dst.index()] = apply_meta(dst, IpKind::Int(br));
+                    }
+                    Inst::Select { dst, ty, cond, tval, fval } if ty.is_scalar_gpr() => {
+                        let mask = ty.mask_u64();
+                        let cbr = lookup_br(cond, bi, &vals, &edge_fact);
+                        let k = if let Some(cc) = cbr.is_const() {
+                            if (cc & 0xFF) != 0 {
+                                lookup_kind(tval, bi, &vals, &edge_fact)
+                            } else {
+                                lookup_kind(fval, bi, &vals, &edge_fact)
+                            }
+                        } else {
+                            let tk = lookup_kind(tval, bi, &vals, &edge_fact);
+                            let fk = lookup_kind(fval, bi, &vals, &edge_fact);
+                            tk.meet(fk, mask)
+                        };
+                        vals[dst.index()] = apply_meta(dst, k);
+                    }
+                    Inst::Call(ref ci) => {
+                        for &(reg, rty, dst) in &ci.rets {
+                            let mut k = if rty.is_scalar_gpr() {
+                                IpKind::Int(IpBitsRange::any(rty.mask_u64()))
+                            } else {
+                                IpKind::Int(IpBitsRange::OVERDEFINED)
+                            };
+                            if let Some((ret_ref, canon_ref)) = ret_facts
+                                && let CallTarget::Direct(raw_c) = ci.target
+                                && let AbiReg::Gpr(r) = reg
+                                && (r as usize) < 8
+                                && (raw_c as usize) < canon_ref.len()
+                            {
+                                let cid = canon_ref[raw_c as usize] as usize;
+                                if cid < ret_ref.len()
+                                    && let Some(sk) = ret_ref[cid][r as usize].for_ty(rty)
+                                {
+                                    k = sk;
+                                }
+                            }
+                            vals[dst.index()] = apply_meta(dst, k);
+                        }
+                    }
+                    _ => {
+                        if let Some(dst) = inst.dst() {
+                            vals[dst.index()] = apply_meta(dst, vals[dst.index()]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (vals, edge_fact)
+}
+
+/// Wave 106+109 (`#2453` §2, `#2546` §4): Whole-Program Interprocedural Constant, GlobalAddr, Unsigned Value-Range
+/// `[lo..=hi]`, & Known-Bits `(known_zero, known_one)` Propagation (`IPSCCP`).
+/// Operates over the closed whole-program SSA call graph (respecting `strip_plan` ICF canonicalization, exports,
+/// `entry_func`, personality/init hooks, relocations, `GlobalKind::Func`, `OP_FUNCADDR`, and unlifted callers):
+/// - Propagates uniform constants, `GlobalAddr`s (devirtualizing fn-ptrs/vtables across non-inlined internal
+///   boundaries!), `nonnull`, `bool01`, unsigned `[lo..=hi]` ranges, and known-zero/known-one bitmasks into
+///   internal callees' `Param`s (keeping `Inst::Param` & `f.params` intact for ABI/isel soundness!).
+/// - Propagates uniform constants, `GlobalAddr`s, `nonnull`, `bool01`, ranges, and known-bits returns out of EVERY
+///   lifted callee to all direct callers, folding proven bounds checks, tag checks, redundant masks/shifts/rems,
+///   and unreachable `Switch` arms across call boundaries, iterating up to `max_iters` rounds with parallel
+///   `sccp::run_with_all_data` on modified functions.
+pub(crate) fn run_ipsccp(
+    fns: &mut [Option<SsaFn>],
+    m: &ModuleBuf,
+    fn_ranges_hint: Option<&[(u32, u32)]>,
+    vtable_fns: Option<&FxMap<u32, u32>>,
+    rodata: Option<&[u8]>,
+    ro_data: Option<&ReadOnlyData<'_>>,
+    max_iters: usize,
+) -> usize {
+    let n = fns.len();
+    if n == 0 || max_iters == 0 {
+        return 0;
+    }
+
+    struct DisjointMut<T>(*mut T);
+    // SAFETY: Each parallel worker claims disjoint `fid` indices.
+    unsafe impl<T: Send> Sync for DisjointMut<T> {}
+    impl<T> DisjointMut<T> {
+        #[inline]
+        unsafe fn get_mut(&self, i: usize) -> &mut T {
+            unsafe { &mut *self.0.add(i) }
+        }
+    }
+
+    let canon_of = compute_canon_of(m, fns);
+    let owned_ranges: Vec<(u32, u32)>;
+    let fn_ranges: &[(u32, u32)] = match fn_ranges_hint {
+        Some(r) => r,
+        None => {
+            owned_ranges = compute_fn_op_ranges(m);
+            &owned_ranges
+        }
+    };
+
+    // 1. Identify every function that could be called indirectly, externally, or from unlifted code.
+    let addr_taken: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+    let mark_addr = |raw: u32| {
+        if (raw as usize) < n {
+            let c = canon_of[raw as usize] as usize;
+            if c < n {
+                addr_taken[c].store(true, Ordering::Relaxed);
+            }
+            addr_taken[raw as usize].store(true, Ordering::Relaxed);
+        }
+    };
+    mark_addr(m.entry_func);
+    for &(_, fid) in &m.exports {
+        mark_addr(fid);
+    }
+    if let Some((pfid, _)) = m.personality {
+        mark_addr(pfid.0);
+    }
+    for rel in m.relocs.iter().chain(m.tdata_relocs.iter()) {
+        if let RelocTarget::Func(fid) = rel.target {
+            mark_addr(fid.0);
+        }
+    }
+
+    let ops = m.ops.as_slice();
+    let fns_ref: &[Option<SsaFn>] = fns;
+    shared_pool().for_each_claimed(n, 32, |fid| {
+        if let Some(f) = fns_ref[fid].as_ref() {
+            if f.is_exported {
+                let c = canon_of[fid] as usize;
+                addr_taken[fid].store(true, Ordering::Relaxed);
+                if c < n {
+                    addr_taken[c].store(true, Ordering::Relaxed);
+                }
+            }
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    match *inst {
+                        Inst::ParamAddr { .. } => {
+                            let c = canon_of[fid] as usize;
+                            addr_taken[fid].store(true, Ordering::Relaxed);
+                            if c < n {
+                                addr_taken[c].store(true, Ordering::Relaxed);
+                            }
+                        }
+                        Inst::GlobalAddr { kind: GlobalKind::Func(raw_c), .. } => {
+                            if (raw_c as usize) < n {
+                                let c = canon_of[raw_c as usize] as usize;
+                                if c < n {
+                                    addr_taken[c].store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if let Some(&(st, en)) = fn_ranges.get(fid)
+            && en > st
+        {
+            for op in &ops[st as usize..en as usize] {
+                if matches!(op.code, OP_CALL | OP_TAILCALL | OP_FUNCADDR) {
+                    let raw_c = op.a as usize;
+                    if raw_c < n {
+                        let c = canon_of[raw_c] as usize;
+                        if c < n {
+                            addr_taken[c].store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let addr_plain: Vec<bool> = addr_taken.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+
+    let mut total_propagated = 0usize;
+    let canon_ref: &[u32] = &canon_of;
+    let addr_ref: &[bool] = &addr_plain;
+    // Carry interprocedural arg/return facts across iterations so multi-hop ranges refine monotonically!
+    let mut prev_arg_lats: Vec<[IpSlot; 8]> = vec![[IpSlot::OVERDEFINED; 8]; n];
+    let mut prev_ret_lats: Vec<[IpSlot; 8]> = vec![[IpSlot::OVERDEFINED; 8]; n];
+    let mut prev_has_callers: Vec<bool> = vec![false; n];
+
+    for _iter in 0..max_iters {
+        // Phase A (parallel): compute per-function return lattice AND collect direct call-site arg facts
+        // (using both intra-procedural bits/ranges and previous-iteration interprocedural facts!).
+        let mut ret_lats: Vec<[IpSlot; 8]> = vec![[IpSlot::UNREACHED; 8]; n];
+        let mut per_fn_calls: Vec<Vec<(u32, [IpSlot; 8])>> = vec![Vec::new(); n];
+        let ret_raw = DisjointMut(ret_lats.as_mut_ptr());
+        let calls_raw = DisjointMut(per_fn_calls.as_mut_ptr());
+        let fns_ro: &[Option<SsaFn>] = fns;
+        let prev_arg_ref: &[[IpSlot; 8]] = &prev_arg_lats;
+        let prev_ret_ref: &[[IpSlot; 8]] = &prev_ret_lats;
+        let prev_callers_ref: &[bool] = &prev_has_callers;
+
+        shared_pool().for_each_claimed(n, 32, |fid| {
+            let Some(f) = fns_ro[fid].as_ref() else { return };
+            if f.blocks.is_empty() {
+                return;
+            }
+            let pf = if !addr_ref[fid] && prev_callers_ref[fid] && canon_ref[fid] as usize == fid {
+                Some(&prev_arg_ref[fid])
+            } else {
+                None
+            };
+            let (vals, edge_fact) = analyze_fn_ip_vals(f, pf, Some((prev_ret_ref, canon_ref)));
+            let mut my_ret = [IpSlot::UNREACHED; 8];
+            let mut has_tail = false;
+            let mut my_calls: Vec<(u32, [IpSlot; 8])> = Vec::new();
+
+            let val_slot_at = |v: Val, ty: Ty, bi: usize| -> IpSlot {
+                if !ty.is_scalar_gpr() || !v.is_valid() || v.index() >= vals.len() {
+                    return IpSlot::OVERDEFINED;
+                }
+                let mb = ty.bytes().min(8) as u8;
+                let k = vals[v.index()];
+                if let IpKind::Global(g) = k
+                    && ty == Ty::Ptr
+                {
+                    return IpSlot { kind: IpKind::Global(g), min_bytes: mb };
+                }
+                let mask = ty.mask_u64();
+                let mut br = k.bits_range(mask).truncate_to(ty);
+                if let Some((ev, ebr)) = edge_fact[bi]
+                    && ev == v
+                    && let Some(inter) = br.intersect(ebr.truncate_to(ty), mask)
+                {
+                    br = inter;
+                }
+                IpSlot { kind: IpKind::Int(br), min_bytes: mb }
+            };
+
+            let mut record_call_args = |raw_c: u32, args: &[(AbiReg, Ty, Val)], bi: usize| {
+                if (raw_c as usize) >= n {
+                    return;
+                }
+                let cid = canon_ref[raw_c as usize];
+                if (cid as usize) >= n || addr_ref[cid as usize] || fns_ro[cid as usize].is_none() {
+                    return;
+                }
+                let mut slot = [IpSlot::OVERDEFINED; 8];
+                for &(reg, ty, v) in args {
+                    if let AbiReg::Gpr(r) = reg
+                        && r < 8
+                    {
+                        slot[r as usize] = val_slot_at(v, ty, bi);
+                    }
+                }
+                my_calls.push((cid, slot));
+            };
+
+            for (bi, b) in f.blocks.iter().enumerate() {
+                for inst in &b.insts {
+                    if let Inst::Call(ci) = inst
+                        && let CallTarget::Direct(raw_c) = ci.target
+                    {
+                        record_call_args(raw_c, &ci.args, bi);
+                    }
+                }
+                match &b.term {
+                    Terminator::Ret(rets) => {
+                        let mut seen = [false; 8];
+                        for &(reg, ty, v) in rets {
+                            if let AbiReg::Gpr(r) = reg
+                                && r < 8
+                            {
+                                seen[r as usize] = true;
+                                my_ret[r as usize] = my_ret[r as usize].meet(val_slot_at(v, ty, bi));
+                            }
+                        }
+                        for r in 0..8 {
+                            if !seen[r] {
+                                my_ret[r] = IpSlot::OVERDEFINED;
+                            }
+                        }
+                    }
+                    Terminator::TailCall { target, args } => {
+                        has_tail = true;
+                        if let CallTarget::Direct(raw_c) = *target {
+                            record_call_args(raw_c, args, bi);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if has_tail {
+                my_ret = [IpSlot::OVERDEFINED; 8];
+            }
+            // SAFETY: disjoint `fid`.
+            unsafe {
+                *ret_raw.get_mut(fid) = my_ret;
+                *calls_raw.get_mut(fid) = my_calls;
+            }
+        });
+
+        // Phase B (serial O(E) merge): merge all incoming call-site args per internal callee.
+        let mut arg_lats: Vec<[IpSlot; 8]> = vec![[IpSlot::UNREACHED; 8]; n];
+        let mut has_callers = vec![false; n];
+        for calls in &per_fn_calls {
+            for &(cid, ref slots) in calls {
+                let ci = cid as usize;
+                has_callers[ci] = true;
+                for r in 0..8 {
+                    arg_lats[ci][r] = arg_lats[ci][r].meet(slots[r]);
+                }
+            }
+        }
+        drop(per_fn_calls);
+
+        // Phase C (parallel): materialize proved Arg + Ret constants/globals/nonnull/bool01, fold
+        // range/known-bits branches/masks/shifts/switches, & run local SCCP!
+        let ret_ref: &[[IpSlot; 8]] = &ret_lats;
+        let arg_ref: &[[IpSlot; 8]] = &arg_lats;
+        let has_callers_ref: &[bool] = &has_callers;
+        let fns_mut = DisjointMut(fns.as_mut_ptr());
+        let iter_const_mods = AtomicUsize::new(0);
+        let iter_any_mods = AtomicUsize::new(0);
+
+        shared_pool().for_each_claimed(n, 16, |fid| {
+            // SAFETY: disjoint `fid`.
+            let Some(f) = (unsafe { fns_mut.get_mut(fid) }).as_mut() else { return };
+            if f.blocks.is_empty() || !crate::check::allows(fid as u32, "ipsccp") {
+                return;
+            }
+            let mut val_uses = vec![0u32; f.val_ty.len()];
+            for b in &f.blocks {
+                for p in &b.phis {
+                    for &(_, v) in &p.args {
+                        if v.is_valid() {
+                            val_uses[v.index()] = val_uses[v.index()].saturating_add(1);
+                        }
+                    }
+                }
+                for inst in &b.insts {
+                    inst.for_each_use(|v| {
+                        if v.is_valid() {
+                            val_uses[v.index()] = val_uses[v.index()].saturating_add(1);
+                        }
+                    });
+                }
+                b.term.for_each_use(|v| {
+                    if v.is_valid() {
+                        val_uses[v.index()] = val_uses[v.index()].saturating_add(1);
+                    }
+                });
+            }
+
+            let mut repl: Vec<Val> = (0..f.val_ty.len() as u32).map(Val).collect();
+            let mut const_rewrites = 0usize;
+            let mut meta_rewrites = 0usize;
+            let mut has_ip_range_fact = false;
+            let is_internal_callee = !addr_ref[fid] && has_callers_ref[fid] && canon_ref[fid] as usize == fid;
+
+            // 1. Entry `Param` specialization (only for closed-world internal non-addr-taken functions).
+            // Emit each materialized `Const`/`GlobalAddr` IMMEDIATELY after its own `Inst::Param` (`#2632`:
+            // entry blocks may interleave `SlotStore`s between `Inst::Param`s, so deferring to `last_param_idx`
+            // would create a use-before-def!).
+            if is_internal_callee {
+                let old = std::mem::take(&mut f.blocks[0].insts);
+                let mut new_i = Vec::with_capacity(old.len() + 8);
+                for inst in old {
+                    let mut post_inst: Option<Inst> = None;
+                    if let Inst::Param { dst, ty, reg: AbiReg::Gpr(r) } = inst
+                        && (r as usize) < 8
+                        && val_uses[dst.index()] > 0
+                        && let Some(sk) = arg_ref[fid][r as usize].for_ty(ty)
+                    {
+                        match sk {
+                            IpKind::Global(kind) if ty == Ty::Ptr => {
+                                let nv = f.new_val(Ty::Ptr);
+                                repl.push(nv);
+                                repl[dst.index()] = nv;
+                                post_inst = Some(Inst::GlobalAddr { dst: nv, kind });
+                                const_rewrites += 1;
+                            }
+                            IpKind::Int(br) => {
+                                if let Some(c) = br.is_const() {
+                                    let nv = f.new_val(ty);
+                                    repl.push(nv);
+                                    repl[dst.index()] = nv;
+                                    post_inst = Some(Inst::Const { dst: nv, ty, val: c & ty.mask_u64() });
+                                    const_rewrites += 1;
+                                } else {
+                                    if br.is_nonnull() && matches!(ty, Ty::Ptr | Ty::I64) && !f.nonnull.contains(dst) {
+                                        f.nonnull.insert(dst);
+                                        meta_rewrites += 1;
+                                    }
+                                    // Note: NEVER insert `Inst::Param` into `f.ret_bool_vals` (`#2557`)!
+                                    // `isel::arg_reg` omits `uxtb` on direct-call narrow (`I8`/`I16`/`I32`) args so
+                                    // upper register bits may be dirty (`Trunc((y << 8) | b)`). `IpBitsRange` still
+                                    // folds all SSA comparisons/masks on `Param`s safely!
+                                    if !br.is_overdefined(ty.mask_u64()) {
+                                        has_ip_range_fact = true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    new_i.push(inst);
+                    if let Some(pi) = post_inst {
+                        new_i.push(pi);
+                    }
+                }
+                f.blocks[0].insts = new_i;
+            }
+
+            // 2. Direct `Call` return specialization.
+            let nb = f.blocks.len();
+            for bi in 0..nb {
+                let has_dir_call = f.blocks[bi].insts.iter().any(|i| {
+                    matches!(i, Inst::Call(ci) if matches!(ci.target, CallTarget::Direct(_)) && !ci.rets.is_empty())
+                });
+                if !has_dir_call {
+                    continue;
+                }
+                let old = std::mem::take(&mut f.blocks[bi].insts);
+                let mut new_i = Vec::with_capacity(old.len());
+                for inst in old {
+                    let mut post_inserts: Vec<Inst> = Vec::new();
+                    if let Inst::Call(ref ci) = inst
+                        && let CallTarget::Direct(raw_c) = ci.target
+                        && (raw_c as usize) < n
+                    {
+                        let cid = canon_ref[raw_c as usize] as usize;
+                        if cid < n {
+                            for &(reg, rty, dst) in &ci.rets {
+                                if let AbiReg::Gpr(r) = reg
+                                    && (r as usize) < 8
+                                    && dst.index() < val_uses.len()
+                                    && val_uses[dst.index()] > 0
+                                    && let Some(sk) = ret_ref[cid][r as usize].for_ty(rty)
+                                {
+                                    match sk {
+                                        IpKind::Global(kind) if rty == Ty::Ptr => {
+                                            let nv = f.new_val(Ty::Ptr);
+                                            repl.push(nv);
+                                            repl[dst.index()] = nv;
+                                            post_inserts.push(Inst::GlobalAddr { dst: nv, kind });
+                                            const_rewrites += 1;
+                                        }
+                                        IpKind::Int(br) => {
+                                            if let Some(c) = br.is_const() {
+                                                let nv = f.new_val(rty);
+                                                repl.push(nv);
+                                                repl[dst.index()] = nv;
+                                                post_inserts.push(Inst::Const {
+                                                    dst: nv,
+                                                    ty: rty,
+                                                    val: c & rty.mask_u64(),
+                                                });
+                                                const_rewrites += 1;
+                                            } else {
+                                                if br.is_nonnull()
+                                                    && matches!(rty, Ty::Ptr | Ty::I64)
+                                                    && !f.nonnull.contains(dst)
+                                                {
+                                                    f.nonnull.insert(dst);
+                                                    meta_rewrites += 1;
+                                                }
+                                                if br.is_bool01()
+                                                    && matches!(rty, Ty::I8 | Ty::I64)
+                                                    && !f.ret_bool_vals.contains(dst)
+                                                {
+                                                    f.ret_bool_vals.insert(dst);
+                                                    meta_rewrites += 1;
+                                                }
+                                                if !br.is_overdefined(rty.mask_u64()) {
+                                                    has_ip_range_fact = true;
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    new_i.push(inst);
+                    if !post_inserts.is_empty() {
+                        new_i.extend(post_inserts);
+                    }
+                }
+                f.blocks[bi].insts = new_i;
+            }
+
+            if const_rewrites > 0 {
+                apply_val_replacements(f, &mut repl);
+            }
+
+            // 3. Wave 109: Interprocedural range & known-bits folding of branches, comparisons,
+            // redundant bitmasks/shifts/remainders, and impossible Switch arms!
+            if has_ip_range_fact {
+                let pf = if is_internal_callee { Some(&arg_ref[fid]) } else { None };
+                let (vals, edge_fact) = analyze_fn_ip_vals(f, pf, Some((ret_ref, canon_ref)));
+                let br_at = |v: Val, bi: usize, ty: Ty| -> IpBitsRange {
+                    if !v.is_valid() || v.index() >= vals.len() || !ty.is_scalar_gpr() {
+                        return IpBitsRange::OVERDEFINED;
+                    }
+                    let mask = ty.mask_u64();
+                    let mut br = vals[v.index()].bits_range(mask).truncate_to(ty);
+                    if let Some((ev, ebr)) = edge_fact[bi]
+                        && ev == v
+                        && let Some(inter) = br.intersect(ebr.truncate_to(ty), mask)
+                    {
+                        br = inter;
+                    }
+                    br
+                };
+
+                let mut pruned_edges: Vec<(BlockId, BlockId)> = Vec::new();
+                for bi in 0..f.blocks.len() {
+                    for ii in 0..f.blocks[bi].insts.len() {
+                        let inst = f.blocks[bi].insts[ii].clone();
+                        match inst {
+                            Inst::ICmpImm { dst, ty, op, lhs, imm } => {
+                                let a = br_at(lhs, bi, ty);
+                                let b = IpBitsRange::constant(imm, ty.mask_u64());
+                                if let Some(res) = eval_icmp_ranges(ty, op, a, b) {
+                                    f.blocks[bi].insts[ii] =
+                                        Inst::Const { dst, ty: f.val_ty[dst.index()], val: u64::from(res) };
+                                    const_rewrites += 1;
+                                }
+                            }
+                            Inst::ICmp { dst, ty, op, lhs, rhs } => {
+                                let a = br_at(lhs, bi, ty);
+                                let b = br_at(rhs, bi, ty);
+                                if let Some(res) = eval_icmp_ranges(ty, op, a, b) {
+                                    f.blocks[bi].insts[ii] =
+                                        Inst::Const { dst, ty: f.val_ty[dst.index()], val: u64::from(res) };
+                                    const_rewrites += 1;
+                                }
+                            }
+                            Inst::IntBinImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
+                                let lbr = br_at(lhs, bi, ty);
+                                let mask = ty.mask_u64();
+                                let m = imm & mask;
+                                match op {
+                                    IntBinOp::And => {
+                                        if (m & (lbr.z0 | lbr.o1)) == m {
+                                            f.blocks[bi].insts[ii] = Inst::Const { dst, ty, val: m & lbr.o1 };
+                                            const_rewrites += 1;
+                                        } else if ((lbr.z0 | m) & mask) == mask && f.val_ty[lhs.index()] == ty {
+                                            f.blocks[bi].insts[ii] = Inst::Copy { dst, ty, src: lhs };
+                                            const_rewrites += 1;
+                                        }
+                                    }
+                                    IntBinOp::Or => {
+                                        let free = (!m) & mask;
+                                        if (free & (lbr.z0 | lbr.o1)) == free {
+                                            f.blocks[bi].insts[ii] =
+                                                Inst::Const { dst, ty, val: (lbr.o1 | m) & mask };
+                                            const_rewrites += 1;
+                                        } else if (m & lbr.o1) == m && f.val_ty[lhs.index()] == ty {
+                                            f.blocks[bi].insts[ii] = Inst::Copy { dst, ty, src: lhs };
+                                            const_rewrites += 1;
+                                        }
+                                    }
+                                    IntBinOp::LShr => {
+                                        let s = (imm as u32) & (ty.bits() - 1);
+                                        if s > 0 && (lbr.hi >> s) == 0 {
+                                            f.blocks[bi].insts[ii] = Inst::Const { dst, ty, val: 0 };
+                                            const_rewrites += 1;
+                                        }
+                                    }
+                                    IntBinOp::URem => {
+                                        if m != 0 && lbr.hi < m && f.val_ty[lhs.index()] == ty {
+                                            f.blocks[bi].insts[ii] = Inst::Copy { dst, ty, src: lhs };
+                                            const_rewrites += 1;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Inst::ZExt { dst, dst_ty, src_ty, src }
+                                if src_ty.is_scalar_gpr() && dst_ty.is_scalar_gpr() =>
+                            {
+                                if let Some(c) = br_at(src, bi, src_ty).is_const() {
+                                    f.blocks[bi].insts[ii] =
+                                        Inst::Const { dst, ty: dst_ty, val: c & dst_ty.mask_u64() };
+                                    const_rewrites += 1;
+                                }
+                            }
+                            Inst::Select { dst, ty, cond, tval, fval } => {
+                                if tval == fval {
+                                    f.blocks[bi].insts[ii] = Inst::Copy { dst, ty, src: tval };
+                                    const_rewrites += 1;
+                                } else {
+                                    let cbr = br_at(cond, bi, Ty::I8);
+                                    if cbr.is_const() == Some(0) {
+                                        f.blocks[bi].insts[ii] = Inst::Copy { dst, ty, src: fval };
+                                        const_rewrites += 1;
+                                    } else if cbr.is_nonnull() {
+                                        f.blocks[bi].insts[ii] = Inst::Copy { dst, ty, src: tval };
+                                        const_rewrites += 1;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let src_bb = BlockId(bi as u32);
+                    match f.blocks[bi].term.clone() {
+                        Terminator::BrIf { cond, then_bb, else_bb } => {
+                            let cbr = br_at(cond, bi, Ty::I8);
+                            let decided = if cbr.is_const() == Some(0) {
+                                Some((else_bb, then_bb))
+                            } else if cbr.is_nonnull() {
+                                Some((then_bb, else_bb))
+                            } else {
+                                None
+                            };
+                            if let Some((live, dead)) = decided {
+                                f.blocks[bi].term = Terminator::Jump(live);
+                                if dead != live {
+                                    pruned_edges.push((src_bb, dead));
+                                }
+                                const_rewrites += 1;
+                            }
+                        }
+                        Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
+                            let a = br_at(lhs, bi, ty);
+                            let b = IpBitsRange::constant(imm, ty.mask_u64());
+                            if let Some(res) = eval_icmp_ranges(ty, op, a, b) {
+                                let (live, dead) = if res { (then_bb, else_bb) } else { (else_bb, then_bb) };
+                                f.blocks[bi].term = Terminator::Jump(live);
+                                if dead != live {
+                                    pruned_edges.push((src_bb, dead));
+                                }
+                                const_rewrites += 1;
+                            }
+                        }
+                        Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
+                            let a = br_at(lhs, bi, ty);
+                            let b = br_at(rhs, bi, ty);
+                            if let Some(res) = eval_icmp_ranges(ty, op, a, b) {
+                                let (live, dead) = if res { (then_bb, else_bb) } else { (else_bb, then_bb) };
+                                f.blocks[bi].term = Terminator::Jump(live);
+                                if dead != live {
+                                    pruned_edges.push((src_bb, dead));
+                                }
+                                const_rewrites += 1;
+                            }
+                        }
+                        Terminator::Switch { ty, val, default, cases } if ty.is_scalar_gpr() => {
+                            let vbr = br_at(val, bi, ty);
+                            let mask = ty.mask_u64();
+                            if let Some(c) = vbr.is_const() {
+                                let target = cases
+                                    .iter()
+                                    .find(|&&(cv, _)| (cv & mask) == c)
+                                    .map_or(default, |&(_, tb)| tb);
+                                let mut old_targets: Vec<BlockId> = Vec::with_capacity(cases.len() + 1);
+                                old_targets.push(default);
+                                for &(_, tb) in &cases {
+                                    if !old_targets.contains(&tb) {
+                                        old_targets.push(tb);
+                                    }
+                                }
+                                for ot in old_targets {
+                                    if ot != target {
+                                        pruned_edges.push((src_bb, ot));
+                                    }
+                                }
+                                f.blocks[bi].term = Terminator::Jump(target);
+                                const_rewrites += 1;
+                            } else {
+                                let mut kept = Vec::with_capacity(cases.len());
+                                let mut old_targets: Vec<BlockId> = Vec::with_capacity(cases.len() + 1);
+                                old_targets.push(default);
+                                for &(cv, tb) in &cases {
+                                    if !old_targets.contains(&tb) {
+                                        old_targets.push(tb);
+                                    }
+                                    if vbr.contains_const(cv, mask) {
+                                        kept.push((cv, tb));
+                                    }
+                                }
+                                let mut new_default = default;
+                                let mut exhaustive_default_dead = false;
+                                if !kept.is_empty() && vbr.hi.saturating_sub(vbr.lo) <= 64 {
+                                    let all_covered = (vbr.lo..=vbr.hi).all(|k| {
+                                        !vbr.contains_const(k, mask)
+                                            || kept.iter().any(|&(cv, _)| (cv & mask) == k)
+                                    });
+                                    if all_covered {
+                                        let (_, last_bb) = kept.pop().unwrap();
+                                        new_default = last_bb;
+                                        exhaustive_default_dead = true;
+                                    }
+                                }
+                                let changed_switch =
+                                    kept.len() != cases.len() || exhaustive_default_dead || kept.len() <= 1;
+                                if changed_switch {
+                                    let new_term = if kept.is_empty()
+                                        || kept.iter().all(|&(_, tb)| tb == new_default)
+                                    {
+                                        Terminator::Jump(new_default)
+                                    } else if kept.len() == 1 {
+                                        let (k, tb) = kept[0];
+                                        Terminator::BrICmpImm {
+                                            ty,
+                                            op: ICmpOp::Eq,
+                                            lhs: val,
+                                            imm: k,
+                                            then_bb: tb,
+                                            else_bb: new_default,
+                                        }
+                                    } else {
+                                        Terminator::Switch { ty, val, default: new_default, cases: kept }
+                                    };
+                                    let still_live = |bb: BlockId| -> bool {
+                                        match &new_term {
+                                            Terminator::Jump(t) => *t == bb,
+                                            Terminator::BrICmpImm { then_bb, else_bb, .. } => {
+                                                *then_bb == bb || *else_bb == bb
+                                            }
+                                            Terminator::Switch { default, cases, .. } => {
+                                                *default == bb || cases.iter().any(|&(_, tb)| tb == bb)
+                                            }
+                                            _ => true,
+                                        }
+                                    };
+                                    for ot in old_targets {
+                                        if !still_live(ot) {
+                                            pruned_edges.push((src_bb, ot));
+                                        }
+                                    }
+                                    f.blocks[bi].term = new_term;
+                                    const_rewrites += 1;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                for (src_bb, dead_bb) in pruned_edges {
+                    let has_lpad_to = f.blocks[src_bb.index()]
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i, Inst::Call(ci) if ci.lpad == Some(dead_bb)));
+                    if !has_lpad_to {
+                        for phi in &mut f.blocks[dead_bb.index()].phis {
+                            phi.args.retain(|&(p, _)| p != src_bb);
+                        }
+                    }
+                }
+            }
+
+            if const_rewrites > 0 {
+                run_with_all_data(f, vtable_fns, rodata, ro_data);
+                iter_const_mods.fetch_add(const_rewrites, Ordering::Relaxed);
+                iter_any_mods.fetch_add(const_rewrites + meta_rewrites, Ordering::Relaxed);
+            } else if meta_rewrites > 0 {
+                iter_any_mods.fetch_add(meta_rewrites, Ordering::Relaxed);
+            }
+        });
+
+        let c_mods = iter_const_mods.load(Ordering::Relaxed);
+        let a_mods = iter_any_mods.load(Ordering::Relaxed);
+        total_propagated += a_mods;
+        let lattice_changed = arg_lats != prev_arg_lats || ret_lats != prev_ret_lats || has_callers != prev_has_callers;
+        prev_arg_lats = arg_lats;
+        prev_ret_lats = ret_lats;
+        prev_has_callers = has_callers;
+        if c_mods == 0 && !lattice_changed {
+            break;
+        }
+    }
+
+    total_propagated
 }
 
 #[cfg(test)]
@@ -2242,5 +3867,882 @@ mod tests {
         f2.blocks[b.index()].term = Terminator::Ret(vec![(crate::ir::AbiReg::Gpr(0), Ty::Ptr, func)]);
         assert!(run_with_all_data(&mut f2, None, None, Some(&ro_data)));
         assert!(matches!(f2.blocks[0].insts[1], Inst::GlobalAddr { dst, kind: GlobalKind::Func(0) } if dst == func));
+    }
+
+    #[test]
+    fn wave98_immut_data_items_devirtualizes_local_key_across_escape() {
+        use concorde_codegen::ir::{Caps, ModuleBuf, RelocTarget};
+        use concorde_gpu::MetalContext;
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 32, funcs: 3, blocks: 4 }).unwrap();
+        let f_inner = m.declare_func();
+        let _f_caller = m.declare_func();
+        // Item 0 (off 0, len 8): `static FOO: LocalKey<T> = const { LocalKey::new(f_inner) }` in `immut_data_items`.
+        // Item 1 (off 8, len 8): mutable static holding a fn ptr (NOT in `immut_data_items`).
+        let off_lk = m.add_data(&0u64.to_le_bytes(), 8);
+        let off_mut = m.add_data(&0u64.to_le_bytes(), 8);
+        m.add_reloc(off_lk, RelocTarget::Func(f_inner), 0);
+        m.add_reloc(off_mut, RelocTarget::Func(f_inner), 0);
+        m.data_items = vec![(off_lk, 8), (off_mut, 8)];
+        m.immut_data_items = vec![(off_lk, 8)];
+
+        // Caller passes BOTH `&FOO` and `&MUT` to an opaque external call (`LocalKey::with`),
+        // then loads the fn ptr from both!
+        let mut f_caller = SsaFn::new(1, "_w98_local_key".into());
+        let b0 = f_caller.new_block();
+        let p_lk = f_caller.new_val(Ty::Ptr);
+        let p_mut = f_caller.new_val(Ty::Ptr);
+        let fn_lk = f_caller.new_val(Ty::Ptr);
+        let fn_mut = f_caller.new_val(Ty::Ptr);
+        f_caller.blocks[b0.index()].insts = vec![
+            Inst::GlobalAddr { dst: p_lk, kind: GlobalKind::Data(off_lk) },
+            Inst::GlobalAddr { dst: p_mut, kind: GlobalKind::Data(off_mut) },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Ext(0),
+                args: vec![(crate::ir::AbiReg::Gpr(0), Ty::Ptr, p_lk), (crate::ir::AbiReg::Gpr(1), Ty::Ptr, p_mut)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Load { dst: fn_lk, ty: Ty::Ptr, ptr: p_lk, off: 0 },
+            Inst::Load { dst: fn_mut, ty: Ty::Ptr, ptr: p_mut, off: 0 },
+        ];
+        f_caller.blocks[b0.index()].term =
+            Terminator::Ret(vec![(crate::ir::AbiReg::Gpr(0), Ty::Ptr, fn_lk), (crate::ir::AbiReg::Gpr(1), Ty::Ptr, fn_mut)]);
+
+        let fns = vec![None, Some(f_caller.clone())];
+        let ro_data = ReadOnlyData::analyze(&m, &fns, None);
+        assert_eq!(ro_data.load_fn(off_lk, 0), Some(f_inner.0), "immut_data_items LocalKey MUST devirtualize across opaque Call!");
+        assert_eq!(ro_data.load_fn(off_mut, 0), None, "non-immut static escaped to opaque Call MUST NOT devirtualize!");
+
+        assert!(run_with_all_data(&mut f_caller, None, None, Some(&ro_data)));
+        assert!(
+            f_caller.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(*i, Inst::GlobalAddr { dst, kind: GlobalKind::Func(fid) } if dst == fn_lk && fid == f_inner.0)),
+            "LocalKey Load must fold to direct GlobalAddr(Func(f_inner)): {:?}",
+            f_caller.blocks[0].insts
+        );
+        assert!(
+            f_caller.blocks[0].insts.iter().any(|i| matches!(*i, Inst::Load { dst, .. } if dst == fn_mut)),
+            "mutable static Load must remain a dynamic Load!"
+        );
+    }
+
+    #[test]
+    fn wave106_ipsccp_propagates_const_args_nonnull_bool01_and_returns_across_calls() {
+        // Closed-world 3-function chain:
+        // - `f0` (exported caller): calls internal `f1(mode = 1, p = &stack_slot)` and returns `r + 10`
+        // - `f1` (internal): `if mode == 1 { return 7 } else { return 99 }` -> IPSCCP folds `mode = 1`,
+        //   simplifies `f1` to `return 7`, AND iteration 2 propagates `7` back into `f0` -> `f0` folds `7 + 10 = 17`!
+        // - `f2` (exported, addr-taken!): ALSO takes `mode`, called by `f0` with `1` — MUST NOT specialize `f2`'s param!
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 3, blocks: 4 })
+            .expect("ModuleBuf::new");
+        m.n_funcs = 3;
+        m.entry_func = 0;
+        m.exports.push(("f2".into(), 2));
+
+        let mut f0 = SsaFn::new(0, "main".into());
+        f0.is_exported = true;
+        let b0 = f0.new_block();
+        let s0 = f0.new_slot(8, 8, 0);
+        let c1 = f0.new_val(Ty::I64);
+        let sp = f0.new_val(Ty::Ptr);
+        let r1 = f0.new_val(Ty::I64);
+        let r2 = f0.new_val(Ty::I64);
+        let c10 = f0.new_val(Ty::I64);
+        let sum = f0.new_val(Ty::I64);
+        f0.blocks[b0.index()].insts = vec![
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            Inst::StackAddr { dst: sp, slot: s0, off: 0 },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, c1), (AbiReg::Gpr(1), Ty::Ptr, sp)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r1)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, c1)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r2)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Const { dst: c10, ty: Ty::I64, val: 10 },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: r1, rhs: c10 },
+        ];
+        f0.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum), (AbiReg::Gpr(1), Ty::I64, r2)]);
+        f0.verify().unwrap();
+
+        let mut f1 = SsaFn::new(1, "internal_helper".into());
+        let h0 = f1.new_block();
+        let ht = f1.new_block();
+        let hf = f1.new_block();
+        let m_arg = f1.new_val(Ty::I64);
+        let p_arg = f1.new_val(Ty::Ptr);
+        let p_nz = f1.new_val(Ty::I8);
+        let v7 = f1.new_val(Ty::I64);
+        let v99 = f1.new_val(Ty::I64);
+        f1.params = vec![(AbiReg::Gpr(0), Ty::I64, m_arg), (AbiReg::Gpr(1), Ty::Ptr, p_arg)];
+        f1.blocks[h0.index()].insts = vec![
+            Inst::Param { dst: m_arg, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_arg, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::ICmpImm { dst: p_nz, ty: Ty::Ptr, op: ICmpOp::Ne, lhs: p_arg, imm: 0 },
+        ];
+        f1.blocks[h0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64, op: ICmpOp::Eq, lhs: m_arg, imm: 1, then_bb: ht, else_bb: hf,
+        };
+        f1.blocks[ht.index()].insts = vec![Inst::Const { dst: v7, ty: Ty::I64, val: 7 }];
+        f1.blocks[ht.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v7), (AbiReg::Gpr(1), Ty::I8, p_nz)]);
+        f1.blocks[hf.index()].insts = vec![Inst::Const { dst: v99, ty: Ty::I64, val: 99 }];
+        f1.blocks[hf.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v99), (AbiReg::Gpr(1), Ty::I8, p_nz)]);
+        f1.verify().unwrap();
+
+        let mut f2 = SsaFn::new(2, "exported_fn".into());
+        f2.is_exported = true;
+        let e0 = f2.new_block();
+        let e_arg = f2.new_val(Ty::I64);
+        let e_res = f2.new_val(Ty::I64);
+        f2.params = vec![(AbiReg::Gpr(0), Ty::I64, e_arg)];
+        f2.blocks[e0.index()].insts = vec![
+            Inst::Param { dst: e_arg, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::IntBinImm { dst: e_res, ty: Ty::I64, op: IntBinOp::Add, lhs: e_arg, imm: 5 },
+        ];
+        f2.blocks[e0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, e_res)]);
+        f2.verify().unwrap();
+
+        let mut fns = vec![Some(f0), Some(f1), Some(f2)];
+        let prop = run_ipsccp(&mut fns, &m, None, None, None, None, 3);
+        assert!(prop >= 2, "expected IPSCCP to propagate arg + return constants, got {prop}");
+        for f in fns.iter().flatten() {
+            f.verify().unwrap();
+        }
+        let g1 = fns[1].as_ref().unwrap();
+        assert_eq!(g1.blocks.len(), 1, "internal helper must fold branch away to 1 block: {}", crate::dump::text(g1));
+        assert!(g1.nonnull.contains(p_arg), "StackAddr arg must propagate nonnull into internal helper!");
+        let g0 = fns[0].as_ref().unwrap();
+        assert!(
+            g0.blocks[0].insts.iter().any(|i| matches!(i, Inst::Const { val: 17, .. })),
+            "return constant 7 must propagate into main and fold 7 + 10 = 17: {}",
+            crate::dump::text(g0)
+        );
+        let g2 = fns[2].as_ref().unwrap();
+        assert!(
+            g2.blocks[0].insts.iter().any(|i| matches!(i, Inst::IntBinImm { op: IntBinOp::Add, imm: 5, .. })),
+            "exported_fn MUST NOT specialize its param to constant 1: {}",
+            crate::dump::text(g2)
+        );
+    }
+
+    #[test]
+    fn wave109_ipsccp_interprocedural_range_and_known_bits_2hop_edge_recursion_and_live_jit() {
+        // Closed-world 6-function module:
+        // - `f0` (exported entry): `idx = x & 15`; `if lim < 8 { r = f1(idx, lim); if r >= 4 { Trap } return (r & 7) + f3(idx); } else { return 99; }`
+        // - `f1` (internal): 2-hop relay `return f2(idx, lim)`
+        // - `f2` (internal): checks `idx >= 16 -> Trap`, `lim >= 8 -> Trap`, `m = idx & 31`, `hi = idx >> 4`,
+        //   `switch lim { 0 => ok, 9 => Trap, default => ok }`, returns `(m + hi + lim) & 3`!
+        // - `f3` (exported!): checks `a >= 16 -> Trap` -> MUST KEEP its check!
+        // - `f4` (internal recursive `f4(n)` -> `f4(n + 1)` called with `0`): MUST KEEP `n >= 16` check (soundness)!
+        // - `f5` (internal recursive `f5(n)` -> `f5((n + 1) & 15)` called with `0`): MUST ELIMINATE `n >= 16` check!
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 6, blocks: 8 })
+            .expect("ModuleBuf::new");
+        m.n_funcs = 6;
+        m.entry_func = 0;
+        m.exports.push(("f3".into(), 3));
+
+        // --- f0 (main) ---
+        let mut f0 = SsaFn::new(0, "main".into());
+        f0.is_exported = true;
+        let b0 = f0.new_block();
+        let b_in = f0.new_block();
+        let b_ok = f0.new_block();
+        let b_trap = f0.new_block();
+        let b_else = f0.new_block();
+        let x = f0.new_val(Ty::I64);
+        let lim = f0.new_val(Ty::I64);
+        let idx = f0.new_val(Ty::I64);
+        let r1 = f0.new_val(Ty::I64);
+        let r3 = f0.new_val(Ty::I64);
+        let r_mask = f0.new_val(Ty::I64);
+        let sum = f0.new_val(Ty::I64);
+        let c0 = f0.new_val(Ty::I64);
+        let _r4 = f0.new_val(Ty::I64);
+        let _r5 = f0.new_val(Ty::I64);
+        let c99 = f0.new_val(Ty::I64);
+        f0.params = vec![(AbiReg::Gpr(0), Ty::I64, x), (AbiReg::Gpr(1), Ty::I64, lim)];
+        f0.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: lim, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::IntBinImm { dst: idx, ty: Ty::I64, op: IntBinOp::And, lhs: x, imm: 15 },
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(4),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, c0)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, _r4)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(5),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, c0)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, _r5)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f0.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64, op: ICmpOp::ULt, lhs: lim, imm: 8, then_bb: b_in, else_bb: b_else,
+        };
+        f0.blocks[b_in.index()].insts = vec![
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, idx), (AbiReg::Gpr(1), Ty::I64, lim)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r1)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f0.blocks[b_in.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64, op: ICmpOp::UGe, lhs: r1, imm: 4, then_bb: b_trap, else_bb: b_ok,
+        };
+        f0.blocks[b_trap.index()].term = Terminator::Trap;
+        f0.blocks[b_ok.index()].insts = vec![
+            Inst::IntBinImm { dst: r_mask, ty: Ty::I64, op: IntBinOp::And, lhs: r1, imm: 7 },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(3),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, idx)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r3)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: r_mask, rhs: r3 },
+        ];
+        f0.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+        f0.blocks[b_else.index()].insts = vec![Inst::Const { dst: c99, ty: Ty::I64, val: 99 }];
+        f0.blocks[b_else.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c99)]);
+        f0.verify().unwrap();
+
+        // --- f1 (internal 2-hop relay) ---
+        let mut f1 = SsaFn::new(1, "relay".into());
+        let rb0 = f1.new_block();
+        let a0 = f1.new_val(Ty::I64);
+        let a1 = f1.new_val(Ty::I64);
+        let rr = f1.new_val(Ty::I64);
+        f1.params = vec![(AbiReg::Gpr(0), Ty::I64, a0), (AbiReg::Gpr(1), Ty::I64, a1)];
+        f1.blocks[rb0.index()].insts = vec![
+            Inst::Param { dst: a0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: a1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, a0), (AbiReg::Gpr(1), Ty::I64, a1)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, rr)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f1.blocks[rb0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rr)]);
+        f1.verify().unwrap();
+
+        // --- f2 (internal leaf checked callee) ---
+        let mut f2 = SsaFn::new(2, "leaf_checked".into());
+        let lb0 = f2.new_block();
+        let lb1 = f2.new_block();
+        let lb2 = f2.new_block();
+        let lb_sw_ok = f2.new_block();
+        let lb_trap1 = f2.new_block();
+        let lb_trap2 = f2.new_block();
+        let lb_trap_sw = f2.new_block();
+        let p_i = f2.new_val(Ty::I64);
+        let p_l = f2.new_val(Ty::I64);
+        let m_i = f2.new_val(Ty::I64);
+        let hi_i = f2.new_val(Ty::I64);
+        let s1 = f2.new_val(Ty::I64);
+        let s2 = f2.new_val(Ty::I64);
+        let out = f2.new_val(Ty::I64);
+        f2.params = vec![(AbiReg::Gpr(0), Ty::I64, p_i), (AbiReg::Gpr(1), Ty::I64, p_l)];
+        f2.blocks[lb0.index()].insts = vec![
+            Inst::Param { dst: p_i, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_l, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+        ];
+        f2.blocks[lb0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64, op: ICmpOp::UGe, lhs: p_i, imm: 16, then_bb: lb_trap1, else_bb: lb1,
+        };
+        f2.blocks[lb_trap1.index()].term = Terminator::Trap;
+        f2.blocks[lb1.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64, op: ICmpOp::UGe, lhs: p_l, imm: 8, then_bb: lb_trap2, else_bb: lb2,
+        };
+        f2.blocks[lb_trap2.index()].term = Terminator::Trap;
+        f2.blocks[lb2.index()].term = Terminator::Switch {
+            ty: Ty::I64,
+            val: p_l,
+            default: lb_sw_ok,
+            cases: vec![(0, lb_sw_ok), (9, lb_trap_sw)],
+        };
+        f2.blocks[lb_trap_sw.index()].term = Terminator::Trap;
+        f2.blocks[lb_sw_ok.index()].insts = vec![
+            Inst::IntBinImm { dst: m_i, ty: Ty::I64, op: IntBinOp::And, lhs: p_i, imm: 31 },
+            Inst::IntBinImm { dst: hi_i, ty: Ty::I64, op: IntBinOp::LShr, lhs: p_i, imm: 4 },
+            Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: m_i, rhs: hi_i },
+            Inst::IntBin { dst: s2, ty: Ty::I64, op: IntBinOp::Add, lhs: s1, rhs: p_l },
+            Inst::IntBinImm { dst: out, ty: Ty::I64, op: IntBinOp::And, lhs: s2, imm: 3 },
+        ];
+        f2.blocks[lb_sw_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+        f2.verify().unwrap();
+
+        // --- f3 (exported! MUST NOT eliminate `a >= 16` check) ---
+        let mut f3 = SsaFn::new(3, "exported_checked".into());
+        f3.is_exported = true;
+        let e0 = f3.new_block();
+        let e_trap = f3.new_block();
+        let e_ok = f3.new_block();
+        let ea = f3.new_val(Ty::I64);
+        let e_res = f3.new_val(Ty::I64);
+        f3.params = vec![(AbiReg::Gpr(0), Ty::I64, ea)];
+        f3.blocks[e0.index()].insts = vec![Inst::Param { dst: ea, ty: Ty::I64, reg: AbiReg::Gpr(0) }];
+        f3.blocks[e0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64, op: ICmpOp::UGe, lhs: ea, imm: 16, then_bb: e_trap, else_bb: e_ok,
+        };
+        f3.blocks[e_trap.index()].term = Terminator::Trap;
+        f3.blocks[e_ok.index()].insts = vec![
+            Inst::IntBinImm { dst: e_res, ty: Ty::I64, op: IntBinOp::Add, lhs: ea, imm: 10 },
+        ];
+        f3.blocks[e_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, e_res)]);
+        f3.verify().unwrap();
+
+        // --- f4 (unbounded self-recursion: `n + 1` -> MUST KEEP `n >= 16` check!) ---
+        let mut f4 = SsaFn::new(4, "rec_unbounded".into());
+        let u0 = f4.new_block();
+        let u_done = f4.new_block();
+        let u_step = f4.new_block();
+        let un = f4.new_val(Ty::I64);
+        let un1 = f4.new_val(Ty::I64);
+        let ur = f4.new_val(Ty::I64);
+        f4.params = vec![(AbiReg::Gpr(0), Ty::I64, un)];
+        f4.blocks[u0.index()].insts = vec![Inst::Param { dst: un, ty: Ty::I64, reg: AbiReg::Gpr(0) }];
+        f4.blocks[u0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64, op: ICmpOp::UGe, lhs: un, imm: 16, then_bb: u_done, else_bb: u_step,
+        };
+        f4.blocks[u_done.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, un)]);
+        f4.blocks[u_step.index()].insts = vec![
+            Inst::IntBinImm { dst: un1, ty: Ty::I64, op: IntBinOp::Add, lhs: un, imm: 1 },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(4),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, un1)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, ur)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f4.blocks[u_step.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ur)]);
+        f4.verify().unwrap();
+
+        // --- f5 (masked self-recursion: `(n + 1) & 15` -> MUST ELIMINATE `n >= 16` Trap!) ---
+        let mut f5 = SsaFn::new(5, "rec_masked".into());
+        let m0 = f5.new_block();
+        let m_trap = f5.new_block();
+        let m_body = f5.new_block();
+        let m_done = f5.new_block();
+        let m_step = f5.new_block();
+        let mn = f5.new_val(Ty::I64);
+        let mn1 = f5.new_val(Ty::I64);
+        let mnm = f5.new_val(Ty::I64);
+        let mr = f5.new_val(Ty::I64);
+        f5.params = vec![(AbiReg::Gpr(0), Ty::I64, mn)];
+        f5.blocks[m0.index()].insts = vec![Inst::Param { dst: mn, ty: Ty::I64, reg: AbiReg::Gpr(0) }];
+        f5.blocks[m0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64, op: ICmpOp::UGe, lhs: mn, imm: 16, then_bb: m_trap, else_bb: m_body,
+        };
+        f5.blocks[m_trap.index()].term = Terminator::Trap;
+        f5.blocks[m_body.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64, op: ICmpOp::Eq, lhs: mn, imm: 5, then_bb: m_done, else_bb: m_step,
+        };
+        f5.blocks[m_done.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, mn)]);
+        f5.blocks[m_step.index()].insts = vec![
+            Inst::IntBinImm { dst: mn1, ty: Ty::I64, op: IntBinOp::Add, lhs: mn, imm: 1 },
+            Inst::IntBinImm { dst: mnm, ty: Ty::I64, op: IntBinOp::And, lhs: mn1, imm: 15 },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(5),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, mnm)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, mr)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f5.blocks[m_step.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, mr)]);
+        f5.verify().unwrap();
+
+        let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3), Some(f4), Some(f5)];
+        let prop = run_ipsccp(&mut fns, &m, None, None, None, None, 4);
+        assert!(prop >= 5, "expected Wave 109 IPSCCP to fire >=5 rewrites across 2 hops, got {prop}");
+        for f in fns.iter().flatten() {
+            f.verify().unwrap();
+        }
+
+        // Verify `f2`: BOTH bounds checks (`idx >= 16` AND edge-derived `lim >= 8`), impossible switch case `9`,
+        // redundant `& 31`, AND zero high-shift `>> 4` must ALL vanish!
+        let g2 = fns[2].as_ref().unwrap();
+        assert!(
+            !g2.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "f2 traps (idx>=16, lim>=8, switch case 9) must ALL vanish across 2 hops:\n{}",
+            crate::dump::text(g2)
+        );
+        assert!(
+            !g2.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IntBinImm { op: IntBinOp::And, imm: 31, .. })),
+            "f2 redundant `idx & 31` must be eliminated:\n{}",
+            crate::dump::text(g2)
+        );
+        assert!(
+            !g2.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IntBinImm { op: IntBinOp::LShr, imm: 4, .. })),
+            "f2 `idx >> 4` must fold to Const(0):\n{}",
+            crate::dump::text(g2)
+        );
+
+        // Verify `f0`: return range `[0..=3]` from `f2 -> f1 -> f0` eliminates `r1 >= 4` Trap AND `r1 & 7`!
+        let g0 = fns[0].as_ref().unwrap();
+        assert!(
+            !g0.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "f0 `r1 >= 4` Trap must vanish from 2-hop return range [0..=3]:\n{}",
+            crate::dump::text(g0)
+        );
+        assert!(
+            !g0.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IntBinImm { op: IntBinOp::And, imm: 7, .. })),
+            "f0 redundant `r1 & 7` must be eliminated from return range [0..=3]:\n{}",
+            crate::dump::text(g0)
+        );
+
+        // Verify `f3` (exported): MUST keep `a >= 16` Trap!
+        let g3 = fns[3].as_ref().unwrap();
+        assert!(
+            g3.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "exported f3 MUST keep its `a >= 16` check:\n{}",
+            crate::dump::text(g3)
+        );
+
+        // Verify `f4` (unbounded recursion): MUST keep `n >= 16` exit check!
+        let g4 = fns[4].as_ref().unwrap();
+        assert!(
+            g4.blocks.len() >= 3,
+            "unbounded recursive f4 MUST keep its `n >= 16` base case:\n{}",
+            crate::dump::text(g4)
+        );
+
+        // Verify `f5` (masked recursion `(n+1)&15`): MUST eliminate `n >= 16` Trap!
+        let g5 = fns[5].as_ref().unwrap();
+        assert!(
+            !g5.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "masked recursive f5 MUST eliminate `n >= 16` Trap:\n{}",
+            crate::dump::text(g5)
+        );
+
+        // Live Apple Silicon `MAP_JIT` execution of `g2` (`leaf_checked`) confirming bit-exact semantics!
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::Caps;
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let mut g2_jit = g2.clone();
+            crate::gvn::run(&mut g2_jit, 3);
+            let mut jm = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 4 }).unwrap();
+            jm.n_funcs = 1;
+            jm.names = vec!["_w109_leaf_checked".into()];
+            let nf = crate::emit_a64::compile_fn(&g2_jit).expect("compile_fn");
+            jm.native_fns = vec![Some(nf)];
+            let jit = JitImage::load(&jm, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let fn_ptr: extern "C" fn(u64, u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w109_leaf_checked")).unwrap() as usize) };
+            for i in 0u64..16 {
+                for l in 0u64..8 {
+                    assert_eq!(fn_ptr(i, l), (i + l) & 3, "g2({i}, {l}) mismatch");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave109_ipsccp_i8_param_never_marked_ret_bool_vals_dirty_upper_bits_live_jit() {
+        // Regression test for `#2557`: caller computes `b: I8 = Trunc(I32->I8, (y << 8) | (cond & 1))`
+        // (low 8 bits strictly `{0, 1}` so `br.is_bool01() == true`, while upper physical bits of `w0` hold `y << 8`!).
+        // `IPSCCP` MUST NOT insert callee's `Inst::Param { ty: I8 }` into `f.ret_bool_vals` so `isel` emits `uxtb`!
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 2, blocks: 4 }).unwrap();
+        m.n_funcs = 2;
+        m.entry_func = 0;
+
+        // f0 (exported caller): takes (y: I32, cond: I32), passes `Trunc((y << 8) | (cond & 1)) as I8` to f1.
+        let mut f0 = SsaFn::new(0, "_w109_dirty_caller".into());
+        f0.is_exported = true;
+        let b0 = f0.new_block();
+        let y = f0.new_val(Ty::I32);
+        let cond = f0.new_val(Ty::I32);
+        let ysh = f0.new_val(Ty::I32);
+        let c1 = f0.new_val(Ty::I32);
+        let packed = f0.new_val(Ty::I32);
+        let b8 = f0.new_val(Ty::I8);
+        let res = f0.new_val(Ty::I64);
+        f0.params = vec![(AbiReg::Gpr(0), Ty::I32, y), (AbiReg::Gpr(1), Ty::I32, cond)];
+        f0.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: y, ty: Ty::I32, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: cond, ty: Ty::I32, reg: AbiReg::Gpr(1) },
+            Inst::IntBinImm { dst: ysh, ty: Ty::I32, op: IntBinOp::Shl, lhs: y, imm: 8 },
+            Inst::IntBinImm { dst: c1, ty: Ty::I32, op: IntBinOp::And, lhs: cond, imm: 1 },
+            Inst::IntBin { dst: packed, ty: Ty::I32, op: IntBinOp::Or, lhs: ysh, rhs: c1 },
+            Inst::Trunc { dst: b8, dst_ty: Ty::I8, src_ty: Ty::I32, src: packed },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I8, b8)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, res)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f0.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
+        f0.verify().unwrap();
+
+        // f1 (internal callee): takes `flag: I8`, returns `ZExt(I8 -> I64, flag)` (plus branch on `flag != 0`).
+        let mut f1 = SsaFn::new(1, "_w109_dirty_callee".into());
+        let c0 = f1.new_block();
+        let ct = f1.new_block();
+        let cf = f1.new_block();
+        let flag = f1.new_val(Ty::I8);
+        let z = f1.new_val(Ty::I64);
+        let v10 = f1.new_val(Ty::I64);
+        let v20 = f1.new_val(Ty::I64);
+        let sum = f1.new_val(Ty::I64);
+        f1.params = vec![(AbiReg::Gpr(0), Ty::I8, flag)];
+        f1.blocks[c0.index()].insts = vec![
+            Inst::Param { dst: flag, ty: Ty::I8, reg: AbiReg::Gpr(0) },
+            Inst::ZExt { dst: z, dst_ty: Ty::I64, src_ty: Ty::I8, src: flag },
+        ];
+        f1.blocks[c0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I8, op: ICmpOp::Ne, lhs: flag, imm: 0, then_bb: ct, else_bb: cf,
+        };
+        f1.blocks[ct.index()].insts = vec![
+            Inst::Const { dst: v10, ty: Ty::I64, val: 10 },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: z, rhs: v10 },
+        ];
+        f1.blocks[ct.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+        f1.blocks[cf.index()].insts = vec![Inst::Const { dst: v20, ty: Ty::I64, val: 20 }];
+        f1.blocks[cf.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v20)]);
+        f1.verify().unwrap();
+
+        let mut fns = vec![Some(f0), Some(f1)];
+        let _ = run_ipsccp(&mut fns, &m, None, None, None, None, 3);
+        let g0 = fns[0].as_ref().unwrap();
+        let g1 = fns[1].as_ref().unwrap();
+        g0.verify().unwrap();
+        g1.verify().unwrap();
+        assert!(
+            !g1.ret_bool_vals.contains(flag),
+            "I8 Param MUST NOT be inserted into `ret_bool_vals` (#2557)!"
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::Caps;
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let mut jm = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 2, blocks: 4 }).unwrap();
+            jm.n_funcs = 2;
+            jm.names = vec!["_w109_dirty_caller".into(), "_w109_dirty_callee".into()];
+            let nf0 = crate::emit_a64::compile_fn(g0).expect("compile f0");
+            let nf1 = crate::emit_a64::compile_fn(g1).expect("compile f1");
+            jm.native_fns = vec![Some(nf0), Some(nf1)];
+            let jit = JitImage::load(&jm, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let call_fn: extern "C" fn(u32, u32) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w109_dirty_caller")).unwrap() as usize) };
+            // `y = 0xAB` puts `0xAB00` in upper bits of `w0`; `cond = 0` must STILL return 20 (NOT 0xAB00 + 10)!
+            assert_eq!(call_fn(0xAB, 0), 20, "dirty upper bits with low byte 0 must take false arm!");
+            assert_eq!(call_fn(0xAB, 1), 11, "dirty upper bits with low byte 1 must return 1 + 10 = 11!");
+            assert_eq!(call_fn(0, 0), 20);
+            assert_eq!(call_fn(0, 1), 11);
+        }
+    }
+
+    #[test]
+    fn wave114_ipsccp_interleaved_param_slotstore_preserves_def_before_use() {
+        // Regression test for `#2632`: entry block has `Param(0), SlotStore(slot, 0, p0), Param(1)`.
+        // Specializing `Param(0)` to `Const(7)` MUST emit `Const(7)` BEFORE `SlotStore(slot, 0, nv)` (not after `Param(1)`!).
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 2, blocks: 4 }).unwrap();
+        m.n_funcs = 2;
+        m.entry_func = 0;
+
+        let mut f0 = SsaFn::new(0, "_w114_caller".into());
+        f0.is_exported = true;
+        let b0 = f0.new_block();
+        let x = f0.new_val(Ty::I64);
+        let c7 = f0.new_val(Ty::I64);
+        let r = f0.new_val(Ty::I64);
+        f0.params = vec![(AbiReg::Gpr(0), Ty::I64, x)];
+        f0.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: c7, ty: Ty::I64, val: 7 },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, c7), (AbiReg::Gpr(1), Ty::I64, x)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f0.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+        f0.verify().unwrap();
+
+        let mut f1 = SsaFn::new(1, "_w114_callee".into());
+        let c0 = f1.new_block();
+        let sl = f1.new_slot(16, 8, 0);
+        let p0 = f1.new_val(Ty::I64);
+        let p1 = f1.new_val(Ty::I64);
+        let ld = f1.new_val(Ty::I64);
+        let sum = f1.new_val(Ty::I64);
+        f1.params = vec![(AbiReg::Gpr(0), Ty::I64, p0), (AbiReg::Gpr(1), Ty::I64, p1)];
+        f1.blocks[c0.index()].insts = vec![
+            Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::SlotStore { ty: Ty::I64, slot: sl, off: 0, val: p0 },
+            Inst::Param { dst: p1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::SlotLoad { dst: ld, ty: Ty::I64, slot: sl, off: 0 },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: ld, rhs: p1 },
+        ];
+        f1.blocks[c0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+        f1.verify().unwrap();
+
+        let mut fns = vec![Some(f0), Some(f1)];
+        assert!(run_ipsccp(&mut fns, &m, None, None, None, None, 2) >= 1);
+        let g1 = fns[1].as_ref().unwrap();
+        g1.verify().expect("interleaved Param + SlotStore MUST remain valid def-before-use SSA (#2632)!");
+        let const_pos = g1.blocks[0]
+            .insts
+            .iter()
+            .position(|i| matches!(i, Inst::Const { val: 7, .. }))
+            .expect("Const(7) materialized");
+        let store_pos = g1.blocks[0]
+            .insts
+            .iter()
+            .position(|i| matches!(i, Inst::SlotStore { .. }))
+            .expect("SlotStore present");
+        assert!(const_pos < store_pos, "Const(7) must precede SlotStore: {}", crate::dump::text(g1));
+    }
+
+    #[test]
+    fn wave115_merge_single_pred_blocks_preserves_non_last_unwinding_call_and_lpad_phi() {
+        // `#2651` regression: `b0` has an unwinding `Call(lpad: b_lp)` followed by trailing pure insts
+        // (e.g. hoisted by `if_convert_diamonds`) and `Jump(b1)` where `b1` ALSO unwinds to `b_lp`.
+        // `simplify_cfg` MUST NOT merge `b1` into `b0` (which would create duplicate `(b0, _)` in `b_lp.phis`!).
+        let mut f = SsaFn::new(0, "_w115_lpad_merge".into());
+        let b0 = f.new_block();
+        let b1 = f.new_block();
+        let b_lp = f.new_block();
+        let p0 = f.new_val(Ty::I64);
+        let c1 = f.new_val(Ty::I64);
+        let c2 = f.new_val(Ty::I64);
+        let r0 = f.new_val(Ty::I64);
+        let r1 = f.new_val(Ty::I64);
+        let t0 = f.new_val(Ty::I64);
+        let lp_phi = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::I64, p0)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            Inst::Const { dst: c2, ty: Ty::I64, val: 2 },
+            Inst::Call(Box::new(crate::ir::CallInfo {
+                target: CallTarget::Ext(0),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, p0)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r0)],
+                lpad: Some(b_lp),
+                lpad_catch: true,
+            })),
+            Inst::IntBinImm { dst: t0, ty: Ty::I64, op: IntBinOp::Add, lhs: r0, imm: 3 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Jump(b1);
+        f.blocks[b1.index()].insts = vec![Inst::Call(Box::new(crate::ir::CallInfo {
+            target: CallTarget::Ext(1),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, t0)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r1)],
+            lpad: Some(b_lp),
+            lpad_catch: true,
+        }))];
+        f.blocks[b1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r1)]);
+        f.blocks[b_lp.index()].phis = vec![Phi { dst: lp_phi, ty: Ty::I64, args: vec![(b0, c1), (b1, c2)] }];
+        f.blocks[b_lp.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, lp_phi)]);
+
+        simplify_cfg(&mut f);
+        f.cut_after_unwinding_calls();
+        f.verify().expect("non-last unwinding Call must never merge with successor into duplicate lpad Phi (#2651)!");
+        let lp_blk = f.blocks.iter().find(|b| !b.phis.is_empty()).expect("lpad phi preserved");
+        assert_eq!(lp_blk.phis[0].args.len(), 2);
+        assert_ne!(lp_blk.phis[0].args[0].0, lp_blk.phis[0].args[1].0);
+    }
+
+    /// Wave 123 (`#3011` §1): IPSCCP branch-correlated `Switch`/`Select`/`BrIf` narrowing!
+    /// Verifies:
+    /// 1. Exhaustive `Switch` covering `[0..=2]` eliminates the unreachable `default` (`Trap`) arm completely!
+    /// 2. `BrIf(flag)` narrows `flag` to `1` on `then_bb` and `0` on `else_bb`, folding downstream `Select(flag, ...)`
+    ///    and redundant `BrIf(flag, ...)` directly to `Copy` / `Jump`!
+    /// 3. Multi-case `Switch` arm (`1 | 2 -> b12`) narrows `tag` to `[1..=2]` in `b12`, collapsing a nested `Switch`
+    ///    with dead case `0` into a single `BrICmpImm(Eq, tag, 1)`!
+    #[test]
+    fn wave123_ipsccp_branch_correlated_switch_default_elim_and_select_brif_narrowing_live_jit() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = concorde_codegen::ir::ModuleBuf::new(
+            &ctx,
+            concorde_codegen::ir::Caps { ops: 16, funcs: 2, blocks: 8 },
+        )
+        .unwrap();
+        m.n_funcs = 2;
+        m.entry_func = 0;
+        m.names = vec!["_w123_ipsccp_caller".into(), "_w123_ipsccp_callee".into()];
+        m.exports = vec![("_w123_ipsccp_caller".into(), 0)];
+
+        // f0 (caller): calls f1(x % 3, (y & 1) as u8, a, b) so IPSCCP proves `tag ∈ [0..=2]` and `flag ∈ [0..=1]`!
+        let mut f0 = SsaFn::new(0, "_w123_ipsccp_caller".into());
+        {
+            let b0 = f0.new_block();
+            let x = f0.new_val(Ty::I64);
+            let y = f0.new_val(Ty::I64);
+            let a = f0.new_val(Ty::I64);
+            let b = f0.new_val(Ty::I64);
+            let tag = f0.new_val(Ty::I64);
+            let y1 = f0.new_val(Ty::I64);
+            let flag = f0.new_val(Ty::I8);
+            let rv = f0.new_val(Ty::I64);
+            f0.params = vec![
+                (AbiReg::Gpr(0), Ty::I64, x),
+                (AbiReg::Gpr(1), Ty::I64, y),
+                (AbiReg::Gpr(2), Ty::I64, a),
+                (AbiReg::Gpr(3), Ty::I64, b),
+            ];
+            f0.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+                Inst::IntBinImm { dst: tag, ty: Ty::I64, op: IntBinOp::URem, lhs: x, imm: 3 },
+                Inst::IntBinImm { dst: y1, ty: Ty::I64, op: IntBinOp::And, lhs: y, imm: 1 },
+                Inst::Trunc { dst: flag, dst_ty: Ty::I8, src_ty: Ty::I64, src: y1 },
+                Inst::Call(Box::new(crate::ir::CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![
+                        (AbiReg::Gpr(0), Ty::I64, tag),
+                        (AbiReg::Gpr(1), Ty::I8, flag),
+                        (AbiReg::Gpr(2), Ty::I64, a),
+                        (AbiReg::Gpr(3), Ty::I64, b),
+                    ],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, rv)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f0.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rv)]);
+        }
+
+        // f1 (internal callee): tag ∈ [0..=2], flag ∈ [0..=1].
+        let mut f1 = SsaFn::new(1, "_w123_ipsccp_callee".into());
+        {
+            let b_ent = f1.new_block();
+            let b_case0 = f1.new_block();
+            let b_case0_t = f1.new_block();
+            let b_case0_f = f1.new_block();
+            let b_case12 = f1.new_block();
+            let b_is1 = f1.new_block();
+            let b_is2 = f1.new_block();
+            let b_trap = f1.new_block();
+
+            let tag = f1.new_val(Ty::I64);
+            let flag = f1.new_val(Ty::I8);
+            let a = f1.new_val(Ty::I64);
+            let b = f1.new_val(Ty::I64);
+            f1.params = vec![
+                (AbiReg::Gpr(0), Ty::I64, tag),
+                (AbiReg::Gpr(1), Ty::I8, flag),
+                (AbiReg::Gpr(2), Ty::I64, a),
+                (AbiReg::Gpr(3), Ty::I64, b),
+            ];
+            f1.blocks[b_ent.index()].insts = vec![
+                Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: flag, ty: Ty::I8, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+            ];
+            // Exhaustive over [0..=2] with multi-case target `1 | 2 -> b_case12` and dead `default = b_trap`!
+            f1.blocks[b_ent.index()].term = Terminator::Switch {
+                ty: Ty::I64,
+                val: tag,
+                default: b_trap,
+                cases: vec![(0, b_case0), (1, b_case12), (2, b_case12)],
+            };
+
+            // `b_case0`: BrIf(flag) -> inside `b_case0_t`, `Select(flag, a, b)` MUST fold to `Copy(a)`!
+            f1.blocks[b_case0.index()].term =
+                Terminator::BrIf { cond: flag, then_bb: b_case0_t, else_bb: b_case0_f };
+            let sel_t = f1.new_val(Ty::I64);
+            f1.blocks[b_case0_t.index()].insts =
+                vec![Inst::Select { dst: sel_t, ty: Ty::I64, cond: flag, tval: a, fval: b }];
+            f1.blocks[b_case0_t.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sel_t)]);
+
+            let sel_f = f1.new_val(Ty::I64);
+            f1.blocks[b_case0_f.index()].insts =
+                vec![Inst::Select { dst: sel_f, ty: Ty::I64, cond: flag, tval: a, fval: b }];
+            f1.blocks[b_case0_f.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sel_f)]);
+
+            // `b_case12`: multi-case edge narrows `tag ∈ [1..=2]`, so nested Switch kills dead `case 0` AND
+            // dead `default = b_trap`, collapsing cleanly into `BrICmpImm(Eq, tag, 1, b_is1, b_is2)`!
+            f1.blocks[b_case12.index()].term = Terminator::Switch {
+                ty: Ty::I64,
+                val: tag,
+                default: b_trap,
+                cases: vec![(0, b_trap), (1, b_is1), (2, b_is2)],
+            };
+            let s1 = f1.new_val(Ty::I64);
+            f1.blocks[b_is1.index()].insts = vec![Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: a, rhs: b }];
+            f1.blocks[b_is1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s1)]);
+
+            let s2 = f1.new_val(Ty::I64);
+            f1.blocks[b_is2.index()].insts = vec![Inst::IntBin { dst: s2, ty: Ty::I64, op: IntBinOp::Sub, lhs: a, rhs: b }];
+            f1.blocks[b_is2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s2)]);
+
+            f1.blocks[b_trap.index()].term = Terminator::Trap;
+        }
+
+        f0.verify().unwrap();
+        f1.verify().unwrap();
+        let mut fns = vec![Some(f0), Some(f1)];
+        let changed = run_ipsccp(&mut fns, &m, None, None, None, None, 3);
+        assert!(changed > 0, "IPSCCP must narrow Switch/Select/BrIf");
+
+        let g1 = fns[1].as_ref().unwrap();
+        g1.verify().unwrap();
+        assert!(
+            !g1.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "exhaustive Switch [0..=2] and nested Switch [1..=2] must eliminate Trap default:\n{}",
+            crate::dump::text(g1)
+        );
+        assert!(
+            !g1.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Select { .. })),
+            "BrIf-dominated Select(flag, a, b) must fold to Copy(a)/Copy(b):\n{}",
+            crate::dump::text(g1)
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            m.native_fns = vec![
+                Some(crate::emit_a64::compile_fn(fns[0].as_ref().unwrap()).expect("compile caller")),
+                Some(crate::emit_a64::compile_fn(fns[1].as_ref().unwrap()).expect("compile callee")),
+            ];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let f_jit: extern "C" fn(u64, u64, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w123_ipsccp_caller")).unwrap() as usize) };
+            assert_eq!(f_jit(0, 1, 100, 30), 100);
+            assert_eq!(f_jit(0, 0, 100, 30), 30);
+            assert_eq!(f_jit(1, 0, 100, 30), 130);
+            assert_eq!(f_jit(2, 1, 100, 30), 70);
+            assert_eq!(f_jit(3, 1, 100, 30), 100);
+        }
     }
 }

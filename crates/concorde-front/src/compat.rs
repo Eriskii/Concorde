@@ -27,10 +27,11 @@ pub fn corpus(ctx: &MetalContext, ex: &Expander, ld: &Loaded, st: Staged) -> Res
     let n_tokens = ex.toks.len();
     let n_syms = ex.syms.len();
     let n_dyn = n_syms - concorde_lex::sym::FIRST_DYNAMIC as usize;
-    // `flags`, `sym_lo`, and `sym_hi` were already uploaded and rebased in parallel during `splice` (`TokBufs`).
+    // `sym_lo` and `sym_hi` were already uploaded and rebased in parallel during `splice` (`TokBufs`); `lex.flags`
+    // is never read past `concorde-front`, so pass a 1-byte sentinel instead of a `30–100+ MiB` Metal buffer.
     let lex = LexOutput::from_columns(
         st.kind,
-        st.flags,
+        ctx.alloc_zeroed::<u8>(1)?,
         st.lo,
         st.hi,
         st.aux,
@@ -74,7 +75,10 @@ pub fn corpus(ctx: &MetalContext, ex: &Expander, ld: &Loaded, st: Staged) -> Res
             no_std: st.crates[c].no_std,
         })
         .collect();
-    let dead: GpuBuffer<u32> = ctx.alloc_zeroed::<u32>(st.n_nodes.max(1))?;
+    // `concorde-front` already strips all `#[cfg]`-dead subtrees during `splice` (`n_dead_roots == 0`), so allocate
+    // a 1-element sentinel instead of an unused `st.n_nodes * 4` byte zeroed Metal buffer (`Corpus::input` maps
+    // `dead.len() < n_nodes` with `n_dead_roots == 0` to `None`).
+    let dead: GpuBuffer<u32> = ctx.alloc_zeroed::<u32>(1)?;
     let wk: WellKnown = st.wk.clone();
     let hyg = HygieneCols { tok_ctx: st.tok_ctx, ctx_crate: st.ctx_crate, n_ctx: st.n_ctx };
     let corpus = Corpus {

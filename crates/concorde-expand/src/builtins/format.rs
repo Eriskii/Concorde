@@ -283,15 +283,78 @@ fn parse_call(ex: &Expander, call: &Call, lo: usize, hi: usize, id: u32) -> Resu
     Ok((pieces, args))
 }
 
-pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) -> Result<(), String> {
+/// Output of planning a body `ENTRY_EXPR` `format_args!`/`format_args_nl!`/`const_format_args!` call:
+/// zero-argument calls (including plain string literals and literal-inlined / flattened calls with 0 surviving args)
+/// bypass `BuiltinPlan` allocation, token emission, `syn.parse_fragments`, `append_parsed_roots`, and `kill_scan`.
+pub enum BodyFormatPlan {
+    Direct(FormatArgs),
+    Planned(Box<BuiltinPlan>, Result<(), String>),
+}
+
+/// Fast path for a single plain string literal format call (`format_args!("hello")` / `format_args_nl!("hello",)`)
+/// with no `{` or `}` placeholders: avoids `split_exprs`, `flatten`, and `inline_literals` allocations entirely.
+fn try_plain_literal_format(ex: &Expander, call: &Call, id: u32) -> Option<FormatArgs> {
+    let (lo, mut hi) = call.args;
+    let t = &ex.toks;
+    if hi > lo + 1 && t.kind[hi - 1] == kind::PUNCT && t.aux[hi - 1] == b',' as u32 {
+        hi -= 1;
+    }
+    if hi != lo + 1 {
+        return None;
+    }
+    let kd = t.kind[lo];
+    if !matches!(kd, kind::LIT_STR | kind::LIT_RAW_STR) {
+        return None;
+    }
+    let raw = ex.src.text(t.lo[lo], t.hi[lo]);
+    if raw.contains(&b'{') || raw.contains(&b'}') {
+        return None;
+    }
+    let mut s = unquote(raw, kd)?;
+    if id == BI_FORMAT_ARGS_NL {
+        s.push('\n');
+    }
+    let pieces = if s.is_empty() { Vec::new() } else { vec![Piece::Lit(s)] };
+    Some(FormatArgs { pieces, n_args: 0 })
+}
+
+pub fn plan_body_format(ex: &Expander, m: u32, id: u32, call: &Call, base: u32) -> BodyFormatPlan {
+    if let Some(fmt) = try_plain_literal_format(ex, call, id) {
+        return BodyFormatPlan::Direct(fmt);
+    }
     let (lo, hi) = call.args;
-    let (pieces, mut args) = parse_call(ex, call, lo, hi, id)?;
-    let pieces = flatten(ex, call, pieces, &mut args)?;
-    let (pieces, keep) = inline_literals(ex, pieces, &args);
+    let parsed = (|| -> Result<(Vec<Piece>, Vec<Arg>, Vec<bool>), String> {
+        let (pieces, mut args) = parse_call(ex, call, lo, hi, id)?;
+        let pieces = flatten(ex, call, pieces, &mut args)?;
+        let (pieces, keep) = inline_literals(ex, pieces, &args);
+        Ok((pieces, args, keep))
+    })();
+    match parsed {
+        Ok((pieces, args, keep)) => {
+            if !keep.contains(&true) {
+                return BodyFormatPlan::Direct(FormatArgs { pieces, n_args: 0 });
+            }
+            let mut p = Box::new(BuiltinPlan::new(base));
+            emit_format_args(ex, &mut p, m, call, pieces, &args, &keep);
+            BodyFormatPlan::Planned(p, Ok(()))
+        }
+        Err(err) => BodyFormatPlan::Planned(Box::new(BuiltinPlan::new(base)), Err(err)),
+    }
+}
+
+fn emit_format_args(
+    ex: &Expander,
+    p: &mut BuiltinPlan,
+    m: u32,
+    call: &Call,
+    pieces: Vec<Piece>,
+    args: &[Arg],
+    keep: &[bool],
+) {
     let mut e = Emit::new(ex, p, call, m);
     e.open('[');
     let mut n = 0;
-    for (arg, _) in args.iter().zip(&keep).filter(|x| *x.1) {
+    for (arg, _) in args.iter().zip(keep).filter(|x| *x.1) {
         if n > 0 {
             e.punct(',', false);
         }
@@ -303,6 +366,14 @@ pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) 
     }
     e.close(']');
     e.plan.format = Some(FormatArgs { pieces, n_args: n });
+}
+
+pub fn expand(ex: &Expander, p: &mut BuiltinPlan, m: u32, id: u32, call: &Call) -> Result<(), String> {
+    let (lo, hi) = call.args;
+    let (pieces, mut args) = parse_call(ex, call, lo, hi, id)?;
+    let pieces = flatten(ex, call, pieces, &mut args)?;
+    let (pieces, keep) = inline_literals(ex, pieces, &args);
+    emit_format_args(ex, p, m, call, pieces, &args, &keep);
     Ok(())
 }
 
@@ -386,7 +457,11 @@ fn unwrap_parens_and_refs(t: &Toks, mut a: usize, mut b: usize) -> (usize, usize
 pub(super) fn inner_call(ex: &Expander, call: &Call, a: usize, b: usize) -> Option<(usize, usize, u32)> {
     let t = &ex.toks;
     let (a, b) = unwrap_parens_and_refs(t, a, b);
-    // `[::] seg (:: seg)* ! ( .. )`
+    // `[::] seg (:: seg)* ! ( .. )` needs at least 4 tokens and must end with a closing delimiter;
+    // reject plain identifiers, field accesses, and literals before `pm_attr_path` allocates a path Vec.
+    if b < a + 4 || !kind::is_close(t.kind[b - 1]) {
+        return None;
+    }
     let (segs, global, i) = ex.pm_attr_path(a, b);
     if segs.is_empty()
         || i + 1 >= b
@@ -469,16 +544,33 @@ fn literal_text(ex: &Expander, a: usize, b: usize) -> Option<String> {
     if b != a + 1 {
         return None;
     }
-    let text = String::from_utf8_lossy(ex.src.text(t.lo[a], t.hi[a])).to_string();
-    match t.kind[a] {
-        kind::LIT_STR | kind::LIT_RAW_STR => unquote(text.as_bytes(), t.kind[a]),
+    let kd = t.kind[a];
+    match kd {
+        kind::LIT_STR | kind::LIT_RAW_STR => unquote(ex.src.text(t.lo[a], t.hi[a]), kd),
         kind::LIT_INT => {
-            let digits = text.replace('_', "");
+            let raw = ex.src.text(t.lo[a], t.hi[a]);
+            let mut stack_buf = [0u8; 64];
+            let owned;
+            let digits: &str = if !raw.contains(&b'_') {
+                std::str::from_utf8(raw).ok()?
+            } else if raw.len() <= stack_buf.len() {
+                let mut n = 0usize;
+                for &ch in raw {
+                    if ch != b'_' {
+                        stack_buf[n] = ch;
+                        n += 1;
+                    }
+                }
+                std::str::from_utf8(&stack_buf[..n]).ok()?
+            } else {
+                owned = String::from_utf8_lossy(raw).replace('_', "");
+                &owned
+            };
             let (radix, body) = match digits.get(..2) {
                 Some("0x") => (16, &digits[2..]),
                 Some("0o") => (8, &digits[2..]),
                 Some("0b") => (2, &digits[2..]),
-                _ => (10, &digits[..]),
+                _ => (10, digits),
             };
             let split = body.find(|c: char| !c.is_digit(radix)).unwrap_or(body.len());
             let (num, suffix) = body.split_at(split);

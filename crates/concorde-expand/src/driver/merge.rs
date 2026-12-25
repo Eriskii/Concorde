@@ -31,6 +31,157 @@ enum Ev {
     Invis,
 }
 
+/// Copies `src` into `dst`, adding `delta` (wrapping) to each element (NEON-vectorized on AArch64).
+#[inline]
+pub fn copy_add_u32(dst: &mut [u32], src: &[u32], delta: u32) {
+    debug_assert_eq!(dst.len(), src.len());
+    if delta == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: NEON is standard on aarch64; loop bounds keep all 4-lane loads/stores in `0..n`.
+        unsafe {
+            let v_d = vdupq_n_u32(delta);
+            while i + 16 <= n {
+                vst1q_u32(dp.add(i), vaddq_u32(vld1q_u32(sp.add(i)), v_d));
+                vst1q_u32(dp.add(i + 4), vaddq_u32(vld1q_u32(sp.add(i + 4)), v_d));
+                vst1q_u32(dp.add(i + 8), vaddq_u32(vld1q_u32(sp.add(i + 8)), v_d));
+                vst1q_u32(dp.add(i + 12), vaddq_u32(vld1q_u32(sp.add(i + 12)), v_d));
+                i += 16;
+            }
+            while i + 4 <= n {
+                vst1q_u32(dp.add(i), vaddq_u32(vld1q_u32(sp.add(i)), v_d));
+                i += 4;
+            }
+        }
+        while i < n {
+            dst[i] = src[i].wrapping_add(delta);
+            i += 1;
+        }
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = s.wrapping_add(delta);
+    }
+}
+
+/// Copies `src` parents into `dst`, mapping `NONE -> root_parent` and `p -> p.wrapping_add(base)` (NEON-vectorized).
+#[inline]
+pub fn copy_shift_parents_u32(dst: &mut [u32], src: &[u32], base: u32, root_parent: u32) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "aarch64")]
+    if concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: NEON is standard on aarch64; loop bounds keep all 4-lane loads/stores in `0..n`.
+        unsafe {
+            let v_none = vdupq_n_u32(NONE);
+            let v_root = vdupq_n_u32(root_parent);
+            let v_base = vdupq_n_u32(base);
+            while i + 16 <= n {
+                for off in (0..16).step_by(4) {
+                    let p = vld1q_u32(sp.add(i + off));
+                    let is_none = vceqq_u32(p, v_none);
+                    let shifted = vaddq_u32(p, v_base);
+                    vst1q_u32(dp.add(i + off), vbslq_u32(is_none, v_root, shifted));
+                }
+                i += 16;
+            }
+            while i + 4 <= n {
+                let p = vld1q_u32(sp.add(i));
+                let is_none = vceqq_u32(p, v_none);
+                let shifted = vaddq_u32(p, v_base);
+                vst1q_u32(dp.add(i), vbslq_u32(is_none, v_root, shifted));
+                i += 4;
+            }
+        }
+        while i < n {
+            let p = src[i];
+            dst[i] = if p == NONE { root_parent } else { p.wrapping_add(base) };
+            i += 1;
+        }
+        return;
+    }
+    for (d, &p) in dst.iter_mut().zip(src) {
+        *d = if p == NONE { root_parent } else { p.wrapping_add(base) };
+    }
+}
+
+/// Copies `payload` into `dst`, adding `tok_base` wherever `Arena::payload_is_token_of(head, payload)` holds
+/// (NEON-vectorized on AArch64 for full DRAM bandwidth across body/macro arena merges).
+#[inline]
+pub fn copy_rebase_payload_u32(dst: &mut [u32], heads: &[u32], payload: &[u32], tok_base: u32) {
+    debug_assert_eq!(dst.len(), heads.len());
+    debug_assert_eq!(dst.len(), payload.len());
+    if tok_base == 0 {
+        dst.copy_from_slice(payload);
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let n = payload.len();
+        let hp = heads.as_ptr();
+        let pp = payload.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: NEON is standard on aarch64; loop bounds keep all 4-lane loads/stores in `0..n`.
+        unsafe {
+            let v_kmask = vdupq_n_u32(0xFFFF);
+            let v_lit = vdupq_n_u32(k::E_LIT as u32);
+            let v_tup = vdupq_n_u32(k::E_TUPLE_FIELD as u32);
+            let v_abi = vdupq_n_u32(k::ABI as u32);
+            let v_fi_mask = vdupq_n_u32((2u32 << 16) | 0xFFFF);
+            let v_fi_val = vdupq_n_u32((2u32 << 16) | (k::E_FIELD_INIT as u32));
+            let v_none = vdupq_n_u32(NONE);
+            let v_tb = vdupq_n_u32(tok_base);
+            while i + 16 <= n {
+                for off in (0..16).step_by(4) {
+                    let h = vld1q_u32(hp.add(i + off));
+                    let pl = vld1q_u32(pp.add(i + off));
+                    let kd = vandq_u32(h, v_kmask);
+                    let m_lta = vorrq_u32(vorrq_u32(vceqq_u32(kd, v_lit), vceqq_u32(kd, v_tup)), vceqq_u32(kd, v_abi));
+                    let m_lta_nn = vbicq_u32(m_lta, vceqq_u32(pl, v_none));
+                    let m_fi = vceqq_u32(vandq_u32(h, v_fi_mask), v_fi_val);
+                    let mask = vorrq_u32(m_lta_nn, m_fi);
+                    vst1q_u32(dp.add(i + off), vaddq_u32(pl, vandq_u32(mask, v_tb)));
+                }
+                i += 16;
+            }
+            while i + 4 <= n {
+                let h = vld1q_u32(hp.add(i));
+                let pl = vld1q_u32(pp.add(i));
+                let kd = vandq_u32(h, v_kmask);
+                let m_lta = vorrq_u32(vorrq_u32(vceqq_u32(kd, v_lit), vceqq_u32(kd, v_tup)), vceqq_u32(kd, v_abi));
+                let m_lta_nn = vbicq_u32(m_lta, vceqq_u32(pl, v_none));
+                let m_fi = vceqq_u32(vandq_u32(h, v_fi_mask), v_fi_val);
+                let mask = vorrq_u32(m_lta_nn, m_fi);
+                vst1q_u32(dp.add(i), vaddq_u32(pl, vandq_u32(mask, v_tb)));
+                i += 4;
+            }
+        }
+        while i < n {
+            let pl = payload[i];
+            dst[i] = pl.wrapping_add(if Arena::payload_is_token_of(heads[i], pl) { tok_base } else { 0 });
+            i += 1;
+        }
+        return;
+    }
+    for ((&h, &pl), d) in heads.iter().zip(payload).zip(dst.iter_mut()) {
+        *d = pl.wrapping_add(if Arena::payload_is_token_of(h, pl) { tok_base } else { 0 });
+    }
+}
+
 impl Expander {
     /// Appends `seg` (parsed from a token slice starting at global token `tok_base`) to the arena and returns the
     /// index of its first node. Roots get `root_parent`.
@@ -82,12 +233,8 @@ impl Expander {
             unsafe {
                 head.slice_mut(lo, hi).copy_from_slice(&seg.head[lo..hi]);
                 size.slice_mut(lo, hi).copy_from_slice(&seg.size[lo..hi]);
-                for (d, &s) in tok_lo.slice_mut(lo, hi).iter_mut().zip(&seg.tok_lo[lo..hi]) {
-                    *d = s.wrapping_add(tok_base);
-                }
-                for (d, &s) in tok_hi.slice_mut(lo, hi).iter_mut().zip(&seg.tok_hi[lo..hi]) {
-                    *d = s.wrapping_add(tok_base);
-                }
+                copy_add_u32(tok_lo.slice_mut(lo, hi), &seg.tok_lo[lo..hi], tok_base);
+                copy_add_u32(tok_hi.slice_mut(lo, hi), &seg.tok_hi[lo..hi], tok_base);
                 if collect_roots {
                     for (off, (d, &p)) in parent.slice_mut(lo, hi).iter_mut().zip(&seg.parent[lo..hi]).enumerate() {
                         if p == NONE {
@@ -98,18 +245,9 @@ impl Expander {
                         }
                     }
                 } else {
-                    for (d, &p) in parent.slice_mut(lo, hi).iter_mut().zip(&seg.parent[lo..hi]) {
-                        *d = if p == NONE { root_parent } else { p.wrapping_add(base32) };
-                    }
+                    copy_shift_parents_u32(parent.slice_mut(lo, hi), &seg.parent[lo..hi], base32, root_parent);
                 }
-                let dp = payload.slice_mut(lo, hi);
-                if tok_base == 0 {
-                    dp.copy_from_slice(&seg.payload[lo..hi]);
-                } else {
-                    for ((&h, &pl), d) in seg.head[lo..hi].iter().zip(&seg.payload[lo..hi]).zip(dp.iter_mut()) {
-                        *d = pl.wrapping_add(if Arena::payload_is_token_of(h, pl) { tok_base } else { 0 });
-                    }
-                }
+                copy_rebase_payload_u32(payload.slice_mut(lo, hi), &seg.head[lo..hi], &seg.payload[lo..hi], tok_base);
                 if collect_roots {
                     root_ptr.write(c, local_roots);
                 }
@@ -168,26 +306,10 @@ impl Expander {
                 self.par_map_blocks(n, 1, 256, |c| self.scan_chunk(chunks[c].0, chunks[c].1, collect_uses, check_attrs))
             };
             let mut any_kills = false;
-            let (mut n_evs, mut n_uses, mut n_ac) = (0usize, 0usize, 0usize);
-            for (_, _, es, us, ac, _) in &results {
-                n_evs += es.len();
-                if collect_uses {
-                    n_uses += us.len();
-                }
-                if check_attrs {
-                    n_ac += ac.len();
-                }
-            }
-            let mut evs: Vec<(u32, Ev)> = Vec::with_capacity(n_evs);
-            let mut uses: Vec<u32> = Vec::with_capacity(n_uses);
-            if check_attrs && n_ac > 0 {
-                attr_cands.reserve(n_ac);
-            }
-            for (ks, ds, es, us, ac, odd) in results {
+            let (mut evs, uses): (Vec<(u32, Ev)>, Vec<u32>) = if results.len() == 1 {
+                let (ks, ds, es, us, ac, odd) = results.into_iter().next().unwrap();
                 if !ks.is_empty() {
                     any_kills = true;
-                    // Clamped: after a parse error (which the front stops at once the round ends) a size may be off,
-                    // even wrap.
                     let len = self.dead.len();
                     for (a, b) in ks {
                         let a = (a as usize).min(len);
@@ -196,14 +318,49 @@ impl Expander {
                 }
                 self.diags.extend(ds);
                 self.odd_attrs.found.extend(odd);
-                evs.extend(es);
-                if collect_uses {
-                    uses.extend(us);
-                }
                 if check_attrs {
                     attr_cands.extend(ac);
                 }
-            }
+                (es, if collect_uses { us } else { Vec::new() })
+            } else {
+                let (mut n_evs, mut n_uses, mut n_ac) = (0usize, 0usize, 0usize);
+                for (_, _, es, us, ac, _) in &results {
+                    n_evs += es.len();
+                    if collect_uses {
+                        n_uses += us.len();
+                    }
+                    if check_attrs {
+                        n_ac += ac.len();
+                    }
+                }
+                let mut evs: Vec<(u32, Ev)> = Vec::with_capacity(n_evs);
+                let mut uses: Vec<u32> = Vec::with_capacity(n_uses);
+                if check_attrs && n_ac > 0 {
+                    attr_cands.reserve(n_ac);
+                }
+                for (ks, ds, es, us, ac, odd) in results {
+                    if !ks.is_empty() {
+                        any_kills = true;
+                        // Clamped: after a parse error (which the front stops at once the round ends) a size may be off,
+                        // even wrap.
+                        let len = self.dead.len();
+                        for (a, b) in ks {
+                            let a = (a as usize).min(len);
+                            self.dead[a..(b as usize).clamp(a, len)].fill(1);
+                        }
+                    }
+                    self.diags.extend(ds);
+                    self.odd_attrs.found.extend(odd);
+                    evs.extend(es);
+                    if collect_uses {
+                        uses.extend(us);
+                    }
+                    if check_attrs {
+                        attr_cands.extend(ac);
+                    }
+                }
+                (evs, uses)
+            };
             if initial_scan {
                 initial_uses.extend(uses);
             } else if collect_uses {
@@ -364,7 +521,7 @@ impl Expander {
                     }
                     if p == self.names.doc && self.is_desugared_doc(self.attr_content(i).0) {
                         kills.push((i as u32, (i + a.size[i] as usize) as u32));
-                    } else if a.flags(i) & 1 == 0
+                    } else if (h >> 16) & 1 == 0
                         && (p == concorde_lex::sym::S_TEST
                             || (self.names.bench != NONE && p == self.names.bench)
                             || p == self.names.cfg_attr
@@ -507,4 +664,48 @@ const fn scan_kind_mask(collect_uses: bool) -> [u64; 4] {
         m[ut >> 6] |= 1u64 << (ut & 63);
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave135_neon_append_parsed_helpers_bit_exact() {
+        let kinds: [u32; 8] = [
+            k::E_LIT as u32,
+            k::E_TUPLE_FIELD as u32,
+            k::ABI as u32,
+            (2u32 << 16) | (k::E_FIELD_INIT as u32),
+            k::E_FIELD_INIT as u32,
+            (1u32 << 16) | (k::E_FIELD_INIT as u32),
+            k::FN as u32,
+            (0xFFFFu32 << 16) | (k::E_LIT as u32),
+        ];
+        for len in 0..=67usize {
+            let src_t: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(1_000_003)).collect();
+            let mut got_t = vec![0u32; len];
+            copy_add_u32(&mut got_t, &src_t, 777_777);
+            let exp_t: Vec<u32> = src_t.iter().map(|&x| x.wrapping_add(777_777)).collect();
+            assert_eq!(got_t, exp_t, "copy_add_u32 mismatch at len={len}");
+
+            let src_p: Vec<u32> = (0..len as u32).map(|i| if i % 5 == 0 { NONE } else { i * 3 }).collect();
+            let mut got_p = vec![0u32; len];
+            copy_shift_parents_u32(&mut got_p, &src_p, 100_000, 999);
+            let exp_p: Vec<u32> =
+                src_p.iter().map(|&p| if p == NONE { 999 } else { p.wrapping_add(100_000) }).collect();
+            assert_eq!(got_p, exp_p, "copy_shift_parents_u32 mismatch at len={len}");
+
+            let heads: Vec<u32> = (0..len).map(|i| kinds[(i + len) % kinds.len()]).collect();
+            let payload: Vec<u32> = (0..len as u32).map(|i| if i % 6 == 0 { NONE } else { i + 10 }).collect();
+            let mut got_pl = vec![0u32; len];
+            copy_rebase_payload_u32(&mut got_pl, &heads, &payload, 54_321);
+            let exp_pl: Vec<u32> = heads
+                .iter()
+                .zip(&payload)
+                .map(|(&h, &pl)| pl.wrapping_add(if Arena::payload_is_token_of(h, pl) { 54_321 } else { 0 }))
+                .collect();
+            assert_eq!(got_pl, exp_pl, "copy_rebase_payload_u32 mismatch at len={len}");
+        }
+    }
 }

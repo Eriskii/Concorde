@@ -114,7 +114,21 @@ pub struct FnRec {
 pub fn is_cold_def_path(path: &str) -> bool {
     path.starts_with("core::panicking::")
         || path.starts_with("std::panicking::")
+        || path.starts_with("core::option::unwrap_failed")
+        || path.starts_with("core::option::expect_failed")
+        || path.starts_with("core::result::unwrap_failed")
+        || path.starts_with("core::result::expect_failed")
+        || path.starts_with("core::cell::panic_already_")
         || path.starts_with("alloc::raw_vec::handle_")
+        || path.starts_with("alloc::raw_vec::capacity_overflow")
+        || (path.starts_with("alloc::raw_vec::")
+            && (path.ends_with("::grow_one")
+                || path.ends_with("::grow_amortized")
+                || path.ends_with("::finish_grow")
+                || path.ends_with("::do_reserve_and_handle")))
+        || (path.starts_with("smallvec::") && (path.ends_with("::grow") || path.ends_with("::try_grow")))
+        || (path.starts_with("rustc_arena::") && path.ends_with("::grow"))
+        || (path.starts_with("hashbrown::") && path.ends_with("::reserve_rehash"))
         || path.starts_with("core::slice::index::slice_")
         || path.starts_with("core::str::slice_error_")
         || path.starts_with("std::backtrace_rs::")
@@ -357,8 +371,16 @@ fn merge_inner<T: Send>(
                 let (laid, statics) = {
                     let _s = concorde_cpu::trace::span("merge: data layout");
                     crate::merge_data::layout(
-                        &mut out.data, &mut out.relocs, &mut out.data_items, &mut out.vtable_method_relocs,
-                        &base, shards, &shifts, ro,
+                        &mut out.data,
+                        &mut out.relocs,
+                        &mut out.data_items,
+                        &mut out.immut_data_items,
+                        &mut out.vtable_method_relocs,
+                        &mut out.vtable_method_sigs,
+                        &base,
+                        shards,
+                        &shifts,
+                        ro,
                     )?
                 };
                 let pending = {
@@ -386,8 +408,14 @@ fn merge_inner<T: Send>(
         // CPU twin: copy ops on warm workers while laying out data, then point data addresses.
         let _span = concorde_cpu::trace::span("merge: data and ops");
         let maps: OnceLock<Option<Vec<Maps>>> = OnceLock::new();
-        let (data, relocs, items, vtable_method_relocs) =
-            (&mut out.data, &mut out.relocs, &mut out.data_items, &mut out.vtable_method_relocs);
+        let (data, relocs, items, immut_items, vtable_method_relocs, vtable_method_sigs) = (
+            &mut out.data,
+            &mut out.relocs,
+            &mut out.data_items,
+            &mut out.immut_data_items,
+            &mut out.vtable_method_relocs,
+            &mut out.vtable_method_sigs,
+        );
         let (out_ops, out_ffo, out_bfo, lo) = (
             out.ops.as_mut_slice().as_mut_ptr(),
             out.func_first_op.as_mut_slice().as_mut_ptr(),
@@ -407,7 +435,18 @@ fn merge_inner<T: Send>(
                 || {
                     let laid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let _s = concorde_cpu::trace::span("merge: data layout");
-                        crate::merge_data::layout(data, relocs, items, vtable_method_relocs, &base, shards, shifts_ref, ro)
+                        crate::merge_data::layout(
+                            data,
+                            relocs,
+                            items,
+                            immut_items,
+                            vtable_method_relocs,
+                            vtable_method_sigs,
+                            &base,
+                            shards,
+                            shifts_ref,
+                            ro,
+                        )
                     }))
                     .unwrap_or_else(|_| Err("lowering shards: the data layout panicked".into()));
                     let (laid, st) = match laid {
@@ -472,6 +511,102 @@ fn merge_inner<T: Send>(
                     && h != 0
                 {
                     out.fn_hints[mf as usize] |= h;
+                }
+            }
+        }
+    }
+    if shards.iter().any(|sh| !sh.m.param_noalias.is_empty()) {
+        if out.param_noalias.len() < n_funcs {
+            out.param_noalias.resize(n_funcs, 0);
+        }
+        for (sh, pl) in shards.iter().zip(&place) {
+            if sh.m.param_noalias.is_empty() {
+                continue;
+            }
+            for (rec, &(mf, _, _)) in sh.funcs.iter().zip(pl) {
+                if mf == u32::MAX {
+                    continue;
+                }
+                if let Some(&mask) = sh.m.param_noalias.get(rec.fid as usize)
+                    && mask != 0
+                {
+                    out.param_noalias[mf as usize] |= mask;
+                }
+            }
+        }
+    }
+    if shards.iter().any(|sh| !sh.m.param_readonly.is_empty()) {
+        if out.param_readonly.len() < n_funcs {
+            out.param_readonly.resize(n_funcs, 0);
+        }
+        for (sh, pl) in shards.iter().zip(&place) {
+            if sh.m.param_readonly.is_empty() {
+                continue;
+            }
+            for (rec, &(mf, _, _)) in sh.funcs.iter().zip(pl) {
+                if mf == u32::MAX {
+                    continue;
+                }
+                if let Some(&mask) = sh.m.param_readonly.get(rec.fid as usize)
+                    && mask != 0
+                {
+                    out.param_readonly[mf as usize] |= mask;
+                }
+            }
+        }
+    }
+    if shards.iter().any(|sh| !sh.m.param_word_freeze.is_empty()) {
+        let mut fid_to_mf: Vec<u32> = Vec::new();
+        for (sh, pl) in shards.iter().zip(&place) {
+            if sh.m.param_word_freeze.is_empty() {
+                continue;
+            }
+            fid_to_mf.clear();
+            fid_to_mf.resize(sh.m.n_funcs, u32::MAX);
+            for (rec, &(mf, _, _)) in sh.funcs.iter().zip(pl) {
+                if mf != u32::MAX && (rec.fid as usize) < fid_to_mf.len() {
+                    fid_to_mf[rec.fid as usize] = mf;
+                }
+            }
+            for &(sfid, reg, mask) in &sh.m.param_word_freeze {
+                if mask != 0
+                    && let Some(&mf) = fid_to_mf.get(sfid as usize)
+                    && mf != u32::MAX
+                {
+                    out.param_word_freeze.push((mf, reg, mask));
+                }
+            }
+        }
+        out.param_word_freeze.sort_unstable_by_key(|&(f, r, _)| (f, r));
+        let mut w = 0usize;
+        for i in 0..out.param_word_freeze.len() {
+            let (f, r, m) = out.param_word_freeze[i];
+            if w > 0 && out.param_word_freeze[w - 1].0 == f && out.param_word_freeze[w - 1].1 == r {
+                out.param_word_freeze[w - 1].2 &= m;
+            } else {
+                out.param_word_freeze[w] = (f, r, m);
+                w += 1;
+            }
+        }
+        out.param_word_freeze.truncate(w);
+        out.param_word_freeze.retain(|&(_, _, m)| m != 0);
+    }
+    if shards.iter().any(|sh| !sh.m.virt_call_sites.is_empty()) {
+        for (sh, pl) in shards.iter().zip(&place) {
+            if sh.m.virt_call_sites.is_empty() {
+                continue;
+            }
+            for (rec, &(mf, dst_op, _)) in sh.funcs.iter().zip(pl) {
+                if mf == u32::MAX {
+                    continue;
+                }
+                let (src_lo, src_hi) = rec.ops;
+                let start = sh.m.virt_call_sites.partition_point(|&(idx, _, _)| idx < src_lo);
+                for &(idx, meth, sig_hash) in &sh.m.virt_call_sites[start..] {
+                    if idx >= src_hi {
+                        break;
+                    }
+                    out.virt_call_sites.push((dst_op + (idx - src_lo), meth, sig_hash));
                 }
             }
         }
@@ -747,7 +882,8 @@ fn point_data(cols: Cols, base: &Base, mp: &Maps, addrs: &[u32], addr_refs: &[u3
 mod tests {
     use super::is_cold_def_path;
     use concorde_codegen::ir::{
-        Caps, FN_HINT_COLD, FN_HINT_INLINE, FN_HINT_INLINE_ALWAYS, FN_HINT_INLINE_NEVER, FN_HINT_SRET, ModuleBuf,
+        Caps, FN_HINT_COLD, FN_HINT_INLINE, FN_HINT_INLINE_ALWAYS, FN_HINT_INLINE_NEVER, FN_HINT_RET_BOOL,
+        FN_HINT_SRET, ModuleBuf,
     };
     use concorde_gpu::MetalContext;
 
@@ -762,12 +898,44 @@ mod tests {
 
         m.set_fn_hint(1, FN_HINT_INLINE_ALWAYS | FN_HINT_INLINE);
         m.set_fn_hint(1, FN_HINT_SRET);
+        m.set_fn_hint(2, FN_HINT_RET_BOOL);
         m.set_fn_hint(3, FN_HINT_INLINE_NEVER | FN_HINT_COLD);
         assert_eq!(m.fn_hint(0), 0);
         assert_eq!(m.fn_hint(1), FN_HINT_INLINE_ALWAYS | FN_HINT_INLINE | FN_HINT_SRET);
-        assert_eq!(m.fn_hint(2), 0);
+        assert_eq!(m.fn_hint(2), FN_HINT_RET_BOOL);
         assert_eq!(m.fn_hint(3), FN_HINT_INLINE_NEVER | FN_HINT_COLD);
         assert_eq!(m.fn_hint(99), 0);
+    }
+
+    #[test]
+    fn wave98_module_param_attrs_round_trip_and_zero_overhead_when_unset() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 4, blocks: 4 }).unwrap();
+        assert!(m.param_noalias.is_empty());
+        assert!(m.param_readonly.is_empty());
+        assert!(m.param_word_freeze.is_empty());
+        m.set_param_attrs(2, 0, 0);
+        m.add_param_word_freeze(2, 0, 0);
+        m.add_param_word_freeze(2, 8, 0b1001);
+        assert!(m.param_noalias.is_empty(), "setting 0 masks must not allocate");
+        assert!(m.param_readonly.is_empty(), "setting 0 masks must not allocate");
+        assert!(m.param_word_freeze.is_empty(), "setting 0 or reg>=8 word_freeze must not allocate");
+        assert_eq!((m.param_noalias_mask(2), m.param_readonly_mask(2), m.param_word_freeze_mask(2, 0)), (0, 0, 0));
+
+        // `&T` freeze in GPR 0 (`noalias | readonly`) + `&mut U` in GPR 2 (`noalias` only) + `&!Freeze` in GPR 1.
+        m.set_param_attrs(1, 1 << 0, 1 << 0);
+        m.set_param_attrs(1, 1 << 2, 0);
+        m.add_param_word_freeze(1, 1, 0b1001);
+        m.add_param_word_freeze(3, 0, 0xFFFF);
+        assert_eq!(m.param_noalias_mask(0), 0);
+        assert_eq!(m.param_noalias_mask(1), (1 << 0) | (1 << 2));
+        assert_eq!(m.param_readonly_mask(1), 1 << 0);
+        assert_eq!(m.param_word_freeze_mask(1, 1), 0b1001);
+        assert_eq!(m.param_word_freeze_mask(1, 0), 0);
+        assert_eq!(m.param_word_freeze_mask(3, 0), 0xFFFF);
+        assert_eq!(m.param_noalias_mask(99), 0);
+        assert_eq!(m.param_readonly_mask(99), 0);
+        assert_eq!(m.param_word_freeze_mask(99, 0), 0);
     }
 
     #[test]
@@ -783,6 +951,14 @@ mod tests {
         assert!(is_cold_def_path("rustc_arena::outline"));
         assert!(is_cold_def_path("rustc_data_structures::outline"));
         assert!(is_cold_def_path("rustc_serialize::opaque::MemDecoder::decoder_exhausted"));
+        assert!(is_cold_def_path("core::option::unwrap_failed"));
+        assert!(is_cold_def_path("core::result::expect_failed"));
+        assert!(is_cold_def_path("alloc::raw_vec::{impl#0}::grow_one"));
+        assert!(is_cold_def_path("alloc::raw_vec::{impl#2}::do_reserve_and_handle"));
+        assert!(is_cold_def_path("smallvec::{impl#1}::try_grow"));
+        assert!(is_cold_def_path("rustc_arena::{impl#0}::grow"));
+        assert!(is_cold_def_path("hashbrown::raw::{impl#3}::reserve_rehash"));
+        assert!(!is_cold_def_path("alloc::vec::Vec::push"));
         assert!(!is_cold_def_path("core::slice::<impl [T]>::binary_search_by"));
         assert!(!is_cold_def_path("alloc::collections::btree::map::BTreeMap::get"));
         assert!(!is_cold_def_path("hashbrown::raw::RawTable::find"));
@@ -846,5 +1022,61 @@ mod tests {
         let (cst, cln, cfr) = out.func_frame_objs[cold_mf];
         assert_eq!((cln, cfr), (objs_cold.len() as u32, 256));
         assert_eq!(&out.frame_objs[cst as usize..(cst + cln) as usize], &objs_cold);
+    }
+
+    #[test]
+    fn bulk_shard_virt_call_sites_merge_remaps_op_indices_across_hot_cold_bands() {
+        use super::{Appendix, Base, FnRec, Ident, Order, fork, merge};
+        use concorde_codegen::builder::FuncBuilder;
+        use concorde_codegen::opcodes::{OP_CALLIND, TY_I64, TY_PTR};
+
+        let ctx = MetalContext::host_only();
+        let caps = Caps { ops: 128, funcs: 16, blocks: 16 };
+        let mut out = ModuleBuf::new(&ctx, caps).unwrap();
+        let base = Base::of(&out);
+
+        let make_shard = |root_idx: u32, cold: bool, meth: u32| {
+            let mut m = fork(&ctx, &out, caps).unwrap();
+            let f = m.declare_func();
+            let op0 = m.n_ops as u32;
+            let blk0 = m.n_blocks as u32;
+            let mut b = FuncBuilder::new(&mut m, f, 192);
+            let ps = b.params(&[TY_PTR, TY_I64]);
+            let before = b.m.n_ops;
+            let r = b.call_ind(ps[0], &[(TY_PTR, ps[0]), (TY_I64, ps[1])], Some(TY_I64)).unwrap();
+            let ci = (before..b.m.n_ops).rev().find(|&i| b.m.ops.as_slice()[i].code == OP_CALLIND).unwrap() as u32;
+            b.ret_val(TY_I64, r);
+            b.finish();
+            m.virt_call_sites.push((ci, meth, 0x1111_0000 + meth as u64));
+            let op1 = m.n_ops as u32;
+            let blk1 = m.n_blocks as u32;
+            let prep = crate::merge_data::prepare(&m, &base, &[]).unwrap();
+            Appendix {
+                m,
+                funcs: vec![FnRec {
+                    fid: f.0,
+                    ops: (op0, op1),
+                    blocks: (blk0, blk1),
+                    ident: Ident::Root(root_idx),
+                    is_cold: cold,
+                }],
+                decl: vec![],
+                items: vec![],
+                prep,
+            }
+        };
+
+        let shards = vec![make_shard(0, true, 101), make_shard(1, false, 202)];
+        let ro = crate::merge_data::rodata(&mut out, &shards).unwrap();
+        let order = Order { roots: &[0, 1], n_roots: 2, claims: &[] };
+        let (_merged, ()) = merge(&mut out, None, base, &shards, &order, ro, None, |_, _| ()).unwrap();
+
+        assert_eq!(out.virt_call_sites.len(), 2);
+        for &(idx, meth, sig) in &out.virt_call_sites {
+            assert_eq!(out.ops()[idx as usize].code, OP_CALLIND, "remapped op for meth {meth} must be OP_CALLIND");
+            assert_eq!(sig, 0x1111_0000 + meth as u64);
+        }
+        assert!(out.virt_call_sites.iter().any(|&(_, m, _)| m == 101));
+        assert!(out.virt_call_sites.iter().any(|&(_, m, _)| m == 202));
     }
 }

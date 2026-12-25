@@ -904,9 +904,17 @@ impl Cx<'_> {
         self.nd.entry(t).and_modify(|v| *v = (*v & !val) | bits).or_insert(bits);
     }
 
-    /// Whether `t` is `Freeze` (contains no `UnsafeCell`), cached lock-free for frozen base types on `Shared` and
-    /// per-shard in `self.nd` for shard-local monomorphized types.
+    /// Whether `t` is `Freeze` (contains no `UnsafeCell` / `UnsafePinned` and no unknown interior mutability such as
+    /// `dyn Trait`, `extern type`, coroutines, or unresolved types), cached lock-free for frozen base types on `Shared`
+    /// and per-shard in `self.nd` for shard-local monomorphized types.
     pub fn freeze(&mut self, t: u32) -> bool {
+        self.freeze_rec(t, 0)
+    }
+
+    fn freeze_rec(&mut self, t: u32, depth: u32) -> bool {
+        if depth > 64 {
+            return false;
+        }
         if is_inert_prim_tk(self.tkind(t)) {
             return true;
         }
@@ -922,10 +930,22 @@ impl Cx<'_> {
             return r;
         }
         let r = match self.kind_of(t) {
-            Kind::Adt(a) => !a.special_no_niche && a.variants.iter().flatten().all(|&f| self.freeze(f)),
-            Kind::Tuple(v) | Kind::Closure(v) => v.iter().all(|&f| self.freeze(f)),
-            Kind::Array(e, _) => self.freeze(e),
-            _ => true,
+            Kind::Bool
+            | Kind::Char
+            | Kind::Int(..)
+            | Kind::Float(..)
+            | Kind::Never
+            | Kind::Str
+            | Kind::FnPtr
+            | Kind::FnDef
+            | Kind::Ref(_)
+            | Kind::RawPtr(_) => true,
+            Kind::Adt(a) => !a.special_no_niche && a.variants.iter().flatten().all(|&f| self.freeze_rec(f, depth + 1)),
+            Kind::Tuple(v) | Kind::Closure(v) => v.iter().all(|&f| self.freeze_rec(f, depth + 1)),
+            Kind::Array(e, len) => len == Some(0) || self.freeze_rec(e, depth + 1),
+            Kind::Slice(e) => self.freeze_rec(e, depth + 1),
+            Kind::Pat(base, _) => self.freeze_rec(base, depth + 1),
+            Kind::Dyn | Kind::Foreign | Kind::Coroutine(..) | Kind::Bad(_) => false,
         };
         if sh_idx.is_some() {
             self.set_shared_flag(sh_idx, KNOWN, VAL, r);
@@ -933,6 +953,128 @@ impl Cx<'_> {
             self.set_local_flag(t, KNOWN, VAL, r);
         }
         r
+    }
+
+    /// Whether `t` is guaranteed `Unpin` and free of `UnsafePinned` / `PhantomPinned` / coroutines / `dyn Trait` /
+    /// `extern type`, making `&mut t` and `Box<t>` sound for Rust `noalias` metadata (`PARAM_NOALIAS`).
+    pub fn unpin_safe(&mut self, t: u32) -> bool {
+        self.unpin_safe_rec(t, 0)
+    }
+
+    fn unpin_safe_rec(&mut self, t: u32, depth: u32) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        if is_inert_prim_tk(self.tkind(t)) {
+            return true;
+        }
+        const KNOWN: u8 = 1 << 6;
+        const VAL: u8 = 1 << 7;
+        let sh_idx = self.lc.tcx.shared_index(t);
+        if let Some(r) = self.shared_flag(sh_idx, KNOWN, VAL) {
+            return r;
+        }
+        if sh_idx.is_none()
+            && let Some(r) = self.local_flag(t, KNOWN, VAL)
+        {
+            return r;
+        }
+        let r = match self.kind_of(t) {
+            Kind::Bool
+            | Kind::Char
+            | Kind::Int(..)
+            | Kind::Float(..)
+            | Kind::Never
+            | Kind::Str
+            | Kind::FnPtr
+            | Kind::FnDef
+            | Kind::Ref(_)
+            | Kind::RawPtr(_) => true,
+            Kind::Adt(a) => {
+                let pinned_marker = self.tkind(t) == tk::ADT && {
+                    let def = self.ent(t)[1];
+                    let pp = *self.sh.phantom_pinned_def.get_or_init(|| self.f.lookup("core::marker::PhantomPinned"));
+                    let up = *self
+                        .sh
+                        .unsafe_pinned_def
+                        .get_or_init(|| self.f.lookup("core::pin::unsafe_pinned::UnsafePinned"));
+                    (pp != u32::MAX && def == pp) || (up != u32::MAX && def == up)
+                };
+                !pinned_marker && a.variants.iter().flatten().all(|&f| self.unpin_safe_rec(f, depth + 1))
+            }
+            Kind::Tuple(v) | Kind::Closure(v) => v.iter().all(|&f| self.unpin_safe_rec(f, depth + 1)),
+            Kind::Array(e, len) => len == Some(0) || self.unpin_safe_rec(e, depth + 1),
+            Kind::Slice(e) => self.unpin_safe_rec(e, depth + 1),
+            Kind::Pat(base, _) => self.unpin_safe_rec(base, depth + 1),
+            Kind::Dyn | Kind::Foreign | Kind::Coroutine(..) | Kind::Bad(_) => false,
+        };
+        if sh_idx.is_some() {
+            self.set_shared_flag(sh_idx, KNOWN, VAL, r);
+        } else {
+            self.set_local_flag(t, KNOWN, VAL, r);
+        }
+        r
+    }
+
+    /// Whether the unsized tail of `t` is a non-ZST slice (`[E]` with `size(E) > 0`) or `str`.
+    fn unsized_tail_non_zst(&mut self, mut t: u32) -> bool {
+        for _ in 0..32 {
+            match self.kind_of(t) {
+                Kind::Str => return true,
+                Kind::Slice(e) => return self.tl(e).is_ok_and(|tl| tl.size > 0),
+                Kind::Adt(a) if a.kind == concorde_layout::tycx::AdtKind::Struct && !a.variants[0].is_empty() => {
+                    t = *a.variants[0].last().unwrap()
+                }
+                Kind::Tuple(v) if !v.is_empty() => t = *v.last().unwrap(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether pointee `pt` has non-zero addressable size (false for ZSTs, `[()]`, `dyn Trait`, `extern type`).
+    pub fn pointee_non_zst(&mut self, pt: u32) -> bool {
+        match self.kind_of(pt) {
+            Kind::Str => true,
+            Kind::Slice(e) => self.tl(e).is_ok_and(|tl| tl.size > 0),
+            Kind::Dyn | Kind::Foreign | Kind::Bad(_) => false,
+            _ => {
+                !self.dyn_tail(pt)
+                    && !self.foreign_tail(pt)
+                    && self
+                        .tl(pt)
+                        .is_ok_and(|tl| tl.size > 0 || (tl.l.is_unsized() && self.unsized_tail_non_zst(pt)))
+            }
+        }
+    }
+
+    /// Computes a 64-bit per-8B-word `Freeze` bitmask covering byte offsets `[0 .. 512)` of a `!Freeze` pointee `pt`
+    /// (bit `k` is `1` iff all 8 bytes `[8*k .. 8*k+8)` lie strictly within `pt`'s sized prefix with zero overlap
+    /// with any `UnsafeCell`/`UnsafePinned`/non-freeze enum/union/slice/dyn/foreign/coroutine field).
+    pub fn word_freeze_mask(&mut self, pt: u32) -> u64 {
+        if let Some(&m) = self.word_freeze_cache.get(&pt) {
+            return m;
+        }
+        let m = compute_word_freeze_mask_with(self, pt);
+        self.word_freeze_cache.insert(pt, m);
+        m
+    }
+
+    /// Classifies an incoming Rust pointer parameter `(t, abi, tl)` into `(noalias, readonly, word_freeze_mask)`:
+    /// - `&T` (or single-non-ZST-field `Struct` wrapper around `&T`, e.g. `Interned`/`Ty`) with non-ZST `T: Freeze`
+    ///   -> `(true, true, 0)`.
+    /// - `&T` (or single-non-ZST-field `Struct` wrapper around `&T`, e.g. `TyCtxt<'tcx>` -> `&GlobalCtxt`) where `T`
+    ///   is `!Freeze` -> `(false, false, word_freeze_mask(T))` (`bit k` = `[8*k..8*k+8)` strictly `Freeze`).
+    /// - `&mut T` (direct, non-ZST `T: Unpin`-safe) or `Box<T, ZstAlloc>` (non-ZST `T: Unpin`-safe) -> `(true, false, 0)`.
+    /// - Raw pointers (`*const`/`*mut`), `dyn Trait`, `Pin`, `MaybeUninit`, `ManuallyDrop`, `Option<&T>`, and ZST
+    ///   pointees -> `(false, false, 0)`.
+    pub fn ptr_param_attrs_full(&mut self, t: u32, abi: crate::abi::Abi, tl: &TL) -> (bool, bool, u64) {
+        classify_ptr_param_full_with(self, t, abi, crate::nonnull::word0_nonzero(tl), tl.size)
+    }
+
+    /// Whether unsubstituted type `t` mentions any generic parameter index present in `erased_mask`.
+    pub fn ty_mentions_erased_param(&mut self, t: u32, erased_mask: u32) -> bool {
+        ty_mentions_erased_param_in(self.tcx(), t, erased_mask)
     }
 
     /// Whether the unsized tail of `t` is an `extern type` (`Kind::Foreign`), whose pointers are thin.
@@ -1436,6 +1578,328 @@ fn opaque_in_body_in(
     None
 }
 
+/// Compact layout info needed by [`compute_word_freeze_mask_with`] to map every field/element byte range `[lo..hi)`.
+enum WordFreezeFields {
+    Arbitrary(Vec<u64>),
+    Array { stride: u64, count: u64 },
+    Other,
+}
+
+struct WordFreezeLayout {
+    size: u64,
+    is_unsized: bool,
+    uninhabited: bool,
+    fields: WordFreezeFields,
+}
+
+/// Oracle interface abstracting `Cx` type queries so [`classify_ptr_param_full_with`] and
+/// [`compute_word_freeze_mask_with`] run identically in production and standalone soundness unit tests.
+trait AliasTyOracle {
+    fn tkind(&mut self, t: u32) -> u32;
+    fn pointee(&mut self, t: u32) -> Option<u32>;
+    fn adt_def_and_args(&mut self, t: u32) -> (u32, Vec<u32>);
+    fn boxed_def(&self) -> u32;
+    fn pin_def(&self) -> u32;
+    fn manually_drop_def(&mut self) -> u32;
+    fn kind_of(&mut self, t: u32) -> Kind<u32>;
+    fn size_of(&mut self, t: u32) -> Option<u32>;
+    fn layout_for_word_freeze(&mut self, t: u32) -> Option<WordFreezeLayout>;
+    fn freeze(&mut self, t: u32) -> bool;
+    fn unpin_safe(&mut self, t: u32) -> bool;
+    fn pointee_non_zst(&mut self, pt: u32) -> bool;
+    fn word_freeze_mask(&mut self, pt: u32) -> u64;
+}
+
+impl AliasTyOracle for Cx<'_> {
+    #[inline]
+    fn tkind(&mut self, t: u32) -> u32 {
+        Cx::tkind(self, t)
+    }
+    #[inline]
+    fn pointee(&mut self, t: u32) -> Option<u32> {
+        Cx::pointee(self, t)
+    }
+    #[inline]
+    fn adt_def_and_args(&mut self, t: u32) -> (u32, Vec<u32>) {
+        let e = self.ent(t);
+        (e[1], self.list(e[2]))
+    }
+    #[inline]
+    fn boxed_def(&self) -> u32 {
+        self.sess.lang.boxed
+    }
+    #[inline]
+    fn pin_def(&self) -> u32 {
+        self.sess.lang.pin
+    }
+    #[inline]
+    fn manually_drop_def(&mut self) -> u32 {
+        *self.sh.manually_drop_def.get_or_init(|| self.f.lookup("core::mem::manually_drop::ManuallyDrop"))
+    }
+    #[inline]
+    fn kind_of(&mut self, t: u32) -> Kind<u32> {
+        Cx::kind_of(self, t)
+    }
+    #[inline]
+    fn size_of(&mut self, t: u32) -> Option<u32> {
+        self.tl(t).ok().map(|tl| tl.size)
+    }
+    fn layout_for_word_freeze(&mut self, t: u32) -> Option<WordFreezeLayout> {
+        let tl = self.tl(t).ok()?;
+        let fields = match &tl.l.fields {
+            concorde_layout::data::FieldsShape::Arbitrary { offsets, .. } => WordFreezeFields::Arbitrary(offsets.clone()),
+            concorde_layout::data::FieldsShape::Array { stride, count } => {
+                WordFreezeFields::Array { stride: *stride, count: *count }
+            }
+            _ => WordFreezeFields::Other,
+        };
+        Some(WordFreezeLayout {
+            size: tl.size as u64,
+            is_unsized: tl.l.is_unsized(),
+            uninhabited: tl.l.uninhabited,
+            fields,
+        })
+    }
+    #[inline]
+    fn freeze(&mut self, t: u32) -> bool {
+        Cx::freeze(self, t)
+    }
+    #[inline]
+    fn unpin_safe(&mut self, t: u32) -> bool {
+        Cx::unpin_safe(self, t)
+    }
+    #[inline]
+    fn pointee_non_zst(&mut self, pt: u32) -> bool {
+        Cx::pointee_non_zst(self, pt)
+    }
+    #[inline]
+    fn word_freeze_mask(&mut self, pt: u32) -> u64 {
+        Cx::word_freeze_mask(self, pt)
+    }
+}
+
+/// Taints every 8-byte word `k in 0..64` whose byte interval `[8*k .. 8*k+8)` overlaps `[lo .. hi)`.
+#[inline]
+fn taint_word_range(mut_mask: &mut u64, lo: u64, hi: u64) {
+    if hi <= lo || lo >= 512 {
+        return;
+    }
+    let w_lo = (lo / 8) as u32;
+    let w_hi = ((hi.min(512) - 1) / 8) as u32;
+    let count = w_hi - w_lo + 1;
+    let bits = if count >= 64 { u64::MAX } else { ((1u64 << count) - 1) << w_lo };
+    *mut_mask |= bits;
+}
+
+/// Recursively taints every 8-byte word in `[0 .. 512)` overlapped by any non-`Freeze` byte of `t` placed at `base`.
+fn mark_mutable_words_with<O: AliasTyOracle>(o: &mut O, t: u32, base: u64, mut_mask: &mut u64, depth: u32) {
+    if base >= 512 || o.freeze(t) {
+        return;
+    }
+    if depth > 32 {
+        taint_word_range(mut_mask, base, 512);
+        return;
+    }
+    match o.kind_of(t) {
+        Kind::Adt(a) => {
+            if a.special_no_niche || a.kind != concorde_layout::tycx::AdtKind::Struct || a.variants.len() != 1 {
+                match o.layout_for_word_freeze(t) {
+                    Some(lay) if !lay.is_unsized => {
+                        taint_word_range(mut_mask, base, base.saturating_add(lay.size));
+                    }
+                    _ => taint_word_range(mut_mask, base, 512),
+                }
+                return;
+            }
+            let Some(lay) = o.layout_for_word_freeze(t) else {
+                taint_word_range(mut_mask, base, 512);
+                return;
+            };
+            let WordFreezeFields::Arbitrary(offsets) = lay.fields else {
+                taint_word_range(mut_mask, base, 512);
+                return;
+            };
+            if offsets.len() != a.variants[0].len() {
+                taint_word_range(mut_mask, base, 512);
+                return;
+            }
+            for (&fty, &foff) in a.variants[0].iter().zip(&offsets) {
+                mark_mutable_words_with(o, fty, base.saturating_add(foff), mut_mask, depth + 1);
+            }
+        }
+        Kind::Tuple(fields) | Kind::Closure(fields) => {
+            let Some(lay) = o.layout_for_word_freeze(t) else {
+                taint_word_range(mut_mask, base, 512);
+                return;
+            };
+            let WordFreezeFields::Arbitrary(offsets) = lay.fields else {
+                taint_word_range(mut_mask, base, 512);
+                return;
+            };
+            if offsets.len() != fields.len() {
+                taint_word_range(mut_mask, base, 512);
+                return;
+            }
+            for (&fty, &foff) in fields.iter().zip(&offsets) {
+                mark_mutable_words_with(o, fty, base.saturating_add(foff), mut_mask, depth + 1);
+            }
+        }
+        Kind::Array(elem, Some(len)) => {
+            let Some(lay) = o.layout_for_word_freeze(t) else {
+                taint_word_range(mut_mask, base, 512);
+                return;
+            };
+            if let WordFreezeFields::Array { stride, count } = lay.fields
+                && count == len
+            {
+                if stride == 0 {
+                    return;
+                }
+                for i in 0..count {
+                    let off = base.saturating_add(i.saturating_mul(stride));
+                    if off >= 512 {
+                        break;
+                    }
+                    mark_mutable_words_with(o, elem, off, mut_mask, depth + 1);
+                }
+            } else {
+                taint_word_range(mut_mask, base, 512);
+            }
+        }
+        Kind::Pat(inner, _) => mark_mutable_words_with(o, inner, base, mut_mask, depth + 1),
+        Kind::Slice(_) | Kind::Dyn | Kind::Foreign | Kind::Coroutine(..) | Kind::Array(_, None) | Kind::Bad(_) => {
+            taint_word_range(mut_mask, base, 512);
+        }
+        Kind::Bool
+        | Kind::Char
+        | Kind::Int(..)
+        | Kind::Float(..)
+        | Kind::Never
+        | Kind::Str
+        | Kind::FnPtr
+        | Kind::FnDef
+        | Kind::Ref(_)
+        | Kind::RawPtr(_) => {}
+    }
+}
+
+/// Computes the 64-bit per-8B-word `Freeze` mask (`0..512B`) for a `!Freeze` pointee `pt`.
+fn compute_word_freeze_mask_with<O: AliasTyOracle>(o: &mut O, pt: u32) -> u64 {
+    let Some(lay) = o.layout_for_word_freeze(pt) else {
+        return 0;
+    };
+    if lay.uninhabited {
+        return 0;
+    }
+    let n_full_words = (lay.size.min(512) / 8) as u32;
+    if n_full_words == 0 {
+        return 0;
+    }
+    let valid_mask = if n_full_words >= 64 { u64::MAX } else { (1u64 << n_full_words) - 1 };
+    let mut mut_mask = 0u64;
+    if lay.is_unsized {
+        // Conservatively taint everything from `lay.size` onward in case the unsized tail starts there.
+        taint_word_range(&mut mut_mask, lay.size, 512);
+    }
+    mark_mutable_words_with(o, pt, 0, &mut mut_mask, 0);
+    valid_mask & !mut_mask
+}
+
+fn classify_ptr_param_full_with<O: AliasTyOracle>(
+    o: &mut O,
+    t: u32,
+    abi: crate::abi::Abi,
+    word0_nonzero: bool,
+    outer_size: u32,
+) -> (bool, bool, u64) {
+    if !matches!(abi, crate::abi::Abi::W8 | crate::abi::Abi::W16) || !word0_nonzero {
+        return (false, false, 0);
+    }
+    let mut cur = t;
+    for depth in 0..8 {
+        match o.tkind(cur) {
+            tk::REF => {
+                let Some(pt) = o.pointee(cur) else { return (false, false, 0) };
+                if o.pointee_non_zst(pt) && o.freeze(pt) {
+                    return (true, true, 0);
+                }
+                let wf = o.word_freeze_mask(pt);
+                return (false, false, wf);
+            }
+            tk::REF_MUT => {
+                if depth != 0 {
+                    return (false, false, 0);
+                }
+                let Some(pt) = o.pointee(cur) else { return (false, false, 0) };
+                return if o.pointee_non_zst(pt) && o.unpin_safe(pt) {
+                    (true, false, 0)
+                } else {
+                    (false, false, 0)
+                };
+            }
+            tk::ADT => {
+                let (def, args) = o.adt_def_and_args(cur);
+                let boxed = o.boxed_def();
+                if boxed != 0 && def == boxed {
+                    let Some(&pt) = args.first() else { return (false, false, 0) };
+                    let alloc_zst = args.get(1).is_none_or(|&al| o.size_of(al) == Some(0));
+                    return if alloc_zst && o.pointee_non_zst(pt) && o.unpin_safe(pt) {
+                        (true, false, 0)
+                    } else {
+                        (false, false, 0)
+                    };
+                }
+                let pin = o.pin_def();
+                if pin != 0 && def == pin {
+                    return (false, false, 0);
+                }
+                let md = o.manually_drop_def();
+                if md != u32::MAX && def == md {
+                    return (false, false, 0);
+                }
+                let Kind::Adt(a) = o.kind_of(cur) else { return (false, false, 0) };
+                if a.kind != concorde_layout::tycx::AdtKind::Struct || a.special_no_niche || a.variants.len() != 1 {
+                    return (false, false, 0);
+                }
+                let mut sole = None;
+                for &f in &a.variants[0] {
+                    let Some(fsize) = o.size_of(f) else { return (false, false, 0) };
+                    if fsize == 0 {
+                        continue;
+                    }
+                    if sole.is_some() || fsize != outer_size {
+                        return (false, false, 0);
+                    }
+                    sole = Some(f);
+                }
+                let Some(inner) = sole else { return (false, false, 0) };
+                cur = inner;
+            }
+            _ => return (false, false, 0),
+        }
+    }
+    (false, false, 0)
+}
+
+fn ty_mentions_erased_param_in(tcx: &concorde_ty::solve_cpu::Tcx, t: u32, erased_mask: u32) -> bool {
+    fn rec(tcx: &concorde_ty::solve_cpu::Tcx, t: u32, erased_mask: u32, depth: u32) -> bool {
+        if t == 0 || t == u32::MAX || (t & concorde_ty::consts::CONST_TAG) != 0 || depth > 16 {
+            return depth > 16;
+        }
+        if (t as usize) >= tcx.n_ents() {
+            return true;
+        }
+        let e = tcx.ent(t);
+        if e[0] == tk::PARAM {
+            return e[1] >= 29 || ((erased_mask >> e[1]) & 1) != 0;
+        }
+        let mut kids = Vec::new();
+        tcx.kids(t, &mut kids);
+        kids.into_iter().any(|k| rec(tcx, k, erased_mask, depth + 1))
+    }
+    rec(tcx, t, erased_mask, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{expand_impl_assoc_opaques_in, opaque_at_in, opaque_in_body_in};
@@ -1599,5 +2063,524 @@ mod tests {
         assert!(super::adt_impl_set_in(&w, &tcx, 2).is_none(), "param self_ty must fall back to solver");
         assert!(super::adt_impl_set_in(&w, &tcx, 4).is_none(), "blanket segment must fall back to solver");
         assert!(super::adt_impl_set_in(&w, &tcx, 5).unwrap().is_empty(), "trait with zero impls yields empty set");
+    }
+
+    #[test]
+    fn wave98_param_noalias_readonly_soundness_matrix() {
+        use super::{
+            AliasTyOracle, WordFreezeFields, WordFreezeLayout, classify_ptr_param_full_with,
+            compute_word_freeze_mask_with, ty_mentions_erased_param_in,
+        };
+        use crate::FxMap;
+        use crate::abi::Abi;
+        use concorde_layout::repr::Repr;
+        use concorde_layout::tycx::{Adt, AdtKind, Kind};
+        use std::rc::Rc;
+
+        // Well-known mock def ids.
+        const DEF_BOX: u32 = 1;
+        const DEF_PIN: u32 = 2;
+        const DEF_MANUALLY_DROP: u32 = 3;
+        const DEF_UNSAFE_CELL: u32 = 4;
+        const DEF_CELL: u32 = 5;
+        const DEF_REFCELL: u32 = 6;
+        const DEF_ATOMIC_U64: u32 = 7;
+        const DEF_MUTEX: u32 = 8;
+        const DEF_UNSAFE_PINNED: u32 = 9;
+        const DEF_PHANTOM_PINNED: u32 = 10;
+        const DEF_MY_PINNED: u32 = 11;
+        const DEF_NONNULL: u32 = 12;
+        const DEF_VEC: u32 = 13;
+        const DEF_TYS: u32 = 14;
+        const DEF_INTERNED: u32 = 15;
+        const DEF_MAYBE_UNINIT: u32 = 16;
+        const DEF_OPTION: u32 = 17;
+        const DEF_WRAP_MUT: u32 = 18;
+        const DEF_GLOBAL: u32 = 19;
+        const DEF_NONZST_ALLOC: u32 = 20;
+        const DEF_CTX: u32 = 21;
+        const DEF_TYCTXT: u32 = 22;
+        const DEF_SHARED_WORD: u32 = 23;
+        const DEF_PACKED_STRADDLE: u32 = 24;
+        const DEF_OUTER_CTX: u32 = 25;
+        const DEF_WITH_ENUM: u32 = 26;
+        const DEF_MUT_UNION: u32 = 27;
+        const DEF_WITH_UNION: u32 = 28;
+        const DEF_UNSIZED_OK: u32 = 29;
+        const DEF_UNSIZED_SHORT: u32 = 30;
+        const DEF_ENTRY: u32 = 31;
+        const DEF_BIG_CTX: u32 = 32;
+
+        struct MockOracle {
+            tcx: Tcx,
+            kinds: FxMap<u32, Kind<u32>>,
+            sizes: FxMap<u32, u32>,
+            offsets: FxMap<u32, Vec<u64>>,
+            unsized_tys: FxMap<u32, bool>,
+            arr_layouts: FxMap<u32, (u64, u64)>,
+        }
+
+        impl MockOracle {
+            fn mk_struct(&mut self, def: u32, args: &[u32], fields: Vec<u32>, size: u32, special_no_niche: bool) -> u32 {
+                let mut offs = Vec::with_capacity(fields.len());
+                let mut cur = 0u64;
+                for &f in &fields {
+                    offs.push(cur);
+                    cur += self.sizes.get(&f).copied().unwrap_or(8) as u64;
+                }
+                self.mk_struct_at(def, args, fields, offs, size, special_no_niche, false)
+            }
+            #[allow(clippy::too_many_arguments)]
+            fn mk_struct_at(
+                &mut self,
+                def: u32,
+                args: &[u32],
+                fields: Vec<u32>,
+                offs: Vec<u64>,
+                size: u32,
+                special_no_niche: bool,
+                is_unsized: bool,
+            ) -> u32 {
+                let t = self.tcx.adt(def, args);
+                self.kinds.insert(
+                    t,
+                    Kind::Adt(Rc::new(Adt {
+                        kind: AdtKind::Struct,
+                        repr: Repr::default(),
+                        variants: vec![fields],
+                        discrs: vec![0],
+                        maybe_unsized: is_unsized,
+                        special_no_niche,
+                    })),
+                );
+                self.sizes.insert(t, size);
+                self.offsets.insert(t, offs);
+                if is_unsized {
+                    self.unsized_tys.insert(t, true);
+                }
+                t
+            }
+            fn mk_union(&mut self, def: u32, args: &[u32], fields: Vec<u32>, size: u32) -> u32 {
+                let t = self.tcx.adt(def, args);
+                self.kinds.insert(
+                    t,
+                    Kind::Adt(Rc::new(Adt {
+                        kind: AdtKind::Union,
+                        repr: Repr::default(),
+                        variants: vec![fields],
+                        discrs: vec![0],
+                        maybe_unsized: false,
+                        special_no_niche: false,
+                    })),
+                );
+                self.sizes.insert(t, size);
+                t
+            }
+            fn mk_enum(&mut self, def: u32, args: &[u32], variants: Vec<Vec<u32>>, size: u32) -> u32 {
+                let t = self.tcx.adt(def, args);
+                let discrs = (0..variants.len() as u128).collect();
+                self.kinds.insert(
+                    t,
+                    Kind::Adt(Rc::new(Adt {
+                        kind: AdtKind::Enum,
+                        repr: Repr::default(),
+                        variants,
+                        discrs,
+                        maybe_unsized: false,
+                        special_no_niche: false,
+                    })),
+                );
+                self.sizes.insert(t, size);
+                t
+            }
+            fn freeze_rec(&mut self, t: u32) -> bool {
+                match self.kind_of(t) {
+                    Kind::Bool
+                    | Kind::Char
+                    | Kind::Int(..)
+                    | Kind::Float(..)
+                    | Kind::Never
+                    | Kind::Str
+                    | Kind::FnPtr
+                    | Kind::FnDef
+                    | Kind::Ref(_)
+                    | Kind::RawPtr(_) => true,
+                    Kind::Adt(a) => !a.special_no_niche && a.variants.iter().flatten().all(|&f| self.freeze_rec(f)),
+                    Kind::Tuple(v) | Kind::Closure(v) => v.iter().all(|&f| self.freeze_rec(f)),
+                    Kind::Array(e, len) => len == Some(0) || self.freeze_rec(e),
+                    Kind::Slice(e) => self.freeze_rec(e),
+                    Kind::Pat(b, _) => self.freeze_rec(b),
+                    Kind::Dyn | Kind::Foreign | Kind::Coroutine(..) | Kind::Bad(_) => false,
+                }
+            }
+            fn unpin_rec(&mut self, t: u32) -> bool {
+                match self.kind_of(t) {
+                    Kind::Bool
+                    | Kind::Char
+                    | Kind::Int(..)
+                    | Kind::Float(..)
+                    | Kind::Never
+                    | Kind::Str
+                    | Kind::FnPtr
+                    | Kind::FnDef
+                    | Kind::Ref(_)
+                    | Kind::RawPtr(_) => true,
+                    Kind::Adt(a) => {
+                        let pinned = self.tcx.ent(t)[0] == tk::ADT
+                            && matches!(self.tcx.ent(t)[1], DEF_PHANTOM_PINNED | DEF_UNSAFE_PINNED);
+                        !pinned && a.variants.iter().flatten().all(|&f| self.unpin_rec(f))
+                    }
+                    Kind::Tuple(v) | Kind::Closure(v) => v.iter().all(|&f| self.unpin_rec(f)),
+                    Kind::Array(e, len) => len == Some(0) || self.unpin_rec(e),
+                    Kind::Slice(e) => self.unpin_rec(e),
+                    Kind::Pat(b, _) => self.unpin_rec(b),
+                    Kind::Dyn | Kind::Foreign | Kind::Coroutine(..) | Kind::Bad(_) => false,
+                }
+            }
+        }
+
+        impl AliasTyOracle for MockOracle {
+            fn tkind(&mut self, t: u32) -> u32 {
+                self.tcx.ent(t)[0]
+            }
+            fn pointee(&mut self, t: u32) -> Option<u32> {
+                matches!(self.tcx.ent(t)[0], tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
+                    .then(|| self.tcx.ent(t)[1])
+            }
+            fn adt_def_and_args(&mut self, t: u32) -> (u32, Vec<u32>) {
+                let e = self.tcx.ent(t);
+                (e[1], self.tcx.list(e[2]).to_vec())
+            }
+            fn boxed_def(&self) -> u32 {
+                DEF_BOX
+            }
+            fn pin_def(&self) -> u32 {
+                DEF_PIN
+            }
+            fn manually_drop_def(&mut self) -> u32 {
+                DEF_MANUALLY_DROP
+            }
+            fn kind_of(&mut self, t: u32) -> Kind<u32> {
+                if let Some(k) = self.kinds.get(&t) {
+                    return k.clone();
+                }
+                match self.tcx.ent(t)[0] {
+                    tk::UINT | tk::INT => Kind::Int(concorde_layout::abi::Integer::I64, false),
+                    tk::STR => Kind::Str,
+                    tk::REF | tk::REF_MUT => Kind::Ref(self.tcx.ent(t)[1]),
+                    tk::PTR_CONST | tk::PTR_MUT => Kind::RawPtr(self.tcx.ent(t)[1]),
+                    tk::SLICE => Kind::Slice(self.tcx.ent(t)[1]),
+                    tk::TUPLE => {
+                        let lid = self.tcx.ent(t)[1];
+                        Kind::Tuple(if lid == 0 { vec![] } else { self.tcx.list(lid).to_vec() })
+                    }
+                    tk::DYN => Kind::Dyn,
+                    tk::FOREIGN => Kind::Foreign,
+                    _ => Kind::Bad("mock".into()),
+                }
+            }
+            fn size_of(&mut self, t: u32) -> Option<u32> {
+                if let Some(&s) = self.sizes.get(&t) {
+                    return Some(s);
+                }
+                match self.tcx.ent(t)[0] {
+                    tk::UINT | tk::INT => Some(8),
+                    tk::TUPLE => {
+                        let lid = self.tcx.ent(t)[1];
+                        (lid == 0 || self.tcx.list(lid).is_empty()).then_some(0)
+                    }
+                    tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT => {
+                        let pt = self.tcx.ent(t)[1];
+                        Some(if matches!(self.kind_of(pt), Kind::Str | Kind::Slice(_) | Kind::Dyn) { 16 } else { 8 })
+                    }
+                    _ => None,
+                }
+            }
+            fn layout_for_word_freeze(&mut self, t: u32) -> Option<WordFreezeLayout> {
+                let size = self.size_of(t)? as u64;
+                let is_unsized = self.unsized_tys.get(&t).copied().unwrap_or(false);
+                let fields = if let Some(&(stride, count)) = self.arr_layouts.get(&t) {
+                    WordFreezeFields::Array { stride, count }
+                } else if let Some(offs) = self.offsets.get(&t) {
+                    WordFreezeFields::Arbitrary(offs.clone())
+                } else {
+                    WordFreezeFields::Other
+                };
+                Some(WordFreezeLayout { size, is_unsized, uninhabited: false, fields })
+            }
+            fn freeze(&mut self, t: u32) -> bool {
+                self.freeze_rec(t)
+            }
+            fn unpin_safe(&mut self, t: u32) -> bool {
+                self.unpin_rec(t)
+            }
+            fn pointee_non_zst(&mut self, pt: u32) -> bool {
+                match self.kind_of(pt) {
+                    Kind::Str => true,
+                    Kind::Slice(e) => self.size_of(e).is_some_and(|s| s > 0),
+                    Kind::Dyn | Kind::Foreign | Kind::Bad(_) => false,
+                    _ => self.size_of(pt).is_some_and(|s| s > 0),
+                }
+            }
+            fn word_freeze_mask(&mut self, pt: u32) -> u64 {
+                compute_word_freeze_mask_with(self, pt)
+            }
+        }
+
+        let mut o = MockOracle {
+            tcx: test_tcx(),
+            kinds: FxMap::default(),
+            sizes: FxMap::default(),
+            offsets: FxMap::default(),
+            unsized_tys: FxMap::default(),
+            arr_layouts: FxMap::default(),
+        };
+        let t_usize = ty::UINT0 + 5;
+        let t_u64 = ty::UINT0 + 2; // u32/u64 scalar stand-in seeded in test_tcx
+        let t_unit = ty::UNIT;
+        let t_str = ty::STR;
+        o.kinds.insert(t_unit, Kind::Tuple(vec![]));
+        o.sizes.insert(t_unit, 0);
+        o.kinds.insert(t_str, Kind::Str);
+        let t_ptr_u64 = o.tcx.mk(tk::PTR_CONST, t_u64, 0);
+        let t_mut_ptr_u64 = o.tcx.mk(tk::PTR_MUT, t_u64, 0);
+        let dyn_l = o.tcx.intern_list(&[0, 0, 0, 0]);
+        let t_dyn = o.tcx.mk(tk::DYN, dyn_l, 0);
+        let t_foreign = o.tcx.mk(tk::FOREIGN, 98, 0);
+        let t_coro = o.tcx.mk(tk::CLOSURE, 99, concorde_ty::consts::EMPTY_LIST);
+        o.kinds.insert(t_coro, Kind::Coroutine(vec![], None));
+        o.sizes.insert(t_coro, 32);
+
+        // Interior-mutable and pinned ADTs.
+        let t_uc_u64 = o.mk_struct(DEF_UNSAFE_CELL, &[t_u64], vec![t_u64], 8, true);
+        let t_cell_u64 = o.mk_struct(DEF_CELL, &[t_u64], vec![t_uc_u64], 8, false);
+        let t_refcell_u64 = o.mk_struct(DEF_REFCELL, &[t_u64], vec![t_cell_u64, t_uc_u64], 16, false);
+        let t_atomic_u64 = o.mk_struct(DEF_ATOMIC_U64, &[], vec![t_uc_u64], 8, false);
+        let t_mutex_u64 = o.mk_struct(DEF_MUTEX, &[t_u64], vec![t_atomic_u64, t_uc_u64], 16, false);
+        let t_up_u64 = o.mk_struct(DEF_UNSAFE_PINNED, &[t_u64], vec![t_u64], 8, true);
+        let t_pp = o.mk_struct(DEF_PHANTOM_PINNED, &[], vec![], 0, false);
+        let t_my_pinned = o.mk_struct(DEF_MY_PINNED, &[], vec![t_u64, t_pp], 8, false);
+        let t_global = o.mk_struct(DEF_GLOBAL, &[], vec![], 0, false);
+        let t_nonzst_alloc = o.mk_struct(DEF_NONZST_ALLOC, &[], vec![t_u64], 8, false);
+
+        // Freeze structs (`Vec<u64>` holds `*const u64` + `usize`; `TyS` holds plain `u64`s).
+        let t_nonnull = o.mk_struct(DEF_NONNULL, &[t_u64], vec![t_ptr_u64], 8, false);
+        let t_vec_u64 = o.mk_struct(DEF_VEC, &[t_u64], vec![t_nonnull, t_usize, t_usize], 24, false);
+        let t_tys = o.mk_struct(DEF_TYS, &[], vec![t_u64, t_usize], 16, false);
+
+        // References, slices, Box, wrappers.
+        let ref_usize = o.tcx.mk(tk::REF, t_usize, 0);
+        let ref_str = o.tcx.mk(tk::REF, t_str, 0);
+        let sl_u64 = o.tcx.mk(tk::SLICE, t_u64, 0);
+        let sl_cell = o.tcx.mk(tk::SLICE, t_cell_u64, 0);
+        let sl_unit = o.tcx.mk(tk::SLICE, t_unit, 0);
+        let ref_sl_u64 = o.tcx.mk(tk::REF, sl_u64, 0);
+        let ref_sl_cell = o.tcx.mk(tk::REF, sl_cell, 0);
+        let ref_sl_unit = o.tcx.mk(tk::REF, sl_unit, 0);
+        let ref_tys = o.tcx.mk(tk::REF, t_tys, 0);
+        let ref_vec = o.tcx.mk(tk::REF, t_vec_u64, 0);
+        let t_interned_tys = o.mk_struct(DEF_INTERNED, &[t_tys], vec![ref_tys, t_global], 8, false);
+
+        let mut_usize = o.tcx.mk(tk::REF_MUT, t_usize, 0);
+        let mut_vec = o.tcx.mk(tk::REF_MUT, t_vec_u64, 0);
+        let mut_sl_u64 = o.tcx.mk(tk::REF_MUT, sl_u64, 0);
+        let mut_cell = o.tcx.mk(tk::REF_MUT, t_cell_u64, 0);
+        let mut_atomic = o.tcx.mk(tk::REF_MUT, t_atomic_u64, 0);
+        let mut_unit = o.tcx.mk(tk::REF_MUT, t_unit, 0);
+        let mut_sl_unit = o.tcx.mk(tk::REF_MUT, sl_unit, 0);
+        let mut_dyn = o.tcx.mk(tk::REF_MUT, t_dyn, 0);
+        let mut_pinned = o.tcx.mk(tk::REF_MUT, t_my_pinned, 0);
+        let mut_up = o.tcx.mk(tk::REF_MUT, t_up_u64, 0);
+        let mut_coro = o.tcx.mk(tk::REF_MUT, t_coro, 0);
+
+        let box_u64 = o.mk_struct(DEF_BOX, &[t_u64, t_global], vec![t_nonnull, t_global], 8, false);
+        let box_sl_u64 = o.mk_struct(DEF_BOX, &[sl_u64, t_global], vec![ref_sl_u64, t_global], 16, false);
+        let box_unit = o.mk_struct(DEF_BOX, &[t_unit, t_global], vec![t_nonnull, t_global], 8, false);
+        let box_dyn = o.mk_struct(DEF_BOX, &[t_dyn, t_global], vec![ref_sl_u64, t_global], 16, false);
+        let box_pinned = o.mk_struct(DEF_BOX, &[t_my_pinned, t_global], vec![t_nonnull, t_global], 8, false);
+        let box_nonzst_alloc = o.mk_struct(DEF_BOX, &[t_u64, t_nonzst_alloc], vec![t_nonnull, t_nonzst_alloc], 16, false);
+
+        let pin_mut = o.mk_struct(DEF_PIN, &[mut_usize], vec![mut_usize], 8, false);
+        let md_ref = o.mk_struct(DEF_MANUALLY_DROP, &[ref_usize], vec![ref_usize], 8, false);
+        let mu_ref = o.mk_union(DEF_MAYBE_UNINIT, &[ref_usize], vec![ref_usize], 8);
+        let opt_ref = o.mk_enum(DEF_OPTION, &[ref_usize], vec![vec![], vec![ref_usize]], 8);
+        let wrap_mut = o.mk_struct(DEF_WRAP_MUT, &[mut_usize], vec![mut_usize], 8, false);
+
+        // Positive cases: `&T` freeze (thin, fat, struct, wrapper around `&T`) — whole-param readonly, `word_freeze == 0`.
+        assert_eq!(classify_ptr_param_full_with(&mut o, ref_usize, Abi::W8, true, 8), (true, true, 0));
+        assert_eq!(classify_ptr_param_full_with(&mut o, ref_str, Abi::W16, true, 16), (true, true, 0));
+        assert_eq!(classify_ptr_param_full_with(&mut o, ref_sl_u64, Abi::W16, true, 16), (true, true, 0));
+        assert_eq!(classify_ptr_param_full_with(&mut o, ref_tys, Abi::W8, true, 8), (true, true, 0));
+        assert_eq!(classify_ptr_param_full_with(&mut o, ref_vec, Abi::W8, true, 8), (true, true, 0));
+        assert_eq!(classify_ptr_param_full_with(&mut o, t_interned_tys, Abi::W8, true, 8), (true, true, 0));
+
+        // Positive cases: `&mut T` & `Box<T>` (`noalias` only, NEVER `readonly` or `word_freeze`).
+        assert_eq!(classify_ptr_param_full_with(&mut o, mut_usize, Abi::W8, true, 8), (true, false, 0));
+        assert_eq!(classify_ptr_param_full_with(&mut o, mut_vec, Abi::W8, true, 8), (true, false, 0));
+        assert_eq!(classify_ptr_param_full_with(&mut o, mut_sl_u64, Abi::W16, true, 16), (true, false, 0));
+        assert_eq!(classify_ptr_param_full_with(&mut o, mut_cell, Abi::W8, true, 8), (true, false, 0));
+        assert_eq!(classify_ptr_param_full_with(&mut o, mut_atomic, Abi::W8, true, 8), (true, false, 0));
+        assert_eq!(classify_ptr_param_full_with(&mut o, box_u64, Abi::W8, true, 8), (true, false, 0));
+        assert_eq!(classify_ptr_param_full_with(&mut o, box_sl_u64, Abi::W16, true, 16), (true, false, 0));
+
+        // Negative soundness cases: pure interior-mutable / opaque / ZST types MUST get `(false, false, 0)`.
+        for (name, pt) in [
+            ("UnsafeCell", t_uc_u64),
+            ("Cell", t_cell_u64),
+            ("RefCell", t_refcell_u64),
+            ("AtomicU64", t_atomic_u64),
+            ("Mutex", t_mutex_u64),
+            ("UnsafePinned", t_up_u64),
+            ("dyn Trait", t_dyn),
+            ("extern type", t_foreign),
+            ("Coroutine", t_coro),
+            ("()", t_unit),
+        ] {
+            let r = o.tcx.mk(tk::REF, pt, 0);
+            let abi = if pt == t_dyn { Abi::W16 } else { Abi::W8 };
+            let sz = if abi == Abi::W16 { 16 } else { 8 };
+            assert_eq!(
+                classify_ptr_param_full_with(&mut o, r, abi, true, sz),
+                (false, false, 0),
+                "&{name} must NEVER get noalias/readonly/word_freeze"
+            );
+        }
+        assert_eq!(classify_ptr_param_full_with(&mut o, ref_sl_cell, Abi::W16, true, 16), (false, false, 0));
+        assert_eq!(classify_ptr_param_full_with(&mut o, ref_sl_unit, Abi::W16, true, 16), (false, false, 0));
+
+        // Negative soundness cases: raw pointers, NonNull, ZSTs, !Unpin, dyn, Pin, MaybeUninit, ManuallyDrop, Option.
+        for (name, ty_id, abi, nz, sz) in [
+            ("*const u64", t_ptr_u64, Abi::W8, false, 8),
+            ("*mut u64", t_mut_ptr_u64, Abi::W8, false, 8),
+            ("NonNull<u64>", t_nonnull, Abi::W8, true, 8),
+            ("&mut ()", mut_unit, Abi::W8, true, 8),
+            ("&mut [()]", mut_sl_unit, Abi::W16, true, 16),
+            ("&mut dyn Trait", mut_dyn, Abi::W16, true, 16),
+            ("&mut MyPinned", mut_pinned, Abi::W8, true, 8),
+            ("&mut UnsafePinned", mut_up, Abi::W8, true, 8),
+            ("&mut Coroutine", mut_coro, Abi::W8, true, 8),
+            ("Box<()>", box_unit, Abi::W8, true, 8),
+            ("Box<dyn Trait>", box_dyn, Abi::W16, true, 16),
+            ("Box<MyPinned>", box_pinned, Abi::W8, true, 8),
+            ("Box<u64, NonZstAlloc>", box_nonzst_alloc, Abi::W16, true, 16),
+            ("Pin<&mut usize>", pin_mut, Abi::W8, true, 8),
+            ("ManuallyDrop<&usize>", md_ref, Abi::W8, true, 8),
+            ("MaybeUninit<&usize>", mu_ref, Abi::W8, true, 8),
+            ("Option<&usize>", opt_ref, Abi::W8, false, 8),
+            ("WrapMut(&mut usize)", wrap_mut, Abi::W8, true, 8),
+        ] {
+            assert_eq!(
+                classify_ptr_param_full_with(&mut o, ty_id, abi, nz, sz),
+                (false, false, 0),
+                "{name} must NEVER get noalias/readonly/word_freeze"
+            );
+        }
+
+        // --- Wave 99: Per-field `word_freeze_mask` on `!Freeze` structs (e.g. `GlobalCtxt`, `FnCtxt`, `TyCtxt`) ---
+        // 1. `struct Ctx { sess: &usize @ 0, lock: RefCell<u64> @ 8..24, arenas: &usize @ 24 }` (size = 32):
+        let t_ctx = o.mk_struct_at(DEF_CTX, &[], vec![ref_usize, t_refcell_u64, ref_usize], vec![0, 8, 24], 32, false, false);
+        let ref_ctx = o.tcx.mk(tk::REF, t_ctx, 0);
+        let mut_ctx = o.tcx.mk(tk::REF_MUT, t_ctx, 0);
+        let t_tyctxt = o.mk_struct_at(DEF_TYCTXT, &[], vec![ref_ctx], vec![0], 8, false, false);
+        assert_eq!(
+            classify_ptr_param_full_with(&mut o, ref_ctx, Abi::W8, true, 8),
+            (false, false, 0b1001),
+            "&Ctx: words 0 (sess) and 3 (arenas) freeze; words 1..=2 (RefCell) strictly 0"
+        );
+        assert_eq!(
+            classify_ptr_param_full_with(&mut o, t_tyctxt, Abi::W8, true, 8),
+            (false, false, 0b1001),
+            "TyCtxt(&Ctx) wrapper must peel to &Ctx and earn identical word_freeze_mask"
+        );
+        assert_eq!(
+            classify_ptr_param_full_with(&mut o, mut_ctx, Abi::W8, true, 8),
+            (true, false, 0),
+            "&mut Ctx gets noalias only, never word_freeze"
+        );
+
+        // 2. Sub-8B fields sharing word 0 with `Cell<u8>` at +4: ENTIRE word 0 MUST be 0; word 1 stays 1!
+        let t_u8 = ty::UINT0;
+        o.sizes.insert(t_u8, 1);
+        let t_uc_u8 = o.mk_struct_at(DEF_UNSAFE_CELL, &[t_u8], vec![t_u8], vec![0], 1, true, false);
+        let t_cell_u8 = o.mk_struct_at(DEF_CELL, &[t_u8], vec![t_uc_u8], vec![0], 1, false, false);
+        let t_shared = o.mk_struct_at(
+            DEF_SHARED_WORD,
+            &[],
+            vec![t_u8, t_cell_u8, t_u8, ref_usize],
+            vec![0, 4, 6, 8],
+            16,
+            false,
+            false,
+        );
+        assert_eq!(
+            compute_word_freeze_mask_with(&mut o, t_shared),
+            0b10,
+            "sub-8B Cell<u8> at +4 must taint entire word 0 [0..8) while keeping word 1 [8..16) freeze"
+        );
+
+        // 3. Packed `Cell<u16>` straddling word boundary [7..9): BOTH word 0 and word 1 MUST be 0!
+        let t_u16 = ty::UINT0 + 1;
+        o.sizes.insert(t_u16, 2);
+        let t_uc_u16 = o.mk_struct_at(DEF_UNSAFE_CELL, &[t_u16], vec![t_u16], vec![0], 2, true, false);
+        let t_cell_u16 = o.mk_struct_at(DEF_CELL, &[t_u16], vec![t_uc_u16], vec![0], 2, false, false);
+        let t_packed = o.mk_struct_at(DEF_PACKED_STRADDLE, &[], vec![t_u8, t_cell_u16], vec![0, 7], 16, false, false);
+        assert_eq!(
+            compute_word_freeze_mask_with(&mut o, t_packed),
+            0,
+            "packed Cell<u16> at [7..9) must taint BOTH word 0 and word 1"
+        );
+
+        // 4. Nested `!Freeze` struct: `Outer { head: u64 @ 0, inner: Ctx @ 8..40, tail: u64 @ 40 }` (size = 48):
+        //    words 0 (head), 1 (inner.sess), 4 (inner.arenas), 5 (tail) = 1; words 2..=3 (inner.lock) = 0 -> 0b11_0011!
+        let t_outer =
+            o.mk_struct_at(DEF_OUTER_CTX, &[], vec![t_u64, t_ctx, t_u64], vec![0, 8, 40], 48, false, false);
+        assert_eq!(compute_word_freeze_mask_with(&mut o, t_outer), 0b11_0011);
+
+        // 5. Non-freeze `Enum` (`Option<Cell<u64>>` @ 8..24) & non-freeze `Union` (@ 8..16) taint their full spans.
+        let t_opt_cell = o.mk_enum(DEF_OPTION, &[t_cell_u64], vec![vec![], vec![t_cell_u64]], 16);
+        let t_with_enum =
+            o.mk_struct_at(DEF_WITH_ENUM, &[], vec![t_u64, t_opt_cell, t_u64], vec![0, 8, 24], 32, false, false);
+        assert_eq!(compute_word_freeze_mask_with(&mut o, t_with_enum), 0b1001);
+        let t_mut_union = o.mk_union(DEF_MUT_UNION, &[], vec![t_u64, t_cell_u64], 8);
+        let t_with_union =
+            o.mk_struct_at(DEF_WITH_UNION, &[], vec![t_u64, t_mut_union, t_u64], vec![0, 8, 16], 24, false, false);
+        assert_eq!(compute_word_freeze_mask_with(&mut o, t_with_union), 0b101);
+
+        // 6. Unsized structs with `!Freeze` slice tail: full prefix words stay freeze, short (< 8B) prefix is 0.
+        let t_unsized_ok =
+            o.mk_struct_at(DEF_UNSIZED_OK, &[], vec![t_u64, sl_cell], vec![0, 8], 8, false, true);
+        assert_eq!(compute_word_freeze_mask_with(&mut o, t_unsized_ok), 0b01);
+        let t_unsized_short =
+            o.mk_struct_at(DEF_UNSIZED_SHORT, &[], vec![t_u8, sl_cell], vec![0, 4], 4, false, true);
+        assert_eq!(compute_word_freeze_mask_with(&mut o, t_unsized_short), 0);
+
+        // 7. Fixed array of partial-freeze structs `[Entry { id: u64, lock: Cell<u64> }; 2]` (stride = 16, size = 32).
+        let t_entry = o.mk_struct_at(DEF_ENTRY, &[], vec![t_u64, t_cell_u64], vec![0, 8], 16, false, false);
+        let t_arr = o.tcx.mk(tk::ARRAY, t_entry, 2);
+        o.kinds.insert(t_arr, Kind::Array(t_entry, Some(2)));
+        o.sizes.insert(t_arr, 32);
+        o.arr_layouts.insert(t_arr, (16, 2));
+        assert_eq!(compute_word_freeze_mask_with(&mut o, t_arr), 0b0101);
+
+        // 8. Large struct > 512B (`size = 600`, `Cell<u64>` at +8 and +520): all 64 bits except bit 1.
+        let t_big = o.mk_struct_at(
+            DEF_BIG_CTX,
+            &[],
+            vec![t_u64, t_cell_u64, t_cell_u64],
+            vec![0, 8, 520],
+            600,
+            false,
+            false,
+        );
+        assert_eq!(compute_word_freeze_mask_with(&mut o, t_big), !2u64);
+
+        // Polymorphized erased generic parameter guard.
+        let p0 = o.tcx.mk(tk::PARAM, 0, 0);
+        let p1 = o.tcx.mk(tk::PARAM, 1, 0);
+        let ref_p0 = o.tcx.mk(tk::REF, p0, 0);
+        let ref_p1 = o.tcx.mk(tk::REF, p1, 0);
+        assert!(ty_mentions_erased_param_in(&o.tcx, ref_p0, 1 << 0));
+        assert!(!ty_mentions_erased_param_in(&o.tcx, ref_p1, 1 << 0));
+        assert!(!ty_mentions_erased_param_in(&o.tcx, ref_usize, 1 << 0));
     }
 }

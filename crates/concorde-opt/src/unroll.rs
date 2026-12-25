@@ -30,7 +30,7 @@ const MAX_STEPS: usize = 8192;
 
 /// How large the copies of one loop may become together, and those of one call.
 fn limits(opt_mode: u8) -> (usize, usize) {
-    if opt_mode >= 3 { (160, 1100) } else { (150, 1000) }
+    if opt_mode >= 3 { (180, 1200) } else { (150, 1000) }
 }
 
 /// What an instruction adds to the size of a function, roughly.
@@ -384,19 +384,39 @@ pub fn partial(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>) -> usize {
     for l in 0..a.forest.loops.len() {
         let lp = &a.forest.loops[l];
         let phis = &f.blocks[lp.header.index()].phis;
-        if plans.len() == MAX_LOOPS || phis.iter().any(|p| done.contains(&p.dst)) {
+        if plans.len() == MAX_LOOPS || phis.iter().any(|p| done.contains(&p.dst) || f.vec_done.contains(&p.dst)) {
             continue;
         }
         let Some(size) = a.size(f, l) else { continue };
-        let (times, hands_on) = worth(f, &a, l, size);
+        if opt_mode >= 2 && peelable(f, &a, l, size) && size * 2 <= max.min(room) {
+            let p = a.plan(l, a.count(f, l));
+            if p.count.as_ref().and_then(|c| c.konst).is_none_or(|n| n >= 2) {
+                room -= size;
+                plans.push((p, 1));
+                continue;
+            }
+        }
+        let (mut times, hands_on) = worth(f, &a, l, size, opt_mode);
         if times < 2 || size * times > max.min(room) {
             continue;
         }
         let mut p = a.plan(l, a.count(f, l));
         if !p.known() && !p.can_group(f) {
             // `while b != 0 { (a, b) = (b, a % b) }`: two iterations need no copies even if both of them test.
+            // At `-O3`+, also unroll tiny non-counted scalar loops (bit-scan `x &= x - 1`, linked-list walk, LEB128)
+            // 2x via `repeat` (keeping every exit test intact) to halve taken back-edge branches!
             p.count = None;
-            if !hands_on {
+            let tiny_scalar = opt_mode >= 3
+                && size <= 10
+                && lp.blocks.len() <= 2
+                && lp.latches.len() == 1
+                && !unwinds(&f.blocks[lp.latches[0].index()])
+                && !has_vec_insts(f, &lp.blocks);
+            if hands_on {
+                // Keep `times` from `worth`.
+            } else if tiny_scalar {
+                times = 2;
+            } else {
                 continue;
             }
         }
@@ -408,7 +428,9 @@ pub fn partial(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>) -> usize {
     }
     let mut clones: Vec<Cloned> = Vec::new();
     for (p, times) in &plans {
-        if p.known() || p.count.is_none() {
+        if *times == 1 {
+            clones.push(peel_one(f, p));
+        } else if p.known() || p.count.is_none() {
             clones.extend(repeat(f, p, *times, false));
         } else {
             let (cs, counter) = group(f, p, *times);
@@ -427,9 +449,30 @@ fn calls(f: &SsaFn, blocks: &[BlockId]) -> bool {
     blocks.iter().any(|b| f.blocks[b.index()].insts.iter().any(|i| matches!(i, Inst::Call(_))))
 }
 
+fn has_vec_insts(f: &SsaFn, blocks: &[BlockId]) -> bool {
+    blocks.iter().any(|b| {
+        f.blocks[b.index()].insts.iter().any(|i| {
+            matches!(
+                i,
+                Inst::VecLoad { .. }
+                    | Inst::VecStore { .. }
+                    | Inst::VecBin { .. }
+                    | Inst::VecUn { .. }
+                    | Inst::VecBsl { .. }
+                    | Inst::VecTbl { .. }
+                    | Inst::VecAnyTrue { .. }
+            )
+        })
+    })
+}
+
+fn reads_mem(f: &SsaFn, blocks: &[BlockId]) -> bool {
+    blocks.iter().any(|b| f.blocks[b.index()].insts.iter().any(|i| i.may_read_mem()))
+}
+
 /// How many iterations of loop `l` are best put into one; 1 if it is fine as it is. And whether that is because the loop
 /// hands values on from one variable to the next.
-fn worth(f: &SsaFn, a: &Analysis, l: usize, size: usize) -> (usize, bool) {
+fn worth(f: &SsaFn, a: &Analysis, l: usize, size: usize, opt_mode: u8) -> (usize, bool) {
     let lp = &a.forest.loops[l];
     let phis = &f.blocks[lp.header.index()].phis;
     if calls(f, &lp.blocks) {
@@ -459,21 +502,176 @@ fn worth(f: &SsaFn, a: &Analysis, l: usize, size: usize) -> (usize, bool) {
     }
     // A processor runs one taken branch per cycle, and 4 to 8 instructions. More than that much in the body, or a
     // result every iteration waits for, and the loop's own instructions cost nothing.
-    let small = size <= 14 && waits(f, a, l) <= 1;
-    (if small { 4 } else { 1 }, false)
+    let w = waits(f, a, l);
+    if size <= 14 && w <= 1 {
+        return (4, false);
+    }
+    // Tight non-vectorizable hot scalar loops (hash/checksum `h = (h ^ *p) * K`, pointer-step, conditional-accumulate,
+    // bit-scan `x &= x - 1`): unrolling 2x/4x cuts branch + IV overhead and overlaps loads across iterations!
+    if opt_mode >= 2 && lp.blocks.len() <= 4 && !has_vec_insts(f, &lp.blocks) {
+        let mem = reads_mem(f, &lp.blocks);
+        if mem && size <= 10 && w <= 4 {
+            return (4, false);
+        }
+        if mem && size <= 16 && w <= 6 {
+            return (2, false);
+        }
+        if !mem && size <= 10 && w <= 2 {
+            return (2, false);
+        }
+    }
+    // Compact single-struct/element SIMD loops not already unrolled by `vectorize::run_loops` (skipped via
+    // `f.vec_done`, e.g. `gvn::vectorize_eq_xor_or_to_v128_pass`'s 2x V128 `struct32_eq_scan`): unrolling 4x
+    // (4 structs = 128B/iter) hides `VecAnyTrue` (`fmov` SIMD->GPR) latency across 4 independent streams!
+    if opt_mode >= 2 && lp.blocks.len() <= 2 && has_vec_insts(f, &lp.blocks) {
+        if size <= 18 && w <= 4 {
+            return (4, false);
+        }
+        if size <= 28 && w <= 6 {
+            return (2, false);
+        }
+    }
+    // At `-O3`+, loops with SLP-packable 16B+ store runs (e.g. `Vec4<f32>` struct stores) shrink dramatically once
+    // `vectorize::run_straight` packs their lanes into `V128`, so unrolling `4x` cuts branch overhead 4x and saturates
+    // 4-wide NEON/SSE pipelines.
+    if opt_mode >= 3 && w <= 1 {
+        let eff = size.saturating_sub(slp_shrink(f, lp));
+        if eff <= 14 && size * 4 <= limits(opt_mode).0 {
+            return (4, false);
+        }
+        if size <= 24 {
+            return (2, false);
+        }
+    }
+    (1, false)
+}
+
+/// Estimates instruction weight saved once `vectorize::run_straight` packs a 16B+ contiguous store run inside `lp`.
+fn slp_shrink(f: &SsaFn, lp: &crate::loops::Loop) -> usize {
+    if lp.blocks.len() > 3 {
+        return 0;
+    }
+    let mut best = 0usize;
+    for &b in &lp.blocks {
+        let insts = &f.blocks[b.index()].insts;
+        let mut groups: Vec<(u32, Ty, u32)> = Vec::new();
+        for i in insts {
+            let (base, ty) = match *i {
+                Inst::Store { ty, ptr, .. } if ty.bytes() >= 1 && ty.bytes() <= 8 && ty != Ty::Ptr => (ptr.0, ty),
+                Inst::SlotStore { ty, slot, .. } if ty.bytes() >= 1 && ty.bytes() <= 8 && ty != Ty::Ptr => {
+                    (slot.0 | (1 << 31), ty)
+                }
+                _ => continue,
+            };
+            if let Some(g) = groups.iter_mut().find(|g| g.0 == base && g.1 == ty) {
+                g.2 += 1;
+            } else {
+                groups.push((base, ty, 1));
+            }
+        }
+        for (_, ty, cnt) in groups {
+            let lanes = cnt as usize;
+            if lanes >= 2 && lanes * ty.bytes() as usize >= 16 {
+                let same_ty = insts
+                    .iter()
+                    .filter(|i| match **i {
+                        Inst::Load { ty: t, .. }
+                        | Inst::SlotLoad { ty: t, .. }
+                        | Inst::Store { ty: t, .. }
+                        | Inst::SlotStore { ty: t, .. }
+                        | Inst::FltBin { ty: t, .. }
+                        | Inst::FltUn { ty: t, .. }
+                        | Inst::IntBin { ty: t, .. }
+                        | Inst::IntBinImm { ty: t, .. }
+                        | Inst::IntUn { ty: t, .. } => t == ty,
+                        _ => false,
+                    })
+                    .count()
+                    .min(lanes * 5);
+                let vec_ops = same_ty.div_ceil(lanes);
+                best = best.max(same_ty.saturating_sub(vec_ops));
+            }
+        }
+    }
+    best
+}
+
+/// Whether peeling iteration 0 eliminates a first-iteration-only branch or select driven by an invariant-after-iter-0 phi.
+fn peelable(f: &SsaFn, a: &Analysis, l: usize, size: usize) -> bool {
+    let lp = &a.forest.loops[l];
+    if lp.latches.len() != 1 || lp.blocks.len() > 8 || size > 48 || calls(f, &lp.blocks) {
+        return false;
+    }
+    let latch = lp.latches[0];
+    if unwinds(&f.blocks[latch.index()]) {
+        return false;
+    }
+    let phis = &f.blocks[lp.header.index()].phis;
+    if phis.is_empty() {
+        return false;
+    }
+    let pad = |b: &Block| matches!(b.insts.last(), Some(Inst::Call(ci)) if ci.lpad == Some(lp.header));
+    if phis[0].args.iter().any(|arg| pad(&f.blocks[arg.0.index()])) {
+        return false;
+    }
+    let same = |x: Val, y: Val| {
+        x == y || (a.defs.konst(f, x).is_some() && a.defs.konst(f, x) == a.defs.konst(f, y))
+    };
+    phis.iter().any(|p| {
+        let Some(&(_, back)) = p.args.iter().find(|arg| arg.0 == latch) else { return false };
+        let inv = a.defs.konst(f, back).is_some() || !lp.blocks.contains(&a.defs.block(back));
+        if !inv || !p.args.iter().any(|&(pred, v)| pred != latch && !same(v, back)) {
+            return false;
+        }
+        lp.blocks.iter().any(|&b| {
+            let blk = &f.blocks[b.index()];
+            let term_uses = match blk.term {
+                Terminator::BrIf { cond, .. } => cond == p.dst,
+                Terminator::BrICmp { lhs, rhs, .. } => lhs == p.dst || rhs == p.dst,
+                Terminator::BrICmpImm { lhs, .. } => lhs == p.dst,
+                Terminator::Switch { val, .. } => val == p.dst,
+                _ => false,
+            };
+            term_uses
+                || blk.insts.iter().any(|i| match *i {
+                    Inst::ICmp { lhs, rhs, .. } => lhs == p.dst || rhs == p.dst,
+                    Inst::ICmpImm { lhs, .. } => lhs == p.dst,
+                    Inst::Select { cond, .. } => cond == p.dst,
+                    _ => false,
+                })
+        })
+    })
+}
+
+/// Peels iteration 0 of loop `p` before its header so an invariant-after-iter-0 phi collapses to a constant in the loop.
+fn peel_one(f: &mut SsaFn, p: &Plan) -> Cloned {
+    let h = p.header;
+    let pre = entry(f, h, &p.latches);
+    let copy = clone_blocks(f, &p.blocks);
+    redirect(f, pre, h, copy.block(h));
+    for &l in &p.latches {
+        redirect(f, copy.block(l), copy.block(h), h);
+    }
+    for &(_, cb) in &copy.blocks {
+        f.blocks[cb.index()].loop_depth = f.blocks[cb.index()].loop_depth.saturating_sub(1);
+    }
+    copy
 }
 
 /// The number of cycles an iteration has to wait for results of the one before it.
 fn waits(f: &SsaFn, a: &Analysis, l: usize) -> u32 {
     let lp = &a.forest.loops[l];
     let mut worst = 0;
-    // With one way out, nobody sees a sum before the last iteration: `sums` takes care of it.
-    let leaves = |b: &&BlockId| {
+    // With one non-cold way out (other exits are cold panics that do not read intermediate sums), `sums` breaks
+    // loop-carried integer sum/mul/bitop chains across unrolled iterations.
+    let hot_leaves = |b: &&BlockId| {
         let mut out = false;
-        f.blocks[b.index()].for_each_succ(|s| out |= !a.forest.contains(l, s));
+        f.blocks[b.index()].for_each_succ(|s| {
+            out |= !a.forest.contains(l, s) && !f.blocks[s.index()].is_cold;
+        });
         out
     };
-    let uses = (lp.blocks.iter().filter(leaves).count() == 1).then(|| Uses::new(f));
+    let uses = (lp.blocks.iter().filter(hot_leaves).count() == 1).then(|| Uses::new(f));
     for p in &f.blocks[lp.header.index()].phis {
         if uses.as_ref().is_some_and(|u| is_sum(f, u, p)) {
             continue;
@@ -628,13 +826,173 @@ fn repeat(f: &mut SsaFn, p: &Plan, times: usize, whole: bool) -> Vec<Cloned> {
     clones
 }
 
+struct SplitRed {
+    phi_idx: usize,
+    phi_dst: Val,
+    ty: Ty,
+    op: IntBinOp,
+    identity: u64,
+    next_v: Val,
+    upd: Option<Val>,
+}
+
+/// Finds up to 2 associative integer reduction phis in a single-exit call-free loop that can be split into `times`
+/// independent parallel accumulators inside `group()` (breaking serial loop-carried `Add`/`Mul`/`And`/`Or`/`Xor` and
+/// conditional `Select(c, acc op delta, acc)` latency chains!).
+fn find_split_reds(
+    f: &SsaFn,
+    p: &Plan,
+    before: BlockId,
+    count_block: BlockId,
+    exit: BlockId,
+    times: usize,
+) -> Vec<SplitRed> {
+    if times < 2 || !times.is_power_of_two() || p.latches.len() != 1 {
+        return Vec::new();
+    }
+    let latch = p.latches[0];
+    for &b in &p.blocks {
+        let blk = &f.blocks[b.index()];
+        if matches!(blk.term, Terminator::Trap | Terminator::Unreachable)
+            || blk.insts.iter().any(|i| matches!(i, Inst::Call(_)))
+        {
+            return Vec::new();
+        }
+        let mut ok = true;
+        blk.for_each_succ(|s| {
+            if !p.blocks.contains(&s) && !(b == count_block && s == exit) {
+                ok = false;
+            }
+        });
+        if !ok {
+            return Vec::new();
+        }
+    }
+    let find_inst = |v: Val| -> Option<&Inst> {
+        for &b in &p.blocks {
+            if let Some(i) = f.blocks[b.index()].insts.iter().find(|i| i.dst() == Some(v)) {
+                return Some(i);
+            }
+        }
+        None
+    };
+    let assoc_id = |ty: Ty, op: IntBinOp| -> Option<u64> {
+        match op {
+            IntBinOp::Add | IntBinOp::Or | IntBinOp::Xor => Some(0),
+            IntBinOp::Mul => Some(1),
+            IntBinOp::And => Some(ty.mask_u64()),
+            _ => None,
+        }
+    };
+    let h = p.header;
+    let bottom = p.bottom_tested();
+    let mut out = Vec::new();
+    for (phi_idx, phi) in f.blocks[h.index()].phis.iter().enumerate() {
+        if out.len() >= 2 {
+            break;
+        }
+        let ty = phi.ty;
+        if !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
+            continue;
+        }
+        let Some(&(_, next_v)) = phi.args.iter().find(|a| a.0 == latch) else { continue };
+        if !phi.args.iter().any(|a| a.0 == before) || next_v == phi.dst {
+            continue;
+        }
+        let (op, identity, upd) = match find_inst(next_v) {
+            Some(&Inst::IntBin { ty: t, op, lhs, rhs, .. })
+                if t == ty && ((lhs == phi.dst) ^ (rhs == phi.dst)) =>
+            {
+                let Some(id) = assoc_id(ty, op) else { continue };
+                (op, id, None)
+            }
+            Some(&Inst::IntBinImm { ty: t, op, lhs, .. }) if t == ty && lhs == phi.dst => {
+                let Some(id) = assoc_id(ty, op) else { continue };
+                (op, id, None)
+            }
+            Some(&Inst::Select { ty: t, tval, fval, .. })
+                if t == ty && ((tval == phi.dst) ^ (fval == phi.dst)) =>
+            {
+                let u = if tval == phi.dst { fval } else { tval };
+                let op = match find_inst(u) {
+                    Some(&Inst::IntBin { ty: t2, op, lhs, rhs, .. })
+                        if t2 == ty && ((lhs == phi.dst) ^ (rhs == phi.dst)) =>
+                    {
+                        op
+                    }
+                    Some(&Inst::IntBinImm { ty: t2, op, lhs, .. }) if t2 == ty && lhs == phi.dst => op,
+                    _ => continue,
+                };
+                let Some(id) = assoc_id(ty, op) else { continue };
+                (op, id, Some(u))
+            }
+            _ => continue,
+        };
+        // Verify exact use isolation so splitting cannot break any external use or `repair()`.
+        let (mut in_phi, mut in_next, mut in_upd) = (0usize, 0usize, 0usize);
+        let mut bad = false;
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            let b = BlockId(bi as u32);
+            let inside = p.blocks.contains(&b);
+            for bp in &blk.phis {
+                for &(from, v) in &bp.args {
+                    if inside {
+                        if v == phi.dst {
+                            in_phi += 1;
+                        }
+                        if v == next_v {
+                            in_next += 1;
+                        }
+                        if Some(v) == upd {
+                            in_upd += 1;
+                        }
+                    } else {
+                        if v == phi.dst && bottom {
+                            bad = true;
+                        }
+                        if v == next_v && !(b == exit && bottom && from == latch) {
+                            bad = true;
+                        }
+                        if Some(v) == upd {
+                            bad = true;
+                        }
+                    }
+                }
+            }
+            let mut check = |v: Val| {
+                if inside {
+                    if v == phi.dst {
+                        in_phi += 1;
+                    }
+                    if v == next_v {
+                        in_next += 1;
+                    }
+                    if Some(v) == upd {
+                        in_upd += 1;
+                    }
+                } else if (v == phi.dst && bottom) || v == next_v || Some(v) == upd {
+                    bad = true;
+                }
+            };
+            blk.insts.iter().for_each(|i| i.for_each_use(&mut check));
+            blk.term.for_each_use(&mut check);
+        }
+        let want_phi = if upd.is_some() { 2 } else { 1 };
+        if !bad && in_phi == want_phi && in_next == 1 && (upd.is_none() || in_upd == 1) {
+            out.push(SplitRed { phi_idx, phi_dst: phi.dst, ty, op, identity, next_v, upd });
+        }
+    }
+    out
+}
+
 /// Puts `times` (a power of two) iterations into one, in a loop of its own before `p`, which does the rest. Returns the
 /// copies and the counter of the new loop.
 fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
     let h = p.header;
     let (count, exit) = p.count.as_ref().zip(p.exit(f)).expect("a loop with a count");
     let before = entry(f, h, &p.latches);
-    let clones: Vec<Cloned> = (0..times).map(|_| clone_blocks(f, &p.blocks)).collect();
+    let split_reds = find_split_reds(f, p, before, count.block, exit, times);
+    let mut clones: Vec<Cloned> = (0..times).map(|_| clone_blocks(f, &p.blocks)).collect();
     let head = |i: usize| clones[i].block(h);
     for (i, copy) in clones.iter().enumerate() {
         if i + 1 < times {
@@ -678,7 +1036,7 @@ fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
     let after = f.new_block();
     f.blocks[after.index()].loop_depth = depth;
     let dec = Inst::IntBinImm { dst: less, ty, op: IntBinOp::Sub, lhs: counter, imm: 1 };
-    let from = if p.bottom_tested() {
+    let (from, to_h) = if p.bottom_tested() {
         // While there are groups the test need not be asked. Where it goes, its phi arguments follow.
         f.blocks[last.index()].insts.push(dec);
         let test = std::mem::replace(&mut f.blocks[last.index()].term, ne(less, head(0), after));
@@ -686,12 +1044,21 @@ fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
         for a in f.blocks[exit.index()].phis.iter_mut().flat_map(|p| &mut p.args) {
             a.0 = if a.0 == last { after } else { a.0 };
         }
-        last
+        (last, after)
     } else {
         f.blocks[last.index()].term.remap_succs(|s| *s = if *s == head(times - 1) { after } else { *s });
         f.blocks[after.index()].insts.push(dec);
-        f.blocks[after.index()].term = ne(less, head(0), h);
-        after
+        let to_h = if split_reds.is_empty() {
+            after
+        } else {
+            // Keep the parallel-accumulator combine tree outside the unrolled loop on the exit edge to `h`.
+            let merge = f.new_block();
+            f.blocks[merge.index()].loop_depth = depth.saturating_sub(1);
+            f.blocks[merge.index()].term = Terminator::Jump(h);
+            merge
+        };
+        f.blocks[after.index()].term = ne(less, head(0), if split_reds.is_empty() { h } else { to_h });
+        (after, to_h)
     };
     f.blocks[after.index()].term.remap_succs(|s| *s = if *s == head(times - 1) { h } else { *s });
     for i in 0..f.blocks[h.index()].phis.len() {
@@ -700,11 +1067,73 @@ fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
         let v = at.map(|at| args.remove(at).1);
         let start = f.blocks[h.index()].phis[i].args.iter().find(|a| a.0 == before).map(|a| a.1);
         if let (Some(v), Some(start)) = (v, start) {
-            f.blocks[h.index()].phis[i].args.push((after, v));
+            f.blocks[h.index()].phis[i].args.push((to_h, v));
             f.blocks[head(0).index()].phis[i].args.extend([(before, start), (from, v)]);
         }
     }
     f.blocks[head(0).index()].phis.push(Phi { dst: counter, ty, args: vec![(before, groups), (from, less)] });
+    // Break serial loop-carried reduction chains by giving each unrolled copy its own independent accumulator phi
+    // (`acc_0 = init`, `acc_1..acc_{times-1} = identity`) and combining once in `to_h` (outside the unrolled loop)!
+    let heads: Vec<BlockId> = (0..times).map(head).collect();
+    for sr in split_reds {
+        let latch = p.latches[0];
+        let id_val = f.new_val(sr.ty);
+        f.blocks[before.index()].insts.push(Inst::Const { dst: id_val, ty: sr.ty, val: sr.identity });
+        let vs: Vec<Val> = (0..times).map(|k| clones[k].val(sr.next_v)).collect();
+        for a in &mut f.blocks[heads[0].index()].phis[sr.phi_idx].args {
+            if a.0 == from {
+                a.1 = vs[0];
+            }
+        }
+        for k in 1..times {
+            let acc_k = f.new_val(sr.ty);
+            f.blocks[heads[0].index()].phis.push(Phi {
+                dst: acc_k,
+                ty: sr.ty,
+                args: vec![(before, id_val), (from, vs[k])],
+            });
+            f.blocks[heads[k].index()].phis[sr.phi_idx].args = vec![(clones[k - 1].block(latch), acc_k)];
+        }
+        let mut cur = vs.clone();
+        while cur.len() > 1 {
+            let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+            for pair in cur.chunks(2) {
+                if pair.len() == 2 {
+                    let dst = f.new_val(sr.ty);
+                    f.blocks[to_h.index()].insts.push(Inst::IntBin {
+                        dst,
+                        ty: sr.ty,
+                        op: sr.op,
+                        lhs: pair[0],
+                        rhs: pair[1],
+                    });
+                    next.push(dst);
+                } else {
+                    next.push(pair[0]);
+                }
+            }
+            cur = next;
+        }
+        let combined = cur[0];
+        for a in &mut f.blocks[h.index()].phis[sr.phi_idx].args {
+            if a.0 == to_h {
+                a.1 = combined;
+            }
+        }
+        if p.bottom_tested() {
+            let v_last = vs[times - 1];
+            for phi in &mut f.blocks[exit.index()].phis {
+                for a in &mut phi.args {
+                    if a.0 == after && a.1 == v_last {
+                        a.1 = combined;
+                    }
+                }
+            }
+        }
+        for c in &mut clones {
+            c.vals.retain(|&(_, orig, _)| orig != sr.phi_dst && orig != sr.next_v && Some(orig) != sr.upd);
+        }
+    }
     (clones, counter)
 }
 
@@ -1080,5 +1509,427 @@ mod tests {
         check(&before, &f, 1);
         let r = crate::interp::run_with(&f, &[999], 64, |_, _| {});
         assert_eq!(r.end, crate::interp::End::Ret(vec![20]), "{}", crate::dump::text(&f));
+    }
+
+    #[test]
+    fn cold_panic_exit_does_not_block_sum_unrolling() {
+        // `for i in 0..n { if i == 9999 { cold_trap } sum += i * 3 }`
+        let (mut b, ps) = Build::new(2, 5);
+        let zero = b.konst(0);
+        let n = b.imm(IntBinOp::And, ps[0], 63);
+        b.br_imm(ICmpOp::Ne, n, 0, 1, 4);
+        b.to(1);
+        let (i, sum) = (b.phi(&[(0, zero)]), b.phi(&[(0, zero)]));
+        b.br_imm(ICmpOp::Eq, i, 9999, 3, 2);
+        b.to(2);
+        let term = b.imm(IntBinOp::Mul, i, 3);
+        let sum2 = b.bin(IntBinOp::Add, sum, term);
+        let i2 = b.imm(IntBinOp::Add, i, 1);
+        b.arg(i, 2, i2);
+        b.arg(sum, 2, sum2);
+        b.br(ICmpOp::ULt, i2, n, 1, 4);
+        b.to(3);
+        b.f.blocks[3].is_cold = true;
+        b.f.blocks[3].term = Terminator::Trap;
+        b.to(4);
+        let out = b.phi(&[(0, zero), (2, sum2)]);
+        b.ret(&[out]);
+        let before = b.f;
+        before.verify().unwrap();
+        let mut f = before.clone();
+        assert_eq!(partial(&mut f, 3, &mut Vec::new()), 1, "cold panic exit must not block sum unrolling");
+        (0..40).for_each(|seed| check(&before, &f, seed));
+    }
+
+    #[test]
+    fn wave110_peel_first_iter_branch_and_slp_4x_unroll() {
+        // 1. First-iteration-only branch (`first = 1u8; while i < n { acc += if first != 0 { 100 } else { i * 3 }; first = 0u8; i += 1 }`)
+        let (mut b, ps) = Build::new(1, 6);
+        let zero = b.konst(0);
+        let zero8 = b.def(Ty::I8, |dst| Inst::Const { dst, ty: Ty::I8, val: 0 });
+        let one8 = b.def(Ty::I8, |dst| Inst::Const { dst, ty: Ty::I8, val: 1 });
+        let hundred = b.konst(100);
+        let n = b.imm(IntBinOp::And, ps[0], 31);
+        b.br_imm(ICmpOp::Ne, n, 0, 1, 5);
+        b.to(1);
+        let (i, acc) = (b.phi(&[(0, zero)]), b.phi(&[(0, zero)]));
+        let first = b.f.new_val(Ty::I8);
+        b.f.blocks[1].phis.push(Phi { dst: first, ty: Ty::I8, args: vec![(BlockId(0), one8)] });
+        b.f.blocks[1].term = Terminator::BrIf { cond: first, then_bb: BlockId(2), else_bb: BlockId(3) };
+        b.to(2);
+        let a_first = b.bin(IntBinOp::Add, acc, hundred);
+        b.jump(4);
+        b.to(3);
+        let term = b.imm(IntBinOp::Mul, i, 3);
+        let a_rest = b.bin(IntBinOp::Add, acc, term);
+        b.jump(4);
+        b.to(4);
+        let acc2 = b.phi(&[(2, a_first), (3, a_rest)]);
+        let i2 = b.imm(IntBinOp::Add, i, 1);
+        b.arg(i, 4, i2);
+        b.arg(acc, 4, acc2);
+        b.arg(first, 4, zero8);
+        b.br(ICmpOp::ULt, i2, n, 1, 5);
+        b.to(5);
+        let out = b.phi(&[(0, zero), (4, acc2)]);
+        b.ret(&[out]);
+        let before = b.f;
+        before.verify().unwrap();
+
+        let mut f = before.clone();
+        let mut done = Vec::new();
+        assert_eq!(partial(&mut f, 2, &mut done), 1, "first-iter invariant phi loop should peel");
+        assert_eq!(partial(&mut f, 2, &mut done), 0, "peel must not repeat");
+        crate::sccp::run(&mut f);
+        f.verify().unwrap();
+        // After peeling + sccp, the main loop header (`bb1`) must no longer branch on `first`!
+        assert!(
+            !matches!(f.blocks[1].term, Terminator::BrIf { .. }),
+            "first-iter BrIf should fold out of main loop after peeling + sccp:\n{}",
+            crate::dump::text(&f)
+        );
+        (0..40).for_each(|seed| check(&before, &f, seed));
+
+        // 2. `vec4_slp`-shaped loop (`size = 26`, 4x F32 loads/mul/add/stores): `-O3` must unroll 4x (`LShr 2`)!
+        let (mut b, ps) = Build::new(4, 3);
+        let zero = b.konst(0);
+        let s = b.def(Ty::F32, |dst| Inst::Const { dst, ty: Ty::F32, val: 2.5f32.to_bits() as u64 });
+        b.br_imm(ICmpOp::Ne, ps[3], 0, 1, 2);
+        b.to(1);
+        let i = b.phi(&[(0, zero)]);
+        let pa = b.def(Ty::Ptr, |dst| Inst::PtrIdx { dst, base: ps[0], idx: i, scale: 4 });
+        let pb = b.def(Ty::Ptr, |dst| Inst::PtrIdx { dst, base: ps[1], idx: i, scale: 4 });
+        let po = b.def(Ty::Ptr, |dst| Inst::PtrIdx { dst, base: ps[2], idx: i, scale: 4 });
+        for k in 0..4i32 {
+            let av = b.def(Ty::F32, |dst| Inst::Load { dst, ty: Ty::F32, ptr: pa, off: k * 4 });
+            let bv = b.def(Ty::F32, |dst| Inst::Load { dst, ty: Ty::F32, ptr: pb, off: k * 4 });
+            let mv = b.def(Ty::F32, |dst| Inst::FltBin { dst, ty: Ty::F32, op: FltBinOp::FMul, lhs: av, rhs: s });
+            let rv = b.def(Ty::F32, |dst| Inst::FltBin { dst, ty: Ty::F32, op: FltBinOp::FAdd, lhs: mv, rhs: bv });
+            b.f.blocks[1].insts.push(Inst::Store { ty: Ty::F32, ptr: po, off: k * 4, val: rv });
+        }
+        let i2 = b.imm(IntBinOp::Add, i, 1);
+        b.arg(i, 1, i2);
+        b.br(ICmpOp::ULt, i2, ps[3], 1, 2);
+        b.to(2);
+        b.ret(&[zero]);
+        let v4 = b.f;
+        v4.verify().unwrap();
+
+        let mut f = v4.clone();
+        assert_eq!(partial(&mut f, 3, &mut Vec::new()), 1, "vec4_slp loop should unroll at -O3");
+        f.verify().unwrap();
+        let has_4x = f.blocks.iter().flat_map(|blk| &blk.insts).any(|inst| {
+            matches!(inst, Inst::IntBinImm { op: IntBinOp::LShr, imm: 2, .. })
+        });
+        assert!(has_4x, "vec4_slp loop must unroll 4x (LShr 2) at -O3:\n{}", crate::dump::text(&f));
+    }
+
+    #[test]
+    fn wave115_tight_scalar_hash_and_bitscan_unroll() {
+        // 1. Tight counted FxHash/FNV-1a loop (`while i < n { h = (h ^ load(p[i])) * K; i += 1 }`, `w = 4`, `reads_mem = true`):
+        //    must partially unroll 4x (`LShr 2`) at `-O2`+ and match scalar across all trip counts!
+        let (mut b, ps) = Build::new(3, 3);
+        let zero = b.konst(0);
+        b.br_imm(ICmpOp::Ne, ps[1], 0, 1, 2);
+        b.to(1);
+        let (i, h) = (b.phi(&[(0, zero)]), b.phi(&[(0, ps[2])]));
+        let v = b.def(Ty::I64, |dst| Inst::LoadIdx { dst, ty: Ty::I64, base: ps[0], idx: i, scale: 3 });
+        let x = b.bin(IntBinOp::Xor, h, v);
+        let h2 = b.imm(IntBinOp::Mul, x, 0x517c_c1b7_2722_0a95);
+        let i2 = b.imm(IntBinOp::Add, i, 1);
+        b.arg(i, 1, i2);
+        b.arg(h, 1, h2);
+        b.br(ICmpOp::ULt, i2, ps[1], 1, 2);
+        b.to(2);
+        let out = b.phi(&[(0, ps[2]), (1, h2)]);
+        b.ret(&[out]);
+        let hash_fn = b.f;
+        hash_fn.verify().unwrap();
+
+        let mut f = hash_fn.clone();
+        assert_eq!(partial(&mut f, 2, &mut Vec::new()), 1, "tight FxHash loop should unroll at -O2");
+        f.verify().unwrap();
+        let has_4x = f.blocks.iter().flat_map(|blk| &blk.insts).any(|inst| {
+            matches!(inst, Inst::IntBinImm { op: IntBinOp::LShr, imm: 2, .. })
+        });
+        assert!(has_4x, "tight FxHash loop must unroll 4x (LShr 2):\n{}", crate::dump::text(&f));
+
+        // 2. Tiny non-counted bit-scan loop (`while x != 0 { cnt += 1; x &= x - 1 }`):
+        //    must unroll 2x at `-O3` via `repeat` and compute exact popcount for every edge input!
+        let (mut b, ps) = Build::new(1, 3);
+        let zero = b.konst(0);
+        b.br_imm(ICmpOp::Ne, ps[0], 0, 1, 2);
+        b.to(1);
+        let (x, cnt) = (b.phi(&[(0, ps[0])]), b.phi(&[(0, zero)]));
+        let xm1 = b.imm(IntBinOp::Sub, x, 1);
+        let x2 = b.bin(IntBinOp::And, x, xm1);
+        let cnt2 = b.imm(IntBinOp::Add, cnt, 1);
+        b.arg(x, 1, x2);
+        b.arg(cnt, 1, cnt2);
+        b.br_imm(ICmpOp::Ne, x2, 0, 1, 2);
+        b.to(2);
+        let out = b.phi(&[(0, zero), (1, cnt2)]);
+        b.ret(&[out]);
+        let pop = b.f;
+        pop.verify().unwrap();
+
+        let mut pf = pop.clone();
+        let mut done = Vec::new();
+        assert_eq!(partial(&mut pf, 3, &mut done), 1, "tiny bit-scan loop should unroll 2x at -O3");
+        assert_eq!(partial(&mut pf, 3, &mut done), 0, "once is enough");
+        pf.verify().unwrap();
+        let ands = pf.blocks.iter().flat_map(|blk| &blk.insts).filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::And, .. })).count();
+        assert_eq!(ands, 2, "bit-scan loop should have 2 unrolled copies:\n{}", crate::dump::text(&pf));
+        for val in [0u64, 1, 2, 3, 7, 15, 0x5555_AAAA, 0x8000_0000_0000_0001, u64::MAX] {
+            let r0 = crate::interp::run_with(&pop, &[val], 1000, |_, _| {}).end;
+            let r1 = crate::interp::run_with(&pf, &[val], 1000, |_, _| {}).end;
+            assert_eq!(r0, crate::interp::End::Ret(vec![val.count_ones() as u64]));
+            assert_eq!(r0, r1, "bit-scan unroll mismatch for x={val:#x}");
+        }
+    }
+
+    #[test]
+    fn wave119_unroll_4x_gvn_v128_struct32_eq_scan() {
+        use crate::ir::{AbiReg, VecBinOp, VecElem};
+        // Exact `#2937` `gvn::vectorize_eq_xor_or_to_v128_pass` `struct32_eq_scan` hot loop (2x V128/iter, !vec_done):
+        // must unroll 4x (8x VecLoad = 4 structs = 128B/iter) to hide `VecAnyTrue` (`fmov`) latency!
+        let mut f = SsaFn::new(0, "struct32_gvn_v128_w119".into());
+        let (e0, head, exit) = (f.new_block(), f.new_block(), f.new_block());
+        let (items, len, tgt, z0, t0, t1, iv, hits, ptr, v0, v1, x0, x1, d, any, eq, iv_n, hits_add, hits_n, ptr_n) = (
+            f.new_val(Ty::Ptr),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::Ptr),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::V128),
+            f.new_val(Ty::V128),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::Ptr),
+            f.new_val(Ty::V128),
+            f.new_val(Ty::V128),
+            f.new_val(Ty::V128),
+            f.new_val(Ty::V128),
+            f.new_val(Ty::V128),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I8),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::Ptr),
+        );
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, items),
+            (AbiReg::Gpr(1), Ty::I64, len),
+            (AbiReg::Gpr(2), Ty::Ptr, tgt),
+        ];
+        f.blocks[e0.index()].insts = vec![
+            Inst::Param { dst: items, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: tgt, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+            Inst::VecLoad { dst: t0, ptr: tgt, off: 0 },
+            Inst::VecLoad { dst: t1, ptr: tgt, off: 16 },
+        ];
+        f.blocks[e0.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: len, imm: 0, then_bb: exit, else_bb: head };
+        f.blocks[head.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(e0, z0), (head, iv_n)] },
+            Phi { dst: hits, ty: Ty::I64, args: vec![(e0, z0), (head, hits_n)] },
+            Phi { dst: ptr, ty: Ty::Ptr, args: vec![(e0, items), (head, ptr_n)] },
+        ];
+        f.blocks[head.index()].insts = vec![
+            Inst::VecLoad { dst: v0, ptr, off: 0 },
+            Inst::VecLoad { dst: v1, ptr, off: 16 },
+            Inst::VecBin { dst: x0, elem: VecElem::I8, op: VecBinOp::Xor, lhs: v0, rhs: t0 },
+            Inst::VecBin { dst: x1, elem: VecElem::I8, op: VecBinOp::Xor, lhs: v1, rhs: t1 },
+            Inst::VecBin { dst: d, elem: VecElem::I8, op: VecBinOp::Or, lhs: x0, rhs: x1 },
+            Inst::VecAnyTrue { dst: any, vec: d },
+            Inst::ICmpImm { dst: eq, ty: Ty::I64, op: ICmpOp::Eq, lhs: any, imm: 0 },
+            Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+            Inst::IntBin { dst: hits_add, ty: Ty::I64, op: IntBinOp::Add, lhs: hits, rhs: iv_n },
+            Inst::Select { dst: hits_n, ty: Ty::I64, cond: eq, tval: hits_add, fval: hits },
+            Inst::IntBinImm { dst: ptr_n, ty: Ty::I64, op: IntBinOp::Add, lhs: ptr, imm: 32 },
+        ];
+        f.blocks[head.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_n, rhs: len, then_bb: head, else_bb: exit };
+        let ret_v = f.new_val(Ty::I64);
+        f.blocks[exit.index()].phis = vec![Phi { dst: ret_v, ty: Ty::I64, args: vec![(e0, z0), (head, hits_n)] }];
+        f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret_v)]);
+        f.verify().unwrap();
+
+        let mut u = f.clone();
+        let mut done = Vec::new();
+        assert_eq!(partial(&mut u, 3, &mut done), 1, "GVN 2x V128 struct32 loop must unroll 4x");
+        assert_eq!(partial(&mut u, 3, &mut done), 0, "must not double-unroll");
+        crate::sccp::run(&mut u);
+        u.verify().unwrap();
+        let max_vloads = u
+            .blocks
+            .iter()
+            .map(|b| b.insts.iter().filter(|i| matches!(i, Inst::VecLoad { .. })).count())
+            .max()
+            .unwrap_or(0);
+        assert_eq!(max_vloads, 8, "4x unrolled 2x V128 struct32 loop must have 8 VecLoads (128B/iter):\n{}", crate::dump::text(&u));
+        // Wave 120: the 4x-unrolled `struct32_eq_scan` must ALSO split `hits` into 4 parallel accumulators
+        // (`>= 7` header phis: iv, ptr, counter, + 4 independent `hits` phis)!
+        let main_bb = u
+            .blocks
+            .iter()
+            .max_by_key(|b| b.insts.iter().filter(|i| matches!(i, Inst::VecLoad { .. })).count())
+            .unwrap();
+        assert!(
+            main_bb.phis.len() >= 7,
+            "4x unrolled struct32_eq_scan must split `hits` into 4 parallel accumulators (phis={}):\n{}",
+            main_bb.phis.len(),
+            crate::dump::text(&u)
+        );
+
+        // Guard: if header phi IS in `vec_done`, must NOT double-unroll!
+        let mut guarded = f.clone();
+        guarded.vec_done.push(iv);
+        assert_eq!(partial(&mut guarded, 3, &mut Vec::new()), 0, "vec_done loop must not double-unroll");
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let j = crate::vectorize::neon_tests::jit(vec![
+                crate::emit_a64::compile_fn(&f).expect("scalar_v128"),
+                crate::emit_a64::compile_fn(&u).expect("unrolled_v128"),
+            ]);
+            let g0: extern "C" fn(*const u64, usize, *const u64) -> usize =
+                unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+            let g1: extern "C" fn(*const u64, usize, *const u64) -> usize =
+                unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+            let target = [0x1111u64, 0x2222, 0x3333, 0x4444];
+            for n in [0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 65] {
+                let mut arr = Vec::with_capacity(n * 4);
+                for i in 0..n {
+                    if i == 0 || i == 3 || i == 7 || i + 1 == n {
+                        arr.extend_from_slice(&target);
+                    } else {
+                        arr.extend_from_slice(&[0x1111, 0x2222, 0x3333, i as u64]);
+                    }
+                }
+                assert_eq!(g0(arr.as_ptr(), n, target.as_ptr()), g1(arr.as_ptr(), n, target.as_ptr()), "n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave120_parallel_multi_accumulator_unroll_and_live_jit() {
+        use crate::ir::AbiReg;
+        // 1. Top-tested indirect gather sum + bitwise AND (`sum += table[idx[i]]; mask &= table[idx[i]]`):
+        //    non-vectorizable gather loop unrolled 4x with BOTH `Add` (id=0) AND `And` (id=!0) split into
+        //    4 independent parallel accumulators each!
+        let mut f = SsaFn::new(0, "gather_sum_and_w120".into());
+        let (e0, head, body, exit) = (f.new_block(), f.new_block(), f.new_block(), f.new_block());
+        let (tbl, idx, len, z0, all1, iv, sum, mask, k, val, sum_n, mask_n, iv_n, ret) = (
+            f.new_val(Ty::Ptr),
+            f.new_val(Ty::Ptr),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+        );
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, tbl),
+            (AbiReg::Gpr(1), Ty::Ptr, idx),
+            (AbiReg::Gpr(2), Ty::I64, len),
+        ];
+        f.blocks[e0.index()].insts = vec![
+            Inst::Param { dst: tbl, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: idx, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: all1, ty: Ty::I64, val: u64::MAX },
+        ];
+        f.blocks[e0.index()].term = Terminator::Jump(head);
+        f.blocks[head.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(e0, z0), (body, iv_n)] },
+            Phi { dst: sum, ty: Ty::I64, args: vec![(e0, z0), (body, sum_n)] },
+            Phi { dst: mask, ty: Ty::I64, args: vec![(e0, all1), (body, mask_n)] },
+        ];
+        f.blocks[head.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: len, then_bb: body, else_bb: exit };
+        f.blocks[body.index()].insts = vec![
+            Inst::LoadIdx { dst: k, ty: Ty::I64, base: idx, idx: iv, scale: 3 },
+            Inst::LoadIdx { dst: val, ty: Ty::I64, base: tbl, idx: k, scale: 3 },
+            Inst::IntBin { dst: sum_n, ty: Ty::I64, op: IntBinOp::Add, lhs: sum, rhs: val },
+            Inst::IntBin { dst: mask_n, ty: Ty::I64, op: IntBinOp::And, lhs: mask, rhs: val },
+            Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[body.index()].term = Terminator::Jump(head);
+        f.blocks[exit.index()].insts = vec![Inst::IntBin { dst: ret, ty: Ty::I64, op: IntBinOp::Xor, lhs: sum, rhs: mask }];
+        f.blocks[exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]);
+        f.verify().unwrap();
+
+        let mut u = f.clone();
+        assert_eq!(partial(&mut u, 3, &mut Vec::new()), 1, "gather sum+and loop must unroll 4x");
+        crate::sccp::run(&mut u);
+        u.verify().unwrap();
+        let max_phis = u.blocks.iter().map(|b| b.phis.len()).max().unwrap_or(0);
+        assert!(
+            max_phis >= 10,
+            "4x unrolled dual reduction must have >= 10 phis (iv + counter + 4 sum + 4 mask, got {max_phis}):\n{}",
+            crate::dump::text(&u)
+        );
+
+        // 2. Product reduction (`Mul`, non-zero identity = `1`!):
+        let (mut b, ps) = Build::new(2, 3);
+        let one = b.konst(1);
+        let zero = b.konst(0);
+        b.br(ICmpOp::ULt, zero, ps[0], 1, 2);
+        b.to(1);
+        let (i, prod) = (b.phi(&[(0, zero)]), b.phi(&[(0, ps[1])]));
+        let term = b.imm(IntBinOp::Or, i, 1);
+        let prod_n = b.bin(IntBinOp::Mul, prod, term);
+        let i_n = b.imm(IntBinOp::Add, i, 1);
+        b.arg(i, 1, i_n);
+        b.arg(prod, 1, prod_n);
+        b.br(ICmpOp::ULt, i_n, ps[0], 1, 2);
+        b.to(2);
+        let out = b.phi(&[(0, one), (1, prod_n)]);
+        b.ret(&[out]);
+        let mul_f = b.f;
+        mul_f.verify().unwrap();
+        let mut mul_u = mul_f.clone();
+        assert_eq!(partial(&mut mul_u, 3, &mut Vec::new()), 1);
+        crate::sccp::run(&mut mul_u);
+        mul_u.verify().unwrap();
+        for n in [0u64, 1, 2, 3, 4, 5, 7, 8, 9, 17, 33] {
+            let r0 = crate::interp::run_with(&mul_f, &[n, 7], 10_000, |_, _| {}).end;
+            let r1 = crate::interp::run_with(&mul_u, &[n, 7], 10_000, |_, _| {}).end;
+            assert_eq!(r0, r1, "mul parallel-acc mismatch at n={n}");
+        }
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let j = crate::vectorize::neon_tests::jit(vec![
+                crate::emit_a64::compile_fn(&f).expect("gather_s"),
+                crate::emit_a64::compile_fn(&u).expect("gather_u"),
+            ]);
+            let g0: extern "C" fn(*const u64, *const u64, usize) -> u64 =
+                unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+            let g1: extern "C" fn(*const u64, *const u64, usize) -> u64 =
+                unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+            let table: Vec<u64> = (0..64).map(|i| 0xF0F0_0000_0000_0001u64 ^ (i * 0x10103)).collect();
+            for n in [0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 65] {
+                let idxs: Vec<u64> = (0..n).map(|i| ((i * 13 + 5) % 64) as u64).collect();
+                assert_eq!(
+                    g0(table.as_ptr(), idxs.as_ptr(), n),
+                    g1(table.as_ptr(), idxs.as_ptr(), n),
+                    "live ARM64 MAP_JIT gather sum+and mismatch n={n}"
+                );
+            }
+        }
     }
 }

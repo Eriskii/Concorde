@@ -21,12 +21,14 @@ use super::*;
 use crate::clone::{clone_blocks, definitions, repair};
 use crate::vectorize::legal::Search;
 
-/// Iterations of the original loop before the vector loop starts.
+/// Iterations of the original loop before the vector loop starts (single-load aligned search).
 const FIRST: u64 = 16;
 /// The vector loop only starts if at least as many would be left.
 const WORTH: u64 = 24;
 /// Bytes read at once at most. Any page is larger.
 const BLOCK: u32 = 128;
+/// Smallest OS memory page size on any supported target (bytes).
+const PAGE: u64 = 4096;
 
 pub(super) fn generate(
     f: &mut SsaFn,
@@ -36,12 +38,20 @@ pub(super) fn generate(
     target: OptTarget,
     force: Option<u32>,
 ) -> Result<(), &'static str> {
+    if s.loads.len() >= 2 {
+        return generate_multi(f, p, s, preds, target, force);
+    }
     let seen = p.needed();
-    let load = &p.accesses[s.load];
+    let load = &p.accesses[s.loads[0]];
     let size = load.elem.bits() / 8;
     let vf = 128 / narrowest(p, &seen);
     let (pre, outside) = preheader(f, p, preds)?;
-    let ops = p.graph.nodes.iter().zip(&seen).filter(|n| *n.1 && elem_or_mask(*n.0)).count();
+    let is_lut = supports(target, VecOp::Tbl, VecElem::I8) && byte_set_mask(&p.graph, s.stop).is_some();
+    let ops = if is_lut {
+        5
+    } else {
+        p.graph.nodes.iter().zip(&seen).filter(|n| *n.1 && elem_or_mask(*n.0)).count()
+    };
     let mut uf = force.unwrap_or(match ops {
         0..=4 => 4,
         5..=9 => 2,
@@ -63,6 +73,7 @@ pub(super) fn generate(
     // ── The original loop, with its limit ──
     let entry = new_block(f);
     let mut g = Gen::new(f, p, target, vf, entry);
+    g.init_entry_vals(&outside);
     let (n, _) = g.iterations();
     let ty = s.limit.ty;
     let real = g.lin(&s.limit.rhs, ty);
@@ -94,7 +105,11 @@ pub(super) fn generate(
     let index = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: from, rhs: into });
 
     // ── The first block ──
-    let e = p.graph.elem(s.stop).ok_or("a search that always ends")?.to_int();
+    let e = if is_lut {
+        VecElem::I8
+    } else {
+        p.graph.elem(s.stop).ok_or("a search that always ends")?.to_int()
+    };
     let parts = g.parts_of(lanes, e);
     let whole = new_block(g.f);
     g.cur = whole;
@@ -156,7 +171,8 @@ pub(super) fn generate(
         })
         .collect();
     g.cur = found;
-    let lane = g.first_lane(&which, e, lanes);
+    let masks = if ne_xor(&p.graph, s.stop, e).is_some() { g.diffs_to_masks(&which, e) } else { which };
+    let lane = g.first_lane(&masks, e, lanes);
     let hit = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: index4, rhs: lane });
     // It may be behind the end.
     let inside = g.push(Ty::I8, |dst| Inst::ICmp { dst, ty: Ty::I64, op: ICmpOp::ULt, lhs: hit, rhs: n });
@@ -182,7 +198,7 @@ pub(super) fn generate(
     let mut values: Vec<(Val, Val)> = Vec::new();
     for h in &header_phis {
         let rec = rec(h.dst).ok_or("a header phi that is no recurrence")?;
-        let init = g.entry_value(h.dst, &outside);
+        let init = g.entry_value(h.dst);
         values.push((init, g.advance(init, &rec, done)));
     }
     if g.bad {
@@ -220,13 +236,431 @@ pub(super) fn generate(
     Ok(())
 }
 
+/// Multi-array early-exit search (`memcmp`, `slice::eq`, `str::eq`, `zip().position()`): reads strictly within the
+/// current 4 KiB page for every array so no vector load can ever cross onto an unmapped page. When a pointer approaches
+/// a 4 KiB page boundary, steps `lanes` iterations across the boundary in the cloned scalar loop and re-enters the
+/// vector loop on the new page.
+fn generate_multi(
+    f: &mut SsaFn,
+    p: &Plan,
+    s: &Search,
+    preds: &[Vec<BlockId>],
+    target: OptTarget,
+    force: Option<u32>,
+) -> Result<(), &'static str> {
+    let seen = p.needed();
+    let vf = 128 / narrowest(p, &seen);
+    let bundle_id = s.loads.first().and_then(|&i| p.accesses[i].bundle).filter(|&bid| {
+        s.loads.iter().all(|&i| p.accesses[i].bundle == Some(bid))
+    });
+    let max_size = match bundle_id {
+        Some(bid) => p.groups[p.bundles[bid as usize].group as usize].step as u32,
+        None => s.loads.iter().map(|&i| p.accesses[i].elem.bits() / 8).max().unwrap_or(1),
+    };
+    let (pre, outside) = preheader(f, p, preds)?;
+    let is_lut = supports(target, VecOp::Tbl, VecElem::I8) && byte_set_mask(&p.graph, s.stop).is_some();
+    let ops = if is_lut {
+        5
+    } else {
+        p.graph.nodes.iter().zip(&seen).filter(|n| *n.1 && elem_or_mask(*n.0)).count()
+    };
+    let arm = !target.is_x86_64();
+    let max_bytes = if bundle_id.is_some() {
+        if target.is_x86_64() && max_size >= 32 { 64 } else { 128 }
+    } else if s.loads.len() == 2 && (ops <= 4 || (arm && ops <= 6)) {
+        64
+    } else {
+        32
+    };
+    let mut uf = force.unwrap_or(if bundle_id.is_some() {
+        if target.is_x86_64() && max_size >= 32 { 1 } else { 2 }
+    } else if s.loads.len() == 2 && (ops <= 4 || (arm && ops <= 6)) {
+        4
+    } else if ops <= 5 {
+        2
+    } else {
+        1
+    });
+    let known = p.counts.iter().try_fold(u64::MAX, |m, c| Some(m.min(c.konst?)));
+    while uf > 1
+        && (uf * vf * max_size > max_bytes
+            || uf * vf > p.max_lanes
+            || (force.is_none() && known.is_some_and(|n| n < (uf * vf) as u64)))
+    {
+        uf /= 2;
+    }
+    let lanes = uf * vf;
+    if lanes * max_size > 128 || lanes > p.max_lanes {
+        return Err("a search with too many vectors");
+    }
+    let bottom = s.limit.count.stay == p.header;
+    let inclusive = matches!(s.limit.op, ICmpOp::ULe | ICmpOp::SLe | ICmpOp::UGe | ICmpOp::SGe);
+    let bias = bottom as u64 + inclusive as u64;
+    if force.is_none() && known.is_some_and(|n| n < vf as u64) {
+        return Err("too few iterations");
+    }
+
+    // ── Entry: jump straight to SIMD when `n >= vf` (zero scalar warmup blocking `len = 16..72` / `len = 64`!) ──
+    let entry = new_block(f);
+    let mut g = Gen::new(f, p, target, vf, entry);
+    g.init_entry_vals(&outside);
+    let (n, _) = g.iterations();
+    let ty = s.limit.ty;
+    let real = g.lin(&s.limit.rhs, ty);
+    let mut go_vec = g.push(Ty::I8, |dst| Inst::ICmpImm {
+        dst,
+        ty: Ty::I64,
+        op: ICmpOp::UGe,
+        lhs: n,
+        imm: vf as u64,
+    });
+    for c in &p.checks {
+        let ok = g.check(c, vf, lanes, n);
+        let prev = go_vec;
+        go_vec = g.push(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::And, lhs: prev, rhs: ok });
+    }
+
+    // ── `first`: runs ONCE on entry to the two-tier (`uf*vf` 64B/iter + `vf` 16B/iter) page-safe SIMD path ──
+    let first = new_block(g.f);
+    g.first = first;
+    g.cur = first;
+    g.find_fixed(&seen);
+    if !g.ivs.is_empty() {
+        return Err("a search for something that depends on the counter");
+    }
+    let e = if is_lut {
+        VecElem::I8
+    } else {
+        p.graph.elem(s.stop).ok_or("a search that always ends")?.to_int()
+    };
+    let parts = g.parts_of(lanes, e);
+    let used_groups: Vec<usize> = (0..p.groups.len())
+        .filter(|&gi| s.loads.iter().any(|&li| p.accesses[li].group as usize == gi))
+        .collect();
+    let group_starts: Vec<Val> = used_groups.iter().map(|&gi| g.lin(&p.groups[gi].start, Ty::Ptr)).collect();
+    let lim_start = g.lin(&s.limit.start, ty);
+    let lim_rec = Rec { start: s.limit.start, step: s.limit.step, nuw: false, nsw: false };
+    let zero_idx = g.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: 0 });
+    let one_i8 = g.push(Ty::I8, |dst| Inst::Const { dst, ty: Ty::I8, val: 1 });
+
+    // ── `outer`: computes how many complete chunks fit on the current 4 KiB page for ALL arrays ──
+    let (outer, cross, vhead, vstep, vdone, found, back, copied_left) = (
+        new_block(g.f),
+        new_block(g.f),
+        new_block(g.f),
+        new_block(g.f),
+        new_block(g.f),
+        new_block(g.f),
+        new_block(g.f),
+        new_block(g.f),
+    );
+    let has_tail_vec = uf > 1;
+    let tail_blks = has_tail_vec.then(|| (new_block(g.f), new_block(g.f), new_block(g.f), new_block(g.f), new_block(g.f)));
+    g.f.blocks[first.index()].term = Terminator::Jump(outer);
+    g.cur = outer;
+    let idx_o = g.phi(outer, first, zero_idx);
+    let rem = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: n, rhs: idx_o });
+    let outer_check = new_block(g.f);
+    g.f.blocks[outer.index()].term = br_imm(ICmpOp::ULt, rem, vf as u64, back, outer_check);
+
+    g.cur = outer_check;
+    let mut ptrs_o: Vec<Val> = Vec::with_capacity(used_groups.len());
+    for (&gi, &start_p) in used_groups.iter().zip(&group_starts) {
+        let step = p.groups[gi].step as u64;
+        let byte_off = match step {
+            1 => idx_o,
+            k if k.is_power_of_two() => g.int_imm(IntBinOp::Shl, idx_o, k.trailing_zeros() as u64),
+            k => g.int_imm(IntBinOp::Mul, idx_o, k),
+        };
+        let ptr_g = g.push(Ty::Ptr, |dst| Inst::IntBin {
+            dst,
+            ty: Ty::I64,
+            op: IntBinOp::Add,
+            lhs: start_p,
+            rhs: byte_off,
+        });
+        ptrs_o.push(ptr_g);
+    }
+    let page_c = g.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: PAGE });
+    let mut safe = rem;
+    if let Some(bid) = bundle_id {
+        let b = &p.bundles[bid as usize];
+        let pos = used_groups.iter().position(|&gi| gi == b.group as usize).expect("used group");
+        let base_p = ptrs_o[pos];
+        let addr = if b.off == 0 {
+            base_p
+        } else {
+            g.int_imm(IntBinOp::Add, base_p, b.off as u64)
+        };
+        let within = g.int_imm(IntBinOp::And, addr, PAGE - 1);
+        let bytes_left = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: page_c, rhs: within });
+        let elems_left = g.int_imm(IntBinOp::LShr, bytes_left, max_size.trailing_zeros() as u64);
+        let lt = g.push(Ty::I8, |dst| Inst::ICmp { dst, ty: Ty::I64, op: ICmpOp::ULt, lhs: elems_left, rhs: safe });
+        safe = g.push(Ty::I64, |dst| Inst::Select { dst, ty: Ty::I64, cond: lt, tval: elems_left, fval: safe });
+    } else {
+        for &li in &s.loads {
+            let a = &p.accesses[li];
+            let pos = used_groups.iter().position(|&gi| gi == a.group as usize).expect("used group");
+            let base_p = ptrs_o[pos];
+            let addr = if a.off == 0 {
+                base_p
+            } else {
+                g.int_imm(IntBinOp::Add, base_p, a.off as u64)
+            };
+            let within = g.int_imm(IntBinOp::And, addr, PAGE - 1);
+            let bytes_left = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: page_c, rhs: within });
+            let sz = a.elem.bits() / 8;
+            let elems_left = if sz == 1 {
+                bytes_left
+            } else {
+                g.int_imm(IntBinOp::LShr, bytes_left, sz.trailing_zeros() as u64)
+            };
+            let lt = g.push(Ty::I8, |dst| Inst::ICmp { dst, ty: Ty::I64, op: ICmpOp::ULt, lhs: elems_left, rhs: safe });
+            safe = g.push(Ty::I64, |dst| Inst::Select { dst, ty: Ty::I64, cond: lt, tval: elems_left, fval: safe });
+        }
+    }
+    let chunk = g.int_imm(IntBinOp::And, safe, !(lanes as u64 - 1));
+    let end_idx = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: idx_o, rhs: chunk });
+    let on_zero_chunk = tail_blks.map_or(cross, |tb| tb.0);
+    g.f.blocks[outer_check.index()].term = br_imm(ICmpOp::Eq, chunk, 0, on_zero_chunk, vhead);
+
+    // ── `cross`: one array is within `vf` elems of a 4 KiB page boundary; run `vf` scalar iters in `copied` ──
+    g.cur = cross;
+    let cross_idx = g.int_imm(IntBinOp::Add, idx_o, vf as u64);
+    let cross_fin = g.push(Ty::I8, |dst| Inst::ICmp { dst, ty: Ty::I64, op: ICmpOp::UGe, lhs: cross_idx, rhs: n });
+    let cross_k = if bias == 0 { cross_idx } else { g.int_imm(IntBinOp::Sub, cross_idx, bias) };
+    let cross_lim_raw = g.advance(lim_start, &lim_rec, cross_k);
+    let cross_lim = g.push(ty, |dst| Inst::Select { dst, ty, cond: cross_fin, tval: real, fval: cross_lim_raw });
+    g.f.blocks[cross.index()].term = Terminator::Jump(back);
+
+    // ── `vhead` / `vstep` / `vdone`: wide `uf*vf` (`64B/iter` `ldp q`) inner SIMD loop (ZERO page checks inside!) ──
+    let idx_v = g.phi(vhead, outer_check, idx_o);
+    let ptrs_v: Vec<Val> = ptrs_o.iter().map(|&p0| g.phi(vhead, outer_check, p0)).collect();
+    g.cur = vhead;
+    let hits = g.hits_multi(s.stop, e, lanes, &used_groups, &ptrs_v);
+    g.any(&hits, found, vstep);
+
+    g.cur = vstep;
+    let idx_v_next = g.int_imm(IntBinOp::Add, idx_v, lanes as u64);
+    let mut ptrs_v_next = Vec::with_capacity(used_groups.len());
+    for (&gi, &pv) in used_groups.iter().zip(&ptrs_v) {
+        let imm = (p.groups[gi].step * lanes as i64) as u64;
+        ptrs_v_next.push(g.push(Ty::Ptr, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: pv, imm }));
+    }
+    g.f.blocks[vstep.index()].term = Terminator::BrICmp {
+        ty: Ty::I64,
+        op: ICmpOp::ULt,
+        lhs: idx_v_next,
+        rhs: end_idx,
+        then_bb: vhead,
+        else_bb: vdone,
+    };
+    g.f.blocks[vhead.index()].phis[0].args.push((vstep, idx_v_next));
+    for (k, &pn) in ptrs_v_next.iter().enumerate() {
+        g.f.blocks[vhead.index()].phis[k + 1].args.push((vstep, pn));
+    }
+
+    let cost = g.cost(&[vhead, vstep]).weight;
+    let limit_ratio = if bundle_id.is_some() { 0.85 } else { 0.75 };
+    if force.is_none() && cost >= limit_ratio * p.scalar_cost as f64 * lanes as f64 {
+        return Err("vectors are not faster");
+    }
+
+    g.cur = vdone;
+    g.f.blocks[vdone.index()].term = Terminator::BrICmp {
+        ty: Ty::I64,
+        op: ICmpOp::ULt,
+        lhs: idx_v_next,
+        rhs: n,
+        then_bb: outer,
+        else_bb: back,
+    };
+
+    // ── `found`: locate exact first hitting lane in `vhead` ──
+    g.cur = found;
+    let is_raw_diff = ne_xor(&p.graph, s.stop, e).is_some()
+        || g.bundle_eq_mask(s.stop).is_some_and(|(bid, _, neg)| neg && p.bundles[bid as usize].elem == e);
+    let masks = if is_raw_diff { g.diffs_to_masks(&hits, e) } else { hits };
+    let lane = g.first_lane(&masks, e, lanes);
+    let hit = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: idx_v, rhs: lane });
+    g.f.blocks[found.index()].term = Terminator::Jump(back);
+
+    // ── Optional `vf` (`16B/iter`) SIMD tail tier for `vf <= safe < lanes` (handles `len = 16..63` + 64B tail!) ──
+    let mut tail_done_hit: Option<(BlockId, Val, BlockId, Val, BlockId)> = None;
+    if let Some((tcheck, thead, tstep, tdone, tfound)) = tail_blks {
+        g.cur = tcheck;
+        let tchunk = g.int_imm(IntBinOp::And, safe, !(vf as u64 - 1));
+        let tend_idx = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: idx_o, rhs: tchunk });
+        g.f.blocks[tcheck.index()].term = br_imm(ICmpOp::Eq, tchunk, 0, cross, thead);
+
+        let idx_t = g.phi(thead, tcheck, idx_o);
+        let ptrs_t: Vec<Val> = ptrs_o.iter().map(|&p0| g.phi(thead, tcheck, p0)).collect();
+        g.cur = thead;
+        let thits = g.hits_multi(s.stop, e, vf, &used_groups, &ptrs_t);
+        g.any(&thits, tfound, tstep);
+
+        g.cur = tstep;
+        let idx_t_next = g.int_imm(IntBinOp::Add, idx_t, vf as u64);
+        let mut ptrs_t_next = Vec::with_capacity(used_groups.len());
+        for (&gi, &pt) in used_groups.iter().zip(&ptrs_t) {
+            let imm = (p.groups[gi].step * vf as i64) as u64;
+            ptrs_t_next.push(g.push(Ty::Ptr, |dst| Inst::IntBinImm { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: pt, imm }));
+        }
+        g.f.blocks[tstep.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: idx_t_next,
+            rhs: tend_idx,
+            then_bb: thead,
+            else_bb: tdone,
+        };
+        g.f.blocks[thead.index()].phis[0].args.push((tstep, idx_t_next));
+        for (k, &pn) in ptrs_t_next.iter().enumerate() {
+            g.f.blocks[thead.index()].phis[k + 1].args.push((tstep, pn));
+        }
+
+        g.cur = tdone;
+        g.f.blocks[tdone.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: idx_t_next,
+            rhs: n,
+            then_bb: outer,
+            else_bb: back,
+        };
+
+        g.cur = tfound;
+        let tmasks = if is_raw_diff { g.diffs_to_masks(&thits, e) } else { thits };
+        let tlane = g.first_lane(&tmasks, e, vf);
+        let thit = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Add, lhs: idx_t, rhs: tlane });
+        g.f.blocks[tfound.index()].term = Terminator::Jump(back);
+        tail_done_hit = Some((tdone, idx_t_next, tfound, thit, thead));
+    }
+
+    // ── `back`: resume cloned scalar loop at `done` with `copied_lim` / `is_final` ──
+    let done = g.phi(back, outer, idx_o);
+    g.f.blocks[back.index()].phis[0].args.extend([(cross, idx_o), (vdone, idx_v_next), (found, hit)]);
+    let is_final = g.phi(back, outer, one_i8);
+    g.f.blocks[back.index()].phis[1].args.extend([(cross, cross_fin), (vdone, one_i8), (found, one_i8)]);
+    let copied_lim = g.phi(back, outer, real);
+    g.f.blocks[back.index()].phis[2].args.extend([(cross, cross_lim), (vdone, real), (found, real)]);
+    let next_idx = g.phi(back, outer, idx_o);
+    g.f.blocks[back.index()].phis[3].args.extend([(cross, cross_idx), (vdone, idx_v_next), (found, hit)]);
+    // Wire `outer` back-edges (`vdone`, optional `tdone`, and `copied_left` when crossing a page boundary).
+    g.f.blocks[outer.index()].phis[0].args.extend([(vdone, idx_v_next), (copied_left, next_idx)]);
+    if let Some((tdone, idx_t_next, tfound, thit, _)) = tail_done_hit {
+        g.f.blocks[back.index()].phis[0].args.extend([(tdone, idx_t_next), (tfound, thit)]);
+        g.f.blocks[back.index()].phis[1].args.extend([(tdone, one_i8), (tfound, one_i8)]);
+        g.f.blocks[back.index()].phis[2].args.extend([(tdone, real), (tfound, real)]);
+        g.f.blocks[back.index()].phis[3].args.extend([(tdone, idx_t_next), (tfound, thit)]);
+        g.f.blocks[outer.index()].phis[0].args.push((tdone, idx_t_next));
+    }
+
+    g.cur = back;
+    let header_phis = g.f.blocks[p.header.index()].phis.clone();
+    let rec = |v: Val| p.header_ivs.iter().find(|i| i.phi == v).map(|i| i.rec);
+    let mut values: Vec<(Val, Val)> = Vec::new();
+    for h in &header_phis {
+        let rec = rec(h.dst).ok_or("a header phi that is no recurrence")?;
+        let init = g.entry_value(h.dst);
+        values.push((init, g.advance(init, &rec, done)));
+    }
+    let _ = parts;
+    if g.bad {
+        return Err("an operation the target does not have");
+    }
+
+    // ── From here on nothing can fail ──
+    let f = g.f;
+    let copy = clone_blocks(f, &p.blocks);
+    let copied = copy.block(p.header);
+    f.blocks[entry.index()].term = Terminator::BrIf { cond: go_vec, then_bb: first, else_bb: p.header };
+    f.blocks[back.index()].term = Terminator::Jump(copied);
+
+    let (test, l) = (&s.limit.count, &s.limit);
+    let copy_test = copy.block(test.block);
+    let copy_stay = copy.block(test.stay);
+    let copy_lhs = copy.val(l.lhs);
+    f.blocks[copy_test.index()].term =
+        Terminator::BrICmp { ty, op: l.op, lhs: copy_lhs, rhs: copied_lim, then_bb: copy_stay, else_bb: copied_left };
+    for a in f.blocks[test.exit.index()].phis.iter_mut().flat_map(|p| &mut p.args) {
+        if a.0 == copy_test {
+            a.0 = copied_left;
+        }
+    }
+    f.blocks[copied_left.index()].term = Terminator::BrIf { cond: is_final, then_bb: test.exit, else_bb: outer };
+    for (i, (init, resumed)) in values.into_iter().enumerate() {
+        let h = &mut f.blocks[p.header.index()].phis[i];
+        h.args.retain(|a| !outside.contains(&a.0));
+        h.args.push((entry, init));
+        f.blocks[copied.index()].phis[i].args.push((back, resumed));
+    }
+    let mut done_blocks = vec![p.header, copied, vhead, outer];
+    if let Some((_, _, _, _, thead)) = tail_done_hit {
+        done_blocks.push(thead);
+    }
+    for b in done_blocks {
+        let phis = f.blocks[b.index()].phis.iter().map(|p| p.dst);
+        f.vec_done.extend(phis);
+    }
+    enter(f, p, pre, &outside, entry);
+    repair(f, &definitions(&[copy]));
+    Ok(())
+}
+
+/// If `stop` is an integer inequality `a != b` (`Not(Cmp(Eq, a, b))`) at element type `e`, returns `(a, b)` so the
+/// hot search loop can test `Xor(a, b)` (or `a` directly when `b == 0`) with `VecAnyTrue`, deferring the all-ones
+/// mask conversion `Not(CmEq(diff, 0))` to the cold `found` block.
+fn ne_xor(g: &Graph, stop: Id, e: VecElem) -> Option<(Id, Id)> {
+    let Node::Not(c) = g.at(stop) else { return None };
+    let Node::Cmp { op: Cmp::Eq, elem, a, b } = g.at(c) else { return None };
+    (!elem.is_float() && elem == e).then_some((a, b))
+}
+
 /// Whether a node is work for the vector loop.
 fn elem_or_mask(n: Node) -> bool {
     !matches!(n, Node::Splat { .. } | Node::Const { .. } | Node::True | Node::False | Node::Load { .. })
 }
 
 impl Gen<'_> {
-    /// The lanes of a block at `ptr` that stop the search, as masks for lanes of `e`.
+    fn stop_vecs(&mut self, stop: Id, e: VecElem) -> Vec<Val> {
+        if let Some((lhs, rhs)) = ne_xor(&self.p.graph, stop, e) {
+            let is_zero = |id| matches!(self.p.graph.at(id), Node::Const { bits: 0, .. });
+            return (0..self.parts(e))
+                .map(|k| {
+                    if is_zero(rhs) {
+                        self.value(lhs, k)
+                    } else if is_zero(lhs) {
+                        self.value(rhs, k)
+                    } else {
+                        let a = self.value(lhs, k);
+                        let b = self.value(rhs, k);
+                        self.bin(e, VecBinOp::Xor, a, b)
+                    }
+                })
+                .collect();
+        }
+        if let Some((bid, invs, true)) = self.bundle_eq_mask(stop)
+            && self.p.bundles[bid as usize].elem == e
+        {
+            return (0..self.parts(e)).map(|k| self.emit_bundle_eq_diff(bid, invs, k)).collect();
+        }
+        (0..self.parts(e)).map(|k| self.mask(stop, e, k)).collect()
+    }
+
+    /// Converts raw non-zero difference vectors from [`ne_xor`] into all-ones/all-zeros masks for [`first_lane`].
+    fn diffs_to_masks(&mut self, diffs: &[Val], e: VecElem) -> Vec<Val> {
+        let z = self.konst(0, 0);
+        diffs
+            .iter()
+            .map(|&d| {
+                let eq = self.bin(e, VecBinOp::CmEq, d, z);
+                self.un(e, VecUnOp::Not, eq)
+            })
+            .collect()
+    }
+
+    /// The lanes of a block at `ptr` that stop the search, as masks (or [`ne_xor`] diffs) for lanes of `e`.
     fn hits(&mut self, stop: Id, e: VecElem, lanes: u32, group: u32, ptr: Val) -> Vec<Val> {
         self.lanes = lanes;
         self.memo.clear();
@@ -235,7 +669,21 @@ impl Gen<'_> {
         self.st.ptrs = vec![Val::INVALID; self.p.groups.len()];
         self.st.ptrs[group as usize] = ptr;
         self.accesses();
-        (0..self.parts(e)).map(|k| self.mask(stop, e, k)).collect()
+        self.stop_vecs(stop, e)
+    }
+
+    /// The lanes of a multi-array chunk at `ptrs` that stop the search, as masks (or [`ne_xor`] diffs) for lanes of `e`.
+    fn hits_multi(&mut self, stop: Id, e: VecElem, lanes: u32, groups: &[usize], ptrs: &[Val]) -> Vec<Val> {
+        self.lanes = lanes;
+        self.memo.clear();
+        self.raw.clear();
+        self.mixed.clear();
+        self.st.ptrs = vec![Val::INVALID; self.p.groups.len()];
+        for (&gi, &ptr) in groups.iter().zip(ptrs) {
+            self.st.ptrs[gi] = ptr;
+        }
+        self.accesses();
+        self.stop_vecs(stop, e)
     }
 
     /// Goes to `yes` if any lane of `hits` is set, else to `no`.
@@ -255,8 +703,20 @@ impl Gen<'_> {
     /// The number of the first lane that is set in `hits`, masks for lanes of `e`; one is.
     fn first_lane(&mut self, hits: &[Val], e: VecElem, lanes: u32) -> Val {
         self.lanes = lanes;
-        // As narrow as it takes for all in one vector, but not narrower than bytes.
-        let to = int_of((128 / lanes).clamp(8, e.bits()));
+        // As narrow as it takes for all in one vector, but not narrower than bytes — and only narrow if the target
+        // supports mask narrowing (`UnzipEven` or `Tbl`), otherwise keep `e` so baseline SSE2 `u16`/`u32`/`u64`
+        // searches stay 100% legal without `self.bad`!
+        let mut to = int_of((128 / lanes).clamp(8, e.bits()));
+        if to != e && !supports(self.target, VecOp::Tbl, VecElem::I8) {
+            let mut cur = to;
+            while cur.bits() < e.bits() {
+                if !supports(self.target, VecOp::Bin(VecBinOp::UnzipEven), cur) {
+                    to = e;
+                    break;
+                }
+                cur = cur.widen().expect("narrower");
+            }
+        }
         let per = to.lanes() as u64;
         self.need(VecOp::FirstTrue, to);
         let mut first: Option<Val> = None;

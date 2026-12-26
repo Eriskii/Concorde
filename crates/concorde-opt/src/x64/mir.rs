@@ -39,12 +39,13 @@ pub const SCRATCH_XMM: u8 = 15;
 
 /// System V AMD64 integer argument registers `0..=5` (`rdi, rsi, rdx, rcx, r8, r9`).
 pub const SYSV_ARG_GPRS: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9];
-/// System V AMD64 integer return registers `0..=1` (`rax, rdx`).
-pub const SYSV_RET_GPRS: [u8; 2] = [RAX, RDX];
+/// System V AMD64 integer return registers `0..=1` (`rax, rdx`), extended for closed-world internal
+/// multi-word struct returns `2..=5` (`rcx, rsi, rdi, r8` — all caller-saved, covering `RetAbi::W24/W32/W40/W48`).
+pub const SYSV_RET_GPRS: [u8; 6] = [RAX, RDX, RCX, RSI, RDI, R8];
 /// System V AMD64 floating-point / SIMD argument registers `0..=7` (`xmm0..=xmm7`).
 pub const SYSV_ARG_XMMS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-/// System V AMD64 floating-point / SIMD return registers `0..=1` (`xmm0..=xmm1`).
-pub const SYSV_RET_XMMS: [u8; 2] = [0, 1];
+/// System V AMD64 floating-point / SIMD return registers `0..=1` (`xmm0..=xmm1`), extended `2..=7` for internal multi-reg returns.
+pub const SYSV_RET_XMMS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
 /// System V AMD64 callee-saved GPRs pushed below `rbp`, matching `NativeUnwind::saved_gpr_mask` bits `0..=4`!
 pub const CALLEE_SAVED_GPRS: [u8; 5] = [RBX, R12, R13, R14, R15];
@@ -321,6 +322,12 @@ pub enum X64UnaryOp {
     Tzcnt,
     Popcnt,
     BitRev,
+    /// BMI1 `blsr dst, src` (`src & (src - 1)`, untied 3-op VEX, strictly `+bmi1` gated!).
+    Blsr,
+    /// BMI1 `blsi dst, src` (`src & -src`, untied 3-op VEX, strictly `+bmi1` gated!).
+    Blsi,
+    /// BMI1 `blsmsk dst, src` (`src ^ (src - 1)`, untied 3-op VEX, strictly `+bmi1` gated!).
+    Blsmsk,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,6 +441,11 @@ pub enum X64Inst {
     ImulMemImm { dst: X64Reg, is64: bool, mem: X64Mem, imm: i32 },
     /// Single-operand `mul`/`imul rhs`: implicitly reads `RAX` + `rhs`, writes `RAX` (lo) and `RDX` (hi).
     MulHi { is64: bool, signed: bool, rhs: X64Reg },
+    /// BMI2 flagless unsigned multiply (`+bmi2`): `(dst_hi, dst_lo) = RDX * rhs` (zero `RAX` clobber, zero RFLAGS clobber!).
+    /// When `dst_lo` is `None`, encodes `mulx dst_hi, dst_hi, rhs` (writing ONLY the high half into `dst_hi`).
+    Mulx { dst_hi: X64Reg, dst_lo: Option<X64Reg>, is64: bool, rhs: X64Reg },
+    /// BMI2 zero high bits (`+bmi2`): `dst = src & ((1 << (idx & 0xFF)) - 1)` (1 VEX instruction, zero `RCX` clobber!).
+    Bzhi { dst: X64Reg, is64: bool, src: X64Reg, idx: X64Reg },
     /// Single-operand `div`/`idiv rhs`: implicitly reads `RAX` + `rhs` (zero/sign-extends `RAX -> RDX:RAX`),
     /// writes quotient to `RAX` and remainder to `RDX`.
     DivMod { is64: bool, signed: bool, rhs: X64Reg },
@@ -463,6 +475,9 @@ pub enum X64Inst {
     // ---- Compare & Conditional ----
     Cmp { is64: bool, lhs: X64Reg, rhs: X64Reg },
     CmpImm { is64: bool, lhs: X64Reg, imm: i32 },
+    /// Compact 8-bit `cmp r8, imm8` (`3C imm8` / `80 /7 imm8`), emitted by peephole when `zext_bits[lhs] <= 8`
+    /// and `imm in 128..=255` with unsigned/equality flag consumers (`E|Ne|B|Be|A|Ae`).
+    CmpImm8 { lhs: X64Reg, imm: u8 },
     /// Memory-folded `cmp lhs, [mem]`.
     CmpMem { is64: bool, lhs: X64Reg, mem: X64Mem },
     /// `cmp [mem], imm`, on 1, 2, 4 or 8 bytes (`size` is an unsigned one).
@@ -485,10 +500,12 @@ pub enum X64Inst {
     CMovMem { dst: X64Reg, is64: bool, cc: X64Cc, fval: X64Reg, mem: X64Mem },
 
     // ---- Floating-Point (SSE2 / SSE4.1) ----
-    /// 2-address `addsd/subsd/mulsd/divsd` or `ss` (tied `dst == lhs`).
+    /// 2-address `addsd/subsd/mulsd/divsd` or `ss` (tied `dst == lhs`; 3-op VEX under `+avx`).
     FltBin { dst: X64Reg, is64: bool, op: FltBinOp, lhs: X64Reg, rhs: X64Reg },
-    /// 2-address memory-folded `addsd/subsd/mulsd/divsd dst, [mem]` or `ss` (tied `dst == lhs`; baseline SSE2!).
+    /// 2-address memory-folded `addsd/subsd/mulsd/divsd dst, [mem]` or `ss` (tied `dst == lhs`; 3-op VEX under `+avx`).
     FltBinMem { dst: X64Reg, is64: bool, op: FltBinOp, lhs: X64Reg, mem: X64Mem },
+    /// FMA3 fused multiply-add (`+fma`, single IEEE-754 rounding): `dst = a * b + acc` (`vfmadd231ss/sd/ps/pd`).
+    Fma { dst: X64Reg, is64: bool, packed: bool, acc: X64Reg, a: X64Reg, b: X64Reg },
     /// 2-address IEEE-754 exact `minss/minsd`/`maxss/maxsd` (`dst = (lhs <|> rhs) ? lhs : rhs`; tied `dst == lhs`, NON-commutative!).
     FltMinMax { dst: X64Reg, is64: bool, is_max: bool, lhs: X64Reg, rhs: X64Reg },
     /// 2-address memory-folded `minss/minsd`/`maxss/maxsd dst, [mem]` (tied `dst == lhs`, NON-commutative!).
@@ -635,6 +652,7 @@ impl X64Inst {
             X64Inst::IntOvf { dst_val, lhs, .. } => Some((dst_val, lhs)),
             X64Inst::CMov { dst, fval, .. }
             | X64Inst::CMovMem { dst, fval, .. }
+            | X64Inst::Fma { dst, acc: fval, .. }
             | X64Inst::VecBsl { dst, fval, .. }
             | X64Inst::VecBlendv { dst, fval, .. } => Some((dst, fval)),
             X64Inst::Unary { dst, op, src, .. }
@@ -794,6 +812,7 @@ impl X64Inst {
             X64Inst::VecAnyTrue { is_mask, .. } => (false, !is_mask),
             X64Inst::VecFirstTrue { .. } => (true, false),
             X64Inst::VecBlendv { dst, fval, tval } => (false, dst != fval && dst == tval),
+            X64Inst::Fma { dst, acc, a, b, .. } => (false, dst != acc && (dst == a || dst == b)),
             X64Inst::VecInsert { dst, elem, vec, val, .. } => {
                 (false, elem == VecElem::I64 || (dst != vec && dst == val))
             }
@@ -859,6 +878,7 @@ impl X64Inst {
             | X64Inst::Extend { src, .. }
             | X64Inst::AdcSbbImm { lhs: src, .. }
             | X64Inst::CmpImm { lhs: src, .. }
+            | X64Inst::CmpImm8 { lhs: src, .. }
             | X64Inst::TestImm { lhs: src, .. }
             | X64Inst::BtImm { lhs: src, .. }
             | X64Inst::FltUn { src, .. }
@@ -906,6 +926,7 @@ impl X64Inst {
             X64Inst::Alu { lhs, rhs, .. }
             | X64Inst::Andn { not_lhs: lhs, rhs, .. }
             | X64Inst::BmiShift { lhs, rhs, .. }
+            | X64Inst::Bzhi { src: lhs, idx: rhs, .. }
             | X64Inst::ShldShrdImm { lhs, src: rhs, .. }
             | X64Inst::Imul { lhs, rhs, .. }
             | X64Inst::AdcSbb { lhs, rhs, .. }
@@ -928,6 +949,15 @@ impl X64Inst {
             X64Inst::MulHi { rhs, .. } | X64Inst::DivMod { rhs, .. } => {
                 f(X64Reg::phys(RAX));
                 f(*rhs);
+            }
+            X64Inst::Mulx { rhs, .. } => {
+                f(X64Reg::phys(RDX));
+                f(*rhs);
+            }
+            X64Inst::Fma { acc, a, b, .. } => {
+                f(*acc);
+                f(*a);
+                f(*b);
             }
             X64Inst::ShiftCl { lhs, .. } => {
                 f(*lhs);
@@ -1013,6 +1043,7 @@ impl X64Inst {
             | X64Inst::AluImm { lhs: src, .. }
             | X64Inst::ImulImm { src, .. }
             | X64Inst::MulHi { rhs: src, .. }
+            | X64Inst::Mulx { rhs: src, .. }
             | X64Inst::DivMod { rhs: src, .. }
             | X64Inst::ShiftImm { lhs: src, .. }
             | X64Inst::ShiftCl { lhs: src, .. }
@@ -1021,6 +1052,7 @@ impl X64Inst {
             | X64Inst::Extend { src, .. }
             | X64Inst::AdcSbbImm { lhs: src, .. }
             | X64Inst::CmpImm { lhs: src, .. }
+            | X64Inst::CmpImm8 { lhs: src, .. }
             | X64Inst::TestImm { lhs: src, .. }
             | X64Inst::BtImm { lhs: src, .. }
             | X64Inst::FltUn { src, .. }
@@ -1068,6 +1100,7 @@ impl X64Inst {
             X64Inst::Alu { lhs, rhs, .. }
             | X64Inst::Andn { not_lhs: lhs, rhs, .. }
             | X64Inst::BmiShift { lhs, rhs, .. }
+            | X64Inst::Bzhi { src: lhs, idx: rhs, .. }
             | X64Inst::ShldShrdImm { lhs, src: rhs, .. }
             | X64Inst::Imul { lhs, rhs, .. }
             | X64Inst::AdcSbb { lhs, rhs, .. }
@@ -1099,6 +1132,11 @@ impl X64Inst {
                 f(ptr);
                 f(desired);
             }
+            X64Inst::Fma { acc, a, b, .. } => {
+                f(acc);
+                f(a);
+                f(b);
+            }
             X64Inst::VecBsl { mask, tval, fval, .. } => {
                 f(mask);
                 f(tval);
@@ -1128,6 +1166,7 @@ impl X64Inst {
             | X64Inst::AluToMemImm { .. }
             | X64Inst::Cmp { .. }
             | X64Inst::CmpImm { .. }
+            | X64Inst::CmpImm8 { .. }
             | X64Inst::CmpMem { .. }
             | X64Inst::CmpMemImm { .. }
             | X64Inst::Test { .. }
@@ -1168,6 +1207,7 @@ impl X64Inst {
             | X64Inst::ShiftCl { dst, .. }
             | X64Inst::Andn { dst, .. }
             | X64Inst::BmiShift { dst, .. }
+            | X64Inst::Bzhi { dst, .. }
             | X64Inst::Rorx { dst, .. }
             | X64Inst::ShldShrdImm { dst, .. }
             | X64Inst::Unary { dst, .. }
@@ -1179,6 +1219,7 @@ impl X64Inst {
             | X64Inst::CMovMem { dst, .. }
             | X64Inst::FltBin { dst, .. }
             | X64Inst::FltBinMem { dst, .. }
+            | X64Inst::Fma { dst, .. }
             | X64Inst::FltMinMax { dst, .. }
             | X64Inst::FltMinMaxMem { dst, .. }
             | X64Inst::FltUn { dst, .. }
@@ -1211,6 +1252,12 @@ impl X64Inst {
             X64Inst::MulHi { .. } | X64Inst::DivMod { .. } => {
                 f(X64Reg::phys(RAX));
                 f(X64Reg::phys(RDX));
+            }
+            X64Inst::Mulx { dst_hi, dst_lo, .. } => {
+                f(*dst_hi);
+                if let Some(lo) = *dst_lo {
+                    f(lo);
+                }
             }
             X64Inst::IntOvf { dst_val, dst_ovf, .. } => {
                 f(*dst_val);
@@ -1245,6 +1292,7 @@ impl X64Inst {
             | X64Inst::AluToMemImm { .. }
             | X64Inst::Cmp { .. }
             | X64Inst::CmpImm { .. }
+            | X64Inst::CmpImm8 { .. }
             | X64Inst::CmpMem { .. }
             | X64Inst::CmpMemImm { .. }
             | X64Inst::Test { .. }
@@ -1286,6 +1334,7 @@ impl X64Inst {
             | X64Inst::ShiftCl { dst, .. }
             | X64Inst::Andn { dst, .. }
             | X64Inst::BmiShift { dst, .. }
+            | X64Inst::Bzhi { dst, .. }
             | X64Inst::Rorx { dst, .. }
             | X64Inst::ShldShrdImm { dst, .. }
             | X64Inst::Unary { dst, .. }
@@ -1297,6 +1346,7 @@ impl X64Inst {
             | X64Inst::CMovMem { dst, .. }
             | X64Inst::FltBin { dst, .. }
             | X64Inst::FltBinMem { dst, .. }
+            | X64Inst::Fma { dst, .. }
             | X64Inst::FltMinMax { dst, .. }
             | X64Inst::FltMinMaxMem { dst, .. }
             | X64Inst::FltUn { dst, .. }
@@ -1330,6 +1380,12 @@ impl X64Inst {
             X64Inst::IntOvf { dst_val, dst_ovf, .. } => {
                 f(dst_val);
                 f(dst_ovf);
+            }
+            X64Inst::Mulx { dst_hi, dst_lo, .. } => {
+                f(dst_hi);
+                if let Some(lo) = dst_lo {
+                    f(lo);
+                }
             }
         }
     }

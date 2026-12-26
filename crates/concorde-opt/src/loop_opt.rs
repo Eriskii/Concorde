@@ -33,8 +33,36 @@ struct NaturalLoop {
     body: FxSet<u32>,
 }
 
+/// Shared natural-loop + dominator + predecessor context threaded across `loop_opt` sub-passes so
+/// unmodified functions compute `DomTree::compute_with_preds` ONCE instead of 10–15× per round!
+struct LoopCtx {
+    loops: Vec<NaturalLoop>,
+    dom: DomTree,
+    preds: Vec<Vec<BlockId>>,
+}
+
+impl LoopCtx {
+    fn compute(f: &mut SsaFn) -> Self {
+        let (loops, dom, preds) = find_loops_with_dom_preds(f);
+        Self { loops, dom, preds }
+    }
+
+    fn refresh(&mut self, f: &mut SsaFn) {
+        let (loops, dom, preds) = find_loops_with_dom_preds(f);
+        self.loops = loops;
+        self.dom = dom;
+        self.preds = preds;
+    }
+}
+
 /// Discovers all natural loops (merged by header) and updates `Block::loop_depth` for `regalloc`.
 fn find_loops(f: &mut SsaFn) -> Vec<NaturalLoop> {
+    if !crate::has_possible_cycle(f) {
+        for b in &mut f.blocks {
+            b.loop_depth = 0;
+        }
+        return Vec::new();
+    }
     find_loops_with_dom_preds(f).0
 }
 
@@ -150,6 +178,16 @@ fn run_with_attrs_pass(
         }
     }
 
+    // Wave 126: 0-allocation DAG fast-path — if the CFG has no back-edge `u -> v` with `v <= u`,
+    // `states`, `rotate`, and `find_loops` are guaranteed no-ops (skips 3× `DomTree + preds + rpo`
+    // on ~75–80% of all `rustc` functions!).
+    if !crate::has_possible_cycle(f) {
+        for b in &mut f.blocks {
+            b.loop_depth = 0;
+        }
+        return stats;
+    }
+
     // 2. One copy of the loop per state, where that leaves ordinary loops: above all, the first iteration on its own.
     if cfg.opt_mode >= 2 {
         let split = check::pass(f, "loop_opt.states", |f| crate::states::run(f, cfg.opt_mode, true));
@@ -165,42 +203,65 @@ fn run_with_attrs_pass(
     }
 
     // 3. Discover natural loops and stamp `loop_depth`; LICM (Loop-Invariant Code Motion).
-    let mut loops = find_loops(f);
-    if loops.is_empty() {
+    //    Compute `(loops, dom, preds)` ONCE and thread `LoopCtx` across all sub-passes, only recomputing
+    //    when a pass actually modifies the CFG!
+    let mut ctx = LoopCtx::compute(f);
+    if ctx.loops.is_empty() {
         return stats;
     }
-    if cfg.opt_mode >= 1 && loops.len() <= MAX_LICM_LOOPS && run_licm_with_ro(f, &mut loops, attrs, ro_data) {
+    if cfg.opt_mode >= 1
+        && ctx.loops.len() <= MAX_LICM_LOOPS
+        && run_licm_with_ctx(f, &mut ctx, attrs, ro_data)
+    {
         stats.changed = true;
         // What moved out may have been loaded in the loop's first test already.
         if rotated {
-            crate::mem_opt::run_with_attrs_and_ro(f, attrs, ro_data);
+            let empty_dom = DomTree { rpo: Vec::new(), rpo_idx: Vec::new(), idom: Vec::new(), children: Vec::new() };
+            let mut mem_cfg = Some((std::mem::replace(&mut ctx.dom, empty_dom), std::mem::take(&mut ctx.preds)));
+            let mch = crate::mem_opt::run_with_attrs_and_ro_cached(f, attrs, ro_data, &mut mem_cfg);
+            if let Some((d, p)) = mem_cfg
+                && d.idom.len() == f.blocks.len()
+                && !mch
+            {
+                ctx.dom = d;
+                ctx.preds = p;
+            } else {
+                ctx.refresh(f);
+            }
         }
     }
     if cfg.opt_mode < 2 {
-        let _ = find_loops(f);
         return stats;
     }
 
     // 3b. Wave 106 (`#2453` §2): Loop Unswitching — hoists loop-invariant conditional branches out of hot loops
     //     into a single preheader guard (`if inv { L_true } else { L_false }`), unlocking LICM, BCE, & vectorization!
-    if unswitch_loops(f, &loops) > 0 {
+    if unswitch_loops_with_ctx(f, &mut ctx) > 0 {
         stats.changed = true;
         crate::sccp::run(f);
-        loops = find_loops(f);
-        if !loops.is_empty() && loops.len() <= MAX_LICM_LOOPS && run_licm_with_ro(f, &mut loops, attrs, ro_data) {
+        ctx.refresh(f);
+        if !ctx.loops.is_empty()
+            && ctx.loops.len() <= MAX_LICM_LOOPS
+            && run_licm_with_ctx(f, &mut ctx, attrs, ro_data)
+        {
             crate::mem_opt::run_with_attrs_and_ro(f, attrs, ro_data);
+            ctx.refresh(f);
         }
     }
 
     // 3c. Wave 106/107: First-Iteration Loop Peeling (`-O3`/`-O4`) — peels iteration 0 when a header Phi transitions
     //     from a first-iter constant (`first = true`, `prev = None`) to a steady-state constant (`false`) or
     //     `NonNull` value tested in the loop body, eliminating `if first` branches & unlocking LICM/vectorization!
-    if cfg.opt_mode >= 3 && peel_loops(f, &loops) > 0 {
+    if cfg.opt_mode >= 3 && peel_loops_with_ctx(f, &mut ctx) > 0 {
         stats.changed = true;
         crate::sccp::run(f);
-        loops = find_loops(f);
-        if !loops.is_empty() && loops.len() <= MAX_LICM_LOOPS && run_licm_with_ro(f, &mut loops, attrs, ro_data) {
+        ctx.refresh(f);
+        if !ctx.loops.is_empty()
+            && ctx.loops.len() <= MAX_LICM_LOOPS
+            && run_licm_with_ctx(f, &mut ctx, attrs, ro_data)
+        {
             crate::mem_opt::run_with_attrs_and_ro(f, attrs, ro_data);
+            ctx.refresh(f);
         }
     }
 
@@ -208,19 +269,21 @@ fn run_with_attrs_pass(
     //     non-aliasing `&mut T` / uncaptured-slot accumulators (`*acc += x`, `if cond { self.hits += 1; }`) out of
     //     innermost loops into pure register `Phi`s BEFORE `vectorize` & `unroll`, breaking store-to-load stalls
     //     and unlocking NEON/SSE2 auto-vectorization of memory-accumulating reductions!
-    if cfg.opt_mode >= 2 && promote_loop_scalars(f, attrs, ro_data) > 0 {
+    if cfg.opt_mode >= 2 && promote_loop_scalars_with_ctx(f, &ctx, attrs, ro_data) > 0 {
         stats.changed = true;
-        loops = find_loops(f);
+        ctx.refresh(f);
     }
 
     // 4. Bounds checks, overflow checks and comparisons that value ranges decide.
-    if decide(f, &mut stats) {
-        loops = find_loops(f);
-        if cfg.opt_mode >= 2 && !loops.is_empty() && loops.len() <= MAX_LICM_LOOPS
-            && run_licm_with_ro(f, &mut loops, attrs, ro_data)
+    if decide_with_cfg(f, &ctx.dom, &ctx.preds, &mut stats) {
+        ctx.refresh(f);
+        if cfg.opt_mode >= 2
+            && !ctx.loops.is_empty()
+            && ctx.loops.len() <= MAX_LICM_LOOPS
+            && run_licm_with_ctx(f, &mut ctx, attrs, ro_data)
         {
             crate::mem_opt::run_with_attrs_and_ro(f, attrs, ro_data);
-            loops = find_loops(f);
+            ctx.refresh(f);
         }
     }
 
@@ -229,12 +292,12 @@ fn run_with_attrs_pass(
     //     (peels the single final iteration of counted 16B/32B scan loops so `[elem_ptr + 8/16/24]` hoists cleanly
     //     into `hdr`, unlocking `gvn::fold_eq_chains_to_xor_or` + `2× V128` NEON/SSE2!). Runs AFTER `decide` so
     //     bounds-check elimination has already removed `panic_bounds_check` and merged `hdr + body`!
-    if cfg.opt_mode >= 2 && hoist_cond_inv_loads(f, &loops, attrs, ro_data) > 0 {
+    if cfg.opt_mode >= 2 && hoist_cond_inv_loads_with_ctx(f, &mut ctx, attrs, ro_data) > 0 {
         stats.changed = true;
         crate::sccp::run(f);
-        loops = find_loops(f);
+        ctx.refresh(f);
     }
-    if cfg.opt_mode >= 2 && hoist_cond_strided_elem_loads(f, &loops) > 0 {
+    if cfg.opt_mode >= 2 && hoist_cond_strided_elem_loads_with_ctx(f, &mut ctx) > 0 {
         stats.changed = true;
         crate::sccp::run(f);
         decide(f, &mut stats);
@@ -242,50 +305,80 @@ fn run_with_attrs_pass(
         // struct-eq loops into `2× V128` (`VecLoad + VecXor + VecOr + VecAnyTrue`) and hoist invariant
         // `VecInsert` target vectors out of the loop BEFORE `vectorize::run` (eliminating 8× `uzp` AoS transpose!).
         if crate::gvn::fold_eq_chains_and_v128(f) {
-            loops = find_loops(f);
-            if !loops.is_empty() && loops.len() <= MAX_LICM_LOOPS {
-                run_licm_with_ro(f, &mut loops, attrs, ro_data);
+            ctx.refresh(f);
+            if !ctx.loops.is_empty() && ctx.loops.len() <= MAX_LICM_LOOPS {
+                run_licm_with_ctx(f, &mut ctx, attrs, ro_data);
             }
         }
-        loops = find_loops(f);
+        ctx.refresh(f);
     }
 
     // 4c. Wave 119 (#C): Dominating `i < len` loop bounds-check elimination (also handles large functions with
     //     `> 64` loops where `ranges.rs` skips loop facts, bottom-tested `i + 1 != len` loops, and `min(len, n)`!).
-    if cfg.opt_mode >= 2 && !loops.is_empty() {
-        let dom_bce = elim_dom_loop_bounds_checks(f, &loops);
+    if cfg.opt_mode >= 2 && !ctx.loops.is_empty() {
+        let dom_bce = elim_dom_loop_bounds_checks_with_ctx(f, &ctx);
         if dom_bce > 0 {
             stats.bce_removed += dom_bce;
             stats.changed = true;
             crate::sccp::simplify_cfg(f);
-            let _ = find_loops(f);
+            ctx.refresh(f);
+        }
+    }
+
+    // 4d. Wave 127 (`#3159` / `#3160`): Masked-index loop BCE multiversion guard (`(x & mask) <= mask < slice_len`).
+    //     Hoists loop-invariant `mask < slice_len` guards out of compact hot loops (outermost-first when invariant
+    //     across nested loops, e.g. `swisstable_probe` `ctrl[pos]` where `mask = keys.len() - 1` and `ctrl.len()`
+    //     is an independent slice param), eliminating inner-loop `panic_bounds_check` on BOTH ARM64 & x86_64!
+    if cfg.opt_mode >= 2 && !ctx.loops.is_empty() {
+        let masked_bce = version_masked_loop_bce_with_ctx(f, &mut ctx);
+        if masked_bce > 0 {
+            stats.bce_removed += masked_bce;
+            stats.changed = true;
+            ctx.refresh(f);
+            if !ctx.loops.is_empty()
+                && ctx.loops.len() <= MAX_LICM_LOOPS
+                && run_licm_with_ctx(f, &mut ctx, attrs, ro_data)
+            {
+                crate::mem_opt::run_with_attrs_and_ro(f, attrs, ro_data);
+                let _ = find_loops(f);
+            }
         }
     }
 
     // 5. Vectorization (`-O2`/`-O3`/`-O4`), of loops that are innermost once bits are counted without one.
+    let mut cfg_dirty_after_loops = false;
     if cfg.vectorize {
         if check::pass(f, "loop_opt.bits", |f| crate::idiom::run(f, cfg.target)) > 0 {
             crate::sccp::simplify_cfg(f);
             stats.changed = true;
+            cfg_dirty_after_loops = true;
         }
-        let n = crate::vectorize::run(f, cfg);
+        let feats = crate::FnFeatures::scan(f);
+        let n = crate::vectorize::run_with_features(f, cfg, feats);
         stats.vectorized_loops += n;
-        stats.changed |= n > 0;
+        if n > 0 {
+            stats.changed = true;
+            cfg_dirty_after_loops = true;
+        }
     }
 
     // 6. Loops with a small, known number of iterations, from the inside out.
     for _ in 0..3 {
-        let n = check::pass(f, "loop_opt.unroll", |f| crate::unroll::full(f, cfg.opt_mode));
+        let feats = crate::FnFeatures::scan(f);
+        let n = check::pass(f, "loop_opt.unroll", |f| crate::unroll::full_with_features(f, cfg.opt_mode, feats));
         if n == 0 {
             break;
         }
         stats.unrolled += n;
         stats.changed = true;
+        cfg_dirty_after_loops = true;
         crate::sccp::run(f);
     }
 
-    // Recompute final `Block::loop_depth` for `regalloc`.
-    let _ = find_loops(f);
+    // Recompute final `Block::loop_depth` for `regalloc` only if passes 5–6 altered the CFG.
+    if cfg_dirty_after_loops {
+        let _ = find_loops(f);
+    }
     stats
 }
 
@@ -294,10 +387,13 @@ pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
     if cfg.opt_mode < 2 || f.blocks.is_empty() || f.inst_count() > MAX_LOOP_OPT_INSTS {
         return false;
     }
+    if !crate::has_possible_cycle(f) {
+        return false;
+    }
     let mut stats = LoopOptStats::default();
     // 7. Induction-Variable Strength Reduction (`IVSR`, `-O2`/`-O3`/`-O4`):
     //    Replaces `Mul(iv, K)` with shadow induction variable `s = phi(init * K, s +/- step * K)`.
-    let mut loops = find_loops(f);
+    let (mut loops, mut dom, mut preds) = find_loops_with_dom_preds(f);
     if loops.is_empty() {
         return false;
     }
@@ -305,42 +401,55 @@ pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
         let done: FxSet<u32> = f.vec_done.iter().map(|v| v.0).collect();
         let is_done = |b: &Block| !done.is_empty() && b.phis.iter().any(|p| done.contains(&p.dst.0));
         let skip = (0..f.blocks.len() as u32).filter(|&b| is_done(&f.blocks[b as usize])).collect();
-        stats.changed |= run_ivsr(f, &mut loops, &skip);
+        let blocks_before = f.blocks.len();
+        stats.changed |= run_ivsr_with_dom(f, &mut loops, &skip, &mut dom);
+        if f.blocks.len() != blocks_before {
+            preds = f.preds();
+        }
     }
 
     // 8. A few iterations in one.
+    let mut cfg_dirty = false;
     let mut done = std::mem::take(&mut f.vec_done);
-    if check::pass(f, "loop_opt.unroll", |f| crate::unroll::partial(f, cfg.opt_mode, &mut done)) > 0 {
+    let feats = crate::FnFeatures::scan(f);
+    if check::pass(f, "loop_opt.unroll", |f| crate::unroll::partial_with_features(f, cfg.opt_mode, &mut done, feats)) > 0 {
         stats.changed = true;
+        cfg_dirty = true;
         crate::sccp::run(f);
     }
     f.vec_done = done;
     stats.changed |= check::pass(f, "loop_opt.sums", crate::sums::run) > 0;
-    decide(f, &mut stats);
+    if cfg_dirty {
+        if decide(f, &mut stats) {
+            cfg_dirty = true;
+        }
+    } else if decide_with_cfg(f, &dom, &preds, &mut stats) {
+        cfg_dirty = true;
+    }
 
     //    Pointers for accesses that move along together.
     let x64 = cfg.target.is_x86_64();
-    set_loop_depths(f);
+    if cfg_dirty {
+        (loops, dom, _) = find_loops_with_dom_preds(f);
+    }
     stats.changed |= check::pass(f, "loop_opt.addresses", |f| crate::lsr::addresses(f, x64)) > 0;
 
     // 8b. Wave 119 (#C): Pointer Induction-Variable Strength Reduction (`i * stride -> ptr += stride`)
     //     Handles remaining `Add(base: Ptr, Shl/Mul(iv + k, stride))`, `PtrIdx(base, iv, scale)`, and strided
     //     shadow-IV pointer adds (including 4×-unrolled loops, `Call(&arr[i])`, `MemCpy`, `Atomic*`, `Prefetch`,
     //     and single-access loops skipped by `lsr::addresses`), also exposing dead `iv` to `lsr::countdown`!
-    {
-        let mut ptr_loops = find_loops(f);
-        if !ptr_loops.is_empty() && ptr_loops.len() <= MAX_LOOPS {
-            let empty_skip: FxSet<u32> = FxSet::default();
-            stats.changed |= run_ptr_ivsr(f, &mut ptr_loops, &empty_skip);
-        }
+    //     (`lsr::addresses` never mutates CFG blocks/edges, so `loops` and `Block::loop_depth` remain exact!)
+    if !loops.is_empty() && loops.len() <= MAX_LOOPS {
+        let empty_skip: FxSet<u32> = FxSet::default();
+        stats.changed |= run_ptr_ivsr_with_dom(f, &mut loops, &empty_skip, &mut dom);
     }
 
     // 9. Countdown Trip-Counter Transform (`-O2`/`-O3`/`-O4`):
     //    Rewrites bottom-tested counted loops whose IV is dead in the body (`iv = phi(init, iv +/- 1);
     //    BrICmp(ULt|UGt|Ne, iv_next, limit)`) into `cnt = phi(trips, cnt - 1); BrICmpImm(Ne, cnt_next, 0)`,
     //    eliminating the loop-end compare (`add + cmp + b.lo` -> `sub + cbnz` / `subs + b.ne`).
+    //    (Neither `run_ptr_ivsr` nor `lsr::countdown` mutates CFG blocks/edges, so `loop_depth` stays exact!)
     stats.changed |= check::pass(f, "loop_opt.countdown", crate::lsr::countdown) > 0;
-    let _ = find_loops(f);
 
     // 10. One copy of the loop per state, whatever the copies look like together (`loop_depth` stays what it was).
     let split = check::pass(f, "loop_opt.machines", |f| crate::states::run(f, cfg.opt_mode, false));
@@ -350,8 +459,12 @@ pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
 /// Moves computations to where they are needed and removes what value ranges decide. Returns whether blocks changed.
 fn decide(f: &mut SsaFn, stats: &mut LoopOptStats) -> bool {
     let (dom, preds) = DomTree::compute_with_preds(f);
-    stats.changed |= check::pass(f, "loop_opt.sink", |f| crate::sink::run(f, &dom, &preds));
-    let s = check::pass(f, "loop_opt.ranges", |f| crate::ranges::run(f, &dom, &preds));
+    decide_with_cfg(f, &dom, &preds, stats)
+}
+
+fn decide_with_cfg(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>], stats: &mut LoopOptStats) -> bool {
+    stats.changed |= check::pass(f, "loop_opt.sink", |f| crate::sink::run(f, dom, preds));
+    let s = check::pass(f, "loop_opt.ranges", |f| crate::ranges::run(f, dom, preds));
     stats.bce_removed += s.branches;
     stats.changed |= s != Default::default();
     s.branches > 0 && { crate::sccp::simplify_cfg(f); true }
@@ -825,53 +938,133 @@ pub(crate) fn licm_only(
     if f.blocks.len() < 2 || f.inst_count() > MAX_LOOP_OPT_INSTS {
         return false;
     }
-    let mut loops = find_loops(f);
-    if loops.is_empty() || loops.len() > MAX_LICM_LOOPS {
+    let mut ctx = LoopCtx::compute(f);
+    if ctx.loops.is_empty() || ctx.loops.len() > MAX_LICM_LOOPS {
         return false;
     }
-    run_licm_with_ro(f, &mut loops, attrs, ro_data)
+    run_licm_with_ctx(f, &mut ctx, attrs, ro_data)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn run_licm(f: &mut SsaFn, loops: &mut [NaturalLoop], attrs: Option<&[FnAttrs]>) -> bool {
     run_licm_with_ro(f, loops, attrs, None)
 }
 
+#[cfg(test)]
 fn run_licm_with_ro(
     f: &mut SsaFn,
-    loops: &mut [NaturalLoop],
+    _loops: &mut [NaturalLoop],
     attrs: Option<&[FnAttrs]>,
     ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
 ) -> bool {
-    crate::check::pass(f, "loop_opt.licm", |f| run_licm_pass(f, loops, attrs, ro_data))
+    let mut ctx = LoopCtx::compute(f);
+    run_licm_with_ctx(f, &mut ctx, attrs, ro_data)
+}
+
+#[cfg(test)]
+fn unswitch_loops(f: &mut SsaFn, _initial_loops: &[NaturalLoop]) -> usize {
+    let mut ctx = LoopCtx::compute(f);
+    unswitch_loops_with_ctx(f, &mut ctx)
+}
+
+#[cfg(test)]
+fn peel_loops(f: &mut SsaFn, _loops: &[NaturalLoop]) -> usize {
+    let mut ctx = LoopCtx::compute(f);
+    peel_loops_with_ctx(f, &mut ctx)
+}
+
+#[cfg(test)]
+fn hoist_cond_inv_loads(
+    f: &mut SsaFn,
+    _loops: &[NaturalLoop],
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData>,
+) -> usize {
+    let mut ctx = LoopCtx::compute(f);
+    hoist_cond_inv_loads_with_ctx(f, &mut ctx, attrs, ro_data)
+}
+
+#[cfg(test)]
+fn promote_loop_scalars(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+) -> usize {
+    let ctx = LoopCtx::compute(f);
+    promote_loop_scalars_with_ctx(f, &ctx, attrs, ro_data)
+}
+
+#[cfg(test)]
+fn elim_dom_loop_bounds_checks(f: &mut SsaFn, _loops: &[NaturalLoop]) -> usize {
+    let ctx = LoopCtx::compute(f);
+    elim_dom_loop_bounds_checks_with_ctx(f, &ctx)
+}
+
+#[cfg(test)]
+fn version_masked_loop_bce(f: &mut SsaFn, _initial_loops: &[NaturalLoop]) -> usize {
+    let mut ctx = LoopCtx::compute(f);
+    version_masked_loop_bce_with_ctx(f, &mut ctx)
+}
+
+#[cfg(test)]
+fn run_ptr_ivsr(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<u32>) -> bool {
+    let mut dom = DomTree::compute(f);
+    run_ptr_ivsr_with_dom(f, loops, skip_headers, &mut dom)
+}
+
+fn run_licm_with_ctx(
+    f: &mut SsaFn,
+    ctx: &mut LoopCtx,
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+) -> bool {
+    crate::check::pass(f, "loop_opt.licm", |f| run_licm_pass(f, ctx, attrs, ro_data))
 }
 
 /// Wave 106 (`#2453` §2): True Loop Unswitching using `crate::clone::{clone_blocks, edge_removed, definitions, repair}`.
 /// Hoists loop-invariant internal branches (`BrIf` / `BrICmpImm` / `BrICmp` whose operands strictly dominate the loop
 /// header and whose `then_bb`/`else_bb` both lie in the loop) into a single preheader guard selecting between two
 /// specialized dead-branch-folded loop copies (`L_true` and `L_false`).
-fn unswitch_loops(f: &mut SsaFn, initial_loops: &[NaturalLoop]) -> usize {
-    if initial_loops.is_empty() || f.blocks.len() > 256 {
+fn unswitch_loops_with_ctx(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
+    const MAX_UNSWITCH_BLOCKS: usize = 12;
+    if ctx.loops.is_empty() || f.blocks.len() > 256 {
         return 0;
     }
-    crate::check::pass(f, "loop_opt.unswitch", |f| unswitch_loops_pass(f))
+    let has_cand = ctx.loops.iter().any(|lp| {
+        lp.header != BlockId::ENTRY
+            && lp.body.len() <= MAX_UNSWITCH_BLOCKS
+            && lp.body.iter().any(|&bi| {
+                matches!(
+                    f.blocks[bi as usize].term,
+                    Terminator::BrIf { .. } | Terminator::BrICmp { .. } | Terminator::BrICmpImm { .. }
+                )
+            })
+    });
+    if !has_cand {
+        return 0;
+    }
+    crate::check::pass(f, "loop_opt.unswitch", |f| unswitch_loops_pass(f, ctx))
 }
 
-fn unswitch_loops_pass(f: &mut SsaFn) -> usize {
+fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
     const MAX_UNSWITCHES_PER_FN: usize = 4;
     const MAX_UNSWITCH_BLOCKS: usize = 12;
     const MAX_UNSWITCH_INSTS: usize = 56;
 
     let mut unswitched = 0usize;
-    for _ in 0..MAX_UNSWITCHES_PER_FN {
+    for iter in 0..MAX_UNSWITCHES_PER_FN {
         if f.blocks.len() > 256 {
             break;
         }
-        let loops = find_loops(f);
-        if loops.is_empty() {
+        if iter > 0 {
+            ctx.refresh(f);
+        }
+        if ctx.loops.is_empty() {
             break;
         }
-        let (dom, preds) = DomTree::compute_with_preds(f);
+        let loops = &ctx.loops;
+        let dom = &ctx.dom;
+        let preds = &ctx.preds;
         let nv = f.val_ty.len();
         let mut def_block: Vec<Option<BlockId>> = vec![None; nv];
         let mut is_lpad = vec![false; f.blocks.len()];
@@ -891,7 +1084,7 @@ fn unswitch_loops_pass(f: &mut SsaFn) -> usize {
         }
 
         let mut cand: Option<(BlockId, Vec<BlockId>, BlockId, Terminator, BlockId, BlockId, Vec<BlockId>)> = None;
-        for lp in &loops {
+        for lp in loops {
             let hdr = lp.header;
             if hdr == BlockId::ENTRY
                 || is_lpad[hdr.index()]
@@ -1050,17 +1243,513 @@ fn unswitch_loops_pass(f: &mut SsaFn) -> usize {
     unswitched
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UpperMask {
+    Val(Val),
+    Imm(u64),
+}
+
+/// True if `bb` unconditionally leads (within up to 3 `Jump` hops) to a `Trap` or `Unreachable` terminator
+/// (matching every Rust slice `panic_bounds_check` exit while never matching normal `Ret`/loop exits).
+fn is_trap_or_unreach_exit(f: &SsaFn, mut bb: BlockId) -> bool {
+    for _ in 0..4 {
+        match f.blocks[bb.index()].term {
+            Terminator::Trap | Terminator::Unreachable => return true,
+            Terminator::Jump(next) if next != bb => bb = next,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Collects up to 2 candidate loop-invariant `UpperMask`s from `v` (tracing through `Copy`/`Select`/`Phi` to the
+/// first `And` / `AndImm` definition).
+fn collect_candidate_masks(
+    f: &SsaFn,
+    def_loc: &[Option<(BlockId, usize)>],
+    phi_loc: &[Option<(BlockId, usize)>],
+    ty: Ty,
+    v: Val,
+    is_inv: &impl Fn(Val) -> bool,
+    depth: u8,
+    visited: &mut [Val; 8],
+    vis_n: &mut usize,
+    out: &mut [Option<UpperMask>; 2],
+) {
+    if !v.is_valid() || depth > 3 || (out[0].is_some() && out[1].is_some()) {
+        return;
+    }
+    if visited[..*vis_n].contains(&v) {
+        return;
+    }
+    if *vis_n < visited.len() {
+        visited[*vis_n] = v;
+        *vis_n += 1;
+    }
+    let mut push = |m: UpperMask| {
+        if out[0] == Some(m) || out[1] == Some(m) {
+            return;
+        }
+        if out[0].is_none() {
+            out[0] = Some(m);
+        } else if out[1].is_none() {
+            out[1] = Some(m);
+        }
+    };
+    if let Some((b, ii)) = def_loc[v.index()] {
+        match f.blocks[b.index()].insts[ii] {
+            Inst::IntBin { ty: ity, op: IntBinOp::And, lhs, rhs, .. } if ity == ty => {
+                // Prefer `rhs` first (canonical `expr & mask`).
+                if is_inv(rhs) {
+                    push(UpperMask::Val(rhs));
+                }
+                if is_inv(lhs) {
+                    push(UpperMask::Val(lhs));
+                }
+            }
+            Inst::IntBinImm { ty: ity, op: IntBinOp::And, imm, .. } if ity == ty => {
+                push(UpperMask::Imm(imm & ty.mask_u64()));
+            }
+            Inst::Copy { ty: cty, src, .. } if cty == ty => {
+                collect_candidate_masks(f, def_loc, phi_loc, ty, src, is_inv, depth + 1, visited, vis_n, out);
+            }
+            Inst::Select { ty: sty, tval, fval, .. } if sty == ty => {
+                collect_candidate_masks(f, def_loc, phi_loc, ty, tval, is_inv, depth + 1, visited, vis_n, out);
+                collect_candidate_masks(f, def_loc, phi_loc, ty, fval, is_inv, depth + 1, visited, vis_n, out);
+            }
+            _ => {}
+        }
+    } else if let Some((b, pi)) = phi_loc[v.index()] {
+        let phi = &f.blocks[b.index()].phis[pi];
+        if phi.ty == ty {
+            for &(_, arg) in &phi.args {
+                if arg != v {
+                    collect_candidate_masks(f, def_loc, phi_loc, ty, arg, is_inv, depth + 1, visited, vis_n, out);
+                    if out[0].is_some() && out[1].is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Proves universally that `v <=u mask` across all CFG paths reaching `v` (sound for ALL unsigned values, including
+/// `mask == u64::MAX`, cyclic Phis whose base & latch edges are masked by `mask`, and `Select`/`Copy` chains).
+fn is_bounded_by_mask(
+    f: &SsaFn,
+    def_loc: &[Option<(BlockId, usize)>],
+    phi_loc: &[Option<(BlockId, usize)>],
+    ty: Ty,
+    v: Val,
+    mask: UpperMask,
+    depth: u8,
+    visited: &mut [Val; 8],
+    vis_n: usize,
+) -> bool {
+    if !v.is_valid() || depth > 3 {
+        return false;
+    }
+    if let Some((b, ii)) = def_loc[v.index()] {
+        match f.blocks[b.index()].insts[ii] {
+            Inst::IntBin { ty: ity, op: IntBinOp::And, lhs, rhs, .. } if ity == ty => {
+                matches!(mask, UpperMask::Val(m) if lhs == m || rhs == m)
+            }
+            Inst::IntBinImm { ty: ity, op: IntBinOp::And, imm, .. } if ity == ty => {
+                matches!(mask, UpperMask::Imm(mi) if (imm & ty.mask_u64()) <= mi)
+            }
+            Inst::Copy { ty: cty, src, .. } if cty == ty => {
+                is_bounded_by_mask(f, def_loc, phi_loc, ty, src, mask, depth + 1, visited, vis_n)
+            }
+            Inst::Select { ty: sty, tval, fval, .. } if sty == ty => {
+                is_bounded_by_mask(f, def_loc, phi_loc, ty, tval, mask, depth + 1, visited, vis_n)
+                    && is_bounded_by_mask(f, def_loc, phi_loc, ty, fval, mask, depth + 1, visited, vis_n)
+            }
+            _ => false,
+        }
+    } else if let Some((b, pi)) = phi_loc[v.index()] {
+        let phi = &f.blocks[b.index()].phis[pi];
+        if phi.ty != ty || phi.args.is_empty() {
+            return false;
+        }
+        let next_vis_n = if vis_n < visited.len() {
+            visited[vis_n] = v;
+            vis_n + 1
+        } else {
+            return false;
+        };
+        let mut saw_non_cycle = false;
+        for &(_, arg) in &phi.args {
+            if visited[..next_vis_n].contains(&arg) {
+                continue;
+            }
+            saw_non_cycle = true;
+            if !is_bounded_by_mask(f, def_loc, phi_loc, ty, arg, mask, depth + 1, visited, next_vis_n) {
+                return false;
+            }
+        }
+        saw_non_cycle
+    } else {
+        false
+    }
+}
+
+/// Wave 127 (`#3159` / `#3160`): Masked-Index Loop BCE Multiversion Guard.
+/// Hoists loop-invariant `mask <u slice_len` checks out of compact hot loops (outermost-first when invariant across
+/// nested loops!) whenever a loop-body slice bounds check tests `idx <u slice_len` (branching to a `Trap`/`Unreachable`
+/// panic exit) and `idx` is universally bounded by `idx <=u mask` (e.g. `pos = Phi(h & mask, (pos + step) & mask)`
+/// indexing `ctrl[pos]` in `swisstable_probe` where `mask = keys.len() - 1` and `ctrl.len()` is a separate slice!).
+/// Clones the slow path with `is_cold = true` (strictly idempotent; never re-versions cold loops).
+fn version_masked_loop_bce_with_ctx(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
+    const MAX_VERSION_BLOCKS: usize = 24;
+    if ctx.loops.is_empty() || f.blocks.len() > 256 {
+        return 0;
+    }
+    let has_cand = ctx.loops.iter().any(|lp| {
+        lp.body.len() <= MAX_VERSION_BLOCKS
+            && !f.blocks[lp.header.index()].is_cold
+            && lp.body.iter().any(|&bi| {
+                matches!(
+                    f.blocks[bi as usize].term,
+                    Terminator::BrICmp { .. } | Terminator::BrIf { .. }
+                )
+            })
+            && lp.body.iter().any(|&bi| {
+                f.blocks[bi as usize].insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        Inst::IntBin { op: IntBinOp::And, .. } | Inst::IntBinImm { op: IntBinOp::And, .. }
+                    )
+                })
+            })
+    });
+    if !has_cand {
+        return 0;
+    }
+    crate::check::pass(f, "loop_opt.masked_bce_version", |f| {
+        version_masked_loop_bce_pass(f, ctx)
+    })
+}
+
+fn version_masked_loop_bce_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
+    use crate::ir::ICmpOp;
+    const MAX_VERSIONS_PER_FN: usize = 4;
+    const MAX_VERSION_BLOCKS: usize = 24;
+    const MAX_VERSION_INSTS: usize = 128;
+    const MAX_GUARDS_PER_LOOP: usize = 4;
+
+    let mut total_folded = 0usize;
+    for iter in 0..MAX_VERSIONS_PER_FN {
+        if f.blocks.len() > 256 {
+            break;
+        }
+        if iter > 0 {
+            ctx.refresh(f);
+        }
+        if ctx.loops.is_empty() {
+            break;
+        }
+        let loops = &ctx.loops;
+        let dom = &ctx.dom;
+        let preds = &ctx.preds;
+        let nv = f.val_ty.len();
+        let mut def_block: Vec<Option<BlockId>> = vec![None; nv];
+        let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; nv];
+        let mut phi_loc: Vec<Option<(BlockId, usize)>> = vec![None; nv];
+        let mut is_lpad = vec![false; f.blocks.len()];
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            let bid = BlockId(bi as u32);
+            for (pi, phi) in blk.phis.iter().enumerate() {
+                def_block[phi.dst.index()] = Some(bid);
+                phi_loc[phi.dst.index()] = Some((bid, pi));
+            }
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                inst.for_each_def(|d| {
+                    def_block[d.index()] = Some(bid);
+                    def_loc[d.index()] = Some((bid, ii));
+                });
+                if let Inst::Call(ci) = inst
+                    && let Some(lp) = ci.lpad
+                {
+                    is_lpad[lp.index()] = true;
+                }
+            }
+        }
+
+        // Order loops OUTERMOST-FIRST (ascending `loop_depth`, then descending `body.len()`) so a loop-invariant
+        // `mask < ctrl.len()` guard hoists completely outside an enclosing query loop when compact!
+        let mut loop_order: Vec<usize> = (0..loops.len()).collect();
+        loop_order.sort_by(|&a, &b| {
+            let da = f.blocks[loops[a].header.index()].loop_depth;
+            let db = f.blocks[loops[b].header.index()].loop_depth;
+            da.cmp(&db)
+                .then_with(|| loops[b].body.len().cmp(&loops[a].body.len()))
+                .then_with(|| loops[a].header.0.cmp(&loops[b].header.0))
+        });
+
+        struct MaskBceCand {
+            hdr: BlockId,
+            body_blocks: Vec<BlockId>,
+            pre_preds: Vec<BlockId>,
+            guards: Vec<(Ty, UpperMask, Val)>,
+            folds: Vec<(BlockId, BlockId, BlockId)>, // (br_bb, ok_bb, oob_bb)
+        }
+
+        let mut cand: Option<MaskBceCand> = None;
+        for li in loop_order {
+            let lp = &loops[li];
+            let hdr = lp.header;
+            if hdr == BlockId::ENTRY
+                || is_lpad[hdr.index()]
+                || f.blocks[hdr.index()].is_cold
+                || !dom.is_reachable(hdr)
+                || lp.body.len() > MAX_VERSION_BLOCKS
+                || lp.body.is_empty()
+            {
+                continue;
+            }
+            let mut total_insts = 0usize;
+            let mut bad = false;
+            for &bi in &lp.body {
+                let b = &f.blocks[bi as usize];
+                total_insts += b.insts.len() + b.phis.len();
+                if total_insts > MAX_VERSION_INSTS || matches!(b.term, Terminator::Switch { .. }) {
+                    bad = true;
+                    break;
+                }
+                if b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some())) {
+                    bad = true;
+                    break;
+                }
+            }
+            if bad {
+                continue;
+            }
+            let pre_preds: Vec<BlockId> = preds[hdr.index()]
+                .iter()
+                .copied()
+                .filter(|p| !lp.body.contains(&p.0) && dom.is_reachable(*p))
+                .collect();
+            if pre_preds.is_empty() {
+                continue;
+            }
+            let is_inv = |v: Val| -> bool {
+                v.is_valid()
+                    && def_block[v.index()].is_some_and(|db| {
+                        db != hdr && !lp.body.contains(&db.0) && dom.dominates(db, hdr)
+                    })
+            };
+
+            let mut body_blocks: Vec<BlockId> = lp.body.iter().map(|&b| BlockId(b)).collect();
+            body_blocks.sort_unstable_by_key(|b| b.0);
+            if let Some(pos) = body_blocks.iter().position(|&b| b == hdr) {
+                body_blocks.swap(0, pos);
+            }
+
+            let mut guards: Vec<(Ty, UpperMask, Val)> = Vec::new();
+            let mut folds: Vec<(BlockId, BlockId, BlockId)> = Vec::new();
+
+            for &bb in &body_blocks {
+                let cmp = match f.blocks[bb.index()].term {
+                    Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if then_bb != else_bb => {
+                        Some((ty, op, lhs, rhs, then_bb, else_bb))
+                    }
+                    Terminator::BrIf { cond, then_bb, else_bb } if then_bb != else_bb => {
+                        def_loc[cond.index()].and_then(|(cb, cii)| match f.blocks[cb.index()].insts[cii] {
+                            Inst::ICmp { ty, op, lhs, rhs, .. } => Some((ty, op, lhs, rhs, then_bb, else_bb)),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                };
+                let Some((ty, op, lhs, rhs, then_bb, else_bb)) = cmp else { continue };
+                if !matches!(ty, Ty::I32 | Ty::I64) {
+                    continue;
+                }
+                let Some((idx, slice_len, ok_bb, oob_bb)) = (match op {
+                    ICmpOp::ULt => Some((lhs, rhs, then_bb, else_bb)),
+                    ICmpOp::UGe => Some((lhs, rhs, else_bb, then_bb)),
+                    ICmpOp::UGt => Some((rhs, lhs, then_bb, else_bb)),
+                    ICmpOp::ULe => Some((rhs, lhs, else_bb, then_bb)),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                if !lp.body.contains(&ok_bb.0)
+                    || lp.body.contains(&oob_bb.0)
+                    || !is_inv(slice_len)
+                    || !is_trap_or_unreach_exit(f, oob_bb)
+                {
+                    continue;
+                }
+                let mut cands = [None; 2];
+                let mut vis = [Val::INVALID; 8];
+                let mut vis_n = 0usize;
+                collect_candidate_masks(f, &def_loc, &phi_loc, ty, idx, &is_inv, 0, &mut vis, &mut vis_n, &mut cands);
+                let mut chosen: Option<UpperMask> = None;
+                for m_opt in cands {
+                    let Some(m) = m_opt else { continue };
+                    // Never emit a tautologically-false guard (`x <u x` or `u64::MAX <u x`).
+                    if matches!(m, UpperMask::Val(mv) if mv == slice_len) {
+                        continue;
+                    }
+                    if matches!(m, UpperMask::Imm(mi) if mi >= ty.mask_u64()) {
+                        continue;
+                    }
+                    let mut bvis = [Val::INVALID; 8];
+                    if is_bounded_by_mask(f, &def_loc, &phi_loc, ty, idx, m, 0, &mut bvis, 0) {
+                        chosen = Some(m);
+                        break;
+                    }
+                }
+                let Some(mask_bound) = chosen else { continue };
+                let g = (ty, mask_bound, slice_len);
+                if !guards.contains(&g) {
+                    if guards.len() >= MAX_GUARDS_PER_LOOP {
+                        continue;
+                    }
+                    guards.push(g);
+                }
+                folds.push((bb, ok_bb, oob_bb));
+            }
+
+            if !folds.is_empty() {
+                cand = Some(MaskBceCand { hdr, body_blocks, pre_preds, guards, folds });
+                break;
+            }
+        }
+
+        let Some(c) = cand else {
+            break;
+        };
+
+        let guard_bb = f.new_block();
+        f.blocks[guard_bb.index()].loop_depth = f.blocks[c.hdr.index()].loop_depth.saturating_sub(1);
+        f.blocks[guard_bb.index()].is_cold = f.blocks[c.hdr.index()].is_cold;
+
+        let cl = crate::clone::clone_blocks(f, &c.body_blocks);
+        let hdr_slow = cl.block(c.hdr);
+        for &(_, sb) in &cl.blocks {
+            f.blocks[sb.index()].is_cold = true;
+        }
+
+        // Redirect all outside predecessors from `hdr` to `guard_bb`.
+        for &p in &c.pre_preds {
+            f.blocks[p.index()].term.remap_succs(|s| {
+                if *s == c.hdr {
+                    *s = guard_bb;
+                }
+            });
+        }
+
+        // Thread `hdr`'s outside-loop Phi inputs through `guard_bb` into BOTH `hdr` (fast) and `hdr_slow` (cold).
+        let n_phis = f.blocks[c.hdr.index()].phis.len();
+        for pi in 0..n_phis {
+            let ty = f.blocks[c.hdr.index()].phis[pi].ty;
+            let mut outside_args: Vec<(BlockId, Val)> = Vec::new();
+            f.blocks[c.hdr.index()].phis[pi].args.retain(|&(pr, v)| {
+                if c.pre_preds.contains(&pr) {
+                    outside_args.push((pr, v));
+                    false
+                } else {
+                    true
+                }
+            });
+            let incoming_v = if outside_args.len() == 1 {
+                outside_args[0].1
+            } else {
+                let gv = f.new_val(ty);
+                f.blocks[guard_bb.index()].phis.push(Phi { dst: gv, ty, args: outside_args });
+                gv
+            };
+            f.blocks[c.hdr.index()].phis[pi].args.push((guard_bb, incoming_v));
+            f.blocks[hdr_slow.index()].phis[pi].args.push((guard_bb, incoming_v));
+        }
+
+        // Emit the loop-invariant guard terminator on `guard_bb` (`all(mask_i <u slice_len_i) ? hdr : hdr_slow`).
+        if c.guards.len() == 1 {
+            let (ty, mask_bound, slice_len) = c.guards[0];
+            f.blocks[guard_bb.index()].term = match mask_bound {
+                UpperMask::Val(mv) => Terminator::BrICmp {
+                    ty,
+                    op: ICmpOp::ULt,
+                    lhs: mv,
+                    rhs: slice_len,
+                    then_bb: c.hdr,
+                    else_bb: hdr_slow,
+                },
+                UpperMask::Imm(mi) => Terminator::BrICmpImm {
+                    ty,
+                    op: ICmpOp::UGt,
+                    lhs: slice_len,
+                    imm: mi,
+                    then_bb: c.hdr,
+                    else_bb: hdr_slow,
+                },
+            };
+        } else {
+            let mut g_insts = Vec::with_capacity(c.guards.len() * 2);
+            let mut acc: Option<Val> = None;
+            for &(ty, mask_bound, slice_len) in &c.guards {
+                let ok_i = f.new_val(Ty::I8);
+                match mask_bound {
+                    UpperMask::Val(mv) => {
+                        g_insts.push(Inst::ICmp { dst: ok_i, ty, op: ICmpOp::ULt, lhs: mv, rhs: slice_len });
+                    }
+                    UpperMask::Imm(mi) => {
+                        g_insts.push(Inst::ICmpImm { dst: ok_i, ty, op: ICmpOp::UGt, lhs: slice_len, imm: mi });
+                    }
+                }
+                acc = Some(match acc {
+                    None => ok_i,
+                    Some(prev) => {
+                        let both = f.new_val(Ty::I8);
+                        g_insts.push(Inst::IntBin { dst: both, ty: Ty::I8, op: IntBinOp::And, lhs: prev, rhs: ok_i });
+                        both
+                    }
+                });
+            }
+            f.blocks[guard_bb.index()].insts = g_insts;
+            f.blocks[guard_bb.index()].term =
+                Terminator::BrIf { cond: acc.unwrap(), then_bb: c.hdr, else_bb: hdr_slow };
+        }
+
+        // Fold every guarded bounds check in the fast loop!
+        let n_folds = c.folds.len();
+        for (br_bb, ok_bb, oob_bb) in c.folds {
+            f.blocks[br_bb.index()].term = Terminator::Jump(ok_bb);
+            crate::clone::edge_removed(f, br_bb, oob_bb);
+        }
+
+        let defs = crate::clone::definitions(&[cl]);
+        crate::clone::repair(f, &defs);
+        crate::sccp::simplify_cfg(f);
+        total_folded += n_folds;
+    }
+
+    total_folded
+}
+
 /// First-Iteration Loop Peeling: peels iteration 0 out of compact single-latch loops whose header Phi
 /// transitions from a first-iteration constant (`first = true` / `prev = None`) to a steady-state constant
 /// (`false`) or `NonNull` value branched on inside the loop body!
-fn peel_loops(f: &mut SsaFn, loops: &[NaturalLoop]) -> usize {
-    if loops.is_empty() || loops.len() > MAX_LOOPS || f.blocks.len() > 256 {
+fn peel_loops_with_ctx(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
+    const MAX_PEEL_BLOCKS: usize = 8;
+    if ctx.loops.is_empty() || ctx.loops.len() > MAX_LOOPS || f.blocks.len() > 256 {
         return 0;
     }
-    crate::check::pass(f, "loop_opt.peel", peel_loops_pass)
+    let has_cand = ctx.loops.iter().any(|lp| {
+        lp.header != BlockId::ENTRY
+            && lp.body.len() <= MAX_PEEL_BLOCKS
+            && !f.blocks[lp.header.index()].phis.is_empty()
+    });
+    if !has_cand {
+        return 0;
+    }
+    crate::check::pass(f, "loop_opt.peel", |f| peel_loops_pass(f, ctx))
 }
 
-fn peel_loops_pass(f: &mut SsaFn) -> usize {
+fn peel_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
     const MAX_PEELS_PER_FN: usize = 2;
     const MAX_PEEL_BLOCKS: usize = 8;
     const MAX_PEEL_INSTS: usize = 40;
@@ -1068,15 +1757,19 @@ fn peel_loops_pass(f: &mut SsaFn) -> usize {
     let mut peeled = 0usize;
     let mut peeled_hdrs: FxSet<u32> = FxSet::default();
 
-    for _ in 0..MAX_PEELS_PER_FN {
+    for iter in 0..MAX_PEELS_PER_FN {
         if f.blocks.len() > 256 {
             break;
         }
-        let loops = find_loops(f);
-        if loops.is_empty() {
+        if iter > 0 {
+            ctx.refresh(f);
+        }
+        if ctx.loops.is_empty() {
             break;
         }
-        let (dom, preds) = DomTree::compute_with_preds(f);
+        let loops = &ctx.loops;
+        let dom = &ctx.dom;
+        let preds = &ctx.preds;
         let nv = f.val_ty.len();
         let mut const_val: Vec<Option<u64>> = vec![None; nv];
         let mut is_nonnull_def = vec![false; nv];
@@ -1115,7 +1808,7 @@ fn peel_loops_pass(f: &mut SsaFn) -> usize {
         }
 
         let mut cand: Option<(NaturalLoop, BlockId)> = None;
-        for lp in &loops {
+        for lp in loops {
             let hdr = lp.header;
             if hdr == BlockId::ENTRY
                 || peeled_hdrs.contains(&hdr.0)
@@ -1318,17 +2011,29 @@ fn param_word_freeze_covers(f: &SsaFn, p: Val, off: i64, bytes: u32) -> bool {
 /// `0 < off && off + size <= 64`, e.g., `&target.b/.c/.d` in `struct32_eq_scan`) into a fast preheader
 /// when `[p, 0..8)` ALREADY executes unconditionally on every loop entry (`always_runs` in `hdr`), guarded
 /// by ONE predicted-taken same-4KiB-page check `((p & 4095) <= (4096 - max_end))` with a cold fallback loop!
-fn hoist_cond_inv_loads(
+fn hoist_cond_inv_loads_with_ctx(
     f: &mut SsaFn,
-    loops: &[NaturalLoop],
+    ctx: &mut LoopCtx,
     attrs: Option<&[FnAttrs]>,
     ro_data: Option<&crate::sccp::ReadOnlyData>,
 ) -> usize {
-    if loops.is_empty() || loops.len() > MAX_LOOPS || f.blocks.len() > 256 {
+    const MAX_VER_BLOCKS: usize = 10;
+    if ctx.loops.is_empty() || ctx.loops.len() > MAX_LOOPS || f.blocks.len() > 256 {
+        return 0;
+    }
+    let has_cand = ctx.loops.iter().any(|lp| {
+        lp.body.len() >= 2
+            && lp.body.len() <= MAX_VER_BLOCKS
+            && lp.body.iter().any(|&bi| {
+                bi != lp.header.0
+                    && f.blocks[bi as usize].insts.iter().any(|i| matches!(i, Inst::Load { .. }))
+            })
+    });
+    if !has_cand {
         return 0;
     }
     crate::check::pass(f, "loop_opt.hoist_cond_loads", |f| {
-        hoist_cond_inv_loads_pass(f, attrs, ro_data)
+        hoist_cond_inv_loads_pass(f, ctx, attrs, ro_data)
     })
 }
 
@@ -1371,6 +2076,7 @@ fn resolve_ptr_off(base_off: &[Option<(Val, i64)>], ptr: Val, off: i32) -> Optio
 
 fn hoist_cond_inv_loads_pass(
     f: &mut SsaFn,
+    ctx: &mut LoopCtx,
     attrs: Option<&[FnAttrs]>,
     ro_data: Option<&crate::sccp::ReadOnlyData>,
 ) -> usize {
@@ -1382,18 +2088,22 @@ fn hoist_cond_inv_loads_pass(
     let mut hoisted_loops = 0usize;
     let mut done_hdrs: FxSet<u32> = FxSet::default();
 
-    for _ in 0..MAX_VERSIONS_PER_FN {
+    for iter in 0..MAX_VERSIONS_PER_FN {
         if f.blocks.len() > 256 {
             break;
         }
-        let loops = find_loops(f);
-        if loops.is_empty() {
+        if iter > 0 {
+            ctx.refresh(f);
+        }
+        if ctx.loops.is_empty() {
             break;
         }
-        let (dom, preds) = DomTree::compute_with_preds(f);
+        let loops = &ctx.loops;
+        let dom = &ctx.dom;
+        let preds = &ctx.preds;
         let ptrs = crate::mem_opt::PtrTable::build_with_rpo_and_ro(f, &dom.rpo, ro_data);
         let na_info = crate::mem_opt::NoaliasParamInfo::build(f, &dom.rpo, attrs);
-        let slot_min_cap = crate::mem_opt::compute_slot_min_cap_off(f, &ptrs, attrs);
+        let slot_min_cap = crate::mem_opt::compute_slot_min_cap_off_with_preds(f, &ptrs, attrs, Some(preds));
         let ptr_base_off = build_ptr_base_off(f, &dom.rpo);
 
         let nv = f.val_ty.len();
@@ -1417,7 +2127,7 @@ fn hoist_cond_inv_loads_pass(
         // Candidate: `(lp, ptr_val, max_end, loads: Vec<(BlockId, usize, Val, Ty, i32)>, pre_preds)`.
         let mut cand: Option<(NaturalLoop, Val, i64, Vec<(BlockId, usize, Val, Ty, i32)>, Vec<BlockId>)> = None;
 
-        for lp in &loops {
+        for lp in loops {
             let hdr = lp.header;
             if hdr == BlockId::ENTRY
                 || done_hdrs.contains(&hdr.0)
@@ -1765,14 +2475,29 @@ fn hoist_cond_inv_loads_pass(
 /// in-bounds (zero UB, zero OOB, passes `runcheck.rs`/ASan/Miri 100%!). Hoisting conditional `[elem_ptr_k + 8/16/24]`
 /// into `hdr` leaves `bb1..bb3` 100% load-free so `gvn::fold_eq_chains_to_xor_or` + `vectorize_eq_xor_or_to_v128`
 /// immediately collapse the entire loop body into 1 branchless **`2× V128`** NEON/SSE2 block!
-fn hoist_cond_strided_elem_loads(f: &mut SsaFn, loops: &[NaturalLoop]) -> usize {
-    if loops.is_empty() || loops.len() > MAX_LOOPS || f.blocks.len() > 256 {
+fn hoist_cond_strided_elem_loads_with_ctx(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
+    const MAX_VER_BLOCKS: usize = 10;
+    if ctx.loops.is_empty() || ctx.loops.len() > MAX_LOOPS || f.blocks.len() > 256 {
         return 0;
     }
-    crate::check::pass(f, "loop_opt.hoist_cond_elem", hoist_cond_strided_elem_loads_pass)
+    let has_cand = ctx.loops.iter().any(|lp| {
+        lp.latches.len() == 1
+            && lp.body.len() >= 2
+            && lp.body.len() <= MAX_VER_BLOCKS
+            && lp.body.iter().any(|&bi| {
+                bi != lp.header.0
+                    && f.blocks[bi as usize].insts.iter().any(|i| matches!(i, Inst::Load { .. }))
+            })
+    });
+    if !has_cand {
+        return 0;
+    }
+    crate::check::pass(f, "loop_opt.hoist_cond_elem", |f| {
+        hoist_cond_strided_elem_loads_pass(f, ctx)
+    })
 }
 
-fn hoist_cond_strided_elem_loads_pass(f: &mut SsaFn) -> usize {
+fn hoist_cond_strided_elem_loads_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
     const MAX_VERSIONS_PER_FN: usize = 2;
     const MAX_VER_BLOCKS: usize = 10;
     const MAX_VER_INSTS: usize = 48;
@@ -1788,15 +2513,19 @@ fn hoist_cond_strided_elem_loads_pass(f: &mut SsaFn) -> usize {
     let mut hoisted_loops = 0usize;
     let mut done_hdrs: FxSet<u32> = FxSet::default();
 
-    for _ in 0..MAX_VERSIONS_PER_FN {
+    for iter in 0..MAX_VERSIONS_PER_FN {
         if f.blocks.len() > 256 {
             break;
         }
-        let loops = find_loops(f);
-        if loops.is_empty() {
+        if iter > 0 {
+            ctx.refresh(f);
+        }
+        if ctx.loops.is_empty() {
             break;
         }
-        let (dom, preds) = DomTree::compute_with_preds(f);
+        let loops = &ctx.loops;
+        let dom = &ctx.dom;
+        let preds = &ctx.preds;
         let ptr_base_off = build_ptr_base_off(f, &dom.rpo);
 
         let nv = f.val_ty.len();
@@ -1834,7 +2563,7 @@ fn hoist_cond_strided_elem_loads_pass(f: &mut SsaFn) -> usize {
             Vec<(BlockId, usize, Val, Ty, i32)>,
         )> = None;
 
-        for lp in &loops {
+        for lp in loops {
             let hdr = lp.header;
             if hdr == BlockId::ENTRY
                 || done_hdrs.contains(&hdr.0)
@@ -2419,29 +3148,57 @@ fn hoist_cond_strided_elem_loads_pass(f: &mut SsaFn) -> usize {
 /// scalar memory locations accessed with at least one `Store` inside an innermost call-free, atomic-free loop into
 /// pure SSA register `Phi`s (via a temporary unescaped slot + `mem2reg::run`), eliminating in-loop store-to-load
 /// forwarding stalls and unlocking NEON/SSE2 auto-vectorization of `*acc += slice[i]` reductions!
-fn promote_loop_scalars(
+fn promote_loop_scalars_with_ctx(
     f: &mut SsaFn,
+    ctx: &LoopCtx,
     attrs: Option<&[FnAttrs]>,
     ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
 ) -> usize {
-    crate::check::pass(f, "loop_opt.scalar_promo", |f| promote_loop_scalars_pass(f, attrs, ro_data))
+    if f.blocks.len() < 2
+        || f.inst_count() > MAX_LOOP_OPT_INSTS
+        || ctx.loops.is_empty()
+        || ctx.loops.len() > MAX_LICM_LOOPS
+    {
+        return 0;
+    }
+    let has_cand = ctx.loops.iter().any(|lp| {
+        let mut has_store = false;
+        for &bi in &lp.body {
+            for inst in &f.blocks[bi as usize].insts {
+                match *inst {
+                    Inst::Store { .. } | Inst::SlotStore { .. } => has_store = true,
+                    Inst::Call(_)
+                    | Inst::AtomicLoad { .. }
+                    | Inst::AtomicStore { .. }
+                    | Inst::AtomicRmw { .. }
+                    | Inst::AtomicCas { .. }
+                    | Inst::Fence { .. } => return false,
+                    _ => {}
+                }
+            }
+        }
+        has_store
+    });
+    if !has_cand {
+        return 0;
+    }
+    crate::check::pass(f, "loop_opt.scalar_promo", |f| {
+        promote_loop_scalars_pass(f, ctx, attrs, ro_data)
+    })
 }
 
 fn promote_loop_scalars_pass(
     f: &mut SsaFn,
+    ctx: &LoopCtx,
     attrs: Option<&[FnAttrs]>,
     ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
 ) -> usize {
-    if f.blocks.len() < 2 || f.inst_count() > MAX_LOOP_OPT_INSTS {
-        return 0;
-    }
-    let (loops, dom, preds) = find_loops_with_dom_preds(f);
-    if loops.is_empty() || loops.len() > MAX_LICM_LOOPS {
-        return 0;
-    }
+    let loops = &ctx.loops;
+    let dom = &ctx.dom;
+    let preds = &ctx.preds;
 
     let ptrs = PtrTable::build_with_rpo_and_ro(f, &dom.rpo, ro_data);
-    let slot_min_cap = crate::mem_opt::compute_slot_min_cap_off(f, &ptrs, attrs);
+    let slot_min_cap = crate::mem_opt::compute_slot_min_cap_off_with_preds(f, &ptrs, attrs, Some(preds));
     let na_info = crate::mem_opt::NoaliasParamInfo::build(f, &dom.rpo, attrs);
 
         let nv = f.val_ty.len();
@@ -3001,39 +3758,50 @@ fn accesses_still_there(
 
 fn run_licm_pass(
     f: &mut SsaFn,
-    loops: &mut [NaturalLoop],
+    ctx: &mut LoopCtx,
     attrs: Option<&[FnAttrs]>,
     ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
 ) -> bool {
-    if loops.is_empty() {
+    if ctx.loops.is_empty() {
         return false;
     }
-    let (mut dom, mut preds) = DomTree::compute_with_preds(f);
+    let loops = &mut ctx.loops;
+    let dom = &mut ctx.dom;
+    let preds = &mut ctx.preds;
     let ptrs = PtrTable::build_with_rpo_and_ro(f, &dom.rpo, ro_data);
-    let slot_min_cap = crate::mem_opt::compute_slot_min_cap_off(f, &ptrs, attrs);
+    let slot_min_cap = crate::mem_opt::compute_slot_min_cap_off_with_preds(f, &ptrs, attrs, Some(preds));
     let na_info = crate::mem_opt::NoaliasParamInfo::build(f, &dom.rpo, attrs);
     let mut dom_dirty = false;
+    let mut defs_dirty = true;
+    let mut def_block: Vec<Option<BlockId>> = Vec::new();
     let mut any_changed = false;
     for idx in 0..loops.len() {
         if dom_dirty {
-            (dom, preds) = DomTree::compute_with_preds(f);
+            let (d, p) = DomTree::compute_with_preds(f);
+            *dom = d;
+            *preds = p;
             dom_dirty = false;
+            defs_dirty = true;
         }
         let hdr = loops[idx].header;
         if !dom.is_reachable(hdr) {
             continue;
         }
-        // Compute defining block of every value in `f` and values defined inside `loops[idx]`.
+        // Compute defining block of every value in `f` (hoisted across loops unless a previous loop hoisted!).
         let nv = f.val_ty.len();
-        let mut def_block: Vec<Option<BlockId>> = vec![None; nv];
-        for (bi, blk) in f.blocks.iter().enumerate() {
-            let bid = BlockId(bi as u32);
-            for phi in &blk.phis {
-                def_block[phi.dst.index()] = Some(bid);
+        if defs_dirty || def_block.len() != nv {
+            def_block.clear();
+            def_block.resize(nv, None);
+            for (bi, blk) in f.blocks.iter().enumerate() {
+                let bid = BlockId(bi as u32);
+                for phi in &blk.phis {
+                    def_block[phi.dst.index()] = Some(bid);
+                }
+                for inst in &blk.insts {
+                    inst.for_each_def(|d| def_block[d.index()] = Some(bid));
+                }
             }
-            for inst in &blk.insts {
-                inst.for_each_def(|d| def_block[d.index()] = Some(bid));
-            }
+            defs_dirty = false;
         }
         let mut def_in_loop = vec![false; nv];
         let mut loop_has_real_call = false;
@@ -3681,6 +4449,7 @@ fn run_licm_pass(
                 }
             }
             any_changed = true;
+            defs_dirty = true;
         }
 
         // Split expensive immediates inside the loop body into deduplicated preheader `Inst::Const`s.
@@ -3726,6 +4495,11 @@ fn run_licm_pass(
             }
         }
     }
+    if dom_dirty {
+        let (d, p) = DomTree::compute_with_preds(f);
+        *dom = d;
+        *preds = p;
+    }
     any_changed
 }
 
@@ -3753,21 +4527,61 @@ enum InvFactor {
 
 /// Replaces `Mul(iv, K)` (and `Mul(iv_next, K)`) inside counted loops (`iv = phi(init, iv +/- step)`)
 /// with a shadow induction variable `s = phi(init * K, s +/- step * K)`, turning 3-cycle `mul` into 1-cycle `add`/`sub`.
-fn run_ivsr(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<u32>) -> bool {
-    crate::check::pass(f, "loop_opt.ivsr", |f| run_ivsr_pass(f, loops, skip_headers))
+fn run_ivsr_with_dom(
+    f: &mut SsaFn,
+    loops: &mut [NaturalLoop],
+    skip_headers: &FxSet<u32>,
+    dom: &mut DomTree,
+) -> bool {
+    let has_mul = loops.iter().any(|lp| {
+        !skip_headers.contains(&lp.header.0)
+            && lp.latches.len() == 1
+            && lp.body.iter().any(|&bi| {
+                f.blocks[bi as usize].insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        Inst::IntBin { op: IntBinOp::Mul, .. } | Inst::IntBinImm { op: IntBinOp::Mul, .. }
+                    )
+                })
+            })
+    });
+    if !has_mul {
+        return false;
+    }
+    crate::check::pass(f, "loop_opt.ivsr", |f| run_ivsr_pass(f, loops, skip_headers, dom))
 }
 
-fn run_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<u32>) -> bool {
+fn run_ivsr_pass(
+    f: &mut SsaFn,
+    loops: &mut [NaturalLoop],
+    skip_headers: &FxSet<u32>,
+    dom: &mut DomTree,
+) -> bool {
     const MAX_SHADOW_IVS_PER_LOOP: usize = 4;
     let mut any_changed = false;
+    let mut dom_dirty = false;
 
     for idx in 0..loops.len() {
         let hdr = loops[idx].header;
         if skip_headers.contains(&hdr.0) || loops[idx].latches.len() != 1 {
             continue;
         }
+        let body_has_mul = loops[idx].body.iter().any(|&bi| {
+            f.blocks[bi as usize].insts.iter().any(|i| {
+                matches!(
+                    i,
+                    Inst::IntBin { op: IntBinOp::Mul, .. } | Inst::IntBinImm { op: IntBinOp::Mul, .. }
+                )
+            })
+        });
+        if !body_has_mul {
+            continue;
+        }
         let latch = loops[idx].latches[0];
-        let dom = DomTree::compute(f);
+        if dom_dirty {
+            *dom = DomTree::compute(f);
+            dom_dirty = false;
+        }
         if !dom.is_reachable(hdr) {
             continue;
         }
@@ -3960,6 +4774,7 @@ fn run_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<
         let before_blocks = f.blocks.len();
         let Some(pre) = ensure_preheader(f, &loops[idx]) else { continue };
         if f.blocks.len() > before_blocks {
+            dom_dirty = true;
             for other in &mut loops[idx + 1..] {
                 if other.body.contains(&hdr.0) {
                     other.body.insert(pre.0);
@@ -4091,6 +4906,9 @@ fn run_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<
         }
     }
 
+    if dom_dirty {
+        *dom = DomTree::compute(f);
+    }
     any_changed
 }
 
@@ -4102,24 +4920,29 @@ fn run_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<
 /// - Transitive `limit <=u outer_limit` via `min(a, b)` (`Select(ULt/ULe, a, b)`), non-underflowing
 ///   `SubImm(outer, k)`, or dominating `limit <=u outer` guards.
 /// Runs even in large functions with `> 64` loops (where `ranges.rs` skips loop facts!).
-fn elim_dom_loop_bounds_checks(f: &mut SsaFn, loops: &[NaturalLoop]) -> usize {
-    crate::check::pass(f, "loop_opt.dom_bce", |f| elim_dom_loop_bounds_checks_pass(f, loops))
+fn elim_dom_loop_bounds_checks_with_ctx(f: &mut SsaFn, ctx: &LoopCtx) -> usize {
+    if f.blocks.is_empty() || f.val_ty.is_empty() || ctx.loops.is_empty() {
+        return 0;
+    }
+    crate::check::pass(f, "loop_opt.dom_bce", |f| elim_dom_loop_bounds_checks_pass(f, ctx))
 }
 
-fn elim_dom_loop_bounds_checks_pass(f: &mut SsaFn, loops: &[NaturalLoop]) -> usize {
+fn elim_dom_loop_bounds_checks_pass(f: &mut SsaFn, ctx: &LoopCtx) -> usize {
     use crate::ir::ICmpOp;
     let nb = f.blocks.len();
     let nv = f.val_ty.len();
-    if nb == 0 || nv == 0 || loops.is_empty() {
-        return 0;
-    }
-    let (dom, preds) = DomTree::compute_with_preds(f);
+    let loops = &ctx.loops;
+    let dom = &ctx.dom;
+    let preds = &ctx.preds;
+    let _ = nb;
     let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; nv];
+    let mut phi_loc: Vec<Option<(BlockId, usize)>> = vec![None; nv];
     let mut def_blk: Vec<Option<BlockId>> = vec![None; nv];
     for (bi, blk) in f.blocks.iter().enumerate() {
         let bid = BlockId(bi as u32);
-        for phi in &blk.phis {
+        for (pi, phi) in blk.phis.iter().enumerate() {
             def_blk[phi.dst.index()] = Some(bid);
+            phi_loc[phi.dst.index()] = Some((bid, pi));
         }
         for (ii, inst) in blk.insts.iter().enumerate() {
             inst.for_each_def(|d| {
@@ -4409,6 +5232,31 @@ fn elim_dom_loop_bounds_checks_pass(f: &mut SsaFn, loops: &[NaturalLoop]) -> usi
             }
         }
 
+        // Source C: Dominating pre-loop strict upper-bound guards (`mask <u slice_len` on dominator chain above `hdr`)
+        // so masked indices (`(x & mask) <=u mask <u slice_len`) fold statically with zero loop cloning!
+        {
+            let mut cur = hdr;
+            for _ in 0..6 {
+                let raw_id = dom.idom[cur.index()];
+                if raw_id == u32::MAX || raw_id == cur.0 {
+                    break;
+                }
+                let p = BlockId(raw_id);
+                if preds[cur.index()].len() == 1
+                    && preds[cur.index()][0] == p
+                    && let Some((ty, lo, hi)) = edge_uord(p, cur, true)
+                {
+                    for outer in collect_upper_bounds(ty, hi, cur) {
+                        let fact = (hdr, ty, lo, outer);
+                        if !facts.contains(&fact) {
+                            facts.push(fact);
+                        }
+                    }
+                }
+                cur = p;
+            }
+        }
+
         if facts.is_empty() {
             continue;
         }
@@ -4418,7 +5266,16 @@ fn elim_dom_loop_bounds_checks_pass(f: &mut SsaFn, loops: &[NaturalLoop]) -> usi
             let b = BlockId(bi);
             let bi_u = bi as usize;
             let proved_ult = |ty: Ty, a: Val, c: Val| -> bool {
-                facts.iter().any(|&(dbb, fty, flo, fhi)| fty == ty && flo == a && fhi == c && dom.dominates(dbb, b))
+                facts.iter().any(|&(dbb, fty, flo, fhi)| {
+                    if fty != ty || fhi != c || !dom.dominates(dbb, b) {
+                        return false;
+                    }
+                    if flo == a {
+                        return true;
+                    }
+                    let mut bvis = [Val::INVALID; 8];
+                    is_bounded_by_mask(f, &def_loc, &phi_loc, ty, a, UpperMask::Val(flo), 0, &mut bvis, 0)
+                })
             };
             for (ii, inst) in f.blocks[bi_u].insts.iter().enumerate() {
                 if rewritten_insts.contains(&(bi_u, ii)) {
@@ -4492,21 +5349,65 @@ fn elim_dom_loop_bounds_checks_pass(f: &mut SsaFn, loops: &[NaturalLoop]) -> usi
 /// Runs right after `lsr::addresses` and before `lsr::countdown` so remaining strided pointer loops
 /// (`Call(&arr[i])`, `MemCpy`, `Atomic*`, `Prefetch`, single-access strided loops) lose both shift/mul + add
 /// AND expose dead `iv` for `lsr::countdown`!
-fn run_ptr_ivsr(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<u32>) -> bool {
-    crate::check::pass(f, "loop_opt.ptr_ivsr", |f| run_ptr_ivsr_pass(f, loops, skip_headers))
+fn run_ptr_ivsr_with_dom(
+    f: &mut SsaFn,
+    loops: &mut [NaturalLoop],
+    skip_headers: &FxSet<u32>,
+    dom: &mut DomTree,
+) -> bool {
+    let has_cand = loops.iter().any(|lp| {
+        !skip_headers.contains(&lp.header.0)
+            && lp.latches.len() == 1
+            && !f.blocks[lp.header.index()].phis.is_empty()
+            && lp.body.iter().any(|&bi| {
+                f.blocks[bi as usize].insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        Inst::PtrIdx { .. } | Inst::IntBin { ty: Ty::Ptr, op: IntBinOp::Add, .. }
+                    )
+                })
+            })
+    });
+    if !has_cand {
+        return false;
+    }
+    crate::check::pass(f, "loop_opt.ptr_ivsr", |f| run_ptr_ivsr_pass(f, loops, skip_headers, dom))
 }
 
-fn run_ptr_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &FxSet<u32>) -> bool {
+fn run_ptr_ivsr_pass(
+    f: &mut SsaFn,
+    loops: &mut [NaturalLoop],
+    skip_headers: &FxSet<u32>,
+    dom: &mut DomTree,
+) -> bool {
     const MAX_PTR_SHADOW_IVS_PER_LOOP: usize = 4;
     let mut any_changed = false;
+    let mut dom_dirty = false;
 
     for idx in 0..loops.len() {
         let hdr = loops[idx].header;
         if skip_headers.contains(&hdr.0) || loops[idx].latches.len() != 1 {
             continue;
         }
+        if f.blocks[hdr.index()].phis.is_empty() {
+            continue;
+        }
+        let body_has_ptr = loops[idx].body.iter().any(|&bi| {
+            f.blocks[bi as usize].insts.iter().any(|i| {
+                matches!(
+                    i,
+                    Inst::PtrIdx { .. } | Inst::IntBin { ty: Ty::Ptr, op: IntBinOp::Add, .. }
+                )
+            })
+        });
+        if !body_has_ptr {
+            continue;
+        }
         let latch = loops[idx].latches[0];
-        let dom = DomTree::compute(f);
+        if dom_dirty {
+            *dom = DomTree::compute(f);
+            dom_dirty = false;
+        }
         if !dom.is_reachable(hdr) {
             continue;
         }
@@ -4741,6 +5642,7 @@ fn run_ptr_ivsr_pass(f: &mut SsaFn, loops: &mut [NaturalLoop], skip_headers: &Fx
         let before_blocks = f.blocks.len();
         let Some(pre) = ensure_preheader(f, &loops[idx]) else { continue };
         if f.blocks.len() > before_blocks {
+            dom_dirty = true;
             for other in &mut loops[idx + 1..] {
                 if other.body.contains(&hdr.0) {
                     other.body.insert(pre.0);
@@ -9229,6 +10131,215 @@ mod tests {
             assert_eq!(f_jit(&v, &ro, out.as_mut_ptr(), 4), 4 * (13 + 29));
             assert_eq!(out, [42, 42, 42, 42]);
             assert_eq!(f_jit(std::ptr::null(), std::ptr::null(), out.as_mut_ptr(), 0), 0);
+        }
+    }
+
+    /// Wave 127 (`#3159` / `#3160`): Masked-index BCE multiversion guard hoists `mask < ctrl.len()` COMPLETELY
+    /// outside a nested `swisstable_probe`-shaped loop (where `mask = keys.len() - 1` and `ctrl.len()` is an
+    /// independent slice param), removing `ctrl[pos]`'s inner-loop bounds check on BOTH ARM64 & x86_64 while
+    /// preserving exact slow-path semantics when `mask >= ctrl.len()`!
+    #[test]
+    fn wave127_swisstable_masked_bce_multiversion_hoists_ctrl_check_out_of_nested_loop_live_jit() {
+        let mut f = SsaFn::new(0, "_w127_swisstable_ctrl_bce".into());
+        let b_ent = f.new_block();
+        let b_out_hdr = f.new_block();
+        let b_in_hdr = f.new_block();
+        let b_in_ok = f.new_block();
+        let b_in_hit = f.new_block();
+        let b_in_step = f.new_block();
+        let b_out_latch = f.new_block();
+        let b_oob = f.new_block();
+        let b_exit = f.new_block();
+
+        let p_ctrl = f.new_val(Ty::Ptr);
+        let ctrl_len = f.new_val(Ty::I64);
+        let p_keys = f.new_val(Ty::Ptr);
+        let keys_len = f.new_val(Ty::I64);
+        let p_q = f.new_val(Ty::Ptr);
+        let n_q = f.new_val(Ty::I64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, p_ctrl),
+            (AbiReg::Gpr(1), Ty::I64, ctrl_len),
+            (AbiReg::Gpr(2), Ty::Ptr, p_keys),
+            (AbiReg::Gpr(3), Ty::I64, keys_len),
+            (AbiReg::Gpr(4), Ty::Ptr, p_q),
+            (AbiReg::Gpr(5), Ty::I64, n_q),
+        ];
+
+        let zero = f.new_val(Ty::I64);
+        let mask = f.new_val(Ty::I64);
+        f.blocks[b_ent.index()].insts = vec![
+            Inst::Param { dst: p_ctrl, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: ctrl_len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p_keys, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: keys_len, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+            Inst::Param { dst: p_q, ty: Ty::Ptr, reg: AbiReg::Gpr(4) },
+            Inst::Param { dst: n_q, ty: Ty::I64, reg: AbiReg::Gpr(5) },
+            Inst::Const { dst: zero, ty: Ty::I64, val: 0 },
+            Inst::IntBinImm { dst: mask, ty: Ty::I64, op: IntBinOp::Sub, lhs: keys_len, imm: 1 },
+        ];
+        f.blocks[b_ent.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: n_q, imm: 0, then_bb: b_out_hdr, else_bb: b_exit };
+
+        // Outer query loop: `qi in 0..n_q`, accumulates found hits.
+        let qi = f.new_val(Ty::I64);
+        let hits = f.new_val(Ty::I64);
+        let qk = f.new_val(Ty::I64);
+        let pos0 = f.new_val(Ty::I64);
+        let hits_next = f.new_val(Ty::I64);
+        let qi_next = f.new_val(Ty::I64);
+        f.blocks[b_out_hdr.index()].phis = vec![
+            Phi { dst: qi, ty: Ty::I64, args: vec![(b_ent, zero), (b_out_latch, qi_next)] },
+            Phi { dst: hits, ty: Ty::I64, args: vec![(b_ent, zero), (b_out_latch, hits_next)] },
+        ];
+        f.blocks[b_out_hdr.index()].insts = vec![
+            Inst::LoadIdx { dst: qk, ty: Ty::I64, base: p_q, idx: qi, scale: 3 },
+            Inst::IntBin { dst: pos0, ty: Ty::I64, op: IntBinOp::And, lhs: qk, rhs: mask },
+        ];
+        f.blocks[b_out_hdr.index()].term = Terminator::Jump(b_in_hdr);
+
+        // Inner probe loop: `pos = Phi(pos0, (pos + 1) & mask)`, checks `pos <u ctrl_len` (`ctrl[pos]`)!
+        let pos = f.new_val(Ty::I64);
+        let pos_next = f.new_val(Ty::I64);
+        f.blocks[b_in_hdr.index()].phis = vec![
+            Phi { dst: pos, ty: Ty::I64, args: vec![(b_out_hdr, pos0), (b_in_step, pos_next)] },
+        ];
+        f.blocks[b_in_hdr.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: pos,
+            rhs: ctrl_len,
+            then_bb: b_in_ok,
+            else_bb: b_oob,
+        };
+
+        let c_byte = f.new_val(Ty::I8);
+        f.blocks[b_in_ok.index()].insts = vec![
+            Inst::LoadIdx { dst: c_byte, ty: Ty::I8, base: p_ctrl, idx: pos, scale: 0 },
+        ];
+        f.blocks[b_in_ok.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I8,
+            op: ICmpOp::Eq,
+            lhs: c_byte,
+            imm: 0xFF,
+            then_bb: b_out_latch,
+            else_bb: b_in_hit,
+        };
+
+        let k_val = f.new_val(Ty::I64);
+        let hits_inc = f.new_val(Ty::I64);
+        f.blocks[b_in_hit.index()].insts = vec![
+            Inst::LoadIdx { dst: k_val, ty: Ty::I64, base: p_keys, idx: pos, scale: 3 },
+            Inst::IntBinImm { dst: hits_inc, ty: Ty::I64, op: IntBinOp::Add, lhs: hits, imm: 1 },
+        ];
+        f.blocks[b_in_hit.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: k_val,
+            rhs: qk,
+            then_bb: b_out_latch,
+            else_bb: b_in_step,
+        };
+
+        let pos_inc = f.new_val(Ty::I64);
+        f.blocks[b_in_step.index()].insts = vec![
+            Inst::IntBinImm { dst: pos_inc, ty: Ty::I64, op: IntBinOp::Add, lhs: pos, imm: 1 },
+            Inst::IntBin { dst: pos_next, ty: Ty::I64, op: IntBinOp::And, lhs: pos_inc, rhs: mask },
+        ];
+        f.blocks[b_in_step.index()].term = Terminator::Jump(b_in_hdr);
+
+        f.blocks[b_out_latch.index()].phis = vec![
+            Phi { dst: hits_next, ty: Ty::I64, args: vec![(b_in_ok, hits), (b_in_hit, hits_inc)] },
+        ];
+        f.blocks[b_out_latch.index()].insts = vec![
+            Inst::IntBinImm { dst: qi_next, ty: Ty::I64, op: IntBinOp::Add, lhs: qi, imm: 1 },
+        ];
+        f.blocks[b_out_latch.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: qi_next,
+            rhs: n_q,
+            then_bb: b_out_hdr,
+            else_bb: b_exit,
+        };
+
+        f.blocks[b_oob.index()].term = Terminator::Trap;
+
+        let ret_v = f.new_val(Ty::I64);
+        f.blocks[b_exit.index()].phis = vec![
+            Phi { dst: ret_v, ty: Ty::I64, args: vec![(b_ent, zero), (b_out_latch, hits_next)] },
+        ];
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret_v)]);
+        f.verify().unwrap();
+
+        let loops = find_loops(&mut f);
+        let folded = version_masked_loop_bce(&mut f, &loops);
+        assert_eq!(folded, 1, "expected `ctrl[pos]` masked BCE guard hoisted once:\n{}", crate::dump::text(&f));
+        f.verify().unwrap();
+
+        // Fast hot loop (every non-cold block with `loop_depth > 0`) MUST have ZERO branches to `Trap`!
+        let loops_after = find_loops(&mut f);
+        let hot_trap_edges = f
+            .blocks
+            .iter()
+            .filter(|b| !b.is_cold && b.loop_depth > 0)
+            .filter(|b| {
+                let mut hits_trap = false;
+                b.term.for_each_succ(|s| {
+                    if matches!(f.blocks[s.index()].term, Terminator::Trap) {
+                        hits_trap = true;
+                    }
+                });
+                hits_trap
+            })
+            .count();
+        assert_eq!(
+            hot_trap_edges, 0,
+            "hot fast loop MUST have ZERO bounds-check Trap edges after masked BCE versioning:\n{}",
+            crate::dump::text(&f)
+        );
+        // Must hoist ALL THE WAY outside the outer loop (`guard_bb` has `loop_depth == 0`)!
+        let has_outer_guard = f.blocks.iter().any(|b| {
+            b.loop_depth == 0
+                && matches!(b.term, Terminator::BrICmp { op: ICmpOp::ULt, lhs, rhs, .. } if lhs == mask && rhs == ctrl_len)
+        });
+        assert!(
+            has_outer_guard,
+            "expected `mask <u ctrl_len` guard hoisted outside outer query loop (`loop_depth == 0`):\n{}",
+            crate::dump::text(&f)
+        );
+
+        // Strictly idempotent: running again must NOT re-version the cold slow loop!
+        assert_eq!(
+            version_masked_loop_bce(&mut f, &loops_after),
+            0,
+            "version_masked_loop_bce must be strictly idempotent (skip cold slow loop)"
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 8 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w127_swisstable_ctrl_bce".into()];
+            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).expect("compile _w127_swisstable_ctrl_bce"))];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let f_jit: extern "C" fn(*const u8, u64, *const u64, u64, *const u64, u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w127_swisstable_ctrl_bce")).unwrap() as usize) };
+            // Table of 8 slots: slots 1, 2, 5 occupied with keys 1, 9 (collides at 1 -> probes to 2), 5.
+            let ctrl: [u8; 8] = [0xFF, 1, 1, 0xFF, 0xFF, 1, 0xFF, 0xFF];
+            let keys: [u64; 8] = [0, 1, 9, 0, 0, 5, 0, 0];
+            let queries: [u64; 5] = [1, 9, 5, 17, 4];
+            // Fast path (`ctrl.len() == keys.len() == 8`, `mask == 7 < 8`): 3 hits (`1, 9, 5`), 2 misses (`17, 4`).
+            assert_eq!(f_jit(ctrl.as_ptr(), 8, keys.as_ptr(), 8, queries.as_ptr(), 5), 3);
+            // Slow path (`ctrl.len() == 4 < keys.len() == 8`, `mask == 7 >= 4`): safe queries `[1, 9]` stay `< 4` -> 2 hits!
+            let safe_q: [u64; 2] = [1, 9];
+            assert_eq!(f_jit(ctrl.as_ptr(), 4, keys.as_ptr(), 8, safe_q.as_ptr(), 2), 2);
+            // Empty queries -> 0 hits even with `ctrl.len() == 0`.
+            assert_eq!(f_jit(ctrl.as_ptr(), 0, keys.as_ptr(), 8, safe_q.as_ptr(), 0), 0);
         }
     }
 }

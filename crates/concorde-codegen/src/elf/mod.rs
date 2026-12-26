@@ -194,6 +194,10 @@ pub struct ElfConfig {
     pub kind: ElfKind,
     /// Omit `.symtab`/`.strtab` when `true` (default `false`: keeps full local/global function symbols).
     pub strip_syms: bool,
+    /// Omit `.eh_frame`/`.eh_frame_hdr`/`PT_GNU_EH_FRAME` when whole-program `panic=abort` (`m.personality.is_none()`);
+    /// also automatically honored when `strip_syms` is set and `m.personality.is_none()` (default `false`: keeps DWARF
+    /// unwind tables intact for `RUST_BACKTRACE=1`).
+    pub strip_unwind: bool,
     /// Dead-strip unreachable functions, data items, and TLVs (default `true`).
     pub dead_strip: bool,
     /// Base virtual address for `BareMetal` (`ET_EXEC`); ignored for dynamic PIE (`ET_DYN`), which uses `0`.
@@ -207,7 +211,7 @@ pub struct ElfConfig {
 impl ElfConfig {
     pub(super) const fn new(arch: ElfArch, kind: ElfKind, base_vaddr: u64) -> Self {
         let glibc = matches!(kind, ElfKind::LinuxGnu | ElfKind::SharedLib);
-        Self { arch, kind, strip_syms: false, dead_strip: true, base_vaddr, glibc, static_pie: false }
+        Self { arch, kind, strip_syms: false, strip_unwind: false, dead_strip: true, base_vaddr, glibc, static_pie: false }
     }
 
     pub const AARCH64_LINUX_GNU: Self = Self::new(ElfArch::Aarch64, ElfKind::LinuxGnu, 0);
@@ -467,6 +471,7 @@ mod dwarf;
 mod emit;
 mod glibc;
 mod stubs;
+mod x64_split;
 
 pub(crate) use dwarf::{
     aarch64_cfi_for_prologue, build_dwarf_cies, fde_byte_len, patch_lsda_offsets, write_eh_frame_section,
@@ -1589,5 +1594,230 @@ mod tests {
             (tp1 - tp0_a).abs() >= 8,
             "slab_bank (64B) and tls_ctr (8B) must not overlap: tp0={tp0_a}, tp1={tp1}"
         );
+    }
+
+    #[test]
+    fn wave120_elf_strip_unwind_and_strip_syms_panic_abort() {
+        use crate::ir::{Caps, FuncId, NativeFn, NativeUnwind};
+        let ctx = MetalContext::host_only();
+        let find_sec = |img: &[u8], want: &str| -> bool {
+            let e_shoff = u64::from_le_bytes(img[40..48].try_into().unwrap()) as usize;
+            let e_shentsize = u16::from_le_bytes(img[58..60].try_into().unwrap()) as usize;
+            let e_shnum = u16::from_le_bytes(img[60..62].try_into().unwrap()) as usize;
+            let e_shstrndx = u16::from_le_bytes(img[62..64].try_into().unwrap()) as usize;
+            let shstr_off =
+                u64::from_le_bytes(img[e_shoff + e_shstrndx * e_shentsize + 24..][..8].try_into().unwrap()) as usize;
+            for i in 0..e_shnum {
+                let sh = e_shoff + i * e_shentsize;
+                let nm_off = u32::from_le_bytes(img[sh..sh + 4].try_into().unwrap()) as usize;
+                let end = img[shstr_off + nm_off..].iter().position(|&b| b == 0).unwrap_or(0);
+                if std::str::from_utf8(&img[shstr_off + nm_off..shstr_off + nm_off + end]).ok() == Some(want) {
+                    return true;
+                }
+            }
+            false
+        };
+        let has_eh_phdr = |img: &[u8]| -> bool {
+            let e_phoff = u64::from_le_bytes(img[32..40].try_into().unwrap()) as usize;
+            let e_phentsize = u16::from_le_bytes(img[54..56].try_into().unwrap()) as usize;
+            let e_phnum = u16::from_le_bytes(img[56..58].try_into().unwrap()) as usize;
+            (0..e_phnum).any(|i| {
+                let ph = e_phoff + i * e_phentsize;
+                u32::from_le_bytes(img[ph..ph + 4].try_into().unwrap()) == PT_GNU_EH_FRAME
+            })
+        };
+
+        for (base_cfg, is_x64) in [(ElfConfig::AARCH64_LINUX_GNU, false), (ElfConfig::X86_64_LINUX_GNU, true)] {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 2, blocks: 0 }).unwrap();
+            m.n_funcs = 2;
+            m.entry_func = 0;
+            m.names = vec!["main".into(), "rust_eh_personality".into()];
+            let mk_fn = |is_x64: bool| NativeFn {
+                words: if is_x64 { Vec::new() } else { vec![0xD280_0000, 0xD65F_03C0] },
+                bytes: if is_x64 { vec![0x31, 0xC0, 0xC3] } else { Vec::new() },
+                relocs: Vec::new(),
+                unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+                call_sites: Vec::new(),
+            };
+            m.native_fns = vec![Some(mk_fn(is_x64)), Some(mk_fn(is_x64))];
+
+            // 1. Default (`strip_unwind=false, strip_syms=false`): keeps `.eh_frame`, `.eh_frame_hdr`, `PT_GNU_EH_FRAME`, `.symtab`.
+            let (full, _) = compile_bytes(&mut m, base_cfg).expect("default ELF");
+            assert!(find_sec(&full, ".eh_frame") && find_sec(&full, ".eh_frame_hdr") && has_eh_phdr(&full));
+            assert!(find_sec(&full, ".symtab"));
+
+            // 2. `panic=abort` (`personality=None`) + `strip_unwind=true`: omits `.eh_frame`, `.eh_frame_hdr`, `PT_GNU_EH_FRAME`!
+            let (no_eh, _) = compile_bytes(&mut m, ElfConfig { strip_unwind: true, ..base_cfg }).expect("strip_unwind ELF");
+            assert!(!find_sec(&no_eh, ".eh_frame") && !find_sec(&no_eh, ".eh_frame_hdr") && !has_eh_phdr(&no_eh));
+            assert!(find_sec(&no_eh, ".symtab"));
+            assert!(no_eh.len() <= full.len());
+
+            // 3. `panic=abort` (`personality=None`) + `strip_syms=true`: omits BOTH unwind tables AND `.symtab`/`.strtab`!
+            let (stripped, _) = compile_bytes(&mut m, ElfConfig { strip_syms: true, ..base_cfg }).expect("strip_syms ELF");
+            assert!(!find_sec(&stripped, ".eh_frame") && !find_sec(&stripped, ".eh_frame_hdr") && !has_eh_phdr(&stripped));
+            assert!(!find_sec(&stripped, ".symtab"));
+            assert!(stripped.len() < full.len());
+
+            // 4. `panic=unwind` (`personality=Some(...)`) + `strip_unwind=true, strip_syms=true`: MUST keep `.eh_frame` & `.eh_frame_hdr`!
+            m.personality = Some((FuncId(1), 0));
+            let (unwind_stripped, _) =
+                compile_bytes(&mut m, ElfConfig { strip_syms: true, strip_unwind: true, ..base_cfg })
+                    .expect("unwind strip_syms ELF");
+            assert!(find_sec(&unwind_stripped, ".eh_frame") && find_sec(&unwind_stripped, ".eh_frame_hdr") && has_eh_phdr(&unwind_stripped));
+            assert!(!find_sec(&unwind_stripped, ".symtab"));
+        }
+    }
+
+    #[test]
+    fn wave121_elf_x64_basic_block_text_cold_tail_split_rel32_symtab_eh_hdr_and_lsda() {
+        use crate::ir::{Caps, FuncId, NativeCallSite, NativeFn, NativeReloc, NativeUnwind};
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 3, blocks: 0 }).unwrap();
+        m.n_funcs = 3;
+        m.entry_func = 0;
+        m.personality = Some((FuncId(2), 0));
+        m.names = vec!["main".into(), "helper".into(), "rust_eh_personality".into()];
+
+        // Build `main` with a valid X64_COLD_SPLIT_MAGIC12 boundary:
+        // Hot bytes [0..17]:
+        //   [0..4]   test rdi, rdi (48 85 FF) -> wait: 3 bytes [0..3]
+        //   [3..9]   je cold_start (0F 84 rel32, disp_off = 5)
+        //   [9..14]  call helper   (E8 rel32, reloc off = 10, call_end_m1 = 13)
+        //   [14..16] xor eax, eax  (31 C0)   <--- cold->hot return target (offset 14)
+        //   [16..17] ret           (C3)
+        // Header [17..45] (20B + 2*4B = 28B -> cold_start = 45):
+        //   X64_COLD_SPLIT_MAGIC12 (12B), cold_start=45u32, n_cross=2u32, [5u32, 51u32]
+        // Cold tail [45..55] (10 bytes):
+        //   [45..50] call helper   (E8 rel32, reloc off = 46, lpad target = 45!)
+        //   [50..55] jmp hot_14    (E9 rel32, disp_off = 51 -> target 14!)
+        let mut main_bytes: Vec<u8> = vec![
+            0x48, 0x85, 0xFF, // [0..3] test rdi, rdi
+            0x0F, 0x84, 0, 0, 0, 0, // [3..9] je rel32 (disp_off = 5)
+            0xE8, 0, 0, 0, 0, // [9..14] call helper (reloc off = 10)
+            0x31, 0xC0, // [14..16] xor eax, eax
+            0xC3, // [16..17] ret
+        ];
+        assert_eq!(main_bytes.len(), 17);
+        let cold_start: u32 = 17 + 20 + 8; // 45
+        main_bytes.extend_from_slice(&x64_split::X64_COLD_SPLIT_MAGIC12);
+        main_bytes.extend_from_slice(&cold_start.to_le_bytes());
+        main_bytes.extend_from_slice(&2u32.to_le_bytes());
+        main_bytes.extend_from_slice(&5u32.to_le_bytes());
+        main_bytes.extend_from_slice(&51u32.to_le_bytes());
+        assert_eq!(main_bytes.len(), cold_start as usize);
+        main_bytes.extend_from_slice(&[
+            0xE8, 0, 0, 0, 0, // [45..50] call helper (reloc off = 46)
+            0xE9, 0, 0, 0, 0, // [50..55] jmp hot_14 (disp_off = 51)
+        ]);
+        // Patch original unsplit relative displacements:
+        let hot_to_cold = (cold_start as i32) - (5 + 4);
+        main_bytes[5..9].copy_from_slice(&hot_to_cold.to_le_bytes());
+        let cold_to_hot = 14i32 - (51 + 4);
+        main_bytes[51..55].copy_from_slice(&cold_to_hot.to_le_bytes());
+
+        let fn_main = NativeFn {
+            words: Vec::new(),
+            bytes: main_bytes,
+            relocs: vec![
+                NativeReloc::X64Rel32Func { off: 10, func: 1, is_tail: false },
+                NativeReloc::X64Rel32Func { off: 46, func: 1, is_tail: false },
+            ],
+            unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: true, frameless: false },
+            call_sites: vec![NativeCallSite { call_word: 13, lpad_word: cold_start, is_catch: true }],
+        };
+        let fn_helper = NativeFn {
+            words: Vec::new(),
+            bytes: vec![0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3], // mov eax, 42; ret
+            relocs: Vec::new(),
+            unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+            call_sites: Vec::new(),
+        };
+        let fn_pers = NativeFn {
+            words: Vec::new(),
+            bytes: vec![0x31, 0xC0, 0xC3], // xor eax, eax; ret
+            relocs: Vec::new(),
+            unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+            call_sites: Vec::new(),
+        };
+        m.native_fns = vec![Some(fn_main), Some(fn_helper), Some(fn_pers)];
+
+        let (elf, _) = compile_bytes(&mut m, ElfConfig::X86_64_LINUX_GNU).expect("compile split x64 ELF");
+
+        // Parse section headers.
+        let shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+        let shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+        let shstrndx = u16::from_le_bytes(elf[62..64].try_into().unwrap()) as usize;
+        let shstr_off = u64::from_le_bytes(elf[shoff + shstrndx * shentsize + 24..][..8].try_into().unwrap()) as usize;
+        let mut secs: FxMap<String, (u16, u64, usize, usize)> = FxMap::default();
+        for i in 0..shnum {
+            let sh = shoff + i * shentsize;
+            let noff = u32::from_le_bytes(elf[sh..sh + 4].try_into().unwrap()) as usize;
+            let end = elf[shstr_off + noff..].iter().position(|&b| b == 0).unwrap();
+            let nm = std::str::from_utf8(&elf[shstr_off + noff..shstr_off + noff + end]).unwrap().to_string();
+            let va = u64::from_le_bytes(elf[sh + 16..sh + 24].try_into().unwrap());
+            let off = u64::from_le_bytes(elf[sh + 24..sh + 32].try_into().unwrap()) as usize;
+            let sz = u64::from_le_bytes(elf[sh + 32..sh + 40].try_into().unwrap()) as usize;
+            secs.insert(nm, (i as u16, va, off, sz));
+        }
+
+        let &(text_shndx, _text_va, text_off, text_sz) = secs.get(".text").expect(".text");
+        let &(cold_shndx, _cold_va, cold_off, cold_sz) = secs.get(".text.cold").expect(".text.cold");
+        assert!(secs.contains_key(".gcc_except_table"), "split LSDA must emit .gcc_except_table");
+        // Marker header MUST be stripped from BOTH `.text` and `.text.cold`!
+        assert!(!elf[text_off..text_off + text_sz].windows(12).any(|w| w == x64_split::X64_COLD_SPLIT_MAGIC12));
+        assert!(!elf[cold_off..cold_off + cold_sz].windows(12).any(|w| w == x64_split::X64_COLD_SPLIT_MAGIC12));
+
+        // Parse `.symtab` and verify `main` (in `.text`), `helper`, and `main.cold` (in `.text.cold`)!
+        let &(_, _, sym_off, sym_sz) = secs.get(".symtab").expect(".symtab");
+        let &(_, _, str_off, _) = secs.get(".strtab").expect(".strtab");
+        let mut syms: FxMap<String, (u16, u64, u64)> = FxMap::default();
+        for i in 0..(sym_sz / 24) {
+            let so = sym_off + i * 24;
+            let noff = u32::from_le_bytes(elf[so..so + 4].try_into().unwrap()) as usize;
+            let shndx = u16::from_le_bytes(elf[so + 6..so + 8].try_into().unwrap());
+            let val = u64::from_le_bytes(elf[so + 8..so + 16].try_into().unwrap());
+            let sz = u64::from_le_bytes(elf[so + 16..so + 24].try_into().unwrap());
+            let end = elf[str_off + noff..].iter().position(|&b| b == 0).unwrap();
+            let nm = std::str::from_utf8(&elf[str_off + noff..str_off + noff + end]).unwrap().to_string();
+            if !nm.is_empty() {
+                syms.insert(nm, (shndx, val, sz));
+            }
+        }
+        let &(main_sh, main_va, main_sz) = syms.get("main").expect("main sym");
+        let &(cold_sym_sh, main_cold_va, main_cold_sz) = syms.get("main.cold").expect("main.cold sym");
+        let &(_, helper_va, _) = syms.get("helper").expect("helper sym");
+        assert_eq!(main_sh, text_shndx, "main must reside in .text");
+        assert_eq!(main_sz, 17, "main hot prefix must be exactly 17 bytes (marker stripped!)");
+        assert_eq!(cold_sym_sh, cold_shndx, "main.cold must reside in .text.cold");
+        assert_eq!(main_cold_sz, 10, "main.cold tail must be exactly 10 bytes");
+
+        // Verify exact machine-code branch & call targets across `.text` <-> `.text.cold`!
+        let main_foff = main_va as usize; // PIE: vaddr == file_off
+        let cold_foff = main_cold_va as usize;
+        // 1. Hot `je rel32` at `main + 5` must land at exact `main_cold_va`!
+        let je_rel = i32::from_le_bytes(elf[main_foff + 5..main_foff + 9].try_into().unwrap()) as i64;
+        assert_eq!((main_va as i64) + 9 + je_rel, main_cold_va as i64, "hot->cold je must target main.cold");
+        // 2. Hot `call helper` at `main + 10` must land at exact `helper_va`!
+        let hot_call_rel = i32::from_le_bytes(elf[main_foff + 10..main_foff + 14].try_into().unwrap()) as i64;
+        assert_eq!((main_va as i64) + 14 + hot_call_rel, helper_va as i64, "hot call must target helper");
+        // 3. Cold `call helper` at `main.cold + 1` must land at exact `helper_va`!
+        let cold_call_rel = i32::from_le_bytes(elf[cold_foff + 1..cold_foff + 5].try_into().unwrap()) as i64;
+        assert_eq!((main_cold_va as i64) + 5 + cold_call_rel, helper_va as i64, "cold call must target helper");
+        // 4. Cold `jmp hot_14` at `main.cold + 6` must land back at exact `main_va + 14`!
+        let jmp_rel = i32::from_le_bytes(elf[cold_foff + 6..cold_foff + 10].try_into().unwrap()) as i64;
+        assert_eq!((main_cold_va as i64) + 10 + jmp_rel, (main_va + 14) as i64, "cold->hot jmp must target main+14");
+
+        // Verify `.eh_frame_hdr` has 4 strictly ascending FDEs (`main`, `helper`, `rust_eh_personality`, `main.cold`)!
+        let &(_, hdr_va, hdr_off, _) = secs.get(".eh_frame_hdr").expect(".eh_frame_hdr");
+        let fde_cnt = u32::from_le_bytes(elf[hdr_off + 8..hdr_off + 12].try_into().unwrap()) as usize;
+        assert_eq!(fde_cnt, 4, "expected 4 FDEs (main, helper, personality, main.cold)");
+        let mut fde_pcs = Vec::with_capacity(fde_cnt);
+        for i in 0..fde_cnt {
+            let loc_rel = i32::from_le_bytes(elf[hdr_off + 12 + 8 * i..][..4].try_into().unwrap()) as i64;
+            fde_pcs.push((hdr_va as i64 + loc_rel) as u64);
+        }
+        assert!(fde_pcs.windows(2).all(|w| w[0] < w[1]), ".eh_frame_hdr FDE PCs must be strictly ascending: {fde_pcs:#x?}");
+        assert!(fde_pcs.contains(&main_va) && fde_pcs.contains(&main_cold_va));
     }
 }

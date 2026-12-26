@@ -15,7 +15,7 @@
 //! registers a call leaves alone, and it knows only what is listed here. A register changed in silence costs a caller
 //! one of its values, in another function than the one with the mistake.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use crate::ir::{AtomicOrd, AtomicRmwOp, FCmpOp, FltBinOp, FltUnOp, GlobalKind, OvfOp, Ty, VecBinOp, VecElem, VecUnOp};
 
@@ -24,6 +24,12 @@ use super::mir::{
     X64Cc, X64CompiledFn, X64Func, X64Inst, X64Mem, X64MemSize, X64Reg, X64RegClass, X64Reloc, X64ShiftOp,
     X64UnaryOp, X64Unwind,
 };
+
+/// 8-byte valid Intel multi-byte NOP (`nop dword ptr [rax + rax*1 + 0x444C4F43]`, ASCII `"COLD"`)
+/// separating hot basic blocks from a splittable cold/landing-pad tail on Linux ELF64.
+pub const X64_COLD_SPLIT_NOP: [u8; 8] = [0x0F, 0x1F, 0x84, 0x00, 0x43, 0x4F, 0x4C, 0x44];
+/// 4-byte secondary magic immediately following [`X64_COLD_SPLIT_NOP`].
+pub const X64_COLD_SPLIT_MAGIC2: [u8; 4] = *b"SPLT";
 
 #[inline]
 fn r(reg: X64Reg) -> Option<u8> {
@@ -36,6 +42,7 @@ struct Fixup {
     target_bb: u32,
     is_short: bool,
     br_idx: usize,
+    crosses_split: bool,
 }
 
 struct PendingJumpTable {
@@ -61,7 +68,7 @@ struct PendingCallSite {
     is_catch: bool,
 }
 
-struct Emitter<'a> {
+struct Emitter {
     bytes: Vec<u8>,
     relocs: Vec<X64Reloc>,
     fixups: Vec<Fixup>,
@@ -70,23 +77,129 @@ struct Emitter<'a> {
     saturate: Vec<Saturate>,
     /// The scratch registers (general, vector) the current instruction's expansion has written.
     scratch: Cell<(bool, bool)>,
-    short_br: &'a [bool],
+    short_br: Vec<bool>,
     next_br: usize,
+    cur_bb: usize,
+    split_bb: usize,
+    shared_epi_bb: u32,
+    shared_epi_is_cold: bool,
 }
 
-impl<'a> Emitter<'a> {
-    fn new(cap: usize, short_br: &'a [bool]) -> Self {
+impl Default for Emitter {
+    fn default() -> Self {
         Self {
-            bytes: Vec::with_capacity(cap),
+            bytes: Vec::with_capacity(256),
             relocs: Vec::new(),
             fixups: Vec::new(),
             jump_tables: Vec::new(),
             pending_cs: Vec::new(),
             saturate: Vec::new(),
             scratch: Cell::new((false, false)),
-            short_br,
+            short_br: Vec::new(),
             next_br: 0,
+            cur_bb: 0,
+            split_bb: usize::MAX,
+            shared_epi_bb: u32::MAX,
+            shared_epi_is_cold: false,
         }
+    }
+}
+
+#[derive(Default)]
+struct EmitScratch {
+    em: Emitter,
+    is_loop_header: Vec<bool>,
+    bb_pc: Vec<usize>,
+    bad_idxs: Vec<usize>,
+}
+
+thread_local! {
+    static EMIT_SCRATCH: RefCell<EmitScratch> = RefCell::new(EmitScratch::default());
+}
+
+struct EmitScratchGuard(EmitScratch);
+
+impl EmitScratchGuard {
+    fn take() -> Self {
+        Self(EMIT_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut())))
+    }
+}
+
+impl Drop for EmitScratchGuard {
+    fn drop(&mut self) {
+        const MAX_BYTES: usize = 65_536;
+        const MAX_ITEMS: usize = 4096;
+        let s = &mut self.0;
+        if s.em.bytes.capacity() > MAX_BYTES {
+            s.em.bytes = Vec::new();
+        } else {
+            s.em.bytes.clear();
+        }
+        if s.em.relocs.capacity() > MAX_ITEMS {
+            s.em.relocs = Vec::new();
+        } else {
+            s.em.relocs.clear();
+        }
+        if s.em.fixups.capacity() > MAX_ITEMS {
+            s.em.fixups = Vec::new();
+        } else {
+            s.em.fixups.clear();
+        }
+        if s.em.jump_tables.capacity() > 512 {
+            s.em.jump_tables = Vec::new();
+        } else {
+            s.em.jump_tables.clear();
+        }
+        if s.em.pending_cs.capacity() > MAX_ITEMS {
+            s.em.pending_cs = Vec::new();
+        } else {
+            s.em.pending_cs.clear();
+        }
+        if s.em.saturate.capacity() > 512 {
+            s.em.saturate = Vec::new();
+        } else {
+            s.em.saturate.clear();
+        }
+        if s.em.short_br.capacity() > MAX_ITEMS {
+            s.em.short_br = Vec::new();
+        } else {
+            s.em.short_br.clear();
+        }
+        if s.is_loop_header.capacity() > MAX_ITEMS {
+            s.is_loop_header = Vec::new();
+        } else {
+            s.is_loop_header.clear();
+        }
+        if s.bb_pc.capacity() > MAX_ITEMS {
+            s.bb_pc = Vec::new();
+        } else {
+            s.bb_pc.clear();
+        }
+        if s.bad_idxs.capacity() > MAX_ITEMS {
+            s.bad_idxs = Vec::new();
+        } else {
+            s.bad_idxs.clear();
+        }
+        let taken = std::mem::take(s);
+        let _ = EMIT_SCRATCH.try_with(|slot| {
+            *slot.borrow_mut() = taken;
+        });
+    }
+}
+
+impl Emitter {
+    fn reset_round(&mut self, est_bytes: usize) {
+        self.bytes.clear();
+        if self.bytes.capacity() < est_bytes {
+            self.bytes.reserve(est_bytes);
+        }
+        self.relocs.clear();
+        self.fixups.clear();
+        self.jump_tables.clear();
+        self.pending_cs.clear();
+        self.saturate.clear();
+        self.scratch.set((false, false));
+        self.next_br = 0;
     }
 
     /// The scratch general register. Taking it is noted, for the check in [`Self::emit_inst`].
@@ -144,15 +257,89 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Emit 3-byte VEX prefix (`C4 RXB.mmmmm W.vvvv.L.pp`) for strictly `+bmi1`/`+bmi2`-gated instructions.
+    /// Emit 3-byte VEX prefix (`C4 RXB.mmmmm W.vvvv.L.pp`) for strictly `+bmi1`/`+bmi2`/`+avx`/`+fma`-gated ops.
     #[inline]
     fn emit_vex3(&mut self, mmmmm: u8, w: bool, vvvv: u8, l: u8, pp: u8, reg: u8, rm: u8) {
+        self.emit_vex3_sib(mmmmm, w, vvvv, l, pp, reg, 0, rm);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_vex3_sib(&mut self, mmmmm: u8, w: bool, vvvv: u8, l: u8, pp: u8, reg: u8, idx: u8, rm: u8) {
         let r_bar = if (reg & 8) != 0 { 0u8 } else { 0x80 };
-        let x_bar = 0x40u8;
+        let x_bar = if (idx & 8) != 0 { 0u8 } else { 0x40 };
         let b_bar = if (rm & 8) != 0 { 0u8 } else { 0x20 };
         self.b(0xC4);
         self.b(r_bar | x_bar | b_bar | (mmmmm & 0x1F));
         self.b((u8::from(w) << 7) | (((!vvvv) & 0x0F) << 3) | ((l & 1) << 2) | (pp & 3));
+    }
+
+    /// Emit compact 2-byte (`C5`) or 3-byte (`C4`) VEX 128-bit/scalar register-register instruction (`+avx`).
+    #[inline]
+    fn emit_vex_rr(&mut self, pfx: Option<u8>, opc2: Option<u8>, opc: u8, dst: u8, vvvv: u8, rm: u8) {
+        let pp = match pfx {
+            None => 0u8,
+            Some(0x66) => 1,
+            Some(0xF3) => 2,
+            Some(0xF2) => 3,
+            _ => unreachable!(),
+        };
+        let mmmmm = match opc2 {
+            None => 1u8,
+            Some(0x38) => 2,
+            Some(0x3A) => 3,
+            _ => unreachable!(),
+        };
+        if mmmmm == 1 && (rm & 8) == 0 {
+            let r_bar = if (dst & 8) != 0 { 0u8 } else { 0x80 };
+            self.b(0xC5);
+            self.b(r_bar | (((!vvvv) & 0x0F) << 3) | pp);
+        } else {
+            self.emit_vex3(mmmmm, false, vvvv, 0, pp, dst, rm);
+        }
+        self.b(opc);
+        self.modrm_rr(dst, rm);
+    }
+
+    /// Emit compact 2-byte (`C5`) or 3-byte (`C4`) VEX 128-bit/scalar register-memory instruction (`+avx`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_vex_mem(
+        &mut self,
+        pfx: Option<u8>,
+        opc2: Option<u8>,
+        opc: u8,
+        dst: u8,
+        vvvv: u8,
+        base: u8,
+        idx: Option<(u8, u8)>,
+        disp: i32,
+        tls_tlv: Option<u32>,
+    ) {
+        let pp = match pfx {
+            None => 0u8,
+            Some(0x66) => 1,
+            Some(0xF3) => 2,
+            Some(0xF2) => 3,
+            _ => unreachable!(),
+        };
+        let mmmmm = match opc2 {
+            None => 1u8,
+            Some(0x38) => 2,
+            Some(0x3A) => 3,
+            _ => unreachable!(),
+        };
+        let x = idx.map_or(0, |(xi, _)| xi);
+        self.emit_tls_prefix(tls_tlv);
+        if mmmmm == 1 && (base & 8) == 0 && (x & 8) == 0 {
+            let r_bar = if (dst & 8) != 0 { 0u8 } else { 0x80 };
+            self.b(0xC5);
+            self.b(r_bar | (((!vvvv) & 0x0F) << 3) | pp);
+        } else {
+            self.emit_vex3_sib(mmmmm, false, vvvv, 0, pp, dst, x, base);
+        }
+        self.b(opc);
+        self.emit_modrm_mem_or_tls(dst, base, idx, disp, tls_tlv);
     }
 
     #[inline]
@@ -583,37 +770,53 @@ impl<'a> Emitter<'a> {
         self.emit_modrm_mem_or_tls(src, base, idx, disp, tls_tlv);
     }
 
+    #[inline]
+    fn crosses_cold_split(&self, target: u32) -> bool {
+        if self.split_bb == usize::MAX {
+            return false;
+        }
+        let src_cold = self.cur_bb >= self.split_bb;
+        let dst_cold = if target == self.shared_epi_bb {
+            self.shared_epi_is_cold
+        } else {
+            (target as usize) >= self.split_bb
+        };
+        src_cold != dst_cold
+    }
+
     fn emit_jcc_rel32(&mut self, cc: X64Cc, target: u32) {
         let br_idx = self.next_br;
         self.next_br += 1;
-        let is_short = self.short_br.get(br_idx).copied().unwrap_or(false);
+        let crosses_split = self.crosses_cold_split(target);
+        let is_short = !crosses_split && self.short_br.get(br_idx).copied().unwrap_or(false);
         if is_short {
             self.b(0x70 | (cc as u8));
             let disp_off = self.pc();
             self.b(0);
-            self.fixups.push(Fixup { disp_off, target_bb: target, is_short: true, br_idx });
+            self.fixups.push(Fixup { disp_off, target_bb: target, is_short: true, br_idx, crosses_split: false });
         } else {
             self.slice(&[0x0F, 0x80 | (cc as u8)]);
             let disp_off = self.pc();
             self.i32(0);
-            self.fixups.push(Fixup { disp_off, target_bb: target, is_short: false, br_idx });
+            self.fixups.push(Fixup { disp_off, target_bb: target, is_short: false, br_idx, crosses_split });
         }
     }
 
     fn emit_jmp_rel32(&mut self, target: u32) {
         let br_idx = self.next_br;
         self.next_br += 1;
-        let is_short = self.short_br.get(br_idx).copied().unwrap_or(false);
+        let crosses_split = self.crosses_cold_split(target);
+        let is_short = !crosses_split && self.short_br.get(br_idx).copied().unwrap_or(false);
         if is_short {
             self.b(0xEB);
             let disp_off = self.pc();
             self.b(0);
-            self.fixups.push(Fixup { disp_off, target_bb: target, is_short: true, br_idx });
+            self.fixups.push(Fixup { disp_off, target_bb: target, is_short: true, br_idx, crosses_split: false });
         } else {
             self.b(0xE9);
             let disp_off = self.pc();
             self.i32(0);
-            self.fixups.push(Fixup { disp_off, target_bb: target, is_short: false, br_idx });
+            self.fixups.push(Fixup { disp_off, target_bb: target, is_short: false, br_idx, crosses_split });
         }
     }
 
@@ -1099,6 +1302,36 @@ impl<'a> Emitter<'a> {
                 self.b(0xF7);
                 self.modrm_rr(if signed { 5 } else { 4 }, rh);
             }
+            X64Inst::Mulx { dst_hi, dst_lo, is64, rhs } => {
+                if !mf.features.has(super::X64Features::BMI2) {
+                    return None;
+                }
+                let (d_hi, rh) = (r(dst_hi)?, r(rhs)?);
+                let d_lo = match dst_lo {
+                    Some(lo) => {
+                        let dl = r(lo)?;
+                        if dl == d_hi {
+                            return None;
+                        }
+                        dl
+                    }
+                    None => d_hi,
+                };
+                // BMI2 `mulx d_hi, d_lo, rh`: `VEX.LZ.F2.0F38.W{0,1} F6 /r` (reads implicit RDX, zero RFLAGS/RAX clobber!).
+                self.emit_vex3(2, is64, d_lo, 0, 3, d_hi, rh);
+                self.b(0xF6);
+                self.modrm_rr(d_hi, rh);
+            }
+            X64Inst::Bzhi { dst, is64, src, idx } => {
+                if !mf.features.has(super::X64Features::BMI2) {
+                    return None;
+                }
+                let (d, s, ix) = (r(dst)?, r(src)?, r(idx)?);
+                // BMI2 `bzhi d, s, ix`: `VEX.LZ.0F38.W{0,1} F5 /r` (zero RCX clobber!).
+                self.emit_vex3(2, is64, ix, 0, 0, d, s);
+                self.b(0xF5);
+                self.modrm_rr(d, s);
+            }
             X64Inst::DivMod { is64, signed, rhs } => {
                 let mut rh = r(rhs)?;
                 if rh == RDX {
@@ -1251,6 +1484,21 @@ impl<'a> Emitter<'a> {
                         self.slice(&[0x0F, 0xB8]);
                         self.modrm_rr(d, s);
                     }
+                    X64UnaryOp::Blsr | X64UnaryOp::Blsi | X64UnaryOp::Blsmsk => {
+                        if !mf.features.has(super::X64Features::BMI1) {
+                            return None;
+                        }
+                        // BMI1 `blsr/blsmsk/blsi d, s`: `VEX.LZ.0F38.W{0,1} F3 /{1,2,3}` (`vvvv = d`, `rm = s`).
+                        let ext = match op {
+                            X64UnaryOp::Blsr => 1,
+                            X64UnaryOp::Blsmsk => 2,
+                            X64UnaryOp::Blsi => 3,
+                            _ => unreachable!(),
+                        };
+                        self.emit_vex3(2, is64, d, 0, 0, 0, s);
+                        self.b(0xF3);
+                        self.modrm_rr(ext, s);
+                    }
                     X64UnaryOp::BitRev => {
                         self.emit_bitrev(is64, d, s);
                     }
@@ -1326,6 +1574,18 @@ impl<'a> Emitter<'a> {
                     self.b(0x81);
                     self.modrm_rr(7, l);
                     self.i32(imm);
+                }
+            }
+            X64Inst::CmpImm8 { lhs, imm } => {
+                let l = r(lhs)?;
+                if l == RAX {
+                    self.b(0x3C);
+                    self.b(imm);
+                } else {
+                    self.rex(false, 0, 0, l, (4..=7).contains(&l));
+                    self.b(0x80);
+                    self.modrm_rr(7, l);
+                    self.b(imm);
                 }
             }
             X64Inst::CmpMem { is64, lhs, mem } => {
@@ -1450,11 +1710,9 @@ impl<'a> Emitter<'a> {
                 self.emit_modrm_mem_or_tls(d, base, idx, disp, tls_tlv);
             }
 
-            // ---- Floating-Point (SSE2) ----
+            // ---- Floating-Point (SSE2 / AVX / FMA) ----
             X64Inst::FltBin { dst, is64, op, lhs, rhs } => {
                 let (d, l, rh) = (r(dst)?, r(lhs)?, r(rhs)?);
-                let comm = matches!(op, FltBinOp::FAdd | FltBinOp::FMul);
-                let eff_rhs = self.prepare_2addr_xmm(d, l, rh, comm);
                 let pfx = if is64 { 0xF2 } else { 0xF3 };
                 let opc = match op {
                     FltBinOp::FAdd => 0x58,
@@ -1462,14 +1720,17 @@ impl<'a> Emitter<'a> {
                     FltBinOp::FMul => 0x59,
                     FltBinOp::FDiv => 0x5E,
                 };
-                self.emit_sse_rr(Some(pfx), None, opc, d, eff_rhs);
+                if mf.features.has(super::X64Features::AVX) {
+                    self.emit_vex_rr(Some(pfx), None, opc, d, l, rh);
+                } else {
+                    let comm = matches!(op, FltBinOp::FAdd | FltBinOp::FMul);
+                    let eff_rhs = self.prepare_2addr_xmm(d, l, rh, comm);
+                    self.emit_sse_rr(Some(pfx), None, opc, d, eff_rhs);
+                }
             }
             X64Inst::FltBinMem { dst, is64, op, lhs, mem } => {
                 let (d, l) = (r(dst)?, r(lhs)?);
                 let (base, idx, disp, tls_tlv) = Self::resolve_mem_or_tls(mem, mf)?;
-                if d != l {
-                    self.emit_movaps_rr(d, l);
-                }
                 let pfx = if is64 { 0xF2 } else { 0xF3 };
                 let opc = match op {
                     FltBinOp::FAdd => 0x58,
@@ -1477,44 +1738,88 @@ impl<'a> Emitter<'a> {
                     FltBinOp::FMul => 0x59,
                     FltBinOp::FDiv => 0x5E,
                 };
-                self.emit_tls_prefix(tls_tlv);
-                let x = idx.map_or(0, |(xi, _)| xi);
-                self.b(pfx);
-                self.rex(false, d, x, base, false);
-                self.slice(&[0x0F, opc]);
-                self.emit_modrm_mem_or_tls(d, base, idx, disp, tls_tlv);
+                if mf.features.has(super::X64Features::AVX) {
+                    self.emit_vex_mem(Some(pfx), None, opc, d, l, base, idx, disp, tls_tlv);
+                } else {
+                    if d != l {
+                        self.emit_movaps_rr(d, l);
+                    }
+                    self.emit_tls_prefix(tls_tlv);
+                    let x = idx.map_or(0, |(xi, _)| xi);
+                    self.b(pfx);
+                    self.rex(false, d, x, base, false);
+                    self.slice(&[0x0F, opc]);
+                    self.emit_modrm_mem_or_tls(d, base, idx, disp, tls_tlv);
+                }
+            }
+            X64Inst::Fma { dst, is64, packed, acc, a, b } => {
+                if !mf.features.has(super::X64Features::FMA) {
+                    return None;
+                }
+                let (d, ac, mut av, mut bv) = (r(dst)?, r(acc)?, r(a)?, r(b)?);
+                if d != ac {
+                    if d == av && d == bv {
+                        self.emit_movaps_rr(self.sx(), av);
+                        av = self.sx();
+                        bv = self.sx();
+                    } else if d == av {
+                        self.emit_movaps_rr(self.sx(), av);
+                        av = self.sx();
+                    } else if d == bv {
+                        self.emit_movaps_rr(self.sx(), bv);
+                        bv = self.sx();
+                    }
+                    self.emit_movaps_rr(d, ac);
+                }
+                // FMA3 `vfmadd231{ss/sd/ps/pd} d, av, bv` (`d = av * bv + d`): `VEX.{LIG|128}.66.0F38.W{0,1} {B9|B8} /r`.
+                self.emit_vex3(2, is64, av, 0, 1, d, bv);
+                self.b(if packed { 0xB8 } else { 0xB9 });
+                self.modrm_rr(d, bv);
             }
             X64Inst::FltMinMax { dst, is64, is_max, lhs, rhs } => {
                 let (d, l, rh) = (r(dst)?, r(lhs)?, r(rhs)?);
-                let eff_rhs = self.prepare_2addr_xmm(d, l, rh, false);
                 let pfx = if is64 { 0xF2 } else { 0xF3 };
                 let opc = if is_max { 0x5F } else { 0x5D };
-                self.emit_sse_rr(Some(pfx), None, opc, d, eff_rhs);
+                if mf.features.has(super::X64Features::AVX) {
+                    self.emit_vex_rr(Some(pfx), None, opc, d, l, rh);
+                } else {
+                    let eff_rhs = self.prepare_2addr_xmm(d, l, rh, false);
+                    self.emit_sse_rr(Some(pfx), None, opc, d, eff_rhs);
+                }
             }
             X64Inst::FltMinMaxMem { dst, is64, is_max, lhs, mem } => {
                 let (d, l) = (r(dst)?, r(lhs)?);
                 let (base, idx, disp, tls_tlv) = Self::resolve_mem_or_tls(mem, mf)?;
-                if d != l {
-                    self.emit_movaps_rr(d, l);
-                }
                 let pfx = if is64 { 0xF2 } else { 0xF3 };
                 let opc = if is_max { 0x5F } else { 0x5D };
-                self.emit_tls_prefix(tls_tlv);
-                let x = idx.map_or(0, |(xi, _)| xi);
-                self.b(pfx);
-                self.rex(false, d, x, base, false);
-                self.slice(&[0x0F, opc]);
-                self.emit_modrm_mem_or_tls(d, base, idx, disp, tls_tlv);
+                if mf.features.has(super::X64Features::AVX) {
+                    self.emit_vex_mem(Some(pfx), None, opc, d, l, base, idx, disp, tls_tlv);
+                } else {
+                    if d != l {
+                        self.emit_movaps_rr(d, l);
+                    }
+                    self.emit_tls_prefix(tls_tlv);
+                    let x = idx.map_or(0, |(xi, _)| xi);
+                    self.b(pfx);
+                    self.rex(false, d, x, base, false);
+                    self.slice(&[0x0F, opc]);
+                    self.emit_modrm_mem_or_tls(d, base, idx, disp, tls_tlv);
+                }
             }
             X64Inst::FltUn { dst, is64, op, src } => {
                 let (d, s) = (r(dst)?, r(src)?);
                 match op {
                     FltUnOp::FSqrt => {
                         let pfx = if is64 { 0xF2 } else { 0xF3 };
-                        if d != s {
-                            self.emit_break_dep(d);
+                        if mf.features.has(super::X64Features::AVX) {
+                            // 3-op AVX `vsqrtss/sd d, s, s` (zero dep-breaker needed!).
+                            self.emit_vex_rr(Some(pfx), None, 0x51, d, s, s);
+                        } else {
+                            if d != s {
+                                self.emit_break_dep(d);
+                            }
+                            self.emit_sse_rr(Some(pfx), None, 0x51, d, s);
                         }
-                        self.emit_sse_rr(Some(pfx), None, 0x51, d, s);
                     }
                     FltUnOp::FNeg => {
                         if is64 {
@@ -1802,7 +2107,32 @@ impl<'a> Emitter<'a> {
             }
             X64Inst::VecSplat { dst, elem, src } => {
                 let (d, s) = (r(dst)?, r(src)?);
+                let has_avx2 = mf.features.has(super::X64Features::AVX2);
                 match elem {
+                    VecElem::I8 if has_avx2 => {
+                        self.emit_vex_rr(Some(0x66), None, 0x6E, d, 0, s); // vmovd d, s
+                        self.emit_vex_rr(Some(0x66), Some(0x38), 0x78, d, 0, d); // vpbroadcastb d, d
+                    }
+                    VecElem::I16 if has_avx2 => {
+                        self.emit_vex_rr(Some(0x66), None, 0x6E, d, 0, s); // vmovd d, s
+                        self.emit_vex_rr(Some(0x66), Some(0x38), 0x79, d, 0, d); // vpbroadcastw d, d
+                    }
+                    VecElem::I32 if has_avx2 => {
+                        self.emit_vex_rr(Some(0x66), None, 0x6E, d, 0, s); // vmovd d, s
+                        self.emit_vex_rr(Some(0x66), Some(0x38), 0x58, d, 0, d); // vpbroadcastd d, d
+                    }
+                    VecElem::I64 if has_avx2 => {
+                        self.emit_vex3(1, true, 0, 0, 1, d, s); // vmovq d, s
+                        self.b(0x6E);
+                        self.modrm_rr(d, s);
+                        self.emit_vex_rr(Some(0x66), Some(0x38), 0x59, d, 0, d); // vpbroadcastq d, d
+                    }
+                    VecElem::F32 if has_avx2 => {
+                        self.emit_vex_rr(Some(0x66), Some(0x38), 0x18, d, 0, s); // vbroadcastss d, s
+                    }
+                    VecElem::F64 if has_avx2 => {
+                        self.emit_vex_rr(Some(0xF2), None, 0x12, d, 0, s); // vmovddup d, s
+                    }
                     VecElem::I8 => {
                         self.emit_mov_gpr_xmm(false, d, s, true);
                         self.emit_sse_rr(Some(0x66), None, 0x60, d, d); // punpcklbw d, d
@@ -1851,9 +2181,6 @@ impl<'a> Emitter<'a> {
                 }
                 let (d, l) = (r(dst)?, r(lhs)?);
                 let (base, idx, disp) = Self::resolve_mem(mem, mf)?;
-                if d != l {
-                    self.emit_movaps_rr(d, l);
-                }
                 let (pfx, opc2, opc): (Option<u8>, Option<u8>, u8) = match (op, elem) {
                     (VecBinOp::Add, VecElem::I8) => (Some(0x66), None, 0xFC),
                     (VecBinOp::Add, VecElem::I16) => (Some(0x66), None, 0xFD),
@@ -1902,17 +2229,24 @@ impl<'a> Emitter<'a> {
                     (VecBinOp::MaxS | VecBinOp::FMax, VecElem::F64) => (Some(0x66), None, 0x5F),
                     _ => return None,
                 };
-                let x = idx.map_or(0, |(xi, _)| xi);
-                if let Some(p) = pfx {
-                    self.b(p);
+                if mf.features.has(super::X64Features::AVX) {
+                    self.emit_vex_mem(pfx, opc2, opc, d, l, base, idx, disp, None);
+                } else {
+                    if d != l {
+                        self.emit_movaps_rr(d, l);
+                    }
+                    let x = idx.map_or(0, |(xi, _)| xi);
+                    if let Some(p) = pfx {
+                        self.b(p);
+                    }
+                    self.rex(false, d, x, base, false);
+                    self.b(0x0F);
+                    if let Some(o2) = opc2 {
+                        self.b(o2);
+                    }
+                    self.b(opc);
+                    self.emit_modrm_mem(d, base, idx, disp);
                 }
-                self.rex(false, d, x, base, false);
-                self.b(0x0F);
-                if let Some(o2) = opc2 {
-                    self.b(o2);
-                }
-                self.b(opc);
-                self.emit_modrm_mem(d, base, idx, disp);
             }
             X64Inst::VecUn { dst, elem, op, src } => {
                 self.emit_vec_un(r(dst)?, elem, op, r(src)?)?;
@@ -1949,9 +2283,13 @@ impl<'a> Emitter<'a> {
                 }
             }
             X64Inst::VecBlendv { dst, fval, tval } => {
-                // 1-instruction SSE4.1 `pblendvb dst, tval, <xmm0>` (`66 [REX] 0F 38 10 /r`).
                 let (d, fv, tv) = (r(dst)?, r(fval)?, r(tval)?);
-                if d == fv {
+                if mf.features.has(super::X64Features::AVX) {
+                    // 1-instruction AVX 3-operand `vpblendvb d, fv, tv, xmm0` (`VEX.128.66.0F3A.W0 4C /r 00`).
+                    self.emit_vex_rr(Some(0x66), Some(0x3A), 0x4C, d, fv, tv);
+                    self.b(0x00);
+                } else if d == fv {
+                    // 1-instruction SSE4.1 `pblendvb dst, tval, <xmm0>` (`66 [REX] 0F 38 10 /r`).
                     self.emit_sse_rr(Some(0x66), Some(0x38), 0x10, d, tv);
                 } else if d == tv {
                     self.emit_movaps_rr(self.sx(), tv);
@@ -2083,20 +2421,25 @@ impl<'a> Emitter<'a> {
             X64Inst::VecTbl { dst, table, idx, idx_lt16 } => {
                 let (d, t, iv) = (r(dst)?, r(table)?, r(idx)?);
                 if idx_lt16 {
-                    // Indices provably `< 16`: 1-instruction SSSE3 `pshufb d, idx` (`66 0F 38 00 /r`)!
-                    let eff_i = if d != t {
-                        if d == iv {
-                            self.emit_movaps_rr(self.sx(), iv);
-                            self.emit_movaps_rr(d, t);
-                            self.sx()
-                        } else {
-                            self.emit_movaps_rr(d, t);
-                            iv
-                        }
+                    if mf.features.has(super::X64Features::AVX) {
+                        // 1-instruction AVX 3-operand `vpshufb d, t, iv` (`VEX.128.66.0F38.W0 00 /r`).
+                        self.emit_vex_rr(Some(0x66), Some(0x38), 0x00, d, t, iv);
                     } else {
-                        iv
-                    };
-                    self.emit_sse_rr(Some(0x66), Some(0x38), 0x00, d, eff_i);
+                        // Indices provably `< 16`: 1-instruction SSSE3 `pshufb d, idx` (`66 0F 38 00 /r`)!
+                        let eff_i = if d != t {
+                            if d == iv {
+                                self.emit_movaps_rr(self.sx(), iv);
+                                self.emit_movaps_rr(d, t);
+                                self.sx()
+                            } else {
+                                self.emit_movaps_rr(d, t);
+                                iv
+                            }
+                        } else {
+                            iv
+                        };
+                        self.emit_sse_rr(Some(0x66), Some(0x38), 0x00, d, eff_i);
+                    }
                 } else {
                     // Exact 256-value ARM64 `tbl` semantics on SSSE3: `paddusb xmm15, idx` with `0x70` maps
                     // `0..=15 -> 0x70..=0x7F` (low nibble preserved, bit7=0) and `16..=255 -> 0x80..=0xFF` (bit7=1 -> 0)!
@@ -2738,6 +3081,74 @@ impl<'a> Emitter<'a> {
                     return Some(());
                 }
                 _ => return None,
+            }
+        }
+        // AVX 3-operand non-destructive 128-bit VEX fast path (`+avx`, zero `movaps`, zero operand tying!).
+        if features.has(super::X64Features::AVX) {
+            let avx_direct: Option<(Option<u8>, Option<u8>, u8, u8, u8, Option<u8>)> = match (op, elem) {
+                (VecBinOp::Add, VecElem::I8) => Some((Some(0x66), None, 0xFC, l, rh, None)),
+                (VecBinOp::Add, VecElem::I16) => Some((Some(0x66), None, 0xFD, l, rh, None)),
+                (VecBinOp::Add, VecElem::I32) => Some((Some(0x66), None, 0xFE, l, rh, None)),
+                (VecBinOp::Add, VecElem::I64) => Some((Some(0x66), None, 0xD4, l, rh, None)),
+                (VecBinOp::Sub, VecElem::I8) => Some((Some(0x66), None, 0xF8, l, rh, None)),
+                (VecBinOp::Sub, VecElem::I16) => Some((Some(0x66), None, 0xF9, l, rh, None)),
+                (VecBinOp::Sub, VecElem::I32) => Some((Some(0x66), None, 0xFA, l, rh, None)),
+                (VecBinOp::Sub, VecElem::I64) => Some((Some(0x66), None, 0xFB, l, rh, None)),
+                (VecBinOp::Mul, VecElem::I16) => Some((Some(0x66), None, 0xD5, l, rh, None)),
+                (VecBinOp::Mul, VecElem::I32) => Some((Some(0x66), Some(0x38), 0x40, l, rh, None)),
+                (VecBinOp::And, _) => Some((Some(0x66), None, 0xDB, l, rh, None)),
+                (VecBinOp::Or, _) => Some((Some(0x66), None, 0xEB, l, rh, None)),
+                (VecBinOp::Xor, _) => Some((Some(0x66), None, 0xEF, l, rh, None)),
+                (VecBinOp::MinS, VecElem::I8) => Some((Some(0x66), Some(0x38), 0x38, l, rh, None)),
+                (VecBinOp::MinS, VecElem::I16) => Some((Some(0x66), None, 0xEA, l, rh, None)),
+                (VecBinOp::MinS, VecElem::I32) => Some((Some(0x66), Some(0x38), 0x39, l, rh, None)),
+                (VecBinOp::MaxS, VecElem::I8) => Some((Some(0x66), Some(0x38), 0x3C, l, rh, None)),
+                (VecBinOp::MaxS, VecElem::I16) => Some((Some(0x66), None, 0xEE, l, rh, None)),
+                (VecBinOp::MaxS, VecElem::I32) => Some((Some(0x66), Some(0x38), 0x3D, l, rh, None)),
+                (VecBinOp::MinU, VecElem::I8) => Some((Some(0x66), None, 0xDA, l, rh, None)),
+                (VecBinOp::MinU, VecElem::I16) => Some((Some(0x66), Some(0x38), 0x3A, l, rh, None)),
+                (VecBinOp::MinU, VecElem::I32) => Some((Some(0x66), Some(0x38), 0x3B, l, rh, None)),
+                (VecBinOp::MaxU, VecElem::I8) => Some((Some(0x66), None, 0xDE, l, rh, None)),
+                (VecBinOp::MaxU, VecElem::I16) => Some((Some(0x66), Some(0x38), 0x3E, l, rh, None)),
+                (VecBinOp::MaxU, VecElem::I32) => Some((Some(0x66), Some(0x38), 0x3F, l, rh, None)),
+                (VecBinOp::CmEq, VecElem::I8) => Some((Some(0x66), None, 0x74, l, rh, None)),
+                (VecBinOp::CmEq, VecElem::I16) => Some((Some(0x66), None, 0x75, l, rh, None)),
+                (VecBinOp::CmEq, VecElem::I32) => Some((Some(0x66), None, 0x76, l, rh, None)),
+                (VecBinOp::CmEq, VecElem::I64) => Some((Some(0x66), Some(0x38), 0x29, l, rh, None)),
+                (VecBinOp::CmEq, VecElem::F32) => Some((None, None, 0xC2, l, rh, Some(0))),
+                (VecBinOp::CmEq, VecElem::F64) => Some((Some(0x66), None, 0xC2, l, rh, Some(0))),
+                (VecBinOp::CmGtS, VecElem::I8) => Some((Some(0x66), None, 0x64, l, rh, None)),
+                (VecBinOp::CmGtS, VecElem::I16) => Some((Some(0x66), None, 0x65, l, rh, None)),
+                (VecBinOp::CmGtS, VecElem::I32) => Some((Some(0x66), None, 0x66, l, rh, None)),
+                (VecBinOp::CmGtS, VecElem::I64) => Some((Some(0x66), Some(0x38), 0x37, l, rh, None)),
+                (VecBinOp::CmGtS, VecElem::F32) => Some((None, None, 0xC2, rh, l, Some(1))),
+                (VecBinOp::CmGtS, VecElem::F64) => Some((Some(0x66), None, 0xC2, rh, l, Some(1))),
+                (VecBinOp::CmLtS, VecElem::I8) => Some((Some(0x66), None, 0x64, rh, l, None)),
+                (VecBinOp::CmLtS, VecElem::I16) => Some((Some(0x66), None, 0x65, rh, l, None)),
+                (VecBinOp::CmLtS, VecElem::I32) => Some((Some(0x66), None, 0x66, rh, l, None)),
+                (VecBinOp::CmLtS, VecElem::I64) => Some((Some(0x66), Some(0x38), 0x37, rh, l, None)),
+                (VecBinOp::CmLtS, VecElem::F32) => Some((None, None, 0xC2, l, rh, Some(1))),
+                (VecBinOp::CmLtS, VecElem::F64) => Some((Some(0x66), None, 0xC2, l, rh, Some(1))),
+                (VecBinOp::FAdd, VecElem::F32) => Some((None, None, 0x58, l, rh, None)),
+                (VecBinOp::FAdd, VecElem::F64) => Some((Some(0x66), None, 0x58, l, rh, None)),
+                (VecBinOp::FSub, VecElem::F32) => Some((None, None, 0x5C, l, rh, None)),
+                (VecBinOp::FSub, VecElem::F64) => Some((Some(0x66), None, 0x5C, l, rh, None)),
+                (VecBinOp::FMul, VecElem::F32) => Some((None, None, 0x59, l, rh, None)),
+                (VecBinOp::FMul, VecElem::F64) => Some((Some(0x66), None, 0x59, l, rh, None)),
+                (VecBinOp::FDiv, VecElem::F32) => Some((None, None, 0x5E, l, rh, None)),
+                (VecBinOp::FDiv, VecElem::F64) => Some((Some(0x66), None, 0x5E, l, rh, None)),
+                (VecBinOp::FMin, VecElem::F32) => Some((None, None, 0x5D, l, rh, None)),
+                (VecBinOp::FMin, VecElem::F64) => Some((Some(0x66), None, 0x5D, l, rh, None)),
+                (VecBinOp::FMax, VecElem::F32) => Some((None, None, 0x5F, l, rh, None)),
+                (VecBinOp::FMax, VecElem::F64) => Some((Some(0x66), None, 0x5F, l, rh, None)),
+                _ => None,
+            };
+            if let Some((pfx, opc2, opc, vvvv, rm, imm)) = avx_direct {
+                self.emit_vex_rr(pfx, opc2, opc, d, vvvv, rm);
+                if let Some(ib) = imm {
+                    self.b(ib);
+                }
+                return Some(());
             }
         }
         // Pure-SSE2 / SSE4.2 64-bit integer lane compares (`CmGtS`, `CmLtS`, `CmGtU`) before 2-address prep
@@ -3393,13 +3804,20 @@ fn inst_is_prologue_free_x64(inst: &X64Inst, pinned_read_mask: u16) -> bool {
         X64Inst::AluToMem { mem, src, .. } => src_ok(*src) && mem_ok(mem),
         X64Inst::AluToMemImm { mem, .. } | X64Inst::Prefetch { mem, .. } => mem_ok(mem),
         X64Inst::Imul { dst, lhs, rhs, .. } => dst_ok(*dst) && src_ok(*lhs) && src_ok(*rhs),
+        X64Inst::Bzhi { dst, src, idx, .. } => dst_ok(*dst) && src_ok(*src) && src_ok(*idx),
+        X64Inst::Mulx { dst_hi, dst_lo, rhs, .. } => {
+            dst_ok(*dst_hi) && dst_lo.is_none_or(dst_ok) && src_ok(*rhs)
+        }
         X64Inst::ImulImm { dst, src, .. }
         | X64Inst::Unary { dst, src, .. }
         | X64Inst::Extend { dst, src, .. } => dst_ok(*dst) && src_ok(*src),
         X64Inst::Cmp { lhs, rhs, .. }
         | X64Inst::Test { lhs, rhs, .. }
         | X64Inst::Bt { lhs, bit: rhs, .. } => src_ok(*lhs) && src_ok(*rhs),
-        X64Inst::CmpImm { lhs, .. } | X64Inst::TestImm { lhs, .. } | X64Inst::BtImm { lhs, .. } => src_ok(*lhs),
+        X64Inst::CmpImm { lhs, .. }
+        | X64Inst::CmpImm8 { lhs, .. }
+        | X64Inst::TestImm { lhs, .. }
+        | X64Inst::BtImm { lhs, .. } => src_ok(*lhs),
         X64Inst::CmpMem { lhs, mem, .. } => src_ok(*lhs) && mem_ok(mem),
         X64Inst::CmpMemImm { mem, .. } | X64Inst::TestMemImm { mem, .. } | X64Inst::StoreImm { mem, .. } => {
             mem_ok(mem)
@@ -3408,6 +3826,7 @@ fn inst_is_prologue_free_x64(inst: &X64Inst, pinned_read_mask: u16) -> bool {
         X64Inst::CMovMem { dst, fval, mem, .. } => dst_ok(*dst) && src_ok(*fval) && mem_ok(mem),
         // All 16 XMM registers are caller-saved on SysV AMD64 -> pure float/SIMD ops never require a prologue!
         X64Inst::FltBin { .. }
+        | X64Inst::Fma { .. }
         | X64Inst::FltMinMax { .. }
         | X64Inst::FltUn { .. }
         | X64Inst::UComi { .. }
@@ -3606,6 +4025,13 @@ fn epilogue_byte_len(mf: &X64Func) -> usize {
 
 /// Emits a register-allocated, peepholed [`X64Func`] into raw x86_64 machine code + relocs + unwind metadata.
 pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
+    emit_fn_with_cold_split(mf, false)
+}
+
+/// Like [`emit_fn`], optionally emitting an inline [`X64_COLD_SPLIT_NOP`] + [`X64_COLD_SPLIT_MAGIC2`] boundary header
+/// between hot basic blocks and a splittable cold/landing-pad suffix so the Linux ELF64 linker can split the cold tail
+/// directly into `.text.cold` while keeping unsplit code 100% executable.
+pub fn emit_fn_with_cold_split(mf: &X64Func, allow_cold_split: bool) -> Option<X64CompiledFn> {
     if mf.blocks.is_empty() {
         return None;
     }
@@ -3641,11 +4067,110 @@ pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
     };
     let shared_epi_bb = mf.blocks.len() as u32;
 
+    // Plan basic-block `.text.cold` tail split (Linux ELF64 only; 0 bytes emitted on macOS/Rosetta 2).
+    let split_plan: Option<(usize, usize)> = if allow_cold_split && shrink_wrap.is_none() && mf.blocks.len() >= 2 {
+        let nb = mf.blocks.len();
+        let mut has_unsupported = false;
+        let mut is_lpad = vec![false; nb];
+        for blk in &mf.blocks {
+            for inst in &blk.insts {
+                match *inst {
+                    X64Inst::JmpTable { .. } | X64Inst::FltToInt { .. } => {
+                        has_unsupported = true;
+                        break;
+                    }
+                    X64Inst::Call { lpad: Some(lp), .. } if (lp as usize) < nb => {
+                        is_lpad[lp as usize] = true;
+                    }
+                    _ => {}
+                }
+            }
+            if has_unsupported {
+                break;
+            }
+        }
+        if has_unsupported {
+            None
+        } else {
+            // Find the longest trailing suffix of non-loop cold / landing-pad / empty blocks starting at `k > 0`.
+            let mut k = nb;
+            while k > 1 {
+                let b = &mf.blocks[k - 1];
+                if (b.is_cold && b.loop_depth == 0) || is_lpad[k - 1] || b.insts.is_empty() {
+                    k -= 1;
+                } else {
+                    break;
+                }
+            }
+            if k < nb {
+                let hot_insts: usize = mf.blocks[..k].iter().map(|b| b.insts.len()).sum();
+                let cold_insts: usize = mf.blocks[k..].iter().map(|b| b.insts.len()).sum();
+                let hot_ends_uncond = matches!(
+                    mf.blocks[k - 1].insts.last(),
+                    Some(X64Inst::Ret { .. } | X64Inst::TailCall { .. } | X64Inst::Jmp(_) | X64Inst::Trap)
+                );
+                // Reject any cold call whose landing pad lives in the hot prefix (unsigned ULEB128 LSDA invariant).
+                let cold_lpad_ok = mf.blocks[k..].iter().all(|b| {
+                    b.insts.iter().all(|inst| match *inst {
+                        X64Inst::Call { lpad: Some(lp), .. } => (lp as usize) >= k,
+                        _ => true,
+                    })
+                });
+                if hot_ends_uncond && cold_lpad_ok && hot_insts >= 3 && cold_insts >= 2 {
+                    let epi_cold = shared_epi_canon.is_some_and(|(cbi, _)| cbi >= k);
+                    let mut n_cross = 0usize;
+                    for (bi, blk) in mf.blocks.iter().enumerate() {
+                        let src_cold = bi >= k;
+                        for (ii, inst) in blk.insts.iter().enumerate() {
+                            match *inst {
+                                X64Inst::Jmp(t) | X64Inst::Jcc { target: t, .. } => {
+                                    if src_cold != ((t as usize) >= k) {
+                                        n_cross += 1;
+                                    }
+                                }
+                                X64Inst::JmpFcc { op, target: t } => {
+                                    if src_cold != ((t as usize) >= k) {
+                                        n_cross += if op == FCmpOp::Ne { 2 } else { 1 };
+                                    }
+                                }
+                                X64Inst::Ret { .. } => {
+                                    if let Some((cbi, cii)) = shared_epi_canon
+                                        && (bi != cbi || ii != cii)
+                                        && src_cold != epi_cold
+                                    {
+                                        n_cross += 1;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some((k, n_cross))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Reuse thread-local emitter scratch across relaxation rounds AND across functions (zero re-allocations!).
+    let mut guard = EmitScratchGuard::take();
+    let EmitScratch { em, is_loop_header, bb_pc, bad_idxs } = &mut guard.0;
+    em.split_bb = split_plan.map_or(usize::MAX, |(k, _)| k);
+    em.shared_epi_bb = shared_epi_bb;
+    em.shared_epi_is_cold = split_plan.is_some_and(|(k, _)| shared_epi_canon.is_some_and(|(cbi, _)| cbi >= k));
+
     // Identify true hot loop headers from NON-COLD backward branches (including `JmpTable` dispatch backedges!).
-    let mut is_loop_header = vec![false; mf.blocks.len()];
+    is_loop_header.clear();
+    is_loop_header.resize(mf.blocks.len(), false);
     let mut mark_backedge = |src_bi: usize, t: usize| {
         if t <= src_bi
             && t < mf.blocks.len()
+            && t < em.split_bb
             && mf.blocks[t].loop_depth >= 1
             && !mf.blocks[t].is_cold
             && !mf.blocks[t].insts.is_empty()
@@ -3673,22 +4198,41 @@ pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
     }
 
     let est_bytes = mf.blocks.iter().map(|b| b.insts.len() * 5).sum::<usize>() + 64;
-    let mut short_br: Vec<bool> = Vec::new();
-    let mut bb_pc = vec![0usize; mf.blocks.len() + 1];
+    em.short_br.clear();
+    let mut promote_rounds = 0u32;
+    let mut ever_demoted = false;
+    bb_pc.clear();
+    bb_pc.resize(mf.blocks.len() + 1, 0);
 
-    // 2-pass short-branch relaxation: Pass 0 emits conservative `rel32` (5B/6B) and identifies all branches within
-    // ±120 bytes; Pass 1 re-emits them as 2-byte `EB rel8` / `7x rel8` (with monotonic fallback if 16B loop alignment
-    // padding ever pushes a borderline branch outside `[-128, 127]`).
-    let (final_bytes, final_relocs, final_fixups, final_jts, final_cs) = loop {
-        let mut em = Emitter::new(est_bytes, &short_br);
+    let mut split_hot_end;
+    // Iterative monotonic short-branch relaxation: starts with conservative `rel32` (5B/6B) and promotes branches
+    // within ±124 bytes to 2-byte `EB rel8` / `7x rel8` (up to 3 cascading rounds so shrinking inner branches also
+    // shrinks enclosing loop backedges!), with strict monotonic fallback if 16B loop alignment pushes one outside `i8`.
+    loop {
+        em.reset_round(est_bytes);
+        split_hot_end = 0;
         if shrink_wrap.is_none() {
             em.emit_prologue(mf)?;
         }
         for (bi, blk) in mf.blocks.iter().enumerate() {
+            em.cur_bb = bi;
             if is_loop_header[bi] && em.pc() > 0 {
                 let rem = em.pc() & 15;
                 if rem != 0 {
                     em.emit_nops(16 - rem);
+                }
+            }
+            if let Some((sb, n_cross)) = split_plan
+                && bi == sb
+            {
+                split_hot_end = em.pc();
+                let cold_start = (split_hot_end + 20 + 4 * n_cross) as u32;
+                em.slice(&X64_COLD_SPLIT_NOP);
+                em.slice(&X64_COLD_SPLIT_MAGIC2);
+                em.u32(cold_start);
+                em.u32(n_cross as u32);
+                for _ in 0..n_cross {
+                    em.u32(0);
                 }
             }
             bb_pc[bi] = em.pc();
@@ -3779,30 +4323,20 @@ pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
             }
         }
 
-        for c in std::mem::take(&mut em.saturate) {
+        for si in 0..em.saturate.len() {
+            let c = Saturate {
+                jump: em.saturate[si].jump,
+                dst: em.saturate[si].dst,
+                src: em.saturate[si].src,
+                dst_64: em.saturate[si].dst_64,
+                src_64: em.saturate[si].src_64,
+                signed: em.saturate[si].signed,
+            };
             em.emit_saturate(&c)?;
         }
 
-        if short_br.is_empty() && !em.fixups.is_empty() {
-            let mut next_short = vec![false; em.next_br];
-            let mut any_short = false;
-            for fx in &em.fixups {
-                let target_pc = *bb_pc.get(fx.target_bb as usize)?;
-                let rel = (target_pc as isize) - (fx.disp_off as isize + 4);
-                if (-120..=120).contains(&rel) {
-                    next_short[fx.br_idx] = true;
-                    any_short = true;
-                }
-            }
-            if any_short {
-                drop(em);
-                short_br = next_short;
-                continue;
-            }
-        }
-
         // Verify all short branches fit in `i8` (monotonic fallback to `rel32` if 16B alignment pad pushed one out).
-        let mut bad_idxs: Vec<usize> = Vec::new();
+        bad_idxs.clear();
         for fx in &em.fixups {
             if fx.is_short {
                 let target_pc = *bb_pc.get(fx.target_bb as usize)?;
@@ -3813,20 +4347,35 @@ pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
             }
         }
         if !bad_idxs.is_empty() {
-            drop(em);
-            for idx in bad_idxs {
-                short_br[idx] = false;
+            ever_demoted = true;
+            for &idx in bad_idxs.iter() {
+                em.short_br[idx] = false;
             }
             continue;
         }
-        break (em.bytes, em.relocs, em.fixups, em.jump_tables, em.pending_cs);
-    };
-    let mut em = Emitter::new(0, &[]);
-    em.bytes = final_bytes;
-    em.relocs = final_relocs;
-    em.fixups = final_fixups;
-    em.jump_tables = final_jts;
-    em.pending_cs = final_cs;
+
+        if !ever_demoted && promote_rounds < 3 && !em.fixups.is_empty() {
+            if em.short_br.len() < em.next_br {
+                em.short_br.resize(em.next_br, false);
+            }
+            let mut any_short = false;
+            for fx in &em.fixups {
+                if !fx.crosses_split && !em.short_br[fx.br_idx] {
+                    let target_pc = *bb_pc.get(fx.target_bb as usize)?;
+                    let rel = (target_pc as isize) - (fx.disp_off as isize + 4);
+                    if (-124..=124).contains(&rel) {
+                        em.short_br[fx.br_idx] = true;
+                        any_short = true;
+                    }
+                }
+            }
+            if any_short {
+                promote_rounds += 1;
+                continue;
+            }
+        }
+        break;
+    }
 
     // Emit inline 4-byte aligned PIE PC-relative `i32` jump tables right after all blocks (zero relocs!).
     let jump_tables = std::mem::take(&mut em.jump_tables);
@@ -3846,6 +4395,7 @@ pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
     }
 
     // Patch intra-function `rel8` / `rel32` branch displacements.
+    let mut cross_written = 0usize;
     for fx in &em.fixups {
         let target_pc = *bb_pc.get(fx.target_bb as usize)?;
         if fx.is_short {
@@ -3854,7 +4404,15 @@ pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
         } else {
             let rel = i32::try_from((target_pc as isize) - (fx.disp_off as isize + 4)).ok()?;
             em.bytes[fx.disp_off..fx.disp_off + 4].copy_from_slice(&rel.to_le_bytes());
+            if fx.crosses_split && split_plan.is_some() {
+                let slot = split_hot_end + 20 + 4 * cross_written;
+                em.bytes[slot..slot + 4].copy_from_slice(&(fx.disp_off as u32).to_le_bytes());
+                cross_written += 1;
+            }
         }
+    }
+    if let Some((_, n_cross)) = split_plan {
+        debug_assert_eq!(cross_written, n_cross, "x64 cold-split cross-boundary fixup count mismatch");
     }
 
     let call_sites: Vec<X64CallSite> = em
@@ -3868,8 +4426,8 @@ pub fn emit_fn(mf: &X64Func) -> Option<X64CompiledFn> {
 
     let fully_frameless = shrink_wrap.as_ref().is_some_and(|sw| !sw.prologue_entries.iter().any(|&e| e));
     Some(X64CompiledFn {
-        bytes: em.bytes,
-        relocs: em.relocs,
+        bytes: em.bytes.clone(),
+        relocs: em.relocs.clone(),
         unwind: if fully_frameless {
             X64Unwind { frame_bytes: 0, saved_gpr_mask: 0, has_fp: false, frameless: true }
         } else {

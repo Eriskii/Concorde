@@ -30,7 +30,7 @@ impl CfgAttrStats {
 }
 
 /// Token ranges of the attributes `cfg_attr` content `lo..hi` (`cfg_attr ( pred , attr , .. )`) stands for.
-fn effective(
+pub(crate) fn effective(
     ex: &Expander,
     cx: &CfgCx,
     cfg: &concorde_expand::cfg::CfgSet,
@@ -205,8 +205,8 @@ mod tests {
         let mut toks = Toks {
             kind: lex.kind().to_vec(),
             flags: lex.flags().to_vec(),
-            lo: lex.lo().to_vec(),
-            hi: lex.hi().to_vec(),
+            lo: lex.lo().to_vec().into(),
+            hi: lex.hi().to_vec().into(),
             aux: lex.aux().to_vec(),
             ctx: vec![0; lex.kind().len()],
         };

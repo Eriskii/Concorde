@@ -5,6 +5,8 @@
 //! - Zero-frame leaf promotion (`frame_bytes = 0`, 0 prologue insns!) + frameless stack leaves + minimal Apple
 //!   Darwin `UNWIND_ARM64_MODE_FRAME` callee-saved pair layout (`x19..x28`, `d8..d15`).
 
+use std::cell::RefCell;
+
 use crate::ir::GlobalKind;
 use crate::isel::{
     ALLOC_CALLER_FPR_MASK, ALLOC_CALLER_GPR_MASK, CALLEE_FPR_MASK, CALLEE_GPR_MASK, CALLER_SAVED_FPR_MASK,
@@ -156,6 +158,113 @@ struct RegSlot {
     end: u32,
     range_off: u32,
     range_len: u32,
+}
+
+/// FTLC #4: Thread-local reusable scratch bundle for `linear_scan_bank` (eliminates 128 `Vec` alloc/drops per fn!).
+struct LinearScanScratch {
+    reg_slots: [Vec<RegSlot>; 32],
+    hint_spans: [Vec<(u32, u32, usize)>; 32],
+}
+
+impl Default for LinearScanScratch {
+    fn default() -> Self {
+        Self {
+            reg_slots: std::array::from_fn(|_| Vec::new()),
+            hint_spans: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+}
+
+impl LinearScanScratch {
+    fn reset(&mut self) {
+        for v in &mut self.reg_slots {
+            v.clear();
+            if v.capacity() > 4096 {
+                v.shrink_to(0);
+            }
+        }
+        for v in &mut self.hint_spans {
+            v.clear();
+            if v.capacity() > 4096 {
+                v.shrink_to(0);
+            }
+        }
+    }
+}
+
+/// FTLC #4: Thread-local reusable scratch bundle for `allocate_with_reserved` + `compute_liveness`,
+/// including a flat intrusive segment arena (`seg_head`/`seg_tail`/`seg_len`/`seg_nodes`) that eliminates
+/// ALL `n_vregs` per-vreg `Vec<(u32, u32)>` heap allocations!
+#[derive(Default)]
+struct RaScratch {
+    use_sets: Vec<u64>,
+    def_sets: Vec<u64>,
+    live_in: Vec<u64>,
+    live_out: Vec<u64>,
+    blk_start: Vec<u32>,
+    blk_end: Vec<u32>,
+    iv_start: Vec<u32>,
+    iv_end: Vec<u32>,
+    iv_weight: Vec<f64>,
+    raw_weight: Vec<f64>,
+    call_clob: Vec<u32>,
+    used_in_hot: Vec<bool>,
+    max_use_loop_depth: Vec<u16>,
+    seg_head: Vec<u32>,
+    seg_tail: Vec<u32>,
+    seg_len: Vec<u32>,
+    seg_nodes: Vec<(u32, u32, u32)>,
+    all_ranges: Vec<(u32, u32)>,
+    range_slice: Vec<(u32, u32)>,
+    def_count: Vec<u32>,
+    remat_cand: Vec<Option<RematDef>>,
+    add_imm_cand: Vec<Option<(u32, bool, u16, bool)>>,
+    def_block: Vec<u32>,
+    def_pos: Vec<u32>,
+    cur_end: Vec<u32>,
+    active_in_blk: Vec<u32>,
+    blk_segs: Vec<(u32, u32, u32)>,
+    remat_def: Vec<Option<RematDef>>,
+    buddy: Vec<[u32; 2]>,
+    alloc: Vec<Option<Loc>>,
+    gpr_ivs: Vec<Interval>,
+    fpr_ivs: Vec<Interval>,
+    spill_bytes: Vec<(u32, u32)>,
+    cold_call_vregs: Vec<u32>,
+}
+
+impl RaScratch {
+    fn trim_huge(&mut self) {
+        const CAP: usize = 65_536;
+        macro_rules! trim {
+            ($($f:ident),* $(,)?) => {
+                $(
+                    self.$f.clear();
+                    if self.$f.capacity() > CAP {
+                        self.$f.shrink_to(0);
+                    }
+                )*
+            };
+        }
+        trim!(
+            use_sets, def_sets, live_in, live_out, blk_start, blk_end, iv_start, iv_end, iv_weight, raw_weight,
+            call_clob, used_in_hot, max_use_loop_depth, seg_head, seg_tail, seg_len, seg_nodes,
+            all_ranges, range_slice, def_count, remat_cand, add_imm_cand, def_block, def_pos,
+            cur_end, active_in_blk, blk_segs, remat_def, buddy, alloc, gpr_ivs, fpr_ivs,
+            spill_bytes, cold_call_vregs,
+        );
+    }
+}
+
+thread_local! {
+    static LS_SCRATCH: RefCell<LinearScanScratch> = RefCell::new(LinearScanScratch::default());
+    static RA_SCRATCH: RefCell<RaScratch> = RefCell::new(RaScratch::default());
+}
+
+#[inline]
+fn reset_fill<T: Clone>(v: &mut Vec<T>, n: usize, val: T) {
+    v.clear();
+    v.resize(n, val);
 }
 
 /// Exact two-pointer half-open `[lo, hi)` overlap check between two sorted disjoint live-range lists.
@@ -570,12 +679,45 @@ fn for_each_vreg_mut(inst: &mut MInst, mut f: impl FnMut(&mut VReg)) {
     }
 }
 
-/// Computes exact per-block bitset liveness (`live_in`, `live_out`) for `mf`.
-fn compute_liveness(mf: &MFunc, n_vregs: usize, n_words: usize) -> (Vec<u64>, Vec<u64>) {
+/// Computes exact per-block bitset liveness (`live_in`, `live_out`) for `mf` directly into reusable scratch buffers.
+fn compute_liveness_into(
+    mf: &MFunc,
+    n_vregs: usize,
+    n_words: usize,
+    use_sets: &mut Vec<u64>,
+    def_sets: &mut Vec<u64>,
+    live_in: &mut Vec<u64>,
+    live_out: &mut Vec<u64>,
+) {
     let _t = crate::timing::scope("analysis: liveness");
     let n_blocks = mf.blocks.len();
-    let mut use_sets = vec![0u64; n_blocks * n_words];
-    let mut def_sets = vec![0u64; n_blocks * n_words];
+    let total = n_blocks * n_words;
+    reset_fill(use_sets, total, 0u64);
+    reset_fill(def_sets, total, 0u64);
+    reset_fill(live_out, total, 0u64);
+    if n_blocks == 1 && mf.blocks[0].succs.is_empty() {
+        for inst in &mf.blocks[0].insts {
+            for_each_vreg_use(inst, |v| {
+                let idx = v.index();
+                if idx < n_vregs {
+                    let w = idx >> 6;
+                    let bit = 1u64 << (idx & 63);
+                    if (def_sets[w] & bit) == 0 {
+                        use_sets[w] |= bit;
+                    }
+                }
+            });
+            for_each_vreg_def(inst, |v| {
+                let idx = v.index();
+                if idx < n_vregs {
+                    def_sets[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            });
+        }
+        live_in.clear();
+        live_in.extend_from_slice(use_sets);
+        return;
+    }
     for (bi, blk) in mf.blocks.iter().enumerate() {
         let base = bi * n_words;
         for inst in &blk.insts {
@@ -600,35 +742,48 @@ fn compute_liveness(mf: &MFunc, n_vregs: usize, n_words: usize) -> (Vec<u64>, Ve
         }
     }
 
-    let mut live_in = vec![0u64; n_blocks * n_words];
-    let mut live_out = vec![0u64; n_blocks * n_words];
+    live_in.clear();
+    live_in.extend_from_slice(use_sets);
     let mut changed = true;
     while changed {
         changed = false;
         for bi in (0..n_blocks).rev() {
+            let succs = &mf.blocks[bi].succs;
+            if succs.is_empty() {
+                continue;
+            }
             let base = bi * n_words;
-            for &succ in &mf.blocks[bi].succs {
+            let mut out_changed = false;
+            for &succ in succs {
                 let sbase = (succ as usize) * n_words;
                 for w in 0..n_words {
                     let old = live_out[base + w];
                     let nw = old | live_in[sbase + w];
                     if nw != old {
                         live_out[base + w] = nw;
+                        out_changed = true;
+                    }
+                }
+            }
+            if out_changed {
+                for w in 0..n_words {
+                    let old = live_in[base + w];
+                    let nw = use_sets[base + w] | (live_out[base + w] & !def_sets[base + w]);
+                    if nw != old {
+                        live_in[base + w] = nw;
                         changed = true;
                     }
                 }
             }
-            for w in 0..n_words {
-                let old = live_in[base + w];
-                let nw = use_sets[base + w] | (live_out[base + w] & !def_sets[base + w]);
-                if nw != old {
-                    live_in[base + w] = nw;
-                    changed = true;
-                }
-            }
         }
     }
-    (live_in, live_out)
+}
+
+#[cfg(test)]
+fn compute_liveness(mf: &MFunc, n_vregs: usize, n_words: usize) -> (Vec<u64>, Vec<u64>) {
+    let (mut u, mut d, mut li, mut lo) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    compute_liveness_into(mf, n_vregs, n_words, &mut u, &mut d, &mut li, &mut lo);
+    (li, lo)
 }
 
 /// Exact interference check between two virtual registers `a` and `b` using precomputed `live_out` bitsets.
@@ -1032,6 +1187,16 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, live_in: &
     if n_vregs > 32_768 || n_blocks > 4096 {
         return false;
     }
+    let has_any_cand = mf.blocks.iter().any(|blk| {
+        blk.insts.iter().any(|inst| match inst {
+            MInst::ParCopy(moves) => moves.iter().any(|m| !m.dst.is_phys() && !m.src.is_phys() && m.dst != m.src),
+            MInst::Mov { dst, src, .. } => !dst.is_phys() && !src.is_phys() && dst != src,
+            _ => false,
+        })
+    });
+    if !has_any_cand {
+        return false;
+    }
 
     // Collect `(priority, dst, src)` from BOTH `ParCopy` groups AND `MInst::Mov` (prioritizing loop latches / higher `loop_depth`!)
     // and pre-index `vreg_blocks[v]` (sorted unique block list mentioning `v`) in a single linear pass!
@@ -1041,6 +1206,7 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, live_in: &
     let mut def_cnt = vec![0u32; n_vregs];
     let mut use_cnt = vec![0u32; n_vregs];
     let mut is_zero_def = vec![false; n_vregs];
+    let entry_is_cold = mf.blocks.first().is_some_and(|b| b.is_cold);
 
     for (bi, blk) in mf.blocks.iter().enumerate() {
         let bi_u32 = bi as u32;
@@ -1049,9 +1215,13 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, live_in: &
             depth = depth.max(mf.blocks[s as usize].loop_depth);
         }
         let mut has_call_or_phys_def = false;
+        let mut blk_call_count = 0usize;
         for inst in &blk.insts {
             let (pg, pf) = inst_phys_def_masks(inst);
-            if matches!(inst, MInst::Call { .. } | MInst::TlsAddr { .. }) || (pg | pf) != 0 {
+            if matches!(inst, MInst::Call { .. }) {
+                blk_call_count += 1;
+                has_call_or_phys_def = true;
+            } else if matches!(inst, MInst::TlsAddr { .. }) || (pg | pf) != 0 {
                 has_call_or_phys_def = true;
             }
             if let MInst::MovImm { dst, val: 0, .. } = *inst
@@ -1156,7 +1326,10 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, live_in: &
                         clobber_fpr,
                         ..
                     } => {
-                        let cold_wrap = bi > 0 && blk.is_cold && depth == 0 && !mf.blocks[0].is_cold;
+                        let cold_wrap = bi > 0
+                            && blk.is_cold
+                            && !entry_is_cold
+                            && (1..=4).contains(&blk_call_count);
                         let eff_gpr = if cold_wrap {
                             (arg_gpr_mask as u32) | (ret_gpr_mask as u32)
                         } else {
@@ -1444,6 +1617,25 @@ pub fn allocate(mf: &mut MFunc) -> Option<()> {
 /// Context Register Pinning**) and forcing `pinned_save_gpr_mask` (callee-saved bitmask `0..10` for `x19..=x28`)
 /// to be saved/restored in the function's prologue/epilogue (`BoundaryRoot`!).
 pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_save_gpr_mask: u16) -> Option<()> {
+    let mut local_fallback: Option<RaScratch> = None;
+    RA_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let res = allocate_with_reserved_inner(mf, reserved_gpr_mask, pinned_save_gpr_mask, &mut guard);
+            guard.trim_huge();
+            res
+        } else {
+            let sc = local_fallback.get_or_insert_with(RaScratch::default);
+            allocate_with_reserved_inner(mf, reserved_gpr_mask, pinned_save_gpr_mask, sc)
+        }
+    })
+}
+
+fn allocate_with_reserved_inner(
+    mf: &mut MFunc,
+    reserved_gpr_mask: u32,
+    pinned_save_gpr_mask: u16,
+    sc: &mut RaScratch,
+) -> Option<()> {
     let n_vregs = mf.vreg_class.len();
     let n_blocks = mf.blocks.len();
     if n_blocks == 0 {
@@ -1473,17 +1665,35 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
 
     // 2. Exact backward dataflow liveness over bitsets (`u64` words) + pre-regalloc `ParCopy` Phi coalescing!
     let n_words = n_vregs.div_ceil(64).max(1);
-    let (mut live_in, mut live_out) = compute_liveness(mf, n_vregs, n_words);
-    sink_backedge_phi_defs(mf, n_vregs, n_words, &live_out);
-    if coalesce_parcopies(mf, n_vregs, n_words, &mut live_in, &mut live_out) {
-        let (li, lo) = compute_liveness(mf, n_vregs, n_words);
-        live_in = li;
-        live_out = lo;
+    compute_liveness_into(
+        mf,
+        n_vregs,
+        n_words,
+        &mut sc.use_sets,
+        &mut sc.def_sets,
+        &mut sc.live_in,
+        &mut sc.live_out,
+    );
+    sink_backedge_phi_defs(mf, n_vregs, n_words, &sc.live_out);
+    if coalesce_parcopies(mf, n_vregs, n_words, &mut sc.live_in, &mut sc.live_out) {
+        compute_liveness_into(
+            mf,
+            n_vregs,
+            n_words,
+            &mut sc.use_sets,
+            &mut sc.def_sets,
+            &mut sc.live_in,
+            &mut sc.live_out,
+        );
     }
+    let live_in = &sc.live_in;
+    let live_out = &sc.live_out;
 
     // 3. Number instructions globally (after coalescing empties trivial ParCopies!).
-    let mut blk_start = vec![0u32; n_blocks];
-    let mut blk_end = vec![0u32; n_blocks];
+    reset_fill(&mut sc.blk_start, n_blocks, 0u32);
+    reset_fill(&mut sc.blk_end, n_blocks, 0u32);
+    let blk_start = &mut sc.blk_start;
+    let blk_end = &mut sc.blk_end;
     let mut cur_pos = 0u32;
     for (bi, blk) in mf.blocks.iter().enumerate() {
         blk_start[bi] = cur_pos;
@@ -1492,29 +1702,49 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
         cur_pos = blk_end[bi];
     }
 
-    // 4. Build EXACT hole-aware live-range segments (`vreg_ranges`), EXACT per-block CFG-aware `crosses_call`,
+    // 4. Build EXACT hole-aware live-range segments (`seg_nodes`), EXACT per-block CFG-aware `crosses_call`,
     //    `100^loop_depth` weights, and rematerialization detection!
     let loop_depths = compute_mfunc_loop_depths(mf);
-    let mut iv_start = vec![u32::MAX; n_vregs];
-    let mut iv_end = vec![0u32; n_vregs];
-    let mut iv_weight = vec![0.0f64; n_vregs];
-    let mut call_clob = vec![0u32; n_vregs];
-    let mut used_in_hot = vec![false; n_vregs];
-    let mut max_use_loop_depth = vec![0u16; n_vregs];
-    let mut vreg_ranges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_vregs];
-    // Track single-def rematerializable GPR vregs (`MovImm` in <= 2 ARM64 insns, and `SlotAddr`) so they cap at low
-    // spill weight, never evict real computed values / loop accumulators, and allocate 0 stack spill slots when spilled!
-    let mut def_count = vec![0u32; n_vregs];
-    let mut remat_cand: Vec<Option<RematDef>> = vec![None; n_vregs];
-    let mut add_imm_cand: Vec<Option<(u32, bool, u16, bool)>> = vec![None; n_vregs];
-    let mut def_block: Vec<u32> = vec![u32::MAX; n_vregs];
-    let mut def_pos: Vec<u32> = vec![u32::MAX; n_vregs];
+    reset_fill(&mut sc.iv_start, n_vregs, u32::MAX);
+    reset_fill(&mut sc.iv_end, n_vregs, 0u32);
+    reset_fill(&mut sc.iv_weight, n_vregs, 0.0f64);
+    reset_fill(&mut sc.call_clob, n_vregs, 0u32);
+    reset_fill(&mut sc.used_in_hot, n_vregs, false);
+    reset_fill(&mut sc.max_use_loop_depth, n_vregs, 0u16);
+    reset_fill(&mut sc.seg_head, n_vregs, u32::MAX);
+    reset_fill(&mut sc.seg_tail, n_vregs, u32::MAX);
+    reset_fill(&mut sc.seg_len, n_vregs, 0u32);
+    sc.seg_nodes.clear();
+    reset_fill(&mut sc.def_count, n_vregs, 0u32);
+    reset_fill(&mut sc.remat_cand, n_vregs, None);
+    reset_fill(&mut sc.add_imm_cand, n_vregs, None);
+    reset_fill(&mut sc.def_block, n_vregs, u32::MAX);
+    reset_fill(&mut sc.def_pos, n_vregs, u32::MAX);
+    reset_fill(&mut sc.cur_end, n_vregs, u32::MAX);
+    sc.active_in_blk.clear();
+    sc.blk_segs.clear();
+    sc.cold_call_vregs.clear();
+    let iv_start = &mut sc.iv_start;
+    let iv_end = &mut sc.iv_end;
+    let iv_weight = &mut sc.iv_weight;
+    let call_clob = &mut sc.call_clob;
+    let used_in_hot = &mut sc.used_in_hot;
+    let max_use_loop_depth = &mut sc.max_use_loop_depth;
+    let seg_head = &mut sc.seg_head;
+    let seg_tail = &mut sc.seg_tail;
+    let seg_len = &mut sc.seg_len;
+    let seg_nodes = &mut sc.seg_nodes;
+    let def_count = &mut sc.def_count;
+    let remat_cand = &mut sc.remat_cand;
+    let add_imm_cand = &mut sc.add_imm_cand;
+    let def_block = &mut sc.def_block;
+    let def_pos = &mut sc.def_pos;
     let mut phys_cs_written: u16 = 0;
 
     // Sparse per-block backward liveness workspace (`cur_end[v] != u32::MAX` iff `v` is currently live in `bi`).
-    let mut cur_end = vec![u32::MAX; n_vregs];
-    let mut active_in_blk: Vec<u32> = Vec::with_capacity(64);
-    let mut blk_segs: Vec<(u32, u32, u32)> = Vec::with_capacity(64);
+    let cur_end = &mut sc.cur_end;
+    let active_in_blk = &mut sc.active_in_blk;
+    let blk_segs = &mut sc.blk_segs;
     // Cold-call caller-save splitting: calls in `is_cold` non-loop blocks (`bi > 0`) save/restore any live
     // caller-saved GPR/FPR/Vec registers INSIDE the cold block right around the `Call` instead of forcing hot-path
     // values into callee-saved `x19..x28` (eliminating hot prologue/epilogue `stp`/`ldp` on 100% of fast paths!).
@@ -1527,7 +1757,7 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
         vreg_len: u32,
     }
     let mut cold_call_sites: Vec<ColdCallSite> = Vec::new();
-    let mut cold_call_vregs: Vec<u32> = Vec::new();
+    let cold_call_vregs = &mut sc.cold_call_vregs;
     let entry_is_cold = mf.blocks.first().is_some_and(|b| b.is_cold);
     // Pre-compute `used_in_hot` across all hot blocks so cold-call caller-save splitting only wraps hot-path values!
     for blk in &mf.blocks {
@@ -1713,7 +1943,7 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
 
             let (pg, pf) = inst_phys_def_masks(inst);
             if (pg | pf) != 0 {
-                for &v in &active_in_blk {
+                for &v in active_in_blk.iter() {
                     let vi = v as usize;
                     if cur_end[vi] != u32::MAX {
                         call_clob[vi] |= match mf.vreg_class[vi] {
@@ -1732,15 +1962,18 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
                     ret_fpr_mask,
                     clobber_gpr,
                     clobber_fpr,
-                    lpad,
                     ..
                 } => {
-                    let cold_wrap = allow_cold_wrap_blk && lpad.is_none();
+                    // Wave 122: Allow cold-call caller-save splitting even when `lpad.is_some()`! Every vreg in
+                    // `live_in[lp]` already had full `CALLER_SAVED_*` clobber masks set above (forcing them into
+                    // unwind-preserved callee-saved regs or spills), so only unwind-dead hot values stay in
+                    // caller-saved regs and get wrapped inside the cold block (fixed static `sp` offset)!
+                    let cold_wrap = allow_cold_wrap_blk;
                     let wrap_gpr = (arg_gpr_mask as u32) | (ret_gpr_mask as u32);
                     let wrap_fpr = (arg_fpr_mask as u32) | (ret_fpr_mask as u32);
                     let wrap_vec = wrap_fpr | CALLEE_FPR_MASK;
                     let vreg_off = cold_call_vregs.len() as u32;
-                    for &v in &active_in_blk {
+                    for &v in active_in_blk.iter() {
                         let vi = v as usize;
                         if cur_end[vi] != u32::MAX {
                             if cold_wrap && used_in_hot[vi] {
@@ -1775,7 +2008,7 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
                 }
                 MInst::TlsAddr { .. } => {
                     const TLS_ADDR_CLOBBER_GPR: u32 = (1u32 << 0) | (1u32 << 1) | (1u32 << 16) | (1u32 << 17);
-                    for &v in &active_in_blk {
+                    for &v in active_in_blk.iter() {
                         let vi = v as usize;
                         if cur_end[vi] != u32::MAX && mf.vreg_class[vi] == RegClass::Gpr {
                             call_clob[vi] |= TLS_ADDR_CLOBBER_GPR;
@@ -1794,7 +2027,7 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
             });
         }
 
-        for &v in &active_in_blk {
+        for &v in active_in_blk.iter() {
             let vi = v as usize;
             let e = cur_end[vi];
             if e != u32::MAX {
@@ -1808,31 +2041,49 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
         }
         active_in_blk.clear();
 
-        // Flush `blk_segs` in ascending `pos` order into `vreg_ranges`, merging adjacent/overlapping segments!
+        // Flush `blk_segs` in ascending `pos` order into flat arena `seg_nodes`, merging adjacent/overlapping segments!
         for (v, lo, hi) in blk_segs.drain(..).rev() {
-            let segs = &mut vreg_ranges[v as usize];
-            if let Some(last) = segs.last_mut()
-                && last.1 >= lo
-            {
+            let vi = v as usize;
+            let tail = seg_tail[vi];
+            if tail != u32::MAX && seg_nodes[tail as usize].1 >= lo {
+                let last = &mut seg_nodes[tail as usize];
                 last.1 = last.1.max(hi);
             } else {
-                segs.push((lo, hi));
+                let idx = seg_nodes.len() as u32;
+                seg_nodes.push((lo, hi, u32::MAX));
+                if tail != u32::MAX {
+                    seg_nodes[tail as usize].2 = idx;
+                } else {
+                    seg_head[vi] = idx;
+                }
+                seg_tail[vi] = idx;
+                seg_len[vi] += 1;
             }
         }
     }
 
     // Flatten per-vreg live-range segments into one cache-friendly array `all_ranges` and populate `iv_start`/`iv_end`.
-    let mut all_ranges: Vec<(u32, u32)> = Vec::with_capacity(n_vregs * 2);
-    let mut range_slice: Vec<(u32, u32)> = vec![(0, 0); n_vregs];
-    for (v, segs) in vreg_ranges.iter().enumerate() {
-        if segs.is_empty() {
+    sc.all_ranges.clear();
+    reset_fill(&mut sc.range_slice, n_vregs, (0u32, 0u32));
+    let all_ranges = &mut sc.all_ranges;
+    let range_slice = &mut sc.range_slice;
+    for v in 0..n_vregs {
+        let len = seg_len[v];
+        if len == 0 {
             continue;
         }
         let off = all_ranges.len() as u32;
-        all_ranges.extend_from_slice(segs);
-        range_slice[v] = (off, segs.len() as u32);
-        iv_start[v] = segs[0].0;
-        iv_end[v] = segs[segs.len() - 1].1;
+        let mut cur = seg_head[v];
+        iv_start[v] = seg_nodes[cur as usize].0;
+        let mut last_end = 0u32;
+        while cur != u32::MAX {
+            let (lo, hi, next) = seg_nodes[cur as usize];
+            all_ranges.push((lo, hi));
+            last_end = hi;
+            cur = next;
+        }
+        range_slice[v] = (off, len);
+        iv_end[v] = last_end;
     }
 
     // Propagate `SlotAddr + AddSubImm -> SlotAddr` (2 passes for nested struct-in-struct field offsets) so
@@ -1863,8 +2114,11 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
         }
     }
 
-    let mut remat_def: Vec<Option<RematDef>> = vec![None; n_vregs];
-    let raw_weight = iv_weight.clone();
+    reset_fill(&mut sc.remat_def, n_vregs, None);
+    sc.raw_weight.clear();
+    sc.raw_weight.extend_from_slice(iv_weight);
+    let remat_def = &mut sc.remat_def;
+    let raw_weight = &sc.raw_weight;
     for v in 0..n_vregs {
         let live_in_entry = (live_in[v >> 6] & (1u64 << (v & 63))) != 0;
         if def_count[v] == 1
@@ -1900,7 +2154,8 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
     }
 
     // Collect up to 2 coalescing buddies per vreg (`vreg -> other vreg` copied to/from) so linear scan can prefer a buddy's reg!
-    let mut buddy = vec![[u32::MAX; 2]; n_vregs];
+    reset_fill(&mut sc.buddy, n_vregs, [u32::MAX; 2]);
+    let buddy = &mut sc.buddy;
     let mut add_buddy = |a: usize, b: u32| {
         if buddy[a][0] == u32::MAX {
             buddy[a][0] = b;
@@ -1984,9 +2239,12 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
         }
     }
 
-    let mut alloc: Vec<Option<Loc>> = vec![None; n_vregs];
-    let mut gpr_ivs: Vec<Interval> = Vec::new();
-    let mut fpr_ivs: Vec<Interval> = Vec::new();
+    reset_fill(&mut sc.alloc, n_vregs, None);
+    sc.gpr_ivs.clear();
+    sc.fpr_ivs.clear();
+    let alloc = &mut sc.alloc;
+    let gpr_ivs = &mut sc.gpr_ivs;
+    let fpr_ivs = &mut sc.fpr_ivs;
     for v in 0..n_vregs {
         if iv_start[v] == u32::MAX {
             continue;
@@ -2052,31 +2310,32 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
     }
 
     // 5. Run hole-aware Linear-Scan allocation independently on GPR and FPR/NEON register banks.
-    let mut spill_bytes: Vec<(u32, u32)> = Vec::new(); // (vreg, size: 8 or 16)
+    sc.spill_bytes.clear();
+    let spill_bytes = &mut sc.spill_bytes; // (vreg, size: 8 or 16)
     let mut used_callee_gpr = pinned_save_gpr_mask;
     let mut used_callee_fpr = 0u8;
 
     linear_scan_bank(
-        &mut gpr_ivs,
+        gpr_ivs,
         &all_ranges,
         CALLER_GPRS,
         CALLEE_GPRS,
         &buddy,
-        &mut alloc,
-        &mut spill_bytes,
+        alloc,
+        spill_bytes,
         &mut used_callee_gpr,
         &mut used_callee_fpr,
         true,
         reserved_gpr_mask,
     );
     linear_scan_bank(
-        &mut fpr_ivs,
+        fpr_ivs,
         &all_ranges,
         CALLER_FPRS,
         CALLEE_FPRS,
         &buddy,
-        &mut alloc,
-        &mut spill_bytes,
+        alloc,
+        spill_bytes,
         &mut used_callee_gpr,
         &mut used_callee_fpr,
         false,
@@ -2114,7 +2373,7 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
         }
         for _pass in 0..2 {
             let mut promoted_any = false;
-            for &(v, _) in &spill_bytes {
+            for &(v, _) in spill_bytes.iter() {
                 let vi = v as usize;
                 if remat_def[vi].is_some()
                     || mf.vreg_class[vi] != RegClass::Gpr
@@ -2137,6 +2396,16 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
                     if let Some(RematDef::SlotAddr { slot, off }) = remat_def[bi] {
                         if let Some(new_off) = off.checked_add(delta) {
                             remat_def[vi] = Some(RematDef::SlotAddr { slot, off: new_off });
+                            promoted_any = true;
+                        }
+                        continue;
+                    }
+                    // 1b. Chained `ParamAddr + ±imm12` -> direct `RematDef::ParamAddr { off ± imm12 }` (0 spills!)
+                    if let Some(RematDef::ParamAddr { off }) = remat_def[bi] {
+                        if let Some(new_off) = off.checked_add_signed(delta)
+                            && new_off < (1 << 20)
+                        {
+                            remat_def[vi] = Some(RematDef::ParamAddr { off: new_off });
                             promoted_any = true;
                         }
                         continue;
@@ -2209,7 +2478,7 @@ pub fn allocate_with_reserved(mf: &mut MFunc, reserved_gpr_mask: u32, pinned_sav
     // Each spill slot tracks `(sp_off, max_end, assigned_vregs_range_slices)`.
     let mut spill_slots_8: Vec<(i32, u32, Vec<(u32, u32)>)> = Vec::new();
     let mut spill_slots_16: Vec<(i32, u32, Vec<(u32, u32)>)> = Vec::new();
-    for (v, sz) in spill_bytes {
+    for (v, sz) in spill_bytes.iter().copied() {
         if let Some(rd) = remat_def[v as usize] {
             alloc[v as usize] = Some(Loc::Remat(rd));
             continue;
@@ -2460,13 +2729,62 @@ fn linear_scan_bank(
             .then_with(|| a.vreg.cmp(&b.vreg))
     });
 
-    let mut reg_slots: [Vec<RegSlot>; 32] = std::array::from_fn(|_| Vec::new());
+    LS_SCRATCH.with(|cell| {
+        let mut local_fallback: Option<LinearScanScratch> = None;
+        let mut borrowed = cell.try_borrow_mut();
+        let ls = match &mut borrowed {
+            Ok(g) => &mut **g,
+            Err(_) => local_fallback.get_or_insert_with(LinearScanScratch::default),
+        };
+        ls.reset();
+        linear_scan_bank_with_scratch(
+            ivs,
+            all_ranges,
+            caller_regs,
+            callee_regs,
+            buddy,
+            alloc,
+            spill_bytes,
+            used_callee_gpr,
+            used_callee_fpr,
+            is_gpr,
+            reserved_mask,
+            ls,
+        );
+        ls.reset();
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn linear_scan_bank_with_scratch(
+    ivs: &mut [Interval],
+    all_ranges: &[(u32, u32)],
+    caller_regs: &[u8],
+    callee_regs: &[u8],
+    buddy: &[[u32; 2]],
+    alloc: &mut [Option<Loc>],
+    spill_bytes: &mut Vec<(u32, u32)>,
+    used_callee_gpr: &mut u16,
+    used_callee_fpr: &mut u8,
+    is_gpr: bool,
+    reserved_mask: u32,
+    ls: &mut LinearScanScratch,
+) {
+    let reg_slots = &mut ls.reg_slots;
+    let mut reg_min_start = [u32::MAX; 32];
+    let mut reg_max_end = [0u32; 32];
     // Track `(start, end, iv_idx)` of every interval hinting a caller-saved ABI reg so unhinted intervals
     // skip regs wanted by overlapping hinted call args/params whenever another caller-saved reg is free!
-    let mut hint_spans: [Vec<(u32, u32, usize)>; 32] = std::array::from_fn(|_| Vec::new());
+    let hint_spans = &mut ls.hint_spans;
+    let mut hint_head = [0usize; 32];
+    let mut hint_min_start = [u32::MAX; 32];
+    let mut hint_max_end = [0u32; 32];
     for (idx, iv) in ivs.iter().enumerate() {
         if iv.hint < 32 && (iv.call_clob & (1u32 << iv.hint)) == 0 {
-            hint_spans[iv.hint as usize].push((iv.start, iv.end, idx));
+            let h = iv.hint as usize;
+            hint_spans[h].push((iv.start, iv.end, idx));
+            hint_min_start[h] = hint_min_start[h].min(iv.start);
+            hint_max_end[h] = hint_max_end[h].max(iv.end);
         }
     }
 
@@ -2490,8 +2808,18 @@ fn linear_scan_bank(
         }
     };
 
-    let reg_free = |r: u8, iv: &Interval, iv_ranges: &[(u32, u32)], reg_slots: &[Vec<RegSlot>; 32]| -> bool {
-        for s in &reg_slots[r as usize] {
+    let reg_free = |r: u8,
+                    iv: &Interval,
+                    iv_ranges: &[(u32, u32)],
+                    reg_slots: &[Vec<RegSlot>; 32],
+                    reg_min_start: &[u32; 32],
+                    reg_max_end: &[u32; 32]|
+     -> bool {
+        let ru = r as usize;
+        if iv.start >= reg_max_end[ru] || iv.end <= reg_min_start[ru] {
+            return true;
+        }
+        for s in &reg_slots[ru] {
             if s.end > iv.start && iv.end > s.start {
                 if s.range_len == 1 && iv.range_len == 1 {
                     return false;
@@ -2521,13 +2849,13 @@ fn linear_scan_bank(
 
         // Determine preferred register hint (explicit ABI hint or already-allocated coalescing buddy).
         let mut pref = iv.hint;
-        if pref == u8::MAX || !reg_allowed(pref) || !reg_free(pref, iv, iv_ranges, &reg_slots) {
+        if pref == u8::MAX || !reg_allowed(pref) || !reg_free(pref, iv, iv_ranges, &reg_slots, &reg_min_start, &reg_max_end) {
             pref = u8::MAX;
             for &b in &buddy[iv.vreg as usize] {
                 if b != u32::MAX
                     && let Some(Loc::Reg(r)) = alloc[b as usize]
                     && reg_allowed(r)
-                    && reg_free(r, iv, iv_ranges, &reg_slots)
+                    && reg_free(r, iv, iv_ranges, &reg_slots, &reg_min_start, &reg_max_end)
                 {
                     pref = r;
                     break;
@@ -2544,13 +2872,21 @@ fn linear_scan_bank(
         let mut first_unhinted_caller: Option<u8> = None;
         if (allowed & caller_mask) != 0 {
             for &r in caller_regs {
-                if reg_allowed(r) && reg_free(r, iv, iv_ranges, &reg_slots) {
+                if reg_allowed(r) && reg_free(r, iv, iv_ranges, &reg_slots, &reg_min_start, &reg_max_end) {
                     if first_free_caller.is_none() {
                         first_free_caller = Some(r);
                     }
-                    let conflicts_hint = hint_spans[r as usize]
-                        .iter()
-                        .any(|&(hs, he, hidx)| hidx > iv_idx && he > iv.start && iv.end > hs);
+                    let ru = r as usize;
+                    let hs_slice = &hint_spans[ru];
+                    let mut hh = hint_head[ru];
+                    while hh < hs_slice.len() && hs_slice[hh].2 <= iv_idx {
+                        hh += 1;
+                    }
+                    hint_head[ru] = hh;
+                    let conflicts_hint = hh < hs_slice.len()
+                        && iv.start < hint_max_end[ru]
+                        && iv.end > hint_min_start[ru]
+                        && hs_slice[hh..].iter().any(|&(hs, he, _)| he > iv.start && iv.end > hs);
                     if !conflicts_hint {
                         first_unhinted_caller = Some(r);
                         break;
@@ -2578,7 +2914,7 @@ fn linear_scan_bank(
             for &r in callee_regs {
                 if reg_allowed(r)
                     && !is_fresh_callee(r, *used_callee_gpr, *used_callee_fpr)
-                    && reg_free(r, iv, iv_ranges, &reg_slots)
+                    && reg_free(r, iv, iv_ranges, &reg_slots, &reg_min_start, &reg_max_end)
                 {
                     chosen = Some(r);
                     break;
@@ -2586,7 +2922,7 @@ fn linear_scan_bank(
             }
             if chosen.is_none() && allow_fresh_callee {
                 for &r in callee_regs {
-                    if reg_allowed(r) && reg_free(r, iv, iv_ranges, &reg_slots) {
+                    if reg_allowed(r) && reg_free(r, iv, iv_ranges, &reg_slots, &reg_min_start, &reg_max_end) {
                         chosen = Some(r);
                         break;
                     }
@@ -2595,9 +2931,12 @@ fn linear_scan_bank(
         }
 
         if let Some(r) = chosen {
+            let ru = r as usize;
             alloc[iv.vreg as usize] = Some(Loc::Reg(r));
             mark_callee(r, used_callee_gpr, used_callee_fpr);
-            reg_slots[r as usize].push(RegSlot {
+            reg_min_start[ru] = reg_min_start[ru].min(iv.start);
+            reg_max_end[ru] = reg_max_end[ru].max(iv.end);
+            reg_slots[ru].push(RegSlot {
                 start: iv.start,
                 end: iv.end,
                 range_off: iv.range_off,

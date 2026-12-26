@@ -573,6 +573,8 @@ pub fn mark_cold_fns(fns: &mut [Option<SsaFn>], m: &ModuleBuf) {
     let fn_hints = &m.fn_hints;
     let fns_raw = DisjointMut::new(fns);
     let protected_ref = &protected;
+    let mut has_reachable_ret = vec![false; n];
+    let has_ret_raw = DisjointMut::new(&mut has_reachable_ret);
     shared_pool().for_each_claimed(n, 64, |fid| {
         // SAFETY: each `fid` is claimed by at most one worker.
         let Some(f) = (unsafe { fns_raw.get_mut(fid) }).as_mut() else { return };
@@ -590,15 +592,31 @@ pub fn mark_cold_fns(fns: &mut [Option<SsaFn>], m: &ModuleBuf) {
         if f.blocks.is_empty() {
             return;
         }
-        if matches!(f.blocks[0].term, Terminator::Trap | Terminator::Unreachable) {
-            f.is_cold = true;
-            return;
+        match f.blocks[0].term {
+            Terminator::Trap | Terminator::Unreachable => {
+                f.is_cold = true;
+                return;
+            }
+            Terminator::Ret(_) => {
+                // SAFETY: disjoint per-fid write.
+                unsafe { *has_ret_raw.get_mut(fid) = true };
+                return;
+            }
+            _ => {}
         }
         // Check if every reachable block diverges (zero `Ret` and zero non-cold `TailCall`).
-        let rpo = f.rpo();
+        let owned_rpo;
+        let single_entry = [BlockId::ENTRY];
+        let rpo: &[BlockId] = if f.blocks.len() == 1 {
+            &single_entry
+        } else {
+            owned_rpo = f.rpo();
+            &owned_rpo
+        };
         let mut has_normal_exit = false;
         let mut calls_cold_ext = false;
-        for &bb in &rpo {
+        let mut has_trap = false;
+        for &bb in rpo {
             let b = &f.blocks[bb.index()];
             for inst in &b.insts {
                 if let Inst::Call(ci) = inst
@@ -610,6 +628,8 @@ pub fn mark_cold_fns(fns: &mut [Option<SsaFn>], m: &ModuleBuf) {
             }
             match &b.term {
                 Terminator::Ret(_) => {
+                    // SAFETY: disjoint per-fid write.
+                    unsafe { *has_ret_raw.get_mut(fid) = true };
                     has_normal_exit = true;
                     break;
                 }
@@ -622,10 +642,11 @@ pub fn mark_cold_fns(fns: &mut [Option<SsaFn>], m: &ModuleBuf) {
                         break;
                     }
                 },
+                Terminator::Trap => has_trap = true,
                 _ => {}
             }
         }
-        if !has_normal_exit && (calls_cold_ext || rpo.iter().any(|&b| matches!(f.blocks[b.index()].term, Terminator::Trap))) {
+        if !has_normal_exit && (calls_cold_ext || has_trap) {
             f.is_cold = true;
         }
     });
@@ -638,17 +659,28 @@ pub fn mark_cold_fns(fns: &mut [Option<SsaFn>], m: &ModuleBuf) {
                 .map_or_else(|| names.get(fid).is_some_and(|s| is_cold_symbol_name(s)), |f| f.is_cold)
         })
         .collect();
+    let has_ret_ref: &[bool] = &has_reachable_ret;
     let fns_raw = DisjointMut::new(fns);
     shared_pool().for_each_claimed(n, 64, |fid| {
+        if has_ret_ref[fid] {
+            return;
+        }
         // SAFETY: disjoint per-fid access.
         let Some(f) = (unsafe { fns_raw.get_mut(fid) }).as_mut() else { return };
         if f.is_cold || f.is_exported || protected_ref[fid] || f.blocks.is_empty() {
             return;
         }
-        let rpo = f.rpo();
+        let owned_rpo;
+        let single_entry = [BlockId::ENTRY];
+        let rpo: &[BlockId] = if f.blocks.len() == 1 {
+            &single_entry
+        } else {
+            owned_rpo = f.rpo();
+            &owned_rpo
+        };
         let mut has_non_cold_exit = false;
         let mut reaches_cold = false;
-        for &bb in &rpo {
+        for &bb in rpo {
             let b = &f.blocks[bb.index()];
             for inst in &b.insts {
                 if let Inst::Call(ci) = inst {
@@ -987,6 +1019,9 @@ fn fn_hot_loop_info(f: &SsaFn, cold_blks: &[bool]) -> (bool, bool) {
             }
         });
         return (self_loop, false);
+    }
+    if !crate::has_possible_cycle(f) {
+        return (false, false);
     }
     let rpo = f.rpo();
     let mut rpo_idx = vec![u32::MAX; nb];
@@ -2187,6 +2222,7 @@ fn run_with_budget(
                                 && (!caller_alloc_grow_only || sum.alloc_wrapper_kind != 0)
                                 && (allow_here || use_tiny_bypass)
                             {
+                                let mut cal_rpo_opt: Option<Vec<BlockId>> = None;
                                 let mut eff_sum = sum;
                                 let mut folded_insts_opt: Option<usize> = None;
                                 if !use_tiny_bypass
@@ -2215,6 +2251,7 @@ fn run_with_budget(
                                             folded_insts_opt = Some(eff_sum.total_insts);
                                         }
                                     }
+                                    cal_rpo_opt = Some(rpo);
                                 }
                                 let alloc_wrapper_ok = alloc_wrapper_should_inline(
                                     sum,
@@ -2264,6 +2301,7 @@ fn run_with_budget(
                                         use_tiny_bypass,
                                         n_const_args > 0 || has_stack_arg,
                                         is_same_scc,
+                                        cal_rpo_opt,
                                         folded_insts_opt,
                                     ))
                                 } else {
@@ -2278,7 +2316,7 @@ fn run_with_budget(
                     }
                     _ => None,
                 };
-                if let Some((callee_id, is_tiny, had_const_arg, is_same_scc, folded_insts_opt)) = tail_cand {
+                if let Some((callee_id, is_tiny, had_const_arg, is_same_scc, cal_rpo_opt, folded_insts_opt)) = tail_cand {
                     let cal = if is_same_scc {
                         scc_clones_ref.get(&callee_id).unwrap()
                     } else {
@@ -2289,7 +2327,7 @@ fn run_with_budget(
                     let before_slots = caller.slots.len();
                     let before_vals = caller.val_ty.len();
                     let before_bi_insts = caller.blocks[bi].insts.len();
-                    if inline_tail_call(caller, BlockId(bi as u32), cal) {
+                    if inline_tail_call_with_rpo(caller, BlockId(bi as u32), cal, cal_rpo_opt.as_deref()) {
                         inlined_here += 1;
                         if is_tiny {
                             tiny_inlines += 1;
@@ -2375,6 +2413,7 @@ fn run_with_budget(
                     if let Some(cx) = cgscc {
                         if cx.full_cgscc {
                             let has_live_slots = caller.slots.iter().any(|s| !s.dead);
+                            let mut cfg_cache: Option<(crate::ir::DomTree, Vec<Vec<BlockId>>)> = None;
                             if !cx.skip_mem2reg && has_live_slots {
                                 crate::mem2reg::run(caller);
                             }
@@ -2383,19 +2422,27 @@ fn run_with_budget(
                             }
                             if !cx.skip_sroa && has_live_slots {
                                 for _ in 0..2 {
-                                    if crate::sroa::run_with_attrs(caller, cx.fn_attrs_opt) == 0 {
+                                    if crate::sroa::run_with_attrs_cached(caller, cx.fn_attrs_opt, &mut cfg_cache) == 0 {
                                         break;
                                     }
-                                    if cx.skip_mem2reg || crate::mem2reg::run(caller) == 0 {
+                                    if cx.skip_mem2reg {
                                         break;
                                     }
+                                    if crate::mem2reg::run(caller) == 0 {
+                                        break;
+                                    }
+                                    cfg_cache = None;
                                 }
                             }
-                            if !cx.skip_sccp {
-                                crate::sccp::run_with_all_data(caller, cx.vt_opt, cx.rodata_opt, cx.ro_data_opt);
+                            if !cx.skip_sccp
+                                && crate::sccp::run_with_all_data(caller, cx.vt_opt, cx.rodata_opt, cx.ro_data_opt)
+                            {
+                                cfg_cache = None;
                             }
                             if !cx.skip_gvn && caller.inst_count() <= 1400 {
-                                if crate::gvn::run_with_attrs(caller, 1, cx.fn_attrs_opt) && !cx.skip_sccp {
+                                if crate::gvn::run_with_attrs_cached(caller, 1, cx.fn_attrs_opt, &mut cfg_cache)
+                                    && !cx.skip_sccp
+                                {
                                     crate::sccp::run_with_all_data(caller, cx.vt_opt, cx.rodata_opt, cx.ro_data_opt);
                                 }
                             }
@@ -2427,14 +2474,26 @@ fn run_with_budget(
                 run_one(fid);
             }
         } else {
-            let chunk = if is_full_cgscc && work.len() < 64 {
+            // LPT largest-first ordering per call-graph level eliminates 15-core tail-straggler stalls at level barriers!
+            let mut work_lpt: Vec<(usize, u32)> = work
+                .iter()
+                .map(|&fid| {
+                    // SAFETY: read-only size inspection before parallel dispatch on this level.
+                    let sz = unsafe { fns_ptr.get_mut(fid as usize) }
+                        .as_ref()
+                        .map_or(0, |f| f.inst_count());
+                    (sz, fid)
+                })
+                .collect();
+            work_lpt.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let chunk = if is_full_cgscc && work_lpt.len() < 128 {
                 1
-            } else if is_full_cgscc && work.len() < 512 {
-                4
+            } else if is_full_cgscc && work_lpt.len() < 512 {
+                2
             } else {
-                8
+                4
             };
-            shared_pool().for_each_claimed(work.len(), chunk, |i| run_one(work[i]));
+            shared_pool().for_each_claimed(work_lpt.len(), chunk, |i| run_one(work_lpt[i].1));
         }
     }
 
@@ -2985,7 +3044,7 @@ fn estimate_loop_info(f: &SsaFn, cold_fns: &[bool], imports: &[String], n: usize
     let nb = f.blocks.len();
     let mut depth = vec![0u16; nb];
     let mut loop_has_sibling_call = vec![false; nb];
-    if nb == 0 {
+    if nb == 0 || !crate::has_possible_cycle(f) {
         return (depth, loop_has_sibling_call);
     }
     let blk_hot_calls: Vec<u16> = f
@@ -4295,9 +4354,25 @@ fn inline_normal_call(
 }
 
 /// Inlines a `Terminator::TailCall` directly at `call_bb` (returns stay `Ret`, tail calls stay `TailCall`).
+#[allow(dead_code)]
 fn inline_tail_call(caller: &mut SsaFn, call_bb: BlockId, cal: &SsaFn) -> bool {
-    let cal_rpo_vec = cal.rpo();
-    let cal_rpo = cal_rpo_vec.as_slice();
+    inline_tail_call_with_rpo(caller, call_bb, cal, None)
+}
+
+fn inline_tail_call_with_rpo(
+    caller: &mut SsaFn,
+    call_bb: BlockId,
+    cal: &SsaFn,
+    cal_rpo_hint: Option<&[BlockId]>,
+) -> bool {
+    let owned_rpo;
+    let cal_rpo: &[BlockId] = match cal_rpo_hint {
+        Some(h) => h,
+        None => {
+            owned_rpo = cal.rpo();
+            &owned_rpo
+        }
+    };
     if cal_rpo.is_empty() {
         return false;
     }
@@ -6160,8 +6235,9 @@ mod tests {
         m.set_fn_hint(f_drop.0, FN_HINT_INLINE_NEVER);
         m.set_fn_hint(f_unlock.0, FN_HINT_INLINE_NEVER);
 
-        // `f_grow(val) -> val + 1000` (slow path; conditional trap keeps `NO_UNWIND` off so `f_alloc`'s internal
-        // cleanup `lpad` stays live all the way into `inline::run`, exercising real chained-lpad inlining!).
+        // `f_grow(val) -> val + 1000` (slow path; conditional `__Unwind_Resume` call keeps `NO_UNWIND` off even
+        // after Wave 127 `NO_UNWIND` Trap preservation, so `f_alloc`'s internal cleanup `lpad` stays live all the way
+        // into `inline::run`, exercising real chained-lpad inlining!).
         {
             let mut b = FuncBuilder::new(&mut m, f_grow, 0);
             let v = b.param(TY_I64, 0);
@@ -6171,6 +6247,7 @@ mod tests {
             b.jmp_cmp(OP_JMP_EQ, TY_I64, v, maxv, b_oom);
             b.br(b_ok);
             b.place(b_oom);
+            b.call_ext(imp_resume, &[(TY_PTR, v)], None);
             b.trap();
             b.place(b_ok);
             let k = b.konst_new(TY_I64, 1000);

@@ -6,7 +6,7 @@ use crate::build::{
     set_flag,
 };
 use crate::ir::*;
-use crate::sig::{ALL, INNER, OUT, TOP};
+use crate::sig::{ALL, CB_REF, CB_VALUE, INNER, OUT, TOP};
 use concorde_check::ast::k;
 use concorde_check::cx::Adj;
 use concorde_resolve::consts::dk;
@@ -108,6 +108,15 @@ impl B<'_, '_> {
                 let pin_as_mut_split_fut = (r != NONE && is_method && WellKnown::has(&wk.pin_as_ref, d))
                     .then(|| kids.first().and_then(|&k0| self.local_val_of_path(k0)).and_then(|lv| self.split_fut_ref_val(lv)))
                     .flatten();
+                // `Option<&'s [mut] T>::{and_then, map}(fn_item)` where `fn_item` (e.g. `Option::take`) only reads
+                // `INNER` (`T`) into `OUT`, dropping the outer `'s` slot borrow.
+                let item_inner_only = is_method
+                    && r != NONE
+                    && inputs.len() == 2
+                    && (WellKnown::eq(wk.option_and_then, d) || WellKnown::eq(wk.option_map, d))
+                    && self.has_val_flag(inputs[0], VF_SPLIT_OUT)
+                    && self.is_single_ref_wrapper_ty(recv_ty)
+                    && kids.get(2).is_some_and(|&a| self.fn_item_reads_inner(a));
                 let ed = self.fn_edition(d);
                 let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
                 let ret_is_output_only_future = r != NONE
@@ -115,8 +124,14 @@ impl B<'_, '_> {
                     && (sig.is_passthrough || (is_method && inputs.len() == 1 && WellKnown::eq(wk.val_item_consumers[0], d)))
                     && self.shared.future_adt_output_only_assoc(self.cx, ty);
                 if r != NONE {
+                    // Transparent passthrough wrappers (`Rev`, `Skip`, `Take`, ...) over an opaque split iterator
+                    // preserve the `TOP`/`INNER` item-vs-capture split even though the inner opaque hides it syntactically.
+                    let wraps_split_iter = recv_is_split_val
+                        && sig.is_passthrough
+                        && self.cx.tys.kind(ty) == tk::ADT
+                        && WellKnown::has(&wk.wrap, self.cx.tys.ent(ty)[1]);
                     let mut flags = (u8::from(sig.self_ref_in_ref_only) * VF_REF_ONLY_TOP)
-                        | (u8::from(sig.returns_split_iter) * VF_SPLIT_ITER)
+                        | (u8::from(sig.returns_split_iter || wraps_split_iter) * VF_SPLIT_ITER)
                         | (u8::from(sig.returns_split_out) * VF_SPLIT_OUT);
                     if sig.returns_split_future
                         || (sig.is_passthrough
@@ -293,7 +308,10 @@ impl B<'_, '_> {
                         set_flag(&mut self.k.val_flags, r, VF_SPLIT_FUTURE_ITER);
                     }
                 } else {
-                    let orig_self_split_val = if sig.self_adt_split_out && is_method && r != NONE && !inputs.is_empty() {
+                    // `slice::{Iter, IterMut}::Item = &'s [mut] T`: preserve `TOP` (`'s` slice borrow) vs `INNER`
+                    // (regions inside `T`) on `Option<Item>` returns (`next`/`find`/`nth`/`next_back`/`nth_back`/`rfind`).
+                    let slice_item = r != NONE && is_method && wk.projects_slice_item(cx, recv_ty, d);
+                    let orig_self_split_val = if is_method && r != NONE && !inputs.is_empty() && (sig.self_adt_split_out || slice_item) {
                         self.k
                             .temp_ref_vals
                             .iter()
@@ -307,7 +325,9 @@ impl B<'_, '_> {
                     } else {
                         None
                     };
-                    let cb_param_mask: Option<u8> = if sig.cb_arg_flows != 0 && sig.cb_out_inputs != 0 {
+                    let cb_param_mask: Option<u8> = if item_inner_only {
+                        Some(4)
+                    } else if sig.cb_arg_flows != 0 && sig.cb_out_inputs != 0 {
                         let (mut mask, mut any_cb, mut ok) = (0u8, false, true);
                         for idx in (0..inputs.len().min(32)).filter(|&i| (sig.cb_out_inputs & (1u32 << i)) != 0) {
                             any_cb = true;
@@ -360,17 +380,17 @@ impl B<'_, '_> {
                                 continue;
                             }
                         }
-                        // Passing `&f`/`&mut f` of a summarized closure local to an `impl Fn*` (`cb_out`) parameter:
-                        // the closure's return loans sit in `f.TOP`, not in the `&mut f` borrow loan (`src.TOP`).
-                        let mut flow_src = src;
-                        if sb == TOP
-                            && (i as usize) < 32
-                            && (sig.cb_out_inputs & (1u32 << i)) != 0
-                            && let Some(target_node) = arg_node(i).and_then(ref_target)
-                            && let Some(lv) = local_val(target_node)
-                            && (lv == NONE || self.k.val_flags.get(lv as usize).is_some_and(|&f| f & VF_SUMMARIZED != 0))
-                        {
-                            flow_src = lv;
+                        // Callback return loans sit in `(&F).INNER` (both for `&F` parameters via `CB_REF` and when
+                        // passing `&closure` by value to `impl Fn*` via `CB_VALUE`), keeping the outer `&F` borrow
+                        // distinct. Non-closure `&collection` passed to `impl IntoIterator` keeps `TOP`!
+                        let flow_src = src;
+                        if sb == CB_REF {
+                            sb = INNER;
+                        } else if sb == CB_VALUE {
+                            let borrowed_closure = arg_node(i)
+                                .and_then(ref_target)
+                                .is_some_and(|node| cx.tys.kind(tb.ty.get(node as usize).copied().unwrap_or(0)) == tk::CLOSURE);
+                            sb = if borrowed_closure { INNER } else { TOP };
                         }
                         let flow_sb = if val_consumer_split && i == 0 && dst == OUT {
                             TOP
@@ -380,7 +400,10 @@ impl B<'_, '_> {
                             sb
                         };
                         if i == 0 && sb == INNER && dst == OUT && let Some(ov) = orig_self_split_val {
-                            if db == TOP || db == INNER {
+                            if slice_item {
+                                push_flow_same(&mut self.ir.edges, ov, r);
+                                set_flag(&mut self.k.val_flags, r, VF_SPLIT_OUT);
+                            } else if db == TOP || db == INNER {
                                 push_flow(&mut self.ir.edges, ov, db, r, db);
                             } else {
                                 push_flow(&mut self.ir.edges, flow_src, flow_sb, target, db);
@@ -427,6 +450,22 @@ impl B<'_, '_> {
         r
     }
 
+    /// True iff `a` is a known `FN_DEF` (such as `Option::take`) whose flows only project `arg0.INNER -> OUT`
+    /// with no `'static` requirements — returning contained references without keeping the outer slot borrow.
+    fn fn_item_reads_inner(&mut self, a: u32) -> bool {
+        let e = self.cx.tys.ent(self.nty(a));
+        if e[0] != tk::FN_DEF {
+            return false;
+        }
+        let d = e[1];
+        let ed = self.fn_edition(d);
+        let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
+        sig.known
+            && sig.static_inputs == 0
+            && !sig.flows.is_empty()
+            && sig.flows.iter().all(|&[i, sb, dst, _]| i == 0 && sb == INNER && dst == OUT)
+    }
+
     /// Whether `t` is unsized: `str`, a slice, a trait object, or a struct whose last field is one of them.
     fn is_unsized(&self, t: u32) -> bool {
         let e = self.cx.tys.ent(t);
@@ -459,13 +498,21 @@ impl B<'_, '_> {
             for &a in &kids[1..] {
                 vs.push(self.val_node(a)?);
             }
-            if let Some(adt) = self.adt_def(ty)
-                && self.sigs.struct_field_buckets(self.shared, self.cx, adt).is_some_and(|b| b.len() == vs.len())
+            // Tuple enum variants own their own fields; split only multi-lifetime enums (single-lifetime enums
+            // like `Option<&T>` inherit their payload's split via `fold_vals`).
+            let owner = match callee_def {
+                Some(d) if self.cx.w.kind(d) == dk::VARIANT => {
+                    self.cx.tys.lifetimes.get(&self.cx.w.parent(d)).is_some_and(|&n| n >= 2).then_some(d)
+                }
+                _ => self.adt_def(ty),
+            };
+            if let Some(owner) = owner
+                && self.sigs.struct_field_buckets(self.shared, self.cx, owner).is_some_and(|b| b.len() == vs.len())
             {
                 let r = self.val_for(ty);
                 self.def_val(r, n);
                 for (i, &v) in vs.iter().enumerate() {
-                    let mask = self.sigs.struct_fields[&adt].as_deref().unwrap()[i];
+                    let mask = self.sigs.struct_fields[&owner].as_deref().unwrap()[i];
                     self.use_val(v, n);
                     self.flow_struct_field(v, r, mask);
                 }
@@ -495,13 +542,62 @@ impl B<'_, '_> {
         } else {
             c
         };
+        let c_kind = self.cx.tys.kind(c.ty);
+        let summarized = if self.summarizing && c_kind == tk::CLOSURE {
+            let value = match &c.k {
+                OpK::V(v) => *v,
+                OpK::P(p)
+                    if p.projs.is_empty()
+                        || (p.projs.len() == 1 && matches!(p.projs.first(), Some(Proj::Deref(_)))) =>
+                {
+                    self.root_val(p)
+                }
+                _ => NONE,
+            };
+            self.has_val_flag(value, VF_SUMMARIZED).then_some((value, self.val_closure_idx(value)))
+        } else {
+            None
+        };
         let cv = match kind {
             Some(0) => self.borrow(c, false, None, callee, false),
+            Some(1) if c_kind == tk::CLOSURE => {
+                // Invoking a `FnMut` closure never stores its `INNER` captures back into its `TOP` return-loan slot.
+                self.borrow_expr_mode(None, c, true, None, callee, true, BorrowRead::NoWriteBack)
+            }
             Some(1) => self.borrow(c, true, None, callee, true),
             _ => self.consume(c, callee),
         };
         let vs = self.eval_args(&kids[1..])?;
-        Ok(Op::val(self.finish_call(n, ty, None, vs.as_slice(), Some(cv)), ty))
+        let r = self.finish_call(n, ty, None, vs.as_slice(), Some(cv));
+        if self.summarizing && r != NONE {
+            // Inside closure summary mode, record precise dependency edges in `k.summary_edges` only (never forcing
+            // caller lifetime equations for higher-ranked generic callbacks like `OP: FnOnce(ProbeContext<'_, 'tcx>) -> R`):
+            // - Summarized local/sibling closures: use their exact `ClosureSummary` (`param_mask` + `cap_mask` via `v.TOP`,
+            //   never leaking `v.INNER` captures like `&mut universe_of_region` or `&mut self` receiver borrows!).
+            // - Plain `fn(...) -> ...` function pointers (`tk::FN_PTR`): flow arguments conservatively (`|| id(&local)`).
+            let edges = &mut self.k.summary_edges;
+            if let Some((v, opt_ci)) = summarized {
+                let sum = opt_ci.and_then(|ci| self.k.closure_summaries.get(ci)).filter(|s| s.known);
+                let (param_mask, returns_any_cap) = match sum {
+                    Some(s) => (s.param_mask, s.cap_mask.iter().any(|&m| m != 0)),
+                    None => (7u8, true),
+                };
+                if param_mask != 0 {
+                    let arg_sb = if param_mask & (1 | 2) == 0 { INNER } else { ALL };
+                    for &arg in vs.as_slice() {
+                        push_flow(edges, arg, arg_sb, r, ALL);
+                    }
+                }
+                if returns_any_cap {
+                    push_flow(edges, v, TOP, r, ALL);
+                }
+            } else if c_kind == tk::FN_PTR {
+                for &arg in vs.as_slice() {
+                    push_flow(edges, arg, ALL, r, ALL);
+                }
+            }
+        }
+        Ok(Op::val(r, ty))
     }
 
     pub(crate) fn method(&mut self, n: u32, ty: u32) -> Result<Op, Gave> {
@@ -601,6 +697,10 @@ impl B<'_, '_> {
             return BorrowRead::InnerOnly;
         }
         if WellKnown::has(&wk.mut_item_consumers, d) {
+            if wk.projects_slice_item(self.cx, recv_ty, d) {
+                // Advancing `slice::{Iter, IterMut}` never stores references back into the iterator.
+                return BorrowRead::NoWriteBack;
+            }
             if !self.has_val_flag(recv_val, VF_SPLIT_FUTURE_ITER)
                 && (is_split_val || wk.is_split_iter_adapter(self.cx, recv_ty))
             {
@@ -638,10 +738,33 @@ impl B<'_, '_> {
         }
         let Some((p, d, arg_idx)) = self.parent_call_arg(n) else { return BorrowRead::All };
         let ret_carries = self.carries(self.nty(p));
+        let is_closure_ty = self.cx.tys.kind(pointee_ty) == tk::CLOSURE;
+        let target_val = if !self.k.val_flags.is_empty() && (is_closure_ty || self.tb.coerce_to.contains_key(&n)) {
+            self.kids(n).first().and_then(|&target| self.local_val_of_path(target))
+        } else {
+            None
+        };
+        let target_is_split_future_iter = target_val.is_some_and(|v| self.has_val_flag(v, VF_SPLIT_FUTURE_ITER));
+        let summarized = is_closure_ty
+            && self.kids(n).first().is_some_and(|&target| {
+                target_val.is_some_and(|v| self.has_val_flag(v, VF_SUMMARIZED))
+                    || self.k.closures.get(&target).and_then(|&ci| self.k.closure_summaries.get(ci)).is_some_and(|s| s.known)
+            });
         let ed = self.fn_edition(d);
         let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
         if !sig.known {
             return BorrowRead::All;
+        }
+        // Project a summarized closure's return loans (`TOP`) into `(&F).INNER` before implicit reborrow slot merge
+        // when the callee only invokes the callback (never returning/storing `&F` itself or mutating it).
+        if summarized
+            && (arg_idx < 32 && (sig.cb_out_inputs & (1u32 << arg_idx)) != 0)
+            && (sig.static_inputs & (1u32 << arg_idx)) == 0
+            && sig.flows.iter().all(|&[src, sb, dst, _]| {
+                dst as usize != arg_idx && (src as usize != arg_idx || matches!(sb, CB_VALUE | CB_REF))
+            })
+        {
+            return BorrowRead::TopOnly;
         }
         if mutable {
             if !sig.flows.iter().any(|&[src, _, dst, _]| src as usize == arg_idx && (dst != OUT || ret_carries)) {
@@ -651,12 +774,44 @@ impl B<'_, '_> {
                 return BorrowRead::ClosureRef;
             }
         }
-        if (sig.arg_adt_inner_only & (1u32 << arg_idx)) != 0
-            && (is_ref_seq || self.is_multi_region_adt(pointee_ty))
+        let inner_only = arg_idx < 32 && (sig.arg_adt_inner_only & (1u32 << arg_idx)) != 0;
+        // Coercing `&mut Filter<...>` to `&mut dyn Iterator<Item = T>` exposes only `Item` (`TOP`) when the outer
+        // `&mut` never escapes and there is no explicit `+ 'a` bound on the `dyn Iterator` trait object.
+        if let Some(&to) = self.tb.coerce_to.get(&n)
+            && !target_is_split_future_iter
+            && self.shared.well_known(self.cx).is_split_iter_adapter(self.cx, pointee_ty)
+            && !sig.flows.iter().any(|&[src, sb, _, _]| src as usize == arg_idx && sb != INNER)
+            && (arg_idx < 32 && (sig.static_inputs & (1u32 << arg_idx)) == 0)
+            && self.is_dyn_iter_ref(d, arg_idx, to)
         {
+            return BorrowRead::TopOnly;
+        }
+        if inner_only && (is_ref_seq || self.is_multi_region_adt(pointee_ty)) {
             return BorrowRead::InnerOnly;
         }
         BorrowRead::All
+    }
+
+    /// True iff `to` is `&[mut] dyn Iterator<...>` and parameter `arg` of `d` has no explicit `+ 'lt` lifetime bound
+    /// (so the trait object's default lifetime bound is tied strictly to the outer `&[mut]` reference).
+    fn is_dyn_iter_ref(&self, d: u32, arg: usize, to: u32) -> bool {
+        let Some((iter, _)) = self.shared.well_known(self.cx).iter_trait else { return false };
+        let tys = &self.cx.tys;
+        let Some(obj) = tys.pointee(to) else { return false };
+        let e = tys.ent(obj);
+        if e[0] != tk::DYN || tys.list(e[1]).first() != Some(&iter) {
+            return false;
+        }
+        let ar = self.cx.ar;
+        let node = self.cx.w.defs[d as usize].node;
+        let Some(params) = ar.kids(node).find(|&x| ar.kind(x) == k::PARAMS) else { return false };
+        let Some(param) = ar.kids(params).filter(|&x| matches!(ar.kind(x), k::PARAM | k::SELF_PARAM)).nth(arg) else {
+            return false;
+        };
+        let Some(ty) = ar.kids(param).find(|&x| crate::sig::is_ty(ar.kind(x))) else { return false };
+        let Some(x) = ar.ref_parts(ar.strip_parens(ty)).1 else { return false };
+        let x = ar.strip_parens(x);
+        ar.kind(x) == k::TY_DYN && !ar.kids(x).any(|b| ar.kind(b) == k::LIFETIME_BOUND)
     }
 }
 

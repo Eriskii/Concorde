@@ -368,8 +368,104 @@ impl<C: TyCx> LayoutCx<C> {
                     crate::optimize::record_ptr_tag_eligible();
                 }
             }
+            // Wave 131: Certified closed-world tail-padding tag reuse (`24 B -> 16 B` `ScalarPair`!) for enums
+            // wrapping padded structs/tuples (e.g. `enum E { A((u64, u8)), B(u64) }`). Strictly requires
+            // `ClosedWorldCert::no_ref_borrow_of_payload && no_ffi_escape` so `&mut Inner` can never overwrite tag!
+            if cfg.multi_niche_enum
+                && l.size > POINTER_SIZE
+                && repr.int.is_none()
+                && !l.uninhabited
+                && !matches!(l.variants, Variants::Multiple { tag_encoding: TagEncoding::LowBitPtr { .. }, .. })
+                && let Some(cert) = self.tcx.ptr_tag_cert(t)
+                && cert.is_closed_world
+                && cert.no_ref_borrow_of_payload
+                && cert.no_ffi_escape
+            {
+                let variant_used_ends: Vec<u64> = adt
+                    .variants
+                    .iter()
+                    .zip(variants.iter())
+                    .map(|(vtys, vls)| self.variant_used_bytes_end(vtys, vls, repr))
+                    .collect();
+                if let Some(shrunk) = crate::optimize::build_tail_padding_tagged_enum(
+                    &variants,
+                    &variant_used_ends,
+                    &discriminants,
+                    repr,
+                    l.size,
+                    cert,
+                ) {
+                    crate::optimize::record_enum_multi_niche_win(l.size - shrunk.size);
+                    l = shrunk;
+                }
+            }
         }
         if adt.maybe_unsized || !l.is_unsized() { Ok(l) } else { Err(LayoutError::UnexpectedUnsized) }
+    }
+
+    /// Wave 131: Computes the exact end byte offset of live data inside a variant's `AlwaysSized` layout,
+    /// descending into non-`Union`, non-`UnsafeCell` single-variant struct/tuple fields (conservatively falling
+    /// back to `field.size` for any `Union`, `Array`, `Enum`, `UnsafeCell`, or opaque layout).
+    fn variant_used_bytes_end(&mut self, vtys: &[C::Ty], vls: &[L], repr: &Repr) -> u64 {
+        let Ok(st) = crate::calc::univariant(vls, repr, crate::calc::StructKind::AlwaysSized) else {
+            return u64::MAX;
+        };
+        let FieldsShape::Arbitrary { offsets, .. } = &st.fields else {
+            return st.size;
+        };
+        let mut end = 0u64;
+        for ((&fty, fl), &off) in vtys.iter().zip(vls.iter()).zip(offsets.iter()) {
+            if fl.is_zst() {
+                continue;
+            }
+            end = end.max(off.saturating_add(self.ty_used_bytes_end(fty, fl, 0)));
+        }
+        end.min(st.size)
+    }
+
+    fn ty_used_bytes_end(&mut self, ty: C::Ty, layout: &L, depth: u8) -> u64 {
+        if layout.is_zst() {
+            return 0;
+        }
+        if depth >= 4 {
+            return layout.size;
+        }
+        let FieldsShape::Arbitrary { offsets, .. } = &layout.fields else {
+            return layout.size;
+        };
+        match self.tcx.kind(ty) {
+            Kind::Tuple(elems) if elems.len() == offsets.len() => {
+                let mut end = 0u64;
+                for (et, &off) in elems.into_iter().zip(offsets.iter()) {
+                    let Ok(el) = self.layout_of(et) else {
+                        return layout.size;
+                    };
+                    if !el.is_zst() {
+                        end = end.max(off.saturating_add(self.ty_used_bytes_end(et, &el, depth + 1)));
+                    }
+                }
+                end.min(layout.size)
+            }
+            Kind::Adt(adt)
+                if adt.kind == AdtKind::Struct
+                    && !adt.special_no_niche
+                    && !adt.maybe_unsized
+                    && adt.variants.len() == 1
+                    && adt.variants[0].len() == offsets.len() =>
+            {
+                let mut end = 0u64;
+                for (&ft, &off) in adt.variants[0].iter().zip(offsets.iter()) {
+                    let Ok(fl) = self.layout_of(ft) else {
+                        return layout.size;
+                    };
+                    if !fl.is_zst() {
+                        end = end.max(off.saturating_add(self.ty_used_bytes_end(ft, &fl, depth + 1)));
+                    }
+                }
+                end.min(layout.size)
+            }
+            _ => layout.size,
+        }
     }
 
     /// Collects all initialized niches inside each variant's payload fields (including secondary niches

@@ -34,6 +34,7 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
     let [mut pos, mut end, mut par, w3] = desc;
     let n_tokens = v.n();
     assert!(aux.len() >= n_tokens as usize);
+    assert!(counts.len() >= n_tokens as usize);
     end = end.min(n_tokens);
     let mut pc = prog.entry_pc[(w3 & 0xFF) as usize];
     let (mut sp, mut fp, mut maxsp) = (0u32, NONE, 0u32);
@@ -72,13 +73,16 @@ pub fn run_unit<const PROF: bool, const SINGLE: bool>(env: &Env, w: &mut Worker,
                 cbase += 1;
                 cleft -= 1;
                 let tok: u32 = $tok;
-                // SAFETY: see above; under `SINGLE`, no other thread accesses `counts[tok]` before the barrier.
+                debug_assert!(tok < n_tokens);
+                // SAFETY: see above; every caller verifies `tok < end <= n_tokens <= counts.len()`, and under `SINGLE`,
+                // no other thread accesses `counts[tok]` before the barrier.
                 unsafe { recs.set(r as usize, [$head, $pref, tok, $thi, $pay]) };
                 if SINGLE {
-                    // SAFETY: `SINGLE` guarantees exclusive access to `counts[tok]`.
-                    unsafe { *counts[tok as usize].as_ptr() += 1 };
+                    // SAFETY: `SINGLE` guarantees exclusive access to `counts[tok]` and `tok < counts.len()`.
+                    unsafe { *counts.get_unchecked(tok as usize).as_ptr() += 1 };
                 } else {
-                    counts[tok as usize].fetch_add(1, Ordering::Relaxed);
+                    // SAFETY: `tok < end <= n_tokens <= counts.len()` (asserted at entry of `run_unit`).
+                    unsafe { counts.get_unchecked(tok as usize) }.fetch_add(1, Ordering::Relaxed);
                 }
                 r
             }};

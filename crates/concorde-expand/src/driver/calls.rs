@@ -224,9 +224,17 @@ impl Expander {
             k::PAT_MACRO => crate::parse::ENTRY_PAT,
             k::STMT_MACRO => crate::parse::ENTRY_STMTS,
             _ => {
-                let p = self.arena.parent[node as usize];
-                let whole_stmt = p != NONE && matches!(self.arena.kind(p as usize), 101 | 102);
-                if whole_stmt { crate::parse::ENTRY_STMTS } else { crate::parse::ENTRY_EXPR }
+                // Check enclosing statement using the shared front/checker `Arena::statement_macro` rule.
+                let a = &self.arena;
+                let mut p = a.parent[node as usize];
+                while p != NONE && a.invisible_expr(p as usize) {
+                    p = a.parent[p as usize];
+                }
+                if p != NONE && a.statement_macro(p as usize) == Some(node as usize) {
+                    crate::parse::ENTRY_STMTS
+                } else {
+                    crate::parse::ENTRY_EXPR
+                }
             }
         };
         let has_docs = self.macros[m as usize].builtin == 0
@@ -242,6 +250,7 @@ impl Expander {
         syn: &mut dyn FragParser,
         nodes: Vec<u32>,
         st: &mut BodyStats,
+        max_rounds: usize,
     ) -> Result<(), String> {
         let mut nodes = nodes;
         if let Some(pm) = self.pm.as_mut()
@@ -290,6 +299,19 @@ impl Expander {
                 Found::Later => self.body_pending.push(node),
                 Found::Call(c) => calls.push(c),
             }
+        }
+        // Only ready calls consume rounds; unresolved or host-pending calls remain queued without triggering a false
+        // recursion-limit error when another expansion used the last round.
+        if calls.is_empty() {
+            return Ok(());
+        }
+        if st.rounds >= max_rounds {
+            let c = &calls[0];
+            let name = String::from_utf8_lossy(self.syms.text(&self.src, self.macros[c.m as usize].name));
+            let at = self
+                .locate(self.arena.tok_lo[c.node as usize] as usize)
+                .map_or(String::new(), |(path, line, col)| format!(" at {}:{line}:{col}", path.display()));
+            return Err(format!("recursion limit reached while expanding `{name}!` ({max_rounds} rounds){at}"));
         }
         // Doc comments in `macro_rules!` arguments as `#[doc = ..]` attributes (`docs_as_attrs`), copied before the
         // outputs (`lo..`, parsed below). `has_docs` was computed in parallel during `found`.
@@ -1200,59 +1222,89 @@ impl Expander {
                     )
                     .is_ok()
                 {
+                    let prev_steps = cs.local_steps.len();
+                    let prev_prov = cs.prov_step.len();
                     let call_ctx = cs.toks.ctx[pc.path_tok as usize];
                     if self.prog.macros[m2 as usize][2] & crate::program::MF_TRANSPARENT != 0 {
                         scr.plan.make_transparent(call_ctx);
                     }
-                    let step_idx = cs.local_steps.len() as u16;
+                    let step_idx = prev_steps as u16;
                     cs.local_steps.push(ChainStep { m: m2, call_tok: c.call.path_tok, call_ctx });
-                    cs.prov_step.resize(cs.prov_step.len() + n_cls, step_idx);
-                    steps_done += 1;
+                    cs.prov_step.resize(prev_prov + n_cls, step_idx);
                     let n = scr.plan.n_tok as usize;
                     if n == 0 {
-                        continue;
-                    }
-                    let nlo = cs.toks.len();
-                    let (args_src, dst) = Cols::spare_with_src(&mut cs.toks, n);
-                    // SAFETY: `dst` owns `nlo..nlo + n`; `args_src` reads `0..nlo`; `def_src` reads immutable `self.toks`.
-                    unsafe {
-                        write_plan_raw_in(&scr.plan.ops, def_src, args_src, &dst, 0);
-                        cs.toks.set_len(nlo + n);
-                    }
-                    let nhi = nlo + n;
-                    if depth < MAX_BODY_CHAIN_DEPTH
-                        && steps_done < MAX_BODY_CHAIN_STEPS
-                        && let Some(sub_multi) = scan_chain_pieces_into(
-                            &cs.toks,
-                            nlo,
-                            nhi,
-                            cur_multi,
-                            allow_outer_brace,
-                            &mut cs.sub_pieces,
-                        )
-                    {
-                        if let (Some(st), Some(last)) = (pc.semi_tok, cs.sub_pieces.last_mut()) {
-                            match last {
-                                StmtPiece::Call(sc) if sc.semi_tok.is_none() => sc.semi_tok = Some(st),
-                                StmtPiece::Raw(_, _, rs) if rs.is_none() => *rs = Some(st),
-                                _ => {}
+                        if pc.tail_expr {
+                            // A non-braced tail macro inside `{ ... }` is in `ENTRY_EXPR` position: an empty
+                            // expansion is a syntax error, so emit `pc` verbatim for normal `ENTRY_EXPR` parsing.
+                            cs.local_steps.truncate(prev_steps);
+                            cs.prov_step.truncate(prev_prov);
+                        } else {
+                            steps_done += 1;
+                            continue;
+                        }
+                    } else {
+                        let nlo = cs.toks.len();
+                        let (args_src, dst) = Cols::spare_with_src(&mut cs.toks, n);
+                        // SAFETY: `dst` owns `nlo..nlo + n`; `args_src` reads `0..nlo`; `def_src` reads immutable `self.toks`.
+                        unsafe {
+                            write_plan_raw_in(&scr.plan.ops, def_src, args_src, &dst, 0);
+                            cs.toks.set_len(nlo + n);
+                        }
+                        let nhi = nlo + n;
+                        let child_multi = cur_multi && !pc.tail_expr;
+                        if depth < MAX_BODY_CHAIN_DEPTH
+                            && steps_done < MAX_BODY_CHAIN_STEPS
+                            && let Some(sub_multi) = scan_chain_pieces_into(
+                                &cs.toks,
+                                nlo,
+                                nhi,
+                                child_multi,
+                                allow_outer_brace,
+                                &mut cs.sub_pieces,
+                            )
+                        {
+                            // Propagate `tail_expr` if we matched a single unbraced nested call inside `tail_expr`.
+                            if pc.tail_expr && !sub_multi {
+                                for sp in &mut cs.sub_pieces {
+                                    if let StmtPiece::Call(sc) = sp {
+                                        sc.tail_expr = true;
+                                    }
+                                }
                             }
+                            if let (Some(st), Some(last)) = (pc.semi_tok, cs.sub_pieces.last_mut()) {
+                                match last {
+                                    StmtPiece::Call(sc) if sc.semi_tok.is_none() => sc.semi_tok = Some(st),
+                                    StmtPiece::Raw(_, _, rs) if rs.is_none() => *rs = Some(st),
+                                    _ => {}
+                                }
+                            }
+                            steps_done += 1;
+                            for sp in cs.sub_pieces.drain(..).rev() {
+                                cs.stack.push((sp, None, depth + 1, sub_multi));
+                            }
+                            continue;
                         }
-                        for sp in cs.sub_pieces.drain(..).rev() {
-                            cs.stack.push((sp, None, depth + 1, sub_multi));
+                        if pc.tail_expr {
+                            // Non-braced block tail expression (`{ m!() }`) whose expansion did not unwrap as a single
+                            // `{ ... }` block: do not inline raw tokens into the enclosing block (which would illegally
+                            // allow statement lists like `{ let x = 1; x }`), fall back to normal `ENTRY_EXPR` parsing.
+                            cs.toks.truncate(nlo);
+                            cs.local_steps.truncate(prev_steps);
+                            cs.prov_step.truncate(prev_prov);
+                        } else {
+                            steps_done += 1;
+                            append_toks_range(&mut arena.toks, &cs.toks, nlo, nhi);
+                            out_toks += n;
+                            if let Some(st) = pc.semi_tok
+                                && !ends_with_semi(&cs.toks, nlo, nhi)
+                                && !starts_with_item_or_let(&cs.toks, nlo)
+                            {
+                                append_toks_range(&mut arena.toks, &cs.toks, st as usize, st as usize + 1);
+                                out_toks += 1;
+                            }
+                            continue;
                         }
-                        continue;
                     }
-                    append_toks_range(&mut arena.toks, &cs.toks, nlo, nhi);
-                    out_toks += n;
-                    if let Some(st) = pc.semi_tok
-                        && !ends_with_semi(&cs.toks, nlo, nhi)
-                        && !starts_with_item_or_let(&cs.toks, nlo)
-                    {
-                        append_toks_range(&mut arena.toks, &cs.toks, st as usize, st as usize + 1);
-                        out_toks += 1;
-                    }
-                    continue;
                 }
             }
             // Fallback: emit this unexpanded call (including any trailing `;`) verbatim for the next round.
@@ -1561,8 +1613,10 @@ impl Expander {
                             if c > 0 {
                                 std::ptr::copy_nonoverlapping(st.kind.as_ptr().add(s), cols.kind.as_ptr().add(d), c);
                                 std::ptr::copy_nonoverlapping(st.flags.as_ptr().add(s), cols.flags.as_ptr().add(d), c);
-                                std::ptr::copy_nonoverlapping(st.lo.as_ptr().add(s), cols.lo.as_ptr().add(d), c);
-                                std::ptr::copy_nonoverlapping(st.hi.as_ptr().add(s), cols.hi.as_ptr().add(d), c);
+                                debug_assert_eq!(st.lo.prefix_len(), 0);
+                                debug_assert_eq!(st.hi.prefix_len(), 0);
+                                std::ptr::copy_nonoverlapping(st.lo.tail().as_ptr().add(s), cols.lo.as_ptr().add(d), c);
+                                std::ptr::copy_nonoverlapping(st.hi.tail().as_ptr().add(s), cols.hi.as_ptr().add(d), c);
                                 std::ptr::copy_nonoverlapping(st.aux.as_ptr().add(s), cols.aux.as_ptr().add(d), c);
                                 let rbase = *rlo as usize;
                                 let dst_ctx = cols.ctx.as_ptr().add(d);
@@ -1653,6 +1707,9 @@ struct PureCall {
     call_lo: usize,
     call_end: usize,
     semi_tok: Option<u32>,
+    /// True for a trailing non-braced, semicolon-free call inside an unwrapped `{ ... }` block (`{ m!() }`), which
+    /// sits in `ENTRY_EXPR` (not `ENTRY_STMTS`) position.
+    tail_expr: bool,
 }
 
 /// Zero-copy O(ops) pre-filter for `ENTRY_STMTS` expansions: returns `true` iff any template/emitted token in `ops`
@@ -1846,13 +1903,13 @@ fn scan_chain_pieces_into(
                 && close + 2 == hi
                 && t.kind[hi - 1] == kind::PUNCT
                 && t.aux[hi - 1] == b';' as u32);
-        if whole_block && scan_stmt_pieces_into(t, lo + 1, close, true, out) {
+        if whole_block && scan_stmt_pieces_into(t, lo + 1, close, true, true, out) {
             out.insert(0, StmtPiece::Raw(lo, lo + 1, None));
             out.push(StmtPiece::Raw(close, hi, None));
             return Some(true);
         }
     }
-    if scan_stmt_pieces_into(t, lo, hi, allow_multi, out) {
+    if scan_stmt_pieces_into(t, lo, hi, allow_multi, false, out) {
         Some(allow_multi)
     } else {
         None
@@ -1866,7 +1923,14 @@ fn scan_chain_pieces_into(
 /// statement-position macro calls (e.g. `::quote::__private::push_ident(&mut _s, "x"); quote_each_token!(...);`),
 /// aborting (`false`) if any statement begins with `#` (attributes/`#[cfg]`) or a macro-scoping item (`macro_rules!`,
 /// `macro`, `use`, `mod`, `pub`, `extern`) so normal rounds handle scoping and `#[cfg]` with 100% soundness.
-fn scan_stmt_pieces_into(t: &Toks, lo: usize, hi: usize, allow_multi: bool, out: &mut Vec<StmtPiece>) -> bool {
+fn scan_stmt_pieces_into(
+    t: &Toks,
+    lo: usize,
+    hi: usize,
+    allow_multi: bool,
+    in_block: bool,
+    out: &mut Vec<StmtPiece>,
+) -> bool {
     out.clear();
     let v = t.view();
     let punct = |j: usize, c: u8| t.kind[j] == kind::PUNCT && t.aux[j] == c as u32;
@@ -1937,6 +2001,8 @@ fn scan_stmt_pieces_into(t: &Toks, lo: usize, hi: usize, allow_multi: bool, out:
                             }
                             CallSegs::Heap(sv)
                         };
+                        let tail_expr =
+                            in_block && end == hi && semi_tok.is_none() && open_kind != kind::OPEN_BRACE;
                         matched_call = Some((
                             PureCall {
                                 segs,
@@ -1946,6 +2012,7 @@ fn scan_stmt_pieces_into(t: &Toks, lo: usize, hi: usize, allow_multi: bool, out:
                                 call_lo,
                                 call_end: end,
                                 semi_tok,
+                                tail_expr,
                             },
                             end,
                         ));

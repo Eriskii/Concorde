@@ -80,7 +80,7 @@ __attribute__((always_inline)) inline uint block_extern_crate(
         if (out) break;
         if (own != name) continue;
         uint src = a.payload[c];
-        uint target = (src == SYM_SELF_LOWER) ? cr : ext_find(t, cr, src, ovf);
+        uint target = (src == SYM_SELF_LOWER) ? cr : ext_lookup(t.ext_key, t.ext_val, t.n_ext, cr, src, ovf);
         if (target != NONE) r = res_make(RC_DEF, t.croot_def[target]);
         break;
     }
@@ -354,6 +354,7 @@ struct Words {
     uint ns_last;
     bool qself;
     uint nt;
+    bool may_be_const;
     bool pbc;   // an identifier pattern that may name a constant (no `ref`, `mut` or `@`)
 };
 
@@ -363,7 +364,7 @@ __attribute__((always_inline)) inline void node_words(
     device const uint* ctx_crate, uint hy, thread Words& wd, thread RFuel& ovf
 ) {
     for (uint q = 0; q < PATH_MAX_SEGS; q++) wd.sw[q] = 0u;
-    wd.cnt = 0; wd.ns_last = NS_VALUE; wd.qself = false; wd.nt = 0; wd.pbc = false;
+    wd.cnt = 0; wd.ns_last = NS_VALUE; wd.qself = false; wd.nt = 0; wd.may_be_const = false; wd.pbc = false;
     uint fl = flags_of(a.head[i]);
     if (k == K_PAT_IDENT || k == K_PAT_FIELD || k == K_E_FIELD_INIT) {
         wd.sw[0] = a.payload[i];
@@ -382,6 +383,7 @@ __attribute__((always_inline)) inline void node_words(
     }
     wd.qself = (k == K_TY_PATH || k == K_E_PATH || k == K_PAT_PATH) && (fl & A_F_QSELF) != 0u;
     wd.nt = a.payload[i];
+    wd.may_be_const = !wd.qself && may_be_const(a, i, wd.cnt);
     if (wd.qself && global) wd.nt += 1u;
     if (k == K_TY_PATH || k == K_TRAIT_BOUND) wd.ns_last = NS_TYPE;
     // A struct literal's or pattern's path (its first child) names a type; a path after it is the `..base` value.
@@ -401,14 +403,13 @@ struct NameCache {
     uint2 val[NAME_CACHE];
 };
 
-// Block items and `use`s (innermost first; a const used as a generic argument as a value), then `first_named`: the
+// Block items and `use`s (innermost first), then `first_named` in the same namespace: the
 // lookup of `scope_first` past its cache, out of line. Returns what it found and the flags it adds.
 __attribute__((noinline)) FirstF scope_first_ool(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread const uint2* blocks, uint nb,
     uint d, uint dd, uint m, uint cr, uint ed, device const uint* tok_ctx, device const uint* ctx_crate, uint hy,
-    uint w0, uint ns0, uint ns_last, uint n, RFuel ovf
+    uint w0, uint ns0, RFuel ovf
 ) {
-    bool single_ty = n == 1u && ns_last == NS_TYPE;
     uint need_item = (ns0 == NS_TYPE) ? BS_TYPE : BS_VAL;
     uint first = 0u;
     uint fl = 0u;
@@ -422,14 +423,7 @@ __attribute__((noinline)) FirstF scope_first_ool(
         if (first == 0u && (bm & BS_USE_GLOB) != 0u)
             first = block_use(t, a, d0, n_defs, blocks, r, w0, ns0, true, d, m, cr, ed, tok_ctx, ctx_crate, hy, ovf);
     }
-    if (first == 0u && single_ty) {
-        // A const item or const parameter used as a generic argument.
-        for (uint r = nb; r > 0u && first == 0u; r--) {
-            if ((blocks[r - 1u].y & BS_VAL) != 0u)
-                first = block_item(a, d0, n_defs, blocks[r - 1u].x, w0, NS_VALUE, ovf);
-        }
-    }
-    if (first == 0u) first = first_named(t, a, d0, n_defs, dd, m, cr, w0, ns0, ns_last, n, fl, ovf);
+    if (first == 0u) first = first_named(t, a, d0, n_defs, dd, m, cr, w0, ns0, fl, ovf);
     return firstf(first, fl, ovf);
 }
 
@@ -437,21 +431,17 @@ __attribute__((noinline)) FirstF scope_first_ool(
 __attribute__((always_inline)) inline uint scope_first(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, thread NameCache& nc,
     thread const uint2* blocks, uint nb, uint d, uint dd, uint m, uint cr, uint ed, device const uint* tok_ctx,
-    device const uint* ctx_crate, uint hy, uint w0, uint ns0, uint ns_last, uint n, thread uint& flags,
-    thread RFuel& ovf
+    device const uint* ctx_crate, uint hy, uint w0, uint ns0, thread uint& flags, thread RFuel& ovf
 ) {
-    bool single_ty = n == 1u && ns_last == NS_TYPE;
-    uint x = ns0 | (single_ty ? 4u : 0u);
     uint top = (nb > 0u) ? blocks[nb - 1u].x : NONE;
-    uint slot = (w0 ^ (dd * 7u) ^ (top * 13u)) & (NAME_CACHE - 1u);
-    if (all(nc.key[slot] == uint4(w0, x, dd, top))) {
+    uint slot = (w0 ^ ns0 ^ (dd * 7u) ^ (top * 13u)) & (NAME_CACHE - 1u);
+    if (all(nc.key[slot] == uint4(w0, ns0, dd, top))) {
         flags |= nc.val[slot].y;
         return nc.val[slot].x;
     }
-    FirstF r = scope_first_ool(t, a, d0, n_defs, blocks, nb, d, dd, m, cr, ed, tok_ctx, ctx_crate, hy, w0, ns0,
-                               ns_last, n, ovf);
+    FirstF r = scope_first_ool(t, a, d0, n_defs, blocks, nb, d, dd, m, cr, ed, tok_ctx, ctx_crate, hy, w0, ns0, ovf);
     ovf = r.f;
-    nc.key[slot] = uint4(w0, x, dd, top);
+    nc.key[slot] = uint4(w0, ns0, dd, top);
     nc.val[slot] = uint2(r.res, r.flags);
     flags |= r.flags;
     return r.res;
@@ -472,14 +462,18 @@ __attribute__((always_inline)) inline PathOut resolve_words(
         uint ns0 = (wd.cnt == 1u) ? wd.ns_last : NS_TYPE;
         if (first == 0u)
             first = scope_first(t, a, d0, n_defs, nc, blocks, nb, d, dd, m, cr, ed, tok_ctx, ctx_crate, hy, w0, ns0,
-                                wd.ns_last, n, o.flags, ovf);
-        if (first != 0u) return resolve_tail(t, d0, wd.sw, n, 1u, first, NONE, m, wd.ns_last, o.flags, ovf);
+                                o.flags, ovf);
+        if (first == 0u && wd.may_be_const)
+            first = scope_first(t, a, d0, n_defs, nc, blocks, nb, d, dd, m, cr, ed, tok_ctx, ctx_crate, hy, w0, NS_VALUE,
+                                o.flags, ovf);
+        if (first == 0u) { o.res = res_make(RC_ERR, 0u); o.flags |= PF_UNRESOLVED; o.rest = n; return o; }
+        return resolve_tail(t, d0, wd.sw, n, 1u, first, NONE, m, wd.ns_last, o.flags, ovf);
     }
     if (wd.qself && nb > 0u && wd.nt != 0u && wd.nt <= n && w0 < SEG_SPECIAL) {
         // The trait path of `<T as Trait>::Name` sees the items and `use`s of the blocks too (`use core::ptr::Pointee;`
         // before `size_of::<<T as Pointee>::Metadata>()` in core_simd's `cast`).
         uint f = scope_first(t, a, d0, n_defs, nc, blocks, nb, d, dd, m, cr, ed, tok_ctx, ctx_crate, hy, w0, NS_TYPE,
-                             NS_TYPE, wd.nt, o.flags, ovf);
+                             o.flags, ovf);
         if (f != 0u) {
             PathOut tp = resolve_tail(t, d0, wd.sw, wd.nt, 1u, f, NONE, m, NS_TYPE, o.flags, ovf);
             return qself_finish(t, tp, wd.sw, n, wd.nt, wd.ns_last, m, ovf);

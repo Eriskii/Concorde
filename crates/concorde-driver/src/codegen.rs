@@ -354,7 +354,7 @@ pub fn compile(
     target: concorde_load::TargetSpec,
     output_kind: crate::pipeline::OutputKind,
     static_pie: bool,
-    pm_host: bool,
+    strip_syms: bool,
     ls: &Stats,
     paths: &DefPaths,
     keep_going: bool,
@@ -364,8 +364,6 @@ pub fn compile(
     use_gpu: bool,
 ) -> Result<(Vec<Rejected>, bool), String> {
     use crate::pipeline::OutputKind;
-    let strip_syms = std::env::var_os("CONCORDE_STRIP_SYMS").is_some_and(|v| v != "0")
-        || (pm_host && crate::pm::strip_host_syms());
     #[derive(Clone, Copy)]
     enum Mode {
         Arm64MachO,
@@ -529,7 +527,7 @@ pub fn compile_incremental_patch_map(
     target: concorde_load::TargetSpec,
     output_kind: crate::pipeline::OutputKind,
     static_pie: bool,
-    pm_host: bool,
+    strip_syms: bool,
     ls: &Stats,
     paths: &DefPaths,
     keep_going: bool,
@@ -542,7 +540,6 @@ pub fn compile_incremental_patch_map(
         && m.func_order.is_empty()
         && target.is_host()
         && output_kind == crate::pipeline::OutputKind::Bin
-        && !pm_host
     {
         let old = format!("{out}.old-{}", std::process::id());
         if std::fs::rename(out, &old).is_ok() {
@@ -563,10 +560,10 @@ pub fn compile_incremental_patch_map(
         }
     }
     let (rej, used_gpu) =
-        compile(m, out, target, output_kind, static_pie, pm_host, ls, paths, keep_going, runs, gpu, undo, use_gpu)?;
+        compile(m, out, target, output_kind, static_pie, strip_syms, ls, paths, keep_going, runs, gpu, undo, use_gpu)?;
     // If `compile` succeeded after stubbing 1+ rejected ops in `m` (e.g. large multi-hundred-crate Bevy apps),
     // retry `compile_with_patch_map` once on the now-clean stubbed module so disk APFS patching stays enabled!
-    if target.is_host() && output_kind == crate::pipeline::OutputKind::Bin && !pm_host && !rej.is_empty() {
+    if target.is_host() && output_kind == crate::pipeline::OutputKind::Bin && !rej.is_empty() {
         let old = format!("{out}.old-pm-{}", std::process::id());
         if std::fs::rename(out, &old).is_ok() {
             let h = std::thread::spawn(move || std::fs::remove_file(old));

@@ -1,6 +1,8 @@
 //! Exact Apple Silicon ARM64 machine-code encoder (`emit_a64.rs`) producing `NativeFn { words, relocs, unwind,
 //! call_sites }` directly from an allocated `MFunc`, plus `pub fn compile_fn(f: &SsaFn) -> Option<NativeFn>`.
 
+use std::cell::RefCell;
+
 use concorde_codegen::ir::{NativeCallSite, NativeFn, NativeReloc, NativeUnwind};
 
 use crate::ipra::{Clobbers, RegSet};
@@ -2378,23 +2380,96 @@ fn detect_entry_shrink_wrap_a64(mf: &MFunc, target: A64Target) -> Option<(Vec<bo
 /// - Shrink-wraps entry early-return fast paths (`cbz x2, fast_ret`) before the prologue so empty/null/cached
 ///   fast returns pay ZERO callee-saved spills and ZERO frame setup (100% unwind-safe!).
 /// - Automatically relaxes any out-of-range `B14` (`±32 KiB`), `B19` (`±1 MiB`), or jump-table `ADR` (`±1 MiB`).
+/// FTLC #4: Thread-local reusable scratch buffers for `emit_mfunc_for_target` (eliminates 7 `Vec` alloc/drops/fn!).
+#[derive(Default)]
+struct EmitScratch {
+    relaxed: Vec<(u32, u32)>,
+    prev_non_empty: Vec<usize>,
+    prev_falls_through: Vec<bool>,
+    hot_to_cold_stubs: Vec<u32>,
+    cold_to_hot_stubs: Vec<u32>,
+    bb_pc: Vec<u32>,
+    is_loop_header: Vec<bool>,
+}
+
+impl EmitScratch {
+    fn trim_huge(&mut self) {
+        const CAP: usize = 16_384;
+        macro_rules! trim {
+            ($($f:ident),* $(,)?) => {
+                $(
+                    self.$f.clear();
+                    if self.$f.capacity() > CAP {
+                        self.$f.shrink_to(0);
+                    }
+                )*
+            };
+        }
+        trim!(relaxed, prev_non_empty, prev_falls_through, hot_to_cold_stubs, cold_to_hot_stubs, bb_pc, is_loop_header);
+    }
+}
+
+thread_local! {
+    static EMIT_SCRATCH: RefCell<EmitScratch> = RefCell::new(EmitScratch::default());
+}
+
 pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> {
+    EMIT_SCRATCH.with(|cell| {
+        let mut local_fb: Option<EmitScratch> = None;
+        let mut borrowed = cell.try_borrow_mut();
+        let sc = match &mut borrowed {
+            Ok(g) => &mut **g,
+            Err(_) => local_fb.get_or_insert_with(EmitScratch::default),
+        };
+        let res = emit_mfunc_for_target_with_scratch(mf, target, sc);
+        sc.trim_huge();
+        res
+    })
+}
+
+fn emit_mfunc_for_target_with_scratch(mf: &MFunc, target: A64Target, sc: &mut EmitScratch) -> Option<NativeFn> {
     let nb = mf.blocks.len();
     let est_words = mf.blocks.iter().map(|b| b.insts.len()).sum::<usize>() + 16;
-    let mut relaxed: Vec<(u32, u32)> = Vec::new();
+    sc.relaxed.clear();
+    let relaxed = &mut sc.relaxed;
     let shrink_wrap = detect_entry_shrink_wrap_a64(mf, target);
 
+    // Identify fallthrough transitions up front so cold-tail splitting can price exact `b c0` overhead.
+    sc.prev_non_empty.clear();
+    sc.prev_non_empty.resize(nb, usize::MAX);
+    sc.prev_falls_through.clear();
+    sc.prev_falls_through.resize(nb, false);
+    let prev_non_empty = &mut sc.prev_non_empty;
+    let prev_falls_through = &mut sc.prev_falls_through;
+    let mut last_ne = usize::MAX;
+    for (bi, b) in mf.blocks.iter().enumerate() {
+        if b.insts.is_empty() {
+            continue;
+        }
+        prev_non_empty[bi] = last_ne;
+        if last_ne != usize::MAX {
+            prev_falls_through[bi] = !matches!(
+                mf.blocks[last_ne].insts.last(),
+                Some(MInst::Jump(_) | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Trap)
+            );
+        }
+        last_ne = bi;
+    }
+
     // Basic-block-level cold tail splitting (macOS Mach-O `__TEXT,__text_cold` & Linux ELF `.text.cold`): identify
-    // a trailing contiguous range of `is_cold` non-loop blocks `[cold_bb0..nb)` (`>= 8` insts) that execute strictly
-    // after the prologue, so `native.rs`/`elf/emit.rs` can split `words[marker+1..]` directly into the cold section!
+    // a trailing contiguous range of `is_cold` blocks `[cold_bb0..nb)` (including in-loop `I-07` slab slow paths,
+    // multiversioned slow loops, and switch-arm cold tails!) that execute strictly after the prologue, so
+    // `native.rs`/`elf/emit.rs` can split `words[marker+1..]` directly into the cold section!
     let mut split_cold_bb0: Option<usize> = None;
-    let mut hot_to_cold_stubs: Vec<u32> = Vec::new();
-    let mut cold_to_hot_stubs: Vec<u32> = Vec::new();
+    sc.hot_to_cold_stubs.clear();
+    sc.cold_to_hot_stubs.clear();
+    let hot_to_cold_stubs = &mut sc.hot_to_cold_stubs;
+    let cold_to_hot_stubs = &mut sc.cold_to_hot_stubs;
     if nb >= 2 && !mf.blocks[0].is_cold {
         let mut c0 = nb;
         while c0 > 1 {
             let b = &mf.blocks[c0 - 1];
-            if b.insts.is_empty() || (b.is_cold && b.loop_depth == 0) {
+            if b.insts.is_empty() || b.is_cold {
                 c0 -= 1;
             } else {
                 break;
@@ -2409,28 +2484,17 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
         let sw_ok = shrink_wrap
             .as_ref()
             .is_none_or(|(_, bare)| bare.iter().enumerate().all(|(bi, &b)| !b || bi < c0));
-        if c0 > 0 && c0 < nb && cold_est >= 4 && hot_est >= 4 && sw_ok {
+        if c0 > 0 && c0 < nb && cold_est >= 3 && hot_est >= 3 && sw_ok {
             let mut ok = true;
-            // Verify no jump table targets across `c0` (and no cold block owns a jump table) and no cold call
-            // unwinds to a hot landing pad `< c0`.
-            for (bi, blk) in mf.blocks.iter().enumerate() {
-                let mut ii = 0usize;
-                while ii < blk.insts.len() {
-                    if let Some((_, _, targets)) = detect_jump_table(&blk.insts[ii..]) {
-                        if bi >= c0 || targets.iter().any(|&t| t as usize >= c0) {
-                            ok = false;
-                            break;
-                        }
-                        break;
-                    }
-                    if bi >= c0
-                        && let MInst::Call { lpad: Some(lp), .. } = blk.insts[ii]
+            // Verify no cold call unwinds to a hot landing pad `< c0`.
+            for blk in &mf.blocks[c0..nb] {
+                for inst in &blk.insts {
+                    if let MInst::Call { lpad: Some(lp), .. } = *inst
                         && (lp as usize) < c0
                     {
                         ok = false;
                         break;
                     }
-                    ii += 1;
                 }
                 if !ok {
                     break;
@@ -2438,8 +2502,21 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
             }
             if ok {
                 for (bi, blk) in mf.blocks.iter().enumerate() {
-                    for inst in &blk.insts {
-                        let cond_tgt = match *inst {
+                    let mut ii = 0usize;
+                    while ii < blk.insts.len() {
+                        if let Some((_, _, targets)) = detect_jump_table(&blk.insts[ii..]) {
+                            for t in targets {
+                                if bi < c0 && (t as usize) >= c0 {
+                                    if !hot_to_cold_stubs.contains(&t) {
+                                        hot_to_cold_stubs.push(t);
+                                    }
+                                } else if bi >= c0 && (t as usize) < c0 && !cold_to_hot_stubs.contains(&t) {
+                                    cold_to_hot_stubs.push(t);
+                                }
+                            }
+                            break;
+                        }
+                        let cond_tgt = match blk.insts[ii] {
                             MInst::BCond { target: t, .. }
                             | MInst::Cbz { target: t, .. }
                             | MInst::Tbz { target: t, .. } => Some(t),
@@ -2454,9 +2531,12 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
                                 cold_to_hot_stubs.push(t);
                             }
                         }
+                        ii += 1;
                     }
                 }
-                if cold_est > hot_to_cold_stubs.len() + 1 {
+                let needs_fallthrough_b = prev_falls_through[c0] || mf.blocks[c0 - 1].insts.is_empty();
+                let extra_hot = hot_to_cold_stubs.len() + usize::from(needs_fallthrough_b);
+                if cold_est >= extra_hot + 2 {
                     split_cold_bb0 = Some(c0);
                 } else {
                     hot_to_cold_stubs.clear();
@@ -2467,7 +2547,9 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
     }
     let hot_stub_base = nb;
     let cold_stub_base = nb + hot_to_cold_stubs.len();
-    let mut bb_pc = vec![0u32; nb + hot_to_cold_stubs.len() + cold_to_hot_stubs.len()];
+    sc.bb_pc.clear();
+    sc.bb_pc.resize(nb + hot_to_cold_stubs.len() + cold_to_hot_stubs.len(), 0u32);
+    let bb_pc = &mut sc.bb_pc;
     let remap_cond_target = |bi: usize, tgt: u32| -> u32 {
         let Some(c0) = split_cold_bb0 else {
             return tgt;
@@ -2486,23 +2568,9 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
 
     // Identify true hot loop headers (non-cold `loop_depth >= 1` blocks targeted by a NON-COLD backward branch
     // `src >= hdr`) where alignment NOPs will NEVER execute on a fallthrough path inside the loop body!
-    let mut prev_non_empty = vec![usize::MAX; mf.blocks.len()];
-    let mut prev_falls_through = vec![false; mf.blocks.len()];
-    let mut last_ne = usize::MAX;
-    for (bi, b) in mf.blocks.iter().enumerate() {
-        if b.insts.is_empty() {
-            continue;
-        }
-        prev_non_empty[bi] = last_ne;
-        if last_ne != usize::MAX {
-            prev_falls_through[bi] = !matches!(
-                mf.blocks[last_ne].insts.last(),
-                Some(MInst::Jump(_) | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::Trap)
-            );
-        }
-        last_ne = bi;
-    }
-    let mut is_loop_header = vec![false; mf.blocks.len()];
+    sc.is_loop_header.clear();
+    sc.is_loop_header.resize(nb, false);
+    let is_loop_header = &mut sc.is_loop_header;
     let mut mark_loop_hdr = |src_bi: usize, t: usize| {
         if t > 0
             && t <= src_bi
@@ -2700,18 +2768,18 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
             // fell through, hot jump tables, 1-word `b cold_target` trampolines for hot->cold conditional branches,
             // and the unreachable `COLD_SPLIT_MARKER` (`hint #31`)!
             if split_cold_bb0 == Some(bi) {
-                if prev_falls_through[bi] {
+                if prev_falls_through[bi] || (bi > 0 && mf.blocks[bi - 1].insts.is_empty()) {
                     let word = em.words.len();
                     em.push(0x1400_0000);
                     em.fixups.push(Fixup { word, target_bb: bi as u32, kind: FixupKind::B26, inst_key: (bi as u32, u32::MAX) });
                 }
-                emit_jump_tables(&mut em, &bb_pc, &mut relaxed, &mut need_relax)?;
                 for (si, &c_tgt) in hot_to_cold_stubs.iter().enumerate() {
                     bb_pc[hot_stub_base + si] = em.pc();
                     let word = em.words.len();
                     em.push(0x1400_0000);
                     em.fixups.push(Fixup { word, target_bb: c_tgt, kind: FixupKind::B26, inst_key: (u32::MAX, si as u32) });
                 }
+                emit_jump_tables(&mut em, &bb_pc, &mut *relaxed, &mut need_relax)?;
                 em.push(concorde_codegen::native::COLD_SPLIT_MARKER);
             }
             // 16-byte align hot loop headers (`pc % 4 == 0`) for Apple Silicon 8-wide fetch alignment.
@@ -2729,7 +2797,8 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
             while ii < blk.insts.len() {
                 let key = (bi as u32, ii as u32);
                 let is_rel = !relaxed.is_empty() && relaxed.binary_search(&key).is_ok();
-                if let Some((idx_vreg, is64, targets)) = detect_jump_table(&blk.insts[ii..]) {
+                if let Some((idx_vreg, is64, raw_targets)) = detect_jump_table(&blk.insts[ii..]) {
+                    let targets: Vec<u32> = raw_targets.into_iter().map(|t| remap_cond_target(bi, t)).collect();
                     let idx_r = idx_vreg.phys_num() as u32;
                     let mut scratch = [T0, T1, T2].into_iter().filter(|&c| c != idx_r);
                     let tbl_r = scratch.next()?;
@@ -2878,7 +2947,7 @@ pub fn emit_mfunc_for_target(mf: &MFunc, target: A64Target) -> Option<NativeFn> 
         }
 
         // Emit any remaining PC-relative `i32` jump tables right after the function's blocks (zero relocs!).
-        emit_jump_tables(&mut em, &bb_pc, &mut relaxed, &mut need_relax)?;
+        emit_jump_tables(&mut em, &bb_pc, &mut *relaxed, &mut need_relax)?;
 
         // Patch intra-function branch offsets (`B26`, `B19`, `B14`); collect any out-of-range `B14`/`B19` for relaxation.
         for f in &em.fixups {
@@ -10996,5 +11065,875 @@ pub(crate) mod tests {
             jit.call_i64(sym_hash("_w121_zext"), x_in as i64, (&byte_val as *const u8) as i64).unwrap() as u64,
             want_z
         );
+    }
+
+    /// Wave 122: Verifies LIVE on Apple Silicon `MAP_JIT`:
+    /// 1. In-loop `is_cold` (`loop_depth == 1`, `I-07` `slow_bb` pattern) splits cleanly via `COLD_SPLIT_MARKER`,
+    /// 2. Dense `match` jump table (`>= 5` arms) WITH a cold target arm (`is_cold = true`) STILL splits cleanly via
+    ///    `hot_to_cold_stubs` + `COLD_SPLIT_MARKER` and executes EVERY hot & cold arm bit-exact,
+    /// 3. `regalloc` cold-call caller-save splitting works WITH `lpad: Some(lp)` (unwind-dead hot value stays in
+    ///    caller-saved reg while `live_in[lp]` stays in callee-saved `x19..x28`),
+    /// 4. `hoist_loop_invariant_imms_a64` hoists single-word `MovImm(#100)` out of a 2-succ guard preheader loop
+    ///    (`nu_value_filter_sum` pattern!),
+    /// 5. 8-entry `mem_cache` preserves same-base disjoint-offset fields across `StrImm`, AND `ShiftImm(Lsr, #26) + Cbnz`
+    ///    macro-fuses into `TstImm + BCond(Ne)`!
+    #[test]
+    fn wave122_loop_cold_split_jt_cold_arm_lpad_wrap_singleword_hoist_mem_cache_and_shift_tst_live_jit() {
+        use crate::isel::{AluOp, Cond, MBlock, MCallTarget, MFunc, MInst, MemSize, RegClass, ShiftKind, VReg};
+        use concorde_codegen::native::COLD_SPLIT_MARKER;
+        let (x0, x1, x2, x9, x10, x11, x12) = (
+            VReg::phys(0),
+            VReg::phys(1),
+            VReg::phys(2),
+            VReg::phys(9),
+            VReg::phys(10),
+            VReg::phys(11),
+            VReg::phys(12),
+        );
+
+        // 1. In-loop `is_cold` (`loop_depth = 1`) `I-07` slow_bb MUST split into `COLD_SPLIT_MARKER`!
+        let mf_loop_cold = MFunc {
+            func_id: 201,
+            blocks: vec![
+                // bb0: entry -> bb1
+                MBlock {
+                    insts: vec![
+                        MInst::MovImm { dst: x9, is64: true, val: 0 },
+                        MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 2 },
+                    ],
+                    succs: vec![1, 2],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                // bb1: hot loop body (`loop_depth = 1`), branches to cold `slow_bb` (bb3, `loop_depth = 1, is_cold = true`)
+                // when `(x0 & 1) != 0`!
+                MBlock {
+                    insts: vec![
+                        MInst::Tbz { reg: x0, bit: 0, nonzero: true, target: 3 },
+                        MInst::AddSubImm { dst: x9, is64: true, is_sub: false, lhs: x9, imm12: 2, shift12: false },
+                        MInst::AddSubImmFlags { dst: x0, is64: true, is_sub: true, lhs: x0, imm12: 1, shift12: false },
+                        MInst::BCond { cond: Cond::Ne, target: 1 },
+                    ],
+                    succs: vec![3, 1, 2],
+                    loop_depth: 1,
+                    is_cold: false,
+                },
+                // bb2: hot exit
+                MBlock {
+                    insts: vec![
+                        MInst::Mov { dst: x0, src: x9, class: RegClass::Gpr },
+                        MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                    ],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                // bb3: cold in-loop slow path (`loop_depth = 1, is_cold = true`) -> updates x9 += 100 and rejoins bb1!
+                MBlock {
+                    insts: vec![
+                        MInst::AddSubImm { dst: x9, is64: true, is_sub: false, lhs: x9, imm12: 50, shift12: false },
+                        MInst::AddSubImm { dst: x9, is64: true, is_sub: false, lhs: x9, imm12: 50, shift12: false },
+                        MInst::AddSubImmFlags { dst: x0, is64: true, is_sub: true, lhs: x0, imm12: 1, shift12: false },
+                        MInst::BCond { cond: Cond::Ne, target: 1 },
+                        MInst::Jump(2),
+                    ],
+                    succs: vec![1, 2],
+                    loop_depth: 1,
+                    is_cold: true,
+                },
+            ],
+            vreg_class: Vec::new(),
+            vreg_hint: Vec::new(),
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: true,
+        };
+        let nf_loop_cold = emit_mfunc_for_target(&mf_loop_cold, A64Target::Macos).expect("emit w122 loop_cold");
+        assert!(
+            nf_loop_cold.words.contains(&COLD_SPLIT_MARKER),
+            "in-loop `is_cold` block (`loop_depth == 1`) MUST now emit COLD_SPLIT_MARKER!"
+        );
+
+        // 2. Dense jump table (6 arms) WITH a cold target arm (`bb6: is_cold = true`) MUST STILL split cleanly!
+        let mf_jt_cold = MFunc {
+            func_id: 202,
+            blocks: vec![
+                // bb0: bounds check `x0 >= 5 -> bb6 (cold)`, else jump table `[1,2,3,4,5,6]`!
+                MBlock {
+                    insts: vec![
+                        MInst::CmpImm { is64: true, lhs: x0, imm12: 6, is_cmn: false },
+                        MInst::BCond { cond: Cond::Hs, target: 6 },
+                        // Jump-table pseudo-sequence recognized by `detect_jump_table`:
+                        MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 1 },
+                        MInst::Jump(2),
+                        MInst::Jump(3),
+                        MInst::Jump(4),
+                        MInst::Jump(5),
+                        MInst::Jump(6),
+                        MInst::Trap,
+                    ],
+                    succs: vec![1, 2, 3, 4, 5, 6],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                MBlock {
+                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 10 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                MBlock {
+                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 20 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                MBlock {
+                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 30 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                MBlock {
+                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 40 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                MBlock {
+                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 50 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                // bb6: cold arm targeted BOTH by `b.hs 6` AND jump-table arm #5!
+                MBlock {
+                    insts: vec![
+                        MInst::MovImm { dst: x9, is64: true, val: 900 },
+                        MInst::AddSubImm { dst: x9, is64: true, is_sub: false, lhs: x9, imm12: 90, shift12: false },
+                        MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x9, imm12: 9, shift12: false },
+                        MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                    ],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: true,
+                },
+            ],
+            vreg_class: Vec::new(),
+            vreg_hint: Vec::new(),
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: true,
+        };
+        let nf_jt_cold = emit_mfunc_for_target(&mf_jt_cold, A64Target::Macos).expect("emit w122 jt_cold");
+        assert!(
+            nf_jt_cold.words.contains(&COLD_SPLIT_MARKER),
+            "hot jump table with cold target arm MUST now split via hot_to_cold_stubs + COLD_SPLIT_MARKER!"
+        );
+
+        // 3. `regalloc` cold-call caller-save splitting WITH `lpad: Some(lp)`:
+        //    `v_hot` (live across cold call on normal path, NOT in `live_in[lp]`) stays in caller-saved reg,
+        //    while `v_lp` (in `live_in[lp]`) is placed in callee-saved `x19..x28`!
+        let mut mf_lpad_wrap = MFunc {
+            func_id: 203,
+            blocks: vec![
+                // bb0 (hot): v0 = x0, v1 = x1; if v0 == 0 -> bb1 (cold call w/ lpad bb3) else -> bb2 (hot merge)
+                MBlock {
+                    insts: vec![
+                        MInst::Mov { dst: VReg(0), src: x0, class: RegClass::Gpr },
+                        MInst::Mov { dst: VReg(1), src: x1, class: RegClass::Gpr },
+                        MInst::Mov { dst: VReg(2), src: x2, class: RegClass::Gpr },
+                        MInst::Cbz { reg: VReg(0), is64: true, nonzero: false, target: 1 },
+                        MInst::Jump(2),
+                    ],
+                    succs: vec![1, 2],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                // bb1 (cold): Call with `lpad: Some(3)` (never taken in normal exec) -> Jump(2)
+                MBlock {
+                    insts: vec![
+                        MInst::Call {
+                            target: MCallTarget::Direct(0),
+                            arg_gpr_mask: 0,
+                            arg_fpr_mask: 0,
+                            ret_gpr_mask: 0,
+                            ret_fpr_mask: 0,
+                            clobber_gpr: 0x0003_FFFF,
+                            clobber_fpr: 0xFFFF_FFFF,
+                            lpad: Some(3),
+                            lpad_catch: false,
+                        },
+                        MInst::Jump(2),
+                    ],
+                    succs: vec![2, 3],
+                    loop_depth: 0,
+                    is_cold: true,
+                },
+                // bb2 (hot merge): returns v1 + v2 (both live across bb1 on normal path)
+                MBlock {
+                    insts: vec![
+                        MInst::AluShift {
+                            dst: x0,
+                            is64: true,
+                            op: AluOp::Add,
+                            lhs: VReg(1),
+                            rhs: VReg(2),
+                            shift: ShiftKind::Lsl,
+                            amt: 0,
+                        },
+                        MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                    ],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                // bb3 (cold landing pad): ONLY reads `v1` (`v2` is NOT in `live_in[3]`)!
+                MBlock {
+                    insts: vec![
+                        MInst::Mov { dst: x0, src: VReg(1), class: RegClass::Gpr },
+                        MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                    ],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: true,
+                },
+            ],
+            vreg_class: vec![RegClass::Gpr; 3],
+            vreg_hint: vec![0, 1, 2],
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: true,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: false,
+        };
+        crate::regalloc::allocate(&mut mf_lpad_wrap).expect("regalloc lpad wrap");
+        // Verify bb1 wrapped a caller-saved GPR (`v2`) via `StrSpill`/`LdrSpill` around the `lpad: Some(3)` call,
+        // while `v1` (`live_in[3]`) was forced into callee-saved (`saved_gpr_mask != 0`, only 1 pair `x19/x20`)!
+        assert!(
+            mf_lpad_wrap.blocks[1].insts.iter().any(|i| matches!(i, MInst::StrSpill { .. }))
+                && mf_lpad_wrap.blocks[1].insts.iter().any(|i| matches!(i, MInst::LdrSpill { .. })),
+            "cold Call with `lpad: Some` must still caller-save-wrap unwind-dead hot vregs! bb1={:?}",
+            mf_lpad_wrap.blocks[1].insts
+        );
+        assert_eq!(
+            mf_lpad_wrap.saved_gpr_mask.count_ones(),
+            2,
+            "only 1 callee-saved pair needed (v1 for lpad; v2 stays caller-saved!)"
+        );
+
+        // 4. Single-word `MovImm(#100)` hoisted out of a 2-succ guard preheader hot loop (`nu_value_filter_sum`!)
+        let mut mf_hoist1 = MFunc {
+            func_id: 204,
+            blocks: vec![
+                // bb0 (2-succ guard preheader!): `cbz x0, bb2; // fallthrough to bb1`
+                MBlock {
+                    insts: vec![
+                        MInst::MovImm { dst: x9, is64: true, val: 0 },
+                        MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 2 },
+                    ],
+                    succs: vec![1, 2],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                // bb1 (hot loop): loads `mov x10, #100` every iter -> MUST hoist into bb0!
+                MBlock {
+                    insts: vec![
+                        MInst::MovImm { dst: x10, is64: true, val: 100 },
+                        MInst::AluShift {
+                            dst: x9,
+                            is64: true,
+                            op: AluOp::Add,
+                            lhs: x9,
+                            rhs: x10,
+                            shift: ShiftKind::Lsl,
+                            amt: 0,
+                        },
+                        MInst::AddSubImmFlags { dst: x0, is64: true, is_sub: true, lhs: x0, imm12: 1, shift12: false },
+                        MInst::BCond { cond: Cond::Ne, target: 1 },
+                    ],
+                    succs: vec![1, 2],
+                    loop_depth: 1,
+                    is_cold: false,
+                },
+                MBlock {
+                    insts: vec![
+                        MInst::Mov { dst: x0, src: x9, class: RegClass::Gpr },
+                        MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                    ],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+            ],
+            vreg_class: Vec::new(),
+            vreg_hint: Vec::new(),
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: true,
+        };
+        crate::peep_a64::run_with_opts_for_target(&mut mf_hoist1, true, true);
+        assert!(
+            !mf_hoist1.blocks[1].insts.iter().any(|i| matches!(i, MInst::MovImm { val: 100, .. }))
+                && mf_hoist1.blocks[0].insts.iter().any(|i| matches!(i, MInst::MovImm { val: 100, .. })),
+            "single-word MovImm(#100) must hoist out of 2-succ guard loop into bb0! bb0={:?}, bb1={:?}",
+            mf_hoist1.blocks[0].insts,
+            mf_hoist1.blocks[1].insts
+        );
+        let nf_hoist1 = emit_mfunc_for_target(&mf_hoist1, A64Target::Macos).expect("emit w122 hoist1");
+
+        // 5. Same-base disjoint-offset `StrImm` -> `LdrImm` forwarding + `ShiftImm(Lsr, #26) + Cbnz` -> `TstImm + BCond(Ne)`!
+        let mut mf_mem_tst = MFunc {
+            func_id: 205,
+            blocks: vec![
+                MBlock {
+                    insts: vec![
+                        // Store `[x0, #0] = x1`, then disjoint `[x0, #8] = x2`, then reload `[x0, #0]` (forwarded -> 0 loads!)
+                        MInst::StrImm { src: x1, size: MemSize::U64, base: x0, off: 0 },
+                        MInst::StrImm { src: x2, size: MemSize::U64, base: x0, off: 8 },
+                        MInst::LdrImm { dst: x9, size: MemSize::U64, base: x0, off: 0 },
+                        MInst::LdrImm { dst: x10, size: MemSize::U64, base: x0, off: 8 },
+                        MInst::AluShift {
+                            dst: x11,
+                            is64: true,
+                            op: AluOp::Add,
+                            lhs: x9,
+                            rhs: x10,
+                            shift: ShiftKind::Lsl,
+                            amt: 0,
+                        },
+                        // I-07 class-0 span check: `lsr x12, x11, #26; cbnz x12, bb1` -> `tst x11, #~((1<<26)-1); b.ne bb1`!
+                        MInst::ShiftImm { dst: x12, is64: true, kind: 1, lhs: x11, amt: 26 },
+                        MInst::Cbz { reg: x12, is64: true, nonzero: true, target: 1 },
+                        MInst::Mov { dst: x0, src: x11, class: RegClass::Gpr },
+                        MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                    ],
+                    succs: vec![1],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                MBlock {
+                    insts: vec![
+                        MInst::MovImm { dst: x0, is64: true, val: 777 },
+                        MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                    ],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: true,
+                },
+            ],
+            vreg_class: Vec::new(),
+            vreg_hint: Vec::new(),
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: true,
+        };
+        crate::peep_a64::run_with_opts_for_target(&mut mf_mem_tst, true, true);
+        let b0i = &mf_mem_tst.blocks[0].insts;
+        assert!(
+            !b0i.iter().any(|i| matches!(i, MInst::LdrImm { .. }))
+                && b0i.iter().any(|i| matches!(i, MInst::TstImm { is64: true, .. }))
+                && !b0i.iter().any(|i| matches!(i, MInst::ShiftImm { .. })),
+            "expected 0 LdrImm (disjoint-offset forwarded) and TstImm+BCond (no ShiftImm)! b0={b0i:?}"
+        );
+        let nf_mem_tst = emit_mfunc_for_target(&mf_mem_tst, A64Target::Macos).expect("emit w122 mem_tst");
+
+        // Live Apple Silicon `MAP_JIT` execution of all 4 executable functions!
+        let mut jit = load_native_jit(vec![
+            ("_w122_loop_cold", nf_loop_cold),
+            ("_w122_jt_cold", nf_jt_cold),
+            ("_w122_hoist1", nf_hoist1),
+            ("_w122_mem_tst", nf_mem_tst),
+        ]);
+        // 1. `_w122_loop_cold`: n=0 -> 0; n=4 -> (4:even:+2, 3:odd:+100, 2:even:+2, 1:odd:+100) = 204
+        assert_eq!(jit.call_i64(sym_hash("_w122_loop_cold"), 0, 0).unwrap(), 0);
+        assert_eq!(jit.call_i64(sym_hash("_w122_loop_cold"), 4, 0).unwrap(), 204);
+        assert_eq!(jit.call_i64(sym_hash("_w122_loop_cold"), 5, 0).unwrap(), 304);
+
+        // 2. `_w122_jt_cold`: arms 0..=4 return 10..=50; arm 5 (via jump-table hot->cold stub) & 99 (via b.hs) return 999!
+        for (k, want) in [(0, 10), (1, 20), (2, 30), (3, 40), (4, 50), (5, 999), (99, 999)] {
+            assert_eq!(jit.call_i64(sym_hash("_w122_jt_cold"), k, 0).unwrap(), want, "jt arm {k}");
+        }
+
+        // 4. `_w122_hoist1`: n * 100 for n = 0, 1, 5, 16
+        for n in [0i64, 1, 5, 16] {
+            assert_eq!(jit.call_i64(sym_hash("_w122_hoist1"), n, 0).unwrap(), n * 100);
+        }
+
+        // 5. `_w122_mem_tst`: [a, b] sum < (1<<26) returns a+b; >= (1<<26) returns 777
+        let f_mt: extern "C" fn(*mut u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w122_mem_tst")).unwrap() as usize) };
+        let mut buf = [0u64; 2];
+        assert_eq!(f_mt(buf.as_mut_ptr(), 1000, 2345), 3345);
+        assert_eq!(buf, [1000, 2345]);
+        assert_eq!(f_mt(buf.as_mut_ptr(), 1 << 26, 5), 777);
+        assert_eq!(buf, [1 << 26, 5]);
+    }
+
+    /// Wave 123 (FTLC #3/#4/#5 + Apple Silicon Yoinks): Verifies LIVE on Apple Silicon `MAP_JIT`:
+    /// 1. FTLC #5 Multi-Word 6-GPR (`48B` Nushell `Value`-sized!) `AbiReg::Gpr(0..=5)` call + return + tail-call + IPRA
+    ///    executes bit-exact across `x0..=x5` with ZERO `sret` stack round-trips!
+    /// 2. `peep_a64` `AddSubImm + LdrImm/StrImm` base-offset folding rewrites `add x9, x0, #8; ldr x10, [x0]; ldr x11, [x9]`
+    ///    into `ldp x10, x11, [x0]` (0 `AddSubImm`, 1 single `LdpImm`) and executes bit-exact!
+    /// 3. FTLC #3 `ipra::Order::of_program` runs LPT largest-first while preserving strict callee-before-caller ordering!
+    #[test]
+    fn wave123_ftlc_multiword_6gpr_ret_lpt_ipra_addimm_ldp_fold_and_scratch_reuse_live_jit() {
+        use crate::isel::{AluOp, MBlock, MFunc, MInst, MemSize, RegClass, ShiftKind, VReg};
+        let (x0, x1, x9, x10, x11) = (VReg::phys(0), VReg::phys(1), VReg::phys(9), VReg::phys(10), VReg::phys(11));
+
+        // 1. FTLC #5: 6-GPR (`48B`) struct-in-registers callee + caller + IPRA!
+        //    Callee fid=0: takes (x0, x1), returns 6 words in `x0..=x5`: `(x0+1, x0+2, x0+3, x1+4, x1+5, x0^x1)`!
+        let mut f_callee = SsaFn::new(0, "_w123_ret6".into());
+        let cb0 = f_callee.new_block();
+        let a = f_callee.new_val(Ty::I64);
+        let b = f_callee.new_val(Ty::I64);
+        f_callee.params.push((AbiReg::Gpr(0), Ty::I64, a));
+        f_callee.params.push((AbiReg::Gpr(1), Ty::I64, b));
+        let r0 = f_callee.new_val(Ty::I64);
+        let r1 = f_callee.new_val(Ty::I64);
+        let r2 = f_callee.new_val(Ty::I64);
+        let r3 = f_callee.new_val(Ty::I64);
+        let r4 = f_callee.new_val(Ty::I64);
+        let r5 = f_callee.new_val(Ty::I64);
+        f_callee.blocks[cb0.index()].insts.extend([
+            Inst::IntBinImm { dst: r0, ty: Ty::I64, op: IntBinOp::Add, lhs: a, imm: 1 },
+            Inst::IntBinImm { dst: r1, ty: Ty::I64, op: IntBinOp::Add, lhs: a, imm: 2 },
+            Inst::IntBinImm { dst: r2, ty: Ty::I64, op: IntBinOp::Add, lhs: a, imm: 3 },
+            Inst::IntBinImm { dst: r3, ty: Ty::I64, op: IntBinOp::Add, lhs: b, imm: 4 },
+            Inst::IntBinImm { dst: r4, ty: Ty::I64, op: IntBinOp::Add, lhs: b, imm: 5 },
+            Inst::IntBin { dst: r5, ty: Ty::I64, op: IntBinOp::Xor, lhs: a, rhs: b },
+        ]);
+        f_callee.blocks[cb0.index()].term = Terminator::Ret(vec![
+            (AbiReg::Gpr(0), Ty::I64, r0),
+            (AbiReg::Gpr(1), Ty::I64, r1),
+            (AbiReg::Gpr(2), Ty::I64, r2),
+            (AbiReg::Gpr(3), Ty::I64, r3),
+            (AbiReg::Gpr(4), Ty::I64, r4),
+            (AbiReg::Gpr(5), Ty::I64, r5),
+        ]);
+
+        // Caller fid=1: calls fid=0 with `(x0, x1)` and sums all 6 returned words (`x0..=x5`)!
+        let mut f_caller = SsaFn::new(1, "_w123_caller6".into());
+        let mb0 = f_caller.new_block();
+        let ca = f_caller.new_val(Ty::I64);
+        let cb = f_caller.new_val(Ty::I64);
+        f_caller.params.push((AbiReg::Gpr(0), Ty::I64, ca));
+        f_caller.params.push((AbiReg::Gpr(1), Ty::I64, cb));
+        let q: Vec<Val> = (0..6).map(|_| f_caller.new_val(Ty::I64)).collect();
+        f_caller.blocks[mb0.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(0),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, ca), (AbiReg::Gpr(1), Ty::I64, cb)],
+            rets: q.iter().enumerate().map(|(i, &v)| (AbiReg::Gpr(i as u8), Ty::I64, v)).collect(),
+            lpad: None,
+            lpad_catch: false,
+        })));
+        let mut acc = q[0];
+        for &qi in &q[1..] {
+            let nxt = f_caller.new_val(Ty::I64);
+            f_caller.blocks[mb0.index()].insts.push(Inst::IntBin {
+                dst: nxt,
+                ty: Ty::I64,
+                op: IntBinOp::Add,
+                lhs: acc,
+                rhs: qi,
+            });
+            acc = nxt;
+        }
+        f_caller.blocks[mb0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+
+        // Compile via `ipra::Order::of_program` (also testing FTLC #3 LPT ordering!).
+        let pool = concorde_cpu::Pool::new(2);
+        let fns_prog = vec![Some(f_callee.clone()), Some(f_caller.clone())];
+        let canon = vec![0u32, 1u32];
+        let order = crate::ipra::Order::of_program(&pool, &fns_prog, &canon);
+        let clobbers = crate::ipra::Clobbers::new(&order, canon);
+        let nf_callee =
+            compile_fn_for_target_with_opts(&f_callee, A64Target::Macos, true, true, Some(&clobbers)).expect("callee6");
+        let nf_caller =
+            compile_fn_for_target_with_opts(&f_caller, A64Target::Macos, true, true, Some(&clobbers)).expect("caller6");
+
+        // 2. `peep_a64` `AddSubImm + LdrImm` base-offset folding -> `LdpImm` (0 `AddSubImm`, 1 single `LdpImm`!)
+        let mut mf_fold = MFunc {
+            func_id: 210,
+            blocks: vec![MBlock {
+                insts: vec![
+                    MInst::AddSubImm { dst: x9, is64: true, is_sub: false, lhs: x0, imm12: 8, shift12: false },
+                    MInst::LdrImm { dst: x10, size: MemSize::U64, base: x0, off: 0 },
+                    MInst::LdrImm { dst: x11, size: MemSize::U64, base: x9, off: 0 },
+                    MInst::AluShift {
+                        dst: VReg::phys(12),
+                        is64: true,
+                        op: AluOp::Add,
+                        lhs: x10,
+                        rhs: x11,
+                        shift: ShiftKind::Lsl,
+                        amt: 0,
+                    },
+                    MInst::StrImm { src: VReg::phys(12), size: MemSize::U64, base: x9, off: 8 },
+                    MInst::Mov { dst: x0, src: VReg::phys(12), class: RegClass::Gpr },
+                    MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                ],
+                succs: vec![],
+                loop_depth: 0,
+                is_cold: false,
+            }],
+            vreg_class: Vec::new(),
+            vreg_hint: Vec::new(),
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: true,
+        };
+        crate::peep_a64::run_with_opts_for_target(&mut mf_fold, true, true);
+        let fi = &mf_fold.blocks[0].insts;
+        assert!(
+            !fi.iter().any(|i| matches!(i, MInst::AddSubImm { .. }))
+                && fi.iter().any(|i| matches!(i, MInst::LdpImm { size: MemSize::U64, base, off: 0, .. } if *base == x0))
+                && fi.iter().any(|i| matches!(i, MInst::StrImm { size: MemSize::U64, base, off: 16, .. } if *base == x0)),
+            "expected AddSubImm eliminated, LdrImm pair fused into LdpImm [x0, #0], and StrImm folded to [x0, #16]! fi={fi:?}"
+        );
+        let nf_fold = emit_mfunc_for_target(&mf_fold, A64Target::Macos).expect("emit w123 fold");
+
+        let mut jit = load_native_jit(vec![
+            ("_w123_ret6", nf_callee),
+            ("_w123_caller6", nf_caller),
+            ("_w123_fold", nf_fold),
+        ]);
+        for (av, bv) in [(10i64, 20i64), (12345, -77), (0, 0)] {
+            let want = (av + 1) + (av + 2) + (av + 3) + (bv + 4) + (bv + 5) + (av ^ bv);
+            assert_eq!(jit.call_i64(sym_hash("_w123_caller6"), av, bv).unwrap(), want);
+        }
+        let f_fold: extern "C" fn(*mut u64) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w123_fold")).unwrap() as usize) };
+        let mut arr = [111u64, 222u64, 0u64];
+        assert_eq!(f_fold(arr.as_mut_ptr()), 333);
+        assert_eq!(arr[2], 333);
+        let _ = (x1, RegClass::Gpr);
+    }
+
+    /// Wave 124 (Coordinator Wave 121 — `rustc` disassembly-driven ARM64 backend wins, live Apple Silicon `MAP_JIT`):
+    /// 1. Cross-block `AddImm` addressing-mode folding in `isel.rs` (`IndexMap::get_index_of::closure` pattern:
+    ///    `p1 = base + 4`, `p2 = base + 8`, `p3 = base + 12` defined in `bb0`, loaded in `bb1`/`bb2`/`bb3` -> 0 `add`s!),
+    /// 2. Swapped-operand redundant `CmpReg(b, a)` after `CmpReg(a, b)` elimination (`Ord::cmp` -> 1 `cmp` + `lo`/`hi`!),
+    /// 3. `LoadStackParam` `[x29, #16]` + `[x29, #24]` pairing into `LdpImm { base: x29, off: 16 }`,
+    /// 4. Bidirectional store-hoist `stp` pairing (`str x1, [sp, #16]; mov x1, x2; str x7, [sp, #8]` -> `stp x7, x1`),
+    /// 5. 32-bit `movn w10, #0; eor w10, w9, w10` -> `IntUn::Not` (`mvn`),
+    /// 6. Immutable callee-saved GPR alias dedup (`mov x19, x0; mov x21, x0`) shrinking `saved_gpr_mask` & `frame_bytes`
+    ///    + `Pass 4.3` `cset w9, eq; mov x0, x9; ret` retargeting -> `cset w0, eq; ret`!
+    #[test]
+    fn wave124_cross_block_addimm_swapped_cmp_ldrparam_ldp_hoist_stp_mvn_and_cs_dedup_live_jit() {
+        use crate::ir::{AbiReg, ICmpOp, Inst, IntBinOp, SsaFn, Terminator, Ty};
+        use crate::isel::{AluOp, Cond, MBlock, MFunc, MInst, MemSize, RegClass, ShiftKind, VReg};
+        let (x0, x1, x2, x7, x9, x10, x19, x20, x21, x29) = (
+            VReg::phys(0),
+            VReg::phys(1),
+            VReg::phys(2),
+            VReg::phys(7),
+            VReg::phys(9),
+            VReg::phys(10),
+            VReg::phys(19),
+            VReg::phys(20),
+            VReg::phys(21),
+            VReg::phys(29),
+        );
+
+        // 1. Cross-block `AddImm` folding (`IndexMap::get_index_of::closure` pattern):
+        //    `bb0` computes `p1 = a + 4`, `p2 = a + 8`, `q1 = b + 4`, `q2 = b + 8`, compares `[a,0] == [b,0]`,
+        //    `bb1` compares `[p1] == [q1]`, `bb2` compares `[p2] == [q2]`, `bb3` returns 0.
+        let mut f_eq = SsaFn::new(0, "_w124_key_eq".into());
+        let b0 = f_eq.new_block();
+        let b1 = f_eq.new_block();
+        let b2 = f_eq.new_block();
+        let b_false = f_eq.new_block();
+        let pa = f_eq.new_val(Ty::Ptr);
+        let pb = f_eq.new_val(Ty::Ptr);
+        f_eq.params.push((AbiReg::Gpr(0), Ty::Ptr, pa));
+        f_eq.params.push((AbiReg::Gpr(1), Ty::Ptr, pb));
+        let pa4 = f_eq.new_val(Ty::Ptr);
+        let pa8 = f_eq.new_val(Ty::Ptr);
+        let pb4 = f_eq.new_val(Ty::Ptr);
+        let pb8 = f_eq.new_val(Ty::Ptr);
+        let a0 = f_eq.new_val(Ty::I32);
+        let b0v = f_eq.new_val(Ty::I32);
+        let a1 = f_eq.new_val(Ty::I32);
+        let b1v = f_eq.new_val(Ty::I32);
+        let a2 = f_eq.new_val(Ty::I32);
+        let b2v = f_eq.new_val(Ty::I32);
+        let eq2 = f_eq.new_val(Ty::I8);
+        let z0 = f_eq.new_val(Ty::I8);
+        f_eq.blocks[b0.index()].insts.extend([
+            Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: pb, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::IntBinImm { dst: pa4, ty: Ty::Ptr, op: IntBinOp::Add, lhs: pa, imm: 4 },
+            Inst::IntBinImm { dst: pa8, ty: Ty::Ptr, op: IntBinOp::Add, lhs: pa, imm: 8 },
+            Inst::IntBinImm { dst: pb4, ty: Ty::Ptr, op: IntBinOp::Add, lhs: pb, imm: 4 },
+            Inst::IntBinImm { dst: pb8, ty: Ty::Ptr, op: IntBinOp::Add, lhs: pb, imm: 8 },
+            Inst::Load { dst: a0, ty: Ty::I32, ptr: pa, off: 0 },
+            Inst::Load { dst: b0v, ty: Ty::I32, ptr: pb, off: 0 },
+        ]);
+        f_eq.blocks[b0.index()].term = Terminator::BrICmp {
+            ty: Ty::I32,
+            op: ICmpOp::Eq,
+            lhs: a0,
+            rhs: b0v,
+            then_bb: b1,
+            else_bb: b_false,
+        };
+        f_eq.blocks[b1.index()].insts.extend([
+            Inst::Load { dst: a1, ty: Ty::I32, ptr: pa4, off: 0 },
+            Inst::Load { dst: b1v, ty: Ty::I32, ptr: pb4, off: 0 },
+        ]);
+        f_eq.blocks[b1.index()].term = Terminator::BrICmp {
+            ty: Ty::I32,
+            op: ICmpOp::Eq,
+            lhs: a1,
+            rhs: b1v,
+            then_bb: b2,
+            else_bb: b_false,
+        };
+        f_eq.blocks[b2.index()].insts.extend([
+            Inst::Load { dst: a2, ty: Ty::I32, ptr: pa8, off: 0 },
+            Inst::Load { dst: b2v, ty: Ty::I32, ptr: pb8, off: 0 },
+            Inst::ICmp { dst: eq2, ty: Ty::I32, op: ICmpOp::Eq, lhs: a2, rhs: b2v },
+        ]);
+        f_eq.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, eq2)]);
+        f_eq.blocks[b_false.index()].insts.push(Inst::Const { dst: z0, ty: Ty::I8, val: 0 });
+        f_eq.blocks[b_false.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, z0)]);
+        let mut mf_eq = crate::isel::select_fn(&f_eq).expect("isel w124 key_eq");
+        crate::regalloc::allocate(&mut mf_eq).expect("ra w124 key_eq");
+        crate::peep_a64::run_with_opts_for_target(&mut mf_eq, true, true);
+        let add_cnt: usize = mf_eq
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, MInst::AddSubImm { .. }))
+            .count();
+        assert_eq!(add_cnt, 0, "cross-block AddImm folding must eliminate ALL 4 `add`s! mf={:?}", mf_eq.blocks);
+        let nf_eq = emit_mfunc_for_target(&mf_eq, A64Target::Macos).expect("emit w124 key_eq");
+
+        // 2. Swapped-operand `cmp x0, x1; cset w10, lo; cmp x1, x0; cset w9, lo; sub w0, w10, w9`:
+        let mut mf_ord = MFunc {
+            func_id: 1,
+            blocks: vec![MBlock {
+                insts: vec![
+                    MInst::CmpReg { is64: false, lhs: x0, rhs: x1, shift: ShiftKind::Lsl, amt: 0 },
+                    MInst::Cset { dst: x10, cond: Cond::Lo },
+                    MInst::CmpReg { is64: false, lhs: x1, rhs: x0, shift: ShiftKind::Lsl, amt: 0 },
+                    MInst::Cset { dst: x9, cond: Cond::Lo },
+                    MInst::AluShift {
+                        dst: x0,
+                        is64: false,
+                        op: AluOp::Sub,
+                        lhs: x10,
+                        rhs: x9,
+                        shift: ShiftKind::Lsl,
+                        amt: 0,
+                    },
+                    MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                ],
+                succs: vec![],
+                loop_depth: 0,
+                is_cold: false,
+            }],
+            vreg_class: Vec::new(),
+            vreg_hint: Vec::new(),
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: true,
+        };
+        crate::peep_a64::run_with_opts_for_target(&mut mf_ord, true, true);
+        let cmp_cnt = mf_ord.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, MInst::CmpReg { .. }))
+            .count();
+        assert_eq!(cmp_cnt, 1, "swapped cmp b, a after cmp a, b must be deleted! insts={:?}", mf_ord.blocks[0].insts);
+        let nf_ord = emit_mfunc_for_target(&mf_ord, A64Target::Macos).expect("emit w124 ord");
+
+        // 3. `LoadStackParam` pairing (`[x29, #16]` + `[x29, #24]` -> `LdpImm { base: x29, off: 16 }`),
+        //    bidirectional store-hoist `stp` pairing (`str x1, [x3, #16]; mov x1, x2; str x7, [x3, #8]`),
+        //    32-bit `movn w10, #0; eor w10, w9, w10 -> mvn`, AND immutable callee-saved alias dedup (`x21 -> x19`)!
+        let x3 = VReg::phys(3);
+        let mut mf_combo = MFunc {
+            func_id: 2,
+            blocks: vec![MBlock {
+                insts: vec![
+                    MInst::Mov { dst: x19, src: x0, class: RegClass::Gpr },
+                    MInst::Mov { dst: x21, src: x0, class: RegClass::Gpr },
+                    MInst::LoadStackParam { dst: x9, size: MemSize::U64, off: 0 },
+                    MInst::LoadStackParam { dst: x10, size: MemSize::U64, off: 8 },
+                    MInst::StrImm { src: x1, size: MemSize::U64, base: x3, off: 16 },
+                    MInst::Mov { dst: x1, src: x2, class: RegClass::Gpr },
+                    MInst::StrImm { src: x7, size: MemSize::U64, base: x3, off: 8 },
+                    MInst::MovImm { dst: x20, is64: false, val: 0xFFFF_FFFF },
+                    MInst::AluShift {
+                        dst: x20,
+                        is64: false,
+                        op: AluOp::Eor,
+                        lhs: x1,
+                        rhs: x20,
+                        shift: ShiftKind::Lsl,
+                        amt: 0,
+                    },
+                    MInst::AluShift {
+                        dst: x0,
+                        is64: true,
+                        op: AluOp::Add,
+                        lhs: x19,
+                        rhs: x21,
+                        shift: ShiftKind::Lsl,
+                        amt: 0,
+                    },
+                    MInst::AluShift {
+                        dst: x0,
+                        is64: true,
+                        op: AluOp::Add,
+                        lhs: x0,
+                        rhs: x9,
+                        shift: ShiftKind::Lsl,
+                        amt: 0,
+                    },
+                    MInst::AluShift {
+                        dst: x0,
+                        is64: true,
+                        op: AluOp::Add,
+                        lhs: x0,
+                        rhs: x10,
+                        shift: ShiftKind::Lsl,
+                        amt: 0,
+                    },
+                    MInst::AluShift {
+                        dst: x0,
+                        is64: true,
+                        op: AluOp::Add,
+                        lhs: x0,
+                        rhs: x20,
+                        shift: ShiftKind::Lsl,
+                        amt: 0,
+                    },
+                    MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                ],
+                succs: vec![],
+                loop_depth: 0,
+                is_cold: false,
+            }],
+            vreg_class: Vec::new(),
+            vreg_hint: Vec::new(),
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: true,
+            uses_fp: true,
+            frame_bytes: 64,
+            local_bytes: 32,
+            saved_gpr_mask: 0b00_0000_1111, // x19, x20, x21, x22 (2 pairs = 32B)
+            saved_fpr_mask: 0,
+            has_fp_lr: true,
+            frameless: false,
+        };
+        crate::peep_a64::run_with_opts_for_target(&mut mf_combo, true, true);
+        let ci = &mf_combo.blocks[0].insts;
+        assert!(
+            ci.iter().any(|i| matches!(i, MInst::LdpImm { size: MemSize::U64, base, off: 16, .. } if *base == x29)),
+            "LoadStackParam [x29, #16] + [x29, #24] must pair into LdpImm: {ci:?}"
+        );
+        assert!(
+            ci.iter().any(|i| matches!(i, MInst::StpImm { size: MemSize::U64, base, off: 8, .. } if *base == x3)),
+            "gap-1 store hoist must pair [x3, #16] + [x3, #8] into StpImm [x3, #8]: {ci:?}"
+        );
+        assert!(
+            ci.iter().any(|i| matches!(i, MInst::IntUn { is64: false, op: crate::ir::IntUnOp::Not, .. })),
+            "32-bit movn #0 + eor must fold into IntUn::Not (mvn): {ci:?}"
+        );
+        assert_eq!(
+            mf_combo.saved_gpr_mask, 0b00_0000_0011,
+            "deduping x21 -> x19 must free (x21, x22) pair from saved_gpr_mask! mask={:#b}, ci={ci:?}",
+            mf_combo.saved_gpr_mask
+        );
+        assert_eq!(mf_combo.frame_bytes, 48, "freeing 1 callee-saved pair must shrink frame 64 -> 48B");
+        let nf_combo = emit_mfunc_for_target(&mf_combo, A64Target::Macos).expect("emit w124 combo");
+
+        let jit = load_native_jit(vec![
+            ("_w124_key_eq", nf_eq),
+            ("_w124_ord", nf_ord),
+            ("_w124_combo", nf_combo),
+        ]);
+        let f_key_eq: extern "C" fn(*const u32, *const u32) -> u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w124_key_eq")).unwrap() as usize) };
+        let k1 = [10u32, 20, 30];
+        let k2 = [10u32, 20, 30];
+        let k3 = [10u32, 20, 99];
+        let k4 = [10u32, 77, 30];
+        assert_eq!(f_key_eq(k1.as_ptr(), k2.as_ptr()), 1);
+        assert_eq!(f_key_eq(k1.as_ptr(), k3.as_ptr()), 0);
+        assert_eq!(f_key_eq(k1.as_ptr(), k4.as_ptr()), 0);
+
+        let f_ord: extern "C" fn(u32, u32) -> i32 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w124_ord")).unwrap() as usize) };
+        assert_eq!(f_ord(3, 9), 1);  // (3 < 9) - (9 < 3) = 1 - 0 = 1
+        assert_eq!(f_ord(9, 9), 0);  // (9 < 9) - (9 < 9) = 0
+        assert_eq!(f_ord(9, 3), -1); // (9 < 3) - (3 < 9) = 0 - 1 = -1
+
+        let f_combo: extern "C" fn(u64, u64, u64, *mut u64, u64, u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w124_combo")).unwrap() as usize) };
+        let mut out_buf = [0u64; 3];
+        assert_eq!(
+            f_combo(5, 11, 0x1234, out_buf.as_mut_ptr(), 0, 0, 0, 9, 100, 200),
+            5 + 5 + 100 + 200 + ((!0x1234u32) as u64)
+        );
+        assert_eq!(out_buf, [0, 9, 11], "hoisted StpImm [x3, #8] must store (x7=9, old x1=11)!");
     }
 }

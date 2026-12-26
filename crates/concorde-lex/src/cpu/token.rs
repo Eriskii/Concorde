@@ -94,7 +94,7 @@ impl Src<'_> {
     fn lex_line_comment(&self, p: usize) -> T {
         let c2 = self.rd(p + 2);
         let doc = c2 == ch(b'!') || (c2 == ch(b'/') && self.rd(p + 3) != ch(b'/'));
-        let i = super::simd::find2(self.b, p + 2, self.fe, b'\n', b'\n');
+        let i = super::simd::find1(self.b, p + 2, self.fe, b'\n');
         if !doc {
             return mk(K_SKIP, i, 0, 0);
         }

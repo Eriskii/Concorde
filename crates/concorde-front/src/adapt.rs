@@ -39,6 +39,26 @@ impl CrateMap {
         CrateMap { to_ex, to_load }
     }
 
+    /// User crate rows list implicit sysroot fallbacks before explicit `--extern` deps; drop any sysroot fallback
+    /// shadowed by an explicit dep of the same name so expansion and resolution agree on the target crate.
+    pub(crate) fn deps(&self, row: &concorde_load::output::CrateRow) -> Vec<(String, u16)> {
+        let implicit = if row.user {
+            row.deps.partition_point(|&(_, id)| (id as usize) < concorde_load::graph::STD_GRAPH.len())
+        } else {
+            0
+        };
+        let explicit = &row.deps[implicit..];
+        let mut deps = Vec::with_capacity(row.deps.len());
+        for (i, (name, id)) in row.deps.iter().enumerate() {
+            let Some(&target) = self.to_ex.get(*id as usize) else { continue };
+            if target == NONE || (i < implicit && explicit.iter().any(|(other, _)| other == name)) {
+                continue;
+            }
+            deps.push((name.clone(), target as u16));
+        }
+        deps
+    }
+
     /// The expander id of the library `i` of `Options::libs` (the loader puts them after the std graph's crates), if
     /// it was loaded.
     pub fn lib(&self, i: usize) -> Option<u16> {
@@ -134,12 +154,7 @@ pub fn expander_with_cap_on_pool(
                     root: ld.file_node[row.root_file as usize],
                     cfg: CfgSet::from_lines(row.cfgs.iter().map(String::as_str)),
                     env: row.env.clone(),
-                    deps: row
-                        .deps
-                        .iter()
-                        .filter(|(_, t)| map.to_ex[*t as usize] != NONE)
-                        .map(|(n, t)| (n.clone(), map.to_ex[*t as usize] as u16))
-                        .collect(),
+                    deps: map.deps(row),
                 }
             })
             .collect();
@@ -161,13 +176,13 @@ pub fn expander_with_cap_on_pool(
     let toks = Toks {
         kind: kind.finish(),
         flags: flags.finish(),
-        lo: lo.finish(),
-        hi: hi.finish(),
+        lo: lo.finish().into(),
+        hi: hi.finish().into(),
         aux: aux.finish(),
         ctx,
     };
     let mut src = Source::new(Vec::new());
-    src.base = src_base.finish();
+    src.base = src_base.finish().into();
     let mut arena = Arena {
         head: head.finish(),
         parent: parent.finish(),
@@ -314,8 +329,8 @@ pub fn room(ex: &mut Expander, toks: usize, nodes: usize) -> Room {
     let regions = [
         spare(&mut t.kind, toks),
         spare(&mut t.flags, toks),
-        spare(&mut t.lo, toks),
-        spare(&mut t.hi, toks),
+        spare(t.lo.tail_mut(), toks),
+        spare(t.hi.tail_mut(), toks),
         spare(&mut t.aux, toks),
         spare(&mut t.ctx, toks),
         spare(&mut a.head, nodes),

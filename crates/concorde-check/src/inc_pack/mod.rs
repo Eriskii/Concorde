@@ -36,8 +36,8 @@ use std::time::Instant;
 
 /// Binary magic bytes identifying a `CheckedPack` payload.
 pub const PACK_MAGIC: [u8; 6] = *b"CCKP\x00\x01";
-/// Binary schema version for [`CheckedPack`] (`v2`: parallel 4-section bulk-LE layout).
-pub const PACK_VERSION: u32 = 2;
+/// Binary schema version for [`CheckedPack`] (`v3`: parallel 4-section bulk-LE layout with explicit enum discriminants).
+pub const PACK_VERSION: u32 = 3;
 
 /// Failure mode returned by [`CheckedPack::recheck_reparsed_body`].
 #[derive(Clone, Debug)]

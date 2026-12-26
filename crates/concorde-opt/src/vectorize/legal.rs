@@ -235,21 +235,53 @@ pub struct Build<'a> {
 
 type Why = &'static str;
 
-/// The plan for loop `l`, or why there is none.
-pub fn analyze(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: usize) -> Result<Plan, Why> {
-    let lp = &forest.loops[l];
+/// Fast zero-allocation pre-filter for innermost loops before building `Defs` / `Scev`: rejects oversized, already-vectorized,
+/// call-containing, or effectful loops in one linear scan over the loop's instructions.
+pub(crate) fn cheap_loop_ok(f: &SsaFn, lp: &crate::loops::Loop) -> Result<(), Why> {
     if !lp.innermost {
         return Err("not innermost");
     }
-    let header = lp.header;
-    if lp.blocks.len() > MAX_BLOCKS
-        || lp.blocks.iter().map(|b| f.blocks[b.index()].insts.len()).sum::<usize>() > MAX_INSTS
-    {
+    if lp.blocks.len() > MAX_BLOCKS {
         return Err("too large");
     }
-    if f.blocks[header.index()].phis.iter().any(|p| f.vec_done.contains(&p.dst)) {
+    if f.blocks[lp.header.index()].phis.iter().any(|p| f.vec_done.contains(&p.dst)) {
         return Err("done before");
     }
+    let mut n_insts = 0usize;
+    for &b in &lp.blocks {
+        let insts = &f.blocks[b.index()].insts;
+        n_insts += insts.len();
+        if n_insts > MAX_INSTS {
+            return Err("too large");
+        }
+        for inst in insts {
+            match inst {
+                Inst::Load { .. }
+                | Inst::LoadIdx { .. }
+                | Inst::Store { .. }
+                | Inst::StoreIdx { .. }
+                | Inst::Copy { .. }
+                | Inst::Const { .. }
+                | Inst::Bitcast { .. }
+                | Inst::Prefetch { .. } => {}
+                Inst::Call(_) => return Err("a call"),
+                Inst::IntBin { op: IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem, .. }
+                | Inst::IntBinImm { op: IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem, .. } => {}
+                x if x.has_side_effects() || x.may_read_mem() || x.may_write_mem() => {
+                    return Err("an instruction with an effect");
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The plan for loop `l`, or why there is none.
+pub fn analyze(f: &SsaFn, dom: &DomTree, forest: &LoopForest, defs: &Defs, l: usize) -> Result<Plan, Why> {
+    let lp = &forest.loops[l];
+    cheap_loop_ok(f, lp)?;
+    let header = lp.header;
     let mut b = Build {
         f,
         dom,
@@ -634,6 +666,57 @@ impl<'a> Build<'a> {
     }
 
     fn icmp(&mut self, e: VecElem, op: ICmpOp, lhs: Val, rhs: Result<Val, u64>) -> Option<Id> {
+        // Exact bit-level identity for ALL signed & unsigned integers (incl. negative values & `MIN`):
+        // `(x % ±2^k) == 0`  <=>  `(x & (2^k - 1)) == 0`, collapsing 7-op signed `SRem` in `filter(|&x| x % 2 == 0)`
+        // to 2 ops (`And + CmEq`) across ARM64 NEON and x86_64 SSE!
+        if matches!(op, ICmpOp::Eq | ICmpOp::Ne) && !e.is_float() {
+            let mask_e = u64::MAX >> (64 - e.bits());
+            let rhs_zero = match rhs {
+                Err(k) => (k & mask_e) == 0,
+                Ok(v) => self.defs.konst(self.f, v).is_some_and(|k| (k & mask_e) == 0),
+            };
+            let lhs_zero = self.defs.konst(self.f, lhs).is_some_and(|k| (k & mask_e) == 0);
+            let rem_v = if rhs_zero {
+                Some(lhs)
+            } else if lhs_zero {
+                rhs.ok()
+            } else {
+                None
+            };
+            if let Some(rv) = rem_v
+                && let Some(inst) = self.defs.inst(self.f, rv)
+            {
+                let rem_pair = match *inst {
+                    Inst::IntBinImm { ty, op: rop @ (IntBinOp::SRem | IntBinOp::URem), lhs: x, imm, .. }
+                        if ty == e.scalar_ty() =>
+                    {
+                        Some((x, rop == IntBinOp::SRem, imm))
+                    }
+                    Inst::IntBin { ty, op: rop @ (IntBinOp::SRem | IntBinOp::URem), lhs: x, rhs: dv, .. }
+                        if ty == e.scalar_ty() =>
+                    {
+                        self.defs.konst(self.f, dv).map(|d| (x, rop == IntBinOp::SRem, d))
+                    }
+                    _ => None,
+                };
+                if let Some((x, signed, d)) = rem_pair {
+                    let by = if signed {
+                        let sh = 64 - e.bits();
+                        (((d << sh) as i64) >> sh).unsigned_abs()
+                    } else {
+                        d & mask_e
+                    };
+                    if by.is_power_of_two() && by >= 2 {
+                        let a = self.arg(x, e)?;
+                        let m = self.g.konst(e, by - 1);
+                        let masked = self.g.bin(e, VecBinOp::And, a, m);
+                        let zero = self.g.konst(e, 0);
+                        let eq = self.g.cmp(e, Cmp::Eq, masked, zero);
+                        return Some(if op == ICmpOp::Eq { eq } else { self.g.not(eq) });
+                    }
+                }
+            }
+        }
         let a = self.arg(lhs, e)?;
         let b = match rhs {
             Ok(v) => self.arg(v, e)?,

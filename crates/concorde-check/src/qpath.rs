@@ -3,6 +3,7 @@
 
 use crate::ast::{NONE, k};
 use crate::cx::{Chk, pk};
+use crate::errors::ek;
 use concorde_resolve::consts::{dk, res};
 use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::world::{NS_TYPE, NS_VALUE};
@@ -98,21 +99,22 @@ impl Chk<'_> {
         self.push(pk::PATHREL, bi, g, at, 1, NONE);
     }
 
-    /// `<T as Trait<A>>::Assoc` and `T::Assoc` as types.
-    /// `base::Name` for an associated type `Name` of a bound of `base` (or of the impl's trait): the projection,
-    /// normalized.
-    pub fn assoc_ty_on(&mut self, bi: usize, base: u32, name: u32) -> Option<u32> {
+    /// Resolves `base::Name` (with any GAT arguments carried by `seg`, e.g. `B::Item::<T>::run`) via `base`'s
+    /// bounds or the current impl's trait, returning `(assoc_item_def, full_args)`.
+    pub(crate) fn assoc_ty_on(&mut self, bi: usize, base: u32, seg: u32) -> Option<(u32, Vec<u32>)> {
+        let name = self.bodies[bi].payload[seg as usize];
         let owner = self.bi_def_chain(bi);
         let (tr, targs) = self.find_bound_trait(bi, base, name, &owner)?;
         let (item, iargs) = self.trait_item(tr, &targs, name, NS_TYPE, 0)?;
-        Some(self.assoc_alias(bi, item, &iargs))
+        let iargs = self.gat_args(bi, item, iargs, seg);
+        Some((item, iargs))
     }
 
     /// The type an associated type path names: with known arguments, the projection normalized now (one on a type
     /// parameter is rigid and stays itself, as rustc's lowering gives it, instead of a variable that an impl selection
     /// could bind before its projection is solved: `<Self as SpecFromIter<T, I::IntoIter>>` took the specializing
     /// impl's `IntoIter<T>`); else a variable with the projection queued (`norm_aliases`).
-    fn assoc_alias(&mut self, bi: usize, item: u32, iargs: &[u32]) -> u32 {
+    pub(crate) fn assoc_alias(&mut self, bi: usize, item: u32, iargs: &[u32]) -> u32 {
         let al = self.s.tcx.alias(item, iargs);
         if self.s.tcx.arg_flags(al) & concorde_ty::consts::tf::HAS_INFER == 0
             && let Ok(t) = self.solve_proj(bi, item, iargs)
@@ -197,15 +199,30 @@ impl Chk<'_> {
     /// were dropped, so `<F as Family>::Member::<f32>` was `Member` without them and none of its bounds applied.
     fn gat_args(&mut self, bi: usize, item: u32, mut iargs: Vec<u32>, seg: u32) -> Vec<u32> {
         let own = self.w.gen_own[item as usize] as usize;
-        if own == 0 || iargs.len() >= self.w.gen_total[item as usize] as usize {
+        if own == 0 {
             return iargs;
         }
         let given = self.seg_args(bi, seg).unwrap_or_default();
-        let fresh = self.fresh_args(item);
-        let start = iargs.len();
-        for (j, &f) in fresh.iter().enumerate().skip(start) {
-            iargs.push(given.get(j - start).copied().flatten().unwrap_or(f));
+        // Expressions either omit the whole GAT arg list (inferring every parameter) or supply the exact count.
+        if !given.is_empty() && given.len() != own {
+            self.type_err(bi, ek::GAT_ARITY, self.g(bi, seg), given.len() as u32, own as u32);
         }
+        iargs.reserve(own);
+        for i in 0..own {
+            let is_const = self.is_const_arg(item, iargs.len());
+            let arg = match given.get(i).copied().flatten() {
+                Some(arg) if (arg & concorde_ty::consts::CONST_TAG != 0) == is_const => arg,
+                Some(_) => {
+                    self.type_err(bi, ek::GENERIC_KIND, self.g(bi, seg), is_const as u32, 0);
+                    if is_const { self.error_const() } else { concorde_ty::consts::ty::ERROR }
+                }
+                None if is_const => self.fresh_const(),
+                None => self.fresh(),
+            };
+            iargs.push(arg);
+        }
+        // `type Item<T: Bound>: Run<T>` requires the caller to prove `T: Bound`, not just `Item<T>: Run<T>`.
+        self.register_preds(bi, item, &iargs);
         iargs
     }
 

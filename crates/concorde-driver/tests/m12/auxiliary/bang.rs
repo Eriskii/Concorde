@@ -32,6 +32,27 @@ pub fn count_trees(input: TokenStream) -> TokenStream {
     TokenTree::Literal(Literal::usize_unsuffixed(input.into_iter().count())).into()
 }
 
+/// Count comma-terminated interpolated expressions;bare tokens/double wrapping→0
+#[proc_macro]
+pub fn expr_args(input: TokenStream) -> TokenStream {
+    fn is_arg(t: TokenTree) -> bool {
+        let TokenTree::Group(g) = t else { return false };
+        let mut inner = g.stream().into_iter();
+        g.delimiter() == Delimiter::None
+            && !matches!(inner.next(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::None && inner.next().is_none())
+    }
+
+    let mut tokens = input.into_iter();
+    let mut count = 0;
+    while let Some(arg) = tokens.next() {
+        if !is_arg(arg) || !matches!(tokens.next(), Some(TokenTree::Punct(p)) if p.as_char() == ',') {
+            return TokenTree::Literal(Literal::usize_unsuffixed(0)).into();
+        }
+        count += 1;
+    }
+    TokenTree::Literal(Literal::usize_unsuffixed(count)).into()
+}
+
 /// `stringify_all!(..)` is a string literal of its input's `to_string()`.
 #[proc_macro]
 pub fn stringify_all(input: TokenStream) -> TokenStream {

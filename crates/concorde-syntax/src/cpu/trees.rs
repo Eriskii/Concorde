@@ -87,20 +87,40 @@ fn neon_blocks(cls: &[u8], lo: usize, hi: usize, tm: &[AtomicU32], stack: &mut V
     // entries while the file is matched, so the non-atomic stores do not race.
     unsafe {
         let none = vdupq_n_u32(NONE);
+        let v_lparen = vdupq_n_u8(c::LPAREN);
+        let v_six = vdupq_n_u8(6);
+        let cls_p = cls.as_ptr();
         let base = tm.as_ptr().cast::<u32>() as *mut u32;
         while i + 16 <= hi {
-            let o = base.add(i - lo);
+            let off = i - lo;
+            let o = base.add(off);
             vst1q_u32(o, none);
             vst1q_u32(o.add(4), none);
             vst1q_u32(o.add(8), none);
             vst1q_u32(o.add(12), none);
-            let v = vld1q_u8(cls.as_ptr().add(i - lo));
-            let is_delim = vcltq_u8(vsubq_u8(v, vdupq_n_u8(c::LPAREN)), vdupq_n_u8(6));
+            let v = vld1q_u8(cls_p.add(off));
+            let is_delim = vcltq_u8(vsubq_u8(v, v_lparen), v_six);
             let mut bits = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(is_delim))));
             while bits != 0 {
-                let lane = (bits.trailing_zeros() >> 2) as usize;
-                bits &= !(0xFu64 << (lane * 4));
-                delimiter(cls, cls[i + lane - lo], i + lane, lo, tm, stack, local);
+                let tz = bits.trailing_zeros();
+                bits &= !(0xFu64 << tz);
+                let lane = (tz >> 2) as usize;
+                let idx = off + lane;
+                let tok = i + lane;
+                let cl = *cls_p.add(idx);
+                if (cl - c::LPAREN) & 1 == 0 {
+                    stack.push(tok as u32);
+                } else if let Some(open) = stack.pop() {
+                    let oidx = open as usize - lo;
+                    *base.add(oidx) = tok as u32;
+                    *base.add(idx) = open;
+                    if *cls_p.add(oidx) + 1 != cl {
+                        local.bad = local.bad.min(open);
+                    }
+                } else {
+                    // `*base.add(idx)` is already `NONE` from the vector fill above.
+                    local.closes.push(tok as u32);
+                }
             }
             i += 16;
         }
@@ -167,5 +187,68 @@ pub fn resolve_global(
         } else {
             NONE
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::look::{is_close_c, is_open_c};
+
+    #[test]
+    fn wave142_open_close_class_and_neon_tree_match_parity() {
+        for cl in 0u32..256 {
+            assert_eq!(
+                is_open_c(cl),
+                cl == c::LPAREN as u32 || cl == c::LBRACK as u32 || cl == c::LBRACE as u32,
+                "is_open_c({cl})"
+            );
+            assert_eq!(
+                is_close_c(cl),
+                cl == c::RPAREN as u32 || cl == c::RBRACK as u32 || cl == c::RBRACE as u32,
+                "is_close_c({cl})"
+            );
+        }
+        // Build a 73-token stream mixing matched, nested, mismatched, extra close, and unclosed opens across 16B lanes.
+        let mut cls = vec![c::IDENT; 73];
+        cls[0] = c::RPAREN; // extra close
+        cls[1] = c::LBRACE;
+        cls[15] = c::LPAREN;
+        cls[16] = c::LBRACK;
+        cls[17] = c::RBRACK;
+        cls[31] = c::RPAREN;
+        cls[32] = c::LPAREN;
+        cls[47] = c::RBRACK; // mismatch with `(` at 32
+        cls[63] = c::RBRACE; // matches `{` at 1
+        cls[64] = c::LBRACK; // unclosed open
+        let lo = 100usize;
+        let hi = lo + cls.len();
+        let tm_got: Vec<AtomicU32> = (0..cls.len()).map(|_| AtomicU32::new(0)).collect();
+        let mut stk = Vec::new();
+        let got = match_file(&cls, lo, hi, &tm_got, &mut stk);
+
+        // Reference scalar match.
+        let tm_ref: Vec<AtomicU32> = (0..cls.len()).map(|_| AtomicU32::new(0)).collect();
+        let mut ref_stk = Vec::new();
+        let mut exp = Local { bad: NONE, ..Default::default() };
+        for i in lo..hi {
+            let cl = cls[i - lo];
+            if cl.wrapping_sub(c::LPAREN) >= 6 {
+                tm_ref[i - lo].store(NONE, Ordering::Relaxed);
+            } else {
+                delimiter(&cls, cl, i, lo, &tm_ref, &mut ref_stk, &mut exp);
+            }
+        }
+        for &o in &ref_stk {
+            tm_ref[o as usize - lo].store(NONE, Ordering::Relaxed);
+        }
+        exp.opens.extend_from_slice(&ref_stk);
+
+        assert_eq!(got.bad, exp.bad);
+        assert_eq!(got.closes, exp.closes);
+        assert_eq!(got.opens, exp.opens);
+        let got_v: Vec<u32> = tm_got.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+        let exp_v: Vec<u32> = tm_ref.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+        assert_eq!(got_v, exp_v);
     }
 }

@@ -11,6 +11,9 @@ pub const PUBLIC: u32 = NONE;
 pub const NS_TYPE: u32 = 0;
 pub const NS_VALUE: u32 = 1;
 pub const NS_MACRO: u32 = 2;
+/// Query mode for a bare generic argument (`Foo<N>`): resolves in the type namespace first and falls back to the value
+/// namespace on miss. Not a name-table namespace.
+pub const QUERY_GENERIC_ARG: u32 = 3;
 
 /// `Res`: `class << 28 | payload`. Zero means "not resolved yet" (in an entry) or "no resolution" (in an output).
 pub mod res {
@@ -477,6 +480,7 @@ pub fn msl_header() -> String {
         };
     }
     defs!(NONE = NONE, PUBLIC = PUBLIC, NS_TYPE = 0, NS_VALUE = 1, NS_MACRO = 2, ABSENT = ABSENT, RES_SHIFT = res::SHIFT, RES_MASK = res::MASK);
+    defs!(QUERY_GENERIC_ARG = QUERY_GENERIC_ARG);
     defs!("RC_", res: DEF, PRIM, SELF_TY_PARAM, SELF_TY_ALIAS, LOCAL, ERR, SELF_CTOR);
     for (i, n) in dk::NAMES.iter().enumerate().skip(1) {
         let _ = writeln!(s, "#define DK_{} {}u", n.to_uppercase(), i);
@@ -501,7 +505,7 @@ pub fn msl_header() -> String {
     defs!(
         "A_", ast:
         VIS_MASK, VIS_PRIV, VIS_PUB, VIS_CRATE, VIS_SELF, VIS_SUPER, VIS_IN,
-        F_GLOBAL, F_QSELF, F_GLOB, F_GROUP, F_NAMED, F_TUPLE, F_TRAIT, F_ALIAS, F_INLINE,
+        F_GLOBAL, F_QSELF, F_ANGLE, F_PAREN_ARGS, F_GLOB, F_GROUP, F_NAMED, F_TUPLE, F_TRAIT, F_ALIAS, F_INLINE,
         F_HAS_DEFAULT, F_HAS_BODY, F_PAT_REF, F_PAT_MUT, F_HAS_SUB, F_SHORTHAND, F_FI_SHORTHAND,
     );
     defs!(

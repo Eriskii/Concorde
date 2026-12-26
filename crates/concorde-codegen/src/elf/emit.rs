@@ -32,6 +32,9 @@ use super::stubs::{
     emit_x86_64_musl_unwind_stubs, emit_x86_64_start_stub, emit_x86_64_static_pie_stub,
     is_musl_unwind_stub, musl_unwind_stub_off,
 };
+use super::x64_split::{
+    build_x64_split_eh_tables, emit_x64_split_bytes, parse_x64_cold_split, plan_x64_elf_split_layout,
+};
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -289,10 +292,15 @@ pub(super) fn cluster_x64_hot_order_c3(m: &ModuleBuf, fr: Option<&Funcs>, strip:
         if !nf.is_byte_code() {
             continue;
         }
-        fn_bytes[u_idx] = (nf.bytes.len() as u64).max(1);
+        let split_hot_end = parse_x64_cold_split(&nf.bytes).map_or(nf.bytes.len(), |sp| sp.hot_end);
+        fn_bytes[u_idx] = (split_hot_end as u64).max(1);
         scratch_callees.clear();
         for &r in &nf.relocs {
-            if let NativeReloc::X64Rel32Func { func, .. } = r {
+            if let NativeReloc::X64Rel32Func { off, func, .. } = r {
+                // Ignore calls inside a split cold/panic tail so cold callees never pollute hot C³ clusters!
+                if (off as usize) >= split_hot_end {
+                    continue;
+                }
                 let c = resolve(func) as usize;
                 if c < n_funcs {
                     let v = local_of[c];
@@ -581,13 +589,17 @@ pub(super) fn compile_inner(
     } else {
         None
     };
-    let x64_native = if use_native && is_x86 {
+    let (x64_native, x64_split) = if use_native && is_x86 {
         let nl = plan_x64_native_layout(pool, m, cfg.dead_strip, fr).map_err(CompileError::Other)?;
         tm.funcs = m.n_funcs;
         tm.kept_funcs = nl.order.len();
-        Some(nl)
+        if let Some(sp) = plan_x64_elf_split_layout(m, fr, &nl).map_err(CompileError::Other)? {
+            (None, Some(sp))
+        } else {
+            (Some(nl), None)
+        }
     } else {
-        None
+        (None, None)
     };
     let arm_plan = (!use_native && !is_x86).then(|| be.plan_code(m, fr));
     let x86_gpu = if !use_native && is_x86 {
@@ -759,6 +771,18 @@ pub(super) fn compile_inner(
                 ));
             }
         }
+    } else if let Some(sp) = &x64_split {
+        if let Some(fs) = fr {
+            let pre = fs.starts.first().map_or(n_ops, |&s| (s as usize).min(n_ops));
+            mark_imports(&ops[..pre], &mut live_imp);
+        }
+        let (fns, table) = build_x64_split_eh_tables(m, fr, sp, COLD_TAIL_FID_BIT, |f| match f {
+            Ok(nf) => mark_native_imports(&nf.relocs, &mut live_imp),
+            Err(ops) => mark_imports(ops, &mut live_imp),
+        })
+        .map_err(CompileError::Other)?;
+        gcc_except_tab = table;
+        native_eh = fns;
     } else if let Some(nl) = &x64_native {
         if let Some(fs) = fr {
             let pre = fs.starts.first().map_or(n_ops, |&s| (s as usize).min(n_ops));
@@ -858,24 +882,30 @@ pub(super) fn compile_inner(
         }
     }
 
-    let (cie_bytes, cie1_off, pers_field_off) = build_dwarf_cies(is_x86, has_pers);
-    let mut eh_frame_size = cie_bytes.len();
+    let omit_eh = !has_pers && (cfg.strip_unwind || cfg.strip_syms);
     let eh_count = if use_native { native_eh.len() } else { live_fns.len() };
-    let mut fde_offs: Vec<u32> = Vec::with_capacity(eh_count);
-    if use_native {
-        for (_, _, cfi, lsda_off, _) in &native_eh {
-            fde_offs.push(eh_frame_size as u32);
-            eh_frame_size += fde_byte_len(cfi, has_pers && *lsda_off != u32::MAX);
-        }
+    let (cie_bytes, cie1_off, pers_field_off, eh_frame_size, eh_frame_hdr_size, fde_offs) = if omit_eh {
+        (Vec::new(), 0u32, 0u32, 0usize, 0usize, Vec::new())
     } else {
-        for lf in &live_fns {
-            fde_offs.push(eh_frame_size as u32);
-            let cfi = if is_x86 { x86_cfi_for_prologue(lf.prologue) } else { aarch64_cfi_for_prologue(lf.prologue) };
-            eh_frame_size += fde_byte_len(cfi, has_pers && lf.lsda_off != u32::MAX);
+        let (cie_bytes, cie1_off, pers_field_off) = build_dwarf_cies(is_x86, has_pers);
+        let mut eh_frame_size = cie_bytes.len();
+        let mut fde_offs: Vec<u32> = Vec::with_capacity(eh_count);
+        if use_native {
+            for (_, _, cfi, lsda_off, _) in &native_eh {
+                fde_offs.push(eh_frame_size as u32);
+                eh_frame_size += fde_byte_len(cfi, has_pers && *lsda_off != u32::MAX);
+            }
+        } else {
+            for lf in &live_fns {
+                fde_offs.push(eh_frame_size as u32);
+                let cfi = if is_x86 { x86_cfi_for_prologue(lf.prologue) } else { aarch64_cfi_for_prologue(lf.prologue) };
+                eh_frame_size += fde_byte_len(cfi, has_pers && lf.lsda_off != u32::MAX);
+            }
         }
-    }
-    eh_frame_size += 4; // 0-length terminator
-    let eh_frame_hdr_size = if eh_count == 0 { 0usize } else { 12 + 8 * eh_count };
+        eh_frame_size += 4; // 0-length terminator
+        let eh_frame_hdr_size = if eh_count == 0 { 0usize } else { 12 + 8 * eh_count };
+        (cie_bytes, cie1_off, pers_field_off, eh_frame_size, eh_frame_hdr_size, fde_offs)
+    };
 
     // 6. Optional in-memory `.a`/`.o` static archive linking (`0.00 ms` when `m.link_files` is empty)
     //    + dynamic tables (`.interp`, `.dynstr`, `.dynsym`, `.gnu.hash`, `.rela.dyn`, `.dynamic`, `.got`).
@@ -900,6 +930,8 @@ pub(super) fn compile_inner(
             }
             let live = if let Some(nl) = &arm_native {
                 nl.live_ids.get(*f as usize).copied().unwrap_or(false)
+            } else if let Some(sp) = &x64_split {
+                sp.live_ids.get(*f as usize).copied().unwrap_or(false)
             } else if let Some(nl) = &x64_native {
                 nl.live_ids.get(*f as usize).copied().unwrap_or(false)
             } else {
@@ -1010,7 +1042,9 @@ pub(super) fn compile_inner(
         got_slots += 1;
         got_dynsym.push(0);
         got_slot_of.insert(name.clone(), slot);
-        if linked.defined.contains_key(name) || live_exports.iter().any(|&(n, _)| n == name.as_str()) {
+        if linked.defined.contains_key(name)
+            || live_exports.binary_search_by_key(&name.as_str(), |x| x.0).is_ok()
+        {
             got_static.push((slot, name.clone()));
         } else if name == "__dso_handle" {
             need_dso_handle = true;
@@ -1283,6 +1317,8 @@ pub(super) fn compile_inner(
     let code_off = text_off + stub_bytes;
     let code_bytes = if let Some(p) = &arm_native {
         4 * p.total_words as u64
+    } else if let Some(p) = &x64_split {
+        p.total_bytes as u64
     } else if let Some(p) = &x64_native {
         p.total_bytes as u64
     } else if let Some(p) = &arm_plan {
@@ -1473,12 +1509,16 @@ pub(super) fn compile_inner(
     if eh_frame_hdr_size > 0 {
         add_shdr(&mut shdrs, ".eh_frame_hdr", Shdr::new(SHT_PROGBITS, SHF_ALLOC, eh_frame_hdr_vaddr, eh_frame_hdr_off, eh_frame_hdr_size as u64, 4));
     }
-    add_shdr(&mut shdrs, ".eh_frame", Shdr::new(SHT_PROGBITS, SHF_ALLOC, eh_frame_vaddr, eh_frame_off, eh_frame_size as u64, 8));
+    if eh_frame_size > 0 {
+        add_shdr(&mut shdrs, ".eh_frame", Shdr::new(SHT_PROGBITS, SHF_ALLOC, eh_frame_vaddr, eh_frame_off, eh_frame_size as u64, 8));
+    }
     if gcc_except_size > 0 {
         add_shdr(&mut shdrs, ".gcc_except_table", Shdr::new(SHT_PROGBITS, SHF_ALLOC, gcc_except_vaddr, gcc_except_off, gcc_except_size, 4));
     }
     let text_cold_split: Option<(u64, u64)> = if let Some(p) = &arm_native {
         (p.cold_words > 0).then(|| (4 * (p.stub_start_word + p.stub_words) as u64, 4 * p.cold_start_word as u64))
+    } else if let Some(p) = &x64_split {
+        (p.cold_bytes > 0).then(|| (p.hot_bytes as u64, p.cold_start_byte as u64))
     } else if let Some(p) = &x64_native {
         (p.cold_bytes > 0).then(|| (p.hot_bytes as u64, p.cold_start_byte as u64))
     } else {
@@ -1582,6 +1622,12 @@ pub(super) fn compile_inner(
         )
         .map_err(CompileError::Other)?;
         entry_byte_off = 4 * p.entry_off as u64;
+    } else if let Some(p) = &x64_split {
+        // SAFETY: `out_words` is uniquely owned and covers at least `file_size` bytes.
+        let out_bytes = unsafe { std::slice::from_raw_parts_mut(out_words.as_mut_ptr() as *mut u8, file_size) };
+        let code_slice = &mut out_bytes[code_off as usize..code_off as usize + p.total_bytes as usize];
+        emit_x64_split_bytes(pool, m, fr, p, &layout, tls_tpoffs, tlsdesc_slot_of, code_slice)?;
+        entry_byte_off = p.entry_off as u64;
     } else if let Some(p) = &x64_native {
         // SAFETY: `out_words` is uniquely owned and covers at least `file_size` bytes.
         let out_bytes = unsafe { std::slice::from_raw_parts_mut(out_words.as_mut_ptr() as *mut u8, file_size) };
@@ -1705,6 +1751,8 @@ pub(super) fn compile_inner(
     let func_byte = |fid: u32| -> u64 {
         if let Some(p) = &arm_native {
             4 * p.reloc_func_off.get(fid as usize).copied().unwrap_or(0) as u64
+        } else if let Some(p) = &x64_split {
+            p.reloc_func_off.get(fid as usize).copied().unwrap_or(0) as u64
         } else if let Some(p) = &x64_native {
             p.reloc_func_off.get(fid as usize).copied().unwrap_or(0) as u64
         } else if let Some(p) = &x86_plan {
@@ -2079,36 +2127,38 @@ pub(super) fn compile_inner(
     }
 
     // --- `.eh_frame` & `.eh_frame_hdr` ---
-    if use_native {
-        write_eh_frame_section_cfi(
-            &mut out[eh_frame_off as usize..eh_frame_off as usize + eh_frame_size],
-            &cie_bytes,
-            cie1_off,
-            pers_field_off,
-            m.personality.map(|(f, _)| code_vaddr + func_byte(f.0)),
-            eh_frame_vaddr,
-            gcc_except_vaddr,
-            &fde_offs,
-            native_eh
-                .iter()
-                .map(|(b_off, b_len, cfi, lsda_off, _)| (code_vaddr + *b_off, *b_len, cfi.as_slice(), *lsda_off)),
-        );
-    } else {
-        write_eh_frame_section(
-            &mut out[eh_frame_off as usize..eh_frame_off as usize + eh_frame_size],
-            &cie_bytes,
-            cie1_off,
-            pers_field_off,
-            m.personality.map(|(f, _)| code_vaddr + func_byte(f.0)),
-            eh_frame_vaddr,
-            gcc_except_vaddr,
-            &fde_offs,
-            live_fns.iter().enumerate().map(|(i, lf)| {
-                let (va, len) = live_fn_bounds(i);
-                (va, len, lf.prologue, lf.lsda_off)
-            }),
-            is_x86,
-        );
+    if eh_frame_size > 0 {
+        if use_native {
+            write_eh_frame_section_cfi(
+                &mut out[eh_frame_off as usize..eh_frame_off as usize + eh_frame_size],
+                &cie_bytes,
+                cie1_off,
+                pers_field_off,
+                m.personality.map(|(f, _)| code_vaddr + func_byte(f.0)),
+                eh_frame_vaddr,
+                gcc_except_vaddr,
+                &fde_offs,
+                native_eh
+                    .iter()
+                    .map(|(b_off, b_len, cfi, lsda_off, _)| (code_vaddr + *b_off, *b_len, cfi.as_slice(), *lsda_off)),
+            );
+        } else {
+            write_eh_frame_section(
+                &mut out[eh_frame_off as usize..eh_frame_off as usize + eh_frame_size],
+                &cie_bytes,
+                cie1_off,
+                pers_field_off,
+                m.personality.map(|(f, _)| code_vaddr + func_byte(f.0)),
+                eh_frame_vaddr,
+                gcc_except_vaddr,
+                &fde_offs,
+                live_fns.iter().enumerate().map(|(i, lf)| {
+                    let (va, len) = live_fn_bounds(i);
+                    (va, len, lf.prologue, lf.lsda_off)
+                }),
+                is_x86,
+            );
+        }
     }
     if eh_frame_hdr_size > 0 {
         let hdr = &mut out[eh_frame_hdr_off as usize..eh_frame_hdr_off as usize + eh_frame_hdr_size];

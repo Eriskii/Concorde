@@ -62,17 +62,455 @@ pub const F_WEAK: u8 = concorde_lex::TokenFlags::WEAK;
 /// `tt` that is not wrapped in invisible parentheses (rustc's invisible group around it is `Alone`). The transcriber
 /// sets it (`plan::PF_ALONE`); the parser ignores it.
 pub const F_ALONE: u8 = 1 << 6;
+/// Interpolated `$e:expr` substitution bounds when the parser needs no invisible parens (`Wrap::None`), so forwarded
+/// `$t:tt` and proc macros still see an opaque `Delimiter::None` group. No expression ends in a `DOC` token, so bit 3
+/// (`TokenFlags::DOC_BLOCK`, set only on `kind::DOC`) is free on non-doc tokens.
+pub(crate) const F_EXPR_OPEN: u8 = 1 << 7;
+pub(crate) const F_EXPR_CLOSE: u8 = 1 << 3;
 /// `aux` of the identifier token that `$crate` becomes. Its context says which crate's macro produced it.
 pub const DOLLAR_CRATE: u32 = 0xFFFF_FFF0;
 pub const NONE: u32 = u32::MAX;
+
+/// Shared read-only byte backing for zero-copy `mmap`-backed snapshot prefixes (e.g., `Arc<concorde_load::MappedFile>`
+/// or `Arc<Vec<u8>>`).
+pub type SharedBytes = std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// Indexing helper trait for [`PrefixCol::get`], supporting `usize`, `Range<usize>`, and `RangeFrom<usize>` just like
+/// `[T]::get`.
+pub trait PrefixIndex<T: Copy>: private::Sealed {
+    type Output: ?Sized;
+    fn get_from(self, col: &PrefixCol<T>) -> Option<&Self::Output>;
+}
+
+mod private {
+    pub trait Sealed {}
+    impl Sealed for usize {}
+    impl Sealed for std::ops::Range<usize> {}
+    impl Sealed for std::ops::RangeFrom<usize> {}
+}
+
+/// Contiguous logical column of `T: Copy` backed by an optional zero-copy read-only `mmap` prefix plus an owned
+/// mutable `Vec<T>` tail.
+///
+/// Snapshot restore (`FrontSnapshot`) mounts the immutable `std` prefix (`src.base`, `toks.lo`, `toks.hi`) directly
+/// from the shared read-only `.cpack` `mmap` (0 bytes copied, 0 private dirty pages per worker), while downstream
+/// crate loading and macro expansion append into `tail`.
+pub struct PrefixCol<T: Copy> {
+    owner: Option<SharedBytes>,
+    prefix_ptr: *const T,
+    prefix_len: usize,
+    tail: Vec<T>,
+}
+
+// SAFETY: `owner` is `Arc<dyn AsRef<[u8]> + Send + Sync>` keeping the immutable aligned `T` array alive.
+unsafe impl<T: Copy + Send + Sync> Send for PrefixCol<T> {}
+unsafe impl<T: Copy + Send + Sync> Sync for PrefixCol<T> {}
+
+impl<T: Copy> Default for PrefixCol<T> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            owner: None,
+            prefix_ptr: std::ptr::NonNull::dangling().as_ptr(),
+            prefix_len: 0,
+            tail: Vec::new(),
+        }
+    }
+}
+
+impl<T: Copy> Clone for PrefixCol<T> {
+    fn clone(&self) -> Self {
+        Self {
+            owner: self.owner.clone(),
+            prefix_ptr: self.prefix_ptr,
+            prefix_len: self.prefix_len,
+            tail: self.tail.clone(),
+        }
+    }
+}
+
+impl<T: Copy> From<Vec<T>> for PrefixCol<T> {
+    #[inline]
+    fn from(tail: Vec<T>) -> Self {
+        Self {
+            owner: None,
+            prefix_ptr: std::ptr::NonNull::dangling().as_ptr(),
+            prefix_len: 0,
+            tail,
+        }
+    }
+}
+
+impl<T: Copy> std::iter::FromIterator<T> for PrefixCol<T> {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self::from(Vec::from_iter(iter))
+    }
+}
+
+impl<T: Copy> PrefixCol<T> {
+    #[inline]
+    pub fn with_capacity(cap: usize) -> Self {
+        Self::from(Vec::with_capacity(cap))
+    }
+
+    /// Mounts a zero-copy read-only prefix of `count` elements at `byte_off` inside `owner` (verifying bounds,
+    /// little-endian wire layout for multi-byte `T`, and `align_of::<T>()`), reserving `tail_cap` for future appends.
+    /// Returns `None` if unaligned or incompatible so the caller can fall back to an owned copy.
+    pub fn from_shared(owner: SharedBytes, byte_off: usize, count: usize, tail_cap: usize) -> Option<Self> {
+        if count == 0 {
+            return Some(Self::with_capacity(tail_cap));
+        }
+        let sz = std::mem::size_of::<T>();
+        if sz > 1 && !cfg!(target_endian = "little") {
+            return None;
+        }
+        let bytes = (*owner).as_ref();
+        let byte_len = count.checked_mul(sz)?;
+        let end = byte_off.checked_add(byte_len)?;
+        if end > bytes.len() {
+            return None;
+        }
+        // SAFETY: `byte_off <= bytes.len()`.
+        let ptr = unsafe { bytes.as_ptr().add(byte_off) };
+        if (ptr as usize) % std::mem::align_of::<T>() != 0 {
+            return None;
+        }
+        Some(Self {
+            owner: Some(owner),
+            prefix_ptr: ptr.cast::<T>(),
+            prefix_len: count,
+            tail: Vec::with_capacity(tail_cap),
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.prefix_len + self.tail.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.prefix_len == 0 && self.tail.is_empty()
+    }
+
+    #[inline]
+    pub fn prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+
+    #[inline]
+    pub fn prefix(&self) -> &[T] {
+        if self.prefix_len == 0 {
+            &[]
+        } else {
+            // SAFETY: bounds, alignment, and lifetime via `self.owner` were verified in `from_shared`.
+            unsafe { std::slice::from_raw_parts(self.prefix_ptr, self.prefix_len) }
+        }
+    }
+
+    #[inline]
+    pub fn tail(&self) -> &[T] {
+        &self.tail
+    }
+
+    #[inline]
+    pub fn tail_mut(&mut self) -> &mut Vec<T> {
+        &mut self.tail
+    }
+
+    #[inline]
+    pub fn as_slices(&self) -> (&[T], &[T]) {
+        (self.prefix(), &self.tail)
+    }
+
+    #[inline]
+    pub fn raw_ptrs(&self) -> (*const T, *const T, usize) {
+        (self.prefix_ptr, self.tail.as_ptr(), self.prefix_len)
+    }
+
+    #[inline]
+    pub fn tail_end_mut_ptr(&mut self) -> *mut T {
+        // SAFETY: `tail.len() <= tail.capacity()`.
+        unsafe { self.tail.as_mut_ptr().add(self.tail.len()) }
+    }
+
+    #[inline]
+    pub fn get<I: PrefixIndex<T>>(&self, index: I) -> Option<&I::Output> {
+        index.get_from(self)
+    }
+
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        self.tail.reserve(additional);
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: T) {
+        self.tail.push(value);
+    }
+
+    #[inline]
+    pub fn extend_from_slice(&mut self, other: &[T]) {
+        self.tail.extend_from_slice(other);
+    }
+
+    #[inline]
+    pub fn extend_from_col(&mut self, other: &Self) {
+        let (p, t) = other.as_slices();
+        self.tail.reserve(p.len() + t.len());
+        self.tail.extend_from_slice(p);
+        self.tail.extend_from_slice(t);
+    }
+
+    #[inline]
+    pub fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        self.tail.extend(iter);
+    }
+
+    #[inline]
+    pub fn iter(&self) -> std::iter::Chain<std::slice::Iter<'_, T>, std::slice::Iter<'_, T>> {
+        self.prefix().iter().chain(self.tail.iter())
+    }
+
+    /// Sets the logical length to `n` (`n >= prefix_len`, adjusting `tail` length).
+    ///
+    /// # Safety
+    /// `n >= self.prefix_len` and `tail` has `n - self.prefix_len` initialized elements (as `Vec::set_len`).
+    #[inline]
+    pub unsafe fn set_len(&mut self, n: usize) {
+        debug_assert!(n >= self.prefix_len);
+        // SAFETY: caller's contract.
+        unsafe { self.tail.set_len(n - self.prefix_len) };
+    }
+
+    #[inline]
+    pub fn truncate(&mut self, n: usize) {
+        if n >= self.prefix_len {
+            self.tail.truncate(n - self.prefix_len);
+        } else {
+            self.tail.clear();
+            self.prefix_len = n;
+            if n == 0 {
+                self.owner = None;
+                self.prefix_ptr = std::ptr::NonNull::dangling().as_ptr();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.owner = None;
+        self.prefix_ptr = std::ptr::NonNull::dangling().as_ptr();
+        self.prefix_len = 0;
+        self.tail.clear();
+    }
+
+    /// Materializes any shared read-only prefix into `tail` so the entire column is a single owned mutable `Vec<T>`.
+    #[cold]
+    pub fn materialize(&mut self) -> &mut Vec<T> {
+        if self.prefix_len > 0 {
+            let mut v = Vec::with_capacity(self.prefix_len + self.tail.len());
+            v.extend_from_slice(self.prefix());
+            v.extend_from_slice(&self.tail);
+            self.owner = None;
+            self.prefix_ptr = std::ptr::NonNull::dangling().as_ptr();
+            self.prefix_len = 0;
+            self.tail = v;
+        }
+        &mut self.tail
+    }
+
+    pub fn extend_from_within(&mut self, r: std::ops::Range<usize>) {
+        if r.start == r.end {
+            return;
+        }
+        if r.end <= self.prefix_len {
+            // SAFETY: `r.end <= self.prefix_len`, `prefix_ptr` is disjoint from `self.tail`.
+            let src = unsafe { std::slice::from_raw_parts(self.prefix_ptr.add(r.start), r.end - r.start) };
+            self.tail.extend_from_slice(src);
+        } else if r.start >= self.prefix_len {
+            self.tail.extend_from_within(r.start - self.prefix_len..r.end - self.prefix_len);
+        } else {
+            self.tail.reserve(r.end - r.start);
+            // SAFETY: `r.start < self.prefix_len`, `prefix_ptr` is disjoint from `self.tail`.
+            let src = unsafe { std::slice::from_raw_parts(self.prefix_ptr.add(r.start), self.prefix_len - r.start) };
+            self.tail.extend_from_slice(src);
+            self.tail.extend_from_within(0..r.end - self.prefix_len);
+        }
+    }
+
+    pub fn copy_within(&mut self, src: std::ops::Range<usize>, dst: usize) {
+        if dst >= self.prefix_len && src.start >= self.prefix_len {
+            self.tail.copy_within(src.start - self.prefix_len..src.end - self.prefix_len, dst - self.prefix_len);
+        } else {
+            self.materialize().copy_within(src, dst);
+        }
+    }
+
+    pub fn to_vec(&self) -> Vec<T> {
+        let mut v = Vec::with_capacity(self.len());
+        v.extend_from_slice(self.prefix());
+        v.extend_from_slice(&self.tail);
+        v
+    }
+}
+
+impl<T: Copy> PrefixIndex<T> for usize {
+    type Output = T;
+    #[inline]
+    fn get_from(self, col: &PrefixCol<T>) -> Option<&T> {
+        if self < col.prefix_len {
+            // SAFETY: `self < col.prefix_len`, bounds verified in `from_shared`.
+            Some(unsafe { &*col.prefix_ptr.add(self) })
+        } else {
+            col.tail.get(self - col.prefix_len)
+        }
+    }
+}
+
+impl<T: Copy> PrefixIndex<T> for std::ops::Range<usize> {
+    type Output = [T];
+    #[inline]
+    fn get_from(self, col: &PrefixCol<T>) -> Option<&[T]> {
+        if self.start > self.end || self.end > col.len() {
+            return None;
+        }
+        if self.start == self.end {
+            return Some(&[]);
+        }
+        if self.end <= col.prefix_len {
+            col.prefix().get(self)
+        } else if self.start >= col.prefix_len {
+            col.tail.get(self.start - col.prefix_len..self.end - col.prefix_len)
+        } else {
+            None
+        }
+    }
+}
+
+impl<T: Copy> PrefixIndex<T> for std::ops::RangeFrom<usize> {
+    type Output = [T];
+    #[inline]
+    fn get_from(self, col: &PrefixCol<T>) -> Option<&[T]> {
+        if self.start > col.len() {
+            return None;
+        }
+        if self.start >= col.prefix_len {
+            col.tail.get(self.start - col.prefix_len..)
+        } else if col.tail.is_empty() {
+            col.prefix().get(self.start..)
+        } else {
+            None
+        }
+    }
+}
+
+impl<T: Copy> std::ops::Index<usize> for PrefixCol<T> {
+    type Output = T;
+    #[inline]
+    fn index(&self, i: usize) -> &T {
+        if i < self.prefix_len {
+            // SAFETY: `i < self.prefix_len`, bounds verified in `from_shared`.
+            unsafe { &*self.prefix_ptr.add(i) }
+        } else {
+            &self.tail[i - self.prefix_len]
+        }
+    }
+}
+
+impl<T: Copy> std::ops::Index<std::ops::Range<usize>> for PrefixCol<T> {
+    type Output = [T];
+    #[inline]
+    fn index(&self, r: std::ops::Range<usize>) -> &[T] {
+        if r.start == r.end && r.start <= self.len() {
+            return &[];
+        }
+        if r.end <= self.prefix_len {
+            &self.prefix()[r]
+        } else if r.start >= self.prefix_len {
+            &self.tail[r.start - self.prefix_len..r.end - self.prefix_len]
+        } else {
+            panic!("PrefixCol range {}..{} crosses prefix boundary {}", r.start, r.end, self.prefix_len);
+        }
+    }
+}
+
+impl<T: Copy> std::ops::Index<std::ops::RangeFrom<usize>> for PrefixCol<T> {
+    type Output = [T];
+    #[inline]
+    fn index(&self, r: std::ops::RangeFrom<usize>) -> &[T] {
+        if r.start >= self.prefix_len {
+            &self.tail[r.start - self.prefix_len..]
+        } else if self.tail.is_empty() {
+            &self.prefix()[r.start..]
+        } else {
+            panic!("PrefixCol range {}.. crosses prefix boundary {}", r.start, self.prefix_len);
+        }
+    }
+}
+
+impl<T: Copy> std::ops::IndexMut<usize> for PrefixCol<T> {
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        if i >= self.prefix_len {
+            &mut self.tail[i - self.prefix_len]
+        } else {
+            &mut self.materialize()[i]
+        }
+    }
+}
+
+impl<T: Copy + PartialEq> PartialEq for PrefixCol<T> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        if self.prefix_len == other.prefix_len {
+            return self.prefix() == other.prefix() && self.tail == other.tail;
+        }
+        self.iter().eq(other.iter())
+    }
+}
+
+impl<T: Copy + Eq> Eq for PrefixCol<T> {}
+
+impl<T: Copy + PartialEq> PartialEq<[T]> for PrefixCol<T> {
+    fn eq(&self, other: &[T]) -> bool {
+        self.len() == other.len()
+            && self.prefix() == &other[..self.prefix_len]
+            && self.tail.as_slice() == &other[self.prefix_len..]
+    }
+}
+
+impl<T: Copy + PartialEq> PartialEq<Vec<T>> for PrefixCol<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        *self == *other.as_slice()
+    }
+}
+
+impl<T: Copy + std::fmt::Debug> std::fmt::Debug for PrefixCol<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<T: Copy + std::hash::Hash> std::hash::Hash for PrefixCol<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.len().hash(state);
+        for item in self.iter() {
+            item.hash(state);
+        }
+    }
+}
 
 /// Struct-of-arrays token buffer.
 #[derive(Default, Clone)]
 pub struct Toks {
     pub kind: Vec<u8>,
     pub flags: Vec<u8>,
-    pub lo: Vec<u32>,
-    pub hi: Vec<u32>,
+    pub lo: PrefixCol<u32>,
+    pub hi: PrefixCol<u32>,
     pub aux: Vec<u32>,
     pub ctx: Vec<u32>,
 }
@@ -160,8 +598,8 @@ impl Toks {
         Toks {
             kind: kind.to_vec(),
             flags: flags.to_vec(),
-            lo: lo.to_vec(),
-            hi: hi.to_vec(),
+            lo: PrefixCol::from(lo.to_vec()),
+            hi: PrefixCol::from(hi.to_vec()),
             aux: aux.to_vec(),
             ctx: vec![0; n],
         }
@@ -182,7 +620,7 @@ pub const EXT_BASE: u32 = 0x8000_0000;
 /// Source bytes: the loaded files plus an extension for synthesized text.
 #[derive(Clone)]
 pub struct Source {
-    pub base: Vec<u8>,
+    pub base: PrefixCol<u8>,
     pub ext: Vec<u8>,
 }
 
@@ -202,7 +640,7 @@ impl Source {
                 v
             })
             .clone();
-        Source { base, ext }
+        Source { base: PrefixCol::from(base), ext }
     }
     #[inline]
     pub fn text(&self, lo: u32, hi: u32) -> &[u8] {
@@ -240,18 +678,67 @@ pub struct Symbols {
     index: Option<SymIndex>,
 }
 
+/// Zero-copy read-only aligned `u64` slot slice backed by a shared byte buffer (e.g. an `mmap`'d `.cpack`).
+#[derive(Clone)]
+struct MmapU64Slice {
+    _owner: SharedBytes,
+    ptr: *const u64,
+    len: usize,
+}
+
+// SAFETY: `_owner` is `Arc<dyn AsRef<[u8]> + Send + Sync>` keeping the immutable aligned `u64` array alive.
+unsafe impl Send for MmapU64Slice {}
+unsafe impl Sync for MmapU64Slice {}
+
+impl MmapU64Slice {
+    fn from_shared(owner: SharedBytes, byte_off: usize, count: usize) -> Option<Self> {
+        if !cfg!(target_endian = "little") || count == 0 || !count.is_power_of_two() {
+            return None;
+        }
+        let bytes = (*owner).as_ref();
+        let end = byte_off.checked_add(count.checked_mul(8)?)?;
+        if end > bytes.len() {
+            return None;
+        }
+        // SAFETY: `byte_off <= bytes.len()`.
+        let ptr = unsafe { bytes.as_ptr().add(byte_off) };
+        if (ptr as usize) % std::mem::align_of::<u64>() != 0 {
+            return None;
+        }
+        Some(Self { _owner: owner, ptr: ptr.cast::<u64>(), len: count })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        // SAFETY: bounds, alignment, endianness, and lifetime via `_owner` were verified in `from_shared`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
 /// Text -> id: an open-addressing table of `(hash32 << 32) | id` (no key is stored; the 32-bit hash tag rejects
 /// collisions without chasing `lo`/`hi`/`src.base` cache lines).
+///
+/// When restored from a `FrontSnapshot`, `prefix` mounts the immutable `std` table directly from the shared read-only
+/// `mmap` (`0` bytes copied, `0` private dirty RAM), while any newly interned symbols go into the small `slots` delta.
 #[derive(Clone)]
 struct SymIndex {
+    prefix: Option<MmapU64Slice>,
+    prefix_mask: usize,
+    prefix_n: usize,
     slots: Vec<u64>,
     mask: usize,
     n: usize,
 }
 
 impl SymIndex {
-    /// Doubles the slot table using the 32-bit hash tag already stored in each occupied slot (zero `src` reads,
-    /// zero re-hashing, zero string comparisons) and inserts `new_entry` (guaranteed distinct from existing entries).
+    fn owned(slots: Vec<u64>, n: usize) -> Self {
+        let mask = slots.len().saturating_sub(1);
+        Self { prefix: None, prefix_mask: 0, prefix_n: 0, slots, mask, n }
+    }
+
+    /// Doubles the mutable `slots` table (or initializes a small `4096`-slot delta table when empty) using the 32-bit
+    /// hash tag already stored in each occupied slot (zero `src` reads, zero re-hashing, zero string comparisons) and
+    /// inserts `new_entry` (guaranteed distinct from existing entries).
     #[cold]
     fn grow_and_insert(&mut self, new_entry: u64) {
         let new_cap = (self.slots.len() * 2).max(4096);
@@ -274,6 +761,32 @@ impl SymIndex {
         self.slots = new_slots;
         self.mask = new_mask;
         self.n += 1;
+    }
+
+    /// Merges an immutable `prefix` + mutable `slots` delta into a single flat owned table using the stored 32-bit
+    /// hash tags (zero `src` reads, zero re-hashing).
+    fn flatten(&mut self) {
+        let Some(pref) = self.prefix.take() else {
+            return;
+        };
+        let total = self.prefix_n + self.n;
+        let new_cap = (total * 2 + 4096).next_power_of_two();
+        let new_mask = new_cap - 1;
+        let mut new_slots = vec![EMPTY_SLOT; new_cap];
+        for &slot in pref.as_slice().iter().chain(self.slots.iter()) {
+            if slot != EMPTY_SLOT {
+                let mut j = ((slot >> 32) as usize) & new_mask;
+                while new_slots[j] != EMPTY_SLOT {
+                    j = (j + 1) & new_mask;
+                }
+                new_slots[j] = slot;
+            }
+        }
+        self.prefix_mask = 0;
+        self.prefix_n = 0;
+        self.slots = new_slots;
+        self.mask = new_mask;
+        self.n = total;
     }
 }
 
@@ -369,10 +882,26 @@ impl Symbols {
         self.index.take().map(|ix| ix.slots)
     }
     /// Raw open-addressed hash slots and occupied-entry count of the prepared index, for zero-rebuild snapshot
-    /// serialization (`FrontSnapshot`).
+    /// serialization (`FrontSnapshot`). Returns `None` if a shared `mmap` prefix also has delta entries (call
+    /// [`flatten_index`](Self::flatten_index) first if re-serializing an extended snapshot).
     pub fn index_slots(&self) -> Option<(&[u64], usize)> {
         let ix = self.index.as_ref()?;
-        Some((&ix.slots, ix.n))
+        match &ix.prefix {
+            None => Some((&ix.slots, ix.n)),
+            Some(pref) if ix.slots.is_empty() => Some((pref.as_slice(), ix.prefix_n)),
+            Some(_) => None,
+        }
+    }
+    /// Whether the prepared lookup index is currently backed by a zero-copy shared `mmap` prefix.
+    pub fn has_shared_index(&self) -> bool {
+        self.index.as_ref().is_some_and(|ix| ix.prefix.is_some())
+    }
+    /// Flattens a `(shared prefix + mutable delta)` lookup index into a single flat owned slot array without touching
+    /// `src` (only needed when capturing a new snapshot from an already snapshot-extended `Expander`).
+    pub fn flatten_index(&mut self) {
+        if let Some(ix) = self.index.as_mut() {
+            ix.flatten();
+        }
     }
     /// Installs a pre-built open-addressed index restored from a snapshot (`slots.len()` must be a non-zero power of
     /// two strictly greater than `n` so lookups always terminate). Returns `true` if installed.
@@ -381,7 +910,26 @@ impl Symbols {
         if cap == 0 || !cap.is_power_of_two() || n >= cap {
             return false;
         }
-        self.index = Some(SymIndex { slots, mask: cap - 1, n });
+        self.index = Some(SymIndex::owned(slots, n));
+        true
+    }
+    /// Mounts a pre-built open-addressed index directly from a zero-copy shared byte buffer (e.g., an `mmap`'d
+    /// `.cpack` file) without copying the `4–8 MiB` slot array into private heap memory. Returns `true` if mounted.
+    pub fn set_index_from_shared(&mut self, owner: SharedBytes, byte_off: usize, count: usize, n: usize) -> bool {
+        if n >= count {
+            return false;
+        }
+        let Some(pref) = MmapU64Slice::from_shared(owner, byte_off, count) else {
+            return false;
+        };
+        self.index = Some(SymIndex {
+            prefix: Some(pref),
+            prefix_mask: count - 1,
+            prefix_n: n,
+            slots: Vec::new(),
+            mask: 0,
+            n: 0,
+        });
         true
     }
     pub fn text<'a>(&self, src: &'a Source, id: u32) -> &'a [u8] {
@@ -403,30 +951,44 @@ impl Symbols {
         self.lookup(src, text, self.index.as_ref()?)
     }
     #[inline]
-    fn lookup(&self, src: &Source, text: &[u8], ix: &SymIndex) -> Option<u32> {
-        let h = text_hash(text);
-        let tag = (h as u64) << 32;
-        let mut i = (h as usize) & ix.mask;
+    fn probe_slice(&self, src: &Source, text: &[u8], slots: &[u64], mask: usize, h: u32, tag: u64) -> Result<u32, usize> {
+        let mut i = (h as usize) & mask;
         loop {
-            let slot = ix.slots[i];
+            let slot = slots[i];
             if slot == EMPTY_SLOT {
-                return None;
+                return Err(i);
             }
             if (slot & 0xFFFF_FFFF_0000_0000) == tag {
                 let id = slot as u32;
                 if self.text(src, id) == text {
-                    return Some(id);
+                    return Ok(id);
                 }
             }
-            i = (i + 1) & ix.mask;
+            i = (i + 1) & mask;
         }
+    }
+    #[inline]
+    fn lookup(&self, src: &Source, text: &[u8], ix: &SymIndex) -> Option<u32> {
+        let h = text_hash(text);
+        let tag = (h as u64) << 32;
+        if let Some(pref) = &ix.prefix
+            && let Ok(id) = self.probe_slice(src, text, pref.as_slice(), ix.prefix_mask, h, tag)
+        {
+            return Some(id);
+        }
+        if !ix.slots.is_empty()
+            && let Ok(id) = self.probe_slice(src, text, &ix.slots, ix.mask, h, tag)
+        {
+            return Some(id);
+        }
+        None
     }
     fn build(&self, src: &Source) -> SymIndex {
         self.build_with(|id| self.text(src, id))
     }
     fn build_with<'a>(&self, text: impl Fn(u32) -> &'a [u8]) -> SymIndex {
         let cap = (self.lo.len() * 2 + 4096).next_power_of_two();
-        let mut ix = SymIndex { slots: vec![EMPTY_SLOT; cap], mask: cap - 1, n: 0 };
+        let mut ix = SymIndex::owned(vec![EMPTY_SLOT; cap], 0);
         for id in 0..self.lo.len() as u32 {
             insert_with(&text, &mut ix, id);
         }
@@ -471,7 +1033,8 @@ impl Symbols {
         let part_shift = part_size.trailing_zeros();
 
         // Phase 1: hash all symbols in ascending contiguous chunks across `pool` and bucket by partition.
-        let n_chunks = (pool.threads() * 2).min(n.div_ceil(1024)).max(1);
+        // One chunk per worker thread (`>= 2048` syms) halves `Vec` bucket allocations and serial drop time.
+        let n_chunks = pool.threads().min(n.div_ceil(2048)).max(1);
         let chunk_len = n.div_ceil(n_chunks);
         let mut chunk_buckets: Vec<[Vec<(u32, u32)>; PARTS]> =
             (0..n_chunks).map(|_| std::array::from_fn(|_| Vec::new())).collect();
@@ -545,7 +1108,7 @@ impl Symbols {
         // SAFETY: all `PARTS` contiguous slices covering `0..cap` were initialized above.
         unsafe { slots.set_len(cap) };
         drop(chunk_buckets);
-        let mut ix = SymIndex { slots, mask, n: part_n.iter().sum() };
+        let mut ix = SymIndex::owned(slots, part_n.iter().sum());
 
         // Phase 3: finish any partition-boundary wraparounds serially in ascending `id` order.
         let mut all_ov: Vec<(u32, u32)> = Vec::new();
@@ -590,30 +1153,30 @@ impl Symbols {
         let h = text_hash(text);
         let tag = (h as u64) << 32;
         let ix = self.index.as_ref().unwrap();
-        let mut i = (h as usize) & ix.mask;
-        loop {
-            let slot = ix.slots[i];
-            if slot == EMPTY_SLOT {
-                break;
-            }
-            if (slot & 0xFFFF_FFFF_0000_0000) == tag {
-                let id = slot as u32;
-                if self.text(src, id) == text {
-                    return id;
-                }
-            }
-            i = (i + 1) & ix.mask;
+        if let Some(pref) = &ix.prefix
+            && let Ok(id) = self.probe_slice(src, text, pref.as_slice(), ix.prefix_mask, h, tag)
+        {
+            return id;
         }
+        let empty_slot = if !ix.slots.is_empty() {
+            match self.probe_slice(src, text, &ix.slots, ix.mask, h, tag) {
+                Ok(id) => return id,
+                Err(slot_i) => Some(slot_i),
+            }
+        } else {
+            None
+        };
         let (lo, hi) = src.add(text);
         let id = self.lo.len() as u32;
         self.lo.push(lo);
         self.hi.push(hi);
         let ix = self.index.as_mut().unwrap();
-        if (ix.n + 1) * 2 > ix.slots.len() {
-            ix.grow_and_insert(tag | (id as u64));
-        } else {
-            ix.slots[i] = tag | (id as u64);
-            ix.n += 1;
+        match empty_slot {
+            Some(i) if (ix.n + 1) * 2 <= ix.slots.len() => {
+                ix.slots[i] = tag | (id as u64);
+                ix.n += 1;
+            }
+            _ => ix.grow_and_insert(tag | (id as u64)),
         }
         id
     }
@@ -625,29 +1188,29 @@ impl Symbols {
         let h = text_hash(text);
         let tag = (h as u64) << 32;
         let ix = self.index.as_ref().unwrap();
-        let mut i = (h as usize) & ix.mask;
-        loop {
-            let slot = ix.slots[i];
-            if slot == EMPTY_SLOT {
-                break;
-            }
-            if (slot & 0xFFFF_FFFF_0000_0000) == tag {
-                let id = slot as u32;
-                if self.text(src, id) == text {
-                    return id;
-                }
-            }
-            i = (i + 1) & ix.mask;
+        if let Some(pref) = &ix.prefix
+            && let Ok(id) = self.probe_slice(src, text, pref.as_slice(), ix.prefix_mask, h, tag)
+        {
+            return id;
         }
+        let empty_slot = if !ix.slots.is_empty() {
+            match self.probe_slice(src, text, &ix.slots, ix.mask, h, tag) {
+                Ok(id) => return id,
+                Err(slot_i) => Some(slot_i),
+            }
+        } else {
+            None
+        };
         let id = self.lo.len() as u32;
         self.lo.push(lo);
         self.hi.push(hi);
         let ix = self.index.as_mut().unwrap();
-        if (ix.n + 1) * 2 > ix.slots.len() {
-            ix.grow_and_insert(tag | (id as u64));
-        } else {
-            ix.slots[i] = tag | (id as u64);
-            ix.n += 1;
+        match empty_slot {
+            Some(i) if (ix.n + 1) * 2 <= ix.slots.len() => {
+                ix.slots[i] = tag | (id as u64);
+                ix.n += 1;
+            }
+            _ => ix.grow_and_insert(tag | (id as u64)),
         }
         id
     }
@@ -804,7 +1367,7 @@ mod tests {
         let mut a = Symbols::new(lo.clone(), hi.clone());
         a.prepare(&src);
         let mut b = Symbols::new(lo, hi);
-        b.prepare_over_slices(&src.base, &src.ext);
+        b.prepare_over_slices(src.base.tail(), &src.ext);
 
         for probe in [b"fn".as_slice(), b"alpha", b"beta", b"gamma_synth", b"missing_sym"] {
             assert_eq!(b.peek(&src, probe), a.peek(&src, probe), "probe {:?}", std::str::from_utf8(probe));
@@ -838,9 +1401,9 @@ mod tests {
         hi.push(ext_hi);
 
         let mut serial = Symbols::new(lo.clone(), hi.clone());
-        serial.prepare_over_slices(&src.base, &src.ext);
+        serial.prepare_over_slices(src.base.tail(), &src.ext);
         let mut par = Symbols::new(lo, hi);
-        par.prepare_over_slices_par(&src.base, &src.ext, concorde_cpu::shared_pool());
+        par.prepare_over_slices_par(src.base.tail(), &src.ext, concorde_cpu::shared_pool());
 
         assert_eq!(par.index.as_ref().unwrap().n, serial.index.as_ref().unwrap().n);
         for name in &names {
@@ -981,5 +1544,83 @@ mod tests {
         assert_eq!(syms.text(&src, id), b"wave138_sym");
         assert_eq!(syms.find(&src, b"wave138_sym"), Some(id));
         assert!(syms.is_prepared());
+    }
+
+    #[test]
+    fn wave122_zero_copy_prefix_col_and_shared_sym_index() {
+        // 1. `PrefixCol<u8>` & `PrefixCol<u32>` mounted from an aligned shared backing.
+        let mut backing = vec![0u8; 64];
+        backing[0..10].copy_from_slice(b"hello_std!");
+        let u32_off = 16usize;
+        for (i, v) in [10u32, 20, 30, 40].iter().enumerate() {
+            backing[u32_off + i * 4..u32_off + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let shared: SharedBytes = std::sync::Arc::new(backing);
+
+        let mut bytes = PrefixCol::<u8>::from_shared(shared.clone(), 0, 10, 8).expect("aligned u8 prefix");
+        assert_eq!(bytes.prefix_len(), 10);
+        bytes.extend_from_slice(b"user_tail");
+        assert_eq!(bytes.len(), 19);
+        assert_eq!(&bytes[0..10], b"hello_std!");
+        assert_eq!(&bytes[10..19], b"user_tail");
+        assert_eq!(bytes.get(0), Some(&b'h'));
+        assert_eq!(bytes.get(10), Some(&b'u'));
+        assert_eq!(bytes.get(0..5), Some(&b"hello"[..]));
+        assert_eq!(bytes.get(10..14), Some(&b"user"[..]));
+        assert_eq!(bytes.get(8..12), None); // crosses prefix/tail boundary
+        assert_eq!(&bytes[10..], b"user_tail");
+
+        let mut cols = PrefixCol::<u32>::from_shared(shared.clone(), u32_off, 4, 4).expect("aligned u32 prefix");
+        cols.extend_from_slice(&[50, 60]);
+        assert_eq!(cols.to_vec(), vec![10, 20, 30, 40, 50, 60]);
+        cols.extend_from_within(2..5); // crosses prefix/tail boundary!
+        assert_eq!(cols.to_vec(), vec![10, 20, 30, 40, 50, 60, 30, 40, 50]);
+        // Mutating inside prefix materializes transparently.
+        cols[1] = 200;
+        assert_eq!(cols.prefix_len(), 0);
+        assert_eq!(cols.to_vec(), vec![10, 200, 30, 40, 50, 60, 30, 40, 50]);
+        // Unaligned u32 offset safely returns None.
+        assert!(PrefixCol::<u32>::from_shared(shared, u32_off + 1, 2, 0).is_none());
+
+        // 2. Zero-copy shared `SymIndex` prefix + delta `intern` + `intern_at` + `flatten_index`.
+        let mut src = Source::new(b"std_alpha std_beta ".to_vec());
+        let n_pre = concorde_lex::sym::PRESEEDED.len();
+        let mut syms = Symbols::new(vec![u32::MAX; n_pre], vec![u32::MAX; n_pre]);
+        syms.lo.extend_from_slice(&[0, 10]);
+        syms.hi.extend_from_slice(&[9, 18]);
+        syms.prepare(&src);
+        let (slots, n_entries) = syms.index_slots().expect("flat slots");
+        let mut raw_bytes = Vec::with_capacity(slots.len() * 8);
+        for &s in slots {
+            raw_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let slot_shared: SharedBytes = std::sync::Arc::new(raw_bytes);
+        let mut restored = Symbols::new(syms.lo.clone(), syms.hi.clone());
+        assert!(restored.set_index_from_shared(slot_shared, 0, slots.len(), n_entries));
+        assert!(restored.has_shared_index());
+        assert_eq!(restored.index.as_ref().unwrap().slots.len(), 0, "delta must stay empty until new intern");
+        assert_eq!(restored.peek(&src, b"std_alpha"), syms.peek(&src, b"std_alpha"));
+        assert_eq!(restored.peek(&src, b"fn"), Some(concorde_lex::sym::KW_FN));
+        assert_eq!(restored.peek(&src, b"user_new"), None);
+
+        // Interning an existing prefix symbol must NOT allocate delta!
+        assert_eq!(restored.intern(&mut src, b"std_beta"), syms.peek(&src, b"std_beta").unwrap());
+        assert_eq!(restored.index.as_ref().unwrap().slots.len(), 0);
+
+        // Interning new symbols populates only the small delta table.
+        let id_u1 = restored.intern(&mut src, b"user_delta_one");
+        let (lo_u2, hi_u2) = src.add(b"user_delta_two");
+        let id_u2 = restored.intern_at(&src, lo_u2, hi_u2);
+        assert_eq!(restored.peek(&src, b"user_delta_one"), Some(id_u1));
+        assert_eq!(restored.peek(&src, b"user_delta_two"), Some(id_u2));
+        assert_eq!(restored.intern(&mut src, b"user_delta_one"), id_u1);
+        assert_eq!(restored.intern_at(&src, lo_u2, hi_u2), id_u2);
+        assert!(restored.index_slots().is_none(), "prefix + non-empty delta needs flatten before re-serialize");
+        restored.flatten_index();
+        assert!(!restored.has_shared_index());
+        assert!(restored.index_slots().is_some());
+        assert_eq!(restored.peek(&src, b"std_alpha"), syms.peek(&src, b"std_alpha"));
+        assert_eq!(restored.peek(&src, b"user_delta_one"), Some(id_u1));
+        assert_eq!(restored.peek(&src, b"user_delta_two"), Some(id_u2));
     }
 }

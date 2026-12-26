@@ -152,14 +152,16 @@ pub fn classify_scalar(t: &Tokens, lo: usize, hi: usize, out: &mut [u8]) {
     }
 }
 
-/// The class of a non-raw identifier whose symbol `a` is not a keyword: `REUSE` and `PIN` for the contextual keywords
-/// among the pre-seeded names, else `IDENT`.
+/// The class of a non-raw identifier whose symbol `a` is not a keyword: `REUSE`, `PIN`, and `BUILTIN` (for Rust
+/// 1.101 `k#name`, sharing `builtin`'s grammar class while keeping its symbol for ordinary variable resolution),
+/// else `IDENT`.
 #[inline(always)]
 pub(super) fn contextual_class(a: u32) -> u8 {
     use concorde_lex::sym;
     match a {
         sym::S_REUSE => c::REUSE,
         sym::S_PIN => c::PIN,
+        sym::S_K => c::BUILTIN,
         _ => c::IDENT,
     }
 }

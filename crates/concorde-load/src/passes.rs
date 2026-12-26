@@ -197,10 +197,38 @@ fn dead_pass_impl<const ATOMIC: bool>(cx: &PassCx, lo: usize, hi: usize) {
         std: cx.known.id(K::Std),
     };
     let mut f = cx.file_node_end.partition_point(|&e| e as usize <= lo);
-    for (off, &h) in a.head[lo..hi].iter().enumerate() {
-        if ast::kind_of(h) == ast::ATTR {
+    let heads = &a.head[lo..hi];
+    let len = heads.len();
+    let mut off = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    if len >= 16 && concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        // SAFETY: `off + 16 <= len` keeps all 4-lane loads in bounds and NEON is verified.
+        unsafe {
+            let p = heads.as_ptr();
+            let v_mask = vdupq_n_u32(0xFFFF);
+            let v_attr = vdupq_n_u32(ast::ATTR as u32);
+            while off + 16 <= len {
+                let m0 = vceqq_u32(vandq_u32(vld1q_u32(p.add(off)), v_mask), v_attr);
+                let m1 = vceqq_u32(vandq_u32(vld1q_u32(p.add(off + 4)), v_mask), v_attr);
+                let m2 = vceqq_u32(vandq_u32(vld1q_u32(p.add(off + 8)), v_mask), v_attr);
+                let m3 = vceqq_u32(vandq_u32(vld1q_u32(p.add(off + 12)), v_mask), v_attr);
+                if vmaxvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3))) != 0 {
+                    for k in off..off + 16 {
+                        if ast::kind_of(heads[k]) == ast::ATTR {
+                            handle_attr::<ATOMIC>(cx, lo + k, &mut f, syms);
+                        }
+                    }
+                }
+                off += 16;
+            }
+        }
+    }
+    while off < len {
+        if ast::kind_of(heads[off]) == ast::ATTR {
             handle_attr::<ATOMIC>(cx, lo + off, &mut f, syms);
         }
+        off += 1;
     }
 }
 

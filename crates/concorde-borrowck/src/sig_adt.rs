@@ -10,12 +10,18 @@ use concorde_ty::solve_cpu::World;
 use concorde_ty::solve_cpu::tcx::FxMap;
 use std::sync::Arc;
 
-/// Per-field region bucket mask for a multi-region struct `S<'a, Rest...>`:
+/// Directional outlives spill bit: constructing an enum variant whose field lifetime must outlive a lifetime
+/// in the opposite bucket (`'a: 'b` on `First(&'a T)` or `'b: 'a` on `Second(&'b T)`) flows into BOTH buckets
+/// at construction, while pattern-matching the variant strips this bit to read only the declared field slot.
+pub(crate) const BOUND_SPILL: u8 = 32;
+
+/// Per-field region bucket mask for a multi-region struct or enum variant `S<'a, Rest...>`:
 /// - bit 0 (`1`): field mentions the leading borrow group (`'a`, plus any type param that only co-occurs with `'a`)
 /// - bit 1 (`2`): field mentions the remaining group (`'tcx` / other lifetimes & type params)
 /// - bit 2 (`4`): field is `&'a [mut] T` (or `adt_top_aligned`) whose inner part does not mention `'a`
 /// - bit 3 (`8`): field is `&'a [mut] (dyn Fn*(...) + 'a)`
 /// - bit 4 (`16`): field is `&'inner T<'top>` (swapped outer/inner buckets)
+/// - bit 5 (`32`, [`BOUND_SPILL`]): enum variant construction must also satisfy an outlives bound into the other bucket
 pub fn struct_field_buckets(ar: Arena<'_>, w: &World, fields: &[u32], adt: u32) -> Option<Vec<u8>> {
     if fields.is_empty() {
         return None;
@@ -49,7 +55,10 @@ pub fn struct_field_buckets(ar: Arena<'_>, w: &World, fields: &[u32], adt: u32) 
         field_atoms.push(atoms);
     }
     let mut top_atoms = vec![top_lt];
-    if lts.len() >= 2 {
+    // For a single variant of a multi-lifetime enum, `fields` only covers that variant, so field co-occurrence
+    // cannot assign type parameters to `top_atoms`, and `'a: 'b` must stay directional (never merging `'b` into `'a`).
+    let split_enum = owner != adt && lts.len() >= 2;
+    if lts.len() >= 2 && !split_enum {
         for &p in &sc.params {
             let pa = A_PARAM | p as u64;
             let (mut seen, mut only_with_top) = (false, true);
@@ -67,8 +76,9 @@ pub fn struct_field_buckets(ar: Arena<'_>, w: &World, fields: &[u32], adt: u32) 
             }
         }
     }
-    let is_top = |a: u64| top_atoms.iter().any(|&t| a == t || reaches(&sc, t, a));
+    let is_top = |a: u64| top_atoms.iter().any(|&t| a == t || (!split_enum && reaches(&sc, t, a)));
     let is_inner = |a: u64| !is_top(a) && a != A_STATIC && (is_named(a) || is_param(a) || a == A_SELF);
+    let top_outlives_inner = split_enum && sc.outlives.iter().any(|&(a, b)| a == top_lt && b != top_lt);
     let mut out = Vec::with_capacity(fields.len());
     let mut scratch = vec![];
     for (fty, atoms) in field_tys.into_iter().zip(field_atoms) {
@@ -106,8 +116,18 @@ pub fn struct_field_buckets(ar: Arena<'_>, w: &World, fields: &[u32], adt: u32) 
         } else if has_top && has_inner && adt_top_aligned(&mut wk, fty, &is_top, 0) {
             outer_ref_top = true;
         }
+        // Directional outlives at construction: a longer lifetime (`'a: 'b` or `'b: 'a`) spills into both buckets so
+        // constructing the longer-lived variant with a short local is rejected when the shorter variant escapes, while
+        // constructing the shorter-lived variant never contaminates the longer-lived bucket.
+        let spill = (has_top && top_outlives_inner)
+            || (split_enum && has_inner && atoms.iter().any(|&a| is_inner(a) && reaches(&sc, a, top_lt)));
         out.push(
-            (has_top as u8) | ((has_inner as u8) << 1) | ((outer_ref_top as u8) << 2) | ((dyn_fn_top as u8) << 3) | ((outer_ref_inner as u8) << 4),
+            (has_top as u8)
+                | ((has_inner as u8) << 1)
+                | ((outer_ref_top as u8) << 2)
+                | ((dyn_fn_top as u8) << 3)
+                | ((outer_ref_inner as u8) << 4)
+                | (u8::from(spill) * BOUND_SPILL),
         );
     }
     Some(out)

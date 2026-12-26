@@ -142,9 +142,10 @@ pub const PRESEEDED: &[&str] = &[
     "rustc_pass_by_value",
     "rustc_diagnostic_item",
     "rustc_non_const_trait_method",
-    // Contextual keywords the parser classifies (`concorde-syntax` classes `REUSE`, `PIN`).
+    // Contextual keywords the parser classifies (`concorde-syntax` classes `REUSE`, `PIN`, and Rust 1.101 `k#name`).
     "reuse",
     "pin",
+    "k",
 ];
 
 macro_rules! syms {
@@ -178,11 +179,11 @@ syms! {
     S_RUSTC_INTRINSIC_CONST_STABLE_INDIRECT = 125, S_RUSTC_FORCE_INLINE = 126, S_RUSTC_INSIGNIFICANT_DTOR = 127,
     S_RUSTC_STD_INTERNAL_SYMBOL = 128, S_RUSTC_DO_NOT_CONST_CHECK = 129, S_RUSTC_NEVER_RETURNS_NULL_PTR = 130,
     S_RUSTC_MAIN = 131, S_RUSTC_PASS_BY_VALUE = 132, S_RUSTC_DIAGNOSTIC_ITEM = 133,
-    S_RUSTC_NON_CONST_TRAIT_METHOD = 134, S_REUSE = 135, S_PIN = 136,
+    S_RUSTC_NON_CONST_TRAIT_METHOD = 134, S_REUSE = 135, S_PIN = 136, S_K = 137,
 }
 
 /// Number of pre-seeded symbols; the first dynamically numbered symbol gets this id.
-pub const FIRST_DYNAMIC: u32 = 137;
+pub const FIRST_DYNAMIC: u32 = 138;
 
 /// Symbols below this id are the keyword classes of the parser (`concorde-syntax::classes`); the names after them are
 /// ordinary identifiers to it.

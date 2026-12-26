@@ -66,7 +66,7 @@ fn compile_raw_with_context_pin(
     drop(time);
     check::after("peep", &f.name, &mf, true);
     let _time = scope("x64.emit");
-    let compiled = emit::emit_fn(&mf)?;
+    let compiled = emit::emit_fn_with_cold_split(&mf, !t.macos)?;
     if let Some(known) = known {
         known.publish(f.func_id, ipra::overwritten(&mf, f.func_id, known));
     }
@@ -5398,5 +5398,799 @@ mod tests {
             out.status,
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn wave120_swisstable_hit_backedge_cmpimm8_2lea_vecextract0_const_alu_and_short_br_live_rosetta() {
+        use crate::ir::{AbiReg, CallInfo, CallTarget, FltBinOp, Inst, IntBinOp, SsaFn, Terminator, Ty, VecElem};
+        use concorde_codegen::ir::{Caps, ModuleBuf};
+        use concorde_codegen::x86::compile_macho_bytes;
+        use concorde_gpu::MetalContext;
+        use std::process::Command;
+
+        // 1. Verify `CmpImm8` narrowing (`cmp r8, 0xff` -> 2..4B instead of 7B `cmp r32, 0xff`),
+        //    2-`Lea` collapse (`lea rcx, [rbx + 17]; lea rax, [rax + rcx]` -> `lea rax, [rax + rbx + 17]`),
+        //    and inlined backedge trampoline hot-backedge inversion (`je exit; jmp hdr` -> `jne hdr; jmp exit`)!
+        let mut mf_peep = mir::X64Func {
+            func_id: 10,
+            blocks: vec![
+                // b0 (entry): setup trampoline b5 (`xor ebx, ebx; jmp b1`)
+                mir::X64Block {
+                    insts: vec![
+                        mir::X64Inst::Test { is64: true, lhs: mir::X64Reg::phys(mir::RDI), rhs: mir::X64Reg::phys(mir::RDI) },
+                        mir::X64Inst::Jcc { cc: mir::X64Cc::E, target: 4 },
+                        mir::X64Inst::Jmp(5),
+                    ],
+                    succs: vec![4, 5],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                // b1 (outer header): load byte from [rsi], check == 0xff via CmpImm -> CmpImm8
+                mir::X64Block {
+                    insts: vec![
+                        mir::X64Inst::Load {
+                            dst: mir::X64Reg::phys(mir::R8),
+                            size: mir::X64MemSize::U8,
+                            mem: mir::X64Mem::BaseDisp { base: mir::X64Reg::phys(mir::RSI), disp: 0 },
+                        },
+                        mir::X64Inst::CmpImm { is64: false, lhs: mir::X64Reg::phys(mir::R8), imm: 0xFF },
+                        mir::X64Inst::Jcc { cc: mir::X64Cc::E, target: 3 },
+                        mir::X64Inst::Jmp(2),
+                    ],
+                    succs: vec![3, 2],
+                    loop_depth: 1,
+                    is_cold: false,
+                },
+                // b2 (miss fallthrough): 2-Lea collapse `lea rcx, [r8 + 17]; lea rbx, [rbx + rcx]`, decrement rdi, loop
+                mir::X64Block {
+                    insts: vec![
+                        mir::X64Inst::Lea {
+                            dst: mir::X64Reg::phys(mir::RCX),
+                            mem: mir::X64Mem::BaseDisp { base: mir::X64Reg::phys(mir::R8), disp: 17 },
+                        },
+                        mir::X64Inst::Lea {
+                            dst: mir::X64Reg::phys(mir::RBX),
+                            mem: mir::X64Mem::Sib {
+                                base: mir::X64Reg::phys(mir::RBX),
+                                idx: mir::X64Reg::phys(mir::RCX),
+                                scale: 1,
+                                disp: 0,
+                            },
+                        },
+                        mir::X64Inst::AluImm {
+                            dst: mir::X64Reg::phys(mir::RDI),
+                            is64: true,
+                            op: mir::X64AluOp::Sub,
+                            lhs: mir::X64Reg::phys(mir::RDI),
+                            imm: 1,
+                        },
+                        mir::X64Inst::Jcc { cc: mir::X64Cc::Ne, target: 1 },
+                        mir::X64Inst::Jmp(4),
+                    ],
+                    succs: vec![1, 4],
+                    loop_depth: 1,
+                    is_cold: false,
+                },
+                // b3 (single-pred hit trampoline ending with `je exit; jmp b1`): inlined into b1 & inverted to `jne b1; jmp exit`!
+                mir::X64Block {
+                    insts: vec![
+                        mir::X64Inst::AluImm {
+                            dst: mir::X64Reg::phys(mir::RBX),
+                            is64: true,
+                            op: mir::X64AluOp::Add,
+                            lhs: mir::X64Reg::phys(mir::RBX),
+                            imm: 5,
+                        },
+                        mir::X64Inst::AluImm {
+                            dst: mir::X64Reg::phys(mir::RDI),
+                            is64: true,
+                            op: mir::X64AluOp::Sub,
+                            lhs: mir::X64Reg::phys(mir::RDI),
+                            imm: 1,
+                        },
+                        mir::X64Inst::Jcc { cc: mir::X64Cc::E, target: 4 },
+                        mir::X64Inst::Jmp(1),
+                    ],
+                    succs: vec![4, 1],
+                    loop_depth: 1,
+                    is_cold: false,
+                },
+                // b4 (exit)
+                mir::X64Block {
+                    insts: vec![
+                        mir::X64Inst::Mov { dst: mir::X64Reg::phys(mir::RAX), src: mir::X64Reg::phys(mir::RBX), class: mir::X64RegClass::Gpr },
+                        mir::X64Inst::Ret { ret_gpr_mask: 1 << mir::RAX, ret_xmm_mask: 0 },
+                    ],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                // b5 (single-pred setup trampoline for b0 -> b1): inlined into b0!
+                mir::X64Block {
+                    insts: vec![
+                        mir::X64Inst::MovImm { dst: mir::X64Reg::phys(mir::RBX), is64: true, val: 0 },
+                        mir::X64Inst::Jmp(1),
+                    ],
+                    succs: vec![1],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+            ],
+            vreg_class: Vec::new(),
+            vreg_hint: Vec::new(),
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 1 << mir::callee_saved_bit(mir::RBX).unwrap(),
+            has_fp: false,
+            frameless: false,
+            pinned_entry_gpr_mask: 0,
+            features: X64Features::MACOS,
+        };
+        peep::run(&mut mf_peep);
+        assert_eq!(check::lost_flags(&mf_peep), None);
+        // `b1` must use `CmpImm8 { lhs: r8, imm: 0xFF }` AND inline `b3` with inverted `Jcc(Ne, 1); Jmp(4)`!
+        assert!(
+            mf_peep.blocks[1].insts.iter().any(|i| matches!(i, mir::X64Inst::CmpImm8 { imm: 0xFF, .. })),
+            "zext8 CmpImm(0xFF) must narrow to compact CmpImm8: {:?}",
+            mf_peep.blocks[1].insts
+        );
+        let b1_len = mf_peep.blocks[1].insts.len();
+        assert!(
+            b1_len >= 2
+                && matches!(mf_peep.blocks[1].insts[b1_len - 2], mir::X64Inst::Jcc { cc: mir::X64Cc::Ne, target: 1 })
+                && matches!(mf_peep.blocks[1].insts[b1_len - 1], mir::X64Inst::Jmp(4)),
+            "inlined backedge trampoline must invert `je exit; jmp hdr` -> `jne hdr; jmp exit`: {:?}",
+            mf_peep.blocks[1].insts
+        );
+        // `b0` must inline `b5` (`xor ebx, ebx`) and fall straight through into `b1` (0 trailing `Jmp`!)
+        assert!(
+            mf_peep.blocks[5].insts.is_empty()
+                && !matches!(mf_peep.blocks[0].insts.last(), Some(mir::X64Inst::Jmp(_))),
+            "single-pred setup trampoline b5 must inline into b0 for straight fallthrough into b1: {:?}",
+            mf_peep.blocks[0].insts
+        );
+        // `b2` must collapse 2-Lea into a single `Lea { dst: rbx, mem: Sib { base: rbx, idx: r8, scale: 1, disp: 17 } }`!
+        assert!(
+            mf_peep.blocks[2].insts.iter().any(|i| matches!(
+                i,
+                mir::X64Inst::Lea {
+                    dst,
+                    mem: mir::X64Mem::Sib { scale: 1, disp: 17, .. }
+                } if *dst == mir::X64Reg::phys(mir::RBX)
+            )) && mf_peep.blocks[2].insts.iter().filter(|i| matches!(i, mir::X64Inst::Lea { .. })).count() == 1,
+            "2-Lea with dead intermediate must collapse into single 3-op Lea: {:?}",
+            mf_peep.blocks[2].insts
+        );
+        let c_peep = emit::emit_fn(&mf_peep).expect("emit w120 peep");
+
+        // 2. Verify `isel` `IntBin(Xor/And/Or, Const)` -> `AluImm` + `VecExtract(F32, lane=0)` -> zero redundant `movaps`!
+        let mut f_ops = SsaFn::new(1, "w120_ops".into());
+        let ob = f_ops.new_block();
+        let pv = f_ops.new_val(Ty::Ptr);
+        let x = f_ops.new_val(Ty::I64);
+        let c55 = f_ops.new_val(Ty::I64);
+        let xored = f_ops.new_val(Ty::I64);
+        let v = f_ops.new_val(Ty::V128);
+        let l0 = f_ops.new_val(Ty::F32);
+        let l1 = f_ops.new_val(Ty::F32);
+        let fsum = f_ops.new_val(Ty::F32);
+        let isum = f_ops.new_val(Ty::I64);
+        let res = f_ops.new_val(Ty::I64);
+        f_ops.params = vec![(AbiReg::Gpr(0), Ty::Ptr, pv), (AbiReg::Gpr(1), Ty::I64, x)];
+        f_ops.blocks[ob.index()].insts = vec![
+            Inst::Param { dst: pv, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c55, ty: Ty::I64, val: 0x55 },
+            Inst::IntBin { dst: xored, ty: Ty::I64, op: IntBinOp::Xor, lhs: x, rhs: c55 },
+            Inst::VecLoad { dst: v, ptr: pv, off: 0 },
+            Inst::VecExtract { dst: l0, elem: VecElem::F32, dst_ty: Ty::F32, vec: v, lane: 0 },
+            Inst::VecExtract { dst: l1, elem: VecElem::F32, dst_ty: Ty::F32, vec: v, lane: 1 },
+            Inst::FltBin { dst: fsum, ty: Ty::F32, op: FltBinOp::FAdd, lhs: l0, rhs: l1 },
+            Inst::FltToInt { dst: isum, src_ty: Ty::F32, dst_ty: Ty::I64, signed: true, src: fsum },
+            Inst::IntBin { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: xored, rhs: isum },
+        ];
+        f_ops.blocks[ob.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
+        let mut mf_ops = isel::select_fn(&f_ops, &X64Target::MACOS).expect("isel w120_ops");
+        assert!(regalloc::allocate(&mut mf_ops));
+        peep::run(&mut mf_ops);
+        assert!(
+            mf_ops.blocks[0].insts.iter().any(|i| matches!(i, mir::X64Inst::AluImm { op: mir::X64AluOp::Xor, imm: 0x55, .. })),
+            "IntBin(Xor, Const(0x55)) must fold straight into AluImm(Xor, 0x55): {:?}",
+            mf_ops.blocks[0].insts
+        );
+        assert!(
+            !mf_ops.blocks[0].insts.iter().any(|i| matches!(i, mir::X64Inst::VecExtract { elem: VecElem::F32, lane: 0, .. })),
+            "VecExtract(F32, lane=0) must lower to coalescable Mov instead of VecExtract: {:?}",
+            mf_ops.blocks[0].insts
+        );
+        let c_ops = emit::emit_fn(&mf_ops).expect("emit w120_ops");
+
+        // 3. Execute BOTH live on Rosetta 2!
+        //    - `w120_peep(2, &0xFFu8)` -> 2 iterations of hit (+5 each) = 10!
+        //    - `w120_peep(2, &3u8)` -> 2 iterations of miss (+(3+17)=20 each) = 40!
+        //    - `w120_ops(&[4.0f32, 6.0f32, 0.0, 0.0], 0x50)` -> (0x50 ^ 0x55 = 5) + (4 + 6 = 10) = 15!
+        //    Total exit code: 10 + 40 + 15 = 65!
+        let mut f_main = SsaFn::new(0, "main".into());
+        let mb = f_main.new_block();
+        let sb_hit = f_main.new_slot(8, 8, 0);
+        let sb_miss = f_main.new_slot(8, 8, 8);
+        let svec = f_main.new_slot(16, 16, 16);
+        let phit = f_main.new_val(Ty::Ptr);
+        let pmiss = f_main.new_val(Ty::Ptr);
+        let pvec = f_main.new_val(Ty::Ptr);
+        let kff = f_main.new_val(Ty::I8);
+        let k3 = f_main.new_val(Ty::I8);
+        let k2 = f_main.new_val(Ty::I64);
+        let k50 = f_main.new_val(Ty::I64);
+        let f4 = f_main.new_val(Ty::F32);
+        let f6 = f_main.new_val(Ty::F32);
+        let r1 = f_main.new_val(Ty::I64);
+        let r2 = f_main.new_val(Ty::I64);
+        let r3 = f_main.new_val(Ty::I64);
+        let t1 = f_main.new_val(Ty::I64);
+        let tot = f_main.new_val(Ty::I64);
+        f_main.blocks[mb.index()].insts = vec![
+            Inst::StackAddr { dst: phit, slot: sb_hit, off: 0 },
+            Inst::StackAddr { dst: pmiss, slot: sb_miss, off: 0 },
+            Inst::StackAddr { dst: pvec, slot: svec, off: 0 },
+            Inst::Const { dst: kff, ty: Ty::I8, val: 0xFF },
+            Inst::Const { dst: k3, ty: Ty::I8, val: 3 },
+            Inst::Store { ty: Ty::I8, ptr: phit, off: 0, val: kff },
+            Inst::Store { ty: Ty::I8, ptr: pmiss, off: 0, val: k3 },
+            Inst::Const { dst: f4, ty: Ty::F32, val: 4.0f32.to_bits() as u64 },
+            Inst::Const { dst: f6, ty: Ty::F32, val: 6.0f32.to_bits() as u64 },
+            Inst::Store { ty: Ty::F32, ptr: pvec, off: 0, val: f4 },
+            Inst::Store { ty: Ty::F32, ptr: pvec, off: 4, val: f6 },
+            Inst::Const { dst: k2, ty: Ty::I64, val: 2 },
+            Inst::Const { dst: k50, ty: Ty::I64, val: 0x50 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, k2), (AbiReg::Gpr(1), Ty::Ptr, phit)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r1)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, k2), (AbiReg::Gpr(1), Ty::Ptr, pmiss)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r2)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, pvec), (AbiReg::Gpr(1), Ty::I64, k50)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r3)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::IntBin { dst: t1, ty: Ty::I64, op: IntBinOp::Add, lhs: r1, rhs: r2 },
+            Inst::IntBin { dst: tot, ty: Ty::I64, op: IntBinOp::Add, lhs: t1, rhs: r3 },
+        ];
+        f_main.blocks[mb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, tot)]);
+        let c_main = compile_fn(&f_main, &X64Target::MACOS).expect("compile main w120");
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 3, blocks: 0 }).unwrap();
+        m.n_funcs = 3;
+        m.entry_func = 0;
+        m.names = vec!["_main".into(), "_w120_peep".into(), "_w120_ops".into()];
+        m.native_fns = vec![Some(c_main), Some(into_native_fn(c_peep)), Some(into_native_fn(c_ops))];
+        let (bytes, _) = compile_macho_bytes(&m, "w120_x64", false, false, None).expect("Mach-O w120");
+        let exe = std::env::temp_dir().join(format!("concorde_w120_x64_{}", std::process::id()));
+        std::fs::write(&exe, &bytes).unwrap();
+        let _ = Command::new("/bin/chmod").args(["+x", exe.to_str().unwrap()]).status();
+        let out = Command::new("/usr/bin/arch").args(["-x86_64", exe.to_str().unwrap()]).output().unwrap();
+        let _ = std::fs::remove_file(&exe);
+        assert_eq!(
+            out.status.code(),
+            Some(65),
+            "Rosetta 2 Wave 120 (CmpImm8 + hit backedge inversion + setup inline + 2-Lea + VecExtract0 + const Alu) failed: status={:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Wave 120 (`FTLC #7`): Native `x86-64-v3` (`X64Features::V3`) codegen:
+    /// - BMI2 `mulx` (flagless unsigned 64×64->128 multiply, zero `RAX`/RFLAGS clobber)
+    /// - BMI2 `bzhi` (`x & ((1 << (n & 63)) - 1)` in 1 VEX instruction, zero `RCX` clobber)
+    /// - AVX 3-operand non-destructive VEX encoding (`vaddsd`, `vpaddd`, `vpblendvb`, `vpshufb`) with ZERO `movaps`
+    /// - FMA3 `vfmadd231ss/sd/ps/pd` exact Intel SDM VEX encodings
+    /// - Strictly gated OFF on Rosetta 2 `X64Target::MACOS` (0 `0xC4`/`0xC5` VEX prefixes!).
+    #[test]
+    fn wave120_v3_mulx_bzhi_avx3op_fma_exact_encodings() {
+        use crate::ir::FltBinOp;
+        let t_v3 = X64Target { features: X64Features::V3, ..X64Target::LINUX };
+
+        // 1. BMI2 `mulx` (`MulHU`) + `bzhi` (`x & ((1 << (n & 63)) - 1)`) + AVX 3-op `vaddsd` (preserving both inputs).
+        let mut f = SsaFn::new(0, "v3_kernel".into());
+        let b0 = f.new_block();
+        let x = f.new_val(Ty::I64);
+        let y = f.new_val(Ty::I64);
+        let n = f.new_val(Ty::I64);
+        let fa = f.new_val(Ty::F64);
+        let fb = f.new_val(Ty::F64);
+        let hi = f.new_val(Ty::I64);
+        let c63 = f.new_val(Ty::I64);
+        let nm = f.new_val(Ty::I64);
+        let c1 = f.new_val(Ty::I64);
+        let sh = f.new_val(Ty::I64);
+        let msk = f.new_val(Ty::I64);
+        let bz = f.new_val(Ty::I64);
+        let sum = f.new_val(Ty::I64);
+        let fs1 = f.new_val(Ty::F64);
+        let fs2 = f.new_val(Ty::F64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::I64, x),
+            (AbiReg::Gpr(1), Ty::I64, y),
+            (AbiReg::Gpr(2), Ty::I64, n),
+            (AbiReg::Fpr(0), Ty::F64, fa),
+            (AbiReg::Fpr(1), Ty::F64, fb),
+        ];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: fa, ty: Ty::F64, reg: AbiReg::Fpr(0) },
+            Inst::Param { dst: fb, ty: Ty::F64, reg: AbiReg::Fpr(1) },
+            Inst::IntBin { dst: hi, ty: Ty::I64, op: IntBinOp::MulHU, lhs: x, rhs: y },
+            Inst::Const { dst: c63, ty: Ty::I64, val: 63 },
+            Inst::IntBin { dst: nm, ty: Ty::I64, op: IntBinOp::And, lhs: n, rhs: c63 },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: c1, rhs: nm },
+            Inst::IntBin { dst: msk, ty: Ty::I64, op: IntBinOp::Sub, lhs: sh, rhs: c1 },
+            Inst::IntBin { dst: bz, ty: Ty::I64, op: IntBinOp::And, lhs: hi, rhs: msk },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: bz, rhs: x },
+            Inst::FltBin { dst: fs1, ty: Ty::F64, op: FltBinOp::FAdd, lhs: fa, rhs: fb },
+            Inst::FltBin { dst: fs2, ty: Ty::F64, op: FltBinOp::FSub, lhs: fa, rhs: fb },
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![
+            (AbiReg::Gpr(0), Ty::I64, sum),
+            (AbiReg::Fpr(0), Ty::F64, fs1),
+            (AbiReg::Fpr(1), Ty::F64, fs2),
+        ]);
+
+        let mut mf_v3 = isel::select_fn(&f, &t_v3).expect("isel v3");
+        assert!(regalloc::allocate(&mut mf_v3));
+        peep::run(&mut mf_v3);
+        assert!(check::undefined_read(&mf_v3).is_none());
+        assert!(check::lost_flags(&mf_v3).is_none());
+        assert!(
+            mf_v3.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, mir::X64Inst::Mulx { .. })),
+            "expected BMI2 Mulx under x86-64-v3"
+        );
+        assert!(
+            mf_v3.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, mir::X64Inst::Bzhi { .. })),
+            "expected BMI2 Bzhi under x86-64-v3"
+        );
+        let c_v3 = emit::emit_fn(&mf_v3).expect("emit v3");
+        // Verify VEX `mulx` (`C4 .. F6`) and `bzhi` (`C4 .. F5`) and 2-byte VEX `vaddsd`/`vsubsd` (`C5 .. 58/5C`).
+        assert!(c_v3.bytes.windows(4).any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 2 && w[3] == 0xF6), "missing mulx encoding");
+        assert!(c_v3.bytes.windows(4).any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 2 && w[3] == 0xF5), "missing bzhi encoding");
+        assert!(c_v3.bytes.windows(3).any(|w| w[0] == 0xC5 && (w[1] & 3) == 3 && w[2] == 0x58), "missing 3-op vaddsd");
+        assert!(c_v3.bytes.windows(3).any(|w| w[0] == 0xC5 && (w[1] & 3) == 3 && w[2] == 0x5C), "missing 3-op vsubsd");
+        // Verify ZERO VEX prefixes on Rosetta 2 MACOS baseline!
+        let c_mac = compile_fn(&f, &X64Target::MACOS).expect("compile macos");
+        assert!(
+            !c_mac.bytes.iter().any(|&b| b == 0xC4 || b == 0xC5),
+            "Rosetta 2 MACOS baseline must NEVER emit VEX bytes: {:02x?}",
+            c_mac.bytes
+        );
+
+        // 2. Verify FMA3 `vfmadd231{ss,sd,ps,pd}` exact Intel SDM bytes (`C4 E2 {79|F9} {B9|B8} C2` for xmm0, xmm0, xmm2).
+        let x0 = mir::X64Reg::phys(0);
+        let x1 = mir::X64Reg::phys(1);
+        let x2 = mir::X64Reg::phys(2);
+        let mf_fma = mir::X64Func {
+            func_id: 0,
+            blocks: vec![mir::X64Block {
+                insts: vec![
+                    mir::X64Inst::Fma { dst: x0, is64: false, packed: false, acc: x0, a: x1, b: x2 }, // vfmadd231ss xmm0, xmm1, xmm2 -> C4 E2 71 B9 C2
+                    mir::X64Inst::Fma { dst: x0, is64: true, packed: false, acc: x0, a: x1, b: x2 },  // vfmadd231sd xmm0, xmm1, xmm2 -> C4 E2 F1 B9 C2
+                    mir::X64Inst::Fma { dst: x0, is64: false, packed: true, acc: x0, a: x1, b: x2 },  // vfmadd231ps xmm0, xmm1, xmm2 -> C4 E2 71 B8 C2
+                    mir::X64Inst::Fma { dst: x0, is64: true, packed: true, acc: x0, a: x1, b: x2 },   // vfmadd231pd xmm0, xmm1, xmm2 -> C4 E2 F1 B8 C2
+                    mir::X64Inst::Ret { ret_gpr_mask: 0, ret_xmm_mask: 1 },
+                ],
+                succs: vec![],
+                loop_depth: 0,
+                is_cold: false,
+            }],
+            vreg_class: vec![],
+            vreg_hint: vec![],
+            slots: vec![],
+            slot_offs: vec![],
+            frame_bytes: 0,
+            local_bytes: 0,
+            out_args: 0,
+            saved_gpr_mask: 0,
+            has_fp: false,
+            uses_fp: false,
+            has_calls: false,
+            frameless: true,
+            pinned_entry_gpr_mask: 0,
+            features: X64Features::V3,
+        };
+        let c_fma = emit::emit_fn(&mf_fma).expect("emit fma");
+        assert_eq!(
+            c_fma.bytes,
+            vec![
+                0xC4, 0xE2, 0x71, 0xB9, 0xC2, // vfmadd231ss xmm0, xmm1, xmm2
+                0xC4, 0xE2, 0xF1, 0xB9, 0xC2, // vfmadd231sd xmm0, xmm1, xmm2
+                0xC4, 0xE2, 0x71, 0xB8, 0xC2, // vfmadd231ps xmm0, xmm1, xmm2
+                0xC4, 0xE2, 0xF1, 0xB8, 0xC2, // vfmadd231pd xmm0, xmm1, xmm2
+                0xC3,                         // ret
+            ]
+        );
+    }
+
+    /// Wave 120 (`FTLC #5`): Closed-world 48B 6-GPR multi-word struct return (`AbiReg::Gpr(0..=5)` ->
+    /// `RAX, RDX, RCX, RSI, RDI, R8`), verified end-to-end LIVE under Rosetta 2!
+    #[test]
+    fn wave120_multi_word_struct_ret_6_gprs_live_rosetta() {
+        use crate::ir::{CallInfo, CallTarget};
+        use concorde_codegen::ir::{Caps, ModuleBuf};
+        use concorde_codegen::x86::compile_macho_bytes;
+        use concorde_gpu::MetalContext;
+        use std::process::Command;
+
+        // Callee (func 1): given `x` in `rdi`, returns 6 words `(x+1, x+2, x+3, x+4, x+5, x+6)` in `Gpr(0..=5)`.
+        let mut f_cal = SsaFn::new(1, "_w120_ret6".into());
+        let cb = f_cal.new_block();
+        let x = f_cal.new_val(Ty::I64);
+        f_cal.params = vec![(AbiReg::Gpr(0), Ty::I64, x)];
+        let mut insts = vec![Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) }];
+        let mut rets = Vec::new();
+        for k in 0..6u8 {
+            let ck = f_cal.new_val(Ty::I64);
+            let wk = f_cal.new_val(Ty::I64);
+            insts.push(Inst::Const { dst: ck, ty: Ty::I64, val: (k as u64) + 1 });
+            insts.push(Inst::IntBin { dst: wk, ty: Ty::I64, op: IntBinOp::Add, lhs: x, rhs: ck });
+            rets.push((AbiReg::Gpr(k), Ty::I64, wk));
+        }
+        f_cal.blocks[cb.index()].insts = insts;
+        f_cal.blocks[cb.index()].term = Terminator::Ret(rets);
+        let c_cal = compile_fn(&f_cal, &X64Target::MACOS).expect("compile 6-word callee");
+
+        // Caller (`_main`, func 0): calls `_w120_ret6(10)` -> `(11, 12, 13, 14, 15, 16)`,
+        // returns `11*1 + 12*2 + 13*3 + 14*4 + 15*5 + 16*6 = 11 + 24 + 39 + 56 + 75 + 96 = 301` (`301 & 0xFF = 45`).
+        let mut f_main = SsaFn::new(0, "_main".into());
+        let mb = f_main.new_block();
+        let arg10 = f_main.new_val(Ty::I64);
+        let mut rvals = Vec::new();
+        let mut call_rets = Vec::new();
+        for k in 0..6u8 {
+            let rv = f_main.new_val(Ty::I64);
+            rvals.push(rv);
+            call_rets.push((AbiReg::Gpr(k), Ty::I64, rv));
+        }
+        let mut minst = vec![
+            Inst::Const { dst: arg10, ty: Ty::I64, val: 10 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, arg10)],
+                rets: call_rets,
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        let mut acc = f_main.new_val(Ty::I64);
+        minst.push(Inst::Const { dst: acc, ty: Ty::I64, val: 0 });
+        for (k, &rv) in rvals.iter().enumerate() {
+            let coef = f_main.new_val(Ty::I64);
+            let prod = f_main.new_val(Ty::I64);
+            let nxt = f_main.new_val(Ty::I64);
+            minst.push(Inst::Const { dst: coef, ty: Ty::I64, val: (k as u64) + 1 });
+            minst.push(Inst::IntBin { dst: prod, ty: Ty::I64, op: IntBinOp::Mul, lhs: rv, rhs: coef });
+            minst.push(Inst::IntBin { dst: nxt, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: prod });
+            acc = nxt;
+        }
+        f_main.blocks[mb.index()].insts = minst;
+        f_main.blocks[mb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+        let c_main = compile_fn(&f_main, &X64Target::MACOS).expect("compile 6-word caller");
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 2, blocks: 0 }).unwrap();
+        m.n_funcs = 2;
+        m.entry_func = 0;
+        m.names = vec!["_main".into(), "_w120_ret6".into()];
+        m.native_fns = vec![Some(c_main), Some(c_cal)];
+        let (bytes, _) = compile_macho_bytes(&m, "w120_ret6", false, false, None).expect("Mach-O w120_ret6");
+        let exe = std::env::temp_dir().join(format!("concorde_w120_ret6_{}", std::process::id()));
+        std::fs::write(&exe, &bytes).unwrap();
+        let _ = Command::new("/bin/chmod").args(["+x", exe.to_str().unwrap()]).status();
+        let out = Command::new("/usr/bin/arch").args(["-x86_64", exe.to_str().unwrap()]).output().unwrap();
+        let _ = std::fs::remove_file(&exe);
+        assert_eq!(out.status.code(), Some(45), "Rosetta 2 6-GPR 48B struct return failed: {:?}", out.status);
+    }
+
+    /// Wave 120 fuzz-guard regressions (`#3162`):
+    /// 1. `7-x64-O1`: `CmpImm8 + sbb r, r` must NEVER rewrite `sbb r, r` -> `sbb r, s` during copy-prop AND `check::lost_flags` accepts `CmpImm8 -> sbb r, r`.
+    /// 2. `7-x64-O3`: Pass 2.6 loop-latch tail duplication duplicating `Jmp(tr)` must recompute `pred_cnt` before Pass 3.5/inlining so `tr` is NOT stolen while still jumped to by the duplicate!
+    #[test]
+    fn wave120_fuzz_regressions_sbb_copy_prop_and_tail_dup_pred_cnt() {
+        let r = mir::X64Reg::phys;
+        // 1. `CmpImm8 + sbb edx, edx` with `mov edx, ecx` preceding it.
+        let mut mf1 = mir::X64Func {
+            func_id: 0,
+            blocks: vec![mir::X64Block {
+                insts: vec![
+                    mir::X64Inst::Extend { dst: r(mir::RCX), dst_64: false, src_bits: 8, signed: false, src: r(mir::RDI) },
+                    mir::X64Inst::Extend { dst: r(mir::RDX), dst_64: false, src_bits: 8, signed: false, src: r(mir::RCX) },
+                    mir::X64Inst::CmpImm { is64: false, lhs: r(mir::RDX), imm: 255 },
+                    mir::X64Inst::SetCc { dst: r(mir::RDX), cc: mir::X64Cc::B },
+                    mir::X64Inst::Unary { dst: r(mir::RDX), is64: false, op: mir::X64UnaryOp::Neg, src: r(mir::RDX) },
+                    mir::X64Inst::Mov { dst: r(mir::RAX), src: r(mir::RDX), class: mir::X64RegClass::Gpr },
+                    mir::X64Inst::Ret { ret_gpr_mask: 1 << mir::RAX, ret_xmm_mask: 0 },
+                ],
+                succs: vec![],
+                loop_depth: 0,
+                is_cold: false,
+            }],
+            vreg_class: vec![],
+            vreg_hint: vec![],
+            slots: vec![],
+            slot_offs: vec![],
+            frame_bytes: 0,
+            local_bytes: 0,
+            out_args: 0,
+            saved_gpr_mask: 0,
+            has_fp: false,
+            uses_fp: false,
+            has_calls: false,
+            frameless: true,
+            pinned_entry_gpr_mask: 0,
+            features: X64Features::MACOS,
+        };
+        peep::run(&mut mf1);
+        assert!(check::undefined_read(&mf1).is_none(), "mf1 undefined_read: {:?}", check::undefined_read(&mf1));
+        assert!(check::lost_flags(&mf1).is_none(), "mf1 lost_flags: {:?}", check::lost_flags(&mf1));
+        for inst in &mf1.blocks[0].insts {
+            if let mir::X64Inst::AdcSbb { is_sub: true, lhs, rhs, .. } = *inst {
+                assert_eq!(lhs, rhs, "sbb r, r zero-borrow idiom must never be rewritten to sbb r, s");
+            }
+        }
+
+        // 2. Pass 2.6 duplicates loop latch `b2` (`CmpImm; Jcc(E, 0); Jmp(4)`) into `b1`, giving `b4` (`Mov; Jmp(3)`)
+        //    TWO predecessors (`b1` and `b2`); `b4` must NOT be stolen & emptied while `b1` still jumps to `b4`!
+        let mut mf2 = mir::X64Func {
+            func_id: 1,
+            blocks: vec![
+                // b0: loop header -> Jcc(E, 2); Jmp(1)
+                mir::X64Block {
+                    insts: vec![
+                        mir::X64Inst::CmpImm { is64: true, lhs: r(mir::RDI), imm: 0 },
+                        mir::X64Inst::Jcc { cc: mir::X64Cc::E, target: 2 },
+                        mir::X64Inst::Jmp(1),
+                    ],
+                    succs: vec![2, 1],
+                    loop_depth: 1,
+                    is_cold: false,
+                },
+                // b1: arm -> Jmp(2) (Pass 2.6 duplicates b2 into b1!)
+                mir::X64Block {
+                    insts: vec![
+                        mir::X64Inst::AluImm { dst: r(mir::RSI), is64: true, op: mir::X64AluOp::Add, lhs: r(mir::RSI), imm: 1 },
+                        mir::X64Inst::Jmp(2),
+                    ],
+                    succs: vec![2],
+                    loop_depth: 1,
+                    is_cold: false,
+                },
+                // b2: loop latch (`pred_cnt == 2`: b0 and b1!) -> Jcc(Ne, 0); Jmp(4)
+                mir::X64Block {
+                    insts: vec![
+                        mir::X64Inst::AluImm { dst: r(mir::RDI), is64: true, op: mir::X64AluOp::Sub, lhs: r(mir::RDI), imm: 1 },
+                        mir::X64Inst::Jcc { cc: mir::X64Cc::Ne, target: 0 },
+                        mir::X64Inst::Jmp(4),
+                    ],
+                    succs: vec![0, 4],
+                    loop_depth: 1,
+                    is_cold: false,
+                },
+                // b3: exit target (next_bb after b2!)
+                mir::X64Block {
+                    insts: vec![mir::X64Inst::Ret { ret_gpr_mask: 1 << mir::RAX, ret_xmm_mask: 0 }],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                // b4: setup trampoline -> Mov(rax, rsi); Jmp(3)
+                mir::X64Block {
+                    insts: vec![
+                        mir::X64Inst::Mov { dst: r(mir::RAX), src: r(mir::RSI), class: mir::X64RegClass::Gpr },
+                        mir::X64Inst::Jmp(3),
+                    ],
+                    succs: vec![3],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+            ],
+            vreg_class: vec![],
+            vreg_hint: vec![],
+            slots: vec![],
+            slot_offs: vec![],
+            frame_bytes: 0,
+            local_bytes: 0,
+            out_args: 0,
+            saved_gpr_mask: 0,
+            has_fp: false,
+            uses_fp: false,
+            has_calls: false,
+            frameless: true,
+            pinned_entry_gpr_mask: 0,
+            features: X64Features::MACOS,
+        };
+        peep::run(&mut mf2);
+        assert!(check::undefined_read(&mf2).is_none(), "mf2 undefined_read: {:?}", check::undefined_read(&mf2));
+        assert!(check::lost_flags(&mf2).is_none(), "mf2 lost_flags: {:?}", check::lost_flags(&mf2));
+        assert!(emit::emit_fn(&mf2).is_some());
+    }
+
+    #[test]
+    fn wave121_v3_bmi1_avx_avx2_broadcast_and_linux_cold_split_marker() {
+        use crate::ir::{AbiReg, FltUnOp, Inst, IntBinOp, SsaFn, Terminator, Ty, VecElem};
+
+        // 1. BMI1 `blsr` (`x & (x - 1)`), `blsi` (`x & (0 - x)`), `blsmsk` (`x ^ (x - 1)`) via full isel->regalloc->peep->emit!
+        let build_bmi = |op: IntBinOp, rhs_is_neg: bool| -> SsaFn {
+            let mut f = SsaFn::new(0, "bmi".into());
+            let b0 = f.new_block();
+            let v0 = f.new_val(Ty::I64);
+            let v1 = f.new_val(Ty::I64);
+            let v2 = f.new_val(Ty::I64);
+            let v3 = f.new_val(Ty::I64);
+            f.params = vec![(AbiReg::Gpr(0), Ty::I64, v0)];
+            let mut insts = vec![Inst::Param { dst: v0, ty: Ty::I64, reg: AbiReg::Gpr(0) }];
+            if rhs_is_neg {
+                insts.push(Inst::Const { dst: v1, ty: Ty::I64, val: 0 });
+                insts.push(Inst::IntBin { dst: v2, ty: Ty::I64, op: IntBinOp::Sub, lhs: v1, rhs: v0 });
+            } else {
+                insts.push(Inst::Const { dst: v1, ty: Ty::I64, val: 1 });
+                insts.push(Inst::IntBin { dst: v2, ty: Ty::I64, op: IntBinOp::Sub, lhs: v0, rhs: v1 });
+            }
+            insts.push(Inst::IntBin { dst: v3, ty: Ty::I64, op, lhs: v0, rhs: v2 });
+            f.blocks[b0.index()].insts = insts;
+            f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v3)]);
+            f
+        };
+
+        let t_v3 = X64Target { features: X64Features::V3, ..X64Target::LINUX };
+        let t_mac = X64Target::MACOS;
+        let has_vex = |b: &[u8]| b.iter().any(|&x| x == 0xC4 || x == 0xC5);
+
+        for (op, is_neg, modrm_ext, label) in [
+            (IntBinOp::And, false, 1u8, "blsr"),
+            (IntBinOp::Xor, false, 2u8, "blsmsk"),
+            (IntBinOp::And, true, 3u8, "blsi"),
+        ] {
+            let ssa = build_bmi(op, is_neg);
+            let c_v3 = compile_fn_raw(&ssa, &t_v3).expect(label);
+            // Must emit `VEX.LZ.0F38.W1 F3 /ext` (`C4 E2 ... F3 (0xC0 | (ext<<3) | rm)`)!
+            let found_f3 = c_v3
+                .bytes
+                .windows(5)
+                .any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == 2 && w[3] == 0xF3 && ((w[4] >> 3) & 7) == modrm_ext);
+            assert!(found_f3, "expected BMI1 {label} VEX.0F38 F3 /{modrm_ext}, got {:02X?}", c_v3.bytes);
+
+            let c_mac = compile_fn_raw(&ssa, &t_mac).expect("macos baseline");
+            assert!(!has_vex(&c_mac.bytes), "Rosetta 2 MACOS baseline must NEVER emit VEX for {label}: {:02X?}", c_mac.bytes);
+        }
+
+        // 2. AVX `vsqrtss`/`vsqrtsd` + AVX2 `vpbroadcastb/w/d/q`, `vbroadcastss`, `vmovddup`!
+        let r = mir::X64Reg::phys;
+        let mk_v3_fn = |features: X64Features| mir::X64Func {
+            func_id: 2,
+            blocks: vec![mir::X64Block {
+                insts: vec![
+                    mir::X64Inst::FltUn { dst: r(2), is64: true, op: FltUnOp::FSqrt, src: r(0) },
+                    mir::X64Inst::VecSplat { dst: r(3), elem: VecElem::I8, src: r(mir::RDI) },
+                    mir::X64Inst::VecSplat { dst: r(4), elem: VecElem::I16, src: r(mir::RDI) },
+                    mir::X64Inst::VecSplat { dst: r(5), elem: VecElem::I32, src: r(mir::RDI) },
+                    mir::X64Inst::VecSplat { dst: r(6), elem: VecElem::I64, src: r(mir::RDI) },
+                    mir::X64Inst::VecSplat { dst: r(7), elem: VecElem::F32, src: r(0) },
+                    mir::X64Inst::VecSplat { dst: r(8), elem: VecElem::F64, src: r(0) },
+                    mir::X64Inst::Ret { ret_gpr_mask: 0, ret_xmm_mask: 1 << 2 },
+                ],
+                succs: vec![],
+                loop_depth: 0,
+                is_cold: false,
+            }],
+            vreg_class: vec![],
+            vreg_hint: vec![],
+            slots: vec![],
+            slot_offs: vec![],
+            frame_bytes: 0,
+            local_bytes: 0,
+            out_args: 0,
+            saved_gpr_mask: 0,
+            has_fp: false,
+            uses_fp: false,
+            has_calls: false,
+            frameless: true,
+            pinned_entry_gpr_mask: 0,
+            features,
+        };
+        let b_v3 = emit::emit_fn(&mk_v3_fn(X64Features::V3)).expect("v3 emit").bytes;
+        let b_mac = emit::emit_fn(&mk_v3_fn(X64Features::MACOS)).expect("mac emit").bytes;
+        assert!(!has_vex(&b_mac), "MACOS baseline must emit 0 VEX bytes: {:02X?}", b_mac);
+        // Check `vsqrtsd` (2-byte VEX C5 ... 51), `vpbroadcastb/w/d/q` (C4 0F38 78/79/58/59), `vbroadcastss` (C4 0F38 18), `vmovddup` (2-byte VEX C5 ... 12).
+        for (mmmmm, opc, name) in [
+            (1u8, 0x51u8, "vsqrtsd"),
+            (2, 0x78, "vpbroadcastb"),
+            (2, 0x79, "vpbroadcastw"),
+            (2, 0x58, "vpbroadcastd"),
+            (2, 0x59, "vpbroadcastq"),
+            (2, 0x18, "vbroadcastss"),
+            (1, 0x12, "vmovddup"),
+        ] {
+            let ok_c4 = b_v3.windows(4).any(|w| w[0] == 0xC4 && (w[1] & 0x1F) == mmmmm && w[3] == opc);
+            let ok_c5 = mmmmm == 1 && b_v3.windows(3).any(|w| w[0] == 0xC5 && w[2] == opc);
+            assert!(ok_c4 || ok_c5, "missing {name} (VEX m={mmmmm} opc={opc:#04X}) in {:02X?}", b_v3);
+        }
+
+        // 3. Linux ELF64 basic-block cold-split marker (`emit_fn_with_cold_split(true)` vs `false`)!
+        let mf_split = mir::X64Func {
+            func_id: 3,
+            blocks: vec![
+                mir::X64Block {
+                    insts: vec![
+                        mir::X64Inst::CmpImm { is64: true, lhs: r(mir::RDI), imm: 0 },
+                        mir::X64Inst::Jcc { cc: mir::X64Cc::E, target: 1 },
+                        mir::X64Inst::Mov { dst: r(mir::RAX), src: r(mir::RDI), class: mir::X64RegClass::Gpr },
+                        mir::X64Inst::Ret { ret_gpr_mask: 1 << mir::RAX, ret_xmm_mask: 0 },
+                    ],
+                    succs: vec![1],
+                    loop_depth: 0,
+                    is_cold: false,
+                },
+                mir::X64Block {
+                    insts: vec![
+                        mir::X64Inst::MovImm { dst: r(mir::RAX), is64: true, val: 99 },
+                        mir::X64Inst::Ret { ret_gpr_mask: 1 << mir::RAX, ret_xmm_mask: 0 },
+                    ],
+                    succs: vec![],
+                    loop_depth: 0,
+                    is_cold: true,
+                },
+            ],
+            vreg_class: vec![],
+            vreg_hint: vec![],
+            slots: vec![],
+            slot_offs: vec![],
+            frame_bytes: 0,
+            local_bytes: 0,
+            out_args: 0,
+            saved_gpr_mask: 0,
+            has_fp: false,
+            uses_fp: false,
+            has_calls: false,
+            frameless: true,
+            pinned_entry_gpr_mask: 0,
+            features: X64Features::LINUX,
+        };
+        let no_split = emit::emit_fn_with_cold_split(&mf_split, false).expect("no split");
+        assert!(
+            !no_split.bytes.windows(8).any(|w| w == emit::X64_COLD_SPLIT_NOP),
+            "macOS/no-split must emit 0 cold-split markers"
+        );
+        let with_split = emit::emit_fn_with_cold_split(&mf_split, true).expect("with split");
+        let pos = with_split
+            .bytes
+            .windows(8)
+            .position(|w| w == emit::X64_COLD_SPLIT_NOP)
+            .expect("Linux cold-split must emit X64_COLD_SPLIT_NOP");
+        assert_eq!(&with_split.bytes[pos + 8..pos + 12], &emit::X64_COLD_SPLIT_MAGIC2);
+        let cold_start = u32::from_le_bytes(with_split.bytes[pos + 12..pos + 16].try_into().unwrap()) as usize;
+        let n_cross = u32::from_le_bytes(with_split.bytes[pos + 16..pos + 20].try_into().unwrap()) as usize;
+        assert_eq!(n_cross, 1, "expected exactly 1 hot->cold Jcc rel32 fixup");
+        assert_eq!(cold_start, pos + 24);
+        let disp_off = u32::from_le_bytes(with_split.bytes[pos + 20..pos + 24].try_into().unwrap()) as usize;
+        assert!(disp_off + 4 <= pos, "cross-boundary disp_off must lie in hot prefix");
+        let rel = i32::from_le_bytes(with_split.bytes[disp_off..disp_off + 4].try_into().unwrap()) as isize;
+        assert_eq!(disp_off as isize + 4 + rel, cold_start as isize, "hot->cold Jcc must target exact cold_start");
     }
 }

@@ -106,7 +106,15 @@ fn borrowck_target(library: &str, strip: &str, target: TargetSpec, threads: usiz
         sym_anon: p.facts.sym_anon,
         sym_self: sig::SYM_SELF,
     };
-    let cx = Cx { tys, f: &p.facts, w: &p.sworld, ar, show: None, fn_calls: Cx::fn_calls(&p.facts), timing: false };
+    let cx = Cx {
+        tys,
+        f: &p.facts,
+        w: &p.sworld,
+        ar,
+        show: std::env::var("CONCORDE_BORROWCK_SHOW").ok(),
+        fn_calls: Cx::fn_calls(&p.facts),
+        timing: false,
+    };
     let bodies: Vec<Arc<_>> = typed_run.typed.into_iter().map(Arc::new).collect();
     let which = vec![true; bodies.len()];
     let (errors, stats) = check_all(&cx, &bodies, &which, threads);
@@ -220,7 +228,15 @@ fn borrowck_deterministic_across_multi_chip_thread_counts() {
         sym_anon: p.facts.sym_anon,
         sym_self: sig::SYM_SELF,
     };
-    let cx = Cx { tys, f: &p.facts, w: &p.sworld, ar, show: None, fn_calls: Cx::fn_calls(&p.facts), timing: false };
+    let cx = Cx {
+        tys,
+        f: &p.facts,
+        w: &p.sworld,
+        ar,
+        show: std::env::var("CONCORDE_BORROWCK_SHOW").ok(),
+        fn_calls: Cx::fn_calls(&p.facts),
+        timing: false,
+    };
     let bodies: Vec<Arc<_>> = typed_run.typed.into_iter().map(Arc::new).collect();
     let which = vec![true; bodies.len()];
 
@@ -367,6 +383,124 @@ pub fn valid_by_ref_take_while<'a>(dirs: &'a [BsaDir], dir_hash: u64) -> Option<
     }
     None
 }
+
+fn next_item<'a>(it: &mut dyn Iterator<Item = &'a u8>) -> Option<&'a u8> {
+    it.next()
+}
+
+pub fn valid_dyn_filter(xs: &[u8]) -> Option<&u8> {
+    let mut seen = false;
+    let mut it = xs.iter().filter(|_| {
+        seen = true;
+        true
+    });
+    let item = next_item(&mut it);
+    if seen { item } else { None }
+}
+
+pub fn invalid_dyn_filter_source<'a>() -> Option<&'a u8> {
+    let xs = [1u8];
+    next_item(&mut xs.iter().filter(|_| true))
+}
+
+pub fn invalid_dyn_filter_live(xs: &[u8]) -> bool {
+    let mut seen = false;
+    let mut it = xs.iter().filter(|_| {
+        seen = true;
+        true
+    });
+    let _ = next_item(&mut it);
+    let result = seen;
+    let _ = it.next();
+    result
+}
+
+pub fn valid_take_twice<'a>(xs: &mut [Option<&'a u8>]) -> Option<&'a u8> {
+    let x = xs.iter_mut().find(|x| x.is_some()).and_then(Option::take);
+    x.or_else(|| xs.first_mut().and_then(Option::take))
+}
+
+pub fn invalid_taken_pointee<'a>() -> Option<&'a u8> {
+    let v = 1;
+    let mut xs = [Some(&v)];
+    xs.iter_mut().find(|x| x.is_some()).and_then(Option::take)
+}
+
+// `Filter::next` merges its `Item` slot, so `and_then(Option::take)` cannot split outer slot borrow from stored ref.
+pub fn invalid_unsplit_taken_pointee() -> u8 {
+    let mut xs;
+    let taken;
+    {
+        let v = 1;
+        xs = [Some(&v)];
+        taken = xs.iter_mut().filter(|_| true).next().and_then(Option::take);
+    }
+    *taken.unwrap()
+}
+
+enum State<'a: 'b, 'b, T> {
+    Input(&'a T),
+    Scratch(&'b T),
+}
+
+pub fn valid_split_state<'a>(input: &'a u8, mut n: u8) -> Option<&'a u8> {
+    let mut slot;
+    let mut state: State<'a, '_, u8> = State::Input(input);
+    while n > 0 {
+        n -= 1;
+        state = match state {
+            State::Input(x) => {
+                slot = *x;
+                State::Scratch(&slot)
+            }
+            State::Scratch(x) => {
+                slot = *x + 1;
+                State::Scratch(&slot)
+            }
+        };
+    }
+    match state {
+        State::Input(x) => Some(x),
+        State::Scratch(_) => None,
+    }
+}
+
+pub fn invalid_scratch_escape<'a>(input: &'a u8, b: bool) -> &'a u8 {
+    let slot = 1;
+    let state = if b { State::Input(input) } else { State::Scratch(&slot) };
+    match state {
+        State::Input(x) => x,
+        State::Scratch(x) => x,
+    }
+}
+
+pub fn invalid_outlives_bound(input: &u8, b: bool) -> Option<&u8> {
+    let slot = 1;
+    let state = if b { State::Input(&slot) } else { State::Scratch(input) };
+    match state {
+        State::Input(_) => None,
+        State::Scratch(x) => Some(x),
+    }
+}
+
+pub fn invalid_scratch_reuse(input: &u8, mut n: u8) -> u8 {
+    let mut slot = 0;
+    let mut state = State::Input(input);
+    while n > 0 {
+        n -= 1;
+        state = match state {
+            State::Input(_) => State::Scratch(&slot),
+            State::Scratch(x) => {
+                slot = 1;
+                State::Scratch(x)
+            }
+        };
+    }
+    match state {
+        State::Input(x) => *x,
+        State::Scratch(x) => *x,
+    }
+}
 "#;
 
     let tmp_dir = std::env::temp_dir().join(format!("concorde_bck_reg_{}", std::process::id()));
@@ -398,7 +532,6 @@ pub fn valid_by_ref_take_while<'a>(dirs: &'a [BsaDir], dir_hash: u64) -> Option<
                 && p.facts.paths.get(d as usize).is_some_and(|s| s.starts_with("fnvrust_bck_reg::"))
         })
         .collect();
-    assert_eq!(defs.len(), 11, "expected 11 regression test functions");
 
     let refs = WorldRefs {
         corpus: &world.corpus,
@@ -450,7 +583,15 @@ pub fn valid_by_ref_take_while<'a>(dirs: &'a [BsaDir], dir_hash: u64) -> Option<
         sym_anon: p.facts.sym_anon,
         sym_self: sig::SYM_SELF,
     };
-    let cx = Cx { tys, f: &p.facts, w: &p.sworld, ar, show: None, fn_calls: Cx::fn_calls(&p.facts), timing: false };
+    let cx = Cx {
+        tys,
+        f: &p.facts,
+        w: &p.sworld,
+        ar,
+        show: std::env::var("CONCORDE_BORROWCK_SHOW").ok(),
+        fn_calls: Cx::fn_calls(&p.facts),
+        timing: false,
+    };
     let bodies: Vec<Arc<_>> = typed_run.typed.into_iter().map(Arc::new).collect();
     let which = vec![true; bodies.len()];
     let (errors, _stats) = check_all(&cx, &bodies, &which, 4);
@@ -476,7 +617,19 @@ pub fn valid_by_ref_take_while<'a>(dirs: &'a [BsaDir], dir_hash: u64) -> Option<
         ("fnvrust_bck_reg::invalid_by_ref_take_while_local", &[515]),
         ("fnvrust_bck_reg::invalid_return_take_while_borrowing_local", &[515]),
         ("fnvrust_bck_reg::valid_by_ref_take_while", &[]),
+        ("fnvrust_bck_reg::next_item", &[]),
+        ("fnvrust_bck_reg::valid_dyn_filter", &[]),
+        ("fnvrust_bck_reg::invalid_dyn_filter_source", &[515]),
+        ("fnvrust_bck_reg::invalid_dyn_filter_live", &[503]),
+        ("fnvrust_bck_reg::valid_take_twice", &[]),
+        ("fnvrust_bck_reg::invalid_taken_pointee", &[515]),
+        ("fnvrust_bck_reg::invalid_unsplit_taken_pointee", &[597]),
+        ("fnvrust_bck_reg::valid_split_state", &[]),
+        ("fnvrust_bck_reg::invalid_scratch_escape", &[515]),
+        ("fnvrust_bck_reg::invalid_outlives_bound", &[515]),
+        ("fnvrust_bck_reg::invalid_scratch_reuse", &[506]),
     ];
+    assert_eq!(defs.len(), expected.len(), "missing regression test function");
     for &(name, want) in expected {
         let actual = got.get(name).map_or(&[][..], Vec::as_slice);
         assert_eq!(actual, want, "borrowck mismatch for {name}: got {actual:?}, want {want:?} (all errors: {got:?})");
@@ -487,6 +640,7 @@ pub fn valid_by_ref_take_while<'a>(dirs: &'a [BsaDir], dir_hash: u64) -> Option<
     join_bg_drops();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
 
 /// Wave 52O precision + soundness regressions covering the patterns fixed while driving
 /// stock `rustc 1.99.1 --features llvm` borrowck false positives from 672 to 0.
@@ -1991,7 +2145,15 @@ pub fn invalid_match_mut_ref_field_assign_while_borrowed<'a>(c: &mut Chain<'a>) 
         sym_anon: p.facts.sym_anon,
         sym_self: sig::SYM_SELF,
     };
-    let cx = Cx { tys, f: &p.facts, w: &p.sworld, ar, show: None, fn_calls: Cx::fn_calls(&p.facts), timing: false };
+    let cx = Cx {
+        tys,
+        f: &p.facts,
+        w: &p.sworld,
+        ar,
+        show: std::env::var("CONCORDE_BORROWCK_SHOW").ok(),
+        fn_calls: Cx::fn_calls(&p.facts),
+        timing: false,
+    };
     let bodies: Vec<Arc<_>> = typed_run.typed.into_iter().map(Arc::new).collect();
     let which = vec![true; bodies.len()];
     let (errors, _stats) = check_all(&cx, &bodies, &which, 4);
@@ -2122,6 +2284,476 @@ pub fn invalid_match_mut_ref_field_assign_while_borrowed<'a>(c: &mut Chain<'a>) 
     for &(name, want) in expected {
         let actual = got.get(name).map_or(&[][..], Vec::as_slice);
         assert_eq!(actual, want, "borrowck mismatch for {name}: got {actual:?}, want {want:?} (all errors: {got:?})");
+    }
+
+    drop(dump);
+    drop(world);
+    join_bg_drops();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+/// Full regression suite for all 6 Clori Nushell borrowck cases (`filter`, `members`, `variants`,
+/// `callback`, `iterator`, `outlives`), the positive loan-relation controls, AND all 14 negative
+/// rejections (`reject.rs`) + both `outlives` rejections!
+#[test]
+fn clori_six_borrowck_cases_and_fourteen_negative_rejections() {
+    let src_code = r#"
+use std::ops::ControlFlow;
+
+// --- 1. filter ---
+fn select<'a>(it: &mut dyn Iterator<Item = &'a u8>) -> Option<&'a u8> {
+    it.next()
+}
+
+pub fn probe_filter(xs: &[u8]) -> Option<&u8> {
+    let mut seen = false;
+    let mut iter = xs.iter().filter(|_| {
+        let take = seen;
+        seen = true;
+        take
+    });
+    let value = select(&mut iter);
+    if seen { value } else { None }
+}
+
+// --- 2. members ---
+pub fn probe_members<'a>(mut members: &mut [Option<&'a u8>]) -> Option<&'a u8> {
+    loop {
+        while let Some(None) = members.first() {
+            members = &mut members[1..];
+        }
+        let member = members.iter_mut().find(|x| **x == Some(&2)).and_then(Option::take);
+        let found = member.or_else(|| members.first_mut().and_then(Option::take))?;
+        if *found != 2 { return Some(found); }
+    }
+}
+
+// --- 3. variants ---
+enum Either<'a, 'b, T> where 'a: 'b {
+    First(&'a T),
+    Second(&'b T),
+}
+
+pub fn probe_store<'a>(input: &'a u8, mut n: u8) -> Option<&'a u8> {
+    let mut slot;
+    let mut state: Either<'a, '_, u8> = Either::First(input);
+    while n != 0 {
+        n -= 1;
+        state = match state {
+            Either::First(x) => { slot = *x; Either::Second(&slot) }
+            Either::Second(x) => { slot = *x + 1; Either::Second(&slot) }
+        };
+    }
+    match state {
+        Either::First(x) => Some(x),
+        Either::Second(_) => None,
+    }
+}
+
+// --- 4. callback ---
+pub struct Node(pub i32);
+pub trait Visit {
+    fn visit<'a, T, F>(&'a self, fallback: &'a Node, f: &F) -> Option<T>
+    where F: Fn(&'a Node) -> ControlFlow<Option<T>>;
+}
+impl Visit for Node {
+    fn visit<'a, T, F>(&'a self, fallback: &'a Node, f: &F) -> Option<T>
+    where F: Fn(&'a Node) -> ControlFlow<Option<T>> {
+        match f(self) {
+            ControlFlow::Break(x) => x,
+            ControlFlow::Continue(()) => f(fallback).break_value().flatten(),
+        }
+    }
+}
+fn choose<'a>(n: &'a Node, fallback: &'a Node, cutoff: i32) -> ControlFlow<Option<&'a Node>> {
+    ControlFlow::Break(Some(if n.0 >= cutoff { n } else { fallback }))
+}
+pub fn cb_inline<'a>(x: &'a Node, y: &'a Node, cutoff: i32) -> Option<&'a Node> {
+    x.visit(y, &|n| choose(n, y, cutoff))
+}
+pub fn cb_saved<'a>(x: &'a Node, y: &'a Node, cutoff: i32) -> Option<&'a Node> {
+    let item = x.visit(y, &|n: &Node| choose(n, y, cutoff)).or_else(|| Some(x));
+    item
+}
+pub fn cb_nested<'a>(xs: &'a [Node], y: &'a Node, cutoff: i32) -> Option<&'a Node> {
+    let cb = |n| choose(n, y, cutoff);
+    xs.iter().find_map(|x| Some(x).and_then(|n| n.visit(y, &cb)))
+}
+
+// --- 5. iterator ---
+pub struct Frame(pub Vec<i32>);
+impl Frame {
+    pub fn visible<'s, 'f>(&'f self, scratch: &'s mut Vec<i32>) -> impl DoubleEndedIterator<Item = &'f i32> + 's
+    where 'f: 's {
+        scratch.push(0);
+        self.0.iter().filter(move |x| !scratch.contains(x))
+    }
+    pub fn base<'s, 'f>(&'f self, scratch: &'s [i32]) -> impl DoubleEndedIterator<Item = &'f i32> + 's
+    where 'f: 's {
+        self.0.iter().filter(move |x| !scratch.contains(x))
+    }
+}
+pub fn iter_last(f: &Frame) -> Option<&i32> {
+    let mut scratch = vec![];
+    f.visible(&mut scratch).next_back()
+}
+pub fn iter_find(fs: &[Frame]) -> Option<&i32> {
+    let mut scratch = vec![];
+    for f in fs {
+        let found = f.visible(&mut scratch).rev().find_map(|x| Some(x));
+        if found.is_some() { return found; }
+    }
+    fs[0].base(&scratch).rev().find_map(|x| Some(x))
+}
+pub fn iter_gather(fs: &[Frame]) -> Vec<&i32> {
+    let mut scratch = vec![];
+    let mut out = vec![];
+    for f in fs {
+        for item in f.visible(&mut scratch).rev() { out.push(item); }
+    }
+    for item in fs[0].base(&scratch).rev() { out.push(item); }
+    out
+}
+
+// --- 6. outlives (both MUST reject with E0515) ---
+enum Earlier<'a: 'b, 'b> { First(&'a u8), Second(&'b u8) }
+enum Later<'a, 'b: 'a> { First(&'a u8), Second(&'b u8) }
+pub fn outlives_forward(x: &u8, b: bool) -> Option<&u8> {
+    let slot = 1;
+    let state = if b { Earlier::First(&slot) } else { Earlier::Second(x) };
+    match state { Earlier::First(_) => None, Earlier::Second(x) => Some(x) }
+}
+pub fn outlives_backward(x: &u8, b: bool) -> Option<&u8> {
+    let slot = 1;
+    let state = if b { Later::First(x) } else { Later::Second(&slot) };
+    match state { Later::First(x) => Some(x), Later::Second(_) => None }
+}
+
+// --- Positive controls ---
+fn invoke<T, F: Fn() -> T>(f: &F) -> T { f() }
+pub fn ctrl_returned(x: &i32) -> &i32 { invoke(&|| x) }
+pub fn ctrl_used(x: &i32) -> i32 {
+    let y = invoke(&|| x);
+    *y
+}
+fn run_mut<T, F: FnMut() -> T>(f: &mut F) -> T { f() }
+pub fn ctrl_counted(x: &i32) -> &i32 {
+    let mut n = 0;
+    let y = run_mut(&mut || { n += 1; x });
+    let _ = n;
+    y
+}
+fn selected<'s, 'f: 's>(xs: &'f [i32], n: &'s i32) -> impl DoubleEndedIterator<Item = &'f i32> + 's {
+    xs.iter().filter(move |x| **x != *n)
+}
+pub fn ctrl_back(xs: &[i32], n: i32) -> Option<&i32> { selected(xs, &n).next_back() }
+pub fn ctrl_reversed(xs: &[i32], n: i32) -> Option<&i32> { selected(xs, &n).rev().next() }
+pub fn ctrl_wrapped(xs: &[i32], n: i32) -> Option<&i32> {
+    let it = selected(xs, &n);
+    it.rev().skip(1).take(2).next()
+}
+pub fn ctrl_independent<'a>(f: impl Fn(&i32) -> &'a i32) -> &'a i32 {
+    let local = 3;
+    f(&local)
+}
+pub fn ctrl_ignores(x: &i32) -> &i32 {
+    let local = 4;
+    let f = |_: &i32| x;
+    f(&local)
+}
+pub fn ctrl_flag(seed: &str, long: String) -> Result<&str, String> {
+    let lookup = |name: &str| (name == seed).then_some(seed);
+    lookup(&long).ok_or(long)
+}
+
+// --- All 14 negative rejections from loan-relations/reject.rs ---
+fn call_cb<T, F: Fn() -> T>(f: &F) -> T { f() }
+fn alias_cb<'a, T, F: Fn() -> T>(f: &'a F) -> (&'a F, T) { (f, f()) }
+pub fn rej_01_dangling_capture<'a>() -> &'a i32 {
+    let local = 1;
+    call_cb(&|| &local)
+}
+pub fn rej_02_dangling_nested<'a>(xs: &[i32]) -> Option<&'a i32> {
+    let local = 2;
+    let f = || &local;
+    xs.iter().find_map(|_| Some(call_cb(&f)))
+}
+pub fn rej_03_escaping_closure<'a>() -> (&'a impl Fn() -> i32, i32) {
+    let f = || 3;
+    alias_cb(&f)
+}
+pub fn rej_04_temporary_borrow(n: i32) -> i32 {
+    let pair = alias_cb(&|| n);
+    pair.0()
+}
+fn source_cb<'a, T, F: Fn(&'a i32) -> T>(x: &'a i32, f: &F) -> T { f(x) }
+pub fn rej_05_dangling_parameter<'a>() -> &'a i32 {
+    let local = 4;
+    source_cb(&local, &|x| x)
+}
+fn vis_iter<'s, 'f: 's>(xs: &'f [i32], scratch: &'s mut Vec<i32>) -> impl DoubleEndedIterator<Item = &'f i32> + 's {
+    xs.iter().filter(move |x| !scratch.contains(x))
+}
+pub fn rej_06_dangling_item<'a>() -> Option<&'a i32> {
+    let local = [1, 2];
+    vis_iter(&local, &mut vec![]).rev().find_map(|x| Some(x))
+}
+pub fn rej_07_dangling_back<'a>() -> Option<&'a i32> {
+    let local = [3];
+    vis_iter(&local, &mut vec![]).next_back()
+}
+pub fn rej_08_escaping_iterator(xs: &[i32]) -> impl Iterator<Item = &i32> {
+    let mut scratch = vec![];
+    vis_iter(xs, &mut scratch).rev()
+}
+pub fn rej_09_overlapping(xs: &[i32]) -> Option<&i32> {
+    let mut scratch = vec![];
+    let mut it = vis_iter(xs, &mut scratch).rev();
+    scratch.push(9);
+    it.next()
+}
+pub fn rej_10_conflicting(xs: &[i32]) -> Option<&i32> {
+    let mut scratch = vec![];
+    let mut it = vis_iter(xs, &mut scratch).rev();
+    let _ = scratch.len();
+    it.next()
+}
+fn tied_iter<'a>(xs: &'a [i32], scratch: &'a mut Vec<i32>) -> impl DoubleEndedIterator<Item = &'a i32> + 'a {
+    xs.iter().chain(scratch.iter())
+}
+pub fn rej_11_dangling_tied(xs: &[i32]) -> Option<&i32> {
+    let mut scratch = vec![1];
+    tied_iter(xs, &mut scratch).rev().next()
+}
+fn into_first<'a>(xs: impl IntoIterator<Item = &'a i32>) -> Option<&'a i32> { xs.into_iter().next() }
+pub fn rej_12_dangling_collection<'a>() -> Option<&'a i32> {
+    let local = [1, 2, 3];
+    into_first(&local)
+}
+pub fn rej_13_dangling_pointer<'a>(id: fn(&i32) -> &i32) -> &'a i32 {
+    let local = 5;
+    call_cb(&|| id(&local))
+}
+pub fn rej_14_dangling_indirect<'a>() -> &'a i32 {
+    let local = 6;
+    let g = || &local;
+    call_cb(&|| g())
+}
+
+// --- 3 rustc-main regression patterns (Wave 120 / #3154 §2) ---
+struct LowerCx<'hir> { arena: &'hir [i32] }
+impl<'hir> LowerCx<'hir> {
+    fn lower_body<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T { f(self) }
+    fn generate_param(&mut self) -> (&'hir i32, u32) { (&self.arena[0], 0) }
+    fn generate_arg(&mut self) -> &'hir i32 { &self.arena[0] }
+    fn finalize(&mut self, args: Vec<&'hir i32>) -> &'hir i32 { args[0] }
+}
+pub fn rustc_delegation_lower_body<'hir>(cx: &mut LowerCx<'hir>, opt: Option<&'hir i32>) -> &'hir i32 {
+    cx.lower_body(|this| {
+        let generate_arg = |this: &mut LowerCx<'hir>| this.generate_arg();
+        let mut params = Vec::new();
+        let mut args = Vec::new();
+        for _ in 0..2 {
+            let (p, _) = this.generate_param();
+            params.push(p);
+            let a = opt.unwrap_or_else(|| generate_arg(this));
+            args.push(a);
+        }
+        let _ = params;
+        this.finalize(args)
+    })
+}
+
+pub fn rustc_bound_region_errors<'tcx>(
+    xs: &[(&'tcx u32, u32)],
+    mut universe_of_region: impl FnMut(u32) -> u32,
+) -> Option<(&'tcx u32, u32)> {
+    let mut check = |c: &'tcx u32, cause: &u32, exact: bool| -> Option<(&'tcx u32, u32)> {
+        let u = universe_of_region(*c);
+        if exact || u > 0 { Some((c, *cause)) } else { None }
+    };
+    let mut find_culprit = |exact: bool| xs.iter().find_map(|(c, cause)| check(*c, cause, exact));
+    let (sub, cause) = find_culprit(true).or_else(|| find_culprit(false))?;
+    let _ = universe_of_region(*sub);
+    Some((sub, cause))
+}
+
+struct ProbeEnv<'tcx> { tcx: &'tcx str }
+impl<'tcx> ProbeEnv<'tcx> {
+    fn probe<R>(&self, f: impl FnOnce(&Self) -> R) -> R { f(self) }
+}
+struct ProbeCx<'a, 'tcx> { _env: &'a ProbeEnv<'tcx>, _orig: &'a u32, _tcx: &'tcx str }
+impl<'a, 'tcx> ProbeCx<'a, 'tcx> {
+    fn new(env: &'a ProbeEnv<'tcx>, orig: &'a u32) -> Self { ProbeCx { _env: env, _orig: orig, _tcx: env.tcx } }
+}
+pub fn rustc_probe_op_hrtb<'a, 'tcx, OP, R>(env: &'a ProbeEnv<'tcx>, op: OP) -> Result<R, &'tcx str>
+where
+    OP: FnOnce(ProbeCx<'_, 'tcx>) -> Result<R, &'tcx str>,
+{
+    let orig_values = 0u32;
+    env.probe(|_| {
+        let probe_cx = ProbeCx::new(env, &orig_values);
+        op(probe_cx)
+    })
+}
+"#;
+
+    let tmp_dir = std::env::temp_dir().join(format!("concorde_clori_bck_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp crate dir");
+    let root = tmp_dir.join("lib.rs");
+    std::fs::write(&root, src_code).expect("write temp lib.rs");
+
+    let (library, strip) = sysroot_library();
+    let t0 = Instant::now();
+    let mut opts = Options::new(&library);
+    opts.target = TargetSpec::HOST;
+    opts.bodies = true;
+    opts.threads = 4;
+    opts.user = Some(UserCrate {
+        name: "clori_bck".into(),
+        root: root.clone(),
+        edition: 2024,
+        ..UserCrate::default()
+    });
+    let front = run(&opts, t0).expect("front");
+    let mut world = front.into_world().expect("world");
+    let dump = prep::dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
+    let strips = vec![strip];
+    let mut p = prep::prepare_world(&world, &dump, &strips, 4);
+    let mut src = BodySrc::new(&world).expect("BodySrc");
+    let defs: Vec<u32> = (0..p.sworld.defs.len() as u32)
+        .filter(|&d| {
+            matches!(p.sworld.kind(d), dk::FN | dk::ASSOC_FN)
+                && p.facts.paths.get(d as usize).is_some_and(|s| s.starts_with("clori_bck::"))
+        })
+        .collect();
+
+    let refs = WorldRefs {
+        corpus: &world.corpus,
+        resolved: &world.resolved,
+        ctx: &world.ctx,
+        bodies: world.bodies.as_ref(),
+        merged_old: &world.merged_old,
+    };
+    let batch = prep::prepare_batch(&mut world.ex, &refs, &dump, &mut src, &p.facts, &p.sworld, &defs, 4)
+        .expect("prepare_batch");
+    assert!(batch.fails.is_empty(), "prep failures: {:?}", batch.fails);
+    drop(src);
+
+    let body_defs: Vec<u32> = batch.bodies.iter().map(|b| b.def).collect();
+    let later = EnvLater::new();
+    let _ = later.set(Some(env::build_beside(&p.sworld, &p.tcx, &body_defs, 2)));
+    let (typed_run, tcx) = run_typed_beside(&p.facts, &p.sworld, &p.tcx, batch.bodies, 4, 4000, 64, Some(&later));
+    if let Some(Some((_, et))) = later.into_inner() {
+        env::install(&mut p.sworld, et);
+    }
+    assert_eq!(typed_run.panics, 0);
+    for (tb, v) in typed_run.typed.iter().zip(&typed_run.verdicts) {
+        let path = p.facts.paths.get(tb.def as usize).map_or("?", String::as_str);
+        assert!(matches!(v, Verdict::Clean), "typeck failed for {path}: {v:?}");
+    }
+
+    let snap = tyq::Snapshot::from_tcx(&tcx);
+    let (ents, pool) = (snap.ents(), snap.pool());
+    let copy_impls = tyq::copy_impls(&p.sworld, ents);
+    let drop_adts = tyq::drop_adts(&p.sworld, ents, &p.facts.lifetimes);
+    let boxed = p.facts.def("alloc::boxed::Box").unwrap_or(u32::MAX);
+    let tys = tyq::Tys {
+        ents,
+        pool,
+        w: &p.sworld,
+        lifetimes: &p.facts.lifetimes,
+        boxed,
+        copy_trait: p.sworld.lang_def[lk::COPY as usize - 1],
+        copy_impls: &copy_impls,
+        drop_adts: &drop_adts,
+    };
+    let ast = &dump.c.parsed.ast;
+    let ar = sig::Arena {
+        head: ast.head.as_slice(),
+        size: ast.size.as_slice(),
+        payload: ast.payload.as_slice(),
+        sym_static: p.facts.sym_static,
+        sym_anon: p.facts.sym_anon,
+        sym_self: sig::SYM_SELF,
+    };
+    let cx = Cx {
+        tys,
+        f: &p.facts,
+        w: &p.sworld,
+        ar,
+        show: std::env::var("CONCORDE_BORROWCK_SHOW").ok(),
+        fn_calls: Cx::fn_calls(&p.facts),
+        timing: false,
+    };
+    let bodies: Vec<Arc<_>> = typed_run.typed.into_iter().map(Arc::new).collect();
+    let which = vec![true; bodies.len()];
+    let (errors, _stats) = check_all(&cx, &bodies, &which, 4);
+
+    let mut got: BTreeMap<String, Vec<u16>> = BTreeMap::new();
+    for be in &errors {
+        let path = p.facts.paths.get(be.def as usize).cloned().unwrap_or_default();
+        let entry = got.entry(path).or_default();
+        for e in &be.errors {
+            entry.push(e.code);
+        }
+    }
+
+    let expected: &[(&str, &[u16])] = &[
+        // All 6 positive cases + controls:
+        ("clori_bck::probe_filter", &[]),
+        ("clori_bck::probe_members", &[]),
+        ("clori_bck::probe_store", &[]),
+        ("clori_bck::cb_inline", &[]),
+        ("clori_bck::cb_saved", &[]),
+        ("clori_bck::cb_nested", &[]),
+        ("clori_bck::iter_last", &[]),
+        ("clori_bck::iter_find", &[]),
+        ("clori_bck::iter_gather", &[]),
+        ("clori_bck::ctrl_returned", &[]),
+        ("clori_bck::ctrl_used", &[]),
+        ("clori_bck::ctrl_counted", &[]),
+        ("clori_bck::ctrl_back", &[]),
+        ("clori_bck::ctrl_reversed", &[]),
+        ("clori_bck::ctrl_wrapped", &[]),
+        ("clori_bck::ctrl_independent", &[]),
+        ("clori_bck::ctrl_ignores", &[]),
+        ("clori_bck::ctrl_flag", &[]),
+        // Both `outlives` negative rejections:
+        ("clori_bck::outlives_forward", &[515]),
+        ("clori_bck::outlives_backward", &[515]),
+        // All 14 `loan-relations/reject.rs` negative rejections:
+        ("clori_bck::rej_01_dangling_capture", &[515]),
+        ("clori_bck::rej_02_dangling_nested", &[515]),
+        ("clori_bck::rej_03_escaping_closure", &[515]),
+        ("clori_bck::rej_04_temporary_borrow", &[716]),
+        ("clori_bck::rej_05_dangling_parameter", &[515]),
+        ("clori_bck::rej_06_dangling_item", &[515]),
+        ("clori_bck::rej_07_dangling_back", &[515]),
+        ("clori_bck::rej_08_escaping_iterator", &[515]),
+        ("clori_bck::rej_09_overlapping", &[499]),
+        ("clori_bck::rej_10_conflicting", &[502]),
+        ("clori_bck::rej_11_dangling_tied", &[515]),
+        ("clori_bck::rej_12_dangling_collection", &[515]),
+        ("clori_bck::rej_13_dangling_pointer", &[515]),
+        ("clori_bck::rej_14_dangling_indirect", &[515]),
+        // All 3 rustc-main Wave 120 regression cases (must compile with 0 errors!):
+        ("clori_bck::rustc_delegation_lower_body", &[]),
+        ("clori_bck::rustc_bound_region_errors", &[]),
+        ("clori_bck::rustc_probe_op_hrtb", &[]),
+    ];
+    for &(name, want) in expected {
+        let actual = got.get(name).map_or(&[][..], Vec::as_slice);
+        if want.is_empty() {
+            assert!(actual.is_empty(), "false positive on {name}: got {actual:?}");
+        } else {
+            for &code in want {
+                assert!(
+                    actual.contains(&code),
+                    "missing E0{code} rejection for {name}: got {actual:?} (all errors: {got:?})"
+                );
+            }
+        }
     }
 
     drop(dump);

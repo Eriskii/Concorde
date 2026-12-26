@@ -48,12 +48,54 @@ fn splice_need(ex: &Expander) -> usize {
     ex.arena.len() + ex.mod_root.len() + (ex.arena.len() / 16).max(4096)
 }
 
+/// Counts nonzero bytes in `b` using 64B/iter branchless AArch64 NEON accumulation (`vminq_u8(v, 1)`).
+#[inline]
+fn count_nonzero_u8(b: &[u8]) -> usize {
+    let n = b.len();
+    let mut total = 0usize;
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    if n >= 64 && concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        // SAFETY: all 16-byte loads stay strictly inside `0..n` and NEON is verified.
+        unsafe {
+            let p = b.as_ptr();
+            let v1 = vdupq_n_u8(1);
+            // Each lane accumulates at most `1` per 64B step, so up to 240 steps fit without `u8` overflow.
+            while i + 64 <= n {
+                let mut a0 = vdupq_n_u8(0);
+                let mut a1 = vdupq_n_u8(0);
+                let mut a2 = vdupq_n_u8(0);
+                let mut a3 = vdupq_n_u8(0);
+                let limit = (i + 64 * 240).min(n - 63);
+                while i < limit {
+                    a0 = vaddq_u8(a0, vminq_u8(vld1q_u8(p.add(i)), v1));
+                    a1 = vaddq_u8(a1, vminq_u8(vld1q_u8(p.add(i + 16)), v1));
+                    a2 = vaddq_u8(a2, vminq_u8(vld1q_u8(p.add(i + 32)), v1));
+                    a3 = vaddq_u8(a3, vminq_u8(vld1q_u8(p.add(i + 48)), v1));
+                    i += 64;
+                }
+                let s16 = vaddq_u16(
+                    vaddq_u16(vpaddlq_u8(a0), vpaddlq_u8(a1)),
+                    vaddq_u16(vpaddlq_u8(a2), vpaddlq_u8(a3)),
+                );
+                total += vaddlvq_u16(s16) as usize;
+            }
+        }
+    }
+    while i < n {
+        total += usize::from(b[i] != 0);
+        i += 1;
+    }
+    total
+}
+
 /// Tight estimate of live spliced nodes for Metal reserve tables (`concorde_resolve::reserve::Reserve` and
 /// `Tail::fresh`'s `concorde_ty::Reserve`, both of which fall back cleanly per buffer on any miss): subtracts
 /// `#[cfg]`-dead nodes (`ex.dead`) that `splice` always drops, saving 15–30% wired Metal reserve RAM + wiring ms.
 fn live_arena_est(ex: &Expander) -> usize {
     let n = ex.arena.len();
-    let n_dead = ex.dead.get(..n).map_or(0, |d| d.iter().filter(|&&x| x != 0).count());
+    let n_dead = ex.dead.get(..n).map_or(0, count_nonzero_u8);
     let live = n.saturating_sub(n_dead);
     live + ex.mod_root.len() + (live / 64).max(4096)
 }
@@ -655,5 +697,14 @@ mod tests {
         let est = super::live_arena_est(&ex);
         assert_eq!(est, 70_000 + 4096);
         assert!(est < super::splice_need(&ex));
+    }
+
+    #[test]
+    fn wave120_count_nonzero_u8_neon_matches_scalar() {
+        for n in [0usize, 1, 15, 63, 64, 65, 191, 192, 193, 64 * 240 + 73] {
+            let buf: Vec<u8> = (0..n).map(|i| match i % 7 { 0 => 1, 3 => 2, 5 => 0xFF, _ => 0 }).collect();
+            let want = buf.iter().filter(|&&x| x != 0).count();
+            assert_eq!(super::count_nonzero_u8(&buf), want, "n={n}");
+        }
     }
 }

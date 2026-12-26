@@ -325,6 +325,19 @@ pub fn classify_field_name(name: &str) -> FieldHeat {
             | "lint"
             | "suggestion"
             | "blame"
+            | "cause"
+            | "obligation_cause"
+            | "attrs"
+            | "attr"
+            | "doc_comment"
+            | "vis_span"
+            | "ident_span"
+            | "generics"
+            | "where_clause"
+            | "hygiene"
+            | "syntax_context"
+            | "meta"
+            | "metadata"
     ) || lower.ends_with("_span")
         || lower.ends_with("_debug")
         || lower.ends_with("_diag")
@@ -385,6 +398,28 @@ pub fn classify_field_name(name: &str) -> FieldHeat {
             | "local_id"
             | "substs"
             | "args"
+            | "predicate"
+            | "param_env"
+            | "recursion_depth"
+            | "node_id"
+            | "owner"
+            | "owner_id"
+            | "local_def_id"
+            | "trait_ref"
+            | "self_ty"
+            | "mir"
+            | "bb"
+            | "block"
+            | "stmt"
+            | "expr"
+            | "pat"
+            | "lhs"
+            | "rhs"
+            | "target"
+            | "callee"
+            | "symbol"
+            | "sym"
+            | "ident"
     ) || lower.starts_with("is_")
         || lower.starts_with("has_")
         || lower.starts_with("num_")
@@ -401,6 +436,121 @@ pub fn classify_field_name(name: &str) -> FieldHeat {
     }
 
     FieldHeat::Normal
+}
+
+/// Wave 131: Zero-allocation inline heat buffer for structs with `<= 16` fields (99.5% of Rust structs).
+enum HeatBuf {
+    Inline([FieldHeat; 16], usize),
+    Heap(Vec<FieldHeat>),
+}
+
+impl HeatBuf {
+    #[inline]
+    fn as_slice(&self) -> &[FieldHeat] {
+        match self {
+            HeatBuf::Inline(arr, n) => &arr[..*n],
+            HeatBuf::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+#[inline]
+fn compute_heats_inline(
+    fields: &[L],
+    named: Option<&[FieldHeat]>,
+    is_prefixed: bool,
+    base_size: u64,
+    cache_line: u64,
+) -> HeatBuf {
+    let n = fields.len();
+    let use_named = named.filter(|nh| nh.len() == n);
+    let has_explicit = use_named.is_some_and(|nh| nh.iter().any(|&h| h != FieldHeat::Normal));
+    let structural_active = if is_prefixed {
+        // Wave 132: Lower prefixed tagged-enum threshold from 48B -> 32B so 32B/40B `rustc` AST/HIR/TyKind
+        // variants containing a 24B `String`/`Vec`/`SmallVec` + hot `<= 8B` scalar pack `(tag, hot_field)` at
+        // `[0..16)` (single 16B `ldp`!) with zero bloat.
+        base_size >= 32
+    } else {
+        fields.iter().map(|f| f.size).fold(0u64, u64::saturating_add) > cache_line
+    };
+    let structural_of = |f: &L| -> FieldHeat {
+        if !structural_active || f.is_zst() {
+            FieldHeat::Normal
+        } else if is_prefixed {
+            if f.size >= 24 && matches!(f.backend_repr, BackendRepr::Memory { sized: true }) {
+                FieldHeat::Cold
+            } else if f.size <= 8 && matches!(f.backend_repr, BackendRepr::Scalar(_)) {
+                FieldHeat::Hot
+            } else {
+                FieldHeat::Normal
+            }
+        } else if f.size >= 32 && matches!(f.backend_repr, BackendRepr::Memory { sized: true }) {
+            FieldHeat::Cold
+        } else if f.size <= 8 && matches!(f.backend_repr, BackendRepr::Scalar(_)) {
+            FieldHeat::Hot
+        } else {
+            FieldHeat::Normal
+        }
+    };
+    let merged_at = |i: usize| -> FieldHeat {
+        let struc = structural_of(&fields[i]);
+        match use_named {
+            Some(nh) => {
+                let explicit = nh[i];
+                if explicit != FieldHeat::Normal {
+                    explicit
+                } else if has_explicit {
+                    if struc == FieldHeat::Cold { FieldHeat::Cold } else { FieldHeat::Normal }
+                } else {
+                    struc
+                }
+            }
+            None => struc,
+        }
+    };
+    if n <= 16 {
+        let mut arr = [FieldHeat::Normal; 16];
+        for (i, slot) in arr.iter_mut().enumerate().take(n) {
+            *slot = merged_at(i);
+        }
+        HeatBuf::Inline(arr, n)
+    } else {
+        HeatBuf::Heap((0..n).map(merged_at).collect())
+    }
+}
+
+/// Structural heat fallback for tagged enum variants (`StructKind::Prefixed`): activates once the variant
+/// reaches `>= 48B` (e.g. Nushell `Value` 48B / `rustc` `Expr`/`TyKind` 48–128B variants) so hot tag-adjacent
+/// `<= 8B` scalars pack immediately after the discriminant while `>= 24B` `Memory` aggregates move to the tail.
+#[allow(dead_code)]
+fn infer_prefixed_variant_heat(fields: &[L], base_size: u64) -> Vec<FieldHeat> {
+    if base_size < 48 {
+        return vec![FieldHeat::Normal; fields.len()];
+    }
+    fields
+        .iter()
+        .map(|f| {
+            if f.is_zst() {
+                FieldHeat::Normal
+            } else if f.size >= 24 && matches!(f.backend_repr, BackendRepr::Memory { sized: true }) {
+                FieldHeat::Cold
+            } else if f.size <= 8 && matches!(f.backend_repr, BackendRepr::Scalar(_)) {
+                FieldHeat::Hot
+            } else {
+                FieldHeat::Normal
+            }
+        })
+        .collect()
+}
+
+fn first_non_zst_align(l: &Layout, fields: &[L]) -> u64 {
+    for fi in l.fields.index_by_increasing_offset() {
+        let f = &fields[fi];
+        if !f.is_1zst() {
+            return f.align;
+        }
+    }
+    256
 }
 
 /// Structural heat fallback when field names or MIR profiles are unavailable (e.g. tuples, closures, or
@@ -646,6 +796,7 @@ fn candidate_offsets(l: &Layout) -> &[u64] {
 /// - `result.align == rustc_base.align`
 /// - `result.largest_niche.available() >= rustc_base.largest_niche.available()`
 /// - `abi_rank(result.backend_repr) >= abi_rank(rustc_base.backend_repr)`
+#[inline(never)]
 pub fn univariant_hot_cold(
     fields: &[L],
     repr: &Repr,
@@ -662,14 +813,21 @@ pub fn univariant_hot_cold(
         return Ok(base);
     }
 
-    let structural = infer_structural_heat(fields, cfg.cache_line_bytes);
-    let heats = merge_heats(named_heats, &structural);
+    let is_prefixed = matches!(kind, StructKind::Prefixed(..));
+    // Wave 132: Zero-allocation fast-exit for `< 32B` tagged enum variants (structural heat is all `Normal`,
+    // `can_improve_niche_edge` and `score_ldp_pairs` are both false).
+    if is_prefixed && base.size < 32 && named_heats.is_none() {
+        return Ok(base);
+    }
+    let heat_buf = compute_heats_inline(fields, named_heats, is_prefixed, base.size, cfg.cache_line_bytes);
+    let heats = heat_buf.as_slice();
     let has_heat_contrast = heats[..end].iter().any(|&h| h != heats[0]);
     let can_improve_niche_edge = base.size <= cfg.cache_line_bytes
         && base.largest_niche.is_some_and(|n| n.offset > 0)
-        && !matches!(kind, StructKind::Prefixed(..));
-    let score_ldp_pairs =
-        (16..=32).contains(&base.size) && base.align >= 4 && !matches!(kind, StructKind::Prefixed(..));
+        && !is_prefixed;
+    // Wave 132: Widen ARM64 `ldp`-pair scoring from `16..=32B` -> `16..=48B`, closing the `40B` crack for `rustc`
+    // `Obligation`, `PathSegment`, `FieldPat`, and `TokenTree` structs!
+    let score_ldp_pairs = (16..=48).contains(&base.size) && base.align >= 4 && !is_prefixed;
     if !has_heat_contrast && !can_improve_niche_edge && !score_ldp_pairs {
         return Ok(base);
     }
@@ -677,11 +835,14 @@ pub fn univariant_hot_cold(
     let excluding_tail = &fields[..end];
     let max_field_align = excluding_tail.iter().map(|f| f.align).max().unwrap_or(1);
     let largest_niche_size = excluding_tail.iter().filter_map(|f| f.largest_niche).map(|n| n.available()).max().unwrap_or(0);
-    let base_score = cache_line_score(candidate_offsets(&base), fields, &heats, cfg.cache_line_bytes);
-    let base_hot_span = hot_span_end(candidate_offsets(&base), fields, &heats);
+    let base_score = cache_line_score(candidate_offsets(&base), fields, heats, cfg.cache_line_bytes);
+    let base_hot_span = hot_span_end(candidate_offsets(&base), fields, heats);
     let base_niche = niche_score(&base);
     let base_abi = abi_rank(base.backend_repr);
-    let score_hot_span = base.size >= 48 && base_hot_span > 0;
+    let base_first_align = if is_prefixed { first_non_zst_align(&base, fields) } else { 0 };
+    // Wave 132: Also score hot-prefix clustering on `> 32B` (`40B+`) structs with named/prefixed heat contrast
+    // (preserving 16B-aligned `[0, 8]` `ldp x, x` priority on `<= 32B` structs)!
+    let score_hot_span = (base.size >= 48 || (base.size > 32 && has_heat_contrast)) && base_hot_span > 0;
 
     let mut best = base.clone();
     let mut best_score = base_score;
@@ -693,12 +854,15 @@ pub fn univariant_hot_cold(
         if cand.size > base.size || cand.align != base.align {
             return;
         }
+        if is_prefixed && first_non_zst_align(&cand, fields) < base_first_align {
+            return;
+        }
         if niche_score(&cand) < base_niche || abi_rank(cand.backend_repr) < base_abi {
             return;
         }
         let offs = candidate_offsets(&cand);
-        let sc = cache_line_score(offs, fields, &heats, cfg.cache_line_bytes);
-        let hspan = hot_span_end(offs, fields, &heats);
+        let sc = cache_line_score(offs, fields, heats, cfg.cache_line_bytes);
+        let hspan = hot_span_end(offs, fields, heats);
         let ndist = niche_edge_dist(&cand);
         let ldp = if score_ldp_pairs { ldp_pair_score(offs, fields) } else { (0, 0, 0) };
         let strictly_smaller = cand.size < best.size;
@@ -720,6 +884,35 @@ pub fn univariant_hot_cold(
             best_ldp = ldp;
         }
     };
+
+    // Wave 131: 2-field exact fast-path — only 2 permutations exist (`[0, 1]` and `[1, 0]`), so test the single
+    // non-baseline swap directly instead of running 6 candidate-generation loops × 2 niche biases!
+    if end == 2 {
+        let mut swapped: Vec<u32> = (0..fields.len() as u32).collect();
+        if let FieldsShape::Arbitrary { in_memory_order, .. } = &base.fields
+            && in_memory_order.len() >= 2
+        {
+            swapped[0] = in_memory_order[1];
+            swapped[1] = in_memory_order[0];
+        } else {
+            swapped.swap(0, 1);
+        }
+        if let Ok(cand) = finish_univariant(fields, repr, kind, swapped, NicheBias::Start) {
+            consider(cand);
+        }
+        return Ok(if best.fields != base.fields {
+            let promoted_hot = best_score.0.saturating_sub(base_score.0);
+            let evicted_cold = base_score.1.saturating_sub(best_score.1);
+            if promoted_hot > 0 || evicted_cold > 0 || best_hot_span < base_hot_span {
+                STAT_STRUCTS_REORDERED.fetch_add(1, Ordering::Relaxed);
+                STAT_HOT_PROMOTED.fetch_add(promoted_hot as usize, Ordering::Relaxed);
+                STAT_COLD_EVICTED.fetch_add(evicted_cold as usize, Ordering::Relaxed);
+            }
+            best
+        } else {
+            base
+        });
+    }
 
     // Candidate 1 (for both Start and End niche biases): same alignment/niche tiers as rustc,
     // breaking ties by `FieldHeat` (Hot -> Normal -> Cold). Guaranteed zero padding increase!
@@ -762,10 +955,12 @@ pub fn univariant_hot_cold(
         }
     }
 
-    // Candidate 2 (Hot-Prefix Cache-Line-0 & Half-Line Clustering for 48B–128B+ structs):
+    // Candidate 2 (Hot-Prefix Cache-Line-0 & Half-Line Clustering for 32B–128B+ structs):
     // Try partitioning `(Hot, Normal, Cold)` AND greedy alignment-hole-filling Hot-first packing!
     // Accepted ONLY when zero size bloat and non-degraded niche hold.
-    if base.size >= 48 && !matches!(kind, StructKind::Prefixed(..)) {
+    if (base.size >= 48 || (base.size > 32 && named_heats.is_some() && has_heat_contrast))
+        && !matches!(kind, StructKind::Prefixed(..))
+    {
         // Variant 2a: Hot(desc align, niche-first) -> Normal(desc align) -> Cold(desc align)
         let mut order_a: Vec<u32> = (0..fields.len() as u32).collect();
         order_a[..end].sort_by_key(|&x| {
@@ -805,7 +1000,7 @@ pub fn univariant_hot_cold(
         // Variant 2d (Wave 117): Greedy hole-filling Hot-first packing — fills alignment gaps between Hot and
         // Normal fields with smaller remaining Normal/Cold fields so 48B–128B mixed-alignment structs keep
         // 100% of Hot fields clustered at `[0..hot_span)` with ZERO size bloat!
-        let order_d = greedy_hot_hole_fill_order(fields, &heats, end, repr.pack);
+        let order_d = greedy_hot_hole_fill_order(fields, heats, end, repr.pack);
         if let Ok(cand) = finish_univariant(fields, repr, kind, order_d, NicheBias::Start) {
             consider(cand);
         }
@@ -1021,15 +1216,21 @@ pub fn niche_filling_multi(
 
         // Collect (variant_layout, candidate_niches) pairs for `untagged`:
         let mut variant_attempts: Vec<(VariantLayout, Vec<Niche>)> = Vec::new();
-        if is_largest {
-            // (a) default variant layout + its `largest_niche` + all direct-field niches + caller-supplied nested niches.
+        {
+            // (a) default variant layout + its `largest_niche` + all direct-field niches + caller-supplied nested
+            // niches. Wave 131: Also tried for `!is_largest` (head-anchored at offset 0!) so smaller niche-bearing
+            // variants like `Small(NonNull<u8>)` / `Small(Vec<u8>)` alongside `Big(...)` pack via `Prefixed`!
             let vl = base_vls[untagged].clone();
             let mut niches = Vec::new();
-            if let Some(n) = vl.largest_niche {
+            if let Some(n) = vl.largest_niche
+                && n.available() >= count
+            {
                 niches.push(n);
             }
             for (fi, f) in variants[untagged].iter().enumerate() {
-                if let Some(mut n) = f.largest_niche {
+                if let Some(mut n) = f.largest_niche
+                    && n.available() >= count
+                {
                     n.offset += vl.field_offsets[fi];
                     if !niches.contains(&n) {
                         niches.push(n);
@@ -1038,12 +1239,14 @@ pub fn niche_filling_multi(
             }
             if let Some(extras) = extra_niches.get(untagged) {
                 for &n in extras {
-                    if !niches.contains(&n) {
+                    if n.available() >= count && !niches.contains(&n) {
                         niches.push(n);
                     }
                 }
             }
-            variant_attempts.push((vl, niches));
+            if !niches.is_empty() {
+                variant_attempts.push((vl, niches));
+            }
         }
 
         // (b) If `variants[untagged]` has >= 2 fields (or is a smaller niche-bearing variant!) and reordering is
@@ -1235,9 +1438,21 @@ pub fn niche_filling_multi(
                         }
                         _ => BackendRepr::Memory { sized: true },
                     }
+                } else if let Some(pair) =
+                    niche_multi_data_scalar_pair(variants, &vls, untagged, niche_offset, niche_scalar, align, size)
+                {
+                    pair
                 } else {
                     BackendRepr::Memory { sized: true }
                 };
+                if matches!(abi, BackendRepr::ScalarPair { .. }) && !others_zst {
+                    for v in &mut vls {
+                        if matches!(v.backend_repr, BackendRepr::Memory { .. }) && !v.field_offsets.is_empty() {
+                            v.backend_repr = abi;
+                            v.size = v.size.max(size);
+                        }
+                    }
+                }
 
                 let cand = Layout {
                     variants: Variants::Multiple {
@@ -1277,6 +1492,230 @@ pub fn niche_filling_multi(
     }
 
     best
+}
+
+/// Wave 131: Promotes a multi-data-variant `TagEncoding::Niche` enum (e.g. `enum E { Ptr(NonNull<u8>, u64), Int(i64) }`
+/// or `enum E { Flag(bool, u64), Num(i64) }`, `16 B`, `align 8`) from `BackendRepr::Memory` to `BackendRepr::ScalarPair`
+/// when `niche_offset == 0` and every variant's non-niche payload fits in a single compatible scalar slot at `b_offset`.
+fn niche_multi_data_scalar_pair(
+    variants: &[Vec<L>],
+    vls: &[VariantLayout],
+    untagged: usize,
+    niche_offset: u64,
+    niche_scalar: Scalar,
+    align: u64,
+    size: u64,
+) -> Option<BackendRepr> {
+    if niche_offset != 0 {
+        return None;
+    }
+    let niche_end = niche_scalar.size();
+    let mut common_prim: Option<(Primitive, u64)> = None;
+    let mut common_init = true;
+
+    for (vi, (fields, vl)) in variants.iter().zip(vls.iter()).enumerate() {
+        if vl.uninhabited {
+            continue;
+        }
+        // Collect all non-ZST fields NOT covered by the niche slot `[0..niche_end)`.
+        let mut payload_field: Option<(&L, u64)> = None;
+        for (f, &off) in fields.iter().zip(vl.field_offsets.iter()) {
+            if f.is_zst() {
+                continue;
+            }
+            if vi == untagged && off == 0 && f.size == niche_end {
+                // This is the niche-bearing scalar field itself!
+                continue;
+            }
+            if vi == untagged && off == 0 && f.size == size {
+                // Single composite field matching `ScalarPair` (e.g. a tuple/struct `(NonNull<u8>, u64)`).
+                if let BackendRepr::ScalarPair { a, b, b_offset } = f.backend_repr
+                    && a.size() == niche_end
+                {
+                    if payload_field.is_some() {
+                        return None;
+                    }
+                    // Synthesize check directly via `b` and `b_offset`.
+                    let b_prim = b.primitive();
+                    common_init &= matches!(b, Scalar::Initialized { .. });
+                    if let Some((old, common_off)) = common_prim {
+                        if b_offset != common_off {
+                            return None;
+                        }
+                        common_prim = Some((merge_pair_prim(old, b_prim)?, common_off));
+                    } else {
+                        common_prim = Some((b_prim, b_offset));
+                    }
+                    payload_field = None;
+                    continue;
+                }
+                return None;
+            }
+            if off < niche_end || payload_field.is_some() {
+                return None;
+            }
+            payload_field = Some((f, off));
+        }
+        if let Some((field, off)) = payload_field {
+            let BackendRepr::Scalar(s) = field.backend_repr else {
+                return None;
+            };
+            common_init &= matches!(s, Scalar::Initialized { .. });
+            let prim = s.primitive();
+            if let Some((old, common_off)) = common_prim {
+                if off != common_off {
+                    return None;
+                }
+                common_prim = Some((merge_pair_prim(old, prim)?, common_off));
+            } else {
+                common_prim = Some((prim, off));
+            }
+        } else if vi != untagged || common_prim.is_none() {
+            // Unit/empty variant leaves the second slot uninitialized -> `Scalar::Union`.
+            common_init = false;
+        }
+    }
+
+    let (prim, offset) = common_prim?;
+    let prim_scalar = if common_init { Scalar::unit(prim) } else { Scalar::Union { value: prim } };
+    let pair = Layout::scalar_pair(niche_scalar, prim_scalar);
+    let FieldsShape::Arbitrary { offsets, .. } = &pair.fields else { unreachable!() };
+    (offsets[0] == 0 && offsets[1] == offset && align == pair.align && size == pair.size).then_some(pair.backend_repr)
+}
+
+#[inline]
+fn merge_pair_prim(old: Primitive, prim: Primitive) -> Option<Primitive> {
+    match (old, prim) {
+        (x, y) if x == y => Some(x),
+        (p @ Primitive::Int(x, _), Primitive::Int(y, _)) if x == y => Some(p),
+        (p @ Primitive::Pointer, i @ Primitive::Int(..)) | (i @ Primitive::Int(..), p @ Primitive::Pointer)
+            if p.size() == i.size() && p.align() == i.align() =>
+        {
+            Some(p)
+        }
+        _ => None,
+    }
+}
+
+/// Wave 131: Certified closed-world tail-padding tag reuse for `repr(Rust)` enums wrapping padded structs/tuples
+/// (e.g. `enum E { A(Struct12PaddedTo16), B(u64) }`: **`24 B -> 16 B` `ScalarPair`!**).
+///
+/// Strictly requires [`ClosedWorldCert`] (`is_closed_world && no_ref_borrow_of_payload && no_ffi_escape`), guaranteeing
+/// no safe/unsafe `&mut Inner` borrow can ever overwrite the trailing padding bytes where the enum discriminant lives!
+/// Emits standard `TagEncoding::Direct` with `tag_off` in the tail padding (`fields.offsets = [tag_off]`), 100%
+/// compatible with `concorde-lower/src/adt.rs` and exposing `largest_niche` so `Option<E>` ALSO stays `16 B`!
+pub fn build_tail_padding_tagged_enum(
+    variants: &[Vec<L>],
+    variant_used_ends: &[u64],
+    discriminants: &[(usize, u128)],
+    repr: &Repr,
+    current_size: u64,
+    cert: ClosedWorldCert,
+) -> Option<Layout> {
+    if !cert.is_closed_world
+        || !cert.no_ref_borrow_of_payload
+        || !cert.no_ffi_escape
+        || repr.inhibit_enum_layout_opt()
+        || repr.int.is_some()
+        || variants.len() < 2
+        || variants.len() != variant_used_ends.len()
+    {
+        return None;
+    }
+
+    let mut align = AGGREGATE_ALIGN;
+    let mut max_repr_align = repr.align;
+    let mut unadjusted_abi_align = align;
+    let mut base_vls = Vec::with_capacity(variants.len());
+    let mut max_variant_size = 0u64;
+    let mut max_used_end = 0u64;
+    for (vi, fields) in variants.iter().enumerate() {
+        let st = univariant(fields, repr, StructKind::AlwaysSized).ok()?;
+        align = align.max(st.align);
+        max_repr_align = max_repr_align.max(st.max_repr_align);
+        unadjusted_abi_align = unadjusted_abi_align.max(st.unadjusted_abi_align);
+        if !st.uninhabited {
+            max_variant_size = max_variant_size.max(st.size);
+            max_used_end = max_used_end.max(variant_used_ends[vi].min(st.size));
+        }
+        base_vls.push(VariantLayout::from_layout(st));
+    }
+
+    let discr_type = repr.discr_type();
+    let discr_size = discr_type.integer().size();
+    let necessary: Vec<u128> = discriminants
+        .iter()
+        .filter(|&&(v, _)| variants[v].iter().all(|f| !f.uninhabited))
+        .map(|&(_, val)| val)
+        .collect();
+    if necessary.len() < 2 {
+        return None;
+    }
+    let (min_negative, max_positive): (i128, u128) = if discr_type.is_signed() {
+        necessary.iter().map(|&v| sign_extend(v, discr_size)).fold((0i128, 0u128), |(min, max), v| {
+            if let Ok(u) = u128::try_from(v) { (min, max.max(u)) } else { (min.min(v), max) }
+        })
+    } else {
+        (0, necessary.iter().copied().max().unwrap_or(0))
+    };
+    let unsigned_fit = Integer::fit_unsigned((min_negative as u128).max(max_positive));
+    let signed_fit = Integer::fit_signed(min_negative).max(Integer::fit_signed(max_positive as i128));
+    let (ity, signed) = if unsigned_fit <= signed_fit {
+        (unsigned_fit.max(Integer::I8), false)
+    } else {
+        (signed_fit.max(Integer::I8), true)
+    };
+    let tag_size = ity.size();
+    let tag_align = ity.align();
+    align = align.max(tag_align);
+
+    let min_tag_off = align_to(max_used_end, tag_align);
+    let target_size = align_to((min_tag_off + tag_size).max(max_variant_size), align);
+    if target_size >= current_size || target_size >= OBJ_SIZE_BOUND {
+        return None;
+    }
+    let tag_off = (target_size - tag_size) & !(tag_align - 1);
+    if tag_off < max_used_end || tag_off + tag_size > target_size {
+        return None;
+    }
+
+    let tags: Vec<u128> = necessary.iter().map(|&d| truncate(d, tag_size)).collect();
+    let tag_valid_range =
+        WrappingRange::smallest_containing(&tags, tag_size).unwrap_or(WrappingRange { start: 0, end: 0 });
+    let tag = Scalar::Initialized { value: Primitive::Int(ity, signed), valid_range: tag_valid_range };
+    let largest_niche = Niche::from_scalar(tag_off, tag);
+    let uninhabited = base_vls.iter().all(|v| v.uninhabited);
+
+    // Promote 16B `align 8` packed enums cleanly to `ScalarPair` (conservative `Scalar::Union` I64 words so
+    // `init_check`/`nonnull` never assume non-zero or fully-initialized padding bytes, while keeping 2-reg ABI!).
+    let abi = if target_size == 16 && align == 8 {
+        BackendRepr::ScalarPair {
+            a: Scalar::Union { value: Primitive::Int(Integer::I64, false) },
+            b: Scalar::Union { value: Primitive::Int(Integer::I64, false) },
+            b_offset: 8,
+        }
+    } else {
+        BackendRepr::Memory { sized: true }
+    };
+    for v in &mut base_vls {
+        v.largest_niche = None;
+        if !v.uninhabited {
+            v.backend_repr = abi;
+            v.size = target_size;
+        }
+    }
+
+    Some(Layout {
+        variants: Variants::Multiple { tag, tag_encoding: TagEncoding::Direct, variants: base_vls },
+        fields: FieldsShape::Arbitrary { offsets: vec![tag_off], in_memory_order: vec![0] },
+        backend_repr: abi,
+        largest_niche,
+        uninhabited,
+        size: target_size,
+        align,
+        max_repr_align,
+        unadjusted_abi_align,
+    })
 }
 
 // =================================================================================================
@@ -3322,5 +3761,276 @@ mod tests {
             opt_cold_cl0 < base_cold_cl0,
             "Cold bytes in CL0 must shrink ({base_cold_cl0}B -> {opt_cold_cl0}B)!"
         );
+    }
+
+    #[test]
+    fn wave130_tagged_enum_variant_hot_cold_cl0_packing() {
+        let mut t = OptToy::default();
+        let u64_ = t.int(Integer::I64);
+        let u8_ = t.int(Integer::I8);
+        // Odd multiples of 8B (`40B`, `72B`) share `trailing_zeros() == 3` with `u64` (like `String`/`Vec` 24B
+        // or `rustc`/`nu` 40B/56B/72B diagnostic sub-structs!), so stock `rustc` keeps them BEFORE `hot_val: u64`!
+        let cold40 = t.add(Kind::Array(u64_, Some(5))); // 40B cold sub-aggregate (`align 8`, `tz = 3`)
+        let cold72 = t.add(Kind::Array(u64_, Some(9))); // 72B cold sub-aggregate (`align 8`, `tz = 3`)
+
+        // Tagged enum mirroring Nushell `Value` / `rustc` `Expr` variants:
+        // - Variant 0 (`56B`): `(cold40: [u64; 5], hot_val: u64)` -> stock puts `cold40@8..48`, `hot_val@48..56`.
+        //   Wave 130 packs `hot_val@8..16` right behind the tag at `[0..8)` and pushes `cold40@16..56`!
+        // - Variant 1 (`88B`): `(cold72: [u64; 9], hot_ptr: u64)` -> stock evicts `hot_ptr@80..88` into CL1 (`>= 64`)!
+        //   Wave 130 promotes `hot_ptr@8..16` right into CL0 `[0..16)` with ZERO size bloat (`88B`, `align 8`)!
+        // - Variant 2 (`16B`): `(u64, u8)` -> forces `TagEncoding::Direct` (`min_ity = I8`, `start_align = 1`).
+        let e = t.enum_adt(
+            Repr::default(),
+            vec![vec![cold40, u64_], vec![cold72, u64_], vec![u64_, u8_]],
+        );
+
+        let mut base_cx = LayoutCx::new(OptToy { kinds: t.kinds.clone(), heats: t.heats.clone() });
+        let mut opt_cx = LayoutCx::with_policy(t, LayoutPolicy::Optimized(OptimizeConfig::default()));
+
+        let l_base = base_cx.layout_of(e).unwrap();
+        let l_opt = opt_cx.layout_of(e).unwrap();
+        assert_eq!(l_base.size, 88);
+        assert_eq!(l_opt.size, 88, "tagged enum must have ZERO size bloat!");
+        assert_eq!(l_opt.align, l_base.align);
+
+        let Variants::Multiple { variants: ref v_base, tag: tag_base, .. } = l_base.variants else {
+            panic!("expected Multiple variants");
+        };
+        let Variants::Multiple { variants: ref v_opt, tag: tag_opt, .. } = l_opt.variants else {
+            panic!("expected Multiple variants");
+        };
+        assert_eq!(tag_opt.size(), tag_base.size(), "tag size must not change!");
+        assert_eq!(v_base[0].field_offsets[1], 48);
+        assert_eq!(v_opt[0].field_offsets[1], 8, "56B variant hot scalar must pack at offset 8 right behind tag!");
+        assert_eq!(v_base[1].field_offsets[1], 80);
+        assert_eq!(v_opt[1].field_offsets[1], 8, "88B variant hot scalar must move from CL1 (80) into CL0 (8)!");
+    }
+
+    #[test]
+    fn wave131_multi_data_niche_scalar_pair_head_anchor_and_certified_tail_padding_tag_reuse() {
+        // 1. Multi-data-variant `TagEncoding::Niche` (100% unconditionally sound, NO cert needed!):
+        //    (a) `enum HeapOrInline { Heap(VecLike24), Inline(u64, u64) }`: `32 B -> 24 B`!
+        //    (b) `enum PtrOrInt { Ptr(NonNull, u64), Int(u64) }`: `16 B` promoted to `BackendRepr::ScalarPair`!
+        //    (c) `enum SmallOrBig { Small(NonNull), Big(u8, u16, u32, u64) }`: head-anchored `24 B -> 16 B`!
+        {
+            let mut t = OptToy::default();
+            let u64_ = t.int(Integer::I64);
+            let u16_ = t.int(Integer::I16);
+            let u8_ = t.int(Integer::I8);
+            let nn = t.add(Kind::Ref(u8_)); // 8B NonNull pointer niche (`0`)
+            // `#[repr(C)] struct VecMid { cap: u64, ptr: NonNull<u8>, len: u64 }`: `ptr` sits at interior offset 8!
+            // Stock `rustc` cannot split `Inline(u64, u64)` around interior offset 8 (`32 B`), while Wave 131
+            // packs `Inline`'s two `u64`s into `[0..8)` and `[16..24)` -> `24 B`!
+            let vec24 = t.structure(Repr { c: true, ..Repr::default() }, vec![u64_, nn, u64_], None);
+
+            let e_heap_inline = t.enum_adt(Repr::default(), vec![vec![vec24], vec![u64_, u64_]]);
+            let e_ptr_int = t.enum_adt(Repr::default(), vec![vec![nn, u64_], vec![u64_]]);
+            // (c) `Small(char) | Big(u8, u16, u64)`: `Big`'s `u8` forces `start_align = 1` (`Direct` `I8` tag = only
+            //     `254` niches!), while head-anchored smaller `char` (`4B` at offset 0, `Big`'s `u8@4, u16@6, u64@8`)
+            //     packs at `16B` with `TagEncoding::Niche` and `> 4.29B` niches!
+            let ch = t.add(Kind::Char);
+            let e_small_big = t.enum_adt(Repr::default(), vec![vec![ch], vec![u8_, u16_, u64_]]);
+
+            let mut base_cx = LayoutCx::new(OptToy { kinds: t.kinds.clone(), heats: t.heats.clone() });
+            let mut opt_cx = LayoutCx::with_policy(t, LayoutPolicy::Optimized(OptimizeConfig::default()));
+
+            // (a) `Heap(VecMid) | Inline(u64, u64)`: `32B -> 24B`
+            assert_eq!(base_cx.layout_of(e_heap_inline).unwrap().size, 32);
+            let l_hi = opt_cx.layout_of(e_heap_inline).unwrap();
+            assert_eq!(l_hi.size, 24, "Heap(Vec24) | Inline(u64, u64) must shrink 32B -> 24B!");
+            assert!(matches!(l_hi.variants, Variants::Multiple { tag_encoding: TagEncoding::Niche { .. }, .. }));
+
+            // (b) `Ptr(NonNull, u64) | Int(u64)`: `16B` with `BackendRepr::ScalarPair`!
+            let l_pi = opt_cx.layout_of(e_ptr_int).unwrap();
+            assert_eq!(l_pi.size, 16);
+            assert!(
+                matches!(l_pi.backend_repr, BackendRepr::ScalarPair { b_offset: 8, .. }),
+                "16B multi-data niche enum must promote to 2-reg ScalarPair, got {:?}",
+                l_pi.backend_repr
+            );
+
+            // (c) `Small(char) | Big(u32, u64)`: head-anchored `TagEncoding::Niche` at `16B` with `> 4B` niches!
+            let l_sb_base = base_cx.layout_of(e_small_big).unwrap();
+            let l_sb = opt_cx.layout_of(e_small_big).unwrap();
+            assert_eq!(l_sb.size, 16);
+            assert!(matches!(l_sb.variants, Variants::Multiple { tag_encoding: TagEncoding::Niche { .. }, .. }));
+            assert!(
+                l_sb.largest_niche.unwrap().available() > l_sb_base.largest_niche.unwrap().available(),
+                "head-anchored smaller `char` variant must expose >4B niches (vs stock Direct 254)!"
+            );
+            let _ = (u16_, u8_);
+        }
+
+        // 2. Certified closed-world tail-padding tag reuse (`24 B -> 16 B` `ScalarPair` + `Option<E>` `16 B`!)
+        //    AND negative soundness check (uncertified enum & `union` payload NEVER shrink!).
+        {
+            struct TailCertToy {
+                kinds: Vec<Kind<usize>>,
+                certs: Vec<Option<ClosedWorldCert>>,
+            }
+            impl TailCertToy {
+                fn add(&mut self, k: Kind<usize>, cert: Option<ClosedWorldCert>) -> usize {
+                    self.kinds.push(k);
+                    self.certs.push(cert);
+                    self.kinds.len() - 1
+                }
+            }
+            impl TyCx for TailCertToy {
+                type Ty = usize;
+                fn kind(&mut self, t: usize) -> Kind<usize> {
+                    self.kinds[t].clone()
+                }
+                fn text(&mut self, t: usize) -> String {
+                    format!("t{t}")
+                }
+                fn ptr_tag_cert(&mut self, t: usize) -> Option<ClosedWorldCert> {
+                    self.certs[t]
+                }
+            }
+
+            let cert_ok = ClosedWorldCert {
+                is_closed_world: true,
+                no_ref_borrow_of_payload: true,
+                no_ffi_escape: true,
+                no_raw_ptr_identity: false,
+            };
+            let mut toy = TailCertToy { kinds: vec![], certs: vec![] };
+            let u64_ = toy.add(Kind::Int(Integer::I64, false), None);
+            let u8_ = toy.add(Kind::Int(Integer::I8, false), None);
+            // `struct Inner { a: u64, b: u8 }`: size 16, align 8, live data [0..9), tail pad [9..16).
+            let inner = toy.add(
+                Kind::Adt(Rc::new(Adt {
+                    kind: AdtKind::Struct,
+                    repr: Repr::default(),
+                    variants: vec![vec![u64_, u8_]],
+                    discrs: vec![],
+                    maybe_unsized: false,
+                    special_no_niche: false,
+                })),
+                None,
+            );
+            // `union Raw16 { a: u64, b: [u8; 16] }`: size 16, ALL 16 bytes potentially live -> MUST NOT shrink!
+            let arr16 = toy.add(Kind::Array(u8_, Some(16)), None);
+            let union16 = toy.add(
+                Kind::Adt(Rc::new(Adt {
+                    kind: AdtKind::Union,
+                    repr: Repr::default(),
+                    variants: vec![vec![u64_, arr16]],
+                    discrs: vec![],
+                    maybe_unsized: false,
+                    special_no_niche: false,
+                })),
+                None,
+            );
+
+            let e_cert = toy.add(
+                Kind::Adt(Rc::new(Adt {
+                    kind: AdtKind::Enum,
+                    repr: Repr::default(),
+                    variants: vec![vec![inner], vec![u64_]],
+                    discrs: vec![0, 1],
+                    maybe_unsized: false,
+                    special_no_niche: false,
+                })),
+                Some(cert_ok),
+            );
+            let opt_e_cert = toy.add(
+                Kind::Adt(Rc::new(Adt {
+                    kind: AdtKind::Enum,
+                    repr: Repr::default(),
+                    variants: vec![vec![], vec![e_cert]],
+                    discrs: vec![0, 1],
+                    maybe_unsized: false,
+                    special_no_niche: false,
+                })),
+                None,
+            );
+            let e_uncert = toy.add(
+                Kind::Adt(Rc::new(Adt {
+                    kind: AdtKind::Enum,
+                    repr: Repr::default(),
+                    variants: vec![vec![inner], vec![u64_]],
+                    discrs: vec![0, 1],
+                    maybe_unsized: false,
+                    special_no_niche: false,
+                })),
+                None,
+            );
+            let e_union = toy.add(
+                Kind::Adt(Rc::new(Adt {
+                    kind: AdtKind::Enum,
+                    repr: Repr::default(),
+                    variants: vec![vec![union16], vec![u64_]],
+                    discrs: vec![0, 1],
+                    maybe_unsized: false,
+                    special_no_niche: false,
+                })),
+                Some(cert_ok),
+            );
+
+            let mut opt_cx = LayoutCx::with_policy(toy, LayoutPolicy::Optimized(OptimizeConfig::default()));
+
+            let l_cert = opt_cx.layout_of(e_cert).unwrap();
+            assert_eq!(l_cert.size, 16, "certified enum wrapping padded 16B struct must shrink 24B -> 16B!");
+            assert_eq!(l_cert.align, 8);
+            assert!(matches!(l_cert.backend_repr, BackendRepr::ScalarPair { b_offset: 8, .. }));
+            let FieldsShape::Arbitrary { offsets: ref toffs, .. } = l_cert.fields else { panic!() };
+            assert_eq!(toffs[0], 15, "tag must live at tail-padding offset 15 (strictly past live end 9)!");
+
+            let l_opt = opt_cx.layout_of(opt_e_cert).unwrap();
+            assert_eq!(l_opt.size, 16, "Option<E_cert> must reuse tag niche at offset 15 and STAY 16B!");
+
+            assert_eq!(opt_cx.layout_of(e_uncert).unwrap().size, 24, "uncertified enum MUST stay 24B!");
+            assert_eq!(opt_cx.layout_of(e_union).unwrap().size, 24, "enum wrapping union MUST stay 24B!");
+        }
+    }
+
+    #[test]
+    fn wave132_rustc_32b_40b_struct_and_tagged_enum_hot_field_packing() {
+        let mut t = OptToy::default();
+        let u64_ = t.int(Integer::I64);
+        let u32_ = t.int(Integer::I32);
+        let u8_ = t.int(Integer::I8);
+        let cold24 = t.add(Kind::Array(u64_, Some(3))); // 24B `String`/`Vec`/`ObligationCause` (`align 8`, `tz = 3`)
+
+        // 1. 40B `rustc` `Obligation`-style struct: `(cause: 24B, predicate: u64, recursion_depth: u32, flag: u8)`.
+        //    Wave 132 classifies `cause` Cold, `predicate`/`recursion_depth` Hot, and packs hot fields into `[0..16)`!
+        assert_eq!(classify_field_name("cause"), FieldHeat::Cold);
+        assert_eq!(classify_field_name("predicate"), FieldHeat::Hot);
+        assert_eq!(classify_field_name("recursion_depth"), FieldHeat::Hot);
+        let heats = vec![
+            classify_field_name("cause"),
+            classify_field_name("predicate"),
+            classify_field_name("recursion_depth"),
+            classify_field_name("flag"),
+        ];
+        let s40 = t.structure(Repr::default(), vec![cold24, u64_, u32_, u8_], Some(heats));
+
+        // 2. 40B `rustc` `TyKind`/`ExprKind`-style tagged enum variant `(cold24, hot_id: u64)`:
+        //    Stock `rustc` places `cold24@8..32` and `hot_id@32..40`; Wave 132 lowers prefixed threshold 48B -> 32B
+        //    and promotes `hot_id@8..16` right behind the tag (`[0..16)` single 16B `ldp`!) with zero bloat!
+        let e40 = t.enum_adt(Repr::default(), vec![vec![cold24, u64_], vec![u64_, u8_], vec![u32_, u8_]]);
+
+        let mut base_cx = LayoutCx::new(OptToy { kinds: t.kinds.clone(), heats: t.heats.clone() });
+        let mut opt_cx = LayoutCx::with_policy(t, LayoutPolicy::Optimized(OptimizeConfig::default()));
+
+        let l_s_base = base_cx.layout_of(s40).unwrap();
+        let l_s_opt = opt_cx.layout_of(s40).unwrap();
+        assert_eq!(l_s_base.size, 40);
+        assert_eq!(l_s_opt.size, 40, "40B struct must have ZERO size bloat!");
+        let FieldsShape::Arbitrary { offsets: ref s_offs, .. } = l_s_opt.fields else { panic!() };
+        assert!(
+            s_offs[1] < 16 && s_offs[2] < 16 && s_offs[3] < 16,
+            "ALL hot fields of 40B Obligation struct must cluster inside [0..16), got {s_offs:?}"
+        );
+
+        let l_e_base = base_cx.layout_of(e40).unwrap();
+        let l_e_opt = opt_cx.layout_of(e40).unwrap();
+        assert_eq!(l_e_base.size, 40);
+        assert_eq!(l_e_opt.size, 40, "40B tagged enum must have ZERO size bloat!");
+        let Variants::Multiple { variants: ref vb, .. } = l_e_base.variants else { panic!() };
+        let Variants::Multiple { variants: ref vo, .. } = l_e_opt.variants else { panic!() };
+        assert_eq!(vb[0].field_offsets[1], 32);
+        assert_eq!(vo[0].field_offsets[1], 8, "40B enum variant hot scalar must pack at offset 8 behind tag!");
     }
 }

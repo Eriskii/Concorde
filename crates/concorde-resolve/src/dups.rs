@@ -145,7 +145,8 @@ impl Resolved {
         let sym_mask = (1u64 << sb) - 1;
 
         let mut out: Vec<DuplicateDef> = Vec::new();
-        let mut reported: FxSet<(u32, u32)> = FxSet::default();
+        // Lazily initialized only on the first actual E0428 collision (0 heap allocs on valid crates).
+        let mut reported: Option<FxSet<(u32, u32)>> = None;
         let mut run_defs: Vec<(u32, u32, u32)> = Vec::new(); // (def, node, name_tok)
 
         for c in 0..n_conts {
@@ -216,7 +217,7 @@ impl Resolved {
                         if let Some(&(first_def, first_node, first_tok)) = run_defs[..idx]
                             .iter()
                             .find(|&&(_, _, t1)| same_item_hygiene(tok_ctx, opaque_def, t1, dup_tok))
-                            && reported.insert((first_def, dup_def))
+                            && reported.get_or_insert_with(FxSet::default).insert((first_def, dup_def))
                         {
                             out.push(DuplicateDef {
                                 container: c as u32,

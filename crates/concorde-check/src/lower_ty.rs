@@ -304,6 +304,17 @@ impl Chk<'_> {
         }
         if let Some(e) = e {
             if let Some(n) = self.eval_const_int(bi, e, 0) {
+                // Keep the cast type constraint if folding removes the anonymous const body.
+                if b.kind[e as usize] == k::E_CAST
+                    && let Some(ty) = b.children(e).last()
+                {
+                    let actual = prim_ty(res::payload(b.res[ty as usize]));
+                    if let Some(expected) = self.const_expected_ty(bi, l)
+                        && expected != actual
+                    {
+                        self.type_err(bi, crate::errors::ek::MISMATCH, self.g(bi, e), expected, actual);
+                    }
+                }
                 return self.const_usize(n);
             }
             if let Some([w0, w1, w2, w3]) = self.eval_const_int_128(bi, e) {
@@ -324,6 +335,24 @@ impl Chk<'_> {
             }
         }
         self.s.tcx.intern_list(&[ck::ERROR, 0, 0, 0])
+    }
+
+    fn const_expected_ty(&self, bi: usize, l: u32) -> Option<u32> {
+        let b = self.bodies[bi];
+        match b.kind[l as usize] {
+            k::ARRAY_LEN => Some(Self::usize_ty()),
+            k::CONST_ARG => {
+                let seg = b.parent[l as usize];
+                let path = b.parent[seg as usize];
+                if path == NONE || res::class(b.res[path as usize]) != res::DEF {
+                    return None;
+                }
+                let owner = self.adt_of(res::payload(b.res[path as usize]));
+                let i = b.children(seg).take_while(|&c| c != l).filter(|&c| b.kind[c as usize] != k::LIFETIME).count();
+                self.f.const_arg_ty(owner, i)
+            }
+            _ => None,
+        }
     }
 
     /// A trait bound, or a type path that names a trait (a bare trait object).
@@ -444,6 +473,20 @@ impl Chk<'_> {
             k::E_PATH | k::TY_PATH if b.rest[e as usize] & 0xFF == 1 => {
                 let (prim, item) = self.prim_assoc_path(bi, e)?;
                 Self::prim_int_const(prim, item)
+            }
+            k::E_CAST => {
+                let [path, ty] = b.kid_list(e)[..] else { return None };
+                let (r, t) = (b.res[path as usize], b.res[ty as usize]);
+                if b.kind[path as usize] != k::E_PATH || res::class(r) != res::DEF || res::class(t) != res::PRIM {
+                    return None;
+                }
+                let variant = res::payload(r);
+                if self.w.kind(variant) != dk::VARIANT || b.rest[path as usize] & 0xFF != 0 {
+                    return None;
+                }
+                let seg = b.children(ty).last()?;
+                let target = self.f.syms.get(b.payload[seg as usize] as usize)?;
+                self.f.variant_cast(self.w.parent(variant), self.f.names[variant as usize], target)
             }
             k::E_CALL => self.eval_const_call(bi, e),
             _ => None,

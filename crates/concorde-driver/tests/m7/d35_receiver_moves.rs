@@ -112,6 +112,18 @@ fn box_local() {
     println!("got {}", d.0);
 }
 
+// Method implicit deref still moves partially. Assignment skips moved contents; box later drops replacement even on nonmoving branch.
+fn reinit_box(move_it: bool) {
+    let mut bx = Box::new(D("before", vec![1, 2]));
+    if move_it {
+        *bx = bx.with("after");
+        *bx = (bx).with("again");
+    }
+    println!("box {} {:?}", bx.0, bx.1);
+    let mut nested = Box::new(bx);
+    **nested = nested.with("nested");
+}
+
 fn main() {
     let b = B::new("a").set(3);
     println!("{} {} {}", b.n, b.a.0, b.b.0);
@@ -126,4 +138,6 @@ fn main() {
     box_field();
     box_field_left();
     box_local();
+    reinit_box(false);
+    reinit_box(true);
 }

@@ -437,6 +437,7 @@ pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0:
     let t = Instant::now();
     let host_graph = slice_host_graph(graph, pms);
     let crate_env_inputs = hosts::CrateEnvs::snapshot_graph(cfg, user_abs, graph);
+    let pm_roots: Vec<PathBuf> = pms.iter().map(|&i| graph.libs[i].root.clone()).collect();
     let static_listed = scan::scan_decls(graph, pms);
     let (tx, rx) = if static_listed.is_some() {
         (None, None)
@@ -474,7 +475,11 @@ pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0:
                 }
             };
             let r = r
-                .and_then(|_| hosts::Hosts::start(&exe, &env, hosts::CrateEnvs::from_inputs(crate_env_inputs)))
+                .and_then(|_| {
+                    let envs = hosts::CrateEnvs::from_inputs(crate_env_inputs);
+                    let serial_crates = hosts::scan_serial_crates(&pm_roots);
+                    hosts::Hosts::start(&exe, &env, envs, serial_crates)
+                })
                 .and_then(|h| match sh.listed.get() {
                     Some(l) if *l != decl_sigs(h.decls()) => {
                         let actual = decl_sigs(h.decls());

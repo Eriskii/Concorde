@@ -49,14 +49,20 @@ pub(super) fn ctor_sigs(f: &Facts, w: &mut SWorld, tcx: &mut Tcx, tuple_ctors: &
     }
 }
 
+#[derive(Default)]
+pub(super) struct Discriminants {
+    pub sites: Vec<(u32, u32)>,
+    pub values: concorde_ty::solve_cpu::tcx::FxMap<u32, Option<i128>>,
+}
+
 /// Result of the fused single-pass def scan (`collect_def_sites`): `impl Trait` sites, `async`/`gen` fns, TAIT/ATPIT
-/// sites, delegated fn sites, and non-literal enum discriminant sites.
+/// sites, delegated fn sites, and explicit enum discriminant values / non-literal sites.
 pub(super) type DefSites = (
     Vec<super::synth::Site>,
     Vec<u32>,
     super::tait::Sites,
     Vec<super::deleg::DelegSite>,
-    Vec<(u32, u32)>,
+    Discriminants,
 );
 
 /// Fused single-pass scan over `dump.defs` collecting `impl_trait_sites`, `async_sites`, `tait_sites` raw aliases,
@@ -80,7 +86,7 @@ pub(super) fn collect_def_sites(
     let mut async_s = Vec::new();
     let mut tait_raw: Vec<super::tait::RawTait> = Vec::new();
     let mut deleg_s = Vec::new();
-    let mut discr_s = Vec::new();
+    let mut discr_s = Discriminants::default();
     let (mut impls, mut ret_impls) = (Vec::new(), Vec::new());
     let mut tait_leaves = Vec::new();
     let mut discr_toks = Vec::new();

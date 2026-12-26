@@ -280,11 +280,43 @@ struct Analysis {
     defs: Defs,
 }
 
+/// Conservative O(B) pre-check: every directed cycle in a CFG has at least one edge `(b -> s)` with `s <= b`.
+/// When all edges go strictly forward (`s > b`), the CFG is a DAG and has zero loops.
+fn may_have_loop(f: &SsaFn) -> bool {
+    for (b, block) in f.blocks.iter().enumerate() {
+        let mut back = false;
+        block.for_each_succ(|s| {
+            if s.index() <= b {
+                back = true;
+            }
+        });
+        if back {
+            return true;
+        }
+    }
+    false
+}
+
 impl Analysis {
-    fn of(f: &SsaFn) -> Option<Analysis> {
+    fn of(f: &SsaFn, done: Option<&[Val]>) -> Option<Analysis> {
+        if !may_have_loop(f) {
+            return None;
+        }
         let (dom, preds) = DomTree::compute_with_preds(f);
         let forest = LoopForest::build(f, &dom, &preds);
         if forest.is_empty() {
+            return None;
+        }
+        let has_candidate = forest.loops.iter().any(|lp| {
+            lp.innermost
+                && lp.blocks.len() <= MAX_BLOCKS
+                && lp.header != BlockId::ENTRY
+                && !f.blocks[lp.header.index()].is_cold
+                && done.is_none_or(|d| {
+                    !f.blocks[lp.header.index()].phis.iter().any(|p| d.contains(&p.dst) || f.vec_done.contains(&p.dst))
+                })
+        });
+        if !has_candidate {
             return None;
         }
         Some(Analysis { dom, forest, defs: Defs::new(f) })
@@ -338,14 +370,33 @@ struct Plan {
     count: Option<Count>,
 }
 
+/// Feature-gated [`full`]: skips O(B) CFG scan in 1 bitwise AND when `f` has no cycle edges.
+pub fn full_with_features(f: &mut SsaFn, opt_mode: u8, feats: crate::FnFeatures) -> usize {
+    if !feats.has(crate::FnFeatures::HAS_CYCLE) {
+        return 0;
+    }
+    full(f, opt_mode)
+}
+
+/// Feature-gated [`partial`]: skips O(B) CFG scan in 1 bitwise AND when `f` has no cycle edges.
+pub fn partial_with_features(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>, feats: crate::FnFeatures) -> usize {
+    if !feats.has(crate::FnFeatures::HAS_CYCLE) {
+        return 0;
+    }
+    partial(f, opt_mode, done)
+}
+
 /// Unrolls loops completely. Returns how many; run `sccp` then.
 pub fn full(f: &mut SsaFn, opt_mode: u8) -> usize {
-    let Some(a) = Analysis::of(f) else { return 0 };
+    let Some(a) = Analysis::of(f, None) else { return 0 };
     let (max, mut room) = limits(opt_mode);
     let mut plans: Vec<(Plan, usize)> = Vec::new();
     let mut t: Option<Trial> = None;
     for l in 0..a.forest.loops.len() {
-        if plans.len() == MAX_LOOPS || a.size(f, l).is_none() {
+        if plans.len() == MAX_LOOPS
+            || f.blocks[a.forest.loops[l].header.index()].phis.is_empty()
+            || a.size(f, l).is_none()
+        {
             continue;
         }
         // `while e != 0 { ..; e >>= 1 }` for a known `e` has no count, but can be tried.
@@ -378,9 +429,10 @@ pub fn full(f: &mut SsaFn, opt_mode: u8) -> usize {
 /// Puts several iterations into one where that pays. `done` are header phis of loops to leave alone, and gets those of
 /// the loops made here. Returns how many; run `sccp` then.
 pub fn partial(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>) -> usize {
-    let Some(a) = Analysis::of(f) else { return 0 };
+    let Some(a) = Analysis::of(f, Some(done)) else { return 0 };
     let (max, mut room) = limits(opt_mode);
     let mut plans: Vec<(Plan, usize)> = Vec::new();
+    let mut uses: Option<Uses> = None;
     for l in 0..a.forest.loops.len() {
         let lp = &a.forest.loops[l];
         let phis = &f.blocks[lp.header.index()].phis;
@@ -388,7 +440,7 @@ pub fn partial(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>) -> usize {
             continue;
         }
         let Some(size) = a.size(f, l) else { continue };
-        if opt_mode >= 2 && peelable(f, &a, l, size) && size * 2 <= max.min(room) {
+        if opt_mode >= 2 && size * 2 <= max.min(room) && peelable(f, &a, l, size) {
             let p = a.plan(l, a.count(f, l));
             if p.count.as_ref().and_then(|c| c.konst).is_none_or(|n| n >= 2) {
                 room -= size;
@@ -396,7 +448,7 @@ pub fn partial(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>) -> usize {
                 continue;
             }
         }
-        let (mut times, hands_on) = worth(f, &a, l, size, opt_mode);
+        let (mut times, hands_on) = worth(f, &a, l, size, opt_mode, &mut uses);
         if times < 2 || size * times > max.min(room) {
             continue;
         }
@@ -472,7 +524,7 @@ fn reads_mem(f: &SsaFn, blocks: &[BlockId]) -> bool {
 
 /// How many iterations of loop `l` are best put into one; 1 if it is fine as it is. And whether that is because the loop
 /// hands values on from one variable to the next.
-fn worth(f: &SsaFn, a: &Analysis, l: usize, size: usize, opt_mode: u8) -> (usize, bool) {
+fn worth(f: &SsaFn, a: &Analysis, l: usize, size: usize, opt_mode: u8, uses: &mut Option<Uses>) -> (usize, bool) {
     let lp = &a.forest.loops[l];
     let phis = &f.blocks[lp.header.index()].phis;
     if calls(f, &lp.blocks) {
@@ -500,17 +552,32 @@ fn worth(f: &SsaFn, a: &Analysis, l: usize, size: usize, opt_mode: u8) -> (usize
     if longest > 0 {
         return ((longest + 1usize).next_power_of_two().min(8), true);
     }
+    // Fast size/block-count pre-check before computing `waits` (which builds per-fn `Uses` and walks phi chains):
+    // skips `waits` completely on oversized loops in large functions (e.g. `rustc-main`).
+    let has_vec = has_vec_insts(f, &lp.blocks);
+    let slp_eff = if opt_mode >= 3 && size > 24 && size * 4 <= limits(opt_mode).0 {
+        Some(size.saturating_sub(slp_shrink(f, lp)))
+    } else {
+        None
+    };
+    let can_unroll = size <= 14
+        || (opt_mode >= 2 && lp.blocks.len() <= 4 && !has_vec && size <= 16)
+        || (opt_mode >= 2 && lp.blocks.len() <= 2 && has_vec && size <= 28)
+        || (opt_mode >= 3 && (size <= 24 || slp_eff.is_some_and(|eff| eff <= 14)));
+    if !can_unroll {
+        return (1, false);
+    }
     // A processor runs one taken branch per cycle, and 4 to 8 instructions. More than that much in the body, or a
     // result every iteration waits for, and the loop's own instructions cost nothing.
-    let w = waits(f, a, l);
+    let w = waits(f, a, l, uses);
     if size <= 14 && w <= 1 {
         return (4, false);
     }
     // Tight non-vectorizable hot scalar loops (hash/checksum `h = (h ^ *p) * K`, pointer-step, conditional-accumulate,
     // bit-scan `x &= x - 1`): unrolling 2x/4x cuts branch + IV overhead and overlaps loads across iterations!
-    if opt_mode >= 2 && lp.blocks.len() <= 4 && !has_vec_insts(f, &lp.blocks) {
+    if opt_mode >= 2 && lp.blocks.len() <= 4 && !has_vec {
         let mem = reads_mem(f, &lp.blocks);
-        if mem && size <= 10 && w <= 4 {
+        if mem && (size <= 10 || (opt_mode >= 3 && size <= 16)) && w <= 4 {
             return (4, false);
         }
         if mem && size <= 16 && w <= 6 {
@@ -523,7 +590,7 @@ fn worth(f: &SsaFn, a: &Analysis, l: usize, size: usize, opt_mode: u8) -> (usize
     // Compact single-struct/element SIMD loops not already unrolled by `vectorize::run_loops` (skipped via
     // `f.vec_done`, e.g. `gvn::vectorize_eq_xor_or_to_v128_pass`'s 2x V128 `struct32_eq_scan`): unrolling 4x
     // (4 structs = 128B/iter) hides `VecAnyTrue` (`fmov` SIMD->GPR) latency across 4 independent streams!
-    if opt_mode >= 2 && lp.blocks.len() <= 2 && has_vec_insts(f, &lp.blocks) {
+    if opt_mode >= 2 && lp.blocks.len() <= 2 && has_vec {
         if size <= 18 && w <= 4 {
             return (4, false);
         }
@@ -535,7 +602,7 @@ fn worth(f: &SsaFn, a: &Analysis, l: usize, size: usize, opt_mode: u8) -> (usize
     // `vectorize::run_straight` packs their lanes into `V128`, so unrolling `4x` cuts branch overhead 4x and saturates
     // 4-wide NEON/SSE pipelines.
     if opt_mode >= 3 && w <= 1 {
-        let eff = size.saturating_sub(slp_shrink(f, lp));
+        let eff = slp_eff.unwrap_or_else(|| size.saturating_sub(slp_shrink(f, lp)));
         if eff <= 14 && size * 4 <= limits(opt_mode).0 {
             return (4, false);
         }
@@ -659,8 +726,12 @@ fn peel_one(f: &mut SsaFn, p: &Plan) -> Cloned {
 }
 
 /// The number of cycles an iteration has to wait for results of the one before it.
-fn waits(f: &SsaFn, a: &Analysis, l: usize) -> u32 {
+fn waits(f: &SsaFn, a: &Analysis, l: usize, uses_cache: &mut Option<Uses>) -> u32 {
     let lp = &a.forest.loops[l];
+    let phis = &f.blocks[lp.header.index()].phis;
+    if phis.is_empty() {
+        return 0;
+    }
     let mut worst = 0;
     // With one non-cold way out (other exits are cold panics that do not read intermediate sums), `sums` breaks
     // loop-carried integer sum/mul/bitop chains across unrolled iterations.
@@ -671,9 +742,10 @@ fn waits(f: &SsaFn, a: &Analysis, l: usize) -> u32 {
         });
         out
     };
-    let uses = (lp.blocks.iter().filter(hot_leaves).count() == 1).then(|| Uses::new(f));
-    for p in &f.blocks[lp.header.index()].phis {
-        if uses.as_ref().is_some_and(|u| is_sum(f, u, p)) {
+    let uses = (lp.blocks.iter().filter(hot_leaves).count() == 1)
+        .then(|| uses_cache.get_or_insert_with(|| Uses::new(f)) as &Uses);
+    for p in phis {
+        if uses.is_some_and(|u| is_sum(f, u, p)) {
             continue;
         }
         // The longest way from `p` to each value of this iteration; 0 where there is none.
@@ -826,14 +898,21 @@ fn repeat(f: &mut SsaFn, p: &Plan, times: usize, whole: bool) -> Vec<Cloned> {
     clones
 }
 
+#[derive(Clone, Copy)]
+enum SplitKind {
+    Bin(IntBinOp, u64),
+    /// Idempotent `Min`/`Max` (`Select(ICmp(op, a, b), a, b)`): extra accumulators initialize to `start` itself!
+    Ext(ICmpOp),
+}
+
 struct SplitRed {
     phi_idx: usize,
     phi_dst: Val,
     ty: Ty,
-    op: IntBinOp,
-    identity: u64,
+    kind: SplitKind,
     next_v: Val,
-    upd: Option<Val>,
+    /// Intermediate defs in the reduction update chain (`Select`, `IntBin`, `ICmp`) also stripped from `c.vals`.
+    extras: [Option<Val>; 2],
 }
 
 /// Finds up to 2 associative integer reduction phis in a single-exit call-free loop that can be split into `times`
@@ -899,37 +978,88 @@ fn find_split_reds(
         if !phi.args.iter().any(|a| a.0 == before) || next_v == phi.dst {
             continue;
         }
-        let (op, identity, upd) = match find_inst(next_v) {
-            Some(&Inst::IntBin { ty: t, op, lhs, rhs, .. })
-                if t == ty && ((lhs == phi.dst) ^ (rhs == phi.dst)) =>
-            {
-                let Some(id) = assoc_id(ty, op) else { continue };
-                (op, id, None)
+        let find_phi = |v: Val| -> Option<&Phi> {
+            for &b in &p.blocks {
+                if b != h
+                    && let Some(bp) = f.blocks[b.index()].phis.iter().find(|bp| bp.dst == v)
+                {
+                    return Some(bp);
+                }
             }
-            Some(&Inst::IntBinImm { ty: t, op, lhs, .. }) if t == ty && lhs == phi.dst => {
-                let Some(id) = assoc_id(ty, op) else { continue };
-                (op, id, None)
-            }
-            Some(&Inst::Select { ty: t, tval, fval, .. })
-                if t == ty && ((tval == phi.dst) ^ (fval == phi.dst)) =>
-            {
-                let u = if tval == phi.dst { fval } else { tval };
-                let op = match find_inst(u) {
-                    Some(&Inst::IntBin { ty: t2, op, lhs, rhs, .. })
-                        if t2 == ty && ((lhs == phi.dst) ^ (rhs == phi.dst)) =>
+            None
+        };
+        let match_update = |v: Val| -> Option<(SplitKind, Option<Val>, usize)> {
+            match find_inst(v) {
+                Some(&Inst::IntBin { ty: t, op, lhs, rhs, .. })
+                    if t == ty && ((lhs == phi.dst) ^ (rhs == phi.dst)) =>
+                {
+                    let id = assoc_id(ty, op)?;
+                    Some((SplitKind::Bin(op, id), None, 1))
+                }
+                Some(&Inst::IntBinImm { ty: t, op, lhs, .. }) if t == ty && lhs == phi.dst => {
+                    let id = assoc_id(ty, op)?;
+                    Some((SplitKind::Bin(op, id), None, 1))
+                }
+                Some(&Inst::Select { ty: t, cond, tval, fval, .. })
+                    if t == ty && ((tval == phi.dst) ^ (fval == phi.dst)) =>
+                {
+                    let u = if tval == phi.dst { fval } else { tval };
+                    let bin_op = match find_inst(u) {
+                        Some(&Inst::IntBin { ty: t2, op, lhs, rhs, .. })
+                            if t2 == ty && ((lhs == phi.dst) ^ (rhs == phi.dst)) =>
+                        {
+                            Some(op)
+                        }
+                        Some(&Inst::IntBinImm { ty: t2, op, lhs, .. }) if t2 == ty && lhs == phi.dst => Some(op),
+                        _ => None,
+                    };
+                    if let Some(op) = bin_op {
+                        let id = assoc_id(ty, op)?;
+                        Some((SplitKind::Bin(op, id), Some(u), 2))
+                    } else if let Some(&Inst::ICmp { ty: ct, op, lhs, rhs, .. }) = find_inst(cond)
+                        && ct == ty
+                        && !matches!(op, ICmpOp::Eq | ICmpOp::Ne)
+                        && ((lhs == tval && rhs == fval) || (lhs == fval && rhs == tval))
                     {
-                        op
+                        let canon = if lhs == tval { op } else { op.invert() };
+                        Some((SplitKind::Ext(canon), Some(cond), 2))
+                    } else {
+                        None
                     }
-                    Some(&Inst::IntBinImm { ty: t2, op, lhs, .. }) if t2 == ty && lhs == phi.dst => op,
-                    _ => continue,
-                };
-                let Some(id) = assoc_id(ty, op) else { continue };
-                (op, id, Some(u))
+                }
+                _ => None,
             }
-            _ => continue,
+        };
+        // Match direct `IntBin`/`Select` updates OR diamond `Phi((skip, phi.dst), (then, update))` (e.g. enum
+        // `match v { Value::Int { val } => if pred(val) { acc += val }, _ => {} }` in Nushell `filter+sum`!).
+        let (kind, extras, want_phi, want_e0) = if let Some((kind, e0, wp)) = match_update(next_v) {
+            (kind, [e0, None], wp, usize::from(e0.is_some()))
+        } else if let Some(bp) = find_phi(next_v)
+            && bp.ty == ty
+            && bp.args.len() >= 2
+        {
+            let mut u_top: Option<Val> = None;
+            let mut self_cnt = 0usize;
+            let mut u_cnt = 0usize;
+            let mut ok = true;
+            for &(_, av) in &bp.args {
+                if av == phi.dst {
+                    self_cnt += 1;
+                } else if u_top.is_none_or(|prev| prev == av) {
+                    u_top = Some(av);
+                    u_cnt += 1;
+                } else {
+                    ok = false;
+                }
+            }
+            let Some(u0) = u_top.filter(|_| ok && self_cnt >= 1 && u_cnt >= 1) else { continue };
+            let Some((kind, e1, wp)) = match_update(u0) else { continue };
+            (kind, [Some(u0), e1], wp + self_cnt, u_cnt)
+        } else {
+            continue;
         };
         // Verify exact use isolation so splitting cannot break any external use or `repair()`.
-        let (mut in_phi, mut in_next, mut in_upd) = (0usize, 0usize, 0usize);
+        let (mut in_phi, mut in_next, mut in_e0, mut in_e1) = (0usize, 0usize, 0usize, 0usize);
         let mut bad = false;
         for (bi, blk) in f.blocks.iter().enumerate() {
             let b = BlockId(bi as u32);
@@ -943,8 +1073,11 @@ fn find_split_reds(
                         if v == next_v {
                             in_next += 1;
                         }
-                        if Some(v) == upd {
-                            in_upd += 1;
+                        if Some(v) == extras[0] {
+                            in_e0 += 1;
+                        }
+                        if Some(v) == extras[1] {
+                            in_e1 += 1;
                         }
                     } else {
                         if v == phi.dst && bottom {
@@ -953,7 +1086,7 @@ fn find_split_reds(
                         if v == next_v && !(b == exit && bottom && from == latch) {
                             bad = true;
                         }
-                        if Some(v) == upd {
+                        if Some(v) == extras[0] || Some(v) == extras[1] {
                             bad = true;
                         }
                     }
@@ -967,19 +1100,22 @@ fn find_split_reds(
                     if v == next_v {
                         in_next += 1;
                     }
-                    if Some(v) == upd {
-                        in_upd += 1;
+                    if Some(v) == extras[0] {
+                        in_e0 += 1;
                     }
-                } else if (v == phi.dst && bottom) || v == next_v || Some(v) == upd {
+                    if Some(v) == extras[1] {
+                        in_e1 += 1;
+                    }
+                } else if (v == phi.dst && bottom) || v == next_v || Some(v) == extras[0] || Some(v) == extras[1] {
                     bad = true;
                 }
             };
             blk.insts.iter().for_each(|i| i.for_each_use(&mut check));
             blk.term.for_each_use(&mut check);
         }
-        let want_phi = if upd.is_some() { 2 } else { 1 };
-        if !bad && in_phi == want_phi && in_next == 1 && (upd.is_none() || in_upd == 1) {
-            out.push(SplitRed { phi_idx, phi_dst: phi.dst, ty, op, identity, next_v, upd });
+        let want_e1 = usize::from(extras[1].is_some());
+        if !bad && in_phi == want_phi && in_next == 1 && in_e0 == want_e0 && in_e1 == want_e1 {
+            out.push(SplitRed { phi_idx, phi_dst: phi.dst, ty, kind, next_v, extras });
         }
     }
     out
@@ -1077,8 +1213,21 @@ fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
     let heads: Vec<BlockId> = (0..times).map(head).collect();
     for sr in split_reds {
         let latch = p.latches[0];
-        let id_val = f.new_val(sr.ty);
-        f.blocks[before.index()].insts.push(Inst::Const { dst: id_val, ty: sr.ty, val: sr.identity });
+        let start_val = f.blocks[heads[0].index()]
+            .phis[sr.phi_idx]
+            .args
+            .iter()
+            .find(|a| a.0 == before)
+            .expect("before arg")
+            .1;
+        let id_val = match sr.kind {
+            SplitKind::Bin(_, identity) => {
+                let v = f.new_val(sr.ty);
+                f.blocks[before.index()].insts.push(Inst::Const { dst: v, ty: sr.ty, val: identity });
+                v
+            }
+            SplitKind::Ext(_) => start_val,
+        };
         let vs: Vec<Val> = (0..times).map(|k| clones[k].val(sr.next_v)).collect();
         for a in &mut f.blocks[heads[0].index()].phis[sr.phi_idx].args {
             if a.0 == from {
@@ -1100,13 +1249,34 @@ fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
             for pair in cur.chunks(2) {
                 if pair.len() == 2 {
                     let dst = f.new_val(sr.ty);
-                    f.blocks[to_h.index()].insts.push(Inst::IntBin {
-                        dst,
-                        ty: sr.ty,
-                        op: sr.op,
-                        lhs: pair[0],
-                        rhs: pair[1],
-                    });
+                    match sr.kind {
+                        SplitKind::Bin(op, _) => {
+                            f.blocks[to_h.index()].insts.push(Inst::IntBin {
+                                dst,
+                                ty: sr.ty,
+                                op,
+                                lhs: pair[0],
+                                rhs: pair[1],
+                            });
+                        }
+                        SplitKind::Ext(cmp_op) => {
+                            let c = f.new_val(Ty::I8);
+                            f.blocks[to_h.index()].insts.push(Inst::ICmp {
+                                dst: c,
+                                ty: sr.ty,
+                                op: cmp_op,
+                                lhs: pair[0],
+                                rhs: pair[1],
+                            });
+                            f.blocks[to_h.index()].insts.push(Inst::Select {
+                                dst,
+                                ty: sr.ty,
+                                cond: c,
+                                tval: pair[0],
+                                fval: pair[1],
+                            });
+                        }
+                    }
                     next.push(dst);
                 } else {
                     next.push(pair[0]);
@@ -1131,7 +1301,9 @@ fn group(f: &mut SsaFn, p: &Plan, times: usize) -> (Vec<Cloned>, Val) {
             }
         }
         for c in &mut clones {
-            c.vals.retain(|&(_, orig, _)| orig != sr.phi_dst && orig != sr.next_v && Some(orig) != sr.upd);
+            c.vals.retain(|&(_, orig, _)| {
+                orig != sr.phi_dst && orig != sr.next_v && Some(orig) != sr.extras[0] && Some(orig) != sr.extras[1]
+            });
         }
     }
     (clones, counter)
@@ -1929,6 +2101,221 @@ mod tests {
                     g1(table.as_ptr(), idxs.as_ptr(), n),
                     "live ARM64 MAP_JIT gather sum+and mismatch n={n}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn wave123_parallel_minmax_accumulator_unroll_and_live_jit() {
+        // Non-vectorizable indirect gather `max` + `min` loop: `unroll::partial` splits BOTH into 4 independent
+        // parallel accumulators initialized to `start` (breaking serial `cmp + csel` chains 4x!).
+        let mut f = SsaFn::new(0, "gather_minmax_w123".into());
+        let (e0, head, body, exit) = (f.new_block(), f.new_block(), f.new_block(), f.new_block());
+        let (tbl, idxs, n, init_max, init_min) = (
+            f.new_val(Ty::Ptr),
+            f.new_val(Ty::Ptr),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+        );
+        let (z0, iv, bmax, bmin, k, x, cmax, bmax_n, cmin, bmin_n, iv_n, res) = (
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I8),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I8),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+        );
+        f.params = vec![
+            (crate::ir::AbiReg::Gpr(0), Ty::Ptr, tbl),
+            (crate::ir::AbiReg::Gpr(1), Ty::Ptr, idxs),
+            (crate::ir::AbiReg::Gpr(2), Ty::I64, n),
+            (crate::ir::AbiReg::Gpr(3), Ty::I64, init_max),
+            (crate::ir::AbiReg::Gpr(4), Ty::I64, init_min),
+        ];
+        f.blocks[e0.index()].insts = vec![
+            Inst::Param { dst: tbl, ty: Ty::Ptr, reg: crate::ir::AbiReg::Gpr(0) },
+            Inst::Param { dst: idxs, ty: Ty::Ptr, reg: crate::ir::AbiReg::Gpr(1) },
+            Inst::Param { dst: n, ty: Ty::I64, reg: crate::ir::AbiReg::Gpr(2) },
+            Inst::Param { dst: init_max, ty: Ty::I64, reg: crate::ir::AbiReg::Gpr(3) },
+            Inst::Param { dst: init_min, ty: Ty::I64, reg: crate::ir::AbiReg::Gpr(4) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[e0.index()].term = Terminator::Jump(head);
+        f.blocks[head.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(e0, z0), (body, iv_n)] },
+            Phi { dst: bmax, ty: Ty::I64, args: vec![(e0, init_max), (body, bmax_n)] },
+            Phi { dst: bmin, ty: Ty::I64, args: vec![(e0, init_min), (body, bmin_n)] },
+        ];
+        f.blocks[head.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n, then_bb: body, else_bb: exit };
+        f.blocks[body.index()].insts = vec![
+            Inst::LoadIdx { dst: k, ty: Ty::I64, base: idxs, idx: iv, scale: 3 },
+            Inst::LoadIdx { dst: x, ty: Ty::I64, base: tbl, idx: k, scale: 3 },
+            Inst::ICmp { dst: cmax, ty: Ty::I64, op: ICmpOp::SGt, lhs: x, rhs: bmax },
+            Inst::Select { dst: bmax_n, ty: Ty::I64, cond: cmax, tval: x, fval: bmax },
+            Inst::ICmp { dst: cmin, ty: Ty::I64, op: ICmpOp::SLt, lhs: x, rhs: bmin },
+            Inst::Select { dst: bmin_n, ty: Ty::I64, cond: cmin, tval: x, fval: bmin },
+            Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[body.index()].term = Terminator::Jump(head);
+        f.blocks[exit.index()].insts =
+            vec![Inst::IntBin { dst: res, ty: Ty::I64, op: IntBinOp::Sub, lhs: bmax, rhs: bmin }];
+        f.blocks[exit.index()].term = Terminator::Ret(vec![(crate::ir::AbiReg::Gpr(0), Ty::I64, res)]);
+        f.verify().unwrap();
+
+        let mut u = f.clone();
+        assert_eq!(partial(&mut u, 3, &mut Vec::new()), 1);
+        crate::sccp::run(&mut u);
+        u.verify().unwrap();
+        let max_phis = u.blocks.iter().map(|b| b.phis.len()).max().unwrap_or(0);
+        assert!(
+            max_phis >= 10,
+            "4x unrolled gather min+max must split into >= 10 phis (iv + counter + 4 max + 4 min, got {max_phis})"
+        );
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let j = crate::vectorize::neon_tests::jit(vec![
+                crate::emit_a64::compile_fn(&f).expect("minmax_s"),
+                crate::emit_a64::compile_fn(&u).expect("minmax_u"),
+            ]);
+            let g0: extern "C" fn(*const i64, *const u64, usize, i64, i64) -> i64 =
+                unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+            let g1: extern "C" fn(*const i64, *const u64, usize, i64, i64) -> i64 =
+                unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+            let table: Vec<i64> = (0..64).map(|i| ((i as i64 * 97) % 1000) - 500).collect();
+            for n in [0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 65] {
+                let idxs: Vec<u64> = (0..n).map(|i| ((i * 11 + 3) % 64) as u64).collect();
+                assert_eq!(
+                    g0(table.as_ptr(), idxs.as_ptr(), n, -100, 100),
+                    g1(table.as_ptr(), idxs.as_ptr(), n, -100, 100),
+                    "JIT gather minmax n={n}"
+                );
+            }
+        }
+
+        // 2. Exact Nushell `nu_value_filter_sum` 3-block diamond-Phi + Select shape (`sizeof(Value) = 48`):
+        //    `if tag == 1 { if (val & 1) == 0 && val > 100 { acc += val; } }` -> must 4x unroll AND split `acc` into
+        //    4 independent parallel accumulators!
+        let mut nf = SsaFn::new(0, "nu_value_diamond_phi_w123".into());
+        let (ne0, nhdr, nthen, nlatch, nexit) =
+            (nf.new_block(), nf.new_block(), nf.new_block(), nf.new_block(), nf.new_block());
+        let (base, len, bytes, end, z0, ptr, acc, tag, val, odd, is_even, gt100, ok, sum, sel, acc_n, ptr_n) = (
+            nf.new_val(Ty::Ptr),
+            nf.new_val(Ty::I64),
+            nf.new_val(Ty::I64),
+            nf.new_val(Ty::Ptr),
+            nf.new_val(Ty::I64),
+            nf.new_val(Ty::Ptr),
+            nf.new_val(Ty::I64),
+            nf.new_val(Ty::I8),
+            nf.new_val(Ty::I64),
+            nf.new_val(Ty::I64),
+            nf.new_val(Ty::I8),
+            nf.new_val(Ty::I8),
+            nf.new_val(Ty::I8),
+            nf.new_val(Ty::I64),
+            nf.new_val(Ty::I64),
+            nf.new_val(Ty::I64),
+            nf.new_val(Ty::Ptr),
+        );
+        nf.params = vec![
+            (crate::ir::AbiReg::Gpr(0), Ty::Ptr, base),
+            (crate::ir::AbiReg::Gpr(1), Ty::I64, len),
+        ];
+        nf.blocks[ne0.index()].insts = vec![
+            Inst::Param { dst: base, ty: Ty::Ptr, reg: crate::ir::AbiReg::Gpr(0) },
+            Inst::Param { dst: len, ty: Ty::I64, reg: crate::ir::AbiReg::Gpr(1) },
+            Inst::IntBinImm { dst: bytes, ty: Ty::I64, op: IntBinOp::Mul, lhs: len, imm: 48 },
+            Inst::IntBin { dst: end, ty: Ty::I64, op: IntBinOp::Add, lhs: base, rhs: bytes },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ];
+        nf.blocks[ne0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: len,
+            imm: 0,
+            then_bb: nexit,
+            else_bb: nhdr,
+        };
+        nf.blocks[nhdr.index()].phis = vec![
+            Phi { dst: ptr, ty: Ty::Ptr, args: vec![(ne0, base), (nlatch, ptr_n)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(ne0, z0), (nlatch, acc_n)] },
+        ];
+        nf.blocks[nhdr.index()].insts = vec![Inst::Load { dst: tag, ty: Ty::I8, ptr, off: 0 }];
+        nf.blocks[nhdr.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I8,
+            op: ICmpOp::Eq,
+            lhs: tag,
+            imm: 1,
+            then_bb: nthen,
+            else_bb: nlatch,
+        };
+        nf.blocks[nthen.index()].insts = vec![
+            Inst::Load { dst: val, ty: Ty::I64, ptr, off: 8 },
+            Inst::IntBinImm { dst: odd, ty: Ty::I64, op: IntBinOp::And, lhs: val, imm: 1 },
+            Inst::ICmpImm { dst: is_even, ty: Ty::I64, op: ICmpOp::Eq, lhs: odd, imm: 0 },
+            Inst::ICmpImm { dst: gt100, ty: Ty::I64, op: ICmpOp::SGt, lhs: val, imm: 100 },
+            Inst::IntBin { dst: ok, ty: Ty::I8, op: IntBinOp::And, lhs: is_even, rhs: gt100 },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: val },
+            Inst::Select { dst: sel, ty: Ty::I64, cond: ok, tval: sum, fval: acc },
+        ];
+        nf.blocks[nthen.index()].term = Terminator::Jump(nlatch);
+        nf.blocks[nlatch.index()].phis =
+            vec![Phi { dst: acc_n, ty: Ty::I64, args: vec![(nhdr, acc), (nthen, sel)] }];
+        nf.blocks[nlatch.index()].insts =
+            vec![Inst::IntBinImm { dst: ptr_n, ty: Ty::I64, op: IntBinOp::Add, lhs: ptr, imm: 48 }];
+        nf.blocks[nlatch.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: ptr_n,
+            rhs: end,
+            then_bb: nhdr,
+            else_bb: nexit,
+        };
+        let nres = nf.new_val(Ty::I64);
+        nf.blocks[nexit.index()].phis =
+            vec![Phi { dst: nres, ty: Ty::I64, args: vec![(ne0, z0), (nlatch, acc_n)] }];
+        nf.blocks[nexit.index()].term = Terminator::Ret(vec![(crate::ir::AbiReg::Gpr(0), Ty::I64, nres)]);
+        nf.verify().unwrap();
+
+        let mut nu = nf.clone();
+        assert_eq!(partial(&mut nu, 3, &mut Vec::new()), 1);
+        crate::sccp::run(&mut nu);
+        nu.verify().unwrap();
+        let nu_phis = nu.blocks.iter().map(|b| b.phis.len()).max().unwrap_or(0);
+        assert!(
+            nu_phis >= 6,
+            "nu_value_filter_sum must 4x unroll with 4 parallel accumulators (>= 6 phis: ptr + ctr + 4 acc, got {nu_phis}):\n{}",
+            crate::dump::text(&nu)
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let j = crate::vectorize::neon_tests::jit(vec![
+                crate::emit_a64::compile_fn(&nf).expect("nu_s"),
+                crate::emit_a64::compile_fn(&nu).expect("nu_u"),
+            ]);
+            let f0: extern "C" fn(*const u8, usize) -> i64 =
+                unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+            let f1: extern "C" fn(*const u8, usize) -> i64 =
+                unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+            for n in [0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 65] {
+                let mut buf = vec![0u8; n * 48];
+                for i in 0..n {
+                    buf[i * 48] = if i % 5 == 0 { 0 } else { 1 };
+                    let v = (i as i64 * 7 + 90).to_le_bytes();
+                    buf[i * 48 + 8..i * 48 + 16].copy_from_slice(&v);
+                }
+                assert_eq!(f0(buf.as_ptr(), n), f1(buf.as_ptr(), n), "JIT nu_value_diamond_phi n={n}");
             }
         }
     }

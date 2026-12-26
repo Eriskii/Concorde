@@ -32,6 +32,17 @@ use concorde_resolve::consts::dk;
 use concorde_ty::dump::{DefPaths, Dump, OracleItems};
 use concorde_ty::solve_cpu::{Tcx, World as SWorld};
 
+/// Eager const folding and deferred signature consts share block-local value bindings from the spliced AST.
+fn block_value(dump: &Dump<'_>, def: u32, name: u32) -> Option<u32> {
+    // Fast path for module-level items: no enclosing block can shadow their signature.
+    let parent = dump.defs.get(def as usize)?.parent;
+    if parent == NONE || dump.defs[parent as usize].kind == dk::MOD {
+        return None;
+    }
+    let input = concorde_resolve::ArenaView::of(&dump.c.parsed.ast);
+    concorde_resolve::twin::resolve_block_value(dump.r, &concorde_resolve::twin::arena(&input, None), def, name)
+}
+
 pub struct Prepared {
     pub facts: Facts,
     pub sworld: SWorld,
@@ -526,8 +537,9 @@ fn tables<
             deleg::synth_deleg_sites(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &deleg_sites);
             drop(sp);
             let sp = span("prepare_world tail: anon_consts");
+            facts.discriminants = discr_sites.values;
             facts.sig_consts =
-                anon::anon_consts(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &discr_sites, threads);
+                anon::anon_consts(dump, &w.resolved, &mut facts, &mut sworld, &mut tcx, &discr_sites.sites, threads);
             drop(sp);
             // After `anon_consts`: tuple struct/variant fields whose types hold const expressions (e.g.
             // `Array(ArrayVec<(K, V), SSO_ARRAY_SIZE>)`) have their rewritten field types before we build their

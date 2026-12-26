@@ -14,16 +14,36 @@ pub fn run(f: &mut SsaFn) -> usize {
         let (Load { ty, .. } | LoadIdx { ty, .. } | Store { ty, .. } | StoreIdx { ty, .. }) = i else { return false };
         *ty == Ty::I64
     };
-    if !f.blocks.iter().any(|b| b.insts.iter().any(wide)) {
+    let (mut has_wide_store, mut has_wide_load) = (false, false);
+    let (mut has_join_op, mut has_lshr32, mut has_trunc32) = (false, false, false);
+    for b in &f.blocks {
+        for i in &b.insts {
+            match *i {
+                Inst::Store { ty: Ty::I64, .. } | Inst::StoreIdx { ty: Ty::I64, .. } => has_wide_store = true,
+                Inst::Load { ty: Ty::I64, .. } | Inst::LoadIdx { ty: Ty::I64, .. } => has_wide_load = true,
+                Inst::ZExt { src_ty: Ty::I32, .. } | Inst::IntBinImm { op: IntBinOp::Shl, imm: 32, .. } => {
+                    has_join_op = true;
+                }
+                Inst::IntBinImm { op: IntBinOp::LShr, imm: 32, .. } => has_lshr32 = true,
+                Inst::Trunc { dst_ty: Ty::I32, .. } => has_trunc32 = true,
+                _ => {}
+            }
+        }
+    }
+    let can_store = has_wide_store && has_join_op;
+    let can_load = has_wide_load && has_lshr32 && has_trunc32;
+    if !can_store && !can_load {
         return 0;
     }
     let defs = Defs::new(f);
-    let mut users: Vec<Vec<(u32, u32)>> = vec![Vec::new(); f.val_ty.len()];
+    let mut users: Vec<Vec<(u32, u32)>> = if can_load { vec![Vec::new(); f.val_ty.len()] } else { Vec::new() };
     let mut uses = vec![0u32; f.val_ty.len()];
     for (b, block) in f.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             inst.for_each_use(|v| {
-                users[v.index()].push((b as u32, i as u32));
+                if can_load {
+                    users[v.index()].push((b as u32, i as u32));
+                }
                 uses[v.index()] += 1;
             });
         }
@@ -34,16 +54,16 @@ pub fn run(f: &mut SsaFn) -> usize {
     for (b, block) in f.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate().filter(|i| wide(i.1)) {
             let split = match *inst {
-                Inst::Store { val, off, .. } if uses[val.index()] == 1 && off.checked_add(4).is_some() => {
+                Inst::Store { val, off, .. } if can_store && uses[val.index()] == 1 && off.checked_add(4).is_some() => {
                     joined(f, &defs, val).map(|(lo, hi)| Split::Store(lo, hi))
                 }
-                Inst::StoreIdx { val, .. } if uses[val.index()] == 1 => {
+                Inst::StoreIdx { val, .. } if can_store && uses[val.index()] == 1 => {
                     joined(f, &defs, val).map(|(lo, hi)| Split::Store(lo, hi))
                 }
-                Inst::Load { dst, off, .. } if off.checked_add(4).is_some() => {
+                Inst::Load { dst, off, .. } if can_load && off.checked_add(4).is_some() => {
                     parted(f, &users, &uses, dst).map(|(lo, hi)| Split::Load(lo, hi))
                 }
-                Inst::LoadIdx { dst, .. } => parted(f, &users, &uses, dst).map(|(lo, hi)| Split::Load(lo, hi)),
+                Inst::LoadIdx { dst, .. } if can_load => parted(f, &users, &uses, dst).map(|(lo, hi)| Split::Load(lo, hi)),
                 _ => None,
             };
             splits.extend(split.map(|s| (b, i, s)));

@@ -1,6 +1,6 @@
 //! Rewriting anonymous consts inside item `where`/generic bounds and RPIT opaque bounds.
 
-use super::const_eval::{last_path_seg, paren_bound_arg_tys, seg_type_args};
+use super::const_eval::{last_path_seg, paren_bound_tys, seg_type_args};
 use super::{Rw, is_cand_arg_memo, is_type, valid_list};
 use super::super::synth::PathRes;
 use concorde_resolve::consts::{dk, res};
@@ -9,8 +9,8 @@ use concorde_ty::consts::{CONST_TAG, tk};
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::{Tcx, World};
 
-pub(super) fn is_paren_bound(dump: &Dump<'_>, b: u32) -> bool {
-    last_path_seg(dump, b).is_some_and(|s| dump.flags(s) & k::F_PAREN_ARGS != 0)
+pub(super) fn paren_bound_seg(dump: &Dump<'_>, b: u32) -> Option<u32> {
+    last_path_seg(dump, b).filter(|&s| dump.flags(s) & k::F_PAREN_ARGS != 0)
 }
 
 /// Collects `(trait_bound_node, optional_where_self_ty_node)` from the header of item `root` (generics, fn params /
@@ -97,9 +97,8 @@ fn find_matching_trait_bound(
         {
             continue;
         }
-        let ok = if is_paren_bound(dump, b) {
-            let Some(seg) = last_path_seg(dump, b) else { continue };
-            let tys = paren_bound_arg_tys(dump, seg);
+        let ok = if let Some(seg) = paren_bound_seg(dump, b) {
+            let (tys, _) = paren_bound_tys(dump, seg);
             match l.get(1).copied() {
                 Some(tup) if tup & CONST_TAG == 0 && tcx.kind(tup) == tk::TUPLE => {
                     let elems = tcx.list(tcx.ent(tup)[1]);

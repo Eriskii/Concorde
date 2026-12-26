@@ -102,6 +102,9 @@ pub(crate) struct B<'a, 'c> {
     pub env_has_concrete_copy: bool,
     /// Whether this body is a function or method (temporary `E0515` applies; not `const`/`static` items).
     pub is_fn_body: bool,
+    /// True while walking a closure / `async` / `gen` body so signature-less indirect calls record
+    /// conservative dependency edges in `k.summary_edges` for `summarize_closure`.
+    pub summarizing: bool,
     /// The current block (a block without predecessors once the code is unreachable).
     pub cur: u32,
     pub reachable: bool,
@@ -171,8 +174,10 @@ fn build_with(
     keep.exits.clear();
     keep.pending.clear();
     keep.val_flags.clear();
+    keep.val_closures.clear();
     keep.tuple_inner_only_vals.clear();
     keep.temp_ref_vals.clear();
+    keep.summary_edges.clear();
     keep.split_fut_refs.clear();
     keep.path_ix.clear();
     keep.closures.clear();
@@ -214,6 +219,7 @@ fn build_with(
         env,
         env_has_concrete_copy,
         is_fn_body,
+        summarizing: closure.is_some(),
         cur: 0,
         reachable: true,
         k: keep,
@@ -276,7 +282,12 @@ pub struct Keep {
     pub path_ix: FxMap<Place, u32>,
     pub closures: FxMap<u32, usize>,
     pub closure_summaries: Vec<ClosureSummary>,
+    /// Conservative dependency edges for signature-less indirect calls inside a closure summary
+    /// (consulted only by `summarize_closure`, never added to caller lifetime equations).
+    pub summary_edges: Vec<(u32, u32)>,
     pub val_flags: Vec<u8>,
+    /// Maps summarized closure SSA values (`VF_SUMMARIZED`) to their `tb.closures` index for exact summary lookup.
+    pub val_closures: Vec<(u32, usize)>,
     pub tuple_inner_only_vals: Vec<(u32, u8)>,
     pub temp_ref_vals: Vec<(u32, u32)>,
     pub split_fut_refs: Vec<(u32, u32)>,
@@ -611,6 +622,15 @@ impl B<'_, '_> {
     }
 
     #[inline]
+    pub(crate) fn val_closure_idx(&self, v: u32) -> Option<usize> {
+        if v == NONE || self.k.val_closures.is_empty() {
+            None
+        } else {
+            self.k.val_closures.iter().rev().find(|&&(k, _)| k == v).map(|&(_, ci)| ci)
+        }
+    }
+
+    #[inline]
     pub(crate) fn tuple_inner_only_mask(&self, v: u32) -> u8 {
         assoc_find(&self.k.tuple_inner_only_vals, v).unwrap_or(0)
     }
@@ -665,6 +685,39 @@ impl B<'_, '_> {
         }
     }
 
+    /// Recovers variant-specific field lifetime slots when reading a direct by-value binding from a
+    /// multi-lifetime enum (`Either::First(x)` vs `Either::Second(x)`), stripping construction-only `BOUND_SPILL`.
+    fn variant_slots(&mut self, p: &Place, root_ty: u32, ty: u32, node: u32) -> Option<Slots> {
+        let &Proj::Field(idx) = p.projs.first()? else { return None };
+        let rty = match p.root {
+            Root::Local(l) => self.ir.locals[l as usize].ty,
+            _ => root_ty,
+        };
+        let adt = self.adt_def(rty)?;
+        if self.cx.w.kind(adt) != dk::ENUM || self.cx.tys.lifetimes.get(&adt).copied().unwrap_or(0) < 2 {
+            return None;
+        }
+        let v = self.root_val(p);
+        if v == NONE {
+            return None;
+        }
+        let (t, i) = (Ir::slot(v, TOP), Ir::slot(v, INNER));
+        if p.projs.len() == 1
+            && let Some(d) = self.binding_variant(node)
+            && self.cx.w.parent(d) == adt
+            && let Some(&mask) = self.sigs.struct_field_buckets(self.shared, self.cx, d).and_then(|b| b.get(idx as usize))
+            && let Some(mut slots) = field_mask_slots(mask & !crate::sig_adt::BOUND_SPILL, t, i, &[])
+        {
+            // `INNER` combines type params and secondary lifetimes; if the instantiated pointee of `&'a T`
+            // carries no regions (`T = u8`), `&'a T` carries no inner loan.
+            if matches!(self.cx.tys.kind(ty), tk::REF | tk::REF_MUT) && !self.carries(self.cx.tys.ent(ty)[1]) {
+                slots.n_inner = 0;
+            }
+            return Some(slots);
+        }
+        Some(Slots::both(t, i))
+    }
+
     /// Reads place `p` of type `ty` into a new value (moving it out when `ty` is not `Copy` and `may_move`).
     pub fn read_place(&mut self, p: &Place, ty: u32, root_ty: u32, node: u32, may_move: bool) -> u32 {
         let moves = may_move && ty != 0 && !self.is_copy(ty);
@@ -692,7 +745,7 @@ impl B<'_, '_> {
                 self.edge(i, Ir::slot(v, TOP));
                 self.edge(i, Ir::slot(v, INNER));
             } else {
-                let slots = self.place_slots(p, root_ty);
+                let slots = self.variant_slots(p, root_ty, ty, node).unwrap_or_else(|| self.place_slots(p, root_ty));
                 for &s in slots.tops() {
                     self.edge(s, Ir::slot(v, TOP));
                 }
@@ -700,9 +753,20 @@ impl B<'_, '_> {
                     self.edge(s, Ir::slot(v, INNER));
                 }
                 if p.projs.is_empty() {
-                    self.set_val_flag(v, self.val_flags(rv) & (VF_SPLIT_FUTURE | VF_SPLIT_FUTURE_ITER | VF_SUMMARIZED));
-                    if let Some(fv) = self.split_fut_ref_val(rv) {
+                    let rv_flags = self.val_flags(rv);
+                    self.set_val_flag(
+                        v,
+                        rv_flags & (VF_SPLIT_FUTURE | VF_SPLIT_FUTURE_ITER | VF_SPLIT_ITER | VF_SUMMARIZED),
+                    );
+                    if !self.k.split_fut_refs.is_empty()
+                        && let Some(fv) = self.split_fut_ref_val(rv)
+                    {
                         self.k.split_fut_refs.push((v, fv));
+                    }
+                    if rv_flags & VF_SUMMARIZED != 0
+                        && let Some(ci) = self.val_closure_idx(rv)
+                    {
+                        self.k.val_closures.push((v, ci));
                     }
                 }
             }

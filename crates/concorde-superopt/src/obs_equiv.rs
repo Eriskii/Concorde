@@ -1157,6 +1157,10 @@ impl ObsEquivEngine {
             return;
         }
         self.stats.prover_calls += 1;
+        // Wave 121 (`FTLC #1`): Cap individual fast `-O3` (`sat_budget <= 12k`) proofs at 25ms so one
+        // pathological 64-bit miter never stalls a wave (`-O4` >= 20k untouched!).
+        let _proof_cap = (self.sat_budget <= 12_000)
+            .then(|| crate::prover::Until::new(Instant::now() + Duration::from_millis(25)));
         match cegis_verify_and_refine(&self.spec, &cand, bank, self.sat_budget) {
             SuperProveResult::Proven => {
                 self.stats.prover_proven += 1;

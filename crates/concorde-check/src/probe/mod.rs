@@ -2,9 +2,10 @@
 //! traits in scope. Candidate tests are read-only matches (impl and trait parameters bind in a scratch state).
 
 use crate::cx::{Adj, Chk, ProbeScratch};
-use concorde_resolve::consts::dk;
-use concorde_ty::consts::{CONST_TAG, NONE, UNSET, tf, tk};
-use concorde_ty::solve_cpu::unify::unify_args;
+use concorde_resolve::consts::{dk, res};
+use concorde_ty::consts::{CONST_TAG, NONE, UNSET, pk, tf, tk};
+use concorde_ty::solve_cpu::consts::lk;
+use concorde_ty::solve_cpu::unify::{unify_args, unify_tgt};
 use concorde_ty::solve_cpu::{Status, Tcx};
 
 /// Appends all `(trait_def, item)` entries from sorted `all_for_name` whose `trait_def` is in sorted `traits`
@@ -314,80 +315,185 @@ impl<'w> Chk<'w> {
         self.trait_applies(bi, tr, pbind).is_some()
     }
 
-    /// When multiple inherent candidates exist across the autoderef chain (e.g. `RawList::iter` shadowing `<[T]>::iter`
-    /// in `rustc_middle/src/ty/generic_args.rs:710`), check whether an inherent method whose return type holds a
-    /// projection that rustc's probe normalizes (`probe.rs:2036`) has an own where-clause that definitely fails
-    /// (`Status::No`) for the receiver's concrete bound parameters `pbind`.
-    fn inh_where_fails(&mut self, bi: usize, item: u32, pbind: &[u32]) -> bool {
-        let n_item = self.w.preds_of(item).len();
-        if n_item == 0 {
-            return false;
-        }
-        let ret_has_proj = {
-            let sig = self.w.ty_of[item as usize];
-            sig != 0
-                && self.kind(sig) == tk::FN_PTR
-                && self
-                    .list_ref(self.ent(sig)[1])
-                    .last()
-                    .is_some_and(|&ret| self.s.tcx.arg_flags(ret) & tf::HAS_PROJ != 0)
+    /// Substitutes a predicate term during read-only method probing without registering projections or binding
+    /// caller inference variables; partially known types (`{integer}: Error`, `Vec<_>: Iterator`) can still disprove
+    /// impossible bounds.
+    fn probe_subst(&mut self, bi: usize, t: u32, pbind: &[u32]) -> Option<u32> {
+        let s = if t & CONST_TAG == 0 && self.kind(t) == tk::PARAM {
+            pbind.get(self.ent(t)[1] as usize).copied().filter(|&x| x != UNSET)?
+        } else {
+            self.s.tcx.subst_checked(t, pbind)?
         };
-        if !ret_has_proj {
+        let flags = self.s.tcx.arg_flags(s);
+        if flags & tf::HAS_INFER != 0 {
+            (flags & tf::HAS_PROJ == 0 && s & CONST_TAG == 0 && !self.is_unresolved_var(s)).then_some(s)
+        } else {
+            Some(self.norm_now(bi, s))
+        }
+    }
+
+    /// Returns true if `owner`'s self ADT already implies `param: Sized` (e.g. `Vec<T>`), so common implicit
+    /// `Sized` goals never delay calls on `Vec<_>`, unlike `Wrapper<T: ?Sized>`.
+    fn implied_sized(&self, owner: u32, param: u32) -> bool {
+        let e = self.ent(self.w.ty_of[owner as usize]);
+        if e[0] != tk::ADT || self.kind(param) != tk::PARAM {
             return false;
         }
-        for pi in 0..n_item {
-            let pr = self.w.preds_of(item)[pi];
-            if pr.kind != concorde_ty::consts::pk::TRAIT || pr.neg || pr.a == 0 {
+        let args = self.list_ref(e[2]);
+        self.w.preds_of(e[1]).iter().any(|pr| {
+            if pr.kind != pk::TRAIT || pr.a == 0 || pr.neg || self.w.lk(pr.b) != lk::SIZED {
+                return false;
+            }
+            let t = self.list_ref(pr.a)[0];
+            self.kind(t) == tk::PARAM && args.get(self.ent(t)[1] as usize) == Some(&param)
+        })
+    }
+
+    /// Returns true if `ty_kind` is unconditionally `Sized` regardless of type arguments (primitives, references,
+    /// raw pointers, fn items/ptrs, arrays), avoiding solver/cache probes for trivial `T: Sized` bounds.
+    #[inline]
+    fn is_always_sized_kind(kind: u32) -> bool {
+        matches!(
+            kind,
+            tk::INT
+                | tk::UINT
+                | tk::FLOAT
+                | tk::BOOL
+                | tk::CHAR
+                | tk::NEVER
+                | tk::REF
+                | tk::PTR_CONST
+                | tk::PTR_MUT
+                | tk::FN_PTR
+                | tk::FN_DEF
+                | tk::ARRAY
+        )
+    }
+
+    /// Cached check of whether inherent `imp` has any non-implied where-clause predicate that needs evaluation
+    /// during method probing (returns `false` for `impl<T> Vec<T>` / `Option<T>` / `Result<T, E>` whose only
+    /// predicates are `T: Sized` already implied by the self ADT).
+    #[inline]
+    fn imp_has_non_implied_pred(&mut self, imp: u32) -> bool {
+        let preds = self.w.preds_of(imp);
+        if preds.is_empty() {
+            return false;
+        }
+        if let Some(&cached) = self.scratch_tmp.inh_imp_bounded.get(&imp) {
+            return cached;
+        }
+        let has_real = preds.iter().any(|pr| {
+            if pr.tags & pk::TAG_PRED == 0 || pr.neg {
+                return false;
+            }
+            match pr.kind {
+                pk::TRAIT if pr.a != 0 && pr.a != UNSET => {
+                    let kind = self.w.lk(pr.b);
+                    !(matches!(kind, lk::META_SIZED | lk::POINTEE_SIZED)
+                        || (kind == lk::SIZED && self.implied_sized(imp, self.list_ref(pr.a)[0])))
+                }
+                pk::PROJ => true,
+                _ => false,
+            }
+        });
+        self.scratch_tmp.inh_imp_bounded.insert(imp, has_real);
+        has_real
+    }
+
+    /// Evaluates inherent impl where-clauses during probing: a proven failure (`Status::No`) discards the
+    /// inherent candidate so a viable trait or autoref method can match; open predicates (`Status::Ambig`) keep
+    /// inherent priority. Solver limits are never treated as failures.
+    fn inh_predicates(&mut self, bi: usize, owner: u32, pbind: &[u32]) -> Status {
+        let mut status = Status::Ok;
+        'pred: for pr in self.w.preds_of(owner) {
+            if pr.tags & pk::TAG_PRED == 0 || pr.neg {
                 continue;
             }
-            let (mut raw_stack, mut raw_heap) = ([0u32; 8], Vec::new());
-            let raw = crate::fire_call::copy_list(self.list_ref(pr.a), &mut raw_stack, &mut raw_heap);
-            let mut args_stack = [0u32; 8];
-            let mut args_heap = Vec::new();
-            let mut complete = true;
-            for (j, &t) in raw.iter().enumerate() {
-                let s = if t & CONST_TAG != 0 {
-                    t
-                } else if self.kind(t) == tk::PARAM {
-                    let idx = self.ent(t)[1] as usize;
-                    match pbind.get(idx).copied() {
-                        Some(v) if v != UNSET => v,
-                        _ => {
-                            complete = false;
-                            break;
+            match pr.kind {
+                pk::TRAIT if pr.a != 0 && pr.a != UNSET => {
+                    let kind = self.w.lk(pr.b);
+                    if matches!(kind, lk::META_SIZED | lk::POINTEE_SIZED)
+                        || (kind == lk::SIZED && self.implied_sized(owner, self.list_ref(pr.a)[0]))
+                    {
+                        continue;
+                    }
+                    let n = self.list_ref(pr.a).len();
+                    let mut buf = [0u32; 8];
+                    let mut heap;
+                    let args = if n <= buf.len() {
+                        &mut buf[..n]
+                    } else {
+                        heap = vec![0; n];
+                        &mut heap[..]
+                    };
+                    for (j, slot) in args.iter_mut().enumerate() {
+                        let t = self.list_ref(pr.a)[j];
+                        let Some(s) = self.probe_subst(bi, t, pbind) else {
+                            if kind != lk::SIZED {
+                                status = Status::Ambig;
+                            }
+                            continue 'pred;
+                        };
+                        *slot = s;
+                    }
+                    if kind == lk::SIZED && args[0] & CONST_TAG == 0 && Self::is_always_sized_kind(self.kind(args[0])) {
+                        continue;
+                    }
+                    if self.is_trivial_copy_clone(pr.b, args) {
+                        continue;
+                    }
+                    // Share proven positive goals with trait-method probes; never discard inherent candidates
+                    // based on cached negative entries that may reflect solver limits.
+                    let key = self.trait_eval_key(bi, pr.b, args, n);
+                    if key.is_some_and(|k| self.trait_eval_cache.get(&k) == Some(&2)) {
+                        continue;
+                    }
+                    self.set_body_krate(bi);
+                    self.stats.solver_calls += 1;
+                    let ans = self.s.eval(pr.b, args, self.bi[bi].env).ans;
+                    if ans.status == Status::No {
+                        return Status::No;
+                    }
+                    if ans.status == Status::Ambig || (ans.binds != 0 && ans.binds != UNSET) {
+                        status = Status::Ambig;
+                    } else if ans.status == Status::Ok && let Some(k) = key {
+                        self.trait_eval_cache.insert(k, 2);
+                    }
+                }
+                pk::PROJ => {
+                    let (Some(alias), Some(term)) =
+                        (self.probe_subst(bi, pr.a, pbind), self.probe_subst(bi, pr.b, pbind))
+                    else {
+                        status = Status::Ambig;
+                        continue;
+                    };
+                    if (self.s.tcx.arg_flags(alias) | self.s.tcx.arg_flags(term)) & tf::HAS_INFER != 0 {
+                        status = Status::Ambig;
+                    } else if alias != term {
+                        let st = &mut self.scratch_tmp.probe_ustate;
+                        st.reset(0);
+                        if !unify_tgt(&self.s.tcx, alias, term, st) {
+                            return Status::No;
                         }
                     }
-                } else if self.s.tcx.arg_flags(t) & tf::HAS_PARAM != 0 {
-                    if pbind.contains(&UNSET) {
-                        complete = false;
-                        break;
-                    }
-                    self.s.tcx.subst(t, pbind)
-                } else {
-                    t
-                };
-                if s & CONST_TAG == 0 && self.s.tcx.arg_flags(s) & tf::HAS_INFER != 0 {
-                    complete = false;
-                    break;
                 }
-                if raw.len() <= 8 {
-                    args_stack[j] = s;
-                } else {
-                    args_heap.push(s);
-                }
-            }
-            if !complete {
-                continue;
-            }
-            let args = if raw.len() <= 8 { &args_stack[..raw.len()] } else { args_heap.as_slice() };
-            self.use_eval = true;
-            let st = self.solve_trait_ans(bi, pr.b, args, false).status;
-            self.use_eval = false;
-            if st == Status::No {
-                return true;
+                _ => {}
             }
         }
-        false
+        status
+    }
+
+    /// Method bounds are normally checked after selection, except when multiple inherent candidates exist and a
+    /// candidate's return type holds a projection (e.g. `RawList::iter` shadowing `<[T]>::iter`).
+    fn inh_where_fails(&mut self, bi: usize, item: u32, pbind: &[u32]) -> bool {
+        if self.w.preds_of(item).is_empty() {
+            return false;
+        }
+        let sig = self.w.ty_of[item as usize];
+        sig != 0
+            && self.kind(sig) == tk::FN_PTR
+            && self.list_ref(self.ent(sig)[1]).last().is_some_and(|&ret| self.s.tcx.arg_flags(ret) & tf::HAS_PROJ != 0)
+            && self.inh_predicates(bi, item, pbind) == Status::No
     }
 
     /// Whether trait `tr` has a concrete `&ConcreteType` impl (as in same-trait autoref specialization like
@@ -438,10 +544,8 @@ impl<'w> Chk<'w> {
         false
     }
 
-    /// `trait_applicable` with whether the evaluation proved it (`Some(true)`) or found it only ambiguous.
-    fn trait_applies(&mut self, bi: usize, tr: u32, pbind: &[u32]) -> Option<bool> {
-        let ng = self.w.gen_total[tr as usize] as usize;
-        let cache_key = if let Some(&a0) = pbind.first()
+    fn trait_eval_key(&self, bi: usize, tr: u32, pbind: &[u32], ng: usize) -> Option<(u32, u32, u32, u32)> {
+        if let Some(&a0) = pbind.first()
             && a0 != UNSET
             && a0 != NONE
             && a0 & CONST_TAG == 0
@@ -465,18 +569,25 @@ impl<'w> Chk<'w> {
                 _ => None,
             })
         {
-            let k = (self.cache_scope(bi), tr, a0, a1);
-            if let Some(&cached) = self.trait_eval_cache.get(&k) {
-                return match cached {
-                    2 => Some(true),
-                    1 => Some(false),
-                    _ => None,
-                };
-            }
-            Some(k)
+            Some((self.cache_scope(bi), tr, a0, a1))
         } else {
             None
-        };
+        }
+    }
+
+    /// `trait_applicable` with whether the evaluation proved it (`Some(true)`) or found it only ambiguous.
+    fn trait_applies(&mut self, bi: usize, tr: u32, pbind: &[u32]) -> Option<bool> {
+        let ng = self.w.gen_total[tr as usize] as usize;
+        let cache_key = self.trait_eval_key(bi, tr, pbind, ng);
+        if let Some(k) = cache_key
+            && let Some(&cached) = self.trait_eval_cache.get(&k)
+        {
+            return match cached {
+                2 => Some(true),
+                1 => Some(false),
+                _ => None,
+            };
+        }
         // Candidate applicability evaluates the impl's where-clauses too (rustc's probe does), not just its header.
         let mut buf = [0u32; 8];
         let mut heap = Vec::new();
@@ -656,35 +767,43 @@ impl<'w> Chk<'w> {
                 }
                 let adj = self.adjusted_ty(s, mode);
                 if !inh_all.is_empty() {
-                    let (mut inh_first, mut inh_count) = (UNSET, 0u32);
+                    let (mut inh_first, mut inh_count) = ((UNSET, false), 0u32);
                     // rustc's unstable candidates: a method of another crate marked unstable under a feature this crate
                     // does not enable is taken only when nothing stable fits (`u32::widen` against libm's `HInt::widen`).
-                    let (mut unst_first, mut unst_count) = (UNSET, 0u32);
+                    let (mut unst_first, mut unst_count) = ((UNSET, false), 0u32);
                     let multi_inh = inh_all.len() > 1;
-                    for &(_imp, item) in inh_all {
+                    for &(imp, item) in inh_all {
                         // A method not visible here is no candidate (rustc's private candidates): the autoderef goes on
                         // (`bar.f()` outside `Bar`'s module reaches `Bar2::f` through `Deref`).
                         if !self.field_visible(bi, item) {
                             continue;
                         }
-                        let matched = if multi_inh {
+                        let bounded = self.imp_has_non_implied_pred(imp);
+                        let matched = if bounded || multi_inh {
                             self.xform_match_into(item, adj, Some(&mut ps.pb))
-                                && !self.inh_where_fails(bi, item, &ps.pb)
                         } else {
                             self.xform_matches_bool(item, adj)
                         };
-                        if matched {
-                            if self.unstable_here(bi, item) {
-                                if unst_count == 0 {
-                                    unst_first = item;
-                                }
-                                unst_count += 1;
-                            } else {
-                                if inh_count == 0 {
-                                    inh_first = item;
-                                }
-                                inh_count += 1;
+                        if !matched {
+                            continue;
+                        }
+                        let applicable = if bounded { self.inh_predicates(bi, imp, &ps.pb) } else { Status::Ok };
+                        if applicable == Status::No {
+                            continue;
+                        }
+                        if multi_inh && self.inh_where_fails(bi, item, &ps.pb) {
+                            continue;
+                        }
+                        if self.unstable_here(bi, item) {
+                            if unst_count == 0 {
+                                unst_first = (item, applicable == Status::Ambig);
                             }
+                            unst_count += 1;
+                        } else {
+                            if inh_count == 0 {
+                                inh_first = (item, applicable == Status::Ambig);
+                            }
+                            inh_count += 1;
                         }
                     }
                     if inh_count == 0 && unst_count > 0 {
@@ -701,7 +820,7 @@ impl<'w> Chk<'w> {
                         }
                     }
                     if inh_count > 0 {
-                        let item = inh_first;
+                        let (item, unproven) = inh_first;
                         // Several impls fit a receiver that still has unknowns: not decidable yet.
                         if inh_count > 1
                             && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
@@ -709,17 +828,25 @@ impl<'w> Chk<'w> {
                         {
                             return None;
                         }
-                        // One impl fits by value only through the receiver's unknowns while another fits it autoref'd:
-                        // rustc has checked the receiver by then, so which one applies is not known yet. Alloc's
-                        // `insertion_edge.insert_fit(k, v, edge)` on `Handle<NodeRef<_, K, V, ?N>, Edge>` took the leaf
-                        // impl's `insert_fit(self, ..)` over the internal one's `(&mut self, ..)`: every `BTreeMap` that
-                        // split an internal node lost the edge (rule 465).
-                        if self.phase < 1
-                            && self.s.tcx.arg_flags(adj) & concorde_ty::consts::tf::HAS_INFER != 0
-                            && self.xform_binds_infer(item, adj)
-                            && self.other_mode_fits(bi, &steps, si, mode, item, inh_all)
+                        // Await prior constraints on the receiver before pruning later inherent candidates (rule 465)
+                        // or visible trait candidates when open bounds or a receiver-binding inherent match (such as
+                        // `Pair<T, T>::pick` / `Either<T, T>::map`) might fail once the receiver finishes typing; if
+                        // the receiver remains open in phase 1, inherent priority still wins.
+                        if self.phase == 0
+                            && self.s.tcx.arg_flags(adj) & tf::HAS_INFER != 0
+                            && (unproven || self.xform_binds_infer(item, adj))
                         {
-                            return None;
+                            if self.other_mode_fits(bi, &steps, si, mode, item, inh_all) {
+                                return None;
+                            }
+                            if !tcands_ready {
+                                self.collect_tcands_into(bi, g, name, &steps, &mut ps.dyn_traits, &mut ps.tcands);
+                            }
+                            let released = self.bi[bi].waiting_method == g && self.bi[bi].probe_limit == NONE;
+                            if !ps.tcands.is_empty() && !released {
+                                self.wait_for_receiver(bi, g);
+                                return None;
+                            }
                         }
                         return Some(Pick { item, step: si, mode, adjusted: adj, trait_: None, steps, pbind: vec![] });
                     }
@@ -843,6 +970,22 @@ impl<'w> Chk<'w> {
             }
         }
         unstable_pick
+    }
+
+    /// Freezes later pending items when the receiver references a local that is also used after this method call,
+    /// so later expressions cannot bias the receiver before prior receiver constraints finish solving.
+    fn wait_for_receiver(&mut self, bi: usize, g: u32) {
+        let b = self.bodies[bi];
+        let base = self.bi[bi].base;
+        let Some(recv) = b.first_kid(g - base) else { return };
+        let end = b.end(recv) as usize;
+        if b.res[recv as usize..end]
+            .iter()
+            .any(|&r| res::class(r) == res::LOCAL && b.res[end..].contains(&r))
+        {
+            self.bi[bi].waiting_method = g;
+            self.bi[bi].probe_limit = base + end as u32 - 1;
+        }
     }
 
     /// Whether an inherent candidate other than `item` accepts a later mode (autoref, autoref-mut) or a later

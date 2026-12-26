@@ -308,7 +308,7 @@ impl Tables {
 
     /// Register-cache mirror word `mov/uxtb/uxth r{rd}, r{src}` when `op` has a valid `unpack_fd` (`x12..x15` /
     /// `x19..x26`) and is a GPR `OP_PARAM` (`sub = 0..=7`), GPR `OP_RETVAL` (`sub = 0` for `TY_I8..=TY_I64|TY_PTR`,
-    /// `sub = 1..=3` for `TY_I64` `x1..=x3`), or produces a clean GPR scalar (`op_prod_kind` in `1..=4`), else `0`
+    /// `sub = 1..=7` for `TY_I64` `x1..=x7`), or produces a clean GPR scalar (`op_prod_kind` in `1..=4`), else `0`
     /// (twin of `fill_d_mov` in `cg_prelude.metal`).
     #[inline]
     pub fn fill_d_mov(&self, op: &Op) -> u32 {
@@ -318,13 +318,8 @@ impl Tables {
         }
         if op.code == OP_PARAM || op.code == OP_RETVAL {
             let src = (op.flags & 7) as u32;
-            if op.code == OP_RETVAL {
-                if (1..=3).contains(&src) {
-                    return if op.ty == TY_I64 { 0xAA00_03E0 | (src << 16) | rd } else { 0 };
-                }
-                if src != 0 {
-                    return 0;
-                }
+            if op.code == OP_RETVAL && src >= 1 {
+                return if op.ty == TY_I64 { 0xAA00_03E0 | (src << 16) | rd } else { 0 };
             }
             return match op.ty {
                 TY_I8 => 0x5300_1C00 | (src << 5) | rd,
@@ -1124,7 +1119,7 @@ mod tests {
         use crate::opcodes::{OP_RETVAL, TY_I32, TY_I64, pack_fd};
 
         let t = Tables::new();
-        for sub in 0..=3u16 {
+        for sub in 0..=7u16 {
             let op = Op { code: OP_RETVAL, ty: TY_I64, flags: sub, d: 16, a: 0, b: 0 };
             assert_ne!(t.stencil_id(&op), NO_STENCIL, "OP_RETVAL sub={sub} must have a stencil");
             assert_eq!(t.op_prod_kind(&op), if sub == 0 { 4 } else { 0 }, "only sub=0 leaves value in x0");
@@ -1136,7 +1131,5 @@ mod tests {
                 assert_eq!(t.fill_d_mov(&bad_ty), 0, "sub={sub} only accepts TY_I64");
             }
         }
-        let bad_sub = Op { code: OP_RETVAL, ty: TY_I64, flags: 4 | pack_fd(5), d: 16, a: 0, b: 0 };
-        assert_eq!(t.fill_d_mov(&bad_sub), 0);
     }
 }

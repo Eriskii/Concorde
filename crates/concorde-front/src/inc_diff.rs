@@ -684,8 +684,8 @@ pub fn reparse_body_tokens(src_bytes: &[u8], span: (u32, u32)) -> Result<Reparse
         let toks = Toks {
             kind: sc.kind[..n].to_vec(),
             flags: sc.flags[..n].to_vec(),
-            lo: sc.lo[..n].to_vec(),
-            hi: sc.hi[..n].to_vec(),
+            lo: sc.lo[..n].to_vec().into(),
+            hi: sc.hi[..n].to_vec().into(),
             aux: sc.aux[..n].to_vec(),
             ctx: vec![0; n],
         };

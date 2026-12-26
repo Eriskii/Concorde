@@ -169,23 +169,6 @@ impl<'a> Flattener<'a> {
         }
     }
 
-    /// The roots of the expansion of macro node `i`, if it was expanded.
-    pub fn exp_roots(&self, i: usize) -> Option<Vec<usize>> {
-        if self.lazy.is_some() {
-            return None;
-        }
-        let e = *self.ex.exp_of.get(&(i as u32))?;
-        let mut r = self.ex.expansions[e as usize].root;
-        let mut out = vec![];
-        let a = &self.ex.arena;
-        // A root of size 0 (an empty parse of the expansion) would never advance.
-        while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == i as u32 && a.size[r as usize] != 0 {
-            out.push(r as usize);
-            r = r.saturating_add(a.size[r as usize]);
-        }
-        Some(out)
-    }
-
     /// Zero-allocation helper: emits all sibling expansion roots starting at `root` whose parent is `i`.
     fn emit_exp_roots_from(&mut self, i: usize, mut r: u32, parent: u32) {
         let a = &self.ex.arena;
@@ -389,50 +372,21 @@ impl<'a> Flattener<'a> {
             self.b.n_items += 1;
             return;
         }
-        // `m!(..);` as a statement: the expansion is a list of statements that replaces this statement.
-        if !is_lazy && matches!(kd, k::STMT_SEMI | k::STMT_EXPR) && !ex.exp_of.is_empty() {
-            let sz = a.size[i] as usize;
-            // Fast-reject >99% of statements whose first direct child is neither `ATTR` nor `E_MACRO`.
-            let maybe_macro = sz > 1 && matches!(a.kind(i + 1), k::ATTR | xk::E_MACRO);
-            if maybe_macro {
-                let mut inner = None;
-                let mut n_inner = 0usize;
-                for c in a.children(i) {
-                    if a.kind(c) != k::ATTR {
-                        n_inner += 1;
-                        if n_inner > 1 {
-                            break;
-                        }
-                        inner = Some(c);
-                    }
+        // Macro statement replaces the whole statement (unwrapping any invisible groups).
+        if !is_lazy
+            && !ex.exp_of.is_empty()
+            && let Some(m) = a.statement_macro(i)
+            && let Some(&e) = ex.exp_of.get(&(m as u32))
+        {
+            let root = ex.expansions[e as usize].root;
+            // An attribute macro on an expression may expand to a single expression rather than statements.
+            if root == NONE || is_stmt(a.kind(root as usize)) || is_item(a.kind(root as usize)) {
+                let before = self.b.len();
+                self.emit_exp_roots_from(m, root, parent);
+                if kd == k::STMT_SEMI {
+                    self.semi_last(before, parent);
                 }
-                if n_inner == 1
-                    && let Some(c0) = inner
-                    && a.kind(c0) == xk::E_MACRO
-                    && let Some(&e) = ex.exp_of.get(&(c0 as u32))
-                {
-                    let r0 = ex.expansions[e as usize].root;
-                    let mut r = r0;
-                    let mut all_stmt_or_item = true;
-                    while r != NONE && (r as usize) < a.len() && a.parent[r as usize] == c0 as u32 && a.size[r as usize] != 0
-                    {
-                        let rk = a.kind(r as usize);
-                        if !is_stmt(rk) && !is_item(rk) {
-                            all_stmt_or_item = false;
-                            break;
-                        }
-                        r = r.saturating_add(a.size[r as usize]);
-                    }
-                    if all_stmt_or_item {
-                        let before = self.b.len();
-                        self.emit_exp_roots_from(c0, r0, parent);
-                        // The last statement of a `m!(..);` is a statement with a semicolon.
-                        if kd == k::STMT_SEMI {
-                            self.semi_last(before, parent);
-                        }
-                        return;
-                    }
-                }
+                return;
             }
         }
         let sp = Self::span_with(a, toks, i);

@@ -194,6 +194,36 @@ pub struct TokBufs {
     prefaulted: bool,
 }
 
+/// Number of leading `0u32` elements in `s` (64B/iter AArch64 NEON when enabled).
+///
+/// Reading demand-zero `calloc` memory hits the shared OS zero page without faulting in private dirty pages, letting
+/// `TokBufs::tasks` and `FrontSnapshot` skip copying millions of loaded tokens whose hygiene context is `0`.
+#[inline]
+pub(crate) fn leading_zeros_u32(s: &[u32]) -> usize {
+    let n = s.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    if n >= 16 && concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let p = s.as_ptr();
+        // SAFETY: `i + 16 <= n` keeps all 4-lane loads in bounds and NEON is verified.
+        unsafe {
+            while i + 16 <= n {
+                let o0 = vorrq_u32(vld1q_u32(p.add(i)), vld1q_u32(p.add(i + 4)));
+                let o1 = vorrq_u32(vld1q_u32(p.add(i + 8)), vld1q_u32(p.add(i + 12)));
+                if vmaxvq_u32(vorrq_u32(o0, o1)) != 0 {
+                    break;
+                }
+                i += 16;
+            }
+        }
+    }
+    while i < n && s[i] == 0 {
+        i += 1;
+    }
+    i
+}
+
 impl TokBufs {
     /// Room for `n` tokens and `src` bytes of sources, untouched.
     pub fn alloc_cap(ctx: &MetalContext, n: usize, src: usize) -> Result<TokBufs, String> {
@@ -297,7 +327,10 @@ impl TokBufs {
             let mut t = t;
             let b = &mut t.0;
             touch(b.kind.as_mut_slice(), n);
-            for c in [&mut b.aux, &mut b.lo, &mut b.hi, &mut b.tok_ctx] {
+            // Skip prefaulting `b.tok_ctx`: Metal's `alloc_buffer` is zero-initialized and loaded tokens always have
+            // `ctx == 0`, so `TokBufs::tasks` writes only the non-zero expansion suffix, saving 15–60 MiB of CPU
+            // faults and dirty Metal pages.
+            for c in [&mut b.aux, &mut b.lo, &mut b.hi] {
                 touch(c.as_mut_slice(), n);
             }
             touch(b.src.as_mut_slice(), src);
@@ -314,13 +347,27 @@ impl TokBufs {
         let (n_tok, n_src, n_sym) = (self.lo.len(), self.src.len(), ex.syms.len());
         let (mut lo_t, mut hi_t, mut aux_t, mut ctx_t, mut kind_t, mut src_t, mut sym_t) =
             (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
-        copy_rebase_tasks(self.lo.as_mut_slice(), &ex.toks.lo, delta, no_ext, pf, &mut lo_t);
-        copy_rebase_tasks(self.hi.as_mut_slice(), &ex.toks.hi, delta, no_ext, pf, &mut hi_t);
+        let (lo_p, lo_tail) = ex.toks.lo.as_slices();
+        let (d_lo_p, d_lo_t) = self.lo.as_mut_slice().split_at_mut(lo_p.len());
+        copy_rebase_tasks(d_lo_p, lo_p, delta, no_ext, pf, &mut lo_t);
+        copy_rebase_tasks(d_lo_t, lo_tail, delta, no_ext, pf, &mut lo_t);
+        let (hi_p, hi_tail) = ex.toks.hi.as_slices();
+        let (d_hi_p, d_hi_t) = self.hi.as_mut_slice().split_at_mut(hi_p.len());
+        copy_rebase_tasks(d_hi_p, hi_p, delta, no_ext, pf, &mut hi_t);
+        copy_rebase_tasks(d_hi_t, hi_tail, delta, no_ext, pf, &mut hi_t);
         copy_plain_tasks_sized(self.aux.as_mut_slice(), &ex.toks.aux, pf, &mut aux_t);
-        copy_plain_tasks_sized(self.tok_ctx.as_mut_slice(), &ex.toks.ctx, pf, &mut ctx_t);
+        // Fresh `MetalContext::alloc_buffer` is guaranteed zero-initialized (`newBufferWithLength`); skip copying the
+        // leading zero prefix (`0..z`, all loaded tokens) into `self.tok_ctx`.
+        let ctx_z = leading_zeros_u32(&ex.toks.ctx);
+        if ctx_z < n_tok {
+            copy_plain_tasks_sized(&mut self.tok_ctx.as_mut_slice()[ctx_z..], &ex.toks.ctx[ctx_z..], false, &mut ctx_t);
+        }
         copy_plain_tasks_sized(self.kind.as_mut_slice(), &ex.toks.kind, pf, &mut kind_t);
         let (b, e) = self.src.as_mut_slice().split_at_mut(ex.src.base.len());
-        copy_plain_tasks_sized(b, &ex.src.base, pf, &mut src_t);
+        let (bp, bt) = ex.src.base.as_slices();
+        let (db_p, db_t) = b.split_at_mut(bp.len());
+        copy_plain_tasks_sized(db_p, bp, pf, &mut src_t);
+        copy_plain_tasks_sized(db_t, bt, pf, &mut src_t);
         copy_plain_tasks_sized(e, &ex.src.ext, pf, &mut src_t);
         if let Some(slo) = self.sym_lo.as_mut() {
             copy_rebase_tasks(slo.as_mut_slice(), &ex.syms.lo, delta, no_ext, false, &mut sym_t);
@@ -333,7 +380,7 @@ impl TokBufs {
             (n_tok * 4, lo_t),
             (n_tok * 4, hi_t),
             (n_tok * 4, aux_t),
-            (n_tok * 4, ctx_t),
+            ((n_tok - ctx_z) * 4, ctx_t),
             (n_src, src_t),
             (n_tok, kind_t),
             (n_sym * 8, sym_t),
@@ -569,5 +616,20 @@ mod tests {
         assert_eq!(dst_fresh, dst_pf);
         assert_eq!(dst_fresh[0], 0);
         assert_eq!(dst_fresh[1], 101);
+    }
+
+    #[test]
+    fn wave121_leading_zeros_u32_neon_exact_across_lengths_and_positions() {
+        for n in 0..=67usize {
+            let mut buf = vec![0u32; n];
+            assert_eq!(leading_zeros_u32(&buf), n, "all-zero n={n}");
+            for pos in [0, 1, 15, 16, 17, 31, 32, 63, n.saturating_sub(1)] {
+                if pos < n {
+                    buf[pos] = 42;
+                    assert_eq!(leading_zeros_u32(&buf), pos, "n={n} pos={pos}");
+                    buf[pos] = 0;
+                }
+            }
+        }
     }
 }

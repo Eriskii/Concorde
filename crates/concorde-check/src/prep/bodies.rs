@@ -11,7 +11,7 @@ use super::locals;
 use super::{PrepStats, Prepared, WorldRefs, dump_with_items, ms, prepare_world};
 use crate::ast::{Body, k};
 use crate::facts::Facts;
-use concorde_cpu::{FxMap, FxSet};
+use concorde_cpu::FxMap;
 use concorde_expand::driver::Expander;
 use concorde_expand::syntax_glue::Syn;
 use concorde_front::World;
@@ -598,7 +598,6 @@ pub fn prepare_sig_consts(
     if !to_resolve.is_empty() {
         let mut tm = vec![];
         resolve_bodies(w, dump, facts, sworld, &mut to_resolve, 1, &mut tm)?;
-        block_item_paths(&mut to_resolve, facts, sworld);
         for (slot_idx, b) in to_resolve_slots.into_iter().zip(to_resolve) {
             slots[slot_idx] = Some(b);
         }
@@ -614,83 +613,6 @@ pub fn prepare_sig_consts(
     ));
     ex.release_if_final();
     Ok(bodies)
-}
-
-/// A signature's anonymous const of an item declared in a body names the items declared beside it (crossbeam's `const
-/// LEN: usize = 67; static LOCKS: [CachePadded<SeqLock>; LEN] = [L; LEN];` in a fn): the query sets resolve in the
-/// module only, so a one-segment value path left unresolved there is looked up among the consts and statics of the
-/// bodies that hold the item, the innermost first (rule 462).
-fn block_item_paths(bodies: &mut [Body], facts: &Facts, sworld: &SWorld) {
-    // Fast path: only bodies with an unresolved `E_PATH` need block-item lookup. On >99.9% of builds, zero sig
-    // consts have unresolved paths, avoiding an O(sworld.defs.len()) scan and `DefPaths` string materializations.
-    let mut needs_lookup: Vec<usize> = Vec::new();
-    for (bi, b) in bodies.iter().enumerate() {
-        let has_unres = (0..b.len() as u32).any(|n| {
-            let r = b.res[n as usize];
-            b.kind[n as usize] == k::E_PATH && (r == 0 || res::class(r) == res::ERR)
-        });
-        if has_unres {
-            needs_lookup.push(bi);
-        }
-    }
-    if needs_lookup.is_empty() {
-        return;
-    }
-    let holds = |d: u32| matches!(sworld.kind(d), dk::FN | dk::ASSOC_FN | dk::CONST | dk::ASSOC_CONST | dk::STATIC | dk::FIELD);
-    // The holders of each body's item, innermost first (including `b.def` itself for items declared inside its own
-    // signature anonymous const, such as `static_assertions::const_assert!`).
-    let holders: Vec<(usize, Vec<u32>)> = needs_lookup
-        .into_iter()
-        .filter_map(|bi| {
-            let b = &bodies[bi];
-            let mut out = vec![];
-            let mut d = b.def;
-            for _ in 0..64 {
-                if d == u32::MAX || sworld.kind(d) == dk::MOD {
-                    break;
-                }
-                if d == b.def || holds(d) {
-                    out.push(d);
-                }
-                d = sworld.parent(d);
-            }
-            (!out.is_empty()).then_some((bi, out))
-        })
-        .collect();
-    if holders.is_empty() {
-        return;
-    }
-    let wanted: FxSet<u32> = holders.iter().flat_map(|(_, h)| h.iter().copied()).collect();
-    let mut by_name: FxMap<(u32, &str), u32> = FxMap::default();
-    for d in 0..sworld.defs.len() as u32 {
-        let p = sworld.parent(d);
-        if matches!(sworld.kind(d), dk::CONST | dk::STATIC) && wanted.contains(&p) {
-            let raw = sworld.defs[d as usize].name;
-            let name = if raw != u32::MAX {
-                facts.syms.get((raw & 0x7FFF_FFFF) as usize).map(String::as_str)
-            } else {
-                None
-            }
-            .unwrap_or_else(|| facts.paths[d as usize].rsplit("::").next().unwrap_or(""));
-            by_name.entry((p, name)).or_insert(d);
-        }
-    }
-    for (bi, hs) in holders {
-        let b = &mut bodies[bi];
-        for n in 0..b.len() as u32 {
-            let r = b.res[n as usize];
-            if b.kind[n as usize] != k::E_PATH || (r != 0 && res::class(r) != res::ERR) {
-                continue;
-            }
-            let segs: Vec<u32> = b.children(n).filter(|&c| b.kind[c as usize] == k::PATH_SEG).collect();
-            let [seg] = segs[..] else { continue };
-            let Some(name) = facts.syms.get(b.payload[seg as usize] as usize) else { continue };
-            if let Some(&d) = hs.iter().find_map(|&h| by_name.get(&(h, name.as_str()))) {
-                b.res[n as usize] = res::def(d);
-                b.rest[n as usize] = 0;
-            }
-        }
-    }
 }
 
 /// The discriminant type of the enum at node `n`: its `repr(int)`, else `isize`.
@@ -1002,8 +924,19 @@ fn resolve_bodies(
     let mut q2: Vec<Query> = Vec::with_capacity(q2_total);
     let mut q2_at: Vec<(usize, u32)> = Vec::with_capacity(q2_total);
     for (bi, qs) in walked.into_iter().enumerate() {
-        let def = bodies[bi].def;
+        let b = &mut bodies[bi];
+        let def = b.def;
         for q in qs {
+            // Signature anonymous consts are parsed after body resolution: bare value names see enclosing
+            // blocks of `def` before the module, never sibling blocks in the same function.
+            if b.sig_len != 0
+                && q.ns == NS_VALUE
+                && let [name] = q.segs[..]
+                && let Some(value) = super::block_value(dump, def, name)
+            {
+                b.res[q.node as usize] = value;
+                continue;
+            }
             q2.push(Query { segs: q.segs, scope: scope_of(def), def, ns: q.ns });
             q2_at.push((bi, q.node));
         }

@@ -69,6 +69,20 @@ fn expr_fragments_end_as_rustc_ends_them() {
 }
 
 #[test]
+fn expr_fragment_distinguishes_a_tag_from_a_path_or_label() {
+    let mut lab = Lab::new(
+        "macro_rules! choose { ($e:expr) => { expr }; (tag: $e:expr) => { tagged }; } \
+         choose!(tag: 3); choose!(tag::value::<u8>()); choose!('a: loop { break 'a; }); \
+         choose!(|x: u8| x); choose!(other: 3);",
+    );
+    let mut out = lab.expand_all().into_iter();
+    for expected in ["tagged", "expr", "expr", "expr"] {
+        assert_eq!(out.next().unwrap().unwrap(), expected);
+    }
+    assert!(out.next().unwrap().is_err(), "a different tag must not match either arm");
+}
+
+#[test]
 fn ty_path_prefix_gets_angle_brackets() {
     let s = expand1("macro_rules! m { ($t:ty) => { $t::new() }; } m!(Vec<u8>);");
     assert_eq!(s, "Vec < u8 > :: new ( )");
@@ -124,4 +138,22 @@ fn plus_repetition() {
     assert_eq!(s, "[ x , y ( 1 ) , z = 2 ]");
     let s = expand1("macro_rules! m { ($($x:ident)+) => { 0 }; } m!(a b c);");
     assert_eq!(s, "0");
+}
+
+#[test]
+fn forwarded_expr_keeps_opaque_tt_and_rejects_ident_and_literal() {
+    // Forwarded `$e:expr` (`a::b`, bare `x`, `{ 3 }`) must stay a single opaque `$t:tt`, never match `$i:ident`,
+    // and never match a literal token inside the expression.
+    let src = "\
+        macro_rules! probe { \
+            (x) => { lit_x }; \
+            ($i:ident) => { ident }; \
+            ($t:tt) => { one_tt }; \
+            ($($t:tt)*) => { many_tt }; \
+        } \
+        macro_rules! fwd { ($e:expr) => { probe!($e) }; } \
+        fwd!(x); fwd!(a::b); fwd!({ 3 });";
+    let mut lab = Lab::new(src);
+    let r: Vec<String> = lab.expand_all().into_iter().map(|r| r.unwrap()).collect();
+    assert_eq!(r, ["probe ! ( x )", "probe ! ( a :: b )", "probe ! ( { 3 } )"]);
 }

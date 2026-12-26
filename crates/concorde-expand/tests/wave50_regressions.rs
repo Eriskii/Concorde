@@ -165,6 +165,33 @@ fn edition_2015_weak_keywords_match_as_idents_in_fragments() {
 }
 
 #[test]
+fn header_type_recursion_limit_only_rejects_ready_calls() {
+    let code = r#"
+        macro_rules! chain {
+            ($last:ty) => { $last };
+            ($head:ty, $($tail:ty),+) => { ($head, chain!($($tail),+)) };
+        }
+        type Nested = chain!(u8, u16, u32);
+        type Deferred = waiting_for_host!();
+    "#;
+    let (mut ex, mut syn) = expand_snippet(code, 2024, false);
+    let err = ex.expand_header_types(&mut syn, 2).unwrap_err();
+    assert!(err.contains("recursion limit") && err.contains("chain!"), "{err}");
+
+    let (mut ex, mut syn) = expand_snippet(code, 2024, false);
+    ex.expand_header_types(&mut syn, 3).unwrap();
+    let root = ex.expansions.last().unwrap().root as usize;
+    let text = tokens_to_string(
+        &ex.toks,
+        &ex.src,
+        &ex.syms,
+        ex.arena.tok_lo[root] as usize,
+        ex.arena.tok_hi[root] as usize,
+    );
+    assert_eq!(text.trim(), "u32");
+}
+
+#[test]
 fn cfg_select_turbofish_and_generic_type_arms_handle_inner_commas() {
     let code = r#"
         #[rustc_builtin_macro]

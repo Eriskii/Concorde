@@ -13,6 +13,7 @@
 pub const TRANSP_SEMI: u32 = 1;
 pub const TRANSP_OPAQUE: u32 = 2;
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CtxData {
     pub parent: u32,
@@ -20,6 +21,7 @@ pub struct CtxData {
     pub transp: u32,
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpnData {
     pub macro_id: u32,
@@ -27,6 +29,9 @@ pub struct ExpnData {
     pub call_tok: u32,
     pub call_ctx: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<CtxData>() == 12 && std::mem::align_of::<CtxData>() == 4);
+const _: () = assert!(std::mem::size_of::<ExpnData>() == 12 && std::mem::align_of::<ExpnData>() == 4);
 
 #[derive(Clone)]
 pub struct Hygiene {

@@ -1033,12 +1033,12 @@ fn schedule_window(
         return;
     }
 
-    // Apply permutation in place with zero extra allocations beyond the small window buffer.
-    let mut tmp: Vec<MInst> = Vec::with_capacity(n);
-    for &idx in &order[..n] {
-        tmp.push(std::mem::replace(&mut window[idx], MInst::Nop));
+    // Apply permutation in place using a stack buffer (ZERO heap allocations per scheduling window!).
+    let mut tmp: [MInst; MAX_WINDOW] = std::array::from_fn(|_| MInst::Nop);
+    for (dst_i, &src_i) in order[..n].iter().enumerate() {
+        tmp[dst_i] = std::mem::replace(&mut window[src_i], MInst::Nop);
     }
-    window.swap_with_slice(&mut tmp);
+    window.swap_with_slice(&mut tmp[..n]);
 }
 
 /// Returns `true` if `insts[i]` is a flag-setter immediately feeding a `BCond` (Apple Silicon macro-fused

@@ -145,28 +145,25 @@ impl<'a> Cx<'a> {
             }
             return;
         }
-        // `m!(..);` as a statement whose expansion is a list of statements: they replace the statement.
-        if matches!(kd, k::STMT_SEMI | k::STMT_EXPR) {
-            let mut inner = a.children(iu).filter(|&c| a.kind(c) != k::ATTR);
-            if let (Some(m), None) = (inner.next(), inner.next())
-                && a.kind(m) == k::E_MACRO
-                && let Some(roots) = self.exp_roots(m as u32)
-                && roots.clone().all(|r| is_stmt(a.kind(r as usize)))
-            {
-                let before = self.rows.len();
-                for r in roots {
-                    self.body(r, parent);
-                }
-                // The last statement of a `m!(..);` is a statement with a semicolon: the last row (a node or a run)
-                // emitted at this level.
-                if kd == k::STMT_SEMI
-                    && let Some(l) = (before..self.rows.len()).rev().find(|&c| self.rows[c][1] == parent)
-                    && self.rows[l][0] & 0xFFFF == k::STMT_EXPR as u32
-                {
-                    self.rows[l][0] = (self.rows[l][0] & !0xFFFF) | k::STMT_SEMI as u32;
-                }
-                return;
+        // Statement-position macro (`m!();`, `$e;` through invisible groups, or bare `m!()` ending an expanded
+        // statement list): replace the entire statement when the expansion produced empty, statement, or item roots.
+        if let Some(m) = a.statement_macro(iu)
+            && let Some(roots) = self.exp_roots(m as u32)
+            && (roots.cur == NONE || is_stmt(a.kind(roots.cur as usize)) || is_item(a.kind(roots.cur as usize)))
+        {
+            let before = self.rows.len();
+            for r in roots {
+                self.body(r, parent);
             }
+            // The last statement of a `m!(..);` is a statement with a semicolon: the last row (a node or a run)
+            // emitted at this level.
+            if kd == k::STMT_SEMI
+                && let Some(l) = (before..self.rows.len()).rev().find(|&c| self.rows[c][1] == parent)
+                && self.rows[l][0] & 0xFFFF == k::STMT_EXPR as u32
+            {
+                self.rows[l][0] = (self.rows[l][0] & !0xFFFF) | k::STMT_SEMI as u32;
+            }
+            return;
         }
         let items = self.items;
         let (ri, new) = self.push([a.head[iu], parent, 0, a.tok_lo[iu], a.tok_hi[iu], a.payload[iu], i, 0, 1]);

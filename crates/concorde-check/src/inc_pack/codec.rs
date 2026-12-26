@@ -770,6 +770,13 @@ fn encode_facts(f: &Facts) -> Vec<u8> {
 
     e.map_u32_vec_u32(&f.fields);
     e.map_u32_vec_u32(&f.variants);
+    e.map_sorted(&f.discriminants, |enc, k, &v| {
+        enc.u32(k);
+        enc.bool(v.is_some());
+        if let Some(n) = v {
+            enc.buf.extend_from_slice(&n.to_le_bytes());
+        }
+    });
     e.bytes(&f.ctor);
     e.bool_slice(&f.has_self);
     e.map_u32_u32(&f.param_index);
@@ -855,6 +862,14 @@ fn decode_facts(bytes: &[u8]) -> Result<Facts, String> {
 
     let fields = d.map_u32_vec_u32()?;
     let variants = d.map_u32_vec_u32()?;
+    let n_discr = d.u32()? as usize;
+    let mut discriminants = FxMap::default();
+    discriminants.reserve(n_discr);
+    for _ in 0..n_discr {
+        let k = d.u32()?;
+        let v = if d.bool()? { Some(i128::from_le_bytes(d.take(16)?.try_into().unwrap())) } else { None };
+        discriminants.insert(k, v);
+    }
     let ctor = d.bytes()?;
     let has_self = d.bool_vec()?;
     let param_index = d.map_u32_u32()?;
@@ -956,6 +971,7 @@ fn decode_facts(bytes: &[u8]) -> Result<Facts, String> {
         paths,
         fields,
         variants,
+        discriminants,
         ctor,
         has_self,
         param_index,
@@ -1480,8 +1496,15 @@ mod tests {
 
         let mut facts = Facts::default();
         facts.syms = vec![String::new(), "alpha".into(), "beta_gamma".into(), "🦀".into()];
+        facts.variants.insert(0, vec![1, 2, 3, 4]);
+        facts.ctor.resize(5, 0);
+        facts.names = (0..5).collect();
+        facts.discriminants.insert(1, Some(-2));
+        facts.discriminants.insert(3, None);
         let f_bytes = encode_facts(&facts);
         let facts2 = decode_facts(&f_bytes).expect("decode_facts");
         assert_eq!(facts2.syms, facts.syms);
+        assert_eq!(facts2.variant_cast(0, 2, "u8"), Some(255));
+        assert_eq!(facts2.variant_cast(0, 4, "u8"), None);
     }
 }

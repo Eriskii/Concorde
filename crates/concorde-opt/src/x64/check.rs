@@ -64,6 +64,7 @@ pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
         | X64Inst::VecBinMem { dst, lhs, mem: m, .. } => {
             (x(*lhs) | mem(m), x(*dst))
         }
+        X64Inst::Fma { dst, acc, a, b, .. } => (x(*acc) | x(*a) | x(*b), x(*dst)),
         X64Inst::FltUn { dst, src, .. } | X64Inst::VecUn { dst, src, .. } | X64Inst::FpCvt { dst, src, .. } => {
             (x(*src), x(*dst))
         }
@@ -279,6 +280,8 @@ enum Flags {
     ZeroSign,
     /// Byte-narrowed `test r8, imm8` / `test byte [mem], imm8` with `imm in 128..=255` (`ZF` exact; `SF = bit7` differs from 32-bit `SF=0`). Only `E`/`Ne` may read it.
     ZeroOnly,
+    /// Byte-narrowed `cmp r8, imm8` (`zext_bits[lhs] <= 8`, `imm in 128..=255`): `ZF`/`CF` exact, signed `SF`/`OF` differ. Only unsigned/equality (`E`/`Ne`/`B`/`Be`/`A`/`Ae`) may read it.
+    UnsignedOnly,
 }
 
 /// The flags after `inst`, which were `before`. An instruction not named here counts as writing them.
@@ -297,6 +300,7 @@ fn flags_after(inst: &X64Inst, before: Flags) -> Flags {
         X64Inst::Cmp { .. } | X64Inst::CmpImm { .. } | X64Inst::CmpMem { .. } | X64Inst::CmpMemImm { .. } => {
             Flags::Carry { is_sub: true }
         }
+        X64Inst::CmpImm8 { .. } => Flags::UnsignedOnly,
         X64Inst::Unary { op: X64UnaryOp::Neg, .. } => Flags::Carry { is_sub: true },
         X64Inst::TestImm { imm, .. } if (128..=255).contains(imm) => Flags::ZeroOnly,
         X64Inst::TestMemImm { size, imm, .. } if size.bytes() > 1 && (128..=255).contains(imm) => Flags::ZeroOnly,
@@ -328,6 +332,7 @@ fn flags_after(inst: &X64Inst, before: Flags) -> Flags {
         | X64Inst::Extend { .. }
         | X64Inst::BmiShift { .. }
         | X64Inst::Rorx { .. }
+        | X64Inst::Mulx { .. }
         | X64Inst::Unary { op: X64UnaryOp::Not | X64UnaryOp::Bswap, .. }
         | X64Inst::SetCc { .. }
         | X64Inst::CMov { .. }
@@ -336,6 +341,7 @@ fn flags_after(inst: &X64Inst, before: Flags) -> Flags {
         | X64Inst::JmpFcc { .. }
         | X64Inst::FltBin { .. }
         | X64Inst::FltBinMem { .. }
+        | X64Inst::Fma { .. }
         | X64Inst::FltMinMax { .. }
         | X64Inst::FltMinMaxMem { .. }
         | X64Inst::FltUn { op: FltUnOp::FSqrt, .. }
@@ -368,18 +374,33 @@ pub fn lost_flags(mf: &X64Func) -> Option<(usize, usize)> {
             let ok = match inst {
                 X64Inst::AdcSbb { is_sub, lhs, rhs, .. } => {
                     if *is_sub && lhs == rhs {
-                        matches!(flags, Flags::Carry { .. } | Flags::Upper | Flags::BitCarry | Flags::Logic)
+                        matches!(
+                            flags,
+                            Flags::Carry { .. } | Flags::Upper | Flags::BitCarry | Flags::Logic | Flags::UnsignedOnly
+                        )
                     } else {
                         flags == Flags::Carry { is_sub: *is_sub }
                     }
                 }
                 X64Inst::AdcSbbImm { .. } => {
-                    matches!(flags, Flags::Carry { .. } | Flags::Upper | Flags::BitCarry | Flags::Logic)
+                    matches!(
+                        flags,
+                        Flags::Carry { .. } | Flags::Upper | Flags::BitCarry | Flags::Logic | Flags::UnsignedOnly
+                    )
                 }
                 X64Inst::CMov { cc, .. } | X64Inst::CMovMem { cc, .. } => match flags {
                     Flags::Lost => false,
                     Flags::BitCarry => matches!(cc, super::mir::X64Cc::B | super::mir::X64Cc::Ae),
                     Flags::ZeroOnly => matches!(cc, super::mir::X64Cc::E | super::mir::X64Cc::Ne),
+                    Flags::UnsignedOnly => matches!(
+                        cc,
+                        super::mir::X64Cc::E
+                            | super::mir::X64Cc::Ne
+                            | super::mir::X64Cc::B
+                            | super::mir::X64Cc::Be
+                            | super::mir::X64Cc::A
+                            | super::mir::X64Cc::Ae
+                    ),
                     Flags::ZeroSign => matches!(
                         cc,
                         super::mir::X64Cc::E | super::mir::X64Cc::Ne | super::mir::X64Cc::S | super::mir::X64Cc::Ns
@@ -397,6 +418,15 @@ pub fn lost_flags(mf: &X64Func) -> Option<(usize, usize)> {
                     Flags::Lost => false,
                     Flags::BitCarry => matches!(cc, super::mir::X64Cc::B | super::mir::X64Cc::Ae),
                     Flags::ZeroOnly => matches!(cc, super::mir::X64Cc::E | super::mir::X64Cc::Ne),
+                    Flags::UnsignedOnly => matches!(
+                        cc,
+                        super::mir::X64Cc::E
+                            | super::mir::X64Cc::Ne
+                            | super::mir::X64Cc::B
+                            | super::mir::X64Cc::Be
+                            | super::mir::X64Cc::A
+                            | super::mir::X64Cc::Ae
+                    ),
                     Flags::ZeroSign => matches!(
                         cc,
                         super::mir::X64Cc::E | super::mir::X64Cc::Ne | super::mir::X64Cc::S | super::mir::X64Cc::Ns
@@ -408,6 +438,15 @@ pub fn lost_flags(mf: &X64Func) -> Option<(usize, usize)> {
                     Flags::Lost | Flags::Float => false,
                     Flags::BitCarry => matches!(cc, super::mir::X64Cc::B | super::mir::X64Cc::Ae),
                     Flags::ZeroOnly => matches!(cc, super::mir::X64Cc::E | super::mir::X64Cc::Ne),
+                    Flags::UnsignedOnly => matches!(
+                        cc,
+                        super::mir::X64Cc::E
+                            | super::mir::X64Cc::Ne
+                            | super::mir::X64Cc::B
+                            | super::mir::X64Cc::Be
+                            | super::mir::X64Cc::A
+                            | super::mir::X64Cc::Ae
+                    ),
                     Flags::ZeroSign => matches!(
                         cc,
                         super::mir::X64Cc::E | super::mir::X64Cc::Ne | super::mir::X64Cc::S | super::mir::X64Cc::Ns

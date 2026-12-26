@@ -21,7 +21,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cpu::par_chunks;
-use crate::ir::{LPAD_CATCH, Measured, ModuleBuf, Op, REF_DATA, REF_TLV, RelocTarget};
+use crate::ir::{
+    FN_HINT_COLD, FN_HINT_INLINE_NEVER, LPAD_CATCH, Measured, ModuleBuf, Op, REF_DATA, REF_TLV, RelocTarget,
+};
 use crate::opcodes::*;
 use concorde_cpu::{FxMap, shared_pool};
 
@@ -565,23 +567,69 @@ impl HashOut {
     }
 }
 
-/// Normalizes one IR op in function `[s, active_end)` by rewriting internal block targets to function-local op offsets.
-/// Returns `None` if a branch names an out-of-range block or a call carries a landing pad.
+/// Normalizes one IR op in function `[s, active_end)` (index `self_r` in `plan.starts`):
+/// - Rewrites internal branch targets and landing pads (`LPAD_CATCH` bit preserved) to function-local op offsets.
+/// - Canonicalizes direct `OP_CALL`/`OP_TAILCALL` targets through `of_id` + `thunk_canon` and maps self-recursion to
+///   `u32::MAX` (never rewriting `OP_FUNCADDR`, preserving pointer identity).
 #[inline]
-fn normalize_op(mut op: Op, s: u32, active_end: u32, bfo: &[u32]) -> Option<Op> {
-    let slot = match op.code {
-        OP_BR => Some(&mut op.a),
-        OP_JMPNZ | OP_JMPZ | OP_BR_OVF => Some(&mut op.b),
-        OP_JMP_EQ..=OP_JMP_SLE => Some(&mut op.d),
-        OP_CALL | OP_CALLIND | OP_CALLEXT if op.b != 0 => return None,
-        _ => None,
-    };
-    if let Some(bid) = slot {
-        let t = *bfo.get(*bid as usize)?;
-        if t < s || t > active_end {
-            return None;
+fn normalize_op(
+    mut op: Op,
+    s: u32,
+    active_end: u32,
+    bfo: &[u32],
+    self_r: u32,
+    of_id: &[u32],
+    thunk_canon: &[u32],
+) -> Option<Op> {
+    match op.code {
+        OP_BR => {
+            let t = *bfo.get(op.a as usize)?;
+            if t < s || t > active_end {
+                return None;
+            }
+            op.a = t - s;
         }
-        *bid = t - s;
+        OP_JMPNZ | OP_JMPZ | OP_BR_OVF => {
+            let t = *bfo.get(op.b as usize)?;
+            if t < s || t > active_end {
+                return None;
+            }
+            op.b = t - s;
+        }
+        OP_JMP_EQ..=OP_JMP_SLE => {
+            let t = *bfo.get(op.d as usize)?;
+            if t < s || t > active_end {
+                return None;
+            }
+            op.d = t - s;
+        }
+        OP_CALL | OP_CALLIND | OP_CALLEXT => {
+            if op.b != 0 {
+                let catch = op.b & LPAD_CATCH;
+                let bid = op.b & !LPAD_CATCH;
+                let t = *bfo.get(bid as usize)?;
+                if t < s || t > active_end || t - s >= LPAD_CATCH {
+                    return None;
+                }
+                op.b = (t - s) | catch;
+            }
+            if op.code == OP_CALL
+                && let Some(&cr) = of_id.get(op.a as usize)
+                && cr != u32::MAX
+            {
+                let canon_r = thunk_canon.get(cr as usize).copied().filter(|&x| x != u32::MAX).unwrap_or(cr);
+                op.a = if canon_r == self_r { u32::MAX } else { canon_r };
+            }
+        }
+        OP_TAILCALL => {
+            if let Some(&cr) = of_id.get(op.a as usize)
+                && cr != u32::MAX
+            {
+                let canon_r = thunk_canon.get(cr as usize).copied().filter(|&x| x != u32::MAX).unwrap_or(cr);
+                op.a = if canon_r == self_r { u32::MAX } else { canon_r };
+            }
+        }
+        _ => {}
     }
     Some(op)
 }
@@ -596,14 +644,25 @@ fn hash_op(mut h: u64, op: Op) -> u64 {
 }
 
 #[inline]
-fn funcs_equal(ops: &[Op], bfo: &[u32], s1: usize, s2: usize, len: usize) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn funcs_equal(
+    ops: &[Op],
+    bfo: &[u32],
+    r1: u32,
+    s1: usize,
+    r2: u32,
+    s2: usize,
+    len: usize,
+    of_id: &[u32],
+    thunk_canon: &[u32],
+) -> bool {
     let (s1u, e1u) = (s1 as u32, (s1 + len) as u32);
     let (s2u, e2u) = (s2 as u32, (s2 + len) as u32);
     for k in 0..len {
-        let Some(a) = normalize_op(ops[s1 + k], s1u, e1u, bfo) else {
+        let Some(a) = normalize_op(ops[s1 + k], s1u, e1u, bfo, r1, of_id, thunk_canon) else {
             return false;
         };
-        let Some(b) = normalize_op(ops[s2 + k], s2u, e2u, bfo) else {
+        let Some(b) = normalize_op(ops[s2 + k], s2u, e2u, bfo, r2, of_id, thunk_canon) else {
             return false;
         };
         if a != b {
@@ -628,21 +687,46 @@ fn fast_sig(ops: &[Op], s: usize, active_end: usize) -> u64 {
     h
 }
 
-/// Safe parallel IR Identical Code Folding (ICF): deduplicates address-not-taken, landing-pad-free live functions with
-/// identical normalized IR bodies (modulo function-local branch target offsets and trailing `OP_NOP`s), redirecting
-/// folded `FuncId`s in `m.func_first_op` and `plan.of_id` to the canonical lowest-index function and marking duplicates
-/// dead in `plan.live`. Returns the number of folded functions.
+/// Raw mutable pointer for parallel per-chunk `m.ops` rewrites in `fold_identical_ex` / `compact_data`.
+#[derive(Clone, Copy)]
+struct OpsMut(*mut Op);
+unsafe impl Send for OpsMut {}
+unsafe impl Sync for OpsMut {}
+impl OpsMut {
+    #[inline]
+    fn p(self) -> *mut Op {
+        self.0
+    }
+}
+
+/// Safe parallel IR Identical Code Folding (ICF) + Mold Safe-ICF 4-byte tail-thunks (`FTLC #2`):
+/// - Deduplicates live functions with identical normalized IR bodies (including unwind landing pads with `LPAD_CATCH`
+///   preserved, self-recursive calls, and 2-round bottom-up call-graph propagation).
+/// - Address-not-taken duplicates fold directly (`0 B`, `plan.live[r2] = false`, `FuncId`s redirected to `r_canon`).
+/// - Address-taken / vtable / drop-glue duplicates (`pinned_r`, `>= 6` ops) preserve distinct pointer identity while
+///   rewriting in-place to a 2-op frameless tail-thunk (`OP_PROLOGUE sub=4; OP_TAILCALL sub=2 canon_fid` -> single
+///   4-byte `b _canon` on ARM64 / 5-byte `jmp _canon` on x86_64) and bypassing the thunk at direct call sites!
+/// Returns the total number of folded + tail-thunked duplicate functions.
 pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
+    fold_identical_ex(m, plan, 2, true)
+}
+
+/// Configurable entry point for [`fold_identical`]: `-O0` (`DEFAULT`) passes `max_rounds = 1, enable_thunks = false`
+/// for maximum compile speed (single exact pass, zero tail-thunk rewrites), while `-O1+`/`-Os`/`-Oz` pass
+/// `max_rounds = 2, enable_thunks = true` for full bottom-up caller re-folding + Mold Safe-ICF tail-thunks.
+pub fn fold_identical_ex(m: &mut ModuleBuf, plan: &mut Funcs, max_rounds: usize, enable_thunks: bool) -> usize {
+    const MIN_THUNK_OPS: usize = 6;
+    const NOP: Op = Op { code: OP_NOP, ty: TY_I8, flags: 0, d: 0, a: 0, b: 0 };
+    let rounds = max_rounds.max(1);
+
     let nf = plan.starts.len();
     let n_funcs = m.n_funcs;
     if nf < 2 || plan.of_id.len() != n_funcs {
         return 0;
     }
     let n_ops = m.n_ops;
-    let ops = m.ops();
-    let bfo = &m.block_first_op.as_slice()[..m.n_blocks];
 
-    // Address-taken / ABI-rooted `FuncId`s cannot be folded without changing pointer identity (`fn_a as usize == fn_b`).
+    // Address-taken / ABI-rooted `FuncId`s must keep distinct pointer identity (`fn_a as usize != fn_b as usize`).
     let pinned_fid: Vec<AtomicBool> = (0..n_funcs).map(|_| AtomicBool::new(false)).collect();
     let pin = |f: u32| {
         if let Some(slot) = pinned_fid.get(f as usize)
@@ -683,169 +767,464 @@ pub fn fold_identical(m: &mut ModuleBuf, plan: &mut Funcs) -> usize {
         }
     }
 
-    let pre = plan.starts.first().map_or(n_ops, |&s| (s as usize).min(n_ops));
-    for op in &ops[..pre] {
-        if op.code == OP_FUNCADDR {
-            pin(op.a);
-        }
-    }
-    let live_rs: Vec<usize> = (0..nf).filter(|&r| plan.live[r]).collect();
-    if live_rs.len() < 2 {
-        return 0;
-    }
-    // Fused parallel scan over live functions: pins `OP_FUNCADDR` targets (read-before-write to avoid 16-core cache-line
-    // ping-pong on hot vtable/drop targets) AND computes `(fast_sig, active_end)` while `ops[s..e]` is hot in L1 cache.
-    let mut pre_sigs = vec![(0u64, 0u32); live_rs.len()];
-    let pre_out = HashOut(pre_sigs.as_mut_ptr());
-    let scan_and_sig = |lo: usize, hi: usize| {
-        for i in lo..hi {
-            let r = live_rs[i];
-            let (s, e) = (plan.starts[r] as usize, plan.end(r, n_ops) as usize);
-            for op in &ops[s..e] {
-                if op.code == OP_FUNCADDR
-                    && let Some(slot) = pinned_fid.get(op.a as usize)
-                    && !slot.load(Ordering::Relaxed)
-                {
-                    slot.store(true, Ordering::Relaxed);
-                }
-            }
-            if !plan.pads[r] && s < e && ops[s].code == OP_PROLOGUE {
-                let mut active_end = e;
-                while active_end > s + 1 && ops[active_end - 1].code == OP_NOP {
-                    active_end -= 1;
-                }
-                let sig = fast_sig(ops, s, active_end);
-                // SAFETY: each chunk writes its own disjoint index `i`.
-                unsafe { *pre_out.p().add(i) = (sig, active_end as u32) };
+    {
+        let ops = m.ops();
+        let pre = plan.starts.first().map_or(n_ops, |&s| (s as usize).min(n_ops));
+        for op in &ops[..pre] {
+            if op.code == OP_FUNCADDR {
+                pin(op.a);
             }
         }
-    };
-    if live_rs.len() >= 512 {
-        par_chunks(shared_pool(), live_rs.len(), 256, &scan_and_sig);
-    } else {
-        scan_and_sig(0, live_rs.len());
-    }
-
-    // Per-function pin flags (O(n_funcs), zero CSR allocation).
-    let ffo = &m.func_first_op.as_slice()[..n_funcs];
-    let mut pinned_r = vec![false; nf];
-    for (fid, &r_u32) in plan.of_id.iter().enumerate() {
-        if r_u32 == u32::MAX {
-            continue;
+        let live_rs: Vec<usize> = (0..nf).filter(|&r| plan.live[r]).collect();
+        if live_rs.len() < 2 {
+            return 0;
         }
-        let r = r_u32 as usize;
-        if r < nf && (pinned_fid[fid].load(Ordering::Relaxed) || ffo[fid] != plan.starts[r]) {
-            pinned_r[r] = true;
-        }
-    }
-
-    let mut elig_meta: Vec<(usize, usize)> = Vec::with_capacity(live_rs.len());
-    let mut sig_first: FxMap<u64, u32> = FxMap::with_capacity_and_hasher(live_rs.len(), Default::default());
-    let mut need_hash: Vec<bool> = Vec::with_capacity(live_rs.len());
-    for (&r, &(sig, active_end)) in live_rs.iter().zip(&pre_sigs) {
-        if active_end == 0 || pinned_r[r] {
-            continue;
-        }
-        let idx = elig_meta.len() as u32;
-        elig_meta.push((r, active_end as usize));
-        match sig_first.get(&sig) {
-            None => {
-                sig_first.insert(sig, idx);
-                need_hash.push(false);
-            }
-            Some(&first_idx) => {
-                need_hash[first_idx as usize] = true;
-                need_hash.push(true);
-            }
-        }
-    }
-    let cands: Vec<(usize, usize)> =
-        elig_meta.into_iter().zip(need_hash).filter_map(|(item, keep)| keep.then_some(item)).collect();
-    if cands.len() < 2 {
-        return 0;
-    }
-
-    // Parallel normalized-body hashing over colliding candidates only.
-    let mut hashes = vec![(0u64, 0u32); cands.len()];
-    let out = HashOut(hashes.as_mut_ptr());
-    let hash_range = |lo: usize, hi: usize| {
-        for (i, &(r, active_end)) in cands.iter().enumerate().take(hi).skip(lo) {
-            let s = plan.starts[r] as usize;
-            let (su, eu) = (s as u32, active_end as u32);
-            let mut h = (active_end - s) as u64;
-            let mut ok = true;
-            for op in &ops[s..active_end] {
-                match normalize_op(*op, su, eu, bfo) {
-                    Some(norm) => h = hash_op(h, norm),
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            // SAFETY: each chunk writes its own disjoint index `i`.
-            unsafe { *out.p().add(i) = if ok { (h, (active_end - s) as u32) } else { (0, 0) } };
-        }
-    };
-    if cands.len() >= 512 {
-        par_chunks(shared_pool(), cands.len(), 128, &hash_range);
-    } else {
-        hash_range(0, cands.len());
-    }
-
-    // Deterministic grouping in ascending `r` order + exact normalized equality verification.
-    let mut first_by_key: FxMap<(u64, u32), u32> = FxMap::with_capacity_and_hasher(cands.len(), Default::default());
-    let mut extra_by_key: FxMap<(u64, u32), Vec<u32>> = Default::default();
-    let mut folds: Vec<(usize, usize)> = Vec::new();
-    for (&(r, _), &(h, len)) in cands.iter().zip(&hashes) {
-        if len == 0 {
-            continue;
-        }
-        let key = (h, len);
-        match first_by_key.get(&key) {
-            None => {
-                first_by_key.insert(key, r as u32);
-            }
-            Some(&r1) => {
-                let s1 = plan.starts[r1 as usize] as usize;
-                let s2 = plan.starts[r] as usize;
-                if funcs_equal(ops, bfo, s1, s2, len as usize) {
-                    folds.push((r, r1 as usize));
-                } else {
-                    let extras = extra_by_key.entry(key).or_default();
-                    if let Some(&rp) = extras
-                        .iter()
-                        .find(|&&rp| funcs_equal(ops, bfo, plan.starts[rp as usize] as usize, s2, len as usize))
+        let scan_addr = |lo: usize, hi: usize| {
+            for &r in &live_rs[lo..hi] {
+                let (s, e) = (plan.starts[r] as usize, plan.end(r, n_ops) as usize);
+                for op in &ops[s..e] {
+                    if op.code == OP_FUNCADDR
+                        && let Some(slot) = pinned_fid.get(op.a as usize)
+                        && !slot.load(Ordering::Relaxed)
                     {
-                        folds.push((r, rp as usize));
-                    } else {
-                        extras.push(r as u32);
+                        slot.store(true, Ordering::Relaxed);
                     }
                 }
+            }
+        };
+        if live_rs.len() >= 512 {
+            par_chunks(shared_pool(), live_rs.len(), 256, &scan_addr);
+        } else {
+            scan_addr(0, live_rs.len());
+        }
+    }
+
+    // Per-function pin flags, never-thunk guards (entry / personality / orphaned), and canonical FuncId per `r`.
+    let mut pinned_r = vec![false; nf];
+    let mut never_thunk_r = vec![false; nf];
+    let mut r_to_fid = vec![u32::MAX; nf];
+    {
+        let ffo = &m.func_first_op.as_slice()[..n_funcs];
+        for (fid, &r_u32) in plan.of_id.iter().enumerate() {
+            if r_u32 == u32::MAX {
+                continue;
+            }
+            let r = r_u32 as usize;
+            if r >= nf {
+                continue;
+            }
+            let exact = ffo[fid] == plan.starts[r];
+            if exact && r_to_fid[r] == u32::MAX {
+                r_to_fid[r] = fid as u32;
+            }
+            if pinned_fid[fid].load(Ordering::Relaxed) || !exact {
+                pinned_r[r] = true;
+            }
+            if !exact || fid as u32 == m.entry_func || m.personality.is_some_and(|(pf, _)| pf.0 == fid as u32) {
+                never_thunk_r[r] = true;
             }
         }
     }
 
-    if folds.is_empty() {
-        return 0;
-    }
-    let mut remap_r = vec![u32::MAX; nf];
-    for &(r2, r1) in &folds {
-        remap_r[r2] = r1 as u32;
-        plan.live[r2] = false;
-    }
-    let ffo_mut = m.func_first_op.as_mut_slice();
-    for (fid, r_slot) in plan.of_id.iter_mut().enumerate() {
-        let r = *r_slot;
-        if r != u32::MAX && (r as usize) < nf {
-            let r1 = remap_r[r as usize];
-            if r1 != u32::MAX {
-                ffo_mut[fid] = plan.starts[r1 as usize];
-                *r_slot = r1;
+    let mut thunk_canon = vec![u32::MAX; nf];
+    let mut is_thunk_fid: Vec<bool> = Vec::new();
+    let mut total_folded = 0usize;
+
+    // Bottom-up fixed-point ICF: Round 1 folds leaves (+ pinned tail-thunks when `enable_thunks`); Round 2 folds
+    // callers whose direct callees were unified in Round 1.
+    for _round in 0..rounds {
+        let live_rs: Vec<usize> =
+            (0..nf).filter(|&r| plan.live[r] && thunk_canon[r] == u32::MAX).collect();
+        if live_rs.len() < 2 {
+            break;
+        }
+
+        let (cands, hashes) = {
+            let ops = m.ops();
+            let bfo = &m.block_first_op.as_slice()[..m.n_blocks];
+
+            let mut pre_sigs = vec![(0u64, 0u32); live_rs.len()];
+            let pre_out = HashOut(pre_sigs.as_mut_ptr());
+            let compute_sigs = |lo: usize, hi: usize| {
+                for i in lo..hi {
+                    let r = live_rs[i];
+                    let (s, e) = (plan.starts[r] as usize, plan.end(r, n_ops) as usize);
+                    if s < e && ops[s].code == OP_PROLOGUE {
+                        let mut active_end = e;
+                        while active_end > s + 1 && ops[active_end - 1].code == OP_NOP {
+                            active_end -= 1;
+                        }
+                        let sig = fast_sig(ops, s, active_end);
+                        // SAFETY: each chunk writes its own disjoint index `i`.
+                        unsafe { *pre_out.p().add(i) = (sig, active_end as u32) };
+                    }
+                }
+            };
+            if live_rs.len() >= 512 {
+                par_chunks(shared_pool(), live_rs.len(), 256, &compute_sigs);
+            } else {
+                compute_sigs(0, live_rs.len());
+            }
+
+            let mut elig_meta: Vec<(usize, usize)> = Vec::with_capacity(live_rs.len());
+            let mut sig_first: FxMap<u64, u32> = FxMap::with_capacity_and_hasher(live_rs.len(), Default::default());
+            let mut need_hash: Vec<bool> = Vec::with_capacity(live_rs.len());
+            for (&r, &(sig, active_end)) in live_rs.iter().zip(&pre_sigs) {
+                if active_end == 0 {
+                    continue;
+                }
+                let idx = elig_meta.len() as u32;
+                elig_meta.push((r, active_end as usize));
+                match sig_first.get(&sig) {
+                    None => {
+                        sig_first.insert(sig, idx);
+                        need_hash.push(false);
+                    }
+                    Some(&first_idx) => {
+                        need_hash[first_idx as usize] = true;
+                        need_hash.push(true);
+                    }
+                }
+            }
+            let cands: Vec<(usize, usize)> =
+                elig_meta.into_iter().zip(need_hash).filter_map(|(item, keep)| keep.then_some(item)).collect();
+            if cands.len() < 2 {
+                break;
+            }
+
+            let mut hashes = vec![(0u64, 0u32); cands.len()];
+            let out = HashOut(hashes.as_mut_ptr());
+            let of_id_ref = &plan.of_id;
+            let tc_ref = &thunk_canon;
+            let hash_range = |lo: usize, hi: usize| {
+                for (i, &(r, active_end)) in cands.iter().enumerate().take(hi).skip(lo) {
+                    let s = plan.starts[r] as usize;
+                    let (su, eu) = (s as u32, active_end as u32);
+                    let mut h = (active_end - s) as u64;
+                    let mut ok = true;
+                    for op in &ops[s..active_end] {
+                        match normalize_op(*op, su, eu, bfo, r as u32, of_id_ref, tc_ref) {
+                            Some(norm) => h = hash_op(h, norm),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    // SAFETY: each chunk writes its own disjoint index `i`.
+                    unsafe { *out.p().add(i) = if ok { (h, (active_end - s) as u32) } else { (0, 0) } };
+                }
+            };
+            if cands.len() >= 512 {
+                par_chunks(shared_pool(), cands.len(), 128, &hash_range);
+            } else {
+                hash_range(0, cands.len());
+            }
+            (cands, hashes)
+        };
+
+        // Group exact equivalence classes deterministically, storing singletons inline in `first_class`
+        // (`SINGLETON_BIT | r`) so unique hashes incur zero heap `Vec` allocations; only duplicate matches
+        // materialize a `Vec` in `classes`.
+        const SINGLETON_BIT: usize = 1usize << (usize::BITS - 1);
+        let mut classes: Vec<Vec<(usize, usize)>> = Vec::new(); // elements: (r, len)
+        let mut first_class: FxMap<(u64, u32), usize> = FxMap::with_capacity_and_hasher(cands.len(), Default::default());
+        let mut extra_classes: FxMap<(u64, u32), Vec<usize>> = Default::default();
+        {
+            let ops = m.ops();
+            let bfo = &m.block_first_op.as_slice()[..m.n_blocks];
+            for (&(r, _), &(h, len)) in cands.iter().zip(&hashes) {
+                if len == 0 {
+                    continue;
+                }
+                let key = (h, len);
+                let s2 = plan.starts[r] as usize;
+                match first_class.get_mut(&key) {
+                    None => {
+                        first_class.insert(key, SINGLETON_BIT | r);
+                    }
+                    Some(slot) => {
+                        let raw = *slot;
+                        if (raw & SINGLETON_BIT) != 0 {
+                            let r1 = raw & !SINGLETON_BIT;
+                            let s1 = plan.starts[r1] as usize;
+                            if funcs_equal(ops, bfo, r1 as u32, s1, r as u32, s2, len as usize, &plan.of_id, &thunk_canon) {
+                                let cid = classes.len();
+                                classes.push(vec![(r1, len as usize), (r, len as usize)]);
+                                *slot = cid;
+                            } else {
+                                let extras = extra_classes.entry(key).or_default();
+                                if let Some(&ecid) = extras.iter().find(|&&ecid| {
+                                    let (rp, _) = classes[ecid][0];
+                                    funcs_equal(
+                                        ops,
+                                        bfo,
+                                        rp as u32,
+                                        plan.starts[rp] as usize,
+                                        r as u32,
+                                        s2,
+                                        len as usize,
+                                        &plan.of_id,
+                                        &thunk_canon,
+                                    )
+                                }) {
+                                    classes[ecid].push((r, len as usize));
+                                } else {
+                                    let ncid = classes.len();
+                                    classes.push(vec![(r, len as usize)]);
+                                    extras.push(ncid);
+                                }
+                            }
+                        } else {
+                            let cid = raw;
+                            let (r1, _) = classes[cid][0];
+                            let s1 = plan.starts[r1] as usize;
+                            if funcs_equal(ops, bfo, r1 as u32, s1, r as u32, s2, len as usize, &plan.of_id, &thunk_canon) {
+                                classes[cid].push((r, len as usize));
+                            } else {
+                                let extras = extra_classes.entry(key).or_default();
+                                if let Some(&ecid) = extras.iter().find(|&&ecid| {
+                                    let (rp, _) = classes[ecid][0];
+                                    funcs_equal(
+                                        ops,
+                                        bfo,
+                                        rp as u32,
+                                        plan.starts[rp] as usize,
+                                        r as u32,
+                                        s2,
+                                        len as usize,
+                                        &plan.of_id,
+                                        &thunk_canon,
+                                    )
+                                }) {
+                                    classes[ecid].push((r, len as usize));
+                                } else {
+                                    let ncid = classes.len();
+                                    classes.push(vec![(r, len as usize)]);
+                                    extras.push(ncid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut direct_folds: Vec<(usize, usize)> = Vec::new();
+        let mut thunk_folds: Vec<(usize, usize, u32)> = Vec::new(); // (r2, r_canon, canon_fid)
+        for cls in &classes {
+            if cls.len() < 2 {
+                continue;
+            }
+            // Prefer the first pinned member as canonical (never needs a thunk when folding unpinned dups into it).
+            let canon_idx = cls.iter().position(|&(r, _)| pinned_r[r]).unwrap_or(0);
+            let (r_canon, _) = cls[canon_idx];
+            let canon_fid = r_to_fid[r_canon];
+            for (idx, &(r2, len2)) in cls.iter().enumerate() {
+                if idx == canon_idx {
+                    continue;
+                }
+                if !pinned_r[r2] {
+                    direct_folds.push((r2, r_canon));
+                } else if enable_thunks
+                    && !never_thunk_r[r2]
+                    && len2 >= MIN_THUNK_OPS
+                    && canon_fid != u32::MAX
+                    && r_to_fid[r2] != u32::MAX
+                {
+                    thunk_folds.push((r2, r_canon, canon_fid));
+                }
+            }
+        }
+
+        let round_count = direct_folds.len() + thunk_folds.len();
+        if round_count == 0 {
+            break;
+        }
+        total_folded += round_count;
+
+        if !direct_folds.is_empty() {
+            let mut remap_r = vec![u32::MAX; nf];
+            for &(r2, r1) in &direct_folds {
+                remap_r[r2] = r1 as u32;
+                plan.live[r2] = false;
+            }
+            let ffo_mut = m.func_first_op.as_mut_slice();
+            for (fid, r_slot) in plan.of_id.iter_mut().enumerate() {
+                let r = *r_slot;
+                if r != u32::MAX && (r as usize) < nf {
+                    let r1 = remap_r[r as usize];
+                    if r1 != u32::MAX {
+                        ffo_mut[fid] = plan.starts[r1 as usize];
+                        *r_slot = r1;
+                    }
+                }
+            }
+        }
+
+        if !thunk_folds.is_empty() {
+            if is_thunk_fid.is_empty() {
+                is_thunk_fid.resize(n_funcs, false);
+            }
+            let mut thunk_r_target: Vec<u32> = vec![u32::MAX; nf];
+            for &(r2, r_canon, canon_fid) in &thunk_folds {
+                let s2 = plan.starts[r2] as usize;
+                let e2 = plan.end(r2, n_ops) as usize;
+                {
+                    let ops_mut = m.ops.as_mut_slice();
+                    ops_mut[s2] = Op { code: OP_PROLOGUE, ty: TY_I64, flags: 4, d: 0, a: 0, b: 0 };
+                    ops_mut[s2 + 1] = Op { code: OP_TAILCALL, ty: TY_I64, flags: 2, d: 0, a: canon_fid, b: 0 };
+                    ops_mut[s2 + 2..e2].fill(NOP);
+                }
+                plan.pads[r2] = false;
+                plan.words[r2] = u32::MAX;
+                if let Some(ms) = m.measured.as_mut() {
+                    ms.forget(s2 as u32);
+                }
+                thunk_canon[r2] = r_canon as u32;
+                thunk_r_target[r2] = canon_fid;
+            }
+            // Intersect (`&=`) `canon_fid`'s sound metadata (`FN_HINT_SRET`, `FN_HINT_RET_BOOL`, `param_noalias`,
+            // `param_readonly`, `param_word_freeze`) with every thunked duplicate BEFORE clearing the thunk's own
+            // metadata — matching `lift.rs:154-212` so direct callers redirected to `canon_fid` and indirect callers
+            // jumping through the thunk never observe unshared alias/freeze/return guarantees!
+            let mut fid_to_canon: Vec<u32> = vec![u32::MAX; n_funcs];
+            let mut canon_dups: FxMap<u32, Vec<u32>> = FxMap::default();
+            for (fid, &r_u32) in plan.of_id.iter().enumerate() {
+                if r_u32 != u32::MAX && (r_u32 as usize) < nf {
+                    let cf = thunk_r_target[r_u32 as usize];
+                    if cf != u32::MAX {
+                        is_thunk_fid[fid] = true;
+                        fid_to_canon[fid] = cf;
+                        canon_dups.entry(cf).or_default().push(fid as u32);
+                    }
+                }
+            }
+            if !canon_dups.is_empty() {
+                // Capture `param_word_freeze` + original `param_readonly` masks before mutating them.
+                let mut raw_wf: FxMap<(u32, u8), u64> = FxMap::default();
+                if !m.param_word_freeze.is_empty() {
+                    for &(f, reg, mask) in &m.param_word_freeze {
+                        if mask != 0 && reg < 8 {
+                            raw_wf.entry((f, reg)).and_modify(|v| *v |= mask).or_insert(mask);
+                        }
+                    }
+                }
+                let mut touched_canons: FxMap<u32, [u64; 8]> = FxMap::default();
+                for (&cf, dups) in &canon_dups {
+                    let orig_ro_c = m.param_readonly_mask(cf);
+                    let mut new_ro_c = orig_ro_c;
+                    let mut new_na_c = m.param_noalias_mask(cf);
+                    let mut drop_hints = 0u8;
+                    for &dup_fid in dups {
+                        let dup_h = m.fn_hints.get(dup_fid as usize).copied().unwrap_or(0);
+                        drop_hints |= (!dup_h) & (crate::ir::FN_HINT_SRET | crate::ir::FN_HINT_RET_BOOL);
+                        new_na_c &= m.param_noalias_mask(dup_fid);
+                        new_ro_c &= m.param_readonly_mask(dup_fid);
+                    }
+                    if !raw_wf.is_empty() {
+                        let eff_wf = |f: u32, r: u8, ro_mask: u16| -> u64 {
+                            if (ro_mask & (1u16 << r)) != 0 {
+                                u64::MAX
+                            } else {
+                                raw_wf.get(&(f, r)).copied().unwrap_or(0)
+                            }
+                        };
+                        let mut wf_arr = [0u64; 8];
+                        for r in 0..8u8 {
+                            if (new_ro_c & (1u16 << r)) != 0 {
+                                continue;
+                            }
+                            let mut cur = eff_wf(cf, r, orig_ro_c);
+                            if cur != 0 {
+                                for &dup_fid in dups {
+                                    cur &= eff_wf(dup_fid, r, m.param_readonly_mask(dup_fid));
+                                    if cur == 0 {
+                                        break;
+                                    }
+                                }
+                            }
+                            wf_arr[r as usize] = cur;
+                        }
+                        touched_canons.insert(cf, wf_arr);
+                    }
+                    if let Some(ch) = m.fn_hints.get_mut(cf as usize) {
+                        *ch &= !drop_hints;
+                    }
+                    if let Some(cna) = m.param_noalias.get_mut(cf as usize) {
+                        *cna = new_na_c;
+                    }
+                    if let Some(cro) = m.param_readonly.get_mut(cf as usize) {
+                        *cro = new_ro_c;
+                    }
+                }
+                if !touched_canons.is_empty() {
+                    m.param_word_freeze.retain(|&(f, _, _)| !touched_canons.contains_key(&f));
+                    for (&cf, wf_arr) in &touched_canons {
+                        for (r, &mask) in wf_arr.iter().enumerate() {
+                            if mask != 0 {
+                                m.param_word_freeze.push((cf, r as u8, mask));
+                            }
+                        }
+                    }
+                }
+                // Now clear stale per-fid metadata for thunked FuncIds and mark `FN_HINT_INLINE_NEVER`.
+                for dups in canon_dups.values() {
+                    for &dup_fid in dups {
+                        let fid = dup_fid as usize;
+                        if let Some(h) = m.fn_hints.get_mut(fid) {
+                            *h = (*h & FN_HINT_COLD) | FN_HINT_INLINE_NEVER;
+                        } else {
+                            m.set_fn_hint(dup_fid, FN_HINT_INLINE_NEVER);
+                        }
+                        if let Some(na) = m.param_noalias.get_mut(fid) {
+                            *na = 0;
+                        }
+                        if let Some(ro) = m.param_readonly.get_mut(fid) {
+                            *ro = 0;
+                        }
+                        if let Some(fo) = m.func_frame_objs.get_mut(fid) {
+                            *fo = (0, 0, 0);
+                        }
+                    }
+                }
+            }
+            // Bypass newly created tail-thunks at direct `OP_CALL`/`OP_TAILCALL` sites in live non-thunk functions
+            // in parallel across `shared_pool()` (preserving `OP_FUNCADDR` and `m.relocs` untouched so pointer
+            // identity is 100% preserved).
+            let bypass_rs: Vec<usize> =
+                (0..nf).filter(|&r| plan.live[r] && thunk_canon[r] == u32::MAX).collect();
+            let ops_ptr = OpsMut(m.ops.as_mut_slice().as_mut_ptr());
+            let fid_to_canon_ref = &fid_to_canon;
+            let plan_ref = &*plan;
+            let bypass_range = |lo: usize, hi: usize| {
+                for &r in &bypass_rs[lo..hi] {
+                    let s = plan_ref.starts[r] as usize;
+                    let e = plan_ref.end(r, n_ops) as usize;
+                    // SAFETY: each `r` owns its strictly disjoint `[s..e)` slice of `m.ops`.
+                    let slice = unsafe { std::slice::from_raw_parts_mut(ops_ptr.p().add(s), e - s) };
+                    for op in slice {
+                        if matches!(op.code, OP_CALL | OP_TAILCALL)
+                            && let Some(&cf) = fid_to_canon_ref.get(op.a as usize)
+                            && cf != u32::MAX
+                        {
+                            op.a = cf;
+                        }
+                    }
+                }
+            };
+            if bypass_rs.len() >= 512 {
+                par_chunks(shared_pool(), bypass_rs.len(), 256, &bypass_range);
+            } else {
+                bypass_range(0, bypass_rs.len());
             }
         }
     }
-    folds.len()
+
+    if !is_thunk_fid.is_empty() && !m.param_word_freeze.is_empty() {
+        m.param_word_freeze.retain(|&(f, _, _)| !is_thunk_fid.get(f as usize).copied().unwrap_or(false));
+    }
+    total_folded
 }
 
 /// Statistics returned by [`merge_rodata`].
@@ -965,20 +1344,25 @@ pub fn merge_rodata(m: &mut ModuleBuf) -> RodataMergeStats {
         return RodataMergeStats { before_bytes, after_bytes: 0, ..Default::default() };
     }
 
-    // 3. Exact content deduplication keyed by `(align, bytes)`.
-    let mut uniq_by_content: FxMap<(u32, &[u8]), usize> =
+    // 3. Cross-alignment exact content deduplication keyed by `bytes` alone:
+    //    when an `align = 1` slice and an `align = 8` slice share identical bytes, promote to `max(align_a, align_b)`
+    //    so every caller gets valid alignment from a single copy!
+    let mut uniq_by_content: FxMap<&[u8], usize> =
         FxMap::with_capacity_and_hasher(items_total, Default::default());
     let mut uniq_items: Vec<(u32, u32, u32)> = Vec::with_capacity(items_total); // (old_off, len, align)
     let mut item_to_uniq: Vec<usize> = Vec::with_capacity(items_total);
     let mut exact_deduped = 0usize;
     for &(o, l, align) in &items {
         let slice = &old_ro[o as usize..(o + l) as usize];
-        if let Some(&u) = uniq_by_content.get(&(align, slice)) {
+        if let Some(&u) = uniq_by_content.get(slice) {
+            if align > uniq_items[u].2 {
+                uniq_items[u].2 = align;
+            }
             item_to_uniq.push(u);
             exact_deduped += 1;
         } else {
             let u = uniq_items.len();
-            uniq_by_content.insert((align, slice), u);
+            uniq_by_content.insert(slice, u);
             uniq_items.push((o, l, align));
             item_to_uniq.push(u);
         }
@@ -1014,6 +1398,76 @@ pub fn merge_rodata(m: &mut ModuleBuf) -> RodataMergeStats {
         }
     }
 
+    // 4b. O(N) 4-byte k-mer interior substring packing for Rust non-NUL `align == 1` slices (`4..=64` B):
+    //     C-strings (`CStr`, `Location::filename`) end with `\0` and are strictly excluded so NUL-termination holds.
+    //     Because every match requires `host_len > cand_len`, the host graph is strictly acyclic!
+    {
+        const MAX_INDEX_PER_ROOT: usize = 512;
+        const MAX_TOTAL_KMERS: usize = 262_144;
+        let mut long_roots: Vec<usize> =
+            (0..n_uniq).filter(|&u| host_of[u].is_none() && uniq_items[u].1 >= 8).collect();
+        long_roots.sort_unstable_by(|&a, &b| uniq_items[b].1.cmp(&uniq_items[a].1).then_with(|| a.cmp(&b)));
+        let mut kmer_index: FxMap<u32, [(u32, u32); 2]> = FxMap::default();
+        let mut total_kmers = 0usize;
+        'index: for &r in &long_roots {
+            let (o, l, _) = uniq_items[r];
+            let sr = &old_ro[o as usize..(o + l) as usize];
+            let lim = sr.len().saturating_sub(3).min(MAX_INDEX_PER_ROOT);
+            for pos in 0..lim {
+                let k = u32::from_le_bytes([sr[pos], sr[pos + 1], sr[pos + 2], sr[pos + 3]]);
+                match kmer_index.get_mut(&k) {
+                    None => {
+                        kmer_index.insert(k, [(r as u32, pos as u32), (u32::MAX, 0)]);
+                        total_kmers += 1;
+                        if total_kmers >= MAX_TOTAL_KMERS {
+                            break 'index;
+                        }
+                    }
+                    Some(slots) if slots[1].0 == u32::MAX && slots[0].0 != r as u32 => {
+                        slots[1] = (r as u32, pos as u32);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !kmer_index.is_empty() {
+            for u in 0..n_uniq {
+                if host_of[u].is_some() {
+                    continue;
+                }
+                let (o, l, align) = uniq_items[u];
+                if align != 1 || !(4..=64).contains(&l) {
+                    continue;
+                }
+                let su = &old_ro[o as usize..(o + l) as usize];
+                if su.ends_with(&[0]) {
+                    continue;
+                }
+                let k = u32::from_le_bytes([su[0], su[1], su[2], su[3]]);
+                let Some(&slots) = kmer_index.get(&k) else {
+                    continue;
+                };
+                for &(host_u32, pos_u32) in &slots {
+                    if host_u32 == u32::MAX {
+                        break;
+                    }
+                    let host = host_u32 as usize;
+                    let pos = pos_u32 as usize;
+                    if host == u || uniq_items[host].1 <= l {
+                        continue;
+                    }
+                    let (ho, hl, _) = uniq_items[host];
+                    let sr = &old_ro[ho as usize..(ho + hl) as usize];
+                    if pos + (l as usize) <= sr.len() && &sr[pos..pos + (l as usize)] == su {
+                        host_of[u] = Some((host, pos_u32));
+                        suffix_merged += 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     // 5. Emit surviving roots (`align > 1` descending by alignment first to minimize padding, then `align == 1`).
     let mut roots: Vec<usize> = (0..n_uniq).filter(|&u| host_of[u].is_none()).collect();
     roots.sort_unstable_by(|&a, &b| uniq_items[b].2.cmp(&uniq_items[a].2).then_with(|| a.cmp(&b)));
@@ -1033,8 +1487,14 @@ pub fn merge_rodata(m: &mut ModuleBuf) -> RodataMergeStats {
         new_ro_items.push((noff, l, a.trailing_zeros().min(12) as u8));
     }
     for u in 0..n_uniq {
-        if let Some((root, delta)) = host_of[u] {
-            uniq_new_off[u] = uniq_new_off[root] + delta;
+        if host_of[u].is_some() {
+            let mut cur = u;
+            let mut delta = 0u32;
+            while let Some((h, d)) = host_of[cur] {
+                delta += d;
+                cur = h;
+            }
+            uniq_new_off[u] = uniq_new_off[cur] + delta;
         }
     }
 
@@ -1069,4 +1529,722 @@ pub fn merge_rodata(m: &mut ModuleBuf) -> RodataMergeStats {
     m.rodata = new_rodata;
     m.rodata_items = new_ro_items;
     RodataMergeStats { before_bytes, after_bytes, items_total, exact_deduped, suffix_merged }
+}
+
+/// Statistics returned by [`compact_data`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DataCompactStats {
+    pub before_bytes: usize,
+    pub after_bytes: usize,
+    pub dead_items_dropped: usize,
+    pub immut_deduped: usize,
+}
+
+/// Dead-strips unreachable `m.data_items` (using `plan.item_live`) and re-deduplicates post-ICF / post-VFE
+/// `m.immut_data_items` (such as vtables whose methods collapsed to identical canonical targets or nulled VFE slots).
+/// Preserves alignment (up to 64 B), unlisted data spans (`personality`, `init_array` strictly at tail), and
+/// remaps all `OP_GLOBALADDR(sub = 0)`, `m.relocs`, `m.tdata_relocs`, `m.data_exports`, `m.personality`,
+/// `m.init_array`, `m.vtable_method_relocs`, and `m.measured` `REF_DATA` entries.
+pub fn compact_data(m: &mut ModuleBuf, plan: &mut Funcs) -> DataCompactStats {
+    let old_len = m.data.len();
+    if old_len == 0
+        || m.data_items.is_empty()
+        || plan.item_live.len() != m.data_items.len()
+        || !m.data_items.windows(2).all(|w| w[0].0.saturating_add(w[0].1) <= w[1].0)
+        || m.data_items.last().is_some_and(|&(o, l)| (o as usize).saturating_add(l as usize) > old_len)
+    {
+        return DataCompactStats { before_bytes: old_len, after_bytes: old_len, ..Default::default() };
+    }
+
+    #[derive(Clone, Copy)]
+    struct Span {
+        off: u32,
+        len: u32,
+        align: u32,
+        live: bool,
+        listed: bool,
+        immut: bool,
+        pinned: bool,
+        is_init_array: bool,
+    }
+
+    // 1. Partition `0..old_len` into sorted disjoint spans (listed `data_items` + unlisted gaps kept verbatim).
+    let mut spans: Vec<Span> = Vec::with_capacity(m.data_items.len() + 8);
+    let mut cursor = 0u32;
+    let immut_sorted = m.immut_data_items.is_sorted_by_key(|x| x.0);
+    let is_immut = |o: u32, l: u32| -> bool {
+        if immut_sorted {
+            m.immut_data_items.binary_search_by_key(&o, |x| x.0).is_ok_and(|i| m.immut_data_items[i].1 == l)
+        } else {
+            m.immut_data_items.contains(&(o, l))
+        }
+    };
+    for (idx, &(o, l)) in m.data_items.iter().enumerate() {
+        if o > cursor {
+            let align = 1u32 << cursor.trailing_zeros().min(6);
+            spans.push(Span {
+                off: cursor,
+                len: o - cursor,
+                align,
+                live: true,
+                listed: false,
+                immut: false,
+                pinned: true,
+                is_init_array: false,
+            });
+        }
+        // Rust's layout invariant guarantees every allocation's size `l` is a multiple of its alignment, so
+        // `(o | l).trailing_zeros().min(6)` preserves up to 64B alignment without spurious padding on small items.
+        let align = if l > 0 { 1u32 << (o | l).trailing_zeros().min(6) } else { 1u32 << o.trailing_zeros().min(6) };
+        let immut = l > 0 && is_immut(o, l);
+        spans.push(Span {
+            off: o,
+            len: l,
+            align,
+            live: plan.item_live[idx],
+            listed: true,
+            immut,
+            pinned: !immut,
+            is_init_array: false,
+        });
+        cursor = o + l;
+    }
+    if (cursor as usize) < old_len {
+        let align = 1u32 << cursor.trailing_zeros().min(6);
+        spans.push(Span {
+            off: cursor,
+            len: old_len as u32 - cursor,
+            align,
+            live: true,
+            listed: false,
+            immut: false,
+            pinned: true,
+            is_init_array: false,
+        });
+    }
+
+    let span_of = |spans: &[Span], off: u32| -> Option<usize> {
+        let i = spans.partition_point(|s| s.off <= off);
+        (i > 0 && off < spans[i - 1].off + spans[i - 1].len).then_some(i - 1)
+    };
+
+    // Pin & keep live every span touched by `data_exports`, `personality`, `init_array`, or `tdata_relocs`.
+    for &(_, off) in &m.data_exports {
+        if let Some(si) = span_of(&spans, off) {
+            spans[si].live = true;
+            spans[si].pinned = true;
+        }
+    }
+    if let Some((_, at)) = m.personality
+        && let Some(si) = span_of(&spans, at)
+    {
+        spans[si].live = true;
+        spans[si].pinned = true;
+    }
+    if let Some(at) = m.init_array
+        && let Some(si) = span_of(&spans, at)
+    {
+        spans[si].live = true;
+        spans[si].pinned = true;
+        spans[si].is_init_array = true;
+    }
+    for r in &m.tdata_relocs {
+        if let RelocTarget::Data(off) = r.target
+            && let Some(si) = span_of(&spans, off)
+        {
+            spans[si].live = true;
+        }
+    }
+
+    // Ensure `m.relocs` is sorted by `at` so each span's internal relocations are a contiguous slice.
+    if !m.relocs.is_sorted_by_key(|r| r.at) {
+        m.relocs.sort_unstable_by_key(|r| r.at);
+    }
+
+    // 2. Post-ICF + VFE re-deduplication of live unpinned immutable spans (e.g. vtables, const records).
+    #[derive(Hash, PartialEq, Eq)]
+    struct ImmutKey {
+        bytes: Vec<u8>,
+        relocs: Vec<(u32, u8, u32, u32)>, // (rel_at, kind, norm_target, addend)
+    }
+
+    let n_spans = spans.len();
+    let mut canon_of: Vec<usize> = (0..n_spans).collect();
+    let mut dead_items_dropped = 0usize;
+    let mut immut_deduped = 0usize;
+    let mut immut_map: FxMap<ImmutKey, usize> = FxMap::default();
+    let vfe_dead = &plan.vfe_dead;
+    let of_id = &plan.of_id;
+    let mut rel_cur = 0usize;
+    let mut vfe_hint = 0usize;
+    let mut span_rel_ranges: Vec<(usize, usize)> = vec![(0, 0); n_spans];
+
+    for (si, sp) in spans.iter().enumerate() {
+        while rel_cur < m.relocs.len() && m.relocs[rel_cur].at < sp.off {
+            rel_cur += 1;
+        }
+        let r_lo = rel_cur;
+        while rel_cur < m.relocs.len() && m.relocs[rel_cur].at < sp.off + sp.len {
+            rel_cur += 1;
+        }
+        span_rel_ranges[si] = (r_lo, rel_cur);
+    }
+
+    for si in 0..n_spans {
+        let sp = spans[si];
+        if !sp.live {
+            if sp.listed {
+                dead_items_dropped += 1;
+            }
+            continue;
+        }
+        if sp.pinned || !sp.immut {
+            continue;
+        }
+        let (r_lo, r_hi) = span_rel_ranges[si];
+        let mut bytes = m.data[sp.off as usize..(sp.off + sp.len) as usize].to_vec();
+        let mut norm_rels = Vec::with_capacity(r_hi - r_lo);
+        for r in &m.relocs[r_lo..r_hi] {
+            if vfe_contains_hint(vfe_dead, r.at, &mut vfe_hint) {
+                let rel = (r.at - sp.off) as usize;
+                if rel + 8 <= bytes.len() {
+                    bytes[rel..rel + 8].fill(0);
+                }
+                continue;
+            }
+            let rel = (r.at - sp.off) as usize;
+            if rel + 8 <= bytes.len() {
+                bytes[rel..rel + 8].fill(0);
+            }
+            let (kind, val) = match r.target {
+                RelocTarget::Func(f) => {
+                    let norm_f = of_id.get(f.0 as usize).copied().filter(|&x| x != u32::MAX).unwrap_or(f.0);
+                    (0u8, norm_f)
+                }
+                RelocTarget::Data(d) => (1u8, d),
+                RelocTarget::Rodata(ro) => (2u8, ro),
+            };
+            norm_rels.push((rel as u32, kind, val, r.addend));
+        }
+        let key = ImmutKey { bytes, relocs: norm_rels };
+        match immut_map.get(&key) {
+            Some(&canon_si) => {
+                canon_of[si] = canon_si;
+                if sp.align > spans[canon_si].align {
+                    spans[canon_si].align = sp.align;
+                }
+                immut_deduped += 1;
+            }
+            None => {
+                immut_map.insert(key, si);
+            }
+        }
+    }
+
+    if dead_items_dropped == 0 && immut_deduped == 0 && vfe_dead.is_empty() {
+        return DataCompactStats { before_bytes: old_len, after_bytes: old_len, ..Default::default() };
+    }
+
+    // 3. Emit surviving canonical spans into `new_data` (`init_array` span strictly last).
+    let mut new_data: Vec<u8> = Vec::with_capacity(old_len);
+    let mut span_new_off: Vec<u32> = vec![u32::MAX; n_spans];
+    let mut new_data_items: Vec<(u32, u32)> = Vec::with_capacity(m.data_items.len());
+    let mut new_immut_items: Vec<(u32, u32)> = Vec::with_capacity(m.immut_data_items.len());
+
+    let mut emit_span = |si: usize| {
+        let sp = spans[si];
+        let (r_lo, r_hi) = span_rel_ranges[si];
+        let a = sp.align.max(1) as usize;
+        if r_lo < r_hi && !sp.off.is_multiple_of(8) {
+            let phase = (sp.off as usize) & 7;
+            while (new_data.len() & 7) != phase {
+                new_data.push(0);
+            }
+        } else {
+            while !new_data.len().is_multiple_of(a) {
+                new_data.push(0);
+            }
+        }
+        let noff = new_data.len() as u32;
+        new_data.extend_from_slice(&m.data[sp.off as usize..(sp.off + sp.len) as usize]);
+        span_new_off[si] = noff;
+        if sp.listed {
+            new_data_items.push((noff, sp.len));
+            if sp.immut {
+                new_immut_items.push((noff, sp.len));
+            }
+        }
+    };
+    for si in 0..n_spans {
+        if spans[si].live && canon_of[si] == si && !spans[si].is_init_array {
+            emit_span(si);
+        }
+    }
+    for si in 0..n_spans {
+        if spans[si].live && canon_of[si] == si && spans[si].is_init_array {
+            emit_span(si);
+        }
+    }
+    for si in 0..n_spans {
+        if spans[si].live && canon_of[si] != si {
+            span_new_off[si] = span_new_off[canon_of[si]];
+        }
+    }
+
+    let new_len = new_data.len() as u32;
+    let remap_data = |old_off: u32| -> u32 {
+        if old_off as usize >= old_len {
+            return new_len;
+        }
+        if let Some(si) = span_of(&spans, old_off) {
+            let noff = span_new_off[si];
+            if noff != u32::MAX {
+                return noff + (old_off - spans[si].off);
+            }
+            return 0;
+        }
+        0
+    };
+
+    // 4. Remap `m.ops` (parallel across `shared_pool()`), `m.relocs`, `m.tdata_relocs`, `m.data_exports`,
+    //    `m.personality`, `m.init_array`, `m.vtable_method_relocs`, and `m.measured` `REF_DATA` entries.
+    let n_ops = m.n_ops;
+    let ops_ptr = OpsMut(m.ops.as_mut_slice().as_mut_ptr());
+    let remap_ops = |lo: usize, hi: usize| {
+        // SAFETY: `par_chunks` partitions `0..n_ops` into strictly disjoint `[lo..hi)` ranges.
+        let slice = unsafe { std::slice::from_raw_parts_mut(ops_ptr.p().add(lo), hi - lo) };
+        for op in slice {
+            if op.code == OP_GLOBALADDR && (op.flags & 7) == 0 {
+                op.a = remap_data(op.a);
+            }
+        }
+    };
+    if n_ops >= 32_768 {
+        par_chunks(shared_pool(), n_ops, 16_384, &remap_ops);
+    } else {
+        remap_ops(0, n_ops);
+    }
+    let mut new_relocs = Vec::with_capacity(m.relocs.len());
+    let mut vfe_hint2 = 0usize;
+    for r in &m.relocs {
+        if vfe_contains_hint(vfe_dead, r.at, &mut vfe_hint2) {
+            continue;
+        }
+        let Some(si) = span_of(&spans, r.at) else { continue };
+        if !spans[si].live || canon_of[si] != si {
+            continue;
+        }
+        let new_at = span_new_off[si] + (r.at - spans[si].off);
+        let new_target = match r.target {
+            RelocTarget::Data(d) => RelocTarget::Data(remap_data(d)),
+            other => other,
+        };
+        new_relocs.push(crate::ir::Reloc { at: new_at, target: new_target, addend: r.addend });
+    }
+    m.relocs = new_relocs;
+    for r in &mut m.tdata_relocs {
+        if let RelocTarget::Data(d) = &mut r.target {
+            *d = remap_data(*d);
+        }
+    }
+    for (_, off) in &mut m.data_exports {
+        *off = remap_data(*off);
+    }
+    if let Some((_, at)) = &mut m.personality {
+        *at = remap_data(*at);
+    }
+    if let Some(at) = &mut m.init_array {
+        *at = remap_data(*at);
+    }
+    if !m.vtable_method_relocs.is_empty() {
+        let mut vfe_hint3 = 0usize;
+        let mut new_vmr = Vec::with_capacity(m.vtable_method_relocs.len());
+        for &(off, meth) in &m.vtable_method_relocs {
+            if vfe_contains_hint(vfe_dead, off, &mut vfe_hint3) {
+                continue;
+            }
+            if let Some(si) = span_of(&spans, off)
+                && spans[si].live
+                && canon_of[si] == si
+            {
+                new_vmr.push((span_new_off[si] + (off - spans[si].off), meth));
+            }
+        }
+        m.vtable_method_relocs = new_vmr;
+    }
+    if !m.vtable_method_sigs.is_empty() {
+        let mut vfe_hint4 = 0usize;
+        let mut new_vms = Vec::with_capacity(m.vtable_method_sigs.len());
+        for &(off, meth, sig) in &m.vtable_method_sigs {
+            if vfe_contains_hint(vfe_dead, off, &mut vfe_hint4) {
+                continue;
+            }
+            if let Some(si) = span_of(&spans, off)
+                && spans[si].live
+                && canon_of[si] == si
+            {
+                new_vms.push((span_new_off[si] + (off - spans[si].off), meth, sig));
+            }
+        }
+        m.vtable_method_sigs = new_vms;
+    }
+    for nf in m.native_fns.iter_mut().flatten() {
+        for r in &mut nf.relocs {
+            match r {
+                crate::ir::NativeReloc::DataAddr { off, .. } => *off = remap_data(*off),
+                crate::ir::NativeReloc::X64Rel32Data { data_off, .. } => *data_off = remap_data(*data_off),
+                _ => {}
+            }
+        }
+    }
+    if let Some(ms) = m.measured.as_mut() {
+        for piece in &mut ms.refs {
+            for r in piece.iter_mut() {
+                if *r & REF_DATA != 0 {
+                    let old_off = *r & !REF_DATA;
+                    *r = REF_DATA | remap_data(old_off);
+                }
+            }
+        }
+    }
+    let after_bytes = new_data.len();
+    m.data = new_data;
+    m.data_items = new_data_items;
+    m.immut_data_items = new_immut_items;
+    plan.item_live = vec![true; m.data_items.len()];
+    plan.vfe_dead.clear();
+    DataCompactStats { before_bytes: old_len, after_bytes, dead_items_dropped, immut_deduped }
+}
+
+#[cfg(test)]
+mod wave120_tests {
+    use super::*;
+    use crate::builder::FuncBuilder;
+    use crate::ir::{Caps, ModuleBuf, Reloc, RelocTarget};
+    use crate::opcodes::{OP_ADD, OP_JMP_EQ, OP_SUB};
+    use concorde_gpu::MetalContext;
+
+    #[test]
+    fn wave120_icf_lpad_self_rec_tail_thunk_and_two_round_caller_fold() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 16, blocks: 64 }).unwrap();
+
+        // 1. Two pinned identical >= 6-op functions with self-recursion + unwind landing pad.
+        //    Both have their address taken (`OP_FUNCADDR`), so neither can be raw-aliased;
+        //    the second MUST become a 2-op frameless tail-thunk (`OP_PROLOGUE(4); OP_TAILCALL(2, canon)`),
+        //    and direct callers of the second must bypass the thunk to `canon` AND fold in Round 2!
+        let f_rec_a = m.declare_func();
+        let f_rec_b = m.declare_func();
+        let f_call_a = m.declare_func();
+        let f_call_b = m.declare_func();
+        let f_entry = m.declare_func();
+        m.entry_func = f_entry.0;
+
+        for f in [f_rec_a, f_rec_b] {
+            let mut b = FuncBuilder::new(&mut m, f, 0);
+            let ps = b.params(&[TY_I64]);
+            let x = ps[0];
+            let one = b.konst_new(TY_I64, 1);
+            let done_bb = b.new_block();
+            let rec_bb = b.new_block();
+            let lp_bb = b.new_block();
+            b.jmp_cmp(OP_JMP_EQ, TY_I64, x, one, done_bb);
+            b.br(rec_bb);
+            b.place(rec_bb);
+            let dec = b.slot(TY_I64);
+            b.op(OP_SUB, TY_I64, 0, dec, x, one);
+            b.unwind = lp_bb.0;
+            let r = b.call(f, &[(TY_I64, dec)], Some(TY_I64)).unwrap();
+            b.unwind = 0;
+            let sum = b.slot(TY_I64);
+            b.op(OP_ADD, TY_I64, 0, sum, r, one);
+            b.ret_val(TY_I64, sum);
+            b.place(done_bb);
+            b.ret_val(TY_I64, one);
+            b.place(lp_bb);
+            b.trap();
+            b.finish();
+        }
+
+        // Two unpinned wrappers calling `f_rec_a` and `f_rec_b` respectively:
+        // Round 1 turns `f_rec_b` into a tail-thunk to `f_rec_a` AND bypasses direct calls in `f_call_b`;
+        // Round 2 then sees `f_call_a` and `f_call_b` are identical and folds `f_call_b -> f_call_a`!
+        for (f, callee) in [(f_call_a, f_rec_a), (f_call_b, f_rec_b)] {
+            let mut b = FuncBuilder::new(&mut m, f, 0);
+            let ps = b.params(&[TY_I64]);
+            let r = b.call(callee, &[(TY_I64, ps[0])], Some(TY_I64)).unwrap();
+            b.ret_val(TY_I64, r);
+            b.finish();
+        }
+
+        // Entry takes addresses of both `f_rec_a` and `f_rec_b` (pinning both) and calls `f_call_a` + `f_call_b`.
+        {
+            let mut b = FuncBuilder::new(&mut m, f_entry, 0);
+            let p1 = b.slot(TY_PTR);
+            let p2 = b.slot(TY_PTR);
+            b.op(OP_FUNCADDR, TY_PTR, 0, p1, f_rec_a.0, 0);
+            b.op(OP_FUNCADDR, TY_PTR, 0, p2, f_rec_b.0, 0);
+            let c5 = b.konst_new(TY_I64, 5);
+            let r1 = b.call(f_call_a, &[(TY_I64, c5)], Some(TY_I64)).unwrap();
+            let r2 = b.call(f_call_b, &[(TY_I64, c5)], Some(TY_I64)).unwrap();
+            let out = b.slot(TY_I64);
+            b.op(OP_ADD, TY_I64, 0, out, r1, r2);
+            b.ret_val(TY_I64, out);
+            b.finish();
+        }
+
+        // Attach asymmetric metadata on `f_rec_a` vs `f_rec_b` so we verify `thunk_folds` intersects (`&=`)
+        // `canon_fid` metadata with every thunked duplicate BEFORE clearing the thunk's own metadata!
+        m.set_fn_hint(f_rec_a.0, crate::ir::FN_HINT_SRET | crate::ir::FN_HINT_RET_BOOL);
+        m.set_fn_hint(f_rec_b.0, crate::ir::FN_HINT_RET_BOOL); // lacks FN_HINT_SRET!
+        m.set_param_attrs(f_rec_a.0, 0b11, 0b11);
+        m.set_param_attrs(f_rec_b.0, 0b01, 0b10);
+        m.add_param_word_freeze(f_rec_a.0, 0, 0b111);
+        m.add_param_word_freeze(f_rec_b.0, 0, 0b011);
+
+        let mut plan = Funcs::reachable(&m);
+        let folded = fold_identical(&mut m, &mut plan);
+        assert!(folded >= 2, "expected >= 2 folds (1 tail-thunk + 1 Round-2 caller fold), got {folded}");
+
+        // Canonical `f_rec_a` MUST have intersected hints/alias/word_freeze with thunked `f_rec_b`!
+        let h_a = m.fn_hints.get(f_rec_a.0 as usize).copied().unwrap_or(0);
+        assert_eq!(h_a & crate::ir::FN_HINT_SRET, 0, "FN_HINT_SRET must be cleared on canon when thunk dup lacks it");
+        assert_ne!(h_a & crate::ir::FN_HINT_RET_BOOL, 0, "shared FN_HINT_RET_BOOL must be preserved on canon");
+        assert_eq!(m.param_noalias_mask(f_rec_a.0), 0b01, "param_noalias must &= with thunk dup");
+        assert_eq!(m.param_readonly_mask(f_rec_a.0), 0b10, "param_readonly must &= with thunk dup");
+        assert!(
+            m.param_word_freeze.contains(&(f_rec_a.0, 0, 0b011))
+                && !m.param_word_freeze.iter().any(|&(f, _, _)| f == f_rec_b.0),
+            "param_word_freeze must &= on canon and clear thunk dup: {:?}",
+            m.param_word_freeze
+        );
+
+        // `f_rec_a` and `f_rec_b` MUST preserve distinct addresses (different `func_first_op`!).
+        let st_a = m.func_first_op.as_slice()[f_rec_a.0 as usize];
+        let st_b = m.func_first_op.as_slice()[f_rec_b.0 as usize];
+        assert_ne!(st_a, st_b, "pinned duplicate must preserve distinct address via tail-thunk");
+
+        // `f_rec_b` MUST be a 2-op frameless tail-thunk to `f_rec_a` with `FN_HINT_INLINE_NEVER`!
+        let ops = &m.ops.as_slice()[..m.n_ops];
+        assert_eq!(ops[st_b as usize].code, OP_PROLOGUE);
+        assert_eq!(ops[st_b as usize].flags & 7, 4, "tail-thunk must use frameless OP_PROLOGUE sub=4");
+        assert_eq!(ops[st_b as usize + 1].code, OP_TAILCALL);
+        assert_eq!(ops[st_b as usize + 1].flags & 7, 2, "tail-thunk must use frameless OP_TAILCALL sub=2");
+        assert_eq!(ops[st_b as usize + 1].a, f_rec_a.0, "tail-thunk must target canonical f_rec_a");
+        assert_ne!(
+            m.fn_hints.get(f_rec_b.0 as usize).copied().unwrap_or(0) & FN_HINT_INLINE_NEVER,
+            0,
+            "tail-thunk must carry FN_HINT_INLINE_NEVER"
+        );
+
+        // Round 2 MUST have folded unpinned `f_call_b` directly into `f_call_a`!
+        assert_eq!(
+            m.func_first_op.as_slice()[f_call_a.0 as usize],
+            m.func_first_op.as_slice()[f_call_b.0 as usize],
+            "Round 2 bottom-up ICF must fold callers of tail-thunked callees"
+        );
+    }
+
+    #[test]
+    fn wave120_merge_rodata_cross_align_and_non_nul_interior_packing() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 4, blocks: 8 }).unwrap();
+
+        // 1. Cross-alignment exact dedup: identical 16-byte bytes at align=1 and align=8 -> ONE copy at align >= 8!
+        let a1 = m.add_rodata(b"0123456789abcdef", 1);
+        let a8 = m.add_rodata(b"0123456789abcdef", 8);
+        // 2. Non-NUL Rust interior slice (`"alpha_beta"`) inside a longer string (`"prefix_alpha_beta_suffix"`) -> packs!
+        let big = m.add_rodata(b"prefix_alpha_beta_suffix", 1);
+        let mid = m.add_rodata(b"alpha_beta", 1);
+        // 3. NUL-terminated CStr (`"beta\0"`) MUST NOT pack into interior of `"alpha_beta_gamma\0"`!
+        let c_big = m.add_rodata(b"alpha_beta_gamma\0", 1);
+        let c_mid = m.add_rodata(b"beta\0", 1);
+
+        let f = m.declare_func();
+        m.entry_func = f.0;
+        {
+            let mut b = FuncBuilder::new(&mut m, f, 0);
+            for off in [a1, a8, big, mid, c_big, c_mid] {
+                let d = b.slot(TY_PTR);
+                b.op(OP_GLOBALADDR, TY_PTR, 1, d, off, 0);
+            }
+            b.ret();
+            b.finish();
+        }
+
+        let st = merge_rodata(&mut m);
+        assert!(st.after_bytes < st.before_bytes, "expected rodata shrinkage: {st:?}");
+        let addrs: Vec<u32> = m.ops.as_slice()[..m.n_ops]
+            .iter()
+            .filter(|op| op.code == OP_GLOBALADDR && (op.flags & 7) == 1)
+            .map(|op| op.a)
+            .collect();
+        assert_eq!(addrs.len(), 6);
+        // Cross-alignment exact dedup: `a1` and `a8` map to the SAME 8-byte-aligned offset!
+        assert_eq!(addrs[0], addrs[1], "cross-alignment exact slices must deduplicate");
+        assert_eq!(addrs[0] % 8, 0, "merged cross-alignment slice must satisfy max(align)=8");
+        assert_eq!(&m.rodata[addrs[0] as usize..addrs[0] as usize + 16], b"0123456789abcdef");
+        // Non-NUL interior substring packing: `mid` sits at `big + 7`!
+        assert_eq!(addrs[3], addrs[2] + 7, "non-NUL Rust slice must pack inside longer root");
+        assert_eq!(&m.rodata[addrs[3] as usize..addrs[3] as usize + 10], b"alpha_beta");
+        // NUL-terminated CStr MUST retain its trailing NUL (never packed into non-NUL interior)!
+        assert_eq!(&m.rodata[addrs[5] as usize..addrs[5] as usize + 5], b"beta\0");
+        assert_eq!(&m.rodata[addrs[4] as usize..addrs[4] as usize + 17], b"alpha_beta_gamma\0");
+    }
+
+    #[test]
+    fn wave120_compact_data_drops_dead_items_and_rededups_post_icf_vtables() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 8, blocks: 16 }).unwrap();
+
+        let f_drop = m.declare_func();
+        let f_m1 = m.declare_func();
+        let f_m2 = m.declare_func();
+        let f_init = m.declare_func();
+        let f_entry = m.declare_func();
+        m.entry_func = f_entry.0;
+
+        for (f, val) in [(f_drop, 0u64), (f_m1, 11), (f_m2, 22)] {
+            let mut b = FuncBuilder::new(&mut m, f, 0);
+            let c = b.konst_new(TY_I64, val);
+            b.ret_val(TY_I64, c);
+            b.finish();
+        }
+        {
+            let mut b = FuncBuilder::new(&mut m, f_init, 0);
+            b.ret();
+            b.finish();
+        }
+
+        // Data layout:
+        // - dead_big: 64B dead item (unreferenced -> dropped!)
+        // - vt1: 16B immutable vtable (`[f_drop, f_m1]`), where slot 8 (`f_m1`) is an uncalled virtual method
+        // - vt2: 16B immutable vtable (`[f_drop, f_m2]`), where slot 8 (`f_m2`) is an uncalled virtual method
+        //   -> VFE zeroes both dead virtual method slots, making `vt1` and `vt2` identical so `compact_data` dedups them!
+        // - init_arr: 8B init_array pointing to `f_init` (MUST stay at tail of `m.data`!)
+        let dead_off = m.add_data(&[0xDEu8; 64], 8);
+        m.data_items.push((dead_off, 64));
+        let vt1_off = m.add_data(&[0u8; 16], 8);
+        m.data_items.push((vt1_off, 16));
+        m.immut_data_items.push((vt1_off, 16));
+        m.relocs.push(Reloc { at: vt1_off, target: RelocTarget::Func(f_drop), addend: 0 });
+        m.relocs.push(Reloc { at: vt1_off + 8, target: RelocTarget::Func(f_m1), addend: 0 });
+        m.vtable_method_relocs.push((vt1_off + 8, 0));
+        let vt2_off = m.add_data(&[0u8; 16], 8);
+        m.data_items.push((vt2_off, 16));
+        m.immut_data_items.push((vt2_off, 16));
+        m.relocs.push(Reloc { at: vt2_off, target: RelocTarget::Func(f_drop), addend: 0 });
+        m.relocs.push(Reloc { at: vt2_off + 8, target: RelocTarget::Func(f_m2), addend: 0 });
+        m.vtable_method_relocs.push((vt2_off + 8, 1));
+        m.virt_called = vec![false, false];
+        let init_off = m.add_data(&[0u8; 8], 8);
+        m.data_items.push((init_off, 8));
+        m.init_array = Some(init_off);
+        m.relocs.push(Reloc { at: init_off, target: RelocTarget::Func(f_init), addend: 0 });
+
+        {
+            let mut b = FuncBuilder::new(&mut m, f_entry, 0);
+            let d1 = b.slot(TY_PTR);
+            let d2 = b.slot(TY_PTR);
+            b.op(OP_GLOBALADDR, TY_PTR, 0, d1, vt1_off, 0);
+            b.op(OP_GLOBALADDR, TY_PTR, 0, d2, vt2_off, 0);
+            b.ret();
+            b.finish();
+        }
+
+        let mut plan = Funcs::reachable(&m);
+        let _ = fold_identical(&mut m, &mut plan);
+        let st = compact_data(&mut m, &mut plan);
+        assert_eq!(st.dead_items_dropped, 1, "64B dead item must be dropped: {st:?}");
+        assert_eq!(st.immut_deduped, 1, "two identical post-VFE vtables must dedup into 1: {st:?}");
+        assert_eq!(st.after_bytes, 24, "only 16B vtable + 8B init_array remain (24B): {st:?}");
+
+        // Both `OP_GLOBALADDR` in `f_entry` must now point to the SAME deduplicated vtable offset!
+        let data_addrs: Vec<u32> = m.ops.as_slice()[..m.n_ops]
+            .iter()
+            .filter(|op| op.code == OP_GLOBALADDR && (op.flags & 7) == 0)
+            .map(|op| op.a)
+            .collect();
+        assert_eq!(data_addrs, vec![0, 0]);
+        // `init_array` MUST sit at the tail (`16..24 == m.data.len()`).
+        assert_eq!(m.init_array, Some(16));
+        assert_eq!(m.data.len(), 24);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn wave120_live_jit_tail_thunk_and_w48_six_reg_return() {
+        use crate::jit::{JitConfig, JitImage};
+        use crate::opcodes::{OP_ARG, OP_CALLIND, OP_ICMP_NE, OP_RETVAL, OP_ZEXT, TY_I8};
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 8, blocks: 16 }).unwrap();
+
+        let f_a = m.declare_func();
+        let f_b = m.declare_func();
+        let f_entry = m.declare_func();
+        m.entry_func = f_entry.0;
+
+        // Two pinned identical functions that take `x` in `x0` and return an 8-word (64B `W64`) aggregate
+        // `[x+1, ..., x+8]` across `x0..=x7` (`OP_ARG 0..=7; OP_RET`).
+        for f in [f_a, f_b] {
+            let mut b = FuncBuilder::new(&mut m, f, 0);
+            let ps = b.params(&[TY_I64]);
+            let x = ps[0];
+            let mut ws = [0u32; 8];
+            for (k, w) in ws.iter_mut().enumerate() {
+                let c = b.konst_new(TY_I64, (k as u64) + 1);
+                *w = b.bin_new(OP_ADD, TY_I64, x, c);
+            }
+            for (k, &w) in ws.iter().enumerate() {
+                b.op(OP_ARG, TY_I64, k as u16, 0, w, 0);
+            }
+            b.ret();
+            b.finish();
+        }
+
+        // Entry takes addresses of BOTH `f_a` and `f_b` (pinning both -> `f_b` becomes a 4B frameless tail-thunk!),
+        // verifies `f_a != f_b`, then invokes `f_b` INDIRECTLY via `OP_CALLIND` with `x = 10`, captures all 8 words
+        // via `OP_RETVAL sub=0..=7`, and returns `sum(ws) + (f_a != f_b) == (11+12+13+14+15+16+17+18) + 1 == 117`!
+        {
+            let mut b = FuncBuilder::new(&mut m, f_entry, 0);
+            let p1 = b.slot(TY_PTR);
+            let p2 = b.slot(TY_PTR);
+            b.op(OP_FUNCADDR, TY_PTR, 0, p1, f_a.0, 0);
+            b.op(OP_FUNCADDR, TY_PTR, 0, p2, f_b.0, 0);
+            let ne_b = b.cmp_new(OP_ICMP_NE, TY_I64, p1, p2);
+            let ne = b.slot(TY_I64);
+            b.op(OP_ZEXT, TY_I64, TY_I8 as u16, ne, ne_b, 0);
+
+            let x10 = b.konst_new(TY_I64, 10);
+            b.op(OP_ARG, TY_I64, 0, 0, x10, 0);
+            b.op(OP_CALLIND, TY_I64, 0, 0, p2, 0);
+            let mut rks = [0u32; 8];
+            for k in 0..8usize {
+                rks[k] = b.slot(TY_I64);
+                b.op(OP_RETVAL, TY_I64, k as u16, rks[k], 0, 0);
+            }
+            let mut acc = ne;
+            for rk in rks {
+                acc = b.bin_new(OP_ADD, TY_I64, acc, rk);
+            }
+            b.ret_val(TY_I64, acc);
+            b.finish();
+        }
+
+        let mut plan = Funcs::reachable(&m);
+        // `-O0` fast mode (`max_rounds = 1, enable_thunks = false`) must skip pinned tail-thunking.
+        assert_eq!(fold_identical_ex(&mut m, &mut plan, 1, false), 0);
+        // `-O1+` full mode (`max_rounds = 2, enable_thunks = true`) turns pinned `f_b` into a 4B tail-thunk!
+        let folded = fold_identical(&mut m, &mut plan);
+        assert_eq!(folded, 1, "pinned f_b must fold into 4B tail-thunk to f_a");
+        let st_b = m.func_first_op.as_slice()[f_b.0 as usize] as usize;
+        assert_eq!(m.ops.as_slice()[st_b].flags & 7, 4);
+        assert_eq!(m.ops.as_slice()[st_b + 1].code, OP_TAILCALL);
+        assert_eq!(m.ops.as_slice()[st_b + 1].flags & 7, 2);
+
+        // Execute live on Apple Silicon ARM64!
+        let mut jit = JitImage::load(&m, JitConfig::default()).unwrap();
+        assert_eq!(jit.run(&["w121"]).unwrap(), 117);
+    }
 }

@@ -656,7 +656,12 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
         }
         let root = std::fs::canonicalize(&cfg.file).map_err(|e| fail(format!("{}: {e}", cfg.file)))?;
         let include_tests = cfg.cfgs.iter().any(|c| c == "test");
-        let (m, files, data) = libs::manifest_of_src_with_files(&cfg, &ty, &root, &src, include_tests).map_err(fail)?;
+        let (m, files, data) = if dep_info.is_some() {
+            libs::manifest_of_src_with_files(&cfg, &ty, &root, &src, include_tests).map_err(fail)?
+        } else {
+            let m = libs::manifest_of_src(&cfg, &ty, &root, &src).map_err(fail)?;
+            (m, Vec::new(), Vec::new())
+        };
         let text = m.to_text();
         // The metadata first: what Cargo's pipelining waits for.
         written.sort_by_key(|w| w.1 != "metadata");

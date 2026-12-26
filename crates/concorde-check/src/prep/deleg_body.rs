@@ -92,22 +92,6 @@ pub fn deleg_body(ex: &Expander, merged_old: &[u32], f: &Facts, d: u32, x: &Dele
                 stmts.push(s);
             }
         }
-        // A tail that is a macro call expanded to statements (`self_0!(self)`): their last expression is the tail.
-        for _ in 0..64 {
-            let Some(t) = tail else { break };
-            let Some(roots) = fl.exp_roots(t).filter(|r| a.kind(t) == crate::ast::k::E_MACRO && !r.is_empty()) else {
-                break;
-            };
-            if !roots.iter().all(|&r| matches!(a.kind(r), k::STMT_LET | k::STMT_EXPR | k::STMT_SEMI | k::STMT_MACRO)) {
-                break;
-            }
-            let last = *roots.last().unwrap();
-            if a.kind(last) != k::STMT_EXPR {
-                break;
-            }
-            stmts.extend(&roots[..roots.len() - 1]);
-            tail = a.children(last).find(|&c| a.kind(c) != k::ATTR);
-        }
     }
     // The arguments the target maps: the first, then the mapped ones.
     let maps: Vec<usize> =

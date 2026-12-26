@@ -70,6 +70,8 @@ fn nightly_syntax_parses() {
     let (ctx, parser) = setup();
     for (src, kind) in [
         ("fn f() { builtin # offset_of(S, a); }", E_BUILTIN),
+        ("fn f() { const { k#offset_of(Self, Some.0) }; }", E_BUILTIN),
+        ("fn f(k: S) { let k#deref(x) = k; }", PAT_BOX),
         ("fn f() { become g(1); }", E_BECOME),
         ("fn f() { do yeet 1; }", E_YEET),
         ("fn f() { let g = gen { yield 1; }; }", E_YIELD),

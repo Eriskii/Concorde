@@ -71,21 +71,73 @@ fn op_may_alias_mem(code: u8) -> bool {
     )
 }
 
-/// Exact `[f_lo..f_hi)` spans for all active functions `0..n_funcs`.
+/// Compact 1-bit-per-op block-start lookup (`8×` smaller than `Vec<bool>`, with 64-op word range checks).
+struct BlockStartBits(Vec<u64>);
+
+impl BlockStartBits {
+    fn from_module(m: &ModuleBuf) -> Self {
+        let n_ops = m.n_ops;
+        let mut bits = vec![0u64; n_ops.div_ceil(64)];
+        let bfo = m.block_first_op.as_slice();
+        for &op_idx in &bfo[..m.n_blocks] {
+            let idx = op_idx as usize;
+            if idx < n_ops {
+                bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> bool {
+        (self.0[idx >> 6] >> (idx & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn any_in(&self, lo: usize, hi_incl: usize) -> bool {
+        if lo > hi_incl {
+            return false;
+        }
+        let w_lo = lo >> 6;
+        let w_hi = hi_incl >> 6;
+        let lo_mask = !0u64 << (lo & 63);
+        let hi_mask = !0u64 >> (63 - (hi_incl & 63));
+        if w_lo == w_hi {
+            return (self.0[w_lo] & lo_mask & hi_mask) != 0;
+        }
+        if (self.0[w_lo] & lo_mask) != 0 {
+            return true;
+        }
+        for w in (w_lo + 1)..w_hi {
+            if self.0[w] != 0 {
+                return true;
+            }
+        }
+        (self.0[w_hi] & hi_mask) != 0
+    }
+}
+
+/// Exact `[f_lo..f_hi)` spans for all active (and reachable when `live_fids` is set) functions `0..n_funcs`.
 struct ActiveFuncs {
     spans: Vec<(usize, u32)>,
     bounds: Vec<(usize, usize)>,
 }
 
 impl ActiveFuncs {
-    fn build(m: &ModuleBuf) -> Self {
+    fn build_live(m: &ModuleBuf, live_fids: Option<&[bool]>) -> Self {
         let n_ops = m.n_ops;
         let n_funcs = m.n_funcs;
         let ffo = m.func_first_op.as_slice();
         let ops = m.ops.as_slice();
         let zero_ffo_count = ffo[..n_funcs].iter().filter(|&&o| o == 0).count();
-        let mut spans: Vec<(usize, u32)> = Vec::with_capacity(n_funcs);
+        let cap = live_fids.map_or(n_funcs, |l| l.iter().take(n_funcs).filter(|&&b| b).count());
+        let mut spans: Vec<(usize, u32)> = Vec::with_capacity(cap);
         for fid in 0..n_funcs {
+            if let Some(live) = live_fids
+                && !live.get(fid).copied().unwrap_or(false)
+            {
+                continue;
+            }
             let f_lo = ffo[fid] as usize;
             if (f_lo > 0 || zero_ffo_count == 1 || fid == 0)
                 && f_lo < n_ops
@@ -98,22 +150,59 @@ impl ActiveFuncs {
         spans.dedup_by_key(|x| x.0);
 
         let mut bounds = vec![(0usize, 0usize); n_funcs];
-        for idx in 0..spans.len() {
-            let (f_lo, fid) = spans[idx];
-            let next_start = spans.get(idx + 1).map_or(n_ops, |x| x.0);
-            let mut f_hi = f_lo + 1;
-            while f_hi < next_start && ops[f_hi].code != OP_PROLOGUE {
-                f_hi += 1;
+        let n_spans = spans.len();
+        if n_spans >= 256 && concorde_cpu::shared_pool().threads() > 1 {
+            let mut span_hi = vec![0usize; n_spans];
+            #[derive(Clone, Copy)]
+            struct HiPtr(*mut usize);
+            unsafe impl Send for HiPtr {}
+            unsafe impl Sync for HiPtr {}
+            impl HiPtr {
+                #[inline]
+                fn p(self) -> *mut usize {
+                    self.0
+                }
             }
-            bounds[fid as usize] = (f_lo, f_hi);
+            let hi_ptr = HiPtr(span_hi.as_mut_ptr());
+            let spans_ref = &spans;
+            concorde_cpu::shared_pool().for_each_claimed(n_spans, 128, |idx| {
+                let (f_lo, _) = spans_ref[idx];
+                let next_start = spans_ref.get(idx + 1).map_or(n_ops, |x| x.0);
+                let mut f_hi = f_lo + 1;
+                while f_hi < next_start && ops[f_hi].code != OP_PROLOGUE {
+                    f_hi += 1;
+                }
+                // SAFETY: each `idx` in `0..n_spans` is claimed at most once.
+                unsafe { *hi_ptr.p().add(idx) = f_hi };
+            });
+            for (&(f_lo, fid), &f_hi) in spans.iter().zip(&span_hi) {
+                bounds[fid as usize] = (f_lo, f_hi);
+            }
+        } else {
+            for idx in 0..n_spans {
+                let (f_lo, fid) = spans[idx];
+                let next_start = spans.get(idx + 1).map_or(n_ops, |x| x.0);
+                let mut f_hi = f_lo + 1;
+                while f_hi < next_start && ops[f_hi].code != OP_PROLOGUE {
+                    f_hi += 1;
+                }
+                bounds[fid as usize] = (f_lo, f_hi);
+            }
         }
         Self { spans, bounds }
     }
 }
 
-/// Identifies functions that are strictly internal direct-call-only (never exported, never entry/personality, never in
-/// any relocation or `OP_FUNCADDR`).
-fn find_address_taken(m: &ModuleBuf, af: &ActiveFuncs) -> Vec<bool> {
+/// Direct call sites grouped per non-address-taken callee, shared across Phase 0 & Phase 0.5.
+struct RetSites {
+    has_tail: bool,
+    calls: Vec<(u32, usize)>, // (caller_fid, call_idx)
+}
+
+/// Single fused parallel pass over all active functions collecting BOTH `addr_taken` (`OP_FUNCADDR` + non-zero-flags
+/// calls + ABI/reloc roots) AND every direct `OP_CALL`/`OP_TAILCALL` site (`RetSites`) for Phase 0 & Phase 0.5
+/// (replaces 3 separate serial 30M-op scans!).
+fn scan_addr_and_ret_sites(m: &ModuleBuf, af: &ActiveFuncs, collect_ret_sites: bool) -> (Vec<bool>, FxMap<u32, RetSites>) {
     let n_funcs = m.n_funcs;
     let mut taken = vec![false; n_funcs];
     if (m.entry_func as usize) < n_funcs {
@@ -136,31 +225,103 @@ fn find_address_taken(m: &ModuleBuf, af: &ActiveFuncs) -> Vec<bool> {
             taken[f.0 as usize] = true;
         }
     }
+
+    #[derive(Default)]
+    struct ScanChunk {
+        taken: Vec<u32>,
+        calls: Vec<(u32, u32, usize, bool)>, // (callee, caller_fid, call_idx, is_tail)
+    }
+
     let ops = m.ops.as_slice();
-    for &(_, fid) in &af.spans {
-        let (f_lo, f_hi) = af.bounds[fid as usize];
-        for op in &ops[f_lo + 1..f_hi] {
-            if op.code == OP_FUNCADDR && (op.a as usize) < n_funcs {
-                taken[op.a as usize] = true;
-            } else if matches!(op.code, OP_CALL | OP_TAILCALL) && op.flags != 0 && (op.a as usize) < n_funcs {
-                // Conservatively treat any callee reached via a non-zero-flags direct call as address-taken so
-                // no call site is ever silently missed by closed-world rewriting.
-                taken[op.a as usize] = true;
+    let spans = &af.spans;
+    let bounds = &af.bounds;
+    let scan_range = |lo: usize, hi: usize| -> ScanChunk {
+        let mut ch = ScanChunk::default();
+        for &(_, caller_fid) in &spans[lo..hi] {
+            let (f_lo, f_hi) = bounds[caller_fid as usize];
+            for i in (f_lo + 1)..f_hi {
+                let op = ops[i];
+                if op.code == OP_FUNCADDR {
+                    if (op.a as usize) < n_funcs {
+                        ch.taken.push(op.a);
+                    }
+                } else if matches!(op.code, OP_CALL | OP_TAILCALL) && (op.a as usize) < n_funcs {
+                    if op.flags != 0 {
+                        ch.taken.push(op.a);
+                    } else if collect_ret_sites {
+                        ch.calls.push((op.a, caller_fid, i, op.code == OP_TAILCALL));
+                    }
+                }
+            }
+        }
+        ch
+    };
+
+    let pool = concorde_cpu::shared_pool();
+    let n_spans = spans.len();
+    let chunks: Vec<ScanChunk> = if n_spans >= 256 && pool.threads() > 1 {
+        let n_chunks = (pool.threads() * 4).min(n_spans.div_ceil(64)).max(2);
+        let chunk_sz = n_spans.div_ceil(n_chunks);
+        let slots: Vec<std::sync::Mutex<Option<ScanChunk>>> =
+            (0..n_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+        pool.for_each_claimed(n_chunks, 1, |ci| {
+            let lo = ci * chunk_sz;
+            let hi = (lo + chunk_sz).min(n_spans);
+            if lo < hi {
+                *slots[ci].lock().unwrap_or_else(|e| e.into_inner()) = Some(scan_range(lo, hi));
+            }
+        });
+        slots.into_iter().filter_map(|s| s.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+    } else {
+        vec![scan_range(0, n_spans)]
+    };
+
+    for ch in &chunks {
+        for &f in &ch.taken {
+            taken[f as usize] = true;
+        }
+    }
+    let mut by_callee: FxMap<u32, RetSites> = FxMap::default();
+    if collect_ret_sites {
+        for ch in chunks {
+            for (callee, caller_fid, call_idx, is_tail) in ch.calls {
+                if taken[callee as usize] {
+                    continue;
+                }
+                let ent =
+                    by_callee.entry(callee).or_insert_with(|| RetSites { has_tail: false, calls: Vec::new() });
+                if is_tail {
+                    ent.has_tail = true;
+                } else {
+                    ent.calls.push((caller_fid, call_idx));
+                }
             }
         }
     }
-    taken
+    (taken, by_callee)
 }
 
 /// Proves whether a frame slot `[slot..slot+size)` is strictly non-escaped in `fid`.
 fn slot_is_unescaped(m: &ModuleBuf, fid: u32, f_lo: usize, f_hi: usize, slot: u32, size: u32) -> bool {
-    let ops = m.ops.as_slice();
-    if let Some(&(start, len, orig_frame)) = m.func_frame_objs.get(fid as usize)
+    slot_is_unescaped_slices(m.ops.as_slice(), &m.func_frame_objs, &m.frame_objs, fid, f_lo, f_hi, slot, size)
+}
+
+fn slot_is_unescaped_slices(
+    ops: &[Op],
+    func_frame_objs: &[(u32, u32, u32)],
+    frame_objs: &[(u32, u32)],
+    fid: u32,
+    f_lo: usize,
+    f_hi: usize,
+    slot: u32,
+    size: u32,
+) -> bool {
+    if let Some(&(start, len, orig_frame)) = func_frame_objs.get(fid as usize)
         && len > 0
         && ops[f_lo].code == OP_PROLOGUE
         && ops[f_lo].flags == 0
         && ops[f_lo].a == orig_frame
-        && let Some(objs) = m.frame_objs.get(start as usize..(start as usize).saturating_add(len as usize))
+        && let Some(objs) = frame_objs.get(start as usize..(start as usize).saturating_add(len as usize))
     {
         // Find the unique frame object strictly containing `[slot..slot+size)`.
         let end = slot.saturating_add(size);
@@ -221,138 +382,170 @@ struct CalleeCalls {
     any_used_regs: u8,
 }
 
-/// Scans all active functions and collects every direct `OP_CALL`/`OP_TAILCALL` site targeting non-address-taken
-/// callees.
+/// Scans all active functions in parallel across `shared_pool()` and collects every direct `OP_CALL`/`OP_TAILCALL`
+/// site targeting non-address-taken callees, merging chunks in exact ascending order for 100% deterministic ordering.
 fn collect_direct_call_sites(
     m: &ModuleBuf,
     af: &ActiveFuncs,
     addr_taken: &[bool],
-    is_block_start: &[bool],
+    is_block_start: &BlockStartBits,
 ) -> FxMap<u32, CalleeCalls> {
     let n_funcs = m.n_funcs;
     let ops = m.ops.as_slice();
-    let mut map: FxMap<u32, CalleeCalls> = FxMap::default();
+    let spans = &af.spans;
+    let bounds = &af.bounds;
 
-    for &(_, caller_fid) in &af.spans {
-        let (f_lo, f_hi) = af.bounds[caller_fid as usize];
-        if f_hi <= f_lo + 1 {
-            continue;
-        }
-        for i in (f_lo + 1)..f_hi {
-            let op = ops[i];
-            if !matches!(op.code, OP_CALL | OP_TAILCALL) || op.flags != 0 {
+    let scan_chunk = |lo: usize, hi: usize| -> FxMap<u32, CalleeCalls> {
+        let mut map: FxMap<u32, CalleeCalls> = FxMap::default();
+        for &(_, caller_fid) in &spans[lo..hi] {
+            let (f_lo, f_hi) = bounds[caller_fid as usize];
+            if f_hi <= f_lo + 1 {
                 continue;
             }
-            let callee_fid = op.a;
-            if (callee_fid as usize) >= n_funcs || addr_taken[callee_fid as usize] {
-                continue;
-            }
-            let is_tail = op.code == OP_TAILCALL;
+            for i in (f_lo + 1)..f_hi {
+                let op = ops[i];
+                if !matches!(op.code, OP_CALL | OP_TAILCALL) || op.flags != 0 {
+                    continue;
+                }
+                let callee_fid = op.a;
+                if (callee_fid as usize) >= n_funcs || addr_taken[callee_fid as usize] {
+                    continue;
+                }
+                let is_tail = op.code == OP_TAILCALL;
 
-            // Walk backward through contiguous arg-setup ops inside the same block.
-            let mut reg_arg: [Option<(usize, u32, u8)>; 8] = [None; 8];
-            let mut reg_dirty = 0u8;
-            let mut used_regs = 0u8;
-            let mut j = i;
-            let mut split_by_block = is_block_start[i];
-            if !split_by_block {
-                while j > f_lo + 1 {
-                    let prev = ops[j - 1];
-                    match prev.code {
-                        OP_ARG => {
-                            let reg = (prev.flags & 7) as usize;
-                            used_regs |= 1u8 << reg;
-                            if prev.ty == TY_I128 && reg + 1 < 8 {
-                                used_regs |= 1u8 << (reg + 1);
-                            }
-                            if prev.flags > 7 || prev.ty == TY_I128 || reg_arg[reg].is_some() {
-                                reg_dirty |= 1u8 << reg;
-                                if prev.ty == TY_I128 && reg + 1 < 8 {
-                                    reg_dirty |= 1u8 << (reg + 1);
-                                }
-                            } else {
-                                reg_arg[reg] = Some((j - 1, prev.a, prev.ty));
-                            }
-                            j -= 1;
-                            if is_block_start[j] {
-                                break;
-                            }
-                        }
-                        OP_ARGS => {
-                            if prev.ty == TY_PTR && (prev.flags & 7) == 0 {
-                                // ARM64 C-ABI indirect `sret` pointer in `x8`: keep call site untouched.
-                                split_by_block = true;
-                            } else {
-                                // Signed narrow C-ABI integer arg in GPR `reg = prev.flags & 7`: reserve `reg` so
-                                // Phase 2B/2C/2D `r2`/`r3` allocation can never collide with it.
+                let mut reg_arg: [Option<(usize, u32, u8)>; 8] = [None; 8];
+                let mut reg_dirty = 0u8;
+                let mut used_regs = 0u8;
+                let mut j = i;
+                let mut split_by_block = is_block_start.get(i);
+                if !split_by_block {
+                    while j > f_lo + 1 {
+                        let prev = ops[j - 1];
+                        match prev.code {
+                            OP_ARG => {
                                 let reg = (prev.flags & 7) as usize;
                                 used_regs |= 1u8 << reg;
-                                reg_dirty |= 1u8 << reg;
+                                if prev.ty == TY_I128 && reg + 1 < 8 {
+                                    used_regs |= 1u8 << (reg + 1);
+                                }
+                                if prev.flags > 7 || prev.ty == TY_I128 || reg_arg[reg].is_some() {
+                                    reg_dirty |= 1u8 << reg;
+                                    if prev.ty == TY_I128 && reg + 1 < 8 {
+                                        reg_dirty |= 1u8 << (reg + 1);
+                                    }
+                                } else {
+                                    reg_arg[reg] = Some((j - 1, prev.a, prev.ty));
+                                }
+                                j -= 1;
+                                if is_block_start.get(j) {
+                                    break;
+                                }
                             }
-                            j -= 1;
-                            if is_block_start[j] {
-                                break;
+                            OP_ARGS => {
+                                if prev.ty == TY_PTR && (prev.flags & 7) == 0 {
+                                    split_by_block = true;
+                                } else {
+                                    let reg = (prev.flags & 7) as usize;
+                                    used_regs |= 1u8 << reg;
+                                    reg_dirty |= 1u8 << reg;
+                                }
+                                j -= 1;
+                                if is_block_start.get(j) {
+                                    break;
+                                }
                             }
+                            OP_ARGF | OP_ARGSTK | OP_NOP => {
+                                j -= 1;
+                                if is_block_start.get(j) {
+                                    break;
+                                }
+                            }
+                            _ => break,
                         }
-                        OP_ARGF | OP_ARGSTK => {
-                            j -= 1;
-                            if is_block_start[j] {
-                                break;
-                            }
-                        }
-                        OP_NOP => {
-                            j -= 1;
-                            if is_block_start[j] {
-                                break;
-                            }
-                        }
-                        _ => break,
                     }
-                }
-                // Check if any block starts strictly inside `(j..=i]` (already checked `is_block_start[i]`).
-                for k in (j + 1)..=i {
-                    if is_block_start[k] {
+                    if is_block_start.any_in(j + 1, i) {
                         split_by_block = true;
-                        break;
+                    }
+                }
+
+                let entry = map.entry(callee_fid).or_insert_with(|| CalleeCalls {
+                    total_sites: 0,
+                    all_clean: [true; 8],
+                    per_reg: Default::default(),
+                    any_used_regs: 0,
+                });
+                entry.total_sites = entry.total_sites.saturating_add(1);
+                entry.any_used_regs |= used_regs;
+                if split_by_block {
+                    entry.all_clean = [false; 8];
+                    continue;
+                }
+                for r in 0..8 {
+                    if !entry.all_clean[r] {
+                        continue;
+                    }
+                    if (reg_dirty & (1u8 << r)) != 0 {
+                        entry.all_clean[r] = false;
+                        entry.per_reg[r].clear();
+                        continue;
+                    }
+                    if let Some((arg_idx, arg_slot, arg_ty)) = reg_arg[r] {
+                        entry.per_reg[r].push(CallSiteArg {
+                            caller_fid,
+                            arg_lo: j,
+                            call_idx: i,
+                            arg_idx,
+                            arg_slot,
+                            arg_ty,
+                            is_tail,
+                            used_regs,
+                        });
+                    } else {
+                        entry.all_clean[r] = false;
+                        entry.per_reg[r].clear();
                     }
                 }
             }
+        }
+        map
+    };
 
-            let entry = map.entry(callee_fid).or_insert_with(|| CalleeCalls {
-                total_sites: 0,
-                all_clean: [true; 8],
-                per_reg: Default::default(),
-                any_used_regs: 0,
-            });
-            entry.total_sites = entry.total_sites.saturating_add(1);
-            entry.any_used_regs |= used_regs;
-            if split_by_block {
-                entry.all_clean = [false; 8];
-                continue;
-            }
-            for r in 0..8 {
-                if !entry.all_clean[r] {
-                    continue;
+    let pool = concorde_cpu::shared_pool();
+    let n_spans = spans.len();
+    if n_spans < 256 || pool.threads() <= 1 {
+        return scan_chunk(0, n_spans);
+    }
+    let n_chunks = (pool.threads() * 4).min(n_spans.div_ceil(64)).max(2);
+    let chunk_sz = n_spans.div_ceil(n_chunks);
+    let slots: Vec<std::sync::Mutex<Option<FxMap<u32, CalleeCalls>>>> =
+        (0..n_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+    pool.for_each_claimed(n_chunks, 1, |ci| {
+        let lo = ci * chunk_sz;
+        let hi = (lo + chunk_sz).min(n_spans);
+        if lo < hi {
+            *slots[ci].lock().unwrap_or_else(|e| e.into_inner()) = Some(scan_chunk(lo, hi));
+        }
+    });
+    let mut map: FxMap<u32, CalleeCalls> = FxMap::default();
+    for slot in slots {
+        let Some(ch) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) else { continue };
+        for (callee_fid, mut cc) in ch {
+            match map.entry(callee_fid) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(cc);
                 }
-                if (reg_dirty & (1u8 << r)) != 0 {
-                    entry.all_clean[r] = false;
-                    entry.per_reg[r].clear();
-                    continue;
-                }
-                if let Some((arg_idx, arg_slot, arg_ty)) = reg_arg[r] {
-                    entry.per_reg[r].push(CallSiteArg {
-                        caller_fid,
-                        arg_lo: j,
-                        call_idx: i,
-                        arg_idx,
-                        arg_slot,
-                        arg_ty,
-                        is_tail,
-                        used_regs,
-                    });
-                } else {
-                    entry.all_clean[r] = false;
-                    entry.per_reg[r].clear();
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    let dst = e.get_mut();
+                    dst.total_sites = dst.total_sites.saturating_add(cc.total_sites);
+                    dst.any_used_regs |= cc.any_used_regs;
+                    for r in 0..8 {
+                        if !dst.all_clean[r] || !cc.all_clean[r] {
+                            dst.all_clean[r] = false;
+                            dst.per_reg[r].clear();
+                        } else {
+                            dst.per_reg[r].append(&mut cc.per_reg[r]);
+                        }
+                    }
                 }
             }
         }
@@ -436,13 +629,16 @@ fn record_sparse_load(
 /// Analyzes an internal non-address-taken callee for dead parameters and 1-/2-/3-field sparse read-only `&T`
 /// interprocedural SROA promotion candidates (including nested 2-hop `OP_ADDI` / `OP_COPY` chains).
 fn analyze_callee(
-    m: &ModuleBuf,
+    ops: &[Op],
+    fn_hints: &[u8],
+    param_readonly: &[u16],
+    func_frame_objs: &[(u32, u32, u32)],
+    frame_objs: &[(u32, u32)],
     fid: u32,
     f_lo: usize,
     f_hi: usize,
-    is_block_start: &[bool],
+    is_block_start: &BlockStartBits,
 ) -> Option<CalleeAnalysis> {
-    let ops = m.ops.as_slice();
     if f_hi <= f_lo + 1 || ops[f_lo].code != OP_PROLOGUE {
         return None;
     }
@@ -481,8 +677,8 @@ fn analyze_callee(
         }
     }
 
-    let is_sret = (m.fn_hints.get(fid as usize).copied().unwrap_or(0) & FN_HINT_SRET) != 0;
-    let ro_mask = m.param_readonly.get(fid as usize).copied().unwrap_or(0);
+    let is_sret = (fn_hints.get(fid as usize).copied().unwrap_or(0) & FN_HINT_SRET) != 0;
+    let ro_mask = param_readonly.get(fid as usize).copied().unwrap_or(0);
 
     let mut any_cand = false;
     for r in 0..8 {
@@ -535,7 +731,7 @@ fn analyze_callee(
                     || op.d == pd.slot
                     || cands.iter().any(|dp| ranges_overlap(dp.slot, 8, op.d, 8))
                     || params.iter().flatten().any(|p| ranges_overlap(p.slot, tsz(p.ty), op.d, 8))
-                    || !slot_is_unescaped(m, fid, f_lo, f_hi, op.d, 8)
+                    || !slot_is_unescaped_slices(ops, func_frame_objs, frame_objs, fid, f_lo, f_hi, op.d, 8)
                 {
                     continue;
                 }
@@ -614,7 +810,7 @@ fn analyze_callee(
     let mut in_entry_straightline = true;
 
     for i in (f_lo + 1)..f_hi {
-        if is_block_start[i] {
+        if is_block_start.get(i) {
             in_entry_straightline = false;
         }
         let op = ops[i];
@@ -700,7 +896,7 @@ fn analyze_callee(
     for r in 0..8 {
         let Some(pd) = params[r] else { continue };
         let psz = tsz(pd.ty);
-        if !slot_is_unescaped(m, fid, f_lo, f_hi, pd.slot, psz) {
+        if !slot_is_unescaped_slices(ops, func_frame_objs, frame_objs, fid, f_lo, f_hi, pd.slot, psz) {
             continue;
         }
         if !any_read[r] {
@@ -780,7 +976,7 @@ fn find_frameaddr_src(
     caller_fid: u32,
     f_lo: usize,
     f_hi: usize,
-    is_block_start: &[bool],
+    is_block_start: &BlockStartBits,
     arg_idx: usize,
     ptr_slot: u32,
 ) -> Option<(u32, usize, u32)> {
@@ -791,7 +987,7 @@ fn find_frameaddr_src(
     let mut i = arg_idx;
     let mut steps = 0usize;
     while i > f_lo && steps < MAX_FRAMEADDR_SCAN {
-        if is_block_start[i] {
+        if is_block_start.get(i) {
             return None;
         }
         i -= 1;
@@ -1273,7 +1469,7 @@ fn collect_dead_retvals(
     caller_fid: u32,
     c_lo: usize,
     c_hi: usize,
-    is_block_start: &[bool],
+    is_block_start: &BlockStartBits,
     call_idx: usize,
 ) -> Option<Vec<usize>> {
     let ops = m.ops.as_slice();
@@ -1283,7 +1479,7 @@ fn collect_dead_retvals(
     }
     let mut dead_idxs = Vec::new();
     let mut k = call_idx + 1;
-    while k < c_hi && !is_block_start[k] {
+    while k < c_hi && !is_block_start.get(k) {
         let ro = ops[k];
         if ro.code == OP_NOP {
             k += 1;
@@ -1300,7 +1496,7 @@ fn collect_dead_retvals(
         k += 1;
     }
     // Defensive: if a block starts right at `k` and begins with `OP_RETVAL`/`OP_RETVALF`, bail.
-    if k < c_hi && is_block_start[k] && matches!(ops[k].code, OP_RETVAL | OP_RETVALF) {
+    if k < c_hi && is_block_start.get(k) && matches!(ops[k].code, OP_RETVAL | OP_RETVALF) {
         return None;
     }
     Some(dead_idxs)
@@ -1313,12 +1509,12 @@ fn match_dead_sret_caller_site(
     caller_fid: u32,
     c_lo: usize,
     c_hi: usize,
-    is_block_start: &[bool],
+    is_block_start: &BlockStartBits,
     call_idx: usize,
 ) -> Option<(usize, usize)> {
     let ops = m.ops.as_slice();
     let c_pro = ops[c_lo];
-    if c_pro.code != OP_PROLOGUE || c_pro.flags != 0 || is_block_start[call_idx] {
+    if c_pro.code != OP_PROLOGUE || c_pro.flags != 0 || is_block_start.get(call_idx) {
         return None;
     }
     // Require exact `func_frame_objs` so we know the exact byte bounds of `sret_buf`.
@@ -1342,13 +1538,13 @@ fn match_dead_sret_caller_site(
                     arg0 = Some((j - 1, prev.a));
                 }
                 j -= 1;
-                if is_block_start[j] {
+                if is_block_start.get(j) {
                     break;
                 }
             }
             OP_ARGF | OP_ARGSTK | OP_ARGS | OP_NOP => {
                 j -= 1;
-                if is_block_start[j] {
+                if is_block_start.get(j) {
                     break;
                 }
             }
@@ -1400,7 +1596,7 @@ fn match_dead_sret_caller_site(
         return None;
     }
     // Verify `fa_idx` and `arg_idx` are in the same basic block.
-    if is_block_start[fa_idx + 1..=arg_idx].iter().any(|&b| b) {
+    if is_block_start.any_in(fa_idx + 1, arg_idx) {
         return None;
     }
 
@@ -1436,49 +1632,19 @@ fn match_dead_sret_caller_site(
 fn eliminate_unused_returns(
     m: &mut ModuleBuf,
     af: &ActiveFuncs,
-    addr_taken: &[bool],
-    is_block_start: &[bool],
+    by_callee: &FxMap<u32, RetSites>,
+    fids: &[u32],
+    is_block_start: &BlockStartBits,
     dirty_measured_fids: &mut Vec<u32>,
 ) -> (usize, usize) {
-    let n_funcs = m.n_funcs;
-    let ops = m.ops.as_slice();
-
-    // Collect every direct call site per non-address-taken callee, tracking whether ANY `OP_TAILCALL` hits it.
-    struct RetSites {
-        has_tail: bool,
-        calls: Vec<(u32, usize)>, // (caller_fid, call_idx)
-    }
-    let mut by_callee: FxMap<u32, RetSites> = FxMap::default();
-    for &(_, caller_fid) in &af.spans {
-        let (c_lo, c_hi) = af.bounds[caller_fid as usize];
-        for i in (c_lo + 1)..c_hi {
-            let op = ops[i];
-            if !matches!(op.code, OP_CALL | OP_TAILCALL) || op.flags != 0 {
-                continue;
-            }
-            let callee = op.a;
-            if (callee as usize) >= n_funcs || addr_taken[callee as usize] {
-                continue;
-            }
-            let ent = by_callee.entry(callee).or_insert_with(|| RetSites { has_tail: false, calls: Vec::new() });
-            if op.code == OP_TAILCALL {
-                ent.has_tail = true;
-            } else {
-                ent.calls.push((caller_fid, i));
-            }
-        }
-    }
-    if by_callee.is_empty() {
+    if fids.is_empty() {
         return (0, 0);
     }
-
-    let mut fids: Vec<u32> = by_callee.keys().copied().collect();
-    fids.sort_unstable();
 
     let mut n_unused_ret = 0usize;
     let mut n_unused_sret = 0usize;
 
-    for fid in fids {
+    for &fid in fids {
         let rs = &by_callee[&fid];
         if rs.has_tail || rs.calls.is_empty() {
             continue;
@@ -1509,7 +1675,7 @@ fn eliminate_unused_returns(
                         callee_retis.push(i);
                     } else if op.code == OP_RET {
                         let mut j = i;
-                        while j > f_lo + 1 && !is_block_start[j] && matches!(ops[j - 1].code, OP_ARG | OP_ARGF) {
+                        while j > f_lo + 1 && !is_block_start.get(j) && matches!(ops[j - 1].code, OP_ARG | OP_ARGF) {
                             callee_ret_args.push(j - 1);
                             j -= 1;
                         }
@@ -1752,7 +1918,7 @@ fn trace_same_block_const(
     fid: u32,
     f_lo: usize,
     f_hi: usize,
-    is_block_start: &[bool],
+    is_block_start: &BlockStartBits,
     reti_idx: usize,
     init_slot: u32,
     init_ty: u8,
@@ -1769,7 +1935,7 @@ fn trace_same_block_const(
     let mut i = reti_idx;
     let mut steps = 0usize;
     while i > f_lo && steps < MAX_FRAMEADDR_SCAN {
-        if is_block_start[i] {
+        if is_block_start.get(i) {
             return None;
         }
         i -= 1;
@@ -1828,46 +1994,17 @@ fn trace_same_block_const(
 fn propagate_single_const_returns(
     m: &mut ModuleBuf,
     af: &ActiveFuncs,
-    addr_taken: &[bool],
-    is_block_start: &[bool],
+    by_callee: &FxMap<u32, RetSites>,
+    fids: &[u32],
+    is_block_start: &BlockStartBits,
     dirty_measured_fids: &mut Vec<u32>,
 ) -> usize {
-    let n_funcs = m.n_funcs;
-    let ops = m.ops.as_slice();
-
-    struct Sites {
-        has_tail: bool,
-        calls: Vec<(u32, usize)>,
-    }
-    let mut by_callee: FxMap<u32, Sites> = FxMap::default();
-    for &(_, caller_fid) in &af.spans {
-        let (c_lo, c_hi) = af.bounds[caller_fid as usize];
-        for i in (c_lo + 1)..c_hi {
-            let op = ops[i];
-            if !matches!(op.code, OP_CALL | OP_TAILCALL) || op.flags != 0 {
-                continue;
-            }
-            let callee = op.a;
-            if (callee as usize) >= n_funcs || addr_taken[callee as usize] {
-                continue;
-            }
-            let ent = by_callee.entry(callee).or_insert_with(|| Sites { has_tail: false, calls: Vec::new() });
-            if op.code == OP_TAILCALL {
-                ent.has_tail = true;
-            } else {
-                ent.calls.push((caller_fid, i));
-            }
-        }
-    }
-    if by_callee.is_empty() {
+    if fids.is_empty() {
         return 0;
     }
-
-    let mut fids: Vec<u32> = by_callee.keys().copied().collect();
-    fids.sort_unstable();
     let mut n_const_ret = 0usize;
 
-    for fid in fids {
+    for &fid in fids {
         let st = &by_callee[&fid];
         if st.has_tail || st.calls.is_empty() {
             continue;
@@ -1896,10 +2033,10 @@ fn propagate_single_const_returns(
                     // Reject mixed int+FP returns (`OP_ARGF`/`OP_ARG` immediately preceding `OP_RETI`, e.g. SysV CRet::Mixed).
                     let ops = m.ops.as_slice();
                     let mut p = i;
-                    while p > f_lo + 1 && !is_block_start[p] && ops[p - 1].code == OP_NOP {
+                    while p > f_lo + 1 && !is_block_start.get(p) && ops[p - 1].code == OP_NOP {
                         p -= 1;
                     }
-                    if p > f_lo + 1 && !is_block_start[p] && matches!(ops[p - 1].code, OP_ARG | OP_ARGF | OP_ARGS) {
+                    if p > f_lo + 1 && !is_block_start.get(p) && matches!(ops[p - 1].code, OP_ARG | OP_ARGF | OP_ARGS) {
                         ok = false;
                         break;
                     }
@@ -1934,14 +2071,14 @@ fn propagate_single_const_returns(
             for &(caller_fid, call_idx) in &st.calls {
                 let (_, c_hi) = af.bounds[caller_fid as usize];
                 let mut k = call_idx + 1;
-                while k < c_hi && !is_block_start[k] && ops[k].code == OP_NOP {
+                while k < c_hi && !is_block_start.get(k) && ops[k].code == OP_NOP {
                     k += 1;
                 }
-                if k < c_hi && is_block_start[k] && matches!(ops[k].code, OP_RETVAL | OP_RETVALF) {
+                if k < c_hi && is_block_start.get(k) && matches!(ops[k].code, OP_RETVAL | OP_RETVALF) {
                     all_callers_ok = false;
                     break;
                 }
-                if k < c_hi && !is_block_start[k] && matches!(ops[k].code, OP_RETVAL | OP_RETVALF) {
+                if k < c_hi && !is_block_start.get(k) && matches!(ops[k].code, OP_RETVAL | OP_RETVALF) {
                     let ro = ops[k];
                     if ro.code != OP_RETVAL
                         || (ro.flags & !FLAG_NONNULL) != 0
@@ -1953,10 +2090,10 @@ fn propagate_single_const_returns(
                     }
                     // Reject if there's a second `OP_RETVAL` / `OP_RETVALF` right after (skipping `OP_NOP`s).
                     let mut k2 = k + 1;
-                    while k2 < c_hi && !is_block_start[k2] && ops[k2].code == OP_NOP {
+                    while k2 < c_hi && !is_block_start.get(k2) && ops[k2].code == OP_NOP {
                         k2 += 1;
                     }
-                    if k2 < c_hi && !is_block_start[k2] && matches!(ops[k2].code, OP_RETVAL | OP_RETVALF) {
+                    if k2 < c_hi && !is_block_start.get(k2) && matches!(ops[k2].code, OP_RETVAL | OP_RETVALF) {
                         all_callers_ok = false;
                         break;
                     }
@@ -2000,9 +2137,21 @@ fn propagate_single_const_returns(
 /// Whole-crate closed-world unused-return/sret elimination, single-constant-return propagation, dead-parameter
 /// elimination & read-only small `&T` argument promotion (`I-01`).
 /// Returns `(dead_params_stripped, ro_1w_promoted, ro_2w_promoted, unused_ret_elim, unused_sret_elim, const_ret_prop)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn promote_dead_and_readonly_args(
     m: &mut ModuleBuf,
     is_x86: bool,
+) -> (usize, usize, usize, usize, usize, usize) {
+    promote_dead_and_readonly_args_live(m, is_x86, None)
+}
+
+/// Reachability-gated `I-01` argument/return promotion: when `live_fids` is provided, restricts all scans and
+/// promotions strictly to reachable functions (avoiding dead-function overhead and dead-caller pollution of
+/// `addr_taken` / `calls_by_callee`).
+pub(crate) fn promote_dead_and_readonly_args_live(
+    m: &mut ModuleBuf,
+    is_x86: bool,
+    live_fids: Option<&[bool]>,
 ) -> (usize, usize, usize, usize, usize, usize) {
     if std::env::var_os("CONCORDE_NO_ARG_PROMO").is_some() {
         return (0, 0, 0, 0, 0, 0);
@@ -2012,42 +2161,43 @@ pub(crate) fn promote_dead_and_readonly_args(
     }
 
     let max_gprs: usize = if is_x86 { 6 } else { 8 };
-    let af = ActiveFuncs::build(m);
+    let af = ActiveFuncs::build_live(m, live_fids);
     if af.spans.is_empty() {
         return (0, 0, 0, 0, 0, 0);
     }
-    let addr_taken = find_address_taken(m, &af);
-
-    let mut is_block_start = vec![false; m.n_ops];
-    {
-        let bfo = m.block_first_op.as_slice();
-        for &op_idx in &bfo[..m.n_blocks] {
-            let idx = op_idx as usize;
-            if idx < m.n_ops {
-                is_block_start[idx] = true;
-            }
-        }
-    }
-
     let no_p0 = std::env::var_os("CONCORDE_ARG_PROMO_NO_P0").is_some();
     let no_p05 = std::env::var_os("CONCORDE_ARG_PROMO_NO_P05").is_some();
     let no_p1 = std::env::var_os("CONCORDE_ARG_PROMO_NO_P1").is_some();
     let no_p2a = std::env::var_os("CONCORDE_ARG_PROMO_NO_P2A").is_some();
     let no_p2b = std::env::var_os("CONCORDE_ARG_PROMO_NO_P2B").is_some();
 
+    let (addr_taken, ret_sites_by_callee) = scan_addr_and_ret_sites(m, &af, !no_p0 || !no_p05);
+    let is_block_start = BlockStartBits::from_module(m);
+
     let mut dirty_measured_fids: Vec<u32> = Vec::new();
+    let mut ret_fids: Vec<u32> = ret_sites_by_callee.keys().copied().collect();
+    ret_fids.sort_unstable();
     // Phase 0 (Wave 109): Unused scalar/multi-reg returns & unused `FN_HINT_SRET` return buffers (100% in-place).
     let (n_unused_ret, n_unused_sret) = if no_p0 {
         (0, 0)
     } else {
-        eliminate_unused_returns(m, &af, &addr_taken, &is_block_start, &mut dirty_measured_fids)
+        eliminate_unused_returns(m, &af, &ret_sites_by_callee, &ret_fids, &is_block_start, &mut dirty_measured_fids)
     };
     // Phase 0.5 (Wave 110): Single-constant-return propagation (`OP_RETVAL -> OP_CONST`, `OP_RETI -> OP_RET`).
     let n_const_ret = if no_p05 {
         0
     } else {
-        propagate_single_const_returns(m, &af, &addr_taken, &is_block_start, &mut dirty_measured_fids)
+        propagate_single_const_returns(
+            m,
+            &af,
+            &ret_sites_by_callee,
+            &ret_fids,
+            &is_block_start,
+            &mut dirty_measured_fids,
+        )
     };
+    drop(ret_sites_by_callee);
+    drop(ret_fids);
 
     let calls_by_callee = collect_direct_call_sites(m, &af, &addr_taken, &is_block_start);
     if calls_by_callee.is_empty() {
@@ -2062,15 +2212,51 @@ pub(crate) fn promote_dead_and_readonly_args(
         return (0, 0, 0, n_unused_ret, n_unused_sret, n_const_ret);
     }
 
-    // Analyze every direct-call-only callee that has >= 1 call site.
+    // Analyze every direct-call-only callee that has >= 1 call site in parallel across `shared_pool()`.
+    let cand_fids: Vec<u32> = calls_by_callee.iter().filter(|&(_, cc)| cc.total_sites > 0).map(|(&f, _)| f).collect();
     let mut analyses: FxMap<u32, CalleeAnalysis> = FxMap::default();
-    for (&fid, cc) in &calls_by_callee {
-        if cc.total_sites == 0 {
-            continue;
+    let pool = concorde_cpu::shared_pool();
+    let ops_ref = m.ops.as_slice();
+    let fn_hints_ref = m.fn_hints.as_slice();
+    let param_ro_ref = m.param_readonly.as_slice();
+    let ffo_ref = m.func_frame_objs.as_slice();
+    let fo_ref = m.frame_objs.as_slice();
+    if cand_fids.len() >= 256 && pool.threads() > 1 {
+        let mut results: Vec<Option<CalleeAnalysis>> = (0..cand_fids.len()).map(|_| None).collect();
+        #[derive(Clone, Copy)]
+        struct ResPtr(*mut Option<CalleeAnalysis>);
+        unsafe impl Send for ResPtr {}
+        unsafe impl Sync for ResPtr {}
+        impl ResPtr {
+            #[inline]
+            fn p(self) -> *mut Option<CalleeAnalysis> {
+                self.0
+            }
         }
-        let (f_lo, f_hi) = af.bounds[fid as usize];
-        if let Some(an) = analyze_callee(m, fid, f_lo, f_hi, &is_block_start) {
-            analyses.insert(fid, an);
+        let res_ptr = ResPtr(results.as_mut_ptr());
+        let cand_ref = &cand_fids;
+        let bounds_ref = &af.bounds;
+        let bs_ref = &is_block_start;
+        pool.for_each_claimed(cand_fids.len(), 64, |idx| {
+            let fid = cand_ref[idx];
+            let (f_lo, f_hi) = bounds_ref[fid as usize];
+            let an = analyze_callee(ops_ref, fn_hints_ref, param_ro_ref, ffo_ref, fo_ref, fid, f_lo, f_hi, bs_ref);
+            // SAFETY: each `idx` in `0..cand_fids.len()` is claimed at most once.
+            unsafe { *res_ptr.p().add(idx) = an };
+        });
+        for (&fid, an) in cand_fids.iter().zip(results) {
+            if let Some(an) = an {
+                analyses.insert(fid, an);
+            }
+        }
+    } else {
+        for &fid in &cand_fids {
+            let (f_lo, f_hi) = af.bounds[fid as usize];
+            if let Some(an) =
+                analyze_callee(ops_ref, fn_hints_ref, param_ro_ref, ffo_ref, fo_ref, fid, f_lo, f_hi, &is_block_start)
+            {
+                analyses.insert(fid, an);
+            }
         }
     }
     if analyses.is_empty() {
@@ -2294,7 +2480,8 @@ pub(crate) fn promote_dead_and_readonly_args(
     }
 
     // Apply all queued Phase 2A Case B caller tail-rewrites.
-    if !caller_tail_patches.is_empty() {
+    let p2a_moved_callers = !caller_tail_patches.is_empty();
+    if p2a_moved_callers {
         let by_caller: FxMap<u32, Vec<TailCallerPatch>> = caller_tail_patches
             .into_iter()
             .map(|(fid, cmap)| (fid, cmap.into_values().collect()))
@@ -2315,19 +2502,22 @@ pub(crate) fn promote_dead_and_readonly_args(
     // -------------------------------------------------------------------------
     // Phase 2B / 2C / 2D: Read-Only 2- & 3-Field Interprocedural SROA (`&(A, B)`, `&Vec<T>`, 3-word contexts)
     // -------------------------------------------------------------------------
-    // Rebuild active spans & block starts cleanly if Phase 2A moved any callers to the tail.
-    let af2 = ActiveFuncs::build(m);
-    let mut is_block_start2 = vec![false; m.n_ops];
-    {
-        let bfo = m.block_first_op.as_slice();
-        for &op_idx in &bfo[..m.n_blocks] {
-            let idx = op_idx as usize;
-            if idx < m.n_ops {
-                is_block_start2[idx] = true;
-            }
-        }
-    }
-    let calls2 = collect_direct_call_sites(m, &af2, &addr_taken, &is_block_start2);
+    // Only callees that already exhibit at least one `ReadOnly2`/`ReadOnly3` parameter can be promoted in Phase 2B.
+    let ro2_cands: Vec<u32> = if no_p2b {
+        Vec::new()
+    } else {
+        sorted_fids
+            .iter()
+            .copied()
+            .filter(|fid| {
+                analyses.get(fid).is_some_and(|an| {
+                    an.roles[..max_gprs]
+                        .iter()
+                        .any(|r| matches!(r, Some(ParamRole::ReadOnly2 { .. } | ParamRole::ReadOnly3 { .. })))
+                })
+            })
+            .collect()
+    };
 
     // Plan disjoint 2-/3-field promotions (<= 1 promoted multi-field param per callee, callers & callees disjoint).
     struct RoMultiPlan {
@@ -2349,10 +2539,16 @@ pub(crate) fn promote_dead_and_readonly_args(
     let mut ro2_used_calls: FxSet<usize> = FxSet::default();
     let mut n_ro3 = 0usize;
 
-    for &fid in &sorted_fids {
-        if no_p2b {
-            break;
-        }
+    // Only rebuild active spans/block-starts/call-sites when Phase 2B actually has candidates AND prior edits changed them.
+    let af2_owned = (p2a_moved_callers && !ro2_cands.is_empty()).then(|| ActiveFuncs::build_live(m, live_fids));
+    let af2: &ActiveFuncs = af2_owned.as_ref().unwrap_or(&af);
+    let bs2_owned = (p2a_moved_callers && !ro2_cands.is_empty()).then(|| BlockStartBits::from_module(m));
+    let is_block_start2: &BlockStartBits = bs2_owned.as_ref().unwrap_or(&is_block_start);
+    let calls2_owned = (!ro2_cands.is_empty() && (p2a_moved_callers || n_dead > 0 || n_ro1 > 0))
+        .then(|| collect_direct_call_sites(m, af2, &addr_taken, is_block_start2));
+    let calls2: &FxMap<u32, CalleeCalls> = calls2_owned.as_ref().unwrap_or(&calls_by_callee);
+
+    for &fid in &ro2_cands {
         if ro2_touched_fns.contains(&fid) {
             continue;
         }
@@ -2361,7 +2557,19 @@ pub(crate) fn promote_dead_and_readonly_args(
             continue;
         }
         let (f_lo, f_hi) = af2.bounds[fid as usize];
-        let Some(mut an) = analyze_callee(m, fid, f_lo, f_hi, &is_block_start2) else { continue };
+        let Some(mut an) = analyze_callee(
+            m.ops.as_slice(),
+            &m.fn_hints,
+            &m.param_readonly,
+            &m.func_frame_objs,
+            &m.frame_objs,
+            fid,
+            f_lo,
+            f_hi,
+            is_block_start2,
+        ) else {
+            continue;
+        };
 
         let pro = m.ops.as_slice()[f_lo];
         if pro.code != OP_PROLOGUE || pro.flags != 0 || pro.a > MAX_ORIG_FRAME_FOR_BUMP || pro.a % 8 != 0 {
@@ -2444,7 +2652,7 @@ pub(crate) fn promote_dead_and_readonly_args(
                         site.caller_fid,
                         c_lo,
                         c_hi,
-                        &is_block_start2,
+                        is_block_start2,
                         site.arg_idx,
                         site.arg_slot,
                     )
@@ -4068,5 +4276,62 @@ mod tests {
             assert_eq!(jit.call_i64(sym_hash("_entry"), 10, 20).expect("jit call"), 80);
             assert_eq!(jit.call_i64(sym_hash("_entry"), 5, 11).expect("jit call"), 47);
         }
+    }
+
+    #[test]
+    fn wave135_block_start_bits_and_reachability_gated_arg_promo() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 8, blocks: 16 }).unwrap();
+
+        // 1. Verify `BlockStartBits::any_in` across single-word, cross-word, and multi-word spans.
+        let mut bs = BlockStartBits(vec![0u64; 4]);
+        for idx in [0usize, 63, 64, 130, 191] {
+            bs.0[idx >> 6] |= 1u64 << (idx & 63);
+            assert!(bs.get(idx));
+        }
+        assert!(!bs.any_in(1, 62));
+        assert!(bs.any_in(1, 63));
+        assert!(bs.any_in(62, 65));
+        assert!(!bs.any_in(65, 129));
+        assert!(bs.any_in(65, 130));
+        assert!(bs.any_in(1, 190));
+        assert!(!bs.any_in(131, 190));
+        assert!(bs.any_in(131, 191));
+        assert!(!bs.any_in(10, 5));
+
+        // 2. Live callee `helper(x, dead)` + live caller `entry` + UNREACHABLE `dead_taker` taking `OP_FUNCADDR(helper)`.
+        let helper = m.declare_func();
+        let entry = m.declare_func();
+        let dead_taker = m.declare_func();
+        m.entry_func = entry.0;
+        {
+            let mut b = FuncBuilder::new(&mut m, helper, 0);
+            let x = b.param(TY_I64, 0);
+            let _dead = b.param(TY_I64, 1);
+            let k = b.konst_new(TY_I64, 1);
+            let r = b.bin_new(OP_ADD, TY_I64, x, k);
+            b.ret_val(TY_I64, r);
+            b.finish();
+        }
+        {
+            let mut b = FuncBuilder::new(&mut m, entry, 0);
+            let x = b.param(TY_I64, 0);
+            let y = b.param(TY_I64, 1);
+            let r = b.call(helper, &[(TY_I64, x), (TY_I64, y)], Some(TY_I64)).unwrap();
+            b.ret_val(TY_I64, r);
+            b.finish();
+        }
+        {
+            let mut b = FuncBuilder::new(&mut m, dead_taker, 0);
+            let fp = b.slot(TY_PTR);
+            b.func_addr(fp, helper);
+            b.ret_val(TY_PTR, fp);
+            b.finish();
+        }
+
+        // With `live_fids = [true, true, false]`, `dead_taker` is ignored so `helper`'s dead param IS eliminated!
+        let live_fids = [true, true, false];
+        let (dead_stripped, ..) = promote_dead_and_readonly_args_live(&mut m, false, Some(&live_fids));
+        assert_eq!(dead_stripped, 1, "reachability-gated arg_promo must ignore dead OP_FUNCADDR and strip dead param");
     }
 }

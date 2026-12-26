@@ -24,14 +24,24 @@ pub fn glue(cl: u32) -> u32 {
     GLUE[cl as usize & 127] as u32
 }
 
+const _: () = assert!(
+    c::RPAREN == c::LPAREN + 1
+        && c::LBRACK == c::LPAREN + 2
+        && c::RBRACK == c::LPAREN + 3
+        && c::LBRACE == c::LPAREN + 4
+        && c::RBRACE == c::LPAREN + 5
+);
+
 #[inline(always)]
 pub fn is_open_c(cl: u32) -> bool {
-    cl == c::LPAREN as u32 || cl == c::LBRACK as u32 || cl == c::LBRACE as u32
+    let d = cl.wrapping_sub(c::LPAREN as u32);
+    d < 6 && (d & 1) == 0
 }
 
 #[inline(always)]
 pub fn is_close_c(cl: u32) -> bool {
-    cl == c::RPAREN as u32 || cl == c::RBRACK as u32 || cl == c::RBRACE as u32
+    let d = cl.wrapping_sub(c::LPAREN as u32);
+    d < 6 && (d & 1) != 0
 }
 
 /// The token-tree and class arrays a unit reads, as bare pointers (no lengths: the interpreter loop is short of

@@ -32,6 +32,23 @@ impl<'a> B<'a, '_> {
         out
     }
 
+    /// If binding `node` sits directly inside a struct/tuple-struct variant pattern (`Either::First(x)` or
+    /// `Either::First { f: x }`), returns that variant's `DefId`.
+    pub(crate) fn binding_variant(&self, node: u32) -> Option<u32> {
+        let mut p = self.tb.body.parent[node as usize];
+        if p != NONE && self.kind(p) == k::PAT_FIELD {
+            p = self.tb.body.parent[p as usize];
+        }
+        if p == NONE || !matches!(self.kind(p), k::PAT_STRUCT | k::PAT_TUPLE_STRUCT) {
+            return None;
+        }
+        std::iter::once(p).chain(self.kids(p).into_iter().take(1)).find_map(|c| {
+            let r = self.tb.body.res[c as usize];
+            (res::class(r) == res::DEF && self.cx.w.kind(res::payload(r)) == concorde_resolve::consts::dk::VARIANT)
+                .then_some(res::payload(r))
+        })
+    }
+
     /// The fields of the struct or variant a struct-like pattern names (by its resolution).
     fn pat_fields(&self, p: u32) -> Option<&'a [u32]> {
         let cands = std::iter::once(p).chain(self.kids(p).into_iter().take(1));
@@ -296,6 +313,9 @@ impl<'a> B<'a, '_> {
         };
         if mode == 0 && lv != NONE && v != NONE {
             self.set_val_flag(lv, self.val_flags(v));
+            if let Some(ci) = self.val_closure_idx(v) {
+                self.k.val_closures.push((lv, ci));
+            }
             let tmask = self.tuple_inner_only_mask(v);
             if tmask != 0 {
                 self.k.tuple_inner_only_vals.push((lv, tmask));

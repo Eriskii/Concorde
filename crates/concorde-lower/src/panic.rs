@@ -63,6 +63,13 @@ impl Fx<'_, '_, '_> {
 
     /// `panic_impl(info)`, declared `extern "Rust"` in `panic_fmt`: the program's `#[panic_handler]` fn.
     pub fn panic_impl_call(&mut self, vals: &[(V, u32)], ret: u32) -> R<V> {
+        // A const panic is a failed compile-time evaluation, never a call to the runtime panic handler.
+        // Emit a trap rather than failing lowering so untaken panic branches in const functions still lower.
+        if self.cx.ceval.mode {
+            self.b.trap();
+            self.b.block();
+            return Ok(V::Zst);
+        }
         let h = self.cx.panic_handler.ok_or("a panic needs a `#[panic_handler]` function")?;
         let f = self.cx.func_id(self.b.m, Key::item(h, vec![]));
         self.emit_call(crate::call::Target::Direct(f), vals, ret)

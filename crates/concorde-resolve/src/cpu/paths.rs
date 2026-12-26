@@ -111,9 +111,6 @@ fn resolve_segs(a: &Arena, t: &Tables, d: u32, m: u32, cr: u32, sw: &[u32], ns_l
             }
             if has_generics(kd) {
                 r = generics_lookup(a, t, x, ns0, w);
-                if r == 0 && n == 1 && ns_last == NS_TYPE {
-                    r = generics_lookup(a, t, x, NS_VALUE, w);
-                }
             }
             x = t.defs[x as usize].parent;
         }
@@ -123,12 +120,6 @@ fn resolve_segs(a: &Arena, t: &Tables, d: u32, m: u32, cr: u32, sw: &[u32], ns_l
                 r = l.res;
                 if l.ambig {
                     flags |= pf::AMBIGUOUS;
-                }
-            }
-            if r == 0 && n == 1 && ns_last == NS_TYPE {
-                let l = t.lex_lookup(m, cr, NS_VALUE, w, NONE, [NONE; 3]);
-                if l.st == St::Found {
-                    r = l.res;
                 }
             }
         }
@@ -223,26 +214,30 @@ pub fn resolve(a: &Arena, t: &Tables, paths: &[u32]) -> Vec<(u32, u32, u32)> {
         if m == NONE {
             m = df.cidx;
         }
-        let mut sw = Vec::with_capacity(4);
+        let mut sw_buf = [0u32; 16];
+        let mut n_sw = 0usize;
         let end = node + a.size[node as usize];
         let mut c = node + 1;
         // A leading `::`, as in a body (`shaders/paths.metal`, `res_paths`).
         let global = (a.head[node as usize] >> 16) & k::F_GLOBAL != 0;
         if global {
-            sw.push(seg::ROOT);
+            sw_buf[0] = seg::ROOT;
+            n_sw = 1;
         }
         let mut first_seg_tok = a.tok_lo[node as usize];
         let mut have_first = false;
         while c < end {
-            if a.kind(c) == k::PATH_SEG as u32 && sw.len() < 16 {
+            if a.kind(c) == k::PATH_SEG as u32 && n_sw < 16 {
                 if !have_first {
                     first_seg_tok = a.tok_lo[c as usize];
                     have_first = true;
                 }
-                sw.push(seg_word(a, &t.wk, c, cr));
+                sw_buf[n_sw] = seg_word(a, &t.wk, c, cr);
+                n_sw += 1;
             }
             c = c.saturating_add(a.size[c as usize].max(1));
         }
+        let sw = &sw_buf[..n_sw];
         let hd = a.head[node as usize];
         let qself = (hd & 0xFFFF) == k::TY_PATH as u32 && (hd >> 16) & k::F_QSELF != 0;
         let nt = a.payload[node as usize] as usize + global as usize;
@@ -269,7 +264,19 @@ pub fn resolve(a: &Arena, t: &Tables, paths: &[u32]) -> Vec<(u32, u32, u32)> {
                 o.flags |= pf::QSELF;
                 o
             } else {
-                resolve_segs(a, t, d, m_in, cr_in, &sw, NS_TYPE, ed)
+                let p = resolve_segs(a, t, d, m_in, cr_in, &sw, NS_TYPE, ed);
+                // Only bare generic arguments (`Foo<N>`) fall back to the value namespace after a type miss.
+                let parent = a.parent[node as usize];
+                if p.flags & pf::UNRESOLVED != 0
+                    && sw.len() == 1
+                    && a.kind(node) == k::TY_PATH as u32
+                    && a.size[node as usize] == 2
+                    && crate::query::may_be_const(a.kind(parent) as u16, a.flags(parent), a.flags(node + 1))
+                {
+                    resolve_segs(a, t, d, m_in, cr_in, &sw, NS_VALUE, ed)
+                } else {
+                    p
+                }
             }
         };
         let is_unres = |o: &Out| o.res == 0 || res::class(o.res) == res::ERR || o.flags & pf::UNRESOLVED != 0;

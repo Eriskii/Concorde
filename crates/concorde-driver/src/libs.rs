@@ -70,6 +70,9 @@ pub struct Manifest {
     /// Pre-scanned `(extern crate test, extern crate proc_macro)` flags from the crate root so `pipeline::front_options`
     /// never re-reads hundreds of library root `.rs` files from disk (`None` falls back to reading `root` once).
     pub sysroot_externs: Option<(bool, bool)>,
+    /// Pre-scanned minimal stdlib tier (`CoreOnly` / `CoreAlloc` / `FullStd`) for `FTLC #8` tiered `STD_GRAPH`
+    /// (`None` on legacy manifests -> conservatively `FullStd`).
+    pub std_tier: Option<concorde_load::StdTier>,
 }
 
 /// The disambiguator of a crate named `name` built with `-C metadata` values `metadata` (rustc's `StableCrateId` plays
@@ -159,6 +162,9 @@ impl Manifest {
         if let Some((t, pm)) = self.sysroot_externs {
             line(&mut s, "sysroot-externs", match (t, pm) { (false, false) => "0", (true, false) => "t", (false, true) => "p", (true, true) => "tp" });
         }
+        if let Some(tier) = self.std_tier {
+            line(&mut s, "std-tier", tier.tag());
+        }
         s
     }
 
@@ -200,6 +206,14 @@ impl Manifest {
                 "metadata" => m.metadata.push(v.into()),
                 "target" => m.target = Some(v.into()),
                 "sysroot-externs" => m.sysroot_externs = Some((v.contains('t'), v.contains('p'))),
+                "std-tier" => {
+                    m.std_tier = match v {
+                        "core" => Some(concorde_load::StdTier::CoreOnly),
+                        "alloc" => Some(concorde_load::StdTier::CoreAlloc),
+                        "std" => Some(concorde_load::StdTier::FullStd),
+                        _ => None,
+                    };
+                }
                 _ => {}
             }
         }
@@ -266,10 +280,251 @@ pub fn extern_crates(src: &str) -> Vec<String> {
     v
 }
 
-/// Pre-scanned `(extern crate test, extern crate proc_macro)` flags from a crate root's source text.
-pub fn sysroot_extern_flags(src: &str) -> (bool, bool) {
-    let ex = extern_crates(src);
-    (ex.iter().any(|n| n == "test"), ex.iter().any(|n| n == "proc_macro"))
+/// Comment-, string-, and `#[cfg(...)]`-aware scan for active `extern crate test` / `extern crate proc_macro` items
+/// under `(cfgs, target)`: skips comments, doc-tests, string/raw-string literals, and entire items/blocks guarded by a
+/// `#[cfg(...)]` predicate that provably evaluates to `false` (e.g. `#[cfg(test)] extern crate test;` or
+/// `#[cfg(test)] mod tests { extern crate test; }` on non-`--test` builds).
+pub fn sysroot_extern_flags_active(src: &str, cfgs: &[String], target: concorde_load::TargetSpec) -> (bool, bool) {
+    if !src.contains("extern") || !src.contains("crate") {
+        return (false, false);
+    }
+    let b = src.as_bytes();
+    let n = b.len();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let skip_ws_comments = |mut i: usize| -> usize {
+        loop {
+            while i < n && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i + 1 < n && b[i] == b'/' && b[i + 1] == b'/' {
+                i += 2;
+                while i < n && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i + 1 < n && depth > 0 {
+                    if b[i] == b'/' && b[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if b[i] == b'*' && b[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            return i;
+        }
+    };
+    let skip_str_or_raw = |i: usize| -> Option<usize> {
+        let mut j = i;
+        if b[j] == b'"' {
+            j += 1;
+            while j < n {
+                if b[j] == b'\\' {
+                    j += 2;
+                } else if b[j] == b'"' {
+                    return Some(j + 1);
+                } else {
+                    j += 1;
+                }
+            }
+            return Some(n);
+        }
+        // `b"..."`, `c"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+        let prev_ident = i > 0 && is_ident(b[i - 1]);
+        if prev_ident {
+            return None;
+        }
+        if matches!(b[j], b'b' | b'c') && j + 1 < n {
+            if b[j + 1] == b'"' {
+                j += 2;
+                while j < n {
+                    if b[j] == b'\\' {
+                        j += 2;
+                    } else if b[j] == b'"' {
+                        return Some(j + 1);
+                    } else {
+                        j += 1;
+                    }
+                }
+                return Some(n);
+            }
+            if b[j + 1] == b'r' {
+                j += 1;
+            } else {
+                return None;
+            }
+        }
+        if b[j] == b'r' {
+            let mut k = j + 1;
+            let mut hashes = 0usize;
+            while k < n && b[k] == b'#' {
+                hashes += 1;
+                k += 1;
+            }
+            if k < n && b[k] == b'"' {
+                k += 1;
+                while k < n {
+                    if b[k] == b'"' {
+                        let mut h = 0usize;
+                        let mut m = k + 1;
+                        while h < hashes && m < n && b[m] == b'#' {
+                            h += 1;
+                            m += 1;
+                        }
+                        if h == hashes {
+                            return Some(m);
+                        }
+                    }
+                    k += 1;
+                }
+                return Some(n);
+            }
+        }
+        None
+    };
+    let skip_char_lit = |i: usize| -> Option<usize> {
+        if b[i] != b'\'' {
+            return None;
+        }
+        if i + 2 < n && b[i + 1] == b'\\' {
+            let mut k = i + 3;
+            while k < n && k <= i + 12 && b[k] != b'\'' && b[k] != b'\n' {
+                k += 1;
+            }
+            if k < n && b[k] == b'\'' {
+                return Some(k + 1);
+            }
+        } else if i + 1 < n && b[i + 1] != b'\'' && b[i + 1] != b'\n' {
+            let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+            if b.get(i + 1 + ch_len) == Some(&b'\'') {
+                return Some(i + 2 + ch_len);
+            }
+        }
+        None
+    };
+    let match_delim = |open: usize, open_b: u8, close_b: u8| -> usize {
+        let mut i = open + 1;
+        let mut depth = 1usize;
+        while i < n && depth > 0 {
+            let ws = skip_ws_comments(i);
+            if ws >= n {
+                return n;
+            }
+            i = ws;
+            if let Some(end) = skip_str_or_raw(i).or_else(|| skip_char_lit(i)) {
+                i = end;
+                continue;
+            }
+            if b[i] == open_b {
+                depth += 1;
+            } else if b[i] == close_b {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        i
+    };
+    let skip_disabled_item = |mut i: usize| -> usize {
+        // Skip chained outer attributes (`#[...]`) and the item body up to its terminating `;` or `{ ... }`.
+        loop {
+            i = skip_ws_comments(i);
+            if i >= n {
+                return n;
+            }
+            if b[i] == b'#' && b.get(i + 1) == Some(&b'[') {
+                i = match_delim(i + 1, b'[', b']');
+                continue;
+            }
+            break;
+        }
+        while i < n {
+            let ws = skip_ws_comments(i);
+            if ws >= n {
+                return n;
+            }
+            i = ws;
+            if let Some(end) = skip_str_or_raw(i).or_else(|| skip_char_lit(i)) {
+                i = end;
+                continue;
+            }
+            match b[i] {
+                b'(' => i = match_delim(i, b'(', b')'),
+                b'[' => i = match_delim(i, b'[', b']'),
+                b'{' => return match_delim(i, b'{', b'}'),
+                b';' => return i + 1,
+                b'}' => return i,
+                _ => i += 1,
+            }
+        }
+        n
+    };
+
+    let (mut has_test, mut has_pm) = (false, false);
+    let mut i = 0usize;
+    while i < n {
+        i = skip_ws_comments(i);
+        if i >= n {
+            break;
+        }
+        if let Some(end) = skip_str_or_raw(i).or_else(|| skip_char_lit(i)) {
+            i = end;
+            continue;
+        }
+        if b[i] == b'#' && b.get(i + 1) == Some(&b'[') {
+            let close = match_delim(i + 1, b'[', b']');
+            let inner = src.get(i + 2..close.saturating_sub(1)).unwrap_or("").trim();
+            if let Some(rest) = inner.strip_prefix("cfg")
+                && let Some(pred) = rest.trim_start().strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+                && crate::cfgtext::eval_cfg(pred, cfgs, target) == Some(false)
+            {
+                i = skip_disabled_item(close);
+                continue;
+            }
+            i = close;
+            continue;
+        }
+        if b[i] == b'#' && b.get(i + 1) == Some(&b'!') && b.get(i + 2) == Some(&b'[') {
+            i = match_delim(i + 2, b'[', b']');
+            continue;
+        }
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && is_ident(b[i]) {
+                i += 1;
+            }
+            if &b[start..i] == b"extern" {
+                let j = skip_ws_comments(i);
+                if b.get(j..j + 5) == Some(b"crate") && !b.get(j + 5).copied().is_some_and(is_ident) {
+                    let k = skip_ws_comments(j + 5);
+                    let mut end = k;
+                    while end < n && is_ident(b[end]) {
+                        end += 1;
+                    }
+                    match &b[k..end] {
+                        b"test" => has_test = true,
+                        b"proc_macro" => has_pm = true,
+                        _ => {}
+                    }
+                    if has_test && has_pm {
+                        return (true, true);
+                    }
+                    i = end;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    (has_test, has_pm)
 }
 
 /// Whether environment variable `k` is a Cargo/rustc build variable safe to persist in a `concorde-lib 1` manifest
@@ -341,25 +596,68 @@ pub(crate) fn scan_env_macros(src: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Custom environment variable keys referenced by `env!`/`option_env!` in this library crate (supports `cargo:rustc-env`).
-fn crate_env_vars(root: &Path, src: &str, include_tests: bool) -> Vec<String> {
-    let (_, _, per_file) = crate::modwalk::walk_crate_stream_par(root, src, include_tests, |_, text| {
-        let mut v = Vec::new();
-        scan_env_macros(text, &mut v);
-        v
-    });
+/// Extracts active Cargo feature names (`feature=foo` or `feature="foo"`) from normalized `Cfg::user_cfgs()`.
+pub(crate) fn features_of_cfgs(cfgs: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    for v in per_file {
-        for k in v {
-            if !out.iter().any(|x| x == &k) {
-                out.push(k);
+    for c in cfgs {
+        if let Some(rest) = c.strip_prefix("feature=") {
+            let feat = rest.trim().trim_matches('"');
+            if !feat.is_empty() && !out.iter().any(|x| x == feat) {
+                out.push(feat.to_string());
             }
         }
     }
     out
 }
 
-fn build_manifest_with_env(cfg: &Cfg, ty: &str, root: &Path, src: &str, extra_env: &[String]) -> Manifest {
+/// Scans `root` + submodules (skipping `modwalk` completely when `root` has no `mod`/`include!` items) to collect
+/// custom `env!`/`option_env!` keys and the crate's minimal [`concorde_load::StdTier`].
+fn crate_env_and_tier(
+    root: &Path,
+    src: &str,
+    include_tests: bool,
+    features: &[String],
+    cfgs: &[String],
+) -> (Vec<String>, concorde_load::StdTier) {
+    use concorde_load::StdTier;
+    let root_tier = concorde_load::detect_crate_std_tier(src.as_bytes(), [], features, cfgs);
+    if !crate::modwalk::has_submodules_or_includes(src) {
+        let mut out = Vec::new();
+        scan_env_macros(src, &mut out);
+        return (out, root_tier);
+    }
+    let check_sub_tier = root_tier != StdTier::FullStd;
+    let (_, _, per_file) = crate::modwalk::walk_crate_stream_par(root, src, include_tests, |path, text| {
+        let mut v = Vec::new();
+        scan_env_macros(text, &mut v);
+        let t = if check_sub_tier && path != root {
+            concorde_load::detect_crate_std_tier(b"#![no_std]\n", [text.as_bytes()], features, cfgs)
+        } else {
+            StdTier::CoreOnly
+        };
+        (v, t)
+    });
+    let mut out = Vec::new();
+    let mut tier = root_tier;
+    for (v, t) in per_file {
+        tier = tier.max(t);
+        for k in v {
+            if !out.iter().any(|x| x == &k) {
+                out.push(k);
+            }
+        }
+    }
+    (out, tier)
+}
+
+fn build_manifest_with_env(
+    cfg: &Cfg,
+    ty: &str,
+    root: &Path,
+    src: &str,
+    extra_env: &[String],
+    std_tier: concorde_load::StdTier,
+) -> Manifest {
     let name = crate_name(root, src, cfg.crate_name.as_deref());
     let mut env: Vec<(String, String)> = Vec::with_capacity(cfg.env_set.len() + extra_env.len() + 32);
     env.extend(cfg.env_set.iter().cloned());
@@ -379,13 +677,15 @@ fn build_manifest_with_env(cfg: &Cfg, ty: &str, root: &Path, src: &str, extra_en
         || cfg.framework_dirs.iter().any(|d| !d.starts_with('/'));
     let cwd = needs_cwd.then(|| std::env::current_dir().ok()).flatten();
     let cwd_ref = cwd.as_deref();
+    let user_cfgs = cfg.user_cfgs();
+    let sysroot_externs = Some(sysroot_extern_flags_active(src, &user_cfgs, cfg.target));
     Manifest {
         name,
         crate_type: ty.to_string(),
         edition: cfg.edition,
         root: root.to_path_buf(),
         given: cfg.shown_path(&cfg.file),
-        cfgs: cfg.user_cfgs(),
+        cfgs: user_cfgs,
         overflow_checks: cfg.overflow_checks,
         externs: cfg.externs.iter().map(|(n, p)| (n.clone(), p.as_deref().map(|s| abs_with_cwd(s, cwd_ref)))).collect(),
         search: cfg.lib_dirs.iter().map(|d| abs_with_cwd(d, cwd_ref)).collect(),
@@ -395,7 +695,8 @@ fn build_manifest_with_env(cfg: &Cfg, ty: &str, root: &Path, src: &str, extra_en
         frameworks: cfg.frameworks.clone(),
         metadata: cfg.metadata.clone(),
         target: Some(cfg.target.triple.to_string()),
-        sysroot_externs: Some(sysroot_extern_flags(src)),
+        sysroot_externs,
+        std_tier: Some(std_tier),
     }
 }
 
@@ -424,13 +725,15 @@ pub fn manifest_of(cfg: &Cfg, ty: &str) -> Result<Manifest, String> {
 /// Like `manifest_of`, reusing already-read root source text `src` (avoids reading `lib.rs` twice in `rustc.rs`).
 pub fn manifest_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Result<Manifest, String> {
     let include_tests = cfg.cfgs.iter().any(|c| c == "test");
-    let extra_env = crate_env_vars(root, src, include_tests);
-    Ok(build_manifest_with_env(cfg, ty, root, src, &extra_env))
+    let user_cfgs = cfg.user_cfgs();
+    let features = features_of_cfgs(&user_cfgs);
+    let (extra_env, std_tier) = crate_env_and_tier(root, src, include_tests, &features, &user_cfgs);
+    Ok(build_manifest_with_env(cfg, ty, root, src, &extra_env, std_tier))
 }
 
 /// Single-pass manifest + dep-info file discovery: walks the crate's source tree ONCE via `modwalk::walk_crate_stream_par`
-/// (reusing `src`, parallelizing waves of `>= 12` modules on giant crates like `rustc_middle`) to collect both
-/// `env!`/`option_env!` keys and `(source_files, data_files)`.
+/// (reusing `src`, parallelizing waves of `>= 12` modules on giant crates like `rustc_middle`) to collect
+/// `env!`/`option_env!` keys, `StdTier`, and `(source_files, data_files)`.
 pub fn manifest_of_src_with_files(
     cfg: &Cfg,
     ty: &str,
@@ -438,20 +741,32 @@ pub fn manifest_of_src_with_files(
     src: &str,
     include_tests: bool,
 ) -> Result<(Manifest, Vec<PathBuf>, Vec<PathBuf>), String> {
-    let (files, data, per_file) = crate::modwalk::walk_crate_stream_par(root, src, include_tests, |_, text| {
+    use concorde_load::StdTier;
+    let user_cfgs = cfg.user_cfgs();
+    let features = features_of_cfgs(&user_cfgs);
+    let root_tier = concorde_load::detect_crate_std_tier(src.as_bytes(), [], &features, &user_cfgs);
+    let check_sub_tier = root_tier != StdTier::FullStd;
+    let (files, data, per_file) = crate::modwalk::walk_crate_stream_par(root, src, include_tests, |path, text| {
         let mut v = Vec::new();
         scan_env_macros(text, &mut v);
-        v
+        let t = if check_sub_tier && path != root {
+            concorde_load::detect_crate_std_tier(b"#![no_std]\n", [text.as_bytes()], &features, &user_cfgs)
+        } else {
+            StdTier::CoreOnly
+        };
+        (v, t)
     });
     let mut extra_env = Vec::new();
-    for v in per_file {
+    let mut std_tier = root_tier;
+    for (v, t) in per_file {
+        std_tier = std_tier.max(t);
         for k in v {
             if !extra_env.iter().any(|x| x == &k) {
                 extra_env.push(k);
             }
         }
     }
-    let m = build_manifest_with_env(cfg, ty, root, src, &extra_env);
+    let m = build_manifest_with_env(cfg, ty, root, src, &extra_env, std_tier);
     Ok((m, files, data))
 }
 
@@ -580,22 +895,34 @@ impl Walk<'_> {
         if path.extension().is_some_and(|e| e == "rs") {
             let root = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let c = self.cfg;
-            return Ok(Manifest {
-                name: crate_name(&root, &text, None),
-                crate_type: "lib".into(),
-                edition: c.edition,
-                root,
-                given: path.to_string_lossy().into_owned(),
-                cfgs: c.user_cfgs(),
-                overflow_checks: c.overflow_checks,
-                search: c.lib_dirs.iter().map(|d| abs(d)).collect(),
-                framework_search: c.framework_dirs.iter().map(|d| abs(d)).collect(),
-                frameworks: c.frameworks.clone(),
-                env: c.env_set.iter().cloned().chain(std::env::vars()).collect(),
-                target: Some(c.target.triple.to_string()),
-                sysroot_externs: Some(sysroot_extern_flags(&text)),
-                ..Default::default()
-            });
+            let cfgs = c.user_cfgs();
+            let features = features_of_cfgs(&cfgs);
+            let (std_tier, _) = crate::modwalk::scan_crate_std_tier_and_panic(
+                &root,
+                &text,
+                cfgs.iter().any(|f| f == "test"),
+                &features,
+                &cfgs,
+                false,
+            );
+                let sysroot_externs = Some(sysroot_extern_flags_active(&text, &cfgs, c.target));
+                return Ok(Manifest {
+                    name: crate_name(&root, &text, None),
+                    crate_type: "lib".into(),
+                    edition: c.edition,
+                    root,
+                    given: path.to_string_lossy().into_owned(),
+                    cfgs,
+                    overflow_checks: c.overflow_checks,
+                    search: c.lib_dirs.iter().map(|d| abs(d)).collect(),
+                    framework_search: c.framework_dirs.iter().map(|d| abs(d)).collect(),
+                    frameworks: c.frameworks.clone(),
+                    env: c.env_set.iter().cloned().chain(std::env::vars()).collect(),
+                    target: Some(c.target.triple.to_string()),
+                    sysroot_externs,
+                    std_tier: Some(std_tier),
+                    ..Default::default()
+                });
         }
         Err(format!(
             "{}: not a library crate (a `.rs` source or a manifest of `concorde build --crate-type lib`)",
@@ -806,11 +1133,22 @@ mod tests {
             metadata: vec!["0123abcd".into()],
             target: Some("aarch64-unknown-linux-gnu".into()),
             sysroot_externs: Some((true, false)),
+            std_tier: Some(concorde_load::StdTier::CoreAlloc),
         };
         assert_eq!(Manifest::parse(&m.to_text()).unwrap(), m);
         for flags in [None, Some((false, false)), Some((true, false)), Some((false, true)), Some((true, true))] {
             let mut m2 = m.clone();
             m2.sysroot_externs = flags;
+            assert_eq!(Manifest::parse(&m2.to_text()).unwrap(), m2);
+        }
+        for tier in [
+            None,
+            Some(concorde_load::StdTier::CoreOnly),
+            Some(concorde_load::StdTier::CoreAlloc),
+            Some(concorde_load::StdTier::FullStd),
+        ] {
+            let mut m2 = m.clone();
+            m2.std_tier = tier;
             assert_eq!(Manifest::parse(&m2.to_text()).unwrap(), m2);
         }
         assert!(Manifest::parse("fn main() {}").is_err());

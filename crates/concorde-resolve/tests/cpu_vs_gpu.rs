@@ -58,6 +58,47 @@ fn std_graph() {
 }
 
 #[test]
+fn header_const_arguments_use_the_type_namespace_first() {
+    let w = common::one_crate(
+        "t",
+        &[(
+            "lib.rs",
+            "type A = u8; struct List<T, const N: usize>([T; N]);
+             fn f<const A: usize, const N: usize>(_: A, _: List<A, N>) {}
+             fn value() {} fn bad(_: value) {}",
+        )],
+    );
+    compare(&w);
+    let paths: Vec<_> = w
+        .r
+        .paths()
+        .into_iter()
+        .filter_map(|(node, r, _)| {
+            let name = common::node_text(&w.corpus, node);
+            matches!(name.as_str(), "A" | "N" | "value").then(|| w.text(r))
+        })
+        .collect();
+    assert_eq!(paths, ["ty_alias t::A", "ty_alias t::A", "const_param t::f::N", "err"]);
+}
+
+#[test]
+fn deferred_body_generic_queries_distinguish_types_and_consts() {
+    use concorde_resolve::consts::{NS_TYPE, NS_VALUE, QUERY_GENERIC_ARG, res};
+    use concorde_resolve::query::Query;
+    let w = common::one_crate("t", &[("lib.rs", "type A = u8; fn f<const A: usize, const N: usize>() {}")]);
+    let scope = w.module("t", "");
+    let def = res::payload(w.ask("t", "f", NS_VALUE).res);
+    let query = |name, ns| Query { segs: vec![w.sym(name)], scope, def, ns };
+    let queries = [query("N", NS_TYPE), query("N", QUERY_GENERIC_ARG), query("A", QUERY_GENERIC_ARG)];
+    let arena = w.corpus.input().arena;
+    let cpu = w.r.query_cpu(&arena, &queries);
+    assert_eq!(cpu, w.r.query(&w.stack.ctx, &arena, &queries).unwrap());
+    assert_eq!(w.text(cpu[0].res), "err");
+    assert_eq!(w.text(cpu[1].res), "const_param t::f::N");
+    assert_eq!(w.text(cpu[2].res), "ty_alias t::A");
+}
+
+#[test]
 fn small_crates() {
     compare(&common::one_crate(
         "small",
@@ -67,6 +108,31 @@ fn small_crates() {
              pub use a::*; use b::{Y, Z as ZZ}; use a::E::*; pub trait Tr { type O; fn g(&self) -> Self::O; } pub fn h() -> Option<u8> { None } use nothing::here;",
         )],
     ));
+}
+
+#[test]
+fn root_extern_alias_shadows_dependency_for_paths_not_declarations() {
+    use concorde_resolve::consts::NS_TYPE;
+    let root = "extern crate storage as alloc;
+                extern crate alloc as heap;
+                pub mod nested {
+                    pub struct Table<A: alloc::Allocator<u32>>(pub A::Block);
+                    pub use alloc::Allocator as Bound;
+                    pub use heap::Vec;
+                }
+                pub mod local { extern crate alloc; pub use self::alloc::Vec; }";
+    let w = common::crates(&[
+        ("alloc", &[("lib.rs", "pub struct Vec;")], 2021, &[]),
+        ("storage", &[("lib.rs", "pub trait Allocator<T> { type Block; }")], 2021, &[]),
+        ("consumer", &[("lib.rs", root)], 2021, &[("alloc", 0), ("storage", 1)]),
+    ]);
+    compare(&w);
+    let bound = w.show("storage", "Allocator", NS_TYPE);
+    assert_eq!(w.at("consumer", "nested", "alloc::Allocator", NS_TYPE), bound);
+    assert_eq!(w.show("consumer", "nested::Bound", NS_TYPE), bound);
+    let vec = w.show("alloc", "Vec", NS_TYPE);
+    assert_eq!(w.show("consumer", "nested::Vec", NS_TYPE), vec);
+    assert_eq!(w.show("consumer", "local::Vec", NS_TYPE), vec);
 }
 
 /// A crate root with 40 `extern crate` items, each named from a module (through the extern prelude, which the root's

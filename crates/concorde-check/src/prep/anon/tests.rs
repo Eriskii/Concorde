@@ -176,6 +176,55 @@ new_expr(|slice| {
     }
 }
 
+/// Verifies `dyn FnMut` / `dyn Fn` array lengths in both inputs and return types match literal-length signatures.
+#[test]
+fn dyn_fn_const_lengths_in_inputs_and_output() {
+    let src = r#"#![no_std]
+mod limits { pub const MAX: i32 = 7; }
+const N: usize = limits::MAX as usize;
+pub type Reader<'a> = dyn Send + FnMut(usize, &mut [u8; N]) -> [u8; N + 2] + 'a;
+pub fn lookup(_: &mut Reader<'_>, _: &dyn Fn(&[u8; N + 1]), _: &dyn Fn() -> [u8; N]) {}
+pub fn literal(
+    _: &mut (dyn Send + FnMut(usize, &mut [u8; 7]) -> [u8; 9]),
+    _: &dyn Fn(&[u8; 8]),
+    _: &dyn Fn() -> [u8; 7],
+) {}
+"#;
+    let world = run_temp_front("anon_dyn_fn", src, false);
+    let dump = crate::prep::dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
+    let prep = crate::prep::prepare_world(&world, &dump, &[], 1);
+    let sig = |name| prep.sworld.ty_of[prep.facts.def(name).unwrap() as usize];
+    let lookup = sig("anon_dyn_fn::lookup");
+    assert_eq!(prep.tcx.kind(lookup), tk::FN_PTR);
+    assert!(!has_candidate(&prep.tcx, lookup));
+    assert_eq!(lookup, sig("anon_dyn_fn::literal"));
+}
+
+#[test]
+fn enum_cast_selects_distinct_const_specializations() {
+    let src = r#"#![no_std]
+enum Lang { A = 12, B }
+struct Parser<const N: u8>;
+impl Parser<{ Lang::A as u8 }> { fn parse(self) -> bool { false } }
+impl Parser<{ Lang::B as u8 }> { fn parse(self) -> u32 { 42 } }
+pub fn use_both() -> (bool, u32) { (Parser::<12>.parse(), Parser::<{ Lang::B as u8 }>.parse()) }
+"#;
+    let mut world = run_temp_front("anon_enum_cast", src, true);
+    let want = ["anon_enum_cast::use_both".to_owned()];
+    let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
+    let lang = crate::cx::Lang::new(&prep.facts);
+    let mut chk = crate::cx::Chk::new(
+        &prep.facts,
+        &prep.sworld,
+        concorde_ty::solve_cpu::Solver::new(&prep.sworld, prep.tcx),
+        &lang,
+        prep.bodies.iter().collect(),
+    );
+    chk.run();
+    let (_, verdicts) = chk.typed_with_verdicts(false);
+    assert_eq!(verdicts, [crate::exec::Verdict::Clean]);
+}
+
 #[test]
 fn fold_prim_layout_only_folds_std_core_mem_paths() {
     let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();

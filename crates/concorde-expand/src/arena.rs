@@ -121,6 +121,30 @@ impl Arena {
     pub fn children(&self, i: usize) -> Children<'_> {
         Children { a: self, c: i + 1, end: self.end(i).min(self.len()) }
     }
+    /// Only synthetic interpolated-expression groups (`F_PAREN_INVISIBLE`) transmit statement position.
+    #[inline]
+    pub(crate) fn invisible_expr(&self, i: usize) -> bool {
+        self.kind(i) == k::E_PAREN && self.flags(i) & F_PAREN_INVISIBLE != 0
+    }
+    /// Parser turns direct `m!();`/`m!{}` into `STMT_MACRO`. Two statement `E_MACRO` forms need the same
+    /// statement-list entry & splice rule:
+    /// - `$e;` (`STMT_SEMI`) where `$e` itself is a macro call through synthetic invisible groups;
+    /// - bare `m!()` (`STMT_EXPR`) ending an expanded statement list (appended outside its parent's original subtree,
+    ///   not a normal block tail expression).
+    #[inline]
+    pub fn statement_macro(&self, mut i: usize) -> Option<usize> {
+        let semi = match self.kind(i) {
+            k::STMT_SEMI => true,
+            k::STMT_EXPR if self.parent[i] != NONE && i >= self.end(self.parent[i] as usize) => false,
+            _ => return None,
+        };
+        loop {
+            i = self.children(i).find(|&c| self.kind(c) != k::ATTR)?;
+            if !semi || !self.invisible_expr(i) {
+                return (self.kind(i) == k::E_MACRO).then_some(i);
+            }
+        }
+    }
     /// Does the node's payload hold a token index (rebased when a segment is merged)?
     #[inline(always)]
     pub fn payload_is_token_of(head: u32, payload: u32) -> bool {

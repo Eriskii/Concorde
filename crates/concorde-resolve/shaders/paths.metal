@@ -70,11 +70,10 @@ __attribute__((always_inline)) inline uint self_res(device const uint4* d0, uint
 }
 
 // The first segment `w` of a path written in def `d` (module m, crate cr): generic parameters of the enclosing items,
-// then the module scope. 0 if nothing is found. A single-segment type path also tries the value namespace (a const
-// parameter or const item as a generic argument).
+// then the module scope in the same namespace. 0 if nothing is found.
 __attribute__((noinline)) FirstF first_named_ool(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr, uint w,
-    uint ns0, uint ns_last, uint n, RFuel ovf
+    uint ns0, RFuel ovf
 ) {
     uint flags = 0u;
     uint3 none3 = uint3(NONE, NONE, NONE);
@@ -87,17 +86,12 @@ __attribute__((noinline)) FirstF first_named_ool(
         if (k == DK_MOD) break;
         if (has_generics(k)) {
             res = generics_lookup(a, d0, n_defs, x, ns0, w, ovf);
-            if (res == 0u && n == 1u && ns_last == NS_TYPE) res = generics_lookup(a, d0, n_defs, x, NS_VALUE, w, ovf);
         }
         x = d0[x].w;
     }
     if (res == 0u) {
         Look r = lex_lookup(t, m, cr, ns0, w, NONE, none3, ovf);
         if (r.status == LK_FOUND) { res = r.res; if ((r.flags & 1u) != 0u) flags |= PF_AMBIGUOUS; }
-        if (res == 0u && n == 1u && ns_last == NS_TYPE) {
-            r = lex_lookup(t, m, cr, NS_VALUE, w, NONE, none3, ovf);
-            if (r.status == LK_FOUND) res = r.res;
-        }
     }
     return firstf(res, flags, ovf);
 }
@@ -105,9 +99,9 @@ __attribute__((noinline)) FirstF first_named_ool(
 // `first_named_ool` with the thread's fuel in and out; the flags it finds are added to `flags`.
 __attribute__((always_inline)) inline uint first_named(
     thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr, uint w,
-    uint ns0, uint ns_last, uint n, thread uint& flags, thread RFuel& ovf
+    uint ns0, thread uint& flags, thread RFuel& ovf
 ) {
-    FirstF r = first_named_ool(t, a, d0, n_defs, d, m, cr, w, ns0, ns_last, n, ovf);
+    FirstF r = first_named_ool(t, a, d0, n_defs, d, m, cr, w, ns0, ovf);
     ovf = r.f;
     flags |= r.flags;
     return r.res;
@@ -224,7 +218,7 @@ __attribute__((noinline)) PathOutF resolve_segs_ool(
             return pathf(o, ovf);
         }
         uint ns0 = (n == 1u) ? ns_last : NS_TYPE;
-        res = first_named(t, a, d0, n_defs, d, m, cr, w, ns0, ns_last, n, o.flags, ovf);
+        res = first_named(t, a, d0, n_defs, d, m, cr, w, ns0, o.flags, ovf);
         if (res == 0u) { o.res = res_make(RC_ERR, 0u); o.flags |= PF_UNRESOLVED; o.rest = n; return pathf(o, ovf); }
         i = 1;
     }
@@ -241,6 +235,24 @@ __attribute__((always_inline)) inline PathOut resolve_segs(
     PathOutF r = resolve_segs_ool(t, a, d0, n_defs, d, m, cr, sw, n, ns_last, ed_idx, ovf);
     ovf = r.f;
     return r.o;
+}
+
+// Only bare generic arguments (`Foo<N>`) fall back to the value namespace after a type miss.
+inline bool may_be_const(thread const Arena& a, uint i, uint n) {
+    if (n != 1u || kind_of(a.head[i]) != K_TY_PATH || a.size[i] != 2u) return false;
+    uint ph = a.head[a.parent[i]];
+    return (kind_of(ph) == K_GENERIC_ARGS || (kind_of(ph) == K_PATH_SEG && (flags_of(ph) & A_F_ANGLE) != 0u))
+        && (flags_of(a.head[i + 1u]) & (A_F_ANGLE | A_F_PAREN_ARGS)) == 0u;
+}
+
+inline PathOut resolve_header(
+    thread const Tab& t, thread const Arena& a, device const uint4* d0, uint n_defs, uint d, uint m, uint cr,
+    thread const uint* sw, uint n, uint ed, uint node, thread RFuel& ovf
+) {
+    PathOut p = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, n, NS_TYPE, ed, ovf);
+    if ((p.flags & PF_UNRESOLVED) != 0u && may_be_const(a, node, n))
+        p = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, n, NS_VALUE, ed, ovf);
+    return p;
 }
 
 // `<T as Trait>::Name` from the resolution `o` of its trait path (the first `nt` of `n` segments): the trait's item
@@ -381,13 +393,13 @@ kernel void res_paths(
             uint sed = crates[scr].w & 3u;
             o = qself
                 ? resolve_qself(t, a, d0, n_defs, d, sm, scr, sw, ns_, nt, NS_TYPE, sed, ovf)
-                : resolve_segs(t, a, d0, n_defs, d, sm, scr, sw, ns_, NS_TYPE, sed, ovf);
+                : resolve_header(t, a, d0, n_defs, d, sm, scr, sw, ns_, sed, node, ovf);
         }
     }
     if (o.res == 0u || res_class(o.res) == RC_ERR || (o.flags & PF_UNRESOLVED) != 0u) {
         o = qself
             ? resolve_qself(t, a, d0, n_defs, d, m, cr, sw, ns_, nt, NS_TYPE, ed, ovf)
-            : resolve_segs(t, a, d0, n_defs, d, m, cr, sw, ns_, NS_TYPE, ed, ovf);
+            : resolve_header(t, a, d0, n_defs, d, m, cr, sw, ns_, ed, node, ovf);
     }
     if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
     pres[p] = o.res;
@@ -397,7 +409,7 @@ kernel void res_paths(
 
 // Path queries: resolve segment words in a given scope. Serves tests, macro paths (`concorde-expand`) and the body
 // resolver. qinfo = (offset into qseg, number of segments, scope module container, def whose generics are in scope
-// (or NONE)); the namespace of the last segment comes in the high bits of qflags_in (0 type, 1 value, 2 macro).
+// (or NONE)); `qns` is the final segment's namespace (`NS_TYPE`, `NS_VALUE`, `NS_MACRO`) or `QUERY_GENERIC_ARG`.
 kernel void res_query(
     TAB_PARAMS,
     device const uint*  head      [[buffer(17)]],
@@ -427,7 +439,11 @@ kernel void res_query(
     for (uint i = 0; i < cnt; i++) sw[i] = qseg[qi.x + i];
     uint m = qi.z;
     uint cr = t.cinfo[m].w;
-    PathOut o = resolve_segs(t, a, d0, n_defs, qi.w, m, cr, sw, cnt, qns[q], crates[cr].w & 3u, ovf);
+    uint ed = crates[cr].w & 3u;
+    bool arg = qns[q] == QUERY_GENERIC_ARG;
+    PathOut o = resolve_segs(t, a, d0, n_defs, qi.w, m, cr, sw, cnt, arg ? NS_TYPE : qns[q], ed, ovf);
+    if (arg && (o.flags & PF_UNRESOLVED) != 0u)
+        o = resolve_segs(t, a, d0, n_defs, qi.w, m, cr, sw, cnt, NS_VALUE, ed, ovf);
     if (o.rest > PF_REST_MASK) o.rest = PF_REST_MASK;
     qout[q] = uint2(o.res, o.flags | o.rest);
     if ((ovf.bits & OVF_FUEL) != 0u) atomic_fetch_add_explicit(&t.status[ST_FUEL], 1u, memory_order_relaxed);

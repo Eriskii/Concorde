@@ -1183,8 +1183,8 @@ mod tests {
         let toks = Toks {
             kind: (0..n_toks).map(|i| (i & 0xFF) as u8).collect(),
             flags: (0..n_toks).map(|i| ((i * 7) & 0xFF) as u8).collect(),
-            lo: vec![0; n_toks],
-            hi: vec![0; n_toks],
+            lo: vec![0; n_toks].into(),
+            hi: vec![0; n_toks].into(),
             aux: (0..n_toks).map(|i| (i as u32).wrapping_mul(2654435761)).collect(),
             ctx: vec![0; n_toks],
         };

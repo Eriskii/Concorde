@@ -418,6 +418,11 @@ pub struct BodyInfo<'w> {
     pub has_closure_like: bool,
     /// True if the body's `ParamEnv` (or its transitive supertraits / trait aliases) may contain a `Deref` bound.
     pub has_deref_pred: bool,
+    /// Pending method call waiting on an open inherent receiver vs visible trait candidate so later expressions
+    /// cannot prematurely unify the receiver before prior expressions finish. `probe_limit` is the last global node
+    /// of the receiver (`NONE` once released).
+    pub(crate) waiting_method: u32,
+    pub(crate) probe_limit: u32,
 }
 
 /// Reusable scratch buffers for `Chk::probe`, pooled across method calls and waves via [`ChkTmp`].
@@ -454,6 +459,9 @@ pub(crate) struct ChkTmp {
     /// Per-worker cache of `(module, generics_parent) -> (Option<Arc<[u32]>>, has_deref_bound)` for sibling methods
     /// across warm single-body `on_demand` checks (`None` means `TraitScope::Borrowed(base_scope)`).
     pub(crate) sibling_scopes: FxMap<(u32, u32), (Option<std::sync::Arc<[u32]>>, bool)>,
+    /// Per-worker cache of `inherent_impl_def -> has_non_implied_predicate`, avoiding repeated `implied_sized`
+    /// scans and `xform_match_into` binding writes on ubiquitous `impl<T> Vec<T>`/`Option<T>`/`Result<T, E>` calls.
+    pub(crate) inh_imp_bounded: FxMap<u32, bool>,
 }
 
 /// Per-worker reusable storage pooled across chunks (`Chk::new_with_scratch` / `Chk::into_parts`), eliminating

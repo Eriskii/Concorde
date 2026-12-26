@@ -3,10 +3,19 @@
 //! resolver uses the same kernel for the paths it cannot answer from its own scopes.
 
 use crate::bound::{self, Bound};
-use crate::consts::{cap, pool, slot, st};
+use crate::consts::{NS_TYPE, NS_VALUE, QUERY_GENERIC_ARG, cap, pf, pool, slot, st};
 use crate::rounds::bind_tab;
 use crate::tables::Resolved;
 use concorde_gpu::MetalContext;
+use concorde_syntax::ast as k;
+
+/// Whether a bare single-segment type path may be reinterpreted as a const generic argument (`List<N>` yes;
+/// `List<N<>>`, `List<N()>`, `Fn(N)` no).
+#[inline]
+pub fn may_be_const(parent_kind: u16, parent_flags: u32, segment_flags: u32) -> bool {
+    (parent_kind == k::GENERIC_ARGS || (parent_kind == k::PATH_SEG && parent_flags & k::F_ANGLE != 0))
+        && segment_flags & (k::F_ANGLE | k::F_PAREN_ARGS) == 0
+}
 
 /// Queries per command buffer: its pool (`consts::pool::QUERY`) holds a fixed number of steps.
 const PART: usize = 1 << 16;
@@ -20,7 +29,8 @@ pub struct Query {
     pub scope: u32,
     /// DefId of the item whose generic parameters (and `Self`) are in scope, or `NONE`.
     pub def: u32,
-    /// Namespace of the last segment (`NS_TYPE`, `NS_VALUE`, `NS_MACRO`).
+    /// Namespace of the last segment (`NS_TYPE`, `NS_VALUE`, `NS_MACRO`), or `QUERY_GENERIC_ARG` for a bare generic
+    /// argument (type namespace first, value namespace fallback on miss).
     pub ns: u32,
 }
 
@@ -143,20 +153,27 @@ impl Resolved {
             let m = q.scope;
             let cr = t.cinfo[m as usize][3];
             let ed = crates[cr as usize][3] & 3;
-            let p = crate::twin::resolve_segs(
-                &t,
-                &a,
-                d0,
-                q.def,
-                m,
-                cr,
-                &q.segs[..cnt],
-                cnt as u32,
-                q.ns,
-                ed,
-                &mut ovf,
-                &mut meter,
-            );
+            let mut lookup = |ns| {
+                crate::twin::resolve_segs(
+                    &t,
+                    &a,
+                    d0,
+                    q.def,
+                    m,
+                    cr,
+                    &q.segs[..cnt],
+                    cnt as u32,
+                    ns,
+                    ed,
+                    &mut ovf,
+                    &mut meter,
+                )
+            };
+            let generic = q.ns == QUERY_GENERIC_ARG;
+            let mut p = lookup(if generic { NS_TYPE } else { q.ns });
+            if generic && p.flags & pf::UNRESOLVED != 0 {
+                p = lookup(NS_VALUE);
+            }
             let rest = p.rest.min(crate::consts::pf::REST_MASK);
             out.push(QueryResult { res: p.res, rest, flags: p.flags });
         }

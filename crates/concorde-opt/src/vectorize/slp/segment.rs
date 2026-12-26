@@ -55,6 +55,20 @@ impl View<'_> {
 }
 
 impl Values {
+    /// Clears cached per-function maps for reuse, dropping oversized backing buffers (`> 4096` entries) to cap RSS.
+    pub fn reset(&mut self) {
+        if self.places.capacity() > 4096 {
+            self.places = FxMap::default();
+        } else {
+            self.places.clear();
+        }
+        if self.from.capacity() > 4096 {
+            self.from = FxMap::default();
+        } else {
+            self.from.clear();
+        }
+    }
+
     /// `v` as an address or a 64-bit number.
     fn resolve(&mut self, w: &View, v: Val, depth: u32) -> (Option<u32>, Lin) {
         if let Some(&r) = self.places.get(&v.0) {

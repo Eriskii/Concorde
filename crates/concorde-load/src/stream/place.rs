@@ -78,6 +78,77 @@ unsafe fn out<'a, T: Copy>(c: Raw<T>, at: usize, len: usize) -> &'a mut [T] {
     unsafe { c.slice_mut(at, at + len) }
 }
 
+/// Copies `src` into `dst`, adding `delta` to each element (16-lane AArch64 NEON when enabled).
+#[inline]
+fn copy_add_u32(dst: &mut [u32], src: &[u32], delta: u32) {
+    debug_assert_eq!(dst.len(), src.len());
+    let n = src.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    if n >= 4 && concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 16 <= n` / `i + 4 <= n` keep all loads/stores in bounds and NEON is verified.
+        unsafe {
+            let vd = vdupq_n_u32(delta);
+            while i + 16 <= n {
+                vst1q_u32(dp.add(i), vaddq_u32(vld1q_u32(sp.add(i)), vd));
+                vst1q_u32(dp.add(i + 4), vaddq_u32(vld1q_u32(sp.add(i + 4)), vd));
+                vst1q_u32(dp.add(i + 8), vaddq_u32(vld1q_u32(sp.add(i + 8)), vd));
+                vst1q_u32(dp.add(i + 12), vaddq_u32(vld1q_u32(sp.add(i + 12)), vd));
+                i += 16;
+            }
+            while i + 4 <= n {
+                vst1q_u32(dp.add(i), vaddq_u32(vld1q_u32(sp.add(i)), vd));
+                i += 4;
+            }
+        }
+    }
+    while i < n {
+        dst[i] = src[i].wrapping_add(delta);
+        i += 1;
+    }
+}
+
+/// Copies `src` into `dst`, adding `delta` to every non-`NONE` element (16-lane AArch64 NEON when enabled).
+#[inline]
+fn copy_add_non_none_u32(dst: &mut [u32], src: &[u32], delta: u32) {
+    debug_assert_eq!(dst.len(), src.len());
+    let n = src.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    if n >= 4 && concorde_cpu::Capabilities::global().has_neon() {
+        use std::arch::aarch64::*;
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `i + 16 <= n` / `i + 4 <= n` keep all loads/stores in bounds and NEON is verified.
+        unsafe {
+            let vd = vdupq_n_u32(delta);
+            let vnone = vdupq_n_u32(NONE);
+            while i + 16 <= n {
+                for off in [0usize, 4, 8, 12] {
+                    let v = vld1q_u32(sp.add(i + off));
+                    let is_none = vceqq_u32(v, vnone);
+                    vst1q_u32(dp.add(i + off), vbslq_u32(is_none, vnone, vaddq_u32(v, vd)));
+                }
+                i += 16;
+            }
+            while i + 4 <= n {
+                let v = vld1q_u32(sp.add(i));
+                let is_none = vceqq_u32(v, vnone);
+                vst1q_u32(dp.add(i), vbslq_u32(is_none, vnone, vaddq_u32(v, vd)));
+                i += 4;
+            }
+        }
+    }
+    while i < n {
+        let v = src[i];
+        dst[i] = if v == NONE { NONE } else { v.wrapping_add(delta) };
+        i += 1;
+    }
+}
+
 /// Copies the token columns of the file (`kind`, `flags`, `lo`, `hi`, `aux`, `class`, `tree_match`) to token `tb`:
 /// spans are global already, symbol ids still worker-local, delimiter matches shift.
 pub fn place_tokens(cols: &Columns, b: &FileBuf, tb: usize) -> Result<(), String> {
@@ -94,10 +165,7 @@ pub fn place_tokens(cols: &Columns, b: &FileBuf, tb: usize) -> Result<(), String
         out(cols.hi.raw(), tb, n).copy_from_slice(b.hi());
         out(cols.aux.raw(), tb, n).copy_from_slice(b.aux());
         out(cols.class.raw(), tb, n).copy_from_slice(b.class());
-        let t = tb as u32;
-        for (o, &v) in out(cols.tree_match.raw(), tb, n).iter_mut().zip(b.tm()) {
-            *o = if v == NONE { NONE } else { v + t };
-        }
+        copy_add_non_none_u32(out(cols.tree_match.raw(), tb, n), b.tm(), tb as u32);
     }
     Ok(())
 }
@@ -116,19 +184,35 @@ pub fn place_arena(cols: &Columns, b: &FileBuf, tb: usize, nb: usize, ptable: &[
         out(cols.size.raw(), nb, m).copy_from_slice(b.size());
         out(cols.mark.raw(), nb, m).copy_from_slice(b.mark());
         let (t, nbase) = (tb as u32, nb as u32);
-        for (o, &v) in out(cols.parent.raw(), nb, m).iter_mut().zip(b.parent()) {
-            *o = if v == NONE { NONE } else { v + nbase };
-        }
-        for (o, &v) in out(cols.tok_lo.raw(), nb, m).iter_mut().zip(b.tok_lo()) {
-            *o = v + t;
-        }
-        for (o, &v) in out(cols.tok_hi.raw(), nb, m).iter_mut().zip(b.tok_hi()) {
-            *o = v + t;
-        }
+        copy_add_non_none_u32(out(cols.parent.raw(), nb, m), b.parent(), nbase);
+        copy_add_u32(out(cols.tok_lo.raw(), nb, m), b.tok_lo(), t);
+        copy_add_u32(out(cols.tok_hi.raw(), nb, m), b.tok_hi(), t);
         let (heads, pay) = (b.head(), b.payload());
         for ((o, &v), &h) in out(cols.payload.raw(), nb, m).iter_mut().zip(pay).zip(heads) {
             *o = if v != NONE && payload::class_of(ptable, h) == 2 { v + t } else { v };
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave120_place_neon_copy_add_bit_exact() {
+        for len in 0..=67usize {
+            let src: Vec<u32> =
+                (0..len as u32).map(|i| if i % 3 == 0 { NONE } else { i.wrapping_mul(2654435761) }).collect();
+            let mut got_a = vec![0u32; len];
+            copy_add_u32(&mut got_a, &src, 77_777);
+            let exp_a: Vec<u32> = src.iter().map(|&x| x.wrapping_add(77_777)).collect();
+            assert_eq!(got_a, exp_a, "copy_add_u32 len={len}");
+
+            let mut got_p = vec![0u32; len];
+            copy_add_non_none_u32(&mut got_p, &src, 88_888);
+            let exp_p: Vec<u32> = src.iter().map(|&x| if x == NONE { NONE } else { x.wrapping_add(88_888) }).collect();
+            assert_eq!(got_p, exp_p, "copy_add_non_none_u32 len={len}");
+        }
+    }
 }

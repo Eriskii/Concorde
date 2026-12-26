@@ -29,7 +29,7 @@ impl SlotInfo {
         let mut max_off = 0usize;
         for op in ops.iter().skip(1) {
             match op.code {
-                OP_FRAMEADDR => max_off = max_off.max((op.a as usize).saturating_add(32)),
+                OP_FRAMEADDR => max_off = max_off.max((op.a as usize).saturating_add(64)),
                 OP_COPYN => {
                     let n = op.b.max(1) as usize;
                     max_off = max_off.max((op.d as usize).saturating_add(n));
@@ -58,7 +58,7 @@ impl SlotInfo {
 
         for op in ops.iter().skip(1) {
             match op.code {
-                OP_FRAMEADDR => mark_poison(&mut poison, op.a as usize, 32),
+                OP_FRAMEADDR => mark_poison(&mut poison, op.a as usize, 64),
                 OP_COPYN => {
                     let n = op.b.max(1) as usize;
                     mark_poison(&mut poison, op.d as usize, n);
@@ -1209,7 +1209,25 @@ pub fn magic_div_rewrite(
                     consts.retain(|&(s, ssz, _)| s.saturating_add(ssz as u32) <= w || s >= w_end);
                 }
             }
-            if matches!(op.code, OP_FRAMEADDR | OP_COPYN | OP_MEMCPY | OP_CALL | OP_CALLIND | OP_CALLEXT) {
+            if matches!(
+                op.code,
+                OP_FRAMEADDR
+                    | OP_COPYN
+                    | OP_MEMCPY
+                    | OP_CALL
+                    | OP_CALLIND
+                    | OP_CALLEXT
+                    | OP_STORE
+                    | OP_STORE_IDX
+                    | OP_ATOMIC_STORE
+                    | OP_ATOMIC_XCHG
+                    | OP_ATOMIC_CAS
+                    | OP_FETCH_ADD..=OP_FETCH_NAND
+                    | OP_VST
+                    | OP_ZST
+                    | OP_INSN
+                    | OP_RAW_A64
+            ) {
                 consts.clear();
             } else if op.code == OP_CONST && matches!(op.ty, TY_I32 | TY_I64) {
                 consts.push((op.d, tsz(op.ty) as u8, op.a as u64 | ((op.b as u64) << 32)));

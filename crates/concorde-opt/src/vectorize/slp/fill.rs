@@ -26,8 +26,24 @@ struct Fill {
 
 /// Returns how many arrays are filled with vectors now.
 pub fn run(f: &mut SsaFn, target: OptTarget) -> usize {
-    let copy = |i: &Inst| matches!(i, Inst::MemCpy { .. } | Inst::SlotCopy { .. });
-    if !f.blocks.iter().any(|b| !b.is_cold && b.insts.iter().any(copy)) {
+    let has_fill_pair = |b: &crate::ir::Block| {
+        if b.is_cold {
+            return false;
+        }
+        let (mut has_store, mut has_copy) = (false, false);
+        for i in &b.insts {
+            match i {
+                Inst::Store { .. } | Inst::SlotStore { .. } => has_store = true,
+                Inst::MemCpy { .. } | Inst::SlotCopy { .. } => has_copy = true,
+                _ => {}
+            }
+            if has_store && has_copy {
+                return true;
+            }
+        }
+        false
+    };
+    if !f.blocks.iter().any(has_fill_pair) {
         return 0;
     }
     let found = find(f, target);
@@ -37,7 +53,8 @@ pub fn run(f: &mut SsaFn, target: OptTarget) -> usize {
 }
 
 fn find(f: &SsaFn, target: OptTarget) -> Vec<Fill> {
-    let (defs, preds) = (Defs::new(f), f.preds());
+    let defs = Defs::new(f);
+    let preds = if f.blocks.len() == 1 { vec![Vec::new()] } else { f.preds() };
     let w = View { f, defs: &defs, preds: &preds };
     let mut vals = Values::default();
     let mut found = Vec::new();

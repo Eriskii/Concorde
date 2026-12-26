@@ -84,11 +84,11 @@ fn peephole_coalesces_destination_copy_into_loop_increment() {
 fn peephole_preserves_frameaddr_escaped_slots() {
     let mut sc = Scratch::default();
     let mut ops = vec![
-        pro(80), kn(TY_I64, 16, 42), kn(TY_I64, 32, 99),
-        op(OP_FRAMEADDR, TY_PTR, 48, 16, 0), op(OP_LOAD, TY_I64, 56, 48, 0), reti(TY_I64, 56),
+        pro(112), kn(TY_I64, 16, 42), kn(TY_I64, 72, 99),
+        op(OP_FRAMEADDR, TY_PTR, 80, 16, 0), op(OP_LOAD, TY_I64, 88, 80, 0), reti(TY_I64, 88),
     ];
     assert_eq!(opt(&mut sc, &mut ops), 6);
-    assert_eq!((ops[0].flags, ops[1], ops[2]), (0, kn(TY_I64, 16, 42), kn(TY_I64, 32, 99)));
+    assert_eq!((ops[0].flags, ops[1], ops[2]), (0, kn(TY_I64, 16, 42), kn(TY_I64, 72, 99)));
     assert!(has_dead_d(ops[3].flags) && has_dead_d(ops[4].flags));
 }
 
@@ -1258,4 +1258,55 @@ fn wave114_peephole_preserves_measured_forget_sentinel_so_subsequent_strip_keeps
     let plan2 = concorde_codegen::strip::Funcs::reachable(&m);
     let r2_2 = plan2.of_id[f2.0 as usize] as usize;
     assert!(plan2.live[r2_2], "spec callee f2 must remain live in second strip::Funcs::reachable!");
+}
+
+#[test]
+fn wave120_frameaddr_48b_w40_w48_pins_all_6_words_during_compaction() {
+    let mut sc = Scratch::default();
+    // Reproduce exact `pm_host` `Buffer::drop` / 64B `W64` return shape:
+    // - `OP_CALL` + `OP_RETVAL 0..=7` writes 8 contiguous words into `[400, 464)` (64B `Base::Fr`).
+    // - `OP_FRAMEADDR` takes `&mut buf` at `400` and passes it to a drop call!
+    // - Frame compaction MUST keep ALL 8 words `[fa, fa + 64)` contiguous in exact +0..+56 order
+    //   and NEVER relocate words 4..7 (`+32..+56`) or overlap `fa.d` into `[fa, fa + 64)`!
+    let mut ops = vec![
+        pro(8192),
+        call(1),
+        opf(OP_RETVAL, TY_I64, 0, 400, 0, 0),
+        opf(OP_RETVAL, TY_I64, 1, 408, 0, 0),
+        opf(OP_RETVAL, TY_I64, 2, 416, 0, 0),
+        opf(OP_RETVAL, TY_I64, 3, 424, 0, 0),
+        opf(OP_RETVAL, TY_I64, 4, 432, 0, 0),
+        opf(OP_RETVAL, TY_I64, 5, 440, 0, 0),
+        opf(OP_RETVAL, TY_I64, 6, 448, 0, 0),
+        opf(OP_RETVAL, TY_I64, 7, 456, 0, 0),
+        op(OP_FRAMEADDR, TY_PTR, 5000, 400, 0),
+        opf(OP_ARG, TY_PTR, 0, 0, 5000, 0),
+        call(2),
+        ret(),
+    ];
+    let n = optimize_ops(&mut sc, &mut ops, &mut [], 0, false, true, false, Some((0, 16)));
+    let fa = ops[1..n].iter().find(|o| o.code == OP_FRAMEADDR).expect("OP_FRAMEADDR present");
+    let retvals: Vec<(u16, u32)> = ops[1..n]
+        .iter()
+        .filter(|o| o.code == OP_RETVAL)
+        .map(|o| (o.flags & 7, o.d))
+        .collect();
+    assert_eq!(retvals.len(), 8, "all 8 OP_RETVAL words must remain live: {retvals:?}");
+    for (k, &(sub, dst)) in retvals.iter().enumerate() {
+        assert_eq!(sub, k as u16);
+        assert_eq!(
+            dst,
+            fa.a + (k as u32) * 8,
+            "OP_RETVAL word {k} must stay pinned at fa.a + {} (got {dst}, fa.a={})",
+            k * 8,
+            fa.a
+        );
+    }
+    assert!(
+        fa.d + 8 <= fa.a || fa.d >= fa.a + 64,
+        "OP_FRAMEADDR dest slot {} must NOT overlap 64B object [{}, {})",
+        fa.d,
+        fa.a,
+        fa.a + 64
+    );
 }

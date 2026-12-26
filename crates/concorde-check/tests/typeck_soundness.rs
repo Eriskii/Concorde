@@ -114,6 +114,33 @@ impl Family for BoxFam {
 pub fn ok_gat_family<F: Family>(f: &F, x: u32) -> F::Member<u32> { f.wrap(x) }
 pub fn bad_gat_family_mismatch(f: &BoxFam) -> Box<bool> { f.wrap(42u32) }
 
+pub trait Run<T> { fn run(value: T); }
+pub trait Builder<X = ()> { type Item<T>: Run<T>; }
+pub fn ok_gat_static<B: Builder>() { B::Item::<bool>::run(true) }
+pub fn ok_gat_static_inferred<B: Builder>() { B::Item::run(true); B::Item::<_>::run(true) }
+pub fn bad_gat_static_arity<B: Builder>() { B::Item::<bool, u8>::run(true) }
+pub fn bad_gat_static_kind<B: Builder>() { B::Item::<4>::run(true) }
+pub trait RestrictedMarker {}
+pub trait Restricted { type Item<T: RestrictedMarker>: Run<T>; }
+pub fn bad_gat_static_bound<B: Restricted>() { B::Item::<bool>::run(true) }
+pub fn bad_gat_static_arg<B: Builder>() { B::Item::<bool>::run(1u8) }
+pub fn bad_gat_static_unbound<F: Family>() { F::Member::<bool>::run(true) }
+
+pub mod gat_literal {
+    pub struct Record<T> { pub value: T }
+    pub trait Builder {
+        type Item<T>;
+        fn good<T>(value: T) -> Self::Item<T>;
+        fn bad<T>() -> Self::Item<T>;
+    }
+    pub struct Records;
+    impl Builder for Records {
+        type Item<T> = Record<T>;
+        fn good<T>(value: T) -> Self::Item<T> { Self::Item { value } }
+        fn bad<T>() -> Self::Item<T> { Self::Item { value: false } }
+    }
+}
+
 // === 3. HRTB closures & Fn/FnMut/FnOnce kind enforcement ===
 pub fn apply_hrtb<F: for<'a> Fn(&'a str) -> &'a str>(f: F, s: &str) -> usize { f(s).len() }
 pub fn ok_hrtb_closure(s: &str) -> usize { apply_hrtb(|x| x.trim(), s) }
@@ -319,6 +346,50 @@ pub fn bad_try_unrelated_err(x: Result<u32, ErrA>) -> Result<u32, ErrB> { Ok(x?)
 pub fn bad_try_opt_in_res(x: Option<u32>) -> Result<u32, ErrB> { Ok(x?) }
 pub fn bad_try_res_in_opt(x: Result<u32, ErrA>) -> Option<u32> { Some(x?) }
 pub fn bad_try_opt_in_unit(x: Option<u32>) { let _ = x?; }
+
+// === 9. Inherent applicability before autoref and same-receiver trait fallback ===
+pub trait Selected {}
+impl Selected for u8 {}
+pub struct Dispatch<T>(pub T);
+impl<T: Selected> Dispatch<T> {
+    pub fn choose(self) -> u8 { 0 }
+    pub fn borrow_choice(&self) -> u8 { 0 }
+    pub fn exclusive(self) {}
+}
+impl<T> Dispatch<T> {
+    pub fn local(self) where T: Selected {}
+}
+pub trait Fallback { fn choose(self) -> bool; fn local(self); }
+impl<T> Fallback for &Dispatch<T> {
+    fn choose(self) -> bool { false }
+    fn local(self) {}
+}
+pub fn ok_autoref_fallback() -> bool { Dispatch(false).choose() }
+pub fn ok_literal_fallback() -> bool { Dispatch(1.0).choose() }
+pub fn ok_generic_fallback<T>(v: Dispatch<T>) -> bool { v.choose() }
+pub fn ok_bounded_inherent<T: Selected>(v: Dispatch<T>) -> u8 { v.choose() }
+pub fn bad_inherent_result() -> bool { Dispatch(1u8).choose() }
+pub fn bad_fallback_result() -> u8 { Dispatch(false).choose() }
+pub fn bad_exclusive() { Dispatch(false).exclusive(); }
+pub fn bad_method_local_bound() { Dispatch(false).local(); }
+pub trait BorrowChoice { fn borrow_choice(&self) -> bool; }
+impl<T> BorrowChoice for Dispatch<T> { fn borrow_choice(&self) -> bool { true } }
+pub fn ok_known_fallback() -> bool { Dispatch(false).borrow_choice() }
+pub fn bad_late_fallback() {
+    let a = Dispatch(Default::default());
+    let _: bool = a.borrow_choice();
+    let _: bool = a.0;
+}
+pub struct Maybe<T: ?Sized>(pub T);
+impl<T> Maybe<T> { pub fn which(&self) -> u8 { 0 } }
+pub trait Which { fn which(&self) -> bool; }
+impl<T: ?Sized> Which for Maybe<T> { fn which(&self) -> bool { false } }
+pub fn ok_maybe_unsized<T: ?Sized>(x: &Maybe<T>) -> bool { x.which() }
+pub fn ok_definitely_sized<T>(x: &Maybe<T>) -> u8 { x.which() }
+impl<T: Marker<Inner = bool>> Dispatch<T> { pub fn projected(&self) -> bool { false } }
+pub trait Projected { fn projected(&self) -> u8; }
+impl<T> Projected for Dispatch<T> { fn projected(&self) -> u8 { 0 } }
+pub fn ok_projection_fallback(v: Dispatch<Wrap>) -> u8 { v.projected() }
 "#;
 
     let positives: &[&str] = &[
@@ -330,6 +401,9 @@ pub fn bad_try_opt_in_unit(x: Option<u32>) { let _ = x?; }
         "ok_gat_where_bound",
         "ok_gat_eq_bound",
         "ok_gat_family",
+        "ok_gat_static",
+        "ok_gat_static_inferred",
+        "gat_literal::{impl#0}::good",
         "ok_hrtb_closure",
         "ok_hrtb_fn_ptr",
         "ok_fn_to_fn_mut",
@@ -360,6 +434,14 @@ pub fn bad_try_opt_in_unit(x: Option<u32>) { let _ = x?; }
         "ok_try_from_err",
         "ok_try_opt",
         "ok_try_poll_res",
+        "ok_autoref_fallback",
+        "ok_literal_fallback",
+        "ok_generic_fallback",
+        "ok_bounded_inherent",
+        "ok_maybe_unsized",
+        "ok_definitely_sized",
+        "ok_projection_fallback",
+        "ok_known_fallback",
     ];
 
     let negatives: &[&str] = &[
@@ -370,6 +452,12 @@ pub fn bad_try_opt_in_unit(x: Option<u32>) { let _ = x?; }
         "m_bad_lending::{impl#0}::get",
         "bad_gat_missing_bound",
         "bad_gat_family_mismatch",
+        "bad_gat_static_arg",
+        "bad_gat_static_arity",
+        "bad_gat_static_kind",
+        "bad_gat_static_bound",
+        "bad_gat_static_unbound",
+        "gat_literal::{impl#0}::bad",
         "bad_hrtb_ret",
         "bad_hrtb_arity",
         "bad_hrtb_capturing_fn_ptr",
@@ -414,6 +502,11 @@ pub fn bad_try_opt_in_unit(x: Option<u32>) { let _ = x?; }
         "bad_try_opt_in_res",
         "bad_try_res_in_opt",
         "bad_try_opt_in_unit",
+        "bad_inherent_result",
+        "bad_fallback_result",
+        "bad_exclusive",
+        "bad_method_local_bound",
+        "bad_late_fallback",
     ];
 
     // Prepare all bodies in the temp crate (`want` empty -> filter user crate bodies via crate prefix).

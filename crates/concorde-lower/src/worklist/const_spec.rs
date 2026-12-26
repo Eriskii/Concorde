@@ -216,15 +216,21 @@ struct CallerEscapeInfo<'a> {
 }
 
 impl<'a> CallerEscapeInfo<'a> {
-    fn analyze(m: &'a ModuleBuf, caller_fid: u32, f_lo: usize, f_hi: usize) -> Option<Self> {
-        let &(start, len, orig_frame) = m.func_frame_objs.get(caller_fid as usize)?;
-        let ops = m.ops.as_slice();
+    fn analyze(
+        ops: &[Op],
+        func_frame_objs: &[(u32, u32, u32)],
+        frame_objs: &'a [(u32, u32)],
+        caller_fid: u32,
+        f_lo: usize,
+        f_hi: usize,
+    ) -> Option<Self> {
+        let &(start, len, orig_frame) = func_frame_objs.get(caller_fid as usize)?;
         if len == 0 || ops[f_lo].code != OP_PROLOGUE || ops[f_lo].flags != 0 || ops[f_lo].a != orig_frame {
             return None;
         }
         let s = start as usize;
         let e = s.checked_add(len as usize)?;
-        let objs = m.frame_objs.get(s..e)?;
+        let objs = frame_objs.get(s..e)?;
         let mut escaped = vec![false; objs.len()];
         let mut all_escaped = false;
         for op in &ops[f_lo + 1..f_hi] {
@@ -270,11 +276,33 @@ impl<'a> CallerEscapeInfo<'a> {
     }
 }
 
+/// Compact 1-bit-per-op block-start lookup (`8×` smaller than `Vec<bool>`).
+struct BlockStartBits(Vec<u64>);
+
+impl BlockStartBits {
+    fn from_module(m: &ModuleBuf, n_ops: usize, n_blocks: usize) -> Self {
+        let mut bits = vec![0u64; n_ops.div_ceil(64)];
+        let bfo = m.block_first_op.as_slice();
+        for &op_idx in &bfo[..n_blocks] {
+            let idx = op_idx as usize;
+            if idx < n_ops {
+                bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> bool {
+        (self.0[idx >> 6] >> (idx & 63)) & 1 != 0
+    }
+}
+
 /// Traces `slot` (`arg_ty`) backward within the same basic block from `arg_idx` to see if it holds a compile-time
 /// `OP_CONST`, `OP_FUNCADDR`, or immutable `OP_GLOBALADDR` (rodata or `m.immut_data_items`).
 fn trace_const_arg(
     ops: &[Op],
-    is_block_start: &[bool],
+    is_block_start: &BlockStartBits,
     f_lo: usize,
     arg_idx: usize,
     init_slot: u32,
@@ -294,7 +322,7 @@ fn trace_const_arg(
     let mut i = arg_idx;
     let mut steps = 0usize;
     while i > f_lo && steps < MAX_BACK_SCAN {
-        if is_block_start[i] {
+        if is_block_start.get(i) {
             return None;
         }
         i -= 1;
@@ -785,7 +813,18 @@ fn clone_specialized(
 ///
 /// Returns `(spec_fid, orig_fid)` pairs so symbol naming can give every kept specialized clone a clean
 /// `{orig_name}$spec{spec_fid}` symbol.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn specialize_const_arg_calls(m: &mut ModuleBuf, aggressive: bool) -> Vec<(u32, u32)> {
+    specialize_const_arg_calls_live(m, aggressive, None)
+}
+
+/// Reachability-gated constant-argument call specialization: when `live_fids` is provided, skips unreachable
+/// functions (avoiding dead scans, dead clones, and dead-caller pollution of `total_direct_calls` / `addr_taken`).
+pub(crate) fn specialize_const_arg_calls_live(
+    m: &mut ModuleBuf,
+    aggressive: bool,
+    live_fids: Option<&[bool]>,
+) -> Vec<(u32, u32)> {
     if std::env::var_os("CONCORDE_NO_CONST_SPEC").is_some() {
         return Vec::new();
     }
@@ -806,15 +845,21 @@ pub(crate) fn specialize_const_arg_calls(m: &mut ModuleBuf, aggressive: bool) ->
     let max_total_clones = if aggressive { MAX_TOTAL_CLONES_O3 } else { MAX_TOTAL_CLONES };
     let max_callee_ops = if aggressive { MAX_CALLEE_OPS_O3 } else { MAX_CALLEE_OPS };
 
-    // 1. Build sorted `(first_op, fid)` map of live functions in `0..orig_n_funcs` so we know exact `[f_lo..f_hi)`
-    //    ranges (note: devirt may have rewritten some functions to the tail of `m.ops`, leaving orphaned copies at
-    //    earlier offsets; we scan ONLY active `func_first_op[fid]` ranges!).
-    let mut fn_spans: Vec<(usize, u32)> = Vec::with_capacity(orig_n_funcs);
+    // 1. Build sorted `(first_op, fid)` map of active (and reachable when `live_fids` is set) functions in
+    //    `0..orig_n_funcs` so we know exact `[f_lo..f_hi)` ranges.
+    let mut fn_spans: Vec<(usize, u32)> = Vec::with_capacity(
+        live_fids.map_or(orig_n_funcs, |l| l.iter().take(orig_n_funcs).filter(|&&b| b).count()),
+    );
     {
         let ffo = m.func_first_op.as_slice();
         let ops = m.ops.as_slice();
         let zero_ffo_count = ffo[..orig_n_funcs].iter().filter(|&&o| o == 0).count();
         for fid in 0..orig_n_funcs {
+            if let Some(live) = live_fids
+                && !live.get(fid).copied().unwrap_or(false)
+            {
+                continue;
+            }
             let f_lo = ffo[fid] as usize;
             if (f_lo > 0 || zero_ffo_count == 1 || fid == 0)
                 && f_lo < orig_n_ops
@@ -824,6 +869,9 @@ pub(crate) fn specialize_const_arg_calls(m: &mut ModuleBuf, aggressive: bool) ->
             }
         }
     }
+    if fn_spans.is_empty() {
+        return Vec::new();
+    }
     fn_spans.sort_unstable();
     // Deduplicate identical `first_op` if any (defensive).
     fn_spans.dedup_by_key(|x| x.0);
@@ -831,29 +879,50 @@ pub(crate) fn specialize_const_arg_calls(m: &mut ModuleBuf, aggressive: bool) ->
     let mut fn_bounds: Vec<(usize, usize)> = vec![(0, 0); orig_n_funcs];
     {
         let ops = m.ops.as_slice();
-        for idx in 0..fn_spans.len() {
-            let (f_lo, fid) = fn_spans[idx];
-            let next_start = fn_spans.get(idx + 1).map_or(orig_n_ops, |x| x.0);
-            // Stop at the first `OP_PROLOGUE` after `f_lo` (handles orphaned functions between `f_lo` and `next_start`).
-            let mut f_hi = f_lo + 1;
-            while f_hi < next_start && ops[f_hi].code != OP_PROLOGUE {
-                f_hi += 1;
+        let n_spans = fn_spans.len();
+        if n_spans >= 256 && concorde_cpu::shared_pool().threads() > 1 {
+            let mut span_hi = vec![0usize; n_spans];
+            #[derive(Clone, Copy)]
+            struct HiPtr(*mut usize);
+            unsafe impl Send for HiPtr {}
+            unsafe impl Sync for HiPtr {}
+            impl HiPtr {
+                #[inline]
+                fn p(self) -> *mut usize {
+                    self.0
+                }
             }
-            fn_bounds[fid as usize] = (f_lo, f_hi);
+            let hi_ptr = HiPtr(span_hi.as_mut_ptr());
+            let spans_ref = &fn_spans;
+            concorde_cpu::shared_pool().for_each_claimed(n_spans, 128, |idx| {
+                let (f_lo, _) = spans_ref[idx];
+                let next_start = spans_ref.get(idx + 1).map_or(orig_n_ops, |x| x.0);
+                let mut f_hi = f_lo + 1;
+                while f_hi < next_start && ops[f_hi].code != OP_PROLOGUE {
+                    f_hi += 1;
+                }
+                // SAFETY: each `idx` in `0..n_spans` is claimed at most once.
+                unsafe { *hi_ptr.p().add(idx) = f_hi };
+            });
+            for (&(f_lo, fid), &f_hi) in fn_spans.iter().zip(&span_hi) {
+                fn_bounds[fid as usize] = (f_lo, f_hi);
+            }
+        } else {
+            for idx in 0..n_spans {
+                let (f_lo, fid) = fn_spans[idx];
+                let next_start = fn_spans.get(idx + 1).map_or(orig_n_ops, |x| x.0);
+                // Stop at the first `OP_PROLOGUE` after `f_lo` (handles unreachable/orphaned functions between live spans).
+                let mut f_hi = f_lo + 1;
+                while f_hi < next_start && ops[f_hi].code != OP_PROLOGUE {
+                    f_hi += 1;
+                }
+                fn_bounds[fid as usize] = (f_lo, f_hi);
+            }
         }
     }
 
-    // 2. Build `is_block_start` bitset over `0..orig_n_ops` to bound same-block backward scans.
-    let mut is_block_start = vec![false; orig_n_ops];
-    {
-        let bfo = m.block_first_op.as_slice();
-        for &op_idx in &bfo[..orig_n_blocks] {
-            let idx = op_idx as usize;
-            if idx < orig_n_ops {
-                is_block_start[idx] = true;
-            }
-        }
-    }
+    // 2. Build compact `BlockStartBits` over `0..orig_n_ops` (`8×` smaller than `Vec<bool>`).
+    let is_block_start = BlockStartBits::from_module(m, orig_n_ops, orig_n_blocks);
 
     // 3. Single pass over active functions: count total direct calls per callee and collect constant-arg call sites.
     //    Key: `(callee_fid, reg, ConstArg)` -> `Vec<(call_op_idx, caller_fid, in_loop)>`.
@@ -875,212 +944,273 @@ pub(crate) fn specialize_const_arg_calls(m: &mut ModuleBuf, aggressive: bool) ->
         }
     }
 
-    // Pre-cache callee inspections lazily so we only inspect callees that actually receive a constant arg.
-    let mut callee_cache: FxMap<u32, Option<CalleeInfo>> = FxMap::default();
-    let mut sites: FxMap<(u32, SpecKey), Vec<(usize, u32, bool)>> = FxMap::default();
-    let mut back_edges: Vec<(usize, usize)> = Vec::new();
-
-    for &(_, caller_fid) in &fn_spans {
-        let (f_lo, f_hi) = fn_bounds[caller_fid as usize];
-        if f_hi <= f_lo + 1 {
-            continue;
-        }
-        // Lazily compute `CallerEscapeInfo` only if this caller has at least one eligible direct call with `OP_ARG`.
-        let mut esc_computed = false;
-        let mut esc_info: Option<CallerEscapeInfo<'_>> = None;
-
-        // Collect natural loop back-edge intervals `[t_op..=br_idx]` in `O(f_hi - f_lo)` so loop-nested call sites
-        // get priority boost!
-        back_edges.clear();
-        let ops = m.ops.as_slice();
-        let bfo = m.block_first_op.as_slice();
-        for idx in (f_lo + 1)..f_hi {
-            let op = ops[idx];
-            let tgt = match op.code {
-                OP_BR => op.a,
-                OP_JMPZ | OP_JMPNZ | OP_BR_OVF => op.b,
-                OP_JMP_EQ..=OP_JMP_SLE => op.d,
-                _ => continue,
-            };
-            if (tgt as usize) < orig_n_blocks {
-                let t_op = bfo[tgt as usize] as usize;
-                if t_op > f_lo && t_op <= idx {
-                    back_edges.push((t_op, idx));
-                }
-            }
-        }
-
-        let immut_data = m.immut_data_items.as_slice();
-        for i in (f_lo + 1)..f_hi {
-            let op = ops[i];
-            if op.code == OP_FUNCADDR {
-                if (op.a as usize) < orig_n_funcs {
-                    addr_taken_callee[op.a as usize] = true;
-                }
-                continue;
-            }
-            if !matches!(op.code, OP_CALL | OP_TAILCALL) || op.flags != 0 {
-                continue;
-            }
-            let callee_fid = op.a;
-            if (callee_fid as usize) >= orig_n_funcs
-                || callee_fid == entry_fid
-                || callee_fid == personality_fid
-            {
-                continue;
-            }
-            total_direct_calls[callee_fid as usize] = total_direct_calls[callee_fid as usize].saturating_add(1);
-            // Skip self-recursive calls to keep clone recursion structure clean.
-            if callee_fid == caller_fid {
-                continue;
-            }
-            // Quick pre-filter on callee op count before touching arg list.
-            let (c_lo, c_hi) = fn_bounds[callee_fid as usize];
-            let c_len = c_hi.saturating_sub(c_lo);
-            if c_len < MIN_FUNC_CALLEE_OPS || c_len > max_callee_ops {
-                continue;
-            }
-            // Must have at least one preceding `OP_ARG` in the same block.
-            if i == f_lo + 1 || is_block_start[i] {
-                continue;
-            }
-
-            // Collect contiguous arg-setup ops directly preceding this call.
-            let mut reg_arg: [Option<(usize, u32, u8)>; 8] = [None; 8];
-            let mut reg_dup = 0u8;
-            let mut j = i;
-            while j > f_lo + 1 && !is_block_start[j] {
-                let prev = ops[j - 1];
-                match prev.code {
-                    OP_ARG => {
-                        let reg = (prev.flags & 7) as usize;
-                        if prev.flags > 7 || prev.ty == TY_I128 {
-                            reg_dup |= 1u8 << reg;
-                            if prev.ty == TY_I128 && reg + 1 < 8 {
-                                reg_dup |= 1u8 << (reg + 1);
-                            }
-                        } else if reg_arg[reg].is_some() {
-                            reg_dup |= 1u8 << reg;
-                        } else {
-                            reg_arg[reg] = Some((j - 1, prev.a, prev.ty));
-                        }
-                        j -= 1;
-                    }
-                    OP_ARGS => {
-                        if prev.ty == TY_PTR && (prev.flags & 7) == 0 {
-                            // ARM64 C-ABI indirect `sret` pointer in `x8`: stop scanning this call.
-                            break;
-                        }
-                        reg_dup |= 1u8 << ((prev.flags & 7) as usize);
-                        j -= 1;
-                    }
-                    OP_ARGF | OP_ARGSTK | OP_NOP => {
-                        j -= 1;
-                    }
-                    _ => break,
-                }
-            }
-            if j == i {
-                continue;
-            }
-
-            // Inspect callee once and cache.
-            let cinfo = callee_cache
-                .entry(callee_fid)
-                .or_insert_with(|| inspect_callee(ops, c_lo, c_hi, max_callee_ops));
-            let Some(cinfo) = cinfo.as_ref() else {
-                continue;
-            };
-            let in_loop = back_edges.iter().any(|&(lo, hi)| i >= lo && i <= hi);
-
-            let mut site_consts: [(u8, ConstArg, u8); 8] = [(0, ConstArg::Int(0, TY_I8), 0); 8];
-            let mut n_sc = 0usize;
-
-            for reg in 0..8usize {
-                if (reg_dup & (1u8 << reg)) != 0 {
-                    continue;
-                }
-                let Some(pu) = cinfo.params[reg] else {
-                    continue;
-                };
-                let Some((arg_idx, arg_slot, arg_ty)) = reg_arg[reg] else {
-                    continue;
-                };
-                if !esc_computed {
-                    esc_info = CallerEscapeInfo::analyze(m, caller_fid, f_lo, f_hi);
-                    esc_computed = true;
-                }
-                let Some(carg) = trace_const_arg(
-                    ops,
-                    &is_block_start,
-                    f_lo,
-                    arg_idx,
-                    arg_slot,
-                    arg_ty,
-                    esc_info.as_ref(),
-                    immut_data,
-                ) else {
-                    continue;
-                };
-                // Normalize `ConstArg` against the callee's `OP_PARAM` type and verify usefulness.
-                let (normalized, prio) = match carg {
-                    ConstArg::Int(v, aty) => {
-                        if !pu.feeds_branch_cmp
-                            || !is_int_scalar_ty(pu.ty)
-                            || ty_bytes(aty) < ty_bytes(pu.ty)
-                            || c_len < MIN_SCALAR_CALLEE_OPS
-                        {
-                            continue;
-                        }
-                        (ConstArg::Int(mask_for_ty(v, pu.ty), pu.ty), 1u8)
-                    }
-                    ConstArg::Func(tfid) => {
-                        if !pu.feeds_callind || !is_ptr_or_i64(pu.ty) {
-                            continue;
-                        }
-                        (ConstArg::Func(tfid), 3u8)
-                    }
-                    ConstArg::Global { flags, off } => {
-                        let ok_vtable = pu.feeds_vtable_callind && is_ptr_or_i64(pu.ty);
-                        let ok_ro_load = (pu.feeds_load || pu.feeds_branch_cmp)
-                            && is_ptr_or_i64(pu.ty)
-                            && c_len >= MIN_SCALAR_CALLEE_OPS;
-                        if !ok_vtable && !ok_ro_load {
-                            continue;
-                        }
-                        (ConstArg::Global { flags, off }, if ok_vtable { 3u8 } else { 2u8 })
-                    }
-                };
-                sites
-                    .entry((callee_fid, SpecKey::One(reg as u8, normalized)))
-                    .or_default()
-                    .push((i, caller_fid, in_loop));
-                site_consts[n_sc] = (reg as u8, normalized, prio);
-                n_sc += 1;
-            }
-
-            // Wave 113: Multi-Arg Constant-Pair Specialization — when >= 2 constant params appear at the same call
-            // site (e.g. `(rodata_ptr, const_len)`, `(vtable_ptr, bool_flag)`, `(size, align)`), record the top
-            // canonical pair (`r0 < r1`) so BOTH params are materialized together in ONE single clone!
-            if n_sc >= 2 {
-                let (mut a, mut b) = if n_sc == 2 {
-                    (site_consts[0], site_consts[1])
-                } else {
-                    // Pick the two highest-priority constant args (devirt > global > scalar), breaking ties by reg.
-                    let slice = &mut site_consts[..n_sc];
-                    slice.sort_unstable_by(|x, y| y.2.cmp(&x.2).then_with(|| x.0.cmp(&y.0)));
-                    (slice[0], slice[1])
-                };
-                if b.0 < a.0 {
-                    std::mem::swap(&mut a, &mut b);
-                }
-                sites
-                    .entry((callee_fid, SpecKey::Two(a.0, a.1, b.0, b.1)))
-                    .or_default()
-                    .push((i, caller_fid, in_loop));
-            }
-        }
+    // Pre-cache callee inspections lazily per chunk and scan all live callers in parallel across `shared_pool()`,
+    // merging chunks in exact ascending order for 100% deterministic site ordering.
+    #[derive(Default)]
+    struct ChunkOut {
+        addr_taken: Vec<u32>,
+        direct_calls: Vec<u32>,
+        callee_cache: FxMap<u32, Option<CalleeInfo>>,
+        sites: FxMap<(u32, SpecKey), Vec<(usize, u32, bool)>>,
     }
+
+    let ops_ref = m.ops.as_slice();
+    let bfo_ref = m.block_first_op.as_slice();
+    let immut_data_ref = m.immut_data_items.as_slice();
+    let func_frame_objs_ref = m.func_frame_objs.as_slice();
+    let frame_objs_ref = m.frame_objs.as_slice();
+    let fn_spans_ref = &fn_spans;
+    let fn_bounds_ref = &fn_bounds;
+    let is_block_start_ref = &is_block_start;
+
+    let scan_chunk = |lo: usize, hi: usize| -> ChunkOut {
+        let mut out = ChunkOut::default();
+        let mut back_edges: Vec<(usize, usize)> = Vec::new();
+        for &(_, caller_fid) in &fn_spans_ref[lo..hi] {
+            let (f_lo, f_hi) = fn_bounds_ref[caller_fid as usize];
+            if f_hi <= f_lo + 1 {
+                continue;
+            }
+            let mut esc_computed = false;
+            let mut esc_info: Option<CallerEscapeInfo<'_>> = None;
+
+            back_edges.clear();
+            for idx in (f_lo + 1)..f_hi {
+                let op = ops_ref[idx];
+                let tgt = match op.code {
+                    OP_BR => op.a,
+                    OP_JMPZ | OP_JMPNZ | OP_BR_OVF => op.b,
+                    OP_JMP_EQ..=OP_JMP_SLE => op.d,
+                    _ => continue,
+                };
+                if (tgt as usize) < orig_n_blocks {
+                    let t_op = bfo_ref[tgt as usize] as usize;
+                    if t_op > f_lo && t_op <= idx {
+                        back_edges.push((t_op, idx));
+                    }
+                }
+            }
+
+            for i in (f_lo + 1)..f_hi {
+                let op = ops_ref[i];
+                if op.code == OP_FUNCADDR {
+                    if (op.a as usize) < orig_n_funcs {
+                        out.addr_taken.push(op.a);
+                    }
+                    continue;
+                }
+                if !matches!(op.code, OP_CALL | OP_TAILCALL) || op.flags != 0 {
+                    continue;
+                }
+                let callee_fid = op.a;
+                if (callee_fid as usize) >= orig_n_funcs
+                    || callee_fid == entry_fid
+                    || callee_fid == personality_fid
+                {
+                    continue;
+                }
+                out.direct_calls.push(callee_fid);
+                if callee_fid == caller_fid {
+                    continue;
+                }
+                let (c_lo, c_hi) = fn_bounds_ref[callee_fid as usize];
+                let c_len = c_hi.saturating_sub(c_lo);
+                if c_len < MIN_FUNC_CALLEE_OPS || c_len > max_callee_ops {
+                    continue;
+                }
+                if i == f_lo + 1 || is_block_start_ref.get(i) {
+                    continue;
+                }
+
+                let mut reg_arg: [Option<(usize, u32, u8)>; 8] = [None; 8];
+                let mut reg_dup = 0u8;
+                let mut j = i;
+                while j > f_lo + 1 && !is_block_start_ref.get(j) {
+                    let prev = ops_ref[j - 1];
+                    match prev.code {
+                        OP_ARG => {
+                            let reg = (prev.flags & 7) as usize;
+                            if prev.flags > 7 || prev.ty == TY_I128 {
+                                reg_dup |= 1u8 << reg;
+                                if prev.ty == TY_I128 && reg + 1 < 8 {
+                                    reg_dup |= 1u8 << (reg + 1);
+                                }
+                            } else if reg_arg[reg].is_some() {
+                                reg_dup |= 1u8 << reg;
+                            } else {
+                                reg_arg[reg] = Some((j - 1, prev.a, prev.ty));
+                            }
+                            j -= 1;
+                        }
+                        OP_ARGS => {
+                            if prev.ty == TY_PTR && (prev.flags & 7) == 0 {
+                                break;
+                            }
+                            reg_dup |= 1u8 << ((prev.flags & 7) as usize);
+                            j -= 1;
+                        }
+                        OP_ARGF | OP_ARGSTK | OP_NOP => {
+                            j -= 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if j == i {
+                    continue;
+                }
+
+                let cinfo = out
+                    .callee_cache
+                    .entry(callee_fid)
+                    .or_insert_with(|| inspect_callee(ops_ref, c_lo, c_hi, max_callee_ops));
+                let Some(cinfo) = cinfo.as_ref() else {
+                    continue;
+                };
+                let in_loop = back_edges.iter().any(|&(lo_b, hi_b)| i >= lo_b && i <= hi_b);
+
+                let mut site_consts: [(u8, ConstArg, u8); 8] = [(0, ConstArg::Int(0, TY_I8), 0); 8];
+                let mut n_sc = 0usize;
+
+                for reg in 0..8usize {
+                    if (reg_dup & (1u8 << reg)) != 0 {
+                        continue;
+                    }
+                    let Some(pu) = cinfo.params[reg] else {
+                        continue;
+                    };
+                    let Some((arg_idx, arg_slot, arg_ty)) = reg_arg[reg] else {
+                        continue;
+                    };
+                    if !esc_computed {
+                        esc_info = CallerEscapeInfo::analyze(
+                            ops_ref,
+                            func_frame_objs_ref,
+                            frame_objs_ref,
+                            caller_fid,
+                            f_lo,
+                            f_hi,
+                        );
+                        esc_computed = true;
+                    }
+                    let Some(carg) = trace_const_arg(
+                        ops_ref,
+                        is_block_start_ref,
+                        f_lo,
+                        arg_idx,
+                        arg_slot,
+                        arg_ty,
+                        esc_info.as_ref(),
+                        immut_data_ref,
+                    ) else {
+                        continue;
+                    };
+                    let (normalized, prio) = match carg {
+                        ConstArg::Int(v, aty) => {
+                            if !pu.feeds_branch_cmp
+                                || !is_int_scalar_ty(pu.ty)
+                                || ty_bytes(aty) < ty_bytes(pu.ty)
+                                || c_len < MIN_SCALAR_CALLEE_OPS
+                            {
+                                continue;
+                            }
+                            (ConstArg::Int(mask_for_ty(v, pu.ty), pu.ty), 1u8)
+                        }
+                        ConstArg::Func(tfid) => {
+                            if !pu.feeds_callind || !is_ptr_or_i64(pu.ty) {
+                                continue;
+                            }
+                            (ConstArg::Func(tfid), 3u8)
+                        }
+                        ConstArg::Global { flags, off } => {
+                            let ok_vtable = pu.feeds_vtable_callind && is_ptr_or_i64(pu.ty);
+                            let ok_ro_load = (pu.feeds_load || pu.feeds_branch_cmp)
+                                && is_ptr_or_i64(pu.ty)
+                                && c_len >= MIN_SCALAR_CALLEE_OPS;
+                            if !ok_vtable && !ok_ro_load {
+                                continue;
+                            }
+                            (ConstArg::Global { flags, off }, if ok_vtable { 3u8 } else { 2u8 })
+                        }
+                    };
+                    out.sites
+                        .entry((callee_fid, SpecKey::One(reg as u8, normalized)))
+                        .or_default()
+                        .push((i, caller_fid, in_loop));
+                    site_consts[n_sc] = (reg as u8, normalized, prio);
+                    n_sc += 1;
+                }
+
+                if n_sc >= 2 {
+                    let (mut a, mut b) = if n_sc == 2 {
+                        (site_consts[0], site_consts[1])
+                    } else {
+                        let slice = &mut site_consts[..n_sc];
+                        slice.sort_unstable_by(|x, y| y.2.cmp(&x.2).then_with(|| x.0.cmp(&y.0)));
+                        (slice[0], slice[1])
+                    };
+                    if b.0 < a.0 {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    out.sites
+                        .entry((callee_fid, SpecKey::Two(a.0, a.1, b.0, b.1)))
+                        .or_default()
+                        .push((i, caller_fid, in_loop));
+                }
+            }
+        }
+        out
+    };
+
+    let pool = concorde_cpu::shared_pool();
+    let n_spans = fn_spans.len();
+    let (callee_cache, sites) = if n_spans >= 256 && pool.threads() > 1 {
+        let n_chunks = (pool.threads() * 4).min(n_spans.div_ceil(64)).max(2);
+        let chunk_sz = n_spans.div_ceil(n_chunks);
+        let slots: Vec<std::sync::Mutex<Option<ChunkOut>>> =
+            (0..n_chunks).map(|_| std::sync::Mutex::new(None)).collect();
+        pool.for_each_claimed(n_chunks, 1, |ci| {
+            let lo = ci * chunk_sz;
+            let hi = (lo + chunk_sz).min(n_spans);
+            if lo < hi {
+                let res = scan_chunk(lo, hi);
+                *slots[ci].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            }
+        });
+        let mut callee_cache: FxMap<u32, Option<CalleeInfo>> = FxMap::default();
+        let mut sites: FxMap<(u32, SpecKey), Vec<(usize, u32, bool)>> = FxMap::default();
+        for slot in slots {
+            let Some(ch) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) else { continue };
+            for f in ch.addr_taken {
+                addr_taken_callee[f as usize] = true;
+            }
+            for f in ch.direct_calls {
+                total_direct_calls[f as usize] = total_direct_calls[f as usize].saturating_add(1);
+            }
+            for (k, v) in ch.callee_cache {
+                callee_cache.entry(k).or_insert(v);
+            }
+            for (k, mut v) in ch.sites {
+                match sites.entry(k) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(v);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        e.get_mut().append(&mut v);
+                    }
+                }
+            }
+        }
+        (callee_cache, sites)
+    } else {
+        let ch = scan_chunk(0, n_spans);
+        for f in ch.addr_taken {
+            addr_taken_callee[f as usize] = true;
+        }
+        for f in ch.direct_calls {
+            total_direct_calls[f as usize] = total_direct_calls[f as usize].saturating_add(1);
+        }
+        (ch.callee_cache, ch.sites)
+    };
 
     if sites.is_empty() {
         return Vec::new();

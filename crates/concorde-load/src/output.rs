@@ -9,6 +9,515 @@ use concorde_lex::cpu::SrcRegion;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Subset of `STD_GRAPH` crates to load (`FTLC #8` demand-loaded stdlib tiers).
+///
+/// `STD_GRAPH` crate IDs `0..25` stay fixed across all tiers; `CrateMap` compacts only loaded crates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum StdTier {
+    /// `core` + `compiler_builtins` only (`#![no_std]` without `alloc`; skips 23 of 25 `STD_GRAPH` crates).
+    CoreOnly = 0,
+    /// `core` + `alloc` + `compiler_builtins` (`#![no_std]` with `alloc`; skips 22 of 25 `STD_GRAPH` crates).
+    CoreAlloc = 1,
+    /// Full default stdlib (`std` + all default deps; plus `test`/`proc_macro` when requested).
+    #[default]
+    FullStd = 2,
+}
+
+impl StdTier {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::CoreOnly),
+            1 => Some(Self::CoreAlloc),
+            2 => Some(Self::FullStd),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::CoreOnly => "core",
+            Self::CoreAlloc => "alloc",
+            Self::FullStd => "std",
+        }
+    }
+}
+
+/// Conservatively detects the minimal [`StdTier`] required by a single crate from its root source and any submodule
+/// sources (`extra_srcs`), given its active `--cfg feature="..."` (`features`) and `--cfg` (`cfgs`) flags.
+///
+/// Returns [`StdTier::FullStd`] whenever `#![no_std]` is not provably active or any active `extern crate` names a
+/// crate beyond `core`/`alloc`/`compiler_builtins` (zero false downgrades).
+pub fn detect_crate_std_tier<'a>(
+    root_src: &[u8],
+    extra_srcs: impl IntoIterator<Item = &'a [u8]>,
+    features: &[String],
+    cfgs: &[String],
+) -> StdTier {
+    if !root_has_active_no_std(root_src, features, cfgs) {
+        return StdTier::FullStd;
+    }
+    let mut tier = scan_extern_crate_tier(root_src, features, cfgs);
+    if tier == StdTier::FullStd {
+        return StdTier::FullStd;
+    }
+    for src in extra_srcs {
+        tier = tier.max(scan_extern_crate_tier(src, features, cfgs));
+        if tier == StdTier::FullStd {
+            return StdTier::FullStd;
+        }
+    }
+    tier
+}
+
+fn has_feature(name: &str, features: &[String], cfgs: &[String]) -> bool {
+    if features.iter().any(|f| f == name) {
+        return true;
+    }
+    cfgs.iter().any(|c| {
+        c.strip_prefix("feature")
+            .map(str::trim_start)
+            .and_then(|r| r.strip_prefix('='))
+            .map(str::trim)
+            .map(|r| r.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(r))
+            == Some(name)
+    })
+}
+
+fn has_cfg_flag(name: &str, cfgs: &[String]) -> bool {
+    cfgs.iter().any(|c| c.trim() == name)
+}
+
+/// Evaluates simple `cfg(...)` expressions (opt-in flags like `test`/`doc`/`doctest`/`miri`/`fuzzing`/`kani`/`loom`,
+/// `feature = "X"`, `not(...)`, `all(...)`, `any(...)`).
+/// Returns `None` for any complex/target/unknown predicate so callers always stay conservative.
+fn eval_simple_cfg(expr: &str, features: &[String], cfgs: &[String]) -> Option<bool> {
+    let s = expr.trim();
+    if matches!(s, "test" | "doc" | "doctest" | "miri" | "fuzzing" | "kani" | "loom") {
+        return Some(has_cfg_flag(s, cfgs));
+    }
+    if let Some(rest) = s.strip_prefix("feature") {
+        let r = rest.trim_start().strip_prefix('=')?.trim();
+        let val = r.strip_prefix('"')?.strip_suffix('"')?;
+        return Some(has_feature(val, features, cfgs));
+    }
+    if let Some(inner) = s.strip_prefix("not").and_then(|r| strip_parens(r.trim_start())) {
+        return Some(!eval_simple_cfg(inner, features, cfgs)?);
+    }
+    if let Some(inner) = s.strip_prefix("all").and_then(|r| strip_parens(r.trim_start())) {
+        let mut saw_unknown = false;
+        for part in split_top_level_commas(inner) {
+            if part.is_empty() {
+                continue;
+            }
+            match eval_simple_cfg(part, features, cfgs) {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => saw_unknown = true,
+            }
+        }
+        return if saw_unknown { None } else { Some(true) };
+    }
+    if let Some(inner) = s.strip_prefix("any").and_then(|r| strip_parens(r.trim_start())) {
+        let mut saw_unknown = false;
+        for part in split_top_level_commas(inner) {
+            if part.is_empty() {
+                continue;
+            }
+            match eval_simple_cfg(part, features, cfgs) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => saw_unknown = true,
+            }
+        }
+        return if saw_unknown { None } else { Some(false) };
+    }
+    None
+}
+
+fn strip_parens(s: &str) -> Option<&str> {
+    let inner = s.strip_prefix('(')?.strip_suffix(')')?;
+    let mut depth = 0i32;
+    for b in inner.bytes() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(inner)
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let (mut start, mut i, mut depth, mut in_str) = (0usize, 0usize, 0usize, false);
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_str = false;
+            }
+        } else {
+            match c {
+                b'"' => in_str = true,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    out.push(s[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if start <= bytes.len() {
+        out.push(s[start..].trim());
+    }
+    out
+}
+
+fn skip_ws_and_comments(b: &[u8], mut i: usize) -> usize {
+    let n = b.len();
+    loop {
+        while i < n && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'/' {
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < n && depth > 0 {
+                if b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        return i;
+    }
+}
+
+/// If `b[i..]` starts a string (`"..."`), raw string (`r#"..."#`), byte/c string (`b"..."`, `c"..."`, `br#"..."#`,
+/// `cr#"..."#`), or char/byte literal (`'a'`, `'\''`, `b'['`), returns the byte index immediately past the literal.
+/// Does NOT consume lifetimes like `'a` or `'static`.
+fn skip_literal(b: &[u8], i: usize) -> Option<usize> {
+    let n = b.len();
+    if i >= n {
+        return None;
+    }
+    let skip_quoted = |mut j: usize| -> usize {
+        j += 1;
+        while j < n {
+            if b[j] == b'\\' {
+                j += 2;
+            } else if b[j] == b'"' {
+                return j + 1;
+            } else {
+                j += 1;
+            }
+        }
+        n
+    };
+    let skip_raw = |mut j: usize| -> Option<usize> {
+        let mut hashes = 0usize;
+        while j < n && b[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j >= n || b[j] != b'"' {
+            return None;
+        }
+        j += 1;
+        while j < n {
+            if b[j] == b'"' {
+                let mut h = 0usize;
+                let mut k = j + 1;
+                while h < hashes && k < n && b[k] == b'#' {
+                    h += 1;
+                    k += 1;
+                }
+                if h == hashes {
+                    return Some(k);
+                }
+            }
+            j += 1;
+        }
+        Some(n)
+    };
+    let skip_char = |start: usize| -> Option<usize> {
+        if start + 2 >= n || b[start] != b'\'' {
+            return None;
+        }
+        if b[start + 1] == b'\\' {
+            let mut j = start + 2;
+            while j < n && j <= start + 12 {
+                if b[j] == b'\'' {
+                    return Some(j + 1);
+                }
+                if b[j] == b'\n' {
+                    return None;
+                }
+                j += 1;
+            }
+            return None;
+        }
+        // Single UTF-8 scalar (1..=4 bytes) followed immediately by closing `'`.
+        let b1 = b[start + 1];
+        if b1 == b'\'' || b1 == b'\n' {
+            return None;
+        }
+        let width = if b1 < 0x80 {
+            1
+        } else if (b1 & 0xE0) == 0xC0 {
+            2
+        } else if (b1 & 0xF0) == 0xE0 {
+            3
+        } else if (b1 & 0xF8) == 0xF0 {
+            4
+        } else {
+            return None;
+        };
+        let end = start + 1 + width;
+        (end < n && b[end] == b'\'').then_some(end + 1)
+    };
+    match b[i] {
+        b'"' => Some(skip_quoted(i)),
+        b'\'' => skip_char(i),
+        b'r' if i + 1 < n && matches!(b[i + 1], b'"' | b'#') => skip_raw(i + 1),
+        b'b' | b'c' if i + 1 < n => match b[i + 1] {
+            b'"' => Some(skip_quoted(i + 1)),
+            b'\'' if b[i] == b'b' => skip_char(i + 1),
+            b'r' if i + 2 < n && matches!(b[i + 2], b'"' | b'#') => skip_raw(i + 2),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn match_delim(b: &[u8], open: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    debug_assert_eq!(b.get(open), Some(&open_ch));
+    let (mut i, mut depth, n) = (open + 1, 1usize, b.len());
+    while i < n {
+        if b[i] == b'/' && i + 1 < n && (b[i + 1] == b'/' || b[i + 1] == b'*') {
+            i = skip_ws_and_comments(b, i);
+            continue;
+        }
+        if let Some(next) = skip_literal(b, i) {
+            i = next;
+            continue;
+        }
+        if b[i] == open_ch {
+            depth += 1;
+        } else if b[i] == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_brackets(b: &[u8], open: usize) -> Option<usize> {
+    match_delim(b, open, b'[', b']')
+}
+
+/// Skips the body of a `#[cfg(false)]`-disabled item (`mod`/`fn`/`impl`/`trait`/`macro_rules`) starting right after
+/// its leading keyword: advances over balanced `(...)`/`[...]` until the item's `{ ... }` block or terminating `;`.
+fn skip_disabled_item_body(b: &[u8], mut i: usize) -> usize {
+    let n = b.len();
+    while i < n {
+        i = skip_ws_and_comments(b, i);
+        if i >= n {
+            return n;
+        }
+        if let Some(next) = skip_literal(b, i) {
+            i = next;
+            continue;
+        }
+        match b[i] {
+            b'{' => return match_delim(b, i, b'{', b'}').map_or(n, |close| close + 1),
+            b';' => return i + 1,
+            b'}' => return i,
+            b'(' => i = match_delim(b, i, b'(', b')').map_or(n, |close| close + 1),
+            b'[' => i = match_delim(b, i, b'[', b']').map_or(n, |close| close + 1),
+            _ => i += 1,
+        }
+    }
+    n
+}
+
+fn root_has_active_no_std(b: &[u8], features: &[String], cfgs: &[String]) -> bool {
+    let mut i = if b.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+    // Shebang (`#!/...`, not `#![...]`): skip first line.
+    if b.get(i..i + 2) == Some(b"#!") && b.get(i + 2) != Some(&b'[') {
+        while i < b.len() && b[i] != b'\n' {
+            i += 1;
+        }
+    }
+    loop {
+        i = skip_ws_and_comments(b, i);
+        if b.get(i..i + 3) != Some(b"#![") {
+            return false;
+        }
+        let Some(close) = match_brackets(b, i + 2) else { return false };
+        if let Ok(inner) = std::str::from_utf8(&b[i + 3..close]) {
+            let trimmed = inner.trim();
+            if trimmed == "no_std" {
+                return true;
+            }
+            if let Some(args) = trimmed.strip_prefix("cfg_attr").and_then(|r| strip_parens(r.trim_start())) {
+                let parts = split_top_level_commas(args);
+                if parts.len() >= 2
+                    && parts[1..].iter().any(|p| p.trim() == "no_std")
+                    && eval_simple_cfg(parts[0], features, cfgs) == Some(true)
+                {
+                    return true;
+                }
+            }
+        }
+        i = close + 1;
+    }
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// Scans `b` (skipping comments and string/raw-string/char literals) for active `extern crate <name>` items.
+fn scan_extern_crate_tier(b: &[u8], features: &[String], cfgs: &[String]) -> StdTier {
+    let mut tier = StdTier::CoreOnly;
+    let n = b.len();
+    let mut i = 0usize;
+    // Track whether an immediately preceding `#[cfg(...)]` attribute provably disabled the next item.
+    let mut cfg_disabled = false;
+    while i < n {
+        let next = skip_ws_and_comments(b, i);
+        if next >= n {
+            break;
+        }
+        i = next;
+        if let Some(after_lit) = skip_literal(b, i) {
+            cfg_disabled = false;
+            i = after_lit;
+            continue;
+        }
+        match b[i] {
+            b'#' if i + 1 < n && b[i + 1] == b'[' => {
+                let Some(close) = match_brackets(b, i + 1) else { break };
+                if let Ok(inner) = std::str::from_utf8(&b[i + 2..close]) {
+                    let t = inner.trim();
+                    if let Some(cond) = t.strip_prefix("cfg").and_then(|r| strip_parens(r.trim_start())) {
+                        if eval_simple_cfg(cond, features, cfgs) == Some(false) {
+                            cfg_disabled = true;
+                        }
+                    }
+                }
+                i = close + 1;
+            }
+            b'{' if cfg_disabled => {
+                cfg_disabled = false;
+                i = match_delim(b, i, b'{', b'}').map_or(n, |close| close + 1);
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                i += 1;
+                while i < n && is_ident_byte(b[i]) {
+                    i += 1;
+                }
+                let word = &b[start..i];
+                if word == b"pub" {
+                    // `pub` or `pub(...)` keeps any preceding `#[cfg(...)]` active for the item.
+                    let j = skip_ws_and_comments(b, i);
+                    if b.get(j) == Some(&b'(') {
+                        i = match_delim(b, j, b'(', b')').map_or(n, |close| close + 1);
+                    }
+                    continue;
+                }
+                if cfg_disabled && matches!(word, b"unsafe" | b"async" | b"const" | b"default") {
+                    // Item qualifiers before a disabled `fn`/`impl`/`trait`/`mod` keep `cfg_disabled` active.
+                    continue;
+                }
+                if word == b"extern" {
+                    let j = skip_ws_and_comments(b, i);
+                    if b.get(j..j + 5) == Some(b"crate") && !b.get(j + 5).copied().is_some_and(is_ident_byte) {
+                        let k = skip_ws_and_comments(b, j + 5);
+                        let mut end = k;
+                        while end < n && is_ident_byte(b[end]) {
+                            end += 1;
+                        }
+                        if !cfg_disabled && end > k {
+                            match &b[k..end] {
+                                b"std"
+                                | b"test"
+                                | b"proc_macro"
+                                | b"libc"
+                                | b"panic_unwind"
+                                | b"panic_abort"
+                                | b"unwind"
+                                | b"std_detect" => return StdTier::FullStd,
+                                b"alloc" => tier = tier.max(StdTier::CoreAlloc),
+                                _ => {}
+                            }
+                        }
+                        cfg_disabled = false;
+                        i = end;
+                        continue;
+                    }
+                    if cfg_disabled {
+                        // `#[cfg(false)] extern "C" fn ... { ... }` or `extern "C" { ... }`.
+                        cfg_disabled = false;
+                        i = skip_disabled_item_body(b, i);
+                        continue;
+                    }
+                }
+                if cfg_disabled && matches!(word, b"mod" | b"fn" | b"impl" | b"trait" | b"macro_rules") {
+                    cfg_disabled = false;
+                    i = skip_disabled_item_body(b, i);
+                    continue;
+                }
+                cfg_disabled = false;
+            }
+            _ => {
+                cfg_disabled = false;
+                i += 1;
+            }
+        }
+    }
+    tier
+}
+
 /// Virtual-memory reservations. Untouched pages cost nothing, so these are generous; exceeding one is an error
 /// that names it (never a silent cap).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +573,8 @@ pub struct LoadOptions {
     pub user_externs: Vec<(String, usize)>,
     /// Load the std graph (default). Without it only the user crate is read (for tools and tests).
     pub std: bool,
+    /// Demand-loaded subset of `STD_GRAPH` crates (`CoreOnly`, `CoreAlloc`, or `FullStd`; default `FullStd`).
+    pub std_tier: StdTier,
     /// Reserved compatibility flag (always loads the full graph eagerly).
     pub lazy: bool,
     /// Also read the Markdown behind `#[doc = include_str!(..)]` (documentation text nothing compiles).
@@ -92,6 +603,7 @@ impl LoadOptions {
             libs: Vec::new(),
             user_externs: Vec::new(),
             std: true,
+            std_tier: StdTier::FullStd,
             lazy: false,
             doc_includes: false,
             proc_macro: false,
@@ -422,4 +934,102 @@ pub struct LoadedMeta {
     pub data: Vec<DataFile>,
     pub diags: Vec<Diag>,
     pub missing_mods: Vec<(u32, String)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave120_std_tier_detection_sound_and_exact() {
+        assert_eq!(StdTier::from_u8(StdTier::CoreOnly.as_u8()), Some(StdTier::CoreOnly));
+        assert_eq!(StdTier::from_u8(StdTier::CoreAlloc.as_u8()), Some(StdTier::CoreAlloc));
+        assert_eq!(StdTier::from_u8(StdTier::FullStd.as_u8()), Some(StdTier::FullStd));
+        assert_eq!(StdTier::from_u8(3), None);
+        assert!(StdTier::CoreOnly < StdTier::CoreAlloc && StdTier::CoreAlloc < StdTier::FullStd);
+
+        // Plain std crate -> FullStd.
+        assert_eq!(detect_crate_std_tier(b"fn main() {}", [], &[], &[]), StdTier::FullStd);
+
+        // Pure `#![no_std]` -> CoreOnly (even if `extern crate std` appears in comments or raw strings).
+        let core_only = br##"
+            // extern crate std;
+            #![no_std]
+            const S: &str = r#"extern crate alloc;"#;
+            pub fn add(a: u32, b: u32) -> u32 { a + b }
+        "##;
+        assert_eq!(detect_crate_std_tier(core_only, [], &[], &[]), StdTier::CoreOnly);
+
+        // Hashbrown-style `#![no_std]` + `extern crate alloc` + `#[cfg(test)] extern crate std`.
+        let hashbrown_like = br#"
+            #![cfg_attr(not(test), no_std)]
+            #[cfg(test)]
+            extern crate std;
+            extern crate alloc;
+            extern crate allocator_api2;
+        "#;
+        assert_eq!(detect_crate_std_tier(hashbrown_like, [], &[], &[]), StdTier::CoreAlloc);
+        assert_eq!(detect_crate_std_tier(hashbrown_like, [], &[], &["test".into()]), StdTier::FullStd);
+
+        // Feature-gated `#![cfg_attr(not(feature = "std"), no_std)]`.
+        let feat_gated = br#"
+            #![cfg_attr(not(feature = "std"), no_std)]
+            #[cfg(feature = "alloc")]
+            extern crate alloc;
+        "#;
+        assert_eq!(detect_crate_std_tier(feat_gated, [], &[], &[]), StdTier::CoreOnly);
+        assert_eq!(detect_crate_std_tier(feat_gated, [], &["alloc".into()], &[]), StdTier::CoreAlloc);
+        assert_eq!(detect_crate_std_tier(feat_gated, [], &["std".into()], &[]), StdTier::FullStd);
+
+        // Submodule `extern crate std` forces FullStd; submodule `extern crate alloc` upgrades to CoreAlloc.
+        assert_eq!(detect_crate_std_tier(core_only, [&b"extern crate alloc;"[..]], &[], &[]), StdTier::CoreAlloc);
+        assert_eq!(detect_crate_std_tier(core_only, [&b"extern crate std;"[..]], &[], &[]), StdTier::FullStd);
+
+        // Wave 122: exact `hashbrown` shape (`#![cfg_attr(not(doc), no_std)]`, raw doc string with unbalanced `[`,
+        // `#[cfg(test)] #[macro_use] extern crate std;`, `#[cfg(test)] mod tests { extern crate std; }`,
+        // `extern crate alloc as stdalloc;`).
+        let hashbrown_exact = br##"
+            #![doc = r#"[unbalanced bracket in doc"#]
+            #![cfg_attr(not(doc), no_std)]
+            #[cfg(test)]
+            #[macro_use]
+            extern crate std;
+            #[cfg(test)]
+            mod tests {
+                extern crate std;
+                extern crate test;
+                fn check() { let _ = '['; }
+            }
+            #[cfg(all(test, target_os = "linux"))]
+            mod linux_tests {
+                extern crate std;
+            }
+            extern crate alloc as stdalloc;
+        "##;
+        assert_eq!(detect_crate_std_tier(hashbrown_exact, [], &[], &[]), StdTier::CoreAlloc);
+        assert_eq!(detect_crate_std_tier(hashbrown_exact, [], &[], &["doc".into()]), StdTier::FullStd);
+        assert_eq!(detect_crate_std_tier(hashbrown_exact, [], &[], &["test".into()]), StdTier::FullStd);
+
+        // Wave 122: active `extern crate std;` immediately AFTER a disabled `#[cfg(test)] mod tests { ... }` must
+        // still be detected (zero false downgrades!).
+        let live_after_disabled_mod = br#"
+            #![no_std]
+            #[cfg(test)]
+            mod tests {
+                extern crate test;
+            }
+            extern crate std;
+        "#;
+        assert_eq!(detect_crate_std_tier(live_after_disabled_mod, [], &[], &[]), StdTier::FullStd);
+
+        // Wave 122: unquoted `feature=std` in `cfgs` (matches `concorde-driver` cfg format).
+        assert_eq!(
+            detect_crate_std_tier(feat_gated, [], &[], &["feature=alloc".into()]),
+            StdTier::CoreAlloc
+        );
+        assert_eq!(
+            detect_crate_std_tier(feat_gated, [], &[], &["feature=std".into()]),
+            StdTier::FullStd
+        );
+    }
 }

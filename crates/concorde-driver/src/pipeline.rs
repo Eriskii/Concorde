@@ -72,6 +72,11 @@ pub struct Cfg {
     pub superopt_stats: bool,
     pub merge_rodata: bool,
     pub compact_eh: bool,
+    /// Debuginfo level from `-g` / `-C debuginfo=<0|1|2|none|limited|full>` (`0` = off, `1` = line-tables/limited, `2` = full).
+    pub debuginfo: u8,
+    /// Effective local symbol stripping (`-C strip=symbols|true`, `--fast`, `-Oz`, unpinned build scripts, or
+    /// `CONCORDE_STRIP_SYMS`), always off for `--incremental`/`watch` and `-g`/`-C debuginfo=1|2` (unless explicitly stripped).
+    pub strip_syms: bool,
     pub strip_mode: StripMode,
     pub std_pack: Option<String>,
     pub precompiled_std: bool,
@@ -317,6 +322,8 @@ pub(crate) fn front_options(
     // Every body's paths are made on this thread beside the tables (`tables.rs`), not in the front, which still
     // resolves what collect needs (its header pass).
     opts.defer_body_paths = true;
+    let user_cfgs: Vec<String> =
+        cfg.user_cfgs().into_iter().chain(cfg.test.is_some().then(|| "test".to_string())).collect();
     opts.user = Some(UserCrate {
         name: cr.name.clone(),
         root: cr.abs.clone(),
@@ -325,7 +332,7 @@ pub(crate) fn front_options(
         debug: false,
         features: vec![],
         // `--test` sets cfg `test` for the user crate only (not for the libraries it links).
-        cfgs: cfg.user_cfgs().into_iter().chain(cfg.test.is_some().then(|| "test".to_string())).collect(),
+        cfgs: user_cfgs.clone(),
     });
     // The root as `file!` and `Location`s show it: as named here, after `--remap-path-prefix`.
     opts.user_given = Some(cr.shown.clone());
@@ -357,14 +364,22 @@ pub(crate) fn front_options(
                 break;
             }
             let (t, pm) = m.sysroot_externs.unwrap_or_else(|| {
-                std::fs::read_to_string(&m.root).map_or((false, false), |s| crate::libs::sysroot_extern_flags(&s))
+                std::fs::read_to_string(&m.root)
+                    .map_or((false, false), |s| crate::libs::sysroot_extern_flags_active(&s, &m.cfgs, cfg.target))
             });
             has_test |= t;
             has_pm |= pm;
         }
         if !has_test || !has_pm {
-            let (ut, upm) =
-                crate::modwalk::scan_sysroot_externs(&cr.abs, user_src, cfg.test.is_some(), !has_test, !has_pm);
+            let (ut, upm) = crate::modwalk::scan_sysroot_externs_with_cfgs(
+                &cr.abs,
+                user_src,
+                cfg.test.is_some(),
+                &user_cfgs,
+                cfg.target,
+                !has_test,
+                !has_pm,
+            );
             has_test |= ut;
             has_pm |= upm;
         }
@@ -372,7 +387,66 @@ pub(crate) fn front_options(
         opts.proc_macro = has_pm;
     }
     opts.harness = cfg.test.map(|abort_tests| abort_tests && cfg.panic_abort);
+    opts.std_tier = select_std_tier(
+        cfg,
+        &cr.abs,
+        user_src,
+        &user_cfgs,
+        libs,
+        opts.test,
+        opts.proc_macro,
+        opts.harness.is_some(),
+    );
     opts
+}
+
+/// Conservatively selects the minimal [`concorde_front::StdTier`] (`CoreOnly` / `CoreAlloc` / `FullStd`) for a build
+/// (`FTLC #8` tiered `STD_GRAPH`):
+/// - Returns `FullStd` immediately on `--test`, `proc-macro`, `pm_host`, any library requiring `FullStd` (or legacy
+///   manifest without `std-tier`), or any crate without active `#![no_std]`.
+/// - For `#![no_std]` crates (`check`, `lib`/`cdylib`/`staticlib`, `no_std_only` targets, or `#![no_std]` binaries
+///   defining `#[panic_handler]`), selects `CoreOnly` or `CoreAlloc` to drop up to 18–19 unused stdlib crates on
+///   cold `-O0` builds too!
+pub(crate) fn select_std_tier(
+    cfg: &Cfg,
+    root: &std::path::Path,
+    user_src: &str,
+    user_cfgs: &[String],
+    libs: &[(&crate::libs::Manifest, Vec<(String, usize)>)],
+    has_test: bool,
+    has_pm: bool,
+    has_harness: bool,
+) -> concorde_front::StdTier {
+    use concorde_front::StdTier;
+    if has_test || has_pm || has_harness || cfg.pm_host {
+        return StdTier::FullStd;
+    }
+    let mut lib_tier = StdTier::CoreOnly;
+    for (m, _) in libs {
+        let lt = m.std_tier.unwrap_or(StdTier::FullStd);
+        lib_tier = lib_tier.max(lt);
+        if lib_tier == StdTier::FullStd {
+            return StdTier::FullStd;
+        }
+    }
+    let features = crate::libs::features_of_cfgs(user_cfgs);
+    let need_panic = !cfg.check_only && cfg.output_kind == OutputKind::Bin && !cfg.target.no_std_only;
+    let (user_tier, has_panic) = crate::modwalk::scan_crate_std_tier_and_panic(
+        root,
+        user_src,
+        cfg.test.is_some(),
+        &features,
+        user_cfgs,
+        need_panic,
+    );
+    let tier = user_tier.max(lib_tier);
+    if tier == StdTier::FullStd {
+        return StdTier::FullStd;
+    }
+    if need_panic && !has_panic {
+        return StdTier::FullStd;
+    }
+    tier
 }
 
 fn stages(
@@ -432,6 +506,9 @@ fn stages(
     let cr = Crates { abs, shown, name, strip, libs: graph.libs.iter().enumerate().collect(), host_only_libs: vec![] };
     let mut opts = front_options(cfg, &cr, user_src, &libs, graph.user.clone());
     opts.pm = pm.as_ref().map(|p| p.setup.clone());
+    if opts.pm.is_some() || cfg.pm_host {
+        opts.std_tier = concorde_front::StdTier::FullStd;
+    }
     // With `eager_own_only` (`use_on_demand` binary builds AND `concorde check` / `concorde cargo check`), the front
     // leaves std's pure-expression fn bodies unparsed (`OnDemand` parses one when lowering first reaches it, and
     // `check_only` never checks std fn bodies); `CONCORDE_LAZY_STD_BODIES=0` parses every body up front.
@@ -844,5 +921,111 @@ mod tests {
         let opts = super::front_options(&cfg, &cr, "use proc_macro::TokenStream;\n", &[], vec![]);
         assert!(opts.proc_macro, "Rust 2018+ proc-macro crates must enable proc_macro without `extern crate`");
         assert!(!opts.test);
+        assert_eq!(opts.std_tier, concorde_front::StdTier::FullStd);
+    }
+
+    #[test]
+    fn front_options_selects_tiered_std_graph_soundly_for_no_std_and_alloc_crates() {
+        use concorde_front::StdTier;
+        let cr = super::Crates {
+            abs: std::path::PathBuf::from("src/lib.rs"),
+            shown: "src/lib.rs".into(),
+            name: "hashbrown_like".into(),
+            strip: "/sysroot/lib/rustlib/src/rust/".into(),
+            libs: vec![],
+            host_only_libs: vec![],
+        };
+        // `concorde check` on `#![no_std]` crate: CoreOnly vs CoreAlloc vs FullStd (when `feature=std`).
+        let mut check_cfg = super::Cfg { check_only: true, ..Default::default() };
+        let opts_core = super::front_options(&check_cfg, &cr, "#![no_std]\npub fn f() -> u32 { 1 }\n", &[], vec![]);
+        assert_eq!(opts_core.std_tier, StdTier::CoreOnly);
+        let opts_alloc = super::front_options(
+            &check_cfg,
+            &cr,
+            "#![no_std]\nextern crate alloc;\npub fn f() {}\n",
+            &[],
+            vec![],
+        );
+        assert_eq!(opts_alloc.std_tier, StdTier::CoreAlloc);
+        let feat_src = "#![cfg_attr(not(feature = \"std\"), no_std)]\n#[cfg(feature = \"alloc\")]\nextern crate alloc;\n";
+        assert_eq!(super::front_options(&check_cfg, &cr, feat_src, &[], vec![]).std_tier, StdTier::CoreOnly);
+        check_cfg.cfgs.push("feature=alloc".into());
+        assert_eq!(super::front_options(&check_cfg, &cr, feat_src, &[], vec![]).std_tier, StdTier::CoreAlloc);
+        check_cfg.cfgs.push("feature=std".into());
+        assert_eq!(super::front_options(&check_cfg, &cr, feat_src, &[], vec![]).std_tier, StdTier::FullStd);
+
+        // Linked library with `FullStd` or legacy `None` upgrades tier conservatively; `CoreAlloc` lib upgrades `CoreOnly`.
+        let check_plain = super::Cfg { check_only: true, ..Default::default() };
+        let alloc_lib = crate::libs::Manifest {
+            name: "alloc_dep".into(),
+            root: std::path::PathBuf::from("dep/lib.rs"),
+            sysroot_externs: Some((false, false)),
+            std_tier: Some(StdTier::CoreAlloc),
+            ..Default::default()
+        };
+        let legacy_lib = crate::libs::Manifest {
+            name: "legacy_dep".into(),
+            root: std::path::PathBuf::from("dep2/lib.rs"),
+            sysroot_externs: Some((false, false)),
+            std_tier: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::front_options(&check_plain, &cr, "#![no_std]\n", &[(&alloc_lib, vec![])], vec![]).std_tier,
+            StdTier::CoreAlloc
+        );
+        assert_eq!(
+            super::front_options(&check_plain, &cr, "#![no_std]\n", &[(&legacy_lib, vec![])], vec![]).std_tier,
+            StdTier::FullStd
+        );
+
+        // Host binary without `#[panic_handler]` stays `FullStd`; with `#[panic_handler]` uses `CoreOnly`.
+        let bin_cfg = super::Cfg::default();
+        assert_eq!(super::front_options(&bin_cfg, &cr, "#![no_std]\nfn main() {}\n", &[], vec![]).std_tier, StdTier::FullStd);
+        assert_eq!(
+            super::front_options(
+                &bin_cfg,
+                &cr,
+                "#![no_std]\n#[panic_handler]\nfn p(_: &core::panic::PanicInfo) -> ! { loop {} }\n",
+                &[],
+                vec![],
+            )
+            .std_tier,
+            StdTier::CoreOnly
+        );
+
+        // Real `hashbrown`-style `#![cfg_attr(not(test), no_std)]` & `#![cfg_attr(not(doc), no_std)]` with
+        // `#[cfg(test)]` & doc-comment `extern crate test`: must NOT set `opts.test = true` and must select
+        // `StdTier::CoreAlloc` when `test`/`doc` are off!
+        let hb_src = r##"
+//! Example doc-test:
+//! ```
+//! extern crate test;
+//! ```
+#![cfg_attr(not(doc), no_std)]
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+extern crate test;
+#[cfg(test)]
+mod tests {
+    extern crate test;
+}
+extern crate alloc;
+pub fn probe() {}
+"##;
+        let hb_opts = super::front_options(&check_plain, &cr, hb_src, &[], vec![]);
+        assert!(!hb_opts.test, "cfg(test) and doc-comment `extern crate test` must not enable opts.test");
+        assert!(!hb_opts.proc_macro);
+        assert_eq!(hb_opts.std_tier, StdTier::CoreAlloc);
+
+        // `--test` always stays `FullStd`.
+        let test_cfg = super::Cfg { check_only: true, test: Some(false), ..Default::default() };
+        assert_eq!(super::front_options(&test_cfg, &cr, "#![no_std]\n", &[], vec![]).std_tier, StdTier::FullStd);
+
+        // Manifest `std-tier` roundtrip.
+        let txt = alloc_lib.to_text();
+        assert!(txt.contains("std-tier\talloc\n"), "{txt}");
+        assert_eq!(crate::libs::Manifest::parse(&txt).unwrap().std_tier, Some(StdTier::CoreAlloc));
     }
 }

@@ -397,6 +397,16 @@ impl Measured {
     }
 }
 
+/// Shard sizes are estimates, not hard limits. Buffers are CPU-exclusive during IR emission, and
+/// function/block/op links are integer indices rather than raw pointers.
+#[cold]
+fn grow_ir<T: Copy>(buffer: &mut GpuBuffer<T>) {
+    let len = buffer.len();
+    let next = len.saturating_mul(2).clamp(64, u32::MAX as usize);
+    assert!(next > len, "IR exceeds the 32-bit index space");
+    buffer.grow_preserving(next).expect("expanding IR storage");
+}
+
 impl ModuleBuf {
     pub fn new(ctx: &MetalContext, caps: Caps) -> Result<Self, String> {
         Ok(ModuleBuf {
@@ -576,7 +586,9 @@ impl ModuleBuf {
 
     #[inline]
     pub fn push(&mut self, op: Op) {
-        assert!(self.n_ops < self.ops.len(), "IR op capacity ({}) exceeded", self.ops.len());
+        if self.n_ops >= self.ops.len() {
+            grow_ir(&mut self.ops);
+        }
         self.bound_words += op_bound(&op) as u64;
         self.ops.as_mut_slice()[self.n_ops] = op;
         self.n_ops += 1;
@@ -584,13 +596,17 @@ impl ModuleBuf {
 
     /// Reserve a function id; its first op is set by `FuncBuilder`.
     pub fn declare_func(&mut self) -> FuncId {
-        assert!(self.n_funcs < self.func_first_op.len(), "function capacity exceeded");
+        if self.n_funcs >= self.func_first_op.len() {
+            grow_ir(&mut self.func_first_op);
+        }
         self.n_funcs += 1;
         FuncId(self.n_funcs as u32 - 1)
     }
 
     pub fn new_block(&mut self) -> Block {
-        assert!(self.n_blocks < self.block_first_op.len(), "block capacity exceeded");
+        if self.n_blocks >= self.block_first_op.len() {
+            grow_ir(&mut self.block_first_op);
+        }
         self.n_blocks += 1;
         Block(self.n_blocks as u32 - 1)
     }
@@ -884,3 +900,37 @@ pub struct Block(pub u32);
 pub struct Import(pub u32);
 /// A frame slot: byte offset from `sp`.
 pub type Slot = u32;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn module_buf_grows_ops_funcs_and_blocks_geometrically_preserving_data() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 2, funcs: 1, blocks: 1 }).unwrap();
+        let mut fids = Vec::new();
+        let mut blks = Vec::new();
+        for i in 0..200u32 {
+            let f = m.declare_func();
+            assert_eq!(f.0, i);
+            let b = m.new_block();
+            assert_eq!(b.0, i);
+            m.func_first_op.as_mut_slice()[f.0 as usize] = m.n_ops as u32;
+            m.place_block(b);
+            m.push(Op { code: OP_CONST, ty: TY_I64, d: i, a: i * 3, b: i * 7, flags: 0 });
+            m.push(Op { code: OP_RET, ty: TY_I64, d: 0, a: i, b: 0, flags: 0 });
+            fids.push(f);
+            blks.push(b);
+        }
+        assert_eq!(m.n_funcs, 200);
+        assert_eq!(m.n_blocks, 200);
+        assert_eq!(m.n_ops, 400);
+        for i in 0..200u32 {
+            assert_eq!(m.func_first_op.as_slice()[fids[i as usize].0 as usize], i * 2);
+            assert_eq!(m.block_first_op.as_slice()[blks[i as usize].0 as usize], i * 2);
+            let op0 = m.ops()[i as usize * 2];
+            assert_eq!((op0.code, op0.d, op0.a, op0.b), (OP_CONST, i, i * 3, i * 7));
+        }
+    }
+}

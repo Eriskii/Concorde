@@ -7,9 +7,39 @@
 //! their words and hash first and then the bytes.
 
 use crate::sym;
+use std::sync::OnceLock;
 
 /// "Never occurred" marker in `Key::lo`.
 pub const NONE: u32 = u32::MAX;
+
+/// Slot count for [`SymTab::init_small`]: large enough to hold all `sym::PRESEEDED` symbols (`138`) plus up to `118`
+/// dynamic symbols (`keys.len() * 2 <= 512`) without immediately reallocating or rehashing on the first dynamic ident.
+const SMALL_SLOTS: usize = 512;
+const _: () = assert!(SMALL_SLOTS.is_power_of_two() && sym::PRESEEDED.len() * 2 < SMALL_SLOTS);
+
+struct PreseededTemplate {
+    keys: [Key; sym::PRESEEDED.len()],
+    slots_small: [u64; SMALL_SLOTS],
+}
+
+fn preseeded_template() -> &'static PreseededTemplate {
+    static TMPL: OnceLock<PreseededTemplate> = OnceLock::new();
+    TMPL.get_or_init(|| {
+        let mut keys = [Key { w0: 0, w1: 0, lo: NONE, len: 0, hash: 0 }; sym::PRESEEDED.len()];
+        let mut slots_small = [0u64; SMALL_SLOTS];
+        let mask = SMALL_SLOTS - 1;
+        for (id, s) in sym::PRESEEDED.iter().enumerate() {
+            let (w0, w1, hash) = text_key(s.as_bytes(), 0, s.len());
+            keys[id] = Key { w0, w1, lo: NONE, len: s.len() as u32, hash };
+            let mut i = hash as usize & mask;
+            while slots_small[i] != 0 {
+                i = (i + 1) & mask;
+            }
+            slots_small[i] = (hash as u64) << 32 | (id as u64 + 1);
+        }
+        PreseededTemplate { keys, slots_small }
+    })
+}
 
 #[derive(Clone, Copy)]
 pub struct Key {
@@ -110,12 +140,28 @@ impl SymTab {
         self.init_sized(1 << 13, 4096);
     }
 
-    /// Lightweight L1-hot table (`256` slots) for lexing a single small synthetic body (`parse_lazy_body_ro`).
+    /// Lightweight L1-hot table (`512` slots, 4 KiB) for lexing a single small synthetic body (`parse_lazy_body_ro`).
+    /// Copies the pre-populated template with zero `text_key` hashing, zero linear probing, and zero immediate `grow()`.
     pub fn init_small(&mut self) {
-        self.init_sized(256, 128);
+        let tmpl = preseeded_template();
+        if self.slots.len() == SMALL_SLOTS {
+            self.slots.copy_from_slice(&tmpl.slots_small);
+        } else {
+            self.slots.clear();
+            self.slots.extend_from_slice(&tmpl.slots_small);
+        }
+        self.mask = SMALL_SLOTS - 1;
+        self.keys.clear();
+        let want_keys = 256.max(sym::PRESEEDED.len());
+        if self.keys.capacity() < want_keys {
+            self.keys.reserve(want_keys);
+        }
+        self.keys.extend_from_slice(&tmpl.keys);
+        self.reserved.clear();
     }
 
     fn init_sized(&mut self, slots: usize, keys: usize) {
+        let tmpl = preseeded_template();
         if self.slots.len() == slots {
             self.slots.fill(0);
         } else {
@@ -124,13 +170,14 @@ impl SymTab {
         }
         self.mask = slots - 1;
         self.keys.clear();
-        if self.keys.capacity() < keys {
-            self.keys.reserve(keys - self.keys.capacity());
+        let want_keys = keys.max(sym::PRESEEDED.len());
+        if self.keys.capacity() < want_keys {
+            self.keys.reserve(want_keys);
         }
-        for (id, s) in sym::PRESEEDED.iter().enumerate() {
-            let (w0, w1, hash) = text_key(s.as_bytes(), 0, s.len());
-            self.keys.push(Key { w0, w1, lo: NONE, len: s.len() as u32, hash });
-            self.place(id as u32, hash);
+        self.keys.extend_from_slice(&tmpl.keys);
+        self.reserved.clear();
+        for (id, k) in tmpl.keys.iter().enumerate() {
+            self.place(id as u32, k.hash);
         }
     }
 
@@ -239,5 +286,42 @@ impl SymTab {
         id.checked_sub(sym::FIRST_DYNAMIC as usize)
             .and_then(|i| self.reserved.get(i))
             .is_some_and(|r| r.as_bytes() == &b[lo..lo + len])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave142_init_small_and_init_match_all_preseeded_without_early_grow() {
+        let mut small = SymTab::empty();
+        small.init_small();
+        let mut full = SymTab::empty();
+        full.init();
+        assert_eq!(small.slots.len(), SMALL_SLOTS);
+        for (id, &s) in sym::PRESEEDED.iter().enumerate() {
+            assert_eq!(small.intern(s.as_bytes(), 0, s.len()), id as u32);
+            assert_eq!(full.intern(s.as_bytes(), 0, s.len()), id as u32);
+        }
+        // 100 dynamic symbols fit cleanly in `SMALL_SLOTS = 512` with zero `grow()`.
+        let mut src = Vec::new();
+        let mut spans = Vec::new();
+        for i in 0..100usize {
+            let lo = src.len();
+            let name = format!("dyn_sym_{i}");
+            src.extend_from_slice(name.as_bytes());
+            spans.push((lo, name.len()));
+        }
+        for (k, &(lo, len)) in spans.iter().enumerate() {
+            let expected = sym::FIRST_DYNAMIC + k as u32;
+            assert_eq!(small.intern(&src, lo, len), expected);
+            assert_eq!(full.intern(&src, lo, len), expected);
+        }
+        assert_eq!(small.slots.len(), SMALL_SLOTS);
+        // Re-initializing reuses buffers cleanly without stale dynamic entries.
+        small.init_small();
+        assert_eq!(small.keys.len(), sym::PRESEEDED.len());
+        assert_eq!(small.slots.len(), SMALL_SLOTS);
     }
 }

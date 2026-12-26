@@ -625,7 +625,7 @@ fn poison_bounded(sc: &mut Scratch, lo: usize, len: usize) {
 #[inline]
 fn record_op_slots(sc: &mut Scratch, op: &Op, ep: u16, max_off: &mut usize) {
     match op.code {
-        OP_FRAMEADDR => poison_bounded(sc, op.a as usize, 32),
+        OP_FRAMEADDR => poison_bounded(sc, op.a as usize, 64),
         OP_COPYN => {
             let n = op.b.max(1) as usize;
             poison_bounded(sc, op.d as usize, n);

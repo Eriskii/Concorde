@@ -896,6 +896,14 @@ impl UnionFind {
         self.parent[child.0 as usize] = root.0;
         (root, child)
     }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.parent.clear();
+        if self.parent.capacity() > 16_384 {
+            self.parent.shrink_to(4_096);
+        }
+    }
 }
 
 // ============================================================================
@@ -1067,6 +1075,37 @@ impl EGraph {
             live_classes: 0,
             learned: Vec::new(),
             rule_backoff: HashMap::new(),
+        }
+    }
+
+    /// Wave 121 (`FTLC #4`): Resets this e-graph in place for a new cone while retaining warm backing
+    /// allocations (capped at bounded TLS headroom so worker-thread RSS stays tiny).
+    pub fn reset(&mut self, ty: SuperType, n_inputs: u8) {
+        self.ty = ty;
+        self.n_inputs = n_inputs;
+        self.live_in_types = [ty; MAX_SUPER_INPUTS];
+        self.uf.clear();
+        self.classes.clear();
+        if self.classes.capacity() > 16_384 {
+            self.classes.shrink_to(4_096);
+        }
+        self.hashcons.clear();
+        if self.hashcons.capacity() > 32_768 {
+            self.hashcons.shrink_to(8_192);
+        }
+        self.worklist.clear();
+        if self.worklist.capacity() > 16_384 {
+            self.worklist.shrink_to(4_096);
+        }
+        self.total_nodes = 0;
+        self.live_classes = 0;
+        self.learned.clear();
+        if self.learned.capacity() > 1_024 {
+            self.learned.shrink_to(256);
+        }
+        self.rule_backoff.clear();
+        if self.rule_backoff.capacity() > 1_024 {
+            self.rule_backoff.shrink_to(256);
         }
     }
 
@@ -2614,7 +2653,37 @@ impl EGraph {
                     }
                 }
                 // Wave 111 Rule 283c: `MinU/S(x, y) + MaxU/S(x, y) -> x + y` (`{min, max} == {x, y}` multiset identity!).
+                // Wave 122 Rule 325: `Mul(p, q) + Mul(p, r) -> Mul(p, Add(q, r))` (kills a 3-cycle `mul`!).
+                // Wave 122 Rule 330: Disjoint-bitfield `Add(a, b) -> Or(a, b)` when `(da.known_zeros | db.known_zeros) & mask == mask`!
+                if ((da.known_zeros | db.known_zeros) & mask) == mask {
+                    self.emit(330, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Or, a, b)));
+                }
                 for an in self.nodes_of(a) {
+                    if let ENode::Op { op: SuperOp::Mul, args: aa, .. } = *an {
+                        let (a0, a1) = (self.find_const(aa[0]), self.find_const(aa[1]));
+                        for bn in self.nodes_of(b) {
+                            if let ENode::Op { op: SuperOp::Mul, args: ba, .. } = *bn {
+                                let (b0, b1) = (self.find_const(ba[0]), self.find_const(ba[1]));
+                                let shared = if a0 == b0 {
+                                    Some((a0, a1, b1))
+                                } else if a0 == b1 {
+                                    Some((a0, a1, b0))
+                                } else if a1 == b0 {
+                                    Some((a1, a0, b1))
+                                } else if a1 == b1 {
+                                    Some((a1, a0, b0))
+                                } else {
+                                    None
+                                };
+                                if let Some((p, q, r)) = shared {
+                                    self.emit(325, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                        BuildStep::Binary(SuperOp::Add, RefId::Class(q), RefId::Class(r)),
+                                        BuildStep::Binary(SuperOp::Mul, RefId::Class(p), RefId::Temp(0)),
+                                    ]));
+                                }
+                            }
+                        }
+                    }
                     if let ENode::Op { op: aop @ (SuperOp::MinU | SuperOp::MaxU | SuperOp::MinS | SuperOp::MaxS), args: aa, .. } = *an {
                         let pair_op = match aop {
                             SuperOp::MinU => SuperOp::MaxU,
@@ -2907,6 +2976,32 @@ impl EGraph {
                         ENode::Op { op: SuperOp::MAdd, args: aa, .. } if self.find_const(aa[2]) == b => {
                             self.emit(261, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Mul, self.find_const(aa[0]), self.find_const(aa[1]))));
                         }
+                        // Wave 122 Rule 325: `Mul(p, q) - Mul(p, r) -> Mul(p, Sub(q, r))` (kills a 3-cycle `mul`!).
+                        ENode::Op { op: SuperOp::Mul, args: aa, .. } => {
+                            let (a0, a1) = (self.find_const(aa[0]), self.find_const(aa[1]));
+                            for bn in self.nodes_of(b) {
+                                if let ENode::Op { op: SuperOp::Mul, args: ba, .. } = *bn {
+                                    let (b0, b1) = (self.find_const(ba[0]), self.find_const(ba[1]));
+                                    let shared = if a0 == b0 {
+                                        Some((a0, a1, b1))
+                                    } else if a0 == b1 {
+                                        Some((a0, a1, b0))
+                                    } else if a1 == b0 {
+                                        Some((a1, a0, b1))
+                                    } else if a1 == b1 {
+                                        Some((a1, a0, b0))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((p, q, r)) = shared {
+                                        self.emit(325, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Binary(SuperOp::Sub, RefId::Class(q), RefId::Class(r)),
+                                            BuildStep::Binary(SuperOp::Mul, RefId::Class(p), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                }
+                            }
+                        }
                         // Wave 93 Rule 269: `slice::Iter` pointer-distance cancellation:
                         // `AddLsl(p, i, s) - p -> ShlImm(i, s)` & `AddLsr(p, i, s) - p -> LShrImm(i, s)`!
                         // Wave 116 Rule 293c: `AddLsl(a0, k, s) - AddLsl(b0, k, s) -> a0 - b0`,
@@ -3180,14 +3275,22 @@ impl EGraph {
             }
             SuperOp::Mul => {
                 // Wave 118 Rule 303: `Mul(Neg(x), Neg(y)) -> Mul(x, y)` (3->1 op, exact modular arithmetic!)
+                // Wave 120 Rule 317: `Mul(Abs(x), Abs(x)) -> Mul(x, x)` (exact mod `2^W` including `INT_MIN`!)
                 for an in self.nodes_of(a) {
-                    if let ENode::Op { op: SuperOp::Neg, args: aa, .. } = *an {
-                        let x0 = self.find_const(aa[0]);
-                        for bn in self.nodes_of(b) {
-                            if let ENode::Op { op: SuperOp::Neg, args: ba, .. } = *bn {
-                                self.emit(303, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Mul, x0, self.find_const(ba[0]))));
+                    match *an {
+                        ENode::Op { op: SuperOp::Neg, args: aa, .. } => {
+                            let x0 = self.find_const(aa[0]);
+                            for bn in self.nodes_of(b) {
+                                if let ENode::Op { op: SuperOp::Neg, args: ba, .. } = *bn {
+                                    self.emit(303, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Mul, x0, self.find_const(ba[0]))));
+                                }
                             }
                         }
+                        ENode::Op { op: SuperOp::Abs, args: aa, .. } if a == b => {
+                            let x0 = self.find_const(aa[0]);
+                            self.emit(317, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Mul, x0, x0)));
+                        }
+                        _ => {}
                     }
                 }
                 // Constant multiplier strength reduction (0, 1, -1, 2^k, 2^k+1, 2^k-1)!
@@ -3362,6 +3465,15 @@ impl EGraph {
                         self.emit(261, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::MSub, a, self.find_const(ba[0]), c)));
                     }
                 }
+                // Wave 120 Rule 315: Inverse `MAdd(p, q, MSub(p, q, r)) -> r` (2->0 ops!)
+                for cn in self.nodes_of(c) {
+                    if let ENode::Op { op: SuperOp::MSub, args: ca, .. } = *cn {
+                        let (c0, c1, r) = (self.find_const(ca[0]), self.find_const(ca[1]), self.find_const(ca[2]));
+                        if (c0 == a && c1 == b) || (c0 == b && c1 == a) {
+                            self.emit(315, iter, cfg, hits, out, cid, Action::UnionClass(r));
+                        }
+                    }
+                }
             }
             SuperOp::MSub => {
                 if let Some(0) = self.const_u64(a) {
@@ -3402,6 +3514,24 @@ impl EGraph {
                 for bn in self.nodes_of(b) {
                     if let ENode::Op { op: SuperOp::Neg, args: ba, .. } = *bn {
                         self.emit(261, iter, cfg, hits, out, cid, Action::AddNode(ENode::ternary(SuperOp::MAdd, a, self.find_const(ba[0]), c)));
+                    }
+                }
+                // Wave 120 Rule 315: Inverse `MSub(p, q, MAdd(p, q, r)) -> r` & `MSub(p, q, Mul(p, q)) -> 0`!
+                for cn in self.nodes_of(c) {
+                    match *cn {
+                        ENode::Op { op: SuperOp::MAdd, args: ca, .. } => {
+                            let (c0, c1, r) = (self.find_const(ca[0]), self.find_const(ca[1]), self.find_const(ca[2]));
+                            if (c0 == a && c1 == b) || (c0 == b && c1 == a) {
+                                self.emit(315, iter, cfg, hits, out, cid, Action::UnionClass(r));
+                            }
+                        }
+                        ENode::Op { op: SuperOp::Mul, args: ca, .. } => {
+                            let (c0, c1) = (self.find_const(ca[0]), self.find_const(ca[1]));
+                            if (c0 == a && c1 == b) || (c0 == b && c1 == a) {
+                                self.emit(315, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(0)));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -3669,6 +3799,34 @@ impl EGraph {
                                     self.emit(300, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
                                         BuildStep::Binary(SuperOp::Or, RefId::Class(x0), RefId::Class(self.find_const(ba[0]))),
                                         BuildStep::Unary(SuperOp::ICmpEq0, RefId::Temp(0)),
+                                    ]));
+                                }
+                            }
+                        }
+                        // Wave 120 Rule 318: Bit-permutation factoring `Rev64(x) & Rev64(y) -> Rev64(x & y)` (3->2 ops)!
+                        ENode::Op { op: pop @ (SuperOp::Rev64 | SuperOp::Rbit), args: aa, .. } => {
+                            let x0 = self.find_const(aa[0]);
+                            for bn in self.nodes_of(b) {
+                                if let ENode::Op { op: bop, args: ba, .. } = *bn
+                                    && bop == pop
+                                {
+                                    self.emit(318, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                        BuildStep::Binary(SuperOp::And, RefId::Class(x0), RefId::Class(self.find_const(ba[0]))),
+                                        BuildStep::Unary(pop, RefId::Temp(0)),
+                                    ]));
+                                }
+                            }
+                        }
+                        ENode::Op { op: SuperOp::RorImm, args: aa, imm: s1, .. } => {
+                            let x0 = self.find_const(aa[0]);
+                            let sh = (s1 as u32) & sm;
+                            for bn in self.nodes_of(b) {
+                                if let ENode::Op { op: SuperOp::RorImm, args: ba, imm: s2, .. } = *bn
+                                    && ((s2 as u32) & sm) == sh
+                                {
+                                    self.emit(318, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                        BuildStep::Binary(SuperOp::And, RefId::Class(x0), RefId::Class(self.find_const(ba[0]))),
+                                        BuildStep::UnaryImm(SuperOp::RorImm, RefId::Temp(0), sh as u64),
                                     ]));
                                 }
                             }
@@ -4093,6 +4251,46 @@ impl EGraph {
                                         }
                                     }
                                 }
+                                // Wave 122 Rule 324: Bitwise distributive factoring `And(Or(p, q), Or(p, r)) -> Or(p, And(q, r))` (3->2 ops!).
+                                (
+                                    ENode::Op { op: SuperOp::Or, args: la, .. },
+                                    ENode::Op { op: SuperOp::Or, args: ra, .. },
+                                ) => {
+                                    let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
+                                    let (r0, r1) = (self.find_const(ra[0]), self.find_const(ra[1]));
+                                    let shared = if l0 == r0 {
+                                        Some((l0, l1, r1))
+                                    } else if l0 == r1 {
+                                        Some((l0, l1, r0))
+                                    } else if l1 == r0 {
+                                        Some((l1, l0, r1))
+                                    } else if l1 == r1 {
+                                        Some((l1, l0, r0))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((p, q, r)) = shared {
+                                        self.emit(324, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Binary(SuperOp::And, RefId::Class(q), RefId::Class(r)),
+                                            BuildStep::Binary(SuperOp::Or, RefId::Class(p), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                }
+                                // Wave 122 Rule 326: `And(MinU/S(p, q), MaxU/S(p, q)) -> And(p, q)` (3->1 op!).
+                                (
+                                    ENode::Op { op: SuperOp::MinU, args: la, .. },
+                                    ENode::Op { op: SuperOp::MaxU, args: ra, .. },
+                                )
+                                | (
+                                    ENode::Op { op: SuperOp::MinS, args: la, .. },
+                                    ENode::Op { op: SuperOp::MaxS, args: ra, .. },
+                                ) => {
+                                    let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
+                                    let (r0, r1) = (self.find_const(ra[0]), self.find_const(ra[1]));
+                                    if (l0 == r0 && l1 == r1) || (l0 == r1 && l1 == r0) {
+                                        self.emit(326, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::And, l0, l1)));
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -4214,8 +4412,17 @@ impl EGraph {
                             }
                         }
                         // `(x | m1) & m2` when `(m1 & m2) == 0` -> `x & m2`
-                        ENode::Op { op: SuperOp::OrImm, args: aa, imm: m1, .. } if (m1 & k) == 0 => {
-                            self.emit(107, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, self.find_const(aa[0]), k)));
+                        // Wave 120 Rule 314: `(x ^ m1) & k -> x & k` when `(m1 & k) == 0` (2->1 op)!
+                        // Wave 122 Rule 327: `(x | m1) & k -> Const(k)` when `(m1 & k) == k` (2->1 const!).
+                        ENode::Op { op: SuperOp::OrImm, args: aa, imm: m1, .. } => {
+                            if (m1 & k) == 0 {
+                                self.emit(314, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, self.find_const(aa[0]), k)));
+                            } else if (m1 & k) == k {
+                                self.emit(327, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(k)));
+                            }
+                        }
+                        ENode::Op { op: SuperOp::XorImm, args: aa, imm: m1, .. } if (m1 & k) == 0 => {
+                            self.emit(314, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, self.find_const(aa[0]), k)));
                         }
                         // `(x | y) & k` when `y` has all bits in `k` known zero -> `x & k`,
                         // PLUS SwissTable SWAR dead-3-insn identity (`#2096` `#2 intern_ty`!):
@@ -4266,23 +4473,27 @@ impl EGraph {
                                 }
                             }
                         }
-                        // Power-of-2 align-up idempotence & absorption + Wave 93 Rule 268 modular `bucket_mask`:
-                        ENode::Op { op: SuperOp::AddImm, args: aa, imm: c_raw, .. } if k != 0 => {
+                        // Power-of-2 align-up idempotence & absorption + Wave 93 Rule 268 modular `bucket_mask`
+                        // + Wave 120 Rule 312 `(x ± c) & low_m -> x & low_m` when `(c & low_m) == 0` (2->1 op!):
+                        ENode::Op { op: aop @ (SuperOp::AddImm | SuperOp::SubImm), args: aa, imm: c_raw, .. } if k != 0 => {
                             let lo = (!k) & mask;
                             let c = c_raw & mask;
                             let u = self.find_const(aa[0]);
-                            if lo != 0 && lo < mask && (lo + 1).is_power_of_two() && c <= lo {
+                            if aop == SuperOp::AddImm && lo != 0 && lo < mask && (lo + 1).is_power_of_two() && c <= lo {
                                 if (self.class_data(u).known_zeros & lo) == lo {
                                     self.emit(222, iter, cfg, hits, out, cid, Action::UnionClass(u));
                                 }
                             }
                             if low_mask_width(k, bits).is_some() {
+                                if (c & k) == 0 {
+                                    self.emit(312, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, u, k)));
+                                }
                                 for xn in self.nodes_of(u) {
                                     if let ENode::Op { op: SuperOp::AndImm, args: xa, imm: k2, .. } = *xn
                                         && (k2 & k) == k
                                     {
                                         self.emit(268, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
-                                            BuildStep::UnaryImm(SuperOp::AddImm, RefId::Class(self.find_const(xa[0])), c),
+                                            BuildStep::UnaryImm(aop, RefId::Class(self.find_const(xa[0])), c),
                                             BuildStep::UnaryImm(SuperOp::AndImm, RefId::Temp(0), k),
                                         ]));
                                     }
@@ -4386,6 +4597,34 @@ impl EGraph {
                                         BuildStep::Binary(SuperOp::Or, RefId::Class(x0), RefId::Class(self.find_const(ba[0]))),
                                         BuildStep::Const(0),
                                         BuildStep::Binary(SuperOp::ICmpNe, RefId::Temp(0), RefId::Temp(1)),
+                                    ]));
+                                }
+                            }
+                        }
+                        // Wave 120 Rule 318: Bit-permutation factoring `Rev64(x) | Rev64(y) -> Rev64(x | y)` (3->2 ops)!
+                        ENode::Op { op: pop @ (SuperOp::Rev64 | SuperOp::Rbit), args: aa, .. } => {
+                            let x0 = self.find_const(aa[0]);
+                            for bn in self.nodes_of(b) {
+                                if let ENode::Op { op: bop, args: ba, .. } = *bn
+                                    && bop == pop
+                                {
+                                    self.emit(318, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                        BuildStep::Binary(SuperOp::Or, RefId::Class(x0), RefId::Class(self.find_const(ba[0]))),
+                                        BuildStep::Unary(pop, RefId::Temp(0)),
+                                    ]));
+                                }
+                            }
+                        }
+                        ENode::Op { op: SuperOp::RorImm, args: aa, imm: s1, .. } => {
+                            let x0 = self.find_const(aa[0]);
+                            let sh = (s1 as u32) & sm;
+                            for bn in self.nodes_of(b) {
+                                if let ENode::Op { op: SuperOp::RorImm, args: ba, imm: s2, .. } = *bn
+                                    && ((s2 as u32) & sm) == sh
+                                {
+                                    self.emit(318, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                        BuildStep::Binary(SuperOp::Or, RefId::Class(x0), RefId::Class(self.find_const(ba[0]))),
+                                        BuildStep::UnaryImm(SuperOp::RorImm, RefId::Temp(0), sh as u64),
                                     ]));
                                 }
                             }
@@ -4562,6 +4801,7 @@ impl EGraph {
                                     }
                                 }
                                 // Consensus: `(p & q) | Bic(p, q) = p`
+                                // Wave 122 Rule 324: `(p & q) | Bic(p, r) -> And(p, Orn(q, r))` (3->2 ops on ARM64!).
                                 (
                                     ENode::Op { op: SuperOp::And, args: la, .. },
                                     ENode::Op { op: SuperOp::Bic, args: ra, .. },
@@ -4570,6 +4810,16 @@ impl EGraph {
                                     let (r0, r1) = (self.find_const(ra[0]), self.find_const(ra[1]));
                                     if (l0 == r0 && l1 == r1) || (l1 == r0 && l0 == r1) {
                                         self.emit(123, iter, cfg, hits, out, cid, Action::UnionClass(r0));
+                                    } else if l0 == r0 {
+                                        self.emit(324, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Binary(SuperOp::Orn, RefId::Class(l1), RefId::Class(r1)),
+                                            BuildStep::Binary(SuperOp::And, RefId::Class(r0), RefId::Temp(0)),
+                                        ]));
+                                    } else if l1 == r0 {
+                                        self.emit(324, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Binary(SuperOp::Orn, RefId::Class(l0), RefId::Class(r1)),
+                                            BuildStep::Binary(SuperOp::And, RefId::Class(r0), RefId::Temp(0)),
+                                        ]));
                                     }
                                     // Branchless mux: `(t & mask) | Bic(f, mask)` where `mask = Neg(bool_cond)` -> `CSel(bool_cond, t, f)`!
                                     if l1 == r1 {
@@ -4821,6 +5071,70 @@ impl EGraph {
                                         }
                                     }
                                 }
+                                // Wave 122 Rule 324: Bitwise distributive factoring `Or(And(p, q), And(p, r)) -> And(p, Or(q, r))` (3->2 ops!).
+                                (
+                                    ENode::Op { op: SuperOp::And, args: la, .. },
+                                    ENode::Op { op: SuperOp::And, args: ra, .. },
+                                ) => {
+                                    let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
+                                    let (r0, r1) = (self.find_const(ra[0]), self.find_const(ra[1]));
+                                    let shared = if l0 == r0 {
+                                        Some((l0, l1, r1))
+                                    } else if l0 == r1 {
+                                        Some((l0, l1, r0))
+                                    } else if l1 == r0 {
+                                        Some((l1, l0, r1))
+                                    } else if l1 == r1 {
+                                        Some((l1, l0, r0))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((p, q, r)) = shared {
+                                        self.emit(324, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Binary(SuperOp::Or, RefId::Class(q), RefId::Class(r)),
+                                            BuildStep::Binary(SuperOp::And, RefId::Class(p), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                }
+                                // Wave 122 Rule 330: `Or(And(p, q), Xor(p, q)) -> Or(p, q)` (3->1 op!).
+                                (
+                                    ENode::Op { op: SuperOp::And, args: la, .. },
+                                    ENode::Op { op: SuperOp::Xor, args: ra, .. },
+                                ) => {
+                                    let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
+                                    let (r0, r1) = (self.find_const(ra[0]), self.find_const(ra[1]));
+                                    if (l0 == r0 && l1 == r1) || (l0 == r1 && l1 == r0) {
+                                        self.emit(330, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Or, l0, l1)));
+                                    }
+                                }
+                                // Wave 122 Rule 326: `Or(MinU/S(p, q), MaxU/S(p, q)) -> Or(p, q)` (3->1 op!).
+                                (
+                                    ENode::Op { op: SuperOp::MinU, args: la, .. },
+                                    ENode::Op { op: SuperOp::MaxU, args: ra, .. },
+                                )
+                                | (
+                                    ENode::Op { op: SuperOp::MinS, args: la, .. },
+                                    ENode::Op { op: SuperOp::MaxS, args: ra, .. },
+                                ) => {
+                                    let (l0, l1) = (self.find_const(la[0]), self.find_const(la[1]));
+                                    let (r0, r1) = (self.find_const(ra[0]), self.find_const(ra[1]));
+                                    if (l0 == r0 && l1 == r1) || (l0 == r1 && l1 == r0) {
+                                        self.emit(326, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Or, l0, l1)));
+                                    }
+                                }
+                                // Wave 122 Rule 329: Boolean De Morgan `Or(ICmpEq0(bool_x), ICmpEq0(bool_y)) -> ICmpEq0(And(x, y))` (3->2 ops!).
+                                (
+                                    ENode::Op { op: SuperOp::ICmpEq0, args: la, .. },
+                                    ENode::Op { op: SuperOp::ICmpEq0, args: ra, .. },
+                                ) => {
+                                    let (lx, rx) = (self.find_const(la[0]), self.find_const(ra[0]));
+                                    if self.class_data(lx).is_boolean() && self.class_data(rx).is_boolean() {
+                                        self.emit(329, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Binary(SuperOp::And, RefId::Class(lx), RefId::Class(rx)),
+                                            BuildStep::Unary(SuperOp::ICmpEq0, RefId::Temp(0)),
+                                        ]));
+                                    }
+                                }
                                 _ => {}
                             }
                             // Wave 106 Rule 278c: adjacent / overlapping unsigned range merge:
@@ -5034,9 +5348,27 @@ impl EGraph {
             }
             SuperOp::OrImm => {
                 let k = imm & mask;
+                // Wave 122 Rule 327: Lattice `OrImm` collapse (`known_ones` already cover `k` or fill `mask`).
+                if ((da.known_ones | k) & mask) == mask {
+                    self.emit(327, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(mask)));
+                } else if (k & da.known_ones) == k {
+                    self.emit(327, iter, cfg, hits, out, cid, Action::UnionClass(a));
+                }
                 for an in self.nodes_of(a) {
-                    if let ENode::Op { op: SuperOp::OrImm, args: aa, imm: m1, .. } = *an {
-                        self.emit(124, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::OrImm, self.find_const(aa[0]), (m1 | k) & mask)));
+                    match *an {
+                        ENode::Op { op: SuperOp::OrImm, args: aa, imm: m1, .. } => {
+                            self.emit(124, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::OrImm, self.find_const(aa[0]), (m1 | k) & mask)));
+                        }
+                        // Wave 120 Rule 314:
+                        // - `(x & m1) | k -> x | k` when `(m1 | k) & mask == mask` (`k` sets every bit `m1` cleared!)
+                        // - `(x ^ m1) | k -> x | k` when `(m1 & !k) & mask == 0` (`m1` only flips bits forced to 1 by `k`!)
+                        ENode::Op { op: SuperOp::AndImm, args: aa, imm: m1, .. } if ((m1 | k) & mask) == mask => {
+                            self.emit(314, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::OrImm, self.find_const(aa[0]), k)));
+                        }
+                        ENode::Op { op: SuperOp::XorImm, args: aa, imm: m1, .. } if ((m1 & !k) & mask) == 0 => {
+                            self.emit(314, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::OrImm, self.find_const(aa[0]), k)));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -5307,6 +5639,52 @@ impl EGraph {
                     }
                 }
                 for an in self.nodes_of(a) {
+                    // Wave 122 Rule 324: `Xor(And(p, q), And(p, r)) -> And(p, Xor(q, r))` (3->2 ops!).
+                    if let ENode::Op { op: SuperOp::And, args: aa, .. } = *an {
+                        let (a0, a1) = (self.find_const(aa[0]), self.find_const(aa[1]));
+                        for bn in self.nodes_of(b) {
+                            if let ENode::Op { op: SuperOp::And, args: ba, .. } = *bn {
+                                let (b0, b1) = (self.find_const(ba[0]), self.find_const(ba[1]));
+                                let shared = if a0 == b0 {
+                                    Some((a0, a1, b1))
+                                } else if a0 == b1 {
+                                    Some((a0, a1, b0))
+                                } else if a1 == b0 {
+                                    Some((a1, a0, b1))
+                                } else if a1 == b1 {
+                                    Some((a1, a0, b0))
+                                } else {
+                                    None
+                                };
+                                if let Some((p, q, r)) = shared {
+                                    self.emit(324, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                        BuildStep::Binary(SuperOp::Xor, RefId::Class(q), RefId::Class(r)),
+                                        BuildStep::Binary(SuperOp::And, RefId::Class(p), RefId::Temp(0)),
+                                    ]));
+                                }
+                            }
+                        }
+                    }
+                    // Wave 122 Rule 326: `Xor(MinU/S(p, q), MaxU/S(p, q)) -> Xor(p, q)` (3->1 op!).
+                    if let ENode::Op { op: aop @ (SuperOp::MinU | SuperOp::MaxU | SuperOp::MinS | SuperOp::MaxS), args: aa, .. } = *an {
+                        let pair_op = match aop {
+                            SuperOp::MinU => SuperOp::MaxU,
+                            SuperOp::MaxU => SuperOp::MinU,
+                            SuperOp::MinS => SuperOp::MaxS,
+                            _ => SuperOp::MinS,
+                        };
+                        let (a0, a1) = (self.find_const(aa[0]), self.find_const(aa[1]));
+                        for bn in self.nodes_of(b) {
+                            if let ENode::Op { op: bop, args: ba, .. } = *bn
+                                && bop == pair_op
+                            {
+                                let (b0, b1) = (self.find_const(ba[0]), self.find_const(ba[1]));
+                                if (a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0) {
+                                    self.emit(326, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Xor, a0, a1)));
+                                }
+                            }
+                        }
+                    }
                     if let ENode::Op { op: SuperOp::CSel, args: aa, .. } = *an {
                         let (ac, at, af) = (self.find_const(aa[0]), self.find_const(aa[1]), self.find_const(aa[2]));
                         for bn in self.nodes_of(b) {
@@ -5823,12 +6201,18 @@ impl EGraph {
                     self.emit(295, iter, cfg, hits, out, cid, Action::UnionClass(b));
                 } else if a == b && lsb == 0 {
                     self.emit(295, iter, cfg, hits, out, cid, Action::UnionClass(a));
-                } else if self.const_u64(a) == Some(0) {
+                } else if self.const_u64(a) == Some(0)
+                    || (da.known_zeros & (!field_bits & mask)) == (!field_bits & mask)
+                {
+                    // Wave 117 Rule 295 + Wave 122 Rule 328: `Bfi(dst, src, lsb, fw)` when `dst` is known-zero outside field!
                     if lsb == 0 {
-                        self.emit(295, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, b, fmask & mask)));
+                        self.emit(328, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, b, fmask & mask)));
                     } else if lsb + fw == bits {
-                        self.emit(295, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::ShlImm, b, lsb as u64)));
+                        self.emit(328, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::ShlImm, b, lsb as u64)));
                     }
+                } else if (db.known_zeros & (fmask & mask)) == (fmask & mask) {
+                    // Wave 122 Rule 328: `Bfi(dst, src, lsb, fw)` when low `fw` bits of `src` are known-zero -> `AndImm(dst, !field_bits)`!
+                    self.emit(328, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AndImm, a, (!field_bits) & mask)));
                 }
                 for bn in self.nodes_of(b) {
                     match *bn {
@@ -5869,6 +6253,10 @@ impl EGraph {
             SuperOp::Sbfx => {
                 let lsb = ((imm & 63) as u32).min(bits - 1);
                 let fw = (((imm >> 8) & 63) as u32).clamp(1, bits - lsb);
+                // Wave 120 Rule 316: `Sbfx(x, bits - 1, 1) -> AShrImm(x, bits - 1)`!
+                if fw == 1 && lsb + 1 == bits {
+                    self.emit(316, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary_imm(SuperOp::AShrImm, a, (bits - 1) as u64)));
+                }
                 for an in self.nodes_of(a) {
                     match *an {
                         // Wave 88 Rule 263: `Sbfx(AShrImm(x, s1), lsb, fw) -> Sbfx(x, s1 + lsb, fw)` &
@@ -5890,6 +6278,16 @@ impl EGraph {
                             let fw1 = (((bf1 >> 8) & 63) as u32).clamp(1, bits - lsb1);
                             if lsb + fw <= fw1 {
                                 self.emit(263, iter, cfg, hits, out, cid, Action::AddNode(ENode::bitfield(SuperOp::Sbfx, self.find_const(aa[0]), lsb1 + lsb, fw)));
+                            }
+                        }
+                        // Wave 120 Rule 316: `Sbfx(Bfi(dst, src, b_lsb, b_fw), lsb, fw)` signed bitfield bypass!
+                        ENode::Op { op: SuperOp::Bfi, args: aa, imm: bf1, .. } => {
+                            let b_lsb = ((bf1 & 63) as u32).min(bits - 1);
+                            let b_fw = (((bf1 >> 8) & 63) as u32).clamp(1, bits - b_lsb);
+                            if lsb + fw <= b_lsb || b_lsb + b_fw <= lsb {
+                                self.emit(316, iter, cfg, hits, out, cid, Action::AddNode(ENode::bitfield(SuperOp::Sbfx, self.find_const(aa[0]), lsb, fw)));
+                            } else if lsb >= b_lsb && lsb + fw <= b_lsb + b_fw {
+                                self.emit(316, iter, cfg, hits, out, cid, Action::AddNode(ENode::bitfield(SuperOp::Sbfx, self.find_const(aa[1]), lsb - b_lsb, fw)));
                             }
                         }
                         _ => {}
@@ -6267,14 +6665,23 @@ impl EGraph {
                     }
                     // `AddLsl(AddImm(base, c), i, s) -> AddImm(AddLsl(base, i, s), c)` so stacked field/index
                     // offsets merge into ONE constant offset on top of `PtrIdx(base, i, s)`!
-                    if iter < 4 && self.total_nodes < cfg.max_nodes / 2 {
-                        for an in self.nodes_of(a) {
-                            if let ENode::Op { op: SuperOp::AddImm, args: aa, imm: c, .. } = *an {
+                    // Wave 120 Rule 313: `AddLsl(SubLsl(p, i, s), i, s) -> p` (2->0 ops!)
+                    for an in self.nodes_of(a) {
+                        match *an {
+                            ENode::Op { op: SuperOp::SubLsl, args: aa, imm: s0_raw, .. }
+                                if ((s0_raw as u32) & sm) == s && self.find_const(aa[1]) == b =>
+                            {
+                                self.emit(313, iter, cfg, hits, out, cid, Action::UnionClass(self.find_const(aa[0])));
+                            }
+                            ENode::Op { op: SuperOp::AddImm, args: aa, imm: c, .. }
+                                if iter < 4 && self.total_nodes < cfg.max_nodes / 2 =>
+                            {
                                 self.emit(258, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
                                     BuildStep::BinaryImm(SuperOp::AddLsl, RefId::Class(self.find_const(aa[0])), RefId::Class(b), s as u64),
                                     BuildStep::UnaryImm(SuperOp::AddImm, RefId::Temp(0), c & mask),
                                 ]));
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -6325,7 +6732,35 @@ impl EGraph {
                             ENode::Op { op: SuperOp::Neg, args: ba, .. } => {
                                 self.emit(262, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary_imm(SuperOp::AddLsl, a, self.find_const(ba[0]), s as u64)));
                             }
+                            // Wave 120 Rule 313: `SubLsl(a, u ± c, s) -> SubLsl(a, u, s) ∓ (c << s)`!
+                            ENode::Op { op: SuperOp::AddImm, args: ba, imm: c, .. }
+                                if iter < 4 && self.total_nodes < cfg.max_nodes / 2 =>
+                            {
+                                let shifted_c = (c & mask).wrapping_shl(s) & mask;
+                                self.emit(313, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::BinaryImm(SuperOp::SubLsl, RefId::Class(a), RefId::Class(self.find_const(ba[0])), s as u64),
+                                    BuildStep::UnaryImm(SuperOp::SubImm, RefId::Temp(0), shifted_c),
+                                ]));
+                            }
+                            ENode::Op { op: SuperOp::SubImm, args: ba, imm: c, .. }
+                                if iter < 4 && self.total_nodes < cfg.max_nodes / 2 =>
+                            {
+                                let shifted_c = (c & mask).wrapping_shl(s) & mask;
+                                self.emit(313, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::BinaryImm(SuperOp::SubLsl, RefId::Class(a), RefId::Class(self.find_const(ba[0])), s as u64),
+                                    BuildStep::UnaryImm(SuperOp::AddImm, RefId::Temp(0), shifted_c),
+                                ]));
+                            }
                             _ => {}
+                        }
+                    }
+                    // Wave 120 Rule 313: `SubLsl(AddLsl(p, i, s), i, s) -> p` (2->0 ops!)
+                    for an in self.nodes_of(a) {
+                        if let ENode::Op { op: SuperOp::AddLsl, args: aa, imm: s0_raw, .. } = *an
+                            && ((s0_raw as u32) & sm) == s
+                            && self.find_const(aa[1]) == b
+                        {
+                            self.emit(313, iter, cfg, hits, out, cid, Action::UnionClass(self.find_const(aa[0])));
                         }
                     }
                 }
@@ -6451,10 +6886,28 @@ impl EGraph {
                     // `(x + y) == x -> y == 0`, `(x - y) == x -> y == 0`, `(x ^ y) == x -> y == 0`, `(!x == !y) / (-x == -y) -> x == y`!
                     for (lhs, rhs) in [(a, b), (b, a)] {
                         if let Some(kc) = self.const_u64(rhs) {
+                            // Wave 122 Rule 321: Known-bits impossible equality collapse (`Sharded::intern` H2 / `Ty::decode` tags!).
+                            let dl = self.class_data(lhs);
+                            if (kc & dl.known_zeros) != 0 || (((!kc) & mask) & dl.known_ones) != 0 {
+                                self.emit(321, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(0)));
+                                continue;
+                            }
                             let is_pow2 = kc.is_power_of_two();
                             let s = kc.trailing_zeros();
                             for ln in self.nodes_of(lhs) {
                                 match *ln {
+                                    ENode::Op { op: SuperOp::Neg, args: la, .. } => {
+                                        self.emit(321, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Const(0u64.wrapping_sub(kc) & mask),
+                                            BuildStep::Binary(SuperOp::ICmpEq, RefId::Class(self.find_const(la[0])), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                    ENode::Op { op: SuperOp::Not, args: la, .. } => {
+                                        self.emit(321, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Const((!kc) & mask),
+                                            BuildStep::Binary(SuperOp::ICmpEq, RefId::Class(self.find_const(la[0])), RefId::Temp(0)),
+                                        ]));
+                                    }
                                     ENode::Op { op: SuperOp::AndImm, args: la, imm: m_raw, .. } => {
                                         let m = m_raw & mask;
                                         if (kc & !m) != 0 {
@@ -6574,8 +7027,16 @@ impl EGraph {
                         for bn in self.nodes_of(b) {
                             match (*an, *bn) {
                                 (ENode::Op { op: SuperOp::Not, args: aa, .. }, ENode::Op { op: SuperOp::Not, args: ba, .. })
-                                | (ENode::Op { op: SuperOp::Neg, args: aa, .. }, ENode::Op { op: SuperOp::Neg, args: ba, .. }) => {
-                                    self.emit(264, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpEq, self.find_const(aa[0]), self.find_const(ba[0]))));
+                                | (ENode::Op { op: SuperOp::Neg, args: aa, .. }, ENode::Op { op: SuperOp::Neg, args: ba, .. })
+                                | (ENode::Op { op: SuperOp::Rev64, args: aa, .. }, ENode::Op { op: SuperOp::Rev64, args: ba, .. })
+                                | (ENode::Op { op: SuperOp::Rbit, args: aa, .. }, ENode::Op { op: SuperOp::Rbit, args: ba, .. }) => {
+                                    self.emit(318, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpEq, self.find_const(aa[0]), self.find_const(ba[0]))));
+                                }
+                                (
+                                    ENode::Op { op: SuperOp::RorImm, args: aa, imm: s1, .. },
+                                    ENode::Op { op: SuperOp::RorImm, args: ba, imm: s2, .. },
+                                ) if ((s1 as u32) & sm) == ((s2 as u32) & sm) => {
+                                    self.emit(318, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpEq, self.find_const(aa[0]), self.find_const(ba[0]))));
                                 }
                                 _ => {}
                             }
@@ -6594,6 +7055,10 @@ impl EGraph {
                         match *an {
                             ENode::Op { op: SuperOp::Xor | SuperOp::Sub, args: aa, .. } => {
                                 self.emit(236, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpNe, self.find_const(aa[0]), self.find_const(aa[1]))));
+                            }
+                            // Wave 120 Rule 319: `SatSubU(x, y) != 0 <=> y <u x` (2->1 op, kills SatSubU!)
+                            ENode::Op { op: SuperOp::SatSubU, args: aa, .. } => {
+                                self.emit(319, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpULt, self.find_const(aa[1]), self.find_const(aa[0]))));
                             }
                             // Wave 117 Rule 294: Non-zero Lemire exact-divisibility `(x % k) != 0` (ZERO div, ZERO extra negation!):
                             ENode::Op { op: SuperOp::URem, args: aa, .. } => {
@@ -6753,8 +7218,26 @@ impl EGraph {
                     // `(x ^ k1) != k2 -> x != (k1 ^ k2)`, `(!x != !y) / (-x != -y) -> x != y`!
                     for (lhs, rhs) in [(a, b), (b, a)] {
                         if let Some(kc) = self.const_u64(rhs) {
+                            // Wave 122 Rule 321: Known-bits impossible inequality collapse -> `Const(1)`!
+                            let dl = self.class_data(lhs);
+                            if (kc & dl.known_zeros) != 0 || (((!kc) & mask) & dl.known_ones) != 0 {
+                                self.emit(321, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(1)));
+                                continue;
+                            }
                             for ln in self.nodes_of(lhs) {
                                 match *ln {
+                                    ENode::Op { op: SuperOp::Neg, args: la, .. } => {
+                                        self.emit(321, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Const(0u64.wrapping_sub(kc) & mask),
+                                            BuildStep::Binary(SuperOp::ICmpNe, RefId::Class(self.find_const(la[0])), RefId::Temp(0)),
+                                        ]));
+                                    }
+                                    ENode::Op { op: SuperOp::Not, args: la, .. } => {
+                                        self.emit(321, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                            BuildStep::Const((!kc) & mask),
+                                            BuildStep::Binary(SuperOp::ICmpNe, RefId::Class(self.find_const(la[0])), RefId::Temp(0)),
+                                        ]));
+                                    }
                                     // Wave 106 Rule 278d: `(x & m) != kc`:
                                     // - impossible bit outside `m` (`(kc & !m) != 0`) -> always `1`!
                                     // - single-bit mask (`m.is_power_of_two() && m == kc`) -> `ICmpEq0(AndImm(x, m))` (eliminates `movk` + `cmp`!)
@@ -6824,8 +7307,16 @@ impl EGraph {
                         for bn in self.nodes_of(b) {
                             match (*an, *bn) {
                                 (ENode::Op { op: SuperOp::Not, args: aa, .. }, ENode::Op { op: SuperOp::Not, args: ba, .. })
-                                | (ENode::Op { op: SuperOp::Neg, args: aa, .. }, ENode::Op { op: SuperOp::Neg, args: ba, .. }) => {
-                                    self.emit(264, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpNe, self.find_const(aa[0]), self.find_const(ba[0]))));
+                                | (ENode::Op { op: SuperOp::Neg, args: aa, .. }, ENode::Op { op: SuperOp::Neg, args: ba, .. })
+                                | (ENode::Op { op: SuperOp::Rev64, args: aa, .. }, ENode::Op { op: SuperOp::Rev64, args: ba, .. })
+                                | (ENode::Op { op: SuperOp::Rbit, args: aa, .. }, ENode::Op { op: SuperOp::Rbit, args: ba, .. }) => {
+                                    self.emit(318, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpNe, self.find_const(aa[0]), self.find_const(ba[0]))));
+                                }
+                                (
+                                    ENode::Op { op: SuperOp::RorImm, args: aa, imm: s1, .. },
+                                    ENode::Op { op: SuperOp::RorImm, args: ba, imm: s2, .. },
+                                ) if ((s1 as u32) & sm) == ((s2 as u32) & sm) => {
+                                    self.emit(318, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpNe, self.find_const(aa[0]), self.find_const(ba[0]))));
                                 }
                                 _ => {}
                             }
@@ -6937,14 +7428,53 @@ impl EGraph {
                     self.emit(288, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpSLe, a, b)));
                 }
                 for an in self.nodes_of(a) {
-                    if let ENode::Op { op: SuperOp::XorImm | SuperOp::AddImm, args: aa, imm: ka, .. } = *an
-                        && (ka & mask) == sign_bit
-                    {
-                        for bn in self.nodes_of(b) {
-                            if let ENode::Op { op: SuperOp::XorImm | SuperOp::AddImm, args: ba, imm: kb, .. } = *bn
-                                && (kb & mask) == sign_bit
-                            {
-                                self.emit(288, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpSLe, self.find_const(aa[0]), self.find_const(ba[0]))));
+                    match *an {
+                        ENode::Op { op: SuperOp::XorImm | SuperOp::AddImm, args: aa, imm: ka, .. }
+                            if (ka & mask) == sign_bit =>
+                        {
+                            for bn in self.nodes_of(b) {
+                                if let ENode::Op { op: SuperOp::XorImm | SuperOp::AddImm, args: ba, imm: kb, .. } = *bn
+                                    && (kb & mask) == sign_bit
+                                {
+                                    self.emit(288, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpSLe, self.find_const(aa[0]), self.find_const(ba[0]))));
+                                }
+                            }
+                        }
+                        // Wave 120 Rule 311: Exact `checked_sub` no-borrow `(x - k) <=u x <=> k <=u x` (kills SubImm!)
+                        ENode::Op { op: SuperOp::SubImm, args: aa, imm: k_raw, .. } if self.find_const(aa[0]) == b => {
+                            let k = k_raw & mask;
+                            if k == 0 {
+                                self.emit(311, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(1)));
+                            } else {
+                                self.emit(311, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::Const(k),
+                                    BuildStep::Binary(SuperOp::ICmpULe, RefId::Temp(0), RefId::Class(b)),
+                                ]));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Wave 120 Rule 311: Exact `checked_add` no-overflow `x <=u (x + k)` & `k <=u (x + k) <=> x <=u (mask - k)`!
+                for bn in self.nodes_of(b) {
+                    if let ENode::Op { op: SuperOp::AddImm, args: ba, imm: k_raw, .. } = *bn {
+                        let x = self.find_const(ba[0]);
+                        let k = k_raw & mask;
+                        if x == a || self.const_u64(a) == Some(k) {
+                            if k == 0 {
+                                self.emit(311, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(1)));
+                            } else if k == 1 {
+                                self.emit(311, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::Const(mask),
+                                    BuildStep::Binary(SuperOp::ICmpNe, RefId::Class(x), RefId::Temp(0)),
+                                ]));
+                            } else if k == mask {
+                                self.emit(311, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::ICmpEq0, x)));
+                            } else {
+                                self.emit(311, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                    BuildStep::Const((mask - k) & mask),
+                                    BuildStep::Binary(SuperOp::ICmpULe, RefId::Class(x), RefId::Temp(0)),
+                                ]));
                             }
                         }
                     }
@@ -7015,6 +7545,7 @@ impl EGraph {
                             op:
                                 SuperOp::Popcnt
                                 | SuperOp::Neg
+                                | SuperOp::Abs
                                 | SuperOp::Rev64
                                 | SuperOp::Rev32
                                 | SuperOp::Rev16
@@ -7025,6 +7556,16 @@ impl EGraph {
                             ..
                         } => {
                             self.emit(143, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::ICmpEq0, self.find_const(aa[0]))));
+                        }
+                        // Wave 120 Rule 319: `SatSubU(x, y) == 0 <=> x <=u y` & `SatAddU(x, y) == 0 <=> (x | y) == 0`!
+                        ENode::Op { op: SuperOp::SatSubU, args: aa, .. } => {
+                            self.emit(319, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::ICmpULe, self.find_const(aa[0]), self.find_const(aa[1]))));
+                        }
+                        ENode::Op { op: SuperOp::SatAddU, args: aa, .. } => {
+                            self.emit(319, iter, cfg, hits, out, cid, Action::BuildSeq(vec![
+                                BuildStep::Binary(SuperOp::Or, RefId::Class(self.find_const(aa[0])), RefId::Class(self.find_const(aa[1]))),
+                                BuildStep::Unary(SuperOp::ICmpEq0, RefId::Temp(0)),
+                            ]));
                         }
                         // Wave 111 Rule 283d: `ctz(x) == 0 <=> (x & 1)` and `clz(x) == 0 <=> (x >>u (bits - 1))`
                         // (exact across all `2^bits` including `x == 0`, collapsing 2-op bit-scan+cmp to 1-cycle ALU!).
@@ -7049,6 +7590,10 @@ impl EGraph {
                                     BuildStep::Binary(SuperOp::ICmpULt, RefId::Class(x), RefId::Temp(0)),
                                 ]));
                             }
+                        }
+                        ENode::Op { op: SuperOp::OrImm, args: _, imm: k_raw, .. } if (k_raw & mask) != 0 => {
+                            // Wave 122 Rule 322: `(x | non_zero_imm) == 0` is always `0`!
+                            self.emit(322, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(0)));
                         }
                         ENode::Op { op: SuperOp::AndImm, args: aa, imm: m_raw, .. }
                             if (m_raw & mask) == (1u64 << (bits - 1)) =>
@@ -7224,6 +7769,34 @@ impl EGraph {
                     }
                 }
             }
+            SuperOp::ICmpSGe0 => {
+                // Wave 122 Rule 322: Known-sign folding & sign-bit-preserving op bypass on `ICmpSGe0`!
+                let sign_bit = 1u64 << (bits - 1);
+                if da.is_non_negative() {
+                    self.emit(322, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(1)));
+                } else if (da.known_ones & sign_bit) != 0 {
+                    self.emit(322, iter, cfg, hits, out, cid, Action::AddNode(ENode::konst(0)));
+                } else {
+                    for an in self.nodes_of(a) {
+                        match *an {
+                            ENode::Op { op: SuperOp::AShrImm, args: aa, .. } => {
+                                self.emit(322, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::ICmpSGe0, self.find_const(aa[0]))));
+                            }
+                            ENode::Op { op: SuperOp::AndImm, args: aa, imm: m_raw, .. }
+                                if ((m_raw & mask) & sign_bit) != 0 =>
+                            {
+                                self.emit(322, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::ICmpSGe0, self.find_const(aa[0]))));
+                            }
+                            ENode::Op { op: SuperOp::OrImm, args: aa, imm: m_raw, .. }
+                                if ((m_raw & mask) & sign_bit) == 0 =>
+                            {
+                                self.emit(322, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::ICmpSGe0, self.find_const(aa[0]))));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             SuperOp::CSel => {
                 if b == c {
                     self.emit(146, iter, cfg, hits, out, cid, Action::UnionClass(b));
@@ -7269,6 +7842,56 @@ impl EGraph {
                             cid,
                             Action::AddNode(ENode::unary_imm(SuperOp::SubImm, a, 1)),
                         );
+                    } else if self.const_u64(c) == Some(0) && db.is_boolean() {
+                        // Wave 120 Rule 320: Boolean short-circuit `CSel(bool_c, bool_b, 0) -> And(c, b)` (kills CSel!)
+                        self.emit(320, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::And, a, b)));
+                    } else if self.const_u64(b) == Some(1) && dc.is_boolean() {
+                        // Wave 120 Rule 320: Boolean short-circuit `CSel(bool_c, 1, bool_f) -> Or(c, f)` (kills CSel!)
+                        self.emit(320, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Or, a, c)));
+                    } else if self.const_u64(b) == Some(0) && dc.is_boolean() {
+                        // Wave 120 Rule 320: Boolean short-circuit `CSel(bool_c, 0, bool_f) -> Bic(f, c)` (kills CSel!)
+                        self.emit(320, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Bic, c, a)));
+                    } else if dc.is_boolean() {
+                        // Wave 120 Rule 320: `CSel(bool_c, ICmpEq0(bool_f), bool_f) -> Xor(c, f)` (2->1 op!)
+                        for bn in self.nodes_of(b) {
+                            if let ENode::Op { op: SuperOp::ICmpEq0, args: ba, .. } = *bn
+                                && self.find_const(ba[0]) == c
+                            {
+                                self.emit(320, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(SuperOp::Xor, a, c)));
+                            }
+                        }
+                    }
+                    // Wave 122 Rule 323: Boolean shifted-ALU fusion (`Lexer::lex_token_trees` flags & `resolve_type_vars`):
+                    // `CSel(bool_a, x op 2^s, x) -> Add/Sub/Or/Xor(x, a)` (`s == 0`) or `AddLsl/SubLsl/OrLsl/XorLsl(x, a, s)`!
+                    for bn in self.nodes_of(b) {
+                        if let ENode::Op {
+                            op: iop @ (SuperOp::AddImm | SuperOp::SubImm | SuperOp::OrImm | SuperOp::XorImm),
+                            args: ba,
+                            imm: k_raw,
+                            ..
+                        } = *bn
+                            && self.find_const(ba[0]) == c
+                        {
+                            let k = k_raw & mask;
+                            if k == 1 {
+                                let bin = match iop {
+                                    SuperOp::AddImm => SuperOp::Add,
+                                    SuperOp::SubImm => SuperOp::Sub,
+                                    SuperOp::OrImm => SuperOp::Or,
+                                    _ => SuperOp::Xor,
+                                };
+                                self.emit(323, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary(bin, c, a)));
+                            } else if k > 1 && k.is_power_of_two() {
+                                let s = k.trailing_zeros() as u64;
+                                let shifted = match iop {
+                                    SuperOp::AddImm => SuperOp::AddLsl,
+                                    SuperOp::SubImm => SuperOp::SubLsl,
+                                    SuperOp::OrImm => SuperOp::OrLsl,
+                                    _ => SuperOp::XorLsl,
+                                };
+                                self.emit(323, iter, cfg, hits, out, cid, Action::AddNode(ENode::binary_imm(shifted, c, a, s)));
+                            }
+                        }
                     }
                 }
                 // Wave 114 Rule 287: Sink common unary/imm/binary op out of BOTH `CSel` arms (`3->2` ops)!
@@ -7904,6 +8527,12 @@ impl EGraph {
                 }
             }
             SuperOp::Abs => {
+                // Wave 120 Rule 317: Lattice `Abs(x) -> x` when `x >=s 0` & `Abs(x) -> -x` when `x <=s 0`!
+                if da.is_non_negative() {
+                    self.emit(317, iter, cfg, hits, out, cid, Action::UnionClass(a));
+                } else if da.s_max <= 0 {
+                    self.emit(317, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::Neg, a)));
+                }
                 for an in self.nodes_of(a) {
                     if let ENode::Op { op: SuperOp::Neg | SuperOp::Abs, args: aa, .. } = *an {
                         self.emit(154, iter, cfg, hits, out, cid, Action::AddNode(ENode::unary(SuperOp::Abs, self.find_const(aa[0]))));
@@ -9539,8 +10168,45 @@ impl EGraph {
 }
 
 // ============================================================================
-// High-Level One-Call Entrypoint for PortfolioRunner
+// High-Level One-Call Entrypoint for PortfolioRunner (Wave 121 TLS Scratch Pool)
 // ============================================================================
+
+thread_local! {
+    /// Wave 121 (`FTLC #4`): Per-worker reusable `EGraph` backing buffers, eliminating 16,384+
+    /// `HashMap`/`Vec` heap alloc/free cycles per Stage-1 saturation tier while bounding TLS RSS.
+    static EGRAPH_SCRATCH: std::cell::RefCell<Option<EGraph>> = const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn with_scratch_egraph<R>(ty: SuperType, n_inputs: u8, f: impl FnOnce(&mut EGraph) -> R) -> R {
+    EGRAPH_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let eg = match guard.as_mut() {
+                Some(existing) => {
+                    existing.reset(ty, n_inputs);
+                    existing
+                }
+                None => guard.insert(EGraph::new(ty, n_inputs)),
+            };
+            let out = f(eg);
+            // Drop per-class inner vectors & compiled lemma patterns immediately while keeping
+            // outer `classes`/`hashcons`/`uf`/`worklist` backing allocations warm for the next cone.
+            eg.classes.clear();
+            eg.hashcons.clear();
+            eg.worklist.clear();
+            eg.learned.clear();
+            eg.rule_backoff.clear();
+            eg.uf.clear();
+            eg.total_nodes = 0;
+            eg.live_classes = 0;
+            out
+        } else {
+            // Reentrant fallback: never panics even if invoked recursively on the same thread.
+            let mut eg = EGraph::new(ty, n_inputs);
+            f(&mut eg)
+        }
+    })
+}
 
 /// Optimizes `prog` using guided e-graph equality saturation + optimistic abstract interpretation +
 /// dynamic learned lemmas, returning `(best_prog, stats)`. Guaranteed to return a valid program
@@ -9551,17 +10217,18 @@ pub fn optimize_prog(
     cfg: &SaturationCfg,
     lemmas: &[LearnedLemma],
 ) -> (SuperProg, SaturationStats) {
-    let mut eg = EGraph::new(prog.ty, prog.n_inputs);
-    eg.add_learned_lemmas(lemmas);
-    let root = eg.insert_prog(prog);
-    let stats = eg.saturate(root, cfg);
-    let orig_cost = cost_model.cost(prog);
-    if let Some((cand, ccost)) = eg.extract_best(root, cost_model)
-        && ccost.is_strictly_better_than(orig_cost)
-    {
-        return (cand, stats);
-    }
-    (prog.clone(), stats)
+    with_scratch_egraph(prog.ty, prog.n_inputs, |eg| {
+        eg.add_learned_lemmas(lemmas);
+        let root = eg.insert_prog(prog);
+        let stats = eg.saturate(root, cfg);
+        let orig_cost = cost_model.cost(prog);
+        if let Some((cand, ccost)) = eg.extract_best(root, cost_model)
+            && ccost.is_strictly_better_than(orig_cost)
+        {
+            return (cand, stats);
+        }
+        (prog.clone(), stats)
+    })
 }
 
 /// Like [`optimize_prog`], returning up to `max_k` distinct Pareto-optimal / cheaper variants
@@ -9574,24 +10241,26 @@ pub fn optimize_prog_pareto(
     lemmas: &[LearnedLemma],
     max_k: usize,
 ) -> (Vec<(SuperProg, AppleCost)>, SaturationStats) {
-    let mut eg = EGraph::new(prog.ty, prog.n_inputs);
-    eg.add_learned_lemmas(lemmas);
-    let root = eg.insert_prog(prog);
-    let stats = eg.saturate(root, cfg);
-    let orig_cost = cost_model.cost(prog);
-    let orig_hash = prog.canonical_hash();
-    let score_cap = orig_cost.score.saturating_add(orig_cost.score / 10);
-    let variants = eg
-        .extract_pareto(root, cost_model, max_k.max(1))
-        .into_iter()
-        .filter(|(cand, ccost)| {
-            cand.canonical_hash() != orig_hash
-                && (ccost.is_strictly_better_than(orig_cost)
-                    || (ccost.score <= score_cap
-                        && (ccost.crit_lat_x10 < orig_cost.crit_lat_x10 || ccost.code_bytes < orig_cost.code_bytes)))
-        })
-        .collect();
-    (variants, stats)
+    with_scratch_egraph(prog.ty, prog.n_inputs, |eg| {
+        eg.add_learned_lemmas(lemmas);
+        let root = eg.insert_prog(prog);
+        let stats = eg.saturate(root, cfg);
+        let orig_cost = cost_model.cost(prog);
+        let orig_hash = prog.canonical_hash();
+        let score_cap = orig_cost.score.saturating_add(orig_cost.score / 10);
+        let variants = eg
+            .extract_pareto(root, cost_model, max_k.max(1))
+            .into_iter()
+            .filter(|(cand, ccost)| {
+                cand.canonical_hash() != orig_hash
+                    && (ccost.is_strictly_better_than(orig_cost)
+                        || (ccost.score <= score_cap
+                            && (ccost.crit_lat_x10 < orig_cost.crit_lat_x10
+                                || ccost.code_bytes < orig_cost.code_bytes)))
+            })
+            .collect();
+        (variants, stats)
+    })
 }
 
 // ============================================================================
@@ -13149,6 +13818,424 @@ mod tests {
         assert!(best_ci.insts.is_empty() && best_ci.out_reg == 0, "Rule 310 CSel(a, a, 0) must collapse to input 0: {:?}", best_ci);
         assert_eq!(
             crate::synth::prove_super_equiv_tiered(&csel_id, &best_ci, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+    }
+
+    #[test]
+    fn wave120_egraph_rules_311_to_320_sat_proven() {
+        let cfg = SaturationCfg::deep(120);
+
+        // 1. Rule 311: `checked_sub` no-borrow `(x - 0x12345) <=u x -> 0x12345 <=u x` &
+        //    `checked_add` no-overflow `x <=u (x + !0) -> ICmpEq0(x)`!
+        let chk_sub = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::SubImm, 0, 0x1_2345),
+                SuperInst::binary(SuperOp::ICmpULe, 1, 0),
+            ],
+            2,
+        );
+        let (best_cs, _) = optimize_prog(&chk_sub, AppleCostModel::SPEED, &cfg, &[]);
+        assert!(!best_cs.insts.iter().any(|i| i.op == SuperOp::SubImm), "Rule 311 must eliminate SubImm: {:?}", best_cs.insts);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&chk_sub, &best_cs, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        let chk_add = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::AddImm, 0, u64::MAX),
+                SuperInst::binary(SuperOp::ICmpULe, 0, 1),
+            ],
+            2,
+        );
+        let (best_ca, _) = optimize_prog(&chk_add, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_ca.insts, vec![SuperInst::unary(SuperOp::ICmpEq0, 0)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&chk_add, &best_ca, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // 2. Rule 312: `(x + 256) & 0xFF -> x & 0xFF` & `((x & !7) + 5) & !7 -> x & !7`!
+        let add_lowmask = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::AddImm, 0, 256),
+                SuperInst::reg_imm(SuperOp::AndImm, 1, 0xFF),
+            ],
+            2,
+        );
+        let (best_alm, _) = optimize_prog(&add_lowmask, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_alm.insts, vec![SuperInst::reg_imm(SuperOp::AndImm, 0, 0xFF)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&add_lowmask, &best_alm, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        let align_noop = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::AndImm, 0, !7u64),
+                SuperInst::reg_imm(SuperOp::AddImm, 1, 5),
+                SuperInst::reg_imm(SuperOp::AndImm, 2, !7u64),
+            ],
+            3,
+        );
+        let (best_an, _) = optimize_prog(&align_noop, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_an.insts, vec![SuperInst::reg_imm(SuperOp::AndImm, 0, !7u64)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&align_noop, &best_an, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // 3. Rule 313 + 314 + 315: `SubLsl(AddLsl(p, i, 3), i, 3) -> p`, `(x & !0xFF) | 0xFF -> x | 0xFF`, `MSub(p, q, MAdd(p, q, r)) -> r`!
+        let cancel_lsl = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::shifted(SuperOp::AddLsl, 0, 1, 3),
+                SuperInst::shifted(SuperOp::SubLsl, 2, 1, 3),
+            ],
+            3,
+        );
+        let (best_cl, _) = optimize_prog(&cancel_lsl, AppleCostModel::SPEED, &cfg, &[]);
+        assert!(best_cl.insts.is_empty() && best_cl.out_reg == 0);
+
+        let or_and = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::AndImm, 0, !0xFFu64),
+                SuperInst::reg_imm(SuperOp::OrImm, 1, 0xFF),
+            ],
+            2,
+        );
+        let (best_oa, _) = optimize_prog(&or_and, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_oa.insts, vec![SuperInst::reg_imm(SuperOp::OrImm, 0, 0xFF)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&or_and, &best_oa, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        let msub_madd = SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![
+                SuperInst::ternary(SuperOp::MAdd, 0, 1, 2),
+                SuperInst::ternary(SuperOp::MSub, 0, 1, 3),
+            ],
+            4,
+        );
+        let (best_mm, _) = optimize_prog(&msub_madd, AppleCostModel::SPEED, &cfg, &[]);
+        assert!(best_mm.insts.is_empty() && best_mm.out_reg == 2);
+
+        // 4. Rule 316 + 317: `Sbfx(Bfi(dst, src, 16, 8), 0, 8) -> Sbfx(dst, 0, 8)` & `Abs(x & 0x7FFF) -> x & 0x7FFF` & `ICmpEq0(Abs(x)) -> ICmpEq0(x)`!
+        let sbfx_bfi = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::bfi(0, 1, 16, 8),
+                SuperInst::bitfield(SuperOp::Sbfx, 2, 0, 8),
+            ],
+            3,
+        );
+        let (best_sb, _) = optimize_prog(&sbfx_bfi, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_sb.insts.len(), 1, "Rule 316 Sbfx over disjoint Bfi must bypass: {:?}", best_sb.insts);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&sbfx_bfi, &best_sb, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        let abs_pos = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![SuperInst::reg_imm(SuperOp::AndImm, 0, 0x7FFF), SuperInst::unary(SuperOp::Abs, 1)],
+            2,
+        );
+        let (best_ap, _) = optimize_prog(&abs_pos, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_ap.insts, vec![SuperInst::reg_imm(SuperOp::AndImm, 0, 0x7FFF)]);
+
+        let abs_eq0 = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![SuperInst::unary(SuperOp::Abs, 0), SuperInst::unary(SuperOp::ICmpEq0, 1)],
+            2,
+        );
+        let (best_ae, _) = optimize_prog(&abs_eq0, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_ae.insts, vec![SuperInst::unary(SuperOp::ICmpEq0, 0)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&abs_eq0, &best_ae, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // 5. Rule 318 + 319 + 320: `Rev64(x) == Rev64(y) -> x == y`, `SatSubU(x, y) == 0 -> x <=u y`, `CSel(a == 0, b == 0, 0) -> (a | b) == 0`!
+        let rev_eq = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::unary(SuperOp::Rev64, 0),
+                SuperInst::unary(SuperOp::Rev64, 1),
+                SuperInst::binary(SuperOp::ICmpEq, 2, 3),
+            ],
+            4,
+        );
+        let (best_re, _) = optimize_prog(&rev_eq, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_re.insts, vec![SuperInst::binary(SuperOp::ICmpEq, 0, 1)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&rev_eq, &best_re, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        let sat_eq0 = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::SatSubU, 0, 1),
+                SuperInst::unary(SuperOp::ICmpEq0, 2),
+            ],
+            3,
+        );
+        let (best_se, _) = optimize_prog(&sat_eq0, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_se.insts, vec![SuperInst::binary(SuperOp::ICmpULe, 0, 1)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&sat_eq0, &best_se, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        let csel_bool_and = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::unary(SuperOp::ICmpEq0, 0),
+                SuperInst::unary(SuperOp::ICmpEq0, 1),
+                SuperInst::konst(0),
+                SuperInst::ternary(SuperOp::CSel, 2, 3, 4),
+            ],
+            5,
+        );
+        let (best_cba, _) = optimize_prog(&csel_bool_and, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_cba.insts.len(), 2, "Rule 320 + Rule 300 must collapse CSel(a==0, b==0, 0) -> (a|b)==0: {:?}", best_cba.insts);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&csel_bool_and, &best_cba, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+    }
+
+    #[test]
+    fn wave121_egraph_thread_local_scratch_isolation_and_reuse() {
+        let cfg = SaturationCfg::fast();
+        // 1. Run an I64 cone with a custom learned lemma that rewrites `(x + x) + x` -> `AddLsl(x, x, 1)`.
+        let lhs = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![SuperInst::binary(SuperOp::Add, 0, 0), SuperInst::binary(SuperOp::Add, 1, 0)],
+            2,
+        );
+        let rhs = SuperProg::new(SuperType::I64, 1, vec![SuperInst::shifted(SuperOp::AddLsl, 0, 0, 1)], 1);
+        let lemma = LearnedLemma { name: "mul3_test".into(), ty: SuperType::I64, lhs: lhs.clone(), rhs: rhs.clone() };
+        let (out1, _) = optimize_prog(&lhs, AppleCostModel::SPEED, &cfg, &[lemma]);
+        assert_eq!(out1.insts.len(), 1);
+
+        // 2. Immediately run an I8 cone, an I32 pareto cone, and a V128 SIMD cone on the SAME thread:
+        //    zero cross-type/cross-lemma leakage and identical results to a fresh `EGraph::new`!
+        let p_i8 = SuperProg::new(
+            SuperType::I8,
+            2,
+            vec![
+                SuperInst::unary(SuperOp::Not, 1),
+                SuperInst::binary(SuperOp::And, 0, 2),
+                SuperInst::binary(SuperOp::Xor, 0, 3),
+            ],
+            4,
+        );
+        let (out_i8, _) = optimize_prog(&p_i8, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(out_i8.ty, SuperType::I8);
+        assert_eq!(out_i8.insts, vec![SuperInst::binary(SuperOp::And, 0, 1)]);
+
+        let p_v128 = SuperProg::new(
+            SuperType::V128,
+            3,
+            vec![SuperInst::binary(SuperOp::VecXor, 0, 1), SuperInst::binary(SuperOp::VecXor, 3, 2)],
+            4,
+        );
+        let (vars_v128, _) = optimize_prog_pareto(&p_v128, AppleCostModel::SPEED, &cfg, &[], 4);
+        assert!(!vars_v128.is_empty());
+        assert_eq!(vars_v128[0].0.ty, SuperType::V128);
+        assert_eq!(vars_v128[0].0.insts[0].op, SuperOp::VecEor3);
+
+        // 3. Re-run `lhs` WITHOUT the learned lemma: verify TLS scratch cleared `learned` completely!
+        let (out_no_lemma, st_no_lemma) = optimize_prog(&lhs, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(st_no_lemma.learned_lemmas_fired, 0, "learned lemma leaked across TLS reset!");
+        assert_eq!(out_no_lemma.ty, SuperType::I64);
+    }
+
+    #[test]
+    fn wave122_egraph_rules_321_to_330_rustc_hot_loops_sat_proven() {
+        let cfg = SaturationCfg::deep(50);
+
+        // Rule 321: Known-bits impossible equality `(x | 0x80) == 0x01 -> 0` & `Not(x) == 0x55 -> x == !0x55`.
+        let imp_eq = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::OrImm, 0, 0x80),
+                SuperInst::konst(0x01),
+                SuperInst::binary(SuperOp::ICmpEq, 1, 2),
+            ],
+            3,
+        );
+        let (best_imp, _) = optimize_prog(&imp_eq, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_imp.insts, vec![SuperInst::konst(0)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&imp_eq, &best_imp, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // Rule 322: `ICmpSGe0(AShrImm(x, 4)) -> ICmpSGe0(x)` & `ICmpSGe0(LShrImm(x, 1)) -> Const(1)`!
+        let sge_ashr = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![SuperInst::reg_imm(SuperOp::AShrImm, 0, 4), SuperInst::unary(SuperOp::ICmpSGe0, 1)],
+            2,
+        );
+        let (best_sge, _) = optimize_prog(&sge_ashr, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_sge.insts, vec![SuperInst::unary(SuperOp::ICmpSGe0, 0)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&sge_ashr, &best_sge, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // Rule 323: `CSel(ICmpEq0(y), OrImm(x, 16), x) -> OrLsl(x, ICmpEq0(y), 4)` (kills `OrImm` + `CSel` -> 1-cycle `OrLsl`!).
+        let csel_flag = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::unary(SuperOp::ICmpEq0, 1),
+                SuperInst::reg_imm(SuperOp::OrImm, 0, 16),
+                SuperInst::ternary(SuperOp::CSel, 2, 3, 0),
+            ],
+            4,
+        );
+        let (best_cf, _) = optimize_prog(&csel_flag, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_cf.insts.len(), 2, "Rule 323 must collapse CSel(bool, x | 16, x) to 2 ops: {:?}", best_cf.insts);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&csel_flag, &best_cf, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // Rule 324 + 325: Distributive factoring `Or(And(p, q), And(p, r)) -> And(p, Or(q, r))` & `Add(Mul(p, q), Mul(p, r)) -> Mul(p, Add(q, r))`!
+        let dist_and = SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![
+                SuperInst::binary(SuperOp::And, 0, 1),
+                SuperInst::binary(SuperOp::And, 0, 2),
+                SuperInst::binary(SuperOp::Or, 3, 4),
+            ],
+            5,
+        );
+        let (best_da, _) = optimize_prog(&dist_and, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_da.insts.len(), 2, "Rule 324 must factor Or(And, And): {:?}", best_da.insts);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&dist_and, &best_da, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        let dist_mul = SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![
+                SuperInst::binary(SuperOp::Mul, 0, 1),
+                SuperInst::binary(SuperOp::Mul, 0, 2),
+                SuperInst::binary(SuperOp::Add, 3, 4),
+            ],
+            5,
+        );
+        let (best_dm, _) = optimize_prog(&dist_mul, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_dm.insts.len(), 2, "Rule 325 must factor Add(Mul, Mul) -> Mul(p, Add(q, r)): {:?}", best_dm.insts);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&dist_mul, &best_dm, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // Rule 326: `Xor(MinU(a, b), MaxU(a, b)) -> Xor(a, b)` (3->1 op!).
+        let minmax_xor = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::MinU, 0, 1),
+                SuperInst::binary(SuperOp::MaxU, 0, 1),
+                SuperInst::binary(SuperOp::Xor, 2, 3),
+            ],
+            4,
+        );
+        let (best_mx, _) = optimize_prog(&minmax_xor, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_mx.insts, vec![SuperInst::binary(SuperOp::Xor, 0, 1)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&minmax_xor, &best_mx, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        // Rule 327 + 328 + 329 + 330:
+        // - `(x | 0xFF) & 0x0F -> Const(0x0F)`
+        // - `And(ICmpEq0(a), ICmpEq0(b)) -> ICmpEq0(Or(a, b))`
+        // - `Add(ShlImm(a, 32), AndImm(b, 0xFFFF_FFFF))` -> `OrLsl(AndImm(b, 0xFFFF_FFFF), a, 32)` (disjoint bitfield `Add -> Or`!)
+        let or_and_k = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![SuperInst::reg_imm(SuperOp::OrImm, 0, 0xFF), SuperInst::reg_imm(SuperOp::AndImm, 1, 0x0F)],
+            2,
+        );
+        let (best_oak, _) = optimize_prog(&or_and_k, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_oak.insts, vec![SuperInst::konst(0x0F)]);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&or_and_k, &best_oak, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        let both_zero = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::unary(SuperOp::ICmpEq0, 0),
+                SuperInst::unary(SuperOp::ICmpEq0, 1),
+                SuperInst::binary(SuperOp::And, 2, 3),
+            ],
+            4,
+        );
+        let (best_bz, _) = optimize_prog(&both_zero, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(best_bz.insts.len(), 2, "Rule 329 must collapse And(ICmpEq0, ICmpEq0) -> ICmpEq0(Or): {:?}", best_bz.insts);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&both_zero, &best_bz, crate::DEFAULT_CONFLICT_BUDGET),
+            crate::synth::SuperProveResult::Proven
+        );
+
+        let disjoint_pack = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::ShlImm, 0, 32),
+                SuperInst::reg_imm(SuperOp::AndImm, 1, 0xFFFF_FFFF),
+                SuperInst::binary(SuperOp::Add, 2, 3),
+            ],
+            4,
+        );
+        let (best_dp, _) = optimize_prog(&disjoint_pack, AppleCostModel::SPEED, &cfg, &[]);
+        assert_eq!(
+            best_dp.insts.len(),
+            1,
+            "Rule 330 must fuse disjoint Add(a<<32, b&0xFFFFFFFF) straight to 1-op Bfi(b, a, 32, 32): {:?}",
+            best_dp.insts
+        );
+        assert_eq!(best_dp.insts[0].op, SuperOp::Bfi);
+        assert_eq!(
+            crate::synth::prove_super_equiv_tiered(&disjoint_pack, &best_dp, crate::DEFAULT_CONFLICT_BUDGET),
             crate::synth::SuperProveResult::Proven
         );
     }

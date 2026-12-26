@@ -502,32 +502,19 @@ impl<'a> Shard<'a> {
 
     /// Queues the roots `idx` (indices into `roots`): each declared here unless it already is; a root of the base is
     /// left to the base's worklist (shard 0).
-    fn queue_roots(&mut self, roots: &[u32], idx: std::ops::Range<u32>) -> R<()> {
+    fn queue_roots(&mut self, roots: &[u32], idx: std::ops::Range<u32>) {
         for i in idx {
             let key = Key::item(roots[i as usize], vec![]);
-            let id = match self.cx.fids.get(&key) {
-                Some(&id) if (id.0 as usize) < self.base.funcs => {
+            if let Some(&id) = self.cx.fids.get(&key) {
+                if (id.0 as usize) < self.base.funcs {
                     self.base_roots.push((i, id.0));
                     continue;
                 }
-                Some(&id) => id,
-                None => {
-                    if self.m.n_funcs >= self.m.func_first_op.len() {
-                        return Err(format!(
-                            "lowering shard {}: function capacity ({}) exceeded while queueing roots",
-                            self.index,
-                            self.m.func_first_op.len()
-                        ));
-                    }
-                    let id = self.m.declare_func();
-                    self.cx.fids.insert(key.clone(), id);
-                    id
-                }
-            };
-            let _ = id;
+            } else {
+                self.cx.fids.insert(key.clone(), self.m.declare_func());
+            }
             self.cx.queue.push(key);
         }
-        Ok(())
     }
 }
 
@@ -539,6 +526,19 @@ pub(crate) struct Lowered {
     pub namer: done::Namer,
     /// `Opts::keep`: what a later lowering of the same world takes (`prior.rs`).
     pub kept: Option<crate::prior::Kept>,
+}
+
+/// Allocates a zeroed `Box<[AtomicU8]>` via OS demand-paged `calloc` (`vec![0u8; n]`) so untouched type entries
+/// on giant crates (`rustc-main`, `bevy`) never eagerly fault physical pages during shard setup.
+#[inline]
+fn alloc_zeroed_atomic_u8_box(n: usize) -> Box<[std::sync::atomic::AtomicU8]> {
+    const {
+        assert!(std::mem::size_of::<std::sync::atomic::AtomicU8>() == std::mem::size_of::<u8>());
+        assert!(std::mem::align_of::<std::sync::atomic::AtomicU8>() == std::mem::align_of::<u8>());
+    }
+    let raw = Box::into_raw(vec![0u8; n].into_boxed_slice()) as *mut [std::sync::atomic::AtomicU8];
+    // SAFETY: `AtomicU8` has identical size and alignment to `u8`, all-zero bytes are valid, and `raw` came from `Box`.
+    unsafe { Box::from_raw(raw) }
 }
 
 /// Lowers `opts.roots` and everything they need over `opts.shards` shards started from the state in `cx` and `m`
@@ -628,14 +628,8 @@ pub(crate) fn run<'a>(
     let _ = cx.sh.prefix.set(Prefix::of(&cx.lc.tcx.solver.tcx));
     let n_base_ents = cx.lc.tcx.solver.tcx.n_ents();
     let _ = cx.sh.layouts.set(std::sync::Arc::new(concorde_layout::ty::LayoutTable::new(n_base_ents)));
-    let _ = cx
-        .sh
-        .clean_shapes
-        .set((0..n_base_ents).map(|_| std::sync::atomic::AtomicU8::new(0)).collect());
-    let _ = cx
-        .sh
-        .needs_drop
-        .set((0..n_base_ents).map(|_| std::sync::atomic::AtomicU8::new(0)).collect());
+    let _ = cx.sh.clean_shapes.set(alloc_zeroed_atomic_u8_box(n_base_ents));
+    let _ = cx.sh.needs_drop.set(alloc_zeroed_atomic_u8_box(n_base_ents));
     let phase = Phase {
         tcx: &cx.lc.tcx.solver.tcx,
         table: cx.lc.tcx.table(),

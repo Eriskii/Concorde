@@ -198,3 +198,35 @@ fn parse_error_with_cfg_after_it() {
         }
     }
 }
+
+#[test]
+fn wave120_std_tier_loads_exact_subset_of_std_graph() {
+    let r = scratch("user_std_tiers");
+    write(&r, "main.rs", "#![no_std]\npub fn f(x: u32) -> u32 { x + 1 }\n");
+
+    let mut o_core = user_opts(&r, true, true, 2024);
+    o_core.std_tier = concorde_load::StdTier::CoreOnly;
+    let ld_core = loader(2).load(o_core).expect("CoreOnly loads");
+    assert!(ld_core.diags.is_empty(), "{:?}", ld_core.diags);
+    let loaded_core: Vec<&str> = ld_core
+        .crates
+        .iter()
+        .filter(|c| c.root_file != u32::MAX)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(loaded_core, ["core", "compiler_builtins", "app"]);
+
+    let mut o_alloc = user_opts(&r, true, true, 2024);
+    o_alloc.std_tier = concorde_load::StdTier::CoreAlloc;
+    let ld_alloc = loader(2).load(o_alloc).expect("CoreAlloc loads");
+    assert!(ld_alloc.diags.is_empty(), "{:?}", ld_alloc.diags);
+    let loaded_alloc: Vec<&str> = ld_alloc
+        .crates
+        .iter()
+        .filter(|c| c.root_file != u32::MAX)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(loaded_alloc, ["core", "alloc", "compiler_builtins", "app"]);
+    assert!(ld_core.n_tokens < ld_alloc.n_tokens);
+    assert!(ld_core.n_files() < ld_alloc.n_files());
+}

@@ -191,6 +191,7 @@ pub fn build(
     let program_uses_proc_macro = opts.proc_macro;
     // The host's crates: `proc_macro` and its dependency, the proc-macro crates (which get their macro lists).
     opts.proc_macro = true;
+    opts.std_tier = concorde_front::StdTier::FullStd;
     opts.pm = Some(setup);
     opts.pm_host_crates = w.pms.clone();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -258,8 +259,10 @@ pub fn build(
                     }
                 })
                 .map_err(|e| format!("proc-macro host: no thread: {e}"))?;
-            // Build per-crate Cargo envs while `host_thread` runs the host's back end (0 ms critical path).
+            // Build per-crate Cargo envs and scan proc-macro crates for mutable static state while `host_thread` runs
+            // the host's back end (0 ms critical path).
             let crate_envs = hosts::CrateEnvs::from_graph(cfg, &program.abs, graph);
+            let serial_crates = hosts::scan_serial_crates_in_graph(graph, pms);
             let r = handed.recv();
             let Handed { back: kept, typed } = match r {
                 Ok(r) => r.map_err(|e| format_host_build_error(&e))?,
@@ -279,7 +282,7 @@ pub fn build(
                 std::thread::Builder::new()
                     .name("proc-macro host start".into())
                     .spawn_scoped(s, move || {
-                        let res = hosts::Hosts::start(&exe_p, &env_set, crate_envs).and_then(|h| {
+                        let res = hosts::Hosts::start(&exe_p, &env_set, crate_envs, serial_crates).and_then(|h| {
                             let expected = decl_sigs(&listed);
                             let actual = decl_sigs(h.decls());
                             if actual != expected {

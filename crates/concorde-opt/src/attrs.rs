@@ -115,6 +115,9 @@ impl FnAttrs {
     /// (proven via `f.nonnull`, `StackAddr`/`GlobalAddr`, non-zero `Const`/`Or`, dominating deref, dominating
     /// `p != 0` OOM guard like `Box::new`/`Arc::new`/`TypedArena::alloc`, or SCC-proven `RET_NONNULL` callee!).
     pub const RET_NONNULL: u8 = 1 << 6;
+    /// Wave 127 (`#3145`): On every normal return path, `Gpr(0)` returns a brand-new freshly allocated zero-initialized
+    /// heap pointer (`calloc`/`__rdl_alloc_zeroed`/`__rust_alloc_zeroed` or wrapper) with zero writes before return!
+    pub const RET_ZEROED: u8 = 1 << 7;
 
     pub const ALL: u8 = Self::NO_UNWIND | Self::READ_ONLY | Self::NO_MEM | Self::PURE;
     /// Mask covering entry ABI pointer registers `Gpr(0..=8)` (including ARM64 `x8` sret!).
@@ -176,6 +179,11 @@ impl FnAttrs {
     #[inline]
     pub const fn returns_nonnull(self) -> bool {
         (self.bits & Self::RET_NONNULL) != 0
+    }
+
+    #[inline]
+    pub const fn returns_zeroed_alloc(self) -> bool {
+        (self.bits & Self::RET_ZEROED) != 0
     }
 
     #[inline]
@@ -326,11 +334,33 @@ pub(crate) fn classify_ext_import(sym: &str) -> FnAttrs {
         | "mmap"
         | "munmap"
         | "mprotect"
+        | "madvise"
         | "sysctl"
         | "sysctlbyname"
         | "mach_absolute_time"
         | "getpid"
         | "pthread_self"
+        | "pthread_is_threaded_np"
+        | "pthread_key_create"
+        | "pthread_key_delete"
+        | "pthread_getspecific"
+        | "pthread_setspecific"
+        | "_rdl_alloc"
+        | "_rdl_alloc_zeroed"
+        | "_rdl_dealloc"
+        | "_rdl_realloc"
+        | "_rust_alloc"
+        | "_rust_alloc_zeroed"
+        | "_rust_dealloc"
+        | "_rust_realloc"
+        | "__rdl_alloc"
+        | "__rdl_alloc_zeroed"
+        | "__rdl_dealloc"
+        | "__rdl_realloc"
+        | "__rust_alloc"
+        | "__rust_alloc_zeroed"
+        | "__rust_dealloc"
+        | "__rust_realloc"
         | "_udivti3"
         | "_divti3"
         | "_umodti3"
@@ -441,6 +471,9 @@ fn scan_fn_local(fid: usize, f: &SsaFn, fns: &[Option<SsaFn>], ext_attrs: &[u8],
                     }
                     CallTarget::Ext(imp) => {
                         let ea = ext_attrs.get(imp as usize).copied().unwrap_or(0);
+                        if ci.lpad.is_some() && (ea & FnAttrs::NO_UNWIND) != 0 {
+                            has_direct_lpad = true;
+                        }
                         bits &= ea;
                     }
                     CallTarget::Indirect(_) => {
@@ -453,7 +486,9 @@ fn scan_fn_local(fid: usize, f: &SsaFn, fns: &[Option<SsaFn>], ext_attrs: &[u8],
 
         match &blk.term {
             Terminator::Trap | Terminator::Unreachable => {
-                bits &= !(FnAttrs::NO_UNWIND | FnAttrs::PURE);
+                // Wave 127 (`FTLC #6` / `#3138`): `Trap` (`brk`/`ud2`) and `Unreachable` NEVER unwind —
+                // preserve `FnAttrs::NO_UNWIND` while clearing `FnAttrs::PURE` so traps are never speculatively hoisted!
+                bits &= !FnAttrs::PURE;
             }
             Terminator::TailCall { target, .. } => match *target {
                 CallTarget::Direct(callee) => {
@@ -3451,6 +3486,11 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
             }
             if ret_fresh_na[ui] && !may_mut_heap[ui] {
                 attrs[ui].bits |= FnAttrs::RET_FRESH;
+                if let Some(f) = fns[ui].as_ref()
+                    && is_pure_zeroed_alloc_wrapper(f, m, attrs)
+                {
+                    attrs[ui].bits |= FnAttrs::RET_ZEROED;
+                }
             }
             if sret_cand[ui]
                 && !attrs[ui].is_readonly()
@@ -3471,6 +3511,115 @@ fn populate_no_capture_and_sret(fns: &[Option<SsaFn>], m: &ModuleBuf, sccs: &Scc
 
 /// Wave 124 (`#3036` §1): Optimistic Tarjan-SCC fixed-point inference of [`FnAttrs::RET_NONNULL`].
 /// Proves that EVERY reachable normal `Ret` (and `TailCall`) of `u` returns a strictly non-zero `Gpr(0)`
+/// Wave 127 (`#3145`): Returns `true` iff a `RET_FRESH` function `f` returns ONLY freshly zero-initialized
+/// heap pointers (`calloc`/`rust_alloc_zeroed`/`rdl_alloc_zeroed`/`concorde_slab_alloc_zeroed` or a
+/// `RET_ZEROED` direct callee, or `Const(0)` on OOM) and never writes to any derived pointer before returning!
+fn is_pure_zeroed_alloc_wrapper(f: &SsaFn, m: &ModuleBuf, attrs: &[FnAttrs]) -> bool {
+    if f.blocks.is_empty() || f.blocks.len() > 32 {
+        return false;
+    }
+    let nv = f.val_ty.len();
+    let mut is_zeroed = vec![false; nv];
+    let mut is_zero_const = vec![false; nv];
+    let mut any_zeroed_call = false;
+    let rpo = f.rpo();
+    for &bb in &rpo {
+        let b = &f.blocks[bb.index()];
+        for phi in &b.phis {
+            if !phi.args.is_empty()
+                && phi.args.iter().all(|&(_, v)| v.is_valid() && (is_zeroed[v.index()] || is_zero_const[v.index()]))
+                && phi.args.iter().any(|&(_, v)| v.is_valid() && is_zeroed[v.index()])
+            {
+                is_zeroed[phi.dst.index()] = true;
+            }
+        }
+        for inst in &b.insts {
+            match *inst {
+                Inst::Const { dst, ty, val: 0 } if matches!(ty, Ty::Ptr | Ty::I64) => {
+                    is_zero_const[dst.index()] = true;
+                }
+                Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. } if src.is_valid() => {
+                    is_zeroed[dst.index()] = is_zeroed[src.index()];
+                    is_zero_const[dst.index()] = is_zero_const[src.index()];
+                }
+                Inst::Select { dst, tval, fval, .. }
+                    if tval.is_valid()
+                        && fval.is_valid()
+                        && (is_zeroed[tval.index()] || is_zero_const[tval.index()])
+                        && (is_zeroed[fval.index()] || is_zero_const[fval.index()])
+                        && (is_zeroed[tval.index()] || is_zeroed[fval.index()]) =>
+                {
+                    is_zeroed[dst.index()] = true;
+                }
+                Inst::Call(ref ci) => {
+                    let is_z_callee = match ci.target {
+                        CallTarget::Ext(imp) => m.imports.get(imp as usize).is_some_and(|s| {
+                            matches!(
+                                s.trim_start_matches('_'),
+                                "calloc" | "rust_alloc_zeroed" | "rdl_alloc_zeroed" | "concorde_slab_alloc_zeroed"
+                            )
+                        }),
+                        CallTarget::Direct(cid) => {
+                            cid != f.func_id && attrs.get(cid as usize).is_some_and(|a| a.returns_zeroed_alloc())
+                        }
+                        CallTarget::Indirect(_) => false,
+                    };
+                    if ci.args.iter().any(|&(_, _, v)| v.is_valid() && is_zeroed[v.index()]) {
+                        return false;
+                    }
+                    if is_z_callee {
+                        for &(reg, rty, rv) in &ci.rets {
+                            if reg == AbiReg::Gpr(0) && matches!(rty, Ty::Ptr | Ty::I64) {
+                                is_zeroed[rv.index()] = true;
+                                any_zeroed_call = true;
+                            }
+                        }
+                    }
+                }
+                Inst::Store { .. }
+                | Inst::StoreIdx { .. }
+                | Inst::VecStore { .. }
+                | Inst::MemCpy { .. }
+                | Inst::AtomicStore { .. }
+                | Inst::AtomicRmw { .. }
+                | Inst::AtomicCas { .. } => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        match &b.term {
+            Terminator::Ret(rets) => {
+                let g0 = rets.iter().find_map(|&(r, _, v)| (r == AbiReg::Gpr(0)).then_some(v));
+                let Some(rv) = g0 else { return false };
+                if !rv.is_valid() || !(is_zeroed[rv.index()] || is_zero_const[rv.index()]) {
+                    return false;
+                }
+            }
+            Terminator::TailCall { target, .. } => {
+                let ok = match *target {
+                    CallTarget::Ext(imp) => m.imports.get(imp as usize).is_some_and(|s| {
+                        matches!(
+                            s.trim_start_matches('_'),
+                            "calloc" | "rust_alloc_zeroed" | "rdl_alloc_zeroed" | "concorde_slab_alloc_zeroed"
+                        )
+                    }),
+                    CallTarget::Direct(cid) => {
+                        cid != f.func_id && attrs.get(cid as usize).is_some_and(|a| a.returns_zeroed_alloc())
+                    }
+                    CallTarget::Indirect(_) => false,
+                };
+                if !ok {
+                    return false;
+                }
+                any_zeroed_call = true;
+            }
+            _ => {}
+        }
+    }
+    any_zeroed_call
+}
+
 /// (`Ty::Ptr | Ty::I64`), leveraging `f.nonnull`, `StackAddr`/`GlobalAddr`, non-zero `Const`/`Or`, dominating
 /// `off == 0` dereferences, dominating `p != 0` / `!(p == 0)` OOM guards (`Box::new`, `Arc::new`, `RawVec`),
 /// and already-proven `RET_NONNULL` direct callees!
@@ -3847,10 +3996,14 @@ pub fn analyze(fns: &[Option<SsaFn>], m: &ModuleBuf) -> Vec<FnAttrs> {
 /// removing stale incoming predecessor entries from landing-pad `Phi` nodes and running `sccp::simplify_cfg` to
 /// delete newly-unreachable cleanup pads. Returns the number of call landing pads pruned.
 pub fn prune_nounwind_lpads_fn(f: &mut SsaFn, attrs: &[FnAttrs]) -> usize {
-    crate::check::pass(f, "attrs.prune_lpads", |f| prune_nounwind_lpads_fn_pass(f, attrs))
+    prune_nounwind_lpads_fn_with_ext(f, attrs, None)
 }
 
-fn prune_nounwind_lpads_fn_pass(f: &mut SsaFn, attrs: &[FnAttrs]) -> usize {
+fn prune_nounwind_lpads_fn_with_ext(f: &mut SsaFn, attrs: &[FnAttrs], ext_attrs: Option<&[u8]>) -> usize {
+    crate::check::pass(f, "attrs.prune_lpads", |f| prune_nounwind_lpads_fn_pass(f, attrs, ext_attrs))
+}
+
+fn prune_nounwind_lpads_fn_pass(f: &mut SsaFn, attrs: &[FnAttrs], ext_attrs: Option<&[u8]>) -> usize {
     let mut pruned = 0usize;
     let mut touched_lpads: Vec<(BlockId, BlockId)> = Vec::new();
 
@@ -3858,13 +4011,20 @@ fn prune_nounwind_lpads_fn_pass(f: &mut SsaFn, attrs: &[FnAttrs]) -> usize {
         for inst in &mut blk.insts {
             if let Inst::Call(ci) = inst
                 && let Some(lp) = ci.lpad
-                && let CallTarget::Direct(callee) = ci.target
-                && attrs.get(callee as usize).is_some_and(|a| a.is_nounwind())
             {
-                ci.lpad = None;
-                ci.lpad_catch = false;
-                touched_lpads.push((BlockId(bi as u32), lp));
-                pruned += 1;
+                let callee_nounwind = match ci.target {
+                    CallTarget::Direct(callee) => attrs.get(callee as usize).is_some_and(|a| a.is_nounwind()),
+                    CallTarget::Ext(imp) => {
+                        ext_attrs.and_then(|ea| ea.get(imp as usize)).is_some_and(|&b| (b & FnAttrs::NO_UNWIND) != 0)
+                    }
+                    CallTarget::Indirect(_) => false,
+                };
+                if callee_nounwind {
+                    ci.lpad = None;
+                    ci.lpad_catch = false;
+                    touched_lpads.push((BlockId(bi as u32), lp));
+                    pruned += 1;
+                }
             }
         }
     }
@@ -3986,7 +4146,7 @@ pub(crate) fn analyze_and_prune_tracking_opts(
             if lpad_fids.len() < 64 {
                 for &fid in &lpad_fids {
                     if let Some(f) = fns[fid].as_mut() {
-                        let p = prune_nounwind_lpads_fn(f, &attrs);
+                        let p = prune_nounwind_lpads_fn_with_ext(f, &attrs, Some(&ext_attrs));
                         if p > 0 {
                             round_cnt.fetch_add(p, Ordering::Relaxed);
                             round_pruned[fid].store(true, Ordering::Relaxed);
@@ -3996,13 +4156,14 @@ pub(crate) fn analyze_and_prune_tracking_opts(
             } else {
                 let fns_raw = DisjointMut::new(fns);
                 let attrs_ref: &[FnAttrs] = &attrs;
+                let ext_ref: &[u8] = &ext_attrs;
                 let rp_ref: &[AtomicBool] = &round_pruned;
                 let lf_ref: &[usize] = &lpad_fids;
                 shared_pool().for_each_claimed(lf_ref.len(), 32, |idx| {
                     let fid = lf_ref[idx];
                     // SAFETY: `lpad_fids` contains strictly distinct `fid`s.
                     if let Some(f) = unsafe { fns_raw.get_mut(fid) }.as_mut() {
-                        let p = prune_nounwind_lpads_fn(f, attrs_ref);
+                        let p = prune_nounwind_lpads_fn_with_ext(f, attrs_ref, Some(ext_ref));
                         if p > 0 {
                             round_cnt.fetch_add(p, Ordering::Relaxed);
                             rp_ref[fid].store(true, Ordering::Relaxed);
@@ -6302,5 +6463,99 @@ mod tests {
             "RET_NONNULL call return must eliminate redundant null-check Trap:\n{}",
             crate::dump::text(caller)
         );
+    }
+
+    /// Wave 127 (`FTLC #6` / `#3138`):
+    /// 1. `Terminator::Trap` / `Terminator::Unreachable` preserve `FnAttrs::NO_UNWIND` (while clearing `PURE`),
+    ///    unlocking cascading `NO_UNWIND` across callers!
+    /// 2. `prune_nounwind_lpads_fn_with_ext` strips dead `lpad: Some(lp)` on `NO_UNWIND` `CallTarget::Ext`
+    ///    (`_free`, `_malloc`, `___rdl_dealloc`, `_memcpy`, etc.) and removes dead cleanup pads!
+    #[test]
+    fn wave127_nounwind_trap_and_ext_call_lpad_pruning() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 8, funcs: 2, blocks: 8 }).unwrap();
+        m.n_funcs = 2;
+        let imp_free = m.import("_free").0;
+        let imp_rdl = m.import("___rdl_dealloc").0;
+        let imp_resume = m.import("_Unwind_Resume").0;
+
+        // f0: checks `x == 0 -> Trap`, else returns `x` -> MUST infer `NO_UNWIND` (and `!PURE`)!
+        let mut f0 = SsaFn::new(0, "_w127_trapping_leaf".into());
+        {
+            let b0 = f0.new_block();
+            let b_trap = f0.new_block();
+            let b_ok = f0.new_block();
+            let x = f0.new_val(Ty::I64);
+            f0.params.push((AbiReg::Gpr(0), Ty::I64, x));
+            f0.blocks[b0.index()].insts = vec![Inst::Param { dst: x, reg: AbiReg::Gpr(0), ty: Ty::I64 }];
+            f0.blocks[b0.index()].term =
+                Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: x, imm: 0, then_bb: b_trap, else_bb: b_ok };
+            f0.blocks[b_trap.index()].term = Terminator::Trap;
+            f0.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, x)]);
+        }
+
+        // f1: calls f0 (with lpad), `_free` (with lpad), and `___rdl_dealloc` (with lpad) -> ALL 3 dead lpads MUST vanish!
+        let mut f1 = SsaFn::new(1, "_w127_caller_with_ext_lpads".into());
+        {
+            let b0 = f1.new_block();
+            let b1 = f1.new_block();
+            let b2 = f1.new_block();
+            let b3 = f1.new_block();
+            let b_lp = f1.new_block();
+            let p = f1.new_val(Ty::Ptr);
+            let x = f1.new_val(Ty::I64);
+            let y = f1.new_val(Ty::I64);
+            let c8 = f1.new_val(Ty::I64);
+            f1.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
+            f1.params.push((AbiReg::Gpr(1), Ty::I64, x));
+            f1.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: p, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
+                Inst::Param { dst: x, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+                Inst::Const { dst: c8, ty: Ty::I64, val: 8 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, y)],
+                    lpad: Some(b_lp),
+                    lpad_catch: false,
+                })),
+            ];
+            f1.blocks[b0.index()].term = Terminator::Jump(b1);
+            f1.blocks[b1.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(imp_free),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                rets: vec![],
+                lpad: Some(b_lp),
+                lpad_catch: false,
+            }))];
+            f1.blocks[b1.index()].term = Terminator::Jump(b2);
+            f1.blocks[b2.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(imp_rdl),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, c8), (AbiReg::Gpr(2), Ty::I64, c8)],
+                rets: vec![],
+                lpad: Some(b_lp),
+                lpad_catch: false,
+            }))];
+            f1.blocks[b2.index()].term = Terminator::Jump(b3);
+            f1.blocks[b3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, y)]);
+            f1.blocks[b_lp.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(imp_resume),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            }))];
+            f1.blocks[b_lp.index()].term = Terminator::Trap;
+        }
+
+        let mut fns = vec![Some(f0), Some(f1)];
+        let (attrs, pruned, _) = analyze_and_prune_tracking_opts(&mut fns, &m, false);
+        assert!(attrs[0].is_nounwind(), "trapping leaf must infer NO_UNWIND");
+        assert!(!attrs[0].is_pure(), "trapping leaf must NOT infer PURE");
+        assert_eq!(pruned, 3, "all 3 dead lpads (Direct f0 + Ext _free + Ext ___rdl_dealloc) must be pruned");
+        assert!(attrs[1].is_nounwind(), "f1 must cascade to NO_UNWIND once all 3 dead lpads vanish");
+        let f1_opt = fns[1].as_ref().unwrap();
+        f1_opt.verify().unwrap();
+        assert_eq!(f1_opt.blocks.len(), 1, "f1 must collapse to 1 clean block with 0 lpads");
     }
 }

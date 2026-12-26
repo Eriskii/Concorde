@@ -27,8 +27,18 @@ pub fn run(f: &mut SsaFn, target: OptTarget) -> usize {
     filled + runs_of_stores(f, target)
 }
 
+/// Feature-gated [`run`]: skips `fill` unless both a copy and store exist in `f`.
+pub fn run_with_features(f: &mut SsaFn, target: OptTarget, feats: crate::FnFeatures) -> usize {
+    let filled = if feats.contains(crate::FnFeatures::HAS_COPY_OR_MEMCPY | crate::FnFeatures::HAS_STORE) {
+        crate::check::pass(f, "vectorize.fill", |f| fill::run(f, target))
+    } else {
+        0
+    };
+    filled + runs_of_stores(f, target)
+}
+
 fn runs_of_stores(f: &mut SsaFn, target: OptTarget) -> usize {
-    if !f.blocks.iter().any(|b| has_seed(b.insts.iter())) {
+    if !f.blocks.iter().any(|b| !b.is_cold && has_block_seed(f, b)) {
         return 0;
     }
     crate::check::pass(f, "vectorize.straight", |f| {
@@ -52,15 +62,52 @@ fn is_store(i: &Inst) -> bool {
 /// How many instructions are looked at again after changes, in one function: in very large blocks the rest stays as it is.
 const WORK: usize = 1 << 26;
 
-/// How often every value is used.
-fn all_uses(f: &SsaFn) -> Vec<u32> {
-    let mut uses = vec![0u32; f.val_ty.len()];
+/// How often every value is used, reusing `uses` buffer capacity.
+fn fill_uses(f: &SsaFn, uses: &mut Vec<u32>) {
+    uses.clear();
+    uses.resize(f.val_ty.len(), 0);
     for b in &f.blocks {
         b.phis.iter().flat_map(|p| &p.args).for_each(|a| uses[a.1.index()] += 1);
         b.insts.iter().for_each(|i| i.for_each_use(|v| uses[v.index()] += 1));
         b.term.for_each_use(|v| uses[v.index()] += 1);
     }
+}
+
+#[allow(dead_code)]
+fn all_uses(f: &SsaFn) -> Vec<u32> {
+    let mut uses = Vec::new();
+    fill_uses(f, &mut uses);
     uses
+}
+
+struct SlpScratch {
+    vals: Values,
+    uses: Vec<u32>,
+    reachable: Vec<bool>,
+}
+
+impl SlpScratch {
+    fn new() -> Self {
+        Self { vals: Values::default(), uses: Vec::new(), reachable: Vec::new() }
+    }
+
+    fn reset(&mut self) {
+        self.vals.reset();
+        if self.uses.capacity() > 16_384 {
+            self.uses = Vec::new();
+        } else {
+            self.uses.clear();
+        }
+        if self.reachable.capacity() > 4096 {
+            self.reachable = Vec::new();
+        } else {
+            self.reachable.clear();
+        }
+    }
+}
+
+thread_local! {
+    static SLP_SCRATCH: std::cell::RefCell<SlpScratch> = std::cell::RefCell::new(SlpScratch::new());
 }
 
 fn is_load(i: &Inst) -> bool {
@@ -78,7 +125,7 @@ fn is_red_op(op: IntBinOp) -> Option<VecBinOp> {
     }
 }
 
-/// Whether the block has a store run or a load-backed integer reduction tree worth scanning.
+/// Whether the block has a store run or a load-backed integer/float/comparison reduction tree worth scanning.
 fn has_seed<'a>(insts: impl Iterator<Item = &'a Inst>) -> bool {
     let (mut n_stores, mut n_loads, mut has_red) = (0u32, 0u32, false);
     for i in insts {
@@ -103,49 +150,135 @@ fn has_seed<'a>(insts: impl Iterator<Item = &'a Inst>) -> bool {
     false
 }
 
+/// Whether the terminator of `b` can seed a zero-store `Shape::TupleOut` (`Ret` with >= 2 values or successor with >= 2 phis).
+fn has_tuple_term_seed(f: &SsaFn, b: &crate::ir::Block) -> bool {
+    if b.insts.len() < 2 {
+        return false;
+    }
+    match &b.term {
+        Terminator::Ret(rets) => rets.len() >= 2,
+        _ => {
+            let mut has_phi_pair = false;
+            b.term.for_each_succ(|s| {
+                if f.blocks[s.index()].phis.len() >= 2 {
+                    has_phi_pair = true;
+                }
+            });
+            has_phi_pair
+        }
+    }
+}
+
+fn has_block_seed(f: &SsaFn, b: &crate::ir::Block) -> bool {
+    has_seed(b.insts.iter()) || has_tuple_term_seed(f, b)
+}
+
 /// What tells one place in a segment from the others while it changes.
 type Seed = (Option<u32>, Vec<(Atom, u64)>, u64, usize);
 
 /// Hears of each tree: the block, how many lanes, what it saves (`None`: there is no tree).
 type Said<'a> = dyn FnMut(&SsaFn, usize, usize, Option<i32>) + 'a;
 
+/// Reachable blocks from entry (`bb0`) via O(B) DFS, used when the CFG is acyclic and needs no `DomTree`.
+fn fill_reachable_blocks(f: &SsaFn, seen: &mut Vec<bool>) {
+    seen.clear();
+    seen.resize(f.blocks.len(), false);
+    if f.blocks.is_empty() {
+        return;
+    }
+    let mut stack = vec![0usize];
+    seen[0] = true;
+    while let Some(b) = stack.pop() {
+        f.blocks[b].for_each_succ(|s| {
+            let idx = s.index();
+            if !seen[idx] {
+                seen[idx] = true;
+                stack.push(idx);
+            }
+        });
+    }
+}
+
 /// [`run`] with trees that save at least `least` half instructions.
 fn straight(f: &mut SsaFn, target: OptTarget, least: i32, said: &mut Said) -> usize {
-    let (dom, preds) = DomTree::compute_with_preds(f);
-    let forest = LoopForest::build(f, &dom, &preds);
-    let mut vals = Values::default();
+    SLP_SCRATCH.with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            sc.reset();
+            let done = straight_with(f, target, least, said, &mut sc);
+            sc.reset();
+            done
+        } else {
+            let mut sc = SlpScratch::new();
+            straight_with(f, target, least, said, &mut sc)
+        }
+    })
+}
+
+fn straight_with(f: &mut SsaFn, target: OptTarget, least: i32, said: &mut Said, sc: &mut SlpScratch) -> usize {
+    let has_loop = super::may_have_loop(f);
+    let (dom_forest, preds, has_reach) = if has_loop {
+        let (dom, preds) = DomTree::compute_with_preds(f);
+        let forest = LoopForest::build(f, &dom, &preds);
+        (Some((dom, forest)), preds, false)
+    } else if f.blocks.len() <= 1 {
+        (None, vec![Vec::new(); f.blocks.len()], false)
+    } else {
+        fill_reachable_blocks(f, &mut sc.reachable);
+        (None, f.preds(), true)
+    };
+    let vals = &mut sc.vals;
+    let uses = &mut sc.uses;
     // Both for the whole function: what a change makes different is corrected.
-    let (mut defs, mut uses) = (Defs::new(f), all_uses(f));
+    let mut defs = Defs::new(f);
+    fill_uses(f, uses);
     let (mut done, mut work) = (0, 0);
     for b in 0..f.blocks.len() {
-        if f.blocks[b].is_cold || !has_seed(f.blocks[b].insts.iter()) || dom.rpo_idx[b] == u32::MAX {
+        let is_reachable = match &dom_forest {
+            Some((dom, _)) => dom.rpo_idx[b] != u32::MAX,
+            None => !has_reach || sc.reachable[b],
+        };
+        if f.blocks[b].is_cold || !is_reachable {
             continue;
         }
-        let pre = before_loops(f, &forest, &preds, b);
+        let tuple_tail = has_tuple_term_seed(f, &f.blocks[b]);
+        if !tuple_tail && !has_seed(f.blocks[b].insts.iter()) {
+            continue;
+        }
+        let pre = dom_forest.as_ref().and_then(|(dom, forest)| before_loops(f, forest, &preds, b).map(|p| (p, dom)));
         let mut start = 0;
         while start < f.blocks[b].insts.len() {
+            if start > 0 && !tuple_tail && !has_seed(f.blocks[b].insts[start..].iter()) {
+                break;
+            }
             // Exhaust full-width 16B (and 32B interleave / reduction) trees across rounds BEFORE allowing sub-16B
             // partial-vector stores to split a full-width store run whose inputs were just vectorized!
             let mut next = start + 1;
+            let mut may_have_partial_runs = true;
             for full_only in [true, false] {
+                if !full_only && !may_have_partial_runs {
+                    break;
+                }
                 for _ in 0..4 {
                     let mut tried: Vec<Seed> = Vec::new();
                     let mut changed = false;
                     loop {
                         let w = View { f, defs: &defs, preds: &preds };
-                        let mut seg = Segment::new(&w, &mut vals, b, start);
+                        let mut seg = Segment::new(&w, vals, b, start);
                         next = seg.end.max(start) + 1;
-                        let at = (pre, &dom);
-                        let Some(plan) =
-                            pick(&w, &uses, &mut vals, &mut seg, target, at, least, full_only, &mut tried, said)
-                        else {
+                        let (plan, has_runs) =
+                            pick(&w, uses, vals, &mut seg, target, pre, least, full_only, &mut tried, said);
+                        let Some(plan) = plan else {
+                            if full_only && !has_runs {
+                                may_have_partial_runs = false;
+                            }
                             break;
                         };
                         let (from, len) = (seg.start, f.blocks[b].insts.len());
-                        let early = pre.map(|p| (p, f.blocks[p.index()].insts.len()));
+                        let pre_block = pre.map(|(p, _)| p);
+                        let early = pre_block.map(|p| (p, f.blocks[p.index()].insts.len()));
                         let old = &f.blocks[b].insts[from..seg.end];
                         old.iter().for_each(|i| i.for_each_use(|v| uses[v.index()] -= 1));
-                        emit::write(f, (&defs, &preds), &seg, &plan, pre);
+                        emit::write(f, (&defs, &preds), &seg, &plan, pre_block);
                         uses.resize(f.val_ty.len(), 0);
                         let end = seg.end + f.blocks[b].insts.len() - len;
                         let mut new = f.blocks[b].insts[from..end].iter().collect::<Vec<_>>();
@@ -155,7 +288,7 @@ fn straight(f: &mut SsaFn, target: OptTarget, least: i32, said: &mut Said) -> us
                             defs.again(f, p, n);
                         }
                         new.into_iter().for_each(|i| i.for_each_use(|v| uses[v.index()] += 1));
-                        debug_assert!(f.val_ty.len() > 4096 || uses == all_uses(f));
+                        debug_assert!(f.val_ty.len() > 4096 || *uses == all_uses(f));
                         work += len;
                         if work > WORK {
                             return done + 1;
@@ -175,7 +308,7 @@ fn straight(f: &mut SsaFn, target: OptTarget, least: i32, said: &mut Said) -> us
     done
 }
 
-/// The next run of stores in `seg` whose tree pays.
+/// The next run of stores in `seg` whose tree pays, and whether `seg` contains any contiguous store runs at all.
 #[allow(clippy::too_many_arguments)]
 fn pick(
     w: &View,
@@ -183,38 +316,60 @@ fn pick(
     vals: &mut Values,
     seg: &mut Segment,
     target: OptTarget,
-    pre: (Option<BlockId>, &DomTree),
+    pre: Option<(BlockId, &DomTree)>,
     least: i32,
     full_only: bool,
     tried: &mut Vec<Seed>,
     said: &mut Said,
-) -> Option<emit::Plan> {
+) -> (Option<emit::Plan>, bool) {
     let runs = runs(w, seg);
-    let reds = reduce_seeds(w, seg, uses);
-    let flt_reds = flt_reduce_seeds(w, seg, uses);
-    if runs.is_empty() && reds.is_empty() && flt_reds.is_empty() {
-        return None;
+    let has_runs = !runs.is_empty();
+    let (reds, flt_reds, bool_reds, tuple_outs) = if full_only {
+        (
+            reduce_seeds(w, seg, uses),
+            flt_reduce_seeds(w, seg, uses),
+            bool_cmp_reduce_seeds(w, seg, uses),
+            tuple_out_seeds(w, seg),
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    };
+    if !has_runs && reds.is_empty() && flt_reds.is_empty() && bool_reds.is_empty() && tuple_outs.is_empty() {
+        return (None, false);
     }
     seg.order(w, vals);
     let min_bytes = if full_only { 16 } else { 4 };
     for r in &runs {
         // The most lanes first, from every start.
         let one = 16 / r.size as usize;
-        // For `4x f64` / `4x i64` (`2x V128` = 32B), try a unified dual-vector tree first so shared splats/constants
-        // are amortized once and ARM64 pairs `ldp q / stp q` across all 4 lanes!
-        if full_only && one == 2 && r.at.len() >= 4 {
-            for s in 0..(r.at.len() + 1).saturating_sub(4) {
-                let at = &r.at[s..s + 4];
-                let seed = (r.slot, r.lin.terms().to_vec(), at[0].0 as u64, 400);
+        // For `2x V128` (32B: `4x f64/i64`, `8x f32/i32`, `16x i16`), try a unified dual-vector tree first so
+        // shared splats/constants are amortized once and ARM64 pairs `ldp q / stp q` across both vectors!
+        // When a `grow_wide2` tree had to fall back to `Gather`/`Perm` (e.g. AoS `Complex<f32>`), compare against
+        // `grow_interleave2` and pick whichever saves strictly more!
+        if full_only && matches!(one, 2 | 4 | 8) && r.at.len() >= 2 * one {
+            let two = 2 * one;
+            for s in 0..(r.at.len() + 1).saturating_sub(two) {
+                let at = &r.at[s..s + two];
+                let seed = (r.slot, r.lin.terms().to_vec(), at[0].0 as u64, 400 + two);
                 if tried.contains(&seed) {
                     continue;
                 }
                 tried.push(seed);
                 let mut t = Tree::new(w, seg, uses, target, pre);
                 let gain = t.grow_wide2(at.iter().map(|x| x.1).collect()).map(|()| t.gain());
-                said(w.f, seg.block, 4, gain);
-                if gain.is_some_and(|g| g >= least) {
-                    return Some(emit::plan(t));
+                said(w.f, seg.block, two, gain);
+                if let Some(g) = gain.filter(|&g| g >= least) {
+                    let messy = one > 2
+                        && t.nodes.iter().any(|n| matches!(n.kind, tree::Kind::Gather | tree::Kind::Perm(_)));
+                    if messy {
+                        let mut ti = Tree::new(w, seg, uses, target, pre);
+                        if let Some(gi) = ti.grow_interleave2(at.iter().map(|x| x.1).collect()).map(|()| ti.gain())
+                            && gi > g
+                        {
+                            return (Some(emit::plan(ti)), has_runs);
+                        }
+                    }
+                    return (Some(emit::plan(t)), has_runs);
                 }
             }
         }
@@ -231,7 +386,7 @@ fn pick(
                 let gain = t.grow(at.iter().map(|x| x.1).collect()).map(|()| t.gain());
                 said(w.f, seg.block, lanes, gain);
                 if gain.is_some_and(|g| g >= least) {
-                    return Some(emit::plan(t));
+                    return (Some(emit::plan(t)), has_runs);
                 }
             }
             // Right after full-width contiguous tries fail, try stride-2 (32B) & stride-4 (64B) AoS interleaved stores!
@@ -248,7 +403,7 @@ fn pick(
                     let gain = t.grow_interleave2(at.iter().map(|x| x.1).collect()).map(|()| t.gain());
                     said(w.f, seg.block, two, gain);
                     if gain.is_some_and(|g| g >= least) {
-                        return Some(emit::plan(t));
+                        return (Some(emit::plan(t)), has_runs);
                     }
                 }
                 let four = 4 * one;
@@ -264,7 +419,7 @@ fn pick(
                         let gain = t.grow_interleave4(at.iter().map(|x| x.1).collect()).map(|()| t.gain());
                         said(w.f, seg.block, four, gain);
                         if gain.is_some_and(|g| g >= least) {
-                            return Some(emit::plan(t));
+                            return (Some(emit::plan(t)), has_runs);
                         }
                     }
                 }
@@ -283,7 +438,7 @@ fn pick(
         let gain = t.grow_reduce(red.op, red.elem, red.members, red.leaves).map(|()| t.gain());
         said(w.f, seg.block, lanes, gain);
         if gain.is_some_and(|g| g >= least) {
-            return Some(emit::plan(t));
+            return (Some(emit::plan(t)), has_runs);
         }
     }
     for red in flt_reds {
@@ -297,10 +452,275 @@ fn pick(
         let gain = t.grow_ordered_reduce(red.op, red.elem, red.members, red.leaves, red.steps).map(|()| t.gain());
         said(w.f, seg.block, lanes, gain);
         if gain.is_some_and(|g| g >= least) {
-            return Some(emit::plan(t));
+            return (Some(emit::plan(t)), has_runs);
         }
     }
-    None
+    for red in bool_reds {
+        let lanes = red.lhs.len();
+        let seed = (Some(u32::MAX - 2), Vec::new(), red.members[0] as u64, lanes);
+        if tried.contains(&seed) {
+            continue;
+        }
+        tried.push(seed);
+        let mut t = Tree::new(w, seg, uses, target, pre);
+        let gain =
+            t.grow_bool_cmp_reduce(red.is_and, red.is_eq, red.elem, red.members, red.lhs, red.rhs).map(|()| t.gain());
+        said(w.f, seg.block, lanes, gain);
+        if gain.is_some_and(|g| g >= least) {
+            return (Some(emit::plan(t)), has_runs);
+        }
+    }
+    for tup in tuple_outs {
+        let lanes = tup.lanes.len();
+        let key = match tup.lanes[0] {
+            Arg::Val(v) => v.0 as u64,
+            Arg::Imm(k) => k,
+        };
+        let seed = (Some(u32::MAX - 3), Vec::new(), key, lanes);
+        if tried.contains(&seed) {
+            continue;
+        }
+        tried.push(seed);
+        let mut t = Tree::new(w, seg, uses, target, pre);
+        let gain = t.grow_tuple_out(tup.elem, tup.lanes).map(|()| t.gain());
+        said(w.f, seg.block, lanes, gain);
+        if gain.is_some_and(|g| g >= least) {
+            return (Some(emit::plan(t)), has_runs);
+        }
+    }
+    (None, has_runs)
+}
+
+struct BoolCmpReduceSeed {
+    is_and: bool,
+    is_eq: bool,
+    elem: VecElem,
+    members: Vec<u32>,
+    lhs: Vec<Arg>,
+    rhs: Vec<Arg>,
+}
+
+struct TupleOutSeed {
+    elem: VecElem,
+    lanes: Vec<Arg>,
+}
+
+/// Extracts a single-use equality/inequality comparison leaf (`ICmp`, `ICmpImm`, or `FCmp`) at segment index `idx`.
+fn cmp_leaf(insts: &[Inst], idx: usize) -> Option<(VecElem, bool, Arg, Arg)> {
+    match insts[idx] {
+        Inst::ICmp { ty, op: op @ (ICmpOp::Eq | ICmpOp::Ne), lhs, rhs, .. } => {
+            Some((VecElem::of(ty)?, op == ICmpOp::Eq, Arg::Val(lhs), Arg::Val(rhs)))
+        }
+        Inst::ICmpImm { ty, op: op @ (ICmpOp::Eq | ICmpOp::Ne), lhs, imm, .. } => {
+            Some((VecElem::of(ty)?, op == ICmpOp::Eq, Arg::Val(lhs), Arg::Imm(imm & ty.mask_u64())))
+        }
+        Inst::FCmp { ty, op: op @ (FCmpOp::Eq | FCmpOp::Ne), lhs, rhs, .. } => {
+            Some((VecElem::of(ty)?, op == FCmpOp::Eq, Arg::Val(lhs), Arg::Val(rhs)))
+        }
+        _ => None,
+    }
+}
+
+/// Finds horizontal boolean comparison chains (`(a0 == b0) & (a1 == b1) & ...` or `!=` `|`) matching `1x` or `2x V128`
+/// comparisons of any lane width (`I8`/`I16`/`I32`/`I64`/`Ptr`/`F32`/`F64`), e.g. `#[derive(PartialEq)]`.
+fn bool_cmp_reduce_seeds(w: &View, seg: &Segment, uses: &[u32]) -> Vec<BoolCmpReduceSeed> {
+    let insts = &w.f.blocks[seg.block].insts[seg.start..seg.end];
+    if seg.accesses.iter().filter(|a| !a.store).nth(1).is_none() {
+        return Vec::new();
+    }
+    let bool_bin = |idx: usize| -> Option<(bool, Val, Val)> {
+        match insts[idx] {
+            Inst::IntBin { ty: Ty::I8, op: op @ (IntBinOp::And | IntBinOp::Or), lhs, rhs, .. } => {
+                Some((op == IntBinOp::And, lhs, rhs))
+            }
+            _ => None,
+        }
+    };
+    let mut consumed = vec![false; insts.len()];
+    for idx in 0..insts.len() {
+        let Some((is_and, lhs, rhs)) = bool_bin(idx) else { continue };
+        for v in [lhs, rhs] {
+            if let Some(j) = seg.find(w.defs, v)
+                && uses[v.index()] == 1
+                && bool_bin(j as usize).is_some_and(|(a2, ..)| a2 == is_and)
+            {
+                consumed[j as usize] = true;
+            }
+        }
+    }
+    let load_place = |a: Arg| -> Option<(Option<u32>, Lin)> {
+        let Arg::Val(v) = a else { return None };
+        let j = seg.find(w.defs, v)?;
+        let acc = seg.access(j)?;
+        (!acc.store).then_some((acc.place.slot, acc.place.lin))
+    };
+    let same_base = |a: &Option<(Option<u32>, Lin)>, b: &Option<(Option<u32>, Lin)>| -> bool {
+        match (a, b) {
+            (Some((sa, la)), Some((sb, lb))) => sa == sb && la.terms() == lb.terms(),
+            _ => false,
+        }
+    };
+    let mut out = Vec::new();
+    for idx in 0..insts.len() {
+        if consumed[idx] {
+            continue;
+        }
+        let Some((is_and, lhs, rhs)) = bool_bin(idx) else { continue };
+        let mut members = vec![idx as u32];
+        let mut leaves: Vec<(u32, VecElem, bool, Arg, Arg)> = Vec::new();
+        let mut stack = vec![rhs, lhs];
+        let mut ok = true;
+        while let Some(v) = stack.pop() {
+            if leaves.len() + stack.len() > 33 {
+                ok = false;
+                break;
+            }
+            let Some(j) = seg.find(w.defs, v) else {
+                ok = false;
+                break;
+            };
+            if members.contains(&j) || uses[v.index()] != 1 {
+                ok = false;
+                break;
+            }
+            if let Some((a2, l2, r2)) = bool_bin(j as usize)
+                && a2 == is_and
+            {
+                members.push(j);
+                stack.push(r2);
+                stack.push(l2);
+            } else if let Some((elem, is_eq, cl, cr)) = cmp_leaf(insts, j as usize) {
+                members.push(j);
+                leaves.push((j, elem, is_eq, cl, cr));
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || leaves.len() < 2 {
+            continue;
+        }
+        let elem = leaves[0].1;
+        let is_eq = leaves[0].2;
+        if !leaves.iter().all(|x| x.1 == elem && x.2 == is_eq) {
+            continue;
+        }
+        let one = 128 / elem.bits() as usize;
+        if leaves.len() != one && leaves.len() != 2 * one {
+            continue;
+        }
+        // Canonicalize symmetric `(lhs, rhs)` pairs so loads from the same base align on the same side, then sort by offset.
+        let mut pairs: Vec<(Arg, Arg)> = leaves
+            .iter()
+            .map(|&(_, _, _, l, r)| if load_place(l).is_none() && load_place(r).is_some() { (r, l) } else { (l, r) })
+            .collect();
+        let ref_l = pairs.iter().find_map(|&(l, _)| load_place(l));
+        if ref_l.is_some() {
+            for (l, r) in &mut pairs {
+                let kl = load_place(*l);
+                let kr = load_place(*r);
+                if !same_base(&kl, &ref_l) && same_base(&kr, &ref_l) {
+                    std::mem::swap(l, r);
+                }
+            }
+        }
+        let l_places: Vec<Option<(Option<u32>, Lin)>> = pairs.iter().map(|&(l, _)| load_place(l)).collect();
+        if let Some((s0, l0)) = l_places[0]
+            && l_places.iter().all(|p| p.is_some_and(|(s, l)| s == s0 && l.terms() == l0.terms()))
+        {
+            let mut order: Vec<usize> = (0..pairs.len()).collect();
+            order.sort_by_key(|&i| l_places[i].unwrap().1.c as i64);
+            pairs = order.into_iter().map(|i| pairs[i]).collect();
+        }
+        let (lhs_v, rhs_v): (Vec<Arg>, Vec<Arg>) = pairs.into_iter().unzip();
+        let in_seg_cnt = lhs_v
+            .iter()
+            .chain(&rhs_v)
+            .filter(|a| matches!(**a, Arg::Val(v) if seg.find(w.defs, v).is_some()))
+            .count();
+        if in_seg_cnt < 2 {
+            continue;
+        }
+        out.push(BoolCmpReduceSeed { is_and, is_eq, elem, members, lhs: lhs_v, rhs: rhs_v });
+    }
+    out
+}
+
+/// Finds zero-store straight-line tuple roots from multi-register `Terminator::Ret` or sibling successor `Phi` args.
+fn tuple_out_seeds(w: &View, seg: &Segment) -> Vec<TupleOutSeed> {
+    let blk = &w.f.blocks[seg.block];
+    if seg.end != blk.insts.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let push_groups = |vals: &[Val], allow_wide2: bool, out: &mut Vec<TupleOutSeed>| {
+        if vals.len() < 2 {
+            return;
+        }
+        // Group consecutive same-`VecElem` distinct values defined inside `seg`.
+        let mut by_elem: Vec<(VecElem, Vec<Val>)> = Vec::new();
+        for &v in vals {
+            if seg.find(w.defs, v).is_none() {
+                continue;
+            }
+            let Some(elem) = VecElem::of(w.f.val_ty(v)) else { continue };
+            if let Some((_, list)) = by_elem.iter_mut().find(|(e, _)| *e == elem) {
+                if !list.contains(&v) {
+                    list.push(v);
+                }
+            } else {
+                by_elem.push((elem, vec![v]));
+            }
+        }
+        for (elem, list) in by_elem {
+            let one = 128 / elem.bits() as usize;
+            if one < 2 || one > 8 || list.len() < one {
+                continue;
+            }
+            let same_extract = |slice: &[Val]| -> bool {
+                matches!(w.defs.inst(w.f, slice[0]), Some(Inst::VecExtract { vec: v0, .. })
+                    if slice.iter().all(|&v| matches!(w.defs.inst(w.f, v), Some(Inst::VecExtract { vec, .. }) if vec == v0)))
+            };
+            if allow_wide2 && list.len() >= 2 * one {
+                let slice = &list[..2 * one];
+                if !same_extract(slice) {
+                    out.push(TupleOutSeed { elem, lanes: slice.iter().copied().map(Arg::Val).collect() });
+                }
+            }
+            for chunk in list.chunks_exact(one) {
+                if !same_extract(chunk) {
+                    out.push(TupleOutSeed { elem, lanes: chunk.iter().copied().map(Arg::Val).collect() });
+                }
+            }
+        }
+    };
+    match &blk.term {
+        Terminator::Ret(rets) if rets.len() >= 2 => {
+            let vals: Vec<Val> = rets.iter().map(|&(_, _, v)| v).collect();
+            push_groups(&vals, true, &mut out);
+        }
+        _ => {
+            let from = BlockId(seg.block as u32);
+            let mut seen_succ = Vec::new();
+            blk.term.for_each_succ(|s| {
+                if !seen_succ.contains(&s) {
+                    seen_succ.push(s);
+                }
+            });
+            for s in seen_succ {
+                let phis = &w.f.blocks[s.index()].phis;
+                if phis.len() < 2 {
+                    continue;
+                }
+                let vals: Vec<Val> = phis
+                    .iter()
+                    .filter_map(|p| p.args.iter().find(|&&(bb, _)| bb == from).map(|&(_, v)| v))
+                    .collect();
+                push_groups(&vals, false, &mut out);
+            }
+        }
+    }
+    out
 }
 
 struct ReduceSeed {

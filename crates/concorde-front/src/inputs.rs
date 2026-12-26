@@ -70,19 +70,67 @@ fn ty_well_known() -> TyWellKnown {
     TYWK.get_or_init(|| TyWellKnown::from_lookup(preseeded)).clone()
 }
 
-fn flag_attr<const N: usize>(ex: &Expander, c: &Cols, root: u32, names: [&str; N]) -> [bool; N] {
-    let (head, size, payload) = (c.head.as_slice(), c.size.as_slice(), c.payload.as_slice());
+fn flag_attr<const N: usize>(ex: &Expander, cr: usize, c: &Cols, root: u32, names: [&str; N]) -> [bool; N] {
+    flag_attr_slices(
+        ex,
+        cr,
+        c.head.as_slice(),
+        c.size.as_slice(),
+        c.payload.as_slice(),
+        c.tok_lo.as_slice(),
+        c.tok_hi.as_slice(),
+        root,
+        names,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flag_attr_slices<const N: usize>(
+    ex: &Expander,
+    cr: usize,
+    head: &[u32],
+    size: &[u32],
+    payload: &[u32],
+    tok_lo: &[u32],
+    tok_hi: &[u32],
+    root: u32,
+    names: [&str; N],
+) -> [bool; N] {
     let mut found = [false; N];
     let end = root + size[root as usize];
-    let mut c = root + 1;
-    while c < end && head[c as usize] & 0xFFFF == k::ATTR as u32 {
-        if (head[c as usize] >> 16) & 1 != 0 && payload[c as usize] != NONE {
-            let t = ex.syms.text(&ex.src, payload[c as usize]);
-            for (i, n) in names.iter().enumerate() {
-                found[i] |= t == n.as_bytes();
+    let mut node = root + 1;
+    let mut eff_buf: Vec<(usize, usize)> = Vec::new();
+    let cx = concorde_expand::cfg::CfgCx { t: &ex.toks, src: &ex.src, syms: &ex.syms };
+    while node < end && head[node as usize] & 0xFFFF == k::ATTR as u32 {
+        if (head[node as usize] >> 16) & 1 != 0 && payload[node as usize] != NONE {
+            let pl = payload[node as usize];
+            if pl == sym::S_CFG_ATTR {
+                let tlo = tok_lo[node as usize] as usize;
+                let thi = tok_hi[node as usize] as usize;
+                // Inner `#![cfg_attr(...)]` content starts after `#`, `!`, `[` (`+ 3`) and ends before `]` (`- 1`).
+                if thi > tlo + 3 {
+                    eff_buf.clear();
+                    crate::cfgattr::effective(ex, &cx, &ex.crates[cr].cfg, tlo + 3, thi - 1, &mut eff_buf);
+                    for &(a, b) in &eff_buf {
+                        if a + 1 == b
+                            && ex.toks.kind[a] == concorde_expand::tok::kind::IDENT
+                            && ex.toks.flags[a] & concorde_expand::tok::F_RAW == 0
+                        {
+                            let t = ex.syms.text(&ex.src, ex.toks.aux[a]);
+                            for (i, n) in names.iter().enumerate() {
+                                found[i] |= t == n.as_bytes();
+                            }
+                        }
+                    }
+                }
+            } else {
+                let t = ex.syms.text(&ex.src, pl);
+                for (i, n) in names.iter().enumerate() {
+                    found[i] |= t == n.as_bytes();
+                }
             }
         }
-        c = c.saturating_add(size[c as usize].max(1));
+        node = node.saturating_add(size[node as usize].max(1));
     }
     found
 }
@@ -145,7 +193,7 @@ pub fn crate_infos(ex: &Expander, nm: &Names, m: &Merged, cols: &Cols) -> Vec<Cr
     let mut out = vec![];
     for c in 0..n {
         let root = m.root[c];
-        let [no_core, no_std] = flag_attr(ex, cols, root, ["no_core", "no_std"]);
+        let [no_core, no_std] = flag_attr(ex, c, cols, root, ["no_core", "no_std"]);
         let mut ext = dep_syms[c].clone();
         let mut push = |id: u32, idx: Option<usize>| {
             if let Some(idx) = idx
@@ -161,10 +209,8 @@ pub fn crate_infos(ex: &Expander, nm: &Names, m: &Merged, cols: &Cols) -> Vec<Cr
                 push(std_sym, std);
             }
         }
-        // The crate root's `extern crate x [as y];` items join its extern prelude (as in rustc), the target found among
-        // the dependencies above (serde_json's `extern crate serde_core as serde;`). The resolver adds them by itself
-        // too (`dyn_ext`), but that table holds at most 32 rows, which a world shared with a macro host's crates passes;
-        // a name the dependencies already have keeps its crate, as there.
+        // Pre-seed crate-root `extern crate x [as y];` aliases into the binary-searched extern prelude, keeping any
+        // conflicting dep name intact for `extern crate` source lookup (`dyn_ext` overlays the alias for paths).
         for (alias, src) in root_extern_crates(cols, root) {
             let target = if src == sym::KW_SELF_LOWER {
                 Some(c as u32)
@@ -419,5 +465,72 @@ impl Staged {
             tokens: TokenView { kind: &self.kind, aux: &self.aux, lo: &self.lo, hi: &self.hi, src: &self.src },
             wk: &self.tywk,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use concorde_expand::cfg::CfgSet;
+    use concorde_expand::driver::{CrateInfo as ExCrateInfo, ExpandInput};
+    use concorde_expand::syntax_glue::Syn;
+    use concorde_expand::tok::{Source, Symbols, Toks};
+
+    fn check_root_flags(src_code: &str, cfgs: &[&str]) -> [bool; 2] {
+        let bytes = src_code.as_bytes();
+        let lex = concorde_lex::cpu::CpuLexer::new(1).lex_blocking(bytes, &[0, bytes.len() as u32]).unwrap();
+        let toks = Toks {
+            kind: lex.kind().to_vec(),
+            flags: lex.flags().to_vec(),
+            lo: lex.lo().to_vec().into(),
+            hi: lex.hi().to_vec().into(),
+            aux: lex.aux().to_vec(),
+            ctx: vec![0; lex.kind().len()],
+        };
+        let src = Source::new(bytes.to_vec());
+        let syms = Symbols::new(lex.sym_lo().to_vec(), lex.sym_hi().to_vec());
+        let mut syn = Syn::new(1).unwrap();
+        let parsed = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+        let arena = parsed.arena.into_arena();
+        let cr = ExCrateInfo {
+            name: "test".into(),
+            edition: 2021,
+            root: 0,
+            cfg: CfgSet::from_lines(cfgs.iter().copied()),
+            env: Default::default(),
+            deps: vec![],
+        };
+        let ex = Expander::new(ExpandInput { toks, src, syms, arena, crates: vec![cr] });
+        flag_attr_slices(
+            &ex,
+            0,
+            &ex.arena.head,
+            &ex.arena.size,
+            &ex.arena.payload,
+            &ex.arena.tok_lo,
+            &ex.arena.tok_hi,
+            0,
+            ["no_core", "no_std"],
+        )
+    }
+
+    #[test]
+    fn wave121b_cfg_attr_inner_no_std_selects_core_prelude() {
+        // Exact `#3251 §5` `hashbrown` repro (`#![cfg_attr(not(doc), no_std)]` with doc comments before it).
+        let hashbrown = "//! crate doc\n#![cfg_attr(not(doc), no_std)]\nextern crate alloc;\npub struct S;\n";
+        assert_eq!(check_root_flags(hashbrown, &[]), [false, true]);
+        assert_eq!(check_root_flags(hashbrown, &["doc"]), [false, false]);
+
+        // Multi-attribute & nested `#![cfg_attr(...)]` inner attributes.
+        let multi = "#![cfg_attr(not(doc), allow(dead_code), no_std)]\npub struct S;\n";
+        assert_eq!(check_root_flags(multi, &[]), [false, true]);
+        let nested = "#![cfg_attr(not(doc), cfg_attr(not(test), no_std))]\npub struct S;\n";
+        assert_eq!(check_root_flags(nested, &[]), [false, true]);
+        assert_eq!(check_root_flags(nested, &["test"]), [false, false]);
+
+        // Plain `#![no_std]` and `#![no_core]` continue to work identically.
+        assert_eq!(check_root_flags("#![no_std]\npub struct S;\n", &[]), [false, true]);
+        assert_eq!(check_root_flags("#![no_core]\npub struct S;\n", &[]), [true, false]);
+        assert_eq!(check_root_flags("pub struct S;\n", &[]), [false, false]);
     }
 }

@@ -563,13 +563,7 @@ impl MetalContext {
 
     /// Allocates a raw shared buffer of at least `bytes` bytes (or a 16-KiB page-aligned host mapping without Metal).
     pub(crate) fn alloc_raw(&self, bytes: usize) -> Result<RawBuffer, String> {
-        match &self.device {
-            Some(device) => device
-                .newBufferWithLength_options(bytes.max(16), MTLResourceOptions::StorageModeShared)
-                .map(RawBuffer::Metal)
-                .ok_or_else(|| format!("Metal failed to allocate {bytes} bytes")),
-            None => RawBuffer::alloc_host(bytes),
-        }
+        RawBuffer::allocate(self.device_opt(), bytes)
     }
 
     pub fn alloc_buffer<T: Copy>(&self, len: usize) -> Result<GpuBuffer<T>, String> {

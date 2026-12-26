@@ -931,6 +931,32 @@ fn assemble_line_with_labels(line: &str, pc: usize, labels: &[(usize, &str)]) ->
                 .then_some(0x1E22_4000 | (fp_type(sp) << 22) | (fp_type(dp) << 15) | (rn << 5) | rd)
                 .ok_or_else(|| format!("fcvt source and destination precisions must differ in `{line}`"))
         }
+        "crc32b" | "crc32h" | "crc32w" | "crc32x" | "crc32cb" | "crc32ch" | "crc32cw" | "crc32cx" => {
+            need(3)?;
+            let ((dw, rd), (nw, rn), (mw, rm)) = (gp(0)?, gp(1)?, gp(2)?);
+            // CRC accumulator is always 32-bit Wd/Wn; only doubleword (`crc32{,c}x`) reads 64-bit Xm.
+            let size = match mnem.as_bytes().last() {
+                Some(b'b') => 0,
+                Some(b'h') => 1,
+                Some(b'w') => 2,
+                _ => 3,
+            };
+            chk_w(!dw && !nw && mw == (size == 3))?;
+            let castagnoli = u32::from(mnem.len() == 7);
+            Ok(0x1AC0_4000 | sf(mw) | (rm << 16) | (castagnoli << 12) | (size << 10) | (rn << 5) | rd)
+        }
+        "udot" | "sdot" => {
+            need(3)?;
+            let ((rd, da), (rn, na), (rm, ma)) = (vec_r(0)?, vec_r(1)?, vec_r(2)?);
+            // Four byte products accumulated per 32-bit lane; Q selects 2s/8b vs 4s/16b.
+            let q = match (da, na, ma) {
+                ("2s", "8b", "8b") => 0,
+                ("4s", "16b", "16b") => 1,
+                _ => return Err(format!("unsupported vector arrangement in `{line}`")),
+            };
+            let unsigned = u32::from(mnem == "udot");
+            Ok(0x0E80_9400 | (q << 30) | (unsigned << 29) | (rm << 16) | (rn << 5) | rd)
+        }
         "fcvtl" | "fcvtl2" | "fcvtn" | "fcvtn2" => {
             need(2)?;
             let ((rd, da), (rn, na)) = (vec_r(0)?, vec_r(1)?);

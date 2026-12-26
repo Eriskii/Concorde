@@ -782,13 +782,17 @@ pub fn lower_all<'a>(
         }
     }
     st.bodies = cx.sess.typed.len();
-    let mut is_root = vec![false; m.n_funcs];
-    for &f in &st.root_fids {
-        if let Some(r) = is_root.get_mut(f as usize) {
-            *r = true;
+    st.roots_stubbed = if st.stubs.is_empty() {
+        0
+    } else {
+        let mut is_root = vec![false; m.n_funcs];
+        for &f in &st.root_fids {
+            if let Some(r) = is_root.get_mut(f as usize) {
+                *r = true;
+            }
         }
-    }
-    st.roots_stubbed = st.stubs.iter().filter(|s| is_root.get(s.fid as usize) == Some(&true)).count();
+        st.stubs.iter().filter(|s| is_root.get(s.fid as usize) == Some(&true)).count()
+    };
     let tn = Instant::now();
     let mut what = vec![What::NONE; m.n_funcs];
     let mut user = vec![false; m.n_funcs];

@@ -338,6 +338,8 @@ pub enum PrefetchKind {
         idx_addr_rec: Rec,
         /// Byte offset on the outer index load.
         idx_load_off: i32,
+        /// Optional Wave 127 2-hop value-pointer dereference (`table[idx[i]].ptr -> *(ptr + deref_off)`).
+        value_ptr_deref: Option<HashValPtrHop2>,
     },
     /// 2-level masked hash-table probe: `let k = keys[i]; let h = hash_dag(k) & mask; table[h]`
     /// (`Load(table + hash_dag(Load(keys_addr(i))) * elem_stride + elem_off)`), with optional 2-hop value-pointer
@@ -418,6 +420,8 @@ pub enum PrefetchKind {
         child_payload_off: i32,
         /// Loaded child pointer SSA values inside the loop body (prefetched right after load; NULL-safe!).
         child_vals: [Val; 4],
+        /// Optional low-bit pointer tag masks per child (`u64::MAX` if untagged, or `!3`/`!7` for tagged AST/Ty ptrs).
+        child_tag_masks: [u64; 4],
         /// True when the child pointer is indexed from a multi-way child array (`node.edges[idx]` / Rust `BTreeMap`).
         is_indexed_child: bool,
         /// Optional second cache-line offset prefetched on multi-line B-tree nodes (`0` if single cache line).
@@ -432,16 +436,23 @@ pub enum PrefetchKind {
         ctrl_base: Val,
         /// Header phi holding the current masked group probe position `pos` (`pos & bucket_mask`).
         pos_phi: Val,
-        /// Loop-invariant `bucket_mask` (`(1 << k) - 1`).
+        /// Loop-invariant `bucket_mask` (`(1 << k) - 1`), or `Val::INVALID` when `bucket_mask_imm != 0`.
         bucket_mask: Val,
+        /// Constant power-of-2 `bucket_mask` immediate (`0` when dynamic `bucket_mask` `Val` is used).
+        bucket_mask_imm: u64,
         /// Step SSA value (`stride` phi for triangular probing, or `Const(16)`/`Val::INVALID` with `group_width`).
         step_val: Val,
+        /// True for real `hashbrown::raw::ProbeSeq::move_next` (`stride += width; pos = (pos + stride) & mask`),
+        /// so `inject_prefetches` adds `group_width` to `step_val` before computing `next_pos` (preserving SSA dominance!).
+        step_pre_inc: bool,
         /// Group stride width in bytes (`16` for NEON/SSE2 16-byte SwissTable groups, `8` for 8-byte SWAR groups).
         group_width: u8,
         /// Optional companion bucket data `(base_ptr, signed_elem_stride)` (negative stride for `hashbrown` reverse layout!).
         bucket_base: Option<(Val, i32)>,
         /// Constant byte offset added to the companion bucket address (e.g. `-stride` for `ctrl_base - (pos + 1) * stride`).
         bucket_off: i32,
+        /// True when the companion bucket load lives in the SAME block as the `ctrl` load (no branch between them).
+        bucket_in_ctrl_block: bool,
         /// Optional Wave 124 2-hop value/key pointer `(ptr_val, deref_off, tag_mask)` loaded from a bucket and dereferenced.
         bucket_val_ptr_deref: Option<(Val, i32, u64)>,
     },
@@ -1011,12 +1022,57 @@ fn scev_access_rec(se: &mut Scev<'_>, base: Val, opt_idx: Option<(Val, u8)>) -> 
     Some(Rec { start, step, nuw: base_rec.nuw && idx_rec.nuw, nsw: base_rec.nsw && idx_rec.nsw })
 }
 
+/// O(B) zero-allocation exact cycle test: any directed graph where every edge satisfies `u < v` is strictly
+/// topological (a DAG with ZERO loops). Skips `DomTree`/`LoopForest`/`Defs` on ~80% of `rustc` functions!
+#[inline]
+fn fn_has_cycle_edge(f: &SsaFn) -> bool {
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut back = false;
+        b.term.for_each_succ(|s| {
+            if s.index() <= bi {
+                back = true;
+            }
+        });
+        if back {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-allocation pre-check: returns `true` iff `f` contains at least one load/store instruction.
+#[inline]
+fn fn_has_mem_op(f: &SsaFn) -> bool {
+    f.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(
+                i,
+                Inst::Load { .. }
+                    | Inst::LoadIdx { .. }
+                    | Inst::Store { .. }
+                    | Inst::StoreIdx { .. }
+                    | Inst::VecLoad { .. }
+            )
+        })
+    })
+}
+
+/// Zero-allocation pre-check: returns `true` iff `f` contains at least one 1-byte (`Ty::I8`) load instruction.
+#[inline]
+fn fn_has_i8_load(f: &SsaFn) -> bool {
+    f.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i, Inst::Load { ty: Ty::I8, .. } | Inst::LoadIdx { ty: Ty::I8, .. }))
+    })
+}
+
 /// Checks whether a loop body is clean enough for software prefetch injection (no unwinding calls, atomics, or huge CFG),
 /// returning `Some(body_insts)` (total non-phi SSA instructions + terminators inside `lp`) for adaptive lookahead sizing.
-/// When `allow_outer` is `true`, outer loops with a single latch (e.g. `BTreeMap::get` outer tree descent wrapping an
-/// inner key-search loop!) are admitted for header pointer-chasing (`TreeChild` / `LinkedChain`) only.
+/// When `allow_outer` is `true`, outer loops and multi-latch (`<= 4`) loops (e.g. `BTreeMap::get` outer tree descent
+/// and multi-arm `match` AST/Ty pointer walks!) are admitted for header pointer-chasing (`TreeChild` / `LinkedChain`) only.
 fn loop_is_prefetch_eligible(f: &SsaFn, lp: &Loop, max_insts: usize, allow_outer: bool) -> Option<usize> {
-    if (!allow_outer && !lp.innermost) || lp.latches.len() != 1 {
+    if lp.latches.is_empty() || (!allow_outer && (!lp.innermost || lp.latches.len() != 1)) || lp.latches.len() > 4 {
         return None;
     }
     let mut total_insts = 0usize;
@@ -1102,34 +1158,581 @@ fn bs_phi_uses_val(f: &SsaFn, defs: &Defs, header: BlockId, phi_val: Val, needle
     phi.args.iter().any(|&(_, a)| a != phi_val && depends_on(f, defs, a, needle, 0))
 }
 
+/// Static branch-probability & block-frequency profile computed via Wu-Larus / LLVM `BranchProbabilityInfo` /
+/// Go `ssa/likely.go` heuristics in O(B + E) time with ZERO `DomTree` / `LoopForest` / `Defs` allocations.
+///
+/// Edge probabilities are in permille (`0..=1000`, `500` = neutral). Block frequencies start at `ENTRY = 1024`,
+/// propagate cleanly across forward RPO edges, and scale by enclosing loop depth so inner-loop hot blocks stand
+/// out clearly while statically unlikely (`< 20%`) cold/error/rehash arms inside loops satisfy
+/// [`BranchProbInfo::is_unlikely_in_loop`].
+#[derive(Clone, Debug)]
+pub struct BranchProbInfo {
+    /// For each block `bi` with a 2-way conditional branch (`BrIf`/`BrICmp`/`BrICmpImm`):
+    /// `Some((then_bb, then_prob_permille, else_bb, else_prob_permille))` where `then_prob + else_prob == 1000`.
+    pub cond_probs: Vec<Option<(BlockId, u16, BlockId, u16)>>,
+    /// Estimated relative execution frequency of each block (`ENTRY = 1024`, scaled by loop depth).
+    pub block_freq: Vec<u32>,
+}
+
+impl BranchProbInfo {
+    /// Returns the static branch probability in permille (`0..=1000`) for edge `from -> to`
+    /// (`1000` for unconditional edges, `500` when neutral/unknown).
+    #[inline]
+    pub fn edge_prob_permille(&self, from: BlockId, to: BlockId) -> u16 {
+        if let Some(Some((tb, tp, eb, ep))) = self.cond_probs.get(from.index()) {
+            if *tb == *eb {
+                return if *tb == to { 1000 } else { 0 };
+            }
+            if *tb == to {
+                return *tp;
+            }
+            if *eb == to {
+                return *ep;
+            }
+            return 0;
+        }
+        500
+    }
+
+    /// Returns `true` iff `to` is strictly preferred over the sibling successor of `from` (`prob > 500`).
+    #[inline]
+    pub fn prefers_edge(&self, from: BlockId, to: BlockId) -> bool {
+        self.edge_prob_permille(from, to) > 500
+    }
+
+    /// Returns the estimated relative execution frequency of `bb` (`ENTRY = 1024`).
+    #[inline]
+    pub fn block_freq(&self, bb: BlockId) -> u32 {
+        self.block_freq.get(bb.index()).copied().unwrap_or(0)
+    }
+
+    /// Returns `true` iff `bb` is statically unlikely relative to its enclosing loop `header`
+    /// (`block_freq(bb) * 6 < block_freq(header)`, i.e. `< 16.7%` rare/cold/call/error slow path inside a hot loop,
+    /// while preserving `~22-25%` call-free tagged-enum match arms!).
+    #[inline]
+    pub fn is_unlikely_in_loop(&self, bb: BlockId, header: BlockId) -> bool {
+        let hf = self.block_freq(header);
+        hf > 0 && self.block_freq(bb).saturating_mul(6) < hf
+    }
+}
+
+/// Computes static branch probabilities and block frequencies for `f` using Wu-Larus / LLVM `BPI` /
+/// Go `ssa/likely.go` heuristics:
+/// 1. Cold / `Trap` / `Unreachable` / landing-pad targets: `1%` vs `99%`.
+/// 2. Inside a loop (`loop_depth >= 1` or structural backedge): continue-to-latch vs exit-loop: `90%` vs `10%`.
+/// 3. 2-hop loop-entry guard (`if len == 0 { ret } else { preheader -> loop }`): `90%` vs `10%`.
+/// 4. Call-free fast path vs `Call`/`TailCall` slow path (`rehash`/`grow`/miss): `82%` vs `18%`.
+/// 5. Pointer non-null (`ptr != 0` / `ptr == 0`, incl. `Bitcast(Ptr -> I64)`): `85%` vs `15%`.
+/// 6. Signed error sentinel (`x >=s 0` vs `x <s 0`): `85%` vs `15%`.
+/// 7. `!= const` vs `== const`: `75%` vs `25%` (flipped to `80%`/`20%` for `Result::Ok == 0` continuation vs `Ret`).
+/// 8. Continuing computation vs early `Ret`: `65%` vs `35%`.
+pub fn estimate_branch_probs(f: &SsaFn) -> BranchProbInfo {
+    let n = f.blocks.len();
+    if n == 0 {
+        return BranchProbInfo { cond_probs: Vec::new(), block_freq: Vec::new() };
+    }
+    if n == 1 {
+        return BranchProbInfo { cond_probs: vec![None], block_freq: vec![1024] };
+    }
+
+    // 1. Identify landing pads, cold/trap blocks, calls, and structural backedge targets in one O(B+I) pass.
+    let mut is_cold = vec![false; n];
+    let mut has_call = vec![false; n];
+    let mut is_loop_hdr = vec![false; n];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if b.is_cold || matches!(b.term, Terminator::Trap | Terminator::Unreachable) {
+            is_cold[bi] = true;
+        }
+        if matches!(b.term, Terminator::TailCall { .. }) {
+            has_call[bi] = true;
+        }
+        for inst in &b.insts {
+            if let Inst::Call(ci) = inst {
+                has_call[bi] = true;
+                if let Some(lp) = ci.lpad
+                    && lp.index() < n
+                {
+                    is_cold[lp.index()] = true;
+                }
+            }
+        }
+        b.term.for_each_succ(|s| {
+            let si = s.index();
+            if si < n && si <= bi {
+                is_loop_hdr[si] = true;
+            }
+        });
+    }
+
+    // 2. Compute RPO order in O(B + E) (non-recursive DFS) so forward frequency propagation handles arbitrary block order.
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(n.min(64));
+    let mut succs_buf: Vec<BlockId> = Vec::with_capacity(8);
+    visited[0] = true;
+    stack.push((0, 0));
+    while let Some(&mut (u, ref mut si)) = stack.last_mut() {
+        succs_buf.clear();
+        f.blocks[u].term.for_each_succ(|s| {
+            if s.index() < n {
+                succs_buf.push(s);
+            }
+        });
+        if *si < succs_buf.len() {
+            let v = succs_buf[*si].index();
+            *si += 1;
+            if !visited[v] {
+                visited[v] = true;
+                stack.push((v, 0));
+            }
+        } else {
+            stack.pop();
+            postorder.push(u);
+        }
+    }
+    postorder.reverse();
+    let rpo = postorder;
+    let mut rpo_pos = vec![u32::MAX; n];
+    for (pos, &bi) in rpo.iter().enumerate() {
+        rpo_pos[bi] = pos as u32;
+    }
+
+    // Helper: 2-hop stack-allocated reachability checks (ZERO heap alloc!).
+    let reaches_cold = |start: usize| -> bool {
+        if start >= n {
+            return true;
+        }
+        if is_cold[start] {
+            return true;
+        }
+        if let Terminator::Jump(t) = f.blocks[start].term {
+            let ti = t.index();
+            if ti < n && is_cold[ti] {
+                return true;
+            }
+            if ti < n
+                && let Terminator::Jump(t2) = f.blocks[ti].term
+                && t2.index() < n
+                && is_cold[t2.index()]
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    let reaches_loop_entry = |start: usize, cur_depth: u16| -> bool {
+        let mut q = [0usize; 4];
+        let mut qlen = 0usize;
+        if start < n && !is_cold[start] {
+            q[0] = start;
+            qlen = 1;
+        }
+        let mut qi = 0;
+        while qi < qlen {
+            let u = q[qi];
+            qi += 1;
+            let bd = f.blocks[u].loop_depth;
+            if bd > cur_depth || (cur_depth == 0 && is_loop_hdr[u]) {
+                return true;
+            }
+            if qi <= 2
+                && let Terminator::Jump(t) = f.blocks[u].term
+                && t.index() < n
+                && !is_cold[t.index()]
+                && qlen < 4
+            {
+                q[qlen] = t.index();
+                qlen += 1;
+            }
+        }
+        false
+    };
+
+    let reaches_backedge = |start: usize, cur_depth: u16| -> bool {
+        let mut q = [0usize; 8];
+        let mut qlen = 0usize;
+        if start < n && !is_cold[start] && (cur_depth == 0 || f.blocks[start].loop_depth >= cur_depth) {
+            q[0] = start;
+            qlen = 1;
+        }
+        let mut qi = 0;
+        while qi < qlen {
+            let cur = q[qi];
+            qi += 1;
+            let b = &f.blocks[cur];
+            let mut has_be = false;
+            b.term.for_each_succ(|s| {
+                let si = s.index();
+                if si < n && rpo_pos[si] <= rpo_pos[cur] {
+                    has_be = true;
+                }
+            });
+            if has_be {
+                return true;
+            }
+            b.term.for_each_succ(|s| {
+                let si = s.index();
+                if si < n
+                    && !is_cold[si]
+                    && (cur_depth == 0 || f.blocks[si].loop_depth >= cur_depth)
+                    && qlen < q.len()
+                    && !q[..qlen].contains(&si)
+                {
+                    q[qlen] = si;
+                    qlen += 1;
+                }
+            });
+        }
+        false
+    };
+
+    let reaches_loop_exit = |start: usize, cur_depth: u16| -> bool {
+        let mut cur = start;
+        for _ in 0..3 {
+            if cur >= n {
+                return true;
+            }
+            let b = &f.blocks[cur];
+            if (cur_depth > 0 && b.loop_depth < cur_depth)
+                || matches!(b.term, Terminator::Ret(_) | Terminator::TailCall { .. } | Terminator::Trap | Terminator::Unreachable)
+            {
+                return true;
+            }
+            if let Terminator::Jump(t) = b.term {
+                if rpo_pos[t.index()] <= rpo_pos[cur] {
+                    return false;
+                }
+                cur = t.index();
+            } else {
+                break;
+            }
+        }
+        false
+    };
+
+    // Local constant / ptr-bitcast lookup scanning ONLY entry + current block tail (O(1), ZERO Defs alloc!).
+    let local_const = |bi: usize, v: Val| -> Option<u64> {
+        for inst in f.blocks[bi].insts.iter().rev().take(12) {
+            if let Inst::Const { dst, val, .. } = *inst
+                && dst == v
+            {
+                return Some(val);
+            }
+        }
+        if bi != 0 {
+            for inst in f.blocks[0].insts.iter().take(32) {
+                if let Inst::Const { dst, val, .. } = *inst
+                    && dst == v
+                {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    };
+    let is_ptr_like = |bi: usize, v: Val| -> bool {
+        if f.val_ty(v) == Ty::Ptr {
+            return true;
+        }
+        for inst in f.blocks[bi].insts.iter().rev().take(12) {
+            if let Inst::Bitcast { dst, src, .. } = *inst
+                && dst == v
+            {
+                return f.val_ty(src) == Ty::Ptr;
+            }
+        }
+        false
+    };
+
+    // 3. Score every 2-way conditional branch.
+    let mut cond_probs: Vec<Option<(BlockId, u16, BlockId, u16)>> = vec![None; n];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let (then_bb, else_bb, cmp_info): (BlockId, BlockId, Option<(ICmpOp, Val, Option<Val>, Option<u64>)>) =
+            match b.term {
+                Terminator::BrICmp { op, lhs, rhs, then_bb, else_bb, .. } => {
+                    (then_bb, else_bb, Some((op, lhs, Some(rhs), local_const(bi, rhs))))
+                }
+                Terminator::BrICmpImm { op, lhs, imm, then_bb, else_bb, .. } => {
+                    (then_bb, else_bb, Some((op, lhs, None, Some(imm))))
+                }
+                Terminator::BrIf { cond, then_bb, else_bb } => {
+                    let mut found = None;
+                    for inst in b.insts.iter().rev().take(12) {
+                        match *inst {
+                            Inst::ICmp { dst, op, lhs, rhs, .. } if dst == cond => {
+                                found = Some((op, lhs, Some(rhs), local_const(bi, rhs)));
+                                break;
+                            }
+                            Inst::ICmpImm { dst, op, lhs, imm, .. } if dst == cond => {
+                                found = Some((op, lhs, None, Some(imm)));
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    (then_bb, else_bb, found)
+                }
+                _ => continue,
+            };
+        let ti = then_bb.index();
+        let ei = else_bb.index();
+        if ti == ei || ti >= n || ei >= n {
+            cond_probs[bi] = Some((then_bb, 1000, else_bb, 0));
+            continue;
+        }
+        let d = b.loop_depth;
+        let t_cold = reaches_cold(ti);
+        let e_cold = reaches_cold(ei);
+        let then_prob: u16 = if t_cold != e_cold {
+            // Rule 1: Cold / Trap / Unreachable / Lpad -> 1% vs 99%.
+            if t_cold { 10 } else { 990 }
+        } else {
+            let t_be = reaches_backedge(ti, d);
+            let e_be = reaches_backedge(ei, d);
+            let t_ex = reaches_loop_exit(ti, d);
+            let e_ex = reaches_loop_exit(ei, d);
+            if (d > 0 || t_be || e_be) && ((t_be && e_ex && !e_be) || (e_be && t_ex && !t_be)) {
+                // Rule 2: Loop continue-to-latch vs loop exit -> 90% vs 10%.
+                if t_be { 900 } else { 100 }
+            } else if d > 0 && (f.blocks[ti].loop_depth < d) != (f.blocks[ei].loop_depth < d) {
+                // Rule 2b: Direct loop exit -> 10% vs 90%.
+                if f.blocks[ti].loop_depth < d { 100 } else { 900 }
+            } else {
+                let t_enter = reaches_loop_entry(ti, d);
+                let e_enter = reaches_loop_entry(ei, d);
+                if t_enter != e_enter {
+                    // Rule 3: 2-hop loop-entry guard (`if len == 0 { ret } else { preheader -> loop }`) -> 90% vs 10%.
+                    if t_enter { 900 } else { 100 }
+                } else if has_call[ti] != has_call[ei] {
+                    // Rule 4: Call-free fast path vs Call/TailCall slow path -> 82% vs 18% (< 20%!).
+                    if has_call[ti] { 180 } else { 820 }
+                } else if let Some((op, lhs, opt_rhs, rhs_k)) = cmp_info {
+                    let lhs_k = local_const(bi, lhs);
+                    let cmp_zero = rhs_k == Some(0) || lhs_k == Some(0);
+                    let ptr_cmp = is_ptr_like(bi, lhs) || opt_rhs.is_some_and(|r| is_ptr_like(bi, r));
+                    let is_early_ret = |start: usize| -> bool {
+                        match f.blocks[start].term {
+                            Terminator::Ret(_) => true,
+                            Terminator::Jump(t) if t.index() < n => {
+                                matches!(f.blocks[t.index()].term, Terminator::Ret(_))
+                            }
+                            _ => false,
+                        }
+                    };
+                    let t_ret = is_early_ret(ti);
+                    let e_ret = is_early_ret(ei);
+                    if ptr_cmp && cmp_zero && matches!(op, ICmpOp::Eq | ICmpOp::Ne) {
+                        // Rule 5: Pointer non-null check (`ptr != 0` = 85%, `ptr == 0` = 15%).
+                        if op == ICmpOp::Ne { 850 } else { 150 }
+                    } else if rhs_k == Some(0) && matches!(op, ICmpOp::SLt | ICmpOp::SLe | ICmpOp::SGt | ICmpOp::SGe) {
+                        // Rule 6: Signed negative error sentinel (`x <s 0` = 15%, `x >=s 0` = 85%).
+                        match op {
+                            ICmpOp::SLt | ICmpOp::SLe => 150,
+                            ICmpOp::SGt | ICmpOp::SGe => 850,
+                            _ => 500,
+                        }
+                    } else if matches!(op, ICmpOp::Eq | ICmpOp::Ne) && (rhs_k.is_some() || lhs_k.is_some()) {
+                        // Rule 7: `!= const` (75%) vs `== const` (25%), with `Result::Ok == 0` continuation awareness!
+                        if cmp_zero && t_ret != e_ret {
+                            if op == ICmpOp::Eq && !t_ret {
+                                800
+                            } else if op == ICmpOp::Ne && !e_ret {
+                                200
+                            } else if op == ICmpOp::Ne {
+                                750
+                            } else {
+                                250
+                            }
+                        } else if op == ICmpOp::Ne {
+                            750
+                        } else {
+                            250
+                        }
+                    } else if t_ret != e_ret {
+                        // Rule 8: Continuing computation vs early `Ret` -> 65% vs 35%.
+                        if t_ret { 350 } else { 650 }
+                    } else {
+                        500
+                    }
+                } else {
+                    let is_early_ret = |start: usize| -> bool {
+                        match f.blocks[start].term {
+                            Terminator::Ret(_) => true,
+                            Terminator::Jump(t) if t.index() < n => {
+                                matches!(f.blocks[t.index()].term, Terminator::Ret(_))
+                            }
+                            _ => false,
+                        }
+                    };
+                    let t_ret = is_early_ret(ti);
+                    let e_ret = is_early_ret(ei);
+                    if t_ret != e_ret {
+                        if t_ret { 350 } else { 650 }
+                    } else {
+                        500
+                    }
+                }
+            }
+        };
+        cond_probs[bi] = Some((then_bb, then_prob, else_bb, 1000 - then_prob));
+    }
+
+    // 4. Forward RPO DAG frequency propagation (ignoring backedges `rpo_pos[s] <= rpo_pos[u]` so convergence is exact
+    //    in 1 pass and intra-loop `freq[B] / freq[H]` equals the exact conditional execution probability!).
+    let mut dag_freq = vec![0u32; n];
+    dag_freq[0] = 1024;
+    for &u in &rpo {
+        let fu = dag_freq[u];
+        if fu == 0 {
+            continue;
+        }
+        let u_pos = rpo_pos[u];
+        match &f.blocks[u].term {
+            Terminator::Jump(t) => {
+                let ti = t.index();
+                if ti < n && rpo_pos[ti] > u_pos {
+                    dag_freq[ti] = dag_freq[ti].saturating_add(fu);
+                }
+            }
+            Terminator::BrIf { .. } | Terminator::BrICmp { .. } | Terminator::BrICmpImm { .. } => {
+                if let Some((tb, tp, eb, ep)) = cond_probs[u] {
+                    let ti = tb.index();
+                    let ei = eb.index();
+                    if ti == ei {
+                        if ti < n && rpo_pos[ti] > u_pos {
+                            dag_freq[ti] = dag_freq[ti].saturating_add(fu);
+                        }
+                    } else {
+                        if ti < n && rpo_pos[ti] > u_pos {
+                            let add = ((u64::from(fu) * u64::from(tp)) / 1000).max(1) as u32;
+                            dag_freq[ti] = dag_freq[ti].saturating_add(add);
+                        }
+                        if ei < n && rpo_pos[ei] > u_pos {
+                            let add = ((u64::from(fu) * u64::from(ep)) / 1000).max(1) as u32;
+                            dag_freq[ei] = dag_freq[ei].saturating_add(add);
+                        }
+                    }
+                }
+            }
+            Terminator::Switch { cases, default, .. } => {
+                let mut hot_cnt = 0u32;
+                let mut cold_cnt = 0u32;
+                if default.index() < n && rpo_pos[default.index()] > u_pos {
+                    if is_cold[default.index()] { cold_cnt += 1; } else { hot_cnt += 1; }
+                }
+                for &(_, tb) in cases {
+                    let ti = tb.index();
+                    if ti < n && rpo_pos[ti] > u_pos {
+                        if is_cold[ti] { cold_cnt += 1; } else { hot_cnt += 1; }
+                    }
+                }
+                let cold_share = if cold_cnt > 0 { (fu / 100).max(1) } else { 0 };
+                let rem = fu.saturating_sub(cold_share.saturating_mul(cold_cnt));
+                let hot_share = if hot_cnt > 0 { (rem / hot_cnt).max(1) } else { 0 };
+                let add_sw = |dag: &mut [u32], tb: BlockId| {
+                    let ti = tb.index();
+                    if ti < n && rpo_pos[ti] > u_pos {
+                        let s = if is_cold[ti] { cold_share } else { hot_share };
+                        dag[ti] = dag[ti].saturating_add(s);
+                    }
+                };
+                add_sw(&mut dag_freq, *default);
+                for &(_, tb) in cases {
+                    add_sw(&mut dag_freq, tb);
+                }
+            }
+            Terminator::Ret(_) | Terminator::TailCall { .. } | Terminator::Trap | Terminator::Unreachable => {}
+        }
+    }
+
+    // Scale by enclosing loop depth (`8×` per level, capped at `1 << 24`) while clamping explicit cold/trap blocks.
+    let mut block_freq = vec![0u32; n];
+    for bi in 0..n {
+        let base = dag_freq[bi];
+        if base == 0 {
+            continue;
+        }
+        if is_cold[bi] && bi != 0 {
+            block_freq[bi] = (base / 64).max(1);
+        } else {
+            let depth_shift = (f.blocks[bi].loop_depth.min(3) as u32) * 3;
+            block_freq[bi] = base.saturating_mul(1u32 << depth_shift).min(1 << 24);
+        }
+    }
+
+    BranchProbInfo { cond_probs, block_freq }
+}
+
+/// Shared single-build analysis context eliminating duplicate `DomTree` / `LoopForest` / `Defs` / `BranchProbInfo`
+/// passes across `analyze_fn` -> Tier-2 `rewrite_group_prefetch_loop` -> Tier-1 `inject_prefetches` (FTLC #4!).
+struct PrefetchAnalysisCtx {
+    dom: DomTree,
+    preds: Vec<Vec<BlockId>>,
+    forest: LoopForest,
+    defs: Defs,
+    bpi: BranchProbInfo,
+}
+
+impl PrefetchAnalysisCtx {
+    fn build(f: &SsaFn) -> Option<Self> {
+        let (dom, preds) = DomTree::compute_with_preds(f);
+        let forest = LoopForest::build(f, &dom, &preds);
+        if forest.is_empty() {
+            return None;
+        }
+        let defs = Defs::new(f);
+        let bpi = estimate_branch_probs(f);
+        Some(Self { dom, preds, forest, defs, bpi })
+    }
+}
+
 /// Analyzes `f` for all Tier-1 lookahead prefetch candidates (`IndirectIndex`, `PointerArray`, `LargeStride`,
 /// `LinkedChain`, `TreeChild`, `RawTableGroup`, `BinarySearch`) and Tier-2 ring-interleaved Group Prefetching.
 pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) -> FnPrefetchReport {
+    if f.is_cold || f.blocks.is_empty() || f.inst_count() > 16_384 || !fn_has_cycle_edge(f) || !fn_has_mem_op(f) {
+        return FnPrefetchReport {
+            plans: Vec::new(),
+            group_candidates: Vec::new(),
+            stats: PrefetchStats::default(),
+        };
+    }
+    let Some(ctx) = PrefetchAnalysisCtx::build(f) else {
+        return FnPrefetchReport {
+            plans: Vec::new(),
+            group_candidates: Vec::new(),
+            stats: PrefetchStats::default(),
+        };
+    };
+    analyze_fn_with_ctx(f, cfg, attrs, &ctx)
+}
+
+fn analyze_fn_with_ctx(
+    f: &SsaFn,
+    cfg: &PrefetchConfig,
+    attrs: Option<&[FnAttrs]>,
+    ctx: &PrefetchAnalysisCtx,
+) -> FnPrefetchReport {
     let mut report = FnPrefetchReport {
         plans: Vec::new(),
         group_candidates: Vec::new(),
         stats: PrefetchStats::default(),
     };
-    if f.is_cold || f.blocks.is_empty() || f.inst_count() > 16_384 {
-        return report;
-    }
-
-    let (dom, preds) = DomTree::compute_with_preds(f);
-    let forest = LoopForest::build(f, &dom, &preds);
-    if forest.is_empty() {
-        return report;
-    }
-    let defs = Defs::new(f);
+    let dom = &ctx.dom;
+    let preds = &ctx.preds;
+    let forest = &ctx.forest;
+    let defs = &ctx.defs;
+    let bpi = &ctx.bpi;
     let mut has_linked_or_indirect: Vec<bool> = vec![false; forest.loops.len()];
 
     for (l_idx, lp) in forest.loops.iter().enumerate() {
-        let is_outer_tree_only = !lp.innermost;
+        let is_outer_tree_only = !lp.innermost || lp.latches.len() != 1;
         let Some(body_insts) = loop_is_prefetch_eligible(f, lp, cfg.max_loop_insts, cfg.enable_linked_chain) else {
             continue;
         };
         report.stats.loops_scanned += 1;
 
-        let mut se = Scev::new(f, &dom, &forest, &defs, l_idx);
+        let mut se = Scev::new(f, dom, forest, defs, l_idx);
         let trip = se.trip();
         let const_trip = trip.and_then(|c| c.konst);
         if !is_outer_tree_only && const_trip.is_some_and(|n| n < cfg.min_trip_count) {
@@ -1145,7 +1748,7 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
             trip_cap.map_or(k, |cap| k.min(cap))
         };
         let trip_limit = trip.and_then(|c| c.bound());
-        let preheader = forest.preheader(f, &preds, l_idx);
+        let preheader = forest.preheader(f, preds, l_idx);
         let mut header_phis_i64: Vec<Val> = Vec::new();
         let mut header_phis_ptr: Vec<Val> = Vec::new();
         for p in &f.blocks[lp.header.index()].phis {
@@ -1162,33 +1765,42 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
         //   - `hashbrown` SwissTable `RawTableGroup`: `pos = phi(entry: h1 & mask, latch: (pos + step) & mask)`
         let latch = lp.latches[0];
         let mut chain_phis: FxMap<Val, (Val, i32)> = FxMap::default();
-        let mut tree_phis: FxMap<Val, ([Val; 4], [i32; 4], u8, bool)> = FxMap::default();
-        let mut probe_phis: FxMap<Val, (Val, Val, u8)> = FxMap::default(); // pos_phi -> (bucket_mask, step_val, group_width)
+        let mut tree_phis: FxMap<Val, ([Val; 4], [i32; 4], [u64; 4], u8, bool)> = FxMap::default();
+        // pos_phi -> (bucket_mask_val, bucket_mask_imm, step_val, step_pre_inc, group_width)
+        let mut probe_phis: FxMap<Val, (Val, u64, Val, bool, u8)> = FxMap::default();
 
-        let load_from_node = |v: Val, node_phi: Val| -> Option<(Val, i32, bool)> {
-            let (raw, _) = peel_casts(f, &defs, v);
+        let load_from_node = |v: Val, node_phi: Val| -> Option<(Val, i32, u64, bool)> {
+            let mut raw = peel_casts(f, &defs, v).0;
+            let mut tag_mask = u64::MAX;
+            if let Some(&Inst::IntBinImm { op: IntBinOp::And, lhs, imm, .. }) = defs.inst(f, raw)
+                && imm >= !15u64
+                && imm != u64::MAX
+            {
+                tag_mask = imm;
+                raw = peel_casts(f, &defs, lhs).0;
+            }
             match defs.inst(f, raw) {
-                Some(&Inst::Load { dst, ty: Ty::Ptr, ptr, off, .. }) => {
+                Some(&Inst::Load { dst, ty: Ty::Ptr | Ty::I64, ptr, off, .. }) => {
                     let d = decompose_addr(f, &defs, ptr, off);
                     let root_base = peel_casts(f, &defs, d.base).0;
                     if root_base == node_phi {
-                        Some((dst, d.off, d.idx.is_some()))
+                        Some((dst, d.off, tag_mask, d.idx.is_some()))
                     } else if let Some(&Inst::Load { ptr: p2, off: o2, .. }) = defs.inst(f, root_base)
                         && peel_casts(f, &defs, p2).0 == node_phi
                     {
-                        Some((dst, o2, d.idx.is_some()))
+                        Some((dst, o2, tag_mask, d.idx.is_some()))
                     } else {
                         None
                     }
                 }
-                Some(&Inst::LoadIdx { dst, ty: Ty::Ptr, base, .. }) => {
+                Some(&Inst::LoadIdx { dst, ty: Ty::Ptr | Ty::I64, base, .. }) => {
                     let bd = decompose_addr(f, &defs, base, 0);
                     if peel_casts(f, &defs, bd.base).0 == node_phi {
-                        Some((dst, bd.off, true))
+                        Some((dst, bd.off, tag_mask, true))
                     } else if let Some(&Inst::Load { ptr: p2, off: o2, .. }) = defs.inst(f, peel_casts(f, &defs, base).0)
                         && peel_casts(f, &defs, p2).0 == node_phi
                     {
-                        Some((dst, o2, true))
+                        Some((dst, o2, tag_mask, true))
                     } else {
                         None
                     }
@@ -1198,14 +1810,16 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
         };
 
         // Recursively collects up to 4 child pointer loads from nested `Select(c1, ch0, Select(c2, ch1, ...))`!
+        #[allow(clippy::too_many_arguments)]
         fn collect_tree_select(
             f: &SsaFn,
             defs: &Defs,
             v: Val,
             node_phi: Val,
-            load_from_node: &impl Fn(Val, Val) -> Option<(Val, i32, bool)>,
+            load_from_node: &impl Fn(Val, Val) -> Option<(Val, i32, u64, bool)>,
             cvals: &mut [Val; 4],
             coffs: &mut [i32; 4],
+            ctags: &mut [u64; 4],
             cnt: &mut usize,
             any_indexed: &mut bool,
             depth: u8,
@@ -1215,10 +1829,13 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
             }
             let (raw, _) = peel_casts(f, defs, v);
             if let Some(&Inst::Select { tval, fval, .. }) = defs.inst(f, raw) {
-                return collect_tree_select(f, defs, tval, node_phi, load_from_node, cvals, coffs, cnt, any_indexed, depth + 1)
-                    && collect_tree_select(f, defs, fval, node_phi, load_from_node, cvals, coffs, cnt, any_indexed, depth + 1);
+                return collect_tree_select(
+                    f, defs, tval, node_phi, load_from_node, cvals, coffs, ctags, cnt, any_indexed, depth + 1,
+                ) && collect_tree_select(
+                    f, defs, fval, node_phi, load_from_node, cvals, coffs, ctags, cnt, any_indexed, depth + 1,
+                );
             }
-            if let Some((cv, co, is_idx)) = load_from_node(raw, node_phi) {
+            if let Some((cv, co, ct, is_idx)) = load_from_node(raw, node_phi) {
                 *any_indexed |= is_idx;
                 if !cvals[..*cnt].contains(&cv) {
                     if *cnt >= 4 {
@@ -1226,6 +1843,7 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                     }
                     cvals[*cnt] = cv;
                     coffs[*cnt] = co;
+                    ctags[*cnt] = ct;
                     *cnt += 1;
                 }
                 true
@@ -1236,6 +1854,36 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
 
         for phi in &f.blocks[lp.header.index()].phis {
             if phi.ty == Ty::Ptr {
+                // Multi-latch `match` / `if-else` AST/Ty/BTree pointer walk (`lp.latches.len() == 2..=4`):
+                // collect all latch back-edge child loads into `chain_phis` (if all identical) or `tree_phis`!
+                if lp.latches.len() > 1 {
+                    let mut cvals = [Val::INVALID; 4];
+                    let mut coffs = [0i32; 4];
+                    let mut ctags = [u64::MAX; 4];
+                    let mut cnt = 0usize;
+                    let mut any_indexed = false;
+                    let mut all_ok = true;
+                    for &lbb in &lp.latches {
+                        let Some(&(_, bv)) = phi.args.iter().find(|&&(bb, _)| bb == lbb) else {
+                            all_ok = false;
+                            break;
+                        };
+                        if !collect_tree_select(
+                            f, &defs, bv, phi.dst, &load_from_node, &mut cvals, &mut coffs, &mut ctags, &mut cnt,
+                            &mut any_indexed, 0,
+                        ) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok && cnt == 1 && !any_indexed && ctags[0] == u64::MAX {
+                        chain_phis.insert(phi.dst, (cvals[0], coffs[0]));
+                    } else if all_ok && cnt >= 1 {
+                        tree_phis.insert(phi.dst, (cvals, coffs, ctags, cnt as u8, any_indexed));
+                    }
+                    continue;
+                }
+
                 let Some(&(_, back_val)) = phi.args.iter().find(|&&(bb, _)| bb == latch) else {
                     continue;
                 };
@@ -1248,10 +1896,11 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                 }
                 // Check `TreeChild`: nested `Select(cond, child0, child1, ..)` (2..4 children),
                 // BTree/AST multi-way child-array `LoadIdx`/`Load(PtrIdx(node.edges, idx, 3))`,
-                // or merge `Phi` combining 2..4 child loads!
+                // tagged pointer loads (`Load(I64) & !7`), or merge `Phi` combining 2..4 child loads!
                 if matches!(defs.inst(f, raw_back), Some(Inst::Select { .. })) {
                     let mut cvals = [Val::INVALID; 4];
                     let mut coffs = [0i32; 4];
+                    let mut ctags = [u64::MAX; 4];
                     let mut cnt = 0usize;
                     let mut any_indexed = false;
                     if collect_tree_select(
@@ -1262,17 +1911,21 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                         &load_from_node,
                         &mut cvals,
                         &mut coffs,
+                        &mut ctags,
                         &mut cnt,
                         &mut any_indexed,
                         0,
                     ) && cnt >= 2
                     {
-                        tree_phis.insert(phi.dst, (cvals, coffs, cnt as u8, any_indexed));
+                        tree_phis.insert(phi.dst, (cvals, coffs, ctags, cnt as u8, any_indexed));
                         continue;
                     }
                 }
-                if let Some((lv, lo, is_idx)) = load_from_node(raw_back, phi.dst) {
-                    tree_phis.insert(phi.dst, ([lv, Val::INVALID, Val::INVALID, Val::INVALID], [lo, 0, 0, 0], 1, is_idx));
+                if let Some((lv, lo, lt, is_idx)) = load_from_node(raw_back, phi.dst) {
+                    tree_phis.insert(
+                        phi.dst,
+                        ([lv, Val::INVALID, Val::INVALID, Val::INVALID], [lo, 0, 0, 0], [lt, u64::MAX, u64::MAX, u64::MAX], 1, is_idx),
+                    );
                     continue;
                 }
                 // Check merge `Phi` inside the loop combining 2..4 child loads (`if/else`/`match` BST/Quadtree/AST walk).
@@ -1281,15 +1934,17 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                 }) {
                     let mut cvals = [Val::INVALID; 4];
                     let mut coffs = [0i32; 4];
+                    let mut ctags = [u64::MAX; 4];
                     let mut cnt = 0usize;
                     let mut any_indexed = false;
                     let mut all_children = !mphi.args.is_empty();
                     for &(_, arg) in &mphi.args {
-                        if let Some((cv, co, is_idx)) = load_from_node(arg, phi.dst) {
+                        if let Some((cv, co, ct, is_idx)) = load_from_node(arg, phi.dst) {
                             any_indexed |= is_idx;
                             if cnt < 4 && !cvals[..cnt].contains(&cv) {
                                 cvals[cnt] = cv;
                                 coffs[cnt] = co;
+                                ctags[cnt] = ct;
                                 cnt += 1;
                             }
                         } else {
@@ -1298,22 +1953,36 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                         }
                     }
                     if all_children && cnt >= 1 {
-                        tree_phis.insert(phi.dst, (cvals, coffs, cnt as u8, any_indexed));
+                        tree_phis.insert(phi.dst, (cvals, coffs, ctags, cnt as u8, any_indexed));
                     }
                 }
             } else if !is_outer_tree_only && phi.ty == Ty::I64 {
-                // Check `hashbrown` SwissTable `ProbeSeq`: `pos_next = (pos_phi + step) & bucket_mask`
-                // where `step` is `Const(8|16)` (linear) or a stride phi incremented by `8|16` (quadratic/triangular)!
+                // Check `hashbrown` SwissTable `ProbeSeq`:
+                //   - Linear: `pos_next = (pos_phi + 16) & mask`
+                //   - Post-inc triangular: `pos_next = (pos_phi + stride_phi) & mask; stride_next = stride_phi + 16`
+                //   - Real `hashbrown::raw::ProbeSeq::move_next` pre-inc triangular:
+                //       `stride_next = stride_phi + 16; pos_next = (pos_phi + stride_next) & mask`!
+                // Supports BOTH dynamic `bucket_mask` (`IntBin(And)`) AND constant power-of-2 `IntBinImm(And)`!
                 let Some(&(_, back_val)) = phi.args.iter().find(|&&(bb, _)| bb == latch) else {
                     continue;
                 };
                 let (raw_back, _) = peel_casts(f, &defs, back_val);
-                let Some(&Inst::IntBin { op: IntBinOp::And, lhs: and_l, rhs: and_r, .. }) = defs.inst(f, raw_back)
-                else {
-                    continue;
+                let mask_cands: [(Val, Val, u64); 2] = match defs.inst(f, raw_back) {
+                    Some(&Inst::IntBin { op: IntBinOp::And, lhs: and_l, rhs: and_r, .. }) => {
+                        [(and_l, and_r, 0), (and_r, and_l, 0)]
+                    }
+                    Some(&Inst::IntBinImm { op: IntBinOp::And, lhs: sum_v, imm, .. })
+                        if imm >= 7 && (imm + 1).is_power_of_two() =>
+                    {
+                        [(sum_v, Val::INVALID, imm), (Val::INVALID, Val::INVALID, 0)]
+                    }
+                    _ => continue,
                 };
-                for (sum_v, mask_v) in [(and_l, and_r), (and_r, and_l)] {
-                    if !se.outside(mask_v) {
+                for (sum_v, mask_v, mask_imm) in mask_cands {
+                    if !sum_v.is_valid() {
+                        continue;
+                    }
+                    if mask_imm == 0 && !se.outside(mask_v) {
                         continue;
                     }
                     let (sum_raw, _) = peel_casts(f, &defs, sum_v);
@@ -1321,7 +1990,7 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                         Some(&Inst::IntBinImm { op: IntBinOp::Add, lhs, imm, .. })
                             if lhs == phi.dst && matches!(imm, 8 | 16) =>
                         {
-                            probe_phis.insert(phi.dst, (mask_v, Val::INVALID, imm as u8));
+                            probe_phis.insert(phi.dst, (mask_v, mask_imm, Val::INVALID, false, imm as u8));
                             break;
                         }
                         Some(&Inst::IntBin { op: IntBinOp::Add, lhs, rhs, .. }) if lhs == phi.dst || rhs == phi.dst => {
@@ -1329,10 +1998,10 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                             if let Some(k) = defs.konst(f, step_v)
                                 && matches!(k, 8 | 16)
                             {
-                                probe_phis.insert(phi.dst, (mask_v, step_v, k as u8));
+                                probe_phis.insert(phi.dst, (mask_v, mask_imm, step_v, false, k as u8));
                                 break;
                             }
-                            // Triangular probe stride phi: `stride_next = stride_phi + (8 | 16)`.
+                            // Case A: Post-incremented triangular probe `pos_next = (pos + stride_phi) & mask`.
                             if let Some(step_phi) = f.blocks[lp.header.index()].phis.iter().find(|p| p.dst == step_v)
                                 && let Some(&(_, s_back)) = step_phi.args.iter().find(|&&(bb, _)| bb == latch)
                                 && let Some(&Inst::IntBinImm { op: IntBinOp::Add, lhs: sl, imm, .. }) =
@@ -1340,7 +2009,19 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                                 && sl == step_v
                                 && matches!(imm, 8 | 16)
                             {
-                                probe_phis.insert(phi.dst, (mask_v, step_v, imm as u8));
+                                probe_phis.insert(phi.dst, (mask_v, mask_imm, step_v, false, imm as u8));
+                                break;
+                            }
+                            // Case B: Real `hashbrown::raw::ProbeSeq::move_next` pre-incremented triangular probe:
+                            //   `stride_next = stride_phi + 16; pos_next = (pos_phi + stride_next) & mask`!
+                            // Store `step_val = stride_phi` with `step_pre_inc = true` so header SSA dominance holds!
+                            if let Some(&Inst::IntBinImm { op: IntBinOp::Add, lhs: sl, imm, .. }) =
+                                defs.inst(f, peel_casts(f, &defs, step_v).0)
+                                && matches!(imm, 8 | 16)
+                                && let Some(step_phi) = f.blocks[lp.header.index()].phis.iter().find(|p| p.dst == sl)
+                                && step_phi.args.iter().any(|&(bb, bv)| bb == latch && peel_casts(f, &defs, bv).0 == peel_casts(f, &defs, step_v).0)
+                            {
+                                probe_phis.insert(phi.dst, (mask_v, mask_imm, sl, true, imm as u8));
                                 break;
                             }
                         }
@@ -1351,7 +2032,8 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
         }
 
         // Collect bounded 2-pointer Rust `slice::Iter` (`cur += stride; cur <u/!= end`) AND `slice::Iter::rev()`
-        // (`cur -= stride; cur >u/!= start`) IVs (both header-guarded AND latch-rotated do-while!).
+        // (`cur -= stride; cur >u/!= start`) IVs up to 512B struct strides (covering 48B Nushell `Value`, 72–256B `rustc` structs!),
+        // via BOTH fused `BrICmp` AND `ICmp + BrIf` (header-guarded OR latch-rotated do-while!).
         let mut ptr_iv_bounds: Vec<(Val, Val, i32)> = Vec::new();
         if !is_outer_tree_only && !header_phis_ptr.is_empty() {
             let hdr_term = &f.blocks[lp.header.index()].term;
@@ -1368,16 +2050,16 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                         if peel_casts(f, &defs, lhs).0 == p_phi =>
                     {
                         let s = imm as i64;
-                        ((1..=64).contains(&s) || (-64..=-1).contains(&s)).then_some(s as i32)
+                        ((1..=512).contains(&s) || (-512..=-1).contains(&s)).then_some(s as i32)
                     }
                     Some(&Inst::IntBinImm { op: IntBinOp::Sub, lhs, imm, .. })
-                        if peel_casts(f, &defs, lhs).0 == p_phi && (1..=64).contains(&imm) =>
+                        if peel_casts(f, &defs, lhs).0 == p_phi && (1..=512).contains(&imm) =>
                     {
                         Some(-(imm as i32))
                     }
                     _ => {
                         let (back_root, step_i32) = peel_const_ptr_offset(f, &defs, back_v, 0);
-                        (peel_casts(f, &defs, back_root).0 == p_phi && (1..=64).contains(&step_i32))
+                        (peel_casts(f, &defs, back_root).0 == p_phi && (1..=512).contains(&step_i32))
                             .then_some(step_i32)
                     }
                 };
@@ -1386,8 +2068,13 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                 };
                 let is_fwd = stride > 0;
                 let find_bound = |term: &Terminator, cand_iv: Val| -> Option<Val> {
-                    let Terminator::BrICmp { op, lhs, rhs, then_bb, else_bb, .. } = *term else {
-                        return None;
+                    let (op, lhs, rhs, then_bb, else_bb) = match *term {
+                        Terminator::BrICmp { op, lhs, rhs, then_bb, else_bb, .. } => (op, lhs, rhs, then_bb, else_bb),
+                        Terminator::BrIf { cond, then_bb, else_bb } => match defs.inst(f, cond) {
+                            Some(&Inst::ICmp { op, lhs, rhs, .. }) => (op, lhs, rhs, then_bb, else_bb),
+                            _ => return None,
+                        },
+                        _ => return None,
                     };
                     let then_in = lp.blocks.contains(&then_bb);
                     let else_in = lp.blocks.contains(&else_bb);
@@ -1441,7 +2128,7 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
             let mut tree_keys: Vec<Val> = tree_phis.keys().copied().collect();
             tree_keys.sort_unstable();
             for node_phi in tree_keys {
-                let (child_vals, child_offs, child_count, is_indexed_child) = tree_phis[&node_phi];
+                let (child_vals, child_offs, child_tag_masks, child_count, is_indexed_child) = tree_phis[&node_phi];
                 let mut child_payload_off: Option<i32> = None;
                 let mut max_node_off = child_offs[..(child_count as usize)].iter().copied().max().unwrap_or(0);
                 for &b2 in &lp.blocks {
@@ -1494,6 +2181,7 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                         child_count,
                         child_payload_off: payload_off,
                         child_vals,
+                        child_tag_masks,
                         is_indexed_child,
                         second_line_off,
                     },
@@ -1545,13 +2233,15 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                         };
                         if ctrl_base.is_valid()
                             && se.outside(ctrl_base)
-                            && let Some(&(bucket_mask, step_val, group_width)) = probe_phis.get(&pos_cand)
+                            && let Some(&(bucket_mask, bucket_mask_imm, step_val, step_pre_inc, group_width)) =
+                                probe_phis.get(&pos_cand)
                             && seen_probe_phi.insert(pos_cand)
                         {
                             // Scan for a companion bucket data load indexed by `pos_cand` (forward `+` or `hashbrown` reverse `-`,
                             // including REAL `hashbrown` `ctrl_base - (pos + 1) * stride` where `sb == ctrl_base`!).
                             let mut bucket_base: Option<(Val, i32)> = None;
                             let mut bucket_off: i32 = 0;
+                            let mut bucket_in_ctrl_block = false;
                             for &b2 in &lp.blocks {
                                 for (ii2, i2) in f.blocks[b2.index()].insts.iter().enumerate() {
                                     if b2 == bb && ii2 == ii {
@@ -1566,6 +2256,7 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                                             if base != ctrl_base || st > 1 {
                                                 bucket_base = Some((base, st));
                                                 bucket_off = 0;
+                                                bucket_in_ctrl_block = b2 == bb;
                                             }
                                             continue;
                                         }
@@ -1580,6 +2271,7 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                                     {
                                         bucket_base = Some((d2.base, st2 as i32));
                                         bucket_off = d2.off;
+                                        bucket_in_ctrl_block = b2 == bb;
                                         break;
                                     }
                                     // `hashbrown` reverse bucket layout:
@@ -1626,6 +2318,7 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                                             if let Some((stride_abs, is_plus1)) = rev_match {
                                                 bucket_base = Some((sb, -stride_abs));
                                                 bucket_off = sb_off.saturating_sub(if is_plus1 { stride_abs } else { 0 });
+                                                bucket_in_ctrl_block = b2 == bb;
                                                 break;
                                             }
                                         }
@@ -1687,10 +2380,13 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                                     ctrl_base,
                                     pos_phi: pos_cand,
                                     bucket_mask,
+                                    bucket_mask_imm,
                                     step_val,
+                                    step_pre_inc,
                                     group_width,
                                     bucket_base,
                                     bucket_off,
+                                    bucket_in_ctrl_block,
                                     bucket_val_ptr_deref,
                                 },
                                 access: PrefetchAccess::Read,
@@ -1712,8 +2408,10 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                     _ => continue,
                 };
 
-                // Pattern 1: Indirect-indexed access `arr[idx[i]]` (incl. `IndexVec<u32, Struct>`!).
-                if !is_outer_tree_only && cfg.enable_indirect {
+                // Pattern 1: Indirect-indexed access `arr[idx[i]]` (incl. `IndexVec<u32, Struct>` + Wave 127 2-hop
+                // `arr[idx[i]].ptr -> *(ptr + deref_off)`!), gated against statically unlikely (`< 20%`) loop arms!
+                let blk_unlikely_in_loop = bb != lp.header && bpi.is_unlikely_in_loop(bb, lp.header);
+                if !is_outer_tree_only && !blk_unlikely_in_loop && cfg.enable_indirect {
                     let decomp = match opt_idx {
                         Some((idx, scale)) => AddrDecomp {
                             base: load_ptr,
@@ -1733,6 +2431,26 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                             && let Some(step) = idx_rec.step.sconst()
                             && step != 0
                         {
+                            // Wave 127: 2-hop `IndirectIndex` pointer-chase (`table[idx[i]].ptr -> *(ptr + off)`),
+                            // emitted post-load (100% fault-free even if `idx[i]` is branch-guarded!).
+                            let value_ptr_deref = if access == PrefetchAccess::Read
+                                && let Some(dst_v) = inst.dst()
+                                && let ptr_ty = f.val_ty(dst_v)
+                                && matches!(ptr_ty, Ty::Ptr | Ty::I64)
+                                && let Some((deref_off, tag_mask)) =
+                                    find_ptr_deref_in_blocks(f, &defs, &lp.blocks, dst_v)
+                            {
+                                Some(HashValPtrHop2 {
+                                    ptr_val: dst_v,
+                                    ptr_ty,
+                                    bucket_ptr_off: decomp.off,
+                                    deref_off,
+                                    tag_mask,
+                                    pipelined_safe: false,
+                                })
+                            } else {
+                                None
+                            };
                             candidates.push(PrefetchCandidate {
                                 block: bb,
                                 inst_idx: ii,
@@ -1745,11 +2463,12 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                                     idx_sext,
                                     idx_addr_rec: idx_rec,
                                     idx_load_off: idx_off,
+                                    value_ptr_deref,
                                 },
                                 access,
                                 locality: PrefetchLocality::L1Keep,
                                 lookahead: indirect_k,
-                                priority: 100,
+                                priority: if value_ptr_deref.is_some() { 101 } else { 100 },
                             });
                             has_linked_or_indirect[l_idx] = true;
                             continue;
@@ -1836,8 +2555,9 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                 }
 
                 // Pattern 2: Pointer-array dereference `*ptrs[i]` (incl. 2-pointer `&[&T]` / `Vec<&T>` walks AND
-                // low-bit tagged pointer walks like `rustc` `&[GenericArg<'tcx>]` `*(raw & !7)`!).
-                if !is_outer_tree_only && cfg.enable_pointer_array && opt_idx.is_none() {
+                // low-bit tagged pointer walks like `rustc` `&[GenericArg<'tcx>]` `*(raw & !7)`!), skipping statically
+                // unlikely (`< 20%`) cold/call/error slow-path arms inside hot loops!
+                if !is_outer_tree_only && !blk_unlikely_in_loop && cfg.enable_pointer_array && opt_idx.is_none() {
                     let decomp = decompose_addr(f, &defs, load_ptr, load_off);
                     if decomp.idx.is_none() {
                         let (mut base_src, _) = peel_casts(f, &defs, decomp.base);
@@ -2070,18 +2790,35 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
 
                 // Pattern 4: Large-stride direct access (`|stride| >= target.min_large_stride_bytes()`, i.e. 256B on
                 // Apple Silicon where hardware prefetchers already cover 128B strides, 128B on x86_64/generic!).
+                // Wave 127: use non-temporal streaming write hint (`PrefetchLocality::Stream` -> `PSTL1STRM` / `prefetchnta`)
+                // on pure write-only strided fills (no read from the same base in the loop) so bulk writes never evict
+                // hot L1/L2 lookup tables!
                 if !is_outer_tree_only
+                    && !blk_unlikely_in_loop
                     && cfg.enable_large_stride
                     && let Some(rec) = scev_access_rec(&mut se, load_ptr, opt_idx)
                     && let Some(stride) = rec.step.sconst()
                     && stride.abs() >= cfg.target.min_large_stride_bytes()
                 {
+                    let locality = if access == PrefetchAccess::Write {
+                        let root_w = peel_casts(f, defs, load_ptr).0;
+                        let has_read_same = lp.blocks.iter().any(|&lb| {
+                            f.blocks[lb.index()].insts.iter().any(|li| match *li {
+                                Inst::Load { ptr: rp, .. } => peel_casts(f, defs, rp).0 == root_w,
+                                Inst::LoadIdx { base: rb, .. } => peel_casts(f, defs, rb).0 == root_w,
+                                _ => false,
+                            })
+                        });
+                        if has_read_same { PrefetchLocality::L1Keep } else { PrefetchLocality::Stream }
+                    } else {
+                        PrefetchLocality::L1Keep
+                    };
                     candidates.push(PrefetchCandidate {
                         block: bb,
                         inst_idx: ii,
                         kind: PrefetchKind::LargeStride { ptr: load_ptr, stride, off: load_off },
                         access,
-                        locality: PrefetchLocality::L1Keep,
+                        locality,
                         lookahead: stride_k,
                         priority: 70,
                     });
@@ -2124,9 +2861,12 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                 if let Some(&prev_idx) = key_to_idx.get(&key) {
                     if c.access == PrefetchAccess::Write && merged[prev_idx].access == PrefetchAccess::Read {
                         merged[prev_idx].access = PrefetchAccess::Write;
+                        merged[prev_idx].locality = PrefetchLocality::L1Keep;
                         merged[prev_idx].priority = merged[prev_idx].priority.saturating_add(5);
+                    } else if c.access == PrefetchAccess::Read && merged[prev_idx].access == PrefetchAccess::Write {
+                        merged[prev_idx].locality = PrefetchLocality::L1Keep;
                     }
-                    // Preserve Wave 124 2-hop `value_ptr_deref` when `{key, val_ptr}` share one Hop-1 cache line!
+                    // Preserve Wave 124/127 2-hop `value_ptr_deref` when `{field, val_ptr}` share one Hop-1 cache line!
                     if let PrefetchKind::HashProbe { value_ptr_deref: Some(hp2), .. } = c.kind
                         && let PrefetchKind::HashProbe { value_ptr_deref: ref mut dst_hp2, .. } =
                             merged[prev_idx].kind
@@ -2134,6 +2874,14 @@ pub fn analyze_fn(f: &SsaFn, cfg: &PrefetchConfig, attrs: Option<&[FnAttrs]>) ->
                     {
                         *dst_hp2 = Some(hp2);
                         merged[prev_idx].priority = merged[prev_idx].priority.max(102);
+                    }
+                    if let PrefetchKind::IndirectIndex { value_ptr_deref: Some(hp2), .. } = c.kind
+                        && let PrefetchKind::IndirectIndex { value_ptr_deref: ref mut dst_hp2, .. } =
+                            merged[prev_idx].kind
+                        && dst_hp2.is_none()
+                    {
+                        *dst_hp2 = Some(hp2);
+                        merged[prev_idx].priority = merged[prev_idx].priority.max(101);
                     }
                 } else {
                     let idx = merged.len();
@@ -2320,22 +3068,23 @@ fn emit_speculative_scaled_addr(f: &mut SsaFn, out: &mut Vec<Inst>, target_base:
     pf_ptr
 }
 
-/// Extracts `(base_ptr, iv, scale, load_off)` from a unit-strided outer index/key/pointer load at `(bb, ii)`.
-/// Recognizes BOTH `Inst::LoadIdx { base, idx, scale }` AND real-Rust `Inst::Load { ptr: PtrIdx(base, idx, scale) | base + (idx << scale), off }`!
-fn extract_unit_iv_load(f: &SsaFn, defs: &Defs, bb: BlockId, ii: usize) -> Option<(Val, Val, u8, i32)> {
+/// Extracts `(base_ptr, iv, byte_stride, load_off)` from a unit-strided outer index/key/pointer load at `(bb, ii)`.
+/// Recognizes BOTH `Inst::LoadIdx { base, idx, scale }` AND real-Rust `Inst::Load { ptr: PtrIdx(base, idx, scale) | base + idx * stride, off }`
+/// for arbitrary struct strides `1..=512` (including 48-byte Nushell `Value` and 72–256-byte `rustc` structs!).
+fn extract_unit_iv_load(f: &SsaFn, defs: &Defs, bb: BlockId, ii: usize) -> Option<(Val, Val, u32, i32)> {
     match f.blocks[bb.index()].insts[ii] {
-        Inst::LoadIdx { base, idx, scale, .. } if f.val_ty(idx) == Ty::I64 => Some((base, idx, scale, 0)),
+        Inst::LoadIdx { base, idx, scale, .. } if f.val_ty(idx) == Ty::I64 => Some((base, idx, 1u32 << scale, 0)),
         Inst::Load { ptr, off, .. } => {
             let d = decompose_addr(f, defs, ptr, off);
             let (raw_idx, stride) = d.idx?;
-            if !stride.is_power_of_two() || stride > 16 {
+            if stride == 0 || stride > 512 {
                 return None;
             }
             let iv = peel_casts(f, defs, raw_idx).0;
             if f.val_ty(iv) != Ty::I64 {
                 return None;
             }
-            Some((d.base, iv, stride.trailing_zeros() as u8, d.off))
+            Some((d.base, iv, stride, d.off))
         }
         _ => None,
     }
@@ -2357,7 +3106,8 @@ fn is_unit_iv_step(f: &SsaFn, defs: &Defs, iv_back: Val, iv_phi: Val) -> bool {
 }
 
 /// Matches a 2-pointer Rust `slice::Iter` (forward, `stride > 0`) or `slice::Iter::rev()` (backward, `stride < 0`)
-/// outer load (`Load(cur_ptr + off)`) where `cur_ptr` is in `ptr_iv_bounds`.
+/// outer load (`Load(cur_ptr + off)`) where `cur_ptr` is in `ptr_iv_bounds`, ensuring the entire loaded field
+/// `[total_off, total_off + ty_bytes)` stays strictly inside one element stride!
 fn extract_ptr_iv_load(
     f: &SsaFn,
     defs: &Defs,
@@ -2365,19 +3115,28 @@ fn extract_ptr_iv_load(
     bb: BlockId,
     ii: usize,
 ) -> Option<(Val, Val, i32, i32)> {
-    let Inst::Load { ptr, off, .. } = f.blocks[bb.index()].insts[ii] else {
+    let Inst::Load { ty: load_ty, ptr, off, .. } = f.blocks[bb.index()].insts[ii] else {
         return None;
     };
     let (root_ptr, total_off) = peel_const_ptr_offset(f, defs, ptr, off);
     let (phi_v, _) = peel_casts(f, defs, root_ptr);
     let &(_, bound_ptr, stride) = ptr_iv_bounds.iter().find(|&&(p, _, _)| p == phi_v)?;
     let abs_stride = stride.unsigned_abs();
-    // Forward `stride > 0`: require `0 <= off < stride`; backward `stride < 0`: allow `off in [-|stride|, |stride|)`
-    // (covering BOTH pre-decrement `*(cur - stride)` and post-decrement `*(cur)` reverse iterator forms!).
+    let ty_bytes: u32 = match load_ty {
+        Ty::I8 => 1,
+        Ty::I16 => 2,
+        Ty::I32 | Ty::F32 => 4,
+        Ty::I64 | Ty::F64 | Ty::Ptr => 8,
+        Ty::V128 => 16,
+        _ => 8,
+    };
+    // Forward `stride > 0`: require `0 <= off && off + ty_bytes <= stride`;
+    // backward `stride < 0`: require `off in [-|stride|, |stride| - ty_bytes]`
+    // (covering BOTH pre-decrement `*(cur - stride + field_off)` and post-decrement `*(cur + field_off)` forms!).
     let off_ok = if stride > 0 {
-        total_off >= 0 && (total_off as u32) < abs_stride
+        total_off >= 0 && (total_off as u32).saturating_add(ty_bytes) <= abs_stride
     } else {
-        total_off >= -(abs_stride as i32) && total_off < (abs_stride as i32)
+        total_off >= -(abs_stride as i32) && total_off.saturating_add(ty_bytes as i32) <= abs_stride as i32
     };
     off_ok.then_some((phi_v, bound_ptr, stride, total_off))
 }
@@ -2437,15 +3196,22 @@ fn emit_clamped_ptr_lookahead_load(
     dst
 }
 
-/// Emits a unit-indexed load `*(base + (idx << scale) + off)` cleanly using `LoadIdx` when `off == 0`,
-/// or `PtrIdx + Load(off)` when `off != 0`.
-fn emit_unit_iv_load(f: &mut SsaFn, out: &mut Vec<Inst>, ty: Ty, base: Val, idx: Val, scale: u8, off: i32) -> Val {
+/// Emits a unit-indexed load `*(base + idx * stride + off)` cleanly using `LoadIdx` when `stride` is a
+/// power-of-2 `<= 16` and `off == 0`, `PtrIdx + Load(off)` when `off != 0`, or wrapping scaled `base + idx * stride`
+/// + `Load(off)` for non-power-of-2 struct strides (e.g., 48-byte Nushell `Value`, 24/96-byte `rustc` structs).
+fn emit_unit_iv_load(f: &mut SsaFn, out: &mut Vec<Inst>, ty: Ty, base: Val, idx: Val, stride: u32, off: i32) -> Val {
     let dst = f.new_val(ty);
-    if off == 0 {
-        out.push(Inst::LoadIdx { dst, ty, base, idx, scale });
+    if stride.is_power_of_two() && stride <= 16 {
+        let scale = stride.trailing_zeros() as u8;
+        if off == 0 {
+            out.push(Inst::LoadIdx { dst, ty, base, idx, scale });
+        } else {
+            let p = f.new_val(Ty::Ptr);
+            out.push(Inst::PtrIdx { dst: p, base, idx, scale });
+            out.push(Inst::Load { dst, ty, ptr: p, off });
+        }
     } else {
-        let p = f.new_val(Ty::Ptr);
-        out.push(Inst::PtrIdx { dst: p, base, idx, scale });
+        let p = emit_speculative_scaled_addr(f, out, base, idx, stride);
         out.push(Inst::Load { dst, ty, ptr: p, off });
     }
     dst
@@ -2462,33 +3228,95 @@ fn emit_unit_iv_load(f: &mut SsaFn, out: &mut Vec<Inst>, ty: Ty, base: Val, idx:
 ///   index recurrence (`idx_load = LoadIdx(outer_base, iv, scale)`), materializes `limit` in `preheader`, clamps
 ///   `i_safe = min(iv + K, limit - 1)` branchlessly via [`emit_clamped_lookahead_index`], loads the future index/pointer
 ///   in-bounds, computes the speculative target address via `Ty::I64` wrapping arithmetic, and emits `make_prefetch`!
+/// Emits wrapping signed-stride address computation `base +/- idx * |signed_stride|` (0 UB, used for BOTH
+/// forward buckets and `hashbrown` reverse-layout buckets `ctrl_base - (pos + 1) * stride`!).
+fn emit_signed_scaled_ptr(
+    f: &mut SsaFn,
+    seq: &mut Vec<Inst>,
+    base: Val,
+    idx: Val,
+    signed_stride: i32,
+) -> Val {
+    let stride_abs = signed_stride.unsigned_abs();
+    let scaled = if stride_abs <= 1 {
+        idx
+    } else if stride_abs.is_power_of_two() {
+        let s = f.new_val(Ty::I64);
+        seq.push(Inst::IntBinImm {
+            dst: s,
+            ty: Ty::I64,
+            op: IntBinOp::Shl,
+            lhs: idx,
+            imm: u64::from(stride_abs.trailing_zeros()),
+        });
+        s
+    } else {
+        let s = f.new_val(Ty::I64);
+        seq.push(Inst::IntBinImm {
+            dst: s,
+            ty: Ty::I64,
+            op: IntBinOp::Mul,
+            lhs: idx,
+            imm: u64::from(stride_abs),
+        });
+        s
+    };
+    let b_i64 = f.new_val(Ty::I64);
+    seq.push(Inst::Bitcast { dst: b_i64, dst_ty: Ty::I64, src: base });
+    let b_addr = f.new_val(Ty::I64);
+    seq.push(Inst::IntBin {
+        dst: b_addr,
+        ty: Ty::I64,
+        op: if signed_stride < 0 { IntBinOp::Sub } else { IntBinOp::Add },
+        lhs: b_i64,
+        rhs: scaled,
+    });
+    let pf_b_ptr = f.new_val(Ty::Ptr);
+    seq.push(Inst::Bitcast { dst: pf_b_ptr, dst_ty: Ty::Ptr, src: b_addr });
+    pf_b_ptr
+}
+
 pub fn inject_prefetches(
     f: &mut SsaFn,
     cfg: &PrefetchConfig,
     attrs: Option<&[FnAttrs]>,
+    make_prefetch: impl FnMut(Val, i32, PrefetchAccess, PrefetchLocality) -> Option<Inst>,
+) -> PrefetchStats {
+    if f.is_cold || f.blocks.is_empty() || f.inst_count() > 16_384 || !fn_has_cycle_edge(f) || !fn_has_mem_op(f) {
+        return PrefetchStats::default();
+    }
+    let Some(ctx) = PrefetchAnalysisCtx::build(f) else {
+        return PrefetchStats::default();
+    };
+    let report = analyze_fn_with_ctx(f, cfg, attrs, &ctx);
+    inject_prefetches_with_ctx(f, cfg, &ctx, report, make_prefetch)
+}
+
+fn inject_prefetches_with_ctx(
+    f: &mut SsaFn,
+    cfg: &PrefetchConfig,
+    ctx: &PrefetchAnalysisCtx,
+    report: FnPrefetchReport,
     mut make_prefetch: impl FnMut(Val, i32, PrefetchAccess, PrefetchLocality) -> Option<Inst>,
 ) -> PrefetchStats {
-    let report = analyze_fn(f, cfg, attrs);
     let mut stats = report.stats;
     if report.plans.is_empty() {
         return stats;
     }
 
-    // Pre-extract any `HashProbe` DAGs BEFORE mutating `f` so block instruction indices stay exact.
+    // Reuse the single pre-mutation `DomTree`/`LoopForest`/`Defs` from `ctx` (ZERO redundant rebuilds!).
+    let defs_snap = &ctx.defs;
     let mut hash_dags: FxMap<(usize, Val), HashExprDag> = FxMap::default();
     if report
         .plans
         .iter()
         .any(|p| p.candidates.iter().any(|c| matches!(c.kind, PrefetchKind::HashProbe { .. })))
     {
-        let (dom, preds) = DomTree::compute_with_preds(f);
-        let forest = LoopForest::build(f, &dom, &preds);
-        let defs = Defs::new(f);
         for plan in &report.plans {
-            let se = Scev::new(f, &dom, &forest, &defs, plan.loop_idx);
+            let se = Scev::new(f, &ctx.dom, &ctx.forest, defs_snap, plan.loop_idx);
             for cand in &plan.candidates {
                 if let PrefetchKind::HashProbe { hash_out_val, .. } = cand.kind
-                    && let Some(hm) = extract_hash_dag(f, &defs, &se, &forest, plan.loop_idx, hash_out_val)
+                    && let Some(hm) = extract_hash_dag(f, defs_snap, &se, &ctx.forest, plan.loop_idx, hash_out_val)
                 {
                     hash_dags.insert((plan.loop_idx, hash_out_val), hm.dag);
                 }
@@ -2548,7 +3376,6 @@ pub fn inject_prefetches(
                         emitted = true;
                     }
                     if let Some((pay_ptr_val, inner_off)) = *payload_ptr_deref {
-                        let defs_snap = Defs::new(f);
                         if let Some((p_bi, p_ii)) = defs_snap.pos(pay_ptr_val)
                             && let Some(pf_2hop) = make_prefetch(pay_ptr_val, inner_off, cand.access, cand.locality)
                         {
@@ -2567,12 +3394,12 @@ pub fn inject_prefetches(
                     idx_load_loc: (idx_bb, idx_ii),
                     idx_ty,
                     idx_sext,
+                    value_ptr_deref,
                     ..
                 } => {
-                    let defs_snap = Defs::new(f);
                     let mut seq = Vec::with_capacity(18);
                     let future_idx = if let Some((idx_base, iv, outer_scale, outer_off)) =
-                        extract_unit_iv_load(f, &defs_snap, *idx_bb, *idx_ii)
+                        extract_unit_iv_load(f, defs_snap, *idx_bb, *idx_ii)
                     {
                         let Some(limit_val) = get_limit_val(f) else {
                             continue;
@@ -2580,7 +3407,7 @@ pub fn inject_prefetches(
                         let i_safe = emit_clamped_lookahead_index(f, &mut seq, iv, limit_val, cand.lookahead);
                         emit_unit_iv_load(f, &mut seq, *idx_ty, idx_base, i_safe, outer_scale, outer_off)
                     } else if let Some((cur_ptr, end_ptr, stride, outer_off)) =
-                        extract_ptr_iv_load(f, &defs_snap, &plan.ptr_iv_bounds, *idx_bb, *idx_ii)
+                        extract_ptr_iv_load(f, defs_snap, &plan.ptr_iv_bounds, *idx_bb, *idx_ii)
                     {
                         emit_clamped_ptr_lookahead_load(
                             f,
@@ -2597,9 +3424,26 @@ pub fn inject_prefetches(
                     };
                     let idx64 = emit_widen_index_to_i64(f, &mut seq, future_idx, *idx_ty, *idx_sext);
                     let pf_ptr = emit_speculative_scaled_addr(f, &mut seq, *target_base, idx64, *elem_stride);
+                    let mut emitted = false;
                     if let Some(pf_inst) = make_prefetch(pf_ptr, *elem_off, cand.access, cand.locality) {
                         seq.push(pf_inst);
                         insertions.push((cand.block, cand.inst_idx, false, seq));
+                        emitted = true;
+                    }
+                    // Wave 127: 2-hop `IndirectIndex` post-load pointer prefetch (`table[idx[i]].ptr -> *(ptr + off)`),
+                    // 100% NULL-safe & tag-stripped!
+                    if let Some(hp2) = *value_ptr_deref
+                        && let Some((p_bi, p_ii)) = defs_snap.pos(hp2.ptr_val)
+                    {
+                        let mut post_seq = Vec::with_capacity(4);
+                        let clean_vp = emit_clean_tag_ptr(f, &mut post_seq, hp2.ptr_val, hp2.tag_mask);
+                        if let Some(pf2) = make_prefetch(clean_vp, hp2.deref_off, PrefetchAccess::Read, cand.locality) {
+                            post_seq.push(pf2);
+                            insertions.push((BlockId(p_bi as u32), p_ii, true, post_seq));
+                            emitted = true;
+                        }
+                    }
+                    if emitted {
                         stats.injected_address_chains += 1;
                     }
                 }
@@ -2616,11 +3460,10 @@ pub fn inject_prefetches(
                     let Some(dag) = hash_dags.get(&(plan.loop_idx, *hash_out_val)) else {
                         continue;
                     };
-                    let defs_snap = Defs::new(f);
                     let mut seq = Vec::with_capacity(20 + dag.nodes.len());
-                    let unit_key = extract_unit_iv_load(f, &defs_snap, *key_bb, *key_ii);
+                    let unit_key = extract_unit_iv_load(f, defs_snap, *key_bb, *key_ii);
                     let ptr_key = if unit_key.is_none() {
-                        extract_ptr_iv_load(f, &defs_snap, &plan.ptr_iv_bounds, *key_bb, *key_ii)
+                        extract_ptr_iv_load(f, defs_snap, &plan.ptr_iv_bounds, *key_bb, *key_ii)
                     } else {
                         None
                     };
@@ -2713,10 +3556,9 @@ pub fn inject_prefetches(
                     }
                 }
                 PrefetchKind::PointerArray { ptr_load_loc: (pa_bb, pa_ii), deref_off, tag_mask, .. } => {
-                    let defs_snap = Defs::new(f);
                     let mut seq = Vec::with_capacity(14);
                     let raw_future_ptr = if let Some((ptrs_base, iv, outer_scale, outer_off)) =
-                        extract_unit_iv_load(f, &defs_snap, *pa_bb, *pa_ii)
+                        extract_unit_iv_load(f, defs_snap, *pa_bb, *pa_ii)
                     {
                         let Some(limit_val) = get_limit_val(f) else {
                             continue;
@@ -2724,7 +3566,7 @@ pub fn inject_prefetches(
                         let i_safe = emit_clamped_lookahead_index(f, &mut seq, iv, limit_val, cand.lookahead);
                         emit_unit_iv_load(f, &mut seq, Ty::Ptr, ptrs_base, i_safe, outer_scale, outer_off)
                     } else if let Some((cur_ptr, end_ptr, stride, outer_off)) =
-                        extract_ptr_iv_load(f, &defs_snap, &plan.ptr_iv_bounds, *pa_bb, *pa_ii)
+                        extract_ptr_iv_load(f, defs_snap, &plan.ptr_iv_bounds, *pa_bb, *pa_ii)
                     {
                         emit_clamped_ptr_lookahead_load(
                             f,
@@ -2760,16 +3602,17 @@ pub fn inject_prefetches(
                 }
                 PrefetchKind::TreeChild {
                     child_vals,
+                    child_tag_masks,
                     child_count,
                     child_payload_off,
                     second_line_off,
                     ..
                 } => {
-                    // Emit NULL-safe child prefetches right after each child pointer load in its own defining block!
+                    // Emit NULL-safe child prefetches right after each child pointer load in its own defining block,
+                    // clearing low-bit pointer tags (`& !7` / `& !3` for `rustc` `Ty`/AST enums) when present!
                     // For large multi-way B-tree nodes (`second_line_off > 0`), ALSO prefetch the 2nd cache line so
                     // BOTH the child's keys and edges stream in parallel from DRAM!
                     let mut emitted = false;
-                    let defs_snap = Defs::new(f);
                     let line_i32 = cfg.target.cache_line_bytes() as i32;
                     for k in 0..(*child_count as usize).min(4) {
                         let cv = child_vals[k];
@@ -2777,17 +3620,24 @@ pub fn inject_prefetches(
                             continue;
                         }
                         if let Some((c_bi, c_ii)) = defs_snap.pos(cv) {
-                            let mut seq = Vec::with_capacity(2);
-                            if let Some(pf_inst) = make_prefetch(cv, *child_payload_off, cand.access, cand.locality) {
+                            let mut seq = Vec::with_capacity(5);
+                            let clean_cv = emit_clean_tag_ptr(f, &mut seq, cv, child_tag_masks[k]);
+                            let mut child_emitted = false;
+                            if let Some(pf_inst) =
+                                make_prefetch(clean_cv, *child_payload_off, cand.access, cand.locality)
+                            {
                                 seq.push(pf_inst);
+                                child_emitted = true;
                             }
                             if *second_line_off > 0
                                 && (*second_line_off / line_i32) != (*child_payload_off / line_i32)
-                                && let Some(pf2) = make_prefetch(cv, *second_line_off, cand.access, cand.locality)
+                                && let Some(pf2) =
+                                    make_prefetch(clean_cv, *second_line_off, cand.access, cand.locality)
                             {
                                 seq.push(pf2);
+                                child_emitted = true;
                             }
-                            if !seq.is_empty() {
+                            if child_emitted {
                                 insertions.push((BlockId(c_bi as u32), c_ii, true, seq));
                                 emitted = true;
                             }
@@ -2801,94 +3651,149 @@ pub fn inject_prefetches(
                     ctrl_base,
                     pos_phi,
                     bucket_mask,
+                    bucket_mask_imm,
                     step_val,
+                    step_pre_inc,
                     group_width,
                     bucket_base,
                     bucket_off,
+                    bucket_in_ctrl_block,
                     bucket_val_ptr_deref,
                 } => {
-                    // Compute next SwissTable probe group: `next_pos = (pos_phi + step) & bucket_mask` (wrapping I64, 0 UB!)
-                    // and prefetch: (1) next 16-byte `ctrl` group, (2) companion bucket cache line (incl. `ctrl_base - (pos + 1) * stride`),
-                    // and (3) Wave 124 2-hop bucket value/key pointer `*(val_ptr + deref_off)` right after `val_ptr` is loaded!
-                    let mut seq = Vec::with_capacity(14);
+                    // Wave 128 (`#3195 §12`): Zero-overhead 1-probe fast-path SwissTable prefetching!
+                    //   - **Header (`cand.block`, executes on 85–90% 1-probe L1 hits!)**: NEVER wastes `next_pos` ALU
+                    //     or `MUL`s on 1-probe hits! Only launches a 2-insn shift-based (`stride.is_power_of_two()`)
+                    //     1st-probe parallel bucket `PRFM` when the bucket load sits behind a match branch
+                    //     (`!bucket_in_ctrl_block`) to overlap DRAM bucket miss with NEON `cmeq` + `ctz`.
+                    //   - **Latch (`lp.latches[0] != cand.block`, ONLY taken on probe #2+ collision chains!)**:
+                    //     reuses the program's OWN newly computed `pos_back` / `step_back` to prefetch 1 group ahead
+                    //     (`ctrl[pos_ahead]` + `bucket[pos_ahead]`), delivering full DRAM MLP on collisions with
+                    //     **0 dynamic instructions on 1-probe hits**!
+                    //   - **Single-block fallback (`latch == cand.block`)**: emits lookahead in `cand.block` as before.
+                    //   - **2-hop bucket value pointer**: NULL-safe post-load `PRFM(clean(vp_val), deref_off)`.
+                    let mut emitted = false;
+                    // (0) Lightweight 1st-probe parallel bucket prefetch (ONLY when bucket is behind a match branch
+                    //     AND power-of-2 stride >= 8 so address calc is a 1-cycle shift, ZERO `MUL`!).
+                    if !*bucket_in_ctrl_block
+                        && let Some((b_base, signed_stride)) = *bucket_base
+                        && signed_stride.unsigned_abs() >= 8
+                        && signed_stride.unsigned_abs().is_power_of_two()
+                    {
+                        let mut hdr_seq = Vec::with_capacity(6);
+                        let cur_b_ptr = emit_signed_scaled_ptr(f, &mut hdr_seq, b_base, *pos_phi, signed_stride);
+                        if let Some(pf_cur_b) = make_prefetch(cur_b_ptr, *bucket_off, cand.access, cand.locality) {
+                            hdr_seq.push(pf_cur_b);
+                            insertions.push((cand.block, cand.inst_idx, false, hdr_seq));
+                            emitted = true;
+                        }
+                    }
+
+                    // Determine whether we can place probe #2+ lookahead cleanly in the latch block (0 cost on 1-probe hits!).
+                    let lp = &ctx.forest.loops[plan.loop_idx];
+                    let latch_placement: Option<(BlockId, usize, Val, Val)> = if lp.latches.len() == 1
+                        && lp.latches[0] != cand.block
+                        && ctx.dom.dominates(cand.block, lp.latches[0])
+                        && !f.blocks[lp.latches[0].index()].insts.is_empty()
+                    {
+                        let lbb = lp.latches[0];
+                        let pos_back = f.blocks[lp.header.index()]
+                            .phis
+                            .iter()
+                            .find(|p| p.dst == *pos_phi)
+                            .and_then(|p| p.args.iter().find(|&&(pred, _)| pred == lbb).map(|&(_, v)| v));
+                        let step_back = if step_val.is_valid() {
+                            f.blocks[lp.header.index()]
+                                .phis
+                                .iter()
+                                .find(|p| p.dst == *step_val)
+                                .and_then(|p| p.args.iter().find(|&&(pred, _)| pred == lbb).map(|&(_, v)| v))
+                                .unwrap_or(*step_val)
+                        } else {
+                            Val::INVALID
+                        };
+                        pos_back.map(|pb| (lbb, f.blocks[lbb.index()].insts.len() - 1, pb, step_back))
+                    } else {
+                        None
+                    };
+
+                    let (base_pos, base_step, insert_site): (Val, Val, (BlockId, usize, bool)) =
+                        if let Some((lbb, last_ii, pb, sb)) = latch_placement {
+                            (pb, sb, (lbb, last_ii, true))
+                        } else {
+                            (*pos_phi, *step_val, (cand.block, cand.inst_idx, false))
+                        };
+
+                    let mut seq = Vec::with_capacity(16);
                     let sum_pos = f.new_val(Ty::I64);
-                    if step_val.is_valid() {
+                    if base_step.is_valid() {
+                        let eff_step = if *step_pre_inc {
+                            let st_inc = f.new_val(Ty::I64);
+                            seq.push(Inst::IntBinImm {
+                                dst: st_inc,
+                                ty: Ty::I64,
+                                op: IntBinOp::Add,
+                                lhs: base_step,
+                                imm: u64::from(*group_width),
+                            });
+                            st_inc
+                        } else {
+                            base_step
+                        };
                         seq.push(Inst::IntBin {
                             dst: sum_pos,
                             ty: Ty::I64,
                             op: IntBinOp::Add,
-                            lhs: *pos_phi,
-                            rhs: *step_val,
+                            lhs: base_pos,
+                            rhs: eff_step,
                         });
                     } else {
                         seq.push(Inst::IntBinImm {
                             dst: sum_pos,
                             ty: Ty::I64,
                             op: IntBinOp::Add,
-                            lhs: *pos_phi,
+                            lhs: base_pos,
                             imm: u64::from(*group_width),
                         });
                     }
                     let next_pos = f.new_val(Ty::I64);
-                    seq.push(Inst::IntBin {
-                        dst: next_pos,
-                        ty: Ty::I64,
-                        op: IntBinOp::And,
-                        lhs: sum_pos,
-                        rhs: *bucket_mask,
-                    });
+                    if *bucket_mask_imm != 0 {
+                        seq.push(Inst::IntBinImm {
+                            dst: next_pos,
+                            ty: Ty::I64,
+                            op: IntBinOp::And,
+                            lhs: sum_pos,
+                            imm: *bucket_mask_imm,
+                        });
+                    } else {
+                        seq.push(Inst::IntBin {
+                            dst: next_pos,
+                            ty: Ty::I64,
+                            op: IntBinOp::And,
+                            lhs: sum_pos,
+                            rhs: *bucket_mask,
+                        });
+                    }
                     let pf_ctrl = emit_speculative_scaled_addr(f, &mut seq, *ctrl_base, next_pos, 1);
-                    let mut emitted = false;
+                    let mut lookahead_emitted = false;
                     if let Some(pf_c) = make_prefetch(pf_ctrl, 0, cand.access, cand.locality) {
                         seq.push(pf_c);
+                        lookahead_emitted = true;
                         emitted = true;
                     }
                     if let Some((b_base, signed_stride)) = *bucket_base
                         && signed_stride != 0
                     {
-                        let stride_abs = signed_stride.unsigned_abs();
-                        let scaled = if stride_abs <= 1 {
-                            next_pos
-                        } else if stride_abs.is_power_of_two() {
-                            let s = f.new_val(Ty::I64);
-                            seq.push(Inst::IntBinImm {
-                                dst: s,
-                                ty: Ty::I64,
-                                op: IntBinOp::Shl,
-                                lhs: next_pos,
-                                imm: u64::from(stride_abs.trailing_zeros()),
-                            });
-                            s
-                        } else {
-                            let s = f.new_val(Ty::I64);
-                            seq.push(Inst::IntBinImm {
-                                dst: s,
-                                ty: Ty::I64,
-                                op: IntBinOp::Mul,
-                                lhs: next_pos,
-                                imm: u64::from(stride_abs),
-                            });
-                            s
-                        };
-                        let b_i64 = f.new_val(Ty::I64);
-                        seq.push(Inst::Bitcast { dst: b_i64, dst_ty: Ty::I64, src: b_base });
-                        let b_addr = f.new_val(Ty::I64);
-                        seq.push(Inst::IntBin {
-                            dst: b_addr,
-                            ty: Ty::I64,
-                            op: if signed_stride < 0 { IntBinOp::Sub } else { IntBinOp::Add },
-                            lhs: b_i64,
-                            rhs: scaled,
-                        });
-                        let pf_b_ptr = f.new_val(Ty::Ptr);
-                        seq.push(Inst::Bitcast { dst: pf_b_ptr, dst_ty: Ty::Ptr, src: b_addr });
+                        let pf_b_ptr = emit_signed_scaled_ptr(f, &mut seq, b_base, next_pos, signed_stride);
                         if let Some(pf_b) = make_prefetch(pf_b_ptr, *bucket_off, cand.access, cand.locality) {
                             seq.push(pf_b);
+                            lookahead_emitted = true;
                             emitted = true;
                         }
                     }
+                    if lookahead_emitted {
+                        insertions.push((insert_site.0, insert_site.1, insert_site.2, seq));
+                    }
                     if let Some((vp_val, deref_off, tag_mask)) = *bucket_val_ptr_deref {
-                        let defs_snap = Defs::new(f);
                         if let Some((vp_bi, vp_ii)) = defs_snap.pos(vp_val) {
                             let mut vp_seq = Vec::with_capacity(4);
                             let clean_vp = emit_clean_tag_ptr(f, &mut vp_seq, vp_val, tag_mask);
@@ -2902,9 +3807,6 @@ pub fn inject_prefetches(
                         }
                     }
                     if emitted {
-                        if !seq.is_empty() {
-                            insertions.push((cand.block, cand.inst_idx, false, seq));
-                        }
                         stats.injected_address_chains += 1;
                     }
                 }
@@ -3136,16 +4038,38 @@ pub fn emit_ssa_prefetches_for_fn(
     attrs: Option<&[FnAttrs]>,
     mut make_prefetch: impl FnMut(Val, i32, PrefetchAccess, PrefetchLocality) -> Option<Inst>,
 ) -> SsaPrefetchPassStats {
-    if f.is_cold || f.blocks.is_empty() {
+    if f.is_cold || f.blocks.is_empty() || f.inst_count() > 16_384 || !fn_has_cycle_edge(f) || !fn_has_mem_op(f) {
         return SsaPrefetchPassStats::default();
     }
-    let group = rewrite_group_prefetch_loop(f, cfg, &mut make_prefetch);
+    let Some(ctx) = PrefetchAnalysisCtx::build(f) else {
+        return SsaPrefetchPassStats::default();
+    };
+    let report = analyze_fn_with_ctx(f, cfg, attrs, &ctx);
+    if report.plans.is_empty() {
+        return SsaPrefetchPassStats { group: GroupRewriteStats::default(), tier1: report.stats };
+    }
+    let group = rewrite_group_prefetch_loop_with_ctx(f, cfg, 4, &ctx, &report, &mut make_prefetch);
     let tier1 = if group.loops_rewritten == 0 {
-        inject_prefetches(f, cfg, attrs, &mut make_prefetch)
+        inject_prefetches_with_ctx(f, cfg, &ctx, report, &mut make_prefetch)
     } else {
         PrefetchStats::default()
     };
     SsaPrefetchPassStats { group, tier1 }
+}
+
+/// `FTLC #1` feature-gated entry point for `lib.rs`: skips `I-10` prefetching in 1 bit-test whenever
+/// `!features.has(FnFeatures::HAS_CYCLE) || !features.has(FnFeatures::HAS_MEM_OP)`.
+pub fn emit_ssa_prefetches_for_fn_with_features(
+    f: &mut SsaFn,
+    features: crate::FnFeatures,
+    cfg: &PrefetchConfig,
+    attrs: Option<&[FnAttrs]>,
+    make_prefetch: impl FnMut(Val, i32, PrefetchAccess, PrefetchLocality) -> Option<Inst>,
+) -> SsaPrefetchPassStats {
+    if !features.has(crate::FnFeatures::HAS_CYCLE) || !features.has(crate::FnFeatures::HAS_MEM_OP) {
+        return SsaPrefetchPassStats::default();
+    }
+    emit_ssa_prefetches_for_fn(f, cfg, attrs, make_prefetch)
 }
 
 /// Runs the Tier-2 + Tier-1 SSA prefetching pass with explicit Tier-2 ring width `ring_width` (`4` or `8`).
@@ -3155,8 +4079,15 @@ pub fn run_ssa_prefetch_pass_with_width(
     ring_width: usize,
     attrs: Option<&[FnAttrs]>,
 ) -> SsaPrefetchPassStats {
-    if f.is_cold || f.blocks.is_empty() {
+    if f.is_cold || f.blocks.is_empty() || f.inst_count() > 16_384 || !fn_has_cycle_edge(f) || !fn_has_mem_op(f) {
         return SsaPrefetchPassStats::default();
+    }
+    let Some(ctx) = PrefetchAnalysisCtx::build(f) else {
+        return SsaPrefetchPassStats::default();
+    };
+    let report = analyze_fn_with_ctx(f, cfg, attrs, &ctx);
+    if report.plans.is_empty() {
+        return SsaPrefetchPassStats { group: GroupRewriteStats::default(), tier1: report.stats };
     }
     let mut mk = |ptr, off, access, locality: PrefetchLocality| {
         Some(Inst::Prefetch {
@@ -3166,9 +4097,9 @@ pub fn run_ssa_prefetch_pass_with_width(
             locality: locality.as_u8(),
         })
     };
-    let group = rewrite_group_prefetch_loop_with_width(f, cfg, ring_width, &mut mk);
+    let group = rewrite_group_prefetch_loop_with_ctx(f, cfg, ring_width, &ctx, &report, &mut mk);
     let tier1 = if group.loops_rewritten == 0 {
-        inject_prefetches(f, cfg, attrs, &mut mk)
+        inject_prefetches_with_ctx(f, cfg, &ctx, report, &mut mk)
     } else {
         PrefetchStats::default()
     };
@@ -3685,6 +4616,24 @@ pub fn rewrite_group_prefetch_loop_with_width(
     f: &mut SsaFn,
     cfg: &PrefetchConfig,
     ring_width: usize,
+    make_prefetch: impl FnMut(Val, i32, PrefetchAccess, PrefetchLocality) -> Option<Inst>,
+) -> GroupRewriteStats {
+    if f.is_cold || f.blocks.is_empty() || f.inst_count() > 16_384 || !fn_has_cycle_edge(f) || !fn_has_mem_op(f) {
+        return GroupRewriteStats::default();
+    }
+    let Some(ctx) = PrefetchAnalysisCtx::build(f) else {
+        return GroupRewriteStats::default();
+    };
+    let report = analyze_fn_with_ctx(f, cfg, None, &ctx);
+    rewrite_group_prefetch_loop_with_ctx(f, cfg, ring_width, &ctx, &report, make_prefetch)
+}
+
+fn rewrite_group_prefetch_loop_with_ctx(
+    f: &mut SsaFn,
+    cfg: &PrefetchConfig,
+    ring_width: usize,
+    ctx: &PrefetchAnalysisCtx,
+    report: &FnPrefetchReport,
     mut make_prefetch: impl FnMut(Val, i32, PrefetchAccess, PrefetchLocality) -> Option<Inst>,
 ) -> GroupRewriteStats {
     let w: usize = if ring_width >= 8 { 8 } else { 4 };
@@ -3692,19 +4641,18 @@ pub fn rewrite_group_prefetch_loop_with_width(
     let min_trip: u64 = (3 * w) as u64;
 
     let mut stats = GroupRewriteStats::default();
-    let report = analyze_fn(f, cfg, None);
     if report.plans.is_empty() {
         return stats;
     }
 
-    let (dom, preds) = DomTree::compute_with_preds(f);
-    let forest = LoopForest::build(f, &dom, &preds);
-    let defs = Defs::new(f);
+    let dom = &ctx.dom;
+    let forest = &ctx.forest;
+    let defs = &ctx.defs;
 
     enum TargetShape {
         Indirect {
             idx_base: Val,
-            idx_scale: u8,
+            idx_stride: u32,
             idx_off: i32,
             idx_ty: Ty,
             idx_sext: bool,
@@ -3715,7 +4663,7 @@ pub fn rewrite_group_prefetch_loop_with_width(
         },
         HashProbe {
             key_base: Val,
-            key_scale: u8,
+            key_stride: u32,
             key_off: i32,
             key_ty: Ty,
             dag: HashExprDag,
@@ -3726,7 +4674,7 @@ pub fn rewrite_group_prefetch_loop_with_width(
         },
         PtrArray {
             ptrs_base: Val,
-            ptrs_scale: u8,
+            ptrs_stride: u32,
             ptrs_off: i32,
             deref_off: i32,
             hop1_ty: Ty,
@@ -3890,7 +4838,7 @@ pub fn rewrite_group_prefetch_loop_with_width(
                 idx_sext,
                 ..
             } if idx_bb == body && matches!(idx_ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) => {
-                let Some((idx_base, idx, idx_scale, idx_off)) = extract_unit_iv_load(f, &defs, idx_bb, idx_ii) else {
+                let Some((idx_base, idx, idx_stride, idx_off)) = extract_unit_iv_load(f, &defs, idx_bb, idx_ii) else {
                     continue;
                 };
                 if idx != iv_phi {
@@ -3898,7 +4846,7 @@ pub fn rewrite_group_prefetch_loop_with_width(
                 }
                 TargetShape::Indirect {
                     idx_base,
-                    idx_scale,
+                    idx_stride,
                     idx_off,
                     idx_ty,
                     idx_sext,
@@ -3918,7 +4866,7 @@ pub fn rewrite_group_prefetch_loop_with_width(
                 hash_out_val,
                 ..
             } if key_bb == body && matches!(key_ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) => {
-                let Some((key_base, idx, key_scale, key_off)) = extract_unit_iv_load(f, &defs, key_bb, key_ii) else {
+                let Some((key_base, idx, key_stride, key_off)) = extract_unit_iv_load(f, &defs, key_bb, key_ii) else {
                     continue;
                 };
                 if idx != iv_phi || body_insts[key_ii].dst() != Some(key_load_val) {
@@ -3930,7 +4878,7 @@ pub fn rewrite_group_prefetch_loop_with_width(
                 };
                 TargetShape::HashProbe {
                     key_base,
-                    key_scale,
+                    key_stride,
                     key_off,
                     key_ty,
                     dag: hm.dag,
@@ -3941,13 +4889,13 @@ pub fn rewrite_group_prefetch_loop_with_width(
                 }
             }
             PrefetchKind::PointerArray { ptr_load_loc: (pa_bb, pa_ii), deref_off, .. } if pa_bb == body => {
-                let Some((ptrs_base, idx, ptrs_scale, ptrs_off)) = extract_unit_iv_load(f, &defs, pa_bb, pa_ii) else {
+                let Some((ptrs_base, idx, ptrs_stride, ptrs_off)) = extract_unit_iv_load(f, &defs, pa_bb, pa_ii) else {
                     continue;
                 };
                 if idx != iv_phi {
                     continue;
                 }
-                TargetShape::PtrArray { ptrs_base, ptrs_scale, ptrs_off, deref_off, hop1_ty }
+                TargetShape::PtrArray { ptrs_base, ptrs_stride, ptrs_off, deref_off, hop1_ty }
             }
             _ => continue,
         };
@@ -3986,7 +4934,7 @@ pub fn rewrite_group_prefetch_loop_with_width(
         match &m.shape {
             TargetShape::Indirect {
                 idx_base,
-                idx_scale,
+                idx_stride,
                 idx_off,
                 idx_ty,
                 idx_sext,
@@ -3995,7 +4943,7 @@ pub fn rewrite_group_prefetch_loop_with_width(
                 elem_off,
                 ..
             } => {
-                let raw_k = emit_unit_iv_load(f, out, *idx_ty, *idx_base, pos, *idx_scale, *idx_off);
+                let raw_k = emit_unit_iv_load(f, out, *idx_ty, *idx_base, pos, *idx_stride, *idx_off);
                 let key64 = emit_widen_index_to_i64(f, out, raw_k, *idx_ty, *idx_sext);
                 let pf_ptr = emit_speculative_scaled_addr(f, out, *arr_base, key64, *elem_stride);
                 if let Some(pf) = make_pf(pf_ptr, *elem_off, PrefetchAccess::Read, m.locality) {
@@ -4006,7 +4954,7 @@ pub fn rewrite_group_prefetch_loop_with_width(
             }
             TargetShape::HashProbe {
                 key_base,
-                key_scale,
+                key_stride,
                 key_off,
                 key_ty,
                 dag,
@@ -4017,7 +4965,7 @@ pub fn rewrite_group_prefetch_loop_with_width(
             } => {
                 // Stage 0: load `keys[pos]`, compute `slot = hash_dag(key)` ONCE, issue `prefetch(&table[slot])`
                 // (`2*W` iterations ahead!), and store `slot64` in the ring phis so Stage 1 never re-hashes!
-                let raw_k = emit_unit_iv_load(f, out, *key_ty, *key_base, pos, *key_scale, *key_off);
+                let raw_k = emit_unit_iv_load(f, out, *key_ty, *key_base, pos, *key_stride, *key_off);
                 let raw_slot = emit_clone_hash_dag(f, out, dag, raw_k);
                 let slot_ty = f.val_ty(raw_slot);
                 let slot64 = emit_widen_index_to_i64(f, out, raw_slot, slot_ty, false);
@@ -4028,8 +4976,8 @@ pub fn rewrite_group_prefetch_loop_with_width(
                 }
                 slot64
             }
-            TargetShape::PtrArray { ptrs_base, ptrs_scale, ptrs_off, deref_off, .. } => {
-                let key = emit_unit_iv_load(f, out, Ty::Ptr, *ptrs_base, pos, *ptrs_scale, *ptrs_off);
+            TargetShape::PtrArray { ptrs_base, ptrs_stride, ptrs_off, deref_off, .. } => {
+                let key = emit_unit_iv_load(f, out, Ty::Ptr, *ptrs_base, pos, *ptrs_stride, *ptrs_off);
                 if let Some(pf) = make_pf(key, *deref_off, PrefetchAccess::Read, m.locality) {
                     out.push(pf);
                     stats.prefetches_emitted += 1;
@@ -5304,7 +6252,11 @@ pub fn analyze_context_pinning_with_slab(
                     }
                 }
 
-                fast_blocks_in_loop(f, &mut in_loop_buf);
+                if fn_has_cycle_edge(f) {
+                    fast_blocks_in_loop(f, &mut in_loop_buf);
+                } else {
+                    in_loop_buf.clear();
+                }
                 let mut defs_lazy: Option<Defs> = None;
                 let mut has_call = false;
                 let mut live_mask = 0u8;
@@ -5355,9 +6307,9 @@ pub fn analyze_context_pinning_with_slab(
                 for (bi, b) in f.blocks.iter().enumerate() {
                     let bb = BlockId(bi as u32);
                     let blk_in_loop = in_loop_buf.get(bi).copied().unwrap_or(false);
-                    // Exclude cold panic/assertion blocks (`Trap`/`Unreachable`) so panic `.rodata` strings never
-                    // pollute hot `.rodata` lookup-table ranking or steal a callee-saved register!
-                    let blk_is_trap = matches!(b.term, Terminator::Trap | Terminator::Unreachable);
+                    // Exclude cold/panic/assertion blocks (`is_cold`/`Trap`/`Unreachable`) so panic `.rodata` strings
+                    // never pollute hot `.rodata` lookup-table ranking or steal a callee-saved register!
+                    let blk_is_cold = b.is_cold || matches!(b.term, Terminator::Trap | Terminator::Unreachable);
                     let mut saw_call_in_block = false;
                     for (ii, inst) in b.insts.iter().enumerate() {
                         if has_any_ctx && (saw_call_in_block || (has_call && bi > 0)) {
@@ -5378,7 +6330,7 @@ pub fn analyze_context_pinning_with_slab(
                             Inst::GlobalAddr {
                                 kind: k @ (GlobalKind::Data(_) | GlobalKind::Rodata(_) | GlobalKind::Tls(_)),
                                 ..
-                            } if !blk_is_trap => {
+                            } if !blk_is_cold => {
                                 let l_inc = u32::from(blk_in_loop);
                                 if let Some(entry) = fn_globals.iter_mut().find(|(gk, _, _)| *gk == *k) {
                                     entry.1 += 1;
@@ -8625,9 +9577,31 @@ pub fn rewrite_byte_scan_loops_to_simd_dfa(f: &mut SsaFn) -> SimdDfaPassStats {
 
 /// Target-gated entry point for [`rewrite_byte_scan_loops_to_simd_dfa`]: pass `supports_vectbl = true` on ARM64
 /// (NEON `tbl`) and x86_64 macOS/SSSE3+ (`pshufb`), and `false` on baseline SSE2-only targets (`X86_64Linux`).
+/// `FTLC #1` feature-gated entry point for `lib.rs`: skips `I-12b` SIMD DFA byte-scan rewriting in 1 bit-test
+/// whenever `!features.has(FnFeatures::HAS_CYCLE) || !features.has(FnFeatures::HAS_I8_LOAD)`.
+pub fn rewrite_byte_scan_loops_to_simd_dfa_with_features(
+    f: &mut SsaFn,
+    features: crate::FnFeatures,
+    supports_vectbl: bool,
+) -> SimdDfaPassStats {
+    if !supports_vectbl
+        || !features.has(crate::FnFeatures::HAS_CYCLE)
+        || !features.has(crate::FnFeatures::HAS_I8_LOAD)
+    {
+        return SimdDfaPassStats::default();
+    }
+    rewrite_byte_scan_loops_to_simd_dfa_for_target(f, supports_vectbl)
+}
+
 pub fn rewrite_byte_scan_loops_to_simd_dfa_for_target(f: &mut SsaFn, supports_vectbl: bool) -> SimdDfaPassStats {
     let mut stats = SimdDfaPassStats::default();
-    if !supports_vectbl || f.is_cold || f.blocks.is_empty() || f.inst_count() > 8_192 {
+    if !supports_vectbl
+        || f.is_cold
+        || f.blocks.is_empty()
+        || f.inst_count() > 8_192
+        || !fn_has_cycle_edge(f)
+        || !fn_has_i8_load(f)
+    {
         return stats;
     }
 
@@ -11795,7 +12769,10 @@ mod tests {
             Some(Inst::Copy { dst: Val(u32::MAX), ty: Ty::Ptr, src: ptr })
         });
         assert_eq!(st_rt.tier1.injected_address_chains, 1);
-        assert_eq!(rt_pf_cnt, 2, "must emit BOTH next ctrl-group prefetch AND next reverse-bucket prefetch!");
+        assert_eq!(
+            rt_pf_cnt, 2,
+            "same-block non-pow2 bucket must emit 2 latch prefetches (next ctrl + next bucket) with 0 header bloat!"
+        );
         st_rt.print_stats_if_env();
     }
 
@@ -17982,6 +18959,1086 @@ mod tests {
                         "x64 ({x64_t:?}) PinnedCallee f2 must emit ZERO Rodata(0x100) relocs!"
                     );
                 }
+            }
+        }
+    }
+
+    /// Wave 126 (`#3103`): Real `hashbrown::raw::ProbeSeq::move_next` (`stride += 16; pos = (pos + stride) & const_mask`,
+    /// `step_pre_inc = true`, `bucket_mask_imm = 63`) + multi-latch (3-latch) `match` AST/Ty walk with tagged `I64`
+    /// child pointers (`& !7`), verified via SSA + ARM64 `PRFM` encoding + live Apple Silicon `MAP_JIT` execution!
+    #[test]
+    fn i10_wave126_hashbrown_preinc_probeseq_and_multilatch_tagged_tree_ast_walk_jit() {
+        // 1. Real `hashbrown::raw::ProbeSeq::move_next`: `stride_n = stride + 16; pos_n = (pos + stride_n) & 63`
+        //    with negative-offset buckets `ctrl - (pos + 1) * 24`.
+        let mut f_probe = SsaFn::new(310, "hashbrown_preinc_probeseq_const_mask".into());
+        let (ctrl, target_h2) = (f_probe.new_val(Ty::Ptr), f_probe.new_val(Ty::I64));
+        f_probe.params.extend([(AbiReg::Gpr(0), Ty::Ptr, ctrl), (AbiReg::Gpr(1), Ty::I64, target_h2)]);
+        let (pb0, pb1, pb2, pb3) =
+            (f_probe.new_block(), f_probe.new_block(), f_probe.new_block(), f_probe.new_block());
+        let pz0 = f_probe.new_val(Ty::I64);
+        f_probe.blocks[pb0.index()].insts.extend([
+            Inst::Param { dst: ctrl, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: target_h2, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: pz0, ty: Ty::I64, val: 0 },
+        ]);
+        f_probe.blocks[pb0.index()].term = Terminator::Jump(pb1);
+        let (pos, stride, acc, pos_n, stride_n, acc_n) = (
+            f_probe.new_val(Ty::I64),
+            f_probe.new_val(Ty::I64),
+            f_probe.new_val(Ty::I64),
+            f_probe.new_val(Ty::I64),
+            f_probe.new_val(Ty::I64),
+            f_probe.new_val(Ty::I64),
+        );
+        f_probe.blocks[pb1.index()].phis.extend([
+            Phi { dst: pos, ty: Ty::I64, args: vec![(pb0, pz0), (pb2, pos_n)] },
+            Phi { dst: stride, ty: Ty::I64, args: vec![(pb0, pz0), (pb2, stride_n)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(pb0, pz0), (pb2, acc_n)] },
+        ]);
+        let (c_ptr, c_word, pos_p1, mul24, ctrl_i64, b_addr, b_ptr, b_val, hit) = (
+            f_probe.new_val(Ty::Ptr),
+            f_probe.new_val(Ty::I64),
+            f_probe.new_val(Ty::I64),
+            f_probe.new_val(Ty::I64),
+            f_probe.new_val(Ty::I64),
+            f_probe.new_val(Ty::I64),
+            f_probe.new_val(Ty::Ptr),
+            f_probe.new_val(Ty::I64),
+            f_probe.new_val(Ty::I64),
+        );
+        f_probe.blocks[pb1.index()].insts.extend([
+            Inst::PtrIdx { dst: c_ptr, base: ctrl, idx: pos, scale: 0 },
+            Inst::Load { dst: c_word, ty: Ty::I64, ptr: c_ptr, off: 0 },
+            Inst::IntBinImm { dst: pos_p1, ty: Ty::I64, op: IntBinOp::Add, lhs: pos, imm: 1 },
+            Inst::IntBinImm { dst: mul24, ty: Ty::I64, op: IntBinOp::Mul, lhs: pos_p1, imm: 24 },
+            Inst::Bitcast { dst: ctrl_i64, dst_ty: Ty::I64, src: ctrl },
+            Inst::IntBin { dst: b_addr, ty: Ty::I64, op: IntBinOp::Sub, lhs: ctrl_i64, rhs: mul24 },
+            Inst::Bitcast { dst: b_ptr, dst_ty: Ty::Ptr, src: b_addr },
+            Inst::Load { dst: b_val, ty: Ty::I64, ptr: b_ptr, off: 8 },
+            Inst::IntBin { dst: acc_n, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: b_val },
+            Inst::IntBinImm { dst: hit, ty: Ty::I64, op: IntBinOp::And, lhs: c_word, imm: 0xFF },
+        ]);
+        f_probe.blocks[pb1.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: hit, rhs: target_h2, then_bb: pb3, else_bb: pb2 };
+        let pos_sum = f_probe.new_val(Ty::I64);
+        f_probe.blocks[pb2.index()].insts.extend([
+            // Real `ProbeSeq::move_next`: `stride += 16; pos = (pos + stride) & 63`!
+            Inst::IntBinImm { dst: stride_n, ty: Ty::I64, op: IntBinOp::Add, lhs: stride, imm: 16 },
+            Inst::IntBin { dst: pos_sum, ty: Ty::I64, op: IntBinOp::Add, lhs: pos, rhs: stride_n },
+            Inst::IntBinImm { dst: pos_n, ty: Ty::I64, op: IntBinOp::And, lhs: pos_sum, imm: 63 },
+        ]);
+        f_probe.blocks[pb2.index()].term = Terminator::Jump(pb1);
+        f_probe.blocks[pb3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc_n)]);
+        f_probe.verify().expect("f_probe valid");
+
+        // 2. Multi-latch (3-latch!) `match` AST/Ty walk with tagged `I64` child pointers (`& !7`).
+        let mut f_ast = SsaFn::new(311, "multilatch_tagged_ast_walk".into());
+        let root = f_ast.new_val(Ty::Ptr);
+        f_ast.params.push((AbiReg::Gpr(0), Ty::Ptr, root));
+        let (ab0, ab1, ab_disp, ab_chk1, ab_l0, ab_l1, ab_l2, ab_exit) = (
+            f_ast.new_block(),
+            f_ast.new_block(),
+            f_ast.new_block(),
+            f_ast.new_block(),
+            f_ast.new_block(),
+            f_ast.new_block(),
+            f_ast.new_block(),
+            f_ast.new_block(),
+        );
+        let (az0, a_c0_val, a_c1_val) = (f_ast.new_val(Ty::I64), f_ast.new_val(Ty::I64), f_ast.new_val(Ty::I64));
+        f_ast.blocks[ab0.index()].insts.extend([
+            Inst::Param { dst: root, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: az0, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: a_c0_val, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: a_c1_val, ty: Ty::I64, val: 1 },
+        ]);
+        f_ast.blocks[ab0.index()].term = Terminator::Jump(ab1);
+        let (node, a_acc, a_acc_n, c0_ptr, c1_ptr, c2_ptr) = (
+            f_ast.new_val(Ty::Ptr),
+            f_ast.new_val(Ty::I64),
+            f_ast.new_val(Ty::I64),
+            f_ast.new_val(Ty::Ptr),
+            f_ast.new_val(Ty::Ptr),
+            f_ast.new_val(Ty::Ptr),
+        );
+        f_ast.blocks[ab1.index()].phis.extend([
+            Phi { dst: node, ty: Ty::Ptr, args: vec![(ab0, root), (ab_l0, c0_ptr), (ab_l1, c1_ptr), (ab_l2, c2_ptr)] },
+            Phi { dst: a_acc, ty: Ty::I64, args: vec![(ab0, az0), (ab_l0, a_acc_n), (ab_l1, a_acc_n), (ab_l2, a_acc_n)] },
+        ]);
+        let node_i64 = f_ast.new_val(Ty::I64);
+        f_ast.blocks[ab1.index()].insts.push(Inst::Bitcast { dst: node_i64, dst_ty: Ty::I64, src: node });
+        f_ast.blocks[ab1.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: node_i64, rhs: az0, then_bb: ab_exit, else_bb: ab_disp };
+        let (kind, val) = (f_ast.new_val(Ty::I64), f_ast.new_val(Ty::I64));
+        f_ast.blocks[ab_disp.index()].insts.extend([
+            Inst::Load { dst: kind, ty: Ty::I64, ptr: node, off: 0 },
+            Inst::Load { dst: val, ty: Ty::I64, ptr: node, off: 8 },
+            Inst::IntBin { dst: a_acc_n, ty: Ty::I64, op: IntBinOp::Add, lhs: a_acc, rhs: val },
+        ]);
+        f_ast.blocks[ab_disp.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: kind, rhs: a_c0_val, then_bb: ab_l0, else_bb: ab_chk1 };
+        f_ast.blocks[ab_chk1.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: kind, rhs: a_c1_val, then_bb: ab_l1, else_bb: ab_l2 };
+        let (raw0, m0, raw1, m1, raw2, m2) = (
+            f_ast.new_val(Ty::I64),
+            f_ast.new_val(Ty::I64),
+            f_ast.new_val(Ty::I64),
+            f_ast.new_val(Ty::I64),
+            f_ast.new_val(Ty::I64),
+            f_ast.new_val(Ty::I64),
+        );
+        f_ast.blocks[ab_l0.index()].insts.extend([
+            Inst::Load { dst: raw0, ty: Ty::I64, ptr: node, off: 16 },
+            Inst::IntBinImm { dst: m0, ty: Ty::I64, op: IntBinOp::And, lhs: raw0, imm: !7u64 },
+            Inst::Bitcast { dst: c0_ptr, dst_ty: Ty::Ptr, src: m0 },
+        ]);
+        f_ast.blocks[ab_l0.index()].term = Terminator::Jump(ab1);
+        f_ast.blocks[ab_l1.index()].insts.extend([
+            Inst::Load { dst: raw1, ty: Ty::I64, ptr: node, off: 24 },
+            Inst::IntBinImm { dst: m1, ty: Ty::I64, op: IntBinOp::And, lhs: raw1, imm: !7u64 },
+            Inst::Bitcast { dst: c1_ptr, dst_ty: Ty::Ptr, src: m1 },
+        ]);
+        f_ast.blocks[ab_l1.index()].term = Terminator::Jump(ab1);
+        f_ast.blocks[ab_l2.index()].insts.extend([
+            Inst::Load { dst: raw2, ty: Ty::I64, ptr: node, off: 32 },
+            Inst::IntBinImm { dst: m2, ty: Ty::I64, op: IntBinOp::And, lhs: raw2, imm: !7u64 },
+            Inst::Bitcast { dst: c2_ptr, dst_ty: Ty::Ptr, src: m2 },
+        ]);
+        f_ast.blocks[ab_l2.index()].term = Terminator::Jump(ab1);
+        f_ast.blocks[ab_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, a_acc)]);
+        f_ast.verify().expect("f_ast valid");
+
+        // Verify analysis detects BOTH new Wave 126 patterns!
+        let cfg = PrefetchConfig::for_target(PrefetchTarget::Arm64Apple)
+            .with_min_ring_body_insts(256)
+            .with_raw_table_group(true);
+        let rep_probe = analyze_fn(&f_probe, &cfg, None);
+        assert_eq!(rep_probe.plans.len(), 1);
+        assert!(
+            matches!(
+                rep_probe.plans[0].candidates[0].kind,
+                PrefetchKind::RawTableGroup {
+                    bucket_mask_imm: 63,
+                    step_pre_inc: true,
+                    group_width: 16,
+                    bucket_base: Some((_, -24)),
+                    bucket_off: -16,
+                    ..
+                }
+            ),
+            "expected ProbeSeq::move_next RawTableGroup with step_pre_inc=true, bucket_mask_imm=63; got {:?}",
+            rep_probe.plans[0].candidates[0].kind
+        );
+
+        let rep_ast = analyze_fn(&f_ast, &cfg, None);
+        assert_eq!(rep_ast.plans.len(), 1);
+        assert!(
+            matches!(
+                rep_ast.plans[0].candidates[0].kind,
+                PrefetchKind::TreeChild { child_count: 3, child_tag_masks, .. }
+                    if child_tag_masks[0] == !7u64 && child_tag_masks[1] == !7u64 && child_tag_masks[2] == !7u64
+            ),
+            "expected 3-latch tagged TreeChild with !7 tag masks; got {:?}",
+            rep_ast.plans[0].candidates[0].kind
+        );
+
+        let st_probe = run_ssa_prefetch_pass(&mut f_probe, &cfg, None);
+        let st_ast = run_ssa_prefetch_pass(&mut f_ast, &cfg, None);
+        assert_eq!(st_probe.tier1.injected_address_chains, 1);
+        assert_eq!(st_ast.tier1.injected_address_chains, 1);
+        f_probe.verify().expect("prefetched f_probe valid");
+        f_ast.verify().expect("prefetched f_ast valid");
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let nf_probe = crate::emit_a64::compile_fn(&f_probe).expect("compile f_probe");
+            let nf_ast = crate::emit_a64::compile_fn(&f_ast).expect("compile f_ast");
+            let count_prfm = |words: &[u32]| -> usize {
+                words
+                    .iter()
+                    .filter(|&&w| (w & 0xFFC0_001F) == 0xF980_0000 || (w & 0xFFE0_0C1F) == 0xF880_0000)
+                    .count()
+            };
+            assert!(count_prfm(&nf_probe.words) >= 2, "ProbeSeq::move_next must emit >= 2 ARM64 PRFMs (ctrl + bucket)!");
+            assert!(count_prfm(&nf_ast.words) >= 3, "3-latch tagged AST TreeChild must emit >= 3 ARM64 PRFMs!");
+
+            unsafe extern "C" {
+                fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+                fn munmap(addr: *mut u8, len: usize) -> i32;
+                fn pthread_jit_write_protect_np(enabled: i32);
+                fn sys_icache_invalidate(start: *mut u8, len: usize);
+            }
+            let alloc_jit = |words: &[u32]| -> (*mut u8, usize) {
+                let blen = words.len() * 4;
+                let sz = (blen + 4095) & !4095;
+                let mem = unsafe { mmap(std::ptr::null_mut(), sz, 7, 0x1002 | 0x0800, -1, 0) };
+                assert_ne!(mem as isize, -1);
+                unsafe {
+                    pthread_jit_write_protect_np(0);
+                    std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, mem, blen);
+                    pthread_jit_write_protect_np(1);
+                    sys_icache_invalidate(mem, sz);
+                }
+                (mem, sz)
+            };
+            let (m_probe, s_probe) = alloc_jit(&nf_probe.words);
+            let (m_ast, s_ast) = alloc_jit(&nf_ast.words);
+            let jit_probe: extern "C" fn(*const u8, u64) -> u64 = unsafe { std::mem::transmute(m_probe) };
+            let jit_ast: extern "C" fn(*const u8) -> u64 = unsafe { std::mem::transmute(m_ast) };
+
+            // Live `hashbrown` negative-offset layout `[bucket_63 .. bucket_0][ctrl_0 .. ctrl_63]`.
+            #[repr(C)]
+            struct RtBucket24 {
+                k: u64,
+                v: u64,
+                pad: u64,
+            }
+            let mut arena = vec![0u8; 64 * 24 + 80];
+            let ctrl_ptr = unsafe { arena.as_mut_ptr().add(64 * 24) };
+            for p in 0..64usize {
+                let b_dst = unsafe { (ctrl_ptr as *mut u8).sub((p + 1) * 24) as *mut RtBucket24 };
+                unsafe {
+                    std::ptr::write(b_dst, RtBucket24 { k: p as u64, v: (p as u64) * 17 + 5, pad: 0 });
+                    *ctrl_ptr.add(p) = (p as u8) + 1;
+                }
+            }
+            // Probe sequence starting at pos=0, stride=0 -> 0, 16, 48, 32 (quadratic triangular steps mod 64!).
+            for &(stop_pos, expected) in &[
+                (0usize, 5u64),
+                (16usize, 5 + (16 * 17 + 5)),
+                (48usize, 5 + (16 * 17 + 5) + (48 * 17 + 5)),
+                (32usize, 5 + (16 * 17 + 5) + (48 * 17 + 5) + (32 * 17 + 5)),
+            ] {
+                let got = jit_probe(ctrl_ptr, (stop_pos as u64) + 1);
+                assert_eq!(got, expected, "ProbeSeq::move_next stop_pos={stop_pos}");
+            }
+
+            // Live 12-node tagged-pointer AST chain mixing all 3 match arms (`kind` 0, 1, 2) + NULL end!
+            #[repr(C, align(16))]
+            struct AstNode {
+                kind: u64,
+                val: u64,
+                c0: usize,
+                c1: usize,
+                c2: usize,
+            }
+            let mut nodes: Vec<AstNode> = (0..12u64)
+                .map(|i| AstNode { kind: i % 3, val: (i + 1) * 101, c0: 0, c1: 0, c2: 0 })
+                .collect();
+            for i in 0..11usize {
+                let next_tagged = (&nodes[i + 1] as *const AstNode as usize) | ((i % 7) + 1);
+                match nodes[i].kind {
+                    0 => nodes[i].c0 = next_tagged,
+                    1 => nodes[i].c1 = next_tagged,
+                    _ => nodes[i].c2 = next_tagged,
+                }
+            }
+            let expected_ast: u64 = (1..=12u64).map(|i| i * 101).sum();
+            assert_eq!(jit_ast(&nodes[0] as *const AstNode as *const u8), expected_ast, "3-latch tagged AST sum");
+            assert_eq!(jit_ast(std::ptr::null()), 0, "NULL root must return 0 safely");
+
+            unsafe {
+                munmap(m_probe, s_probe);
+                munmap(m_ast, s_ast);
+            }
+        }
+    }
+
+    /// Wave 126 (`#3103`): 48-byte Nushell `Value`-shaped struct pointer chasing (BOTH 2-pointer `cur += 48` with
+    /// `BrIf(ICmp)` AND indexed `base + i * 48`), 96-byte `rustc` `Obligation` 2-pointer `cur += 96` pointer chasing,
+    /// AND zero-alloc O(B) compile-time fast-bail checks (`fn_has_cycle_edge`, `fn_has_i8_load`) on live M5 `MAP_JIT`!
+    #[test]
+    fn i10_wave126_48b_nu_value_and_96b_struct_ptr_chase_plus_fast_bail_jit() {
+        // 1. 48-byte Nushell `Value` 2-pointer `slice::Iter` (`cur += 48`, `BrIf(ICmp(ULt, cur, end))`)
+        //    with conditional deref of `*(cur + 8)` when `*(cur + 0) == 1` (NULL on tag == 0!).
+        let mut f_nu_ptr = SsaFn::new(312, "nu_value48_iter_ptr_chase".into());
+        let (start, end) = (f_nu_ptr.new_val(Ty::Ptr), f_nu_ptr.new_val(Ty::Ptr));
+        f_nu_ptr.params.extend([(AbiReg::Gpr(0), Ty::Ptr, start), (AbiReg::Gpr(1), Ty::Ptr, end)]);
+        let (nb0, nb1, nb2, nb_deref, nb_latch, nb_exit) = (
+            f_nu_ptr.new_block(),
+            f_nu_ptr.new_block(),
+            f_nu_ptr.new_block(),
+            f_nu_ptr.new_block(),
+            f_nu_ptr.new_block(),
+            f_nu_ptr.new_block(),
+        );
+        let (nz0, nc1) = (f_nu_ptr.new_val(Ty::I64), f_nu_ptr.new_val(Ty::I64));
+        f_nu_ptr.blocks[nb0.index()].insts.extend([
+            Inst::Param { dst: start, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: end, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: nz0, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: nc1, ty: Ty::I64, val: 1 },
+        ]);
+        f_nu_ptr.blocks[nb0.index()].term = Terminator::Jump(nb1);
+        let (cur, acc, cur_n, acc_n, cur_i64, end_i64, cond) = (
+            f_nu_ptr.new_val(Ty::Ptr),
+            f_nu_ptr.new_val(Ty::I64),
+            f_nu_ptr.new_val(Ty::Ptr),
+            f_nu_ptr.new_val(Ty::I64),
+            f_nu_ptr.new_val(Ty::I64),
+            f_nu_ptr.new_val(Ty::I64),
+            f_nu_ptr.new_val(Ty::I8),
+        );
+        f_nu_ptr.blocks[nb1.index()].phis.extend([
+            Phi { dst: cur, ty: Ty::Ptr, args: vec![(nb0, start), (nb_latch, cur_n)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(nb0, nz0), (nb_latch, acc_n)] },
+        ]);
+        f_nu_ptr.blocks[nb1.index()].insts.extend([
+            Inst::Bitcast { dst: cur_i64, dst_ty: Ty::I64, src: cur },
+            Inst::Bitcast { dst: end_i64, dst_ty: Ty::I64, src: end },
+            Inst::ICmp { dst: cond, ty: Ty::I64, op: ICmpOp::ULt, lhs: cur_i64, rhs: end_i64 },
+        ]);
+        f_nu_ptr.blocks[nb1.index()].term = Terminator::BrIf { cond, then_bb: nb2, else_bb: nb_exit };
+        let (tag, box_ptr) = (f_nu_ptr.new_val(Ty::I64), f_nu_ptr.new_val(Ty::Ptr));
+        f_nu_ptr.blocks[nb2.index()].insts.extend([
+            Inst::Load { dst: tag, ty: Ty::I64, ptr: cur, off: 0 },
+            Inst::Load { dst: box_ptr, ty: Ty::Ptr, ptr: cur, off: 8 },
+        ]);
+        f_nu_ptr.blocks[nb2.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: tag, rhs: nc1, then_bb: nb_deref, else_bb: nb_latch };
+        let (box_val, acc_hit) = (f_nu_ptr.new_val(Ty::I64), f_nu_ptr.new_val(Ty::I64));
+        f_nu_ptr.blocks[nb_deref.index()].insts.extend([
+            Inst::Load { dst: box_val, ty: Ty::I64, ptr: box_ptr, off: 0 },
+            Inst::IntBin { dst: acc_hit, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: box_val },
+        ]);
+        f_nu_ptr.blocks[nb_deref.index()].term = Terminator::Jump(nb_latch);
+        let cur_n_i64 = f_nu_ptr.new_val(Ty::I64);
+        f_nu_ptr.blocks[nb_latch.index()].phis.push(Phi {
+            dst: acc_n,
+            ty: Ty::I64,
+            args: vec![(nb2, acc), (nb_deref, acc_hit)],
+        });
+        f_nu_ptr.blocks[nb_latch.index()].insts.extend([
+            Inst::IntBinImm { dst: cur_n_i64, ty: Ty::I64, op: IntBinOp::Add, lhs: cur_i64, imm: 48 },
+            Inst::Bitcast { dst: cur_n, dst_ty: Ty::Ptr, src: cur_n_i64 },
+        ]);
+        f_nu_ptr.blocks[nb_latch.index()].term = Terminator::Jump(nb1);
+        f_nu_ptr.blocks[nb_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+        f_nu_ptr.verify().expect("f_nu_ptr valid");
+
+        // 2. Indexed 48-byte Nushell `Value` loop: `for i in 0..n { acc += *(*(base + i * 48 + 8)); }`.
+        let mut f_nu_idx = SsaFn::new(313, "nu_value48_indexed_ptr_chase".into());
+        let (ibase, ilen) = (f_nu_idx.new_val(Ty::Ptr), f_nu_idx.new_val(Ty::I64));
+        f_nu_idx.params.extend([(AbiReg::Gpr(0), Ty::Ptr, ibase), (AbiReg::Gpr(1), Ty::I64, ilen)]);
+        let (ib0, ib1, ib2, ib3) =
+            (f_nu_idx.new_block(), f_nu_idx.new_block(), f_nu_idx.new_block(), f_nu_idx.new_block());
+        let iz0 = f_nu_idx.new_val(Ty::I64);
+        f_nu_idx.blocks[ib0.index()].insts.extend([
+            Inst::Param { dst: ibase, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: ilen, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: iz0, ty: Ty::I64, val: 0 },
+        ]);
+        f_nu_idx.blocks[ib0.index()].term = Terminator::Jump(ib1);
+        let (iv, iacc, iv_n, iacc_n) = (
+            f_nu_idx.new_val(Ty::I64),
+            f_nu_idx.new_val(Ty::I64),
+            f_nu_idx.new_val(Ty::I64),
+            f_nu_idx.new_val(Ty::I64),
+        );
+        f_nu_idx.blocks[ib1.index()].phis.extend([
+            Phi { dst: iv, ty: Ty::I64, args: vec![(ib0, iz0), (ib2, iv_n)] },
+            Phi { dst: iacc, ty: Ty::I64, args: vec![(ib0, iz0), (ib2, iacc_n)] },
+        ]);
+        f_nu_idx.blocks[ib1.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: ilen, then_bb: ib2, else_bb: ib3 };
+        let (ibase_i64, mul48, elem_i64, elem_p, bp, bv) = (
+            f_nu_idx.new_val(Ty::I64),
+            f_nu_idx.new_val(Ty::I64),
+            f_nu_idx.new_val(Ty::I64),
+            f_nu_idx.new_val(Ty::Ptr),
+            f_nu_idx.new_val(Ty::Ptr),
+            f_nu_idx.new_val(Ty::I64),
+        );
+        f_nu_idx.blocks[ib2.index()].insts.extend([
+            Inst::Bitcast { dst: ibase_i64, dst_ty: Ty::I64, src: ibase },
+            Inst::IntBinImm { dst: mul48, ty: Ty::I64, op: IntBinOp::Mul, lhs: iv, imm: 48 },
+            Inst::IntBin { dst: elem_i64, ty: Ty::I64, op: IntBinOp::Add, lhs: ibase_i64, rhs: mul48 },
+            Inst::Bitcast { dst: elem_p, dst_ty: Ty::Ptr, src: elem_i64 },
+            Inst::Load { dst: bp, ty: Ty::Ptr, ptr: elem_p, off: 8 },
+            Inst::Load { dst: bv, ty: Ty::I64, ptr: bp, off: 0 },
+            Inst::IntBin { dst: iacc_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iacc, rhs: bv },
+            Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ]);
+        f_nu_idx.blocks[ib2.index()].term = Terminator::Jump(ib1);
+        f_nu_idx.blocks[ib3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, iacc)]);
+        f_nu_idx.verify().expect("f_nu_idx valid");
+
+        // 3. 96-byte `rustc` `Obligation`-shaped 2-pointer `cur += 96` dereferencing `*(cur + 16)`.
+        let mut f_ob96 = SsaFn::new(314, "rustc_obligation96_ptr_chase".into());
+        let (os, oe) = (f_ob96.new_val(Ty::Ptr), f_ob96.new_val(Ty::Ptr));
+        f_ob96.params.extend([(AbiReg::Gpr(0), Ty::Ptr, os), (AbiReg::Gpr(1), Ty::Ptr, oe)]);
+        let (ob0, ob1, ob2, ob3) =
+            (f_ob96.new_block(), f_ob96.new_block(), f_ob96.new_block(), f_ob96.new_block());
+        let oz0 = f_ob96.new_val(Ty::I64);
+        f_ob96.blocks[ob0.index()].insts.extend([
+            Inst::Param { dst: os, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: oe, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: oz0, ty: Ty::I64, val: 0 },
+        ]);
+        f_ob96.blocks[ob0.index()].term = Terminator::Jump(ob1);
+        let (oc, oa, oc_n, oa_n, oc_i64, oe_i64) = (
+            f_ob96.new_val(Ty::Ptr),
+            f_ob96.new_val(Ty::I64),
+            f_ob96.new_val(Ty::Ptr),
+            f_ob96.new_val(Ty::I64),
+            f_ob96.new_val(Ty::I64),
+            f_ob96.new_val(Ty::I64),
+        );
+        f_ob96.blocks[ob1.index()].phis.extend([
+            Phi { dst: oc, ty: Ty::Ptr, args: vec![(ob0, os), (ob2, oc_n)] },
+            Phi { dst: oa, ty: Ty::I64, args: vec![(ob0, oz0), (ob2, oa_n)] },
+        ]);
+        f_ob96.blocks[ob1.index()].insts.extend([
+            Inst::Bitcast { dst: oc_i64, dst_ty: Ty::I64, src: oc },
+            Inst::Bitcast { dst: oe_i64, dst_ty: Ty::I64, src: oe },
+        ]);
+        f_ob96.blocks[ob1.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: oc_i64, rhs: oe_i64, then_bb: ob2, else_bb: ob3 };
+        let (op, ov, oc_n_i64) = (f_ob96.new_val(Ty::Ptr), f_ob96.new_val(Ty::I64), f_ob96.new_val(Ty::I64));
+        f_ob96.blocks[ob2.index()].insts.extend([
+            Inst::Load { dst: op, ty: Ty::Ptr, ptr: oc, off: 16 },
+            Inst::Load { dst: ov, ty: Ty::I64, ptr: op, off: 8 },
+            Inst::IntBin { dst: oa_n, ty: Ty::I64, op: IntBinOp::Add, lhs: oa, rhs: ov },
+            Inst::IntBinImm { dst: oc_n_i64, ty: Ty::I64, op: IntBinOp::Add, lhs: oc_i64, imm: 96 },
+            Inst::Bitcast { dst: oc_n, dst_ty: Ty::Ptr, src: oc_n_i64 },
+        ]);
+        f_ob96.blocks[ob2.index()].term = Terminator::Jump(ob1);
+        f_ob96.blocks[ob3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, oa)]);
+        f_ob96.verify().expect("f_ob96 valid");
+
+        // 4. Zero-alloc O(B) compile-time fast-bail verification!
+        let mut f_dag = SsaFn::new(315, "acyclic_diamond_fast_bail".into());
+        let dp = f_dag.new_val(Ty::I64);
+        f_dag.params.push((AbiReg::Gpr(0), Ty::I64, dp));
+        let (db0, db1, db2, db3) = (f_dag.new_block(), f_dag.new_block(), f_dag.new_block(), f_dag.new_block());
+        let (dz0, d1, d2, dphi) =
+            (f_dag.new_val(Ty::I64), f_dag.new_val(Ty::I64), f_dag.new_val(Ty::I64), f_dag.new_val(Ty::I64));
+        f_dag.blocks[db0.index()].insts.extend([
+            Inst::Param { dst: dp, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: dz0, ty: Ty::I64, val: 0 },
+        ]);
+        f_dag.blocks[db0.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: dp, rhs: dz0, then_bb: db1, else_bb: db2 };
+        f_dag.blocks[db1.index()].insts.push(Inst::Const { dst: d1, ty: Ty::I64, val: 11 });
+        f_dag.blocks[db1.index()].term = Terminator::Jump(db3);
+        f_dag.blocks[db2.index()].insts.push(Inst::Const { dst: d2, ty: Ty::I64, val: 22 });
+        f_dag.blocks[db2.index()].term = Terminator::Jump(db3);
+        f_dag.blocks[db3.index()].phis.push(Phi { dst: dphi, ty: Ty::I64, args: vec![(db1, d1), (db2, d2)] });
+        f_dag.blocks[db3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, dphi)]);
+        assert!(!fn_has_cycle_edge(&f_dag), "acyclic diamond must fast-bail fn_has_cycle_edge");
+        assert!(!fn_has_mem_op(&f_dag), "pure ALU DAG must fast-bail fn_has_mem_op");
+        assert!(fn_has_cycle_edge(&f_nu_idx), "loop must have cycle edge");
+        assert!(fn_has_mem_op(&f_nu_idx), "memory loop must have mem op");
+        assert!(!fn_has_i8_load(&f_nu_idx), "I64/Ptr loop must fast-bail fn_has_i8_load for I-12b!");
+        let dfa_bail = rewrite_byte_scan_loops_to_simd_dfa_for_target(&mut f_nu_idx, true);
+        assert_eq!(dfa_bail.loops_rewritten, 0);
+
+        let cfg = PrefetchConfig::for_target(PrefetchTarget::Arm64Apple).with_min_ring_body_insts(256);
+        assert!(analyze_fn(&f_dag, &cfg, None).plans.is_empty());
+
+        let rep_nu_ptr = analyze_fn(&f_nu_ptr, &cfg, None);
+        assert_eq!(rep_nu_ptr.plans.len(), 1);
+        assert_eq!(rep_nu_ptr.plans[0].ptr_iv_bounds.len(), 1, "48B BrIf(ICmp) ptr_iv_bounds must match!");
+        assert_eq!(rep_nu_ptr.plans[0].ptr_iv_bounds[0].2, 48);
+
+        let rep_ob96 = analyze_fn(&f_ob96, &cfg, None);
+        assert_eq!(rep_ob96.plans.len(), 1);
+        assert_eq!(rep_ob96.plans[0].ptr_iv_bounds.len(), 1, "96B ptr_iv_bounds must match!");
+        assert_eq!(rep_ob96.plans[0].ptr_iv_bounds[0].2, 96);
+
+        let st_nu_ptr = run_ssa_prefetch_pass(&mut f_nu_ptr, &cfg, None);
+        let st_nu_idx = run_ssa_prefetch_pass(&mut f_nu_idx, &cfg, None);
+        let st_ob96 = run_ssa_prefetch_pass(&mut f_ob96, &cfg, None);
+        assert_eq!(st_nu_ptr.tier1.injected_address_chains, 1, "48B 2-ptr Value must inject clamped PRFM!");
+        assert_eq!(st_nu_idx.tier1.injected_address_chains, 1, "48B indexed Value must inject clamped PRFM!");
+        assert_eq!(st_ob96.tier1.injected_address_chains, 1, "96B 2-ptr Obligation must inject clamped PRFM!");
+        f_nu_ptr.verify().expect("prefetched f_nu_ptr valid");
+        f_nu_idx.verify().expect("prefetched f_nu_idx valid");
+        f_ob96.verify().expect("prefetched f_ob96 valid");
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let nf_np = crate::emit_a64::compile_fn(&f_nu_ptr).expect("compile f_nu_ptr");
+            let nf_ni = crate::emit_a64::compile_fn(&f_nu_idx).expect("compile f_nu_idx");
+            let nf_ob = crate::emit_a64::compile_fn(&f_ob96).expect("compile f_ob96");
+            let count_prfm = |words: &[u32]| -> usize {
+                words
+                    .iter()
+                    .filter(|&&w| (w & 0xFFC0_001F) == 0xF980_0000 || (w & 0xFFE0_0C1F) == 0xF880_0000)
+                    .count()
+            };
+            assert!(count_prfm(&nf_np.words) >= 1, "48B 2-ptr Value must emit ARM64 PRFM!");
+            assert!(count_prfm(&nf_ni.words) >= 1, "48B indexed Value must emit ARM64 PRFM!");
+            assert!(count_prfm(&nf_ob.words) >= 1, "96B 2-ptr Obligation must emit ARM64 PRFM!");
+
+            unsafe extern "C" {
+                fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+                fn munmap(addr: *mut u8, len: usize) -> i32;
+                fn pthread_jit_write_protect_np(enabled: i32);
+                fn sys_icache_invalidate(start: *mut u8, len: usize);
+            }
+            let alloc_jit = |words: &[u32]| -> (*mut u8, usize) {
+                let blen = words.len() * 4;
+                let sz = (blen + 4095) & !4095;
+                let mem = unsafe { mmap(std::ptr::null_mut(), sz, 7, 0x1002 | 0x0800, -1, 0) };
+                assert_ne!(mem as isize, -1);
+                unsafe {
+                    pthread_jit_write_protect_np(0);
+                    std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, mem, blen);
+                    pthread_jit_write_protect_np(1);
+                    sys_icache_invalidate(mem, sz);
+                }
+                (mem, sz)
+            };
+            let (m_np, s_np) = alloc_jit(&nf_np.words);
+            let (m_ni, s_ni) = alloc_jit(&nf_ni.words);
+            let (m_ob, s_ob) = alloc_jit(&nf_ob.words);
+            let jit_np: extern "C" fn(*const u8, *const u8) -> u64 = unsafe { std::mem::transmute(m_np) };
+            let jit_ni: extern "C" fn(*const u8, usize) -> u64 = unsafe { std::mem::transmute(m_ni) };
+            let jit_ob: extern "C" fn(*const u8, *const u8) -> u64 = unsafe { std::mem::transmute(m_ob) };
+
+            #[repr(C)]
+            struct Value48 {
+                tag: u64,
+                ptr: *const u64,
+                pad: [u64; 4],
+            }
+            assert_eq!(std::mem::size_of::<Value48>(), 48);
+            #[repr(C)]
+            struct Obligation96 {
+                a: u64,
+                b: u64,
+                ptr: *const [u64; 2],
+                pad: [u64; 9],
+            }
+            assert_eq!(std::mem::size_of::<Obligation96>(), 96);
+
+            let payloads: Vec<u64> = (0..32u64).map(|i| i * 37 + 13).collect();
+            let pairs: Vec<[u64; 2]> = (0..32u64).map(|i| [i, i * 53 + 19]).collect();
+            let vals_mixed: Vec<Value48> = (0..32usize)
+                .map(|i| Value48 {
+                    tag: (i & 1) as u64,
+                    ptr: if i & 1 == 1 { &payloads[i] } else { std::ptr::null() },
+                    pad: [0; 4],
+                })
+                .collect();
+            let vals_all: Vec<Value48> = (0..32usize)
+                .map(|i| Value48 { tag: 1, ptr: &payloads[i], pad: [0; 4] })
+                .collect();
+            let obs: Vec<Obligation96> = (0..32usize)
+                .map(|i| Obligation96 { a: i as u64, b: 0, ptr: &pairs[i], pad: [0; 9] })
+                .collect();
+
+            for &len in &[0usize, 1, 2, 7, 15, 32] {
+                let np_start = vals_mixed.as_ptr() as *const u8;
+                let np_end = unsafe { vals_mixed.as_ptr().add(len) as *const u8 };
+                let exp_np: u64 = (0..len).filter(|i| i & 1 == 1).map(|i| payloads[i]).sum();
+                assert_eq!(jit_np(np_start, np_end), exp_np, "48B 2-ptr Value mixed NULL len={len}");
+
+                let exp_ni: u64 = (0..len).map(|i| payloads[i]).sum();
+                assert_eq!(jit_ni(vals_all.as_ptr() as *const u8, len), exp_ni, "48B indexed Value len={len}");
+
+                let ob_start = obs.as_ptr() as *const u8;
+                let ob_end = unsafe { obs.as_ptr().add(len) as *const u8 };
+                let exp_ob: u64 = (0..len).map(|i| pairs[i][1]).sum();
+                assert_eq!(jit_ob(ob_start, ob_end), exp_ob, "96B 2-ptr Obligation len={len}");
+            }
+
+            unsafe {
+                munmap(m_np, s_np);
+                munmap(m_ni, s_ni);
+                munmap(m_ob, s_ob);
+            }
+        }
+    }
+
+    /// Wave 127 (`#3145 §10`): Verifies Wu-Larus / LLVM `BPI` / Go `likely.go` static [`estimate_branch_probs`]
+    /// across ALL 8 rules (cold/trap, loop continue vs exit, 2-hop loop-entry guard, call-free vs call slow path,
+    /// pointer non-null, signed error sentinel `<s 0`, `Result::Ok == 0` continuation, early `Ret`), AND proves
+    /// `I-10` suppresses speculative prefetches inside statically unlikely (`< 20%`) call slow-path loop arms!
+    #[test]
+    fn i10_wave127_branch_prob_info_and_unlikely_arm_prefetch_suppression() {
+        // 1. Multi-rule CFG:
+        //    b0: `if ptr == 0 { ret 0 } else { b_signed }` (Rule 5: ptr != 0 -> 850 / 150)
+        //    b_signed: `if n <s 0 { trap } else { b_ok }` (Rule 1: trap -> 10 / 990)
+        //    b_ok: `if err_tag == 0 { b_guard } else { ret 1 }` (Rule 7: Result::Ok == 0 -> 800 / 200)
+        //    b_guard: `if len == 0 { ret 2 } else { b_pre -> b_hdr }` (Rule 3: 2-hop loop entry -> 900 / 100)
+        //    b_hdr (loop_depth = 1): `if iv <u len { b_body } else { b_exit }` (Rule 2: loop continue -> 900 / 100)
+        //    b_body: `if slow_cond == 0 { b_hot } else { b_slow_call }` (Rule 4: call-free vs call -> 820 / 180!)
+        //      - b_hot: loads `hot_p = ptrs[iv]; v = *hot_p` (HOT -> MUST prefetch!)
+        //      - b_slow_call: calls `ext(0)` + loads `cold_p = cold_ptrs[iv]; v = *cold_p` (UNLIKELY < 20% -> SUPPRESSED!)
+        let mut f = SsaFn::new(320, "bpi_all_rules_and_unlikely_arm_gate".into());
+        let (ptr_p, n_p, tag_p, len_p, hot_ptrs, cold_ptrs) = (
+            f.new_val(Ty::Ptr),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::Ptr),
+            f.new_val(Ty::Ptr),
+        );
+        f.params.extend([
+            (AbiReg::Gpr(0), Ty::Ptr, ptr_p),
+            (AbiReg::Gpr(1), Ty::I64, n_p),
+            (AbiReg::Gpr(2), Ty::I64, tag_p),
+            (AbiReg::Gpr(3), Ty::I64, len_p),
+            (AbiReg::Gpr(4), Ty::Ptr, hot_ptrs),
+            (AbiReg::Gpr(5), Ty::Ptr, cold_ptrs),
+        ]);
+        let b0 = f.new_block();
+        let b_null = f.new_block();
+        let b_signed = f.new_block();
+        let b_trap = f.new_block();
+        let b_ok = f.new_block();
+        let b_err = f.new_block();
+        let b_guard = f.new_block();
+        let b_empty = f.new_block();
+        let b_pre = f.new_block();
+        let b_hdr = f.new_block();
+        let b_body = f.new_block();
+        let b_hot = f.new_block();
+        let b_slow = f.new_block();
+        let b_latch = f.new_block();
+        let b_exit = f.new_block();
+        for &lb in &[b_hdr, b_body, b_hot, b_slow, b_latch] {
+            f.blocks[lb.index()].loop_depth = 1;
+        }
+        let (z0, c1, c2, ptr_i64) =
+            (f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64));
+        f.blocks[b0.index()].insts.extend([
+            Inst::Param { dst: ptr_p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: n_p, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: tag_p, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: len_p, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+            Inst::Param { dst: hot_ptrs, ty: Ty::Ptr, reg: AbiReg::Gpr(4) },
+            Inst::Param { dst: cold_ptrs, ty: Ty::Ptr, reg: AbiReg::Gpr(5) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            Inst::Const { dst: c2, ty: Ty::I64, val: 2 },
+            Inst::Bitcast { dst: ptr_i64, dst_ty: Ty::I64, src: ptr_p },
+        ]);
+        f.blocks[b0.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: ptr_i64, rhs: z0, then_bb: b_null, else_bb: b_signed };
+        f.blocks[b_null.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z0)]);
+        f.blocks[b_signed.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::SLt, lhs: n_p, rhs: z0, then_bb: b_trap, else_bb: b_ok };
+        f.blocks[b_trap.index()].term = Terminator::Trap;
+        f.blocks[b_ok.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: tag_p, rhs: z0, then_bb: b_guard, else_bb: b_err };
+        f.blocks[b_err.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c1)]);
+        f.blocks[b_guard.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: len_p, rhs: z0, then_bb: b_empty, else_bb: b_pre };
+        f.blocks[b_empty.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c2)]);
+        f.blocks[b_pre.index()].term = Terminator::Jump(b_hdr);
+
+        let (iv, acc, iv_n, acc_n, acc_hot, acc_slow) = (
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+            f.new_val(Ty::I64),
+        );
+        f.blocks[b_hdr.index()].phis.extend([
+            Phi { dst: iv, ty: Ty::I64, args: vec![(b_pre, z0), (b_latch, iv_n)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(b_pre, z0), (b_latch, acc_n)] },
+        ]);
+        f.blocks[b_hdr.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: len_p, then_bb: b_body, else_bb: b_exit };
+        f.blocks[b_body.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: n_p, rhs: z0, then_bb: b_hot, else_bb: b_slow };
+        let (hp, hv) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64));
+        f.blocks[b_hot.index()].insts.extend([
+            Inst::LoadIdx { dst: hp, ty: Ty::Ptr, base: hot_ptrs, idx: iv, scale: 3 },
+            Inst::Load { dst: hv, ty: Ty::I64, ptr: hp, off: 0 },
+            Inst::IntBin { dst: acc_hot, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: hv },
+        ]);
+        f.blocks[b_hot.index()].term = Terminator::Jump(b_latch);
+        let (cp, cv) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64));
+        f.blocks[b_slow.index()].insts.extend([
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(0),
+                args: Vec::new(),
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::LoadIdx { dst: cp, ty: Ty::Ptr, base: cold_ptrs, idx: iv, scale: 3 },
+            Inst::Load { dst: cv, ty: Ty::I64, ptr: cp, off: 0 },
+            Inst::IntBin { dst: acc_slow, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: cv },
+        ]);
+        f.blocks[b_slow.index()].term = Terminator::Jump(b_latch);
+        f.blocks[b_latch.index()].phis.push(Phi {
+            dst: acc_n,
+            ty: Ty::I64,
+            args: vec![(b_hot, acc_hot), (b_slow, acc_slow)],
+        });
+        f.blocks[b_latch.index()].insts.push(Inst::IntBinImm {
+            dst: iv_n,
+            ty: Ty::I64,
+            op: IntBinOp::Add,
+            lhs: iv,
+            imm: 1,
+        });
+        f.blocks[b_latch.index()].term = Terminator::Jump(b_hdr);
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+        f.verify().expect("bpi fn valid");
+
+        let bpi = estimate_branch_probs(&f);
+        assert_eq!(bpi.edge_prob_permille(b0, b_signed), 850, "ptr != 0 must be 85%");
+        assert_eq!(bpi.edge_prob_permille(b0, b_null), 150, "ptr == 0 must be 15%");
+        assert_eq!(bpi.edge_prob_permille(b_signed, b_ok), 990, "non-trap must be 99%");
+        assert_eq!(bpi.edge_prob_permille(b_signed, b_trap), 10, "trap must be 1%");
+        assert_eq!(bpi.edge_prob_permille(b_ok, b_guard), 800, "Result::Ok == 0 continuation must be 80%");
+        assert_eq!(bpi.edge_prob_permille(b_guard, b_pre), 900, "2-hop loop-entry guard must be 90%");
+        assert_eq!(bpi.edge_prob_permille(b_hdr, b_body), 900, "loop continue must be 90%");
+        assert_eq!(bpi.edge_prob_permille(b_body, b_hot), 820, "call-free fast arm must be 82%");
+        assert_eq!(bpi.edge_prob_permille(b_body, b_slow), 180, "call slow arm must be 18%");
+        assert!(!bpi.is_unlikely_in_loop(b_hot, b_hdr), "hot arm must NOT be unlikely");
+        assert!(bpi.is_unlikely_in_loop(b_slow, b_hdr), "18% call slow arm MUST be unlikely in loop!");
+
+        // Verify `I-10` prefetches ONLY `b_hot`'s `PointerArray` and suppresses `b_slow`'s!
+        let cfg = PrefetchConfig::for_target(PrefetchTarget::Arm64Apple).with_min_ring_body_insts(256);
+        let rep = analyze_fn(&f, &cfg, None);
+        assert_eq!(rep.plans.len(), 1);
+        assert_eq!(rep.plans[0].candidates.len(), 1, "unlikely call slow-path arm must be suppressed!");
+        assert_eq!(rep.plans[0].candidates[0].block, b_hot);
+
+        // Verify `FnFeatures` fast-gate helpers!
+        let feats = crate::FnFeatures::scan(&f);
+        assert!(feats.has(crate::FnFeatures::HAS_CYCLE) && feats.has(crate::FnFeatures::HAS_MEM_OP));
+        assert!(!feats.has(crate::FnFeatures::HAS_I8_LOAD));
+        assert_eq!(rewrite_byte_scan_loops_to_simd_dfa_with_features(&mut f, feats, true).loops_rewritten, 0);
+    }
+
+    /// Wave 127 (`#3145 §10`): Verifies (1) 1st-probe parallel bucket prefetch in `hashbrown` `RawTableGroup`
+    /// (`>= 3` ARM64 `PRFM`s: cur-group bucket + next `ctrl` + next bucket, bit-exact on 1-probe hits!),
+    /// (2) 2-hop `IndirectIndex` (`table[idx[i]].ptr & !7 -> *(ptr + 8)`) with same-line dedup (`>= 2` `PRFM`s!),
+    /// AND (3) write-only `LargeStride` non-temporal `PrefetchLocality::Stream` (`PSTL1STRM`) vs Read+Write `L1Keep`!
+    #[test]
+    fn i10_wave127_rawtable_first_probe_parallel_bucket_indirect_2hop_and_strm_write_jit() {
+        // 1. Real `hashbrown` negative-offset `RawTableGroup` (`ctrl - (pos + 1) * 16`, bucket loaded in separate
+        //    match block `rb_match != rb1`): verifies 1st-probe parallel bucket PRFM in `rb1` (0 `MUL`, 0 `next_pos`
+        //    ALU in header!) + next-ctrl + next-bucket PRFMs in `rb2` latch (`>= 3` ARM64 PRFMs total!).
+        let mut f_rt = SsaFn::new(321, "rawtable_first_probe_parallel_bucket".into());
+        let (ctrl, mask, target_h2) = (f_rt.new_val(Ty::Ptr), f_rt.new_val(Ty::I64), f_rt.new_val(Ty::I64));
+        f_rt.params.extend([
+            (AbiReg::Gpr(0), Ty::Ptr, ctrl),
+            (AbiReg::Gpr(1), Ty::I64, mask),
+            (AbiReg::Gpr(2), Ty::I64, target_h2),
+        ]);
+        let (rb0, rb1, rb_match, rb2, rb3) = (
+            f_rt.new_block(),
+            f_rt.new_block(),
+            f_rt.new_block(),
+            f_rt.new_block(),
+            f_rt.new_block(),
+        );
+        let rz0 = f_rt.new_val(Ty::I64);
+        f_rt.blocks[rb0.index()].insts.extend([
+            Inst::Param { dst: ctrl, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: mask, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: target_h2, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: rz0, ty: Ty::I64, val: 0 },
+        ]);
+        f_rt.blocks[rb0.index()].term = Terminator::Jump(rb1);
+        let (pos, stride, acc, pos_n, stride_n, acc_n, acc_m) = (
+            f_rt.new_val(Ty::I64),
+            f_rt.new_val(Ty::I64),
+            f_rt.new_val(Ty::I64),
+            f_rt.new_val(Ty::I64),
+            f_rt.new_val(Ty::I64),
+            f_rt.new_val(Ty::I64),
+            f_rt.new_val(Ty::I64),
+        );
+        f_rt.blocks[rb1.index()].phis.extend([
+            Phi { dst: pos, ty: Ty::I64, args: vec![(rb0, rz0), (rb2, pos_n)] },
+            Phi { dst: stride, ty: Ty::I64, args: vec![(rb0, rz0), (rb2, stride_n)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(rb0, rz0), (rb2, acc_n)] },
+        ]);
+        let (c_ptr, c_word, hit) = (f_rt.new_val(Ty::Ptr), f_rt.new_val(Ty::I64), f_rt.new_val(Ty::I64));
+        f_rt.blocks[rb1.index()].insts.extend([
+            Inst::PtrIdx { dst: c_ptr, base: ctrl, idx: pos, scale: 0 },
+            Inst::Load { dst: c_word, ty: Ty::I64, ptr: c_ptr, off: 0 },
+            Inst::IntBinImm { dst: hit, ty: Ty::I64, op: IntBinOp::And, lhs: c_word, imm: 0xFF },
+        ]);
+        f_rt.blocks[rb1.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: hit, rhs: target_h2, then_bb: rb_match, else_bb: rb2 };
+        // Separate match block (`b2 != bb`) loads `ctrl - (pos + 1) * 16` (`shl #4`, power-of-2 stride!).
+        let (pos_p1, shl4, ctrl_i64, b_addr, b_ptr, b_key, b_val) = (
+            f_rt.new_val(Ty::I64),
+            f_rt.new_val(Ty::I64),
+            f_rt.new_val(Ty::I64),
+            f_rt.new_val(Ty::I64),
+            f_rt.new_val(Ty::Ptr),
+            f_rt.new_val(Ty::I64),
+            f_rt.new_val(Ty::I64),
+        );
+        f_rt.blocks[rb_match.index()].insts.extend([
+            Inst::IntBinImm { dst: pos_p1, ty: Ty::I64, op: IntBinOp::Add, lhs: pos, imm: 1 },
+            Inst::IntBinImm { dst: shl4, ty: Ty::I64, op: IntBinOp::Shl, lhs: pos_p1, imm: 4 },
+            Inst::Bitcast { dst: ctrl_i64, dst_ty: Ty::I64, src: ctrl },
+            Inst::IntBin { dst: b_addr, ty: Ty::I64, op: IntBinOp::Sub, lhs: ctrl_i64, rhs: shl4 },
+            Inst::Bitcast { dst: b_ptr, dst_ty: Ty::Ptr, src: b_addr },
+            Inst::Load { dst: b_key, ty: Ty::I64, ptr: b_ptr, off: 0 },
+            Inst::Load { dst: b_val, ty: Ty::I64, ptr: b_ptr, off: 8 },
+            Inst::IntBin { dst: acc_m, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: b_val },
+        ]);
+        f_rt.blocks[rb_match.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: b_key, rhs: pos, then_bb: rb3, else_bb: rb2 };
+        let pos_sum = f_rt.new_val(Ty::I64);
+        f_rt.blocks[rb2.index()].phis.push(Phi {
+            dst: acc_n,
+            ty: Ty::I64,
+            args: vec![(rb1, acc), (rb_match, acc_m)],
+        });
+        f_rt.blocks[rb2.index()].insts.extend([
+            Inst::IntBinImm { dst: stride_n, ty: Ty::I64, op: IntBinOp::Add, lhs: stride, imm: 16 },
+            Inst::IntBin { dst: pos_sum, ty: Ty::I64, op: IntBinOp::Add, lhs: pos, rhs: stride_n },
+            Inst::IntBin { dst: pos_n, ty: Ty::I64, op: IntBinOp::And, lhs: pos_sum, rhs: mask },
+        ]);
+        f_rt.blocks[rb2.index()].term = Terminator::Jump(rb1);
+        f_rt.blocks[rb3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc_m)]);
+        f_rt.verify().expect("f_rt valid");
+
+        // 2. 2-Hop `IndirectIndex`: `idx = ids[i]; hdr = tbl[idx].hdr; raw_p = tbl[idx].tagged_ptr; acc += hdr + *(raw_p & !7 + 8)`!
+        let mut f_ind2 = SsaFn::new(322, "indirect_2hop_val_ptr_dedup".into());
+        let (ids, tbl, len) = (f_ind2.new_val(Ty::Ptr), f_ind2.new_val(Ty::Ptr), f_ind2.new_val(Ty::I64));
+        f_ind2.params.extend([
+            (AbiReg::Gpr(0), Ty::Ptr, ids),
+            (AbiReg::Gpr(1), Ty::Ptr, tbl),
+            (AbiReg::Gpr(2), Ty::I64, len),
+        ]);
+        let (ib0, ib1, ib2, ib3) = (f_ind2.new_block(), f_ind2.new_block(), f_ind2.new_block(), f_ind2.new_block());
+        let iz0 = f_ind2.new_val(Ty::I64);
+        f_ind2.blocks[ib0.index()].insts.extend([
+            Inst::Param { dst: ids, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: tbl, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: iz0, ty: Ty::I64, val: 0 },
+        ]);
+        f_ind2.blocks[ib0.index()].term = Terminator::Jump(ib1);
+        let (iv, iacc, iv_n, iacc_n) = (
+            f_ind2.new_val(Ty::I64),
+            f_ind2.new_val(Ty::I64),
+            f_ind2.new_val(Ty::I64),
+            f_ind2.new_val(Ty::I64),
+        );
+        f_ind2.blocks[ib1.index()].phis.extend([
+            Phi { dst: iv, ty: Ty::I64, args: vec![(ib0, iz0), (ib2, iv_n)] },
+            Phi { dst: iacc, ty: Ty::I64, args: vec![(ib0, iz0), (ib2, iacc_n)] },
+        ]);
+        f_ind2.blocks[ib1.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: len, then_bb: ib2, else_bb: ib3 };
+        let (id32, id64, ent_p, hdr_v, raw_vp, clean_i64, clean_p, pay_v, sum1) = (
+            f_ind2.new_val(Ty::I32),
+            f_ind2.new_val(Ty::I64),
+            f_ind2.new_val(Ty::Ptr),
+            f_ind2.new_val(Ty::I64),
+            f_ind2.new_val(Ty::I64),
+            f_ind2.new_val(Ty::I64),
+            f_ind2.new_val(Ty::Ptr),
+            f_ind2.new_val(Ty::I64),
+            f_ind2.new_val(Ty::I64),
+        );
+        f_ind2.blocks[ib2.index()].insts.extend([
+            Inst::LoadIdx { dst: id32, ty: Ty::I32, base: ids, idx: iv, scale: 2 },
+            Inst::ZExt { dst: id64, src_ty: Ty::I32, dst_ty: Ty::I64, src: id32 },
+            Inst::PtrIdx { dst: ent_p, base: tbl, idx: id64, scale: 4 }, // 16-byte entry `{ hdr: u64, tagged_ptr: u64 }`
+            Inst::Load { dst: hdr_v, ty: Ty::I64, ptr: ent_p, off: 0 },
+            Inst::Load { dst: raw_vp, ty: Ty::I64, ptr: ent_p, off: 8 },
+            Inst::IntBinImm { dst: clean_i64, ty: Ty::I64, op: IntBinOp::And, lhs: raw_vp, imm: !7u64 },
+            Inst::Bitcast { dst: clean_p, dst_ty: Ty::Ptr, src: clean_i64 },
+            Inst::Load { dst: pay_v, ty: Ty::I64, ptr: clean_p, off: 8 },
+            Inst::IntBin { dst: sum1, ty: Ty::I64, op: IntBinOp::Add, lhs: hdr_v, rhs: pay_v },
+            Inst::IntBin { dst: iacc_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iacc, rhs: sum1 },
+            Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ]);
+        f_ind2.blocks[ib2.index()].term = Terminator::Jump(ib1);
+        f_ind2.blocks[ib3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, iacc)]);
+        f_ind2.verify().expect("f_ind2 valid");
+
+        // 3. Write-only `LargeStride` (`stride = 256`) -> must select `PrefetchLocality::Stream` (`PSTL1STRM`!).
+        let mut f_strm = SsaFn::new(323, "large_stride_write_only_strm".into());
+        let (sptr, slen, sval) = (f_strm.new_val(Ty::Ptr), f_strm.new_val(Ty::I64), f_strm.new_val(Ty::I64));
+        f_strm.params.extend([
+            (AbiReg::Gpr(0), Ty::Ptr, sptr),
+            (AbiReg::Gpr(1), Ty::I64, slen),
+            (AbiReg::Gpr(2), Ty::I64, sval),
+        ]);
+        let (sb0, sb1, sb2, sb3) = (f_strm.new_block(), f_strm.new_block(), f_strm.new_block(), f_strm.new_block());
+        let sz0 = f_strm.new_val(Ty::I64);
+        f_strm.blocks[sb0.index()].insts.extend([
+            Inst::Param { dst: sptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: slen, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: sval, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: sz0, ty: Ty::I64, val: 0 },
+        ]);
+        f_strm.blocks[sb0.index()].term = Terminator::Jump(sb1);
+        let (scur, si, scur_n, si_n, scur_i64, scur_n_i64) = (
+            f_strm.new_val(Ty::Ptr),
+            f_strm.new_val(Ty::I64),
+            f_strm.new_val(Ty::Ptr),
+            f_strm.new_val(Ty::I64),
+            f_strm.new_val(Ty::I64),
+            f_strm.new_val(Ty::I64),
+        );
+        f_strm.blocks[sb1.index()].phis.extend([
+            Phi { dst: scur, ty: Ty::Ptr, args: vec![(sb0, sptr), (sb2, scur_n)] },
+            Phi { dst: si, ty: Ty::I64, args: vec![(sb0, sz0), (sb2, si_n)] },
+        ]);
+        f_strm.blocks[sb1.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: si, rhs: slen, then_bb: sb2, else_bb: sb3 };
+        f_strm.blocks[sb2.index()].insts.extend([
+            Inst::Store { ty: Ty::I64, ptr: scur, off: 0, val: sval },
+            Inst::Bitcast { dst: scur_i64, dst_ty: Ty::I64, src: scur },
+            Inst::IntBinImm { dst: scur_n_i64, ty: Ty::I64, op: IntBinOp::Add, lhs: scur_i64, imm: 256 },
+            Inst::Bitcast { dst: scur_n, dst_ty: Ty::Ptr, src: scur_n_i64 },
+            Inst::IntBinImm { dst: si_n, ty: Ty::I64, op: IntBinOp::Add, lhs: si, imm: 1 },
+        ]);
+        f_strm.blocks[sb2.index()].term = Terminator::Jump(sb1);
+        f_strm.blocks[sb3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, si)]);
+        f_strm.verify().expect("f_strm valid");
+
+        let cfg = PrefetchConfig::for_target(PrefetchTarget::Arm64Apple)
+            .with_min_ring_body_insts(256)
+            .with_raw_table_group(true);
+        let rep_ind2 = analyze_fn(&f_ind2, &cfg, None);
+        assert_eq!(rep_ind2.plans.len(), 1);
+        assert_eq!(rep_ind2.plans[0].candidates.len(), 1, "same-line hdr+tagged_ptr must dedup to 1 candidate!");
+        assert!(
+            matches!(
+                rep_ind2.plans[0].candidates[0].kind,
+                PrefetchKind::IndirectIndex {
+                    elem_stride: 16,
+                    value_ptr_deref: Some(HashValPtrHop2 { deref_off: 8, tag_mask, .. }),
+                    ..
+                } if tag_mask == !7u64
+            ),
+            "expected 2-hop IndirectIndex with preserved value_ptr_deref; got {:?}",
+            rep_ind2.plans[0].candidates[0].kind
+        );
+
+        let rep_strm = analyze_fn(&f_strm, &cfg, None);
+        assert_eq!(rep_strm.plans.len(), 1);
+        assert_eq!(rep_strm.plans[0].candidates[0].access, PrefetchAccess::Write);
+        assert_eq!(
+            rep_strm.plans[0].candidates[0].locality,
+            PrefetchLocality::Stream,
+            "write-only LargeStride must emit non-temporal Stream (PSTL1STRM)!"
+        );
+
+        let st_rt = run_ssa_prefetch_pass(&mut f_rt, &cfg, None);
+        let st_ind2 = run_ssa_prefetch_pass(&mut f_ind2, &cfg, None);
+        let st_strm = run_ssa_prefetch_pass(&mut f_strm, &cfg, None);
+        assert_eq!(st_rt.tier1.injected_address_chains, 1);
+        assert_eq!(st_ind2.tier1.injected_address_chains, 1);
+        assert_eq!(st_strm.tier1.injected_address_chains, 1);
+        f_rt.verify().expect("prefetched f_rt valid");
+        let rt_hdr_pfs = f_rt.blocks[rb1.index()].insts.iter().filter(|i| matches!(i, Inst::Prefetch { .. })).count();
+        let rt_latch_pfs = f_rt.blocks[rb2.index()].insts.iter().filter(|i| matches!(i, Inst::Prefetch { .. })).count();
+        assert_eq!(rt_hdr_pfs, 1, "header must hold ONLY 1st-probe parallel bucket PRFM (zero multi-probe bloat on 1-probe hits!)");
+        assert_eq!(rt_latch_pfs, 2, "latch must hold probe #2+ lookahead (next ctrl + next bucket) PRFMs!");
+        f_ind2.verify().expect("prefetched f_ind2 valid");
+        f_strm.verify().expect("prefetched f_strm valid");
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let nf_rt = crate::emit_a64::compile_fn(&f_rt).expect("compile f_rt");
+            let nf_ind2 = crate::emit_a64::compile_fn(&f_ind2).expect("compile f_ind2");
+            let nf_strm = crate::emit_a64::compile_fn(&f_strm).expect("compile f_strm");
+            let count_prfm = |words: &[u32]| -> usize {
+                words
+                    .iter()
+                    .filter(|&&w| (w & 0xFFC0_001F) == 0xF980_0000 || (w & 0xFFE0_0C1F) == 0xF880_0000)
+                    .count()
+            };
+            // 1st-probe parallel bucket + next ctrl + next bucket = >= 3 ARM64 PRFMs!
+            assert!(
+                count_prfm(&nf_rt.words) >= 3,
+                "RawTableGroup with 1st-probe parallel bucket must emit >= 3 ARM64 PRFMs, got {}",
+                count_prfm(&nf_rt.words)
+            );
+            // Hop-1 clamped lookahead + Hop-2 tag-stripped post-load = >= 2 ARM64 PRFMs!
+            assert!(
+                count_prfm(&nf_ind2.words) >= 2,
+                "2-hop IndirectIndex must emit >= 2 ARM64 PRFMs, got {}",
+                count_prfm(&nf_ind2.words)
+            );
+            // Write-only LargeStride must emit `PSTL1STRM` (`prfop = 0x11` in bits [4:0])!
+            let has_pstl1strm = nf_strm
+                .words
+                .iter()
+                .any(|&w| ((w & 0xFFC0_001F) == 0xF980_0011) || ((w & 0xFFE0_0C1F) == 0xF880_0011));
+            assert!(has_pstl1strm, "write-only LargeStride must encode ARM64 PRFM/PRFUM PSTL1STRM (0x11)!");
+
+            unsafe extern "C" {
+                fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+                fn munmap(addr: *mut u8, len: usize) -> i32;
+                fn pthread_jit_write_protect_np(enabled: i32);
+                fn sys_icache_invalidate(start: *mut u8, len: usize);
+            }
+            let alloc_jit = |words: &[u32]| -> (*mut u8, usize) {
+                let blen = words.len() * 4;
+                let sz = (blen + 4095) & !4095;
+                let mem = unsafe { mmap(std::ptr::null_mut(), sz, 7, 0x1002 | 0x0800, -1, 0) };
+                assert_ne!(mem as isize, -1);
+                unsafe {
+                    pthread_jit_write_protect_np(0);
+                    std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, mem, blen);
+                    pthread_jit_write_protect_np(1);
+                    sys_icache_invalidate(mem, sz);
+                }
+                (mem, sz)
+            };
+            let (m_rt, s_rt) = alloc_jit(&nf_rt.words);
+            let (m_ind2, s_ind2) = alloc_jit(&nf_ind2.words);
+            let jit_rt: extern "C" fn(*const u8, u64, u64) -> u64 = unsafe { std::mem::transmute(m_rt) };
+            let jit_ind2: extern "C" fn(*const u32, *const u64, usize) -> u64 = unsafe { std::mem::transmute(m_ind2) };
+
+            #[repr(C)]
+            struct RtBucket16 {
+                k: u64,
+                v: u64,
+            }
+            let mut arena = vec![0u8; 64 * 16 + 80];
+            let ctrl_ptr = unsafe { arena.as_mut_ptr().add(64 * 16) };
+            for p in 0..64usize {
+                let b_dst = unsafe { (ctrl_ptr as *mut u8).sub((p + 1) * 16) as *mut RtBucket16 };
+                unsafe {
+                    std::ptr::write(b_dst, RtBucket16 { k: p as u64, v: (p as u64) * 23 + 7 });
+                    *ctrl_ptr.add(p) = (p as u8) + 1;
+                }
+            }
+            // Verify 1-probe hit (pos=0) AND multi-probe (0 -> 16 -> 48)!
+            assert_eq!(jit_rt(ctrl_ptr, 63, 1), 7, "1-probe hit must be bit-exact!");
+            assert_eq!(jit_rt(ctrl_ptr, 63, 17), 16 * 23 + 7, "2-probe hit must be bit-exact!");
+
+            #[repr(C, align(16))]
+            struct PayObj {
+                tag: u64,
+                val: u64,
+            }
+            #[repr(C)]
+            struct Entry16 {
+                hdr: u64,
+                tagged_p: usize,
+            }
+            let objs: Vec<PayObj> = (0..32u64).map(|i| PayObj { tag: i, val: i * 89 + 11 }).collect();
+            let ents: Vec<Entry16> = (0..32usize)
+                .map(|i| Entry16 { hdr: (i as u64) * 5 + 3, tagged_p: (&objs[i] as *const PayObj as usize) | (i & 7) })
+                .collect();
+            let qids: Vec<u32> = (0..24u32).map(|i| (i * 7 + 3) & 31).collect();
+            for &n in &[0usize, 1, 5, 13, 24] {
+                let exp: u64 = qids[..n]
+                    .iter()
+                    .map(|&id| ents[id as usize].hdr + objs[id as usize].val)
+                    .sum();
+                assert_eq!(jit_ind2(qids.as_ptr(), ents.as_ptr() as *const u64, n), exp, "2-hop indirect n={n}");
+            }
+
+            unsafe {
+                munmap(m_rt, s_rt);
+                munmap(m_ind2, s_ind2);
             }
         }
     }

@@ -336,6 +336,8 @@ impl<'w> Chk<'w> {
                 arbitrary_self_types,
                 has_closure_like: false,
                 has_deref_pred,
+                waiting_method: NONE,
+                probe_limit: NONE,
             });
             n += b.len() as u32;
         }
@@ -371,6 +373,7 @@ impl<'w> Chk<'w> {
             if !keep_solver_caches {
                 sc.tmp.mod_has_alias.clear();
                 sc.tmp.sibling_scopes.clear();
+                sc.tmp.inh_imp_bounded.clear();
             }
         }
         move_chk_scratch!(to_chk sc, {

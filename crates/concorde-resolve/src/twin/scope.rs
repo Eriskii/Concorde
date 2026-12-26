@@ -186,7 +186,7 @@ fn block_extern_crate(t: &Tab<'_>, a: &Arena<'_>, blk: u32, name: u32, cr: u32, 
             continue;
         }
         let src = a.payload[cur as usize];
-        let target = if src == sym::KW_SELF_LOWER { cr } else { t.ext_find(cr, src, m) };
+        let target = if src == sym::KW_SELF_LOWER { cr } else { t.ext_lookup(cr, src, m) };
         if target != NONE {
             r = res::make(res::DEF, t.croot_def[target as usize]);
         }
@@ -543,6 +543,8 @@ pub(super) struct Words {
     pub ns_last: u32,
     pub qself: bool,
     pub nt: u32,
+    /// Bare generic argument `Foo<N>`: retry the value namespace only after a type miss.
+    pub may_be_const: bool,
     /// An identifier pattern that may name a constant (no `ref`, `mut` or `@`).
     pub pbc: bool,
 }
@@ -550,7 +552,15 @@ pub(super) struct Words {
 impl Default for Words {
     #[inline]
     fn default() -> Self {
-        Self { sw: [0; PATH_MAX_SEGS], cnt: 0, ns_last: NS_VALUE, qself: false, nt: 0, pbc: false }
+        Self {
+            sw: [0; PATH_MAX_SEGS],
+            cnt: 0,
+            ns_last: NS_VALUE,
+            qself: false,
+            nt: 0,
+            may_be_const: false,
+            pbc: false,
+        }
     }
 }
 
@@ -571,6 +581,7 @@ pub(super) fn node_words_into<const SINGLE: bool>(
     wd.ns_last = NS_VALUE;
     wd.qself = false;
     wd.nt = 0;
+    wd.may_be_const = false;
     wd.pbc = false;
     let fl = a.flags(i);
     if x == kk(k::PAT_IDENT) || x == kk(k::PAT_FIELD) || x == kk(k::E_FIELD_INIT) {
@@ -610,6 +621,10 @@ pub(super) fn node_words_into<const SINGLE: bool>(
     }
     if x == kk(k::TY_PATH) || x == kk(k::TRAIT_BOUND) {
         wd.ns_last = NS_TYPE;
+        if x == kk(k::TY_PATH) && wd.cnt == 1 && !wd.qself && a.size(i) == 2 {
+            let p = a.parent[i as usize];
+            wd.may_be_const = crate::query::may_be_const(a.kind(p) as u16, a.flags(p), a.flags(i + 1));
+        }
     } else {
         // A struct literal's or pattern's path (its first child) names a type; a path after it is the `..base` value.
         let p = a.parent[i as usize];
@@ -652,6 +667,13 @@ impl BlockGlobs {
     #[inline]
     pub(super) fn reset_slot(&mut self, idx: usize) {
         self.entries[idx].1 = Self::UNINIT;
+    }
+
+    #[inline]
+    pub(super) fn reset_range(&mut self, nb: usize) {
+        for slot in &mut self.entries[..nb] {
+            slot.1 = Self::UNINIT;
+        }
     }
 }
 
@@ -764,8 +786,8 @@ impl<const N: usize> NameCache<N> {
     }
 }
 
-/// `scope_first`: block items and `use`s (innermost first; a const used as a generic argument as a value), then
-/// `first_named`, through the cache.
+/// `scope_first`: block items and `use`s (innermost first), then `first_named_cached` in the same namespace, through
+/// the cache.
 #[allow(clippy::too_many_arguments)]
 fn scope_first<const N: usize>(
     t: &Tab<'_>,
@@ -780,36 +802,61 @@ fn scope_first<const N: usize>(
     ed: u32,
     w0: u32,
     ns0: u32,
-    ns_last: u32,
-    n: u32,
     flags: &mut u32,
     o: &mut u32,
     m: &mut Meter,
     d_no_generics: bool,
     mc: Option<&mut ModCache>,
-    mut bg: Option<&mut BlockGlobs>,
+    bg: Option<&mut BlockGlobs>,
 ) -> u32 {
-    let single_ty = n == 1 && ns_last == NS_TYPE;
-    let x = ns0 | (single_ty as u32) << 2;
     let top = blocks.last().map_or(NONE, |b| b.0);
     let slot = if N == NAME_CACHE {
-        (w0 ^ dd.wrapping_mul(7) ^ top.wrapping_mul(13)) as usize & (N - 1)
+        (w0 ^ ns0 ^ dd.wrapping_mul(7) ^ top.wrapping_mul(13)) as usize & (N - 1)
     } else {
-        // Mix namespace `x` into the slot index on the single-pass fast path so `NS_TYPE`/`NS_VALUE` lookups of the
+        // Mix namespace `ns0` into the slot index on the single-pass fast path so `NS_TYPE`/`NS_VALUE` lookups of the
         // same identifier (e.g. `Foo::new()` vs tuple struct ctor `Foo(..)`) never thrash the same cache line.
         let h = w0.wrapping_mul(0x9E37_79B1)
-            ^ x.wrapping_mul(0x85EB_CA77)
+            ^ ns0.wrapping_mul(0x85EB_CA77)
             ^ dd.wrapping_mul(0xC2B2_AE35)
             ^ top.wrapping_mul(0x27D4_EB2D);
         ((h ^ (h >> 16)) as usize) & (N - 1)
     };
-    if nc.slot_epoch[slot] == nc.epoch && nc.key[slot] == [w0, x, dd, top] {
+    if nc.slot_epoch[slot] == nc.epoch && nc.key[slot] == [w0, ns0, dd, top] {
         *flags |= nc.val[slot][1];
         return nc.val[slot][0];
     }
+    let mut first = block_name(t, a, d0, blocks, d, mm, cr, ed, w0, ns0, o, m, bg);
+    let mut fl = 0u32;
+    if first == 0 {
+        first = first_named_cached(t, a, d0, dd, mm, cr, w0, ns0, &mut fl, o, m, d_no_generics, mc);
+    }
+    nc.slot_epoch[slot] = nc.epoch;
+    nc.key[slot] = [w0, ns0, dd, top];
+    nc.val[slot] = [first, fl];
+    *flags |= fl;
+    first
+}
+
+/// Only block items and `use`s (innermost first), before enclosing-generic / module fallback.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn block_name(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    blocks: &[(u32, u32)],
+    d: u32,
+    mm: u32,
+    cr: u32,
+    ed: u32,
+    w0: u32,
+    ns0: u32,
+    o: &mut u32,
+    m: &mut Meter,
+    mut bg: Option<&mut BlockGlobs>,
+) -> u32 {
     let need_item = if ns0 == NS_TYPE { BS_TYPE } else { BS_VAL };
     let mut first = 0u32;
-    let mut fl = 0u32;
     let mut r = blocks.len();
     while r > 0 && first == 0 {
         let (blk, bm) = blocks[r - 1];
@@ -831,24 +878,6 @@ fn scope_first<const N: usize>(
         }
         r -= 1;
     }
-    if first == 0 && single_ty {
-        // A const item or const parameter used as a generic argument.
-        let mut r = blocks.len();
-        while r > 0 && first == 0 {
-            let (blk, bm) = blocks[r - 1];
-            if bm & BS_VAL != 0 {
-                first = block_item(a, d0, blk, w0, NS_VALUE, o, m);
-            }
-            r -= 1;
-        }
-    }
-    if first == 0 {
-        first = first_named_cached(t, a, d0, dd, mm, cr, w0, ns0, ns_last, n, &mut fl, o, m, d_no_generics, mc);
-    }
-    nc.slot_epoch[slot] = nc.epoch;
-    nc.key[slot] = [w0, x, dd, top];
-    nc.val[slot] = [first, fl];
-    *flags |= fl;
     first
 }
 
@@ -901,32 +930,37 @@ pub(super) fn resolve_words_fast<const N: usize>(
     if !wd.qself && wd.cnt > 0 && w0 < seg::SPECIAL {
         let ns0 = if wd.cnt == 1 { wd.ns_last } else { NS_TYPE };
         if first == 0 {
-            first = scope_first(
-                t,
-                a,
-                d0,
-                nc,
-                blocks,
-                d,
-                dd,
-                mm,
-                cr,
-                ed,
-                w0,
-                ns0,
-                wd.ns_last,
-                n,
-                &mut p.flags,
-                o,
-                m,
-                d_no_generics,
-                mc.as_deref_mut(),
-                bg.as_deref_mut(),
-            );
+            let mut lookup = |ns| {
+                scope_first(
+                    t,
+                    a,
+                    d0,
+                    nc,
+                    blocks,
+                    d,
+                    dd,
+                    mm,
+                    cr,
+                    ed,
+                    w0,
+                    ns,
+                    &mut p.flags,
+                    o,
+                    m,
+                    d_no_generics,
+                    mc.as_deref_mut(),
+                    bg.as_deref_mut(),
+                )
+            };
+            first = lookup(ns0);
+            if first == 0 && wd.may_be_const {
+                first = lookup(NS_VALUE);
+            }
         }
-        if first != 0 {
-            return resolve_tail(t, d0, &wd.sw, n, 1, first, NONE, mm, wd.ns_last, p.flags, o, m);
+        if first == 0 {
+            return PathOut { res: res::make(res::ERR, 0), rest: n, flags: p.flags | pf::UNRESOLVED };
         }
+        return resolve_tail(t, d0, &wd.sw, n, 1, first, NONE, mm, wd.ns_last, p.flags, o, m);
     }
     let nt = wd.nt;
     if wd.qself && !blocks.is_empty() && nt != 0 && nt <= n && w0 < seg::SPECIAL {
@@ -945,8 +979,6 @@ pub(super) fn resolve_words_fast<const N: usize>(
             ed,
             w0,
             NS_TYPE,
-            NS_TYPE,
-            nt,
             &mut p.flags,
             o,
             m,
@@ -1010,7 +1042,12 @@ pub(super) fn def_site_retry(
     let q = if wd.qself {
         resolve_qself(t, a, d0, dd, sm, scr, &wd.sw, n, wd.nt, wd.ns_last, ed, o, m)
     } else {
-        resolve_segs(t, a, d0, dd, sm, scr, &wd.sw, n, wd.ns_last, ed, o, m)
+        let q = resolve_segs(t, a, d0, dd, sm, scr, &wd.sw, n, wd.ns_last, ed, o, m);
+        if wd.may_be_const && unresolved(&q) {
+            resolve_segs(t, a, d0, dd, sm, scr, &wd.sw, n, NS_VALUE, ed, o, m)
+        } else {
+            q
+        }
     };
     if unresolved(&q) { p } else { q }
 }

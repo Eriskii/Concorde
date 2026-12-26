@@ -152,12 +152,12 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    /// Stages a `17..=32B` return value into `n_words` (`3` or `4`) fresh `TY_I64` frame slots for `x0..=x3` return
-    /// (`OP_ARG 0..n_words` + `OP_RET`), zero-extending any partial final word so upper bytes are deterministic and
-    /// subsequent `drop_live()` cannot clobber the staged return words.
-    pub(crate) fn stage_ret_words(&mut self, v: V, size: u32, n_words: usize) -> R<[Slot; 4]> {
-        debug_assert!(matches!(n_words, 3 | 4) && size > 16 && size <= (n_words as u32) * 8);
-        let mut ws = [0 as Slot; 4];
+    /// Stages a `17..=64B` value into `n_words` (`3..=8`) fresh `TY_I64` frame slots for `x0..=x7` return/arg passing
+    /// (`OP_ARG 0..n_words` + `OP_RET` / `OP_CALL`), zero-extending any partial final word so upper bytes are
+    /// deterministic and subsequent `drop_live()` cannot clobber the staged return words.
+    pub(crate) fn stage_ret_words(&mut self, v: V, size: u32, n_words: usize) -> R<[Slot; 8]> {
+        debug_assert!(matches!(n_words, 3..=8) && size > 16 && size <= (n_words as u32) * 8);
+        let mut ws = [0 as Slot; 8];
         for w in &mut ws[..n_words] {
             *w = self.tmp(TY_I64);
         }
@@ -308,7 +308,7 @@ impl Fx<'_, '_, '_> {
                     };
                     args.push((TY_I128, w));
                 }
-                ArgAbi::W24 | ArgAbi::W32 => {
+                ArgAbi::W24 | ArgAbi::W32 | ArgAbi::W40 | ArgAbi::W48 => {
                     if let V::Mem(q) = v
                         && let Some(i) = self.built_args.iter().position(|&b| crate::expr::same_pl(b, q))
                     {
@@ -375,7 +375,7 @@ impl Fx<'_, '_, '_> {
             _ => None,
         };
         // Forward GPR scalar call results directly into an alias-free `Base::Fr` destination slot, and forward exact
-        // 8B (`W8` non-scalar) / 16B (`W16`) / 24B (`W24`) / 32B (`W32`) aggregate returns directly into an 8B-aligned
+        // 8B (`W8` non-scalar) / 16B (`W16`) / 24..=48B (`W24..=W48`) aggregate returns directly into an 8B-aligned
         // `Base::Fr` `sret_dst` to avoid temp slot + copies.
         let direct_sc = if rabi == RetAbi::W8
             && let Some(ty) = rtl.sc
@@ -391,7 +391,7 @@ impl Fx<'_, '_, '_> {
             None
         };
         let direct_agg = if direct_sc.is_none()
-            && matches!(rabi, RetAbi::W8 | RetAbi::W16 | RetAbi::W24 | RetAbi::W32)
+            && (matches!(rabi, RetAbi::W8 | RetAbi::W16) || rabi.is_multi_word())
             && rtl.sc.is_none()
             && let Some((t, d)) = self.sret_dst
             && t == ret
@@ -424,7 +424,7 @@ impl Fx<'_, '_, '_> {
                 self.b.op(OP_RETVAL, TY_I64, k as u16, slot + 8 * k, 0, 0);
             }
             Some(slot)
-        } else if matches!(rabi, RetAbi::W24 | RetAbi::W32) {
+        } else if rabi.is_multi_word() {
             let n_words = rabi.words();
             let bytes = n_words * 8;
             let slot = self.b.slot_bytes(bytes, 8);
@@ -452,7 +452,9 @@ impl Fx<'_, '_, '_> {
         Ok(match (rabi, r) {
             (RetAbi::Zst, _) => V::Zst,
             (RetAbi::Ind, _) => V::Mem(rpl.unwrap()),
-            (RetAbi::W24 | RetAbi::W32, Some(s)) => V::Mem(fr_pl(s)),
+            (RetAbi::W24 | RetAbi::W32 | RetAbi::W40 | RetAbi::W48 | RetAbi::W56 | RetAbi::W64, Some(s)) => {
+                V::Mem(fr_pl(s))
+            }
             (RetAbi::W8 | RetAbi::W16, Some(s)) => match rtl.sc {
                 // Word-sized result slot: a narrower value outside its direct reach moves to a slot of its own.
                 Some(ty) if tsize(ty) < 8 && s + tsize(ty) > crate::place::reach(ty) => {
@@ -496,7 +498,7 @@ impl Fx<'_, '_, '_> {
             _ => None,
         };
         let saved = self.unwind_override.replace(0);
-        let r = if matches!(rabi, RetAbi::W24 | RetAbi::W32) {
+        let r = if rabi.is_multi_word() {
             let n_words = rabi.words();
             let bytes = n_words * 8;
             let slot = self.b.slot_bytes(bytes, 8);
@@ -513,7 +515,11 @@ impl Fx<'_, '_, '_> {
         self.note_arg_objs(arg_objs);
         let v = match (rabi, r, rpl) {
             (RetAbi::Ind, _, Some(p)) => V::Mem(p),
-            (RetAbi::W8 | RetAbi::W16 | RetAbi::W24 | RetAbi::W32, Some(s), _) => self.load_v(fr_pl(s), &rtl),
+            (
+                RetAbi::W8 | RetAbi::W16 | RetAbi::W24 | RetAbi::W32 | RetAbi::W40 | RetAbi::W48 | RetAbi::W56 | RetAbi::W64,
+                Some(s),
+                _,
+            ) => self.load_v(fr_pl(s), &rtl),
             _ => V::Zst,
         };
         self.emit_ret_value(Some((v, ret)), false)?;
@@ -1714,6 +1720,8 @@ impl Fx<'_, '_, '_> {
                 ArgAbi::W16 => irtys.push(TY_I128),
                 ArgAbi::W24 => irtys.extend_from_slice(&[TY_I64; 3]),
                 ArgAbi::W32 => irtys.extend_from_slice(&[TY_I64; 4]),
+                ArgAbi::W40 => irtys.extend_from_slice(&[TY_I64; 5]),
+                ArgAbi::W48 => irtys.extend_from_slice(&[TY_I64; 6]),
                 ArgAbi::Ind => irtys.push(TY_PTR),
             }
         }

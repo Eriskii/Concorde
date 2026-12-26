@@ -780,16 +780,15 @@ __attribute__((noinline)) bool can_skip_store(device const uint* blob, Op curr, 
 }
 
 // Register-cache mirror word `mov/uxtb/uxth r{rd}, r{src}` when `op` has a valid `unpack_fd` (`x12..x15` / `x19..x26`)
-// and is a GPR `OP_PARAM` (`sub = 0..=7`), GPR `OP_RETVAL` (`sub = 0` for `TY_I8..=TY_I64|TY_PTR`, `sub = 1..=3` for
-// `TY_I64` `x1..=x3`), or produces a clean GPR scalar (`op_prod_kind` in `1..=4`), else `0` (twin: `Tables::fill_d_mov`).
+// and is a GPR `OP_PARAM` (`sub = 0..=7`), GPR `OP_RETVAL` (`sub = 0` for `TY_I8..=TY_I64|TY_PTR`, `sub = 1..=7` for
+// `TY_I64` `x1..=x7`), or produces a clean GPR scalar (`op_prod_kind` in `1..=4`), else `0` (twin: `Tables::fill_d_mov`).
 __attribute__((noinline)) uint fill_d_mov(device const uint* blob, Op op) {
     uint rd = cache_reg(unpack_fd(uint(op.flags)));
     if (rd == 0u || op.code == OP_STORE_IDX) return 0u;
     if (op.code == OP_PARAM || op.code == OP_RETVAL) {
         uint src = uint(op.flags) & 7u;
-        if (op.code == OP_RETVAL) {
-            if (src >= 1u && src <= 3u) return (op.ty == 3u) ? (0xAA0003E0u | (src << 16u) | rd) : 0u;
-            if (src != 0u) return 0u;
+        if (op.code == OP_RETVAL && src >= 1u) {
+            return (op.ty == 3u) ? (0xAA0003E0u | (src << 16u) | rd) : 0u;
         }
         if (op.ty == 0u) return 0x53001C00u | (src << 5u) | rd;       // uxtb w{rd}, w{src}
         if (op.ty == 1u) return 0x53003C00u | (src << 5u) | rd;       // uxth w{rd}, w{src}

@@ -180,7 +180,13 @@ fn skip_expr_in(r: &Rec, start: usize, allow_2024: bool) -> u32 {
         } else if k == kind::PUNCT {
             // A glued operator is one step: the second `<` of `a << b` does not open a qualified path.
             let c = r.v.aux[i] as u8;
-            i += glue_len(&r.v, i, r.end);
+            let len = glue_len(&r.v, i, r.end);
+            // A lone `:` is never an infix expression operator (`tag: expr` must not match `$e:expr`); keep `'label:`
+            // (preceded by a lifetime). `::` has `len == 2`, and groups/closure params/types are skipped whole.
+            if c == b':' && len == 1 && !(i > start && r.lifetime(i - 1)) {
+                break;
+            }
+            i += len;
             prefix = c != b'?';
         } else if r.kw(i, KW_IF) || r.kw(i, KW_WHILE) || r.kw(i, KW_MATCH) || r.kw(i, KW_FOR) {
             heads += 1;

@@ -75,6 +75,34 @@ impl Rec<'_> {
         let c = self.ge(i);
         if c >= self.end { NONE } else { c as u32 + 1 }
     }
+    /// Next token after the single token tree at `i`: a forwarded `$e:expr` stays one opaque `tt` even when its
+    /// parser-invisible group was elided (`F_EXPR_OPEN`/`F_EXPR_CLOSE`), including nested forwarded expressions.
+    #[inline]
+    pub(crate) fn after_tt(&self, i: usize) -> u32 {
+        let k = self.v.kind[i];
+        if kind::is_open(k) {
+            self.after_group(i)
+        } else if self.v.flags[i] & F_EXPR_OPEN != 0 {
+            let mut depth = 0u32;
+            for j in i..self.end {
+                let flags = self.v.flags[j];
+                if flags & F_EXPR_OPEN != 0 {
+                    depth += 1;
+                }
+                if flags & F_EXPR_CLOSE != 0 && self.v.kind[j] != kind::DOC {
+                    depth -= 1;
+                    if depth == 0 {
+                        return j as u32 + 1;
+                    }
+                }
+            }
+            NONE
+        } else if k == kind::PUNCT && self.v.flags[i] & F_JOINT != 0 {
+            (i + glue_len(&self.v, i, self.end)) as u32
+        } else {
+            i as u32 + 1
+        }
+    }
     #[inline]
     pub fn lit(&self, i: usize) -> bool {
         kind::is_lit(self.k(i))
@@ -89,7 +117,7 @@ impl Rec<'_> {
 pub fn may_begin(fk: u32, r: &Rec, i: usize) -> bool {
     let (k, a) = (r.k(i), if i < r.end { r.v.aux[i] } else { 0 });
     match fk {
-        FK_IDENT => k == kind::IDENT && a != UNDERSCORE,
+        FK_IDENT => k == kind::IDENT && a != UNDERSCORE && r.v.flags[i] & F_EXPR_OPEN == 0,
         FK_LIFETIME => k == kind::LIFETIME,
         FK_TT => i < r.end && !kind::is_close(k),
         FK_BLOCK => k == kind::OPEN_BRACE,
@@ -130,13 +158,7 @@ pub fn recognize(fk: u32, r: &Rec, i: usize) -> u32 {
     }
     match fk {
         FK_IDENT | FK_LIFETIME => i as u32 + 1,
-        FK_TT => {
-            if r.open(i) {
-                r.after_group(i)
-            } else {
-                (i + glue_len(&r.v, i, r.end)) as u32
-            }
-        }
+        FK_TT => r.after_tt(i),
         FK_BLOCK => r.after_group(i),
         FK_LITERAL => {
             if r.open(i) {

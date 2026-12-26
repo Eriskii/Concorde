@@ -23,6 +23,9 @@ pub type PlanOp = [u32; 8];
 pub const CH: u32 = 64;
 pub const PF_CONT: u32 = 1 << 24;
 pub const PF_ALONE: u32 = 1 << 25;
+/// Mark elided `$e:expr` (`Wrap::None`) group boundaries on the output token flags without inserting parser tokens.
+pub(crate) const PF_EXPR_OPEN: u32 = 1 << 26;
+pub(crate) const PF_EXPR_CLOSE: u32 = 1 << 27;
 pub const MAX_FUEL: u32 = 1 << 24;
 /// Flag of `T_VAR` (bits of `w0 >> 8`): the variable is followed by `::`.
 pub const VF_PATH_PREFIX: u32 = 1;
@@ -323,7 +326,19 @@ fn run(
                     // rustc's substitution is `Alone` (an `NtIdent`, or the invisible group around a fragment): the
                     // fragment's last token says so, unless invisible parentheses (whose close is `Alone`) wrap it.
                     let alone = if !matches!(w, Wrap::Paren) { PF_ALONE } else { 0 };
-                    ok!(p.copy_with(P_COPY_ARG, lo, hi - lo, 0, alone));
+                    // Re-forward invisible groups unchanged (no nested `Delimiter::None`); elided boundary bits are
+                    // idempotent and copied through so downstream `$t:tt` and proc macros still see one opaque group.
+                    if matches!(fk, FK_EXPR | FK_EXPR_2021)
+                        && matches!(w, Wrap::None)
+                        && hi > lo
+                        && t.flags[lo as usize] & F_INVIS == 0
+                    {
+                        let first = p.out.ops.len();
+                        ok!(p.copy_with(P_COPY_ARG, lo, hi - lo, 0, alone | PF_EXPR_CLOSE));
+                        p.out.ops[first][0] |= PF_EXPR_OPEN;
+                    } else {
+                        ok!(p.copy_with(P_COPY_ARG, lo, hi - lo, 0, alone));
+                    }
                     match w {
                         Wrap::None => {}
                         Wrap::Paren => {

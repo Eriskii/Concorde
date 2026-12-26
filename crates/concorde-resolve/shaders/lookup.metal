@@ -37,18 +37,16 @@ struct Tab {
     uint dyn_cap;                 // rows of dyn_ext
 };
 
-// Extern prelude lookup: the dependencies given by the host, then the `extern crate` items of crate roots (the table's
-// rows, `Params::dyn_cap`; a step of fuel per 32 rows past the first 32).
+// Extern prelude lookup: crate-root `extern crate` aliases first (overriding any namesake host dependency), then the
+// host table (`dyn_ext` holds host misses/overrides only; one step of fuel per 32 rows past the first 32).
 __attribute__((always_inline)) inline uint ext_find(thread const Tab& t, uint crate, uint name, thread RFuel& ovf) {
-    uint r = ext_lookup(t.ext_key, t.ext_val, t.n_ext, crate, name, ovf);
-    if (r != NONE) return r;
     uint n = load_u32(&t.status[ST_DYN_EXT]);
     for (uint i = 0; i < n && i < t.dyn_cap; i++) {
         if (i != 0u && (i & 31u) == 0u && !rtake(ovf, false)) break;
         uint4 row = t.dyn_ext[i];
         if (row.x == crate && row.y == name) return row.z;
     }
-    return NONE;
+    return ext_lookup(t.ext_key, t.ext_val, t.n_ext, crate, name, ovf);
 }
 
 struct Look { uint status; uint res; uint vis; uint flags; };

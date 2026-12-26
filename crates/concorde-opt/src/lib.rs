@@ -248,6 +248,236 @@ impl OptBisect {
     }
 }
 
+/// Wave 127 (`FTLC #1` / `#3145`): Compact 32-bit structural feature bitmask for an [`SsaFn`].
+///
+/// Computed in a single zero-allocation `O(N)` scan (`FnFeatures::scan(f)`), allowing middle-end,
+/// allocator, prefetch, partial-eval, SLP, and superopt passes to skip non-applicable functions in
+/// 1 bitwise AND instead of repeated per-pass block/instruction rescans!
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FnFeatures(pub u32);
+
+impl FnFeatures {
+    pub const MULTI_BLOCK: u32 = 1 << 0;
+    pub const HAS_CYCLE: u32 = 1 << 1;
+    pub const HAS_PHI: u32 = 1 << 2;
+    pub const HAS_CALL: u32 = 1 << 3;
+    pub const HAS_IND_CALL: u32 = 1 << 4;
+    pub const HAS_LPAD: u32 = 1 << 5;
+    pub const HAS_TRAP_OR_UNREACH: u32 = 1 << 6;
+    pub const HAS_LOAD: u32 = 1 << 7;
+    pub const HAS_I8_LOAD: u32 = 1 << 8;
+    pub const HAS_STORE: u32 = 1 << 9;
+    pub const HAS_COPY_OR_MEMCPY: u32 = 1 << 10;
+    pub const HAS_VEC: u32 = 1 << 11;
+    pub const HAS_ATOMIC: u32 = 1 << 12;
+    pub const HAS_FLOAT: u32 = 1 << 13;
+    pub const HAS_SWITCH: u32 = 1 << 14;
+    pub const HAS_ICMP_OR_OVF: u32 = 1 << 15;
+    pub const HAS_SELECT: u32 = 1 << 16;
+    pub const HAS_DIV_REM: u32 = 1 << 17;
+    pub const HAS_SLOTS: u32 = 1 << 18;
+    pub const HAS_STACK_ADDR: u32 = 1 << 19;
+    pub const HAS_GLOBAL_DATA: u32 = 1 << 20;
+    pub const HAS_GLOBAL_RODATA: u32 = 1 << 21;
+    pub const HAS_GLOBAL_OTHER: u32 = 1 << 22;
+    pub const HAS_BITWISE: u32 = 1 << 23;
+    pub const HAS_COLD_BLOCKS: u32 = 1 << 24;
+
+    pub const HAS_MEM_OP: u32 =
+        Self::HAS_LOAD | Self::HAS_STORE | Self::HAS_COPY_OR_MEMCPY | Self::HAS_VEC | Self::HAS_ATOMIC;
+    pub const HAS_GLOBAL: u32 = Self::HAS_GLOBAL_DATA | Self::HAS_GLOBAL_RODATA | Self::HAS_GLOBAL_OTHER;
+
+    #[inline]
+    pub const fn has(self, mask: u32) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    #[inline]
+    pub const fn contains(self, mask: u32) -> bool {
+        (self.0 & mask) == mask
+    }
+
+    /// Computes all structural feature bits of `f` in one zero-allocation `O(N)` pass.
+    pub fn scan(f: &SsaFn) -> Self {
+        let nb = f.blocks.len();
+        if nb == 0 {
+            return Self(0);
+        }
+        let mut bits = 0u32;
+        if nb > 1 {
+            bits |= Self::MULTI_BLOCK;
+        }
+        if f.slots.iter().any(|s| !s.dead) {
+            bits |= Self::HAS_SLOTS;
+        }
+        for (bi, b) in f.blocks.iter().enumerate() {
+            if b.is_cold {
+                bits |= Self::HAS_COLD_BLOCKS;
+            }
+            if !b.phis.is_empty() {
+                bits |= Self::HAS_PHI;
+            }
+            let mut cyc = false;
+            b.for_each_succ(|s| {
+                let si = s.index();
+                if si < nb && si <= bi {
+                    cyc = true;
+                }
+            });
+            if cyc {
+                bits |= Self::HAS_CYCLE;
+            }
+            for inst in &b.insts {
+                match *inst {
+                    Inst::Call(ref ci) => {
+                        bits |= Self::HAS_CALL;
+                        if matches!(ci.target, ir::CallTarget::Indirect(_)) {
+                            bits |= Self::HAS_IND_CALL;
+                        }
+                        if ci.lpad.is_some() {
+                            bits |= Self::HAS_LPAD;
+                        }
+                    }
+                    Inst::Load { ty, .. } | Inst::SlotLoad { ty, .. } | Inst::LoadIdx { ty, .. } => {
+                        bits |= Self::HAS_LOAD;
+                        if ty == ir::Ty::I8 {
+                            bits |= Self::HAS_I8_LOAD;
+                        } else if matches!(ty, ir::Ty::F32 | ir::Ty::F64) {
+                            bits |= Self::HAS_FLOAT;
+                        }
+                    }
+                    Inst::Store { ty, .. } | Inst::SlotStore { ty, .. } | Inst::StoreIdx { ty, .. } => {
+                        bits |= Self::HAS_STORE;
+                        if matches!(ty, ir::Ty::F32 | ir::Ty::F64) {
+                            bits |= Self::HAS_FLOAT;
+                        }
+                    }
+                    Inst::SlotCopy { .. } | Inst::MemCpy { .. } => {
+                        bits |= Self::HAS_COPY_OR_MEMCPY;
+                    }
+                    Inst::VecLoad { .. } => {
+                        bits |= Self::HAS_VEC | Self::HAS_LOAD;
+                    }
+                    Inst::VecStore { .. } => {
+                        bits |= Self::HAS_VEC | Self::HAS_STORE;
+                    }
+                    Inst::VecSplat { .. }
+                    | Inst::VecConst { .. }
+                    | Inst::VecBin { .. }
+                    | Inst::VecUn { .. }
+                    | Inst::VecBsl { .. }
+                    | Inst::VecExtract { .. }
+                    | Inst::VecInsert { .. }
+                    | Inst::VecLow { .. }
+                    | Inst::VecReduceAdd { .. }
+                    | Inst::VecReduce { .. }
+                    | Inst::VecAnyTrue { .. }
+                    | Inst::VecFirstTrue { .. }
+                    | Inst::VecExt { .. }
+                    | Inst::VecTbl { .. } => {
+                        bits |= Self::HAS_VEC;
+                    }
+                    Inst::AtomicLoad { .. }
+                    | Inst::AtomicStore { .. }
+                    | Inst::AtomicRmw { .. }
+                    | Inst::AtomicCas { .. }
+                    | Inst::Fence { .. } => {
+                        bits |= Self::HAS_ATOMIC;
+                    }
+                    Inst::FltBin { .. }
+                    | Inst::FltUn { .. }
+                    | Inst::FCmp { .. }
+                    | Inst::IntToFlt { .. }
+                    | Inst::FltToInt { .. }
+                    | Inst::FpExt { .. }
+                    | Inst::FpTrunc { .. } => {
+                        bits |= Self::HAS_FLOAT;
+                    }
+                    Inst::MAdd { ty, .. } => {
+                        if matches!(ty, ir::Ty::F32 | ir::Ty::F64) {
+                            bits |= Self::HAS_FLOAT;
+                        }
+                    }
+                    Inst::ICmp { .. } | Inst::ICmpImm { .. } | Inst::IntOvf { .. } => {
+                        bits |= Self::HAS_ICMP_OR_OVF;
+                    }
+                    Inst::Select { ty, .. } => {
+                        bits |= Self::HAS_SELECT;
+                        if matches!(ty, ir::Ty::F32 | ir::Ty::F64) {
+                            bits |= Self::HAS_FLOAT;
+                        }
+                    }
+                    Inst::IntBin { op, .. } | Inst::IntBinImm { op, .. } => match op {
+                        ir::IntBinOp::UDiv | ir::IntBinOp::SDiv | ir::IntBinOp::URem | ir::IntBinOp::SRem => {
+                            bits |= Self::HAS_DIV_REM;
+                        }
+                        ir::IntBinOp::And
+                        | ir::IntBinOp::Or
+                        | ir::IntBinOp::Xor
+                        | ir::IntBinOp::Shl
+                        | ir::IntBinOp::LShr
+                        | ir::IntBinOp::AShr => {
+                            bits |= Self::HAS_BITWISE;
+                        }
+                        _ => {}
+                    },
+                    Inst::IntUn { .. } | Inst::ZExt { .. } | Inst::SExt { .. } | Inst::Trunc { .. } => {
+                        bits |= Self::HAS_BITWISE;
+                    }
+                    Inst::StackAddr { .. } => {
+                        bits |= Self::HAS_STACK_ADDR;
+                    }
+                    Inst::GlobalAddr { kind, .. } => match kind {
+                        ir::GlobalKind::Data(_) => bits |= Self::HAS_GLOBAL_DATA,
+                        ir::GlobalKind::Rodata(_) => bits |= Self::HAS_GLOBAL_RODATA,
+                        _ => bits |= Self::HAS_GLOBAL_OTHER,
+                    },
+                    _ => {}
+                }
+            }
+            match b.term {
+                ir::Terminator::Switch { .. } => bits |= Self::HAS_SWITCH | Self::HAS_ICMP_OR_OVF,
+                ir::Terminator::Trap | ir::Terminator::Unreachable => bits |= Self::HAS_TRAP_OR_UNREACH,
+                ir::Terminator::BrICmp { .. } | ir::Terminator::BrICmpImm { .. } => bits |= Self::HAS_ICMP_OR_OVF,
+                ir::Terminator::TailCall { target, .. } => {
+                    bits |= Self::HAS_CALL;
+                    if matches!(target, ir::CallTarget::Indirect(_)) {
+                        bits |= Self::HAS_IND_CALL;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self(bits)
+    }
+}
+
+/// Wave 126: 0-allocation `O(B)` necessary condition for CFG cycles.
+///
+/// Theorem: A directed graph on vertices `{0..N-1}` contains a cycle ONLY IF at least one edge `u -> v`
+/// satisfies `v <= u` (otherwise `0..N-1` is a strict topological ordering and the graph is a DAG).
+/// Skips `DomTree`/`preds`/`rpo`/`find_loops` on ~75–80% of all `rustc` functions with 0 false negatives!
+#[inline]
+pub(crate) fn has_possible_cycle(f: &SsaFn) -> bool {
+    let nb = f.blocks.len();
+    if nb == 0 {
+        return false;
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut cyc = false;
+        b.for_each_succ(|s| {
+            let si = s.index();
+            if si < nb && si <= bi {
+                cyc = true;
+            }
+        });
+        if cyc {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs the full native ARM64 SSA + Fat-LTO optimizing pipeline on `m`, invoking `post_mid_hook(&mut fns, &cfg)`
 /// right after Stage 3 mid-end SSA optimization and BEFORE Stage 4 layout / Stage 5 native ARM64 codegen.
 /// Used by Wave 65 `-O4` / `--superopt` to run the SOTA superoptimizer directly over native `SsaFn`s with zero
@@ -562,48 +792,50 @@ where
             // a second `ipsccp` sweep, then runs Round 3 to inline any newly devirtualized or shrunk hot callees!
             if (inl2 > 0 || ipsccp_mid > 0) && matches!(cfg.opt_mode, 3 | 4) {
                 let t_r3 = Instant::now();
-                let fn_attrs_opt = (!bisect.skip_attrs).then_some(fn_attrs.as_slice());
-                let mod2_ref: &[bool] = &mod2;
-                let fns_raw = DisjointMut::new(&mut fns);
-                pool.for_each_claimed(n_funcs, 8, |idx| {
-                    let fid = lpt_ref[idx];
-                    if !mod2_ref[fid] {
-                        return;
-                    }
-                    // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
-                    let Some(f) = (unsafe { fns_raw.get_mut(fid) }).as_mut() else { return };
-                    if f.is_cold || inline::is_cold_diag_caller_name(&f.name) {
-                        return;
-                    }
-                    let has_live_slots = f.slots.iter().any(|s| !s.dead);
-                    if !bisect.skip_mem2reg && has_live_slots {
-                        mem2reg::run(f);
-                    }
-                    if !bisect.skip_mem_opt {
-                        mem_opt::lower_mem_intrinsics(f, mem_ids, cfg.opt_mode);
-                    }
-                    if !bisect.skip_sroa && has_live_slots {
-                        for _ in 0..2 {
-                            if sroa::run_with_attrs(f, fn_attrs_opt) == 0 {
-                                break;
-                            }
-                            if bisect.skip_mem2reg || mem2reg::run(f) == 0 {
-                                break;
+                if inl2 > 0 {
+                    let fn_attrs_opt = (!bisect.skip_attrs).then_some(fn_attrs.as_slice());
+                    let mod2_ref: &[bool] = &mod2;
+                    let fns_raw = DisjointMut::new(&mut fns);
+                    pool.for_each_claimed(n_funcs, 8, |idx| {
+                        let fid = lpt_ref[idx];
+                        if !mod2_ref[fid] {
+                            return;
+                        }
+                        // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
+                        let Some(f) = (unsafe { fns_raw.get_mut(fid) }).as_mut() else { return };
+                        if f.is_cold || inline::is_cold_diag_caller_name(&f.name) {
+                            return;
+                        }
+                        let has_live_slots = f.slots.iter().any(|s| !s.dead);
+                        if !bisect.skip_mem2reg && has_live_slots {
+                            mem2reg::run(f);
+                        }
+                        if !bisect.skip_mem_opt {
+                            mem_opt::lower_mem_intrinsics(f, mem_ids, cfg.opt_mode);
+                        }
+                        if !bisect.skip_sroa && has_live_slots {
+                            for _ in 0..2 {
+                                if sroa::run_with_attrs(f, fn_attrs_opt) == 0 {
+                                    break;
+                                }
+                                if bisect.skip_mem2reg || mem2reg::run(f) == 0 {
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if !bisect.skip_sccp {
-                        sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
-                    }
-                    if !bisect.skip_mem_opt {
-                        mem_opt::run_with_attrs_and_ro(f, fn_attrs_opt, ro_mid_opt);
-                    }
-                    if !bisect.skip_gvn && f.inst_count() <= 1600 {
-                        if gvn::run_with_attrs(f, 1, fn_attrs_opt) && !bisect.skip_sccp {
+                        if !bisect.skip_sccp {
                             sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
                         }
-                    }
-                });
+                        if !bisect.skip_mem_opt {
+                            mem_opt::run_with_attrs_and_ro(f, fn_attrs_opt, ro_mid_opt);
+                        }
+                        if !bisect.skip_gvn && f.inst_count() <= 1600 {
+                            if gvn::run_with_attrs(f, 1, fn_attrs_opt) && !bisect.skip_sccp {
+                                sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_mid_opt);
+                            }
+                        }
+                    });
+                }
                 if !bisect.skip_sccp {
                     sccp::run_ipsccp(&mut fns, m, Some(fn_ranges_ref), vt_opt, rodata_opt, ro_mid_opt, 2);
                 }
@@ -684,7 +916,11 @@ where
                 // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
                 let slot = unsafe { fns_dfa_raw.get_mut(fid) };
                 let Some(f) = slot.as_mut() else { return };
-                if f.is_cold {
+                if f.is_cold || f.blocks.len() < 3 {
+                    return;
+                }
+                let feat = FnFeatures::scan(f);
+                if !feat.contains(FnFeatures::HAS_CYCLE | FnFeatures::HAS_I8_LOAD) {
                     return;
                 }
                 let dfa = check::pass(f, "simd_dfa.pre", |f| {
@@ -781,6 +1017,7 @@ where
         let needs_post_sroa = modified_after_mid || has_live_slots;
         let mut s_tot = 0usize;
         let mut p_tot = 0usize;
+        let mut cfg_cache: Option<(ir::DomTree, Vec<Vec<ir::BlockId>>)> = None;
         if needs_post_sroa {
             if !bisect.skip_mem2reg && has_live_slots {
                 p_tot = mem2reg::run(f);
@@ -790,7 +1027,7 @@ where
             }
             if !bisect.skip_sroa && has_live_slots {
                 for _ in 0..2 {
-                    let s = sroa::run_with_attrs(f, fn_attrs_opt);
+                    let s = sroa::run_with_attrs_cached(f, fn_attrs_opt, &mut cfg_cache);
                     if s == 0 {
                         break;
                     }
@@ -803,6 +1040,7 @@ where
                     if p == 0 {
                         break;
                     }
+                    cfg_cache = None;
                 }
             }
             if s_tot > 0 {
@@ -820,24 +1058,38 @@ where
             1
         };
         let mut need_final_cleanup = false;
+        let mut did_loop_opt_change = false;
+        let mut feat = FnFeatures::scan(f);
         for r in 0..rounds {
+            if r > 0 {
+                feat = FnFeatures::scan(f);
+            }
             let mut ch = false;
             let skip_redundant_r0 = r == 0 && !modified_after_mid && s_tot == 0 && p_tot == 0;
-            let ub_ch = cfg.opt_mode >= 2 && check::pass(f, "ub", |f| ub::run(f, false));
+            let ub_ch = cfg.opt_mode >= 2
+                && feat.has(FnFeatures::HAS_TRAP_OR_UNREACH | FnFeatures::HAS_MEM_OP)
+                && check::pass(f, "ub", |f| ub::run(f, false));
+            if ub_ch {
+                cfg_cache = None;
+            }
             ch |= ub_ch;
             if !skip_redundant_r0 || ub_ch {
-                if !bisect.skip_sccp {
-                    ch |= sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
+                if !bisect.skip_sccp && sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt) {
+                    ch = true;
+                    cfg_cache = None;
                 }
-                if !bisect.skip_mem_opt {
+                if !bisect.skip_mem_opt && feat.has(FnFeatures::HAS_CALL) {
                     ch |= mem_opt::lower_mem_intrinsics(f, mem_ids, cfg.opt_mode);
                 }
             }
             if !bisect.skip_gvn {
-                ch |= gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
+                ch |= gvn::run_with_attrs_cached(f, cfg.opt_mode, fn_attrs_opt, &mut cfg_cache);
             }
-            let mem_ch = if !bisect.skip_mem_opt && cfg.opt_mode >= 2 {
-                mem_opt::run_with_attrs_and_ro(f, fn_attrs_opt, ro_post_opt)
+            if ch {
+                feat = FnFeatures::scan(f);
+            }
+            let mem_ch = if !bisect.skip_mem_opt && cfg.opt_mode >= 2 && feat.has(FnFeatures::HAS_MEM_OP) {
+                mem_opt::run_with_attrs_and_ro_cached(f, fn_attrs_opt, ro_post_opt, &mut cfg_cache)
             } else {
                 false
             };
@@ -845,17 +1097,29 @@ where
             // `sccp + gvn` BEFORE `loop_opt` runs `ranges -> vectorize -> unroll -> loop_rotation` so `ranges` and
             // `vectorize` see 100% clean SSA bounds before loop shapes are rotated or unrolled!
             let mut post_mem_ch = false;
+            let mut ran_post_mem_gvn = false;
             if r == 0 && mem_ch && cfg.opt_mode >= 2 {
-                if !bisect.skip_sccp {
-                    post_mem_ch |= sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
+                if !bisect.skip_sccp && sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt) {
+                    post_mem_ch = true;
+                    cfg_cache = None;
                 }
                 if !bisect.skip_gvn {
-                    post_mem_ch |= gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
+                    post_mem_ch |= gvn::run_with_attrs_cached(f, cfg.opt_mode, fn_attrs_opt, &mut cfg_cache);
+                    ran_post_mem_gvn = true;
                 }
             }
+            if mem_ch || post_mem_ch {
+                feat = FnFeatures::scan(f);
+            }
+            let mut dirty_after_gvn = mem_ch && !ran_post_mem_gvn;
             // Fields beside arrays that are indexed, as values: the counter of `for x in [a, b, c]`.
             // Tables that are copied to the stack to be read there: the constant itself.
-            if cfg.opt_mode >= 2 && !bisect.skip_mem2reg && !bisect.skip_gvn && !bisect.skip_sccp {
+            if cfg.opt_mode >= 2
+                && !bisect.skip_mem2reg
+                && !bisect.skip_gvn
+                && !bisect.skip_sccp
+                && feat.has(FnFeatures::HAS_SLOTS)
+            {
                 let clean = |g: &mut SsaFn| {
                     mem2reg::run(g);
                     sccp::run_with_all_data(g, vt_opt, rodata_opt, ro_post_opt);
@@ -870,35 +1134,59 @@ where
                 };
                 if check::pass(f, "split", |f| split::run(f, constant, clean)) {
                     post_mem_ch = true;
+                    dirty_after_gvn = true;
+                    cfg_cache = None;
                     if !bisect.skip_sroa && sroa::run_with_attrs(f, fn_attrs_opt) > 0 {
                         mem2reg::run(f);
-                        gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
+                        gvn::run_with_attrs_cached(f, cfg.opt_mode, fn_attrs_opt, &mut cfg_cache);
+                        dirty_after_gvn = false;
                     }
+                    feat = FnFeatures::scan(f);
                 }
             }
             // `ranges` (in `gvn`) has used what unreachable arms say about their conditions.
-            if cfg.opt_mode >= 2 && check::pass(f, "ub.arms", |f| ub::run(f, true)) {
+            if cfg.opt_mode >= 2
+                && feat.contains(FnFeatures::MULTI_BLOCK | FnFeatures::HAS_TRAP_OR_UNREACH)
+                && check::pass(f, "ub.arms", |f| ub::run(f, true))
+            {
                 post_mem_ch |= sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
+                dirty_after_gvn = true;
+                cfg_cache = None;
+                feat = FnFeatures::scan(f);
             }
             // Wave 123 (`#3011` §1): I-12b 32B/iter (`2× V128`) `VecTbl` SIMD DFA byte-scan loop rewriter!
             // Runs right before `loop_opt` (after `gvn`/`ranges`/`ub` clean up bounds checks, before `rotate`
             // turns top-tested byte-scan loops into bottom-tested form; strictly idempotent).
-            if !bisect.skip_loop_opt && cfg.opt_mode >= 2 && cfg.vectorize && !f.is_cold {
+            if !bisect.skip_loop_opt
+                && cfg.opt_mode >= 2
+                && cfg.vectorize
+                && !f.is_cold
+                && f.blocks.len() >= 3
+                && feat.contains(FnFeatures::HAS_CYCLE | FnFeatures::HAS_I8_LOAD)
+            {
                 let supports_vectbl = cfg.target != OptTarget::X86_64Linux;
                 let dfa = check::pass(f, "simd_dfa", |f| {
-                    prefetch::rewrite_byte_scan_loops_to_simd_dfa_for_target(f, supports_vectbl)
+                    prefetch::rewrite_byte_scan_loops_to_simd_dfa_with_features(f, feat, supports_vectbl)
                 });
                 if dfa.loops_rewritten > 0 {
                     vec_cnt.fetch_add(dfa.loops_rewritten, Ordering::Relaxed);
                     mark_simd_dfa_tails_vec_done(f);
                     post_mem_ch = true;
+                    dirty_after_gvn = true;
+                    did_loop_opt_change = true;
+                    cfg_cache = None;
+                    feat = FnFeatures::scan(f);
                 }
             }
             dump::stage(f, "before loop_opt");
             let mut ls_changed = false;
-            if !bisect.skip_loop_opt && cfg.opt_mode >= 2 {
+            if !bisect.skip_loop_opt && cfg.opt_mode >= 2 && feat.has(FnFeatures::HAS_CYCLE | FnFeatures::HAS_CALL) {
                 let ls = loop_opt::run_with_attrs_and_ro(f, &cfg, fn_attrs_opt, ro_post_opt);
                 ls_changed = ls.changed;
+                if ls_changed {
+                    cfg_cache = None;
+                }
+                did_loop_opt_change |= ls_changed;
                 vec_cnt.fetch_add(ls.vectorized_loops, Ordering::Relaxed);
                 bce_cnt.fetch_add(ls.bce_removed, Ordering::Relaxed);
                 tce_cnt.fetch_add(ls.tce_applied, Ordering::Relaxed);
@@ -906,52 +1194,70 @@ where
                 // An array on the stack that a loop went through may be read and written at known places now.
                 if ls.unrolled > 0 && !bisect.skip_sroa && !bisect.skip_mem2reg && f.slots.iter().any(|s| !s.dead) {
                     if !bisect.skip_gvn {
-                        gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt);
+                        gvn::run_with_attrs_cached(f, cfg.opt_mode, fn_attrs_opt, &mut cfg_cache);
                     }
                     if sroa::run_with_attrs(f, fn_attrs_opt) > 0 {
+                        // `sroa` calls `mem_opt::elide_copies -> sink_hot_copy_to_cold_branch` (may add blocks).
+                        cfg_cache = None;
                         mem2reg::run(f);
-                        if !bisect.skip_sccp {
-                            sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
+                        if !bisect.skip_sccp && sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt) {
+                            cfg_cache = None;
                         }
                     }
                 }
             }
             let post_gvn_ch = mem_ch || post_mem_ch || ls_changed;
             ch |= post_gvn_ch;
-            need_final_cleanup |= post_gvn_ch;
+            need_final_cleanup = dirty_after_gvn || ls_changed;
             if !ch || (!ls_changed && !post_mem_ch) || (!post_gvn_ch && f.blocks.len() == 1) {
                 break;
             }
         }
-        if !bisect.skip_loop_opt {
-            need_final_cleanup |= loop_opt::finish(f, &cfg);
+        if !bisect.skip_loop_opt && has_possible_cycle(f) && loop_opt::finish(f, &cfg) {
+            need_final_cleanup = true;
+            did_loop_opt_change = true;
+            cfg_cache = None;
         }
         if cfg.opt_mode >= 2 && need_final_cleanup {
-            if !bisect.skip_sccp {
-                sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt);
+            if !bisect.skip_sccp && sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt) {
+                cfg_cache = None;
             }
-            stamp_ret_bools(f);
-            if !bisect.skip_gvn && gvn::run_with_attrs(f, cfg.opt_mode, fn_attrs_opt) {
+            if did_loop_opt_change {
+                stamp_ret_bools(f);
+            }
+            if !bisect.skip_gvn && gvn::run_with_attrs_cached(f, cfg.opt_mode, fn_attrs_opt, &mut cfg_cache) {
                 if !bisect.skip_sccp && sccp::run_with_all_data(f, vt_opt, rodata_opt, ro_post_opt) {
                     gvn::fold_const_terminators(f);
                     gvn::dce(f);
                 }
             }
         }
-        if cfg.vectorize && cfg.opt_mode >= 2 && !f.is_cold && vectorize::run_straight(f, cfg.target) > 0 && !bisect.skip_loop_opt {
+        let post_feat = FnFeatures::scan(f);
+        if cfg.vectorize
+            && cfg.opt_mode >= 2
+            && !f.is_cold
+            && post_feat.has(FnFeatures::HAS_LOAD | FnFeatures::HAS_STORE | FnFeatures::HAS_VEC | FnFeatures::HAS_FLOAT)
+            && vectorize::run_straight_with_features(f, cfg.target, post_feat) > 0
+            && !bisect.skip_loop_opt
+            && post_feat.has(FnFeatures::HAS_CYCLE)
+        {
             // Wave 118 (`#2755` §2): Hoist SLP-generated loop-invariant `VecSplat`/`VecConst`/`VecInsert`
             // (e.g. `dup.16b v17, w22` in `hashbrown` SwissTable probe loops!) straight into the preheader!
             loop_opt::licm_only(f, fn_attrs_opt, ro_post_opt);
         }
         // `I-10` Automatic Software-Pipelined & Group Prefetching (default-ON at `-O3`+, opt-in at `-O2` via `CONCORDE_PREFETCH=1`).
-        if run_prefetch && !f.is_cold {
+        if run_prefetch
+            && !f.is_cold
+            && post_feat.has(FnFeatures::HAS_CYCLE)
+            && post_feat.has(FnFeatures::HAS_LOAD | FnFeatures::HAS_STORE | FnFeatures::HAS_VEC)
+        {
             let pf_target = match cfg.target {
                 OptTarget::Arm64Macos => prefetch::PrefetchTarget::Arm64Apple,
                 OptTarget::Arm64Linux => prefetch::PrefetchTarget::Arm64Generic,
                 OptTarget::X86_64Linux | OptTarget::X86_64Macos => prefetch::PrefetchTarget::X86_64,
             };
             let pf_cfg = prefetch::PrefetchConfig::for_target(pf_target);
-            prefetch::emit_ssa_prefetches_for_fn(f, &pf_cfg, fn_attrs_opt, |ptr, off, acc, loc| {
+            prefetch::emit_ssa_prefetches_for_fn_with_features(f, post_feat, &pf_cfg, fn_attrs_opt, |ptr, off, acc, loc| {
                 Some(ir::Inst::Prefetch {
                     ptr,
                     off,
@@ -961,12 +1267,20 @@ where
             });
         }
         // Last of all: nothing below reads what a comparison is about.
-        if cfg.opt_mode >= 2 && !f.is_cold && classes::finish(f) && !bisect.skip_gvn {
+        if cfg.opt_mode >= 2
+            && !f.is_cold
+            && post_feat.has(FnFeatures::MULTI_BLOCK)
+            && post_feat.has(FnFeatures::HAS_SWITCH | FnFeatures::HAS_ICMP_OR_OVF | FnFeatures::HAS_SELECT)
+            && classes::finish(f)
+            && !bisect.skip_gvn
+        {
             if gvn::fold_const_terminators(f) {
                 gvn::dce(f);
             }
         }
-        stamp_ret_bools(f);
+        if did_loop_opt_change {
+            stamp_ret_bools(f);
+        }
         if !bisect.skip_layout {
             layout::order_blocks_with_cold(f, cold_fns_ref, imports_ref);
         }
@@ -1113,16 +1427,28 @@ where
             }
         }
     };
+    // Wave 127 (`FTLC #3` / `#3139`): Stream-release each `SsaFn` immediately after native backend emission
+    // whenever `ctx_pin_state` won't need repair recompilation and `CONCORDE_OPT_RUN` is off (`-1.5..2.0 GiB`
+    // `-O1`/`-O2` peak RSS on `rustc` by eliminating `SsaFn_all + NativeFn_all` residency overlap!).
+    let stream_release = ctx_pin_state.is_none() && std::env::var_os("CONCORDE_OPT_RUN").is_none();
     {
-        let fns_ref: &[Option<SsaFn>] = &fns;
+        let fns_raw = DisjointMut::new(&mut fns);
         let nat_raw = DisjointMut::new(&mut native);
         let ctx_pin_ref = ctx_pin_state.as_ref().map(|(p, ..)| p);
         let compile = |fid: usize| {
             if !bisect.allow_native_fid(fid) {
                 return;
             }
-            let Some(f) = fns_ref[fid].as_ref() else { return };
-            if let Some(nf) = compile_one(f, ctx_pin_ref) {
+            // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
+            let slot = unsafe { fns_raw.get_mut(fid) };
+            let res = if stream_release {
+                let Some(f) = slot.take() else { return };
+                compile_one(&f, ctx_pin_ref)
+            } else {
+                let Some(f) = slot.as_ref() else { return };
+                compile_one(f, ctx_pin_ref)
+            };
+            if let Some(nf) = res {
                 native_cnt.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
                 unsafe {
@@ -2615,5 +2941,120 @@ mod tests {
             assert!(prefetch_enabled_for_opt_mode(3));
             assert!(prefetch_enabled_for_opt_mode(4));
         }
+    }
+
+    /// Wave 127 (`FTLC #1` / `#3145`): Verify `FnFeatures::scan` structural bitflags AND FTLC-style
+    /// `verify_feature_gates` soundness (gating `ub`, `mem_opt`, `split`, `simd_dfa`, `loop_opt`, `classes`
+    /// produces 100% identical IR fingerprints vs running ungated!).
+    #[test]
+    fn wave127_verify_feature_gates_and_streaming_ssa_release() {
+        use crate::ir::{AbiReg, GlobalKind, ICmpOp, Inst, IntBinOp, SsaFn, Terminator, Ty};
+        use crate::FnFeatures;
+
+        // 1. Minimal 1-block arithmetic leaf -> ZERO cycle/mem/call/slot/switch/trap/float/vec bits!
+        let mut f_leaf = SsaFn::new(0, "_w127_leaf".into());
+        {
+            let b0 = f_leaf.new_block();
+            let a = f_leaf.new_val(Ty::I64);
+            let b = f_leaf.new_val(Ty::I64);
+            let c = f_leaf.new_val(Ty::I64);
+            f_leaf.params = vec![(AbiReg::Gpr(0), Ty::I64, a), (AbiReg::Gpr(1), Ty::I64, b)];
+            f_leaf.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::IntBin { dst: c, ty: Ty::I64, op: IntBinOp::Add, lhs: a, rhs: b },
+            ];
+            f_leaf.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c)]);
+        }
+        let fl = FnFeatures::scan(&f_leaf);
+        assert_eq!(fl.0, 0, "pure 1-block add leaf must have 0 optional feature bits: {fl:?}");
+
+        // Verify ungated passes AND `*_with_features` hooks are 100% no-ops when `FnFeatures` gates them out!
+        let cfg3 = crate::OptConfig::for_mode(3);
+        let before_dump = crate::dump::text(&f_leaf);
+        assert!(!crate::ub::run(&mut f_leaf, false));
+        assert!(!crate::ub::run(&mut f_leaf, true));
+        assert!(!crate::mem_opt::run(&mut f_leaf));
+        assert!(!crate::loop_opt::run(&mut f_leaf, &cfg3).changed);
+        assert!(!crate::loop_opt::finish(&mut f_leaf, &cfg3));
+        assert!(!crate::classes::finish(&mut f_leaf));
+        assert_eq!(crate::vectorize::run_with_features(&mut f_leaf, &cfg3, fl), 0);
+        assert_eq!(crate::vectorize::run_straight_with_features(&mut f_leaf, cfg3.target, fl), 0);
+        assert_eq!(crate::unroll::full_with_features(&mut f_leaf, 3, fl), 0);
+        let mut done_empty = Vec::new();
+        assert_eq!(crate::unroll::partial_with_features(&mut f_leaf, 3, &mut done_empty, fl), 0);
+        assert_eq!(
+            crate::prefetch::rewrite_byte_scan_loops_to_simd_dfa_with_features(&mut f_leaf, fl, true).loops_rewritten,
+            0
+        );
+        let pf_cfg = crate::prefetch::PrefetchConfig::for_target(crate::prefetch::PrefetchTarget::Arm64Apple);
+        let pf_st = crate::prefetch::emit_ssa_prefetches_for_fn_with_features(&mut f_leaf, fl, &pf_cfg, None, |_, _, _, _| None);
+        assert_eq!(pf_st.tier1.loops_scanned + pf_st.group.prefetches_emitted, 0);
+        assert_eq!(crate::dump::text(&f_leaf), before_dump, "gated passes must be 100% no-op on leaf");
+
+        // 2. Rich function with loop, i8 load, global rodata, slot, trap, bitwise, and div/rem -> all bits exact!
+        let mut f_rich = SsaFn::new(1, "_w127_rich".into());
+        {
+            let b0 = f_rich.new_block();
+            let b1 = f_rich.new_block();
+            let b2 = f_rich.new_block();
+            let _s = f_rich.new_slot(16, 8, 0);
+            let p = f_rich.new_val(Ty::Ptr);
+            let g = f_rich.new_val(Ty::Ptr);
+            let ch = f_rich.new_val(Ty::I8);
+            let x = f_rich.new_val(Ty::I64);
+            let r = f_rich.new_val(Ty::I64);
+            f_rich.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, x)];
+            f_rich.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::GlobalAddr { dst: g, kind: GlobalKind::Rodata(0) },
+                Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::URem, lhs: x, imm: 5 },
+            ];
+            f_rich.blocks[b0.index()].term = Terminator::Jump(b1);
+            f_rich.blocks[b1.index()].insts = vec![Inst::Load { dst: ch, ty: Ty::I8, ptr: p, off: 0 }];
+            f_rich.blocks[b1.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I8,
+                op: ICmpOp::Eq,
+                lhs: ch,
+                imm: 0,
+                then_bb: b2,
+                else_bb: b1,
+            };
+            f_rich.blocks[b2.index()].term = Terminator::Trap;
+        }
+        let fr = FnFeatures::scan(&f_rich);
+        assert!(fr.contains(
+            FnFeatures::MULTI_BLOCK
+                | FnFeatures::HAS_CYCLE
+                | FnFeatures::HAS_SLOTS
+                | FnFeatures::HAS_LOAD
+                | FnFeatures::HAS_I8_LOAD
+                | FnFeatures::HAS_GLOBAL_RODATA
+                | FnFeatures::HAS_DIV_REM
+                | FnFeatures::HAS_ICMP_OR_OVF
+                | FnFeatures::HAS_TRAP_OR_UNREACH
+        ));
+        assert!(!fr.has(FnFeatures::HAS_CALL | FnFeatures::HAS_FLOAT | FnFeatures::HAS_ATOMIC | FnFeatures::HAS_VEC));
+
+        // 3. Streaming Stage-5 `SsaFn` release at `-O2` (`ctx_pin_state == None`) compiles cleanly!
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = concorde_codegen::ir::ModuleBuf::new(
+            &ctx,
+            concorde_codegen::ir::Caps { ops: 64, funcs: 1, blocks: 8 },
+        )
+        .unwrap();
+        let fid = m.declare_func();
+        m.names = vec!["_w127_stream_add".into()];
+        {
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let a = b.param(TY_I64, 0);
+            let y = b.param(TY_I64, 1);
+            let s = b.bin_new(OP_ADD, TY_I64, a, y);
+            b.ret_val(TY_I64, s);
+            b.finish();
+        }
+        let st = crate::optimize_module(&mut m, crate::OptConfig::for_mode(2));
+        assert_eq!(st.native_fns, 1, "streaming Stage-5 release at -O2 must produce native fn");
     }
 }

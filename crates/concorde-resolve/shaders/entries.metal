@@ -62,8 +62,10 @@ kernel void res_ent_items(
             uint src = payload[node];                 // the crate's own name (the alias is the binding name)
             uint target = (src == SYM_SELF_LOWER) ? crate : ext_lookup(ext_key, ext_val, P.n_ext, crate, src, ovf);
             uint rd = (target == NONE) ? NONE : croot_def[target];
-            if (target != NONE && d0[par].w == NONE) {
-                // An `extern crate` in the crate root also joins the extern prelude.
+            // Keep the host table for `extern crate` source lookups; paths prefer crate-root aliases,
+            // so record only aliases that add or override a host binding.
+            if (target != NONE && d0[par].w == NONE && name != src
+                && ext_lookup(ext_key, ext_val, P.n_ext, crate, name, ovf) != target) {
                 // Past the table's rows: an overflow, and the run is repeated with a larger table.
                 uint row = atomic_fetch_add_explicit(&status[ST_DYN_EXT], 1u, memory_order_relaxed);
                 if (row < P.dyn_cap) dyn_ext[row] = uint4(crate, info.z, target, 0u);

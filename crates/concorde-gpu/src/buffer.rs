@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::MTLBuffer;
+use objc2_metal::{MTLBuffer, MTLDevice, MTLResource, MTLResourceOptions};
 
 enum HostBacking {
     /// Owned page-aligned anonymous `mmap` (zero-filled and demand-paged like `MTLBuffer`).
@@ -54,6 +54,18 @@ fn page_size() -> usize {
 }
 
 impl RawBuffer {
+    /// Allocates a shared Metal buffer on `device`, or a page-aligned host mapping when `device` is `None`.
+    /// Lets a worker owning a `GpuBuffer` grow it on the original device without needing a `MetalContext`.
+    pub(crate) fn allocate(device: Option<&ProtocolObject<dyn MTLDevice>>, bytes: usize) -> Result<Self, String> {
+        match device {
+            Some(device) => device
+                .newBufferWithLength_options(bytes.max(16), MTLResourceOptions::StorageModeShared)
+                .map(Self::Metal)
+                .ok_or_else(|| format!("Metal failed to allocate {bytes} bytes")),
+            None => Self::alloc_host(bytes),
+        }
+    }
+
     pub(crate) fn alloc_host(bytes: usize) -> Result<Self, String> {
         let page = page_size();
         let map_len = bytes.max(16).div_ceil(page) * page;
@@ -267,6 +279,29 @@ impl<T: Copy> GpuBuffer<T> {
         }
     }
 
+    /// Grows this CPU-owned buffer to hold at least `len` elements, preserving the existing `0..self.len` prefix
+    /// (unlike `ensure_cap`, which discards contents). Like `as_mut_slice`, requires no outstanding GPU batch or
+    /// aliased `reinterpret` views. The backing address may change; allocation failure leaves `self` untouched.
+    #[cold]
+    pub fn grow_preserving(&mut self, len: usize) -> Result<(), String> {
+        if len <= self.len {
+            return Ok(());
+        }
+        if self.read_only {
+            return Err("cannot grow a read-only mapping".into());
+        }
+        let bytes = len.checked_mul(std::mem::size_of::<T>()).ok_or("buffer size overflow")?;
+        if bytes <= self.raw.length() {
+            self.len = len;
+            return Ok(());
+        }
+        let device = self.raw.as_metal().map(|b| b.device());
+        let mut next = Self::from_raw(RawBuffer::allocate(device.as_deref(), bytes)?, len);
+        next.as_mut_slice()[..self.len].copy_from_slice(self.as_slice());
+        *self = next;
+        Ok(())
+    }
+
     /// Ensures this buffer holds at least `min_len` elements, reusing the existing `MTLBuffer` with zero syscalls
     /// whenever it already has enough capacity; otherwise allocates `min_len.max(self.len() * 3 / 2).max(64)` via
     /// `ctx.alloc_buffer`.
@@ -312,6 +347,22 @@ pub fn ensure_cap<'a, T: Copy>(
 #[cfg(test)]
 mod tests {
     use crate::MetalContext;
+
+    #[test]
+    fn growth_preserves_host_prefix_and_is_atomic_on_overflow() {
+        let ctx = MetalContext::host_only();
+        let mut buf = ctx.alloc_buffer::<u32>(1).unwrap();
+        buf.as_mut_slice()[0] = 7;
+        let page = buf.capacity_bytes() / 4;
+        let ptr = buf.as_ptr();
+        buf.grow_preserving(page).unwrap();
+        assert_eq!(buf.as_ptr(), ptr);
+        buf.as_mut_slice()[page - 1] = 9;
+        buf.grow_preserving(page + 1).unwrap();
+        assert!(buf.grow_preserving(usize::MAX).is_err());
+        assert_eq!(buf.len(), page + 1);
+        assert_eq!((buf.as_slice()[0], buf.as_slice()[page - 1]), (7, 9));
+    }
 
     #[test]
     fn into_reinterpreted_transfers_ownership_and_preserves_bytes() {

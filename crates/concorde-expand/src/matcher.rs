@@ -155,6 +155,10 @@ fn closure(prog: &Program, s: &mut MatchScratch, base: u32, mut pc: u32, mut lin
 /// `def` holds the macro's definition (a literal of the matcher is compared with its token there); `t` the arguments.
 #[inline]
 fn token_matches(prog: &Program, i: &Ins, t: &Toks, def: &Toks, src: &Source, pos: usize, g: usize) -> bool {
+    // Literal matcher cannot see inside interpolated expressions, even when parser-invisible parens were elided.
+    if t.flags[pos] & F_EXPR_OPEN != 0 {
+        return false;
+    }
     let k = t.kind[pos];
     match op(i) {
         M_TOKI => k == kind::IDENT && t.aux[pos] == i[1] && ((t.flags[pos] & F_RAW != 0) as u32 == i[2]),
@@ -311,7 +315,7 @@ pub fn match_arm_in(
                 M_FRAG => {
                     let e = match i[2] {
                         FK_IDENT => {
-                            if t.kind[pos] != kind::IDENT || t.aux[pos] == UNDERSCORE {
+                            if !frag::may_begin(FK_IDENT, &rec, pos) {
                                 return fail(MS_FAIL);
                             }
                             pos as u32 + 1
@@ -333,13 +337,7 @@ pub fn match_arm_in(
                             if kind::is_close(k) {
                                 return fail(MS_FAIL);
                             }
-                            if kind::is_open(k) {
-                                rec.after_group(pos)
-                            } else if k == kind::PUNCT && t.flags[pos] & F_JOINT != 0 {
-                                (pos + glue_len(&rec.v, pos, hi)) as u32
-                            } else {
-                                pos as u32 + 1
-                            }
+                            rec.after_tt(pos)
                         }
                         fk => {
                             if !frag::may_begin(fk, &rec, pos) {

@@ -751,7 +751,7 @@ impl Solver<'_> {
             if matches!(self.tcx.as_infer(elems[0]), Some((_, 0))) || self.open_alias(elems[0]) {
                 return OblRes::Stuck;
             }
-            let vars = self.tcx.canonicalize_in_place(elems);
+            let vars = self.tcx.canonicalize_in_place_small(elems);
             let list = self.tcx.intern_args_list(elems);
             let env = self.child_env(w.env, elems);
             let key = Key([op::EVAL << 24 | def & 0xFF_FFFF, list, env, 0]);
@@ -819,7 +819,7 @@ impl Solver<'_> {
             if self.tcx.as_infer(elems[0]).is_some() || self.open_alias(elems[0]) {
                 return OblRes::Stuck;
             }
-            let vars = self.tcx.canonicalize_in_place(elems);
+            let vars = self.tcx.canonicalize_in_place_small(elems);
             let list = self.tcx.intern_args_list(elems);
             let env = self.child_env(w.env, elems);
             let key = Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, list, env, 0]);

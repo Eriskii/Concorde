@@ -115,7 +115,7 @@ pub(super) fn compact_clean_scalar_slots(
                     if lo < out_args || lo >= scalar_lim {
                         return max_off;
                     }
-                    let hi = lo.saturating_add(32).min(scalar_lim);
+                    let hi = lo.saturating_add(64).min(scalar_lim);
                     set_range(&mut orig_pinned, lo, hi);
                 }
             }

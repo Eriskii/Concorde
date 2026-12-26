@@ -886,6 +886,59 @@ fn run_with_all_data_pass(f: &mut SsaFn, vtable_fns: Option<&FxMap<u32, u32>>, r
     changed
 }
 
+/// Wave 127 (`FTLC #4` / `#3145`): Thread-local reusable scratch buffers for [`run_sccp`].
+/// Eliminates all 9 per-function heap allocations across 236k `rustc` functions while capping retained
+/// buffer capacity so giant outlier functions never pin RSS!
+#[derive(Default)]
+struct SccpScratch {
+    use_off: Vec<u32>,
+    use_buf: Vec<UseSite>,
+    cursor: Vec<u32>,
+    lat: Vec<Lat>,
+    exec_block: Vec<bool>,
+    exec_edges: FxSet<(u32, u32)>,
+    cfg_wl: Vec<(u32, u32)>,
+    ssa_wl: Vec<u32>,
+    new_consts: Vec<(usize, Val, Ty, u64)>,
+}
+
+impl SccpScratch {
+    fn shrink_if_huge(&mut self) {
+        const CAP: usize = 16_384;
+        if self.use_off.capacity() > CAP {
+            self.use_off = Vec::new();
+        }
+        if self.use_buf.capacity() > CAP * 2 {
+            self.use_buf = Vec::new();
+        }
+        if self.cursor.capacity() > CAP {
+            self.cursor = Vec::new();
+        }
+        if self.lat.capacity() > CAP {
+            self.lat = Vec::new();
+        }
+        if self.exec_block.capacity() > CAP {
+            self.exec_block = Vec::new();
+        }
+        if self.exec_edges.capacity() > CAP {
+            self.exec_edges = FxSet::default();
+        }
+        if self.cfg_wl.capacity() > CAP {
+            self.cfg_wl = Vec::new();
+        }
+        if self.ssa_wl.capacity() > CAP {
+            self.ssa_wl = Vec::new();
+        }
+        if self.new_consts.capacity() > CAP {
+            self.new_consts = Vec::new();
+        }
+    }
+}
+
+thread_local! {
+    static SCCP_SCRATCH: std::cell::RefCell<SccpScratch> = std::cell::RefCell::new(SccpScratch::default());
+}
+
 fn run_sccp(
     f: &mut SsaFn,
     vtable_fns: Option<&FxMap<u32, u32>>,
@@ -897,37 +950,108 @@ fn run_sccp(
     if nb == 0 || nv == 0 {
         return false;
     }
+    SCCP_SCRATCH.with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            let ch = run_sccp_with_scratch(f, vtable_fns, rodata, ro_data, &mut sc);
+            sc.shrink_if_huge();
+            ch
+        } else {
+            let mut sc = SccpScratch::default();
+            run_sccp_with_scratch(f, vtable_fns, rodata, ro_data, &mut sc)
+        }
+    })
+}
 
-    // Build sparse use-lists (`uses[v]`) for O(1) incremental propagation.
-    let mut uses: Vec<Vec<UseSite>> = vec![Vec::new(); nv];
-    for (bi, b) in f.blocks.iter().enumerate() {
-        let b32 = bi as u32;
-        for (pi, phi) in b.phis.iter().enumerate() {
+fn run_sccp_with_scratch(
+    f: &mut SsaFn,
+    vtable_fns: Option<&FxMap<u32, u32>>,
+    rodata: Option<&[u8]>,
+    ro_data: Option<&ReadOnlyData<'_>>,
+    sc: &mut SccpScratch,
+) -> bool {
+    let nb = f.blocks.len();
+    let nv = f.val_ty.len();
+
+    // Wave 126/127: Build flat 2-pass CSR use-lists inside reusable thread-local `SccpScratch` buffers
+    // (0 steady-state heap allocations per function!).
+    let use_off = &mut sc.use_off;
+    use_off.clear();
+    use_off.resize(nv + 1, 0);
+    for b in &f.blocks {
+        for phi in &b.phis {
             for &(_, v) in &phi.args {
                 if v.is_valid() {
-                    uses[v.index()].push(UseSite::Phi(b32, pi as u32));
+                    use_off[v.index() + 1] += 1;
                 }
             }
         }
-        for (ii, inst) in b.insts.iter().enumerate() {
+        for inst in &b.insts {
             inst.for_each_use(|v| {
                 if v.is_valid() {
-                    uses[v.index()].push(UseSite::Inst(b32, ii as u32));
+                    use_off[v.index() + 1] += 1;
                 }
             });
         }
         b.term.for_each_use(|v| {
             if v.is_valid() {
-                uses[v.index()].push(UseSite::Term(b32));
+                use_off[v.index() + 1] += 1;
+            }
+        });
+    }
+    for i in 1..=nv {
+        use_off[i] += use_off[i - 1];
+    }
+    let total_uses = use_off[nv] as usize;
+    let use_buf = &mut sc.use_buf;
+    use_buf.clear();
+    use_buf.resize(total_uses, UseSite::Term(0));
+    let cursor = &mut sc.cursor;
+    cursor.clear();
+    cursor.extend_from_slice(&use_off[..nv]);
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let b32 = bi as u32;
+        for (pi, phi) in b.phis.iter().enumerate() {
+            let site = UseSite::Phi(b32, pi as u32);
+            for &(_, v) in &phi.args {
+                if v.is_valid() {
+                    let pos = cursor[v.index()] as usize;
+                    use_buf[pos] = site;
+                    cursor[v.index()] = (pos + 1) as u32;
+                }
+            }
+        }
+        for (ii, inst) in b.insts.iter().enumerate() {
+            let site = UseSite::Inst(b32, ii as u32);
+            inst.for_each_use(|v| {
+                if v.is_valid() {
+                    let pos = cursor[v.index()] as usize;
+                    use_buf[pos] = site;
+                    cursor[v.index()] = (pos + 1) as u32;
+                }
+            });
+        }
+        let tsite = UseSite::Term(b32);
+        b.term.for_each_use(|v| {
+            if v.is_valid() {
+                let pos = cursor[v.index()] as usize;
+                use_buf[pos] = tsite;
+                cursor[v.index()] = (pos + 1) as u32;
             }
         });
     }
 
-    let mut lat = vec![Lat::Top; nv];
-    let mut exec_block = vec![false; nb];
-    let mut exec_edges: FxSet<(u32, u32)> = FxSet::default();
-    let mut cfg_wl: Vec<(u32, u32)> = Vec::with_capacity(nb * 2);
-    let mut ssa_wl: Vec<u32> = Vec::with_capacity(nv.min(256));
+    let lat = &mut sc.lat;
+    lat.clear();
+    lat.resize(nv, Lat::Top);
+    let exec_block = &mut sc.exec_block;
+    exec_block.clear();
+    exec_block.resize(nb, false);
+    let exec_edges = &mut sc.exec_edges;
+    exec_edges.clear();
+    let cfg_wl = &mut sc.cfg_wl;
+    cfg_wl.clear();
+    let ssa_wl = &mut sc.ssa_wl;
+    ssa_wl.clear();
 
     // Seed entry block (synthetic predecessor `u32::MAX -> 0`).
     cfg_wl.push((u32::MAX, 0));
@@ -1449,26 +1573,28 @@ fn run_sccp(
             let first = !exec_block[bi];
             exec_block[bi] = true;
             for pi in 0..f.blocks[bi].phis.len() {
-                eval_phi(f, bi, pi, &mut lat, &exec_edges, &mut ssa_wl);
+                eval_phi(f, bi, pi, lat, exec_edges, ssa_wl);
             }
             if first {
                 for ii in 0..f.blocks[bi].insts.len() {
-                    eval_inst(f, bi, ii, &mut lat, &mut exec_edges, &mut cfg_wl, &mut ssa_wl);
+                    eval_inst(f, bi, ii, lat, exec_edges, cfg_wl, ssa_wl);
                 }
-                eval_term(f, bi, &lat, &mut exec_edges, &mut cfg_wl);
+                eval_term(f, bi, lat, exec_edges, cfg_wl);
             }
         }
         while let Some(v) = ssa_wl.pop() {
-            for &site in &uses[v as usize] {
+            let start = use_off[v as usize] as usize;
+            let end = use_off[v as usize + 1] as usize;
+            for &site in &use_buf[start..end] {
                 match site {
                     UseSite::Phi(b, pi) if exec_block[b as usize] => {
-                        eval_phi(f, b as usize, pi as usize, &mut lat, &exec_edges, &mut ssa_wl);
+                        eval_phi(f, b as usize, pi as usize, lat, exec_edges, ssa_wl);
                     }
                     UseSite::Inst(b, ii) if exec_block[b as usize] => {
-                        eval_inst(f, b as usize, ii as usize, &mut lat, &mut exec_edges, &mut cfg_wl, &mut ssa_wl);
+                        eval_inst(f, b as usize, ii as usize, lat, exec_edges, cfg_wl, ssa_wl);
                     }
                     UseSite::Term(b) if exec_block[b as usize] => {
-                        eval_term(f, b as usize, &lat, &mut exec_edges, &mut cfg_wl);
+                        eval_term(f, b as usize, lat, exec_edges, cfg_wl);
                     }
                     _ => {}
                 }
@@ -1478,7 +1604,8 @@ fn run_sccp(
 
     // Materialize folded constants & simplify constant terminators.
     let mut changed = false;
-    let mut new_consts: Vec<(usize, Val, Ty, u64)> = Vec::new();
+    let new_consts = &mut sc.new_consts;
+    new_consts.clear();
     for bi in 0..nb {
         if !exec_block[bi] {
             continue;
@@ -1610,7 +1737,7 @@ fn run_sccp(
     }
 
     // Insert hoisted Phi-turned-Const instructions after any leading entry/lpad `Inst::Param` instructions.
-    for (bi, dst, ty, val) in new_consts {
+    for &(bi, dst, ty, val) in new_consts.iter() {
         let pos = f.blocks[bi].insts.iter().take_while(|i| matches!(i, Inst::Param { .. })).count();
         f.blocks[bi].insts.insert(pos, Inst::Const { dst, ty, val });
     }
@@ -1678,6 +1805,9 @@ pub(crate) fn apply_val_replacements(f: &mut SsaFn, repl: &mut [Val]) -> bool {
 /// Eliminates trivial `Phi`s, removes unreachable blocks, threads empty trampolines, merges single-pred chains,
 /// and compacts `f.blocks` densely.
 pub(crate) fn simplify_cfg(f: &mut SsaFn) -> bool {
+    if f.blocks.len() <= 1 && f.blocks.first().is_none_or(|b| b.phis.is_empty()) {
+        return false;
+    }
     let mut changed = false;
     for _ in 0..8 {
         let mut round = false;
@@ -1700,23 +1830,36 @@ pub(crate) fn compact_unreachable_blocks(f: &mut SsaFn) -> bool {
     if nb == 0 {
         return false;
     }
+    if nb == 1 && f.blocks[0].phis.is_empty() {
+        return false;
+    }
     let rpo = f.rpo();
     let mut reach = vec![false; nb];
+    let mut any_reach_phi = false;
     for &b in &rpo {
-        reach[b.index()] = true;
+        let bi = b.index();
+        reach[bi] = true;
+        if !f.blocks[bi].phis.is_empty() {
+            any_reach_phi = true;
+        }
     }
-    let preds = f.preds();
     let mut changed = false;
 
     // Prune phi args whose predecessor is not an actual reachable predecessor of the block.
-    for &b in &rpo {
-        let bi = b.index();
-        let ps = &preds[bi];
-        for phi in &mut f.blocks[bi].phis {
-            let before = phi.args.len();
-            phi.args.retain(|&(p, _)| reach[p.index()] && ps.contains(&p));
-            if phi.args.len() != before {
-                changed = true;
+    if any_reach_phi {
+        let preds = f.preds();
+        for &b in &rpo {
+            let bi = b.index();
+            if f.blocks[bi].phis.is_empty() {
+                continue;
+            }
+            let ps = &preds[bi];
+            for phi in &mut f.blocks[bi].phis {
+                let before = phi.args.len();
+                phi.args.retain(|&(p, _)| reach[p.index()] && ps.contains(&p));
+                if phi.args.len() != before {
+                    changed = true;
+                }
             }
         }
     }
@@ -1886,10 +2029,19 @@ fn drop_empty_blocks(f: &mut SsaFn) -> bool {
 /// `B != A`, and `B` is not a landing pad target.
 fn merge_single_pred_blocks(f: &mut SsaFn) -> bool {
     let nb = f.blocks.len();
+    if nb <= 1
+        || !f
+            .blocks
+            .iter()
+            .enumerate()
+            .any(|(ai, b)| matches!(b.term, Terminator::Jump(t) if t.index() != 0 && t.index() != ai))
+    {
+        return false;
+    }
     let preds = f.preds();
     let is_lpad = collect_lpad_targets(f);
     let mut merged_into = vec![false; nb];
-    let mut repl: Vec<Val> = (0..f.val_ty.len() as u32).map(Val).collect();
+    let mut repl: Vec<Val> = Vec::new();
     let mut has_repl = false;
     let mut changed = false;
 
@@ -1915,6 +2067,9 @@ fn merge_single_pred_blocks(f: &mut SsaFn) -> bool {
         let b_phis = std::mem::take(&mut f.blocks[bi].phis);
         for phi in b_phis {
             if let Some(&(_, v)) = phi.args.first() {
+                if repl.is_empty() {
+                    repl = (0..f.val_ty.len() as u32).map(Val).collect();
+                }
                 repl[phi.dst.index()] = v;
                 has_repl = true;
             }

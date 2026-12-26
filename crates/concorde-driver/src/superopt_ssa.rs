@@ -6,19 +6,21 @@
 //! rewrites straight into native Apple Silicon ARM64 instruction selection & register allocation.
 
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use concorde_cpu::{FxMap, FxSet};
 use concorde_opt::ir::{
-    BlockId, CallTarget, ICmpOp, Inst, IntBinOp, IntUnOp, SsaFn, Terminator, Ty, Val, VecBinOp, VecElem, VecUnOp,
+    BlockId, CallTarget, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, SsaFn, Terminator, Ty, Val, VecBinOp, VecElem,
+    VecUnOp,
 };
 use concorde_opt::{OptConfig, OptTarget, layout};
 use concorde_superopt::isa::{AppleCostModel, SuperArch, SuperInst, SuperOp, SuperProg, SuperType, VecBank, matches_bank};
 use concorde_superopt::ssa_bridge::{
-    BudgetSpec, ConcretePortfolioEngines, PortfolioCfg, PortfolioStats, SsaBinOp, SsaBlockView, SsaConePatch,
-    SsaFnView, SsaICmpOp, SsaNode, SsaTy, SsaUnOp, SsaVal, SsaVecBinOp, SsaVecElem, SsaVecUnOp,
+    BudgetSpec, ConcretePortfolioEngines, DEFAULT_WINDOW_TIERS, PortfolioCfg, PortfolioStats, SsaBinOp, SsaBlockView,
+    SsaConePatch, SsaFnView, SsaICmpOp, SsaNode, SsaTy, SsaUnOp, SsaVal, SsaVecBinOp, SsaVecElem, SsaVecUnOp,
     annotate_fn_loop_depths, compute_loop_depths, extract_hot_cones, lower_prog_to_ssa_nodes,
     run_portfolio_live_with_engines, verify_lowered_ssa_nodes,
 };
@@ -286,6 +288,526 @@ fn native_fn_metric(f: &SsaFn, target: OptTarget) -> Option<NativeMetric> {
 #[cfg(test)]
 fn native_code_metric(f: &SsaFn, target: OptTarget) -> Option<usize> {
     native_fn_metric(f, target).map(|m| m.words)
+}
+
+/// Wave 121 (`FTLC #2`): Independent 128-bit dual-lane structural hasher for `SsaFn` monomorph memoization.
+struct DualHasher {
+    h1: u64,
+    h2: u64,
+}
+
+impl DualHasher {
+    #[inline]
+    fn new() -> Self {
+        Self { h1: 0xCBF2_9CE4_8422_2325, h2: 0x9E37_79B9_7F4A_7C15 }
+    }
+
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        self.h1 ^= v;
+        self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01B3);
+        self.h2 = (self.h2 ^ v.wrapping_mul(0xBF58_476D_1CE4_E5B9)).rotate_left(27).wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+
+    #[inline]
+    fn feed<T: Hash>(&mut self, x: T) {
+        x.hash(self);
+    }
+}
+
+impl Hasher for DualHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.h1 ^ self.h2
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.mix(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix(u64::from_le_bytes(tail) ^ ((rem.len() as u64) << 56));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+/// Callee-blind, symbol-blind 128-bit structural signature of an [`SsaFn`] for cross-monomorph
+/// `NativeMetric` caching (`Vec<T>`, `HashTable<T>`, `Option<T>`, `IndexVec<I, T>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FnStructSig {
+    h1: u64,
+    h2: u64,
+    n_blocks: u32,
+    n_insts: u32,
+    n_vals: u32,
+    n_slots: u16,
+}
+
+#[inline]
+fn hash_call_target(h: &mut DualHasher, target: CallTarget) {
+    match target {
+        // Standalone `compile_fn_for_target` emits an identical ABI-default direct `bl` / `call rel32`
+        // regardless of the numeric callee `func_id`.
+        CallTarget::Direct(_) => h.mix(0xCA11_0001),
+        CallTarget::Ext(sym) => {
+            h.mix(0xCA11_0002);
+            h.mix(sym as u64);
+        }
+        CallTarget::Indirect(v) => {
+            h.mix(0xCA11_0003);
+            h.mix(v.0 as u64);
+        }
+    }
+}
+
+fn fn_struct_sig(f: &SsaFn) -> FnStructSig {
+    let mut h = DualHasher::new();
+    h.mix(f.out_args as u64);
+    h.mix((u64::from(f.is_cold) << 1) | u64::from(f.has_sret));
+    h.mix(f.slots.len() as u64);
+    for s in &f.slots {
+        h.mix(((s.size as u64) << 32) | (s.align as u64));
+        h.mix((u64::from(s.escaped) << 1) | u64::from(s.dead));
+    }
+    h.mix(f.params.len() as u64);
+    for &(reg, ty, val) in &f.params {
+        h.feed(reg);
+        h.feed(ty);
+        h.mix(val.0 as u64);
+    }
+    h.mix(f.val_ty.len() as u64);
+    for &ty in &f.val_ty {
+        h.mix(ty as u64);
+    }
+    h.mix(f.blocks.len() as u64);
+    let mut total_insts = 0u32;
+    for blk in &f.blocks {
+        total_insts = total_insts.saturating_add(blk.insts.len() as u32);
+        h.mix(((blk.loop_depth as u64) << 1) | u64::from(blk.is_cold));
+        h.mix(blk.phis.len() as u64);
+        for phi in &blk.phis {
+            h.mix(phi.dst.0 as u64);
+            h.mix(phi.ty as u64);
+            h.mix(phi.args.len() as u64);
+            for &(pred, val) in &phi.args {
+                h.mix(((pred.0 as u64) << 32) | (val.0 as u64));
+            }
+        }
+        h.mix(blk.insts.len() as u64);
+        for inst in &blk.insts {
+            h.feed(std::mem::discriminant(inst));
+            match inst {
+                Inst::Const { dst, ty, val } => {
+                    h.mix(((dst.0 as u64) << 8) | (*ty as u64));
+                    h.mix(*val);
+                }
+                Inst::Const128 { dst, lo, hi } | Inst::VecConst { dst, lo, hi } => {
+                    h.mix(dst.0 as u64);
+                    h.mix(*lo);
+                    h.mix(*hi);
+                }
+                Inst::Copy { dst, ty, src } => {
+                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
+                    h.mix(*ty as u64);
+                }
+                Inst::Param { dst, ty, reg } => {
+                    h.mix(((dst.0 as u64) << 8) | (*ty as u64));
+                    h.feed(*reg);
+                }
+                Inst::StackAddr { dst, slot, off } => {
+                    h.mix(((dst.0 as u64) << 32) | (slot.0 as u64));
+                    h.mix(*off as i64 as u64);
+                }
+                Inst::GlobalAddr { dst, kind } => {
+                    h.mix(dst.0 as u64);
+                    let ktag = match kind {
+                        GlobalKind::Data(_) => 1u64,
+                        GlobalKind::Rodata(_) => 2,
+                        GlobalKind::Func(_) => 3,
+                        GlobalKind::ExtDataGot(_) => 4,
+                        GlobalKind::Tls(_) => 5,
+                    };
+                    h.mix(ktag);
+                }
+                Inst::ParamAddr { dst, off } => h.mix(((dst.0 as u64) << 32) | (*off as u64)),
+                Inst::IntBin { dst, ty, op, lhs, rhs } => {
+                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
+                    h.mix(((rhs.0 as u64) << 8) | (*ty as u64));
+                    h.feed(*op);
+                }
+                Inst::IntBinImm { dst, ty, op, lhs, imm } => {
+                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
+                    h.mix(*ty as u64);
+                    h.feed(*op);
+                    h.mix(*imm);
+                }
+                Inst::IntUn { dst, ty, op, src } => {
+                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
+                    h.mix(*ty as u64);
+                    h.feed(*op);
+                }
+                Inst::FltBin { dst, ty, op, lhs, rhs } => {
+                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
+                    h.mix(((rhs.0 as u64) << 8) | (*ty as u64));
+                    h.feed(*op);
+                }
+                Inst::FltUn { dst, ty, op, src } => {
+                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
+                    h.mix(*ty as u64);
+                    h.feed(*op);
+                }
+                Inst::MAdd { dst, ty, lhs, rhs, acc, is_sub } => {
+                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
+                    h.mix(((rhs.0 as u64) << 32) | (acc.0 as u64));
+                    h.mix(((*ty as u64) << 1) | u64::from(*is_sub));
+                }
+                Inst::ICmp { dst, ty, op, lhs, rhs } => {
+                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
+                    h.mix(((rhs.0 as u64) << 8) | (*ty as u64));
+                    h.feed(*op);
+                }
+                Inst::ICmpImm { dst, ty, op, lhs, imm } => {
+                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
+                    h.mix(*ty as u64);
+                    h.feed(*op);
+                    h.mix(*imm);
+                }
+                Inst::FCmp { dst, ty, op, lhs, rhs } => {
+                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
+                    h.mix(((rhs.0 as u64) << 8) | (*ty as u64));
+                    h.feed(*op);
+                }
+                Inst::Select { dst, ty, cond, tval, fval } => {
+                    h.mix(((dst.0 as u64) << 32) | (cond.0 as u64));
+                    h.mix(((tval.0 as u64) << 32) | (fval.0 as u64));
+                    h.mix(*ty as u64);
+                }
+                Inst::ZExt { dst, dst_ty, src_ty, src }
+                | Inst::SExt { dst, dst_ty, src_ty, src }
+                | Inst::Trunc { dst, dst_ty, src_ty, src } => {
+                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
+                    h.mix(((*dst_ty as u64) << 8) | (*src_ty as u64));
+                }
+                Inst::IntToFlt { dst, dst_ty, src_ty, signed, src }
+                | Inst::FltToInt { dst, dst_ty, src_ty, signed, src } => {
+                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
+                    h.mix(((*dst_ty as u64) << 9) | ((*src_ty as u64) << 1) | u64::from(*signed));
+                }
+                Inst::FpExt { dst, src } | Inst::FpTrunc { dst, src } => {
+                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
+                }
+                Inst::Bitcast { dst, dst_ty, src } => {
+                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
+                    h.mix(*dst_ty as u64);
+                }
+                Inst::IntOvf { dst_val, dst_ovf, ty, op, lhs, rhs } => {
+                    h.mix(((dst_val.0 as u64) << 32) | (dst_ovf.0 as u64));
+                    h.mix(((lhs.0 as u64) << 32) | (rhs.0 as u64));
+                    h.mix(*ty as u64);
+                    h.feed(*op);
+                }
+                Inst::PtrIdx { dst, base, idx, scale } => {
+                    h.mix(((dst.0 as u64) << 32) | (base.0 as u64));
+                    h.mix(((idx.0 as u64) << 8) | (*scale as u64));
+                }
+                Inst::Load { dst, ty, ptr, off } => {
+                    h.mix(((dst.0 as u64) << 32) | (ptr.0 as u64));
+                    h.mix(((*ty as u64) << 32) | (*off as u32 as u64));
+                }
+                Inst::LoadIdx { dst, ty, base, idx, scale } => {
+                    h.mix(((dst.0 as u64) << 32) | (base.0 as u64));
+                    h.mix(((idx.0 as u64) << 16) | ((*ty as u64) << 8) | (*scale as u64));
+                }
+                Inst::Store { ty, ptr, off, val } => {
+                    h.mix(((ptr.0 as u64) << 32) | (val.0 as u64));
+                    h.mix(((*ty as u64) << 32) | (*off as u32 as u64));
+                }
+                Inst::StoreIdx { ty, base, idx, scale, val } => {
+                    h.mix(((base.0 as u64) << 32) | (idx.0 as u64));
+                    h.mix(((val.0 as u64) << 16) | ((*ty as u64) << 8) | (*scale as u64));
+                }
+                Inst::SlotLoad { dst, ty, slot, off } => {
+                    h.mix(((dst.0 as u64) << 32) | (slot.0 as u64));
+                    h.mix(((*ty as u64) << 32) | (*off as u64));
+                }
+                Inst::SlotStore { ty, slot, off, val } => {
+                    h.mix(((slot.0 as u64) << 32) | (val.0 as u64));
+                    h.mix(((*ty as u64) << 32) | (*off as u64));
+                }
+                Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
+                    h.mix(((dst_slot.0 as u64) << 32) | (src_slot.0 as u64));
+                    h.mix(((*dst_off as u64) << 32) | (*src_off as u64));
+                    h.mix(*len as u64);
+                }
+                Inst::MemCpy { dst, src, len } => {
+                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
+                    h.mix(*len as u64);
+                }
+                Inst::Call(ci) => {
+                    hash_call_target(&mut h, ci.target);
+                    h.mix(ci.args.len() as u64);
+                    for &(reg, ty, val) in &ci.args {
+                        h.feed(reg);
+                        h.feed(ty);
+                        h.mix(val.0 as u64);
+                    }
+                    h.mix(ci.rets.len() as u64);
+                    for &(reg, ty, val) in &ci.rets {
+                        h.feed(reg);
+                        h.feed(ty);
+                        h.mix(val.0 as u64);
+                    }
+                    h.mix(ci.lpad.map_or(u64::MAX, |b| b.0 as u64));
+                    h.mix(u64::from(ci.lpad_catch));
+                }
+                Inst::AtomicLoad { dst, ty, ord, ptr } => {
+                    h.mix(((dst.0 as u64) << 32) | (ptr.0 as u64));
+                    h.mix(*ty as u64);
+                    h.feed(*ord);
+                }
+                Inst::AtomicStore { ty, ord, ptr, val } => {
+                    h.mix(((ptr.0 as u64) << 32) | (val.0 as u64));
+                    h.mix(*ty as u64);
+                    h.feed(*ord);
+                }
+                Inst::AtomicRmw { dst, ty, op, ord, ptr, val } => {
+                    h.mix(((dst.0 as u64) << 32) | (ptr.0 as u64));
+                    h.mix(((val.0 as u64) << 8) | (*ty as u64));
+                    h.feed(*op);
+                    h.feed(*ord);
+                }
+                Inst::AtomicCas { dst_old, dst_ok, ty, ord, ptr, expected, desired } => {
+                    h.mix(((dst_old.0 as u64) << 32) | (dst_ok.0 as u64));
+                    h.mix(((ptr.0 as u64) << 32) | (expected.0 as u64));
+                    h.mix(((desired.0 as u64) << 8) | (*ty as u64));
+                    h.feed(*ord);
+                }
+                Inst::Fence { ord } => h.feed(*ord),
+                Inst::Prefetch { ptr, off, write, locality } => {
+                    h.mix(((ptr.0 as u64) << 32) | (*off as u32 as u64));
+                    h.mix((u64::from(*write) << 8) | (*locality as u64));
+                }
+                Inst::VecSplat { dst, elem, src } | Inst::VecLow { dst, elem, val: src } => {
+                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
+                    h.feed(*elem);
+                }
+                Inst::VecLoad { dst, ptr, off } => {
+                    h.mix(((dst.0 as u64) << 32) | (ptr.0 as u64));
+                    h.mix(*off as u32 as u64);
+                }
+                Inst::VecStore { ptr, off, val } => {
+                    h.mix(((ptr.0 as u64) << 32) | (val.0 as u64));
+                    h.mix(*off as u32 as u64);
+                }
+                Inst::VecBin { dst, elem, op, lhs, rhs } => {
+                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
+                    h.mix(rhs.0 as u64);
+                    h.feed(*elem);
+                    h.feed(*op);
+                }
+                Inst::VecUn { dst, elem, op, src } => {
+                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
+                    h.feed(*elem);
+                    h.feed(*op);
+                }
+                Inst::VecBsl { dst, mask, tval, fval } => {
+                    h.mix(((dst.0 as u64) << 32) | (mask.0 as u64));
+                    h.mix(((tval.0 as u64) << 32) | (fval.0 as u64));
+                }
+                Inst::VecExtract { dst, dst_ty, elem, vec, lane } => {
+                    h.mix(((dst.0 as u64) << 32) | (vec.0 as u64));
+                    h.mix(((*dst_ty as u64) << 8) | (*lane as u64));
+                    h.feed(*elem);
+                }
+                Inst::VecInsert { dst, elem, vec, lane, val } => {
+                    h.mix(((dst.0 as u64) << 32) | (vec.0 as u64));
+                    h.mix(((val.0 as u64) << 8) | (*lane as u64));
+                    h.feed(*elem);
+                }
+                Inst::VecReduceAdd { dst, dst_ty, elem, vec } => {
+                    h.mix(((dst.0 as u64) << 32) | (vec.0 as u64));
+                    h.mix(*dst_ty as u64);
+                    h.feed(*elem);
+                }
+                Inst::VecReduce { dst, elem, op, vec } => {
+                    h.mix(((dst.0 as u64) << 32) | (vec.0 as u64));
+                    h.feed(*elem);
+                    h.feed(*op);
+                }
+                Inst::VecAnyTrue { dst, vec } => h.mix(((dst.0 as u64) << 32) | (vec.0 as u64)),
+                Inst::VecFirstTrue { dst, elem, mask } => {
+                    h.mix(((dst.0 as u64) << 32) | (mask.0 as u64));
+                    h.feed(*elem);
+                }
+                Inst::VecExt { dst, lo, hi, amt } => {
+                    h.mix(((dst.0 as u64) << 32) | (lo.0 as u64));
+                    h.mix(((hi.0 as u64) << 8) | (*amt as u64));
+                }
+                Inst::VecTbl { dst, table, idx } => {
+                    h.mix(((dst.0 as u64) << 32) | (table.0 as u64));
+                    h.mix(idx.0 as u64);
+                }
+            }
+        }
+        h.feed(std::mem::discriminant(&blk.term));
+        match &blk.term {
+            Terminator::Jump(b) => h.mix(b.0 as u64),
+            Terminator::BrIf { cond, then_bb, else_bb } => {
+                h.mix(((cond.0 as u64) << 32) | (then_bb.0 as u64));
+                h.mix(else_bb.0 as u64);
+            }
+            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
+                h.mix(((lhs.0 as u64) << 32) | (rhs.0 as u64));
+                h.mix(((then_bb.0 as u64) << 32) | (else_bb.0 as u64));
+                h.mix(*ty as u64);
+                h.feed(*op);
+            }
+            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
+                h.mix(((lhs.0 as u64) << 32) | (then_bb.0 as u64));
+                h.mix(((else_bb.0 as u64) << 8) | (*ty as u64));
+                h.feed(*op);
+                h.mix(*imm);
+            }
+            Terminator::Switch { val, ty, default, cases } => {
+                h.mix(((val.0 as u64) << 32) | (default.0 as u64));
+                h.mix(((*ty as u64) << 32) | (cases.len() as u64));
+                for &(cval, bb) in cases {
+                    h.mix(cval);
+                    h.mix(bb.0 as u64);
+                }
+            }
+            Terminator::Ret(vals) => {
+                h.mix(vals.len() as u64);
+                for &(reg, ty, val) in vals {
+                    h.feed(reg);
+                    h.feed(ty);
+                    h.mix(val.0 as u64);
+                }
+            }
+            Terminator::TailCall { target, args } => {
+                hash_call_target(&mut h, *target);
+                h.mix(args.len() as u64);
+                for &(reg, ty, val) in args {
+                    h.feed(reg);
+                    h.feed(ty);
+                    h.mix(val.0 as u64);
+                }
+            }
+            Terminator::Trap | Terminator::Unreachable => {}
+        }
+    }
+    FnStructSig {
+        h1: h.h1,
+        h2: h.h2,
+        n_blocks: f.blocks.len() as u32,
+        n_insts: total_insts,
+        n_vals: f.val_ty.len() as u32,
+        n_slots: f.slots.len().min(u16::MAX as usize) as u16,
+    }
+}
+
+/// Deterministic order-independent structural signature of a function's patch set for monomorph grouping.
+fn patch_set_sig(patches: &[&SsaConePatch]) -> u64 {
+    let mut keys: Vec<(u32, usize, u64, u64)> = patches
+        .iter()
+        .map(|p| (p.site.block_id, p.site.root_inst_idx, p.orig.canonical_hash(), p.replacement.canonical_hash()))
+        .collect();
+    keys.sort_unstable();
+    let mut h = DualHasher::new();
+    h.mix(keys.len() as u64);
+    for (bid, ridx, oh, rh) in keys {
+        h.mix(((bid as u64) << 32) | (ridx as u64));
+        h.mix(oh);
+        h.mix(rh);
+    }
+    h.finish()
+}
+
+/// Wave 121 (`FTLC #2`): Thread-safe cross-monomorph `NativeMetric` cache shared across pre-extraction
+/// and multi-pass patch application. Eliminates 2× redundant Stage-5 native compilations on structurally
+/// identical monomorphizations (`Vec<T>`, `HashTable<T>`, `Option<T>`, `IndexVec<I, T>`) while preserving
+/// exact per-function `SsaFn::verify()` and per-function `call_heat` gating!
+struct FuncMetricMemo {
+    cache: Mutex<FxMap<FnStructSig, Option<NativeMetric>>>,
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+}
+
+impl FuncMetricMemo {
+    fn new() -> Self {
+        Self {
+            cache: Mutex::new(FxMap::default()),
+            hits: AtomicUsize::new(0),
+            misses: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn metric_of(&self, f: &SsaFn, target: OptTarget) -> Option<NativeMetric> {
+        let sig = fn_struct_sig(f);
+        {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&cached) = guard.get(&sig) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return cached;
+            }
+        }
+        let metric = native_fn_metric(f, target);
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < 32_768 {
+            guard.insert(sig, metric);
+        }
+        metric
+    }
+
+    #[cfg(test)]
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn misses(&self) -> usize {
+        self.misses.load(Ordering::Relaxed)
+    }
+}
+
+#[inline]
+fn native_fn_metric_memo(f: &SsaFn, target: OptTarget, memo: Option<&FuncMetricMemo>) -> Option<NativeMetric> {
+    match memo {
+        Some(m) => m.metric_of(f, target),
+        None => native_fn_metric(f, target),
+    }
 }
 
 /// Returns `true` iff splicing `applied_patches` strictly obeys zero-bloat monotone native profitability:
@@ -2153,7 +2675,13 @@ fn apply_multiroot_and_switch_in_fn(f: &mut SsaFn) -> usize {
 /// Combined single-compile fast path for Wave 100/102 multi-root/Switch + tag-bitmask chains +
 /// `try_fold_branch_range_checks` + `try_if_convert_fn`: pays at most ONE `orig` + ONE `patched` Stage 5
 /// `native_fn_metric` per touched function (falling back to individual passes only if combined fails).
-fn try_pre_extract_cfg_fn(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool, call_heat: u32) -> usize {
+fn try_pre_extract_cfg_fn(
+    f: &mut SsaFn,
+    opt_cfg: &OptConfig,
+    prefer_size: bool,
+    call_heat: u32,
+    memo: Option<&FuncMetricMemo>,
+) -> usize {
     if f.is_cold || f.blocks.is_empty() || fn_inst_count(f) > 2048 {
         return 0;
     }
@@ -2228,8 +2756,8 @@ fn try_pre_extract_cfg_fn(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool,
         layout::order_blocks(f);
     }
     if f.verify().is_ok()
-        && let Some(orig_m) = native_fn_metric(&orig, opt_cfg.target)
-        && let Some(new_m) = native_fn_metric(f, opt_cfg.target)
+        && let Some(orig_m) = native_fn_metric_memo(&orig, opt_cfg.target, memo)
+        && let Some(new_m) = native_fn_metric_memo(f, opt_cfg.target, memo)
         && is_cfg_transform_profitable_with_heat(orig_m, new_m, prefer_size, call_heat)
     {
         return changed;
@@ -2250,8 +2778,8 @@ fn try_pre_extract_cfg_fn(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool,
             }
             if c > 0
                 && f.verify().is_ok()
-                && let Some(om) = native_fn_metric(&snap, opt_cfg.target)
-                && let Some(nm) = native_fn_metric(f, opt_cfg.target)
+                && let Some(om) = native_fn_metric_memo(&snap, opt_cfg.target, memo)
+                && let Some(nm) = native_fn_metric_memo(f, opt_cfg.target, memo)
                 && is_cfg_transform_profitable_with_heat(om, nm, prefer_size, call_heat)
             {
                 n += c;
@@ -2275,12 +2803,14 @@ fn if_convert_small_diamonds_bounded(
     opt_cfg: &OptConfig,
     prefer_size: bool,
     deadline: Option<Instant>,
+    memo: Option<&FuncMetricMemo>,
 ) -> usize {
     let large_module = fns.len() > 4096;
     struct Work {
         fid: usize,
         call_heat: u32,
         hot_rank: (bool, u64, std::cmp::Reverse<usize>),
+        struct_sig: Option<FnStructSig>,
         func: Mutex<Option<SsaFn>>,
         converted: AtomicUsize,
     }
@@ -2351,10 +2881,12 @@ fn if_convert_small_diamonds_bounded(
         // hot `rustc` functions convert before the 1.8s pre-extraction deadline instead of stalling on giant 1k-inst fns!
         let hot_score = loop_blocks.clamp(1, 64).saturating_mul(1 + heat.min(128));
         let f = slot.take().unwrap();
+        let struct_sig = memo.is_some().then(|| fn_struct_sig(&f));
         work.push(Work {
             fid,
             call_heat: heat_u32,
             hot_rank: (is_hot, hot_score, std::cmp::Reverse(n_insts)),
+            struct_sig,
             func: Mutex::new(Some(f)),
             converted: AtomicUsize::new(0),
         });
@@ -2363,15 +2895,40 @@ fn if_convert_small_diamonds_bounded(
         return 0;
     }
     work.sort_by(|a, b| b.hot_rank.cmp(&a.hot_rank).then_with(|| a.fid.cmp(&b.fid)));
-    concorde_cpu::shared_pool().for_each_claimed(work.len(), 8, |i| {
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
-            return;
+    // Wave 122 (`FTLC #2`): Group structurally identical monomorphs in pre-extraction so one representative
+    // populates `FuncMetricMemo` (`orig` + `patched`) and every sibling clone hits the 50ns cache!
+    let mut groups: Vec<Vec<usize>> = Vec::with_capacity(work.len());
+    if memo.is_some() && work.len() >= 2 {
+        let mut gmap: FxMap<FnStructSig, usize> = FxMap::with_capacity_and_hasher(work.len(), Default::default());
+        for (wi, item) in work.iter().enumerate() {
+            if let Some(sig) = item.struct_sig {
+                if let Some(&gi) = gmap.get(&sig) {
+                    groups[gi].push(wi);
+                } else {
+                    let gi = groups.len();
+                    gmap.insert(sig, gi);
+                    groups.push(vec![wi]);
+                }
+            } else {
+                groups.push(vec![wi]);
+            }
         }
-        let item = &work[i];
-        let mut guard = item.func.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(f) = guard.as_mut() {
-            let n = try_pre_extract_cfg_fn(f, opt_cfg, prefer_size, item.call_heat);
-            item.converted.store(n, Ordering::Relaxed);
+    } else {
+        for wi in 0..work.len() {
+            groups.push(vec![wi]);
+        }
+    }
+    concorde_cpu::shared_pool().for_each_claimed(groups.len(), 4, |gi| {
+        for &i in &groups[gi] {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return;
+            }
+            let item = &work[i];
+            let mut guard = item.func.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = guard.as_mut() {
+                let n = try_pre_extract_cfg_fn(f, opt_cfg, prefer_size, item.call_heat, memo);
+                item.converted.store(n, Ordering::Relaxed);
+            }
         }
     });
     work.sort_by_key(|w| w.fid);
@@ -2386,7 +2943,7 @@ fn if_convert_small_diamonds_bounded(
 #[cfg(test)]
 fn if_convert_small_diamonds(fns: &mut [Option<SsaFn>], opt_cfg: &OptConfig, prefer_size: bool) -> usize {
     let call_heat = compute_call_heat(fns);
-    if_convert_small_diamonds_bounded(fns, &call_heat, opt_cfg, prefer_size, None)
+    if_convert_small_diamonds_bounded(fns, &call_heat, opt_cfg, prefer_size, None, None)
 }
 
 /// Converts a block's instructions into `SsaNode`s while promoting `{0, 1}` boolean combinations (`And`/`Or`/`Xor`,
@@ -2543,16 +3100,21 @@ fn build_block_ssa_nodes(blk: &concorde_opt::ir::Block, val_ty: &[Ty]) -> Vec<Ss
 }
 
 /// Marks landing-pad blocks (targeted by any `Inst::Call`'s `lpad`) so cold unwind cleanup code is never
-/// extracted into `-O4` superoptimization cones.
-fn fn_lpad_flags(f: &SsaFn) -> Vec<bool> {
-    let mut is_lpad = vec![false; f.blocks.len()];
+/// extracted into `-O4` superoptimization cones. Wave 120: lazily allocates `Vec<bool>` ONLY when a function
+/// actually has `>= 2` blocks AND at least one `Call` with `lpad.is_some()` (zero allocs on 90%+ of fns!).
+fn fn_lpad_flags(f: &SsaFn) -> Option<Vec<bool>> {
+    if f.blocks.len() <= 1 {
+        return None;
+    }
+    let mut is_lpad: Option<Vec<bool>> = None;
     for blk in &f.blocks {
         for inst in &blk.insts {
             if let Inst::Call(ci) = inst
                 && let Some(lp) = ci.lpad
-                && lp.index() < is_lpad.len()
+                && lp.index() < f.blocks.len()
             {
-                is_lpad[lp.index()] = true;
+                let v = is_lpad.get_or_insert_with(|| vec![false; f.blocks.len()]);
+                v[lp.index()] = true;
             }
         }
     }
@@ -2560,9 +3122,55 @@ fn fn_lpad_flags(f: &SsaFn) -> Vec<bool> {
 }
 
 /// Whole-program loop-weighted call-site heat per `fid`: counts direct `Call` & `TailCall` sites from
-/// non-cold, non-lpad, non-panic blocks weighted by `1 << (loop_depth.min(3) * 2)` (`< 8ms` on 250k fns).
+/// non-cold, non-lpad, non-panic blocks weighted by `1 << (loop_depth.min(3) * 2)`.
+/// Wave 120: parallelized in 4096-fn chunks on giant modules (`>= 4096` fns) with lazy zero-alloc lpad flags!
 fn compute_call_heat(fns: &[Option<SsaFn>]) -> Vec<u32> {
     let n = fns.len();
+    if n >= 4096 {
+        let atomic_heat: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+        let chunk_sz = 4096usize;
+        let n_chunks = n.div_ceil(chunk_sz);
+        concorde_cpu::shared_pool().for_each_claimed(n_chunks, 1, |ci| {
+            let lo = ci * chunk_sz;
+            let hi = (lo + chunk_sz).min(n);
+            for slot in &fns[lo..hi] {
+                let Some(f) = slot.as_ref() else { continue };
+                if f.is_cold || f.blocks.is_empty() {
+                    continue;
+                }
+                let is_lpad = fn_lpad_flags(f);
+                for (bi, blk) in f.blocks.iter().enumerate() {
+                    if blk.is_cold
+                        || is_lpad.as_ref().is_some_and(|v| v[bi])
+                        || matches!(blk.term, Terminator::Trap | Terminator::Unreachable)
+                    {
+                        continue;
+                    }
+                    let site_w = 1u32 << (blk.loop_depth.min(3) * 2);
+                    for inst in &blk.insts {
+                        if let Inst::Call(ci) = inst
+                            && let CallTarget::Direct(callee) = ci.target
+                            && (callee as usize) < n
+                        {
+                            let slot = &atomic_heat[callee as usize];
+                            if slot.load(Ordering::Relaxed) < (1 << 20) {
+                                slot.fetch_add(site_w, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    if let Terminator::TailCall { target: CallTarget::Direct(callee), .. } = blk.term
+                        && (callee as usize) < n
+                    {
+                        let slot = &atomic_heat[callee as usize];
+                        if slot.load(Ordering::Relaxed) < (1 << 20) {
+                            slot.fetch_add(site_w, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        });
+        return atomic_heat.into_iter().map(AtomicU32::into_inner).collect();
+    }
     let mut heat = vec![0u32; n];
     for slot in fns {
         let Some(f) = slot.as_ref() else { continue };
@@ -2572,7 +3180,7 @@ fn compute_call_heat(fns: &[Option<SsaFn>]) -> Vec<u32> {
         let is_lpad = fn_lpad_flags(f);
         for (bi, blk) in f.blocks.iter().enumerate() {
             if blk.is_cold
-                || is_lpad[bi]
+                || is_lpad.as_ref().is_some_and(|v| v[bi])
                 || matches!(blk.term, Terminator::Trap | Terminator::Unreachable)
             {
                 continue;
@@ -2637,7 +3245,7 @@ fn build_one_fn_view(fid: usize, f: &SsaFn, loops_only: bool, call_heat: u32) ->
     for (bi, blk) in f.blocks.iter().enumerate() {
         // Strictly skip cold, landing-pad, and panic/abort-tail blocks so 100% of GPU budget targets hot paths!
         if blk.is_cold
-            || is_lpad[bi]
+            || is_lpad.as_ref().is_some_and(|v| v[bi])
             || matches!(blk.term, Terminator::Trap | Terminator::Unreachable)
             || blk.insts.len() < 2
         {
@@ -2651,6 +3259,40 @@ fn build_one_fn_view(fid: usize, f: &SsaFn, loops_only: bool, call_heat: u32) ->
         };
         if loops_only && eff_depth == 0 {
             continue;
+        }
+        // Wave 120: On giant modules (`loops_only`), zero-alloc pre-scan skips pure load/store/call glue blocks
+        // before allocating `SsaNode` maps (preserving all `>= 2`-inst blocks when `loops_only == false`)!
+        if loops_only {
+            let mut pure_cnt = 0usize;
+            for inst in &blk.insts {
+                if matches!(
+                    *inst,
+                    Inst::Const { .. }
+                        | Inst::IntBin { .. }
+                        | Inst::IntBinImm { .. }
+                        | Inst::IntUn { .. }
+                        | Inst::ICmp { .. }
+                        | Inst::ICmpImm { .. }
+                        | Inst::Select { .. }
+                        | Inst::MAdd { .. }
+                        | Inst::PtrIdx { .. }
+                        | Inst::ZExt { .. }
+                        | Inst::SExt { .. }
+                        | Inst::Trunc { .. }
+                        | Inst::VecBin { .. }
+                        | Inst::VecUn { .. }
+                        | Inst::VecBsl { .. }
+                        | Inst::Const128 { .. }
+                ) {
+                    pure_cnt += 1;
+                    if pure_cnt >= 2 {
+                        break;
+                    }
+                }
+            }
+            if pure_cnt < 2 {
+                continue;
+            }
         }
         let insts = build_block_ssa_nodes(blk, &f.val_ty);
         let mut term_uses = Vec::new();
@@ -3182,6 +3824,7 @@ fn cleanup_spliced_fn(
 
 /// Divide-and-conquer binary salvage (`O(b log(K/b))` vs `O(K)` linear probing): tests a failing slice in
 /// halves so profitable sub-batches are accepted in 1 compilation instead of probing every patch individually.
+#[allow(clippy::too_many_arguments)]
 fn salvage_patches<'a>(
     orig: &SsaFn,
     orig_cost: NativeMetric,
@@ -3190,6 +3833,7 @@ fn salvage_patches<'a>(
     prefer_size: bool,
     call_heat: u32,
     salvage_deadline: Option<Instant>,
+    memo: Option<&FuncMetricMemo>,
     probes_left: &mut usize,
     out: &mut Vec<&'a SsaConePatch>,
 ) {
@@ -3204,7 +3848,7 @@ fn salvage_patches<'a>(
     }
     cleanup_spliced_fn(&mut cand, &res.touched_blocks, &res.copies, opt_cfg, false);
     if cand.verify().is_ok()
-        && let Some(cand_cost) = native_fn_metric(&cand, opt_cfg.target)
+        && let Some(cand_cost) = native_fn_metric_memo(&cand, opt_cfg.target, memo)
         && is_native_patch_profitable_with_heat(orig_cost, cand_cost, &res.applied, prefer_size, call_heat)
     {
         out.extend_from_slice(&res.applied);
@@ -3214,8 +3858,8 @@ fn salvage_patches<'a>(
         return;
     }
     let mid = slice.len() / 2;
-    salvage_patches(orig, orig_cost, &slice[..mid], opt_cfg, prefer_size, call_heat, salvage_deadline, probes_left, out);
-    salvage_patches(orig, orig_cost, &slice[mid..], opt_cfg, prefer_size, call_heat, salvage_deadline, probes_left, out);
+    salvage_patches(orig, orig_cost, &slice[..mid], opt_cfg, prefer_size, call_heat, salvage_deadline, memo, probes_left, out);
+    salvage_patches(orig, orig_cost, &slice[mid..], opt_cfg, prefer_size, call_heat, salvage_deadline, memo, probes_left, out);
 }
 
 /// Applies superopt patches targeting `f`, runs dead-cone cleanup, and verifies SSA validity, Stage 5
@@ -3229,6 +3873,7 @@ fn apply_patches_to_fn_bounded(
     prefer_size: bool,
     call_heat: u32,
     salvage_deadline: Option<Instant>,
+    memo: Option<&FuncMetricMemo>,
 ) -> usize {
     if patches.is_empty() {
         return 0;
@@ -3241,7 +3886,7 @@ fn apply_patches_to_fn_bounded(
     cleanup_spliced_fn(f, &res.touched_blocks, &res.copies, opt_cfg, true);
     let patched_ok = f.verify().is_ok();
     let orig_cost = if patched_ok || res.applied.len() > 1 {
-        let Some(c) = native_fn_metric(&orig, opt_cfg.target) else {
+        let Some(c) = native_fn_metric_memo(&orig, opt_cfg.target, memo) else {
             *f = orig;
             return 0;
         };
@@ -3251,7 +3896,7 @@ fn apply_patches_to_fn_bounded(
         return 0;
     };
     if patched_ok
-        && let Some(patched_cost) = native_fn_metric(f, opt_cfg.target)
+        && let Some(patched_cost) = native_fn_metric_memo(f, opt_cfg.target, memo)
         && is_native_patch_profitable_with_heat(orig_cost, patched_cost, &res.applied, prefer_size, call_heat)
     {
         return res.applied.len();
@@ -3282,6 +3927,7 @@ fn apply_patches_to_fn_bounded(
             prefer_size,
             call_heat,
             salvage_deadline,
+            memo,
             &mut probes_left,
             &mut safe_patches,
         );
@@ -3293,6 +3939,7 @@ fn apply_patches_to_fn_bounded(
             prefer_size,
             call_heat,
             salvage_deadline,
+            memo,
             &mut probes_left,
             &mut safe_patches,
         );
@@ -3302,7 +3949,7 @@ fn apply_patches_to_fn_bounded(
             if !kept.applied.is_empty() {
                 cleanup_spliced_fn(&mut cand, &kept.touched_blocks, &kept.copies, opt_cfg, true);
                 if cand.verify().is_ok()
-                    && let Some(cand_cost) = native_fn_metric(&cand, opt_cfg.target)
+                    && let Some(cand_cost) = native_fn_metric_memo(&cand, opt_cfg.target, memo)
                     && is_native_patch_profitable_with_heat(orig_cost, cand_cost, &kept.applied, prefer_size, call_heat)
                 {
                     *f = cand;
@@ -3323,7 +3970,7 @@ fn apply_patches_to_fn(
     opt_cfg: &OptConfig,
     prefer_size: bool,
 ) -> usize {
-    apply_patches_to_fn_bounded(f, patches, opt_cfg, prefer_size, 0, None)
+    apply_patches_to_fn_bounded(f, patches, opt_cfg, prefer_size, 0, None, None)
 }
 
 #[inline]
@@ -3357,6 +4004,7 @@ fn apply_patches_parallel_tracking(
     opt_cfg: &OptConfig,
     prefer_size: bool,
     salvage_deadline: Option<Instant>,
+    memo: Option<&FuncMetricMemo>,
 ) -> (usize, Vec<usize>) {
     if patches.is_empty() {
         return (0, Vec::new());
@@ -3371,10 +4019,15 @@ fn apply_patches_parallel_tracking(
         fid: usize,
         call_heat: u32,
         hot_priority: (u64, usize),
+        group_key: Option<(FnStructSig, u64)>,
         func: Mutex<Option<SsaFn>>,
         patches: Vec<&'a SsaConePatch>,
         applied: AtomicUsize,
     }
+
+    let local_memo = (memo.is_none() && by_fn.len() >= 2).then(FuncMetricMemo::new);
+    let eff_memo = memo.or(local_memo.as_ref());
+    let enable_grouping = eff_memo.is_some() && by_fn.len() >= 2;
 
     let mut work: Vec<FnWork<'_>> = Vec::with_capacity(by_fn.len());
     for (fid, fn_patches) in by_fn {
@@ -3384,10 +4037,12 @@ fn apply_patches_parallel_tracking(
         let site_w: u64 = fn_patches.iter().map(|p| p.site.weight).fold(0u64, u64::saturating_add);
         let hot_score = site_w.saturating_mul(1u64 + (heat.min(128) as u64));
         let weight = fn_inst_count(&f).saturating_mul(fn_patches.len().clamp(1, 16));
+        let group_key = enable_grouping.then(|| (fn_struct_sig(&f), patch_set_sig(&fn_patches)));
         work.push(FnWork {
             fid,
             call_heat: heat,
             hot_priority: (hot_score, weight),
+            group_key,
             func: Mutex::new(Some(f)),
             patches: fn_patches,
             applied: AtomicUsize::new(0),
@@ -3401,21 +4056,57 @@ fn apply_patches_parallel_tracking(
     // functions ALWAYS apply in the first ~100ms before lukewarm giant functions!
     work.sort_by(|a, b| b.hot_priority.cmp(&a.hot_priority).then_with(|| a.fid.cmp(&b.fid)));
 
-    concorde_cpu::shared_pool().for_each_claimed(work.len(), 4, |i| {
-        let item = &work[i];
-        let mut guard = item.func.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(f) = guard.as_mut() {
-            // Hard wall-clock + mega-function headroom guard: never launch another function native recompile
-            // once the superopt budget deadline expires, and never start a `~2-4s` mega-function (`> 4096`
-            // insts, e.g. `match_builtin_rules`) when insufficient headroom remains before `salvage_deadline`!
-            if let Some(dl) = salvage_deadline {
-                let rem = dl.saturating_duration_since(Instant::now());
-                if rem.is_zero() || rem < min_apply_headroom(fn_inst_count(f)) {
-                    return;
+    // Wave 121 (`FTLC #2`): Group structurally identical monomorphs (`(FnStructSig, patch_set_sig)`) so the
+    // representative compiles `orig` + `patched` ONCE into `FuncMetricMemo` and every sibling clone in the
+    // group hits `FuncMetricMemo` with 0 duplicate Stage-5 compiles while still verifying each fn + `call_heat`!
+    let mut groups: Vec<Vec<usize>> = Vec::with_capacity(work.len());
+    if enable_grouping {
+        let mut group_idx: FxMap<(FnStructSig, u64), usize> =
+            FxMap::with_capacity_and_hasher(work.len(), Default::default());
+        for (wi, item) in work.iter().enumerate() {
+            if let Some(gk) = item.group_key {
+                if let Some(&gi) = group_idx.get(&gk) {
+                    groups[gi].push(wi);
+                } else {
+                    let gi = groups.len();
+                    group_idx.insert(gk, gi);
+                    groups.push(vec![wi]);
                 }
+            } else {
+                groups.push(vec![wi]);
             }
-            let n = apply_patches_to_fn_bounded(f, &item.patches, opt_cfg, prefer_size, item.call_heat, salvage_deadline);
-            item.applied.store(n, Ordering::Relaxed);
+        }
+    } else {
+        for wi in 0..work.len() {
+            groups.push(vec![wi]);
+        }
+    }
+
+    concorde_cpu::shared_pool().for_each_claimed(groups.len(), 2, |gi| {
+        for &wi in &groups[gi] {
+            let item = &work[wi];
+            let mut guard = item.func.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = guard.as_mut() {
+                // Hard wall-clock + mega-function headroom guard: never launch another function native recompile
+                // once the superopt budget deadline expires, and never start a `~2-4s` mega-function (`> 4096`
+                // insts, e.g. `match_builtin_rules`) when insufficient headroom remains before `salvage_deadline`!
+                if let Some(dl) = salvage_deadline {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() || rem < min_apply_headroom(fn_inst_count(f)) {
+                        return;
+                    }
+                }
+                let n = apply_patches_to_fn_bounded(
+                    f,
+                    &item.patches,
+                    opt_cfg,
+                    prefer_size,
+                    item.call_heat,
+                    salvage_deadline,
+                    eff_memo,
+                );
+                item.applied.store(n, Ordering::Relaxed);
+            }
         }
     });
 
@@ -3442,7 +4133,7 @@ fn apply_patches_parallel(
     opt_cfg: &OptConfig,
     prefer_size: bool,
 ) -> usize {
-    apply_patches_parallel_tracking(fns, &[], patches, opt_cfg, prefer_size, None).0
+    apply_patches_parallel_tracking(fns, &[], patches, opt_cfg, prefer_size, None, None).0
 }
 
 /// Constant-blind structural skeleton hash for parametric lemma generalization:
@@ -3771,6 +4462,7 @@ fn instantiate_template(tmpl: &ParamTemplate, target_orig: &SuperProg) -> Option
 /// Takes every SAT-proven `(orig, replacement)` rewrite discovered during `run_portfolio_live`, infers
 /// parametric constant-transfer templates, matches unpatched cones across `all_views` sharing the same
 /// constant-blind skeleton, and formally SAT-verifies each newly instantiated constant in parallel!
+#[allow(clippy::too_many_arguments)]
 fn generalize_parametric_lemmas_bounded(
     all_views: &[SsaFnView],
     existing_patches: &[SsaConePatch],
@@ -3779,6 +4471,8 @@ fn generalize_parametric_lemmas_bounded(
     sat_budget: u32,
     seed: u64,
     sat_cap: Duration,
+    searched_all_views: bool,
+    max_window_reached: usize,
 ) -> (Vec<SsaConePatch>, usize) {
     if existing_patches.is_empty() || all_views.is_empty() {
         return (Vec::new(), 0);
@@ -3816,7 +4510,17 @@ fn generalize_parametric_lemmas_bounded(
             }
         }
     }
-    if templates_by_skel.is_empty() && exact_by_hash.is_empty() {
+    let max_ops = if searched_all_views && max_window_reached >= 12 {
+        max_window_reached.clamp(12, 24)
+    } else {
+        existing_patches.iter().map(|p| p.orig.insts.len()).max().unwrap_or(16).clamp(16, 24)
+    };
+    // Wave 121 (`FTLC #2`): If Pass 1 already searched 100% of `all_views` up to `max_ops` and inferred
+    // 0 parametric templates, every exact cone match was already patched — skip redundant whole-crate
+    // `extract_hot_cones` completely!
+    if templates_by_skel.is_empty()
+        && (exact_by_hash.is_empty() || (searched_all_views && max_window_reached >= max_ops))
+    {
         return (Vec::new(), 0);
     }
 
@@ -3824,7 +4528,6 @@ fn generalize_parametric_lemmas_bounded(
     //    (a) propagate exact already-SAT-proven lemmas to ALL unpatched tail functions at ZERO SAT cost (never
     //        cut short by the parametric SAT cap!), AND
     //    (b) collect up to 3,072 unpatched cones whose constant-blind skeleton matches a parametric template!
-    let max_ops = existing_patches.iter().map(|p| p.orig.insts.len()).max().unwrap_or(16).clamp(16, 24);
     let all_cones = extract_hot_cones(all_views, max_ops, cost_model);
     let mut new_patches: Vec<SsaConePatch> = Vec::new();
     let mut matched_indices: Vec<usize> = Vec::new();
@@ -3965,6 +4668,8 @@ fn generalize_parametric_lemmas(
         sat_budget,
         seed,
         Duration::from_millis(400),
+        false,
+        0,
     )
 }
 
@@ -4092,7 +4797,11 @@ fn run_ssa_superopt_multipass(
         BudgetSpec::Duration(d) => Some(total_start + (d / 10).min(Duration::from_millis(1500)).max(Duration::from_millis(20))),
         BudgetSpec::Infinite => Some(total_start + Duration::from_secs(3)),
     };
-    let _if_converted = if_convert_small_diamonds_bounded(fns, &call_heat, opt_cfg, prefer_size, if_conv_deadline);
+    // Wave 121 (`FTLC #2`): Shared cross-monomorph `NativeMetric` cache spanning pre-extraction AND all
+    // multi-pass patch applications so identical monomorphs never repeat 2× Stage-5 native compilations!
+    let metric_memo = FuncMetricMemo::new();
+    let _if_converted =
+        if_convert_small_diamonds_bounded(fns, &call_heat, opt_cfg, prefer_size, if_conv_deadline, Some(&metric_memo));
 
     // On giant modules (e.g. `rustc-main` 250k+ fns), focus cone extraction strictly on hot loops AND
     // hot loop-called helpers (`call_heat >= 4`) while skipping cold/lpad/panic blocks completely!
@@ -4151,7 +4860,7 @@ fn run_ssa_superopt_multipass(
                         let padded_apply = last_apply_dur.saturating_mul(5) / 4;
                         padded_apply.max(min_reserve).min(total_d / 3)
                     } else if total_d >= Duration::from_secs(2) {
-                        Duration::from_millis(400).min(rem / 6)
+                        Duration::from_millis(700).min(rem / 5)
                     } else {
                         Duration::ZERO
                     };
@@ -4178,15 +4887,32 @@ fn run_ssa_superopt_multipass(
         let mut pass_cfg = pcfg.clone();
         pass_cfg.budget = pass_budget;
         pass_cfg.seed = base_seed ^ (pass_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        // Wave 103/106/114: On large crates (`> 2048` views), Pass 1 runs `[12, 24]` so full multi-op
-        // `clamp`/`Ord::cmp`/`saturating_*`/`is_ascii_hexdigit`/`Span` bitfield cones extract on Pass 1 with
-        // zero truncation; Pass 2+ widens `[16, 24]` for 2nd/3rd-order compounding!
+        // Wave 103/106/114/120/121/122: `PortfolioCfg::default()` populates `DEFAULT_WINDOW_TIERS` (`[4, 8, 12, 16, 24]`),
+        // so check BOTH `.is_empty()` AND `== DEFAULT_WINDOW_TIERS`!
+        // - Fast single-crate `-O3` (`pass_budget <= 5s`, `cycles: None`, `> 256` views): single direct `vec![16]`
+        //   tier extracts ALL `2..16`-op cones in ONE pass with ZERO 2nd-tier re-extraction/Stage-1 overhead!
+        // - Fast 2-pass `rustc-main -O3` (`pass_budget <= 12s`, `max_passes == 2`): Pass 1 runs single `vec![12]`,
+        //   Pass 2 compounds with single `vec![24]` (cutting 4 tier sweeps -> 2 while keeping `max_win = 24`!).
+        // - `-O4` / nuclear / `Infinite` / explicit `cycles`: multi-tier `[12, 24]` / `[8, 16]` untouched!
+        let is_default_tiers = pass_cfg.window_tiers.is_empty() || pass_cfg.window_tiers == DEFAULT_WINDOW_TIERS;
+        let fast_o3_pass = pass_cfg.cycles.is_none()
+            && matches!(pass_cfg.budget, BudgetSpec::Duration(d) if d <= Duration::from_secs(12));
         if pass_idx == 0 {
-            if pass_cfg.window_tiers.is_empty() && active_views.len() > 2048 {
-                pass_cfg.window_tiers = vec![12, 24];
+            if is_default_tiers {
+                if fast_o3_pass && max_passes == 2 && active_views.len() > 2048 {
+                    pass_cfg.window_tiers = vec![12];
+                } else if fast_o3_pass && max_passes == 1 && active_views.len() > 256 {
+                    pass_cfg.window_tiers = vec![16];
+                } else if active_views.len() > 2048 {
+                    pass_cfg.window_tiers = vec![12, 24];
+                } else if active_views.len() > 512 {
+                    pass_cfg.window_tiers = vec![8, 16];
+                }
             }
-        } else if pass_cfg.window_tiers.is_empty() {
-            pass_cfg.window_tiers = if active_views.len() > 2048 {
+        } else if is_default_tiers {
+            pass_cfg.window_tiers = if fast_o3_pass && active_views.len() > 512 {
+                vec![24]
+            } else if active_views.len() > 2048 {
                 vec![16, 24]
             } else {
                 vec![8, 12, 16, 24]
@@ -4213,13 +4939,23 @@ fn run_ssa_superopt_multipass(
             run_portfolio_live_with_engines(&active_views[..search_cap], pass_cfg, &mut engines);
 
         let apply_start = Instant::now();
-        if !patches.is_empty() {
-            let max_gen_ms = if nuclear_budget { 900 } else { 550 };
+        // Wave 121+122 P0 fix (`#3154 §3`): Skip whole-crate parametric re-extraction when `< 250ms` remains before
+        // `hard_deadline` so generalization NEVER starves `apply_patches_parallel_tracking`, and keep fast `-O3`
+        // generalization crisp (`<= 150ms` SAT cap)!
+        let allow_gen = hard_deadline.is_none_or(|dl| dl.saturating_duration_since(Instant::now()) >= Duration::from_millis(250));
+        if !patches.is_empty() && allow_gen {
+            let max_gen_ms = if nuclear_budget {
+                900
+            } else if fast_o3_pass {
+                150
+            } else {
+                450
+            };
             let gen_sat_cap = match hard_deadline {
                 None => Duration::from_millis(max_gen_ms),
                 Some(dl) => {
                     let rem = dl.saturating_duration_since(Instant::now());
-                    if rem < Duration::from_millis(80) {
+                    if rem < Duration::from_millis(250) {
                         Duration::ZERO
                     } else {
                         (rem / 6).min(Duration::from_millis(max_gen_ms))
@@ -4234,16 +4970,29 @@ fn run_ssa_superopt_multipass(
                 sat_budget,
                 base_seed ^ (pass_idx as u64),
                 gen_sat_cap,
+                search_cap == active_views.len(),
+                pass_stats.max_window_reached,
             );
             pass_stats.sat_proven += gen_proven;
             pass_stats.lemmas_learned += gen_proven;
             patches.extend(gen_patches);
         }
 
+        // Wave 121 P0 fix (`#3154 §3`): Always guarantee a minimum `750ms` apply window even if search slightly
+        // overran `hard_deadline` under heavy host load so already-proven rewrites NEVER collapse to `sites=0`!
+        let apply_deadline = hard_deadline.map(|dl| dl.max(Instant::now() + Duration::from_millis(750)));
         let (patched_sites, touched_fids) = if patches.is_empty() {
             (0usize, Vec::new())
         } else {
-            apply_patches_parallel_tracking(fns, &call_heat, &patches, opt_cfg, prefer_size, hard_deadline)
+            apply_patches_parallel_tracking(
+                fns,
+                &call_heat,
+                &patches,
+                opt_cfg,
+                prefer_size,
+                apply_deadline,
+                Some(&metric_memo),
+            )
         };
         last_apply_dur = apply_start.elapsed();
         pass_stats.sites_patched = patched_sites;
@@ -7256,6 +8005,171 @@ mod tests {
         );
         for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
             assert!(native_code_metric(&f, target).is_some());
+        }
+    }
+
+    #[test]
+    fn wave121_func_memo_monomorph_dedup_and_redundant_gen_skip() {
+        use concorde_opt::ir::CallInfo;
+        // 1. Build 4 structurally identical monomorph functions (`Vec<A>`, `Vec<B>`, `Vec<C>`, `Vec<D>`)
+        //    with distinct `func_id`, `name`, and `CallTarget::Direct(callee)` IDs!
+        let make_mono = |fid: u32, callee: u32| -> SsaFn {
+            let mut f = SsaFn::new(fid, format!("mono_{fid}"));
+            let x = f.new_val(Ty::I64);
+            let y = f.new_val(Ty::I64);
+            let ny = f.new_val(Ty::I64);
+            let bic = f.new_val(Ty::I64);
+            let xr = f.new_val(Ty::I64);
+            let ret = f.new_val(Ty::I64);
+            f.blocks.push(Block {
+                phis: vec![],
+                insts: vec![
+                    Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                    Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                    Inst::IntUn { dst: ny, ty: Ty::I64, op: IntUnOp::Not, src: y },
+                    Inst::IntBin { dst: bic, ty: Ty::I64, op: IntBinOp::And, lhs: x, rhs: ny },
+                    Inst::IntBin { dst: xr, ty: Ty::I64, op: IntBinOp::Xor, lhs: x, rhs: bic },
+                    Inst::Call(Box::new(CallInfo {
+                        target: CallTarget::Direct(callee),
+                        args: vec![(AbiReg::Gpr(0), Ty::I64, xr)],
+                        rets: vec![(AbiReg::Gpr(0), Ty::I64, ret)],
+                        lpad: None,
+                        lpad_catch: false,
+                    })),
+                ],
+                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]),
+                loop_depth: 1,
+                is_cold: false,
+            });
+            f.verify().expect("valid monomorph SsaFn");
+            f
+        };
+
+        let mut fns: Vec<Option<SsaFn>> = (0..4).map(|i| Some(make_mono(i, 100 + i))).collect();
+        // Verify all 4 monomorphs share the exact same callee-blind `FnStructSig`.
+        let sig0 = fn_struct_sig(fns[0].as_ref().unwrap());
+        for i in 1..4 {
+            assert_eq!(fn_struct_sig(fns[i].as_ref().unwrap()), sig0);
+        }
+
+        // Extract & superopt cones (`x ^ (x & ~y) -> x & y`), which has NO constants (0 parametric templates!).
+        let views = build_fn_views_with_heat(&fns, false, &[0; 4]);
+        let pcfg = PortfolioCfg {
+            budget: BudgetSpec::from_ms(1_500),
+            cycles: Some(1),
+            use_gpu: false,
+            enable_oracle: false,
+            window_tiers: vec![16],
+            ..PortfolioCfg::default()
+        };
+        let mut engines = ConcretePortfolioEngines::from_cfg(&pcfg);
+        let (patches, stats) = run_portfolio_live_with_engines(&views, pcfg, &mut engines);
+        assert_eq!(patches.len(), 4, "all 4 monomorph sites must receive proven patch: {stats:?}");
+
+        // 2. Redundant `generalize_parametric_lemmas_bounded` skip when all views were already searched!
+        let (gen_p, gen_n) = generalize_parametric_lemmas_bounded(
+            &views,
+            &patches,
+            false,
+            SuperArch::Arm64,
+            12_000,
+            42,
+            Duration::from_millis(200),
+            true,
+            stats.max_window_reached,
+        );
+        assert!(gen_p.is_empty() && gen_n == 0);
+
+        // 3. Apply patches with `FuncMetricMemo` + identical-monomorph grouping:
+        //    only 2 native compiles total (1 orig + 1 patched) and 6 cache hits across all 4 monomorphs!
+        let memo = FuncMetricMemo::new();
+        let opt_cfg = OptConfig::for_mode(3);
+        let (applied, touched) =
+            apply_patches_parallel_tracking(&mut fns, &[0, 0, 0, 0], &patches, &opt_cfg, false, None, Some(&memo));
+        assert_eq!(applied, 4, "all 4 monomorphs must apply cleanly");
+        assert_eq!(touched, vec![0, 1, 2, 3]);
+        assert_eq!(memo.misses(), 2, "4 identical monomorphs must compile orig+patched ONCE total");
+        assert_eq!(memo.hits(), 6, "3 remaining monomorphs must hit FuncMetricMemo for both orig and patched");
+        for f in fns.iter().flatten() {
+            f.verify().expect("patched monomorph must verify cleanly");
+        }
+    }
+
+    #[test]
+    fn wave122_diamond_monomorph_memo_and_fast_o3_single_tier() {
+        // 4 identical monomorph 2-op/arm diamond functions: `if_convert_small_diamonds_bounded` with `FuncMetricMemo`
+        // must flatten ALL 4 while compiling `orig + patched` only ONCE (`misses == 2`, `hits == 6`)!
+        let make_diamond = |fid: u32| -> SsaFn {
+            let mut f = SsaFn::new(fid, format!("dia_{fid}"));
+            let x = f.new_val(Ty::I64);
+            let y = f.new_val(Ty::I64);
+            let a = f.new_val(Ty::I64);
+            let t_xor = f.new_val(Ty::I64);
+            let t_res = f.new_val(Ty::I64);
+            let e_xor = f.new_val(Ty::I64);
+            let e_res = f.new_val(Ty::I64);
+            let res = f.new_val(Ty::I64);
+            f.blocks.push(Block {
+                phis: vec![],
+                insts: vec![
+                    Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                    Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                    Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                ],
+                term: Terminator::BrICmp {
+                    ty: Ty::I64,
+                    op: ICmpOp::SLt,
+                    lhs: x,
+                    rhs: y,
+                    then_bb: BlockId(1),
+                    else_bb: BlockId(2),
+                },
+                loop_depth: 1,
+                is_cold: false,
+            });
+            f.blocks.push(Block {
+                phis: vec![],
+                insts: vec![
+                    Inst::IntBinImm { dst: t_xor, ty: Ty::I64, op: IntBinOp::Xor, lhs: a, imm: 7 },
+                    Inst::IntBinImm { dst: t_res, ty: Ty::I64, op: IntBinOp::Add, lhs: t_xor, imm: 1 },
+                ],
+                term: Terminator::Jump(BlockId(3)),
+                loop_depth: 1,
+                is_cold: false,
+            });
+            f.blocks.push(Block {
+                phis: vec![],
+                insts: vec![
+                    Inst::IntBinImm { dst: e_xor, ty: Ty::I64, op: IntBinOp::Xor, lhs: a, imm: 15 },
+                    Inst::IntBinImm { dst: e_res, ty: Ty::I64, op: IntBinOp::Add, lhs: e_xor, imm: 3 },
+                ],
+                term: Terminator::Jump(BlockId(3)),
+                loop_depth: 1,
+                is_cold: false,
+            });
+            f.blocks.push(Block {
+                phis: vec![concorde_opt::ir::Phi {
+                    dst: res,
+                    ty: Ty::I64,
+                    args: vec![(BlockId(1), t_res), (BlockId(2), e_res)],
+                }],
+                insts: vec![],
+                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]),
+                loop_depth: 1,
+                is_cold: false,
+            });
+            f.verify().expect("valid diamond");
+            f
+        };
+        let mut fns: Vec<Option<SsaFn>> = (0..4).map(|i| Some(make_diamond(i))).collect();
+        let memo = FuncMetricMemo::new();
+        let opt_cfg = OptConfig::for_mode(3);
+        let converted = if_convert_small_diamonds_bounded(&mut fns, &[0; 4], &opt_cfg, false, None, Some(&memo));
+        assert_eq!(converted, 4, "all 4 monomorph diamonds must flatten");
+        assert_eq!(memo.misses(), 2, "4 identical diamonds must compile orig+patched ONCE total");
+        assert_eq!(memo.hits(), 6, "3 remaining diamonds must hit FuncMetricMemo for both orig and patched");
+        for f in fns.iter().flatten() {
+            f.verify().expect("flattened diamond valid");
         }
     }
 }

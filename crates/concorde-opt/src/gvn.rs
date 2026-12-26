@@ -11,6 +11,60 @@ use crate::sccp::{apply_val_replacements, fold_fcmp, fold_flt_bin, fold_flt_un, 
 use concorde_cpu::{FxMap, FxSet};
 
 const MAX_GVN_INSTS: usize = 131_072;
+const MAX_GVN_SCRATCH_CAP: usize = 16_384;
+
+#[derive(Clone, Copy)]
+enum DceDefLoc {
+    None,
+    Phi(u32, u32),
+    Inst(u32, u32),
+}
+
+#[derive(Default)]
+struct GvnScratch {
+    ic_use_cnt: Vec<u32>,
+    ic_pre_const_one: Vec<bool>,
+    ic_mask_defs: Vec<MaskDef>,
+    ic_defs: Vec<DefInfo>,
+    ic_repl: Vec<Val>,
+    gvn_repl: Vec<Val>,
+    gvn_table: FxMap<ExprKey, Val>,
+    gvn_undo: Vec<(ExprKey, Option<Val>)>,
+    gvn_pure_calls: FxMap<PureCallKey, Vec<Val>>,
+    gvn_undo_calls: Vec<(PureCallKey, Option<Vec<Val>>)>,
+    kb_defs: Vec<DefInfo>,
+    kb_is_lpad: Vec<bool>,
+    kb_kz: Vec<u64>,
+    kb_ko: Vec<u64>,
+    dce_def_loc: Vec<DceDefLoc>,
+    dce_live_val: Vec<bool>,
+    dce_wl: Vec<Val>,
+    fct_const_val: Vec<Option<(Ty, u64)>>,
+}
+
+#[inline]
+fn trim_vec<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > MAX_GVN_SCRATCH_CAP {
+        v.shrink_to(0);
+    }
+}
+
+thread_local! {
+    static GVN_SCRATCH: std::cell::RefCell<GvnScratch> = std::cell::RefCell::new(GvnScratch::default());
+}
+
+#[inline]
+fn with_gvn_scratch<R>(f: impl FnOnce(&mut GvnScratch) -> R) -> R {
+    GVN_SCRATCH.with(|cell| {
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            f(&mut s)
+        } else {
+            let mut local = GvnScratch::default();
+            f(&mut local)
+        }
+    })
+}
 
 /// Unsigned Granlund-Montgomery magic multiplier for `n / d` (`d >= 3`, non-power-of-two).
 #[derive(Clone, Copy, Debug)]
@@ -278,11 +332,27 @@ pub fn run(f: &mut SsaFn, opt_mode: u8) -> bool {
 /// Runs InstCombine + Granlund-Montgomery div/mod + Dominator-tree GVN (with `PURE` call CSE) +
 /// Switch Folding + Diamond If-Conversion + DCE on `f`.
 pub fn run_with_attrs(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -> bool {
-    crate::check::pass(f, "gvn", |f| run_with_attrs_pass(f, opt_mode, attrs))
+    let mut cfg_cache = None;
+    run_with_attrs_cached(f, opt_mode, attrs, &mut cfg_cache)
 }
 
-fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -> bool {
+pub(crate) fn run_with_attrs_cached(
+    f: &mut SsaFn,
+    opt_mode: u8,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
+    crate::check::pass(f, "gvn", |f| run_with_attrs_pass(f, opt_mode, attrs, cfg_cache))
+}
+
+fn run_with_attrs_pass(
+    f: &mut SsaFn,
+    opt_mode: u8,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
     if f.blocks.is_empty() {
+        *cfg_cache = None;
         return false;
     }
     // Wave 124 (`#3036` §1): Stamp `FnAttrs::RET_NONNULL` direct-call return values into `f.nonnull` so
@@ -305,31 +375,56 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
     }
     if f.inst_count() > MAX_GVN_INSTS {
         // Always run linear O(N) instcombine + DCE even on huge functions so SROA bit-reassembly and dead ops vanish!
-        let (dom, preds) = DomTree::compute_with_preds(f);
-        let (mut ch, _) = instcombine(f, opt_mode, &dom, &preds);
+        let (dom, preds) = cfg_cache
+            .take()
+            .filter(|(d, _)| d.idom.len() == f.blocks.len())
+            .unwrap_or_else(|| DomTree::compute_with_preds(f));
+        let (mut ch, cfg_ic) = instcombine(f, opt_mode, &dom, &preds);
         ch |= dce(f);
+        if !cfg_ic {
+            *cfg_cache = Some((dom, preds));
+        }
         return ch;
     }
     let mut changed = false;
-    let (mut dom, mut preds) = DomTree::compute_with_preds(f);
+    let (mut dom, mut preds) = cfg_cache
+        .take()
+        .filter(|(d, _)| d.idom.len() == f.blocks.len())
+        .unwrap_or_else(|| DomTree::compute_with_preds(f));
+    let mut dom_valid = true;
     if opt_mode >= 2 {
         changed |= check::pass(f, "gvn.cond", crate::cond::values);
-        if check::pass(f, "gvn.cond_branches", |f| crate::cond::branches(f, &mut preds)) {
+        if f.blocks.len() > 1 && check::pass(f, "gvn.cond_branches", |f| crate::cond::branches(f, &mut preds)) {
             changed = true;
             crate::sccp::simplify_cfg(f);
             (dom, preds) = DomTree::compute_with_preds(f);
         }
         // Run range/branch-fact BCE BEFORE `instcombine` lowers `URem(x, K)` into Granlund-Montgomery magic-mul!
-        let decided = check::pass(f, "gvn.ranges", |f| crate::ranges::run(f, &dom, &preds));
-        changed |= decided != Default::default();
-        if decided.branches > 0 {
-            crate::sccp::simplify_cfg(f);
-            (dom, preds) = DomTree::compute_with_preds(f);
+        // Wave 126: Skip `gvn.ranges` on 1-block functions that have zero comparisons/overflows/selects/div-rems.
+        let need_ranges = f.blocks.len() > 1
+            || f.blocks[0].insts.iter().any(|i| {
+                matches!(
+                    i,
+                    Inst::ICmp { .. }
+                        | Inst::ICmpImm { .. }
+                        | Inst::IntOvf { .. }
+                        | Inst::Select { .. }
+                        | Inst::IntBin { op: IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem, .. }
+                        | Inst::IntBinImm { op: IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem, .. }
+                )
+            });
+        if need_ranges {
+            let decided = check::pass(f, "gvn.ranges", |f| crate::ranges::run(f, &dom, &preds));
+            changed |= decided != Default::default();
+            if decided.branches > 0 {
+                crate::sccp::simplify_cfg(f);
+                (dom, preds) = DomTree::compute_with_preds(f);
+            }
         }
         // Wave 102 (`#2402`/`#2404`): Fuse split-word Phi re-packing (`Or(Phi(lo), Shl(Phi(hi), 32))` where an
         // incoming edge splits an existing `I64` like `Span::with_parent -> x0`) into ONE `I64` Phi BEFORE
         // `instcombine` + `dom_gvn` + `dce`!
-        if fold_split_word_phi_repack(f, &dom) {
+        if f.blocks.len() > 1 && fold_split_word_phi_repack(f, &dom) {
             changed = true;
         }
     }
@@ -338,7 +433,7 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
     if cfg1 {
         (dom, preds) = DomTree::compute_with_preds(f);
     }
-    if opt_mode >= 2 {
+    if opt_mode >= 2 && f.blocks.len() > 1 {
         if simplify_branch_implied(f, &dom, &preds) {
             changed = true;
             let (ic2, cfg2) = instcombine(f, opt_mode, &dom, &preds);
@@ -380,21 +475,19 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
             (dom, preds) = DomTree::compute_with_preds(f);
         }
     }
-    if opt_mode >= 2 {
+    if opt_mode >= 2 && f.blocks.len() > 1 {
         let mut cfg_dirty = false;
-        if fold_switch_chains_with_preds(f, &preds) {
+        if fold_switch_chains_with_cfg(f, &dom.rpo, &preds) {
             changed = true;
             cfg_dirty = true;
         }
-        if fold_const_switches(f) {
+        if fold_const_switches_with_cfg(f, (!cfg_dirty).then_some(dom.rpo.as_slice()), (!cfg_dirty).then_some(preds.as_slice())) {
             crate::sccp::simplify_cfg(f);
             (dom, preds) = DomTree::compute_with_preds(f);
-            let (ic_sw, cfg_sw) = instcombine(f, opt_mode, &dom, &preds);
+            let (_ic_sw, cfg_sw) = instcombine(f, opt_mode, &dom, &preds);
             changed = true;
-            if cfg_sw || ic_sw {
-                if cfg_sw {
-                    crate::sccp::simplify_cfg(f);
-                }
+            if cfg_sw {
+                crate::sccp::simplify_cfg(f);
                 (dom, preds) = DomTree::compute_with_preds(f);
             }
             cfg_dirty = false;
@@ -408,7 +501,7 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
                 threaded_pre = true;
                 cfg_dirty = true;
             }
-            if fold_const_terminators(f) {
+            if fold_const_terminators_with_rpo(f, (!cfg_dirty).then_some(dom.rpo.as_slice())) {
                 loop_ch = true;
                 threaded_pre = true;
                 cfg_dirty = true;
@@ -422,38 +515,48 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
             (dom, preds) = DomTree::compute_with_preds(f);
             let (ic_t, cfg_t) = instcombine(f, opt_mode, &dom, &preds);
             changed |= ic_t;
+            let mut need_recompute = false;
             if cfg_t {
                 crate::sccp::simplify_cfg(f);
                 changed = true;
+                need_recompute = true;
             }
-            if fold_const_terminators(f) {
+            if fold_const_terminators_with_rpo(f, (!need_recompute).then_some(dom.rpo.as_slice())) {
                 changed = true;
+                need_recompute = true;
             }
-            (dom, preds) = DomTree::compute_with_preds(f);
+            if need_recompute {
+                (dom, preds) = DomTree::compute_with_preds(f);
+            }
             cfg_dirty = false;
         }
         if cfg_dirty {
             (dom, preds) = DomTree::compute_with_preds(f);
             cfg_dirty = false;
         }
+        let mut post_pre_changed = false;
         if fold_range_check_branches(f, &preds) {
             crate::sccp::simplify_cfg(f);
             (dom, preds) = DomTree::compute_with_preds(f);
             changed = true;
+            post_pre_changed = true;
             cfg_dirty = false;
         }
-        if fold_eq_chains_to_xor_or(f, &preds) {
+        if fold_eq_chains_to_xor_or_with_rpo(f, &preds, Some(&dom.rpo)) {
             crate::sccp::simplify_cfg(f);
             (dom, preds) = DomTree::compute_with_preds(f);
             changed = true;
+            post_pre_changed = true;
             cfg_dirty = false;
         }
-        if vectorize_eq_xor_or_to_v128(f) {
+        if vectorize_eq_xor_or_to_v128_with_rpo(f, Some(&dom.rpo)) {
             changed = true;
+            post_pre_changed = true;
         }
-        let ic_changed = if_convert_diamonds(f);
+        let ic_changed = if_convert_diamonds_with_preds(f, Some(&preds));
         if ic_changed {
             changed = true;
+            post_pre_changed = true;
             (dom, preds) = DomTree::compute_with_preds(f);
             let (ic3, cfg3) = instcombine(f, opt_mode, &dom, &preds);
             changed |= ic3;
@@ -466,19 +569,29 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
         if gvn_changed || ic_changed || threaded_pre {
             if cfg_dirty {
                 (dom, preds) = DomTree::compute_with_preds(f);
+                cfg_dirty = false;
             }
             if simplify_branch_implied(f, &dom, &preds) {
                 changed = true;
+                post_pre_changed = true;
                 sbi_changed = true;
-                let (ic4, _) = instcombine(f, opt_mode, &dom, &preds);
+                let (ic4, cfg4) = instcombine(f, opt_mode, &dom, &preds);
                 changed |= ic4;
+                if cfg4 {
+                    dom_valid = false;
+                }
             }
+        }
+        if cfg_dirty {
+            dom_valid = false;
         }
         if reassociate_late_operand(f) {
             changed = true;
+            post_pre_changed = true;
         }
-        if fold_const_terminators(f) {
+        if post_pre_changed && fold_const_terminators_with_rpo(f, dom_valid.then_some(dom.rpo.as_slice())) {
             changed = true;
+            dom_valid = false;
         }
         if sbi_changed || ic_changed {
             let mut threaded_any = false;
@@ -488,9 +601,11 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
                     crate::sccp::simplify_cfg(f);
                     loop_ch = true;
                     threaded_any = true;
+                    dom_valid = false;
                 }
-                if fold_const_terminators(f) {
+                if fold_const_terminators_with_rpo(f, dom_valid.then_some(dom.rpo.as_slice())) {
                     loop_ch = true;
+                    dom_valid = false;
                 }
                 if !loop_ch {
                     break;
@@ -499,26 +614,45 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
             }
             if threaded_any {
                 (dom, preds) = DomTree::compute_with_preds(f);
+                dom_valid = true;
                 let (ic5, cfg5) = instcombine(f, opt_mode, &dom, &preds);
                 changed |= ic5;
                 if cfg5 {
                     crate::sccp::simplify_cfg(f);
                     changed = true;
+                    dom_valid = false;
                 }
-                if fold_const_terminators(f) {
+                if fold_const_terminators_with_rpo(f, dom_valid.then_some(dom.rpo.as_slice())) {
                     changed = true;
+                    dom_valid = false;
                 }
             }
         }
         if merge_identical_cold_tails(f) {
             changed = true;
+            dom_valid = false;
         }
-    } else if fold_const_terminators(f) {
+    } else if opt_mode >= 2 {
+        if vectorize_eq_xor_or_to_v128_with_rpo(f, dom_valid.then_some(dom.rpo.as_slice())) {
+            changed = true;
+        }
+        if reassociate_late_operand(f) {
+            changed = true;
+        }
+        if fold_const_terminators_with_rpo(f, dom_valid.then_some(dom.rpo.as_slice())) {
+            changed = true;
+            dom_valid = false;
+        }
+    } else if fold_const_terminators_with_rpo(f, dom_valid.then_some(dom.rpo.as_slice())) {
         changed = true;
+        dom_valid = false;
     }
     changed |= dce(f);
-    if opt_mode >= 2 && sink_cold_only_pure_defs(f) {
+    if opt_mode >= 2 && f.blocks.len() > 1 && sink_cold_only_pure_defs(f) {
         changed = true;
+    }
+    if dom_valid {
+        *cfg_cache = Some((dom, preds));
     }
     changed
 }
@@ -529,17 +663,12 @@ fn run_with_attrs_pass(f: &mut SsaFn, opt_mode: u8, attrs: Option<&[FnAttrs]>) -
 /// `simplify_branch_implied`, `thread_const_phi_jumps`, `mem_opt`, or `classes::finish`, pruning dead
 /// subtrees and collapsing newly single-pred Phis via `sccp::simplify_cfg`.
 pub(crate) fn fold_const_terminators(f: &mut SsaFn) -> bool {
-    crate::check::pass(f, "gvn.fold_const_terms", fold_const_terminators_pass)
+    fold_const_terminators_with_rpo(f, None)
 }
 
-fn fold_const_terminators_pass(f: &mut SsaFn) -> bool {
-    let mut any_changed = false;
-    for _ in 0..4 {
-        let nb = f.blocks.len();
-        if nb == 0 {
-            break;
-        }
-        let has_branch = f.blocks.iter().any(|b| {
+fn fold_const_terminators_with_rpo(f: &mut SsaFn, rpo_hint: Option<&[BlockId]>) -> bool {
+    if f.blocks.is_empty()
+        || !f.blocks.iter().any(|b| {
             matches!(
                 b.term,
                 Terminator::BrIf { .. }
@@ -547,14 +676,51 @@ fn fold_const_terminators_pass(f: &mut SsaFn) -> bool {
                     | Terminator::BrICmpImm { .. }
                     | Terminator::Switch { .. }
             )
-        });
-        if !has_branch {
-            break;
-        }
-        let rpo = f.rpo();
-        let nv = f.val_ty.len();
-        let mut const_val: Vec<Option<(Ty, u64)>> = vec![None; nv];
-        for &bb in &rpo {
+        })
+    {
+        return false;
+    }
+    crate::check::pass(f, "gvn.fold_const_terms", |f| {
+        fold_const_terminators_pass(f, rpo_hint)
+    })
+}
+
+fn fold_const_terminators_pass(f: &mut SsaFn, rpo_hint: Option<&[BlockId]>) -> bool {
+    with_gvn_scratch(|scratch| {
+        let mut any_changed = false;
+        for iter in 0..4 {
+            let nb = f.blocks.len();
+            if nb == 0 {
+                break;
+            }
+            if iter > 0 {
+                let has_branch = f.blocks.iter().any(|b| {
+                    matches!(
+                        b.term,
+                        Terminator::BrIf { .. }
+                            | Terminator::BrICmp { .. }
+                            | Terminator::BrICmpImm { .. }
+                            | Terminator::Switch { .. }
+                    )
+                });
+                if !has_branch {
+                    break;
+                }
+            }
+            let owned_rpo;
+            let rpo: &[BlockId] = if iter == 0
+                && let Some(h) = rpo_hint
+            {
+                h
+            } else {
+                owned_rpo = f.rpo();
+                &owned_rpo
+            };
+            let nv = f.val_ty.len();
+            scratch.fct_const_val.clear();
+            scratch.fct_const_val.resize(nv, None);
+            let const_val = &mut scratch.fct_const_val;
+            for &bb in rpo {
             let blk = &f.blocks[bb.index()];
             for phi in &blk.phis {
                 if let Some(&(_, first_v)) = phi.args.first()
@@ -631,7 +797,7 @@ fn fold_const_terminators_pass(f: &mut SsaFn) -> bool {
         }
 
         let mut folded = false;
-        for &bb in &rpo {
+        for &bb in rpo {
             let bi = bb.index();
             let new_term = match f.blocks[bi].term {
                 Terminator::BrIf { cond, then_bb, else_bb } => {
@@ -699,7 +865,9 @@ fn fold_const_terminators_pass(f: &mut SsaFn) -> bool {
         any_changed = true;
         crate::sccp::simplify_cfg(f);
     }
+    trim_vec(&mut scratch.fct_const_val);
     any_changed
+    })
 }
 
 /// Wave 101: Deduplicates structurally identical cold `Trap`/`Unreachable`-terminated tail blocks
@@ -949,6 +1117,13 @@ fn merge_identical_cold_tails_pass(f: &mut SsaFn) -> bool {
 /// ```
 /// -> ONE `I64` `Phi(p1: Or(lo1, hi1<<32), p2: x0)`, deleting `mov w25, w0; lsr x26, x0, #32; orr` AND freeing a
 /// callee-saved register across calls (while `dom_gvn` CSEs `p1`'s pack with any call arg like `Span::with_parent`)!
+/// True iff `b`'s last instruction is an unwinding `Call` (`lpad.is_some()`), after which NO instruction
+/// may be appended (SSA invariant: an unwinding call must be the final instruction in its block).
+#[inline]
+fn ends_with_unwinding_call(b: &crate::ir::Block) -> bool {
+    b.insts.last().is_some_and(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some()))
+}
+
 fn fold_split_word_phi_repack(f: &mut SsaFn, dom: &DomTree) -> bool {
     crate::check::pass(f, "gvn.fold_split_phi", |f| fold_split_word_phi_repack_pass(f, dom))
 }
@@ -1147,6 +1322,11 @@ fn fold_split_word_phi_repack_pass(f: &mut SsaFn, dom: &DomTree) -> bool {
                 };
                 if reconstruct_i64(a_lo, a_hi, f, &defs).is_some() {
                     any_collapse = true;
+                } else if ends_with_unwinding_call(&f.blocks[pb.index()]) {
+                    // Pushing repack instructions (`Const`/`ZExt`/`Shl`/`Or`) onto `pb` would place an instruction
+                    // after an unwinding `Call(lpad: Some(..))`, violating SSA block-end unwind invariants!
+                    ok = false;
+                    break;
                 }
             }
             if ok && any_collapse {
@@ -1261,6 +1441,20 @@ fn thread_const_phi_jumps_pass(f: &mut SsaFn) -> bool {
                 b.term,
                 Terminator::BrIf { .. } | Terminator::BrICmpImm { .. } | Terminator::Switch { .. }
             )
+            && b.insts.iter().all(|inst| {
+                matches!(
+                    *inst,
+                    Inst::Const { ty, .. } if ty.is_scalar_gpr()
+                ) || matches!(
+                    *inst,
+                    Inst::Copy { .. }
+                        | Inst::Trunc { .. }
+                        | Inst::ZExt { .. }
+                        | Inst::SExt { .. }
+                        | Inst::ICmpImm { .. }
+                        | Inst::IntBinImm { .. }
+                )
+            })
     });
     if !has_cand {
         return false;
@@ -2003,6 +2197,28 @@ pub(crate) fn reassociate_late_operand(f: &mut SsaFn) -> bool {
 fn reassociate_late_operand_pass(f: &mut SsaFn) -> bool {
     let nv = f.val_ty.len();
     if nv == 0 || f.blocks.is_empty() {
+        return false;
+    }
+    let has_cand = f.blocks.iter().any(|b| {
+        if b.insts.len() < 3 {
+            return false;
+        }
+        let mut cnt = 0u32;
+        for inst in &b.insts {
+            if let Inst::IntBin { ty, op, lhs, rhs, .. } = *inst
+                && matches!(op, IntBinOp::Add | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor)
+                && ty.is_scalar_gpr()
+                && lhs != rhs
+            {
+                cnt += 1;
+                if cnt >= 2 {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    if !has_cand {
         return false;
     }
     let mut use_cnt = vec![0u32; nv];
@@ -3667,11 +3883,18 @@ fn fold_icmp_masked_bound(
 }
 
 fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<BlockId>]) -> (bool, bool) {
+    with_gvn_scratch(|scratch| {
     let rpo = &dom.rpo;
     let nv = f.val_ty.len();
-    let mut use_cnt = vec![0u32; nv];
-    let mut pre_const_one = vec![false; nv];
-    let mut mask_defs = vec![MaskDef::None; nv];
+    let mut use_cnt = std::mem::take(&mut scratch.ic_use_cnt);
+    use_cnt.clear();
+    use_cnt.resize(nv, 0u32);
+    let mut pre_const_one = std::mem::take(&mut scratch.ic_pre_const_one);
+    pre_const_one.clear();
+    pre_const_one.resize(nv, false);
+    let mut mask_defs = std::mem::take(&mut scratch.ic_mask_defs);
+    mask_defs.clear();
+    mask_defs.resize(nv, MaskDef::None);
     for &b in rpo {
         let bi = b.index();
         let blk = &f.blocks[bi];
@@ -3718,13 +3941,17 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
     }
 
     let block_nz = compute_block_nonzero(f, dom, preds);
-    let mut defs = vec![DefInfo::None; nv];
+    let mut defs = std::mem::take(&mut scratch.ic_defs);
+    defs.clear();
+    defs.resize(nv, DefInfo::None);
     for v in f.ret_bool_vals.iter() {
         if v.index() < nv {
             defs[v.index()] = DefInfo::Bool01;
         }
     }
-    let mut repl: Vec<Val> = (0..nv as u32).map(Val).collect();
+    let mut repl = std::mem::take(&mut scratch.ic_repl);
+    repl.clear();
+    repl.extend((0..nv as u32).map(Val));
     let mut changed = false;
     let mut cfg_changed = false;
 
@@ -5910,21 +6137,49 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                 skip = true;
                             }
                             IntBinOp::And => {
+                                // Wave 126: Fold `And(URem(x, k), m)` / `And(UDiv(x, k), m)` BEFORE
+                                // Granlund-Montgomery magic-div lowering obscures the tight upper-zero bound!
+                                let bound_mask = match defs.get(lhs.index()).copied() {
+                                    Some(DefInfo::BinImm(bty, IntBinOp::URem, _, k)) if bty == ty && (k & mask) > 0 => {
+                                        let max_v = (k & mask) - 1;
+                                        Some(if max_v == 0 { 0 } else { u64::MAX >> max_v.leading_zeros() })
+                                    }
+                                    Some(DefInfo::BinImm(bty, IntBinOp::UDiv, _, k)) if bty == ty && (k & mask) > 0 => {
+                                        let max_v = mask / (k & mask);
+                                        Some(if max_v == 0 { 0 } else { u64::MAX >> max_v.leading_zeros() })
+                                    }
+                                    _ => None,
+                                };
+                                let mut and_folded = false;
+                                if let Some(bm) = bound_mask {
+                                    if (c & bm) == 0 {
+                                        inst = Inst::Const { dst, ty, val: 0 };
+                                        changed = true;
+                                        and_folded = true;
+                                    } else if (c & bm) == bm {
+                                        repl[dst.index()] = lhs;
+                                        changed = true;
+                                        skip = true;
+                                        and_folded = true;
+                                    }
+                                }
                                 // SwissTable SWAR identity: `((a | (a - (a >> 7))) & M) == a` when `M = 0x8080...80`.
                                 let swar_msb = match ty {
                                     Ty::I64 => 0x8080_8080_8080_8080u64,
                                     Ty::I32 => 0x8080_8080u64,
                                     _ => 0,
                                 };
-                                if swar_msb != 0
+                                if !and_folded
+                                    && swar_msb != 0
                                     && c == swar_msb
                                     && let Some(a) = swar_msb_spread_src(lhs, ty, &defs)
                                 {
                                     repl[dst.index()] = a;
                                     changed = true;
                                     skip = true;
+                                    and_folded = true;
                                 }
-                                if !skip {
+                                if !and_folded && !skip {
                                     let cur = strip_high_or_shl(lhs, c, &defs);
                                     if let Some(DefInfo::ZExt(src_ty, inner)) = defs.get(cur.index()).copied()
                                         && src_ty.is_scalar_gpr()
@@ -6231,6 +6486,11 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                 }
                 for ni in &out[out_start..] {
                     record_def(ni, &mut defs);
+                }
+                // Wave 127: Preserve semantic `DefInfo::BinImm(ty, UDiv | URem, ..)` for `dst` after
+                // Granlund-Montgomery lowering so downstream `And(rem, !mask)` / `And(div, !mask)` still fold!
+                if matches!(inst, Inst::IntBinImm { op: IntBinOp::UDiv | IntBinOp::URem, .. }) {
+                    record_def(&inst, &mut defs);
                 }
                 continue;
             }
@@ -6616,7 +6876,18 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
     if cfg_changed {
         crate::sccp::simplify_cfg(f);
     }
+    trim_vec(&mut use_cnt);
+    trim_vec(&mut pre_const_one);
+    trim_vec(&mut mask_defs);
+    trim_vec(&mut defs);
+    trim_vec(&mut repl);
+    scratch.ic_use_cnt = use_cnt;
+    scratch.ic_pre_const_one = pre_const_one;
+    scratch.ic_mask_defs = mask_defs;
+    scratch.ic_defs = defs;
+    scratch.ic_repl = repl;
     (changed, cfg_changed)
+    })
 }
 
 /// Sinks pure hot-path defs (especially panic `Location` `GlobalAddr`/`Const`/`StackAddr` + derived offset ops)
@@ -7505,17 +7776,73 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
     }
 
     let nv = f.val_ty.len();
-    let mut defs = vec![DefInfo::None; nv];
-    let mut is_lpad = vec![false; nb];
-    let mut kz = vec![0u64; nv];
-    let mut ko = vec![0u64; nv];
+    with_gvn_scratch(|scratch| {
+    let mut defs = std::mem::take(&mut scratch.kb_defs);
+    defs.clear();
+    defs.resize(nv, DefInfo::None);
+    let mut is_lpad = std::mem::take(&mut scratch.kb_is_lpad);
+    is_lpad.clear();
+    is_lpad.resize(nb, false);
+    let mut kz = std::mem::take(&mut scratch.kb_kz);
+    kz.clear();
+    kz.resize(nv, 0u64);
+    let mut ko = std::mem::take(&mut scratch.kb_ko);
+    ko.clear();
+    ko.resize(nv, 0u64);
 
+    #[inline]
+    fn known_bits_add(lz: u64, lo: u64, rz: u64, ro: u64, m: u64) -> (u64, u64) {
+        let lhs_min = lo & m;
+        let lhs_max = !lz & m;
+        let rhs_min = ro & m;
+        let rhs_max = !rz & m;
+        let sum_min = lhs_min.wrapping_add(rhs_min) & m;
+        let sum_max = lhs_max.wrapping_add(rhs_max) & m;
+        let carry_min = (sum_min ^ lhs_min ^ rhs_min) & m;
+        let carry_max = (sum_max ^ lhs_max ^ rhs_max) & m;
+        let unknown = ((!lz & !lo) | (!rz & !ro) | (carry_max ^ carry_min)) & m;
+        let out_o = (sum_min & !unknown) & m;
+        let out_z = ((!sum_min & !unknown) & m) | !m;
+        (out_z, out_o)
+    }
+
+    #[inline]
+    fn known_bits_sub(lz: u64, lo: u64, rz: u64, ro: u64, m: u64) -> (u64, u64) {
+        let lhs_min = lo & m;
+        let lhs_max = !lz & m;
+        let nb_min = rz & m;
+        let nb_max = !ro & m;
+        let sum_min = lhs_min.wrapping_add(nb_min).wrapping_add(1) & m;
+        let sum_max = lhs_max.wrapping_add(nb_max).wrapping_add(1) & m;
+        let carry_min = (sum_min ^ lhs_min ^ nb_min) & m;
+        let carry_max = (sum_max ^ lhs_max ^ nb_max) & m;
+        let unknown = ((!lz & !lo) | (!rz & !ro) | (carry_max ^ carry_min)) & m;
+        let out_o = (sum_min & !unknown) & m;
+        let out_z = ((!sum_min & !unknown) & m) | !m;
+        (out_z, out_o)
+    }
+
+    let slots_ref = &f.slots;
+    let val_ty_ref = &f.val_ty;
     let compute_inst_bits = |inst: &Inst, kz: &[u64], ko: &[u64]| -> Option<(Val, u64, u64)> {
         match *inst {
             Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => {
                 let m = ty.mask_u64();
                 let c = val & m;
                 Some((dst, ((!c) & m) | !m, c))
+            }
+            Inst::StackAddr { dst, slot, off } => {
+                // Soundness: native ARM64/x86_64 stack frames align `sp` to 16 bytes (never 32/64B),
+                // so cap assumed stack-slot alignment at 16 bytes (`#[repr(align(32/64))]` slots!).
+                let align = slots_ref.get(slot.index()).map_or(1, |s| s.align).clamp(1, 16);
+                if align.is_power_of_two() && align > 1 {
+                    let lo_z = (align - 1) as u64;
+                    let off_u = off as u64;
+                    let (oz, oo) = known_bits_add(lo_z, 0, !off_u, off_u, u64::MAX);
+                    Some((dst, oz, oo))
+                } else {
+                    None
+                }
             }
             Inst::Load { dst, ty, .. } | Inst::SlotLoad { dst, ty, .. } | Inst::LoadIdx { dst, ty, .. }
                 if ty.is_scalar_gpr() =>
@@ -7529,6 +7856,21 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                 let sm = src_ty.mask_u64();
                 Some((dst, (kz[src.index()] & sm) | !sm, ko[src.index()] & sm))
             }
+            Inst::SExt { dst, dst_ty, src_ty, src } if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() => {
+                let sm = src_ty.mask_u64();
+                let dm = dst_ty.mask_u64();
+                let sign_bit = 1u64 << (src_ty.bits() - 1);
+                let sz = kz[src.index()] & sm;
+                let so = ko[src.index()] & sm;
+                let ext = dm & !sm;
+                if (sz & sign_bit) != 0 {
+                    Some((dst, sz | ext | !dm, so))
+                } else if (so & sign_bit) != 0 {
+                    Some((dst, sz | !dm, so | ext))
+                } else {
+                    Some((dst, sz | !dm, so))
+                }
+            }
             Inst::Trunc { dst, dst_ty, src, .. } if dst_ty.is_scalar_gpr() => {
                 let m = dst_ty.mask_u64();
                 Some((dst, (kz[src.index()] & m) | !m, ko[src.index()] & m))
@@ -7538,7 +7880,7 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                 Some((dst, (kz[src.index()] & m) | !m, ko[src.index()] & m))
             }
             Inst::Bitcast { dst, dst_ty, src }
-                if dst_ty.is_scalar_gpr() && f.val_ty[src.index()].bytes() == dst_ty.bytes() =>
+                if dst_ty.is_scalar_gpr() && val_ty_ref[src.index()].bytes() == dst_ty.bytes() =>
             {
                 let m = dst_ty.mask_u64();
                 Some((dst, (kz[src.index()] & m) | !m, ko[src.index()] & m))
@@ -7551,6 +7893,32 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                     ko[tval.index()] & ko[fval.index()] & m,
                 ))
             }
+            Inst::IntUn { dst, ty, op, src } if ty.is_scalar_gpr() => {
+                let m = ty.mask_u64();
+                let sz = kz[src.index()] & m;
+                let so = ko[src.index()] & m;
+                match op {
+                    IntUnOp::Not => Some((dst, so | !m, sz)),
+                    IntUnOp::Neg => {
+                        let (oz, oo) = known_bits_sub(u64::MAX, 0, sz, so, m);
+                        Some((dst, oz, oo))
+                    }
+                    IntUnOp::Clz | IntUnOp::Popcnt => {
+                        let bits = ty.bits() as u64;
+                        let max_mask = (1u64 << (64 - bits.leading_zeros())) - 1;
+                        Some((dst, !max_mask, 0))
+                    }
+                    IntUnOp::Bswap if ty.bits() == 64 => Some((dst, sz.swap_bytes(), so.swap_bytes())),
+                    IntUnOp::Bswap if ty.bits() == 32 => {
+                        Some((dst, ((sz as u32).swap_bytes() as u64) | !m, (so as u32).swap_bytes() as u64))
+                    }
+                    IntUnOp::Rbit if ty.bits() == 64 => Some((dst, sz.reverse_bits(), so.reverse_bits())),
+                    IntUnOp::Rbit if ty.bits() == 32 => {
+                        Some((dst, ((sz as u32).reverse_bits() as u64) | !m, (so as u32).reverse_bits() as u64))
+                    }
+                    _ => Some((dst, !m, 0)),
+                }
+            }
             Inst::IntBinImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
                 let m = ty.mask_u64();
                 let k = imm & m;
@@ -7560,15 +7928,45 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                     IntBinOp::And => Some((dst, lz | !k | !m, lo & k)),
                     IntBinOp::Or => Some((dst, (lz & !k) | !m, (lo | k) & m)),
                     IntBinOp::Xor => Some((dst, ((lz & !k) | (lo & k)) | !m, ((lo & !k) | (lz & k)) & m)),
+                    IntBinOp::Add => {
+                        let (oz, oo) = known_bits_add(lz, lo, (!k & m) | !m, k, m);
+                        Some((dst, oz, oo))
+                    }
+                    IntBinOp::Sub => {
+                        let (oz, oo) = known_bits_sub(lz, lo, (!k & m) | !m, k, m);
+                        Some((dst, oz, oo))
+                    }
                     IntBinOp::LShr if k < ty.bits() as u64 => {
                         let sh = k as u32;
                         let hi_z = if sh == 0 { 0 } else { !((m >> sh) & m) };
                         Some((dst, (lz >> sh) | hi_z, lo >> sh))
                     }
+                    IntBinOp::AShr if k < ty.bits() as u64 => {
+                        let sh = k as u32;
+                        let sign_bit = 1u64 << (ty.bits() - 1);
+                        let hi_fill = if sh == 0 { 0 } else { m & !(m >> sh) };
+                        if (lz & sign_bit) != 0 {
+                            Some((dst, (lz >> sh) | hi_fill | !m, lo >> sh))
+                        } else if (lo & sign_bit) != 0 {
+                            Some((dst, (lz >> sh) | !m, (lo >> sh) | hi_fill))
+                        } else {
+                            Some((dst, (lz >> sh) | !m, lo >> sh))
+                        }
+                    }
                     IntBinOp::Shl if k < ty.bits() as u64 => {
                         let sh = k as u32;
                         let lo_z = if sh == 0 { 0 } else { (1u64 << sh) - 1 };
                         Some((dst, (((lz << sh) | lo_z) & m) | !m, (lo << sh) & m))
+                    }
+                    IntBinOp::URem if k > 0 => {
+                        let max_rem = (k - 1).min(!lz & m);
+                        let valid_mask = if max_rem == 0 { 0 } else { u64::MAX >> max_rem.leading_zeros() };
+                        Some((dst, !valid_mask, 0))
+                    }
+                    IntBinOp::UDiv if k > 0 => {
+                        let max_q = (!lz & m) / k;
+                        let valid_mask = if max_q == 0 { 0 } else { u64::MAX >> max_q.leading_zeros() };
+                        Some((dst, !valid_mask, 0))
                     }
                     _ => Some((dst, !m, 0)),
                 }
@@ -7583,6 +7981,14 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
                     IntBinOp::And => Some((dst, lz | rz | !m, lo & ro)),
                     IntBinOp::Or => Some((dst, (lz & rz) | !m, (lo | ro) & m)),
                     IntBinOp::Xor => Some((dst, ((lz & rz) | (lo & ro)) | !m, ((lo & rz) | (lz & ro)) & m)),
+                    IntBinOp::Add => {
+                        let (oz, oo) = known_bits_add(lz, lo, rz, ro, m);
+                        Some((dst, oz, oo))
+                    }
+                    IntBinOp::Sub => {
+                        let (oz, oo) = known_bits_sub(lz, lo, rz, ro, m);
+                        Some((dst, oz, oo))
+                    }
                     _ => Some((dst, !m, 0)),
                 }
             }
@@ -7615,10 +8021,16 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
         }
         for inst in &f.blocks[bi].insts {
             record_def(inst, &mut defs);
-            if let Inst::Call(ci) = inst
-                && let Some(lp) = ci.lpad
-            {
-                is_lpad[lp.index()] = true;
+            if let Inst::Call(ci) = inst {
+                if let Some(lp) = ci.lpad {
+                    is_lpad[lp.index()] = true;
+                }
+                for &(_, rty, rv) in &ci.rets {
+                    if rty.is_scalar_gpr() && f.ret_bool_vals.contains(rv) {
+                        kz[rv.index()] = !1u64;
+                        ko[rv.index()] = 0;
+                    }
+                }
             }
             if let Some((dst, z, o)) = compute_inst_bits(inst, &kz, &ko)
                 && (z & o) == 0
@@ -8228,7 +8640,16 @@ fn prune_dom_known_bits_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>
         }
     }
 
+    trim_vec(&mut defs);
+    trim_vec(&mut is_lpad);
+    trim_vec(&mut kz);
+    trim_vec(&mut ko);
+    scratch.kb_defs = defs;
+    scratch.kb_is_lpad = is_lpad;
+    scratch.kb_kz = kz;
+    scratch.kb_ko = ko;
     (changed, cfg_changed)
+    })
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -8246,17 +8667,43 @@ fn dom_gvn(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, dom: &DomTree, preds: &[Vec
     crate::check::pass(f, "gvn.dom_gvn", |f| dom_gvn_pass(f, attrs, dom, preds))
 }
 
+fn fn_may_have_readonly_load(f: &SsaFn) -> bool {
+    let mut has_load = false;
+    let mut has_ro_source = !f.param_readonly.is_empty() || !f.param_word_freeze.is_empty();
+    for b in &f.blocks {
+        for inst in &b.insts {
+            match *inst {
+                Inst::Load { .. } | Inst::VecLoad { .. } | Inst::LoadIdx { .. } => has_load = true,
+                Inst::GlobalAddr { kind: GlobalKind::Rodata(_), .. } => has_ro_source = true,
+                _ => {}
+            }
+            if has_load && has_ro_source {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn dom_gvn_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
     if dom.rpo.is_empty() {
         return false;
     }
-    let ptrs = crate::mem_opt::PtrTable::build_with_rpo(f, &dom.rpo);
+    let ptrs_opt = fn_may_have_readonly_load(f).then(|| crate::mem_opt::PtrTable::build_with_rpo(f, &dom.rpo));
+    let ptrs_ref = ptrs_opt.as_ref();
     let nv = f.val_ty.len();
-    let mut repl: Vec<Val> = (0..nv as u32).map(Val).collect();
-    let mut table: FxMap<ExprKey, Val> = FxMap::default();
-    let mut undo: Vec<(ExprKey, Option<Val>)> = Vec::with_capacity(256);
-    let mut pure_calls: FxMap<PureCallKey, Vec<Val>> = FxMap::default();
-    let mut undo_calls: Vec<(PureCallKey, Option<Vec<Val>>)> = Vec::new();
+    with_gvn_scratch(|scratch| {
+    scratch.gvn_repl.clear();
+    scratch.gvn_repl.extend((0..nv as u32).map(Val));
+    scratch.gvn_table.clear();
+    scratch.gvn_undo.clear();
+    scratch.gvn_pure_calls.clear();
+    scratch.gvn_undo_calls.clear();
+    let repl = &mut scratch.gvn_repl;
+    let table = &mut scratch.gvn_table;
+    let undo = &mut scratch.gvn_undo;
+    let pure_calls = &mut scratch.gvn_pure_calls;
+    let undo_calls = &mut scratch.gvn_undo_calls;
     let mut changed = false;
 
     fn resolve(v: Val, repl: &[Val]) -> Val {
@@ -8311,7 +8758,7 @@ fn dom_gvn_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, dom: &DomTree, preds: 
         f: &mut SsaFn,
         dom: &DomTree,
         preds: &[Vec<BlockId>],
-        ptrs: &crate::mem_opt::PtrTable,
+        ptrs: Option<&crate::mem_opt::PtrTable>,
         attrs: Option<&[FnAttrs]>,
         b: BlockId,
         repl: &mut [Val],
@@ -8326,68 +8773,80 @@ fn dom_gvn_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, dom: &DomTree, preds: 
         let mut pre_lpad_mark: Option<(usize, usize)> = None;
         let mut lpad_targets: Vec<BlockId> = Vec::new();
         let bi = b.index();
-        let old = std::mem::take(&mut f.blocks[bi].insts);
-        let mut keep = Vec::with_capacity(old.len());
-        for mut inst in old {
-            inst.remap_uses(|v| {
-                let r = resolve(*v, repl);
-                if r != *v {
-                    *v = r;
-                    *changed = true;
-                }
-            });
-            if let Inst::Call(ref ci) = inst
-                && let Some(lp) = ci.lpad
+        let n_insts = f.blocks[bi].insts.len();
+        let mut write = 0usize;
+        for read in 0..n_insts {
             {
-                if pre_lpad_mark.is_none() {
-                    pre_lpad_mark = Some((undo.len(), undo_calls.len()));
-                }
-                lpad_targets.push(lp);
-            }
-            if let Inst::Copy { dst, src, .. } = inst {
-                repl[dst.index()] = src;
-                *changed = true;
-                continue;
-            }
-            if let Inst::Call(ref ci) = inst
-                && ci.lpad.is_none()
-                && !ci.rets.is_empty()
-                && let CallTarget::Direct(fid) = ci.target
-                && attrs.and_then(|a| a.get(fid as usize)).is_some_and(|a| a.is_pure())
-            {
-                let key = PureCallKey {
-                    fid,
-                    args: ci.args.clone(),
-                    ret_sigs: ci.rets.iter().map(|&(r, t, _)| (r, t)).collect(),
-                };
-                if let Some(prev_rets) = pure_calls.get(&key) {
-                    for (&(_, _, d), &p) in ci.rets.iter().zip(prev_rets.iter()) {
-                        repl[d.index()] = p;
+                let inst = &mut f.blocks[bi].insts[read];
+                inst.remap_uses(|v| {
+                    let r = resolve(*v, repl);
+                    if r != *v {
+                        *v = r;
+                        *changed = true;
                     }
+                });
+                if let Inst::Call(ref ci) = *inst
+                    && let Some(lp) = ci.lpad
+                {
+                    if pre_lpad_mark.is_none() {
+                        pre_lpad_mark = Some((undo.len(), undo_calls.len()));
+                    }
+                    lpad_targets.push(lp);
+                }
+                if let Inst::Copy { dst, src, .. } = *inst {
+                    repl[dst.index()] = src;
                     *changed = true;
                     continue;
                 }
-                let cur_rets: Vec<Val> = ci.rets.iter().map(|&(_, _, d)| d).collect();
-                let prev_entry = pure_calls.insert(key.clone(), cur_rets);
-                undo_calls.push((key, prev_entry));
+                if let Inst::Call(ref ci) = *inst
+                    && ci.lpad.is_none()
+                    && !ci.rets.is_empty()
+                    && let CallTarget::Direct(fid) = ci.target
+                    && attrs.and_then(|a| a.get(fid as usize)).is_some_and(|a| a.is_pure())
+                {
+                    let key = PureCallKey {
+                        fid,
+                        args: ci.args.clone(),
+                        ret_sigs: ci.rets.iter().map(|&(r, t, _)| (r, t)).collect(),
+                    };
+                    if let Some(prev_rets) = pure_calls.get(&key) {
+                        for (&(_, _, d), &p) in ci.rets.iter().zip(prev_rets.iter()) {
+                            repl[d.index()] = p;
+                        }
+                        *changed = true;
+                        continue;
+                    }
+                    let cur_rets: Vec<Val> = ci.rets.iter().map(|&(_, _, d)| d).collect();
+                    let prev_entry = pure_calls.insert(key.clone(), cur_rets);
+                    undo_calls.push((key, prev_entry));
+                }
             }
-            if let Some(dst) = inst.dst()
-                && let Some(key) = expr_key(&inst).or_else(|| match inst {
-                    Inst::Load { ty, ptr, off, .. } => {
-                        let loc = ptrs.loc_of_ptr(ptr, off, ty.bytes());
-                        ptrs.is_readonly_loc(f, loc).then_some(ExprKey::RoLoad(loc.base, loc.off, ty))
-                    }
-                    Inst::VecLoad { ptr, off, .. } => {
-                        let loc = ptrs.loc_of_ptr(ptr, off, 16);
-                        ptrs.is_readonly_loc(f, loc).then_some(ExprKey::RoLoad(loc.base, loc.off, Ty::V128))
-                    }
-                    Inst::LoadIdx { ty, base, idx, scale, .. } if ptrs.is_readonly_ptr(base) => {
-                        let (b, boff) = ptrs.base_and_off(base);
-                        Some(ExprKey::RoLoadIdx(b, boff, idx, scale, ty))
-                    }
-                    _ => None,
+            let key_dst = {
+                let inst = &f.blocks[bi].insts[read];
+                inst.dst().and_then(|dst| {
+                    expr_key(inst)
+                        .or_else(|| {
+                            let ptrs = ptrs?;
+                            match *inst {
+                                Inst::Load { ty, ptr, off, .. } => {
+                                    let loc = ptrs.loc_of_ptr(ptr, off, ty.bytes());
+                                    ptrs.is_readonly_loc(f, loc).then_some(ExprKey::RoLoad(loc.base, loc.off, ty))
+                                }
+                                Inst::VecLoad { ptr, off, .. } => {
+                                    let loc = ptrs.loc_of_ptr(ptr, off, 16);
+                                    ptrs.is_readonly_loc(f, loc).then_some(ExprKey::RoLoad(loc.base, loc.off, Ty::V128))
+                                }
+                                Inst::LoadIdx { ty, base, idx, scale, .. } if ptrs.is_readonly_ptr(base) => {
+                                    let (b, boff) = ptrs.base_and_off(base);
+                                    Some(ExprKey::RoLoadIdx(b, boff, idx, scale, ty))
+                                }
+                                _ => None,
+                            }
+                        })
+                        .map(|k| (dst, k))
                 })
-            {
+            };
+            if let Some((dst, key)) = key_dst {
                 if let Some(&prev) = table.get(&key) {
                     repl[dst.index()] = prev;
                     *changed = true;
@@ -8396,9 +8855,12 @@ fn dom_gvn_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, dom: &DomTree, preds: 
                 let prev_entry = table.insert(key, dst);
                 undo.push((key, prev_entry));
             }
-            keep.push(inst);
+            if write != read {
+                f.blocks[bi].insts.swap(write, read);
+            }
+            write += 1;
         }
-        f.blocks[bi].insts = keep;
+        f.blocks[bi].insts.truncate(write);
         f.blocks[bi].term.remap_uses(|v| {
             let r = resolve(*v, repl);
             if r != *v {
@@ -8444,21 +8906,33 @@ fn dom_gvn_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, dom: &DomTree, preds: 
             f,
             dom,
             preds,
-            &ptrs,
+            ptrs_ref,
             attrs,
             BlockId::ENTRY,
-            &mut repl,
-            &mut table,
-            &mut undo,
-            &mut pure_calls,
-            &mut undo_calls,
+            repl,
+            table,
+            undo,
+            pure_calls,
+            undo_calls,
             &mut changed,
         );
     });
     if changed {
-        apply_val_replacements(f, &mut repl);
+        apply_val_replacements(f, repl);
     }
+    trim_vec(&mut scratch.gvn_repl);
+    scratch.gvn_table.clear();
+    if scratch.gvn_table.capacity() > MAX_GVN_SCRATCH_CAP {
+        scratch.gvn_table.shrink_to(0);
+    }
+    trim_vec(&mut scratch.gvn_undo);
+    scratch.gvn_pure_calls.clear();
+    if scratch.gvn_pure_calls.capacity() > MAX_GVN_SCRATCH_CAP {
+        scratch.gvn_pure_calls.shrink_to(0);
+    }
+    trim_vec(&mut scratch.gvn_undo_calls);
     changed
+    })
 }
 
 /// True if an instruction is pure, non-trapping, and safe to speculate into a dominating block during if-conversion.
@@ -8500,6 +8974,36 @@ fn gvn_pre(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
     if f.blocks.len() < 3 || dom.rpo.is_empty() {
         return false;
     }
+    let has_merge_cand = dom.rpo.iter().any(|&m_bb| {
+        if m_bb == BlockId::ENTRY {
+            return false;
+        }
+        let mi = m_bb.index();
+        if preds[mi].len() != 2 {
+            return false;
+        }
+        let p0 = preds[mi][0];
+        let p1 = preds[mi][1];
+        p0 != p1
+            && p0 != m_bb
+            && p1 != m_bb
+            && dom.is_reachable(p0)
+            && dom.is_reachable(p1)
+            && f.blocks[mi].insts.iter().any(|inst| {
+                matches!(
+                    *inst,
+                    Inst::IntBin { .. }
+                        | Inst::IntBinImm { .. }
+                        | Inst::IntUn { .. }
+                        | Inst::PtrIdx { .. }
+                        | Inst::MAdd { .. }
+                        | Inst::Load { .. }
+                )
+            })
+    });
+    if !has_merge_cand {
+        return false;
+    }
     crate::check::pass(f, "gvn.pre", |f| gvn_pre_pass(f, dom, preds))
 }
 
@@ -8508,7 +9012,7 @@ fn gvn_pre_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
 
     let nb = f.blocks.len();
     let nv = f.val_ty.len();
-    let ptrs = crate::mem_opt::PtrTable::build_with_rpo(f, &dom.rpo);
+    let ptrs_opt = fn_may_have_readonly_load(f).then(|| crate::mem_opt::PtrTable::build_with_rpo(f, &dom.rpo));
 
     let mut is_lpad = vec![false; nb];
     let mut def_blk = vec![u32::MAX; nv];
@@ -8541,6 +9045,7 @@ fn gvn_pre_pass(f: &mut SsaFn, dom: &DomTree, preds: &[Vec<BlockId>]) -> bool {
             Inst::IntBinImm { ty, op, imm, .. } if !op.may_trap_by(ty, imm) => expr_key(inst),
             Inst::IntUn { .. } | Inst::PtrIdx { .. } | Inst::MAdd { .. } => expr_key(inst),
             Inst::Load { ty, ptr, off, .. } => {
+                let ptrs = ptrs_opt.as_ref()?;
                 let loc = ptrs.loc_of_ptr(ptr, off, ty.bytes());
                 ptrs.is_readonly_loc(f, loc).then_some(ExprKey::RoLoad(loc.base, loc.off, ty))
             }
@@ -8844,6 +9349,28 @@ fn fold_range_check_branches(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool {
 
 fn fold_range_check_branches_pass(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool {
     let nb = f.blocks.len();
+    let has_cand = f.blocks.iter().enumerate().any(|(ai, b)| {
+        let Terminator::BrICmpImm { ty, then_bb, else_bb, .. } = b.term else {
+            return false;
+        };
+        if then_bb == else_bb || !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
+            return false;
+        }
+        let a_bb = BlockId(ai as u32);
+        [then_bb, else_bb].iter().any(|&bb| {
+            let bi = bb.index();
+            bi != 0
+                && bi != ai
+                && preds[bi].len() == 1
+                && preds[bi][0] == a_bb
+                && f.blocks[bi].phis.is_empty()
+                && f.blocks[bi].insts.is_empty()
+                && matches!(f.blocks[bi].term, Terminator::BrICmpImm { .. })
+        })
+    });
+    if !has_cand {
+        return false;
+    }
     let mut preds: Vec<Vec<BlockId>> = preds.to_vec();
     let mut consumed = vec![false; nb];
     let mut changed = false;
@@ -8898,10 +9425,11 @@ fn fold_range_check_branches_pass(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool
                 if other_bb == a_bb || other_bb == b_bb || other_bb == shared_bb {
                     continue;
                 }
-                if f.blocks[ai]
-                    .insts
-                    .iter()
-                    .any(|i| matches!(i, Inst::Call(ci) if ci.lpad == Some(other_bb)))
+                if ends_with_unwinding_call(&f.blocks[ai])
+                    || f.blocks[ai]
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i, Inst::Call(ci) if ci.lpad == Some(other_bb)))
                 {
                     continue;
                 }
@@ -9037,14 +9565,59 @@ fn fold_range_check_branches_pass(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool
 ///   - Wave 115 terminal `#[derive(PartialEq)]` `Ret(ICmp(Eq, last_a, last_b))` and `Jump(merge)` Phi tails!
 /// Up to 4 words (32B structs like `Rec32`, `SpanData`, `DefId`, `Ty`, `Predicate`, `Clause`) collapse into
 /// ONE block `((a0 ^ b0) | (a1 ^ b1) | ...) == 0`, immediately feeding `vectorize_eq_xor_or_to_v128`!
-fn fold_eq_chains_to_xor_or(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool {
+fn fold_eq_chains_to_xor_or_with_rpo(
+    f: &mut SsaFn,
+    preds: &[Vec<BlockId>],
+    rpo_hint: Option<&[BlockId]>,
+) -> bool {
     if f.blocks.len() < 3 {
         return false;
     }
-    crate::check::pass(f, "gvn.eq_xor_or", |f| fold_eq_chains_to_xor_or_pass(f, preds))
+    let has_cand = f.blocks.iter().enumerate().any(|(ai, b)| {
+        if ends_with_unwinding_call(b) {
+            return false;
+        }
+        let next_pair = match b.term {
+            Terminator::BrICmp { ty, op: ICmpOp::Eq, then_bb, else_bb, .. }
+            | Terminator::BrICmpImm { ty, op: ICmpOp::Eq, then_bb, else_bb, .. }
+                if ty.is_scalar_gpr() && then_bb != else_bb =>
+            {
+                Some((then_bb, else_bb))
+            }
+            Terminator::BrICmp { ty, op: ICmpOp::Ne, then_bb, else_bb, .. }
+            | Terminator::BrICmpImm { ty, op: ICmpOp::Ne, then_bb, else_bb, .. }
+                if ty.is_scalar_gpr() && then_bb != else_bb =>
+            {
+                Some((else_bb, then_bb))
+            }
+            _ => None,
+        };
+        let Some((b_bb, miss_bb)) = next_pair else {
+            return false;
+        };
+        let a_bb = BlockId(ai as u32);
+        let bi = b_bb.index();
+        b_bb != a_bb
+            && b_bb != miss_bb
+            && a_bb != miss_bb
+            && preds[bi].len() == 1
+            && preds[bi][0] == a_bb
+            && f.blocks[bi].phis.is_empty()
+            && f.blocks[bi].insts.len() <= 12
+    });
+    if !has_cand {
+        return false;
+    }
+    crate::check::pass(f, "gvn.eq_xor_or", |f| {
+        fold_eq_chains_to_xor_or_pass(f, preds, rpo_hint)
+    })
 }
 
-fn fold_eq_chains_to_xor_or_pass(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool {
+fn fold_eq_chains_to_xor_or_pass(
+    f: &mut SsaFn,
+    preds: &[Vec<BlockId>],
+    rpo_hint: Option<&[BlockId]>,
+) -> bool {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum EqRhs {
         Val(Val),
@@ -9247,16 +9820,23 @@ fn fold_eq_chains_to_xor_or_pass(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool 
     };
 
     let nb = f.blocks.len();
-    let rpo = f.rpo();
+    let owned_rpo;
+    let rpo: &[BlockId] = match rpo_hint {
+        Some(h) => h,
+        None => {
+            owned_rpo = f.rpo();
+            &owned_rpo
+        }
+    };
     let mut preds: Vec<Vec<BlockId>> = preds.to_vec();
     let mut consumed = vec![false; nb];
     let mut changed = false;
 
     // Wave 120 (#B, `#2852` §3): Walk in RPO order so the leading field-0 compare (`a == ta`) ALWAYS absorbs
     // `b1 -> b2 -> b3` top-down (instead of `b1` absorbing `b2+b3` first and leaving field 0 outside!).
-    for &a_bb in &rpo {
+    for &a_bb in rpo {
         let ai = a_bb.index();
-        if consumed[ai] {
+        if consumed[ai] || ends_with_unwinding_call(&f.blocks[ai]) {
             continue;
         }
         for _ in 0..3 {
@@ -9771,11 +10351,11 @@ pub(crate) fn fold_eq_chains_and_v128(f: &mut SsaFn) -> bool {
         return false;
     }
     let preds = f.preds();
-    let mut ch = fold_eq_chains_to_xor_or(f, &preds);
+    let mut ch = fold_eq_chains_to_xor_or_with_rpo(f, &preds, None);
     if ch {
         crate::sccp::simplify_cfg(f);
     }
-    if vectorize_eq_xor_or_to_v128(f) {
+    if vectorize_eq_xor_or_to_v128_with_rpo(f, None) {
         ch = true;
     }
     if ch {
@@ -9784,14 +10364,24 @@ pub(crate) fn fold_eq_chains_and_v128(f: &mut SsaFn) -> bool {
     ch
 }
 
-fn vectorize_eq_xor_or_to_v128(f: &mut SsaFn) -> bool {
+fn vectorize_eq_xor_or_to_v128_with_rpo(f: &mut SsaFn, rpo_hint: Option<&[BlockId]>) -> bool {
     if f.blocks.is_empty() {
         return false;
     }
-    crate::check::pass(f, "gvn.eq_v128", vectorize_eq_xor_or_to_v128_pass)
+    let has_cand = f.blocks.iter().any(|b| {
+        b.insts.len() >= 4
+            && (matches!(b.term, Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq | ICmpOp::Ne, imm: 0, .. })
+                || b.insts.iter().any(|i| {
+                    matches!(*i, Inst::ICmpImm { ty: Ty::I64, op: ICmpOp::Eq | ICmpOp::Ne, imm: 0, .. })
+                }))
+    });
+    if !has_cand {
+        return false;
+    }
+    crate::check::pass(f, "gvn.eq_v128", |f| vectorize_eq_xor_or_to_v128_pass(f, rpo_hint))
 }
 
-fn vectorize_eq_xor_or_to_v128_pass(f: &mut SsaFn) -> bool {
+fn vectorize_eq_xor_or_to_v128_pass(f: &mut SsaFn, rpo_hint: Option<&[BlockId]>) -> bool {
     let may_write_mem = |inst: &Inst| -> bool {
         matches!(
             inst,
@@ -9833,9 +10423,16 @@ fn vectorize_eq_xor_or_to_v128_pass(f: &mut SsaFn) -> bool {
         }
 
         let ptr_map = ptr_base_off.get_or_insert_with(|| {
-            let rpo = f.rpo();
+            let owned_rpo;
+            let rpo: &[BlockId] = match rpo_hint {
+                Some(h) => h,
+                None => {
+                    owned_rpo = f.rpo();
+                    &owned_rpo
+                }
+            };
             let mut m: Vec<Option<(Val, i32)>> = vec![None; f.val_ty.len()];
-            for &bid in &rpo {
+            for &bid in rpo {
                 for inst in &f.blocks[bid.index()].insts {
                     match *inst {
                         Inst::Copy { dst, src, .. } | Inst::Bitcast { dst, src, .. }
@@ -10249,9 +10846,24 @@ fn vectorize_eq_xor_or_to_v128_pass(f: &mut SsaFn) -> bool {
 /// Converts small pure diamond (`H -> (T, E) -> M`) and triangle (`H -> T -> M, H -> M`) branches — including nested
 /// multi-way `if / else if / else` chains feeding a multi-predecessor merge block `M` — into branchless `Inst::Select`
 /// (`csel` on ARM64), unlocking NEON auto-vectorization and eliminating branch mispredicts.
+#[allow(dead_code)]
 pub(crate) fn if_convert_diamonds(f: &mut SsaFn) -> bool {
+    if_convert_diamonds_with_preds(f, None)
+}
+
+fn if_convert_diamonds_with_preds(f: &mut SsaFn, preds_hint: Option<&[Vec<BlockId>]>) -> bool {
+    if f.blocks.len() < 3
+        || !f.blocks.iter().any(|b| {
+            matches!(
+                b.term,
+                Terminator::BrIf { .. } | Terminator::BrICmp { .. } | Terminator::BrICmpImm { .. }
+            )
+        })
+    {
+        return false;
+    }
     crate::check::pass(f, "gvn.if_convert", |f| {
-        let changed = if_convert_diamonds_pass(f);
+        let changed = if_convert_diamonds_pass(f, preds_hint);
         if changed {
             // (A header may be nothing but a call and a branch on its result.)
             f.cut_after_unwinding_calls();
@@ -10260,16 +10872,24 @@ pub(crate) fn if_convert_diamonds(f: &mut SsaFn) -> bool {
     })
 }
 
-fn if_convert_diamonds_pass(f: &mut SsaFn) -> bool {
+fn if_convert_diamonds_pass(f: &mut SsaFn, preds_hint: Option<&[Vec<BlockId>]>) -> bool {
     const MAX_ARM_INSTS: usize = 8;
     let mut any_changed = false;
 
-    for _round in 0..4 {
+    for round in 0..4 {
         let nb = f.blocks.len();
         if nb < 3 {
             break;
         }
-        let preds = f.preds();
+        let owned_preds;
+        let preds: &[Vec<BlockId>] = if round == 0
+            && let Some(h) = preds_hint
+        {
+            h
+        } else {
+            owned_preds = f.preds();
+            &owned_preds
+        };
         let mut is_lpad = vec![false; nb];
         for b in &f.blocks {
             for inst in &b.insts {
@@ -10285,7 +10905,7 @@ fn if_convert_diamonds_pass(f: &mut SsaFn) -> bool {
         let mut touched = vec![false; nb];
 
         for hi in 0..nb {
-            if touched[hi] {
+            if touched[hi] || ends_with_unwinding_call(&f.blocks[hi]) {
                 continue;
             }
             let (then_bb, else_bb) = match f.blocks[hi].term {
@@ -10696,17 +11316,24 @@ pub(crate) fn fold_switch_chains(f: &mut SsaFn) -> bool {
     if f.blocks.len() < 6 {
         return false;
     }
-    let preds = f.preds();
-    fold_switch_chains_with_preds(f, &preds)
+    let (dom, preds) = DomTree::compute_with_preds(f);
+    fold_switch_chains_with_cfg(f, &dom.rpo, &preds)
 }
 
 /// Lightweight single-pass RPO unsigned upper-bound analysis (`max_u[v]`) for switch domain pruning
 /// and identity/exhaustive switch collapsing (`and w, #3` -> `max_u = 3`, `lsr #62` -> `max_u = 3`, etc.).
-fn compute_val_max_u64(f: &SsaFn) -> Vec<u64> {
+fn compute_val_max_u64_with_rpo(f: &SsaFn, rpo_hint: Option<&[BlockId]>) -> Vec<u64> {
     let nv = f.val_ty.len();
     let mut max_u: Vec<u64> = f.val_ty.iter().map(|t| t.mask_u64()).collect();
-    let rpo = f.rpo();
-    for &b in &rpo {
+    let owned_rpo;
+    let rpo: &[BlockId] = match rpo_hint {
+        Some(h) => h,
+        None => {
+            owned_rpo = f.rpo();
+            &owned_rpo
+        }
+    };
+    for &b in rpo {
         for inst in &f.blocks[b.index()].insts {
             match *inst {
                 Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => {
@@ -10755,17 +11382,41 @@ fn compute_val_max_u64(f: &SsaFn) -> Vec<u64> {
     max_u
 }
 
-fn fold_switch_chains_with_preds(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool {
-    crate::check::pass(f, "gvn.switch_chains", |f| fold_switch_chains_with_preds_pass(f, preds))
+fn fold_switch_chains_with_cfg(f: &mut SsaFn, rpo: &[BlockId], preds: &[Vec<BlockId>]) -> bool {
+    if f.blocks.len() < 4 {
+        return false;
+    }
+    let mut br_cnt = 0u32;
+    for b in &f.blocks {
+        if matches!(
+            b.term,
+            Terminator::BrICmpImm { .. } | Terminator::BrICmp { .. } | Terminator::BrIf { .. }
+        ) {
+            br_cnt += 1;
+            if br_cnt >= 2 {
+                break;
+            }
+        }
+    }
+    if br_cnt < 2 {
+        return false;
+    }
+    crate::check::pass(f, "gvn.switch_chains", |f| {
+        fold_switch_chains_with_preds_pass(f, Some(rpo), preds)
+    })
 }
 
-fn fold_switch_chains_with_preds_pass(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> bool {
+fn fold_switch_chains_with_preds_pass(
+    f: &mut SsaFn,
+    rpo_hint: Option<&[BlockId]>,
+    preds: &[Vec<BlockId>],
+) -> bool {
     let nb = f.blocks.len();
     if nb < 4 {
         return false;
     }
     let nv = f.val_ty.len();
-    let max_u = compute_val_max_u64(f);
+    let max_u = compute_val_max_u64_with_rpo(f, rpo_hint);
 
     // Precompute SSA value use counts & constant definitions so we can verify internal dispatch blocks are pure
     // and never define values used outside the block.
@@ -11294,6 +11945,7 @@ fn fold_switch_chains_with_preds_pass(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> 
         // 1..2 bitmask branches (`>= 3` sparse keys in `< 64` span), avoiding jump tables & branch chains!
         let mut kept_test_bb: Option<BlockId> = None;
         if single_hit_cand
+            && !ends_with_unwinding_call(&f.blocks[hi])
             && let Some(&(_, hit_bb)) = cases.first()
             && hit_bb != default
             && cases.iter().all(|&(_, b)| b == hit_bb)
@@ -11466,9 +12118,21 @@ fn fold_switch_chains_with_preds_pass(f: &mut SsaFn, preds: &[Vec<BlockId>]) -> 
 /// Folds constant-returning `Terminator::Switch`es (both direct `Ret(const)` arms and `Jump(M)` single-Phi
 /// merges, e.g. `matches!(kind, ...)`, `is_*()`, `bit_width()`, `precedence()`) into branchless contiguous
 /// range checks, 64-bit bitmask tests, 4-bit/8-bit packed 64-bit LUTs, or linear/affine expressions!
+#[cfg(test)]
 fn fold_const_switches(f: &mut SsaFn) -> bool {
+    fold_const_switches_with_cfg(f, None, None)
+}
+
+fn fold_const_switches_with_cfg(
+    f: &mut SsaFn,
+    rpo_hint: Option<&[BlockId]>,
+    preds_hint: Option<&[Vec<BlockId>]>,
+) -> bool {
+    if f.blocks.is_empty() || !f.blocks.iter().any(|b| matches!(b.term, Terminator::Switch { .. })) {
+        return false;
+    }
     crate::check::pass(f, "gvn.const_switches", |f| {
-        let changed = fold_const_switches_pass(f);
+        let changed = fold_const_switches_pass(f, rpo_hint, preds_hint);
         if changed {
             // (A header may be nothing but a call and a branch on its result.)
             f.cut_after_unwinding_calls();
@@ -11477,7 +12141,11 @@ fn fold_const_switches(f: &mut SsaFn) -> bool {
     })
 }
 
-fn fold_const_switches_pass(f: &mut SsaFn) -> bool {
+fn fold_const_switches_pass(
+    f: &mut SsaFn,
+    rpo_hint: Option<&[BlockId]>,
+    preds_hint: Option<&[Vec<BlockId>]>,
+) -> bool {
     let nb = f.blocks.len();
     if nb == 0 || !f.blocks.iter().any(|b| matches!(b.term, Terminator::Switch { .. })) {
         return false;
@@ -11569,8 +12237,11 @@ fn fold_const_switches_pass(f: &mut SsaFn) -> bool {
         },
     }
 
-    let max_u = compute_val_max_u64(f);
-    let mut preds = f.preds();
+    let max_u = compute_val_max_u64_with_rpo(f, rpo_hint);
+    let mut preds = match preds_hint {
+        Some(p) => p.to_vec(),
+        None => f.preds(),
+    };
     let mut any_changed = false;
 
     for hi in 0..nb {
@@ -11628,8 +12299,9 @@ fn fold_const_switches_pass(f: &mut SsaFn) -> bool {
                 arm_blocks.push(tgt);
             }
         }
-        // Soundness: reject self-looping switches or landing-pad targets sharing `head_bb`.
+        // Soundness: reject self-looping switches, blocks ending in an unwinding call, or landing-pad targets sharing `head_bb`.
         if arm_blocks.contains(&head_bb)
+            || ends_with_unwinding_call(&f.blocks[hi])
             || f.blocks[hi]
                 .insts
                 .iter()
@@ -12762,73 +13434,76 @@ fn dce_pass(f: &mut SsaFn) -> bool {
         return false;
     }
 
-    #[derive(Clone, Copy)]
-    enum DefLoc {
-        None,
-        Phi(u32, u32),
-        Inst(u32, u32),
-    }
+    with_gvn_scratch(|scratch| {
+        scratch.dce_def_loc.clear();
+        scratch.dce_def_loc.resize(nv, DceDefLoc::None);
+        scratch.dce_live_val.clear();
+        scratch.dce_live_val.resize(nv, false);
+        scratch.dce_wl.clear();
+        let def_loc = &mut scratch.dce_def_loc;
+        let live_val = &mut scratch.dce_live_val;
+        let wl = &mut scratch.dce_wl;
 
-    let mut def_loc = vec![DefLoc::None; nv];
-    let mut live_val = vec![false; nv];
-    let mut wl: Vec<Val> = Vec::with_capacity(nv.min(256));
-
-    let mark = |v: Val, live: &mut [bool], wl: &mut Vec<Val>| {
-        if v.is_valid() && !live[v.index()] {
-            live[v.index()] = true;
-            wl.push(v);
-        }
-    };
-
-    for (bi, b) in f.blocks.iter().enumerate() {
-        let b32 = bi as u32;
-        for (pi, phi) in b.phis.iter().enumerate() {
-            def_loc[phi.dst.index()] = DefLoc::Phi(b32, pi as u32);
-        }
-        for (ii, inst) in b.insts.iter().enumerate() {
-            inst.for_each_def(|d| def_loc[d.index()] = DefLoc::Inst(b32, ii as u32));
-            if inst.has_side_effects() {
-                inst.for_each_use(|v| mark(v, &mut live_val, &mut wl));
+        let mark = |v: Val, live: &mut [bool], wl: &mut Vec<Val>| {
+            if v.is_valid() && !live[v.index()] {
+                live[v.index()] = true;
+                wl.push(v);
             }
-        }
-        b.term.for_each_use(|v| mark(v, &mut live_val, &mut wl));
-    }
+        };
 
-    while let Some(v) = wl.pop() {
-        match def_loc[v.index()] {
-            DefLoc::None => {}
-            DefLoc::Phi(b, pi) => {
-                for &(_, a) in &f.blocks[b as usize].phis[pi as usize].args {
-                    mark(a, &mut live_val, &mut wl);
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let b32 = bi as u32;
+            for (pi, phi) in b.phis.iter().enumerate() {
+                def_loc[phi.dst.index()] = DceDefLoc::Phi(b32, pi as u32);
+            }
+            for (ii, inst) in b.insts.iter().enumerate() {
+                inst.for_each_def(|d| def_loc[d.index()] = DceDefLoc::Inst(b32, ii as u32));
+                if inst.has_side_effects() {
+                    inst.for_each_use(|v| mark(v, live_val, wl));
                 }
             }
-            DefLoc::Inst(b, ii) => {
-                f.blocks[b as usize].insts[ii as usize].for_each_use(|u| mark(u, &mut live_val, &mut wl));
-            }
+            b.term.for_each_use(|v| mark(v, live_val, wl));
         }
-    }
 
-    let mut changed = false;
-    for b in &mut f.blocks {
-        let p_before = b.phis.len();
-        b.phis.retain(|p| live_val[p.dst.index()]);
-        if b.phis.len() != p_before {
-            changed = true;
-        }
-        let i_before = b.insts.len();
-        b.insts.retain(|inst| {
-            if inst.has_side_effects() {
-                return true;
+        while let Some(v) = wl.pop() {
+            match def_loc[v.index()] {
+                DceDefLoc::None => {}
+                DceDefLoc::Phi(b, pi) => {
+                    for &(_, a) in &f.blocks[b as usize].phis[pi as usize].args {
+                        mark(a, live_val, wl);
+                    }
+                }
+                DceDefLoc::Inst(b, ii) => {
+                    f.blocks[b as usize].insts[ii as usize].for_each_use(|u| mark(u, live_val, wl));
+                }
             }
-            let mut any_live = false;
-            inst.for_each_def(|d| any_live |= live_val[d.index()]);
-            any_live
-        });
-        if b.insts.len() != i_before {
-            changed = true;
         }
-    }
-    changed
+
+        let mut changed = false;
+        for b in &mut f.blocks {
+            let p_before = b.phis.len();
+            b.phis.retain(|p| live_val[p.dst.index()]);
+            if b.phis.len() != p_before {
+                changed = true;
+            }
+            let i_before = b.insts.len();
+            b.insts.retain(|inst| {
+                if inst.has_side_effects() {
+                    return true;
+                }
+                let mut any_live = false;
+                inst.for_each_def(|d| any_live |= live_val[d.index()]);
+                any_live
+            });
+            if b.insts.len() != i_before {
+                changed = true;
+            }
+        }
+        trim_vec(&mut scratch.dce_def_loc);
+        trim_vec(&mut scratch.dce_live_val);
+        trim_vec(&mut scratch.dce_wl);
+        changed
+    })
 }
 
 #[cfg(test)]
@@ -18863,5 +19538,182 @@ mod tests {
             assert_eq!(f_jit(5, 10, 100), 100 + 0 + 5);
             assert_eq!(f_jit(0x1FF, 0x100, 50), 50 + 1 + 0x7F);
         }
+    }
+
+    /// Wave 126 (`#3083` §8): Exact `known_bits_add`/`known_bits_sub`/`AShr`/`URem`/`SExt`/`Clz`/`StackAddr`
+    /// alignment propagation in `prune_dom_known_bits` + live ARM64 `MAP_JIT`!
+    #[test]
+    fn wave126_exact_known_bits_add_sub_ashr_sext_urem_clz_stack_align_live_jit() {
+        let mut f = SsaFn::new(0, "_w126_kb_exact".into());
+        let b0 = f.new_block();
+        let b_ok = f.new_block();
+        let b_trap = f.new_block();
+        let x = f.new_val(Ty::I64);
+        let y = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, x));
+        f.params.push((AbiReg::Gpr(1), Ty::I64, y));
+        let slot = f.new_slot(32, 16, 0);
+
+        let sp = f.new_val(Ty::Ptr);
+        let sp8 = f.new_val(Ty::Ptr);
+        let sp8_i = f.new_val(Ty::I64);
+        let misalign = f.new_val(Ty::I64);
+        let x6 = f.new_val(Ty::I64);
+        let y6 = f.new_val(Ty::I64);
+        let sum6 = f.new_val(Ty::I64);
+        let sum_ovf = f.new_val(Ty::I64);
+        let rem5 = f.new_val(Ty::I64);
+        let rem_hi = f.new_val(Ty::I64);
+        let clz_x = f.new_val(Ty::I64);
+        let clz_hi = f.new_val(Ty::I64);
+        let bad1 = f.new_val(Ty::I64);
+        let bad2 = f.new_val(Ty::I64);
+        let bad3 = f.new_val(Ty::I64);
+        let out1 = f.new_val(Ty::I64);
+        let out2 = f.new_val(Ty::I64);
+
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: x, reg: AbiReg::Gpr(0), ty: Ty::I64 },
+            Inst::Param { dst: y, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+            // 1. StackAddr(align=16) + 8 -> low 3 bits KNOWN ZERO -> `(sp + 8) & 7 == 0`!
+            Inst::StackAddr { dst: sp, slot, off: 0 },
+            Inst::IntBinImm { dst: sp8, ty: Ty::Ptr, op: IntBinOp::Add, lhs: sp, imm: 8 },
+            Inst::Bitcast { dst: sp8_i, dst_ty: Ty::I64, src: sp8 },
+            Inst::IntBinImm { dst: misalign, ty: Ty::I64, op: IntBinOp::And, lhs: sp8_i, imm: 7 },
+            // 2. (x & 0x3F) + (y & 0x3F) <= 126 -> bit 7 KNOWN ZERO -> `sum6 & 0x80 == 0`!
+            Inst::IntBinImm { dst: x6, ty: Ty::I64, op: IntBinOp::And, lhs: x, imm: 0x3F },
+            Inst::IntBinImm { dst: y6, ty: Ty::I64, op: IntBinOp::And, lhs: y, imm: 0x3F },
+            Inst::IntBin { dst: sum6, ty: Ty::I64, op: IntBinOp::Add, lhs: x6, rhs: y6 },
+            Inst::IntBinImm { dst: sum_ovf, ty: Ty::I64, op: IntBinOp::And, lhs: sum6, imm: 0x80 },
+            // 3. URem(x, 5) <= 4 -> bits 3..63 KNOWN ZERO -> `rem5 & !7 == 0`!
+            Inst::IntBinImm { dst: rem5, ty: Ty::I64, op: IntBinOp::URem, lhs: x, imm: 5 },
+            Inst::IntBinImm { dst: rem_hi, ty: Ty::I64, op: IntBinOp::And, lhs: rem5, imm: !7u64 },
+            // 4. Clz(x) <= 64 -> bits 7..63 KNOWN ZERO -> `clz_x & !0x7F == 0`!
+            Inst::IntUn { dst: clz_x, ty: Ty::I64, op: IntUnOp::Clz, src: x },
+            Inst::IntBinImm { dst: clz_hi, ty: Ty::I64, op: IntBinOp::And, lhs: clz_x, imm: !0x7Fu64 },
+            Inst::IntBin { dst: bad1, ty: Ty::I64, op: IntBinOp::Or, lhs: misalign, rhs: sum_ovf },
+            Inst::IntBin { dst: bad2, ty: Ty::I64, op: IntBinOp::Or, lhs: bad1, rhs: rem_hi },
+            Inst::IntBin { dst: bad3, ty: Ty::I64, op: IntBinOp::Or, lhs: bad2, rhs: clz_hi },
+        ];
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            op: ICmpOp::Ne,
+            ty: Ty::I64,
+            lhs: bad3,
+            imm: 0,
+            then_bb: b_trap,
+            else_bb: b_ok,
+        };
+        f.blocks[b_ok.index()].insts = vec![
+            Inst::IntBin { dst: out1, ty: Ty::I64, op: IntBinOp::Add, lhs: sum6, rhs: rem5 },
+            Inst::IntBin { dst: out2, ty: Ty::I64, op: IntBinOp::Add, lhs: out1, rhs: clz_x },
+        ];
+        f.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out2)]);
+        f.blocks[b_trap.index()].term = Terminator::Trap;
+
+        f.verify().unwrap();
+        run(&mut f, 3);
+        crate::sccp::run(&mut f);
+        run(&mut f, 3);
+        f.verify().unwrap();
+
+        assert!(
+            !f.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "all 4 exact known-bits invariants must fold `bad3 == 0` and eliminate Trap:\n{}",
+            crate::dump::text(&f)
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 8 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w126_kb_exact".into()];
+            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).expect("compile _w126_kb_exact"))];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let f_jit: extern "C" fn(u64, u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w126_kb_exact")).unwrap() as usize) };
+            for (a, b) in [(0u64, 0u64), (17, 63), (0x1234_5678, 0xFFFF), (u64::MAX, u64::MAX)] {
+                let want = (a & 0x3F) + (b & 0x3F) + (a % 5) + (a.leading_zeros() as u64);
+                assert_eq!(f_jit(a, b), want, "a={a} b={b}");
+            }
+        }
+    }
+
+    /// Wave 127 (`#3186 §3`): `fold_split_word_phi_repack` (and all other `gvn` block-tail push passes)
+    /// must NEVER append instructions after an unwinding `Inst::Call(lpad: Some(..))`, preserving `SsaFn::verify()`!
+    #[test]
+    fn wave127_gvn_never_pushes_insts_after_unwinding_call_in_pred_or_head() {
+        let mut f = SsaFn::new(0, "_w127_split_phi_unw_pred".into());
+        let b0 = f.new_block();
+        let b_unw = f.new_block();
+        let b_split = f.new_block();
+        let b_merge = f.new_block();
+        let b_lp = f.new_block();
+
+        let cond = f.new_val(Ty::I64);
+        let x64 = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::I64, cond), (AbiReg::Gpr(1), Ty::I64, x64)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: cond, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: x64, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+        ];
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: cond,
+            imm: 0,
+            then_bb: b_unw,
+            else_bb: b_split,
+        };
+
+        // `b_unw` ends with an unwinding `Call(lpad: Some(b_lp))` returning `(lo1: I32, hi1: I32)`.
+        let lo1 = f.new_val(Ty::I32);
+        let hi1 = f.new_val(Ty::I32);
+        f.blocks[b_unw.index()].insts = vec![Inst::Call(Box::new(crate::ir::CallInfo {
+            target: CallTarget::Ext(0),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, x64)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I32, lo1), (AbiReg::Gpr(1), Ty::I32, hi1)],
+            lpad: Some(b_lp),
+            lpad_catch: false,
+        }))];
+        f.blocks[b_unw.index()].term = Terminator::Jump(b_merge);
+
+        // `b_split` splits `x64` into `(Trunc32(x64), Trunc32(x64 >> 32))` so `reconstruct_i64` hits on `b_split`!
+        let lo2 = f.new_val(Ty::I32);
+        let hi2_64 = f.new_val(Ty::I64);
+        let hi2 = f.new_val(Ty::I32);
+        f.blocks[b_split.index()].insts = vec![
+            Inst::Trunc { dst: lo2, dst_ty: Ty::I32, src_ty: Ty::I64, src: x64 },
+            Inst::IntBinImm { dst: hi2_64, ty: Ty::I64, op: IntBinOp::LShr, lhs: x64, imm: 32 },
+            Inst::Trunc { dst: hi2, dst_ty: Ty::I32, src_ty: Ty::I64, src: hi2_64 },
+        ];
+        f.blocks[b_split.index()].term = Terminator::Jump(b_merge);
+
+        // `b_merge` repacks `(phi_lo, phi_hi)` into `I64`: `b_unw` ends in an unwinding call so MUST NOT push onto `b_unw`!
+        let phi_lo = f.new_val(Ty::I32);
+        let phi_hi = f.new_val(Ty::I32);
+        let zlo = f.new_val(Ty::I64);
+        let zhi = f.new_val(Ty::I64);
+        let sh = f.new_val(Ty::I64);
+        let packed = f.new_val(Ty::I64);
+        f.blocks[b_merge.index()].phis = vec![
+            Phi { dst: phi_lo, ty: Ty::I32, args: vec![(b_unw, lo1), (b_split, lo2)] },
+            Phi { dst: phi_hi, ty: Ty::I32, args: vec![(b_unw, hi1), (b_split, hi2)] },
+        ];
+        f.blocks[b_merge.index()].insts = vec![
+            Inst::ZExt { dst: zlo, dst_ty: Ty::I64, src_ty: Ty::I32, src: phi_lo },
+            Inst::ZExt { dst: zhi, dst_ty: Ty::I64, src_ty: Ty::I32, src: phi_hi },
+            Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: zhi, imm: 32 },
+            Inst::IntBin { dst: packed, ty: Ty::I64, op: IntBinOp::Or, lhs: zlo, rhs: sh },
+        ];
+        f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, packed)]);
+        f.blocks[b_lp.index()].term = Terminator::Trap;
+
+        f.verify().unwrap();
+        run(&mut f, 3);
+        f.verify().unwrap();
     }
 }

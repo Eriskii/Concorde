@@ -26,8 +26,11 @@ pub fn write_plan(plan: &PlanOut, t: &mut Toks) {
 pub struct SrcCols {
     pub kind: *const u8,
     pub flags: *const u8,
-    pub lo: *const u32,
-    pub hi: *const u32,
+    pub lo_prefix: *const u32,
+    pub lo_tail: *const u32,
+    pub hi_prefix: *const u32,
+    pub hi_tail: *const u32,
+    pub prefix_len: usize,
     pub aux: *const u32,
     pub ctx: *const u32,
     pub len: usize,
@@ -36,13 +39,42 @@ pub struct SrcCols {
 unsafe impl Send for SrcCols {}
 unsafe impl Sync for SrcCols {}
 
+/// Copies `c` `u32`s from a split `(prefix[0..prefix_len], tail[0..])` logical array starting at `s` into `dst`.
+#[inline(always)]
+unsafe fn copy_split_u32(prefix: *const u32, tail: *const u32, prefix_len: usize, s: usize, dst: *mut u32, c: usize) {
+    // SAFETY: caller guarantees `s + c <= logical len`, `dst[0..c]` writable and disjoint from `prefix`/`tail`.
+    unsafe {
+        if s >= prefix_len {
+            std::ptr::copy_nonoverlapping(tail.add(s - prefix_len), dst, c);
+        } else if s + c <= prefix_len {
+            std::ptr::copy_nonoverlapping(prefix.add(s), dst, c);
+        } else {
+            let first = prefix_len - s;
+            std::ptr::copy_nonoverlapping(prefix.add(s), dst, first);
+            std::ptr::copy_nonoverlapping(tail, dst.add(first), c - first);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn read_split_u32(prefix: *const u32, tail: *const u32, prefix_len: usize, idx: usize) -> u32 {
+    // SAFETY: caller guarantees `idx < logical len`.
+    unsafe { if idx < prefix_len { *prefix.add(idx) } else { *tail.add(idx - prefix_len) } }
+}
+
 impl SrcCols {
     pub fn of(t: &Toks) -> SrcCols {
+        let (lo_prefix, lo_tail, lp) = t.lo.raw_ptrs();
+        let (hi_prefix, hi_tail, hp) = t.hi.raw_ptrs();
+        debug_assert_eq!(lp, hp);
         SrcCols {
             kind: t.kind.as_ptr(),
             flags: t.flags.as_ptr(),
-            lo: t.lo.as_ptr(),
-            hi: t.hi.as_ptr(),
+            lo_prefix,
+            lo_tail,
+            hi_prefix,
+            hi_tail,
+            prefix_len: lp,
             aux: t.aux.as_ptr(),
             ctx: t.ctx.as_ptr(),
             len: t.len(),
@@ -65,8 +97,8 @@ impl SrcCols {
         unsafe {
             std::ptr::copy_nonoverlapping(self.kind.add(s), dst.kind.as_ptr().add(d), c);
             std::ptr::copy_nonoverlapping(self.flags.add(s), dst.flags.as_ptr().add(d), c);
-            std::ptr::copy_nonoverlapping(self.lo.add(s), dst.lo.as_ptr().add(d), c);
-            std::ptr::copy_nonoverlapping(self.hi.add(s), dst.hi.as_ptr().add(d), c);
+            copy_split_u32(self.lo_prefix, self.lo_tail, self.prefix_len, s, dst.lo.as_ptr().add(d), c);
+            copy_split_u32(self.hi_prefix, self.hi_tail, self.prefix_len, s, dst.hi.as_ptr().add(d), c);
             std::ptr::copy_nonoverlapping(self.aux.add(s), dst.aux.as_ptr().add(d), c);
             std::ptr::copy_nonoverlapping(self.ctx.add(s), dst.ctx.as_ptr().add(d), c);
         }
@@ -96,22 +128,38 @@ impl Cols {
     pub fn spare_with_src(t: &mut Toks, n: usize) -> (SrcCols, Cols) {
         let base = t.len();
         t.reserve(n);
+        let lo_prefix_len = t.lo.prefix_len();
+        debug_assert_eq!(lo_prefix_len, t.hi.prefix_len());
+        let lo_prefix = t.lo.raw_ptrs().0;
+        let hi_prefix = t.hi.raw_ptrs().0;
+        let tail_base = base - lo_prefix_len;
         let (kp, fp, lp, hp, ap, cp) = (
             t.kind.as_mut_ptr(),
             t.flags.as_mut_ptr(),
-            t.lo.as_mut_ptr(),
-            t.hi.as_mut_ptr(),
+            t.lo.tail_mut().as_mut_ptr(),
+            t.hi.tail_mut().as_mut_ptr(),
             t.aux.as_mut_ptr(),
             t.ctx.as_mut_ptr(),
         );
-        let src = SrcCols { kind: kp, flags: fp, lo: lp, hi: hp, aux: ap, ctx: cp, len: base };
-        // SAFETY: `n` elements of every column were reserved past `base`.
+        let src = SrcCols {
+            kind: kp,
+            flags: fp,
+            lo_prefix,
+            lo_tail: lp,
+            hi_prefix,
+            hi_tail: hp,
+            prefix_len: lo_prefix_len,
+            aux: ap,
+            ctx: cp,
+            len: base,
+        };
+        // SAFETY: `n` elements of every column were reserved past `base` (and `tail_base` for split `lo`/`hi`).
         let cols = unsafe {
             Cols {
                 kind: concorde_cpu::RawSlice::new(kp.add(base), n),
                 flags: concorde_cpu::RawSlice::new(fp.add(base), n),
-                lo: concorde_cpu::RawSlice::new(lp.add(base), n),
-                hi: concorde_cpu::RawSlice::new(hp.add(base), n),
+                lo: concorde_cpu::RawSlice::new(lp.add(tail_base), n),
+                hi: concorde_cpu::RawSlice::new(hp.add(tail_base), n),
                 aux: concorde_cpu::RawSlice::new(ap.add(base), n),
                 ctx: concorde_cpu::RawSlice::new(cp.add(base), n),
             }
@@ -134,24 +182,24 @@ unsafe fn copy_run<const FILL_CTX: bool>(src: SrcCols, s: usize, dst: &Cols, d: 
         if c == 1 {
             *dst.kind.as_ptr().add(d) = *src.kind.add(s);
             *dst.flags.as_ptr().add(d) = *src.flags.add(s);
-            *dst.lo.as_ptr().add(d) = *src.lo.add(s);
-            *dst.hi.as_ptr().add(d) = *src.hi.add(s);
+            *dst.lo.as_ptr().add(d) = read_split_u32(src.lo_prefix, src.lo_tail, src.prefix_len, s);
+            *dst.hi.as_ptr().add(d) = read_split_u32(src.hi_prefix, src.hi_tail, src.prefix_len, s);
             *dst.aux.as_ptr().add(d) = *src.aux.add(s);
             *dst.ctx.as_ptr().add(d) = if FILL_CTX { fill_ctx } else { *src.ctx.add(s) };
         } else if c <= 8 {
             for k in 0..c {
                 *dst.kind.as_ptr().add(d + k) = *src.kind.add(s + k);
                 *dst.flags.as_ptr().add(d + k) = *src.flags.add(s + k);
-                *dst.lo.as_ptr().add(d + k) = *src.lo.add(s + k);
-                *dst.hi.as_ptr().add(d + k) = *src.hi.add(s + k);
+                *dst.lo.as_ptr().add(d + k) = read_split_u32(src.lo_prefix, src.lo_tail, src.prefix_len, s + k);
+                *dst.hi.as_ptr().add(d + k) = read_split_u32(src.hi_prefix, src.hi_tail, src.prefix_len, s + k);
                 *dst.aux.as_ptr().add(d + k) = *src.aux.add(s + k);
                 *dst.ctx.as_ptr().add(d + k) = if FILL_CTX { fill_ctx } else { *src.ctx.add(s + k) };
             }
         } else {
             std::ptr::copy_nonoverlapping(src.kind.add(s), dst.kind.as_ptr().add(d), c);
             std::ptr::copy_nonoverlapping(src.flags.add(s), dst.flags.as_ptr().add(d), c);
-            std::ptr::copy_nonoverlapping(src.lo.add(s), dst.lo.as_ptr().add(d), c);
-            std::ptr::copy_nonoverlapping(src.hi.add(s), dst.hi.as_ptr().add(d), c);
+            copy_split_u32(src.lo_prefix, src.lo_tail, src.prefix_len, s, dst.lo.as_ptr().add(d), c);
+            copy_split_u32(src.hi_prefix, src.hi_tail, src.prefix_len, s, dst.hi.as_ptr().add(d), c);
             std::ptr::copy_nonoverlapping(src.aux.add(s), dst.aux.as_ptr().add(d), c);
             if FILL_CTX {
                 std::slice::from_raw_parts_mut(dst.ctx.as_ptr().add(d), c).fill(fill_ctx);
@@ -174,12 +222,18 @@ fn synth_flags(w0: u32, is_last_op: bool) -> u8 {
     fl
 }
 
-/// Applies the end-of-op `!PF_CONT` (`& !F_JOINT`) and `PF_ALONE` (`| F_ALONE`) flag adjustments in one RMW.
+/// Marks elided expression-group boundaries (`PF_EXPR_OPEN`/`PF_EXPR_CLOSE`) and applies end-of-op `!PF_CONT`
+/// (`& !F_JOINT`) and `PF_ALONE` (`| F_ALONE`) flag adjustments in one RMW.
 #[inline]
-unsafe fn finish_flags(flags: concorde_cpu::RawSlice<u8>, last: usize, w0: u32, is_last_op: bool) {
+unsafe fn finish_flags(flags: concorde_cpu::RawSlice<u8>, first: usize, last: usize, w0: u32, is_last_op: bool) {
+    if w0 & PF_EXPR_OPEN != 0 {
+        // SAFETY: caller just wrote nonempty `first..=last`.
+        unsafe { *flags.as_ptr().add(first) |= F_EXPR_OPEN };
+    }
     let cont = w0 & PF_CONT != 0 && !is_last_op;
     let alone = w0 & PF_ALONE != 0;
-    if !cont || alone {
+    let close = w0 & PF_EXPR_CLOSE != 0;
+    if !cont || alone || close {
         // SAFETY: `last < flags.len()` was verified by the caller's write into `last`.
         unsafe {
             let p = flags.as_ptr().add(last);
@@ -189,6 +243,9 @@ unsafe fn finish_flags(flags: concorde_cpu::RawSlice<u8>, last: usize, w0: u32, 
             }
             if alone {
                 fl |= F_ALONE;
+            }
+            if close {
+                fl |= F_EXPR_CLOSE;
             }
             *p = fl;
         }
@@ -226,7 +283,7 @@ unsafe fn write_plan_impl(
                 unsafe {
                     copy_run::<true>(def, s, dst, d, c, remap(o[4]));
                     if c > 0 {
-                        finish_flags(dst.flags, d + c - 1, w0, n == last_idx);
+                        finish_flags(dst.flags, d, d + c - 1, w0, n == last_idx);
                     }
                 }
             }
@@ -236,7 +293,7 @@ unsafe fn write_plan_impl(
                 unsafe {
                     copy_run::<false>(args, s, dst, d, c, 0);
                     if c > 0 {
-                        finish_flags(dst.flags, d + c - 1, w0, n == last_idx);
+                        finish_flags(dst.flags, d, d + c - 1, w0, n == last_idx);
                     }
                 }
             }
@@ -328,7 +385,7 @@ pub unsafe fn write_plan_raw_kfa(
                         aux.slice_mut(d, d + c).copy_from_slice(&src.aux[s..s + c]);
                     }
                     if c > 0 {
-                        finish_flags(flags, d + c - 1, w0, n == last_idx);
+                        finish_flags(flags, d, d + c - 1, w0, n == last_idx);
                     }
                 }
             }

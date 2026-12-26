@@ -23,7 +23,7 @@ use crate::typed::{ClosT, TypedBody};
 use concorde_expand::arena::k as xk;
 use concorde_front::inc_diff::ReparsedBody;
 use concorde_lex::sym::PRESEEDED;
-use concorde_resolve::consts::{NS_TYPE, NS_VALUE, dk, res, seg};
+use concorde_resolve::consts::{NS_TYPE, NS_VALUE, QUERY_GENERIC_ARG, dk, res, seg};
 use concorde_ty::consts::UNSET;
 use concorde_ty::solve_cpu::{Solver, World};
 use concorde_ty::solve_cpu::tcx::FxMap;
@@ -579,9 +579,12 @@ fn find_type_prefix_def(w: &World, f: &Facts, path: &str) -> Option<u32> {
     })
 }
 
+/// Separate query-mode buckets prevent const-arg resolutions from leaking into plain type lookups; retries reborrow segments.
+type OldPaths = [FxMap<Vec<u32>, (u32, u32)>; QUERY_GENERIC_ARG as usize + 1];
+
 /// Collects previously resolved non-local `(segs, ns) -> (res, rest)` mappings from an earlier checked `Body`.
-fn collect_old_paths(old: &Body) -> FxMap<(Vec<u32>, u32), (u32, u32)> {
-    let mut map = FxMap::default();
+fn collect_old_paths(old: &Body) -> OldPaths {
+    let mut map = OldPaths::default();
     for n in 0..old.len() as u32 {
         let r = old.res[n as usize];
         if r == 0 || res::class(r) == res::LOCAL {
@@ -589,7 +592,7 @@ fn collect_old_paths(old: &Body) -> FxMap<(Vec<u32>, u32), (u32, u32)> {
         }
         let kd = old.kind[n as usize];
         let ns = match kd {
-            k::TY_PATH => NS_TYPE,
+            k::TY_PATH => locals::type_query_mode(old, n),
             k::E_PATH | k::PAT_PATH => {
                 if old.fl(n) & k::F_QSELF != 0 {
                     NS_TYPE
@@ -606,9 +609,9 @@ fn collect_old_paths(old: &Body) -> FxMap<(Vec<u32>, u32), (u32, u32)> {
             _ => continue,
         };
         if kd == k::PAT_IDENT {
-            map.entry((vec![old.payload[n as usize]], NS_VALUE)).or_insert((r, old.rest[n as usize]));
+            map[ns as usize].entry(vec![old.payload[n as usize]]).or_insert((r, old.rest[n as usize]));
         } else if let Some(segs) = locals::path_words(old, n) {
-            map.entry((segs, ns)).or_insert((r, old.rest[n as usize]));
+            map[ns as usize].entry(segs).or_insert((r, old.rest[n as usize]));
         }
     }
     map
@@ -620,7 +623,7 @@ fn resolve_query(
     world: &World,
     syms: &SymMap,
     def_id: u32,
-    old_paths: &FxMap<(Vec<u32>, u32), (u32, u32)>,
+    old_paths: &OldPaths,
     segs: &[u32],
     ns: u32,
 ) -> Option<(u32, u32)> {
@@ -628,8 +631,12 @@ fn resolve_query(
         return None;
     }
     // 1. Exact reuse from the previous body's resolutions (covers all `use`-imported short names in the old body).
-    if let Some(&hit) = old_paths.get(&(segs.to_vec(), ns)) {
+    if let Some(&hit) = old_paths[ns as usize].get(segs) {
         return Some(hit);
+    }
+    if ns == QUERY_GENERIC_ARG {
+        return resolve_query(facts, world, syms, def_id, old_paths, segs, NS_TYPE)
+            .or_else(|| resolve_query(facts, world, syms, def_id, old_paths, segs, NS_VALUE));
     }
 
     // Helper: turn non-special segment symbols into strings.
@@ -805,7 +812,7 @@ fn resolve_query(
                 }
             }
             // Also check if the prefix is a cached `use`-imported type from the old body (`rest = rest`).
-            if let Some(&(r, old_rest)) = old_paths.get(&(segs[..segs.len() - rest].to_vec(), NS_TYPE))
+            if let Some(&(r, old_rest)) = old_paths[NS_TYPE as usize].get(&segs[..segs.len() - rest])
                 && old_rest == 0
             {
                 return Some((r, rest as u32));
@@ -813,8 +820,6 @@ fn resolve_query(
         }
     }
 
-    // Finally, check if a single-segment name resolves via `old_paths` in the opposite namespace for struct literals
-    // or if `old_paths` knew a prefix of `segs`.
     None
 }
 
@@ -858,7 +863,7 @@ impl CheckedPack {
         } else {
             let fn_sym = self.facts.names.get(def_id as usize).copied().unwrap_or(NONE);
             body.push(k::FN, 0, fn_sym, NONE, [reparsed.span.0, reparsed.span.1]);
-            FxMap::default()
+            OldPaths::default()
         };
 
         {

@@ -107,7 +107,7 @@ impl<'a> Tab<'a> {
             dyn_cap: r.params.dyn_cap,
             sb: r.params.sym_bits,
             n_ext: r.params.n_ext,
-            prim_bloom: Self::compute_prim_bloom(wk),
+            prim_bloom: r.prim_bloom,
         }
     }
 
@@ -123,28 +123,30 @@ impl<'a> Tab<'a> {
         if lo < self.n_ext && self.ext_key[lo as usize] == key { self.ext_val[lo as usize] } else { NONE }
     }
 
-    /// `ext_find`: the dependencies given by the host, then the `extern crate` items of crate roots.
+    /// `ext_find`: crate-root `extern crate` aliases first, then the host extern prelude.
     pub fn ext_find(&self, krate: u32, name: u32, m: &mut Meter) -> u32 {
-        let r = self.ext_lookup(krate, name, m);
-        if r != NONE {
-            return r;
-        }
         // The table's rows (`Params::dyn_cap`), a step of fuel per 32 past the first 32 (the kernel's `rtake`).
-        let n = self.dyn_n;
-        let (mut i, mut steps) = (0, 0);
-        while i < n && i < self.dyn_cap {
-            if i != 0 && i % 32 == 0 {
-                steps += 1;
+        let n = self.dyn_n.min(self.dyn_cap);
+        if n != 0 {
+            let (mut i, mut steps) = (0, 0);
+            while i < n {
+                if i != 0 && i % 32 == 0 {
+                    steps += 1;
+                }
+                let row = self.dyn_ext[i as usize];
+                if row[0] == krate && row[1] == name {
+                    if steps != 0 {
+                        m.note(class::BIN, steps);
+                    }
+                    return row[2];
+                }
+                i += 1;
             }
-            let row = self.dyn_ext[i as usize];
-            if row[0] == krate && row[1] == name {
+            if steps != 0 {
                 m.note(class::BIN, steps);
-                return row[2];
             }
-            i += 1;
         }
-        m.note(class::BIN, steps);
-        NONE
+        self.ext_lookup(krate, name, m)
     }
 
     /// `is_ancestor_or_self`: walks the module chain of container `c`.

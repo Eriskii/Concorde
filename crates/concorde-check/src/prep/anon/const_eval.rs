@@ -10,11 +10,10 @@ use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::{Tcx, World};
 
 /// Collects token text for `[t0..t1)` with invisible paren groups mapped to `(` / `)`, stripping outer `{ ... }`.
-/// When `idents` is provided, also records unique `(text, sym)` identifier pairs seen in the span.
-fn span_tokens(d: &Dump<'_>, t0: usize, t1: usize, mut idents: Option<&mut Vec<(String, u32)>>) -> Vec<String> {
+/// Returns `(tokens, first_token_index)` so callers can reuse lexer symbol IDs without copying.
+fn span_tokens(d: &Dump<'_>, t0: usize, t1: usize) -> (Vec<String>, usize) {
     let p = &d.c.parsed;
     let kind = p.lex.kind.as_slice();
-    let aux = p.lex.aux.as_slice();
     let mut toks: Vec<String> = Vec::with_capacity(t1 - t0);
     for t in t0..t1 {
         let s = match kind[t] {
@@ -22,21 +21,14 @@ fn span_tokens(d: &Dump<'_>, t0: usize, t1: usize, mut idents: Option<&mut Vec<(
             k if k == concorde_lex::TokenKind::CloseParen as u8 => ")".into(),
             _ => p.tok_text(t),
         };
-        if let Some(ids) = idents.as_deref_mut()
-            && kind[t] == concorde_lex::TokenKind::Ident as u8
-        {
-            let sym = aux[t];
-            if !ids.iter().any(|(_, x)| *x == sym) {
-                ids.push((s.clone(), sym));
-            }
-        }
         toks.push(s);
     }
     if toks.len() >= 2 && toks.first().is_some_and(|x| x == "{") && toks.last().is_some_and(|x| x == "}") {
         toks.pop();
         toks.remove(0);
+        return (toks, t0 + 1);
     }
-    toks
+    (toks, t0)
 }
 
 /// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1` from
@@ -48,7 +40,10 @@ pub(super) fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
     if t1 <= t0 || t1 - t0 > 512 {
         return None;
     }
-    let toks = span_tokens(d, t0, t1, None);
+    if t1 == t0 + 1 && p.lex.kind.as_slice()[t0] == concorde_lex::TokenKind::Ident as u8 {
+        return None;
+    }
+    let (toks, _) = span_tokens(d, t0, t1);
     let v = concorde_ty::const_expr::eval(&fold_prim_layout(&toks))?;
     u64::try_from(v).ok()
 }
@@ -69,7 +64,10 @@ fn prim_layout(name: &str) -> Option<(u64, u64)> {
 /// `toks` with every `size_of::<T>()` and `align_of::<T>()` of a primitive `T` (bare, `mem::`, `core::mem::`,
 /// `std::mem::`, or with a leading `::`, and `T` in a group) replaced by its value: zerovec's
 /// `impl RawBytesULE<{ size_of::<$unsigned>() }>`, a header that has no body to evaluate an anonymous const in.
-pub(super) fn fold_prim_layout(toks: &[String]) -> Vec<String> {
+pub(super) fn fold_prim_layout(toks: &[String]) -> std::borrow::Cow<'_, [String]> {
+    if !toks.iter().any(|t| matches!(t.as_str(), "size_of" | "align_of")) {
+        return std::borrow::Cow::Borrowed(toks);
+    }
     let mut out: Vec<String> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
@@ -113,16 +111,17 @@ pub(super) fn fold_prim_layout(toks: &[String]) -> Vec<String> {
         out.push(toks[i].clone());
         i += 1;
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
-/// Evaluates a token span of integer arithmetic + `size_of`/`align_of` + `T::{MAX,MIN,BITS}` + module-local
-/// `dk::CONST` items (recursing up to `depth` 4) via `concorde_ty::const_expr::eval_with`.
-pub(super) fn eval_const_span_in_mod(
+/// Evaluates a token span of integer arithmetic + `size_of`/`align_of` + `T::{MAX,MIN,BITS}` + visible
+/// `dk::CONST` items (including enclosing-block and qualified paths, recursing up to `depth` 4) via
+/// `concorde_ty::const_expr::eval_with`.
+pub(super) fn eval_const_span(
     d: &Dump<'_>,
     w: &World,
     tcx: &Tcx,
-    module: u32,
+    owner: u32,
     t0: usize,
     t1: usize,
     skip_syms: &[u32],
@@ -131,24 +130,40 @@ pub(super) fn eval_const_span_in_mod(
     if depth > 4 || t1 <= t0 || t1 - t0 > 512 {
         return None;
     }
-    let mut idents: Vec<(String, u32)> = Vec::new();
-    let toks = span_tokens(d, t0, t1, Some(&mut idents));
-    let folded = fold_prim_layout(&toks);
-    let mut resolved: Vec<(String, i128)> = Vec::new();
-    if module != u32::MAX {
-        for (name, sym) in idents {
-            if skip_syms.contains(&sym) {
-                continue;
-            }
-            if let Some(it) = find_const_sym_in_mod(d.r, w, module, sym)
-                && let Some(v) = const_item_value_depth(d, w, tcx, it, depth + 1)
-            {
-                resolved.push((name, v as i128));
-            }
-        }
+    let module = d.defs.get(owner as usize)?.module;
+    let lex = &d.c.parsed.lex;
+    let unqualified = |sym| {
+        if skip_syms.contains(&sym) { None } else { find_const_in_scope(d, w, owner, module, sym) }
+    };
+    if t1 == t0 + 1 && lex.kind.as_slice()[t0] == concorde_lex::TokenKind::Ident as u8 {
+        let it = unqualified(lex.aux.as_slice()[t0])?;
+        return const_item_value_depth(d, w, tcx, it, depth + 1).map(i128::from);
     }
+    let (toks, start) = span_tokens(d, t0, t1);
+    let folded = fold_prim_layout(&toks);
+    let symbol = |name: &str| {
+        let i = start + toks.iter().position(|s| s == name)?;
+        (lex.kind.as_slice()[i] == concorde_lex::TokenKind::Ident as u8).then(|| lex.aux.as_slice()[i])
+    };
+    // Query only consumed const values (skipping `as`, cast types, and module prefixes) and memoize per def.
+    let values = std::cell::RefCell::new(Vec::<(u32, u64)>::new());
     concorde_ty::const_expr::eval_with(&folded, &|name| {
-        resolved.iter().find(|(k, _)| k == name).map(|&(_, v)| v)
+        let it = if name.contains("::") {
+            let input = concorde_resolve::ArenaView::of(&d.c.parsed.ast);
+            let arena = concorde_resolve::twin::arena(&input, None);
+            let syms = name.split("::").map(|s| symbol(s).unwrap_or(u32::MAX));
+            let r = concorde_resolve::twin::resolve_item_value(d.r, &arena, owner, syms)?;
+            let it = res::payload(r);
+            (res::class(r) == res::DEF && w.kind(it) == dk::CONST).then_some(it)?
+        } else {
+            unqualified(symbol(name)?)?
+        };
+        if let Some(&(_, v)) = values.borrow().iter().find(|&&(d, _)| d == it) {
+            return Some(v as i128);
+        }
+        let v = const_item_value_depth(d, w, tcx, it, depth + 1)?;
+        values.borrow_mut().push((it, v));
+        Some(v as i128)
     })
 }
 
@@ -181,8 +196,7 @@ fn const_item_value_depth(d: &Dump<'_>, w: &World, tcx: &Tcx, it: u32, depth: u8
     let init = d.children(node).into_iter().find(|&c| d.kind(c) == k::CONST_INIT)?;
     let p = &d.c.parsed;
     let (t0, t1) = (p.ast.tok_lo.as_slice()[init as usize] as usize, p.ast.tok_hi.as_slice()[init as usize] as usize);
-    let module = d.defs.get(it as usize).map_or(u32::MAX, |def| def.module);
-    let v = eval_const_span_in_mod(d, w, tcx, module, t0, t1, &[], depth)?;
+    let v = eval_const_span(d, w, tcx, it, t0, t1, &[], depth)?;
     let mask = if bits == 64 { u64::MAX as i128 } else { (1i128 << bits) - 1 };
     match kind {
         tk::UINT if v >= 0 && v <= mask => Some(v as u64),
@@ -250,12 +264,11 @@ pub(super) fn seg_type_args(d: &Dump<'_>, n: u32) -> Vec<u32> {
         .collect()
 }
 
-pub(super) fn paren_bound_arg_tys(d: &Dump<'_>, seg: u32) -> Vec<u32> {
-    let mut tys: Vec<u32> = d.children(seg).into_iter().filter(|&c| is_type(d.kind(c))).collect();
-    if d.flags(seg) & k::F_HAS_RET != 0 && !tys.is_empty() {
-        tys.pop();
-    }
-    tys
+pub(super) fn paren_bound_tys(d: &Dump<'_>, seg: u32) -> (Vec<u32>, Option<u32>) {
+    let mut tys = d.children(seg);
+    tys.retain(|&c| is_type(d.kind(c)));
+    let ret = if d.flags(seg) & k::F_HAS_RET != 0 { tys.pop() } else { None };
+    (tys, ret)
 }
 
 pub(super) fn identity_args(facts: &crate::facts::Facts, w: &World, tcx: &mut Tcx, def: u32) -> u32 {
@@ -276,7 +289,12 @@ pub(super) fn param_default_of(facts: &crate::facts::Facts, owner: u32, idx: u32
         .and_then(|d| facts.param_default.get(d).copied())
 }
 
-fn find_const_sym_in_mod(r: &Resolved, w: &World, module: u32, name: u32) -> Option<u32> {
+fn find_const_in_scope(d: &Dump<'_>, w: &World, owner: u32, module: u32, name: u32) -> Option<u32> {
+    if let Some(value) = super::super::block_value(d, owner, name) {
+        let it = res::payload(value);
+        return (res::class(value) == res::DEF && w.kind(it) == dk::CONST).then_some(it);
+    }
+    let r = d.r;
     if module == u32::MAX {
         return None;
     }
@@ -316,16 +334,15 @@ fn find_const_sym_in_mod(r: &Resolved, w: &World, module: u32, name: u32) -> Opt
     None
 }
 
-/// The const item a single-identifier `ARRAY_LEN` / `CONST_ARG` leaf names in `module` (the header resolver has no
-/// `Res` for the leaf's tokens): checks `module`'s own entries and explicit `use`s first, then follows glob imports
-/// (e.g. `use super::*; impl SecretBuffer<&'static [u8; DEFAULT_SECRET_LENGTH]>` in `twox-hash`).
-pub(super) fn len_item_in_mod(d: &Dump<'_>, w: &World, module: u32, n: u32) -> Option<u32> {
+/// The const item a single-identifier `ARRAY_LEN` / `CONST_ARG` leaf names in `owner`'s scope (the header resolver
+/// has no `Res` for the leaf's tokens): checks enclosing blocks before `module`'s own entries, explicit `use`s, and globs.
+pub(super) fn len_item_in_scope(d: &Dump<'_>, w: &World, owner: u32, module: u32, n: u32) -> Option<u32> {
     let p = &d.c.parsed;
     let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
     if t1 != t0 + 1 || p.lex.kind.as_slice()[t0] != concorde_lex::TokenKind::Ident as u8 {
         return None;
     }
-    find_const_sym_in_mod(d.r, w, module, p.lex.aux.as_slice()[t0])
+    find_const_in_scope(d, w, owner, module, p.lex.aux.as_slice()[t0])
 }
 
 /// Rewrites `ERROR(const-expr)` const-parameter defaults in `facts.param_default` (e.g.
@@ -364,7 +381,7 @@ pub(super) fn rewrite_param_defaults(
         let item = paths
             .get(last)
             .and_then(|rs| (res::class(rs) == res::DEF && w.kind(res::payload(rs)) == dk::CONST).then(|| res::payload(rs)))
-            .or_else(|| len_item_in_mod(dump, w, module, last));
+            .or_else(|| len_item_in_scope(dump, w, id, module, last));
         let rewritten = if let Some(v) = literal_len(dump, last) {
             Some(usize_value(tcx, v))
         } else if let Some(it) = item {
@@ -409,15 +426,18 @@ pub(super) fn typenum_uint_value(w: &World, facts: &crate::facts::Facts, tcx: &T
 }
 
 
-/// Zero-alloc fast check for single-token plain unsigned ASCII decimal integer literals (`0..=999_999_999_999_999_999`),
+/// Zero-alloc fast parse for single-token plain unsigned ASCII decimal integer literals (`0..=999_999_999_999_999_999`),
 /// which `concorde_ty::const_expr::eval` always accepts without needing token `String` allocations.
 #[inline]
-fn is_plain_decimal_discr(bytes: &[u8]) -> bool {
-    !bytes.is_empty() && bytes.len() <= 18 && bytes.iter().all(u8::is_ascii_digit)
+fn plain_decimal_discr(bytes: &[u8]) -> Option<i128> {
+    if bytes.is_empty() || bytes.len() > 18 {
+        return None;
+    }
+    bytes.iter().try_fold(0u64, |n, &b| b.is_ascii_digit().then(|| n * 10 + u64::from(b - b'0'))).map(i128::from)
 }
 
-/// Checks one `dk::VARIANT` def for non-literal discriminant expressions (`Bar = { let x = 1; 3 }`),
-/// called during the fused single-pass def scan `tail::collect_def_sites`.
+/// Checks one `dk::VARIANT` def for explicit discriminant expressions (`Bar = 3`, `Baz = { let x = 1; 3 }`),
+/// recording folded header values in `discr.values` and deferring non-literal ones into `discr.sites`.
 #[inline]
 pub(in crate::prep) fn check_variant_discriminants(
     dump: &Dump<'_>,
@@ -431,7 +451,7 @@ pub(in crate::prep) fn check_variant_discriminants(
     def_id: u32,
     node: usize,
     toks: &mut Vec<String>,
-    sites: &mut Vec<(u32, u32)>,
+    discr: &mut super::super::tail::Discriminants,
 ) {
     let p = &dump.c.parsed;
     let end = node + size[node].max(1) as usize;
@@ -441,16 +461,19 @@ pub(in crate::prep) fn check_variant_discriminants(
             let (t0, t1) = (tok_lo[c] as usize, tok_hi[c] as usize);
             if t1 == t0 + 1 {
                 let (lo, hi) = (lex_lo[t0] as usize, lex_hi[t0] as usize);
-                if hi <= src.len() && lo <= hi && is_plain_decimal_discr(&src[lo..hi]) {
-                    c += size[c].max(1) as usize;
-                    continue;
+                if let Some(v) = src.get(lo..hi).and_then(plain_decimal_discr) {
+                    discr.values.insert(def_id, Some(v));
+                    return;
                 }
             }
             toks.clear();
             toks.extend((t0..t1).map(|t| p.tok_text(t)));
-            if concorde_ty::const_expr::eval(toks).is_none() {
-                sites.push((def_id, c as u32));
+            let v = concorde_ty::const_expr::eval(toks);
+            discr.values.insert(def_id, v);
+            if v.is_none() {
+                discr.sites.push((def_id, c as u32));
             }
+            return;
         }
         c += size[c].max(1) as usize;
     }

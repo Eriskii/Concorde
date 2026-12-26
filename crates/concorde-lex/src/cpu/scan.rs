@@ -3,7 +3,7 @@
 //! to the end of the file).
 
 use super::cls::Src;
-use super::simd::find2;
+use super::simd::{find1, find2};
 
 /// Result of a scan. `done`: the construct closed and `pos` is just past its closing delimiter. Otherwise it ran
 /// unterminated and `pos` is where the token ends. `cnt` is the raw string's hash count.
@@ -69,7 +69,7 @@ impl Src<'_> {
     /// Raw string body from `i`, terminated by a quote and `n` hashes. Extra hashes after the terminator stay out.
     pub fn scan_raw(&self, mut i: usize, n: u32) -> Scan {
         loop {
-            i = find2(self.b, i, self.fe, b'"', b'"');
+            i = find1(self.b, i, self.fe, b'"');
             if i >= self.fe {
                 return unterm(self.fe, n);
             }

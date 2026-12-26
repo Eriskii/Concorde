@@ -8,7 +8,7 @@ use super::goal::*;
 use super::solver::{Solver, Step, Work};
 use super::tcx::FxMap;
 use super::unify::{UState, unify_args, with_ustate};
-use crate::consts::{EMPTY_LIST, UNSET, tk};
+use crate::consts::{EMPTY_LIST, UNSET, tf, tk};
 use concorde_cpu::FxSet;
 
 pub(crate) struct TraitWork {
@@ -238,7 +238,7 @@ impl Solver<'_> {
                 NormSelf::Done(Answer::of(Status::Ambig))
             };
         }
-        let (cme, mvars) = self.tcx.canonicalize_one(me);
+        let (cme, mvars) = self.tcx.canonicalize_one_small(me);
         let nenv = self.child_env(env, &[cme]);
         let nkey = Key([op::NORM << 24, cme, nenv, 0]);
         let Some((_, na)) = self.child(g, nkey, &mut norm_last[0]) else {
@@ -260,18 +260,18 @@ impl Solver<'_> {
         }
         let mut ngo_stack = [0u32; 8];
         let mut ngo_heap: Vec<u32>;
-        let ngo: &[u32] = if goal.len() <= 8 {
+        let ngo: &mut [u32] = if goal.len() <= 8 {
             ngo_stack[..goal.len()].copy_from_slice(goal);
             ngo_stack[0] = norm_me;
-            &ngo_stack[..goal.len()]
+            &mut ngo_stack[..goal.len()]
         } else {
             ngo_heap = goal.to_vec();
             ngo_heap[0] = norm_me;
-            &ngo_heap
+            &mut ngo_heap
         };
-        let (canon2, vars2) = self.tcx.canonicalize_cow(ngo);
-        let l2 = self.tcx.intern_args_list(&canon2);
-        let env2 = self.child_env(env, &canon2);
+        let vars2 = self.tcx.canonicalize_in_place_small(ngo);
+        let l2 = self.tcx.intern_args_list(ngo);
+        let env2 = self.child_env(env, ngo);
         let dkey = Key([op_code << 24 | tr & 0xFF_FFFF, l2, env2, 0]);
         let Some((_, mut ans)) = self.child(g, dkey, &mut norm_last[1]) else {
             return NormSelf::Wait;
@@ -281,6 +281,64 @@ impl Solver<'_> {
             ans.binds = self.remap_delegated_binds(ans.binds, &vars2, ng);
         }
         NormSelf::Done(ans)
+    }
+
+    /// Zero-alloc slice core for [`Self::winnow_env_cands`]: winnows `alive[..*n_alive]` in place without allocating
+    /// a `Vec` on the `n_cands <= 8` stack fast path.
+    fn winnow_env_cands_slice(
+        &self,
+        goal: &[u32],
+        env: u32,
+        alive: &mut [(Cand, Option<Answer>)],
+        n_alive: &mut usize,
+    ) {
+        let len = *n_alive;
+        if len <= 1
+            || !alive[..len].iter().any(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok))
+        {
+            return;
+        }
+        let mut non_env = alive[..len].iter().filter(|(c, _)| c.kind != CandKind::Env);
+        let unique_impl = non_env
+            .next()
+            .is_some_and(|(c, e)| c.kind == CandKind::Impl && e.is_none_or(|a| a.status == Status::Ok))
+            && non_env.next().is_none();
+        let is_global = |&t: &u32| {
+            self.tcx.arg_flags(t)
+                & (tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR)
+                == 0
+        };
+        let clauses = super::solver::env_clauses(self.table.envs, &self.envs, env);
+        let prefer_impl = unique_impl
+            && goal.iter().all(is_global)
+            && alive[..len].iter().all(|(c, _)| {
+                c.kind != CandKind::Env
+                    || matches!(clauses[c.id as usize], Clause::Trait { args, .. } if self.tcx.list(args).iter().all(is_global))
+            });
+        let mut w = 0usize;
+        for r in 0..len {
+            let (c, e) = alive[r];
+            let keep = if prefer_impl {
+                c.kind == CandKind::Impl
+            } else {
+                c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok)
+            };
+            if keep {
+                alive[w] = (c, e);
+                w += 1;
+            }
+        }
+        *n_alive = w;
+    }
+
+    /// Winnows `CandKind::Env` against other surviving candidates: prefers `Env` unless the goal and all surviving
+    /// `Env` clauses are closed/global and a unique passing `CandKind::Impl` exists (matching rustc's global-where
+    /// winnowing, since different elaborated projections can yield identical closed trait refs without fixing
+    /// associated types).
+    fn winnow_env_cands(&self, goal: &[u32], env: u32, alive: &mut Vec<(Cand, Option<Answer>)>) {
+        let mut n = alive.len();
+        self.winnow_env_cands_slice(goal, env, alive.as_mut_slice(), &mut n);
+        alive.truncate(n);
     }
 
     /// Zero-alloc fast path for a single-candidate `step_trait` goal (avoids `Box<TraitWork>`, `Vec<Cand>`, and
@@ -492,13 +550,13 @@ impl Solver<'_> {
                     Answer::of(if tw.reserved { Status::Ambig } else { Status::No })
                 });
             }
+            if n_alive > 1 {
+                self.winnow_env_cands_slice(goal, env, &mut alive_stack, &mut n_alive);
+            }
             if n_alive == 1 {
                 alive_stack[0]
             } else {
                 let mut alive: Vec<(Cand, Option<Answer>)> = alive_stack[..n_alive].to_vec();
-                if alive.iter().any(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok)) {
-                    alive.retain(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok));
-                }
                 if alive.len() > 1 && !self.spec_winnow(g, &mut tw, &mut alive) {
                     self.nodes[g as usize].work = Work::Trait(tw);
                     return Step::Wait;
@@ -525,11 +583,7 @@ impl Solver<'_> {
                     Answer::of(if tw.reserved { Status::Ambig } else { Status::No })
                 });
             }
-            if alive.len() > 1
-                && alive.iter().any(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok))
-            {
-                alive.retain(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok));
-            }
+            self.winnow_env_cands(goal, env, &mut alive);
             if alive.len() > 1 && !self.spec_winnow(g, &mut tw, &mut alive) {
                 self.nodes[g as usize].work = Work::Trait(tw);
                 return Step::Wait;

@@ -99,9 +99,8 @@ impl P<'_> {
     fn cast(&mut self) -> Option<i128> {
         let mut v = self.unary()?;
         while self.peek() == Some("as") {
-            let (bits, signed) = int_type(self.t.get(self.i + 1)?)?;
+            v = cast_int(v, self.t.get(self.i + 1)?)?;
             self.i += 2;
-            v = wrap(v, bits, signed);
         }
         Some(v)
     }
@@ -184,6 +183,13 @@ pub(crate) fn prim_const(ty: &str, item: &str) -> Option<i128> {
         "BITS" => Some(bits as i128),
         _ => None,
     }
+}
+
+/// Integer `as` cast: truncates or sign-extends `v` to the named integer type (`u8`..`u128`, `i8`..`i128`, `usize`,
+/// `isize`).
+pub fn cast_int(v: i128, ty: &str) -> Option<i128> {
+    let (bits, signed) = int_type(ty)?;
+    Some(wrap(v, bits, signed))
 }
 
 /// Width and signedness of an integer type name (`usize` and `isize`: 64 bits).
@@ -323,6 +329,10 @@ mod tests {
         assert_eq!(ev("i128 :: MAX + 1"), None);
         assert_eq!(ev("1 << 128"), None);
         assert_eq!(ev("i128 :: MIN as i128"), Some(i128::MIN));
+        assert_eq!(cast_int(-1, "u8"), Some(255));
+        assert_eq!(cast_int(255, "i8"), Some(-1));
+        assert_eq!(cast_int(0x1_0000_0000, "u32"), Some(0));
+        assert_eq!(cast_int(1, "f32"), None);
         assert_eq!(ev_wrap("- i128 :: MIN"), Some(i128::MIN));
         assert_eq!(ev_wrap("- 170141183460469231731687303715884105728"), Some(i128::MIN));
         assert_eq!(ev_wrap("i128 :: MIN - 1"), Some(i128::MAX));

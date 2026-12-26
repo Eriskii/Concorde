@@ -39,29 +39,53 @@ pub fn run(f: &mut SsaFn) -> usize {
 /// (`src -> local_slot -> dst`, e.g. `middle::Arena::alloc` 56B `Predicate` / 64B `TyKind`) collapse to a single
 /// direct copy BEFORE scalarization can shred them into scalar loads/stores.
 pub fn run_with_attrs(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
-    crate::check::pass(f, "sroa", |f| run_with_attrs_pass(f, attrs))
+    let mut cfg_cache = None;
+    run_with_attrs_cached(f, attrs, &mut cfg_cache)
 }
 
-fn run_with_attrs_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
+pub(crate) fn run_with_attrs_cached(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> usize {
+    if f.slots.is_empty() || f.blocks.is_empty() {
+        return 0;
+    }
+    crate::check::pass(f, "sroa", |f| run_with_attrs_pass(f, attrs, cfg_cache))
+}
+
+fn run_with_attrs_pass(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    dom_preds: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> usize {
     if f.slots.is_empty() || f.blocks.is_empty() {
         return 0;
     }
 
     let mut progress = 0usize;
-    let (p1, mut ptr_origin) = rewrite_stack_addr_derefs(f);
+    let (p1, mut ptr_origin) = rewrite_stack_addr_derefs(f, dom_preds);
     progress += p1;
-    if mem_opt::elide_copies(f, attrs) {
+    if mem_opt::elide_copies_cached(f, attrs, dom_preds) {
         progress += 1;
-        let (p1b, po2) = rewrite_stack_addr_derefs(f);
+        let (p1b, po2) = rewrite_stack_addr_derefs(f, dom_preds);
         progress += p1b;
         if p1b == 0 {
             dce_dead_pure_addr_ops(f, &po2);
         }
         ptr_origin = po2;
     }
-    progress += scalarize_slot_copies(f, &ptr_origin, attrs);
-    progress += decompose_mixed_width_slots(f, attrs);
-    progress += split_aggregate_slots(f, attrs);
+    let rpo_opt = dom_preds.as_ref().and_then(|(d, _)| (d.idom.len() == f.blocks.len()).then_some(d.rpo.as_slice()));
+    progress += scalarize_slot_copies(f, &ptr_origin, attrs, rpo_opt);
+    let esc_ranges = compute_slot_esc_ranges(f, attrs, true, rpo_opt);
+    let p3 = decompose_mixed_width_slots(f, &esc_ranges);
+    progress += p3;
+    let esc_for_split = if p3 > 0 {
+        Some(compute_slot_esc_ranges(f, attrs, true, rpo_opt))
+    } else {
+        None
+    };
+    progress += split_aggregate_slots(f, esc_for_split.as_deref().unwrap_or(&esc_ranges));
     progress
 }
 
@@ -79,6 +103,7 @@ fn compute_slot_esc_ranges(
     f: &SsaFn,
     attrs: Option<&[FnAttrs]>,
     include_memcpy: bool,
+    rpo_hint: Option<&[BlockId]>,
 ) -> Vec<Vec<(u32, u32)>> {
     let ns = f.slots.len();
     let mut esc: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ns];
@@ -86,14 +111,21 @@ fn compute_slot_esc_ranges(
         return esc;
     }
 
-    let rpo = f.rpo();
+    let owned_rpo;
+    let rpo: &[BlockId] = match rpo_hint {
+        Some(r) => r,
+        None => {
+            owned_rpo = f.rpo();
+            &owned_rpo
+        }
+    };
     let nv = f.val_ty.len();
     let mut const_val: Vec<Option<i64>> = vec![None; nv];
     // `(slot, orig_off, cur_off)`: `orig_off` is the minimum `StackAddr` base offset (never increases across
     // positive pointer arithmetic like `Add(base, +56)` in reversed loops!), while `cur_off` is the exact
     // current byte offset for direct `Load`/`Store`/`VecLoad`/`VecStore`/`MemCpy`/bounded-`Call` accesses.
     let mut ptr_origin: Vec<Option<(SlotId, i64, i64)>> = vec![None; nv];
-    for &b in &rpo {
+    for &b in rpo {
         for inst in &f.blocks[b.index()].insts {
             match *inst {
                 Inst::Const { dst, val, .. } => {
@@ -328,7 +360,10 @@ fn compute_slot_esc_ranges(
 /// Phase 1: Rewrites `Load`/`Store`/`MemCpy` through constant-offset `StackAddr` pointer trees (including
 /// intra-block `SlotStore` -> `SlotLoad` pointer temps emitted by `lift.rs`) into direct
 /// `SlotLoad`/`SlotStore`/`SlotCopy`, then eliminates dead pointer-temp stores and dead address calculations.
-fn rewrite_stack_addr_derefs(f: &mut SsaFn) -> (usize, Vec<Option<(SlotId, i64)>>) {
+fn rewrite_stack_addr_derefs(
+    f: &mut SsaFn,
+    dom_preds: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> (usize, Vec<Option<(SlotId, i64)>>) {
     if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::StackAddr { .. }))) {
         return (0, Vec::new());
     }
@@ -339,7 +374,7 @@ fn rewrite_stack_addr_derefs(f: &mut SsaFn) -> (usize, Vec<Option<(SlotId, i64)>
     // Collect constant values + `StackAddr`-derived pointer origins AND rewrite `Load`/`Store`/`LoadIdx`/`StoreIdx`/`MemCpy`
     // inline in RPO order, propagating `slot_ptr`/`slot_const` across single-predecessor non-lpad edges AND across
     // loops/multi-pred merges via single-write dominated slot forwarding (`LockGuard`/`RawTable::find`/`Option<&T>`).
-    let (dom, preds) = DomTree::compute_with_preds(f);
+    let (dom, preds) = dom_preds.get_or_insert_with(|| DomTree::compute_with_preds(f));
     let rpo = &dom.rpo;
     let nb = f.blocks.len();
     let ns = f.slots.len();
@@ -1252,6 +1287,7 @@ fn scalarize_slot_copies(
     f: &mut SsaFn,
     ptr_origin: &[Option<(SlotId, i64)>],
     attrs: Option<&[FnAttrs]>,
+    rpo_hint: Option<&[BlockId]>,
 ) -> usize {
     let mut has_copy_or_memcpy = false;
     for b in &f.blocks {
@@ -1270,7 +1306,7 @@ fn scalarize_slot_copies(
     // blocks scalarizing disjoint non-escaping temps above it!
     let mut slot_bounds: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ns];
     let mut slot_copies: Vec<(SlotId, u32, SlotId, u32, u32)> = Vec::new();
-    let esc_ranges = compute_slot_esc_ranges(f, attrs, false);
+    let esc_ranges = compute_slot_esc_ranges(f, attrs, false, rpo_hint);
     for b in &f.blocks {
         for inst in &b.insts {
             match *inst {
@@ -1536,9 +1572,8 @@ fn scalarize_slot_copies(
 /// `2×I32` for `Span`/`DefId`/`Option<u32>`, `I32` over `2×I16`/`I8`s, `I16` over `2×I8`) into shifted/OR'd sub-loads
 /// and truncated sub-stores on a fine-grained non-overlapping sub-chunk partition so `split_aggregate_slots` +
 /// `mem2reg` promote every sub-field directly into registers!
-fn decompose_mixed_width_slots(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
+fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) -> usize {
     let ns = f.slots.len();
-    let esc_ranges = compute_slot_esc_ranges(f, attrs, true);
     // `(lo, hi, kind, ty)`: `0 = load`, `1 = store`, `2 = copy`.
     let mut accesses: Vec<Vec<(u32, u32, u8, Ty)>> = vec![Vec::new(); ns];
 
@@ -2009,9 +2044,8 @@ fn decompose_mixed_width_slots(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usiz
 /// Phase 4: Computes exact escaped byte-interval sets per `StackSlot` (using `FnAttrs::arg_access_max_bytes`
 /// and `MemCpy` extents), then splits every clean disjoint scalar field that does not overlap any escaped interval
 /// into its own non-escaping scalar `StackSlot` ready for `mem2reg`!
-fn split_aggregate_slots(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
+fn split_aggregate_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) -> usize {
     let ns = f.slots.len();
-    let esc_ranges = compute_slot_esc_ranges(f, attrs, true);
     let mut has_stack_addr = vec![false; ns];
     let mut slot_used = vec![false; ns];
     // `(lo, hi, kind)`: `0 = load`, `1 = store`, `2 = copy`.
@@ -3381,5 +3415,129 @@ mod tests {
             assert_eq!(f_jit(1, 10, 20, 30), 60);
             assert_eq!(f_jit(99, 100, 200, 300), 600);
         }
+    }
+
+    /// Wave 127 (`#3190` / `#3192`): `mem_opt::elide_copies` invokes `sink_hot_copy_to_cold_branch` (`Diamond`
+    /// with `split_cont: true`), which moves post-copy instructions (including the ONLY `StackAddr(s_pair)` escape!)
+    /// OUT of `b_merge` into a freshly created `cont_bb = f.new_block()`. `sroa::run_with_attrs` MUST invalidate
+    /// `dom_preds = None` after `elide_copies` so `compute_slot_esc_ranges` visits `cont_bb` and NEVER shreds `s_pair`!
+    #[test]
+    fn wave127_sroa_invalidates_dom_preds_after_sink_hot_copy_preserving_new_block_escapes() {
+        let mut f = SsaFn::new(0, "_w127_sroa_sink_copy_esc".into());
+        let b0 = f.new_block();
+        let b_slow = f.new_block();
+        let b_lpad = f.new_block();
+        let b_merge = f.new_block();
+        f.blocks[b_slow.index()].is_cold = true;
+
+        let s_arg = f.new_slot(896, 8, 0);
+        let s_pair = f.new_slot(16, 8, 896);
+        f.slots[s_arg.index()].escaped = true;
+        f.slots[s_pair.index()].escaped = true;
+
+        let arena_hdr = f.new_val(Ty::Ptr);
+        let param_val = f.new_val(Ty::Ptr);
+        let a_in = f.new_val(Ty::I64);
+        let b_in = f.new_val(Ty::I64);
+        let p_arg_w = f.new_val(Ty::Ptr);
+        let p_fast = f.new_val(Ty::Ptr);
+        let p_end = f.new_val(Ty::Ptr);
+        let p_next = f.new_val(Ty::Ptr);
+        let p_slow = f.new_val(Ty::Ptr);
+        let p_drop = f.new_val(Ty::Ptr);
+        let ptr = f.new_val(Ty::Ptr);
+        let p_arg_r = f.new_val(Ty::Ptr);
+        let p_pair = f.new_val(Ty::Ptr);
+        let pair_f0 = f.new_val(Ty::I64);
+        let pair_f1 = f.new_val(Ty::I64);
+        let pair_sum = f.new_val(Ty::I64);
+
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, arena_hdr),
+            (AbiReg::Gpr(1), Ty::Ptr, param_val),
+            (AbiReg::Gpr(2), Ty::I64, a_in),
+            (AbiReg::Gpr(3), Ty::I64, b_in),
+        ];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: arena_hdr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: param_val, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: a_in, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: b_in, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+            Inst::SlotStore { ty: Ty::I64, slot: s_pair, off: 0, val: a_in },
+            Inst::SlotStore { ty: Ty::I64, slot: s_pair, off: 8, val: b_in },
+            Inst::StackAddr { dst: p_arg_w, slot: s_arg, off: 0 },
+            Inst::MemCpy { dst: p_arg_w, src: param_val, len: 896 },
+            Inst::Load { dst: p_fast, ty: Ty::Ptr, ptr: arena_hdr, off: 0 },
+            Inst::Load { dst: p_end, ty: Ty::Ptr, ptr: arena_hdr, off: 8 },
+            Inst::IntBinImm { dst: p_next, ty: Ty::Ptr, op: IntBinOp::Add, lhs: p_fast, imm: 896 },
+        ];
+        f.blocks[b0.index()].term = Terminator::BrICmp {
+            ty: Ty::Ptr,
+            op: ICmpOp::UGt,
+            lhs: p_next,
+            rhs: p_end,
+            then_bb: b_slow,
+            else_bb: b_merge,
+        };
+        f.blocks[b_slow.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(10),
+            args: vec![(AbiReg::Gpr(0), Ty::Ptr, arena_hdr)],
+            rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p_slow)],
+            lpad: Some(b_lpad),
+            lpad_catch: false,
+        }))];
+        f.blocks[b_slow.index()].term = Terminator::Jump(b_merge);
+        f.blocks[b_lpad.index()].insts = vec![
+            Inst::StackAddr { dst: p_drop, slot: s_arg, off: 0 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(11),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_drop)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f.blocks[b_lpad.index()].term = Terminator::Unreachable;
+
+        // `b_merge`: indirect-param `MemCpy` triggers `sink_hot_copy_to_cold_branch` (`Diamond { split_cont: true }`),
+        // moving everything after `MemCpy` (the ONLY `StackAddr(s_pair)` escape!) into brand-new `cont_bb`!
+        f.blocks[b_merge.index()].phis = vec![Phi {
+            dst: ptr,
+            ty: Ty::Ptr,
+            args: vec![(b0, p_fast), (b_slow, p_slow)],
+        }];
+        f.blocks[b_merge.index()].insts = vec![
+            Inst::StackAddr { dst: p_arg_r, slot: s_arg, off: 0 },
+            Inst::MemCpy { dst: ptr, src: p_arg_r, len: 896 },
+            Inst::StackAddr { dst: p_pair, slot: s_pair, off: 0 },
+            Inst::Store { ty: Ty::Ptr, ptr: arena_hdr, off: 16, val: p_pair },
+            Inst::SlotLoad { dst: pair_f0, ty: Ty::I64, slot: s_pair, off: 0 },
+            Inst::SlotLoad { dst: pair_f1, ty: Ty::I64, slot: s_pair, off: 8 },
+            Inst::IntBin { dst: pair_sum, ty: Ty::I64, op: IntBinOp::Add, lhs: pair_f0, rhs: pair_f1 },
+        ];
+        f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, pair_sum)]);
+
+        let blocks_before = f.blocks.len();
+        f.verify().unwrap();
+        assert!(run(&mut f) > 0, "SROA + elide_copies must fire on 896B Diamond split_cont copy");
+        f.verify().unwrap();
+        assert!(
+            f.blocks.len() > blocks_before,
+            "sink_hot_copy_to_cold_branch must have created new split block(s) during sroa::run:\n{}",
+            crate::dump::text(&f)
+        );
+        // `s_pair`'s ONLY `StackAddr(s_pair)` was moved into newly-created `cont_bb` -> MUST NOT be shredded!
+        let stores_to_s_pair = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, Inst::SlotStore { slot, .. } if *slot == s_pair))
+            .count();
+        assert_eq!(
+            stores_to_s_pair, 2,
+            "escaped `s_pair` MUST keep BOTH SlotStores intact and never be shredded due to stale RPO:\n{}",
+            crate::dump::text(&f)
+        );
+        assert!(!f.slots[s_pair.index()].dead, "escaped `s_pair` must remain live!");
     }
 }

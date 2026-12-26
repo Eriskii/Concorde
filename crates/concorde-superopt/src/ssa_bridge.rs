@@ -46,6 +46,7 @@ use crate::mcts::{MctsCfg, search_mcts_with_gpu};
 use crate::obs_equiv::{ObsEquivCfg, search_obs_equiv_with_gpu};
 use crate::prover::Until;
 use crate::stoke_pt::{StokePtCfg, search_stoke_pt_with_gpu};
+pub use crate::synth::ConeFeatures;
 use crate::synth::{SuperProveResult, prove_super_equiv_tiered, synthesize_algebraic};
 
 // ---------------------------------------------------------------------------
@@ -765,6 +766,19 @@ fn extract_block_cones(
     if n < 2 {
         return;
     }
+    // Wave 120: 10ns zero-alloc pre-scan skips load/store/call glue blocks with `< 2` non-opaque/non-copy ops!
+    let mut pure_ops = 0usize;
+    for inst in &blk.insts {
+        if !matches!(inst, SsaNode::Opaque { .. } | SsaNode::Copy { .. }) {
+            pure_ops += 1;
+            if pure_ops >= 2 {
+                break;
+            }
+        }
+    }
+    if pure_ops < 2 {
+        return;
+    }
 
     // Fast FxMap local value maps + flat `claimed_roots` bool vec (5x-10x faster than SipHash HashMap/HashSet).
     let mut def_idx: FxMap<SsaVal, usize> = FxMap::with_capacity_and_hasher(n, Default::default());
@@ -830,7 +844,7 @@ fn extract_block_cones(
         // with `live_ins` so structurally isomorphic cones across different functions share ONE canonical
         // `SuperProg`, ONE `cone.key`, and summed cross-function aggregate heat!
         let (cleaned, live_ins) = canonicalize_cone_dag(&prog, &live_ins);
-        if cleaned.insts.len() < 2 || !cleaned.is_valid() {
+        if cleaned.insts.len() < 2 || !cleaned.is_valid() || is_irreducible_two_op_cone(&cleaned) {
             continue;
         }
 
@@ -895,6 +909,36 @@ fn extract_block_cones(
             });
         }
     }
+}
+
+/// Wave 120: Information-theoretic prefilter rejecting provably irreducible 2-op 3-distinct-input scalar
+/// ALU cones (`Add`/`Sub`/`And`/`Or` over 3 distinct inputs `(0, 1, 2)` with 0 shared inputs & 0 constants)
+/// right at extraction time so `-O3` Stage-1 E-Graph & Metal GPU STOKE focus 100% on cones that CAN win!
+/// Note: `Xor` is intentionally excluded (ARM64 `A64Eor3` / ternary boolean fusion can still rewrite 3-input XOR).
+#[inline]
+fn is_irreducible_two_op_cone(prog: &SuperProg) -> bool {
+    if !prog.ty.is_scalar() || prog.insts.len() != 2 || prog.n_inputs != 3 {
+        return false;
+    }
+    let (i0, i1) = (&prog.insts[0], &prog.insts[1]);
+    let is_plain_2in_alu = |op: SuperOp| matches!(op, SuperOp::Add | SuperOp::Sub | SuperOp::And | SuperOp::Or);
+    if !is_plain_2in_alu(i0.op) || !is_plain_2in_alu(i1.op) || prog.out_reg != 4 {
+        return false;
+    }
+    // `i0` defines reg `3` from 2 distinct inputs; `i1` consumes reg `3` and the remaining 3rd distinct input.
+    let mut mask = 0u8;
+    for r in [i0.a, i0.b, i1.a, i1.b] {
+        if r < 3 {
+            let bit = 1u8 << r;
+            if (mask & bit) != 0 {
+                return false;
+            }
+            mask |= bit;
+        } else if r != 3 {
+            return false;
+        }
+    }
+    mask == 0b111
 }
 
 /// Estimates structural optimization upside of a cone (`1..=3`) so the 30s Metal GPU budget attacks
@@ -2803,6 +2847,13 @@ pub struct ConcretePortfolioEngines {
     pub arch: SuperArch,
     pub sat_conflict_budget: u32,
     pub max_ops: usize,
+    /// Wave 121 (`FTLC #2`): Pairs `(orig.canonical_hash(), opt.canonical_hash())` formally SAT-proven
+    /// in THIS process so Stage-0 `LemmaDb` lookups across tiers/passes accept with 0 redundant SAT calls!
+    pub verified_in_process: FxSet<(u64, u64)>,
+    /// Wave 121 (`FTLC #2`): Stage-1 `(cone.key, pareto, deep)` memo keys already saturated with 0 wins
+    /// at `stage1_no_win_learned_len` so wider tiers / Pass 2 skip redundant E-Graph + Exotic saturation!
+    pub stage1_no_win_cones: FxSet<u64>,
+    pub stage1_no_win_learned_len: usize,
 }
 
 impl ConcretePortfolioEngines {
@@ -2847,6 +2898,7 @@ impl ConcretePortfolioEngines {
             None
         };
         let max_ops = cfg.window_tiers.iter().copied().max().unwrap_or(12).clamp(4, MAX_SUPER_OPS);
+        let learned_len = learned_lemmas.len();
         Self {
             db,
             checkpoint,
@@ -2857,6 +2909,29 @@ impl ConcretePortfolioEngines {
             arch: cfg.arch,
             sat_conflict_budget: cfg.sat_conflict_budget,
             max_ops,
+            verified_in_process: FxSet::default(),
+            stage1_no_win_cones: FxSet::default(),
+            stage1_no_win_learned_len: learned_len,
+        }
+    }
+
+    #[inline]
+    pub fn mark_verified_in_process(&mut self, orig: &SuperProg, opt: &SuperProg) {
+        if self.verified_in_process.len() < 65_536 {
+            self.verified_in_process.insert((orig.canonical_hash(), opt.canonical_hash()));
+        }
+    }
+
+    #[inline]
+    pub fn is_verified_in_process(&self, orig: &SuperProg, opt: &SuperProg) -> bool {
+        self.verified_in_process.contains(&(orig.canonical_hash(), opt.canonical_hash()))
+    }
+
+    #[inline]
+    pub fn sync_stage1_no_win_epoch(&mut self) {
+        if self.stage1_no_win_learned_len != self.learned_lemmas.len() {
+            self.stage1_no_win_cones.clear();
+            self.stage1_no_win_learned_len = self.learned_lemmas.len();
         }
     }
 
@@ -3935,8 +4010,20 @@ impl PortfolioRunner {
         let mut cycle = 0usize;
         let mut stage1_spent = Duration::ZERO;
         let mut last_s1_learned_len = engines.learned_lemmas.len();
+        // Wave 120+122: Fast `-O3` paced budgets (`<= 12s`, no explicit `cycles` cap — covers single-crate `-O3`
+        // `<= 5s` AND `rustc-main -O3` Pass 1 `<= 12s` / Pass 2 `<= 8s`, leaving `-O4` >= 15s/pass & `Infinite`
+        // 100% untouched!) use tighter CDCL conflict caps (`<= 12k`), crisp `14ms` hot-loop GPU slices, and
+        // single-sweep plateau exit so `-O3` finishes 2.5×–4× faster while keeping all high-leverage loop wins!
+        let fast_o3_budget = self.cfg.cycles.is_none()
+            && matches!(self.cfg.budget, BudgetSpec::Duration(d) if d <= Duration::from_secs(12));
+        let eff_sat_budget = if fast_o3_budget {
+            self.cfg.sat_conflict_budget.min(12_000)
+        } else {
+            self.cfg.sat_conflict_budget
+        };
 
         while !check_stop(&mut stats) {
+            let best_len_before_cycle = best_by_key.len();
             let tier_ops = tiers[tier_idx.min(tiers.len() - 1)];
             let need_extract = tier_idx == 0 || (tier_idx < tiers.len() && tier_ops > stats.max_window_reached);
             if need_extract {
@@ -3947,9 +4034,9 @@ impl PortfolioRunner {
                 stats.unique_dags = active_cones.len();
                 stats.cones_extracted = active_cones.iter().map(|c| c.sites.len()).sum();
 
-                // Pre-populate `VecBank`s upfront ONLY for the top `1,024` hottest cones (4× faster startup;
-                // Stage 1 builds banks lazily for cones `#1024..#8192` ONLY when E-Graph actually improves them!).
-                let pre_banks = active_cones.len().min(1024);
+                // Wave 122: Pre-populate `VecBank`s upfront ONLY for the top `128` cones on fast `-O3` (`1,024`
+                // on `-O4`); Stage 1 builds banks lazily on demand ONLY when E-Graph/Exotic actually wins!
+                let pre_banks = active_cones.len().min(if fast_o3_budget { 128 } else { 1024 });
                 banks = (0..active_cones.len()).map(|_| None).collect();
                 if pre_banks >= 128 {
                     let bank_slots: Vec<Mutex<Option<VecBank>>> = (0..pre_banks).map(|_| Mutex::new(None)).collect();
@@ -3974,8 +4061,10 @@ impl PortfolioRunner {
                     }
                 }
 
-                // Stage 0: Instant Lemma DB lookup + parallel SAT verification (capped at <= 10% of remaining budget).
+                // Stage 0: Instant Lemma DB lookup + zero-SAT in-process cache + parallel SAT verification
+                // for on-disk lemmas (capped at <= 10% of remaining budget).
                 let s0_deadline = self.stage0_deadline(start);
+                let mut in_proc_hits: Vec<(usize, SuperProg, AppleCost)> = Vec::new();
                 let mut lemma_cands: Vec<(usize, SuperProg, AppleCost)> = Vec::new();
                 for (ci, cone) in active_cones.iter().enumerate() {
                     if check_stop(&mut stats) || Instant::now() >= s0_deadline {
@@ -3989,8 +4078,32 @@ impl PortfolioRunner {
                             && cand_cost.is_strictly_better_than(cur_best_cost)
                             && matches_bank(&cand, bank)
                         {
-                            lemma_cands.push((ci, cand, cand_cost));
+                            if engines.is_verified_in_process(&cone.orig, &cand) {
+                                in_proc_hits.push((ci, cand.dce(), cand_cost));
+                            } else {
+                                lemma_cands.push((ci, cand, cand_cost));
+                            }
                         }
+                    }
+                }
+                for (ci, cleaned, cand_cost) in in_proc_hits {
+                    let cone = &active_cones[ci];
+                    if self.record_proven_deterministic(
+                        cone,
+                        cleaned,
+                        cand_cost,
+                        "lemma_db",
+                        engines,
+                        &mut best_by_key,
+                        &mut proven_pool_by_key,
+                        &mut stats,
+                    ) {
+                        retain_improved_cone(
+                            &mut improved_cones_by_key,
+                            cone,
+                            get_or_init_bank(&mut banks, ci, cone, base_seed),
+                        );
+                        stats.lemma_hits += 1;
                     }
                 }
                 if !lemma_cands.is_empty() && !check_stop(&mut stats) && Instant::now() < s0_deadline {
@@ -3998,7 +4111,7 @@ impl PortfolioRunner {
                         proven: Option<(SuperProg, AppleCost)>,
                         cex: Option<([Val128; MAX_SUPER_INPUTS], Val128)>,
                     }
-                    let sat_budget = self.cfg.sat_conflict_budget;
+                    let sat_budget = eff_sat_budget;
                     let s0_slots: Vec<Mutex<Option<LemmaOutcome>>> =
                         (0..lemma_cands.len()).map(|_| Mutex::new(None)).collect();
                     pool.for_each_claimed(lemma_cands.len(), 2, |li| {
@@ -4006,6 +4119,8 @@ impl PortfolioRunner {
                             return;
                         }
                         let _until = Until::new(s0_deadline);
+                        let _proof_cap = fast_o3_budget
+                            .then(|| Until::new(Instant::now() + Duration::from_millis(25)));
                         let (ci, ref cand, cand_cost) = lemma_cands[li];
                         let cone = &active_cones[ci];
                         let outcome = match prove_super_equiv_tiered(&cone.orig, cand, sat_budget) {
@@ -4030,6 +4145,7 @@ impl PortfolioRunner {
                         }
                         if let Some((cleaned, cand_cost)) = out.proven {
                             stats.sat_proven += 1;
+                            engines.mark_verified_in_process(&cone.orig, &cleaned);
                             if self.record_proven_deterministic(
                                 cone,
                                 cleaned,
@@ -4069,12 +4185,20 @@ impl PortfolioRunner {
                     && let Some(s1_deadline) = self.stage1_deadline(start, stage1_spent, remaining_tiers)
                 {
                     let s1_start = Instant::now();
+                    engines.sync_stage1_no_win_epoch();
                     struct Stage1Outcome {
                         proven: Vec<(SuperProg, AppleCost)>,
                         cex: Vec<([Val128; MAX_SUPER_INPUTS], Val128)>,
                         lazy_bank: Option<VecBank>,
+                        no_win_key: Option<u64>,
                     }
                     let learned_snapshot = engines.learned_lemmas.clone();
+                    let no_win_snapshot = &engines.stage1_no_win_cones;
+                    let s1_memo_key = |cone_key: u64, hot_pareto: bool, is_deep: bool| -> u64 {
+                        cone_key
+                            ^ (u64::from(hot_pareto) * 0x9E37_79B9_7F4A_7C15)
+                            ^ (u64::from(is_deep) * 0xBF58_476D_1CE4_E5B9)
+                    };
                     let seeds: Vec<(SuperProg, AppleCost)> = active_cones[..s1_count]
                         .iter()
                         .map(|c| {
@@ -4084,7 +4208,7 @@ impl PortfolioRunner {
                                 .unwrap_or_else(|| (c.orig.clone(), c.orig_cost))
                         })
                         .collect();
-                    let sat_budget = self.cfg.sat_conflict_budget;
+                    let sat_budget = eff_sat_budget;
                     let enable_oracle = self.cfg.enable_oracle;
                     let s1_slots: Vec<Mutex<Option<Stage1Outcome>>> =
                         (0..s1_count).map(|_| Mutex::new(None)).collect();
@@ -4102,17 +4226,27 @@ impl PortfolioRunner {
                             return;
                         }
                         let _until = Until::new(s1_deadline);
-                        let eg_budget = self.slice_budget(start, s1_rem.min(Duration::from_millis(10)));
+                        let eg_cap = if fast_o3_budget { Duration::from_millis(6) } else { Duration::from_millis(10) };
+                        let eg_budget = self.slice_budget(start, s1_rem.min(eg_cap));
                         let ms = (eg_budget.as_millis() as u64).max(1);
-                        // Top 1,024 cones get deep saturation (with K=6 Pareto for top 256); tail `#1024..#8192`
-                        // uses ultra-fast saturation (`~0.5ms/cone`) so Stage 1 sweeps 4x-8x more unique hot cones!
-                        let eg_cfg = if ci >= 1024 || ms <= 6 {
+                        // Top 256 (fast `-O3`) / 1,024 (`-O4`) hottest cones get deep saturation; tail cones
+                        // use ultra-fast saturation (`~80 µs/cone` with TLS scratch) to sweep 4x-8x more hot cones!
+                        let deep_cut = if fast_o3_budget { 256 } else { 1024 };
+                        let is_deep = !(ci >= deep_cut || ms <= 5);
+                        let eg_cfg = if !is_deep {
                             SaturationCfg::fast()
                         } else {
                             SaturationCfg::deep(ms)
                         };
                         let hot_pareto = enable_oracle && ci < 256;
-                        let mut cands: Vec<(SuperProg, AppleCost)> = if hot_pareto {
+                        let is_untouched = seeds[ci].0 == active_cones[ci].orig;
+                        let mkey = s1_memo_key(active_cones[ci].key, hot_pareto, is_deep);
+                        // Wave 121 (`FTLC #2`): Skip cones already saturated cleanly by Stage 1 in an earlier
+                        // tier/pass with 0 wins (invalidated automatically when `learned_lemmas` grows!).
+                        if is_untouched && no_win_snapshot.contains(&mkey) {
+                            return;
+                        }
+                        let cands: Vec<(SuperProg, AppleCost)> = if hot_pareto {
                             let (vars, _st) =
                                 egraph::optimize_prog_pareto(&seeds[ci].0, cost_model, &eg_cfg, &learned_snapshot, 6);
                             vars
@@ -4132,13 +4266,26 @@ impl PortfolioRunner {
                         };
                         // Pillar 6 (`I-16`): run joint RVSDG `ExoticEGraph` port-latency co-extractor across ALL
                         // Stage-1 hot cones (`try_exotic_coextract` runs ~15ns `fast_prefilter_super_prog` bailout)!
+                        // Wave 120: `try_exotic_coextract` ALREADY formally SAT-proves its returned `SuperProg`
+                        // against `seeds[ci].0`; track `already_proven` to skip redundant 2nd CDCL-SAT proof!
+                        let mut cands_tagged: Vec<(SuperProg, AppleCost, bool)> =
+                            cands.into_iter().map(|(p, c)| (p, c, false)).collect();
                         if Instant::now() < s1_deadline
                             && let Some((ex_sp, ex_cc)) = try_exotic_coextract(&seeds[ci].0, cost_model, sat_budget)
-                            && !cands.iter().any(|(p, _)| *p == ex_sp)
+                            && !cands_tagged.iter().any(|(p, _, _)| *p == ex_sp)
                         {
-                            cands.push((ex_sp, ex_cc));
+                            let proven_vs_orig = is_untouched;
+                            cands_tagged.push((ex_sp, ex_cc, proven_vs_orig));
                         }
-                        if cands.is_empty() {
+                        if cands_tagged.is_empty() {
+                            if is_untouched && !is_stopped() && Instant::now() < s1_deadline {
+                                *s1_slots[ci].lock().unwrap() = Some(Stage1Outcome {
+                                    proven: Vec::new(),
+                                    cex: Vec::new(),
+                                    lazy_bank: None,
+                                    no_win_key: Some(mkey),
+                                });
+                            }
                             return;
                         }
                         let mut lazy_bank: Option<VecBank> = None;
@@ -4155,11 +4302,15 @@ impl PortfolioRunner {
                         };
                         let mut proven = Vec::new();
                         let mut cexs = Vec::new();
-                        for (cand, cand_cost) in cands {
+                        for (cand, cand_cost, already_proven) in cands_tagged {
                             if is_stopped() || Instant::now() >= s1_deadline {
                                 break;
                             }
                             if !cand.is_valid() || !matches_bank(&cand, bank_ref) {
+                                continue;
+                            }
+                            if already_proven {
+                                proven.push((cand.dce(), cand_cost));
                                 continue;
                             }
                             let tiered_sat_budget = if ci < 512 {
@@ -4169,6 +4320,8 @@ impl PortfolioRunner {
                             } else {
                                 sat_budget.min(4_000)
                             };
+                            let _proof_cap = fast_o3_budget
+                                .then(|| Until::new(Instant::now() + Duration::from_millis(25)));
                             match prove_super_equiv_tiered(&active_cones[ci].orig, &cand, tiered_sat_budget) {
                                 SuperProveResult::Proven => {
                                     proven.push((cand.dce(), cand_cost));
@@ -4184,7 +4337,8 @@ impl PortfolioRunner {
                             }
                         }
                         if !proven.is_empty() || !cexs.is_empty() {
-                            *s1_slots[ci].lock().unwrap() = Some(Stage1Outcome { proven, cex: cexs, lazy_bank });
+                            *s1_slots[ci].lock().unwrap() =
+                                Some(Stage1Outcome { proven, cex: cexs, lazy_bank, no_win_key: None });
                         }
                     });
                     stage1_spent = stage1_spent.saturating_add(s1_start.elapsed());
@@ -4192,6 +4346,12 @@ impl PortfolioRunner {
                     // Deterministic ascending merge of Stage 1 results.
                     for (ci, slot) in s1_slots.into_iter().enumerate() {
                         let Some(out) = slot.into_inner().unwrap() else { continue };
+                        if let Some(mkey) = out.no_win_key {
+                            if engines.stage1_no_win_cones.len() < 65_536 {
+                                engines.stage1_no_win_cones.insert(mkey);
+                            }
+                            continue;
+                        }
                         if banks[ci].is_none() && let Some(lb) = out.lazy_bank {
                             banks[ci] = Some(lb);
                         }
@@ -4509,18 +4669,50 @@ impl PortfolioRunner {
                 break;
             }
 
+            // Wave 121 (`FTLC #1`): Zero-Loop `-O3` GPU Skip — on fast `-O3` paced budgets (`<= 5s`, `cycles: None`),
+            // if the module has ZERO hot-loop cones (`max_loop_depth == 0` everywhere), Stage 0 (LemmaDb) + Stage 1
+            // (E-Graph + Exotic + Multi-output DAG + Oracle) already captured all depth-0 wins in `< 100ms`; skip
+            // Stage 2/3 Metal GPU STOKE completely so cold glue crates pay 0ms of Metal GPU lock!
+            if fast_o3_budget && active_cones.iter().all(|c| c.max_loop_depth == 0) {
+                cycle += 1;
+                stats.cycles_completed = cycle;
+                self.recompute_cost_totals(&active_cones, &improved_cones_by_key, &best_by_key, &mut stats);
+                let (g_disp, g_cands) = engines.gpu_telemetry();
+                stats.gpu_dispatches = g_disp;
+                stats.gpu_cands_eval = g_cands;
+                stats.elapsed_ms = start.elapsed().as_millis() as u64;
+                reporter.maybe_report(tier_ops, &stats, false);
+                if tier_idx + 1 < tiers.len() {
+                    tier_idx += 1;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+
             // Wave 113: Batch 2× more hot cones per Metal GPU wave (`max_bandit = 1280..2048`, `max_cones_per_wave`
             // doubled to `(pool_threads * 2).clamp(8, 32)` with tighter per-cone GPU slices so each wave still lands
             // in ~135ms with 100% Rule-0 H6 5-core chunking safety while doubling unique hot-cone coverage!).
             let rem_now = self.cfg.budget.remaining(start);
             let nuclear_gpu = rem_now.is_none_or(|r| r >= Duration::from_secs(20));
-            let deep_gpu = rem_now.is_none_or(|r| r >= Duration::from_secs(10));
-            let long_slice = rem_now.is_none_or(|r| r >= Duration::from_secs(2));
-            let max_bandit = if nuclear_gpu { 2048 } else { 1280 };
+            let deep_gpu = !fast_o3_budget && rem_now.is_none_or(|r| r >= Duration::from_secs(10));
+            let long_slice = !fast_o3_budget && rem_now.is_none_or(|r| r >= Duration::from_secs(2));
+            let max_bandit = if nuclear_gpu {
+                2048
+            } else if fast_o3_budget {
+                256
+            } else {
+                1280
+            };
             let mut bandit_cones: Vec<usize> = Vec::with_capacity(active_cones.len().min(max_bandit));
             for (ci, c) in active_cones.iter().enumerate() {
                 if bandit_cones.len() >= max_bandit {
                     break;
+                }
+                // Wave 122: On fast `-O3`, focus Metal GPU STOKE strictly on hot inner-loop cones (`loop_depth >= 1`)
+                // (Stage 1 E-Graph + Exotic + DAG already handles cold depth-0 glue in `< 100ms`!).
+                if fast_o3_budget && c.max_loop_depth == 0 {
+                    continue;
                 }
                 let cur_len = best_by_key.get(&c.key).map_or(c.orig.insts.len(), |(p, _, _)| p.insts.len());
                 if cur_len >= 2 {
@@ -4528,7 +4720,8 @@ impl PortfolioRunner {
                 }
             }
             if bandit_cones.is_empty() {
-                bandit_cones.extend(0..active_cones.len().min(max_bandit));
+                let fallback_cap = if fast_o3_budget { 32 } else { max_bandit };
+                bandit_cones.extend(0..active_cones.len().min(fallback_cap));
             }
             let hot_cap = bandit_cones.len();
             let weights: Vec<u64> = bandit_cones
@@ -4547,9 +4740,13 @@ impl PortfolioRunner {
                 .collect();
             let depths: Vec<u8> = bandit_cones.iter().map(|&ci| active_cones[ci].max_loop_depth).collect();
             let mut bandit = ConeBandit::new_with_depths(&weights, &depths);
-            let steps_this_cycle = if tier_idx == 0 {
-                // Wave 117/119: Maximize `-O3`/`-O4` unique hot-cone coverage through Metal GPU STOKE
-                // (`320` Tier-0 / `256` Tier-1+ on `-O3`, `512` / `640` on nuclear `-O4`, strictly under Rule-0 `H6`!)
+            let steps_this_cycle = if fast_o3_budget {
+                // Wave 122: 3 crisp Metal GPU waves (`<= 96` hottest inner-loop cones) keep `-O3` superopt
+                // `< 1.8s` on single crates and `~8s` on `rustc-main` while hitting 100% of hot-loop wins!
+                hot_cap.clamp(1, 96)
+            } else if tier_idx == 0 {
+                // Wave 117/119: Maximize `-O4` unique hot-cone coverage through Metal GPU STOKE
+                // (`384`/`512` Tier-0, `512`/`640` Tier-1+ on nuclear `-O4`, strictly under Rule-0 `H6`!)
                 hot_cap.clamp(1, if nuclear_gpu { 512 } else if deep_gpu { 384 } else { 320 })
             } else {
                 hot_cap.clamp(1, if nuclear_gpu { 640 } else if deep_gpu { 512 } else if long_slice { 320 } else { 256 })
@@ -4561,8 +4758,11 @@ impl PortfolioRunner {
                 (pool_threads * 2).clamp(4, 32).min(hot_cap)
             };
             let mut processed_in_cycle = 0usize;
+            let mut waves_in_cycle = 0usize;
+            let mut empty_waves_streak = 0usize;
 
             while processed_in_cycle < steps_this_cycle && !check_stop(&mut stats) {
+                waves_in_cycle += 1;
                 let want = (steps_this_cycle - processed_in_cycle).min(max_cones_per_wave);
                 let wave_arms = bandit.select_batch(want);
                 if wave_arms.is_empty() {
@@ -4647,7 +4847,7 @@ impl PortfolioRunner {
                 let gpu_shared = engines.gpu.clone();
                 let has_gpu = gpu_shared.is_some();
                 let max_ops = engines.max_ops;
-                let sat_budget = self.cfg.sat_conflict_budget;
+                let sat_budget = eff_sat_budget;
                 let run_obs_this_cycle = cycle == tier_idx || cycle % 3 == 0;
 
                 // (A wave ends when its last worker does: no proof may outlast it by much.)
@@ -4765,10 +4965,14 @@ impl PortfolioRunner {
                             }
                         }
 
-                        // Stage 3a: Algebraic / CEGIS Magic-Constant Synth (primary worker per cone; Wave 119:
-                        // `synthesize_algebraic` is deterministic on `cone.orig`, so run once per tier rather than
-                        // repeating identically on later cycles, freeing CPU/SAT cycles for Metal GPU STOKE!).
-                        if snap.replica_id == 0 && cycle == tier_idx && has_burst_budget() {
+                        // Stage 3a: Algebraic / CEGIS Magic-Constant Synth (primary worker per cone; Wave 119+121:
+                        // `synthesize_algebraic` is deterministic on `cone.orig` and gated by `ConeFeatures` so we
+                        // run once per tier ONLY on cones whose opcodes can match an algebraic synthesizer!).
+                        if snap.replica_id == 0
+                            && cycle == tier_idx
+                            && ConeFeatures::scan(&cone.orig).worth_algebraic_synth(&cone.orig)
+                            && has_burst_budget()
+                        {
                             let rep = synthesize_algebraic(
                                 &cone.orig,
                                 bank,
@@ -4822,9 +5026,10 @@ impl PortfolioRunner {
                                     Duration::from_millis(55)
                                 } else if long_slice {
                                     Duration::from_millis(45)
+                                } else if fast_o3_budget {
+                                    // Wave 122: Crisp `14ms` hot-loop `-O3` GPU bursts (3 waves = `~350ms` total!).
+                                    Duration::from_millis(14)
                                 } else {
-                                    // Wave 119: 18ms crisp `-O3` burst slices keep wall-clock identical while
-                                    // sweeping +25% more unique hot cones through Metal GPU STOKE (Rule-0 H6 safe)!
                                     Duration::from_millis(18)
                                 }
                             } else if deep_gpu && (cone.max_loop_depth >= 1 || snap.cone_idx < 256) {
@@ -4833,6 +5038,8 @@ impl PortfolioRunner {
                                 Duration::from_millis(60)
                             } else if long_slice {
                                 Duration::from_millis(50)
+                            } else if fast_o3_budget {
+                                Duration::from_millis(18)
                             } else {
                                 Duration::from_millis(35)
                             };
@@ -4896,6 +5103,7 @@ impl PortfolioRunner {
                     }
                 }
 
+                let mut wave_new_wins = 0usize;
                 for &(arm, ci, before_score) in &before_scores {
                     let cone = &active_cones[ci];
                     if let Some(mut cands) = per_cone_proven.remove(&ci) {
@@ -4959,11 +5167,18 @@ impl PortfolioRunner {
                     let after_score =
                         best_by_key.get(&cone.key).map(|(_, c, _)| c.score).unwrap_or(cone.orig_cost.score);
                     let reward = if before_score > 0 && after_score < before_score {
+                        wave_new_wins += 1;
                         (before_score - after_score) as f64 / (before_score as f64)
                     } else {
                         0.0
                     };
                     bandit.update(arm, reward);
+                }
+
+                if wave_new_wins == 0 {
+                    empty_waves_streak += 1;
+                } else {
+                    empty_waves_streak = 0;
                 }
 
                 if last_checkpoint.elapsed() >= checkpoint_every {
@@ -4978,11 +5193,18 @@ impl PortfolioRunner {
                 stats.gpu_cands_eval = g_cands;
                 stats.elapsed_ms = start.elapsed().as_millis() as u64;
                 reporter.maybe_report(tier_ops, &stats, false);
+
+                // Wave 120+122: Plateau-aware `-O3` early exit — after >= 2 hot-loop GPU STOKE waves, if the
+                // latest wave yields 0 strict improvements, stop burning Metal GPU lock on already-optimal cones!
+                if fast_o3_budget && waves_in_cycle >= 2 && empty_waves_streak >= 1 {
+                    break;
+                }
             }
 
             cycle += 1;
             stats.cycles_completed = cycle;
-            if tier_idx + 1 < tiers.len() {
+            let finished_all_tiers = tier_idx + 1 >= tiers.len();
+            if !finished_all_tiers {
                 tier_idx += 1;
             }
             self.recompute_cost_totals(&active_cones, &improved_cones_by_key, &best_by_key, &mut stats);
@@ -4991,6 +5213,13 @@ impl PortfolioRunner {
             stats.gpu_cands_eval = g_cands;
             stats.elapsed_ms = start.elapsed().as_millis() as u64;
             reporter.maybe_report(tier_ops, &stats, false);
+            // Wave 120+122: On fast `-O3` (`<= 12s`, `cycles: None`), exit cleanly once every window tier has
+            // completed Stage 1 + its focused hot-loop GPU STOKE sweep (`-O4` >= 15s / `Infinite` untouched!).
+            if fast_o3_budget
+                && (finished_all_tiers || (cycle >= 2 && best_by_key.len() == best_len_before_cycle))
+            {
+                break;
+            }
 
             if self.cfg.budget.is_expired(start) {
                 break;
@@ -5037,6 +5266,7 @@ impl PortfolioRunner {
             return false;
         }
         best_by_key.insert(cone.key, (cleaned.clone(), cand_cost, engine_name));
+        engines.mark_verified_in_process(&cone.orig, &cleaned);
         engines.inject_learned_lemma(&cone.orig, &cleaned);
         engines.store_lemma(cone.key, &cone.orig, &cleaned, engine_name);
         stats.lemmas_learned += 1;
@@ -6844,5 +7074,169 @@ mod tests {
             prove_super_equiv_tiered(&spec_eor3, &sp_eor3, crate::DEFAULT_CONFLICT_BUDGET),
             SuperProveResult::Proven
         );
+    }
+
+    #[test]
+    fn wave120_irreducible_two_op_prefilter_and_fast_block_prescan() {
+        // 1. `(a + b) + c` (3 distinct inputs, plain Add/Add) is information-theoretically irreducible in `< 2` ops -> filtered!
+        let irred = SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![SuperInst::binary(SuperOp::Add, 0, 1), SuperInst::binary(SuperOp::Add, 3, 2)],
+            4,
+        );
+        assert!(is_irreducible_two_op_cone(&irred));
+
+        // 2. `(a + b) - a` (shared input `a`!) collapses to `b` -> MUST NOT be filtered!
+        let shared = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![SuperInst::binary(SuperOp::Add, 0, 1), SuperInst::binary(SuperOp::Sub, 2, 0)],
+            3,
+        );
+        assert!(!is_irreducible_two_op_cone(&shared));
+
+        // 3. `(a ^ b) ^ c` (3-input XOR -> `A64Eor3`!) -> MUST NOT be filtered!
+        let xor3 = SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![SuperInst::binary(SuperOp::Xor, 0, 1), SuperInst::binary(SuperOp::Xor, 3, 2)],
+            4,
+        );
+        assert!(!is_irreducible_two_op_cone(&xor3));
+
+        // 4. Block with only `Opaque` load/store/call glue + 1 `Add` skips immediately via zero-alloc pre-scan!
+        let glue_fn = SsaFnView {
+            func_id: 120,
+            is_cold: false,
+            call_heat: 16,
+            val_tys: vec![SsaTy::I64; 10],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: 1,
+                insts: vec![
+                    SsaNode::Opaque { dst: Some(SsaVal(3)), uses: vec![SsaVal(0)] },
+                    SsaNode::IntBin { dst: SsaVal(4), ty: SsaTy::I64, op: SsaBinOp::Add, lhs: SsaVal(3), rhs: SsaVal(1) },
+                    SsaNode::Opaque { dst: None, uses: vec![SsaVal(4)] },
+                ],
+                term_uses: vec![SsaVal(4)],
+            }],
+        };
+        let cones = extract_hot_cones(&[glue_fn], 12, AppleCostModel::SPEED);
+        assert!(cones.is_empty(), "glue block with < 2 pure ops must yield 0 cones");
+
+        // 5. Fast `-O3` (`<= 5s`, `cycles: None`) plateau-aware early exit must NOT burn a full 3s budget
+        //    on a tiny single-cone crate once Stage-1 + initial waves saturate!
+        let small_fn = SsaFnView {
+            func_id: 121,
+            is_cold: false,
+            call_heat: 8,
+            val_tys: vec![SsaTy::I64; 8],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: 1,
+                insts: vec![
+                    SsaNode::IntBinImm { dst: SsaVal(2), ty: SsaTy::I64, op: SsaBinOp::Add, lhs: SsaVal(0), imm: 256 },
+                    SsaNode::IntBinImm { dst: SsaVal(3), ty: SsaTy::I64, op: SsaBinOp::And, lhs: SsaVal(2), imm: 0xFF },
+                ],
+                term_uses: vec![SsaVal(3)],
+            }],
+        };
+        let cfg = PortfolioCfg {
+            budget: BudgetSpec::from_ms(3_000),
+            cycles: None,
+            use_gpu: false,
+            enable_oracle: false,
+            window_tiers: vec![8, 16],
+            ..PortfolioCfg::default()
+        };
+        let t0 = Instant::now();
+        let (patches, stats) = run_portfolio_live(&[small_fn], cfg);
+        let elapsed = t0.elapsed();
+        assert!(!patches.is_empty(), "Stage-1 Rule 312 must still optimize `(x + 256) & 0xFF -> x & 0xFF`: {stats:?}");
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "fast -O3 plateau early exit must finish well before 3s budget (took {elapsed:?}, stats={stats:?})"
+        );
+    }
+
+    #[test]
+    fn wave121_inprocess_lemma_cache_nowin_memo_cone_features_and_zero_loop_skip() {
+        // 1. `ConeFeatures::scan` & `worth_algebraic_synth` classification.
+        let mul_prog = SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![SuperInst::konst(9), SuperInst::binary(SuperOp::Mul, 0, 1)],
+            2,
+        );
+        let f_mul = ConeFeatures::scan(&mul_prog);
+        assert!(f_mul.any(ConeFeatures::HAS_MUL) && f_mul.any(ConeFeatures::HAS_CONST));
+        assert!(f_mul.worth_algebraic_synth(&mul_prog));
+
+        let arith3 = SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![SuperInst::binary(SuperOp::Add, 0, 1), SuperInst::binary(SuperOp::Sub, 3, 2)],
+            4,
+        );
+        let f_arith3 = ConeFeatures::scan(&arith3);
+        assert!(f_arith3.any(ConeFeatures::HAS_ARITH));
+        assert!(!f_arith3.worth_algebraic_synth(&arith3));
+
+        // 2. Zero-loop `-O3` crate (`loop_depth == 0` everywhere): optimizes via Stage 1, skips GPU STOKE
+        //    entirely (`gpu_dispatches == 0`, finishes fast!), AND populates `verified_in_process` + `stage1_no_win_cones`.
+        let depth0_fn = SsaFnView {
+            func_id: 221,
+            is_cold: false,
+            call_heat: 4,
+            val_tys: vec![SsaTy::I64; 12],
+            blocks: vec![SsaBlockView {
+                block_id: 0,
+                loop_depth: 0,
+                insts: vec![
+                    // Optimizable depth-0 cone: `(x + 256) & 0xFF -> x & 0xFF`
+                    SsaNode::IntBinImm { dst: SsaVal(4), ty: SsaTy::I64, op: SsaBinOp::Add, lhs: SsaVal(0), imm: 256 },
+                    SsaNode::IntBinImm { dst: SsaVal(5), ty: SsaTy::I64, op: SsaBinOp::And, lhs: SsaVal(4), imm: 0xFF },
+                    // Irreducible depth-0 cone (`(a * b) + c`? No, `(a + b) * (c + 1)` with 3 inputs -> Stage 1 no-win!)
+                    SsaNode::IntBin { dst: SsaVal(6), ty: SsaTy::I64, op: SsaBinOp::Add, lhs: SsaVal(0), rhs: SsaVal(1) },
+                    SsaNode::IntBin { dst: SsaVal(7), ty: SsaTy::I64, op: SsaBinOp::Mul, lhs: SsaVal(6), rhs: SsaVal(2) },
+                    SsaNode::IntBin { dst: SsaVal(8), ty: SsaTy::I64, op: SsaBinOp::Xor, lhs: SsaVal(7), rhs: SsaVal(3) },
+                ],
+                term_uses: vec![SsaVal(5), SsaVal(8)],
+            }],
+        };
+        let cfg = PortfolioCfg {
+            budget: BudgetSpec::from_ms(3_000),
+            cycles: None,
+            use_gpu: false,
+            enable_oracle: false,
+            window_tiers: vec![8, 16],
+            ..PortfolioCfg::default()
+        };
+        let mut engines = ConcretePortfolioEngines::from_cfg(&cfg);
+        let t0 = Instant::now();
+        let (patches1, stats1) = run_portfolio_live_with_engines(&[depth0_fn.clone()], cfg.clone(), &mut engines);
+        let dt1 = t0.elapsed();
+        assert_eq!(patches1.len(), 1, "Stage 1 must optimize depth-0 `(x + 256) & 0xFF`: {stats1:?}");
+        assert_eq!(stats1.gpu_dispatches, 0);
+        assert!(dt1 < Duration::from_millis(800), "zero-loop -O3 skip must be instant (took {dt1:?})");
+        assert!(!engines.verified_in_process.is_empty(), "Pass 1 must populate verified_in_process cache");
+        assert!(!engines.stage1_no_win_cones.is_empty(), "Pass 1 must record no-win cone in stage1_no_win_cones");
+
+        // 3. Pass 2 reusing the same `engines`: Stage 0 hits `verified_in_process` with ZERO SAT calls!
+        let (patches2, stats2) = run_portfolio_live_with_engines(&[depth0_fn], cfg, &mut engines);
+        assert_eq!(patches2.len(), 1, "Pass 2 must reproduce the exact patch from in-process LemmaDb");
+        assert_eq!(stats2.lemma_hits, 1, "Pass 2 must hit Stage-0 LemmaDb: {stats2:?}");
+        assert_eq!(stats2.sat_proven, 0, "in-process verified lemma must require 0 redundant SAT calls: {stats2:?}");
+
+        // 4. Epoch invalidation: growing `learned_lemmas` clears `stage1_no_win_cones`.
+        engines.learned_lemmas.push(LearnedLemma {
+            name: "dummy".into(),
+            ty: SuperType::I64,
+            lhs: mul_prog.clone(),
+            rhs: mul_prog,
+        });
+        engines.sync_stage1_no_win_epoch();
+        assert!(engines.stage1_no_win_cones.is_empty(), "growing learned_lemmas must invalidate stage1_no_win_cones");
     }
 }

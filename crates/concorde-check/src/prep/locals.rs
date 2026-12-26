@@ -1,7 +1,7 @@
 //! Local-variable scoping over a flat body, and the list of global paths left for `Resolved::query`.
 
 use crate::ast::{Body, k};
-use concorde_resolve::consts::{NS_TYPE, NS_VALUE, res, seg};
+use concorde_resolve::consts::{NONE, NS_TYPE, NS_VALUE, QUERY_GENERIC_ARG, res, seg};
 
 /// One path for the batched query.
 #[derive(Clone, Debug)]
@@ -9,6 +9,20 @@ pub struct PathQ {
     pub node: u32,
     pub segs: Vec<u32>,
     pub ns: u32,
+}
+
+/// Preserves type-vs-const generic argument ambiguity in deferred body queries, matching the full body resolver.
+pub(crate) fn type_query_mode(b: &Body, n: u32) -> u32 {
+    let parent = b.parent[n as usize];
+    if b.size[n as usize] == 2
+        && b.fl(n) & (k::F_QSELF | k::F_GLOBAL) == 0
+        && parent != NONE
+        && concorde_resolve::query::may_be_const(b.kind[parent as usize], b.fl(parent), b.fl(n + 1))
+    {
+        QUERY_GENERIC_ARG
+    } else {
+        NS_TYPE
+    }
 }
 
 /// Segment words of a path node (`E_PATH`, `TY_PATH`, `PAT_PATH`), `None` for qualified paths.
@@ -200,7 +214,7 @@ impl<'a> Walker<'a> {
                 self.kids_all(n);
             }
             k::TY_PATH | k::TRAIT_BOUND => {
-                self.query(n, NS_TYPE);
+                self.query(n, if kd == k::TY_PATH { type_query_mode(self.b, n) } else { NS_TYPE });
                 self.kids_all(n);
             }
             k::E_STRUCT => self.for_kids(n, |s, c| match s.b.kind[c as usize] {

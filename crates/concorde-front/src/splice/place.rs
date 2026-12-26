@@ -35,6 +35,61 @@ const fn dirty_kind_mask() -> [u64; 4] {
 
 const DIRTY_KIND_MASK: [u64; 4] = dirty_kind_mask();
 
+const fn dirty_lut32(include_body_roots: bool) -> [u8; 32] {
+    let mut m = DIRTY_KIND_MASK;
+    if include_body_roots {
+        let f = k::FN_BODY as usize;
+        let c = concorde_syntax::ast::CONST_INIT as usize;
+        m[f >> 6] |= 1u64 << (f & 63);
+        m[c >> 6] |= 1u64 << (c & 63);
+    }
+    // Bit 255 must be clear so saturating `u16 -> u8` (`vqmovn_u16`) maps every kind `>= 255` to a non-match.
+    assert!((m[3] >> 63) == 0);
+    let mut lut = [0u8; 32];
+    let mut w = 0;
+    while w < 4 {
+        let bytes = m[w].to_le_bytes();
+        let mut b = 0;
+        while b < 8 {
+            lut[w * 8 + b] = bytes[b];
+            b += 1;
+        }
+        w += 1;
+    }
+    lut
+}
+
+const DIRTY_TBL_BASE: [u8; 32] = dirty_lut32(false);
+const DIRTY_TBL_BODY: [u8; 32] = dirty_lut32(true);
+
+/// Whether all 16 nodes at `off..off + 16` are live (`dead == 0`), non-empty (`size != 0`), and have AST kinds
+/// outside the 256-bit `tbl` (`bit 255 == 0`).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn dirty_block_clean_16(heads: &[u32], deads: &[u8], sizes: &[u32], off: usize, tbl: &[u8; 32]) -> bool {
+    use std::arch::aarch64::*;
+    const POW2: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+    // SAFETY: caller guarantees `off + 16 <= heads.len() == deads.len() == sizes.len()` and NEON is verified.
+    unsafe {
+        let v_dead = vld1q_u8(deads.as_ptr().add(off));
+        let hp = heads.as_ptr().add(off);
+        let lo0 = vcombine_u16(vmovn_u32(vld1q_u32(hp)), vmovn_u32(vld1q_u32(hp.add(4))));
+        let lo1 = vcombine_u16(vmovn_u32(vld1q_u32(hp.add(8))), vmovn_u32(vld1q_u32(hp.add(12))));
+        let kd8 = vcombine_u8(vqmovn_u16(lo0), vqmovn_u16(lo1));
+        let lut = uint8x16x2_t(vld1q_u8(tbl.as_ptr()), vld1q_u8(tbl.as_ptr().add(16)));
+        let byte = vqtbl2q_u8(lut, vshrq_n_u8::<3>(kd8));
+        let bit = vqtbl1q_u8(vld1q_u8(POW2.as_ptr()), vandq_u8(kd8, vdupq_n_u8(7)));
+        let hit = vtstq_u8(byte, bit);
+        if vmaxvq_u8(vorrq_u8(v_dead, hit)) != 0 {
+            return false;
+        }
+        let sp = sizes.as_ptr().add(off);
+        let m0 = vminq_u32(vld1q_u32(sp), vld1q_u32(sp.add(4)));
+        let m1 = vminq_u32(vld1q_u32(sp.add(8)), vld1q_u32(sp.add(12)));
+        vminvq_u32(vminq_u32(m0, m1)) != 0
+    }
+}
+
 /// Parallel pass building `dirty` (`F_DIRTY` for subtrees the walk must split, `F_EXP` for nodes present in
 /// `ex.exp_of`), plus whether any glob delegation exists.
 pub(super) fn dirty_marks(ex: &Expander) -> (Vec<AtomicU8>, bool) {
@@ -102,6 +157,10 @@ pub(super) fn dirty_marks_range(ex: &Expander, start_node: usize, start_exp: usi
     // into the parallel `scan_block` sweep (touching `body_root` only on live `FN_BODY`/`CONST_INIT` nodes while
     // `a.head`/`ex.dead` are hot in L1) instead of running a serial 100k-entry random-access loop on one thread.
     let par_body_roots = ex.body_root.len() >= 1024 && n_blocks > 1;
+    let tbl = if par_body_roots { &DIRTY_TBL_BODY } else { &DIRTY_TBL_BASE };
+    let neon = concorde_cpu::Capabilities::global().has_neon();
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (tbl, neon);
     let scan_block = |b: usize| {
         let lo = start_node + b * DIRTY_BLOCK;
         let hi = (lo + DIRTY_BLOCK).min(n);
@@ -111,31 +170,43 @@ pub(super) fn dirty_marks_range(ex: &Expander, start_node: usize, start_exp: usi
         let len = heads.len();
         let mut off = 0usize;
         while off < len {
-            let dead = deads[off] != 0;
-            let sz = sizes[off];
-            if dead {
-                mark_ancestors(lo + off);
-                // `kill_scan` marks entire dead subtrees and `Cx::item`/`Cx::body` stop immediately at `dead[n] != 0`,
-                // so skip the rest of this dead subtree in O(1).
-                off += (sz as usize).max(1);
-                continue;
-            }
-            let kd = (heads[off] & 0xFFFF) as u16;
-            let split =
-                sz == 0 || (kd < 256 && (DIRTY_KIND_MASK[(kd >> 6) as usize] & (1u64 << (kd & 63))) != 0);
-            if split {
-                let j = lo + off;
-                if super::deleg::is_glob(ex, j) {
-                    glob.store(true, Ordering::Relaxed);
+            #[cfg(target_arch = "aarch64")]
+            if neon {
+                while off + 16 <= len && dirty_block_clean_16(heads, deads, sizes, off, tbl) {
+                    off += 16;
                 }
-                mark_ancestors(j);
-            } else if par_body_roots
-                && (kd == k::FN_BODY || kd == concorde_syntax::ast::CONST_INIT)
-                && ex.body_root.contains_key(&((lo + off) as u32))
-            {
-                mark_ancestors(lo + off);
+                if off >= len {
+                    break;
+                }
             }
-            off += 1;
+            let end = (off + 16).min(len);
+            while off < end {
+                let dead = deads[off] != 0;
+                let sz = sizes[off];
+                if dead {
+                    mark_ancestors(lo + off);
+                    // `kill_scan` marks entire dead subtrees and `Cx::item`/`Cx::body` stop immediately at `dead[n] != 0`,
+                    // so skip the rest of this dead subtree in O(1).
+                    off += (sz as usize).max(1);
+                    continue;
+                }
+                let kd = (heads[off] & 0xFFFF) as u16;
+                let split =
+                    sz == 0 || (kd < 256 && (DIRTY_KIND_MASK[(kd >> 6) as usize] & (1u64 << (kd & 63))) != 0);
+                if split {
+                    let j = lo + off;
+                    if super::deleg::is_glob(ex, j) {
+                        glob.store(true, Ordering::Relaxed);
+                    }
+                    mark_ancestors(j);
+                } else if par_body_roots
+                    && (kd == k::FN_BODY || kd == concorde_syntax::ast::CONST_INIT)
+                    && ex.body_root.contains_key(&((lo + off) as u32))
+                {
+                    mark_ancestors(lo + off);
+                }
+                off += 1;
+            }
         }
     };
     if n_blocks <= 1 {
@@ -549,6 +620,40 @@ mod tests {
                 assert_eq!(or_hit, src_h.iter().copied().fold(0u32, |a, b| a | b));
                 assert!(any_hit, "missed ATTR at pos={pos}, len={len}");
             }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn wave143_dirty_block_clean_16_exact_across_all_lanes_and_flags() {
+        let mut heads = [(0xBEEFu32 << 16) | (k::E_LIT as u32); 16];
+        let mut deads = [0u8; 16];
+        let mut sizes = [1u32; 16];
+        assert!(dirty_block_clean_16(&heads, &deads, &sizes, 0, &DIRTY_TBL_BASE));
+        assert!(dirty_block_clean_16(&heads, &deads, &sizes, 0, &DIRTY_TBL_BODY));
+
+        // Dead byte in any lane triggers dirty.
+        for lane in 0..16 {
+            deads[lane] = 1;
+            assert!(!dirty_block_clean_16(&heads, &deads, &sizes, 0, &DIRTY_TBL_BASE));
+            deads[lane] = 0;
+        }
+        // Zero size in any lane triggers dirty.
+        for lane in 0..16 {
+            sizes[lane] = 0;
+            assert!(!dirty_block_clean_16(&heads, &deads, &sizes, 0, &DIRTY_TBL_BASE));
+            sizes[lane] = 1;
+        }
+        // Every kind `0..=255` + overflow kinds matches `DIRTY_KIND_MASK` (+ `FN_BODY`/`CONST_INIT` for `BODY`).
+        for kd in (0u32..=255).chain([256, 300, 65535]) {
+            let in_base = kd < 256 && (DIRTY_KIND_MASK[(kd >> 6) as usize] & (1u64 << (kd & 63))) != 0;
+            let in_body = in_base || kd == k::FN_BODY as u32 || kd == concorde_syntax::ast::CONST_INIT as u32;
+            let lane = (kd as usize) & 15;
+            let prev = heads[lane];
+            heads[lane] = (0xCAFEu32 << 16) | kd;
+            assert_eq!(dirty_block_clean_16(&heads, &deads, &sizes, 0, &DIRTY_TBL_BASE), !in_base, "base kd={kd}");
+            assert_eq!(dirty_block_clean_16(&heads, &deads, &sizes, 0, &DIRTY_TBL_BODY), !in_body, "body kd={kd}");
+            heads[lane] = prev;
         }
     }
 }

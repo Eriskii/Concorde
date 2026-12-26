@@ -144,6 +144,7 @@ pub fn head_paths(
 /// walks for non-generic owners, and reuses a worker-persistent 256-entry [`ModCache`]. Returns `None` on rare edge
 /// cases (`size > fuel::WALK`, missing owner def, or any fuel overflow) so the caller falls back to exact two-pass
 /// `head_count` + `head_paths`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn head_paths_single_pass(
     t: &Tab<'_>,
@@ -155,6 +156,25 @@ pub(crate) fn head_paths_single_pass(
     out: &mut Vec<[u32; 3]>,
     nc: &mut NameCache<FAST_NAME_CACHE>,
     mc: &mut ModCache,
+) -> Option<u32> {
+    let mut bg = BlockGlobs::new();
+    head_paths_single_pass_with(t, a, flags, d0, crates, b, out, nc, mc, &mut bg)
+}
+
+/// Like [`head_paths_single_pass`], reusing a worker-persistent [`BlockGlobs`] so per-body setup avoids a 320-byte
+/// stack memset when `nb == 0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn head_paths_single_pass_with(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    flags: &[u32],
+    d0: &[[u32; 4]],
+    crates: &[[u32; 4]],
+    b: u32,
+    out: &mut Vec<[u32; 3]>,
+    nc: &mut NameCache<FAST_NAME_CACHE>,
+    mc: &mut ModCache,
+    block_globs: &mut BlockGlobs,
 ) -> Option<u32> {
     if a.size(b) > fuel::WALK {
         return None;
@@ -194,7 +214,7 @@ pub(crate) fn head_paths_single_pass(
     for bi in 0..nb {
         block_end[bi] = blocks[bi].0.wrapping_add(a.size(blocks[bi].0));
     }
-    let mut block_globs = BlockGlobs::new();
+    block_globs.reset_range(nb);
     let mut nested_until = 0u32;
     let mut nested_def = NONE;
     let mut wd = Words::default();
@@ -256,7 +276,7 @@ pub(crate) fn head_paths_single_pass(
             &mut m,
             d_no_generics && dd == d,
             Some(mc),
-            Some(&mut block_globs),
+            Some(block_globs),
         );
         p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mmd, p, &mut o, &mut m);
         out.push([i, p.res, p.flags | p.rest.min(crate::consts::pf::REST_MASK)]);

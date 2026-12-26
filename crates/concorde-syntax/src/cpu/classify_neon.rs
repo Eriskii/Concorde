@@ -34,6 +34,22 @@ pub fn classify_range(t: &Tokens, lo: usize, hi: usize, out: &mut [u8]) {
         let pt0 = vld1q_u8_x4(PUNCT.as_ptr());
         let pt1 = vld1q_u8_x4(PUNCT.as_ptr().add(64));
         let v = |x: u8| vdupq_n_u8(x);
+        // Single-table lookup replaces four u32 comparisons + narrowing per contextual name (`S_REUSE`, `S_PIN`, `S_K`).
+        const BASE: u32 = concorde_lex::sym::S_REUSE;
+        const _: () = assert!(
+            concorde_lex::sym::S_PIN >= BASE
+                && concorde_lex::sym::S_PIN - BASE < 16
+                && concorde_lex::sym::S_K >= BASE
+                && concorde_lex::sym::S_K - BASE < 16
+        );
+        const NAMES: [u8; 16] = {
+            let mut names = [c::IDENT; 16];
+            names[0] = c::REUSE;
+            names[(concorde_lex::sym::S_PIN - BASE) as usize] = c::PIN;
+            names[(concorde_lex::sym::S_K - BASE) as usize] = c::BUILTIN;
+            names
+        };
+        let names = vld1q_u8(NAMES.as_ptr());
         let mut prev_vec = vsetq_lane_u8::<15>(if prev_joint { 0xFF } else { 0 }, v(0));
         while i + 16 <= hi {
             let k = vld1q_u8(t.kind.as_ptr().add(i));
@@ -56,13 +72,10 @@ pub fn classify_range(t: &Tokens, lo: usize, hi: usize, out: &mut [u8]) {
             let weak_cls = vbslq_u8(vceqq_u8(alo, v(concorde_lex::sym::KW_DYN as u8)), v(c::DYN_2015), v(c::IDENT));
             let kw = vbslq_u8(weak, weak_cls, alo);
             // The contextual keywords among the other names (`classify::contextual_class`).
-            let (reuse, pin) = (vdupq_n_u32(concorde_lex::sym::S_REUSE), vdupq_n_u32(concorde_lex::sym::S_PIN));
-            let is_reuse =
-                narrow(vceqq_u32(a0, reuse), vceqq_u32(a1, reuse), vceqq_u32(a2, reuse), vceqq_u32(a3, reuse));
-            let is_pin = narrow(vceqq_u32(a0, pin), vceqq_u32(a1, pin), vceqq_u32(a2, pin), vceqq_u32(a3, pin));
-            let named = vbslq_u8(is_reuse, v(c::REUSE), vbslq_u8(is_pin, v(c::PIN), v(c::IDENT)));
-            let not_raw = vceqzq_u8(vandq_u8(f, v(TokenFlags::RAW)));
-            let other = vbslq_u8(not_raw, named, v(c::IDENT));
+            // Raw identifiers and dynamic symbol IDs (`>= 256`) must miss despite low-byte preseed collisions.
+            let skip = vorrq_u8(ge256, vtstq_u8(f, v(TokenFlags::RAW)));
+            let index = vorrq_u8(skip, vsubq_u8(alo, v(BASE as u8)));
+            let other = vqtbx1q_u8(v(c::IDENT), names, index);
             cls = vbslq_u8(vceqzq_u8(k), vbslq_u8(ident_ok, kw, other), cls);
             // Punctuation.
             let p = vorrq_u8(vqtbl4q_u8(pt0, alo), vqtbl4q_u8(pt1, vsubq_u8(alo, v(64))));
@@ -105,6 +118,26 @@ mod tests {
             self.0 ^= self.0 << 17;
             self.0
         }
+    }
+
+    #[test]
+    fn contextual_names_do_not_alias_raw_or_dynamic_symbols() {
+        use concorde_lex::sym::{S_K, S_PIN, S_REUSE};
+        let mut aux = [S_K; 32];
+        let mut flags = [0; 32];
+        let mut expected = [c::IDENT; 32];
+        for (i, (id, class)) in [(S_K, c::BUILTIN), (S_REUSE, c::REUSE), (S_PIN, c::PIN)].into_iter().enumerate() {
+            aux[i] = id;
+            expected[i] = class;
+            aux[i + 3] = id;
+            flags[i + 3] = TokenFlags::RAW;
+            aux[i + 6] = id + 256;
+        }
+        expected[9..].fill(c::BUILTIN);
+        let t = Tokens { kind: &[0; 32], flags: &flags, lo: &[], aux: &aux, file_start: &[0, 32] };
+        let mut got = [0; 32];
+        classify_range(&t, 0, 32, &mut got);
+        assert_eq!(got, expected);
     }
 
     #[test]

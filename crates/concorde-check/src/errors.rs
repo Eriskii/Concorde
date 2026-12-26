@@ -47,11 +47,15 @@ pub mod ek {
     pub const NO_STRUCT_FIELD: u8 = 16;
     /// Closure capture usage violates required `Fn`/`FnMut` bound (rustc: E0525).
     pub const CLOSURE_KIND: u8 = 17;
+    /// Wrong number of explicit generic arguments on an associated type (rustc: E0107).
+    pub const GAT_ARITY: u8 = 18;
+    /// Generic argument kind mismatch (type vs const, rustc: E0747).
+    pub const GENERIC_KIND: u8 = 19;
     /// Bit on a kind: an error of a group whose strict check is off by default (`Chk::lenient`, rules 253-254 and
     /// 500-519): listed by `CONCORDE_TYPE_ERRORS` (and only recorded then), never failing a build or making a body
     /// unclean; `CONCORDE_STRICT_ALL=1` makes them errors.
     pub const LENIENT: u8 = 0x80;
-    pub const N: usize = 18;
+    pub const N: usize = 20;
     pub const NAMES: [&str; N] = [
         "?",
         "mismatched types",
@@ -71,6 +75,8 @@ pub mod ek {
         "no field",
         "unknown struct field",
         "closure kind mismatch",
+        "associated type argument count",
+        "generic argument kind",
     ];
 
     /// Rustc diagnostic error code for an `ek::*` kind (`None` for internal/unsupported kinds).
@@ -87,6 +93,8 @@ pub mod ek {
             NO_FIELD => Some("E0609"),
             NO_STRUCT_FIELD => Some("E0560"),
             CLOSURE_KIND => Some("E0525"),
+            GAT_ARITY => Some("E0107"),
+            GENERIC_KIND => Some("E0747"),
             _ => None,
         }
     }
@@ -392,6 +400,9 @@ impl Chk<'_> {
         match e.kind & !ek::LENIENT {
             ek::MISMATCH => format!("mismatched types: `{}` and `{}`", ty(self, e.a), ty(self, e.b)),
             ek::ARGS => format!("this call takes {} arguments but {} were supplied", e.b, e.a),
+            ek::GAT_ARITY => format!("wrong number of generic arguments for associated type: expected {}, found {}", e.b, e.a),
+            ek::GENERIC_KIND if e.a != 0 => "type provided when a constant was expected".into(),
+            ek::GENERIC_KIND => "constant provided when a type was expected".into(),
             ek::OBLIG | ek::SOLVER => {
                 let args = self.list(e.b);
                 let tys: Vec<String> = args.iter().map(|&t| ty(self, t)).collect();

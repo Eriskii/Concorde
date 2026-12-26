@@ -224,40 +224,31 @@ pub(crate) fn apply_cargo_concurrency(rargs: &[String], build_script: bool) {
     }
 }
 
-/// Honors `--fast`, `-Oz`, `-C opt-level=fast|z`, `-C strip=symbols|true`, and unpinned Cargo `build_script_build`
-/// defaults by setting `CONCORDE_STRIP_SYMS=1` (when unset) before worker threads start so local `LC_SYMTAB` symbols
-/// are stripped automatically unless `-C strip=none|false|debuginfo` opts out.
-pub(crate) fn apply_strip_symbols(args: &[String], build_script: bool) {
-    // Incremental (`PatchMap`) and resident `watch --in-memory` (`JitImage`) hot-patching match functions by mangled
-    // symbol name (`m.names` -> `sym_hash`), so never auto-strip local symbols when either mode is active.
-    // Cargo does not pass `-C incremental` to `build_script_build`, so unpinned build scripts still auto-strip even
-    // when `concorde cargo` exports `CONCORDE_INCREMENTAL=1` for primary dev crates.
-    let cg = codegen_opts(args);
-    let mut explicit_inc = false;
-    let mut explicit_no_inc = false;
-    for a in args {
-        if a == "--" {
-            break;
-        }
-        if a == "--incremental" || a.starts_with("--incremental=") {
-            explicit_inc = true;
-            explicit_no_inc = false;
-        } else if a == "--no-incremental" {
-            explicit_inc = false;
-            explicit_no_inc = true;
-        }
+/// Computes effective local symbol stripping (`Cfg::strip_syms`) purely from CLI flags, debuginfo level, incremental
+/// state, and optional explicit user `CONCORDE_STRIP_SYMS` env var (zero global `env::set_var` mutation).
+///
+/// Incremental (`PatchMap`) and resident `watch --in-memory` (`JitImage`) hot-patching match functions by mangled
+/// symbol name (`m.names` -> `sym_hash`), so local symbols are never stripped when either mode is active.
+pub(crate) fn effective_strip_syms_for(
+    args: &[String],
+    cg: &CodegenOpts,
+    build_script: bool,
+    debuginfo: u8,
+    has_incremental: bool,
+    env_strip: Option<&str>,
+) -> bool {
+    let needs_syms = has_incremental || args.get(1).is_some_and(|a| a == "watch");
+    if needs_syms {
+        return false;
     }
-    let has_cg_inc = cg.last("incremental").flatten().is_some_and(|d| !d.is_empty());
-    let env_inc = std::env::var_os("CONCORDE_INCREMENTAL").is_some_and(|v| v == "1");
-    let needs_syms = args.get(1).is_some_and(|a| a == "watch")
-        || (!explicit_no_inc && (explicit_inc || (env_inc && has_cg_inc && !build_script)));
-    if !needs_syms
-        && cg.effective_strip_symbols(build_script)
-        && std::env::var_os("CONCORDE_STRIP_SYMS").is_none()
-    {
-        // SAFETY: called strictly single-threaded in `wants_gpu()` (`__mod_init_func`) or in `main()` before
-        // `concorde_gpu::boot::main_entered()` releases boot threads or spawns any worker threads.
-        unsafe { std::env::set_var("CONCORDE_STRIP_SYMS", "1") };
+    if let Some(v) = env_strip {
+        return v != "0";
+    }
+    match cg.last("strip") {
+        Some(Some("symbols" | "true")) => true,
+        Some(Some("none" | "false" | "debuginfo")) => false,
+        _ if debuginfo > 0 => false,
+        _ => cg.effective_strip_symbols(build_script),
     }
 }
 
@@ -419,6 +410,7 @@ pub(crate) fn codegen_opts(args: &[String]) -> CodegenOpts {
         let opt = match args[i].as_str() {
             "-O" => Some("opt-level=3".to_string()),
             "--fast" => Some("opt-level=fast".to_string()),
+            "-g" => Some("debuginfo=2".to_string()),
             "-C" | "--codegen" => {
                 i += 1;
                 args.get(i).cloned()
@@ -493,6 +485,21 @@ impl CodegenOpts {
     /// rustc's default: overflow checks follow debug assertions.
     fn overflow_checks(&self) -> bool {
         self.flag("overflow-checks").unwrap_or_else(|| self.debug_assertions())
+    }
+
+    /// Parsed debuginfo level from `-g` / `-C debuginfo=<0|1|2|none|limited|full|line-tables-only>` (`0` = off,
+    /// `1` = limited/line-tables, `2` = full; last option on the command line wins).
+    pub(crate) fn debuginfo(&self) -> u8 {
+        match self.last("debuginfo") {
+            None => 0,
+            Some(None) => 2,
+            Some(Some(v)) => match v {
+                "0" | "none" | "n" | "no" | "off" | "false" => 0,
+                "1" | "limited" | "line-tables-only" | "line-directives-only" => 1,
+                "2" | "full" | "y" | "yes" | "on" | "true" => 2,
+                s => s.parse::<u8>().map_or(0, |n| n.min(2)),
+            },
+        }
     }
 
     /// Whether local `LC_SYMTAB` symbols should be stripped: explicit `-C strip=symbols|true`, or automatically in
@@ -776,9 +783,26 @@ pub(crate) fn cfg_of_with_mode(
     } else {
         (None, None, false, false, false, false, false, false)
     };
-    let merge_rodata = args.iter().any(|a| a == "--merge-rodata")
-        || matches!(opt_mode, concorde_lower::opt_mode::OS | concorde_lower::opt_mode::OZ);
-    let compact_eh = args.iter().any(|a| a == "--compact-eh") || opt_mode == concorde_lower::opt_mode::OZ;
+    let opt_compact = matches!(
+        opt_mode,
+        concorde_lower::opt_mode::O2
+            | concorde_lower::opt_mode::O3
+            | concorde_lower::opt_mode::OS
+            | concorde_lower::opt_mode::OZ
+            | concorde_lower::opt_mode::INTENSE_MIN..=250
+    );
+    let merge_rodata = args.iter().any(|a| a == "--merge-rodata") || opt_compact;
+    let compact_eh = args.iter().any(|a| a == "--compact-eh") || opt_compact;
+    let debuginfo = cg.debuginfo();
+    let env_strip = std::env::var("CONCORDE_STRIP_SYMS").ok();
+    let strip_syms = effective_strip_syms_for(
+        args,
+        &cg,
+        build_script,
+        debuginfo,
+        incremental.is_some(),
+        env_strip.as_deref(),
+    );
     pipeline::Cfg {
         target,
         timings: args.iter().any(|a| a == "--timings"),
@@ -803,6 +827,8 @@ pub(crate) fn cfg_of_with_mode(
         superopt_stats: args.iter().any(|a| a == "--superopt-stats"),
         merge_rodata,
         compact_eh,
+        debuginfo,
+        strip_syms,
         strip_mode: cg.strip_mode(),
         std_pack: long_values(args, "--std-pack").pop(),
         precompiled_std: args.iter().any(|a| a == "--precompiled-std"),
@@ -1624,13 +1650,39 @@ mod tests {
         assert_eq!(c.incremental, Some(std::path::PathBuf::from("/tmp/inc-dir")));
         assert!(c.in_memory);
 
-        // `-Os` auto-enables `--merge-rodata`; `-Oz` auto-enables both `--merge-rodata` and `--compact-eh`; `--fast` enables none of those.
+        // Wave 120 (`FTLC #6`): `-O2`/`-O3`/`-O4`/`-Os`/`-Oz` auto-enable both `--merge-rodata` and `--compact-eh`,
+        // while `-O0`, `-O1`, and `--fast` keep them off by default.
+        let o0 = cfg_of(&args(&["-O0"]), 2021, concorde_load::TargetSpec::HOST);
+        assert!(!o0.merge_rodata && !o0.compact_eh && !o0.superopt);
+        let o1 = cfg_of(&args(&["-O1"]), 2021, concorde_load::TargetSpec::HOST);
+        assert!(!o1.merge_rodata && !o1.compact_eh && !o1.superopt);
+        let o2 = cfg_of(&args(&["-O2"]), 2021, concorde_load::TargetSpec::HOST);
+        assert!(o2.merge_rodata && o2.compact_eh && !o2.superopt);
+        let o3 = cfg_of(&args(&["-O3"]), 2021, concorde_load::TargetSpec::HOST);
+        assert!(o3.merge_rodata && o3.compact_eh && o3.superopt);
         let os = cfg_of(&args(&["-Os"]), 2021, concorde_load::TargetSpec::HOST);
-        assert!(os.merge_rodata && !os.compact_eh && !os.superopt);
+        assert!(os.merge_rodata && os.compact_eh && !os.superopt);
         let oz = cfg_of(&args(&["-Oz"]), 2021, concorde_load::TargetSpec::HOST);
         assert!(oz.merge_rodata && oz.compact_eh && !oz.superopt);
         let fast = cfg_of(&args(&["--fast"]), 2021, concorde_load::TargetSpec::HOST);
         assert!(!fast.superopt && !fast.merge_rodata && !fast.compact_eh);
+
+        // `-g` / `-C debuginfo` parsing (last wins) and pure `effective_strip_syms_for` interaction.
+        assert_eq!(cfg_of(&args(&[]), 2021, concorde_load::TargetSpec::HOST).debuginfo, 0);
+        assert_eq!(cfg_of(&args(&["-g"]), 2021, concorde_load::TargetSpec::HOST).debuginfo, 2);
+        assert_eq!(cfg_of(&args(&["-C", "debuginfo=1"]), 2021, concorde_load::TargetSpec::HOST).debuginfo, 1);
+        assert_eq!(cfg_of(&args(&["-C", "debuginfo=line-tables-only"]), 2021, concorde_load::TargetSpec::HOST).debuginfo, 1);
+        assert_eq!(cfg_of(&args(&["-g", "-C", "debuginfo=0"]), 2021, concorde_load::TargetSpec::HOST).debuginfo, 0);
+        assert_eq!(cfg_of(&args(&["-C", "debuginfo=none", "-g"]), 2021, concorde_load::TargetSpec::HOST).debuginfo, 2);
+        let fast_g = args(&["--fast", "-g"]);
+        assert!(!effective_strip_syms_for(&fast_g, &codegen_opts(&fast_g), false, 2, false, None));
+        let fast_g_strip = args(&["--fast", "-g", "-C", "strip=symbols"]);
+        assert!(effective_strip_syms_for(&fast_g_strip, &codegen_opts(&fast_g_strip), false, 2, false, None));
+        let oz_inc = args(&["-Oz", "--incremental"]);
+        assert!(!effective_strip_syms_for(&oz_inc, &codegen_opts(&oz_inc), false, 0, true, None));
+        let o3_env = args(&["-O3"]);
+        assert!(effective_strip_syms_for(&o3_env, &codegen_opts(&o3_env), false, 0, false, Some("1")));
+        assert!(!effective_strip_syms_for(&o3_env, &codegen_opts(&o3_env), false, 0, false, Some("0")));
 
         // Under Cargo, `-C incremental=<dir>` alone does NOT enable Concorde incremental caching (keeps cold builds clean),
         // while explicit `--incremental` activates it and reuses `-C incremental=<dir>`.

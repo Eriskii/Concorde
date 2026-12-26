@@ -25,7 +25,7 @@ use crate::tables::Resolved;
 
 pub use bodies::{Arena, body_count, body_paths};
 pub use heads::{NOT_HEADER, head_count, head_paths};
-pub use item_path::resolve_item_path;
+pub use item_path::{resolve_block_value, resolve_item_path, resolve_item_value};
 pub use look::Tab;
 pub use paths::{PathOut, resolve_segs};
 
@@ -107,9 +107,61 @@ fn resolve_bodies_inner(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads
     })
 }
 
+/// Worker-persistent scratch buffers for single-pass body and header resolution.
+/// Allocated once on the heap per thread and reset in O(1) via epochs at the start of every pass, eliminating
+/// ~100 KiB × N-thread stack memsets and per-body `BlockGlobs` / `locals` churn.
+struct WorkerScratch {
+    locals: Vec<[u32; 4]>,
+    nc: scope::NameCache<{ scope::FAST_NAME_CACHE }>,
+    mc: paths::ModCache,
+    bg: scope::BlockGlobs,
+}
+
+impl WorkerScratch {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            locals: Vec::new(),
+            nc: scope::NameCache::new(),
+            mc: paths::ModCache::new(),
+            bg: scope::BlockGlobs::new(),
+        })
+    }
+
+    #[inline]
+    fn reset_for_pass(&mut self) {
+        self.nc.reset();
+        self.mc.reset();
+    }
+}
+
+thread_local! {
+    static WORKER_SCRATCH: std::cell::RefCell<Option<Box<WorkerScratch>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_worker_scratch<R>(f: impl FnOnce(&mut WorkerScratch) -> R) -> R {
+    WORKER_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let scratch = guard.get_or_insert_with(WorkerScratch::new_boxed);
+            scratch.reset_for_pass();
+            f(scratch)
+        } else {
+            let mut scratch = WorkerScratch::new_boxed();
+            f(&mut scratch)
+        }
+    })
+}
+
+/// Compact per-task output for single-pass resolution (`lens` and `status` are written directly into flat `0..nb`
+/// buffers, eliminating `2 * n_tasks` small heap allocations and serial `status` copies).
+#[derive(Default)]
+struct FastBlockOut {
+    recs: Vec<[u32; 3]>,
+    count_status: u32,
+}
+
 /// Fast single-pass body resolver for [`resolve_bodies_no_meters`]: splits oversized bodies (`size >= LARGE_BODY`)
 /// into dedicated 1-body tasks, packs consecutive small bodies into blocks of up to `BLOCK`, schedules tasks largest
-/// total node count first (LPT) across `shared_pool()`, and reuses one `ModCache` per worker thread.
+/// total node count first (LPT) across `shared_pool()`, and reuses one thread-local [`WorkerScratch`] per worker.
 fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usize) -> TwinOut {
     const BLOCK: usize = 64;
     const LARGE_BODY: u32 = 512;
@@ -117,19 +169,35 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
     let n_defs = r.n(crate::consts::slot::DEFS);
     let (d0, crates) = (&r.d0.as_slice()[..n_defs], r.crates.as_slice());
     let nb = bodies.len();
-    let resolve_one = |b: u32,
-                       locals: &mut Vec<[u32; 4]>,
-                       out: &mut Vec<[u32; 3]>,
-                       nc: &mut scope::NameCache<{ scope::FAST_NAME_CACHE }>,
-                       mc: &mut paths::ModCache,
-                       count_status: &mut u32|
-     -> u32 {
-        if let Some(st) = bodies::body_paths_single_pass(&tab, arena, d0, crates, b, locals, out, nc, mc) {
+    let resolve_one = |b: u32, scratch: &mut WorkerScratch, out: &mut Vec<[u32; 3]>, count_status: &mut u32| -> u32 {
+        if let Some(st) = bodies::body_paths_single_pass_with(
+            &tab,
+            arena,
+            d0,
+            crates,
+            b,
+            &mut scratch.locals,
+            out,
+            &mut scratch.nc,
+            &mut scratch.mc,
+            &mut scratch.bg,
+        ) {
             return st;
         }
         let (mut m, mut o) = (Meter::default(), 0u32);
         let (cnt, nloc) = body_count(arena, b, &mut m, &mut o);
-        let st = bodies::body_paths_with(&tab, arena, d0, crates, b, cnt, nloc as usize, locals, out, &mut m);
+        let st = bodies::body_paths_with(
+            &tab,
+            arena,
+            d0,
+            crates,
+            b,
+            cnt,
+            nloc as usize,
+            &mut scratch.locals,
+            out,
+            &mut m,
+        );
         if o & crate::consts::ovf::FUEL != 0 {
             *count_status |= crate::consts::bst::FUEL;
         }
@@ -143,14 +211,13 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
             count_status: 0,
             meters: Vec::new(),
         };
-        let mut locals = Vec::new();
-        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
-        let mut mc = paths::ModCache::new();
-        for &b in bodies {
-            out.off.push(out.recs.len() as u32);
-            let st = resolve_one(b, &mut locals, &mut out.recs, &mut nc, &mut mc, &mut out.count_status);
-            out.status.push(st);
-        }
+        with_worker_scratch(|scratch| {
+            for &b in bodies {
+                out.off.push(out.recs.len() as u32);
+                let st = resolve_one(b, scratch, &mut out.recs, &mut out.count_status);
+                out.status.push(st);
+            }
+        });
         out.off.push(out.recs.len() as u32);
         return out;
     }
@@ -182,14 +249,15 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
     let mut order: Vec<usize> = (0..n_tasks).collect();
     order.sort_unstable_by(|&a, &b| tasks[b].2.cmp(&tasks[a].2).then_with(|| a.cmp(&b)));
 
-    let mut blocks: Vec<Option<BlockOut>> = (0..n_tasks).map(|_| None).collect();
+    let mut blocks: Vec<FastBlockOut> = (0..n_tasks).map(|_| FastBlockOut::default()).collect();
+    let mut lens: Vec<u32> = Vec::with_capacity(nb);
+    let mut status: Vec<u32> = Vec::with_capacity(nb);
     let slot = SyncSlot(blocks.as_mut_ptr());
+    let lens_raw = concorde_cpu::RawSlice::new(lens.as_mut_ptr(), nb);
+    let status_raw = concorde_cpu::RawSlice::new(status.as_mut_ptr(), nb);
     let next = std::sync::atomic::AtomicUsize::new(0);
     concorde_cpu::shared_pool().run_claimed(&|_| {
-        let mut locals = Vec::new();
-        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
-        let mut mc = paths::ModCache::new();
-        loop {
+        with_worker_scratch(|scratch| loop {
             let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if k >= n_tasks {
                 break;
@@ -200,43 +268,45 @@ fn run_bodies_fast(r: &Resolved, arena: &Arena<'_>, bodies: &[u32], threads: usi
             // ~1 record per 4 arena nodes (std: 387k recs / 1.46M body nodes): sizes both small blocks and huge
             // 1-body tasks in a single allocation without geometric realloc churn.
             let mut recs = Vec::with_capacity(((weight as usize) >> 2).max(len * 4));
-            let mut lens = Vec::with_capacity(len);
-            let mut status = Vec::with_capacity(len);
             let mut count_status = 0u32;
-            for &b in &bodies[lo..hi] {
+            for (j, &b) in bodies[lo..hi].iter().enumerate() {
                 let before = recs.len();
-                let st = resolve_one(b, &mut locals, &mut recs, &mut nc, &mut mc, &mut count_status);
-                lens.push((recs.len() - before) as u32);
-                status.push(st);
+                let st = resolve_one(b, scratch, &mut recs, &mut count_status);
+                // SAFETY: `tasks` partitions `0..nb` into disjoint ranges `[lo, hi)`, each claimed once.
+                unsafe {
+                    lens_raw.as_ptr().add(lo + j).write((recs.len() - before) as u32);
+                    status_raw.as_ptr().add(lo + j).write(st);
+                }
             }
             // SAFETY: `order` is a permutation of `0..n_tasks` and each `k` is claimed once via `fetch_add`.
             unsafe {
-                slot.write(ti, Some(BlockOut { recs, lens, status, count_status, meters: Vec::new() }));
+                slot.write(ti, FastBlockOut { recs, count_status });
             }
-        }
+        });
     });
+    // SAFETY: `tasks` covers every index in `0..nb` exactly once.
+    unsafe {
+        lens.set_len(nb);
+        status.set_len(nb);
+    }
 
     let mut off = Vec::with_capacity(nb + 1);
-    let mut status = Vec::with_capacity(nb);
     let mut count_status = 0u32;
     let mut total_recs = 0usize;
-    let mut blk_rec_off = Vec::with_capacity(blocks.len());
-    for blk in &mut blocks {
-        let blk = blk.as_mut().unwrap();
+    let mut blk_rec_off = Vec::with_capacity(n_tasks);
+    for (ti, blk) in blocks.iter().enumerate() {
         blk_rec_off.push(total_recs);
         count_status |= blk.count_status;
-        for &l in &blk.lens {
+        let (lo, hi, _) = tasks[ti];
+        for &l in &lens[lo..hi] {
             off.push(total_recs as u32);
             total_recs += l as usize;
         }
-        status.extend_from_slice(&blk.status);
-        // Release consumed per-block metadata before allocating the flat `recs` buffer.
-        blk.lens = Vec::new();
-        blk.status = Vec::new();
     }
     off.push(total_recs as u32);
+    drop(lens);
 
-    let recs = flatten_block_recs(&mut blocks, &blk_rec_off, total_recs);
+    let recs = flatten_fast_recs(&mut blocks, &blk_rec_off, total_recs);
     TwinOut { recs, off, status, count_status, meters: Vec::new() }
 }
 
@@ -247,8 +317,8 @@ pub fn resolve_heads(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u
 }
 
 /// Like [`resolve_heads`], omitting per-body [`Meter`] storage when the caller only needs the records and status.
-/// Uses the single-pass fast path (`head_paths_single_pass`) with O(1) `NOT_HEADER` skipping, worker-persistent
-/// [`ModCache`], and largest-first (LPT) task scheduling, falling back per body to exact two-pass `head_count` +
+/// Uses the single-pass fast path (`head_paths_single_pass_with`) with O(1) `NOT_HEADER` skipping, worker-persistent
+/// [`WorkerScratch`], and largest-first (LPT) task scheduling, falling back per body to exact two-pass `head_count` +
 /// `head_paths` on any fuel overflow or missing owner so output is 100% byte-identical to [`resolve_heads`] and GPU.
 pub fn resolve_heads_no_meters(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32], threads: usize) -> TwinOut {
     run_heads_fast(r, arena, flags, bodies, threads)
@@ -261,13 +331,19 @@ fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32]
     let n_defs = r.n(crate::consts::slot::DEFS);
     let (d0, crates) = (&r.d0.as_slice()[..n_defs], r.crates.as_slice());
     let nb = bodies.len();
-    let resolve_one = |b: u32,
-                       out: &mut Vec<[u32; 3]>,
-                       nc: &mut scope::NameCache<{ scope::FAST_NAME_CACHE }>,
-                       mc: &mut paths::ModCache,
-                       count_status: &mut u32|
-     -> u32 {
-        if let Some(st) = heads::head_paths_single_pass(&tab, arena, flags, d0, crates, b, out, nc, mc) {
+    let resolve_one = |b: u32, scratch: &mut WorkerScratch, out: &mut Vec<[u32; 3]>, count_status: &mut u32| -> u32 {
+        if let Some(st) = heads::head_paths_single_pass_with(
+            &tab,
+            arena,
+            flags,
+            d0,
+            crates,
+            b,
+            out,
+            &mut scratch.nc,
+            &mut scratch.mc,
+            &mut scratch.bg,
+        ) {
             return st;
         }
         let (mut m, mut o) = (Meter::default(), 0u32);
@@ -278,6 +354,16 @@ fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32]
         }
         st
     };
+    let is_trivial_not_header = |b: u32| -> bool {
+        let sz = arena.size(b);
+        if sz <= 1 {
+            return true;
+        }
+        let first = (b + 1) as usize;
+        first < flags.len()
+            && (flags[first] & heads::NOT_HEADER) != 0
+            && arena.size(b + 1).saturating_add(1) >= sz
+    };
     if threads <= 1 || nb <= BLOCK {
         let mut out = TwinOut {
             recs: Vec::new(),
@@ -286,13 +372,17 @@ fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32]
             count_status: 0,
             meters: Vec::new(),
         };
-        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
-        let mut mc = paths::ModCache::new();
-        for &b in bodies {
-            out.off.push(out.recs.len() as u32);
-            let st = resolve_one(b, &mut out.recs, &mut nc, &mut mc, &mut out.count_status);
-            out.status.push(st);
-        }
+        with_worker_scratch(|scratch| {
+            for &b in bodies {
+                out.off.push(out.recs.len() as u32);
+                let st = if is_trivial_not_header(b) {
+                    0
+                } else {
+                    resolve_one(b, scratch, &mut out.recs, &mut out.count_status)
+                };
+                out.status.push(st);
+            }
+        });
         out.off.push(out.recs.len() as u32);
         return out;
     }
@@ -300,7 +390,8 @@ fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32]
     let mut tasks: Vec<(usize, usize, u64)> = Vec::with_capacity(nb.div_ceil(BLOCK) + 16);
     let mut i = 0usize;
     while i < nb {
-        let sz = arena.size(bodies[i]);
+        let b = bodies[i];
+        let sz = if is_trivial_not_header(b) { 1 } else { arena.size(b) };
         if sz >= LARGE_BODY {
             tasks.push((i, i + 1, sz as u64));
             i += 1;
@@ -309,7 +400,8 @@ fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32]
         let lo = i;
         let mut weight = 0u64;
         while i < nb && i - lo < BLOCK {
-            let s = arena.size(bodies[i]);
+            let bi = bodies[i];
+            let s = if is_trivial_not_header(bi) { 1 } else { arena.size(bi) };
             if s >= LARGE_BODY {
                 break;
             }
@@ -322,84 +414,96 @@ fn run_heads_fast(r: &Resolved, arena: &Arena<'_>, flags: &[u32], bodies: &[u32]
     let mut order: Vec<usize> = (0..n_tasks).collect();
     order.sort_unstable_by(|&a, &b| tasks[b].2.cmp(&tasks[a].2).then_with(|| a.cmp(&b)));
 
-    let mut blocks: Vec<Option<BlockOut>> = (0..n_tasks).map(|_| None).collect();
+    let mut blocks: Vec<FastBlockOut> = (0..n_tasks).map(|_| FastBlockOut::default()).collect();
+    let mut lens: Vec<u32> = Vec::with_capacity(nb);
+    let mut status: Vec<u32> = Vec::with_capacity(nb);
     let slot = SyncSlot(blocks.as_mut_ptr());
+    let lens_raw = concorde_cpu::RawSlice::new(lens.as_mut_ptr(), nb);
+    let status_raw = concorde_cpu::RawSlice::new(status.as_mut_ptr(), nb);
     let next = std::sync::atomic::AtomicUsize::new(0);
     concorde_cpu::shared_pool().run_claimed(&|_| {
-        let mut nc = scope::NameCache::<{ scope::FAST_NAME_CACHE }>::new();
-        let mut mc = paths::ModCache::new();
-        loop {
+        with_worker_scratch(|scratch| loop {
             let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if k >= n_tasks {
                 break;
             }
             let ti = order[k];
             let (lo, hi, _) = tasks[ti];
-            let len = hi - lo;
             let mut recs = Vec::new();
-            let mut lens = Vec::with_capacity(len);
-            let mut status = Vec::with_capacity(len);
             let mut count_status = 0u32;
-            for &b in &bodies[lo..hi] {
+            for (j, &b) in bodies[lo..hi].iter().enumerate() {
+                if is_trivial_not_header(b) {
+                    // SAFETY: `tasks` partitions `0..nb` into disjoint ranges `[lo, hi)`, each claimed once.
+                    unsafe {
+                        lens_raw.as_ptr().add(lo + j).write(0);
+                        status_raw.as_ptr().add(lo + j).write(0);
+                    }
+                    continue;
+                }
                 let before = recs.len();
-                let st = resolve_one(b, &mut recs, &mut nc, &mut mc, &mut count_status);
-                lens.push((recs.len() - before) as u32);
-                status.push(st);
+                let st = resolve_one(b, scratch, &mut recs, &mut count_status);
+                // SAFETY: `tasks` partitions `0..nb` into disjoint ranges `[lo, hi)`, each claimed once.
+                unsafe {
+                    lens_raw.as_ptr().add(lo + j).write((recs.len() - before) as u32);
+                    status_raw.as_ptr().add(lo + j).write(st);
+                }
             }
             // SAFETY: `order` is a permutation of `0..n_tasks` and each `k` is claimed once via `fetch_add`.
             unsafe {
-                slot.write(ti, Some(BlockOut { recs, lens, status, count_status, meters: Vec::new() }));
+                slot.write(ti, FastBlockOut { recs, count_status });
             }
-        }
+        });
     });
+    // SAFETY: `tasks` covers every index in `0..nb` exactly once.
+    unsafe {
+        lens.set_len(nb);
+        status.set_len(nb);
+    }
 
     let mut off = Vec::with_capacity(nb + 1);
-    let mut status = Vec::with_capacity(nb);
     let mut count_status = 0u32;
     let mut total_recs = 0usize;
-    let mut blk_rec_off = Vec::with_capacity(blocks.len());
-    for blk in &mut blocks {
-        let blk = blk.as_mut().unwrap();
+    let mut blk_rec_off = Vec::with_capacity(n_tasks);
+    for (ti, blk) in blocks.iter().enumerate() {
         blk_rec_off.push(total_recs);
         count_status |= blk.count_status;
-        for &l in &blk.lens {
+        let (lo, hi, _) = tasks[ti];
+        for &l in &lens[lo..hi] {
             off.push(total_recs as u32);
             total_recs += l as usize;
         }
-        status.extend_from_slice(&blk.status);
-        blk.lens = Vec::new();
-        blk.status = Vec::new();
     }
     off.push(total_recs as u32);
+    drop(lens);
 
-    let recs = flatten_block_recs(&mut blocks, &blk_rec_off, total_recs);
+    let recs = flatten_fast_recs(&mut blocks, &blk_rec_off, total_recs);
     TwinOut { recs, off, status, count_status, meters: Vec::new() }
 }
 
 /// Flattens per-block `[u32; 3]` record slices into one contiguous `Vec`, freeing each block immediately after
 /// copying (in parallel across `shared_pool()` for multi-megabyte outputs `>= 262_144` records ≈ 3 MiB when not
 /// running `is_beside()`).
-fn flatten_block_recs(blocks: &mut [Option<BlockOut>], blk_rec_off: &[usize], total_recs: usize) -> Vec<[u32; 3]> {
+fn flatten_fast_recs(blocks: &mut [FastBlockOut], blk_rec_off: &[usize], total_recs: usize) -> Vec<[u32; 3]> {
     let mut recs: Vec<[u32; 3]> = Vec::with_capacity(total_recs);
     if total_recs < 262_144 || blocks.len() <= 1 || concorde_cpu::is_beside() {
         for blk in blocks.iter_mut() {
-            let blk = blk.take().unwrap();
-            recs.extend_from_slice(&blk.recs);
+            let v = std::mem::take(&mut blk.recs);
+            recs.extend_from_slice(&v);
         }
         return recs;
     }
     let dst = concorde_cpu::RawSlice::new(recs.as_mut_ptr(), total_recs);
     let slot = SyncSlot(blocks.as_mut_ptr());
     concorde_cpu::shared_pool().for_each_claimed(blocks.len(), 0, |bi| {
-        // SAFETY: `for_each_claimed` visits each `bi` in `0..blocks.len()` at most once; taking moves `BlockOut`
-        // exclusively onto this worker so `blk.recs` is copied and freed in parallel.
-        let blk = unsafe { slot.take(bi).unwrap() };
-        if !blk.recs.is_empty() {
+        // SAFETY: `for_each_claimed` visits each `bi` in `0..blocks.len()` at most once; taking moves `blk.recs`
+        // exclusively onto this worker so it is copied and freed in parallel.
+        let v = unsafe { slot.take_recs(bi) };
+        if !v.is_empty() {
             let lo = blk_rec_off[bi];
-            // SAFETY: block `bi` exclusively owns `[lo, lo + blk.recs.len())` inside `recs`'s reserved capacity.
-            unsafe { dst.slice_mut(lo, lo + blk.recs.len()).copy_from_slice(&blk.recs) };
+            // SAFETY: block `bi` exclusively owns `[lo, lo + v.len())` inside `recs`'s reserved capacity.
+            unsafe { dst.slice_mut(lo, lo + v.len()).copy_from_slice(&v) };
         }
-        drop(blk);
+        drop(v);
     });
     // SAFETY: disjoint block ranges cover `0..total_recs`.
     unsafe { recs.set_len(total_recs) };
@@ -439,11 +543,11 @@ impl<T> SyncSlot<T> {
         unsafe { *self.0.add(i) = v };
     }
 }
-impl<T> SyncSlot<Option<T>> {
+impl SyncSlot<FastBlockOut> {
     #[inline]
-    unsafe fn take(&self, i: usize) -> Option<T> {
+    unsafe fn take_recs(&self, i: usize) -> Vec<[u32; 3]> {
         // SAFETY: caller guarantees `i` is in bounds and exclusively owned by this worker.
-        unsafe { (*self.0.add(i)).take() }
+        unsafe { std::mem::take(&mut (*self.0.add(i)).recs) }
     }
 }
 
@@ -1742,5 +1846,125 @@ mod tests {
         assert_eq!(find_res(e_st_ty), res::make(res::DEF, 3));
         assert_eq!(find_res(e_fi), res::make(res::LOCAL, pat_fld_sh));
         assert_eq!(find_res(e_st_base), res::make(res::LOCAL, pat_mut));
+    }
+
+    #[test]
+    fn wave143_mod_cache_epoch_reset_and_worker_scratch_isolation() {
+        // Verifies `ModCache::reset()` invalidates prior-pass entries in O(1) across `with_worker_scratch`
+        // invocations so cached module lookups never leak across distinct `Resolved` tables.
+        let mut head = Vec::new();
+        let mut parent = Vec::new();
+        let mut size = Vec::new();
+        let mut tok_lo = Vec::new();
+        let mut payload = Vec::new();
+        let mut push = |kind: u16, flags: u32, par: u32, sz: u32, pay: u32| -> u32 {
+            let idx = head.len() as u32;
+            head.push((kind as u32) | (flags << 16));
+            parent.push(par);
+            size.push(sz);
+            tok_lo.push(0);
+            payload.push(pay);
+            idx
+        };
+        const SYM_FOO: u32 = 500;
+        const SYM_F: u32 = 501;
+        let file = push(k::FILE, 0, NONE, 5, 0);
+        let fn_f = push(k::FN, 0, file, 4, SYM_F);
+        let body = push(k::FN_BODY, 0, fn_f, 3, 0);
+        let ty_path = push(k::TY_PATH, 0, body, 2, 0);
+        let _seg = push(k::PATH_SEG, 0, ty_path, 1, SYM_FOO);
+
+        let arena = Arena {
+            head: &head,
+            parent: &parent,
+            size: &size,
+            tok_lo: &tok_lo,
+            payload: &payload,
+            tok_ctx: &[],
+            ctx_crate: &[],
+            ctx_site: &[],
+            ctx_def: &[],
+            ctx_strip: &[],
+        };
+        let d0 = [
+            [file, dk::MOD, 0, NONE],
+            [fn_f, dk::FN, SYM_F, 0],
+            [10, dk::STRUCT, SYM_FOO, 0],
+            [11, dk::STRUCT, SYM_FOO, 0],
+        ];
+        let d1 = [[NONE, 0, 0, 0], [0, NONE, 0, 0], [0, NONE, 0, 0], [0, NONE, 0, 0]];
+        let cinfo = [[0, NONE, dk::MOD, 0]];
+        let sb = 16u32;
+        let ekey = [(0u64 << (sb + 2)) | ((NS_TYPE as u64) << sb) | (SYM_FOO as u64)];
+        let evis = [PUBLIC];
+        let seg_tbl = [[0u32, 1]];
+        let gseg = [[0u32, 0]];
+        let cprelude = [NONE];
+        let croot = [0u32];
+        let croot_def = [0u32];
+        let wk_tbl = [NONE; 32];
+        let crates = [[0, 0, 0, 2]];
+        let eval_pass1 = [res::make(res::DEF, 2)];
+        let eval_pass2 = [res::make(res::DEF, 3)];
+        let tab1 = Tab {
+            d1: &d1,
+            cinfo: &cinfo,
+            ekey: &ekey,
+            eval: &eval_pass1,
+            evis: &evis,
+            seg: &seg_tbl,
+            glob0: &[],
+            gtarget: &[],
+            gseg: &gseg,
+            cprelude: &cprelude,
+            croot: &croot,
+            croot_def: &croot_def,
+            ext_key: &[],
+            ext_val: &[],
+            wk: &wk_tbl,
+            dyn_ext: &[],
+            dyn_n: 0,
+            dyn_cap: 0,
+            sb,
+            n_ext: 0,
+            prim_bloom: 0,
+        };
+        let tab2 = Tab { eval: &eval_pass2, ..tab1 };
+        let r1 = with_worker_scratch(|scratch| {
+            let mut out = Vec::new();
+            bodies::body_paths_single_pass_with(
+                &tab1,
+                &arena,
+                &d0,
+                &crates,
+                body,
+                &mut scratch.locals,
+                &mut out,
+                &mut scratch.nc,
+                &mut scratch.mc,
+                &mut scratch.bg,
+            )
+            .expect("pass 1");
+            out[0][1]
+        });
+        let r2 = with_worker_scratch(|scratch| {
+            let mut out = Vec::new();
+            bodies::body_paths_single_pass_with(
+                &tab2,
+                &arena,
+                &d0,
+                &crates,
+                body,
+                &mut scratch.locals,
+                &mut out,
+                &mut scratch.nc,
+                &mut scratch.mc,
+                &mut scratch.bg,
+            )
+            .expect("pass 2");
+            out[0][1]
+        });
+        assert_eq!(r1, res::make(res::DEF, 2));
+        assert_eq!(r2, res::make(res::DEF, 3), "O(1) ModCache epoch reset must prevent cross-pass leakage");
     }
 }

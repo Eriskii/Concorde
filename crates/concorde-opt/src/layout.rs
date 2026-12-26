@@ -149,7 +149,10 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
     //      unconditional `b`s on the hot path (placing the alternate arm out-of-line after the hot chain!).
     //    - Preserves 0-branch triangles (`bb0 -> (body, merge)` where `body -> merge` places `[bb0, body, merge]`).
     //    - Keeps all blocks of every loop (`loop_depth >= d`) contiguous before exiting to outer depth `< d`.
+    //    - Uses static Wu-Larus / LLVM BPI branch probabilities (`prefetch::estimate_branch_probs`) to keep hot
+    //      continuations (non-null pointers, `>=s 0`, loop-continue arms, non-early-return paths) as fallthrough!
     //    - Defers all cold/trap/landing-pad blocks strictly to Phase 2 at the tail.
+    let bpi = (n > 2).then(|| crate::prefetch::estimate_branch_probs(f));
     let mut visited = vec![false; n];
     let mut hot_order: Vec<BlockId> = Vec::with_capacity(n);
     let mut deferred_cold: Vec<BlockId> = Vec::new();
@@ -237,9 +240,11 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
         //    place `other` first so `[cur, other, s]` has zero unconditional `b`s!),
         // 3) 1-hop lookahead toward entering a loop (e.g. `sharded -> merge -> probe_loop`),
         // 4) leaf/call-free fast path before `Call`/`TailCall` slow path (`shrink_wrap_lookup` hit fallthrough!),
-        // 5) original order (`else_bb` before `then_bb`).
+        // 5) static Wu-Larus branch probability (`prefetch::estimate_branch_probs`, permille descending),
+        // 6) original order (`else_bb` before `then_bb`).
         if cands.len() > 1 {
-            let mut scored: Vec<(u8, u8, u8, u8, Reverse<u16>, usize, BlockId)> = Vec::with_capacity(cands.len());
+            let mut scored: Vec<(u8, u8, u8, u8, Reverse<u16>, Reverse<u16>, usize, BlockId)> =
+                Vec::with_capacity(cands.len());
             for (idx, &s) in cands.iter().enumerate() {
                 let sb = &f.blocks[s.index()];
                 let sd = sb.loop_depth;
@@ -263,12 +268,13 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
                 let has_call = matches!(sb.term, Terminator::TailCall { .. })
                     || sb.insts.iter().any(|i| matches!(i, Inst::Call(_)));
                 let call_pen: u8 = if has_call { 1 } else { 0 };
-                scored.push((loop_prio, tri_pen, loop_lookahead, call_pen, Reverse(sd), idx, s));
+                let edge_prob = bpi.as_ref().map_or(500, |b| b.edge_prob_permille(cur, s));
+                scored.push((loop_prio, tri_pen, loop_lookahead, call_pen, Reverse(edge_prob), Reverse(sd), idx, s));
             }
             scored.sort_unstable();
             cands.clear();
             for item in scored {
-                cands.push(item.6);
+                cands.push(item.7);
             }
         }
 
@@ -1798,6 +1804,45 @@ mod tests {
             f.blocks[2].is_cold && f.blocks[3].is_cold,
             "BOTH cold_call AND its dominated cold_ret must be marked is_cold and sunk to [2..4]: {:?}",
             f.blocks.iter().map(|b| b.is_cold).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn wave123_order_blocks_uses_branch_prob_nonnull_hot_fallthrough() {
+        use crate::ir::{AbiReg, ICmpOp, Ty};
+        // `if ptr != 0 { then: hot_cont -> done } else { else: early_null_ret }`:
+        // Without static BPI, `else_bb` (`early_null_ret`) won tie-breaks as bb1!
+        // With `prefetch::estimate_branch_probs`, `then_bb` (`ptr != 0`, 85%) chains as bb1 -> bb2!
+        let mut f = SsaFn::new(0, "_nonnull_bpi".into());
+        let b0 = f.new_block();
+        let b_null = f.new_block();
+        let b_hot = f.new_block();
+        let b_done = f.new_block();
+        let ptr = f.new_val(Ty::Ptr);
+        let z = f.new_val(Ty::I64);
+        let one = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::Ptr, ptr));
+        f.blocks[b0.index()].insts.push(Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) });
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::Ptr,
+            op: ICmpOp::Ne,
+            lhs: ptr,
+            imm: 0,
+            then_bb: b_hot,
+            else_bb: b_null,
+        };
+        f.blocks[b_null.index()].insts.push(Inst::Const { dst: z, ty: Ty::I64, val: 0 });
+        f.blocks[b_null.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+        f.blocks[b_hot.index()].insts.push(Inst::Const { dst: one, ty: Ty::I64, val: 1 });
+        f.blocks[b_hot.index()].term = Terminator::Jump(b_done);
+        f.blocks[b_done.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, one)]);
+
+        order_blocks(&mut f);
+        f.verify().expect("valid SSA after BPI layout");
+        assert!(
+            matches!(f.blocks[1].term, Terminator::Jump(BlockId(2))),
+            "non-null hot continuation must fall through as bb1 -> bb2 ahead of early null Ret: {:?}",
+            f.blocks
         );
     }
 }

@@ -669,13 +669,72 @@ pub fn crate_files_with_data(root: &Path, root_src: Option<&str>, include_tests:
     }
 }
 
-/// Scans the crate rooted at `root` (reusing already-read `root_src`) for `extern crate test` and
-/// `extern crate proc_macro`, stopping early once all requested flags (`want_test`, `want_pm`) are found and avoiding
-/// keeping every module's source text resident in memory.
-pub fn scan_sysroot_externs(
+/// Fast-path submodule-free check exposed for `libs` / `pipeline` (`FTLC #8` skip `modwalk` when root has no `mod`/
+/// `include!` items).
+pub(crate) fn has_submodules_or_includes(src: &str) -> bool {
+    has_mod_or_include_keyword(src)
+}
+
+/// Conservatively detects a crate's minimal [`concorde_load::StdTier`] (plus whether any crate file mentions
+/// `panic_handler` when `need_panic` is true), reusing `root_src` and returning `StdTier::FullStd` immediately on
+/// normal `std` crates with zero disk reads.
+pub fn scan_crate_std_tier_and_panic(
     root: &Path,
     root_src: &str,
     include_tests: bool,
+    features: &[String],
+    cfgs: &[String],
+    need_panic: bool,
+) -> (concorde_load::StdTier, bool) {
+    use concorde_load::StdTier;
+    let mut tier = concorde_load::detect_crate_std_tier(root_src.as_bytes(), [], features, cfgs);
+    if tier == StdTier::FullStd {
+        return (StdTier::FullStd, false);
+    }
+    let mut has_panic = need_panic && root_src.contains("panic_handler");
+    if !has_mod_or_include_keyword(root_src) {
+        return (tier, has_panic);
+    }
+    let dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let (next, _) = children(&dir, &dir, root_src, include_tests);
+    let mut seen: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
+    seen.insert(root.to_path_buf());
+    let mut queue: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (f, d) in next {
+        if seen.len() < MAX_FILES && seen.insert(f.clone()) {
+            queue.push((f, d));
+        }
+    }
+    while let Some((file, mod_dir)) = queue.pop() {
+        let Ok(src) = std::fs::read_to_string(&file) else { continue };
+        let sub_tier = concorde_load::detect_crate_std_tier(b"#![no_std]\n", [src.as_bytes()], features, cfgs);
+        tier = tier.max(sub_tier);
+        if tier == StdTier::FullStd {
+            return (StdTier::FullStd, has_panic);
+        }
+        if need_panic && !has_panic && src.contains("panic_handler") {
+            has_panic = true;
+        }
+        let file_dir = file.parent().unwrap_or(Path::new("."));
+        let (next, _) = children(file_dir, &mod_dir, &src, include_tests);
+        for (f, d) in next {
+            if seen.len() < MAX_FILES && seen.insert(f.clone()) {
+                queue.push((f, d));
+            }
+        }
+    }
+    (tier, has_panic)
+}
+
+/// Scans the crate rooted at `root` (reusing already-read `root_src`) for active `extern crate test` and
+/// `extern crate proc_macro` under `(cfgs, target)`, stopping early once all requested flags (`want_test`, `want_pm`)
+/// are found and skipping comments, strings, and `#[cfg(...)]`-disabled items/modules (e.g. `#[cfg(test)]`).
+pub fn scan_sysroot_externs_with_cfgs(
+    root: &Path,
+    root_src: &str,
+    include_tests: bool,
+    cfgs: &[String],
+    target: concorde_load::TargetSpec,
     want_test: bool,
     want_pm: bool,
 ) -> (bool, bool) {
@@ -684,7 +743,7 @@ pub fn scan_sysroot_externs(
         if (!want_test || *ft) && (!want_pm || *fp) {
             return;
         }
-        let (t, pm) = crate::libs::sysroot_extern_flags(src);
+        let (t, pm) = crate::libs::sysroot_extern_flags_active(src, cfgs, target);
         if want_test {
             *ft |= t;
         }
@@ -724,6 +783,54 @@ pub fn scan_sysroot_externs(
         }
     }
     (found_test, found_pm)
+}
+
+/// Walks non-test (when `!include_tests`) source files of the crate rooted at `root`, stopping early as soon as
+/// `pred(src)` returns `true`. Returns `Err(())` if `root` itself cannot be read so callers can fail conservatively.
+pub fn crate_files_any(root: &Path, include_tests: bool, mut pred: impl FnMut(&str) -> bool) -> Result<bool, ()> {
+    let root_src = std::fs::read_to_string(root).map_err(|_| ())?;
+    if pred(&root_src) {
+        return Ok(true);
+    }
+    if !has_mod_or_include_keyword(&root_src) {
+        return Ok(false);
+    }
+    let dir = root.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let (next, _) = children(&dir, &dir, &root_src, include_tests);
+    let mut seen: concorde_cpu::FxSet<PathBuf> = concorde_cpu::FxSet::default();
+    seen.insert(root.to_path_buf());
+    let mut queue: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (f, d) in next {
+        if seen.len() < MAX_FILES && seen.insert(f.clone()) {
+            queue.push((f, d));
+        }
+    }
+    while let Some((file, mod_dir)) = queue.pop() {
+        let Ok(src) = std::fs::read_to_string(&file) else { continue };
+        if pred(&src) {
+            return Ok(true);
+        }
+        let file_dir = file.parent().unwrap_or(Path::new("."));
+        let (next, _) = children(file_dir, &mod_dir, &src, include_tests);
+        for (f, d) in next {
+            if seen.len() < MAX_FILES && seen.insert(f.clone()) {
+                queue.push((f, d));
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+pub fn scan_sysroot_externs(
+    root: &Path,
+    root_src: &str,
+    include_tests: bool,
+    want_test: bool,
+    want_pm: bool,
+) -> (bool, bool) {
+    let cfgs: Vec<String> = if include_tests { vec!["test".into()] } else { Vec::new() };
+    scan_sysroot_externs_with_cfgs(root, root_src, include_tests, &cfgs, concorde_load::TargetSpec::HOST, want_test, want_pm)
 }
 
 fn walk_crate(root: &Path, root_src: String, include_tests: bool) -> (Vec<(PathBuf, String)>, Vec<PathBuf>) {

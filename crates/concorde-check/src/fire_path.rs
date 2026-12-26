@@ -175,9 +175,8 @@ impl Chk<'_> {
             return Fire::Done;
         };
         let s = if rest == 2 {
-            let mid = b.payload[segs[segs.len() - 2] as usize];
-            match self.assoc_ty_on(bi, s, mid) {
-                Some(t) => t,
+            match self.assoc_ty_on(bi, s, segs[segs.len() - 2]) {
+                Some((item, args)) => self.assoc_alias(bi, item, &args),
                 None => {
                     self.unsupported(bi, "associated type in a type-relative path");
                     return Fire::Done;
@@ -262,7 +261,8 @@ impl Chk<'_> {
         let mut segs_buf = [0u32; 8];
         let mut segs_heap = Vec::new();
         let segs = path_segs(b, pn, &mut segs_buf, &mut segs_heap);
-        let name = b.payload[*segs.last()? as usize];
+        let last = *segs.last()?;
+        let name = b.payload[last as usize];
         let prefix_seg = (segs.len() > 1).then(|| segs[segs.len() - 2]);
         let s = self.rel_prefix(bi, pn, prefix_seg)?;
         let sr = self.resolve(s);
@@ -278,7 +278,10 @@ impl Chk<'_> {
         if self.is_infer(sr) {
             return None;
         }
-        let at = self.assoc_ty_on(bi, s, name)?;
+        // Field lookup needs the ADT head now: `Self::Item { value }` may project to `Record<?T>` before fields
+        // constrain `?T`; deferring the entire type as an inference var would lose the struct head.
+        let (item, args) = self.assoc_ty_on(bi, s, last)?;
+        let at = self.solve_proj(bi, item, &args).ok()?;
         let at = self.resolve(at);
         let e = self.ent(at);
         (e[0] == tk::ADT && matches!(self.w.kind(e[1]), dk::STRUCT | dk::UNION)).then_some((e[1], at))
@@ -313,6 +316,10 @@ impl Chk<'_> {
                 // (A unit variant too: the lowering finds the variant of `Self::A` here.)
                 self.callee.insert(g, Callee { def: v, args });
                 return Fire::Done;
+            }
+            // Prefix type-alias defaults may normalize even with open inference args (e.g. `<Once<?T> as Iterator>::Item = ?T`).
+            if self.s.tcx.flags(sr) & tf::HAS_PROJ != 0 {
+                sr = self.norm_now(bi, sr);
             }
         }
         // Inherent items first.
@@ -519,6 +526,9 @@ impl Chk<'_> {
                 let ng = self.w.gen_total[imp as usize] as usize;
                 let it = self.w.ty_of[imp as usize];
                 let st = self.s.tcx.subst(it, &args[..ng]);
+                // Normalize open alias projections into fresh inference vars + projection obligations before
+                // unifying, so occurs-check never rejects `?T = <Wrap<?T> as Trait>::Item` that reduces to `?T`.
+                let st = self.norm_open_aliases(bi, st);
                 self.unify(st, sr);
             } else if self.w.kind(parent) == dk::TRAIT {
                 self.unify(args[0], sr);

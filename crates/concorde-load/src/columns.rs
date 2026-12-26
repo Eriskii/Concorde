@@ -168,11 +168,9 @@ impl MappedFile {
         if base == libc::MAP_FAILED {
             return Err(format!("mmap {} ({len} bytes) failed: {}", path.display(), std::io::Error::last_os_error()));
         }
-        // Hint sequential read-ahead to the kernel so parallel checksum/unpack streams cleanly from page cache.
-        // SAFETY: `base..base+len` is a valid mapping just created above.
-        unsafe {
-            let _ = libc::madvise(base, len, libc::MADV_SEQUENTIAL);
-        }
+        // Keep default kernel paging (`MADV_NORMAL`): macOS still performs sequential read-ahead during bulk scans
+        // while keeping randomly-probed zero-copy snapshot prefixes (`SymIndex`, `Source::base`, `Toks::lo`/`hi`)
+        // resident in the shared OS page cache across concurrent workers.
         Ok(Self { ptr: NonNull::new(base.cast()).ok_or("mmap returned null")?, len })
     }
 
@@ -184,6 +182,13 @@ impl MappedFile {
             // SAFETY: valid read-only mapping of `self.len` bytes for `&self`'s lifetime.
             unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
         }
+    }
+}
+
+impl AsRef<[u8]> for MappedFile {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
     }
 }
 

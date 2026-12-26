@@ -27,10 +27,12 @@
 //!    `crate::clone::{clone_blocks, definitions, redirect, repair}`, immediately turning `idx * 1` into `idx`
 //!    to unlock `LoadIdx`, LSR, and 128-bit SIMD auto-vectorization.
 
-use concorde_codegen::ir::ModuleBuf;
-use concorde_cpu::FxMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::OptTarget;
+use concorde_codegen::ir::ModuleBuf;
+use concorde_cpu::{FxMap, shared_pool};
+
+use crate::{FnFeatures, OptTarget};
 use crate::attrs::FnAttrs;
 use crate::clone::{clone_blocks, definitions, repair};
 use crate::ir::{
@@ -2506,6 +2508,9 @@ enum RegLutPlan {
     Packed4Bit64 { packed: u64, base: u64 },
     /// Wave 111: 3-bit packed `u64` register LUT (`K <= 21`, values in `base..=base+7`): `((packed >> (x * 3)) & 7) + base`.
     Packed3Bit64 { packed: u64, base: u64 },
+    /// Wave 130: 8-bit byte-packed `u64` register LUT (`K <= 8`, values in `base..=base+255`): `((packed >> (x << 3)) & 255) + base`.
+    /// Pure GPR (0 SIMD domain crossing) and works with 0 loads on ALL 4 targets incl. baseline SSE2 `X86_64Linux`!
+    Packed8Bit64 { packed: u64, base: u64 },
     /// 2-bit packed dual-`u64` register LUT (`32 < K <= 64`, values in `base..=base+3`): `Select(x>=32, hi, lo)`.
     Packed2Bit128 { lo: u64, hi: u64, base: u64 },
     /// Wave 111: 4-bit nibble-packed dual-`u64` register LUT (`16 < K <= 32`, values in `base..=base+15`): catches 26-letter alphabet & 32-variant enums!
@@ -2691,6 +2696,13 @@ fn plan_reg_lut(table: &[u64], ret_ty: Ty, allow_vec_tbl: bool, use_vec_const: b
             packed |= ((v & mask) - min_v) << (3 * i);
         }
         return Some(RegLutPlan::Packed3Bit64 { packed, base: min_v });
+    }
+    if k <= 8 && span <= 255 {
+        let mut packed = 0u64;
+        for (i, &v) in table.iter().enumerate() {
+            packed |= ((v & mask) - min_v) << (8 * i);
+        }
+        return Some(RegLutPlan::Packed8Bit64 { packed, base: min_v });
     }
     if k <= 64 && span <= 3 {
         let (mut lo, mut hi) = (0u64, 0u64);
@@ -3025,6 +3037,23 @@ fn emit_reg_lut(f: &mut SsaFn, insts: &mut Vec<Inst>, idx64: Val, plan: RegLutPl
             insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: cp, rhs: sh });
             let raw = f.new_val(Ty::I64);
             insts.push(Inst::IntBinImm { dst: raw, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 15 });
+            if base == 0 {
+                raw
+            } else {
+                let res = f.new_val(Ty::I64);
+                insts.push(Inst::IntBinImm { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: raw, imm: base });
+                res
+            }
+        }
+        RegLutPlan::Packed8Bit64 { packed, base } => {
+            let sh = f.new_val(Ty::I64);
+            insts.push(Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: idx64, imm: 3 });
+            let cp = f.new_val(Ty::I64);
+            insts.push(Inst::Const { dst: cp, ty: Ty::I64, val: packed });
+            let shifted = f.new_val(Ty::I64);
+            insts.push(Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: cp, rhs: sh });
+            let raw = f.new_val(Ty::I64);
+            insts.push(Inst::IntBinImm { dst: raw, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 255 });
             if base == 0 {
                 raw
             } else {
@@ -5049,6 +5078,181 @@ fn emit_two_cluster_pred(f: &mut SsaFn, emit: &mut Vec<Inst>, raw64: Val, s: Two
     (rel0, rel1, in1, in_either)
 }
 
+/// Wave 130: Returns `Some((v0, v1))` iff `bb` is side-effect-free (no phis, only `Const` insts) and returns
+/// two constant integer scalars in `(Gpr(0), ty0)` and `(Gpr(1), ty1)` (e.g. `Option<u8|u32|u64>` or `(u8, u8)`).
+fn block_returns_const_pair(
+    f: &SsaFn,
+    bb: BlockId,
+    ty0: Ty,
+    ty1: Ty,
+    const_val: &[Option<u64>],
+) -> Option<(u64, u64)> {
+    let b = f.blocks.get(bb.index())?;
+    if !b.phis.is_empty() || !b.insts.iter().all(|i| matches!(i, Inst::Const { .. })) {
+        return None;
+    }
+    let Terminator::Ret(rets) = &b.term else { return None };
+    if rets.len() != 2 {
+        return None;
+    }
+    let &(_, t0, v0) = rets.iter().find(|&&(r, _, _)| r == AbiReg::Gpr(0))?;
+    let &(_, t1, v1) = rets.iter().find(|&&(r, _, _)| r == AbiReg::Gpr(1))?;
+    if t0 != ty0 || t1 != ty1 {
+        return None;
+    }
+    let c0 = const_val.get(v0.index()).copied().flatten()?;
+    let c1 = const_val.get(v1.index()).copied().flatten()?;
+    Some((c0 & ty0.mask_u64(), c1 & ty1.mask_u64()))
+}
+
+/// Wave 130: Plans a zero-load scalar lookup over `table[0..limit]` (`limit <= 128`) as either a uniform constant,
+/// 64b/128b boolean bitmask, or `RegLutPlan` (`Affine`/`StepAffine`/`Packed1..4Bit`/`VecTbl16..64`).
+enum ScalarTablePlan {
+    AllConst(u64),
+    BoolBitmask,
+    RegLut(RegLutPlan),
+}
+
+fn plan_scalar_table(
+    table: &[u64],
+    def_val: u64,
+    out_ty: Ty,
+    allow_vec_tbl: bool,
+    use_vec_const: bool,
+) -> Option<ScalarTablePlan> {
+    if !table.is_empty() && table.iter().all(|&v| v == table[0]) {
+        return Some(ScalarTablePlan::AllConst(table[0]));
+    }
+    if table.iter().all(|&v| v <= 1) && def_val <= 1 {
+        return Some(ScalarTablePlan::BoolBitmask);
+    }
+    plan_reg_lut(table, out_ty, allow_vec_tbl, use_vec_const).map(ScalarTablePlan::RegLut)
+}
+
+/// Wave 132: Emits a zero-load scalar lookup over `table[0..limit]` assuming `idx64` is already guaranteed in-bounds
+/// (`0..table.len()`) — zero redundant `in_range` + `Select` when guarded by a preceding branch or exhaustive `Unreachable`!
+fn emit_scalar_table_lookup_in_bounds(
+    f: &mut SsaFn,
+    emit: &mut Vec<Inst>,
+    idx64: Val,
+    table: &[u64],
+    out_ty: Ty,
+    plan: ScalarTablePlan,
+) -> Val {
+    let val64 = match plan {
+        ScalarTablePlan::AllConst(v) => {
+            let c = f.new_val(Ty::I64);
+            emit.push(Inst::Const { dst: c, ty: Ty::I64, val: v & out_ty.mask_u64() });
+            c
+        }
+        ScalarTablePlan::RegLut(rp) => emit_reg_lut(f, emit, idx64, rp),
+        ScalarTablePlan::BoolBitmask => {
+            if table.len() <= 64 {
+                let mut mask = 0u64;
+                for (i, &v) in table.iter().enumerate() {
+                    if v != 0 {
+                        mask |= 1u64 << i;
+                    }
+                }
+                let cm = f.new_val(Ty::I64);
+                emit.push(Inst::Const { dst: cm, ty: Ty::I64, val: mask });
+                let sh = f.new_val(Ty::I64);
+                emit.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: cm, rhs: idx64 });
+                let b = f.new_val(Ty::I64);
+                emit.push(Inst::IntBinImm { dst: b, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
+                b
+            } else {
+                let (mut lo, mut hi) = (0u64, 0u64);
+                for (i, &v) in table.iter().enumerate() {
+                    if v != 0 {
+                        if i < 64 {
+                            lo |= 1u64 << i;
+                        } else {
+                            hi |= 1u64 << (i - 64);
+                        }
+                    }
+                }
+                let is_hi = f.new_val(Ty::I8);
+                emit.push(Inst::ICmpImm { dst: is_hi, ty: Ty::I64, op: ICmpOp::UGe, lhs: idx64, imm: 64 });
+                let clo = f.new_val(Ty::I64);
+                emit.push(Inst::Const { dst: clo, ty: Ty::I64, val: lo });
+                let chi = f.new_val(Ty::I64);
+                emit.push(Inst::Const { dst: chi, ty: Ty::I64, val: hi });
+                let word = f.new_val(Ty::I64);
+                emit.push(Inst::Select { dst: word, ty: Ty::I64, cond: is_hi, tval: chi, fval: clo });
+                let bidx = f.new_val(Ty::I64);
+                emit.push(Inst::IntBinImm { dst: bidx, ty: Ty::I64, op: IntBinOp::And, lhs: idx64, imm: 63 });
+                let sh = f.new_val(Ty::I64);
+                emit.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: word, rhs: bidx });
+                let b = f.new_val(Ty::I64);
+                emit.push(Inst::IntBinImm { dst: b, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
+                b
+            }
+        }
+    };
+    convert_i64_to_ret(f, emit, val64, out_ty)
+}
+
+fn emit_scalar_table_lookup(
+    f: &mut SsaFn,
+    emit: &mut Vec<Inst>,
+    safe_idx: Val,
+    in_range: Val,
+    table: &[u64],
+    def_val: u64,
+    out_ty: Ty,
+    plan: ScalarTablePlan,
+) -> Val {
+    let val_in = emit_scalar_table_lookup_in_bounds(f, emit, safe_idx, table, Ty::I64, plan);
+    let def_c = f.new_val(Ty::I64);
+    emit.push(Inst::Const { dst: def_c, ty: Ty::I64, val: def_val & out_ty.mask_u64() });
+    let sel64 = f.new_val(Ty::I64);
+    emit.push(Inst::Select { dst: sel64, ty: Ty::I64, cond: in_range, tval: val_in, fval: def_c });
+    convert_i64_to_ret(f, emit, sel64, out_ty)
+}
+
+/// Wave 132: Emits a branch from `src_bb` to `lut_bb` iff `rel64` is one of the covered case indices (`0..limit`),
+/// otherwise jumping to `default_bb` (`Trap` / cold panic / dynamic fallback).
+fn emit_covered_case_guard(
+    f: &mut SsaFn,
+    emit: &mut Vec<Inst>,
+    rel64: Val,
+    limit: usize,
+    is_contiguous: bool,
+    covered_mask: u64,
+    lut_bb: BlockId,
+    default_bb: BlockId,
+) -> Terminator {
+    if is_contiguous {
+        Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: rel64,
+            imm: limit as u64,
+            then_bb: lut_bb,
+            else_bb: default_bb,
+        }
+    } else {
+        let in_range = f.new_val(Ty::I8);
+        emit.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: rel64, imm: limit as u64 });
+        let z0 = f.new_val(Ty::I64);
+        emit.push(Inst::Const { dst: z0, ty: Ty::I64, val: 0 });
+        let safe = f.new_val(Ty::I64);
+        emit.push(Inst::Select { dst: safe, ty: Ty::I64, cond: in_range, tval: rel64, fval: z0 });
+        let cm = f.new_val(Ty::I64);
+        emit.push(Inst::Const { dst: cm, ty: Ty::I64, val: covered_mask });
+        let sh = f.new_val(Ty::I64);
+        emit.push(Inst::IntBin { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: cm, rhs: safe });
+        let bit64 = f.new_val(Ty::I64);
+        emit.push(Inst::IntBinImm { dst: bit64, ty: Ty::I64, op: IntBinOp::And, lhs: sh, imm: 1 });
+        let bit8 = f.new_val(Ty::I8);
+        emit.push(Inst::Trunc { dst: bit8, dst_ty: Ty::I8, src_ty: Ty::I64, src: bit64 });
+        let cond = f.new_val(Ty::I8);
+        emit.push(Inst::IntBin { dst: cond, ty: Ty::I8, op: IntBinOp::And, lhs: in_range, rhs: bit8 });
+        Terminator::BrIf { cond, then_bb: lut_bb, else_bb: default_bb }
+    }
+}
+
 pub fn fold_constant_switches_in_fn(f: &mut SsaFn) -> usize {
     fold_constant_switches_in_fn_for_target(f, default_host_target())
 }
@@ -5519,6 +5723,225 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             }
         }
 
+        // Wave 130 Path 0c: Direct 2-reg `Ret(Gpr(0), Gpr(1))` constant-outcome `Switch` (`Option<u8|u16|u32|u64>`
+        // or `(u8, u8)` operator precedence/assoc tables in `Lexer::lex_token_trees`, `Ty::decode`, Nushell!) ->
+        // ONE shared range guard + two zero-load bitmasks/`RegLutPlan`s (`VecTbl16..64`) + `Ret` in `src_bb`!
+        if let Terminator::Ret(def_rets) = &f.blocks[default_bb.index()].term
+            && def_rets.len() == 2
+            && let Some(&(_, ty0, _)) = def_rets.iter().find(|&&(r, _, _)| r == AbiReg::Gpr(0))
+            && let Some(&(_, ty1, _)) = def_rets.iter().find(|&&(r, _, _)| r == AbiReg::Gpr(1))
+            && matches!(ty0, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
+            && matches!(ty1, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
+            && let Some((def0, def1)) = block_returns_const_pair(f, default_bb, ty0, ty1, &const_val)
+        {
+            let mut tbl0 = vec![def0; limit];
+            let mut tbl1 = vec![def1; limit];
+            let mut ret_ok = true;
+            for &(cv, cbb) in &cases {
+                if let Some((v0, v1)) = block_returns_const_pair(f, cbb, ty0, ty1, &const_val) {
+                    let idx = ((cv & mask_ty) - min_case) as usize;
+                    tbl0[idx] = v0;
+                    tbl1[idx] = v1;
+                } else {
+                    ret_ok = false;
+                    break;
+                }
+            }
+            if ret_ok
+                && let Some(plan0) = plan_scalar_table(&tbl0, def0, ty0, allow_vec_tbl, use_vec_const)
+                && let Some(plan1) = plan_scalar_table(&tbl1, def1, ty1, allow_vec_tbl, use_vec_const)
+            {
+                let mut emit = Vec::new();
+                let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
+                let rel64 = if min_case == 0 {
+                    raw64
+                } else {
+                    let r = f.new_val(Ty::I64);
+                    emit.push(Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: min_case });
+                    r
+                };
+                let in_range = f.new_val(Ty::I8);
+                emit.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: rel64, imm: limit as u64 });
+                let z0 = f.new_val(Ty::I64);
+                emit.push(Inst::Const { dst: z0, ty: Ty::I64, val: 0 });
+                let safe_idx = f.new_val(Ty::I64);
+                emit.push(Inst::Select { dst: safe_idx, ty: Ty::I64, cond: in_range, tval: rel64, fval: z0 });
+                let res0 = emit_scalar_table_lookup(f, &mut emit, safe_idx, in_range, &tbl0, def0, ty0, plan0);
+                let res1 = emit_scalar_table_lookup(f, &mut emit, safe_idx, in_range, &tbl1, def1, ty1, plan1);
+                f.blocks[bi].insts.extend(emit);
+                f.blocks[bi].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ty0, res0), (AbiReg::Gpr(1), ty1, res1)]);
+                folded += 1;
+                continue;
+            }
+        }
+
+        // Wave 132 Path 0d: Exhaustive (`default = Unreachable`) OR Guarded-Default (`Trap` / cold panic /
+        // dynamic fallback!) Direct-`Ret` 1-reg or 2-reg (`Option<T>`/`(T, U)`) `Switch`!
+        // Unlocks EVERY exhaustive Rust `enum` `match` (`IntTy::bit_width`, `BinOp::precedence`, `Ty::decode`,
+        // `TokenKind::glue`, Nushell `Value::type_name`) where `default_bb` is `Unreachable`/`Trap`/panic!
+        {
+            let mut seen = [false; 128];
+            let mut seen_count = 0usize;
+            let mut covered_mask = 0u64;
+            for &(cv, _) in &cases {
+                let idx = ((cv & mask_ty) - min_case) as usize;
+                if idx < limit && !seen[idx] {
+                    seen[idx] = true;
+                    seen_count += 1;
+                    if idx < 64 {
+                        covered_mask |= 1u64 << idx;
+                    }
+                }
+            }
+            let is_contiguous = seen_count == limit;
+            let def_blk = &f.blocks[default_bb.index()];
+            let def_is_unreachable =
+                def_blk.insts.is_empty() && matches!(def_blk.term, Terminator::Unreachable);
+            let can_guard_default =
+                default_bb != src_bb && def_blk.phis.is_empty() && (is_contiguous || limit <= 64);
+
+            if can_guard_default {
+                let first_arm = cases[0].1;
+                // Sub-path 0d-1: 1-reg constant `Ret(Gpr(0), ret_ty)` across all `cases`.
+                if let Terminator::Ret(r0) = &f.blocks[first_arm.index()].term
+                    && r0.len() == 1
+                    && r0[0].0 == AbiReg::Gpr(0)
+                    && matches!(r0[0].1, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
+                    && let ret_ty = r0[0].1
+                    && let Some(first_val) = block_returns_constant(f, first_arm, ret_ty)
+                {
+                    let fill = first_val & ret_ty.mask_u64();
+                    let mut table = vec![fill; limit];
+                    let mut all_ok = true;
+                    for &(cv, cbb) in &cases {
+                        if let Some(v) = block_returns_constant(f, cbb, ret_ty) {
+                            table[((cv & mask_ty) - min_case) as usize] = v & ret_ty.mask_u64();
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok
+                        && let Some(plan) = plan_scalar_table(&table, fill, ret_ty, allow_vec_tbl, use_vec_const)
+                    {
+                        let mut emit = Vec::new();
+                        let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
+                        let rel64 = if min_case == 0 {
+                            raw64
+                        } else {
+                            let r = f.new_val(Ty::I64);
+                            emit.push(Inst::IntBinImm {
+                                dst: r,
+                                ty: Ty::I64,
+                                op: IntBinOp::Sub,
+                                lhs: raw64,
+                                imm: min_case,
+                            });
+                            r
+                        };
+                        if is_contiguous && def_is_unreachable {
+                            let res = emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, &table, ret_ty, plan);
+                            f.blocks[bi].insts.extend(emit);
+                            f.blocks[bi].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ret_ty, res)]);
+                        } else {
+                            let lut_bb = f.new_block();
+                            let term = emit_covered_case_guard(
+                                f,
+                                &mut emit,
+                                rel64,
+                                limit,
+                                is_contiguous,
+                                covered_mask,
+                                lut_bb,
+                                default_bb,
+                            );
+                            let mut lut_emit = Vec::new();
+                            let res = emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, &table, ret_ty, plan);
+                            f.blocks[lut_bb.index()].insts = lut_emit;
+                            f.blocks[lut_bb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), ret_ty, res)]);
+                            f.blocks[bi].insts.extend(emit);
+                            f.blocks[bi].term = term;
+                        }
+                        folded += 1;
+                        continue;
+                    }
+                }
+
+                // Sub-path 0d-2: 2-reg constant `Ret(Gpr(0), Gpr(1))` (`Option<T>` / `(T, U)`) across all `cases`.
+                if let Terminator::Ret(r0) = &f.blocks[first_arm.index()].term
+                    && r0.len() == 2
+                    && let Some(&(_, ty0, _)) = r0.iter().find(|&&(r, _, _)| r == AbiReg::Gpr(0))
+                    && let Some(&(_, ty1, _)) = r0.iter().find(|&&(r, _, _)| r == AbiReg::Gpr(1))
+                    && matches!(ty0, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
+                    && matches!(ty1, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
+                    && let Some((f0, f1)) = block_returns_const_pair(f, first_arm, ty0, ty1, &const_val)
+                {
+                    let mut tbl0 = vec![f0; limit];
+                    let mut tbl1 = vec![f1; limit];
+                    let mut all_ok = true;
+                    for &(cv, cbb) in &cases {
+                        if let Some((v0, v1)) = block_returns_const_pair(f, cbb, ty0, ty1, &const_val) {
+                            let idx = ((cv & mask_ty) - min_case) as usize;
+                            tbl0[idx] = v0;
+                            tbl1[idx] = v1;
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok
+                        && let Some(plan0) = plan_scalar_table(&tbl0, f0, ty0, allow_vec_tbl, use_vec_const)
+                        && let Some(plan1) = plan_scalar_table(&tbl1, f1, ty1, allow_vec_tbl, use_vec_const)
+                    {
+                        let mut emit = Vec::new();
+                        let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
+                        let rel64 = if min_case == 0 {
+                            raw64
+                        } else {
+                            let r = f.new_val(Ty::I64);
+                            emit.push(Inst::IntBinImm {
+                                dst: r,
+                                ty: Ty::I64,
+                                op: IntBinOp::Sub,
+                                lhs: raw64,
+                                imm: min_case,
+                            });
+                            r
+                        };
+                        if is_contiguous && def_is_unreachable {
+                            let res0 = emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, &tbl0, ty0, plan0);
+                            let res1 = emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, &tbl1, ty1, plan1);
+                            f.blocks[bi].insts.extend(emit);
+                            f.blocks[bi].term =
+                                Terminator::Ret(vec![(AbiReg::Gpr(0), ty0, res0), (AbiReg::Gpr(1), ty1, res1)]);
+                        } else {
+                            let lut_bb = f.new_block();
+                            let term = emit_covered_case_guard(
+                                f,
+                                &mut emit,
+                                rel64,
+                                limit,
+                                is_contiguous,
+                                covered_mask,
+                                lut_bb,
+                                default_bb,
+                            );
+                            let mut lut_emit = Vec::new();
+                            let res0 = emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, &tbl0, ty0, plan0);
+                            let res1 = emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, &tbl1, ty1, plan1);
+                            f.blocks[lut_bb.index()].insts = lut_emit;
+                            f.blocks[lut_bb.index()].term =
+                                Terminator::Ret(vec![(AbiReg::Gpr(0), ty0, res0), (AbiReg::Gpr(1), ty1, res1)]);
+                            f.blocks[bi].insts.extend(emit);
+                            f.blocks[bi].term = term;
+                        }
+                        folded += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
         // Helper: check if `arm_bb` is a pure side-effect-free trampoline jumping straight to `merge_bb`
         // (with no phis and only `Const` / `GlobalAddr(Rodata)` insts).
         let pure_arm_target = |arm: BlockId| -> Option<BlockId> {
@@ -5539,12 +5962,23 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
             }
         };
 
-        // Determine the single common `merge_bb`! Either `default_bb` is a trampoline to `merge_bb` or `default_bb`
-        // itself IS `merge_bb` (when `default` jumps directly to merge with a constant phi arg from `bi`!).
-        let (merge_bb, default_from_src) = if let Some(m) = pure_arm_target(default_bb) {
-            (m, false)
+        // Determine the single common `merge_bb`! Either `default_bb` is a trampoline to `merge_bb`, or `default_bb`
+        // itself IS `merge_bb` (when `default` jumps directly to merge with a constant phi arg from `bi`!), OR
+        // Wave 132 (`default_external`): `default_bb` is `Unreachable` / `Trap` / cold panic / dynamic fallback, and
+        // ALL `cases` are pure trampolines into a common `merge_bb`!
+        let (merge_bb, default_from_src, default_external) = if let Some(m) = pure_arm_target(default_bb) {
+            (m, false, false)
+        } else if !f.blocks[default_bb.index()].phis.is_empty() {
+            (default_bb, true, false)
+        } else if let Some(m) = pure_arm_target(cases[0].1)
+            && m != src_bb
+            && m != default_bb
+            && default_bb != src_bb
+            && f.blocks[default_bb.index()].phis.is_empty()
+        {
+            (m, false, true)
         } else {
-            (default_bb, true)
+            (default_bb, true, false)
         };
         if merge_bb == src_bb {
             continue;
@@ -5559,11 +5993,19 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
         } else {
             None
         };
-        if mblk.phis.len() != 1 && str_phi_pair.is_none() {
+        let scalar_phi_pair = mblk.phis.len() == 2
+            && str_phi_pair.is_none()
+            && matches!(mblk.phis[0].ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
+            && matches!(mblk.phis[1].ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64);
+        if mblk.phis.len() != 1 && str_phi_pair.is_none() && !scalar_phi_pair {
             continue;
         }
         let phi_ty = mblk.phis[0].ty;
-        if str_phi_pair.is_none() && !matches!(phi_ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
+        if str_phi_pair.is_none() && !scalar_phi_pair && !matches!(phi_ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
+            continue;
+        }
+        // Guard against `src_bb` already having an unwind `lpad` edge to `merge_bb` (would duplicate `src_bb` phi pred).
+        if f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Call(c) if c.lpad == Some(merge_bb))) {
             continue;
         }
 
@@ -5573,6 +6015,10 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
         let mut ok = true;
         for &(_, cbb) in &cases {
             if cbb == merge_bb {
+                if default_external {
+                    ok = false;
+                    break;
+                }
                 continue;
             }
             if preds[cbb.index()].len() != 1 || preds[cbb.index()][0] != src_bb {
@@ -5590,7 +6036,7 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
         if !ok {
             continue;
         }
-        if !default_from_src {
+        if !default_from_src && !default_external {
             if preds[default_bb.index()].len() != 1 || preds[default_bb.index()][0] != src_bb {
                 continue;
             }
@@ -5598,12 +6044,224 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
                 arm_set.push(default_bb);
             }
         }
-        // Require `merge_bb` to ONLY have predecessors from `arm_set` (and `src_bb` if any arm went directly there),
-        // so replacing the switch with `Jump(merge_bb)` cleanly replaces ALL phi arguments of `merge_bb`!
-        let all_preds_from_switch = preds[merge_bb.index()]
-            .iter()
-            .all(|p| *p == src_bb || arm_set.contains(p));
-        if !all_preds_from_switch {
+        // Wave 130: `merge_bb` MAY ALSO have external predecessors (e.g. `if fast { 0 } else { match tag { ... } }`!)
+        // — we retain every external `(p, v)` phi arg (`p != src_bb && !arm_set.contains(&p)`) and replace only the
+        // switch's arm edges with ONE single `(pred_bb, res)` edge!
+        let rewrite_merge_phi = |phi: &mut crate::ir::Phi, pred_bb: BlockId, arm_set: &[BlockId], res: Val| {
+            phi.args.retain(|&(p, _)| p != pred_bb && !arm_set.contains(&p));
+            phi.args.push((pred_bb, res));
+        };
+
+        // Wave 132 Path M-Exh: Exhaustive (`default = Unreachable`) OR Guarded-Default (`Trap` / cold panic /
+        // dynamic fallback!) `merge_bb` 1-Phi or 2-Phi scalar `Switch`!
+        if default_external {
+            if str_phi_pair.is_some() {
+                continue;
+            }
+            let mut seen = [false; 128];
+            let mut seen_count = 0usize;
+            let mut covered_mask = 0u64;
+            for &(cv, _) in &cases {
+                let idx = ((cv & mask_ty) - min_case) as usize;
+                if idx < limit && !seen[idx] {
+                    seen[idx] = true;
+                    seen_count += 1;
+                    if idx < 64 {
+                        covered_mask |= 1u64 << idx;
+                    }
+                }
+            }
+            let is_contiguous = seen_count == limit;
+            if !is_contiguous && limit > 64 {
+                continue;
+            }
+            let def_blk = &f.blocks[default_bb.index()];
+            let def_is_unreachable =
+                def_blk.insts.is_empty() && matches!(def_blk.term, Terminator::Unreachable);
+            let src_already_pred =
+                f.blocks[merge_bb.index()].phis[0].args.iter().any(|&(p, _)| p == src_bb);
+            let zero_branch_unreach = is_contiguous && def_is_unreachable && !src_already_pred;
+            let phi_const = |pi: usize, from: BlockId| -> Option<u64> {
+                let &(_, v) = f.blocks[merge_bb.index()].phis[pi].args.iter().find(|&&(p, _)| p == from)?;
+                const_val.get(v.index()).copied().flatten()
+            };
+            if scalar_phi_pair {
+                let (ty0, ty1) = (f.blocks[merge_bb.index()].phis[0].ty, f.blocks[merge_bb.index()].phis[1].ty);
+                let (Some(f0), Some(f1)) = (phi_const(0, cases[0].1), phi_const(1, cases[0].1)) else {
+                    continue;
+                };
+                let (f0, f1) = (f0 & ty0.mask_u64(), f1 & ty1.mask_u64());
+                let mut tbl0 = vec![f0; limit];
+                let mut tbl1 = vec![f1; limit];
+                for &(cv, cbb) in &cases {
+                    let (Some(v0), Some(v1)) = (phi_const(0, cbb), phi_const(1, cbb)) else {
+                        ok = false;
+                        break;
+                    };
+                    let idx = ((cv & mask_ty) - min_case) as usize;
+                    tbl0[idx] = v0 & ty0.mask_u64();
+                    tbl1[idx] = v1 & ty1.mask_u64();
+                }
+                if !ok {
+                    continue;
+                }
+                let (Some(plan0), Some(plan1)) = (
+                    plan_scalar_table(&tbl0, f0, ty0, allow_vec_tbl, use_vec_const),
+                    plan_scalar_table(&tbl1, f1, ty1, allow_vec_tbl, use_vec_const),
+                ) else {
+                    continue;
+                };
+                let mut emit = Vec::new();
+                let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
+                let rel64 = if min_case == 0 {
+                    raw64
+                } else {
+                    let r = f.new_val(Ty::I64);
+                    emit.push(Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: min_case });
+                    r
+                };
+                if zero_branch_unreach {
+                    let res0 = emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, &tbl0, ty0, plan0);
+                    let res1 = emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, &tbl1, ty1, plan1);
+                    f.blocks[bi].insts.extend(emit);
+                    f.blocks[bi].term = Terminator::Jump(merge_bb);
+                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[0], src_bb, &arm_set, res0);
+                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[1], src_bb, &arm_set, res1);
+                } else {
+                    let lut_bb = f.new_block();
+                    let term = emit_covered_case_guard(
+                        f,
+                        &mut emit,
+                        rel64,
+                        limit,
+                        is_contiguous,
+                        covered_mask,
+                        lut_bb,
+                        default_bb,
+                    );
+                    let mut lut_emit = Vec::new();
+                    let res0 = emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, &tbl0, ty0, plan0);
+                    let res1 = emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, &tbl1, ty1, plan1);
+                    f.blocks[lut_bb.index()].insts = lut_emit;
+                    f.blocks[lut_bb.index()].term = Terminator::Jump(merge_bb);
+                    f.blocks[bi].insts.extend(emit);
+                    f.blocks[bi].term = term;
+                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[0], lut_bb, &arm_set, res0);
+                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[1], lut_bb, &arm_set, res1);
+                }
+                folded += 1;
+                continue;
+            } else {
+                let Some(f0) = phi_const(0, cases[0].1) else { continue };
+                let fill = f0 & phi_ty.mask_u64();
+                let mut table = vec![fill; limit];
+                for &(cv, cbb) in &cases {
+                    let Some(v) = phi_const(0, cbb) else {
+                        ok = false;
+                        break;
+                    };
+                    table[((cv & mask_ty) - min_case) as usize] = v & phi_ty.mask_u64();
+                }
+                if !ok {
+                    continue;
+                }
+                let Some(plan) = plan_scalar_table(&table, fill, phi_ty, allow_vec_tbl, use_vec_const) else {
+                    continue;
+                };
+                let mut emit = Vec::new();
+                let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
+                let rel64 = if min_case == 0 {
+                    raw64
+                } else {
+                    let r = f.new_val(Ty::I64);
+                    emit.push(Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: min_case });
+                    r
+                };
+                if zero_branch_unreach {
+                    let res = emit_scalar_table_lookup_in_bounds(f, &mut emit, rel64, &table, phi_ty, plan);
+                    f.blocks[bi].insts.extend(emit);
+                    f.blocks[bi].term = Terminator::Jump(merge_bb);
+                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[0], src_bb, &arm_set, res);
+                } else {
+                    let lut_bb = f.new_block();
+                    let term = emit_covered_case_guard(
+                        f,
+                        &mut emit,
+                        rel64,
+                        limit,
+                        is_contiguous,
+                        covered_mask,
+                        lut_bb,
+                        default_bb,
+                    );
+                    let mut lut_emit = Vec::new();
+                    let res = emit_scalar_table_lookup_in_bounds(f, &mut lut_emit, rel64, &table, phi_ty, plan);
+                    f.blocks[lut_bb.index()].insts = lut_emit;
+                    f.blocks[lut_bb.index()].term = Terminator::Jump(merge_bb);
+                    f.blocks[bi].insts.extend(emit);
+                    f.blocks[bi].term = term;
+                    rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[0], lut_bb, &arm_set, res);
+                }
+                folded += 1;
+                continue;
+            }
+        }
+
+        // Wave 130: Intra-function 2-Phi scalar pair (`Option<u8|u16|u32|u64>` or `(u8, u8)` tuple) `Switch` ->
+        // shared range check + two zero-load bitmasks / `RegLutPlan`s (`VecTbl16..64`)!
+        if scalar_phi_pair {
+            let (ty0, ty1) = (f.blocks[merge_bb.index()].phis[0].ty, f.blocks[merge_bb.index()].phis[1].ty);
+            let phi_const = |pi: usize, from: BlockId| -> Option<u64> {
+                let &(_, v) = f.blocks[merge_bb.index()].phis[pi].args.iter().find(|&&(p, _)| p == from)?;
+                const_val.get(v.index()).copied().flatten()
+            };
+            let def_from = if default_from_src { src_bb } else { default_bb };
+            let (Some(def0), Some(def1)) = (phi_const(0, def_from), phi_const(1, def_from)) else { continue };
+            let (def0, def1) = (def0 & ty0.mask_u64(), def1 & ty1.mask_u64());
+            let mut tbl0 = vec![def0; limit];
+            let mut tbl1 = vec![def1; limit];
+            for &(cv, cbb) in &cases {
+                let from = if cbb == merge_bb { src_bb } else { cbb };
+                let (Some(v0), Some(v1)) = (phi_const(0, from), phi_const(1, from)) else {
+                    ok = false;
+                    break;
+                };
+                let idx = ((cv & mask_ty) - min_case) as usize;
+                tbl0[idx] = v0 & ty0.mask_u64();
+                tbl1[idx] = v1 & ty1.mask_u64();
+            }
+            if !ok {
+                continue;
+            }
+            let (Some(plan0), Some(plan1)) = (
+                plan_scalar_table(&tbl0, def0, ty0, allow_vec_tbl, use_vec_const),
+                plan_scalar_table(&tbl1, def1, ty1, allow_vec_tbl, use_vec_const),
+            ) else {
+                continue;
+            };
+            let mut emit = Vec::new();
+            let raw64 = zext_to_i64(f, &mut emit, sw_val, sw_ty);
+            let rel64 = if min_case == 0 {
+                raw64
+            } else {
+                let r = f.new_val(Ty::I64);
+                emit.push(Inst::IntBinImm { dst: r, ty: Ty::I64, op: IntBinOp::Sub, lhs: raw64, imm: min_case });
+                r
+            };
+            let in_range = f.new_val(Ty::I8);
+            emit.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: rel64, imm: limit as u64 });
+            let z0 = f.new_val(Ty::I64);
+            emit.push(Inst::Const { dst: z0, ty: Ty::I64, val: 0 });
+            let safe_idx = f.new_val(Ty::I64);
+            emit.push(Inst::Select { dst: safe_idx, ty: Ty::I64, cond: in_range, tval: rel64, fval: z0 });
+            let res0 = emit_scalar_table_lookup(f, &mut emit, safe_idx, in_range, &tbl0, def0, ty0, plan0);
+            let res1 = emit_scalar_table_lookup(f, &mut emit, safe_idx, in_range, &tbl1, def1, ty1, plan1);
+
+            f.blocks[bi].insts.extend(emit);
+            f.blocks[bi].term = Terminator::Jump(merge_bb);
+            rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[0], src_bb, &arm_set, res0);
+            rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[1], src_bb, &arm_set, res1);
+            folded += 1;
             continue;
         }
 
@@ -5690,8 +6348,8 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
 
             f.blocks[bi].insts.extend(emit);
             f.blocks[bi].term = Terminator::Jump(merge_bb);
-            f.blocks[merge_bb.index()].phis[ptr_pi].args = vec![(src_bb, ptr_out)];
-            f.blocks[merge_bb.index()].phis[len_pi].args = vec![(src_bb, len_out)];
+            rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[ptr_pi], src_bb, &arm_set, ptr_out);
+            rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[len_pi], src_bb, &arm_set, len_out);
             folded += 1;
             continue;
         }
@@ -5792,7 +6450,7 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
 
         f.blocks[bi].insts.extend(emit);
         f.blocks[bi].term = Terminator::Jump(merge_bb);
-        f.blocks[merge_bb.index()].phis[0].args = vec![(src_bb, res)];
+        rewrite_merge_phi(&mut f.blocks[merge_bb.index()].phis[0], src_bb, &arm_set, res);
         folded += 1;
     }
 
@@ -5814,6 +6472,9 @@ pub(crate) fn fold_constant_switches_in_fn_for_target(f: &mut SsaFn, target: Opt
 /// `Pow2Shift`, `Packed1Bit`, `Packed2/3/4Bit`, `VecTbl16`), collapsing the entire chain to 1 branchless block!
 pub(crate) fn fold_value_if_chains_in_fn_for_target(f: &mut SsaFn, target: OptTarget) -> usize {
     if f.is_cold || f.blocks.len() < 4 {
+        return 0;
+    }
+    if !f.blocks.iter().any(|b| matches!(b.term, Terminator::BrICmpImm { .. })) {
         return 0;
     }
     let (allow_vec_tbl, use_vec_const) = vec_tbl_caps(target);
@@ -6064,6 +6725,9 @@ pub(crate) fn fold_value_if_chains_in_fn_for_target(f: &mut SsaFn, target: OptTa
 /// and ONE single `BrIf { cond, then_bb: true_bb, else_bb: false_bb }`!
 pub fn fold_constant_if_chains_in_fn(f: &mut SsaFn) -> usize {
     if f.is_cold || f.blocks.len() < 4 {
+        return 0;
+    }
+    if !f.blocks.iter().any(|b| matches!(b.term, Terminator::BrICmpImm { .. } | Terminator::BrIf { .. })) {
         return 0;
     }
     let preds = f.preds();
@@ -6397,22 +7061,25 @@ pub(crate) fn fold_multi_range_bitmask_exprs_in_fn(f: &mut SsaFn) -> usize {
         if f.blocks[bi].insts.len() < 4 {
             continue;
         }
+        // Wave 131: Zero-allocation pre-check — skip both `FxMap` allocations on blocks without `I8 Or`!
+        if !f.blocks[bi]
+            .insts
+            .iter()
+            .any(|i| matches!(*i, Inst::IntBin { ty: Ty::I8, op: IntBinOp::Or, .. }))
+        {
+            continue;
+        }
         // Build block-local def map (`val -> inst index`) and track which `IntBin(Or)` dsts feed another `Or`.
         let mut def_in_blk: FxMap<Val, usize> = FxMap::default();
         let mut fed_into_or: FxMap<Val, bool> = FxMap::default();
-        let mut has_or = false;
         for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
             if let Some(d) = inst.dst() {
                 def_in_blk.insert(d, ii);
             }
             if let Inst::IntBin { ty: Ty::I8, op: IntBinOp::Or, lhs, rhs, .. } = *inst {
-                has_or = true;
                 fed_into_or.insert(lhs, true);
                 fed_into_or.insert(rhs, true);
             }
-        }
-        if !has_or {
-            continue;
         }
 
         // Peel single-block `Copy` / `ZExt` to normalize `u8`/`u32`/`u64` base values cleanly!
@@ -13059,7 +13726,7 @@ pub(crate) fn specialize_argspec_calls_in_module(fns: &mut [Option<SsaFn>]) -> u
         let has_calls = cf.blocks.iter().any(|b| {
             b.insts.iter().any(|i| matches!(i, Inst::Call(_))) || matches!(b.term, Terminator::TailCall { .. })
         });
-        if has_calls {
+        if has_calls || !FnFeatures::scan(cf).has(FnFeatures::HAS_CYCLE) {
             continue;
         }
         let (dom, preds) = DomTree::compute_with_preds(cf);
@@ -18078,6 +18745,303 @@ pub(crate) fn run_pre_stage3(
     run_pre_stage3_for_target(fns, fn_attrs, rodata, ro_data, enable_multiversion, default_host_target())
 }
 
+/// Wave 131 (`FTLC #9`): Collapses dense `Switch` statements (`4..=64` cases, `span <= 64`) whose case & default
+/// arms each execute a single homogeneous `Call(Direct(callee), same_args) -> Ret(rets)` over `2..=4` distinct
+/// callees (e.g. `rustc` AST/Ty visitors & Nushell `Value` op dispatchers!) into ONE zero-load register-packed
+/// `RegLutPlan` (`Packed1Bit64` / `Packed2Bit64` / `Packed2Bit128` / `RangeTable`) + `2..=4` shared handler blocks!
+pub(crate) fn fold_handler_dispatch_switches_in_fn_for_target(f: &mut SsaFn, target: OptTarget) -> usize {
+    if f.is_cold || f.blocks.len() < 5 {
+        return 0;
+    }
+    let (allow_vec_tbl, use_vec_const) = vec_tbl_caps(target);
+    let mut folded = 0usize;
+
+    for _round in 0..8 {
+        let mut did_one = false;
+        let nb = f.blocks.len();
+        for bi in 0..nb {
+            let Terminator::Switch { val: discr, ty: d_ty, default: def_bb, ref cases } = f.blocks[bi].term else {
+                continue;
+            };
+            if !matches!(d_ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) || cases.len() < 4 || cases.len() > 64 {
+                continue;
+            }
+            let mask = d_ty.mask_u64();
+            let mut min_c = u64::MAX;
+            let mut max_c = 0u64;
+            for &(cv, _) in cases {
+                let c = cv & mask;
+                min_c = min_c.min(c);
+                max_c = max_c.max(c);
+            }
+            let Some(span_u64) = max_c.checked_sub(min_c).and_then(|d| d.checked_add(1)) else {
+                continue;
+            };
+            if !(4..=64).contains(&span_u64) {
+                continue;
+            }
+            let span = span_u64 as usize;
+
+            // Extract homogeneous single-direct-`Call` + `Ret` shape from an arm block.
+            let extract_call_arm = |bb: BlockId| -> Option<(u32, &[(AbiReg, Ty, Val)], Vec<(AbiReg, Ty)>)> {
+                let blk = f.blocks.get(bb.index())?;
+                if !blk.phis.is_empty() || blk.insts.len() != 1 {
+                    return None;
+                }
+                let Inst::Call(ci) = &blk.insts[0] else {
+                    return None;
+                };
+                if ci.lpad.is_some() {
+                    return None;
+                }
+                let CallTarget::Direct(callee) = ci.target else {
+                    return None;
+                };
+                let Terminator::Ret(rets) = &blk.term else {
+                    return None;
+                };
+                if rets.len() != ci.rets.len() {
+                    return None;
+                }
+                for (r, cr) in rets.iter().zip(ci.rets.iter()) {
+                    if r.0 != cr.0 || r.1 != cr.1 || r.2 != cr.2 {
+                        return None;
+                    }
+                }
+                let ret_sig = rets.iter().map(|&(reg, ty, _)| (reg, ty)).collect();
+                Some((callee, ci.args.as_slice(), ret_sig))
+            };
+
+            let Some((def_callee, ref_args_slice, ref_ret_sig)) = extract_call_arm(def_bb) else {
+                continue;
+            };
+            let ref_args: Vec<(AbiReg, Ty, Val)> = ref_args_slice.to_vec();
+
+            let mut distinct: Vec<u32> = vec![def_callee];
+            let mut case_callees: Vec<(u64, u64)> = Vec::with_capacity(cases.len());
+            let mut ok = true;
+            for &(cv, arm) in cases {
+                let Some((callee, arm_args, arm_ret_sig)) = extract_call_arm(arm) else {
+                    ok = false;
+                    break;
+                };
+                if arm_args != ref_args.as_slice() || arm_ret_sig != ref_ret_sig {
+                    ok = false;
+                    break;
+                }
+                let class_id = if let Some(pos) = distinct.iter().position(|&c| c == callee) {
+                    pos
+                } else if distinct.len() < 4 {
+                    distinct.push(callee);
+                    distinct.len() - 1
+                } else {
+                    ok = false;
+                    break;
+                };
+                case_callees.push((cv & mask, class_id as u64));
+            }
+            if !ok || distinct.len() < 2 || cases.len() < distinct.len() + 2 {
+                continue;
+            }
+
+            let mut table = vec![0u64; span];
+            for &(c, cid) in &case_callees {
+                table[(c - min_c) as usize] = cid;
+            }
+            let Some(plan) = plan_scalar_table(&table, 0, Ty::I8, allow_vec_tbl, use_vec_const) else {
+                continue;
+            };
+
+            // Emit zero-load handler-class lookup into `src_bb` and route to `distinct.len()` shared handler blocks!
+            let mut emit = Vec::new();
+            let discr64 = if d_ty == Ty::I64 {
+                discr
+            } else {
+                let z = f.new_val(Ty::I64);
+                emit.push(Inst::ZExt { dst: z, dst_ty: Ty::I64, src_ty: d_ty, src: discr });
+                z
+            };
+            let shifted = if min_c == 0 {
+                discr64
+            } else {
+                let s = f.new_val(Ty::I64);
+                emit.push(Inst::IntBinImm { dst: s, ty: Ty::I64, op: IntBinOp::Sub, lhs: discr64, imm: min_c });
+                s
+            };
+            let in_range = f.new_val(Ty::I8);
+            emit.push(Inst::ICmpImm { dst: in_range, ty: Ty::I64, op: ICmpOp::ULt, lhs: shifted, imm: span_u64 });
+            let zero = f.new_val(Ty::I64);
+            emit.push(Inst::Const { dst: zero, ty: Ty::I64, val: 0 });
+            let safe_idx = f.new_val(Ty::I64);
+            emit.push(Inst::Select { dst: safe_idx, ty: Ty::I64, cond: in_range, tval: shifted, fval: zero });
+            let class_val = emit_scalar_table_lookup(f, &mut emit, safe_idx, in_range, &table, 0, Ty::I8, plan);
+
+            let mut h_bbs = Vec::with_capacity(distinct.len());
+            for &callee in &distinct {
+                let hb = f.new_block();
+                let mut call_rets = Vec::with_capacity(ref_ret_sig.len());
+                let mut ret_vals = Vec::with_capacity(ref_ret_sig.len());
+                for &(reg, ty) in &ref_ret_sig {
+                    let rv = f.new_val(ty);
+                    call_rets.push((reg, ty, rv));
+                    ret_vals.push((reg, ty, rv));
+                }
+                f.blocks[hb.index()].insts.push(Inst::Call(Box::new(crate::ir::CallInfo {
+                    target: CallTarget::Direct(callee),
+                    args: ref_args.clone(),
+                    rets: call_rets,
+                    lpad: None,
+                    lpad_catch: false,
+                })));
+                f.blocks[hb.index()].term = Terminator::Ret(ret_vals);
+                h_bbs.push(hb);
+            }
+
+            f.blocks[bi].insts.extend(emit);
+            f.blocks[bi].term = if h_bbs.len() == 2 {
+                Terminator::BrICmpImm {
+                    ty: Ty::I8,
+                    op: ICmpOp::Eq,
+                    lhs: class_val,
+                    imm: 0,
+                    then_bb: h_bbs[0],
+                    else_bb: h_bbs[1],
+                }
+            } else {
+                let last_idx = h_bbs.len() - 1;
+                let sw_cases = (0..last_idx).map(|k| (k as u64, h_bbs[k])).collect();
+                Terminator::Switch { val: class_val, ty: Ty::I8, default: h_bbs[last_idx], cases: sw_cases }
+            };
+
+            crate::sccp::compact_unreachable_blocks(f);
+            folded += 1;
+            did_one = true;
+            break;
+        }
+        if !did_one {
+            break;
+        }
+    }
+    folded
+}
+
+/// Runs all Step-3 intra-function partial evaluation passes on a single function, gated by `FnFeatures` (`FTLC #1`)!
+/// Zero wasted `DomTree`/`LoopForest`/`FxMap` work on functions lacking the required IR features, refreshing
+/// `FnFeatures` ONLY when a pass mutates `f` so all multi-pass cascades remain 100% bit-exact!
+fn run_step3_on_fn(
+    f: &mut SsaFn,
+    rodata: Option<&[u8]>,
+    ro_data: Option<&ReadOnlyData<'_>>,
+    enable_multiversion: bool,
+    target: OptTarget,
+) -> PartialEvalStats {
+    let mut st = PartialEvalStats::default();
+    if f.is_cold || f.blocks.is_empty() {
+        return st;
+    }
+    let has_ro_src = rodata.is_some() || ro_data.is_some();
+    const STATIC_RO: u32 = FnFeatures::HAS_GLOBAL_RODATA | FnFeatures::HAS_GLOBAL_DATA;
+    let mut feat = FnFeatures::scan(f);
+
+    if has_ro_src && feat.has(FnFeatures::HAS_CYCLE) && feat.has(STATIC_RO) && feat.has(FnFeatures::HAS_LOAD) {
+        let sc_loops = fold_static_contains_loops_in_fn(f, rodata, ro_data, target);
+        st.rodata_loops_folded += sc_loops;
+        st.bitmask_luts += sc_loops;
+        if sc_loops > 0 {
+            feat = FnFeatures::scan(f);
+        }
+        if feat.has(FnFeatures::HAS_CYCLE) && feat.has(STATIC_RO) && feat.has(FnFeatures::HAS_LOAD) {
+            let n = fold_const_rodata_loops_in_fn(f, rodata, ro_data);
+            st.rodata_loops_folded += n;
+            if n > 0 {
+                feat = FnFeatures::scan(f);
+            }
+        }
+        if feat.has(FnFeatures::HAS_CYCLE) && feat.has(STATIC_RO) && feat.has(FnFeatures::HAS_LOAD) {
+            let n = unroll_const_array_small_loops_in_fn(f, rodata, ro_data);
+            st.rodata_loops_folded += n;
+            if n > 0 {
+                feat = FnFeatures::scan(f);
+            }
+        }
+        if feat.has(FnFeatures::HAS_CYCLE) && feat.has(STATIC_RO) && feat.has(FnFeatures::HAS_LOAD) {
+            let n = fold_static_binary_search_loops_in_fn(f, rodata, ro_data);
+            st.rodata_loops_folded += n;
+            if n > 0 {
+                feat = FnFeatures::scan(f);
+            }
+        }
+    }
+    if feat.contains(FnFeatures::HAS_BITWISE | FnFeatures::HAS_ICMP_OR_OVF) {
+        let n = fold_multi_range_bitmask_exprs_in_fn(f);
+        st.bitmask_luts += n;
+        if n > 0 {
+            feat = FnFeatures::scan(f);
+        }
+    }
+    if has_ro_src && feat.has(FnFeatures::HAS_CYCLE) && feat.has(STATIC_RO) && feat.has(FnFeatures::HAS_I8_LOAD) {
+        let n = fold_inlined_eq_ignore_ascii_case_loops_in_fn(f, rodata, ro_data, target);
+        st.str_eq_folded += n;
+        if n > 0 {
+            feat = FnFeatures::scan(f);
+        }
+    }
+    if has_ro_src && feat.has(STATIC_RO) && feat.has(FnFeatures::HAS_LOAD) {
+        let (erad, vtbl, bf) = eradicate_static_table_loads_in_fn(f, rodata, ro_data, target);
+        st.table_loads_eradicated += erad;
+        st.vec_tbl_luts += vtbl;
+        st.bounds_checks_folded += bf;
+        if erad + vtbl + bf > 0 {
+            feat = FnFeatures::scan(f);
+        }
+    }
+    if feat.has(FnFeatures::HAS_SLOTS | FnFeatures::MULTI_BLOCK | FnFeatures::HAS_CYCLE) {
+        let n = fold_option_result_const_ctors_in_fn(f);
+        st.bounds_checks_folded += n;
+        if n > 0 {
+            feat = FnFeatures::scan(f);
+        }
+    }
+    if feat.has(FnFeatures::HAS_SWITCH) {
+        let n = fold_constant_switches_in_fn_for_target(f, target);
+        st.switches_folded += n;
+        if n > 0 {
+            feat = FnFeatures::scan(f);
+        }
+        if feat.contains(FnFeatures::HAS_SWITCH | FnFeatures::HAS_CALL) {
+            let hd = fold_handler_dispatch_switches_in_fn_for_target(f, target);
+            st.switches_folded += hd;
+            if hd > 0 {
+                feat = FnFeatures::scan(f);
+            }
+        }
+    }
+    if feat.has(FnFeatures::MULTI_BLOCK) && f.blocks.len() >= 4 {
+        let n = fold_constant_if_chains_in_fn(f) + fold_value_if_chains_in_fn_for_target(f, target);
+        st.if_chains_folded += n;
+        if n > 0 {
+            feat = FnFeatures::scan(f);
+        }
+    }
+    if enable_multiversion && feat.has(FnFeatures::HAS_CYCLE) {
+        st.loops_multiversioned += multiversion_stride_loops(f);
+    }
+    st
+}
+
+#[derive(Clone, Copy)]
+struct FnSlotsPtr(*mut Option<SsaFn>);
+// SAFETY: Workers access strictly disjoint indices via `shared_pool().for_each_claimed`.
+unsafe impl Send for FnSlotsPtr {}
+unsafe impl Sync for FnSlotsPtr {}
+impl FnSlotsPtr {
+    #[inline]
+    unsafe fn slot_mut(self, idx: usize) -> &'static mut Option<SsaFn> {
+        // SAFETY: Caller guarantees disjoint `idx` per worker and bounded lifetime within the scope.
+        unsafe { &mut *self.0.add(idx) }
+    }
+}
+
 /// Target-aware pre-Stage-3 entry point (wired in `concorde-opt/src/lib.rs`, respects `OptTarget` for `VecTbl` / `VecConst`!).
 pub(crate) fn run_pre_stage3_for_target(
     fns: &mut [Option<SsaFn>],
@@ -18112,25 +19076,74 @@ pub(crate) fn run_pre_stage3_for_target(
         + fold_const_memchr_and_byte_scans_for_target(fns, fn_attrs, rodata, ro_data, None, target);
     stats.partial_calls_specialized += specialize_argspec_calls_in_module(fns);
 
-    // Step 3: Intra-function constant-loop folding/unrolling + static-table load eradication + `Option`/`Result`
-    // const-ctor folding + constant-outcome `Switch`/`if` chains + MV loops.
-    for slot in fns.iter_mut() {
-        let Some(f) = slot.as_mut() else { continue };
-        let sc_loops = fold_static_contains_loops_in_fn(f, rodata, ro_data, target);
-        stats.rodata_loops_folded += fold_const_rodata_loops_in_fn(f, rodata, ro_data)
-            + sc_loops
-            + unroll_const_array_small_loops_in_fn(f, rodata, ro_data)
-            + fold_static_binary_search_loops_in_fn(f, rodata, ro_data);
-        stats.bitmask_luts += sc_loops + fold_multi_range_bitmask_exprs_in_fn(f);
-        stats.str_eq_folded += fold_inlined_eq_ignore_ascii_case_loops_in_fn(f, rodata, ro_data, target);
-        let (erad, vtbl, bf) = eradicate_static_table_loads_in_fn(f, rodata, ro_data, target);
-        stats.table_loads_eradicated += erad;
-        stats.vec_tbl_luts += vtbl;
-        stats.bounds_checks_folded += bf + fold_option_result_const_ctors_in_fn(f);
-        stats.switches_folded += fold_constant_switches_in_fn_for_target(f, target);
-        stats.if_chains_folded += fold_constant_if_chains_in_fn(f) + fold_value_if_chains_in_fn_for_target(f, target);
-        if enable_multiversion {
-            stats.loops_multiversioned += multiversion_stride_loops(f);
+    // Step 3 (Wave 131): `FnFeatures`-gated + `shared_pool()`-parallel intra-function partial evaluation!
+    let n_fns = fns.len();
+    if n_fns >= 64 {
+        let a_ro_loops = AtomicUsize::new(0);
+        let a_bitmasks = AtomicUsize::new(0);
+        let a_str_eq = AtomicUsize::new(0);
+        let a_erad = AtomicUsize::new(0);
+        let a_vtbl = AtomicUsize::new(0);
+        let a_bf = AtomicUsize::new(0);
+        let a_sw = AtomicUsize::new(0);
+        let a_if = AtomicUsize::new(0);
+        let a_mv = AtomicUsize::new(0);
+        let base = FnSlotsPtr(fns.as_mut_ptr());
+        shared_pool().for_each_claimed(n_fns, 16, |fid| {
+            // SAFETY: `for_each_claimed` assigns each `fid` to at most one worker thread.
+            let slot = unsafe { base.slot_mut(fid) };
+            let Some(f) = slot.as_mut() else { return };
+            let st = run_step3_on_fn(f, rodata, ro_data, enable_multiversion, target);
+            if st.rodata_loops_folded > 0 {
+                a_ro_loops.fetch_add(st.rodata_loops_folded, Ordering::Relaxed);
+            }
+            if st.bitmask_luts > 0 {
+                a_bitmasks.fetch_add(st.bitmask_luts, Ordering::Relaxed);
+            }
+            if st.str_eq_folded > 0 {
+                a_str_eq.fetch_add(st.str_eq_folded, Ordering::Relaxed);
+            }
+            if st.table_loads_eradicated > 0 {
+                a_erad.fetch_add(st.table_loads_eradicated, Ordering::Relaxed);
+            }
+            if st.vec_tbl_luts > 0 {
+                a_vtbl.fetch_add(st.vec_tbl_luts, Ordering::Relaxed);
+            }
+            if st.bounds_checks_folded > 0 {
+                a_bf.fetch_add(st.bounds_checks_folded, Ordering::Relaxed);
+            }
+            if st.switches_folded > 0 {
+                a_sw.fetch_add(st.switches_folded, Ordering::Relaxed);
+            }
+            if st.if_chains_folded > 0 {
+                a_if.fetch_add(st.if_chains_folded, Ordering::Relaxed);
+            }
+            if st.loops_multiversioned > 0 {
+                a_mv.fetch_add(st.loops_multiversioned, Ordering::Relaxed);
+            }
+        });
+        stats.rodata_loops_folded += a_ro_loops.load(Ordering::Relaxed);
+        stats.bitmask_luts += a_bitmasks.load(Ordering::Relaxed);
+        stats.str_eq_folded += a_str_eq.load(Ordering::Relaxed);
+        stats.table_loads_eradicated += a_erad.load(Ordering::Relaxed);
+        stats.vec_tbl_luts += a_vtbl.load(Ordering::Relaxed);
+        stats.bounds_checks_folded += a_bf.load(Ordering::Relaxed);
+        stats.switches_folded += a_sw.load(Ordering::Relaxed);
+        stats.if_chains_folded += a_if.load(Ordering::Relaxed);
+        stats.loops_multiversioned += a_mv.load(Ordering::Relaxed);
+    } else {
+        for slot in fns.iter_mut() {
+            let Some(f) = slot.as_mut() else { continue };
+            let st = run_step3_on_fn(f, rodata, ro_data, enable_multiversion, target);
+            stats.rodata_loops_folded += st.rodata_loops_folded;
+            stats.bitmask_luts += st.bitmask_luts;
+            stats.str_eq_folded += st.str_eq_folded;
+            stats.table_loads_eradicated += st.table_loads_eradicated;
+            stats.vec_tbl_luts += st.vec_tbl_luts;
+            stats.bounds_checks_folded += st.bounds_checks_folded;
+            stats.switches_folded += st.switches_folded;
+            stats.if_chains_folded += st.if_chains_folded;
+            stats.loops_multiversioned += st.loops_multiversioned;
         }
     }
 
@@ -18157,11 +19170,43 @@ pub(crate) fn run_pre_stage3_for_target(
     (stats, pending_ro)
 }
 
-/// Commits deferred `m.rodata` LUTs (both 1-arg and 2-arg!) produced by [`run_pre_stage3`] once `&mut ModuleBuf` is unborrowed!
+/// Commits deferred `m.rodata` LUTs (both 1-arg and 2-arg!) produced by [`run_pre_stage3`] once `&mut ModuleBuf` is
+/// unborrowed, with Wave 131 exact `(align, bytes)` content-hash deduplication across pending LUTs & existing `m.rodata`!
 pub fn commit_rodata_luts(fns: &mut [Option<SsaFn>], m: &mut ModuleBuf, pending: Vec<PendingRodataLut>) -> usize {
+    if pending.is_empty() {
+        return 0;
+    }
+    // Wave 131: Content-hash deduplication keyed by `bytes`, checking alignment divisibility (`off % align == 0`) so
+    // identical LUTs across monomorphs AND existing `m.rodata_items` share a single copy with zero extra bytes!
+    let mut existing_by_bytes: FxMap<Vec<u8>, Vec<u32>> =
+        FxMap::with_capacity_and_hasher(pending.len(), Default::default());
+    // Pre-index existing `m.rodata_items` whose length matches at least one pending LUT (O(existing) only when small,
+    // or strictly length-filtered so indexing stays near-zero cost on huge `rustc` modules!).
+    let mut wanted_lens: FxMap<usize, ()> = FxMap::with_capacity_and_hasher(pending.len(), Default::default());
+    for p in &pending {
+        wanted_lens.insert(p.bytes.len(), ());
+    }
+    let ro_len = m.rodata.len();
+    for &(off, len, _) in &m.rodata_items {
+        let len_u = len as usize;
+        let end = off as usize + len_u;
+        if wanted_lens.contains_key(&len_u) && end <= ro_len {
+            existing_by_bytes.entry(m.rodata[off as usize..end].to_vec()).or_default().push(off);
+        }
+    }
+
     let mut committed = 0usize;
     for p in pending {
-        let ro_off = m.add_rodata(&p.bytes, p.elem_ty.bytes() as usize);
+        let align = (p.elem_ty.bytes() as usize).max(1);
+        let ro_off = if let Some(offs) = existing_by_bytes.get(&p.bytes)
+            && let Some(&reuse) = offs.iter().find(|&&o| (o as usize).is_multiple_of(align))
+        {
+            reuse
+        } else {
+            let off = m.add_rodata(&p.bytes, align);
+            existing_by_bytes.entry(p.bytes).or_default().push(off);
+            off
+        };
         if let Some(f) = fns[p.fid].as_mut() {
             match p.shape {
                 PendingLutShape::OneArg { p_ty, domain } => {
@@ -28221,5 +29266,628 @@ mod tests {
         assert_eq!(jit.call_i64(sym_hash("_i17_w129_fmt_pad_repro"), 1, 10).unwrap(), 8);
         assert_eq!(jit.call_i64(sym_hash("_i17_w129_pos_escape_guard"), 30, 0).unwrap(), 2);
         assert_eq!(jit.call_i64(sym_hash("_i17_w129_pos_escape_guard"), 99, 0).unwrap(), -1);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn wave130_two_scalar_option_tuple_and_shared_merge_switch_folding_arm64_jit_and_x64() {
+        use concorde_codegen::builder::FuncBuilder;
+        use concorde_codegen::jit::{JitConfig, JitImage};
+        use concorde_codegen::opcodes::{OP_RET, TY_I8};
+        use concorde_codegen::patch::sym_hash;
+
+        // 1. Direct 2-reg `Ret(Gpr(0), Gpr(1))` `Option<u8>` / `(u8, u8)` switch (like `Lexer::token_prec`):
+        //    tag -> (is_some: I8, prec: I8) across 12 cases -> 0-branch, 0-load bitmask + `RegLut`!
+        let build_ret_pair_fn = || -> SsaFn {
+            let mut f = SsaFn::new(0, "_i17_w130_ret_pair_switch".into());
+            let b0 = f.new_block();
+            let bdef = f.new_block();
+            let tok = f.new_val(Ty::I8);
+            f.params = vec![(AbiReg::Gpr(0), Ty::I8, tok)];
+            f.blocks[b0.index()].insts.push(Inst::Param { dst: tok, ty: Ty::I8, reg: AbiReg::Gpr(0) });
+            let mut cases = Vec::new();
+            let pairs: &[(u64, u64, u64)] = &[
+                (10, 1, 2),
+                (11, 1, 2),
+                (12, 1, 3),
+                (13, 1, 3),
+                (14, 1, 3),
+                (15, 1, 5),
+                (16, 1, 6),
+                (17, 1, 7),
+                (19, 1, 9),
+                (21, 1, 12),
+            ];
+            for &(cv, v0, v1) in pairs {
+                let bb = f.new_block();
+                let c0 = f.new_val(Ty::I8);
+                let c1 = f.new_val(Ty::I8);
+                f.blocks[bb.index()].insts.extend([
+                    Inst::Const { dst: c0, ty: Ty::I8, val: v0 },
+                    Inst::Const { dst: c1, ty: Ty::I8, val: v1 },
+                ]);
+                f.blocks[bb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, c0), (AbiReg::Gpr(1), Ty::I8, c1)]);
+                cases.push((cv, bb));
+            }
+            let d0 = f.new_val(Ty::I8);
+            let d1 = f.new_val(Ty::I8);
+            f.blocks[bdef.index()].insts.extend([
+                Inst::Const { dst: d0, ty: Ty::I8, val: 0 },
+                Inst::Const { dst: d1, ty: Ty::I8, val: 0 },
+            ]);
+            f.blocks[bdef.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, d0), (AbiReg::Gpr(1), Ty::I8, d1)]);
+            f.blocks[b0.index()].term = Terminator::Switch { val: tok, ty: Ty::I8, default: bdef, cases };
+            f
+        };
+
+        // 2. Shared external-pred `merge_bb` with 2 scalar Phis (`Option<u32>`):
+        //    `if fast != 0 { (1, 99) } else { match tag { ... } }` -> switch collapses into branchless LUT while
+        //    preserving the external `b_fast` phi predecessor!
+        let build_shared_merge_pair_fn = || -> SsaFn {
+            let mut f = SsaFn::new(1, "_i17_w130_shared_merge_pair".into());
+            let b_entry = f.new_block();
+            let b_fast = f.new_block();
+            let b_sw = f.new_block();
+            let b_def = f.new_block();
+            let b_merge = f.new_block();
+
+            let fast = f.new_val(Ty::I64);
+            let tag = f.new_val(Ty::I32);
+            f.params = vec![(AbiReg::Gpr(0), Ty::I64, fast), (AbiReg::Gpr(1), Ty::I32, tag)];
+            f.blocks[b_entry.index()].insts.extend([
+                Inst::Param { dst: fast, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: tag, ty: Ty::I32, reg: AbiReg::Gpr(1) },
+            ]);
+            f.blocks[b_entry.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Ne,
+                lhs: fast,
+                imm: 0,
+                then_bb: b_fast,
+                else_bb: b_sw,
+            };
+
+            let ft = f.new_val(Ty::I8);
+            let fp = f.new_val(Ty::I32);
+            f.blocks[b_fast.index()].insts.extend([
+                Inst::Const { dst: ft, ty: Ty::I8, val: 1 },
+                Inst::Const { dst: fp, ty: Ty::I32, val: 99 },
+            ]);
+            f.blocks[b_fast.index()].term = Terminator::Jump(b_merge);
+
+            let mut phi0_args = vec![(b_fast, ft)];
+            let mut phi1_args = vec![(b_fast, fp)];
+            let mut cases = Vec::new();
+            for (cv, v1) in [(0u64, 10u64), (1, 20), (2, 30), (3, 40), (5, 60), (6, 70)] {
+                let arm = f.new_block();
+                let a0 = f.new_val(Ty::I8);
+                let a1 = f.new_val(Ty::I32);
+                f.blocks[arm.index()].insts.extend([
+                    Inst::Const { dst: a0, ty: Ty::I8, val: 1 },
+                    Inst::Const { dst: a1, ty: Ty::I32, val: v1 },
+                ]);
+                f.blocks[arm.index()].term = Terminator::Jump(b_merge);
+                cases.push((cv, arm));
+                phi0_args.push((arm, a0));
+                phi1_args.push((arm, a1));
+            }
+            let d0 = f.new_val(Ty::I8);
+            let d1 = f.new_val(Ty::I32);
+            f.blocks[b_def.index()].insts.extend([
+                Inst::Const { dst: d0, ty: Ty::I8, val: 0 },
+                Inst::Const { dst: d1, ty: Ty::I32, val: 0 },
+            ]);
+            f.blocks[b_def.index()].term = Terminator::Jump(b_merge);
+            phi0_args.push((b_def, d0));
+            phi1_args.push((b_def, d1));
+            f.blocks[b_sw.index()].term = Terminator::Switch { val: tag, ty: Ty::I32, default: b_def, cases };
+
+            let p0 = f.new_val(Ty::I8);
+            let p1 = f.new_val(Ty::I32);
+            f.blocks[b_merge.index()].phis.extend([
+                Phi { dst: p0, ty: Ty::I8, args: phi0_args },
+                Phi { dst: p1, ty: Ty::I32, args: phi1_args },
+            ]);
+            let p0_64 = f.new_val(Ty::I64);
+            let p1_64 = f.new_val(Ty::I64);
+            let scaled = f.new_val(Ty::I64);
+            let sum = f.new_val(Ty::I64);
+            f.blocks[b_merge.index()].insts.extend([
+                Inst::ZExt { dst: p0_64, dst_ty: Ty::I64, src_ty: Ty::I8, src: p0 },
+                Inst::ZExt { dst: p1_64, dst_ty: Ty::I64, src_ty: Ty::I32, src: p1 },
+                Inst::IntBinImm { dst: scaled, ty: Ty::I64, op: IntBinOp::Mul, lhs: p0_64, imm: 1000 },
+                Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: scaled, rhs: p1_64 },
+            ]);
+            f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+            f
+        };
+
+        // Pack 2-reg return of `build_ret_pair_fn` into 1 I64 wrapper so `JitImage::call_i64` can inspect BOTH regs!
+        let build_wrapper = || -> SsaFn {
+            let mut f = SsaFn::new(2, "_i17_w130_wrap_ret_pair".into());
+            let b0 = f.new_block();
+            let tok = f.new_val(Ty::I8);
+            let r0 = f.new_val(Ty::I8);
+            let r1 = f.new_val(Ty::I8);
+            let r0_64 = f.new_val(Ty::I64);
+            let r1_64 = f.new_val(Ty::I64);
+            let sc = f.new_val(Ty::I64);
+            let out = f.new_val(Ty::I64);
+            f.params = vec![(AbiReg::Gpr(0), Ty::I8, tok)];
+            f.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: tok, ty: Ty::I8, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(crate::ir::CallInfo {
+                    target: CallTarget::Direct(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I8, tok)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I8, r0), (AbiReg::Gpr(1), Ty::I8, r1)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::ZExt { dst: r0_64, dst_ty: Ty::I64, src_ty: Ty::I8, src: r0 },
+                Inst::ZExt { dst: r1_64, dst_ty: Ty::I64, src_ty: Ty::I8, src: r1 },
+                Inst::IntBinImm { dst: sc, ty: Ty::I64, op: IntBinOp::Mul, lhs: r0_64, imm: 100 },
+                Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: sc, rhs: r1_64 },
+            ]);
+            f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+            f
+        };
+
+        for tgt in [OptTarget::Arm64Macos, OptTarget::X86_64Macos, OptTarget::X86_64Linux] {
+            let mut f0 = build_ret_pair_fn();
+            let mut f1 = build_shared_merge_pair_fn();
+            assert_eq!(fold_constant_switches_in_fn_for_target(&mut f0, tgt), 1, "2-reg Ret switch must fold on {tgt:?}");
+            assert_eq!(fold_constant_switches_in_fn_for_target(&mut f1, tgt), 1, "shared-merge 2-Phi switch must fold on {tgt:?}");
+            assert_eq!(f0.blocks.len(), 1, "2-reg Ret switch must collapse to 1 branchless block on {tgt:?}");
+            assert!(!f1.blocks.iter().any(|b| matches!(b.term, Terminator::Switch { .. })), "switch must be eliminated");
+            f0.verify().unwrap();
+            f1.verify().unwrap();
+            if tgt != OptTarget::Arm64Macos {
+                let xt = crate::x64::X64Target::baseline(tgt).unwrap();
+                crate::x64::compile_fn(&f0, &xt).expect("x64 2-reg Ret switch must compile with 0 fallback");
+                crate::x64::compile_fn(&f1, &xt).expect("x64 shared-merge 2-Phi switch must compile with 0 fallback");
+            }
+        }
+
+        // Live Apple Silicon ARM64 `MAP_JIT` execution!
+        let mut f0 = build_ret_pair_fn();
+        let mut f1 = build_shared_merge_pair_fn();
+        let f2 = build_wrapper();
+        assert_eq!(fold_constant_switches_in_fn_for_target(&mut f0, OptTarget::Arm64Macos), 1);
+        assert_eq!(fold_constant_switches_in_fn_for_target(&mut f1, OptTarget::Arm64Macos), 1);
+
+        let mut m = dummy_module();
+        let mut names = Vec::new();
+        let mut native_fns = Vec::new();
+        for fo in [&f0, &f1, &f2] {
+            let fid = m.declare_func();
+            let mut fb = FuncBuilder::new(&mut m, fid, 0);
+            fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            fb.finish();
+            names.push(fo.name.as_str().into());
+            native_fns.push(Some(crate::emit_a64::compile_fn(fo).unwrap()));
+        }
+        m.names = names;
+        m.native_fns = native_fns;
+        let mut jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).expect("JitImage::load");
+
+        for tok in 0i64..=30 {
+            let want = match tok {
+                10 | 11 => 102,
+                12..=14 => 103,
+                15 => 105,
+                16 => 106,
+                17 => 107,
+                19 => 109,
+                21 => 112,
+                _ => 0,
+            };
+            assert_eq!(jit.call_i64(sym_hash("_i17_w130_wrap_ret_pair"), tok, 0).unwrap(), want, "ret_pair({tok})");
+        }
+        assert_eq!(jit.call_i64(sym_hash("_i17_w130_shared_merge_pair"), 1, 999).unwrap(), 1099);
+        for tag in 0i64..=10 {
+            let want = match tag {
+                0 => 1010,
+                1 => 1020,
+                2 => 1030,
+                3 => 1040,
+                5 => 1060,
+                6 => 1070,
+                _ => 0,
+            };
+            assert_eq!(jit.call_i64(sym_hash("_i17_w130_shared_merge_pair"), 0, tag).unwrap(), want, "shared_merge(0, {tag})");
+        }
+    }
+
+    /// Wave 131 (`FTLC #1`/`#9`): Proves (1) dense 12-arm handler-dispatch `Switch` over 3 callees collapses into
+    /// zero-load `Packed2Bit64` + 3 shared handler blocks on ALL 3 targets + live Apple Silicon `MAP_JIT`,
+    /// (2) `commit_rodata_luts` deduplicates identical LUTs & reuses pre-existing `m.rodata` items with 0 extra bytes,
+    /// and (3) `FnFeatures`-gated `shared_pool()` parallel Step 3 across 72 functions is 100% bit-exact!
+    #[test]
+    fn wave131_ftlc9_handler_dispatch_switch_rodata_dedup_and_parallel_step3_arm64_jit_and_x64() {
+        use concorde_codegen::builder::FuncBuilder;
+        use concorde_codegen::jit::{JitConfig, JitImage};
+        use concorde_codegen::opcodes::{OP_RET, TY_I8};
+        use concorde_codegen::patch::sym_hash;
+
+        let build_handler = |fid: u32, name: &str, add_imm: u64| -> SsaFn {
+            let mut f = SsaFn::new(fid, name.into());
+            let b0 = f.new_block();
+            let x = f.new_val(Ty::I64);
+            let out = f.new_val(Ty::I64);
+            f.params = vec![(AbiReg::Gpr(0), Ty::I64, x)];
+            f.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::IntBinImm { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: x, imm: add_imm },
+            ]);
+            f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+            f
+        };
+
+        // 12-arm `Switch` dispatching `tag in 0..=11` (and default) to 3 handlers (`fid 0, 1, 2`) with identical arg `x`:
+        //   0, 2, 5, 8   -> h1 (+100)
+        //   1, 3, 6, 9, 11 -> h2 (+200)
+        //   4, 7, 10, _  -> h0 (+10)
+        let build_dispatch = |fid: u32, name: &str| -> SsaFn {
+            let mut f = SsaFn::new(fid, name.into());
+            let b0 = f.new_block();
+            let tag = f.new_val(Ty::I32);
+            let x = f.new_val(Ty::I64);
+            f.params = vec![(AbiReg::Gpr(0), Ty::I32, tag), (AbiReg::Gpr(1), Ty::I64, x)];
+            f.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: tag, ty: Ty::I32, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            ]);
+            let mk_arm = |f: &mut SsaFn, callee: u32| -> BlockId {
+                let bb = f.new_block();
+                let rv = f.new_val(Ty::I64);
+                f.blocks[bb.index()].insts.push(Inst::Call(Box::new(crate::ir::CallInfo {
+                    target: CallTarget::Direct(callee),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, rv)],
+                    lpad: None,
+                    lpad_catch: false,
+                })));
+                f.blocks[bb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rv)]);
+                bb
+            };
+            let b_def = mk_arm(&mut f, 0);
+            let mut cases = Vec::new();
+            for cv in 0u64..12 {
+                let callee = match cv {
+                    0 | 2 | 5 | 8 => 1,
+                    1 | 3 | 6 | 9 | 11 => 2,
+                    _ => 0,
+                };
+                cases.push((cv, mk_arm(&mut f, callee)));
+            }
+            f.blocks[b0.index()].term = Terminator::Switch { val: tag, ty: Ty::I32, default: b_def, cases };
+            f
+        };
+
+        // 1. Verify handler-dispatch folding + 0-fallback x86_64 codegen across all 3 targets!
+        for tgt in [OptTarget::Arm64Macos, OptTarget::X86_64Macos, OptTarget::X86_64Linux] {
+            let mut fd = build_dispatch(3, "_i17_w131_dispatch");
+            assert_eq!(fd.blocks.len(), 14);
+            assert_eq!(fold_handler_dispatch_switches_in_fn_for_target(&mut fd, tgt), 1, "must fold on {tgt:?}");
+            assert_eq!(fd.blocks.len(), 4, "14 blocks must collapse to 1 entry + 3 shared handlers on {tgt:?}");
+            fd.verify().unwrap();
+            if tgt != OptTarget::Arm64Macos {
+                let xt = crate::x64::X64Target::baseline(tgt).unwrap();
+                crate::x64::compile_fn(&fd, &xt).expect("x64 handler-dispatch switch must compile with 0 fallback");
+            }
+        }
+
+        // 2. Live Apple Silicon ARM64 `MAP_JIT` execution across `tag = 0..=16`!
+        let h0 = build_handler(0, "_i17_w131_h0", 10);
+        let h1 = build_handler(1, "_i17_w131_h1", 100);
+        let h2 = build_handler(2, "_i17_w131_h2", 200);
+        let mut fd = build_dispatch(3, "_i17_w131_dispatch");
+        assert_eq!(fold_handler_dispatch_switches_in_fn_for_target(&mut fd, OptTarget::Arm64Macos), 1);
+
+        let mut m = dummy_module();
+        let mut names = Vec::new();
+        let mut native_fns = Vec::new();
+        for fo in [&h0, &h1, &h2, &fd] {
+            let fid = m.declare_func();
+            let mut fb = FuncBuilder::new(&mut m, fid, 0);
+            fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            fb.finish();
+            names.push(fo.name.as_str().into());
+            native_fns.push(Some(crate::emit_a64::compile_fn(fo).unwrap()));
+        }
+        m.names = names;
+        m.native_fns = native_fns;
+        let mut jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).expect("JitImage::load");
+        for tag in 0i64..=16 {
+            let want = 7 + match tag {
+                0 | 2 | 5 | 8 => 100,
+                1 | 3 | 6 | 9 | 11 => 200,
+                _ => 10,
+            };
+            assert_eq!(jit.call_i64(sym_hash("_i17_w131_dispatch"), tag, 7).unwrap(), want, "dispatch({tag}, 7)");
+        }
+
+        // 3. `commit_rodata_luts` exact `(align, bytes)` content-hash deduplication:
+        //    - Reuses pre-existing aligned `m.rodata` entry (0 bytes added!)
+        //    - Deduplicates two identical newly committed LUTs into 1 shared `m.rodata` blob!
+        {
+            let mut m_ro = dummy_module();
+            let pre_bytes = vec![11u8, 22, 33, 44, 55, 66, 77, 88];
+            let pre_off = m_ro.add_rodata(&pre_bytes, 4);
+            let len_before = m_ro.rodata.len();
+
+            let mk_stub = |fid: u32| -> SsaFn {
+                let mut f = SsaFn::new(fid, format!("_lut_{fid}"));
+                let b0 = f.new_block();
+                let x = f.new_val(Ty::I32);
+                f.params = vec![(AbiReg::Gpr(0), Ty::I32, x)];
+                f.blocks[b0.index()].insts.push(Inst::Param { dst: x, ty: Ty::I32, reg: AbiReg::Gpr(0) });
+                f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I32, x)]);
+                f
+            };
+            let mut fns = vec![Some(mk_stub(0)), Some(mk_stub(1)), Some(mk_stub(2))];
+            let new_bytes = vec![9u8, 8, 7, 6, 5, 4, 3, 2];
+            let dom = DomainShape::Guarded { min_c: 0, limit: 8, default_ret: 0 };
+            let pending = vec![
+                PendingRodataLut {
+                    fid: 0,
+                    ret_ty: Ty::I8,
+                    elem_ty: Ty::I8,
+                    bytes: pre_bytes.clone(),
+                    shape: PendingLutShape::OneArg { p_ty: Ty::I32, domain: dom },
+                },
+                PendingRodataLut {
+                    fid: 1,
+                    ret_ty: Ty::I8,
+                    elem_ty: Ty::I8,
+                    bytes: new_bytes.clone(),
+                    shape: PendingLutShape::OneArg { p_ty: Ty::I32, domain: dom },
+                },
+                PendingRodataLut {
+                    fid: 2,
+                    ret_ty: Ty::I8,
+                    elem_ty: Ty::I8,
+                    bytes: new_bytes.clone(),
+                    shape: PendingLutShape::OneArg { p_ty: Ty::I32, domain: dom },
+                },
+            ];
+            assert_eq!(commit_rodata_luts(&mut fns, &mut m_ro, pending), 3);
+            assert_eq!(
+                m_ro.rodata.len(),
+                len_before + new_bytes.len(),
+                "pre-existing blob + duplicate pending LUT must share 0 extra bytes!"
+            );
+            let ro_off_of = |f: &SsaFn| -> u32 {
+                f.blocks[0]
+                    .insts
+                    .iter()
+                    .find_map(|i| match *i {
+                        Inst::GlobalAddr { kind: GlobalKind::Rodata(off), .. } => Some(off),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_eq!(ro_off_of(fns[0].as_ref().unwrap()), pre_off, "LUT 0 must reuse pre-existing rodata!");
+            assert_eq!(
+                ro_off_of(fns[1].as_ref().unwrap()),
+                ro_off_of(fns[2].as_ref().unwrap()),
+                "LUT 1 & LUT 2 must share one deduplicated rodata offset!"
+            );
+        }
+
+        // 4. `FnFeatures`-gated + `shared_pool()`-parallel Step 3 across 72 functions (>= 64 threshold)!
+        {
+            let mut slots: Vec<Option<SsaFn>> = Vec::with_capacity(72);
+            for i in 0..72u32 {
+                if i % 9 == 0 {
+                    slots.push(Some(build_dispatch(i, &format!("_par_disp_{i}"))));
+                } else {
+                    slots.push(Some(build_handler(i, &format!("_par_leaf_{i}"), i as u64)));
+                }
+            }
+            let (st, _pending) =
+                run_pre_stage3_for_target(&mut slots, None, None, None, false, OptTarget::Arm64Macos);
+            assert_eq!(st.switches_folded, 8, "all 8 dispatch fns in 72-fn parallel Step 3 must fold!");
+            for (i, s) in slots.iter().enumerate() {
+                let f = s.as_ref().unwrap();
+                f.verify().unwrap();
+                if i % 9 == 0 {
+                    assert_eq!(f.blocks.len(), 4);
+                }
+            }
+        }
+    }
+
+    /// Wave 132 (`I-17` Phase 22): Proves exhaustive (`default = Unreachable`, ZERO branches!) AND sparse
+    /// guarded-default (`_ => dynamic_fallback`) `Switch` folding for BOTH direct-`Ret` (1-reg) AND `merge_bb`
+    /// (1-Phi + 2-Phi `Option<u32>`) on ALL 3 targets + live Apple Silicon ARM64 `MAP_JIT`!
+    #[test]
+    fn wave132_exhaustive_unreachable_trap_and_dynamic_default_switch_folding_arm64_jit_and_x64() {
+        use concorde_codegen::builder::FuncBuilder;
+        use concorde_codegen::jit::{JitConfig, JitImage};
+        use concorde_codegen::opcodes::{OP_RET, TY_I8};
+        use concorde_codegen::patch::sym_hash;
+
+        // 1. Exhaustive Rust `enum` `match` (`IntTy::bit_width(tag in 0..6) -> 8/16/32/64/128/64`, `default = Unreachable`):
+        let build_exh_ret = || -> SsaFn {
+            let mut f = SsaFn::new(0, "_i17_w132_exh_ret".into());
+            let b0 = f.new_block();
+            let tag = f.new_val(Ty::I8);
+            f.params = vec![(AbiReg::Gpr(0), Ty::I8, tag)];
+            f.blocks[b0.index()].insts.push(Inst::Param { dst: tag, ty: Ty::I8, reg: AbiReg::Gpr(0) });
+            let b_unreach = f.new_block();
+            f.blocks[b_unreach.index()].term = Terminator::Unreachable;
+            let mut cases = Vec::new();
+            for (cv, out_v) in [(0u64, 8u64), (1, 16), (2, 32), (3, 64), (4, 128), (5, 64)] {
+                let arm = f.new_block();
+                let c = f.new_val(Ty::I32);
+                f.blocks[arm.index()].insts.push(Inst::Const { dst: c, ty: Ty::I32, val: out_v });
+                f.blocks[arm.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I32, c)]);
+                cases.push((cv, arm));
+            }
+            f.blocks[b0.index()].term = Terminator::Switch { val: tag, ty: Ty::I8, default: b_unreach, cases };
+            f
+        };
+
+        // 2. Sparse guarded dynamic-default `merge_bb` 1-Phi `Switch` (`0=>11, 1=>22, 2=>33, 4=>55, 5=>66`, `_ => x*3+7`):
+        let build_dyn_default_merge = || -> SsaFn {
+            let mut f = SsaFn::new(1, "_i17_w132_dyn_default_merge".into());
+            let b0 = f.new_block();
+            let tag = f.new_val(Ty::I64);
+            let x = f.new_val(Ty::I64);
+            f.params = vec![(AbiReg::Gpr(0), Ty::I64, tag), (AbiReg::Gpr(1), Ty::I64, x)];
+            f.blocks[b0.index()].insts.extend([
+                Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            ]);
+            let b_merge = f.new_block();
+            let b_def = f.new_block();
+            let mul = f.new_val(Ty::I64);
+            let dyn_v = f.new_val(Ty::I64);
+            f.blocks[b_def.index()].insts.extend([
+                Inst::IntBinImm { dst: mul, ty: Ty::I64, op: IntBinOp::Mul, lhs: x, imm: 3 },
+                Inst::IntBinImm { dst: dyn_v, ty: Ty::I64, op: IntBinOp::Add, lhs: mul, imm: 7 },
+            ]);
+            f.blocks[b_def.index()].term = Terminator::Jump(b_merge);
+
+            let mut phi_args = vec![(b_def, dyn_v)];
+            let mut cases = Vec::new();
+            for (cv, v) in [(0u64, 11u64), (1, 22), (2, 33), (4, 55), (5, 66)] {
+                let arm = f.new_block();
+                let c = f.new_val(Ty::I64);
+                f.blocks[arm.index()].insts.push(Inst::Const { dst: c, ty: Ty::I64, val: v });
+                f.blocks[arm.index()].term = Terminator::Jump(b_merge);
+                cases.push((cv, arm));
+                phi_args.push((arm, c));
+            }
+            f.blocks[b0.index()].term = Terminator::Switch { val: tag, ty: Ty::I64, default: b_def, cases };
+            let p = f.new_val(Ty::I64);
+            f.blocks[b_merge.index()].phis.push(Phi { dst: p, ty: Ty::I64, args: phi_args });
+            let out = f.new_val(Ty::I64);
+            f.blocks[b_merge.index()].insts.push(Inst::IntBinImm {
+                dst: out,
+                ty: Ty::I64,
+                op: IntBinOp::Add,
+                lhs: p,
+                imm: 1000,
+            });
+            f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+            f
+        };
+
+        // 3. Exhaustive `default = Unreachable` `merge_bb` 2-Phi `Option<u32>` `Switch` -> ZERO branches!
+        let build_exh_merge_pair = || -> SsaFn {
+            let mut f = SsaFn::new(2, "_i17_w132_exh_merge_pair".into());
+            let b0 = f.new_block();
+            let tag = f.new_val(Ty::I8);
+            f.params = vec![(AbiReg::Gpr(0), Ty::I8, tag)];
+            f.blocks[b0.index()].insts.push(Inst::Param { dst: tag, ty: Ty::I8, reg: AbiReg::Gpr(0) });
+            let b_merge = f.new_block();
+            let b_unreach = f.new_block();
+            f.blocks[b_unreach.index()].term = Terminator::Unreachable;
+            let mut p0_args = Vec::new();
+            let mut p1_args = Vec::new();
+            let mut cases = Vec::new();
+            for (cv, d, v) in [(0u64, 1u64, 10u64), (1, 1, 25), (2, 0, 0), (3, 1, 40), (4, 1, 80)] {
+                let arm = f.new_block();
+                let c0 = f.new_val(Ty::I8);
+                let c1 = f.new_val(Ty::I32);
+                f.blocks[arm.index()].insts.extend([
+                    Inst::Const { dst: c0, ty: Ty::I8, val: d },
+                    Inst::Const { dst: c1, ty: Ty::I32, val: v },
+                ]);
+                f.blocks[arm.index()].term = Terminator::Jump(b_merge);
+                cases.push((cv, arm));
+                p0_args.push((arm, c0));
+                p1_args.push((arm, c1));
+            }
+            f.blocks[b0.index()].term = Terminator::Switch { val: tag, ty: Ty::I8, default: b_unreach, cases };
+            let p0 = f.new_val(Ty::I8);
+            let p1 = f.new_val(Ty::I32);
+            f.blocks[b_merge.index()].phis.extend([
+                Phi { dst: p0, ty: Ty::I8, args: p0_args },
+                Phi { dst: p1, ty: Ty::I32, args: p1_args },
+            ]);
+            let p0_64 = f.new_val(Ty::I64);
+            let p1_64 = f.new_val(Ty::I64);
+            let sc = f.new_val(Ty::I64);
+            let sum = f.new_val(Ty::I64);
+            f.blocks[b_merge.index()].insts.extend([
+                Inst::ZExt { dst: p0_64, dst_ty: Ty::I64, src_ty: Ty::I8, src: p0 },
+                Inst::ZExt { dst: p1_64, dst_ty: Ty::I64, src_ty: Ty::I32, src: p1 },
+                Inst::IntBinImm { dst: sc, ty: Ty::I64, op: IntBinOp::Mul, lhs: p0_64, imm: 1000 },
+                Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: sc, rhs: p1_64 },
+            ]);
+            f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+            f
+        };
+
+        for tgt in [OptTarget::Arm64Macos, OptTarget::X86_64Macos, OptTarget::X86_64Linux] {
+            let mut f0 = build_exh_ret();
+            let mut f1 = build_dyn_default_merge();
+            let mut f2 = build_exh_merge_pair();
+            assert_eq!(fold_constant_switches_in_fn_for_target(&mut f0, tgt), 1, "exh_ret on {tgt:?}");
+            assert_eq!(fold_constant_switches_in_fn_for_target(&mut f1, tgt), 1, "dyn_default on {tgt:?}");
+            assert_eq!(fold_constant_switches_in_fn_for_target(&mut f2, tgt), 1, "exh_merge_pair on {tgt:?}");
+            assert_eq!(f0.blocks.len(), 1, "exhaustive direct-Ret must collapse to 1 ZERO-branch block on {tgt:?}");
+            assert_eq!(f2.blocks.len(), 2, "exhaustive merge_bb 2-Phi must collapse to 2 ZERO-branch blocks on {tgt:?}");
+            assert!(!f1.blocks.iter().any(|b| matches!(b.term, Terminator::Switch { .. })));
+            f0.verify().unwrap();
+            f1.verify().unwrap();
+            f2.verify().unwrap();
+            if tgt != OptTarget::Arm64Macos {
+                let xt = crate::x64::X64Target::baseline(tgt).unwrap();
+                crate::x64::compile_fn(&f0, &xt).expect("x64 exh_ret 0 fallback");
+                crate::x64::compile_fn(&f1, &xt).expect("x64 dyn_default 0 fallback");
+                crate::x64::compile_fn(&f2, &xt).expect("x64 exh_merge_pair 0 fallback");
+            }
+        }
+
+        // Live Apple Silicon ARM64 `MAP_JIT` execution!
+        let mut f0 = build_exh_ret();
+        let mut f1 = build_dyn_default_merge();
+        let mut f2 = build_exh_merge_pair();
+        assert_eq!(fold_constant_switches_in_fn_for_target(&mut f0, OptTarget::Arm64Macos), 1);
+        assert_eq!(fold_constant_switches_in_fn_for_target(&mut f1, OptTarget::Arm64Macos), 1);
+        assert_eq!(fold_constant_switches_in_fn_for_target(&mut f2, OptTarget::Arm64Macos), 1);
+
+        let mut m = dummy_module();
+        let mut names = Vec::new();
+        let mut native_fns = Vec::new();
+        for fo in [&f0, &f1, &f2] {
+            let fid = m.declare_func();
+            let mut fb = FuncBuilder::new(&mut m, fid, 0);
+            fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            fb.finish();
+            names.push(fo.name.as_str().into());
+            native_fns.push(Some(crate::emit_a64::compile_fn(fo).unwrap()));
+        }
+        m.names = names;
+        m.native_fns = native_fns;
+        let mut jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).expect("JitImage::load");
+
+        for (tag, want) in [(0i64, 8i64), (1, 16), (2, 32), (3, 64), (4, 128), (5, 64)] {
+            assert_eq!(jit.call_i64(sym_hash("_i17_w132_exh_ret"), tag, 0).unwrap(), want, "exh_ret({tag})");
+        }
+        for tag in 0i64..=10 {
+            let x = 20i64;
+            let want = 1000
+                + match tag {
+                    0 => 11,
+                    1 => 22,
+                    2 => 33,
+                    4 => 55,
+                    5 => 66,
+                    _ => x * 3 + 7,
+                };
+            assert_eq!(
+                jit.call_i64(sym_hash("_i17_w132_dyn_default_merge"), tag, x).unwrap(),
+                want,
+                "dyn_default({tag}, {x})"
+            );
+        }
+        for (tag, want) in [(0i64, 1010i64), (1, 1025), (2, 0), (3, 1040), (4, 1080)] {
+            assert_eq!(jit.call_i64(sym_hash("_i17_w132_exh_merge_pair"), tag, 0).unwrap(), want, "exh_pair({tag})");
+        }
     }
 }

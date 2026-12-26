@@ -175,17 +175,29 @@ impl Chk<'_> {
         for k in 0..self.alive.len() {
             let i = self.alive[k] as usize;
             let q = self.pend[i];
-            if !q.alive || q.kind != pk::COERCE || q.node == NONE || !self.waits_for_expectation(i) {
+            if !q.alive || q.node == NONE {
                 continue;
             }
+            let body = &self.bi[q.body as usize];
+            let node = match q.kind {
+                // Solve prior constraints (including receiver expressions) before an open receiver-binding inherent pick.
+                pk::METHOD if body.waiting_method == q.node && body.probe_limit != NONE => body.probe_limit + 1,
+                pk::COERCE if self.waits_for_expectation(i) => q.node,
+                _ => continue,
+            };
             match first.iter_mut().find(|f| f.0 == q.body) {
-                Some(f) if f.1 > q.node => *f = (q.body, q.node, i),
+                Some(f) if f.1 > node => *f = (q.body, node, i),
                 Some(_) => {}
-                None => first.push((q.body, q.node, i)),
+                None => first.push((q.body, node, i)),
             }
         }
         for &(body, node, i) in &first {
             let bi = body as usize;
+            if self.pend[i].kind == pk::METHOD {
+                self.bi[bi].probe_limit = NONE;
+                self.pend[i].seen = 0;
+                continue;
+            }
             let b = self.bodies[bi];
             let base = self.bi[bi].base;
             let parent = b.parent[(node - base) as usize];

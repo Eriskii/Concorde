@@ -760,7 +760,9 @@ impl B<'_, '_> {
         if v == NONE || r == NONE {
             return;
         }
-        if mask & 4 != 0 {
+        if mask & crate::sig_adt::BOUND_SPILL != 0 {
+            self.flow(v, ALL, r, ALL);
+        } else if mask & 4 != 0 {
             self.flow_same(v, r);
         } else if mask & 16 != 0 {
             self.flow(v, TOP, r, INNER);

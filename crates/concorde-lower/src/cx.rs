@@ -776,8 +776,9 @@ impl<'a> Cx<'a> {
         concorde_ty::consts::ABI_NAMES.get((hdr >> concorde_ty::consts::fnh::ABI_SHIFT) as usize).copied()
     }
 
-    /// Whether internal Rust functions return `17..=32B` aggregates in `x0..=x3` (`RetAbi::{W24, W32}`) instead of a
-    /// hidden `sret` pointer (`RetAbi::Ind`): enabled on AArch64 under `-O1+` outside `ceval.mode`.
+    /// Whether internal Rust functions return `17..=64B` aggregates in `x0..=x7` (`RetAbi::{W24..W64}`, covering
+    /// `Vec`, `String`, `Option<String>`, `Result<T, E>`, 48B Nushell `Value`, and `Result<Value, ShellError>`) instead
+    /// of a hidden `sret` pointer (`RetAbi::Ind`): enabled on AArch64 under `-O1+` outside `ceval.mode`.
     #[inline]
     pub fn fast_reg_ret(&self) -> bool {
         !self.ceval.mode
@@ -786,14 +787,14 @@ impl<'a> Cx<'a> {
     }
 
     /// Explicit `CONCORDE_FAST_REG_ARG` override: `Some(true)` (`=1`, global 8-GPR mode), `Some(false)` (`=0`, off),
-    /// or `None` (default: selective non-escaping per-param `ArgAbi::{W24, W32}` capped at 6 GPRs).
+    /// or `None` (default: selective non-escaping per-param `ArgAbi::{W24..W48}` capped at 6 GPRs).
     #[inline]
     pub fn fast_reg_arg_override() -> Option<bool> {
         static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         *OVERRIDE.get_or_init(|| std::env::var_os("CONCORDE_FAST_REG_ARG").map(|v| v != "0"))
     }
 
-    /// Whether global (unconditional, indirect-inclusive) `17..=32B` register parameter passing is active
+    /// Whether global (unconditional, indirect-inclusive) `17..=48B` register parameter passing is active
     /// (`CONCORDE_FAST_REG_ARG=1` on AArch64 `-O1+` outside `ceval.mode`). By default returns `false` so closures,
     /// coroutines, indirect calls, and escaping callees use `ArgAbi::Ind` while non-escaping direct `kind::ITEM`
     /// callees opt in per-parameter via [`Cx::fast_arg_mask`].
@@ -819,7 +820,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Cached per-parameter bitmask (`0..16`) of non-escaping parameters of Rust item `def` eligible for selective
-    /// `ArgAbi::{W24, W32}` direct register passing. Returns `0` for C-ABI/extern/exported/no_mangle/rust-call/naked
+    /// `ArgAbi::{W24..W48}` direct register passing. Returns `0` for C-ABI/extern/exported/no_mangle/rust-call/naked
     /// items, closures, constructors, incremental (`prior`) builds, or when `!fast_reg_ret()`.
     pub fn fast_arg_mask(&mut self, def: u32) -> u16 {
         if !self.fast_reg_ret()

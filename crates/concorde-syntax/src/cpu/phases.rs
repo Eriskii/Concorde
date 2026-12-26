@@ -364,9 +364,9 @@ pub(super) fn relocate_block(recs: &super::records::Records, s: &[u32], cols: &A
     let raw = recs.raw();
     let used = recs.used(b) as usize;
     // Direct-mapped per-block cache of `(rec_id, arena_pos, tok)`: since records are allocated in DFS pre-order,
-    // parents almost always precede their children in the same block or are shared across consecutive siblings,
-    // eliminating >95% of random `raw.get(pref)` loads and `same_token_ancestors_from` walks.
-    let mut cache: [(u32, u32, u32); 32] = [(NONE, 0, 0); 32];
+    // parents almost always precede their children in the same block or are shared across consecutive siblings;
+    // 128 slots (1.5 KiB, L1-resident) avoids thrashing across functions/blocks/impls with > 32 descendant nodes.
+    let mut cache: [(u32, u32, u32); 128] = [(NONE, 0, 0); 128];
     for r in b as usize * BLK as usize..b as usize * BLK as usize + used {
         // SAFETY: the pool is final (the workers that wrote it passed a barrier, or ran on this thread); each arena
         // position is written by one record, and the position is checked against the arena size once for all arrays.
@@ -375,7 +375,7 @@ pub(super) fn relocate_block(recs: &super::records::Records, s: &[u32], cols: &A
             let (a, par) = if pref == NONE {
                 (s[tok as usize], NONE)
             } else {
-                let slot = (pref as usize) & 31;
+                let slot = (pref as usize) & 127;
                 let (cr, ca, ctok) = cache[slot];
                 if cr == pref {
                     (if ctok == tok { ca + 1 } else { s[tok as usize] }, ca)
@@ -386,7 +386,7 @@ pub(super) fn relocate_block(recs: &super::records::Records, s: &[u32], cols: &A
                     (if ptok == tok { par + 1 } else { s[tok as usize] }, par)
                 }
             };
-            cache[r & 31] = (r as u32, a, tok);
+            cache[r & 127] = (r as u32, a, tok);
             let i = a as usize;
             assert!(i < total);
             cols.head.set_unchecked(i, h);

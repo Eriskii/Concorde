@@ -24,11 +24,11 @@ mod const_eval;
 #[cfg(test)]
 mod tests;
 
-use bounds::{is_paren_bound, opaque_bound_consts, pred_bound_consts};
+use bounds::{opaque_bound_consts, paren_bound_seg, pred_bound_consts};
 pub(super) use const_eval::check_variant_discriminants;
 use const_eval::{
-    const_item_value, eval_const_item, eval_const_span_in_mod, find_const_in_mod, identity_args,
-    last_path_seg, len_item_in_mod, literal_len, lookup_mod_def, param_default_of, paren_bound_arg_tys,
+    const_item_value, eval_const_item, eval_const_span, find_const_in_mod, identity_args,
+    last_path_seg, len_item_in_scope, literal_len, lookup_mod_def, param_default_of, paren_bound_tys,
     rewrite_param_defaults, seg_type_args, typenum_uint_value, usize_value,
 };
 /// `concorde_lower::ceval::CONST_ITEM`: the fourth word of an `UNEVAL` const naming a const item.
@@ -156,7 +156,7 @@ impl Rw<'_, '_> {
     /// The const item an impl header's `ARRAY_LEN` leaf names when its text is one identifier.
     fn len_item(&self, n: u32) -> Option<u32> {
         let module = self.d.defs.get(self.def as usize)?.module;
-        len_item_in_mod(self.d, self.w, module, n)
+        len_item_in_scope(self.d, self.w, self.def, module, n)
     }
 
     fn inherent_assoc_const(&self, tcx: &Tcx, ty: u32, sym: u32) -> Option<u32> {
@@ -166,8 +166,32 @@ impl Rw<'_, '_> {
         recs.iter().find_map(|&ri| self.w.assoc.get(&(self.w.impls[ri as usize].def, key)).copied())
     }
 
+    /// Checks that an explicit integer cast target matches the expected const-param or array-length type so a
+    /// mismatched cast is never folded into a bare integer and matched against the wrong specialization.
+    fn cast_target_matches(&self, tcx: &Tcx, n: u32, target: &str) -> bool {
+        use concorde_ty::consts::{INT_NAMES, UINT_NAMES};
+        if self.d.kind(n) == k::ARRAY_LEN {
+            return target == "usize";
+        }
+        let parent = self.d.c.parsed.ast.parent.as_slice();
+        let seg = parent[n as usize];
+        let Some(r) = self.paths.get(parent[seg as usize]) else { return false };
+        if res::class(r) != res::DEF {
+            return false;
+        }
+        let i = self.d.children(seg).into_iter().take_while(|&c| c != n).filter(|&c| self.d.kind(c) != k::LIFETIME).count();
+        let Some(t) = self.facts.const_arg_ty(res::payload(r), i) else { return false };
+        let [kind, width, ..] = tcx.ent(t);
+        let names = match kind {
+            tk::INT => &INT_NAMES,
+            tk::UINT => &UINT_NAMES,
+            _ => return false,
+        };
+        names.get(width as usize) == Some(&target)
+    }
+
     /// Resolves a path-shaped `ARRAY_LEN` / `CONST_ARG` in an impl header (`OUT_LEN`, `foo::LEN`,
-    /// `sizes::U4::USIZE`).
+    /// `sizes::U4::USIZE`, `{ Lang::A as u8 }`).
     fn impl_len_const(&self, tcx: &mut Tcx, n: u32) -> Option<u32> {
         if let Some(it) = self.len_item(n) {
             return Some(eval_const_item(self.d, self.w, tcx, it, true));
@@ -179,6 +203,25 @@ impl Rw<'_, '_> {
         }
         let kinds = p.lex.kind.as_slice();
         let aux = p.lex.aux.as_slice();
+        let braced = kinds[t0] == concorde_lex::TokenKind::OpenBrace as u8
+            && kinds[t1 - 1] == concorde_lex::TokenKind::CloseBrace as u8;
+        let (t0, t1) = (t0 + usize::from(braced), t1 - usize::from(braced));
+        let (t1, cast) = if t1 >= t0 + 3
+            && kinds[t1 - 2] == concorde_lex::TokenKind::Ident as u8
+            && aux[t1 - 2] == concorde_lex::sym::KW_AS
+            && kinds[t1 - 1] == concorde_lex::TokenKind::Ident as u8
+        {
+            let target = self.facts.syms.get(aux[t1 - 1] as usize)?.as_str();
+            if !self.cast_target_matches(tcx, n, target) {
+                return None;
+            }
+            (t1 - 2, Some(target))
+        } else if braced {
+            // Other braced anonymous consts are not unqualified paths and must not fall through to root-mod search.
+            return None;
+        } else {
+            (t1, None)
+        };
         let is_colon_colon = |pos: usize| {
             pos + 1 < t1
                 && kinds[pos] == concorde_lex::TokenKind::Punct as u8
@@ -223,6 +266,9 @@ impl Rw<'_, '_> {
         let mut cur_cidx = def_rec.module;
         let mut start = 0usize;
         if !global && segs.len() == 2 && segs[0] == concorde_lex::sym::KW_SELF_UPPER {
+            if cast.is_some() {
+                return None;
+            }
             let ty = self.w.ty_of[self.def as usize];
             if ty != 0
                 && let Some(item) = self.inherent_assoc_const(tcx, ty, segs[1])
@@ -253,7 +299,7 @@ impl Rw<'_, '_> {
         }
         for idx in start..segs.len() - 1 {
             let mut found = lookup_mod_def(r, cur_cidx, concorde_resolve::consts::NS_TYPE, segs[idx], |_| true);
-            if found.is_none() && idx == 0 && !global {
+            if found.is_none() && idx == 0 && !global && (cast.is_none() || segs.len() > 2) {
                 found = find_root_mod(segs[0]).map(|d| d.id);
             }
             let d = found?;
@@ -263,6 +309,10 @@ impl Rw<'_, '_> {
                 continue;
             }
             if idx + 2 == segs.len() && matches!(dk_, dk::TY_ALIAS | dk::STRUCT | dk::ENUM) {
+                if let Some(target) = cast {
+                    let v = self.facts.variant_cast(d, segs[idx + 1], target)?;
+                    return Some(usize_value(tcx, v));
+                }
                 let ty = if dk_ == dk::TY_ALIAS { self.w.ty_of[d as usize] } else { tcx.adt(d, &[]) };
                 let last_sym = segs[segs.len() - 1];
                 let last_name = self.facts.syms.get(last_sym as usize).map(String::as_str).unwrap_or("");
@@ -279,6 +329,9 @@ impl Rw<'_, '_> {
                     return Some(usize_value(tcx, v));
                 }
             }
+            return None;
+        }
+        if cast.is_some() {
             return None;
         }
         let it = find_const_in_mod(r, self.w, cur_cidx, *segs.last()?)?;
@@ -355,13 +408,9 @@ impl Rw<'_, '_> {
         tcx.intern_list(&filtered)
     }
 
-    /// Evaluates a closed `ARRAY_LEN` expression involving module-local `dk::CONST` items (e.g. `[u32; RADIX + 1]`
+    /// Evaluates a closed `ARRAY_LEN` expression involving visible `dk::CONST` items (e.g. `[u32; RADIX + 1]`
     /// where `const RADIX: usize = u8::MAX as usize + 1`), skipping any identifier shadowed by an in-scope const param.
-    fn mod_array_len(&self, tcx: &Tcx, n: u32) -> Option<u64> {
-        let module = self.d.defs.get(self.def as usize)?.module;
-        if module == u32::MAX {
-            return None;
-        }
+    fn array_len(&self, tcx: &Tcx, n: u32) -> Option<u64> {
         let mut skip_syms: Vec<u32> = Vec::new();
         let mut cur = self.def;
         for _ in 0..4 {
@@ -379,7 +428,7 @@ impl Rw<'_, '_> {
         }
         let p = &self.d.c.parsed;
         let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
-        let v = eval_const_span_in_mod(self.d, self.w, tcx, module, t0, t1, &skip_syms, 0)?;
+        let v = eval_const_span(self.d, self.w, tcx, self.def, t0, t1, &skip_syms, 0)?;
         u64::try_from(v).ok()
     }
 
@@ -410,7 +459,7 @@ impl Rw<'_, '_> {
                     return Some(usize_value(tcx, v));
                 }
                 if self.d.kind(n) == k::ARRAY_LEN
-                    && let Some(v) = self.mod_array_len(tcx, n)
+                    && let Some(v) = self.array_len(tcx, n)
                 {
                     return Some(usize_value(tcx, v));
                 }
@@ -576,11 +625,35 @@ impl Rw<'_, '_> {
                 }
                 syn
             }
-            (tk::DYN, k::TY_DYN) => {
-                let l = tcx.list(tcx.ent(t)[1]).to_vec();
-                let parts = concorde_ty::solve_cpu::tcx::dyn_parts(&l);
-                let bound = d.children(n).into_iter().find(|&c| d.kind(c) == k::TRAIT_BOUND);
-                let written = bound.and_then(|b| last_path_seg(d, b)).map(|s| d.children(s)).unwrap_or_default();
+            (tk::DYN, k::TY_DYN | k::TY_PATH) => {
+                let l = tcx.list(tcx.ent(t)[1]);
+                let parts = concorde_ty::solve_cpu::tcx::dyn_parts(l);
+                // The principal trait need not be first (`dyn Send + Fn(..)`), and a bare trait path is itself the bound.
+                let principal = |c| {
+                    self.paths
+                        .get(c)
+                        .is_some_and(|r| res::class(r) == res::DEF && res::payload(r) == parts.principal)
+                };
+                let bound = if d.kind(n) == k::TY_PATH {
+                    principal(n).then_some(n)
+                } else {
+                    d.children(n).into_iter().find(|&c| d.kind(c) == k::TRAIT_BOUND && principal(c))
+                };
+                let Some(seg) = bound.and_then(|b| last_path_seg(d, b)) else { return t };
+                if d.flags(seg) & k::F_PAREN_ARGS != 0 {
+                    // `Fn(A, B) -> R` stores one tuple arg `(A, B)` plus `Output = R` (defaulting to `()`).
+                    let (&[args], &[_, ret]) = (&l[parts.args], &l[parts.binds]) else { return t };
+                    let (inputs, output) = paren_bound_tys(d, seg);
+                    let new_args = self.walk_paren_inputs(tcx, args, inputs);
+                    let new_ret = output.map_or(ret, |m| self.walk_kid(tcx, ret, m));
+                    return if (new_args, new_ret) == (args, ret) {
+                        t
+                    } else {
+                        tcx.rebuild(t, &[new_args, new_ret])
+                    };
+                }
+                let l = l.to_vec();
+                let written = d.children(seg);
                 let mut syn: Vec<u32> =
                     written.iter().copied().filter(|&c| !matches!(d.kind(c), k::LIFETIME | k::ASSOC_BINDING)).collect();
                 if syn.len() != parts.args.len() {
@@ -639,29 +712,30 @@ impl Rw<'_, '_> {
         new
     }
 
-    fn walk_paren_trait_args(&mut self, tcx: &mut Tcx, args: &[u32], b: u32) -> Vec<u32> {
-        let mut new = args.to_vec();
-        let Some(&tup) = args.get(1) else { return new };
-        let Some(seg) = last_path_seg(self.d, b) else { return new };
-        let tys = paren_bound_arg_tys(self.d, seg);
-        if tup & CONST_TAG == 0 && tcx.kind(tup) == tk::TUPLE {
-            let elems = tcx.list(tcx.ent(tup)[1]).to_vec();
-            if elems.len() == tys.len() {
-                let mut ne = elems.clone();
-                for (j, (&e, &m)) in elems.iter().zip(tys.iter()).enumerate() {
-                    ne[j] = self.walk_kid(tcx, e, m);
-                }
-                if ne != elems {
-                    new[1] = tcx.tuple(&ne);
-                }
-            }
+    /// Pairs tuple elements with written paren-bound input types, reusing the syntax buffer for rewritten types.
+    fn walk_paren_inputs(&mut self, tcx: &mut Tcx, tup: u32, mut inputs: Vec<u32>) -> u32 {
+        if tup & CONST_TAG != 0 || tcx.kind(tup) != tk::TUPLE {
+            return tup;
         }
-        new
+        let list = tcx.ent(tup)[1];
+        if tcx.list(list).len() != inputs.len() {
+            return tup;
+        }
+        for (i, node) in inputs.iter_mut().enumerate() {
+            let elem = tcx.list(list)[i];
+            *node = self.walk_kid(tcx, elem, *node);
+        }
+        if tcx.list(list) == inputs { tup } else { tcx.tuple(&inputs) }
     }
 
     pub(super) fn walk_bound_args(&mut self, tcx: &mut Tcx, args: &[u32], b: u32, ws: Option<u32>) -> Vec<u32> {
-        let mut out = if is_paren_bound(self.d, b) {
-            self.walk_paren_trait_args(tcx, args, b)
+        let mut out = if let Some(seg) = paren_bound_seg(self.d, b) {
+            let mut args = args.to_vec();
+            if let Some(tup) = args.get_mut(1) {
+                let (inputs, _) = paren_bound_tys(self.d, seg);
+                *tup = self.walk_paren_inputs(tcx, *tup, inputs);
+            }
+            args
         } else {
             self.walk_trait_args(tcx, args, b)
         };

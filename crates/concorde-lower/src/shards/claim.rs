@@ -388,7 +388,7 @@ impl<'a> Shard<'a> {
             match it {
                 Item::Roots(lo, hi) => {
                     self.counts[2] += 1;
-                    self.queue_roots(&opts.roots, lo..hi)?;
+                    self.queue_roots(&opts.roots, lo..hi);
                 }
                 Item::Inst(g, form) => match own.remove(&g) {
                     Some(key) => self.cx.queue.push(key),
@@ -399,13 +399,6 @@ impl<'a> Shard<'a> {
                         let id = match self.cx.fids.get(&key) {
                             Some(&id) => id,
                             None => {
-                                if self.m.n_funcs >= self.m.func_first_op.len() {
-                                    return Err(format!(
-                                        "lowering shard {}: function capacity ({}) exceeded while stealing instance",
-                                        self.index,
-                                        self.m.func_first_op.len()
-                                    ));
-                                }
                                 let id = self.m.declare_func();
                                 self.cx.fids.insert(key.clone(), id);
                                 id

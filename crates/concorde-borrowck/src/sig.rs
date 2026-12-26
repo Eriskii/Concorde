@@ -26,6 +26,12 @@ pub const TOP: u8 = 0;
 pub const INNER: u8 = 1;
 /// Both buckets (an input that is not a reference).
 pub const ALL: u8 = 2;
+/// Callback return-value / iterator-item projection for a by-value `F` parameter (`impl Fn*`, `impl IntoIterator`),
+/// kept distinct from `TOP` so passing `&closure` by value reads its return loans without conflating `&collection`.
+pub(crate) const CB_VALUE: u8 = 3;
+/// Callback return-value / iterator-item projection for a borrowed `&F` / `&mut F` parameter, keeping the callback's
+/// return loans distinct from the outer `&F` borrow itself (`fn alias<'a, F: Fn() -> T>(&'a F) -> (&'a F, T)`).
+pub(crate) const CB_REF: u8 = 4;
 /// The destination "the call's result".
 pub const OUT: u8 = 255;
 
@@ -783,7 +789,13 @@ pub(crate) fn read_with_future_syms(
         for &x in &inp.inner {
             push_atom(raw, i, sb, x, a, dst, db);
         }
-        let cb_sb = if a == A_ANY { ALL } else { TOP };
+        let cb_sb = if a == A_ANY {
+            ALL
+        } else if inp.top.is_some() {
+            CB_REF
+        } else {
+            CB_VALUE
+        };
         for &x in &inp.cb_out {
             if reaches(&sc, x, a) {
                 raw.push(([i as u8, cb_sb, dst, db], via(x), false));

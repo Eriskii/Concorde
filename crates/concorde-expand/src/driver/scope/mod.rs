@@ -1029,8 +1029,8 @@ impl Expander {
                 return Some(m);
             }
             // Compute `rc` and `path_mod_segs` once and share them across `resolve_direct` and the re-export search.
-            rc = if segs.len() > 1 { self.path_crate_in(at, segs, dollar, 0, ren) } else { None };
-            let rc_direct = if segs.len() > 1 { rc } else { self.path_crate_in(at, segs, dollar, 0, ren) };
+            let rc_direct = self.path_crate_in(at, segs, dollar, global, 0, ren);
+            rc = if segs.len() > 1 { rc_direct } else { None };
             path_mod_segs = self.path_mod_segs(at, own, segs, rc, ren);
             for &(s, _) in &*path_mod_segs {
                 path_mods_buf.push(s);
@@ -1310,12 +1310,14 @@ impl Expander {
     }
 
     /// The crate a path of several segments starts in: `$crate`'s (by hygiene), this crate for `crate`/`self`/`super`,
-    /// a dependency or loaded crate of that name, an `extern crate` alias, or a module imported from another crate.
+    /// an `extern crate` alias (beating a conflicting dep of the same name), a dependency or loaded crate of that
+    /// name, or a module imported from another crate.
     fn path_crate_in(
         &self,
         at: u32,
         segs: &[(u32, u32)],
         dollar: Option<u16>,
+        global: bool,
         depth: u32,
         ren: Option<&Renames>,
     ) -> Option<u16> {
@@ -1327,10 +1329,40 @@ impl Expander {
         let direct = if self.is_path_kw(first) {
             Some(own)
         } else {
-            self.dep_crate_by_sym(own, first).or_else(|| {
-                self.with_ren(ren, |r| self.uses_of(r, own).find_map(|r| r.externs.get(&(own, first)).copied()))
-                    .and_then(|a| self.dep_crate_by_sym(own, a))
-            })
+            // Root `extern crate x as y;` beats dep `y` for paths (while keeping dep `y` for `extern crate` sources);
+            // block/module aliases apply only inside their scope and never to leading-`::` global paths.
+            let source = self.with_ren(ren, |r| {
+                let mut found_root: Option<u32> = None;
+                let mut non_root: SmallBuf<(u32, u32), 2> = SmallBuf::new();
+                for ur in self.uses_of(r, own) {
+                    if !ur.externs.is_empty()
+                        && let Some(entries) = ur.externs.get(&(own, first))
+                    {
+                        for &(anchor, target) in &**entries {
+                            if anchor == NONE {
+                                found_root = Some(target);
+                            } else {
+                                non_root.push((anchor, target));
+                            }
+                        }
+                    }
+                }
+                if non_root.is_empty() || global {
+                    return found_root;
+                }
+                let mut scope = at;
+                while scope != NONE {
+                    if let Some(&(_, target)) = non_root.iter().find(|&&(anchor, _)| anchor == scope) {
+                        return Some(target);
+                    }
+                    scope = self.arena.parent[scope as usize];
+                }
+                found_root
+            });
+            match source {
+                Some(concorde_lex::sym::KW_SELF_LOWER) => Some(own),
+                _ => self.dep_crate_by_sym(own, source.unwrap_or(first)),
+            }
         };
         if direct.is_some() || depth >= 4 {
             return direct;
@@ -1357,7 +1389,7 @@ impl Expander {
                 if path.is_empty() || (path.len() == 1 && path[0].0 == first) {
                     continue;
                 }
-                if let Some(c) = self.path_crate_in(t, &path, None, depth + 1, ren).filter(|&c| c != own) {
+                if let Some(c) = self.path_crate_in(t, &path, None, false, depth + 1, ren).filter(|&c| c != own) {
                     return Some(c);
                 }
             }

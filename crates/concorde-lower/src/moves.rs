@@ -110,14 +110,14 @@ impl Fx<'_, '_, '_> {
     /// method receiver found through a box (`s.x.with(..)` with `x: Box<D>` and `with(self)` moves `*s.x`).
     pub fn move_path_adj(&mut self, n: u32) -> Option<(u32, Vec<u32>)> {
         let (v, mut path) = self.move_path(n)?;
-        let Some(adjs) = self.tb.adj.get(&n).filter(|a| !a.is_empty()).cloned() else { return Some((v, path)) };
-        let mut t = self.nty(n).ok()?;
-        for a in adjs {
-            if !matches!(a, Adj::Deref { overloaded: false }) {
-                break;
+        let Some(adjs) = self.tb.adj.get(&n) else { return Some((v, path)) };
+        let derefs = adjs.iter().take_while(|a| matches!(a, Adj::Deref { overloaded: false })).count();
+        if derefs != 0 {
+            let mut t = self.nty(n).ok()?;
+            for _ in 0..derefs {
+                t = self.cx.box_inner(t)?;
             }
-            t = self.cx.box_inner(t)?;
-            path.push(BOX_STEP);
+            path.extend(std::iter::repeat_n(BOX_STEP, derefs));
         }
         Some((v, path))
     }
@@ -143,6 +143,21 @@ impl Fx<'_, '_, '_> {
         for n in 0..n_nodes {
             let kd = self.nk(n);
             match kd {
+                k::E_METHOD => {
+                    // `b.consume()` may move `*b` like `(*b).consume()`. Even parenthesized paths lack an AST
+                    // projection unlike fields or explicit derefs.
+                    if let Some(recv) = self.tb.body.first_kid(n)
+                        && matches!(self.nk(recv), k::E_PATH | k::E_PAREN)
+                        && self.tb.adj.get(&recv).is_some_and(|a| {
+                            matches!(a.first(), Some(Adj::Deref { overloaded: false }))
+                                && !a.iter().any(|adj| matches!(adj, Adj::Borrow { .. } | Adj::Deref { overloaded: true }))
+                        })
+                        && self.ety(recv).is_ok_and(|t| self.cx.needs_drop(t))
+                        && let Some((v, path)) = self.move_path_adj(recv)
+                    {
+                        push_path(&mut out, v, path);
+                    }
+                }
                 k::E_FIELD | k::E_TUPLE_FIELD | k::E_UNARY | k::E_CALL => {
                     if kd == k::E_UNARY && self.fl(n) & 3 != k::U_DEREF {
                         continue;

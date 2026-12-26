@@ -150,8 +150,13 @@ fn layout_of_enum(i: &Input, policy: LayoutPolicy, extra_niches: &[Vec<Niche>]) 
         }
     }
     let mut layout_variants = Vec::with_capacity(variants.len());
+    let variant_opt_cfg = policy.opt_config().filter(|cfg| cfg.hot_cold_reordering && !repr.inhibit_struct_field_reordering());
     for field_layouts in variants {
-        let st = univariant(field_layouts, repr, StructKind::Prefixed(min_ity.size(), prefix_align))?;
+        let variant_kind = StructKind::Prefixed(min_ity.size(), prefix_align);
+        let st = match variant_opt_cfg {
+            Some(cfg) if field_layouts.len() > 1 => univariant_hot_cold(field_layouts, repr, variant_kind, None, cfg)?,
+            _ => univariant(field_layouts, repr, variant_kind)?,
+        };
         let FieldsShape::Arbitrary { .. } = &st.fields else { unreachable!() };
         for fi in st.fields.index_by_increasing_offset() {
             let f = &field_layouts[fi];

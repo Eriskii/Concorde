@@ -3,7 +3,7 @@
 use crate::consts::{NONE, NS_TYPE, PUBLIC, imp, res, seg};
 use crate::input::ResolveInput;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct DefC {
     pub node: u32,
     pub kind: u32,
@@ -90,7 +90,8 @@ pub struct Tables {
 impl Tables {
     pub fn new(input: &ResolveInput) -> Tables {
         let nc = input.crates.len();
-        let mut ext = Vec::new();
+        let ext_cap: usize = input.crates.iter().map(|c| c.extern_prelude.len()).sum();
+        let mut ext = Vec::with_capacity(ext_cap);
         for (k, c) in input.crates.iter().enumerate() {
             for &(name, target) in &c.extern_prelude {
                 ext.push(((k as u64) << 32 | name as u64, target));
@@ -163,11 +164,12 @@ impl Tables {
     }
 
     pub(super) fn ext_find(&self, krate: u32, name: u32) -> u32 {
-        let r = self.ext_lookup(krate, name);
-        if r != NONE {
-            return r;
+        if !self.dyn_ext.is_empty()
+            && let Some(e) = self.dyn_ext.iter().find(|e| e.0 == krate && e.1 == name)
+        {
+            return e.2;
         }
-        self.dyn_ext.iter().find(|e| e.0 == krate && e.1 == name).map_or(NONE, |e| e.2)
+        self.ext_lookup(krate, name)
     }
 
     /// The root of the crate `name` names in `krate`'s extern prelude, as a lookup's answer.
@@ -186,6 +188,10 @@ impl Tables {
     }
 
     pub fn finish_containers(&mut self, input: &ResolveInput, def_of: &[u32]) {
+        let nc = self.conts.len();
+        self.cont_module.reserve(nc);
+        self.cont_kind.reserve(nc);
+        self.cont_crate.reserve(nc);
         for &d in &self.conts {
             let df = &self.defs[d as usize];
             self.cont_module.push(df.module);
@@ -240,13 +246,18 @@ impl Tables {
             self.push_entry(key, res::def(self.croot_def[target as usize]), self.croot[c]);
         }
         let n = self.pre_key.len();
-        let mut perm: Vec<u32> = (0..n as u32).collect();
-        perm.sort_unstable_by_key(|&i| (self.pre_key[i as usize], i));
-        self.ekey = perm.iter().map(|&i| self.pre_key[i as usize]).collect();
-        self.eval = perm.iter().map(|&i| self.pre_val[i as usize]).collect();
-        self.evis = perm.iter().map(|&i| self.pre_vis[i as usize]).collect();
+        // Sort contiguous `(key, orig_idx)` pairs in cache instead of indirectly indexing `pre_key` per comparison.
+        let mut keyed: Vec<(u64, u32)> =
+            self.pre_key.iter().enumerate().map(|(i, &k)| (k, i as u32)).collect();
+        keyed.sort_unstable();
+        self.ekey = Vec::with_capacity(n);
+        self.eval = Vec::with_capacity(n);
+        self.evis = Vec::with_capacity(n);
         self.epos = vec![0; n];
-        for (e, &o) in perm.iter().enumerate() {
+        for (e, &(k, o)) in keyed.iter().enumerate() {
+            self.ekey.push(k);
+            self.eval.push(self.pre_val[o as usize]);
+            self.evis.push(self.pre_vis[o as usize]);
             self.epos[o as usize] = e as u32;
         }
         self.seg = vec![(0, 0); self.conts.len()];
@@ -297,8 +308,9 @@ impl Tables {
                 globs.push((im.module, ik as u32));
             }
         }
-        globs.sort_by_key(|g| g.0);
+        globs.sort_unstable();
         self.gseg = vec![(0, 0); self.conts.len()];
+        self.glob0.reserve(globs.len());
         for (gp, &(c, ik)) in globs.iter().enumerate() {
             self.glob0.push((c, all[ik as usize].vis, ik));
             all[ik as usize].gp = gp as u32;

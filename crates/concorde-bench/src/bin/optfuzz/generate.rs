@@ -1900,7 +1900,8 @@ impl Gen {
     fn alien_stress(&mut self) -> Option<Node> {
         let quiet = !self.loops.is_empty();
         let show = |v: &str| if quiet { format!("bb({v});") } else { format!("put(\"{v}\", &{v});") };
-        Some(match self.r.below(6) {
+        let arms = if std::env::var_os("OPTFUZZ_SKIP_CLORI").is_some() { 7 } else { 8 };
+        Some(match self.r.below(arms) {
             // I-05b: Pointer-tagged enums (clean &T/&U + Option<PtrTagClean> + Box Drop + negative ref-borrow control).
             0 => {
                 let (a, b, k) = (self.ex(T::U64, 1), self.ex(T::U32, 1), self.ex(T::U64, 1));
@@ -2279,7 +2280,7 @@ impl Gen {
                 )
             }
             // const_spec fn-ptr callback + LPAD_CATCH + single-const-return + 4-term short-circuit &&/|| with guards.
-            _ => {
+            5 => {
                 let (a, b, flag) = (self.ex(T::U64, 1), self.ex(T::U64, 1), self.ex(T::Bool, 1));
                 let r = self.fresh("cs");
                 self.push(&r, V::S(T::U64, true));
@@ -2352,6 +2353,31 @@ impl Gen {
                          let lnp = lower_niche_probe(&lbuf, ca ^ cb).unwrap_or(0x999); \
                          r1 ^ r2 ^ cr ^ ip_b ^ lacc ^ sp_r ^ ap_r ^ cp_r ^ sw_bm ^ jt16 ^ rng_acc ^ mf ^ nsel ^ eq32 ^ rev_res ^ coro_r ^ lnp ^ (sc as u64) ^ ((sc2 as u64) << 1) }};"
                     ),
+                    [a, b, flag],
+                )
+            }
+            // Wave 117: float_math_edge (cbrt/powf/powi/hypot/div_euclid/round_ties_even/mul_add FMA),
+            // enum_drop_unwind (multi-variant Drop enum + partial overwrite + unwind drop order),
+            // and packed_unaligned_ref (#[repr(packed)] / #[repr(packed(2))] odd-stride array + unaligned read/write + async await).
+            6 => {
+                let (a, b, flag) = (self.ex(T::U64, 1), self.ex(T::U64, 1), self.ex(T::Bool, 1));
+                let r = self.fresh("mp");
+                self.push(&r, V::S(T::U64, true));
+                st(
+                    &format!("let mut {r}: u64 = math_drop_pack_probe(@, @, @);"),
+                    [a, b, flag],
+                )
+            }
+            // Clori/Nushell real-world user regression torture (Wave 116):
+            // box_move (*x = x.update()), scopes (sibling homonym block consts), layout (size_of::<T::Item>()),
+            // const_assert (generic unit inline const), borrowck (filter/members/variants/callback/iterator),
+            // typeck/resolve (namespace/bounds/inference/gat/literal/array/enum_key), + Nushell filter+sum SIMD.
+            _ => {
+                let (a, b, flag) = (self.ex(T::U64, 1), self.ex(T::U64, 1), self.ex(T::Bool, 1));
+                let r = self.fresh("cl");
+                self.push(&r, V::S(T::U64, true));
+                st(
+                    &format!("let mut {r}: u64 = clori_probe(@, @, @);"),
                     [a, b, flag],
                 )
             }
@@ -2824,6 +2850,375 @@ impl Gen {
                  let d = (k | 3).min(97); let (q, rm) = (g / d, g % d); \
                  let wmul = (g as u128).wrapping_mul(k as u128); \
                  Some(s ^ sr_v ^ sp_sum ^ ox ^ rerr ^ arc_v[2] ^ col_s ^ (cnt_if as u64) ^ bs ^ pv[pv.len() - 1] ^ any_h ^ (rem_c << 4) ^ (all_h << 8) ^ (pos_h << 12) ^ fnd_h ^ fld_h ^ fe_h ^ okr ^ okr2 ^ q ^ rm ^ (wmul as u64) ^ ((wmul >> 64) as u64)) }",
+            ),
+        });
+        // Clori/Nushell 30-case regression & Nushell filter+sum SIMD torture suite (Wave 116).
+        self.items.push(Item {
+            name: "clori_probe".into(),
+            node: fixed(
+                "struct CloriOwned<'a>(&'a Cell<u64>, u64);\n\
+                 impl Drop for CloriOwned<'_> { fn drop(&mut self) { self.0.set(self.0.get().wrapping_mul(31).wrapping_add(self.1)); } }\n\
+                 impl<'a> CloriOwned<'a> { #[inline(never)] fn update(mut self, d: u64) -> Self { self.1 = self.1.wrapping_add(d); self } }\n\
+                 const fn clori_make<const N: usize>() -> [u8; N] { [0; N] }\n\
+                 trait CloriConv { type Item; }\n\
+                 trait CloriHas { type X; }\n\
+                 impl CloriHas for () { type X = u32; }\n\
+                 impl CloriConv for u32 { type Item = [u8; 64]; }\n\
+                 impl CloriConv for usize { type Item = usize; }\n\
+                 fn clori_width<T: CloriConv>() -> usize where <() as CloriHas>::X: CloriConv<Item = [u8; 64]> { std::mem::size_of::<T::Item>() }\n\
+                 fn clori_nonempty<T>() { const { assert!(std::mem::size_of::<T>() != 0) }; }\n\
+                 fn clori_select<'a>(it: &mut dyn Iterator<Item = &'a u8>) -> Option<&'a u8> { it.next() }\n\
+                 fn clori_probe_filter(xs: &[u8]) -> Option<&u8> { \
+                     let mut seen = false; \
+                     let mut iter = xs.iter().filter(|_| { let take = seen; seen = true; take }); \
+                     let value = clori_select(&mut iter); \
+                     if seen { value } else { None } }\n\
+                 fn clori_probe_members<'a>(mut members: &mut [Option<&'a u8>]) -> Option<&'a u8> { \
+                     loop { \
+                         while let Some(None) = members.first() { members = &mut members[1..]; } \
+                         let member = members.iter_mut().find(|x| **x == Some(&2)).and_then(Option::take); \
+                         let found = member.or_else(|| members.first_mut().and_then(Option::take))?; \
+                         if *found != 2 { return Some(found); } } }\n\
+                 enum CloriEither<'a, 'b, T> where 'a: 'b { First(&'a T), Second(&'b T) }\n\
+                 fn clori_probe_store<'a>(input: &'a u8, mut n: u8) -> Option<&'a u8> { \
+                     let mut slot; let mut state: CloriEither<'a, '_, u8> = CloriEither::First(input); \
+                     while n != 0 { n -= 1; state = match state { \
+                         CloriEither::First(x) => { slot = *x; CloriEither::Second(&slot) } \
+                         CloriEither::Second(x) => { slot = x.wrapping_add(1); CloriEither::Second(&slot) } }; } \
+                     match state { CloriEither::First(x) => Some(x), CloriEither::Second(_) => None } }\n\
+                 struct CloriNode(i32);\n\
+                 trait CloriVisit { fn visit<'a, T, F>(&'a self, fallback: &'a CloriNode, f: &F) -> Option<T> where F: Fn(&'a CloriNode) -> std::ops::ControlFlow<Option<T>>; }\n\
+                 impl CloriVisit for CloriNode { \
+                     fn visit<'a, T, F>(&'a self, fallback: &'a CloriNode, f: &F) -> Option<T> where F: Fn(&'a CloriNode) -> std::ops::ControlFlow<Option<T>> { \
+                         match f(self) { std::ops::ControlFlow::Break(x) => x, std::ops::ControlFlow::Continue(()) => f(fallback).break_value().flatten() } } }\n\
+                 fn clori_choose<'a>(n: &'a CloriNode, fb: &'a CloriNode, cut: i32) -> std::ops::ControlFlow<Option<&'a CloriNode>> { \
+                     std::ops::ControlFlow::Break(Some(if n.0 >= cut { n } else { fb })) }\n\
+                 fn clori_cb_inline<'a>(x: &'a CloriNode, y: &'a CloriNode, c: i32) -> Option<&'a CloriNode> { x.visit(y, &|n| clori_choose(n, y, c)) }\n\
+                 fn clori_cb_saved<'a>(x: &'a CloriNode, y: &'a CloriNode, c: i32) -> Option<&'a CloriNode> { x.visit(y, &|n: &CloriNode| clori_choose(n, y, c)).or_else(|| Some(x)) }\n\
+                 fn clori_cb_nested<'a>(xs: &'a [CloriNode], y: &'a CloriNode, c: i32) -> Option<&'a CloriNode> { \
+                     let cb = |n| clori_choose(n, y, c); xs.iter().find_map(|x| Some(x).and_then(|n| n.visit(y, &cb))) }\n\
+                 struct CloriFrame(Vec<i32>);\n\
+                 impl CloriFrame { \
+                     fn visible<'s, 'f>(&'f self, scratch: &'s mut Vec<i32>) -> impl DoubleEndedIterator<Item = &'f i32> + 's where 'f: 's { \
+                         scratch.push(0); self.0.iter().filter(move |x| !scratch.contains(x)) } \
+                     fn base<'s, 'f>(&'f self, scratch: &'s [i32]) -> impl DoubleEndedIterator<Item = &'f i32> + 's where 'f: 's { \
+                         self.0.iter().filter(move |x| !scratch.contains(x)) } }\n\
+                 fn clori_iter_last(f: &CloriFrame) -> Option<&i32> { let mut s = vec![]; f.visible(&mut s).next_back() }\n\
+                 fn clori_iter_find(fs: &[CloriFrame]) -> Option<&i32> { \
+                     let mut s = vec![]; for f in fs { let r = f.visible(&mut s).rev().find_map(Some); if r.is_some() { return r; } } \
+                     fs[0].base(&s).rev().find_map(Some) }\n\
+                 fn clori_iter_gather(fs: &[CloriFrame]) -> Vec<&i32> { \
+                     let mut s = vec![]; let mut o = vec![]; \
+                     for f in fs { for it in f.visible(&mut s).rev() { o.push(it); } } \
+                     for it in fs[0].base(&s).rev() { o.push(it); } o }\n\
+                 trait CloriMark {}\n\
+                 struct CloriWrap<T>(T);\n\
+                 impl<T: CloriMark> CloriWrap<T> { fn pick(self) -> u8 { 0 } }\n\
+                 trait CloriFallback { fn pick(self) -> bool; }\n\
+                 impl<T> CloriFallback for &CloriWrap<T> { fn pick(self) -> bool { false } }\n\
+                 struct CloriPair<A, B>(A, B);\n\
+                 impl<T> CloriPair<T, T> { fn pick(self) -> u8 { 1 } }\n\
+                 trait CloriPick { fn pick(self) -> bool; }\n\
+                 impl<A, B> CloriPick for CloriPair<A, B> { fn pick(self) -> bool { true } }\n\
+                 trait CloriRun<T> { fn run(v: T) -> u8; }\n\
+                 trait CloriBuilder { type Item<T>: CloriRun<T>; fn make<T>(v: T) -> Self::Item<T>; }\n\
+                 struct CloriFamily;\n\
+                 struct CloriWrapper<T> { value: T }\n\
+                 impl CloriBuilder for CloriFamily { type Item<T> = CloriWrapper<T>; fn make<T>(value: T) -> Self::Item<T> { Self::Item { value } } }\n\
+                 impl<T> CloriRun<T> for CloriWrapper<T> { fn run(_: T) -> u8 { 17 } }\n\
+                 fn clori_gat_call<B: CloriBuilder>() -> u8 { B::Item::<bool>::run(true) }\n\
+                 const CLORI_ARR_N: usize = 7;\n\
+                 type CloriReader<'a> = dyn FnMut(&mut [u8; CLORI_ARR_N]) -> usize + 'a;\n\
+                 fn clori_call_reader(f: &mut CloriReader<'_>) -> usize { f(&mut [0; CLORI_ARR_N]) }\n\
+                 fn clori_slice_len(buf: &mut [u8]) -> usize { buf.len() }\n\
+                 #[repr(u8)] enum CloriLang { A = 3, B, C = 1 << 4 }\n\
+                 struct CloriParser<const ID: u8>;\n\
+                 trait CloriGrammar { const TAG: u8; }\n\
+                 impl<const ID: u8> CloriParser<ID> where Self: CloriGrammar { fn ws(&mut self) -> u8 { Self::TAG } }\n\
+                 macro_rules! clori_language { ($name:ident, $tag:literal) => { \
+                     impl CloriGrammar for CloriParser<{CloriLang::$name as u8}> { const TAG: u8 = $tag; } \
+                     impl CloriParser<{CloriLang::$name as u8}> { fn decl(&mut self) -> u8 { self.ws() } } }; }\n\
+                 clori_language!(A, 11); clori_language!(B, 12); clori_language!(C, 13);\n\
+                 trait CloriLeft<T> { type Output: CloriDim; }\n\
+                 trait CloriRight<T> { type Output: CloriDim; }\n\
+                 trait CloriDim: Sized + std::ops::Sub<Self, Output = Self> + CloriLeft<CloriD, Output = CloriD> + CloriRight<CloriD, Output = CloriD> + CloriRight<Self::Other, Output = Self> { type Other: CloriDim; }\n\
+                 struct CloriD;\n\
+                 impl CloriDim for CloriD { type Other = CloriD; }\n\
+                 impl CloriLeft<CloriD> for CloriD { type Output = CloriD; }\n\
+                 impl CloriRight<CloriD> for CloriD { type Output = CloriD; }\n\
+                 impl std::ops::Sub for CloriD { type Output = CloriD; fn sub(self, _: CloriD) -> CloriD { self } }\n\
+                 fn clori_at<T: CloriDim>(p: &std::ptr::NonNull<u8>) -> *mut u8 { unsafe { p.sub(0).as_ptr() } }\n\
+                 struct CloriProjPair<S: Iterator, T = <S as Iterator>::Item>(S, T);\n\
+                 type CloriDuo<T> = CloriProjPair<std::iter::Once<T>>;\n\
+                 impl<S: Iterator> CloriProjPair<S> { fn make(s: S, t: S::Item) -> Self { CloriProjPair(s, t) } }\n\
+                 fn clori_proj_get(x: f64) -> CloriDuo<f64> { CloriDuo::make(std::iter::once(x), x) }\n\
+                 macro_rules! clori_builder { () => { clori_builder!(clori_inner); }; ($name:ident) => { fn $name() -> u8 { 42 } }; }\n\
+                 macro_rules! clori_display { ($body:expr) => { fn clori_fmt() -> u8 { $body; clori_inner() } }; }\n\
+                 clori_display!(clori_builder!());\n\
+                 macro_rules! clori_choose_m { ($e:expr) => { 1u8 }; (tag: $e:expr) => { true }; }\n\
+                 struct CloriStep { next: u8 }\n\
+                 impl CloriStep { fn parse() -> CloriStep { CloriStep { next: 3 } } }\n\
+                 macro_rules! clori_peel { () => { CloriStep }; (_ $($rest:tt)*) => { clori_peel!($($rest)*) }; }\n\
+                 type CloriRules = clori_peel!(_ _ _ _ _ _ _ _ _);\n\
+                 #[inline(never)] fn clori_probe(a: u64, b: u64, cond: bool) -> u64 { \
+                     let dlog = Cell::new(1u64); \
+                     let mut bx = Box::new(CloriOwned(&dlog, (a & 0xff) | 1)); \
+                     *bx = bx.update(1); \
+                     let mid_log = dlog.get(); \
+                     assert_eq!(mid_log, 1); \
+                     let v_bx = bx.1; drop(bx); \
+                     let mut bx2 = Box::new(CloriOwned(&dlog, (b & 0xff) | 2)); \
+                     if cond { *bx2 = bx2.update(3); } \
+                     *bx2 = bx2.update(5).update(7); \
+                     let v_bx2 = bx2.1; drop(bx2); \
+                     let uw_bx = catch_unwind(AssertUnwindSafe(|| { \
+                         let mut bx3 = Box::new(CloriOwned(&dlog, 41)); \
+                         *bx3 = bx3.update(1); \
+                         if cond { panic!(\"clori_bx\"); } \
+                         bx3.1 \
+                     })).unwrap_or(99); \
+                     let sc_a = { const N: usize = 1; const BUF: [u8; N] = clori_make(); BUF.len() }; \
+                     let sc_b = { const N: usize = 2; const BUF: [u8; N] = clori_make(); BUF.len() }; \
+                     let sc_c = { const N: usize = 5; const BUF: [u8; N] = clori_make(); BUF.len() }; \
+                     assert_eq!((sc_a, sc_b, sc_c), (1, 2, 5)); \
+                     let w32 = clori_width::<u32>(); let wus = clori_width::<usize>(); \
+                     assert_eq!(w32, 64); assert_eq!(wus, std::mem::size_of::<usize>()); \
+                     clori_nonempty::<u8>(); clori_nonempty::<S24>(); \
+                     let f_r = (*clori_probe_filter(&[3, 4]).unwrap_or(&0) as u64) ^ (clori_probe_filter(&[]).is_some() as u64); \
+                     let (m1, m2) = (1u8, 2u8); \
+                     let mem_r = (*clori_probe_members(&mut [None, Some(&m1), Some(&m2)]).unwrap_or(&0) as u64) ^ (clori_probe_members(&mut [Some(&m2)]).is_some() as u64); \
+                     let st_r = (*clori_probe_store(&3, if cond { 0 } else { 2 }).unwrap_or(&9) as u64); \
+                     let cxs = [CloriNode(4)]; let cy = CloriNode(9); \
+                     let cb_r = (clori_cb_inline(&cxs[0], &cy, 0).unwrap().0 as u64) ^ ((clori_cb_saved(&cxs[0], &cy, 5).unwrap().0 as u64) << 4) ^ ((clori_cb_nested(&cxs, &cy, 0).unwrap().0 as u64) << 8); \
+                     let fs = [CloriFrame(vec![1, 0, 2]), CloriFrame(vec![3])]; \
+                     let it_r = (*clori_iter_last(&fs[0]).unwrap_or(&0) as u64) ^ ((*clori_iter_find(&fs).unwrap_or(&0) as u64) << 4) ^ ((clori_iter_gather(&fs).len() as u64) << 8); \
+                     fn char() {} char(); let cid = |c: char| c; let ns_r = cid('z') as u64; \
+                     let bnd_r: bool = CloriWrap::<u8>(1).pick(); \
+                     let inf_r: bool = CloriPair(0u8, false).pick(); \
+                     let gat_r = clori_gat_call::<CloriFamily>() as u64 ^ (CloriFamily::make(a & 15).value); \
+                     let arr_r = clori_call_reader(&mut |buf| clori_slice_len(buf)) as u64; \
+                     let ek_r = (CloriParser::<{CloriLang::A as u8}>.decl() as u64) ^ ((CloriParser::<4>.decl() as u64) << 8) ^ ((CloriParser::<{CloriLang::C as u8}>.decl() as u64) << 16); \
+                     let rb0 = (a as u8) | 1; let rnn = std::ptr::NonNull::from(&rb0); \
+                     let rcv_r = unsafe { *clori_at::<CloriD>(&rnn) } as u64; \
+                     let prj_r = clori_proj_get((b & 15) as f64).1 as u64; \
+                     let st_m: u64 = clori_fmt() as u64; \
+                     let fr_b: bool = clori_choose_m!(tag: 3); \
+                     let fr_1: u8 = clori_choose_m!('lbl: loop { break 'lbl; }); \
+                     let fr_2: u8 = clori_choose_m!(|x: u8| x); \
+                     let fr_3: u8 = clori_choose_m!(std::mem::size_of::<u8>()); \
+                     let hdr_r: u64 = CloriRules::parse().next as u64; \
+                     let mut nbuf = [0i64; 67]; \
+                     for j in 0..67usize { nbuf[j] = ((a.wrapping_mul(j as u64 + 1) ^ b) as i64) >> 40; } \
+                     let nlen = 1 + ((a as usize) % 67); \
+                     let nu_fsum: i64 = nbuf[..nlen].iter().copied().filter(|&x| (x & 3) != 0).sum(); \
+                     let thresh = ((b as i64) >> 42); \
+                     let mut nu_cacc = 0i64; \
+                     for &x in &nbuf[..nlen] { if x > thresh { nu_cacc = nu_cacc.wrapping_add(x); } } \
+                     let nu_has = nbuf[..nlen].contains(&nbuf[nlen / 2]) as u64; \
+                     let nu_enum = nu_value_enum_probe(a, b, cond); \
+                     let ftlc_r = ftlc_probe(a, b, cond); \
+                     dlog.get() ^ v_bx ^ v_bx2 ^ uw_bx ^ (w32 as u64) ^ (wus as u64) ^ f_r ^ mem_r ^ st_r ^ cb_r ^ it_r ^ ns_r ^ (bnd_r as u64) ^ ((inf_r as u64) << 1) ^ gat_r ^ arr_r ^ ek_r ^ rcv_r ^ prj_r ^ st_m ^ (fr_b as u64) ^ (fr_1 as u64) ^ (fr_2 as u64) ^ (fr_3 as u64) ^ hdr_r ^ (nu_fsum as u64) ^ (nu_cacc as u64) ^ nu_has ^ nu_enum ^ ftlc_r }",
+            ),
+        });
+        // Wave 118: 48-byte Nushell Value enum + filter/map/sum/collect + Box reassignment + dyn FnMut(&mut [u8; 16]) + ARM64 crc32/udot asm.
+        self.items.push(Item {
+            name: "nu_value_enum_probe".into(),
+            node: fixed(
+                "enum NuVal { Int(i64, [u64; 4]), Float(f64, [u64; 4]), Bool(bool, [u64; 4]), Str(String), Pair(Box<(i64, i64)>, [u64; 3]) }\n\
+                 #[inline(never)] fn nu_val_update(v: NuVal, k: u64) -> NuVal { \
+                     match v { \
+                         NuVal::Int(x, meta) => NuVal::Int(x.wrapping_add((k & 0xff) as i64), meta), \
+                         NuVal::Str(mut s) => { s.push_str(\"_ok\"); NuVal::Str(s) } \
+                         NuVal::Pair(mut p, meta) => { p.0 = p.0.wrapping_add(1); NuVal::Pair(p, meta) } \
+                         other => other, } }\n\
+                 const NU_FN_N: usize = 16;\n\
+                 type NuBufFn<'a> = dyn FnMut(&mut [u8; NU_FN_N]) -> u64 + 'a;\n\
+                 fn nu_call_buf(f: &mut NuBufFn<'_>, seed: u8) -> u64 { let mut buf = [seed; NU_FN_N]; f(&mut buf) }\n\
+                 fn nu_slice_hash(buf: &mut [u8]) -> u64 { let mut h = 0u64; for (i, b) in buf.iter_mut().enumerate() { *b = b.wrapping_add(i as u8); h = h.wrapping_mul(31).wrapping_add(*b as u64); } h }\n\
+                 #[cfg(target_arch = \"aarch64\")] fn nu_sw_crc32(mut crc: u32, mut v: u64, nbytes: u32, poly: u32) -> u32 { \
+                     for _ in 0..nbytes { crc ^= (v & 0xff) as u32; v >>= 8; for _ in 0..8 { crc = if (crc & 1) != 0 { (crc >> 1) ^ poly } else { crc >> 1 }; } } crc }\n\
+                 #[inline(never)] fn nu_value_enum_probe(a: u64, b: u64, cond: bool) -> u64 { \
+                     assert_eq!(std::mem::size_of::<NuVal>(), 48); \
+                     let n = 1 + ((a as usize) & 63); \
+                     let mut vals: Vec<NuVal> = Vec::with_capacity(n); \
+                     for j in 0..n { \
+                         let k = a.wrapping_mul((j as u64) + 1) ^ b; \
+                         let v = match j % 5 { \
+                             0 => NuVal::Int(((k as i64) >> 40), [k, j as u64, 0, 1]), \
+                             1 => NuVal::Float(((k & 255) as f64) * 0.5, [k, 2, 3, 4]), \
+                             2 => NuVal::Bool((k & 1) != 0, [k, 5, 6, 7]), \
+                             3 => NuVal::Str(String::from(if (k & 2) != 0 { \"nu_a\" } else { \"nu_bb\" })), \
+                             _ => NuVal::Pair(Box::new((((k as i64) >> 44), ((b as i64) >> 44))), [k, 8, 9]), \
+                         }; \
+                         vals.push(v); \
+                     } \
+                     let thresh = (b as i64) >> 42; \
+                     let fsum: i64 = vals.iter().filter(|v| matches!(v, NuVal::Int(x, _) if *x > thresh)) \
+                         .map(|v| if let NuVal::Int(x, _) = v { *x } else { 0 }).sum(); \
+                     let col: Vec<i64> = vals.iter().filter_map(|v| match v { \
+                         NuVal::Int(x, _) if (*x & 1) == 0 => Some(*x), \
+                         NuVal::Pair(p, _) => Some(p.0.wrapping_add(p.1)), \
+                         NuVal::Str(s) => Some(s.len() as i64), \
+                         _ => None, }).collect(); \
+                     let col_sum: i64 = col.iter().copied().fold(0i64, |acc, x| acc.wrapping_add(x)); \
+                     let mut bv = Box::new(if cond { NuVal::Str(String::from(\"box_nu\")) } else { NuVal::Pair(Box::new((a as i64, b as i64)), [1, 2, 3]) }); \
+                     *bv = nu_val_update(*bv, a); \
+                     let bv_h: u64 = match &*bv { NuVal::Str(s) => s.len() as u64, NuVal::Pair(p, _) => (p.0 ^ p.1) as u64, NuVal::Int(x, _) => *x as u64, _ => 7 }; \
+                     drop(bv); \
+                     let fn_h = nu_call_buf(&mut |buf| nu_slice_hash(buf), a as u8); \
+                     #[cfg(target_arch = \"aarch64\")] { \
+                         let st = (a as u32) ^ 0x1234_5678; let dt = b ^ 0xfedc_ba98_7654_3210; \
+                         let mut c_b: u32; let mut c_cx: u32; \
+                         unsafe { \
+                             core::arch::asm!(\"crc32b {0:w}, {1:w}, {2:w}\", out(reg) c_b, in(reg) st, in(reg) dt); \
+                             core::arch::asm!(\"crc32cx {0:w}, {1:w}, {2:x}\", out(reg) c_cx, in(reg) st, in(reg) dt); \
+                             let va = core::arch::aarch64::vdupq_n_u8((a & 255) as u8); \
+                             let vb = core::arch::aarch64::vdupq_n_u8(3); \
+                             let vacc = core::arch::aarch64::vdupq_n_u32(7); \
+                             let vdots: core::arch::aarch64::uint32x4_t; \
+                             core::arch::asm!(\"udot {d:v}.4s, {a:v}.16b, {b:v}.16b\", d = inlateout(vreg) vacc => vdots, a = in(vreg) va, b = in(vreg) vb); \
+                             assert_eq!(core::arch::aarch64::vmaxvq_u32(vdots), 7u32 + 4u32 * 3u32 * ((a & 255) as u32)); \
+                         } \
+                         assert_eq!(c_b, nu_sw_crc32(st, dt, 1, 0xedb8_8320)); \
+                         assert_eq!(c_cx, nu_sw_crc32(st, dt, 8, 0x82f6_3b78)); \
+                     } \
+                     (fsum as u64) ^ (col_sum as u64) ^ (col.len() as u64) ^ bv_h ^ fn_h }",
+            ),
+        });
+        // Wave 119: FTLC Wave 120 adversarial torture (Safe-ICF tail-thunks & distinct fn-ptr identity,
+        // 40B/48B/64B internal reg-return vs extern "C" ABI, mixed nounwind/unwind chains,
+        // SLP straight-line 4/8-lane scalar ALU + overlapping alias negative control + NaN/-0.0,
+        // and const-pool suffix tail-merging + fn-ptr table compression).
+        self.items.push(Item {
+            name: "ftlc_probe".into(),
+            node: fixed(
+                "#[derive(Clone, Copy, PartialEq, Debug)] #[repr(C)] struct S40(u64, u64, u64, u64, u64);\n\
+                 #[derive(Clone, Copy, PartialEq, Debug)] #[repr(C)] struct S48(u64, u64, u64, u64, u64, u64);\n\
+                 #[derive(Clone, Copy, PartialEq, Debug)] #[repr(C)] struct S64(u64, u64, u64, u64, u64, u64, u64, u64);\n\
+                 #[inline(never)] fn ftlc_icf_body<T>(x: u64, pan: bool, log: &Cell<u64>) -> u64 { \
+                     let _g = G(log, 7); \
+                     let mut v = x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55aa; \
+                     v = v.rotate_left(11).wrapping_add(3); \
+                     if pan && (x & 3) == 2 { panic!(\"icf\"); } \
+                     v ^ (v >> 17) }\n\
+                 #[inline(never)] fn ftlc_rec_icf<T>(n: u32, acc: u64) -> u64 { \
+                     if n == 0 { acc } else { ftlc_rec_icf::<T>(n - 1, acc.wrapping_mul(3).wrapping_add(n as u64)) } }\n\
+                 #[inline(never)] fn ftlc_ret_s40(a: u64, b: u64) -> S40 { S40(a, b, a ^ b, a.wrapping_add(b), a.rotate_left(5)) }\n\
+                 #[inline(never)] fn ftlc_ret_s48(s: S48, k: u64) -> S48 { S48(s.0 ^ k, s.1.wrapping_add(k), s.2 ^ s.5, s.3.wrapping_sub(s.0), s.4.rotate_left(3), s.5 ^ 0xaa) }\n\
+                 #[inline(never)] fn ftlc_ret_s64(a: u64, b: u64) -> S64 { S64(a, b, a ^ 1, b ^ 2, a.wrapping_add(3), b.wrapping_add(4), a ^ b, !a) }\n\
+                 #[inline(never)] extern \"C\" fn ftlc_extc_s48(s: S48, k: u64) -> S48 { S48(s.0.wrapping_add(k), s.1 ^ k, s.2, s.3, s.4, s.5.wrapping_add(1)) }\n\
+                 #[inline(never)] fn ftlc_ret_res48(s: S48, ok: bool) -> Result<S48, u64> { if ok { Ok(ftlc_ret_s48(s, 9)) } else { Err(s.0 ^ s.5) } }\n\
+                 #[inline(never)] fn ftlc_ret_drop48(a: u64) -> (String, Vec<u64>) { (String::from(\"ftlc48\"), vec![a, a ^ 1, a.wrapping_add(2)]) }\n\
+                 #[inline(never)] fn ftlc_tbl0(x: u64) -> u64 { x.wrapping_add(11) }\n\
+                 #[inline(never)] fn ftlc_tbl1(x: u64) -> u64 { x.wrapping_mul(3) ^ 7 }\n\
+                 #[inline(never)] fn ftlc_tbl2(x: u64) -> u64 { x.rotate_left(7) ^ 0x55 }\n\
+                 #[inline(never)] fn ftlc_tbl3(x: u64) -> u64 { !x.wrapping_add(19) }\n\
+                 static FTLC_FNS: [fn(u64) -> u64; 4] = [ftlc_tbl0, ftlc_tbl1, ftlc_tbl2, ftlc_tbl3];\n\
+                 enum FtlcMultiNiche { Heap(Vec<u8>), Inline(u64, u64) }\n\
+                 enum FtlcTailPad { A(u64, u32), B(u64, u16), C(u32) }\n\
+                 #[inline(never)] fn ftlc_probe(a: u64, b: u64, cond: bool) -> u64 { \
+                     let ilog = Cell::new(1u64); \
+                     let fa: fn(u64, bool, &Cell<u64>) -> u64 = bb(ftlc_icf_body::<u64>); \
+                     let fb: fn(u64, bool, &Cell<u64>) -> u64 = bb(ftlc_icf_body::<usize>); \
+                     let ia = catch_unwind(AssertUnwindSafe(|| fa(a, cond, &ilog))).unwrap_or(0x111); \
+                     let ib = catch_unwind(AssertUnwindSafe(|| fb(a, cond, &ilog))).unwrap_or(0x111); \
+                     assert_eq!(ia, ib); \
+                     let ir = ftlc_rec_icf::<u32>(5, a) ^ ftlc_rec_icf::<i32>(5, a); \
+                     assert_eq!(ir, 0); \
+                     let s40 = ftlc_ret_s40(a, b); \
+                     let s48_in = S48(a, b, a ^ 1, b ^ 2, a.wrapping_add(b), a ^ b); \
+                     let s48_int = ftlc_ret_s48(s48_in, b); \
+                     let s48_c = ftlc_extc_s48(s48_in, b); \
+                     let fp48: fn(S48, u64) -> S48 = bb(ftlc_ret_s48); \
+                     assert_eq!(fp48(s48_in, b), s48_int); \
+                     let s64 = ftlc_ret_s64(a, b); \
+                     let r48 = match ftlc_ret_res48(s48_in, cond) { Ok(v) => v.0 ^ v.4, Err(e) => e }; \
+                     let (ds, dv) = ftlc_ret_drop48(a); \
+                     let drop48_h = (ds.len() as u64) ^ dv[0] ^ dv[2]; \
+                     let mut slp_f32 = [((a & 15) as f32) - 8.0, -0.0f32, f32::NAN, ((b & 15) as f32) + 0.5]; \
+                     let slp_fb = [1.5f32, 0.0f32, 2.0f32, -3.5f32]; \
+                     let slp_fo = [slp_f32[0] + slp_fb[0], slp_f32[1] + slp_fb[1], slp_f32[2] * slp_fb[2], slp_f32[3] - slp_fb[3]]; \
+                     slp_f32[0] = slp_fo[3]; slp_f32[1] = slp_fo[2]; slp_f32[2] = slp_fo[1]; slp_f32[3] = slp_fo[0]; \
+                     let slp_fh = (nf32(slp_f32[0]).to_bits() as u64) ^ ((nf32(slp_f32[1]).to_bits() as u64) << 1) ^ ((nf32(slp_f32[2]).to_bits() as u64) << 2) ^ (nf32(slp_f32[3]).to_bits() as u64); \
+                     let mut ov = [a as i32, (a >> 16) as i32, b as i32, (b >> 16) as i32, (a ^ b) as i32, 7i32]; \
+                     ov[1] = ov[0].wrapping_add(3); ov[2] = ov[1].wrapping_add(3); ov[3] = ov[2].wrapping_add(3); ov[4] = ov[3].wrapping_add(3); \
+                     let slp_i = [a as i32, b as i32, (a ^ b) as i32, a.wrapping_add(b) as i32]; \
+                     let slp_j = [3i32, 5, 7, 11]; \
+                     let mut slp_io = [0i32; 4]; \
+                     slp_io[0] = slp_i[0].wrapping_add(slp_j[0]) ^ 1; slp_io[1] = slp_i[1].wrapping_add(slp_j[1]) ^ 2; \
+                     slp_io[2] = slp_i[2].wrapping_add(slp_j[2]) ^ 3; slp_io[3] = slp_i[3].wrapping_add(slp_j[3]) ^ 4; \
+                     let ov_h = (ov[1] as u64) ^ ((ov[2] as u64) << 8) ^ ((ov[3] as u64) << 16) ^ ((ov[4] as u64) << 24) ^ (slp_io[0] as u64) ^ ((slp_io[3] as u64) << 32); \
+                     let s_a = \"concorde_ftlc_tail_merge\"; let s_b = \"ftlc_tail_merge\"; let s_c = \"tail_merge\"; let s_d = \"merge\"; let s_e = \"merge\\0\"; \
+                     assert!(s_a.ends_with(s_b) && s_b.ends_with(s_c) && s_c.ends_with(s_d) && s_d != s_e); \
+                     let fn_h = FTLC_FNS[(a as usize) & 3](b) ^ FTLC_FNS[(b as usize) & 3](a); \
+                     let mn = if cond { FtlcMultiNiche::Heap(vec![a as u8, b as u8, (a ^ b) as u8]) } else { FtlcMultiNiche::Inline(a, b) }; \
+                     let mn_h = match mn { FtlcMultiNiche::Heap(v) => (v.len() as u64) ^ (v[2] as u64), FtlcMultiNiche::Inline(x, y) => x ^ y }; \
+                     let tp = match a % 3 { 0 => FtlcTailPad::A(a, b as u32), 1 => FtlcTailPad::B(b, a as u16), _ => FtlcTailPad::C((a ^ b) as u32) }; \
+                     let tp_h = match tp { FtlcTailPad::A(x, y) => x ^ (y as u64), FtlcTailPad::B(x, y) => x.wrapping_add(y as u64), FtlcTailPad::C(z) => z as u64 }; \
+                     ilog.get() ^ ia ^ s40.0 ^ s40.4 ^ s48_int.1 ^ s48_int.5 ^ s48_c.0 ^ s48_c.5 ^ s64.0 ^ s64.7 ^ r48 ^ drop48_h ^ slp_fh ^ ov_h ^ (s_a.len() as u64) ^ (s_e.len() as u64) ^ fn_h ^ mn_h ^ tp_h }",
+            ),
+        });
+        // Wave 117: float_math_edge + enum_drop_unwind + packed_unaligned_ref torture probe.
+        self.items.push(Item {
+            name: "math_drop_pack_probe".into(),
+            node: fixed(
+                "enum DropEnum<'a> { Boxed(Box<G<'a>>, u64), VecG(Vec<G<'a>>), Opt(Option<G<'a>>, G<'a>), Plain(u64) }\n\
+                 struct DropPair<'a> { e: DropEnum<'a>, tail: G<'a> }\n\
+                 #[repr(packed)] #[derive(Clone, Copy)] struct PackA { tag: u8, v64: u64, v32: u32, tail: u16 }\n\
+                 #[repr(packed(2))] #[derive(Clone, Copy)] struct PackB { a: u16, b: u64, c: [u8; 5] }\n\
+                 #[inline(never)] fn pack_roundtrip(mut p: PackA, k: u64) -> PackA { \
+                     let v = { p.v64 }; let w = { p.v32 }; \
+                     p.v64 = v.wrapping_add(k ^ (w as u64)); p.tail = p.tail.wrapping_add(p.tag as u16); p }\n\
+                 #[inline(never)] fn math_drop_pack_probe(a: u64, b: u64, cond: bool) -> u64 { \
+                     let mut mh = 0u64; \
+                     for &x in &[-27.0_f64, 27.0, -8.0, -0.0, 0.0, 1e-300, 1e300, f64::INFINITY, f64::NAN] { \
+                         let r = bb(x).cbrt(); \
+                         mh = mh.wrapping_mul(31).wrapping_add(nf64(r).to_bits()); \
+                     } \
+                     for &x in &[-27.0_f32, -8.0, -0.0, 0.0, 1e-30, 1e30, f32::NAN] { \
+                         mh = mh.wrapping_mul(31).wrapping_add(nf32(bb(x).cbrt()).to_bits() as u64); \
+                     } \
+                     let pf = nf64(bb(-2.0_f64).powf(bb(3.0))).to_bits() ^ nf64(bb(1.0_f64).powf(bb(f64::NAN))).to_bits(); \
+                     let pi = nf64(bb(2.0_f64).powi(bb(-3))).to_bits() ^ nf64(bb(-1.0_f64).powi(bb(i32::MIN))).to_bits() ^ nf64(bb(0.5_f64).powi(bb(i32::MIN))).to_bits(); \
+                     let hy = nf64(bb(1e200_f64).hypot(bb(1e200))).to_bits() ^ nf64(bb(1e-200_f64).hypot(bb(1e-200))).to_bits() ^ nf64(bb(f64::INFINITY).hypot(bb(f64::NAN))).to_bits(); \
+                     let eu = nf64(bb(-7.5_f64).div_euclid(bb(2.0))).to_bits() ^ nf64(bb(-7.5_f64).rem_euclid(bb(2.0))).to_bits() ^ nf64(bb(7.5_f64).rem_euclid(bb(-2.0))).to_bits(); \
+                     for &x in &[-2.5_f64, -1.5, -0.5, -0.0, 0.5, 1.5, 2.5, 4503599627370495.5] { \
+                         let r = bb(x).round_ties_even(); \
+                         mh = mh.wrapping_mul(31).wrapping_add(nf64(r).to_bits() ^ nf64(bb(x).round()).to_bits() ^ nf64(bb(x).floor()).to_bits() ^ nf64(bb(x).ceil()).to_bits() ^ nf64(bb(x).trunc()).to_bits()); \
+                     } \
+                     let fma64 = bb(1.0_f64 + f64::EPSILON).mul_add(bb(1.0_f64 - f64::EPSILON), bb(-1.0_f64)).to_bits(); \
+                     let fma32 = bb(1.0_f32 + f32::EPSILON).mul_add(bb(1.0_f32 - f32::EPSILON), bb(-1.0_f32)).to_bits() as u64; \
+                     let ie = (bb(-7i64).div_euclid(bb(4)) as u64) ^ (bb(-7i64).rem_euclid(bb(4)) as u64) ^ (bb(i64::MIN).div_euclid(bb(3)) as u64) ^ (bb(i64::MIN).rem_euclid(bb(3)) as u64); \
+                     let dlog = Cell::new(1u64); \
+                     let uw_r = catch_unwind(AssertUnwindSafe(|| { \
+                         let mut dp = DropPair { e: DropEnum::Boxed(Box::new(G(&dlog, 11)), a), tail: G(&dlog, 99) }; \
+                         for step in 0..4u64 { \
+                             dp.e = match (a.wrapping_add(step)) & 3 { \
+                                 0 => DropEnum::Boxed(Box::new(G(&dlog, 20 + step)), b ^ step), \
+                                 1 => DropEnum::VecG(vec![G(&dlog, 30 + step), G(&dlog, 40 + step)]), \
+                                 2 => DropEnum::Opt(if cond { Some(G(&dlog, 50 + step)) } else { None }, G(&dlog, 60 + step)), \
+                                 _ => DropEnum::Plain(a ^ b ^ step), \
+                             }; \
+                             if cond && step == 2 { panic!(\"edrop\"); } \
+                         } \
+                         match &dp.e { DropEnum::Boxed(_, v) | DropEnum::Plain(v) => *v, DropEnum::VecG(v) => v.len() as u64, DropEnum::Opt(o, _) => o.is_some() as u64 } \
+                     })).unwrap_or(0xdead); \
+                     let mut parr = [PackA { tag: 1, v64: a, v32: b as u32, tail: 7 }; 5]; \
+                     for j in 0..5usize { \
+                         parr[j] = PackA { tag: (j as u8).wrapping_add(a as u8), v64: a.wrapping_mul(j as u64 + 1) ^ b, v32: (b >> (j * 5)) as u32, tail: (j as u16) * 13 }; \
+                         parr[j] = pack_roundtrip(parr[j], b ^ (j as u64)); \
+                     } \
+                     let mut psum = 0u64; \
+                     for j in 0..5usize { \
+                         let u64v = unsafe { std::ptr::addr_of!(parr[j].v64).read_unaligned() }; \
+                         let u32v = unsafe { std::ptr::addr_of!(parr[j].v32).read_unaligned() }; \
+                         unsafe { std::ptr::addr_of_mut!(parr[j].v64).write_unaligned(u64v ^ (u32v as u64)) }; \
+                         let nv = unsafe { std::ptr::addr_of!(parr[j].v64).read_unaligned() }; \
+                         psum = psum.wrapping_add(nv ^ ({ parr[j].tail } as u64)); \
+                     } \
+                     let pb = PackB { a: a as u16, b: a ^ b, c: [1, 2, 3, 4, (b as u8)] }; \
+                     let pb_v = unsafe { std::ptr::addr_of!(pb.b).read_unaligned() } ^ ({ pb.a } as u64) ^ (pb.c[4] as u64); \
+                     mh ^ pf ^ pi ^ hy ^ eu ^ fma64 ^ fma32 ^ ie ^ dlog.get() ^ uw_r ^ psum ^ pb_v }",
             ),
         });
     }

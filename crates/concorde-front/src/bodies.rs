@@ -79,7 +79,7 @@ const LEAF_CHUNK: usize = 1 << 13;
 
 /// Whether any of the 16 `head` words at `heads[off..off + 16]` has AST kind in `FN_BODY..=CONST_ARG` (`90..=94`).
 #[inline(always)]
-fn has_body_leaf_16(heads: &[u32], off: usize) -> bool {
+fn has_body_leaf_16(heads: &[u32], off: usize, neon: bool) -> bool {
     const _: () = assert!(
         k::FN_BODY == 90
             && concorde_syntax::ast::CONST_INIT == 91
@@ -87,7 +87,7 @@ fn has_body_leaf_16(heads: &[u32], off: usize) -> bool {
             && concorde_syntax::ast::CONST_ARG == 94
     );
     #[cfg(target_arch = "aarch64")]
-    if concorde_cpu::Capabilities::global().has_neon() {
+    if neon {
         use std::arch::aarch64::*;
         // SAFETY: caller ensures `off + 16 <= heads.len()` and NEON is verified.
         unsafe {
@@ -102,6 +102,8 @@ fn has_body_leaf_16(heads: &[u32], off: usize) -> bool {
             return vmaxvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3))) != 0;
         }
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = neon;
     let mut any = false;
     for &h in &heads[off..off + 16] {
         any |= ((h & 0xFFFF) as u16).wrapping_sub(k::FN_BODY) <= (concorde_syntax::ast::CONST_ARG - k::FN_BODY);
@@ -134,10 +136,11 @@ fn leaves_in(
     let mut cached_cr: Option<(u16, bool)> = None;
     let heads = &a.head[lo..hi];
     let len = heads.len();
+    let neon = concorde_cpu::Capabilities::global().has_neon();
     let mut off = 0usize;
     while off < len {
         // 16-lane NEON pre-filter skips >98% of non-leaf blocks at memory bandwidth before inspecting per-node kinds.
-        while off + 16 <= len && !has_body_leaf_16(heads, off) {
+        while off + 16 <= len && !has_body_leaf_16(heads, off, neon) {
             off += 16;
         }
         if off >= len {
@@ -1060,14 +1063,16 @@ gen_eager_tmpl!(eager_tmpl_1, lazy_sibling_1);
         for (i, h) in heads.iter_mut().enumerate() {
             *h = if i & 1 == 0 { (0xABCD << 16) | 89 } else { (0x1234 << 16) | 95 };
         }
-        assert!(!has_body_leaf_16(&heads, 0));
-        assert!(!has_body_leaf_16(&heads, 16));
-        for lane in 0..16usize {
-            for kd in [90u32, 91, 92, 93, 94] {
-                let prev = heads[lane];
-                heads[lane] = (0xBEEF << 16) | kd;
-                assert!(has_body_leaf_16(&heads, 0), "lane={lane} kd={kd}");
-                heads[lane] = prev;
+        for neon in [true, false] {
+            assert!(!has_body_leaf_16(&heads, 0, neon));
+            assert!(!has_body_leaf_16(&heads, 16, neon));
+            for lane in 0..16usize {
+                for kd in [90u32, 91, 92, 93, 94] {
+                    let prev = heads[lane];
+                    heads[lane] = (0xBEEF << 16) | kd;
+                    assert!(has_body_leaf_16(&heads, 0, neon), "neon={neon} lane={lane} kd={kd}");
+                    heads[lane] = prev;
+                }
             }
         }
     }

@@ -681,8 +681,10 @@ impl Expander {
                             cols.aux.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.aux);
                             cols.ctx.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.ctx);
                             if shift == 0 || ext_len == 0 {
-                                cols.lo.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.lo);
-                                cols.hi.slice_mut(lo_t, hi_t).copy_from_slice(&staged.toks.hi);
+                                debug_assert_eq!(staged.toks.lo.prefix_len(), 0);
+                                debug_assert_eq!(staged.toks.hi.prefix_len(), 0);
+                                cols.lo.slice_mut(lo_t, hi_t).copy_from_slice(staged.toks.lo.tail());
+                                cols.hi.slice_mut(lo_t, hi_t).copy_from_slice(staged.toks.hi.tail());
                             } else {
                                 let dlo = cols.lo.slice_mut(lo_t, hi_t);
                                 let dhi = cols.hi.slice_mut(lo_t, hi_t);

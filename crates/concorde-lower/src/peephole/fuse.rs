@@ -114,7 +114,7 @@ pub(super) fn fuse_ovf_jmp(sc: &mut Scratch, ops: &mut [Op], max_off: usize) -> 
         match op.code {
             OP_FRAMEADDR => {
                 let lo = op.a;
-                let hi = op.a.saturating_add(32);
+                let hi = op.a.saturating_add(64);
                 bump_range(lo, hi, 255, counts);
             }
             OP_COPYN => {

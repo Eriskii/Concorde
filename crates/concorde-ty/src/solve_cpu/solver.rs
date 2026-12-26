@@ -189,6 +189,8 @@ pub struct Solver<'w> {
     pub(crate) cur_krate: Option<u32>,
     /// Revealed `ALIAS_OPAQUE -> hidden` mappings for post-analysis lowering/layout normalization.
     pub(crate) opaque_hidden: FxMap<u32, u32>,
+    /// Reusable scratch buffer for `root_goal` canonicalization of `> 4`-arg goals (`FTLC #4` zero-churn scratch).
+    canon_scratch: Vec<u32>,
     pub last_taint: u32,
 }
 
@@ -241,6 +243,7 @@ impl<'w> Solver<'w> {
             covers: FxMap::default(),
             cur_krate: None,
             opaque_hidden: FxMap::default(),
+            canon_scratch: Vec::new(),
             last_taint: crate::consts::NONE,
         }
     }
@@ -702,18 +705,24 @@ impl<'w> Solver<'w> {
         for &e in elems {
             flags |= self.tcx.arg_flags(e);
         }
-        let mut canon_stack = [0u32; 4];
-        let mut canon_heap: Vec<u32>;
-        let (canon, vars): (&[u32], Vec<u32>) = if flags & tf::HAS_INFER == 0 {
-            (elems, Vec::new())
-        } else if elems.len() <= 4 {
+        let mut canon_stack = [0u32; 8];
+        let mut canon_heap: Vec<u32> = Vec::new();
+        let used_scratch;
+        let (canon, vars): (&[u32], super::fold::CanonVars) = if flags & tf::HAS_INFER == 0 {
+            used_scratch = false;
+            (elems, super::fold::CanonVars::new())
+        } else if elems.len() <= 8 {
+            used_scratch = false;
             let n = elems.len();
             canon_stack[..n].copy_from_slice(elems);
-            let vars = self.tcx.canonicalize_in_place(&mut canon_stack[..n]);
+            let vars = self.tcx.canonicalize_in_place_small(&mut canon_stack[..n]);
             (&canon_stack[..n], vars)
         } else {
-            canon_heap = elems.to_vec();
-            let vars = self.tcx.canonicalize_in_place(&mut canon_heap);
+            used_scratch = true;
+            canon_heap = std::mem::take(&mut self.canon_scratch);
+            canon_heap.clear();
+            canon_heap.extend_from_slice(elems);
+            let vars = self.tcx.canonicalize_in_place_small(&mut canon_heap);
             (&canon_heap, vars)
         };
         // Over the canonical arguments: the bounds of an opaque type whose arguments hold variables bind the goal's
@@ -729,6 +738,9 @@ impl<'w> Solver<'w> {
         if let Some(&g) = self.cache.get(&key)
             && self.nodes[g as usize].st == St::Done
         {
+            if used_scratch {
+                self.canon_scratch = canon_heap;
+            }
             self.cur_root += 1;
             self.stats.root_hits += 1;
             if let Some(k) = rk {
@@ -738,9 +750,12 @@ impl<'w> Solver<'w> {
             if op != op::NORM {
                 self.last_taint = n.taint;
             }
-            return Solution { ans: n.ans, vars, taint: n.taint };
+            return Solution { ans: n.ans, vars: vars.into_vec(), taint: n.taint };
         }
         let sk = self.shared_key(w0, env, canon);
+        if used_scratch {
+            self.canon_scratch = canon_heap;
+        }
         if let Some(ref k) = sk
             && let Some((ans, taint)) = self.shared_get(k)
         {
@@ -753,7 +768,7 @@ impl<'w> Solver<'w> {
             if op != op::NORM {
                 self.last_taint = taint;
             }
-            return Solution { ans, vars, taint };
+            return Solution { ans, vars: vars.into_vec(), taint };
         }
         let steps_before = self.stats.steps;
         let g = self.drive(key);
@@ -770,7 +785,7 @@ impl<'w> Solver<'w> {
         if op != op::NORM {
             self.last_taint = n.taint;
         }
-        Solution { ans: n.ans, vars, taint: n.taint }
+        Solution { ans: n.ans, vars: vars.into_vec(), taint: n.taint }
     }
 
     /// Selects a candidate for `args[0]: trait_def<args[1..]>` (no nested obligations unless the choice needs them).
@@ -1294,5 +1309,93 @@ mod tests {
             s2.stats.steps,
             s1_steps
         );
+    }
+
+    #[test]
+    fn unrelated_concrete_proj_env_clause_keeps_param_projection_rigid() {
+        // Mirrors `cases/layout.rs`: `fn width<T: Convert>() where <() as Has>::X: Convert<Item = [u8; 64]>`
+        // must keep `<T as Convert>::Item` rigid instead of projecting it to `[u8; 64]`.
+        let mut tcx = tcx();
+        let u8_ty = ty::UINT0;
+        let u32_ty = ty::UINT0 + 2;
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let arr64_len = tcx.intern_list(&[crate::consts::ck::VALUE, ty::UINT0 + 5, 64, 0]);
+        let arr64 = tcx.mk(tk::ARRAY, u8_ty, arr64_len);
+        let has_x = tcx.alias(4, &[ty::UNIT]);
+        let tref_p0 = tcx.intern_list(&[p0]);
+        let tref_has_x = tcx.intern_list(&[has_x]);
+        let tref_unit = tcx.intern_list(&[ty::UNIT]);
+        let tref_u32 = tcx.intern_list(&[u32_ty]);
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),    // 1: Convert
+                (dk::ASSOC_TY, 1, 2), // 2: Convert::Item
+                (dk::TRAIT, 0, 3),    // 3: Has
+                (dk::ASSOC_TY, 3, 4), // 4: Has::X
+                (dk::IMPL, 0, 5),     // 5: impl Has for ()
+                (dk::ASSOC_TY, 5, 4), // 6: type X = u32
+                (dk::IMPL, 0, 6),     // 7: impl Convert for u32
+                (dk::ASSOC_TY, 7, 2), // 8: type Item = [u8; 64]
+            ],
+            &[0, 1, 1, 1, 1, 0, 0, 0, 0],
+        );
+        wb.imp(imp(&tcx, 5, 3, ty::UNIT, tref_unit, 0));
+        wb.w.ty_of[6] = u32_ty;
+        wb.imp(imp(&tcx, 7, 1, u32_ty, tref_u32, 0));
+        wb.w.ty_of[8] = arr64;
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        let env = s.add_env(vec![
+            Clause::Trait { trait_def: 1, args: tref_p0 },
+            Clause::Trait { trait_def: 1, args: tref_has_x },
+            Clause::Proj { item: 2, args: tref_has_x, term: arr64 },
+        ]);
+        let p_t = s.project(2, &[p0], env);
+        assert_eq!(p_t.ans.status, Status::Rigid);
+        assert_ne!(p_t.ans.term, arr64);
+        let p_x = s.project(2, &[has_x], env);
+        assert_eq!((p_x.ans.status, p_x.ans.term), (Status::Ok, arr64));
+    }
+
+    #[test]
+    fn closed_goal_prefers_unique_concrete_impl_over_competing_global_env_clauses() {
+        // Mirrors `cases/receiver.rs`: multiple elaborated global env clauses for `D: Sub<D>` alongside
+        // `impl Sub for D` must select the unique concrete impl instead of collapsing to `Ambig`.
+        let mut tcx = tcx();
+        let d_ty = tcx.adt(3, &[]);
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let dd = tcx.intern_list(&[d_ty, d_ty]);
+        let pp = tcx.intern_list(&[p0, p0]);
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),    // 1: Sub<Rhs>
+                (dk::ASSOC_TY, 1, 2), // 2: Sub::Output
+                (dk::STRUCT, 0, 3),   // 3: D
+                (dk::IMPL, 0, 4),     // 4: impl Sub<D> for D
+                (dk::ASSOC_TY, 4, 2), // 5: type Output = D
+            ],
+            &[0, 2, 2, 0, 0, 0],
+        );
+        wb.imp(imp(&tcx, 4, 1, d_ty, dd, 0));
+        wb.w.assoc.insert((4, 2), 5);
+        wb.w.ty_of[5] = d_ty;
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        let env = s.add_env(vec![
+            Clause::Trait { trait_def: 1, args: dd },
+            Clause::Trait { trait_def: 1, args: dd },
+            Clause::Trait { trait_def: 1, args: pp },
+        ]);
+        let sel_d = s.select(1, &[d_ty, d_ty], env);
+        assert_eq!((sel_d.ans.status, sel_d.ans.cand), (Status::Ok, CandKind::Impl));
+        let proj_d = s.project(2, &[d_ty, d_ty], env);
+        assert_eq!((proj_d.ans.status, proj_d.ans.term), (Status::Ok, d_ty));
+        // Parameterized goals still prefer the env clause over impls.
+        let sel_p = s.select(1, &[p0, p0], env);
+        assert_eq!((sel_p.ans.status, sel_p.ans.cand), (Status::Ok, CandKind::Env));
     }
 }

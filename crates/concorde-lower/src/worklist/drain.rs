@@ -97,13 +97,6 @@ impl Drain {
                 }
                 (m.n_ops, m.n_blocks, m.bound_words) = saved;
                 let name = describe(cx, &key);
-                if m.n_ops + 16 > m.ops.len() || m.n_blocks + 2 > m.block_first_op.len() {
-                    return Err(format!(
-                        "lowering {name}: IR op/block capacity ({}/{}) exceeded while stubbing: {e}",
-                        m.ops.len(),
-                        m.block_first_op.len()
-                    ));
-                }
                 stub(cx, m, fid, &name);
                 st.spans.push(span(m, true));
                 st.stubbed[c] += 1;
@@ -115,13 +108,6 @@ impl Drain {
             for i in self.statics_done..cx.static_list.len() {
                 let def = cx.static_list[i].0;
                 let skey = Key::item(def, vec![]);
-                if !cx.fids.contains_key(&skey) && m.n_funcs >= m.func_first_op.len() {
-                    return Err(format!(
-                        "lowering: function capacity ({}) exceeded while queueing static {}",
-                        m.func_first_op.len(),
-                        cx.path_str(def)
-                    ));
-                }
                 cx.func_id(m, skey);
             }
             self.statics_done = cx.static_list.len();

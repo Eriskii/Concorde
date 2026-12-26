@@ -368,6 +368,8 @@ impl Fx<'_, '_, '_> {
                 ArgAbi::W16 => real.push(ParamIr::Ty(TY_I128)),
                 ArgAbi::W24 => real.push(ParamIr::Words(3)),
                 ArgAbi::W32 => real.push(ParamIr::Words(4)),
+                ArgAbi::W40 => real.push(ParamIr::Words(5)),
+                ArgAbi::W48 => real.push(ParamIr::Words(6)),
                 ArgAbi::Ind => real.push(ParamIr::Ty(TY_PTR)),
             }
             pts.push(t);

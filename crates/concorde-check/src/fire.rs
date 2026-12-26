@@ -15,6 +15,10 @@ impl Chk<'_> {
     /// Tries pending item `i` against the current (snapshot) state.
     pub fn fire(&mut self, i: usize) -> Fire {
         let p = self.pend[i];
+        let limit = self.bi[p.body as usize].probe_limit;
+        if p.node > limit && self.phase == 0 && self.pend_node(i) > limit {
+            return Fire::Wait;
+        }
         self.inf.set_body(p.body);
         self.inf.cur_node = p.node;
         let r = self.fire_kind(i);

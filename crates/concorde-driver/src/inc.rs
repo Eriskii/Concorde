@@ -285,7 +285,7 @@ pub fn std_sysroot_source_hash(lib_dir: &Path) -> u128 {
 }
 
 /// Deterministic 128-bit fingerprint for an auto-shared Cargo `std` `.cpack` covering compiler version + binary ID,
-/// `FrontSnapshot` schema version, target triple, `std` sysroot source hash, and front-end prefix flags.
+/// `FrontSnapshot` schema version, target triple, `std` sysroot source hash, front-end prefix flags, and `StdTier`.
 pub fn std_pack_fingerprint(
     target: TargetSpec,
     lib_dir: &Path,
@@ -293,6 +293,7 @@ pub fn std_pack_fingerprint(
     test: bool,
     proc_macro: bool,
     lazy: bool,
+    std_tier: concorde_front::StdTier,
 ) -> u128 {
     let mut buf = Vec::with_capacity(256);
     buf.extend_from_slice(b"concorde-auto-std-v1");
@@ -305,8 +306,10 @@ pub fn std_pack_fingerprint(
     let flags = (lazy_std_bodies as u8)
         | ((test as u8) << 1)
         | ((proc_macro as u8) << 2)
-        | ((lazy as u8) << 3);
+        | ((lazy as u8) << 3)
+        | ((std_tier.as_u8() & 0x3) << 4);
     buf.push(flags);
+    buf.extend_from_slice(std_tier.tag().as_bytes());
     hash_bytes_128(&buf)
 }
 
@@ -569,6 +572,12 @@ fn build_key_with_codegen_envs(cfg: &Cfg, codegen_envs: &[(&str, &str)]) -> u128
             put(37, k.as_bytes());
             put(38, v.as_bytes());
         }
+    }
+    if cfg.debuginfo != 0 {
+        put(39, &[cfg.debuginfo]);
+    }
+    if cfg.strip_syms {
+        put(40, &[1]);
     }
     hash_bytes_128(&buf)
 }
@@ -1967,7 +1976,15 @@ pub fn load_or_build_cargo_std_pack_in(
         }
         return None;
     }
-    let fp = std_pack_fingerprint(opts.target, &opts.library, opts.lazy_std_bodies, opts.test, opts.proc_macro, opts.lazy);
+    let fp = std_pack_fingerprint(
+        opts.target,
+        &opts.library,
+        opts.lazy_std_bodies,
+        opts.test,
+        opts.proc_macro,
+        opts.lazy,
+        opts.std_tier,
+    );
     let pack_path = cargo_std_pack_path(dir, fp);
     // 1. Lock-free warm fast path (`< 0.5 ms` stat + `0.11 ms` zero-copy mmap).
     if let Some(snap) = try_load_verified_std_pack(&pack_path, cfg.target, opts, true) {
@@ -2009,6 +2026,7 @@ pub fn load_or_build_cargo_std_pack_in(
     std_opts.lazy_std_bodies = opts.lazy_std_bodies;
     std_opts.test = opts.test;
     std_opts.proc_macro = opts.proc_macro;
+    std_opts.std_tier = opts.std_tier;
     std_opts.threads = std_pack_builder_threads(cfg.threads);
     let prev_caps = concorde_cpu::Capabilities::global();
     let _caps_guard = if std_opts.threads > prev_caps.cpu_threads {
@@ -2296,6 +2314,14 @@ mod tests {
         cfg.strip_mode = StripMode::Symbols;
         assert_ne!(build_key(&cfg), k0);
         cfg.strip_mode = StripMode::Auto;
+        cfg.debuginfo = 2;
+        assert_ne!(build_key(&cfg), k0);
+        cfg.debuginfo = 0;
+        cfg.strip_syms = true;
+        assert_ne!(build_key(&cfg), k0);
+        cfg.strip_syms = false;
+        cfg.strip_mode = StripMode::Symbols;
+        cfg.strip_mode = StripMode::Auto;
         assert_eq!(try_noop(&cfg), Some(vec![src.clone()]));
 
         // Editing the source invalidates No-Op.
@@ -2423,22 +2449,28 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, body).unwrap();
         }
-        let fp0 = std_pack_fingerprint(TargetSpec::HOST, &lib_dir, true, false, false, false);
-        assert_eq!(fp0, std_pack_fingerprint(TargetSpec::HOST, &lib_dir, true, false, false, false));
+        use concorde_front::StdTier;
+        let fp0 = std_pack_fingerprint(TargetSpec::HOST, &lib_dir, true, false, false, false, StdTier::FullStd);
+        assert_eq!(fp0, std_pack_fingerprint(TargetSpec::HOST, &lib_dir, true, false, false, false, StdTier::FullStd));
 
-        // Different target, lazy_std_bodies, test, or proc_macro must produce distinct fingerprints.
-        let fp_linux = std_pack_fingerprint(TargetSpec::X86_64_UNKNOWN_LINUX_GNU, &lib_dir, true, false, false, false);
-        let fp_eager = std_pack_fingerprint(TargetSpec::HOST, &lib_dir, false, false, false, false);
-        let fp_test = std_pack_fingerprint(TargetSpec::HOST, &lib_dir, true, true, false, false);
-        let fp_pm = std_pack_fingerprint(TargetSpec::HOST, &lib_dir, true, false, true, false);
+        // Different target, lazy_std_bodies, test, proc_macro, or std_tier must produce distinct fingerprints.
+        let fp_linux = std_pack_fingerprint(TargetSpec::X86_64_UNKNOWN_LINUX_GNU, &lib_dir, true, false, false, false, StdTier::FullStd);
+        let fp_eager = std_pack_fingerprint(TargetSpec::HOST, &lib_dir, false, false, false, false, StdTier::FullStd);
+        let fp_test = std_pack_fingerprint(TargetSpec::HOST, &lib_dir, true, true, false, false, StdTier::FullStd);
+        let fp_pm = std_pack_fingerprint(TargetSpec::HOST, &lib_dir, true, false, true, false, StdTier::FullStd);
+        let fp_core = std_pack_fingerprint(TargetSpec::HOST, &lib_dir, true, false, false, false, StdTier::CoreOnly);
+        let fp_alloc = std_pack_fingerprint(TargetSpec::HOST, &lib_dir, true, false, false, false, StdTier::CoreAlloc);
         assert_ne!(fp0, fp_linux);
         assert_ne!(fp0, fp_eager);
         assert_ne!(fp0, fp_test);
         assert_ne!(fp0, fp_pm);
+        assert_ne!(fp0, fp_core);
+        assert_ne!(fp0, fp_alloc);
+        assert_ne!(fp_core, fp_alloc);
 
         // Editing a std root source file must invalidate the fingerprint immediately.
         std::fs::write(lib_dir.join("std/src/lib.rs"), "// std v2\n").unwrap();
-        let fp_edited = std_pack_fingerprint(TargetSpec::HOST, &lib_dir, true, false, false, false);
+        let fp_edited = std_pack_fingerprint(TargetSpec::HOST, &lib_dir, true, false, false, false, StdTier::FullStd);
         assert_ne!(fp0, fp_edited);
 
         // Path format stays `<dir>/.concorde-std-<16hex>.cpack`.

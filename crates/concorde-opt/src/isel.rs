@@ -813,6 +813,10 @@ pub fn select_fn_with_context_pin_for_target(
         tls_is_call,
     };
 
+    // Wave 124: Fold cross-block & all-mem-use `StackAddr`/`AddImm`/`SubImm` directly into `LdrImm`/`StrImm`/`LdrSlot`/`StrSlot`
+    // (eliminates `IndexMap::get_index_of::closure`'s 6 wasted `add`s in `bb0` & cuts GPR pressure across `rustc`!).
+    ctx.premark_global_mem_addrs();
+
     for bi in 0..n_blocks {
         // Pre-scan terminator for fusible single-use compare (`BrIf(ICmp/ICmpImm/FCmp/AndImm)`).
         ctx.select_block(bi, &preds)?;
@@ -1094,6 +1098,80 @@ impl<'a> SelCx<'a> {
             ref inst => {
                 let (src, ext) = Self::fusible_mem_idx_ext(inst)?;
                 Some((self.vreg(src), false, ext))
+            }
+        }
+    }
+
+    /// Wave 124: Pre-marks function-wide `StackAddr` / `IntBinImm(Add|Sub)` producers whose EVERY use across the
+    /// function (single-use cross-block OR multi-use load/store of the same struct field pointer) folds directly into
+    /// a scaled/unscaled `LdrImm`/`StrImm`/`LdrSlot`/`StrSlot` without needing any extra scratch register!
+    fn premark_global_mem_addrs(&mut self) {
+        let mut multi_cnt: Vec<u32> = Vec::new();
+        let mut multi_cands: Vec<(Val, usize, usize)> = Vec::new();
+        let fits_direct_mem = |ty: Ty, sum: i32| -> bool {
+            if (-256..=255).contains(&sum) {
+                return true;
+            }
+            let bytes = ty.bytes();
+            sum >= 0 && bytes > 0 && ((sum as u32) & (bytes - 1)) == 0 && ((sum as u32) >> ty.log2()) < 4096
+        };
+        let mut record = |ptr: Val, off: i32, ty: Ty, cur_bi: usize| {
+            if !ptr.is_valid() {
+                return;
+            }
+            let uc = self.use_cnt[ptr.index()];
+            if uc == 0 {
+                return;
+            }
+            let Some((db, di)) = self.def_loc[ptr.index()] else {
+                return;
+            };
+            if self.fused[db][di] {
+                return;
+            }
+            // Same-block single-use is already handled (including `PtrIdx`/`Add`) by `premark_mem_addr`.
+            if uc == 1 && db == cur_bi {
+                return;
+            }
+            let can_fold = match self.f.blocks[db].insts[di] {
+                Inst::StackAddr { off: o2, .. } => off.checked_add(o2).is_some(),
+                Inst::IntBinImm { ty: ty2, op: IntBinOp::Add, imm, .. } if ty2.is_64() => {
+                    i32::try_from(imm).ok().and_then(|im| off.checked_add(im)).is_some_and(|sum| fits_direct_mem(ty, sum))
+                }
+                Inst::IntBinImm { ty: ty2, op: IntBinOp::Sub, imm, .. } if ty2.is_64() && imm <= 256 => {
+                    off.checked_sub(imm as i32).is_some_and(|sum| fits_direct_mem(ty, sum))
+                }
+                _ => false,
+            };
+            if !can_fold {
+                return;
+            }
+            if uc == 1 {
+                self.fused[db][di] = true;
+            } else {
+                if multi_cnt.is_empty() {
+                    multi_cnt.resize(self.use_cnt.len(), 0);
+                }
+                let entry = &mut multi_cnt[ptr.index()];
+                if *entry == 0 {
+                    multi_cands.push((ptr, db, di));
+                }
+                *entry += 1;
+            }
+        };
+        for (bi, blk) in self.f.blocks.iter().enumerate() {
+            for inst in &blk.insts {
+                match *inst {
+                    Inst::Load { ty, ptr, off, .. } if ty != Ty::I128 => record(ptr, off, ty, bi),
+                    Inst::Store { ty, ptr, off, .. } if ty != Ty::I128 => record(ptr, off, ty, bi),
+                    Inst::VecLoad { ptr, off, .. } | Inst::VecStore { ptr, off, .. } => record(ptr, off, Ty::V128, bi),
+                    _ => {}
+                }
+            }
+        }
+        for (ptr, db, di) in multi_cands {
+            if multi_cnt[ptr.index()] == self.use_cnt[ptr.index()] {
+                self.fused[db][di] = true;
             }
         }
     }
@@ -1733,9 +1811,9 @@ impl<'a> SelCx<'a> {
 
     /// Emits a load (`LdrReg`/`LdrSlot`/`LdrImm`) using any pre-marked fused addressing mode on `ptr`.
     fn emit_mem_load(&mut self, bi: usize, dst: VReg, sz: MemSize, ptr: Val, off: i32, out: &mut Vec<MInst>) {
-        if let Some(di) = self.def_loc[ptr.index()].filter(|&(b, i)| b == bi && self.fused[b][i]).map(|(_, i)| i) {
-            match self.f.blocks[bi].insts[di] {
-                Inst::PtrIdx { base, idx, scale, .. } => {
+        if let Some((db, di)) = self.def_loc[ptr.index()].filter(|&(b, i)| self.fused[b][i]) {
+            match self.f.blocks[db].insts[di] {
+                Inst::PtrIdx { base, idx, scale, .. } if db == bi => {
                     let (idx_v, ext) = self.resolve_idx_ext(bi, idx);
                     out.push(MInst::LdrReg { dst, size: sz, base: self.vreg(base), idx: idx_v, scaled: scale != 0, ext });
                     return;
@@ -1752,7 +1830,7 @@ impl<'a> SelCx<'a> {
                     out.push(MInst::LdrImm { dst, size: sz, base: self.vreg(b), off: off - imm as i32 });
                     return;
                 }
-                Inst::IntBin { op: IntBinOp::Add, lhs, rhs, .. } => {
+                Inst::IntBin { op: IntBinOp::Add, lhs, rhs, .. } if db == bi => {
                     if let Some((idx_v, scaled, ext)) = self.resolve_fused_mem_idx(bi, rhs, sz.log2()) {
                         out.push(MInst::LdrReg { dst, size: sz, base: self.vreg(lhs), idx: idx_v, scaled, ext });
                         return;
@@ -1779,9 +1857,9 @@ impl<'a> SelCx<'a> {
 
     /// Emits a store (`StrReg`/`StrSlot`/`StrImm`) using any pre-marked fused addressing mode on `ptr`.
     fn emit_mem_store(&mut self, bi: usize, src: VReg, sz: MemSize, ptr: Val, off: i32, out: &mut Vec<MInst>) {
-        if let Some(di) = self.def_loc[ptr.index()].filter(|&(b, i)| b == bi && self.fused[b][i]).map(|(_, i)| i) {
-            match self.f.blocks[bi].insts[di] {
-                Inst::PtrIdx { base, idx, scale, .. } => {
+        if let Some((db, di)) = self.def_loc[ptr.index()].filter(|&(b, i)| self.fused[b][i]) {
+            match self.f.blocks[db].insts[di] {
+                Inst::PtrIdx { base, idx, scale, .. } if db == bi => {
                     let (idx_v, ext) = self.resolve_idx_ext(bi, idx);
                     out.push(MInst::StrReg { src, size: sz, base: self.vreg(base), idx: idx_v, scaled: scale != 0, ext });
                     return;
@@ -1798,7 +1876,7 @@ impl<'a> SelCx<'a> {
                     out.push(MInst::StrImm { src, size: sz, base: self.vreg(b), off: off - imm as i32 });
                     return;
                 }
-                Inst::IntBin { op: IntBinOp::Add, lhs, rhs, .. } => {
+                Inst::IntBin { op: IntBinOp::Add, lhs, rhs, .. } if db == bi => {
                     if let Some((idx_v, scaled, ext)) = self.resolve_fused_mem_idx(bi, rhs, sz.log2()) {
                         out.push(MInst::StrReg { src, size: sz, base: self.vreg(lhs), idx: idx_v, scaled, ext });
                         return;
@@ -3276,7 +3354,7 @@ impl<'a> SelCx<'a> {
             insts: vec![MInst::ParCopy(copies), MInst::Jump(target.0)],
             succs: vec![target.0],
             loop_depth,
-            is_cold: self.f.blocks[target.index()].is_cold,
+            is_cold: self.f.blocks[from_bi].is_cold || self.f.blocks[target.index()].is_cold,
         });
         split_id
     }

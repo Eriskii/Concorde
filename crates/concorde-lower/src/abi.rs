@@ -28,10 +28,11 @@ impl Abi {
 }
 
 /// Internal-convention return-value ABI:
-/// - Always `Zst` (`0B`), `W8` (`1..=8B` in `x0`), `W16` (`9..=16B` in `x0:x1`).
-/// - When `fast_reg_ret` is enabled (AArch64 under `-O1+`, outside `ceval`), `17..=24B` returns in `x0..=x2`
-///   (`W24`) and `25..=32B` returns in `x0..=x3` (`W32`), eliminating hidden `sret` stack slots and copies across
-///   the entire closed-world program (direct calls, `fn` pointers, closures, vtable methods, and coroutines).
+/// - Always `Zst` (`0B`), `W8` (`1..=8B` in `x0`/`rax`), `W16` (`9..=16B` in `x0:x1`/`rax:rdx`).
+/// - When `fast_reg_ret` is enabled (`-O1+`, outside `ceval`), returns up to `64B` (`W24..=W64`, covering `Vec`,
+///   `String`, `Result`, 48B Nushell `Value`, `Result<Value, ShellError>` / `Option<Value>`, and `rustc` `Result`s)
+///   in `x0..=x7` on AArch64 (and up to `32B` `W24..=W32` on x86_64), eliminating hidden `sret` stack slots and copies
+///   across closed-world internal calls.
 /// - Anything larger (or `> 16B` when `!fast_reg_ret`) uses a hidden first `sret` pointer (`Ind`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RetAbi {
@@ -40,25 +41,44 @@ pub enum RetAbi {
     W16,
     W24,
     W32,
+    W40,
+    W48,
+    W56,
+    W64,
     Ind,
 }
 
 impl RetAbi {
     #[inline]
-    pub fn of(t: &TL, fast_reg_ret: bool) -> RetAbi {
-        Self::of_size(t.size, fast_reg_ret)
+    pub fn of_arch(t: &TL, fast_reg_ret: bool, is_x86: bool) -> RetAbi {
+        Self::of_size_arch(t.size, fast_reg_ret, is_x86)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn of_size(size: u32, fast_reg_ret: bool) -> RetAbi {
+        Self::of_size_arch(size, fast_reg_ret, false)
     }
 
     #[inline]
-    pub fn of_size(size: u32, fast_reg_ret: bool) -> RetAbi {
+    pub fn of_size_arch(size: u32, fast_reg_ret: bool, is_x86: bool) -> RetAbi {
         match size {
             0 => RetAbi::Zst,
             1..=8 => RetAbi::W8,
             9..=16 => RetAbi::W16,
             17..=24 if fast_reg_ret => RetAbi::W24,
             25..=32 if fast_reg_ret => RetAbi::W32,
+            33..=40 if fast_reg_ret && !is_x86 => RetAbi::W40,
+            41..=48 if fast_reg_ret && !is_x86 => RetAbi::W48,
+            49..=56 if fast_reg_ret && !is_x86 => RetAbi::W56,
+            57..=64 if fast_reg_ret && !is_x86 => RetAbi::W64,
             _ => RetAbi::Ind,
         }
+    }
+
+    #[inline]
+    pub fn is_multi_word(self) -> bool {
+        matches!(self, RetAbi::W24 | RetAbi::W32 | RetAbi::W40 | RetAbi::W48 | RetAbi::W56 | RetAbi::W64)
     }
 
     #[inline]
@@ -69,6 +89,10 @@ impl RetAbi {
             RetAbi::W16 => 2,
             RetAbi::W24 => 3,
             RetAbi::W32 => 4,
+            RetAbi::W40 => 5,
+            RetAbi::W48 => 6,
+            RetAbi::W56 => 7,
+            RetAbi::W64 => 8,
         }
     }
 }
@@ -79,29 +103,33 @@ pub enum ArgAbi {
     Zst,
     W8,
     W16,
-    /// `17..=24B` passed directly in 3 consecutive GPRs (`x{k}..=x{k+2}`) when `k + 3 <= 8`.
+    /// `17..=24B` passed directly in 3 consecutive GPRs (`x{k}..=x{k+2}`) when `k + 3 <= fast_cap`.
     W24,
-    /// `25..=32B` passed directly in 4 consecutive GPRs (`x{k}..=x{k+3}`) when `k + 4 <= 8`.
+    /// `25..=32B` passed directly in 4 consecutive GPRs (`x{k}..=x{k+3}`) when `k + 4 <= fast_cap`.
     W32,
-    /// Passed by pointer (`TY_PTR`) to a caller-owned copy (`> 32B`, `> 16B` when `!fast_reg_arg`, or `17..=32B`
-    /// that would overflow `x0..=x7`).
+    /// `33..=40B` passed directly in 5 consecutive GPRs (`x{k}..=x{k+4}`) when `k + 5 <= fast_cap`.
+    W40,
+    /// `41..=48B` passed directly in 6 consecutive GPRs (`x{k}..=x{k+5}`) when `k + 6 <= fast_cap` (e.g. 48B `Value`).
+    W48,
+    /// Passed by pointer (`TY_PTR`) to a caller-owned copy (`> 48B`, `> 16B` when `!fast_reg_arg`, or `17..=48B`
+    /// that would overflow `fast_cap`).
     Ind,
 }
 
-/// Maximum GPR slots (`x0..=x5`) used by selective non-escaping `ArgAbi::{W24, W32}` so trailing parameters never
+/// Maximum GPR slots (`x0..=x5`) used by selective non-escaping `ArgAbi::{W24..W48}` so trailing parameters never
 /// spill to stack and register pressure stays low.
 pub const FAST_ARG_MAX_GPRS: u32 = 6;
 
 impl ArgAbi {
     /// Classifies a parameter of byte size `size` given the next free GPR index `next_gpr` (`0..=8`) and whether
-    /// `17..=32B` multi-word register arguments are enabled (`fast_reg_arg`: AArch64 `-O1+` outside `ceval`).
+    /// `17..=48B` multi-word register arguments are enabled (`fast_reg_arg`: AArch64 `-O1+` outside `ceval`).
     /// Updates `next_gpr` identically on both caller and callee sides (matching `builder_ext::arg_places`!).
     #[inline]
     pub fn next_for_size(size: u32, fast_reg_arg: bool, is_x86: bool, next_gpr: &mut u32) -> ArgAbi {
         Self::next_for_size_capped(size, fast_reg_arg, is_x86, 8, next_gpr)
     }
 
-    /// Like [`ArgAbi::next_for_size`], capping `ArgAbi::{W24, W32}` register allocation at `fast_max_gprs` (e.g.
+    /// Like [`ArgAbi::next_for_size`], capping `ArgAbi::{W24..W48}` register allocation at `fast_max_gprs` (e.g.
     /// [`FAST_ARG_MAX_GPRS`] = `6` for selective non-escaping register args, `8` for global `CONCORDE_FAST_REG_ARG=1`).
     #[inline]
     pub fn next_for_size_capped(
@@ -138,6 +166,14 @@ impl ArgAbi {
                 *next_gpr += 4;
                 ArgAbi::W32
             }
+            33..=40 if fast_reg_arg && !is_x86 && *next_gpr + 5 <= fast_cap => {
+                *next_gpr += 5;
+                ArgAbi::W40
+            }
+            41..=48 if fast_reg_arg && !is_x86 && *next_gpr + 6 <= fast_cap => {
+                *next_gpr += 6;
+                ArgAbi::W48
+            }
             _ => {
                 if *next_gpr < max_gprs {
                     *next_gpr += 1;
@@ -152,6 +188,8 @@ impl ArgAbi {
         match self {
             ArgAbi::W24 => 3,
             ArgAbi::W32 => 4,
+            ArgAbi::W40 => 5,
+            ArgAbi::W48 => 6,
             _ => 0,
         }
     }
@@ -163,7 +201,7 @@ impl ArgAbi {
             ArgAbi::W8 => Some(Abi::W8),
             ArgAbi::W16 => Some(Abi::W16),
             ArgAbi::Ind => Some(Abi::Ind),
-            ArgAbi::Zst | ArgAbi::W24 | ArgAbi::W32 => None,
+            ArgAbi::Zst | ArgAbi::W24 | ArgAbi::W32 | ArgAbi::W40 | ArgAbi::W48 => None,
         }
     }
 }
@@ -693,27 +731,131 @@ mod tests {
             assert_eq!(RetAbi::of_size(sz, false), RetAbi::W8);
             assert_eq!(RetAbi::of_size(sz, true), RetAbi::W8);
             assert_eq!(RetAbi::of_size(sz, true).words(), 1);
+            assert!(!RetAbi::of_size(sz, true).is_multi_word());
         }
         for sz in 9..=16 {
             assert_eq!(RetAbi::of_size(sz, false), RetAbi::W16);
             assert_eq!(RetAbi::of_size(sz, true), RetAbi::W16);
             assert_eq!(RetAbi::of_size(sz, true).words(), 2);
+            assert!(!RetAbi::of_size(sz, true).is_multi_word());
         }
         for sz in 17..=24 {
             assert_eq!(RetAbi::of_size(sz, false), RetAbi::Ind);
             assert_eq!(RetAbi::of_size(sz, true), RetAbi::W24);
             assert_eq!(RetAbi::of_size(sz, true).words(), 3);
+            assert!(RetAbi::of_size(sz, true).is_multi_word());
+            assert_eq!(RetAbi::of_size_arch(sz, true, true), RetAbi::W24);
         }
         for sz in 25..=32 {
             assert_eq!(RetAbi::of_size(sz, false), RetAbi::Ind);
             assert_eq!(RetAbi::of_size(sz, true), RetAbi::W32);
             assert_eq!(RetAbi::of_size(sz, true).words(), 4);
+            assert!(RetAbi::of_size(sz, true).is_multi_word());
+            assert_eq!(RetAbi::of_size_arch(sz, true, true), RetAbi::W32);
         }
-        for sz in [33, 40, 48, 64, 1024] {
+        // Wave 120 (`FTLC #5`): AArch64 widens `RetAbi` to `W40` (`x0..=x4`) and `W48` (`x0..=x5`, 48B Nushell `Value`);
+        // x86_64 stays capped at `W24`/`W32` (`33+ -> Ind`).
+        for sz in 33..=40 {
+            assert_eq!(RetAbi::of_size(sz, false), RetAbi::Ind);
+            assert_eq!(RetAbi::of_size(sz, true), RetAbi::W40);
+            assert_eq!(RetAbi::of_size(sz, true).words(), 5);
+            assert!(RetAbi::of_size(sz, true).is_multi_word());
+            assert_eq!(RetAbi::of_size_arch(sz, true, true), RetAbi::Ind);
+        }
+        for sz in 41..=48 {
+            assert_eq!(RetAbi::of_size(sz, false), RetAbi::Ind);
+            assert_eq!(RetAbi::of_size(sz, true), RetAbi::W48);
+            assert_eq!(RetAbi::of_size(sz, true).words(), 6);
+            assert!(RetAbi::of_size(sz, true).is_multi_word());
+            assert_eq!(RetAbi::of_size_arch(sz, true, true), RetAbi::Ind);
+        }
+        for sz in 49..=56 {
+            assert_eq!(RetAbi::of_size(sz, false), RetAbi::Ind);
+            assert_eq!(RetAbi::of_size(sz, true), RetAbi::W56);
+            assert_eq!(RetAbi::of_size(sz, true).words(), 7);
+            assert!(RetAbi::of_size(sz, true).is_multi_word());
+            assert_eq!(RetAbi::of_size_arch(sz, true, true), RetAbi::Ind);
+        }
+        for sz in 57..=64 {
+            assert_eq!(RetAbi::of_size(sz, false), RetAbi::Ind);
+            assert_eq!(RetAbi::of_size(sz, true), RetAbi::W64);
+            assert_eq!(RetAbi::of_size(sz, true).words(), 8);
+            assert!(RetAbi::of_size(sz, true).is_multi_word());
+            assert_eq!(RetAbi::of_size_arch(sz, true, true), RetAbi::Ind);
+        }
+        for sz in [65, 72, 80, 128, 1024] {
             assert_eq!(RetAbi::of_size(sz, false), RetAbi::Ind);
             assert_eq!(RetAbi::of_size(sz, true), RetAbi::Ind);
             assert_eq!(RetAbi::of_size(sz, true).words(), 0);
+            assert!(!RetAbi::of_size(sz, true).is_multi_word());
         }
+    }
+
+    #[test]
+    fn wave120_arg_abi_w40_w48_selective_and_packing() {
+        // 1. 48B Nushell `Value` as param 0 fits in `x0..=x5` under `FAST_ARG_MAX_GPRS == 6`.
+        let mut g = 0u32;
+        assert_eq!(ArgAbi::next_for_size_capped(48, true, false, FAST_ARG_MAX_GPRS, &mut g), ArgAbi::W48);
+        assert_eq!(g, 6);
+        assert_eq!(ArgAbi::W48.reg_words(), 6);
+        // Trailing scalar still gets `x6` (zero stack spill!).
+        assert_eq!(ArgAbi::next_for_size_capped(8, true, false, FAST_ARG_MAX_GPRS, &mut g), ArgAbi::W8);
+        assert_eq!(g, 7);
+
+        // 2. `(8B, 40B)` -> `W8(x0) + W40(x1..=x5)` exact fit (`g == 6`), while `(8B, 48B)` degrades to `Ind(x1)` (1+6=7 > 6).
+        let mut g = 0u32;
+        assert_eq!(ArgAbi::next_for_size_capped(8, true, false, FAST_ARG_MAX_GPRS, &mut g), ArgAbi::W8);
+        assert_eq!(ArgAbi::next_for_size_capped(40, true, false, FAST_ARG_MAX_GPRS, &mut g), ArgAbi::W40);
+        assert_eq!(g, 6);
+        assert_eq!(ArgAbi::W40.reg_words(), 5);
+
+        let mut g = 0u32;
+        assert_eq!(ArgAbi::next_for_size_capped(8, true, false, FAST_ARG_MAX_GPRS, &mut g), ArgAbi::W8);
+        assert_eq!(ArgAbi::next_for_size_capped(48, true, false, FAST_ARG_MAX_GPRS, &mut g), ArgAbi::Ind);
+        assert_eq!(g, 2);
+
+        // 3. Disabled on x86_64 and when `fast_reg_arg == false`.
+        for &(fast, is_x86) in &[(false, false), (true, true), (false, true)] {
+            for sz in [33, 40, 41, 48] {
+                let mut g = 0u32;
+                assert_eq!(ArgAbi::next_for_size(sz, fast, is_x86, &mut g), ArgAbi::Ind);
+                assert_eq!(g, 1);
+            }
+        }
+
+        // 4. `emit_params_planned` allocates ONE contiguous 48B `frame_objs` slot for `Words(6)` in `x0..=x5`.
+        use concorde_codegen::ir::{Caps, ModuleBuf};
+        use concorde_gpu::MetalContext;
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 4 }).unwrap();
+        let f = m.declare_func();
+        let mut fb = FuncBuilder::new(&mut m, f, 0);
+        fb.enable_frame_objs();
+        let pirs = [ParamIr::Words(6), ParamIr::Ty(TY_I64)];
+        let (slots, top) = emit_params_planned(&mut fb, false, &pirs);
+        assert_eq!(slots.len(), 2);
+        assert!(top >= slots[1] + 8);
+        let objs = fb.recorded_frame_objs().to_vec();
+        fb.ret();
+        fb.finish();
+        assert!(objs.contains(&(slots[0], 48)), "W48 param 0 must be one contiguous 48B frame_obj: {objs:?}");
+        let reg_params: Vec<(u16, u32)> = m.ops.as_slice()[..m.n_ops]
+            .iter()
+            .filter(|o| o.code == OP_PARAM)
+            .map(|o| (o.flags & 7, o.d))
+            .collect();
+        assert_eq!(
+            reg_params,
+            vec![
+                (0, slots[0]),
+                (1, slots[0] + 8),
+                (2, slots[0] + 16),
+                (3, slots[0] + 24),
+                (4, slots[0] + 32),
+                (5, slots[0] + 40),
+                (6, slots[1]),
+            ]
+        );
     }
 
     #[test]

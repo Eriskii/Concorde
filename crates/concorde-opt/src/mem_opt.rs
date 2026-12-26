@@ -533,6 +533,8 @@ impl PtrTable {
                         slot_min_origin[dst.index()] = slot_min_origin[lhs.index()].min(no);
                         if matches!(ty, Ty::Ptr | Ty::I64) {
                             ro_ptr[dst.index()] = ro_ptr[lhs.index()];
+                        }
+                        if ty == Ty::Ptr {
                             noalias_root[dst.index()] = noalias_root[lhs.index()];
                         }
                     }
@@ -543,6 +545,8 @@ impl PtrTable {
                         slot_min_origin[dst.index()] = slot_min_origin[lhs.index()].min(no);
                         if matches!(ty, Ty::Ptr | Ty::I64) {
                             ro_ptr[dst.index()] = ro_ptr[lhs.index()];
+                        }
+                        if ty == Ty::Ptr {
                             noalias_root[dst.index()] = noalias_root[lhs.index()];
                         }
                     }
@@ -553,17 +557,21 @@ impl PtrTable {
                             info[dst.index()] = (base, no);
                             slot_min_origin[dst.index()] = slot_min_origin[lhs.index()].min(no);
                             ro_ptr[dst.index()] = ro_ptr[lhs.index()];
-                            noalias_root[dst.index()] = noalias_root[lhs.index()];
+                            if ty == Ty::Ptr {
+                                noalias_root[dst.index()] = noalias_root[lhs.index()];
+                            }
                         } else if let Some(k) = const_val[lhs.index()] {
                             let (base, off) = info[rhs.index()];
                             let no = off.wrapping_add(k);
                             info[dst.index()] = (base, no);
                             slot_min_origin[dst.index()] = slot_min_origin[rhs.index()].min(no);
                             ro_ptr[dst.index()] = ro_ptr[rhs.index()];
-                            noalias_root[dst.index()] = noalias_root[rhs.index()];
-                        } else if noalias_root[lhs.index()].is_valid() && !noalias_root[rhs.index()].is_valid() {
+                            if ty == Ty::Ptr {
+                                noalias_root[dst.index()] = noalias_root[rhs.index()];
+                            }
+                        } else if ty == Ty::Ptr && noalias_root[lhs.index()].is_valid() && !noalias_root[rhs.index()].is_valid() {
                             noalias_root[dst.index()] = noalias_root[lhs.index()];
-                        } else if noalias_root[rhs.index()].is_valid() && !noalias_root[lhs.index()].is_valid() {
+                        } else if ty == Ty::Ptr && noalias_root[rhs.index()].is_valid() && !noalias_root[lhs.index()].is_valid() {
                             noalias_root[dst.index()] = noalias_root[rhs.index()];
                         }
                     }
@@ -1039,6 +1047,36 @@ impl NoaliasParamInfo {
         }
     }
 
+    /// Wave 126: Like [`Self::may_alias_loc`], also proving disjointness when either `MemBase::Ptr(r)` is
+    /// derived purely by pointer arithmetic from an entry `f.param_noalias` root (`ptrs.noalias_param_root(r)`).
+    pub fn may_alias_loc_ptrs(
+        &self,
+        f: &SsaFn,
+        ptrs: &PtrTable,
+        a: MemLoc,
+        b: MemLoc,
+        slot_min_cap: &[u32],
+    ) -> bool {
+        if !self.may_alias_loc(f, a, b, slot_min_cap) {
+            return false;
+        }
+        let disjoint_root = |r: Val, other: MemBase| -> bool {
+            let Some(p) = ptrs.noalias_param_root(r) else {
+                return false;
+            };
+            match other {
+                MemBase::Slot(_) | MemBase::Global(_) => true,
+                MemBase::Param(p2) => p2 != p,
+                MemBase::Ptr(v) => self.is_disjoint_from_ptr(p, v),
+            }
+        };
+        match (a.base, b.base) {
+            (MemBase::Ptr(r), ob) if disjoint_root(r, ob) => false,
+            (oa, MemBase::Ptr(r)) if disjoint_root(r, oa) => false,
+            _ => true,
+        }
+    }
+
     /// True iff `ci` may write to `MemBase::Param(p)` (`p` in `f.param_noalias` or unescaped `RET_FRESH`).
     /// Wave 121: Respects callee `FnAttrs::arg_readonly(r)` so passing `&p` in a proven-readonly argument
     /// register to a call that mutates another parameter (`foo(out, &p)`) never clobbers `p`'s known fields!
@@ -1368,26 +1406,89 @@ pub fn run(f: &mut SsaFn) -> bool {
     run_with_attrs_and_ro(f, None, None)
 }
 
+#[inline]
+fn take_cfg_cache(
+    f: &SsaFn,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> (DomTree, Vec<Vec<BlockId>>) {
+    cfg_cache
+        .take()
+        .filter(|(d, _)| d.idom.len() == f.blocks.len())
+        .unwrap_or_else(|| DomTree::compute_with_preds(f))
+}
+
 /// Runs ONLY forward `MemCpy`/`SlotCopy` copy-elision (used right between `sroa` Phase 1 `StackAddr` deref
 /// rewriting and Phase 2 scalarization so temporary `56B`/`64B` stack bounces like `middle::Arena::alloc`
 /// collapse straight from `src -> dst` BEFORE scalarization can shred them into scalar spills!).
+#[allow(dead_code)]
 pub(crate) fn elide_copies(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
-    crate::check::pass(f, "mem_opt.elide_copies", |f| elide_copies_pass(f, attrs))
+    let mut cfg_cache = None;
+    elide_copies_cached(f, attrs, &mut cfg_cache)
 }
 
-fn elide_copies_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
-    if f.blocks.is_empty() || f.inst_count() > MAX_MEM_OPT_INSTS {
+pub(crate) fn elide_copies_cached(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
+    if f.blocks.is_empty() || f.slots.is_empty() || f.inst_count() > MAX_MEM_OPT_INSTS {
         return false;
     }
-    let mut changed = elide_sret_return_copy(f, attrs);
-    changed |= elide_call_sret_bounce(f, attrs);
-    changed |= split_header_and_bulk_copy(f, attrs);
-    changed |= elide_forward_copies(f, attrs);
-    let sunk = sink_hot_copy_to_cold_branch(f, attrs);
+    let mut max_copy_len = 0u32;
+    let mut has_memcpy32 = false;
+    let mut has_call = false;
+    for b in &f.blocks {
+        for inst in &b.insts {
+            match *inst {
+                Inst::MemCpy { len, .. } => {
+                    max_copy_len = max_copy_len.max(len);
+                    if len >= 32 {
+                        has_memcpy32 = true;
+                    }
+                }
+                Inst::SlotCopy { len, .. } => {
+                    max_copy_len = max_copy_len.max(len);
+                }
+                Inst::Call(_) => has_call = true,
+                _ => {}
+            }
+        }
+    }
+    if max_copy_len == 0 {
+        return false;
+    }
+    crate::check::pass(f, "mem_opt.elide_copies", |f| {
+        elide_copies_pass(f, attrs, cfg_cache, max_copy_len, has_memcpy32, has_call)
+    })
+}
+
+fn elide_copies_pass(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+    max_copy_len: u32,
+    has_memcpy32: bool,
+    has_call: bool,
+) -> bool {
+    let mut changed = false;
+    if f.has_sret {
+        changed |= elide_sret_return_copy_cached(f, attrs, cfg_cache);
+    }
+    if has_call && max_copy_len >= 16 {
+        changed |= elide_call_sret_bounce_cached(f, attrs, cfg_cache);
+    }
+    if max_copy_len >= 64 {
+        changed |= split_header_and_bulk_copy_cached(f, attrs, cfg_cache);
+    }
+    changed |= elide_forward_copies_cached(f, attrs, cfg_cache);
+    let sunk = has_memcpy32 && f.blocks.len() >= 3 && sink_hot_copy_to_cold_branch_cached(f, attrs, cfg_cache);
     if sunk {
+        *cfg_cache = None;
         changed = true;
-        split_header_and_bulk_copy(f, attrs);
-        elide_forward_copies(f, attrs);
+        if max_copy_len >= 64 {
+            split_header_and_bulk_copy_cached(f, attrs, cfg_cache);
+        }
+        elide_forward_copies_cached(f, attrs, cfg_cache);
     }
     changed
 }
@@ -1403,30 +1504,78 @@ pub(crate) fn run_with_attrs_and_ro(
     attrs: Option<&[FnAttrs]>,
     ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
 ) -> bool {
-    crate::check::pass(f, "mem_opt", |f| run_with_attrs_pass(f, attrs, ro_data))
+    let mut cfg_cache = None;
+    run_with_attrs_and_ro_cached(f, attrs, ro_data, &mut cfg_cache)
+}
+
+pub(crate) fn run_with_attrs_and_ro_cached(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
+    crate::check::pass(f, "mem_opt", |f| run_with_attrs_pass(f, attrs, ro_data, cfg_cache))
 }
 
 fn run_with_attrs_pass(
     f: &mut SsaFn,
     attrs: Option<&[FnAttrs]>,
     ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
 ) -> bool {
     if f.blocks.is_empty() || f.inst_count() > MAX_MEM_OPT_INSTS {
         return false;
     }
-    let mut changed = elide_sret_return_copy(f, attrs);
-    changed |= elide_call_sret_bounce(f, attrs);
-    changed |= forward_and_rle_with_ro(f, attrs, ro_data);
-    changed |= split_header_and_bulk_copy(f, attrs);
-    changed |= elide_forward_copies(f, attrs);
-    let sunk = sink_hot_copy_to_cold_branch(f, attrs);
-    if sunk {
-        changed = true;
-        split_header_and_bulk_copy(f, attrs);
-        elide_forward_copies(f, attrs);
+    let mut max_copy_len = 0u32;
+    let mut has_memcpy32 = false;
+    let mut has_call = false;
+    if !f.slots.is_empty() {
+        for b in &f.blocks {
+            for inst in &b.insts {
+                match *inst {
+                    Inst::MemCpy { len, .. } => {
+                        max_copy_len = max_copy_len.max(len);
+                        if len >= 32 {
+                            has_memcpy32 = true;
+                        }
+                    }
+                    Inst::SlotCopy { len, .. } => {
+                        max_copy_len = max_copy_len.max(len);
+                    }
+                    Inst::Call(_) => has_call = true,
+                    _ => {}
+                }
+            }
+        }
     }
-    changed |= dead_store_elim(f, attrs);
-    changed |= coalesce_adjacent_const_stores(f);
+    let mut changed = false;
+    if max_copy_len > 0 {
+        if f.has_sret {
+            changed |= elide_sret_return_copy_cached(f, attrs, cfg_cache);
+        }
+        if has_call && max_copy_len >= 16 {
+            changed |= elide_call_sret_bounce_cached(f, attrs, cfg_cache);
+        }
+    }
+    changed |= forward_and_rle_with_ro(f, attrs, ro_data, cfg_cache);
+    if max_copy_len > 0 {
+        if max_copy_len >= 64 {
+            changed |= split_header_and_bulk_copy_cached(f, attrs, cfg_cache);
+        }
+        changed |= elide_forward_copies_cached(f, attrs, cfg_cache);
+        let sunk = has_memcpy32 && f.blocks.len() >= 3 && sink_hot_copy_to_cold_branch_cached(f, attrs, cfg_cache);
+        if sunk {
+            *cfg_cache = None;
+            changed = true;
+            if max_copy_len >= 64 {
+                split_header_and_bulk_copy_cached(f, attrs, cfg_cache);
+            }
+            elide_forward_copies_cached(f, attrs, cfg_cache);
+        }
+    }
+    let rpo_hint = cfg_cache.as_ref().and_then(|(d, _)| (d.idom.len() == f.blocks.len()).then_some(d.rpo.as_slice()));
+    changed |= dead_store_elim_with_rpo(f, attrs, rpo_hint);
+    changed |= coalesce_adjacent_const_stores_with_rpo(f, rpo_hint);
     changed
 }
 
@@ -1444,11 +1593,27 @@ fn run_with_attrs_pass(
 ///   (A) caller's own `has_sret` `Gpr(0)` param (safe even when `Call` unwinds!), OR
 ///   (B) uncaptured writable `PARAM_NOALIAS` param (`ci.lpad.is_none()`), OR
 ///   (C) uncaptured local `Slot` range (`ci.lpad.is_none()`).
+#[allow(dead_code)]
 fn elide_call_sret_bounce(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
-    crate::check::pass(f, "mem_opt.call_sret_bounce", |f| elide_call_sret_bounce_pass(f, attrs))
+    let mut cfg_cache = None;
+    elide_call_sret_bounce_cached(f, attrs, &mut cfg_cache)
 }
 
-fn elide_call_sret_bounce_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+fn elide_call_sret_bounce_cached(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
+    crate::check::pass(f, "mem_opt.call_sret_bounce", |f| {
+        elide_call_sret_bounce_pass(f, attrs, cfg_cache)
+    })
+}
+
+fn elide_call_sret_bounce_pass(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
     if f.slots.is_empty() || f.blocks.is_empty() {
         return false;
     }
@@ -1474,13 +1639,13 @@ fn elide_call_sret_bounce_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool
             .find_map(|&(reg, ty, v)| (reg == AbiReg::Gpr(0) && ty == Ty::Ptr).then_some(v))
     }).flatten();
 
+    let (dom, preds) = take_cfg_cache(f, cfg_cache);
     for _iter in 0..4 {
-        let (dom, preds) = DomTree::compute_with_preds(f);
         if dom.rpo.is_empty() {
             break;
         }
         let ptrs = PtrTable::build_with_rpo(f, &dom.rpo);
-        let slot_min_cap = compute_slot_min_cap_off(f, &ptrs, attrs);
+        let slot_min_cap = compute_slot_min_cap_off_with_preds(f, &ptrs, attrs, Some(&preds));
         let na_info = NoaliasParamInfo::build(f, &dom.rpo, attrs);
         let nv = f.val_ty.len();
         let mut def_pos: Vec<(u32, usize)> = vec![(u32::MAX, 0); nv];
@@ -2014,6 +2179,7 @@ fn elide_call_sret_bounce_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool
         any_changed = true;
     }
 
+    *cfg_cache = Some((dom, preds));
     any_changed
 }
 
@@ -2022,15 +2188,45 @@ fn elide_call_sret_bounce_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool
 /// Merges non-interfering narrow constant/zero stores (`strb wzr; strh wzr; str wzr` -> `str xzr` / `str q`)
 /// sharing the same `SlotId` (`SlotStore`) or base pointer `Val` (`Store`) into fewer wide little-endian
 /// `I16`/`I32`/`I64`/`VecStore(16B)` stores, strictly covering ONLY bytes written by the original run!
+#[allow(dead_code)]
 fn coalesce_adjacent_const_stores(f: &mut SsaFn) -> bool {
-    crate::check::pass(f, "mem_opt.coalesce_stores", coalesce_adjacent_const_stores_pass)
+    coalesce_adjacent_const_stores_with_rpo(f, None)
 }
 
-fn coalesce_adjacent_const_stores_pass(f: &mut SsaFn) -> bool {
+fn coalesce_adjacent_const_stores_with_rpo(f: &mut SsaFn, rpo_hint: Option<&[BlockId]>) -> bool {
+    crate::check::pass(f, "mem_opt.coalesce_stores", |f| {
+        coalesce_adjacent_const_stores_pass(f, rpo_hint)
+    })
+}
+
+fn coalesce_adjacent_const_stores_pass(f: &mut SsaFn, rpo_hint: Option<&[BlockId]>) -> bool {
+    // Wave 128: Zero-allocation fast exit — skip `const_val` + `rpo` on ~85% of functions lacking >=2 scalar stores in a block!
+    let has_store_pair = f.blocks.iter().any(|b| {
+        let mut sc = 0u32;
+        for inst in &b.insts {
+            if matches!(inst, Inst::Store { ty, .. } | Inst::SlotStore { ty, .. } if ty.bytes() <= 8) {
+                sc += 1;
+                if sc >= 2 {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    if !has_store_pair {
+        return false;
+    }
     let nv = f.val_ty.len();
     let mut const_val: Vec<Option<u64>> = vec![None; nv];
-    let rpo = f.rpo();
-    for &bb in &rpo {
+    let owned_rpo;
+    let rpo: &[BlockId] = match rpo_hint {
+        Some(r) => r,
+        None => {
+            owned_rpo = f.rpo();
+            &owned_rpo
+        }
+    };
+    for &bb in rpo {
         for inst in &f.blocks[bb.index()].insts {
             match *inst {
                 Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => {
@@ -2249,11 +2445,27 @@ fn coalesce_adjacent_const_stores_pass(f: &mut SsaFn) -> bool {
 /// - Requires `len >= 16 && len == f.slots[S].size` (copied from `S` at offset 0), zero self-overlapping `SlotCopy`
 ///   on `S`, zero CFG overlap between accesses to `S` and any other non-`Ret` use of `sret_v`, and zero post-copy
 ///   writes to `S` (including captured-pointer writes if `S` escaped) on any normal path from the copy to `Ret`.
+#[allow(dead_code)]
 pub(crate) fn elide_sret_return_copy(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
-    crate::check::pass(f, "mem_opt.sret_copy", |f| elide_sret_return_copy_pass(f, attrs))
+    let mut cfg_cache = None;
+    elide_sret_return_copy_cached(f, attrs, &mut cfg_cache)
 }
 
-fn elide_sret_return_copy_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+fn elide_sret_return_copy_cached(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
+    crate::check::pass(f, "mem_opt.sret_copy", |f| {
+        elide_sret_return_copy_pass(f, attrs, cfg_cache)
+    })
+}
+
+fn elide_sret_return_copy_pass(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
     if !f.has_sret || f.slots.is_empty() || f.blocks.is_empty() {
         return false;
     }
@@ -2273,13 +2485,13 @@ fn elide_sret_return_copy_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool
     }
 
     let mut any_changed = false;
-    let (_, preds) = DomTree::compute_with_preds(f);
+    let (dom, preds) = take_cfg_cache(f, cfg_cache);
     let unwind_only = compute_unwind_only_blocks_with_preds(f, &preds);
 
     for _iter in 0..3 {
         let nb = f.blocks.len();
         let nv = f.val_ty.len();
-        let rpo = f.rpo();
+        let rpo = &dom.rpo;
         if rpo.is_empty() {
             break;
         }
@@ -2297,7 +2509,7 @@ fn elide_sret_return_copy_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool
         let mut is_sret = vec![false; nv];
         is_sret[sret_v.index()] = true;
         let mut slot_ptr: Vec<Option<(SlotId, i64)>> = vec![None; nv];
-        for &bb in &rpo {
+        for &bb in rpo {
             for inst in &f.blocks[bb.index()].insts {
                 match *inst {
                     Inst::Copy { dst, src, .. } => {
@@ -2430,7 +2642,7 @@ fn elide_sret_return_copy_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool
         cand_slots.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
 
         let ptrs = PtrTable::build_with_rpo(f, &rpo);
-        let slot_min_cap = compute_slot_min_cap_off(f, &ptrs, attrs);
+        let slot_min_cap = compute_slot_min_cap_off_with_preds(f, &ptrs, attrs, Some(&preds));
 
         let mut chosen: Option<(SlotId, Vec<(usize, usize)>)> = None;
         for &(_, cand_s) in &cand_slots {
@@ -2797,6 +3009,7 @@ fn elide_sret_return_copy_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool
         any_changed = true;
     }
 
+    *cfg_cache = Some((dom, preds));
     any_changed
 }
 
@@ -2906,11 +3119,27 @@ fn block_reaches(f: &SsaFn, start: BlockId, target: BlockId) -> bool {
 
 /// Forward `MemCpy` / `SlotCopy` copy-elision (including per-subrange elision inside shared `lift.rs` frame slots
 /// AND unwind-only `lpad` drop-glue argument rewriting so `!Copy` arena bounces like `896B` `TypeckResults` elide cleanly!):
+#[allow(dead_code)]
 fn elide_forward_copies(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
-    crate::check::pass(f, "mem_opt.forward_copies", |f| elide_forward_copies_pass(f, attrs))
+    let mut cfg_cache = None;
+    elide_forward_copies_cached(f, attrs, &mut cfg_cache)
 }
 
-fn elide_forward_copies_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+fn elide_forward_copies_cached(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
+    crate::check::pass(f, "mem_opt.forward_copies", |f| {
+        elide_forward_copies_pass(f, attrs, cfg_cache)
+    })
+}
+
+fn elide_forward_copies_pass(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
     if f.slots.is_empty() {
         return false;
     }
@@ -2959,8 +3188,9 @@ fn elide_forward_copies_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
     }
 
     let mut any_changed = false;
-    let (dom, preds) = DomTree::compute_with_preds(f);
+    let (dom, preds) = take_cfg_cache(f, cfg_cache);
     if dom.rpo.is_empty() {
+        *cfg_cache = Some((dom, preds));
         return false;
     }
     let unwind_only = compute_unwind_only_blocks_with_preds(f, &preds);
@@ -3151,8 +3381,8 @@ fn elide_forward_copies_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
             }
         }
 
-        let ptrs = PtrTable::build(f);
-        let slot_min_cap = compute_slot_min_cap_off(f, &ptrs, attrs);
+        let ptrs = PtrTable::build_with_rpo(f, &dom.rpo);
+        let slot_min_cap = compute_slot_min_cap_off_with_preds(f, &ptrs, attrs, Some(&preds));
 
         // Track `Param` pointers that never escape or get written on any normal path, plus `Param` pointers
         // passed directly to an unwind-only `lpad` destructor (`drop_glue(param)`), which proves Rust by-value
@@ -4005,17 +4235,34 @@ fn elide_forward_copies_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
         any_changed = true;
     }
 
+    *cfg_cache = Some((dom, preds));
     any_changed
 }
 
 /// Splits `header SlotStore(s, ...) + bulk MemCpy/SlotCopy(s + off, src, len)` -> `1..=2` super-range reads
 /// (`MemCpy`/`SlotCopy` reading `[r_lo, r_hi)` from `s`, e.g. `Steal::new(mir)` / `Option::Some(Big)` / `Result::Ok(Big)`),
 /// eliminating the intermediate `288 B` stack bounce on `alloc_steal_mir`!
+#[allow(dead_code)]
 fn split_header_and_bulk_copy(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
-    crate::check::pass(f, "mem_opt.split_copy", |f| split_header_and_bulk_copy_pass(f, attrs))
+    let mut cfg_cache = None;
+    split_header_and_bulk_copy_cached(f, attrs, &mut cfg_cache)
 }
 
-fn split_header_and_bulk_copy_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+fn split_header_and_bulk_copy_cached(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
+    crate::check::pass(f, "mem_opt.split_copy", |f| {
+        split_header_and_bulk_copy_pass(f, attrs, cfg_cache)
+    })
+}
+
+fn split_header_and_bulk_copy_pass(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
     if f.slots.is_empty() {
         return false;
     }
@@ -4039,8 +4286,9 @@ fn split_header_and_bulk_copy_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> 
         a_lo < b_hi && b_lo < a_hi
     }
 
-    let (dom, preds) = DomTree::compute_with_preds(f);
+    let (dom, preds) = take_cfg_cache(f, cfg_cache);
     if dom.rpo.is_empty() {
+        *cfg_cache = Some((dom, preds));
         return false;
     }
     let nb = f.blocks.len();
@@ -4049,7 +4297,7 @@ fn split_header_and_bulk_copy_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> 
 
     for _iter in 0..4 {
         let ptrs = PtrTable::build_with_rpo(f, &dom.rpo);
-        let slot_min_cap = compute_slot_min_cap_off(f, &ptrs, attrs);
+        let slot_min_cap = compute_slot_min_cap_off_with_preds(f, &ptrs, attrs, Some(&preds));
         let nv = f.val_ty.len();
 
         let mut slot_ptr: Vec<Option<(SlotId, i64)>> = vec![None; nv];
@@ -4598,6 +4846,7 @@ fn split_header_and_bulk_copy_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> 
         any_changed = true;
     }
 
+    *cfg_cache = Some((dom, preds));
     any_changed
 }
 
@@ -4612,22 +4861,43 @@ fn split_header_and_bulk_copy_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> 
 /// into a **zero-bounce hot path** (`w_bb -> fast_bb`: direct `src -> ptr_fast` with 0 writes/reads to `&s`!)
 /// while sinking `MemCpy(&s, src, N)` into `slow_bb` before `grow()` (100% sound even under arbitrary raw-pointer
 /// aliasing and unwind drop-glue!).
+#[allow(dead_code)]
 fn sink_hot_copy_to_cold_branch(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
-    crate::check::pass(f, "mem_opt.sink_copy", |f| sink_hot_copy_to_cold_branch_pass(f, attrs))
+    let mut cfg_cache = None;
+    sink_hot_copy_to_cold_branch_cached(f, attrs, &mut cfg_cache)
 }
 
-fn sink_hot_copy_to_cold_branch_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+fn sink_hot_copy_to_cold_branch_cached(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
+    crate::check::pass(f, "mem_opt.sink_copy", |f| {
+        sink_hot_copy_to_cold_branch_pass(f, attrs, cfg_cache)
+    })
+}
+
+fn sink_hot_copy_to_cold_branch_pass(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
     let mut any = false;
     for _ in 0..4 {
-        if !sink_hot_copy_to_cold_branch_once(f, attrs) {
+        if !sink_hot_copy_to_cold_branch_once(f, attrs, cfg_cache) {
             break;
         }
+        *cfg_cache = None;
         any = true;
     }
     any
 }
 
-fn sink_hot_copy_to_cold_branch_once(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+fn sink_hot_copy_to_cold_branch_once(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> bool {
     if f.slots.is_empty() || f.blocks.len() < 3 {
         return false;
     }
@@ -4636,13 +4906,14 @@ fn sink_hot_copy_to_cold_branch_once(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -
         return false;
     }
 
-    let (dom, preds) = DomTree::compute_with_preds(f);
+    let (dom, preds) = take_cfg_cache(f, cfg_cache);
     if dom.rpo.is_empty() {
+        *cfg_cache = Some((dom, preds));
         return false;
     }
     let unwind_only = compute_unwind_only_blocks_with_preds(f, &preds);
     let ptrs = PtrTable::build_with_rpo(f, &dom.rpo);
-    let slot_min_cap = compute_slot_min_cap_off(f, &ptrs, attrs);
+    let slot_min_cap = compute_slot_min_cap_off_with_preds(f, &ptrs, attrs, Some(&preds));
     let nv = f.val_ty.len();
     let ns = f.slots.len();
 
@@ -5637,6 +5908,7 @@ fn sink_hot_copy_to_cold_branch_once(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -
     }
 
     let Some(plan) = plan else {
+        *cfg_cache = Some((dom, preds));
         return false;
     };
 
@@ -6289,8 +6561,18 @@ struct IdxKey {
 /// calls (`Option::or_else`, `Iterator::any`, `RawTable::find`) do not poison `min_cap_off`. Callers performing
 /// **read-liveness** / DSE (`compute_uncaptured_slots`) MUST pass `false` so DSE never deletes a store to a slot
 /// read indirectly through a closure struct!
+#[allow(dead_code)]
 pub(crate) fn compute_slot_min_cap_off(f: &SsaFn, ptrs: &PtrTable, attrs: Option<&[FnAttrs]>) -> Vec<u32> {
-    compute_slot_min_cap_off_opts(f, ptrs, attrs, true)
+    compute_slot_min_cap_off_opts(f, ptrs, attrs, true, None)
+}
+
+pub(crate) fn compute_slot_min_cap_off_with_preds(
+    f: &SsaFn,
+    ptrs: &PtrTable,
+    attrs: Option<&[FnAttrs]>,
+    preds_hint: Option<&[Vec<BlockId>]>,
+) -> Vec<u32> {
+    compute_slot_min_cap_off_opts(f, ptrs, attrs, true, preds_hint)
 }
 
 fn compute_slot_min_cap_off_opts(
@@ -6298,6 +6580,7 @@ fn compute_slot_min_cap_off_opts(
     ptrs: &PtrTable,
     attrs: Option<&[FnAttrs]>,
     allow_ro_closure_stores: bool,
+    preds_hint: Option<&[Vec<BlockId>]>,
 ) -> Vec<u32> {
     let ns = f.slots.len();
     if ns == 0 {
@@ -6313,8 +6596,12 @@ fn compute_slot_min_cap_off_opts(
             .iter()
             .any(|b| b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some())))
     {
-        let preds = f.preds();
-        Some(compute_unwind_only_blocks_with_preds(f, &preds))
+        if let Some(p) = preds_hint {
+            Some(compute_unwind_only_blocks_with_preds(f, p))
+        } else {
+            let preds = f.preds();
+            Some(compute_unwind_only_blocks_with_preds(f, &preds))
+        }
     } else {
         None
     };
@@ -6905,7 +7192,7 @@ fn compute_slot_min_cap_off_opts(
 /// slot/memory (even a `READ_ONLY` closure struct), returned, or passed to a non-`no_capture` call.
 /// Sound for both write-aliasing AND read-liveness / DSE (`dead_store_elim`)!
 pub(crate) fn compute_uncaptured_slots(f: &SsaFn, ptrs: &PtrTable, attrs: Option<&[FnAttrs]>) -> Vec<bool> {
-    compute_slot_min_cap_off_opts(f, ptrs, attrs, false).into_iter().map(|c| c == u32::MAX).collect()
+    compute_slot_min_cap_off_opts(f, ptrs, attrs, false, None).into_iter().map(|c| c == u32::MAX).collect()
 }
 
 #[inline]
@@ -6922,21 +7209,24 @@ pub(crate) fn is_loc_uncaptured(f: &SsaFn, loc: MemLoc, slot_min_cap: &[u32]) ->
 
 #[allow(dead_code)]
 fn forward_and_rle(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
-    forward_and_rle_with_ro(f, attrs, None)
+    let mut cfg_cache = None;
+    forward_and_rle_with_ro(f, attrs, None, &mut cfg_cache)
 }
 
 fn forward_and_rle_with_ro(
     f: &mut SsaFn,
     attrs: Option<&[FnAttrs]>,
     ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
 ) -> bool {
-    crate::check::pass(f, "mem_opt.forward", |f| forward_and_rle_pass(f, attrs, ro_data))
+    crate::check::pass(f, "mem_opt.forward", |f| forward_and_rle_pass(f, attrs, ro_data, cfg_cache))
 }
 
 fn forward_and_rle_pass(
     f: &mut SsaFn,
     attrs: Option<&[FnAttrs]>,
     ro_data: Option<&crate::sccp::ReadOnlyData<'_>>,
+    cfg_cache: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
 ) -> bool {
     let has_load = f.blocks.iter().any(|b| {
         b.insts.iter().any(|i| {
@@ -6949,8 +7239,12 @@ fn forward_and_rle_pass(
     if !has_load {
         return false;
     }
-    let (dom, preds) = DomTree::compute_with_preds(f);
+    let (dom, preds) = cfg_cache
+        .take()
+        .filter(|(d, _)| d.idom.len() == f.blocks.len())
+        .unwrap_or_else(|| DomTree::compute_with_preds(f));
     if dom.rpo.is_empty() {
+        *cfg_cache = Some((dom, preds));
         return false;
     }
     let ptrs = PtrTable::build_with_rpo_and_ro(f, &dom.rpo, ro_data);
@@ -6958,14 +7252,33 @@ fn forward_and_rle_pass(
     let nv = f.val_ty.len();
     let mut repl: Vec<Val> = (0..nv as u32).map(Val).collect();
     let mut cval: Vec<Option<u64>> = vec![None; nv];
+    let mut vec_const: Vec<Option<(u64, u64)>> = vec![None; nv];
     for &bb in &dom.rpo {
         for inst in &f.blocks[bb.index()].insts {
             match *inst {
                 Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => {
                     cval[dst.index()] = Some(val & ty.mask_u64());
                 }
+                Inst::VecConst { dst, lo, hi } => {
+                    vec_const[dst.index()] = Some((lo, hi));
+                }
+                Inst::VecSplat { dst, elem, src } => {
+                    if let Some(k) = cval[src.index()] {
+                        let w = match elem {
+                            VecElem::I8 => (k & 0xFF).wrapping_mul(0x0101_0101_0101_0101),
+                            VecElem::I16 => (k & 0xFFFF).wrapping_mul(0x0001_0001_0001_0001),
+                            VecElem::I32 | VecElem::F32 => {
+                                let lo32 = k & 0xFFFF_FFFF;
+                                lo32 | (lo32 << 32)
+                            }
+                            VecElem::I64 | VecElem::F64 => k,
+                        };
+                        vec_const[dst.index()] = Some((w, w));
+                    }
+                }
                 Inst::Copy { dst, src, .. } => {
                     cval[dst.index()] = cval[src.index()];
+                    vec_const[dst.index()] = vec_const[src.index()];
                 }
                 Inst::Bitcast { dst, dst_ty, src }
                     if dst_ty.is_scalar_gpr() && f.val_ty[src.index()].bytes() == dst_ty.bytes() =>
@@ -7006,7 +7319,7 @@ fn forward_and_rle_pass(
     let mut slot_write_cnt = vec![0u32; ns];
     let mut slot_write_blk = vec![u32::MAX; ns];
     let mut sole_write_site: Vec<Option<(u32, u32)>> = vec![None; ns];
-    let slot_min_cap = compute_slot_min_cap_off(f, &ptrs, attrs);
+    let slot_min_cap = compute_slot_min_cap_off_with_preds(f, &ptrs, attrs, Some(&preds));
     let slot_uncaptured = compute_uncaptured_slots(f, &ptrs, attrs);
     let record_slot_write = |si: usize, bi: u32, ii: u32, cnt: &mut [u32], blk: &mut [u32], site: &mut [Option<(u32, u32)>]| {
         cnt[si] = cnt[si].saturating_add(1);
@@ -7625,6 +7938,22 @@ fn forward_and_rle_pass(
         /// Active byte-identical non-overlapping copy pairs `(src, dst)` from `SlotCopy`/`MemCpy`
         /// (capped at 16) so post-copy `Load`/`SlotLoad` on either side forwards to the peer side!
         copies: Vec<(MemLoc, MemLoc)>,
+        /// Wave 127 (`#3145`): Active freshly zero-initialized heap allocations (`FnAttrs::RET_ZEROED`)
+        /// `(alloc_root, written_byte_mask_0_63)` so untouched scalar loads in `[0..64)` fold to `0`!
+        zeroed_ptrs: Vec<(Val, u64)>,
+    }
+
+    #[inline]
+    fn byte_mask_0_63(off: i64, size: u32) -> Option<u64> {
+        if off < 0 || size == 0 {
+            return None;
+        }
+        let end = (off as u64).checked_add(size as u64)?;
+        if end > 64 {
+            return None;
+        }
+        let m = if size >= 64 { u64::MAX } else { (1u64 << size) - 1 };
+        Some(m << (off as u64))
     }
 
     impl MemState {
@@ -7667,6 +7996,7 @@ fn forward_and_rle_pass(
                         )
                 });
             }
+            self.zeroed_ptrs.clear();
             self.copies.clear();
         }
 
@@ -7679,12 +8009,32 @@ fn forward_and_rle_pass(
             slot_min_cap: &[u32],
         ) {
             self.known.retain(|(loc, _, _, _)| {
-                ptrs.is_readonly_loc(f, *loc) || !na_info.may_alias_loc(f, *loc, wloc, slot_min_cap)
+                ptrs.is_readonly_loc(f, *loc) || !na_info.may_alias_loc_ptrs(f, ptrs, *loc, wloc, slot_min_cap)
             });
             self.copies.retain(|&(a, b)| {
-                !na_info.may_alias_loc(f, a, wloc, slot_min_cap)
-                    && !na_info.may_alias_loc(f, b, wloc, slot_min_cap)
+                !na_info.may_alias_loc_ptrs(f, ptrs, a, wloc, slot_min_cap)
+                    && !na_info.may_alias_loc_ptrs(f, ptrs, b, wloc, slot_min_cap)
             });
+            if !self.zeroed_ptrs.is_empty() {
+                self.zeroed_ptrs.retain_mut(|(r, wmask)| {
+                    if wloc.base == MemBase::Ptr(*r) {
+                        if let Some(bm) = byte_mask_0_63(wloc.off, wloc.size) {
+                            *wmask |= bm;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        !na_info.may_alias_loc_ptrs(
+                            f,
+                            ptrs,
+                            MemLoc { base: MemBase::Ptr(*r), off: 0, size: 64 },
+                            wloc,
+                            slot_min_cap,
+                        )
+                    }
+                });
+            }
             if let MemBase::Slot(ws) = wloc.base
                 && is_loc_uncaptured(f, wloc, slot_min_cap)
             {
@@ -7819,6 +8169,8 @@ fn forward_and_rle_pass(
                         _ => false,
                     })
                 });
+                self.zeroed_ptrs
+                    .retain(|&(r, _)| !loc_hit(MemLoc { base: MemBase::Ptr(r), off: 0, size: 64 }));
                 return;
             }
             let loc_survives_call = |loc: MemLoc| -> bool {
@@ -7887,6 +8239,9 @@ fn forward_and_rle_pass(
                 }
             });
             self.copies.retain(|&(a, b)| loc_survives_call(a) && loc_survives_call(b));
+            self.zeroed_ptrs.retain(|&(r, _)| {
+                ci_opt.is_some_and(|ci| na_info.is_fresh_alloc(r) && !na_info.call_may_write_param(ci, r, attrs))
+            });
         }
 
         fn kill_store_idx(
@@ -7966,6 +8321,7 @@ fn forward_and_rle_pass(
             self.copies.retain(|&(a, b)| {
                 base_disjoint_from_write(a.base, Some(a)) && base_disjoint_from_write(b.base, Some(b))
             });
+            self.zeroed_ptrs.retain(|&(r, _)| base_disjoint_from_write(MemBase::Ptr(r), None));
         }
 
         /// Acquire-synchronization kill (`AtomicLoad`, or `READ_ONLY` call inside a loop):
@@ -7995,6 +8351,7 @@ fn forward_and_rle_pass(
                     _ => false,
                 }
             });
+            self.zeroed_ptrs.retain(|&(r, _)| na_info.is_unescaped_fresh_alloc(r));
         }
 
         /// Applies the exact memory-kill effect of an intervening instruction `inst` along a path `idom -> B`.
@@ -8061,12 +8418,105 @@ fn forward_and_rle_pass(
             }
         }
 
+        fn is_untouched_zeroed_alloc(&self, loc: MemLoc) -> bool {
+            if self.zeroed_ptrs.is_empty() {
+                return false;
+            }
+            let MemBase::Ptr(r) = loc.base else {
+                return false;
+            };
+            let Some(bm) = byte_mask_0_63(loc.off, loc.size) else {
+                return false;
+            };
+            self.zeroed_ptrs.iter().any(|&(zr, wmask)| zr == r && (wmask & bm) == 0)
+        }
+
         fn lookup(&self, loc: MemLoc, ty: Ty) -> Option<Val> {
             self.known
                 .iter()
                 .rev()
                 .find(|&&(l, t, _, _)| l == loc && t == ty)
                 .map(|&(_, _, v, _)| v)
+        }
+
+        /// Wave 126: True iff `sloc` and `wloc` are already proven byte-identical (same location or
+        /// connected via active `MemCpy`/`SlotCopy`/`VecLoad->VecStore` copy pairs).
+        fn are_copy_peers(&self, sloc: MemLoc, wloc: MemLoc) -> bool {
+            if sloc == wloc {
+                return true;
+            }
+            if self.copies.is_empty() || sloc.size != wloc.size {
+                return false;
+            }
+            let (peers, n) = self.collect_copy_peers(sloc);
+            peers[..n].contains(&wloc)
+        }
+
+        /// Wave 126: Same-size bitcast-compatible store-to-load forwarding (`I64 <-> Ptr`, `I64 <-> F64`, `I32 <-> F32`).
+        fn lookup_bitcast(&self, loc: MemLoc, ty: Ty) -> Option<Val> {
+            self.known
+                .iter()
+                .rev()
+                .find(|&&(l, t, _, _)| {
+                    l == loc
+                        && t != ty
+                        && matches!(
+                            (t, ty),
+                            (Ty::I64, Ty::Ptr)
+                                | (Ty::Ptr, Ty::I64)
+                                | (Ty::I64, Ty::F64)
+                                | (Ty::F64, Ty::I64)
+                                | (Ty::I32, Ty::F32)
+                                | (Ty::F32, Ty::I32)
+                        )
+                })
+                .map(|&(_, _, v, _)| v)
+        }
+
+        fn lookup_bitcast_via_copy(&self, loc: MemLoc, ty: Ty) -> Option<Val> {
+            if self.copies.is_empty() {
+                return None;
+            }
+            let (peers, n) = self.collect_copy_peers(loc);
+            for &peer in &peers[..n] {
+                if let Some(v) = self.lookup_bitcast(peer, ty) {
+                    return Some(v);
+                }
+            }
+            None
+        }
+
+        /// Wave 126: Extracts exact little-endian constant scalar bytes from a covering `VecConst` / `VecSplat(const)`
+        /// `VecStore` (eliminates loads + 12-cycle partial-width store-forwarding stalls after 16B zero/const inits!).
+        fn lookup_vec_const(&self, loc: MemLoc, ty: Ty, vec_const: &[Option<(u64, u64)>]) -> Option<u64> {
+            if !ty.is_scalar_gpr() || loc.size == 0 || loc.size > 8 {
+                return None;
+            }
+            let loc_end = loc.off.saturating_add(loc.size as i64);
+            for &(l, t, v, _) in self.known.iter().rev() {
+                if t != Ty::V128 || l.base != loc.base || l.off > loc.off || loc_end > l.off.saturating_add(16) {
+                    continue;
+                }
+                if let Some((lo, hi)) = vec_const.get(v.index()).copied().flatten() {
+                    let shift = ((loc.off - l.off) as u32) * 8;
+                    let bits = u128::from(lo) | (u128::from(hi) << 64);
+                    return Some(((bits >> shift) as u64) & ty.mask_u64());
+                }
+            }
+            None
+        }
+
+        fn lookup_vec_const_via_copy(&self, loc: MemLoc, ty: Ty, vec_const: &[Option<(u64, u64)>]) -> Option<u64> {
+            if self.copies.is_empty() || !ty.is_scalar_gpr() {
+                return None;
+            }
+            let (peers, n) = self.collect_copy_peers(loc);
+            for &peer in &peers[..n] {
+                if let Some(k) = self.lookup_vec_const(peer, ty, vec_const) {
+                    return Some(k);
+                }
+            }
+            None
         }
 
         /// Wave 119 (#B): Collects up to 8 byte-identical peer locations reachable from `loc` across
@@ -8465,6 +8915,7 @@ fn forward_and_rle_pass(
         field_once_written: &'a FxMap<(u32, u32), (u32, u32)>,
         repl: &'a mut Vec<Val>,
         cval: &'a mut Vec<Option<u64>>,
+        vec_const: &'a [Option<(u64, u64)>],
         bfs_seen: &'a mut [u32],
         bfs_stamp: &'a mut u32,
         bfs_queue: &'a mut Vec<u32>,
@@ -8498,6 +8949,7 @@ fn forward_and_rle_pass(
                 field_once_written,
                 repl,
                 cval,
+                vec_const,
                 bfs_seen,
                 bfs_stamp,
                 bfs_queue,
@@ -8663,7 +9115,34 @@ fn forward_and_rle_pass(
                         continue;
                     }
                     let ro_inv = is_ro_after_init(loc, saw_catching_lpad);
-                    if let Some((wty, wv, rel)) =
+                    if let Some(bv) = state.lookup_bitcast(loc, ty).or_else(|| state.lookup_bitcast_via_copy(loc, ty)) {
+                        if ty.is_scalar_gpr()
+                            && let Some(k) = cval.get(bv.index()).copied().flatten()
+                        {
+                            let m = k & ty.mask_u64();
+                            if dst.index() < cval.len() {
+                                cval[dst.index()] = Some(m);
+                            }
+                            inst = Inst::Const { dst, ty, val: m };
+                        } else {
+                            if matches!(ty, Ty::Ptr | Ty::I64) && f.nonnull.contains(bv) {
+                                f.nonnull.insert(dst);
+                            }
+                            inst = Inst::Bitcast { dst, dst_ty: ty, src: bv };
+                        }
+                        state.record(loc, ty, dst, ro_inv);
+                        *changed = true;
+                    } else if let Some(k) = state
+                        .lookup_vec_const(loc, ty, vec_const)
+                        .or_else(|| state.lookup_vec_const_via_copy(loc, ty, vec_const))
+                    {
+                        if dst.index() < cval.len() {
+                            cval[dst.index()] = Some(k);
+                        }
+                        inst = Inst::Const { dst, ty, val: k };
+                        state.record(loc, ty, dst, ro_inv);
+                        *changed = true;
+                    } else if let Some((wty, wv, rel)) =
                         state.lookup_narrow(loc, ty).or_else(|| state.lookup_narrow_via_copy(loc, ty))
                     {
                         let src_val = if rel == 0 {
@@ -8689,6 +9168,13 @@ fn forward_and_rle_pass(
                         .or_else(|| state.lookup_composed_via_copy(loc, ty, cval))
                     {
                         inst = emit_composed_load(f, &mut out, repl, cval, dst, ty, comp);
+                        state.record(loc, ty, dst, ro_inv);
+                        *changed = true;
+                    } else if ty.is_scalar_gpr() && state.is_untouched_zeroed_alloc(loc) {
+                        if dst.index() < cval.len() {
+                            cval[dst.index()] = Some(0);
+                        }
+                        inst = Inst::Const { dst, ty, val: 0 };
                         state.record(loc, ty, dst, ro_inv);
                         *changed = true;
                     } else {
@@ -8703,7 +9189,34 @@ fn forward_and_rle_pass(
                         continue;
                     }
                     let ro_inv = is_ro_after_init(loc, saw_catching_lpad);
-                    if let Some((wty, wv, rel)) =
+                    if let Some(bv) = state.lookup_bitcast(loc, ty).or_else(|| state.lookup_bitcast_via_copy(loc, ty)) {
+                        if ty.is_scalar_gpr()
+                            && let Some(k) = cval.get(bv.index()).copied().flatten()
+                        {
+                            let m = k & ty.mask_u64();
+                            if dst.index() < cval.len() {
+                                cval[dst.index()] = Some(m);
+                            }
+                            inst = Inst::Const { dst, ty, val: m };
+                        } else {
+                            if matches!(ty, Ty::Ptr | Ty::I64) && f.nonnull.contains(bv) {
+                                f.nonnull.insert(dst);
+                            }
+                            inst = Inst::Bitcast { dst, dst_ty: ty, src: bv };
+                        }
+                        state.record(loc, ty, dst, ro_inv);
+                        *changed = true;
+                    } else if let Some(k) = state
+                        .lookup_vec_const(loc, ty, vec_const)
+                        .or_else(|| state.lookup_vec_const_via_copy(loc, ty, vec_const))
+                    {
+                        if dst.index() < cval.len() {
+                            cval[dst.index()] = Some(k);
+                        }
+                        inst = Inst::Const { dst, ty, val: k };
+                        state.record(loc, ty, dst, ro_inv);
+                        *changed = true;
+                    } else if let Some((wty, wv, rel)) =
                         state.lookup_narrow(loc, ty).or_else(|| state.lookup_narrow_via_copy(loc, ty))
                     {
                         let src_val = if rel == 0 {
@@ -8729,6 +9242,13 @@ fn forward_and_rle_pass(
                         .or_else(|| state.lookup_composed_via_copy(loc, ty, cval))
                     {
                         inst = emit_composed_load(f, &mut out, repl, cval, dst, ty, comp);
+                        state.record(loc, ty, dst, ro_inv);
+                        *changed = true;
+                    } else if ty.is_scalar_gpr() && state.is_untouched_zeroed_alloc(loc) {
+                        if dst.index() < cval.len() {
+                            cval[dst.index()] = Some(0);
+                        }
+                        inst = Inst::Const { dst, ty, val: 0 };
                         state.record(loc, ty, dst, ro_inv);
                         *changed = true;
                     } else {
@@ -8788,7 +9308,7 @@ fn forward_and_rle_pass(
                 Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
                     let sloc = ptrs.loc_of_slot(src_slot, src_off, len);
                     let wloc = ptrs.loc_of_slot(dst_slot, dst_off, len);
-                    if len == 0 || sloc == wloc {
+                    if len == 0 || state.are_copy_peers(sloc, wloc) {
                         *changed = true;
                         continue;
                     }
@@ -8798,10 +9318,10 @@ fn forward_and_rle_pass(
                     for (floc, fty, fval) in forwarded {
                         state.record(floc, fty, fval, false);
                     }
-                    if !na_info.may_alias_loc(f, sloc, wloc, slot_min_cap) {
+                    if !na_info.may_alias_loc_ptrs(f, ptrs, sloc, wloc, slot_min_cap) {
                         state.record_copy(sloc, wloc);
                         for &orig in &trans_peers[..n_trans] {
-                            if !na_info.may_alias_loc(f, orig, wloc, slot_min_cap) {
+                            if !na_info.may_alias_loc_ptrs(f, ptrs, orig, wloc, slot_min_cap) {
                                 state.record_copy(orig, wloc);
                             }
                         }
@@ -8810,7 +9330,7 @@ fn forward_and_rle_pass(
                 Inst::MemCpy { dst, src, len } => {
                     let sloc = ptrs.loc_of_ptr(src, 0, len);
                     let wloc = ptrs.loc_of_ptr(dst, 0, len);
-                    if len == 0 || sloc == wloc {
+                    if len == 0 || state.are_copy_peers(sloc, wloc) {
                         *changed = true;
                         continue;
                     }
@@ -8820,10 +9340,10 @@ fn forward_and_rle_pass(
                     for (floc, fty, fval) in forwarded {
                         state.record(floc, fty, fval, false);
                     }
-                    if !na_info.may_alias_loc(f, sloc, wloc, slot_min_cap) {
+                    if !na_info.may_alias_loc_ptrs(f, ptrs, sloc, wloc, slot_min_cap) {
                         state.record_copy(sloc, wloc);
                         for &orig in &trans_peers[..n_trans] {
-                            if !na_info.may_alias_loc(f, orig, wloc, slot_min_cap) {
+                            if !na_info.may_alias_loc_ptrs(f, ptrs, orig, wloc, slot_min_cap) {
                                 state.record_copy(orig, wloc);
                             }
                         }
@@ -8845,7 +9365,35 @@ fn forward_and_rle_pass(
                         *changed = true;
                         continue;
                     }
+                    // Wave 126: If `val` is STILL the live `V128` value of some non-aliasing `src_loc`
+                    // (e.g. a 16-byte struct copy lowered to `VecLoad(src) -> VecStore(dst)`), snapshot scalar
+                    // fields from `src_loc` onto `wloc` and record `(src_loc, wloc)` as a 16B copy pair!
+                    let copy_src = state.known.iter().rev().find_map(|&(l, t, v, _)| {
+                        (t == Ty::V128
+                            && v == val
+                            && l != wloc
+                            && !na_info.may_alias_loc_ptrs(f, ptrs, l, wloc, slot_min_cap))
+                            .then_some(l)
+                    });
+                    let (forwarded, trans_peers, n_trans) = if let Some(sloc) = copy_src {
+                        let fwd = state.snapshot_copy(sloc, wloc);
+                        let (tp, nt) = state.collect_copy_peers(sloc);
+                        (fwd, tp, nt)
+                    } else {
+                        (Vec::new(), [wloc; 8], 0)
+                    };
                     state.kill_aliasing(f, wloc, ptrs, na_info, slot_min_cap);
+                    for (floc, fty, fval) in forwarded {
+                        state.record(floc, fty, fval, false);
+                    }
+                    if let Some(sloc) = copy_src {
+                        state.record_copy(sloc, wloc);
+                        for &orig in &trans_peers[..n_trans] {
+                            if !na_info.may_alias_loc_ptrs(f, ptrs, orig, wloc, slot_min_cap) {
+                                state.record_copy(orig, wloc);
+                            }
+                        }
+                    }
                     state.record(wloc, Ty::V128, val, false);
                 }
                 Inst::Call(ref ci) => {
@@ -8902,6 +9450,19 @@ fn forward_and_rle_pass(
                     // Record proven interprocedural `sret_zero` (`Vec::with_capacity_in` -> `len = 0`) and `sret_param`
                     // (`alloc::vec::from_elem(_, n)` -> `len == n`, `Vec::extend_with` on `0` -> `len == n`)!
                     if let Some(ca) = callee_a {
+                        if ca.returns_zeroed_alloc() {
+                            for &(reg, rty, rv) in &ci.rets {
+                                if reg == AbiReg::Gpr(0)
+                                    && matches!(rty, Ty::Ptr | Ty::I64)
+                                    && na_info.is_fresh_alloc(rv)
+                                {
+                                    if state.zeroed_ptrs.len() >= 8 {
+                                        state.zeroed_ptrs.remove(0);
+                                    }
+                                    state.zeroed_ptrs.push((rv, 0));
+                                }
+                            }
+                        }
                         let is_final_init = |f: &SsaFn, loc: MemLoc| -> bool {
                             match loc.base {
                                 MemBase::Slot(s) => {
@@ -9064,12 +9625,14 @@ fn forward_and_rle_pass(
         field_once_written: &field_once_written,
         repl: &mut repl,
         cval: &mut cval,
+        vec_const: &vec_const,
         bfs_seen: &mut bfs_seen,
         bfs_stamp: &mut bfs_stamp,
         bfs_queue: &mut bfs_queue,
         changed: &mut changed,
     };
     crate::deep::walk(nb, || dfs(&mut ctx, BlockId::ENTRY, MemState::default(), false));
+    *cfg_cache = Some((dom, preds));
     if changed {
         apply_val_replacements(f, &mut repl);
     }
@@ -9302,11 +9865,16 @@ fn elim_dead_unescaped_slots(f: &mut SsaFn) -> bool {
 }
 
 /// Backward intra-block DSE + whole-function & cross-block dead non-escaped slot store elimination.
+#[allow(dead_code)]
 fn dead_store_elim(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
-    crate::check::pass(f, "mem_opt.dse", |f| dead_store_elim_pass(f, attrs))
+    dead_store_elim_with_rpo(f, attrs, None)
 }
 
-fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
+fn dead_store_elim_with_rpo(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Option<&[BlockId]>) -> bool {
+    crate::check::pass(f, "mem_opt.dse", |f| dead_store_elim_pass(f, attrs, rpo_hint))
+}
+
+fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>, rpo_hint: Option<&[BlockId]>) -> bool {
     let mut changed = false;
 
     // 1. Whole-function dead non-escaped stack slot elimination.
@@ -9326,10 +9894,17 @@ fn dead_store_elim_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> bool {
         return changed;
     }
 
-    let rpo = f.rpo();
-    let ptrs = PtrTable::build_with_rpo(f, &rpo);
-    let na_info = NoaliasParamInfo::build(f, &rpo, attrs);
-    let slot_min_cap_strict = compute_slot_min_cap_off_opts(f, &ptrs, attrs, false);
+    let owned_rpo;
+    let rpo: &[BlockId] = match rpo_hint {
+        Some(r) => r,
+        None => {
+            owned_rpo = f.rpo();
+            &owned_rpo
+        }
+    };
+    let ptrs = PtrTable::build_with_rpo(f, rpo);
+    let na_info = NoaliasParamInfo::build(f, rpo, attrs);
+    let slot_min_cap_strict = compute_slot_min_cap_off_opts(f, &ptrs, attrs, false, None);
     let slot_uncaptured: Vec<bool> = slot_min_cap_strict.iter().map(|&c| c == u32::MAX).collect();
 
     // 1b. Cross-block sound backward liveness for strictly unescaped AND interprocedurally uncaptured stack slots!
@@ -15299,6 +15874,248 @@ mod tests {
         assert_eq!(
             elem_loads, 2,
             "v2 after arg_readonly call must CSE to v1, while v3 after mutate_elem must stay (2 loads total):\n{}",
+            crate::dump::text(caller)
+        );
+    }
+
+    /// Wave 126 (`#3083` §8): Same-size `Ptr <-> I64` bitcast forwarding (preserving `f.nonnull`),
+    /// `VecConst`/`VecSplat(const)` `VecStore` -> scalar `Inst::Const` forwarding, `VecLoad -> VecStore`
+    /// 16B copy-pair scalar forwarding, and redundant copy-peer `SlotCopy` elision + live ARM64 `MAP_JIT`!
+    #[test]
+    fn wave126_bitcast_vecconst_vecload_copy_and_redundant_memcpy_elision_live_jit() {
+        let mut f = SsaFn::new(0, "_w126_mem_fwd".into());
+        let b0 = f.new_block();
+        let b_ok = f.new_block();
+        let b_trap = f.new_block();
+        let p_in = f.new_val(Ty::Ptr);
+        let x_in = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::Ptr, p_in));
+        f.params.push((AbiReg::Gpr(1), Ty::I64, x_in));
+        f.nonnull.insert(p_in);
+
+        let s_a = f.new_slot(32, 16, 0);
+        let s_b = f.new_slot(32, 16, 32);
+        let s_c = f.new_slot(16, 16, 64);
+        let sa = f.new_val(Ty::Ptr);
+        let sb = f.new_val(Ty::Ptr);
+        let sc = f.new_val(Ty::Ptr);
+        let p_as_i64 = f.new_val(Ty::I64);
+        let v_lo = f.new_val(Ty::V128);
+        let v_splat_b = f.new_val(Ty::I8);
+        let v_splat = f.new_val(Ty::V128);
+        let c_hi32 = f.new_val(Ty::I32);
+        let c_hi32_64 = f.new_val(Ty::I64);
+        let c_splat16 = f.new_val(Ty::I16);
+        let c_splat16_64 = f.new_val(Ty::I64);
+        let v_ld = f.new_val(Ty::V128);
+        let b_x = f.new_val(Ty::I64);
+        let sum1 = f.new_val(Ty::I64);
+        let sum2 = f.new_val(Ty::I64);
+        let sum3 = f.new_val(Ty::I64);
+
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_in, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
+            Inst::Param { dst: x_in, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+            Inst::StackAddr { dst: sa, slot: s_a, off: 0 },
+            Inst::StackAddr { dst: sb, slot: s_b, off: 0 },
+            Inst::StackAddr { dst: sc, slot: s_c, off: 0 },
+            // 1. Store(Ptr, nonnull) -> Load(I64): forwards via Bitcast and preserves `f.nonnull`!
+            Inst::Store { ty: Ty::Ptr, ptr: sa, off: 0, val: p_in },
+            Inst::Store { ty: Ty::I64, ptr: sa, off: 8, val: x_in },
+            Inst::Load { dst: p_as_i64, ty: Ty::I64, ptr: sa, off: 0 },
+            // 2. VecLoad(sa) -> VecStore(sb) 16B copy-pair: Load(sb, 8) forwards directly to `x_in`!
+            Inst::VecLoad { dst: v_ld, ptr: sa, off: 0 },
+            Inst::VecStore { ptr: sb, off: 0, val: v_ld },
+            Inst::Load { dst: b_x, ty: Ty::I64, ptr: sb, off: 8 },
+            // 3. Redundant SlotCopy(s_a[0..16], s_b[0..16]) -> already copy peers -> deleted!
+            Inst::SlotCopy { dst_slot: s_a, dst_off: 0, src_slot: s_b, src_off: 0, len: 16 },
+            // 4. VecStore(VecConst) -> scalar I32 load at +12 -> Const(0x1122_3344)!
+            Inst::VecConst { dst: v_lo, lo: 0x0102_0304_0506_0708, hi: 0x1122_3344_5566_7788 },
+            Inst::VecStore { ptr: sa, off: 16, val: v_lo },
+            Inst::Load { dst: c_hi32, ty: Ty::I32, ptr: sa, off: 28 },
+            // 5. VecStore(VecSplat(0xAB)) -> scalar I16 load at +6 -> Const(0xABAB)!
+            Inst::Const { dst: v_splat_b, ty: Ty::I8, val: 0xAB },
+            Inst::VecSplat { dst: v_splat, elem: VecElem::I8, src: v_splat_b },
+            Inst::VecStore { ptr: sc, off: 0, val: v_splat },
+            Inst::SlotLoad { dst: c_splat16, ty: Ty::I16, slot: s_c, off: 6 },
+        ];
+        // Branch on `p_as_i64 == 0` -> must fold away `b_trap` because `f.nonnull` propagated through Bitcast!
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            op: crate::ir::ICmpOp::Eq,
+            ty: Ty::I64,
+            lhs: p_as_i64,
+            imm: 0,
+            then_bb: b_trap,
+            else_bb: b_ok,
+        };
+        f.blocks[b_ok.index()].insts = vec![
+            Inst::ZExt { dst: c_hi32_64, dst_ty: Ty::I64, src_ty: Ty::I32, src: c_hi32 },
+            Inst::ZExt { dst: c_splat16_64, dst_ty: Ty::I64, src_ty: Ty::I16, src: c_splat16 },
+            Inst::IntBin { dst: sum1, ty: Ty::I64, op: IntBinOp::Add, lhs: b_x, rhs: c_hi32_64 },
+            Inst::IntBin { dst: sum2, ty: Ty::I64, op: IntBinOp::Add, lhs: sum1, rhs: c_splat16_64 },
+            Inst::IntBin { dst: sum3, ty: Ty::I64, op: IntBinOp::Add, lhs: sum2, rhs: p_as_i64 },
+        ];
+        f.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum3)]);
+        f.blocks[b_trap.index()].term = Terminator::Trap;
+
+        f.verify().unwrap();
+        assert!(run(&mut f));
+        crate::sccp::run(&mut f);
+        crate::gvn::run(&mut f, 3);
+        run(&mut f);
+        crate::gvn::dce(&mut f);
+        f.verify().unwrap();
+
+        assert!(
+            !f.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
+            "nonnull propagated across Ptr->I64 Bitcast must eliminate null check Trap:\n{}",
+            crate::dump::text(&f)
+        );
+        let mem_ops = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| {
+                matches!(
+                    i,
+                    Inst::Load { .. } | Inst::SlotLoad { .. } | Inst::SlotCopy { .. } | Inst::MemCpy { .. }
+                )
+            })
+            .count();
+        assert_eq!(
+            mem_ops, 0,
+            "all scalar loads & redundant SlotCopy must vanish after Wave 126 forwarding:\n{}",
+            crate::dump::text(&f)
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 8 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w126_mem_fwd".into()];
+            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).expect("compile _w126_mem_fwd"))];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let f_jit: extern "C" fn(u64, u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w126_mem_fwd")).unwrap() as usize) };
+            assert_eq!(f_jit(0x1000, 42), 42u64 + 0x1122_3344 + 0xABAB + 0x1000);
+        }
+    }
+
+    /// Wave 127 (`#3145`): Interprocedural `FnAttrs::RET_ZEROED` inference + `MemState::zeroed_ptrs`
+    /// load forwarding across partial writes (`[0..8)` written, `[8..16)` still zero -> folds to `0`!).
+    #[test]
+    fn wave127_ret_zeroed_alloc_forwarding_across_partial_writes_and_calls() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = concorde_codegen::ir::ModuleBuf::new(
+            &ctx,
+            concorde_codegen::ir::Caps { ops: 8, funcs: 3, blocks: 8 },
+        )
+        .unwrap();
+        m.n_funcs = 3;
+        let imp_calloc = m.import("_calloc").0;
+        let imp_opaque = m.import("_w127_unrelated_side_effect").0;
+
+        // f0: pure zeroed alloc wrapper around `_calloc(1, sz)` -> MUST infer `RET_FRESH | RET_ZEROED`!
+        let mut f0 = SsaFn::new(0, "_w127_alloc_zeroed".into());
+        {
+            let b0 = f0.new_block();
+            let sz = f0.new_val(Ty::I64);
+            let one = f0.new_val(Ty::I64);
+            let p = f0.new_val(Ty::Ptr);
+            f0.params = vec![(AbiReg::Gpr(0), Ty::I64, sz)];
+            f0.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Const { dst: one, ty: Ty::I64, val: 1 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(imp_calloc),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, one), (AbiReg::Gpr(1), Ty::I64, sz)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f0.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, p)]);
+        }
+
+        // f1: dirty wrapper that writes 7 to `*p` before returning -> MUST NOT infer `RET_ZEROED`!
+        let mut f1 = SsaFn::new(1, "_w127_alloc_dirty".into());
+        {
+            let b0 = f1.new_block();
+            let sz = f1.new_val(Ty::I64);
+            let p = f1.new_val(Ty::Ptr);
+            let c7 = f1.new_val(Ty::I64);
+            f1.params = vec![(AbiReg::Gpr(0), Ty::I64, sz)];
+            f1.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Const { dst: c7, ty: Ty::I64, val: 7 },
+                Inst::Store { ty: Ty::I64, ptr: p, off: 0, val: c7 },
+            ];
+            f1.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, p)]);
+        }
+
+        // f2: calls `f0(32)`, writes `x` to `[p+0]`, calls opaque side-effect (without passing `p`),
+        // then loads `[p+8]` (untouched zeroed -> folds to `0`!) + `[p+0]` (forwards to `x`!).
+        let mut f2 = SsaFn::new(2, "_w127_caller".into());
+        {
+            let b0 = f2.new_block();
+            let x = f2.new_val(Ty::I64);
+            let c32 = f2.new_val(Ty::I64);
+            let p = f2.new_val(Ty::Ptr);
+            let v0 = f2.new_val(Ty::I64);
+            let v8 = f2.new_val(Ty::I64);
+            let sum = f2.new_val(Ty::I64);
+            f2.params = vec![(AbiReg::Gpr(0), Ty::I64, x)];
+            f2.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Const { dst: c32, ty: Ty::I64, val: 32 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, c32)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Store { ty: Ty::I64, ptr: p, off: 0, val: x },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(imp_opaque),
+                    args: vec![],
+                    rets: vec![],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Load { dst: v0, ty: Ty::I64, ptr: p, off: 0 },
+                Inst::Load { dst: v8, ty: Ty::I64, ptr: p, off: 8 },
+                Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: v0, rhs: v8 },
+            ];
+            f2.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+        }
+
+        let mut fns = vec![Some(f0), Some(f1), Some(f2)];
+        let (attrs, _, _) = crate::attrs::analyze_and_prune_tracking_opts(&mut fns, &m, true);
+        assert!(attrs[0].returns_fresh_alloc() && attrs[0].returns_zeroed_alloc(), "f0 must infer RET_ZEROED");
+        assert!(!attrs[1].returns_zeroed_alloc(), "f1 writes to *p so must NOT infer RET_ZEROED");
+
+        let caller = fns[2].as_mut().unwrap();
+        assert!(run_with_attrs(caller, Some(&attrs)));
+        crate::sccp::run(caller);
+        crate::gvn::run_with_attrs(caller, 3, Some(&attrs));
+        caller.verify().unwrap();
+
+        let loads = caller.blocks[0].insts.iter().filter(|i| matches!(i, Inst::Load { .. })).count();
+        assert_eq!(
+            loads, 0,
+            "both [p+0] (-> x) and untouched [p+8] (-> 0) on RET_ZEROED fresh alloc must vanish:\n{}",
             crate::dump::text(caller)
         );
     }

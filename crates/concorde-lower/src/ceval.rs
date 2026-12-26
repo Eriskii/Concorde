@@ -72,23 +72,8 @@ pub(crate) fn can_place_in_rodata(allow_rodata: bool, ceval_mode: bool, has_ptrs
 /// scratch module and an interpreter stack). A deeper one is evaluated from the outermost's explicit stack instead.
 const NEST: usize = 8;
 
-/// A scratch module's capacity (grown on demand if a huge const or coroutine measurement overflows).
+/// A scratch module's initial capacity (grown on demand if a huge const or coroutine measurement overflows).
 const SCRATCH_CAPS: Caps = Caps { ops: 1 << 18, funcs: 1 << 12, blocks: 1 << 16 };
-
-fn is_cap_panic(p: &Box<dyn std::any::Any + Send>) -> bool {
-    p.downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| p.downcast_ref::<&str>().copied())
-        .is_some_and(|s| s.contains("capacity") && s.contains("exceeded"))
-}
-
-fn scratch_caps_scaled(scale: usize) -> Caps {
-    Caps {
-        ops: SCRATCH_CAPS.ops * scale,
-        funcs: SCRATCH_CAPS.funcs * scale,
-        blocks: SCRATCH_CAPS.blocks * scale,
-    }
-}
 
 impl Scratch {
     /// `n` scratch modules and interpreter stacks made ahead (`crate::Ahead`, while the bodies are checked), with the
@@ -337,7 +322,8 @@ impl Cx<'_> {
         (node..b.end(node)).any(|n| {
             let i = n as usize;
             let r = b.res[i];
-            b.kind[i] == k::E_CLOSURE
+            // Opaque token builtins (`offset_of!(Self, ...)`): even `usize` may depend on the instance layout.
+            matches!(b.kind[i], k::E_CLOSURE | k::E_BUILTIN)
                 || tb.ty.get(i).is_some_and(|&t| generic(t))
                 || tb.pexp.get(i).is_some_and(|&t| generic(t))
                 || tb.callee.get(&n).is_some_and(|(_, a)| a.iter().any(|&t| generic(t)))
@@ -360,39 +346,34 @@ impl Cx<'_> {
         Ok(tb)
     }
 
-    /// Runs `f` against an isolated scratch `ModuleBuf` (growing on capacity panic and recycling the default-sized one).
-    fn with_scratch_mod<T>(&mut self, mut f: impl FnMut(&mut Self, &mut ModuleBuf) -> R<T>) -> R<T> {
-        for scale in [1usize, 4, 16] {
-            let mut m = if scale == 1 {
-                match self.ceval.modules.pop() {
-                    Some(m) => m,
-                    None => ModuleBuf::new(self.need_prov("ceval")?.refs.ctx, SCRATCH_CAPS)?,
-                }
-            } else {
-                ModuleBuf::new(self.need_prov("ceval")?.refs.ctx, scratch_caps_scaled(scale))?
-            };
-            let mut st = ModState::default();
-            self.swap_state(&mut st);
-            let (owners, prior, refs) = (self.owners.take(), self.prior.take(), self.refs.take());
-            let reserve = std::mem::take(&mut self.small_reserve);
-            let fn_state = (self.ovf, self.inh_ctx, self.cur_key_tag, self.cur_has_infer, self.far_peak, self.colour_retry);
-            (self.far_peak, self.colour_retry) = (0, false);
-            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, &mut m)));
-            (self.ovf, self.inh_ctx, self.cur_key_tag, self.cur_has_infer, self.far_peak, self.colour_retry) = fn_state;
-            self.small_reserve = reserve;
-            (self.owners, self.prior, self.refs) = (owners, prior, refs);
-            self.swap_state(&mut st);
-            m.personality = None;
-            if scale == 1 {
-                self.ceval.modules.push(recycle(m));
-            }
-            match attempt {
-                Ok(res) => return res,
-                Err(p) if scale < 16 && is_cap_panic(&p) => continue,
-                Err(p) => std::panic::resume_unwind(p),
-            }
+    /// Runs `f` once against an isolated scratch `ModuleBuf`; IR storage grows on demand, and only un-grown
+    /// default-sized scratch modules are recycled into the pool (so outlier evaluations do not pin large buffers).
+    fn with_scratch_mod<T>(&mut self, f: impl FnOnce(&mut Self, &mut ModuleBuf) -> R<T>) -> R<T> {
+        let mut m = match self.ceval.modules.pop() {
+            Some(m) => m,
+            None => ModuleBuf::new(self.need_prov("ceval")?.refs.ctx, SCRATCH_CAPS)?,
+        };
+        let mut st = ModState::default();
+        self.swap_state(&mut st);
+        let (owners, prior, refs) = (self.owners.take(), self.prior.take(), self.refs.take());
+        let reserve = std::mem::take(&mut self.small_reserve);
+        let fn_state = (self.ovf, self.inh_ctx, self.cur_key_tag, self.cur_has_infer, self.far_peak, self.colour_retry);
+        (self.far_peak, self.colour_retry) = (0, false);
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, &mut m)));
+        (self.ovf, self.inh_ctx, self.cur_key_tag, self.cur_has_infer, self.far_peak, self.colour_retry) = fn_state;
+        self.small_reserve = reserve;
+        (self.owners, self.prior, self.refs) = (owners, prior, refs);
+        self.swap_state(&mut st);
+        if m.ops.len() == SCRATCH_CAPS.ops
+            && m.func_first_op.len() == SCRATCH_CAPS.funcs
+            && m.block_first_op.len() == SCRATCH_CAPS.blocks
+        {
+            self.ceval.modules.push(recycle(m));
         }
-        unreachable!()
+        match attempt {
+            Ok(res) => res,
+            Err(p) => std::panic::resume_unwind(p),
+        }
     }
 
     /// Lowers instance `key` alone into a scratch module and discards it (measuring a coroutine's body area).
@@ -531,12 +512,11 @@ impl Cx<'_> {
             return Err(NEEDED.into());
         }
         let tl = self.tl(t)?;
-        let key_s = key.clone();
         self.const_active.push(ckey.clone());
         let mode = std::mem::replace(&mut self.ceval.mode, true);
         let static_refs = self.static_refs.len();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.with_scratch_mod(|cx, m| cx.eval_in(m, key.clone(), &tl))
+            self.with_scratch_mod(|cx, m| cx.eval_in(m, &key, &tl))
         }));
         self.ceval.mode = mode;
         self.static_refs.truncate(static_refs);
@@ -555,21 +535,21 @@ impl Cx<'_> {
                 let e = format!("evaluating a const of {}: {e}", self.path(def));
                 // (A cycle depends on what is being evaluated around it.)
                 if !e.contains("const evaluation cycle") {
-                    self.share_const(&key_s, Err(&e));
+                    self.share_const(&key, Err(&e));
                     self.ceval.failed.insert(ckey, e.clone());
                 }
                 return Err(e);
             }
         };
-        self.share_const(&key_s, Ok(&v));
+        self.share_const(&key, Ok(&v));
         self.const_vals.insert(ckey, v.clone());
         Ok(v)
     }
 
     /// Runs `key` in the scratch module `m`, lowering each function only when the run first calls it (lowering
     /// everything reachable would also lower panic paths whose types need the const being evaluated).
-    fn eval_in(&mut self, m: &mut ModuleBuf, key: Key, tl: &crate::ty::TL) -> R<CVal> {
-        let f = self.func_id(m, key);
+    fn eval_in(&mut self, m: &mut ModuleBuf, key: &Key, tl: &crate::ty::TL) -> R<CVal> {
+        let f = self.func_id(m, key.clone());
         let n = tl.size as usize;
         let abi = Abi::of(tl);
         let state = |mem: Option<Vec<u8>>, args: &[u64]| match mem {

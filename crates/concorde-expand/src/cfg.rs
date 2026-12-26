@@ -188,8 +188,8 @@ mod tests {
         let toks = Toks {
             kind: lex.kind().to_vec(),
             flags: lex.flags().to_vec(),
-            lo: lex.lo().to_vec(),
-            hi: lex.hi().to_vec(),
+            lo: lex.lo().to_vec().into(),
+            hi: lex.hi().to_vec().into(),
             aux: lex.aux().to_vec(),
             ctx: vec![0; lex.kind().len()],
         };

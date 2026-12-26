@@ -12,7 +12,7 @@ use concorde_cpu::trace;
 use concorde_expand::driver::{Diag, Expander};
 use concorde_expand::syntax_glue::Syn;
 use concorde_gpu::{GpuBuffer, MetalContext};
-use concorde_load::{LibCrate, LoadOptions, Loaded, Loader, TargetSpec, UserCrate};
+use concorde_load::{LibCrate, LoadOptions, Loaded, Loader, StdTier, TargetSpec, UserCrate};
 use concorde_resolve::Resolved;
 use concorde_ty::Lowered;
 use std::path::PathBuf;
@@ -70,6 +70,8 @@ pub struct Options {
     pub max_rounds: usize,
     /// Target triple / platform spec (`LoadOptions::target`). Defaults to `TargetSpec::HOST`.
     pub target: TargetSpec,
+    /// Demand-loaded subset of `STD_GRAPH` crates (`CoreOnly`, `CoreAlloc`, or `FullStd`; default `FullStd`).
+    pub std_tier: StdTier,
     /// A program's world shared with its macro host (`run_shared`; docs/ARCHITECTURE.md, "Proc macros").
     pub share: Option<ShareOpts>,
 }
@@ -96,6 +98,7 @@ impl Options {
             threads: 0,
             max_rounds: 200,
             target: TargetSpec::HOST,
+            std_tier: StdTier::FullStd,
             share: None,
         }
     }
@@ -308,6 +311,7 @@ fn load_inner(opts: &Options, role: PoolRole) -> Result<Loaded, String> {
     lo.test = opts.test;
     lo.proc_macro = opts.proc_macro;
     lo.target = opts.target;
+    lo.std_tier = opts.std_tier;
     if opts.threads == 0 {
         match role {
             PoolRole::ProgramBeside | PoolRole::HostBeside => {
@@ -835,7 +839,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             // A shared world: the host's crates are done. Their world (every crate up to the host's root) goes to the
             // host's build, which starts the host and gives back what the program's crates go on with.
             let span = trace::span("front: header type macros (the host's world)");
-            ex.expand_header_types(&mut syn, 8)?;
+            ex.expand_header_types(&mut syn, opts.max_rounds)?;
             drop(span);
             syntax_errors(&ex)?;
             missing_modules(&ld, &ex, Some(lo))?;
@@ -957,7 +961,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     }
     let span = trace::span("front: header type macros");
     // The type macros of headers (no item round takes them: they are not items).
-    ex.expand_header_types(&mut syn, 8)?;
+    ex.expand_header_types(&mut syn, opts.max_rounds)?;
     drop(span);
     if !opts.pm_host_crates.is_empty() && !decls_made {
         let _span = trace::span("front: proc-macro declarations");

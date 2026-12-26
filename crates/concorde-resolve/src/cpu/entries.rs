@@ -17,6 +17,9 @@ fn ent_key(c: u32, ns: u32, name: u32, sb: u32) -> u64 {
 pub fn entries(a: &Arena, input: &ResolveInput, s: &Scan, t: &mut Tables) -> Vec<Imp> {
     let w = &input.wk.syms;
     let sb = t.sym_bits;
+    t.pre_key.reserve(s.items.len());
+    t.pre_val.reserve(s.items.len());
+    t.pre_vis.reserve(s.items.len());
     let mut imports = Vec::new();
     for it in &s.items {
         let nent = (it.flags >> IF_NENT_SHIFT) & 3;
@@ -26,7 +29,7 @@ pub fn entries(a: &Arena, input: &ResolveInput, s: &Scan, t: &mut Tables) -> Vec
         let i = it.node;
         if it.flags & IF_DEF != 0 {
             let d = t.def_of[i as usize];
-            let df = t.defs[d as usize].clone();
+            let df = t.defs[d as usize];
             let mut par = df.parent;
             if par != NONE && t.defs[par as usize].kind == dk::FOREIGN_MOD {
                 par = t.defs[par as usize].parent;
@@ -44,8 +47,13 @@ pub fn entries(a: &Arena, input: &ResolveInput, s: &Scan, t: &mut Tables) -> Vec
                     let src = a.payload[i as usize];
                     let target = if src == sym::KW_SELF_LOWER { krate } else { t.ext_lookup(krate, src) };
                     let rd = if target == NONE { NONE } else { t.croot_def[target as usize] };
-                    if target != NONE && t.defs[df.parent as usize].parent == NONE && df.parent != NONE {
-                        t.dyn_ext.push((krate, df.name, target));
+                    if target != NONE
+                        && df.parent != NONE
+                        && t.defs[df.parent as usize].parent == NONE
+                        && name != src
+                        && t.ext_lookup(krate, name) != target
+                    {
+                        t.dyn_ext.push((krate, name, target));
                     }
                     if rd == NONE {
                         t.unresolved += 1;
@@ -109,16 +117,29 @@ pub fn entries(a: &Arena, input: &ResolveInput, s: &Scan, t: &mut Tables) -> Vec
 
 fn import_of(a: &Arena, input: &ResolveInput, t: &mut Tables, it: &Item, w: &[u32; crate::consts::N_WK]) -> Imp {
     let leaf = it.node;
-    // Chain of trees from the leaf up to the USE item.
-    let mut chain = vec![leaf];
+    // Chain of trees from the leaf up to the USE item (stack-resident for typical depths <= 16).
+    let mut chain_buf = [0u32; 16];
+    chain_buf[0] = leaf;
+    let mut chain_len = 1usize;
+    let mut chain_spill: Vec<u32> = Vec::new();
     let mut use_node = NONE;
+    let mut cur = leaf;
     loop {
-        let p = a.parent[*chain.last().unwrap() as usize];
+        let p = a.parent[cur as usize];
         if p == NONE {
             break;
         }
         if a.kind(p) == k::USE_TREE as u32 {
-            chain.push(p);
+            if chain_spill.is_empty() && chain_len < chain_buf.len() {
+                chain_buf[chain_len] = p;
+                chain_len += 1;
+            } else {
+                if chain_spill.is_empty() {
+                    chain_spill.extend_from_slice(&chain_buf[..chain_len]);
+                }
+                chain_spill.push(p);
+            }
+            cur = p;
             continue;
         }
         if a.kind(p) == k::USE as u32 {
@@ -126,22 +147,9 @@ fn import_of(a: &Arena, input: &ResolveInput, t: &mut Tables, it: &Item, w: &[u3
         }
         break;
     }
-    let segs_of = |tn: u32| -> Vec<u32> {
-        let (end, mut c, mut v) = (tn + a.size[tn as usize], tn + 1, Vec::new());
-        while c < end && a.kind(c) == k::PATH_SEG as u32 {
-            v.push(c);
-            c = c.saturating_add(a.size[c as usize].max(1));
-        }
-        v
-    };
+    let chain: &[u32] = if chain_spill.is_empty() { &chain_buf[..chain_len] } else { &chain_spill };
     let root_global = a.flags(*chain.last().unwrap()) & k::F_GLOBAL != 0;
-    let total: usize = chain.iter().map(|&c| segs_of(c).len()).sum();
-    let leaf_segs = segs_of(leaf);
     let glob = a.flags(leaf) & k::F_GLOB != 0;
-    let drop_self = !leaf_segs.is_empty()
-        && total >= 2
-        && !glob
-        && a.payload[*leaf_segs.last().unwrap() as usize] == sym::KW_SELF_LOWER;
     let crate_ = {
         let c = crate_of(input, leaf);
         if c == NONE { 0 } else { c }
@@ -149,6 +157,29 @@ fn import_of(a: &Arena, input: &ResolveInput, t: &mut Tables, it: &Item, w: &[u3
     let sd = pnode_def(a, input, &t.def_of, it.pnode);
     let module = if sd == NONE { NONE } else { t.defs[sd as usize].cidx };
     let vis = if module == NONE || use_node == NONE { PUBLIC } else { node_vis(a, t, use_node, module) };
+    let mut segw = Vec::with_capacity(chain.len() * 2 + root_global as usize);
+    if root_global {
+        segw.push(seg::ROOT);
+    }
+    let mut leaf_had_segs = false;
+    let mut leaf_last_self = false;
+    for (ci, &tn) in chain.iter().enumerate().rev() {
+        let end = tn + a.size[tn as usize];
+        let mut c = tn + 1;
+        while c < end && a.kind(c) == k::PATH_SEG as u32 {
+            if ci == 0 {
+                leaf_had_segs = true;
+                leaf_last_self = a.payload[c as usize] == sym::KW_SELF_LOWER;
+            }
+            segw.push(seg_word(a, w, c, crate_));
+            c = c.saturating_add(a.size[c as usize].max(1));
+        }
+    }
+    let total_segs = segw.len() - root_global as usize;
+    let drop_self = leaf_had_segs && total_segs >= 2 && !glob && leaf_last_self;
+    if drop_self {
+        segw.pop();
+    }
     let mut flags = (glob as u32 * imp::GLOB) | (drop_self as u32 * imp::SELF_IMPORT);
     if glob && use_node != NONE && a.attr_bits(use_node, w) & da::PRELUDE_IMPORT != 0 {
         flags |= imp::PRELUDE;
@@ -156,19 +187,6 @@ fn import_of(a: &Arena, input: &ResolveInput, t: &mut Tables, it: &Item, w: &[u3
     }
     if input.crates[crate_ as usize].edition == 2015 {
         flags |= imp::EDITION_2015;
-    }
-    let mut segw = Vec::new();
-    if root_global {
-        segw.push(seg::ROOT);
-    }
-    for (ci, &tn) in chain.iter().enumerate().rev() {
-        let ss = segs_of(tn);
-        for (q, &c) in ss.iter().enumerate() {
-            if ci == 0 && q + 1 == ss.len() && drop_self {
-                continue;
-            }
-            segw.push(seg_word(a, w, c, crate_));
-        }
     }
     let alias = a.payload[leaf as usize];
     let last_word = segw.last().copied();

@@ -39,6 +39,7 @@ kernel void syn_classify(
             // The contextual keywords among the pre-seeded names (`contextual_class` in cpu/classify.rs).
             if (!(f & TF_RAW) && a == SYM_S_REUSE) c = C_REUSE;
             if (!(f & TF_RAW) && a == SYM_S_PIN) c = C_PIN;
+            if (!(f & TF_RAW) && a == SYM_S_K) c = C_KW_BUILTIN;
             break;
         }
         case TK_LIFETIME: c = C_LIFETIME; break;

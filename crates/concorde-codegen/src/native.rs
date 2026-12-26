@@ -395,12 +395,22 @@ fn partition_hot_cold_order(m: &ModuleBuf, fs: Option<&Funcs>, order: &mut Vec<u
         for &fid in order.iter() {
             let i = fid as usize;
             if let Some(Some(nf)) = m.native_fns.get(i) {
+                let cold_marker = nf
+                    .words
+                    .iter()
+                    .rposition(|&w| w == COLD_SPLIT_MARKER)
+                    .filter(|&p| p > 0 && p + 1 < nf.words.len());
                 for &r in &nf.relocs {
                     match r {
-                        NativeReloc::CallFunc { func, .. } => {
+                        NativeReloc::CallFunc { word, func, .. } => {
                             let c = resolve_alias(func, alias_of) as usize;
                             if c < n_funcs && c != i {
-                                callers_of[c].push(fid);
+                                let caller = if cold_marker.is_some_and(|mk| (word as usize) > mk) {
+                                    u32::MAX
+                                } else {
+                                    fid
+                                };
+                                callers_of[c].push(caller);
                             }
                         }
                         NativeReloc::FuncAddr { func, .. } => {
@@ -457,12 +467,13 @@ fn partition_hot_cold_order(m: &ModuleBuf, fs: Option<&Funcs>, order: &mut Vec<u
                 }
                 // Never propagate coldness into generic core/container/ty helpers (hot ICF aliases are already
                 // pinned in `is_root`), while allowing genuinely cold-only small diagnostic/fmt/panic sub-helpers
-                // to move cleanly into `__TEXT,__text_cold` to keep `__TEXT,__text` compact.
+                // (including helpers called solely from split `F.cold` basic-block tails!) to move cleanly into
+                // `__TEXT,__text_cold` to keep `__TEXT,__text` compact.
                 if m.names.get(i).is_some_and(|s| is_generic_core_or_container_symbol(s)) {
                     continue;
                 }
                 let cs = &callers_of[i];
-                if !cs.is_empty() && cs.iter().all(|&caller| is_cold[caller as usize]) {
+                if !cs.is_empty() && cs.iter().all(|&caller| caller == u32::MAX || is_cold[caller as usize]) {
                     is_cold[i] = true;
                     changed = true;
                 }
@@ -2610,6 +2621,37 @@ pub(crate) fn aarch64_cfi_for_native(u: NativeUnwind) -> Vec<u8> {
     cfi
 }
 
+/// FTLC #6: Whole-program `nounwind` unwind skip for standalone Mach-O executables (`compile_native_macho`).
+///
+/// Returns `true` when EVERY live placed function is a `NativeFn` with zero unwind `call_sites` (no landing
+/// pads / catch pads), zero external dylibs / exports are present, AND zero imports reference libunwind /
+/// C++ / Rust panic-unwinding entrypoints (`_Unwind_*`, `__cxa_throw`/`__cxa_rethrow`, `rust_begin_unwind`,
+/// `rust_panic`, `begin_panic`). When `true`, omitting `__TEXT,__unwind_info` + `__TEXT,__gcc_except_tab` is
+/// 100% sound and eliminates unwind planning + emission overhead!
+fn can_skip_whole_program_unwind(m: &ModuleBuf, nlayout: &NativeLayout) -> bool {
+    if !m.dylibs.is_empty() || !m.exports.is_empty() {
+        return false;
+    }
+    if m.imports.iter().any(|s| {
+        s.contains("_Unwind_")
+            || s.contains("__cxa_throw")
+            || s.contains("__cxa_rethrow")
+            || s.contains("rust_begin_unwind")
+            || s.contains("rust_panic")
+            || s.contains("begin_panic")
+    }) {
+        return false;
+    }
+    let native_fns = &m.native_fns;
+    nlayout.order.iter().all(|&fid| {
+        let i = fid as usize;
+        if nlayout.fn_word_len[i] == 0 {
+            return true;
+        }
+        matches!(native_fns.get(i), Some(Some(nf)) if nf.call_sites.is_empty())
+    })
+}
+
 /// Builds exact Apple `__unwind_info` + `__gcc_except_tab` in strictly ascending `layout.order` address order.
 /// Uses direct word offsets in `R_ABS` records so `unwind::apply(..., |w| w, &l, out)` patches everything in one pass!
 pub(crate) fn build_native_unwind(
@@ -2915,8 +2957,10 @@ pub(crate) fn compile_native_macho(
             crate::macho::prepare_native_pre_plan(mr.0, fs, live_ids, fn_word_off)
         });
         let uplan_res = match m.personality {
-            Some((_, pers_at)) => build_native_unwind(be, m, fs, &nlayout, ubase, pers_at).map(Some),
-            None => Ok(None),
+            Some((_, pers_at)) if !can_skip_whole_program_unwind(m, &nlayout) => {
+                build_native_unwind(be, m, fs, &nlayout, ubase, pers_at).map(Some)
+            }
+            _ => Ok(None),
         };
         let pre = pre_h.join().expect("prepare_native_pre_plan panicked");
         (uplan_res, pre)
@@ -4279,5 +4323,46 @@ mod tests {
             assert!(hot_slice.contains(&3), "10rustc_hash helper must remain hot in __text");
             assert!(hot_slice.contains(&0), "_main must remain hot in __text");
         }
+    }
+
+    #[test]
+    fn wave123_ftlc6_whole_program_nounwind_skip_safety() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 2, blocks: 1 }).expect("ModuleBuf");
+        m.n_funcs = 2;
+        m.entry_func = 0;
+        m.set_personality(crate::ir::FuncId(1));
+        let mk_leaf = || {
+            Some(NativeFn {
+                words: vec![0xD280_0000, 0xD65F_03C0],
+                bytes: Vec::new(),
+                relocs: Vec::new(),
+                unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+                call_sites: Vec::new(),
+            })
+        };
+        m.native_fns = vec![mk_leaf(), mk_leaf()];
+        m.names = vec!["_main".into(), "_eh_pers".into()];
+
+        let be = CpuBackend::new();
+        let nlayout = plan_native_layout_impl(&be, &m, false, None, true).expect("plan");
+        assert!(can_skip_whole_program_unwind(&m, &nlayout), "pure nounwind native exe must skip __unwind_info");
+
+        let (img_opt, _) = compile_native_macho(&be, &m, "w123_nounwind", Sink::Memory).expect("compile");
+        let bin = img_opt.unwrap().bytes().to_vec();
+        assert!(
+            !bin.windows(b"__unwind_info".len()).any(|w| w == b"__unwind_info"),
+            "provably nounwind executable must omit __unwind_info section"
+        );
+
+        // Adding an unwind import (`_Unwind_Resume`) MUST re-enable `__unwind_info`!
+        let _ = m.import("__Unwind_Resume");
+        assert!(!can_skip_whole_program_unwind(&m, &nlayout), "_Unwind_Resume import must preserve __unwind_info");
+        let (img_opt2, _) = compile_native_macho(&be, &m, "w123_unwind", Sink::Memory).expect("compile2");
+        let bin2 = img_opt2.unwrap().bytes().to_vec();
+        assert!(
+            bin2.windows(b"__unwind_info".len()).any(|w| w == b"__unwind_info"),
+            "executable importing _Unwind_Resume must emit __unwind_info"
+        );
     }
 }

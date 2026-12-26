@@ -225,6 +225,23 @@ fn two_crates(name0: &str, code0: &str, name1: &str, code1: &str) -> (Expander, 
     (ex, syn)
 }
 
+#[test]
+fn exported_macro_forwards_to_tagged_expression_arm() {
+    let lib = r#"
+        #[macro_export]
+        macro_rules! measure {
+            ($t:expr) => {{ $crate::measure!(elapsed: $t.elapsed()) }};
+            (elapsed: $d:expr) => { consume($d) };
+        }
+    "#;
+    let user = "use util::measure; fn run() { measure!(start); }";
+    let (mut ex, mut syn) = two_crates("util", lib, "user", user);
+    let root = ex.crates[1].root;
+    run_crate_bodies_clean(&mut ex, &mut syn, root);
+    let result = exp_text(&ex, ex.expansions.last().unwrap());
+    assert_eq!(result, "consume(start.elapsed())");
+}
+
 /// Cross-crate module `use powerfmt::smart_display::{self, ..};` followed by `smart_display::padded_width_of!(..)`
 /// resolves into `powerfmt`'s `pub use __not_public_at_root__padded_width_of as padded_width_of;` (regression: `c64_time`).
 #[test]

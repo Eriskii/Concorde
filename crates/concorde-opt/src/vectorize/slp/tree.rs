@@ -52,6 +52,13 @@ pub enum Shape {
     /// Bit-exact IEEE-754 ordered horizontal floating-point reduction (`FAdd`/`FMul`/`FMin`/`FMax`) of `lanes`
     /// (`1x`/`2x V128`) leaves: vectorizes the leaf computations and replays the exact original scalar tree from extracts.
     OrderedReduce(OrdOp, u8),
+    /// Horizontal boolean equality/inequality reduction (`#[derive(PartialEq)]` / struct & array `==`/`!=` chains):
+    /// `is_and` (`true` = `And` chain, `false` = `Or` chain), `is_eq` (`true` = `Eq` leaves, `false` = `Ne` leaves),
+    /// across `lanes` (`1x` or `2x V128`) comparisons of `elem` into one `Ty::I8` (`0`/`1`) result (`members[0]`).
+    BoolCmpReduce { is_and: bool, is_eq: bool, lanes: u8 },
+    /// Virtual zero-store root for multi-register `Ret` or sibling `Phi` backedge tuples (`1x` or `2x V128`):
+    /// its child bundles stay externally visible in `wanted()`, automatically emitting `VecExtract` into the original `Val`s.
+    TupleOut,
     Load,
     /// Stride-2 or stride-4 AoS deinterleave load (`(stride, field)` with `field < stride`) into 1 full `V128`.
     LoadStride(u8, u8),
@@ -122,9 +129,8 @@ pub struct Tree<'a> {
     pub owner: Vec<u32>,
     /// Exact post-order steps for a `Shape::OrderedReduce` root (empty for all other trees).
     pub ord_steps: Vec<(OrdArg, OrdArg)>,
-    /// The block in front of the loop, for constants and splats.
-    pre: Option<BlockId>,
-    dom: &'a DomTree,
+    /// The block in front of the loop (plus `DomTree`), for hoisting constants and splats.
+    pre: Option<(BlockId, &'a DomTree)>,
 }
 
 /// An operation on lanes, the lane type and the operands.
@@ -423,7 +429,7 @@ impl<'a> Tree<'a> {
         seg: &'a Segment,
         uses: &'a [u32],
         target: OptTarget,
-        (pre, dom): (Option<BlockId>, &'a DomTree),
+        pre: Option<(BlockId, &'a DomTree)>,
     ) -> Tree<'a> {
         Tree {
             w,
@@ -434,13 +440,12 @@ impl<'a> Tree<'a> {
             owner: vec![NONE; seg.len()],
             ord_steps: Vec::new(),
             pre,
-            dom,
         }
     }
 
     /// Whether `v` is there before the loop.
     pub fn before_loop(&self, v: Val) -> bool {
-        self.pre.is_some_and(|p| self.dom.dominates(self.w.defs.block(v), p))
+        self.pre.is_some_and(|(p, dom)| dom.dominates(self.w.defs.block(v), p))
     }
 
     pub fn inst(&self, at: u32) -> &'a Inst {
@@ -485,7 +490,12 @@ impl<'a> Tree<'a> {
         };
         let max_bits = match shape {
             Shape::StoreInterleave4 => 512,
-            Shape::Reduce(..) | Shape::OrderedReduce(..) | Shape::StoreWide2 | Shape::StoreInterleave2 => 256,
+            Shape::Reduce(..)
+            | Shape::OrderedReduce(..)
+            | Shape::BoolCmpReduce { .. }
+            | Shape::TupleOut
+            | Shape::StoreWide2
+            | Shape::StoreInterleave2 => 256,
             _ => 128,
         };
         if n * elem.bits().max(widest) as usize > max_bits {
@@ -494,6 +504,19 @@ impl<'a> Tree<'a> {
         match shape {
             Shape::Store | Shape::Load => n * elem.bits() as usize == 128 || has(VecOp::Lane, VecElem::F64),
             Shape::StoreWide2 => n * elem.bits() as usize == 256,
+            Shape::TupleOut => {
+                let bits = n * elem.bits() as usize;
+                (bits == 128 || bits == 256) && has(VecOp::Lane, elem)
+            }
+            Shape::BoolCmpReduce { is_and, is_eq, .. } => {
+                let bits = n * elem.bits() as usize;
+                let xor_fast = !elem.is_float() && (is_and == is_eq);
+                (bits == 128 || bits == 256)
+                    && has(VecOp::AnyTrue, VecElem::I8)
+                    && (xor_fast
+                        || (has(VecOp::Bin(B::CmEq), elem)
+                            && (!elem.is_float() || (is_and != is_eq) || has(VecOp::Un(VecUnOp::Not), VecElem::I8))))
+            }
             Shape::StoreInterleave2 => {
                 n * elem.bits() as usize == 256
                     && ((has(VecOp::Bin(B::ZipLo), elem) && has(VecOp::Bin(B::ZipHi), elem))
@@ -765,11 +788,89 @@ impl<'a> Tree<'a> {
         Some(())
     }
 
+    /// The tree for a horizontal boolean equality/inequality chain (`(a0 == b0) & (a1 == b1) & ...` or `!=` `|`)
+    /// over `1x` or `2x V128` comparisons of `elem` into one `Ty::I8` result (`members[0]`).
+    pub fn grow_bool_cmp_reduce(
+        &mut self,
+        is_and: bool,
+        is_eq: bool,
+        elem: VecElem,
+        members: Vec<u32>,
+        lhs: Vec<Arg>,
+        rhs: Vec<Arg>,
+    ) -> Option<()> {
+        let one = 128 / elem.bits() as usize;
+        if lhs.len() != rhs.len() || (lhs.len() != one && lhs.len() != 2 * one) {
+            return None;
+        }
+        let shape = Shape::BoolCmpReduce { is_and, is_eq, lanes: lhs.len() as u8 };
+        let n = self.bundle(shape, elem, Vec::new(), members)?;
+        if lhs.len() == one {
+            let va = self.value(lhs, elem, 0);
+            let vb = self.value(rhs, elem, 0);
+            if matches!(self.nodes[va].kind, Kind::Gather) && matches!(self.nodes[vb].kind, Kind::Gather) {
+                self.cut(n);
+                return None;
+            }
+            self.nodes[n].args.push(va);
+            self.nodes[n].args.push(vb);
+        } else {
+            let va0 = self.value(lhs[..one].to_vec(), elem, 0);
+            let vb0 = self.value(rhs[..one].to_vec(), elem, 0);
+            let va1 = self.value(lhs[one..].to_vec(), elem, 0);
+            let vb1 = self.value(rhs[one..].to_vec(), elem, 0);
+            if (matches!(self.nodes[va0].kind, Kind::Gather) && matches!(self.nodes[vb0].kind, Kind::Gather))
+                || (matches!(self.nodes[va1].kind, Kind::Gather) && matches!(self.nodes[vb1].kind, Kind::Gather))
+            {
+                self.cut(n);
+                return None;
+            }
+            self.nodes[n].args.extend([va0, vb0, va1, vb1]);
+        }
+        Some(())
+    }
+
+    /// Virtual zero-store root for `1x` or `2x V128` multi-register `Ret` or sibling `Phi` backedge tuples.
+    pub fn grow_tuple_out(&mut self, elem: VecElem, lanes: Vec<Arg>) -> Option<()> {
+        let one = 128 / elem.bits() as usize;
+        if lanes.len() != one && lanes.len() != 2 * one {
+            return None;
+        }
+        if !self.can(Shape::TupleOut, elem, lanes.len()) {
+            return None;
+        }
+        let n = self.nodes.len();
+        self.nodes.push(Node {
+            kind: Kind::Bundle(Shape::TupleOut),
+            elem,
+            lanes: Vec::new(),
+            members: Vec::new(),
+            args: Vec::new(),
+        });
+        if lanes.len() == one {
+            let v = self.value(lanes, elem, 0);
+            if !matches!(self.nodes[v].kind, Kind::Bundle(_)) {
+                self.cut(n);
+                return None;
+            }
+            self.nodes[n].args.push(v);
+        } else {
+            let v0 = self.value(lanes[..one].to_vec(), elem, 0);
+            let v1 = self.value(lanes[one..].to_vec(), elem, 0);
+            if !matches!(self.nodes[v0].kind, Kind::Bundle(_)) || !matches!(self.nodes[v1].kind, Kind::Bundle(_)) {
+                self.cut(n);
+                return None;
+            }
+            self.nodes[n].args.extend([v0, v1]);
+        }
+        Some(())
+    }
+
     /// Adds a bundle, unless its instructions cannot be done at one time.
     fn bundle(&mut self, shape: Shape, elem: VecElem, lanes: Vec<Arg>, members: Vec<u32>) -> Option<usize> {
         let n = self.nodes.len();
         let lane_cnt = match shape {
-            Shape::Reduce(_, l) | Shape::OrderedReduce(_, l) => l as usize,
+            Shape::Reduce(_, l) | Shape::OrderedReduce(_, l) | Shape::BoolCmpReduce { lanes: l, .. } => l as usize,
             _ if !lanes.is_empty() => lanes.len(),
             _ => members.len(),
         };
@@ -804,6 +905,7 @@ impl<'a> Tree<'a> {
             Kind::Bundle(
                 Shape::Reduce(..)
                     | Shape::OrderedReduce(..)
+                    | Shape::BoolCmpReduce { .. }
                     | Shape::Bin(
                         VecBinOp::MinS
                             | VecBinOp::MaxS
@@ -1336,7 +1438,7 @@ impl<'a> Tree<'a> {
     pub fn wanted(&self) -> Vec<(usize, usize)> {
         let mut inside: Vec<(Val, u32)> = Vec::new();
         for n in &self.nodes {
-            if !matches!(n.kind, Kind::Bundle(_)) {
+            if !matches!(n.kind, Kind::Bundle(_)) || matches!(n.kind, Kind::Bundle(Shape::TupleOut)) {
                 continue;
             }
             for &a in &n.args {
@@ -1462,6 +1564,16 @@ impl<'a> Tree<'a> {
                         };
                         -2 * (l as i32 - n.args.len() as i32) + pair_bonus
                     }
+                    Shape::BoolCmpReduce { is_and, is_eq, .. } => {
+                        let saved = 2 * n.members.len() as i32;
+                        let n_vecs = (n.args.len() / 2) as i32;
+                        let cmp_cost = 2 * n_vecs;
+                        let combine = if n_vecs == 2 { 2 } else { 0 };
+                        let inv = if n.elem.is_float() && (is_and == is_eq) { 2 } else { 0 };
+                        // `VecAnyTrue` (`4` half-insns) + scalar `ICmpImm(..., 0)` (`2` half-insns).
+                        saved - (cmp_cost + combine + inv + 6)
+                    }
+                    Shape::TupleOut => 0,
                     Shape::Load => memory - 2 - self.address_cost(n),
                     Shape::LoadStride(stride, field) => {
                         let unzip = if supports(self.target, VecOp::Bin(VecBinOp::UnzipEven), n.elem) { 2 } else { 6 };

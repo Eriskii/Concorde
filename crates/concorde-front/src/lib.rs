@@ -29,7 +29,7 @@ mod upload;
 pub mod world;
 
 pub use cfgattr::CfgAttrStats;
-pub use concorde_load::TargetSpec;
+pub use concorde_load::{StdTier, TargetSpec, detect_crate_std_tier};
 pub use inc_diff::{
     ChangedFnBody, FileFingerprint, IncEdit, ItemFingerprint, ModifiedFile, ReparsedBody, classify_edit,
     fingerprint_file, fingerprint_files, reparse_body_tokens,

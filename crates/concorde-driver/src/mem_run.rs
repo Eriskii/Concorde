@@ -326,6 +326,8 @@ fn clone_cfg_for_jit(
         superopt_stats: cfg.superopt_stats,
         merge_rodata: cfg.merge_rodata,
         compact_eh: cfg.compact_eh,
+        debuginfo: cfg.debuginfo,
+        strip_syms: cfg.strip_syms,
         strip_mode: cfg.strip_mode,
         std_pack: cfg.std_pack.clone(),
         precompiled_std: cfg.precompiled_std,

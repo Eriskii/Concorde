@@ -293,7 +293,7 @@ impl<'a> Cx<'a> {
 impl Fx<'_, '_, '_> {
     #[inline]
     pub fn ret_abi_of(&self, tl: &crate::ty::TL) -> RetAbi {
-        RetAbi::of(tl, self.cx.fast_reg_ret())
+        RetAbi::of_arch(tl, self.cx.fast_reg_ret(), self.cx.target.arch == concorde_load::Arch::X86_64)
     }
 
     pub fn ret_abi_of_ty(&mut self, t: u32) -> R<RetAbi> {
@@ -388,6 +388,8 @@ impl Fx<'_, '_, '_> {
                 ArgAbi::W16 => push_ir(ParamIr::Ty(TY_I128)),
                 ArgAbi::W24 => push_ir(ParamIr::Words(3)),
                 ArgAbi::W32 => push_ir(ParamIr::Words(4)),
+                ArgAbi::W40 => push_ir(ParamIr::Words(5)),
+                ArgAbi::W48 => push_ir(ParamIr::Words(6)),
                 ArgAbi::Ind => push_ir(ParamIr::Ty(TY_PTR)),
             }
         }
@@ -739,14 +741,6 @@ impl Fx<'_, '_, '_> {
     /// computed where it is used, by a call of its initializer).
     pub fn const_evaluated(&mut self, key: Key, t: u32) -> R<Option<V>> {
         let Ok(cv) = self.cx.eval_key(key, t) else { return Ok(None) };
-        self.cval_value(&cv, t)
-    }
-
-    /// An inline `const { .. }` block (node `n`, of type `t`) as rustc has it: evaluated at compile time, as an
-    /// anonymous const of this body (`const_evaluated`). `None` when the evaluation fails (it is computed in place).
-    pub fn const_block_evaluated(&mut self, n: u32, t: u32) -> R<Option<V>> {
-        let args = self.args.clone();
-        let Ok(cv) = self.cx.eval_anon(self.tb.def, n, &args, t) else { return Ok(None) };
         self.cval_value(&cv, t)
     }
 

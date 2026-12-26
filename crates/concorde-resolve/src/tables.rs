@@ -183,6 +183,8 @@ pub struct Resolved {
     pub pres: GpuBuffer<u32>,
     pub pflags: GpuBuffer<u32>,
     pub cprelude: GpuBuffer<u32>,
+    /// Precomputed 64-bit bloom filter over `wk[wk::PRIM0..wk::PRIM0 + 19]` (`Tab::of` copies this in O(1)).
+    pub prim_bloom: u64,
     pub stats: ResolveStats,
 }
 
@@ -393,6 +395,7 @@ impl Resolved {
             pres: t.pres,
             pflags: t.pflags,
             cprelude: ctx.alloc_zeroed(nc.max(1))?,
+            prim_bloom: crate::twin::Tab::compute_prim_bloom(&wk),
             stats: ResolveStats::default(),
         })
     }

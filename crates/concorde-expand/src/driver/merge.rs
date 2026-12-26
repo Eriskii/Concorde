@@ -281,7 +281,12 @@ impl Expander {
         let mut attr_cands: Vec<u32> = vec![];
         let check_attrs = self.any_attr_names();
         let mut macro_nodes: Vec<u32> = vec![];
-        let initial_scan = self.renames_upto_is_zero();
+        // Only an all-crate-root scan covers the whole arena: on a restored snapshot (`--std-pack`), `renames` starts
+        // empty while `start_crates` scans only newly appended user roots, so normal `prescan_uses` must still cover
+        // the precompiled prefix (including std macro re-exports like `thread_local!`).
+        let initial_scan = ranges.len() == self.crates.len()
+            && ranges.iter().zip(&self.crates).all(|(&(lo, _), c)| lo == c.root as usize)
+            && self.renames_upto_is_zero();
         let mut initial_uses: Vec<u32> = vec![];
         let mut linked_wave = false;
         while !ranges.is_empty() {
@@ -491,21 +496,23 @@ impl Expander {
                 self.crate_of(i as u32) as usize
             }
         };
-        // Scan `a.head[lo..hi]` linearly first with a 256-bit kind bitmask so ~96% of expression/path/type nodes
-        // skip out before entering the `match` or touching `self.dead[i]`.
+        // Scan `a.head[lo..hi]` linearly first with a 256-bit kind bitmask (16 nodes at a time on AArch64 NEON) so ~96%
+        // of expression/path/type nodes skip out before entering the `match` or touching `self.dead[i]`.
         const MASK_BASE: [u64; 4] = scan_kind_mask(false);
         const MASK_USES: [u64; 4] = scan_kind_mask(true);
+        const TBL_BASE: [u8; 32] = mask_to_lut32(MASK_BASE);
+        const TBL_USES: [u8; 32] = mask_to_lut32(MASK_USES);
         let mask = if collect_uses { &MASK_USES } else { &MASK_BASE };
-        for (off, &h) in a.head[lo..hi].iter().enumerate() {
-            let kd = (h & 0xFFFF) as u16;
-            if kd >= 256 || (mask[(kd >> 6) as usize] & (1u64 << (kd & 63))) == 0 {
-                continue;
-            }
+        let tbl = if collect_uses { &TBL_USES } else { &TBL_BASE };
+        let heads = &a.head[lo..hi];
+        let len = heads.len();
+        let neon = concorde_cpu::Capabilities::global().has_neon();
+        let mut handle = |off: usize, h: u32, kd: u16| {
             match kd {
                 k::ATTR => {
                     let i = lo + off;
                     if self.dead[i] != 0 {
-                        continue;
+                        return;
                     }
                     if check_attrs && self.attr_maybe_matches(i, |s| self.attr_name(s)) {
                         attr_cands.push(i as u32);
@@ -613,6 +620,31 @@ impl Expander {
                 }
                 _ => {}
             }
+        };
+        let mut off = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        if neon {
+            while off + 16 <= len {
+                let mut bits = scan_kind_hits_16(heads, off, tbl);
+                while bits != 0 {
+                    let tz = bits.trailing_zeros();
+                    bits &= !(0xFu64 << tz);
+                    let o = off + (tz >> 2) as usize;
+                    let h = heads[o];
+                    handle(o, h, (h & 0xFFFF) as u16);
+                }
+                off += 16;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = (neon, tbl);
+        while off < len {
+            let h = heads[off];
+            let kd = (h & 0xFFFF) as u16;
+            if kd < 256 && (mask[(kd >> 6) as usize] & (1u64 << (kd & 63))) != 0 {
+                handle(off, h, kd);
+            }
+            off += 1;
         }
         (kills, diags, evs, uses, attr_cands, odd)
     }
@@ -666,9 +698,67 @@ const fn scan_kind_mask(collect_uses: bool) -> [u64; 4] {
     m
 }
 
+const fn mask_to_lut32(m: [u64; 4]) -> [u8; 32] {
+    // Bit 255 must be clear so saturating `u16 -> u8` (`vqmovn_u16`) maps every kind `>= 255` to a non-match.
+    assert!((m[3] >> 63) == 0);
+    let mut lut = [0u8; 32];
+    let mut w = 0;
+    while w < 4 {
+        let bytes = m[w].to_le_bytes();
+        let mut b = 0;
+        while b < 8 {
+            lut[w * 8 + b] = bytes[b];
+            b += 1;
+        }
+        w += 1;
+    }
+    lut
+}
+
+/// 64-bit nibble mask (4 bits per lane `0..16`) marking which of `heads[off..off + 16]` have a low-16-bit AST kind
+/// present in the 256-bit `tbl` (`bit 255 == 0`).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn scan_kind_hits_16(heads: &[u32], off: usize, tbl: &[u8; 32]) -> u64 {
+    use std::arch::aarch64::*;
+    const POW2: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0];
+    // SAFETY: caller guarantees `off + 16 <= heads.len()` and NEON is verified.
+    unsafe {
+        let p = heads.as_ptr().add(off);
+        let lo0 = vcombine_u16(vmovn_u32(vld1q_u32(p)), vmovn_u32(vld1q_u32(p.add(4))));
+        let lo1 = vcombine_u16(vmovn_u32(vld1q_u32(p.add(8))), vmovn_u32(vld1q_u32(p.add(12))));
+        let kd8 = vcombine_u8(vqmovn_u16(lo0), vqmovn_u16(lo1));
+        let lut = uint8x16x2_t(vld1q_u8(tbl.as_ptr()), vld1q_u8(tbl.as_ptr().add(16)));
+        let byte = vqtbl2q_u8(lut, vshrq_n_u8::<3>(kd8));
+        let bit = vqtbl1q_u8(vld1q_u8(POW2.as_ptr()), vandq_u8(kd8, vdupq_n_u8(7)));
+        let hit = vtstq_u8(byte, bit);
+        vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(hit))))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn wave143_scan_kind_hits_16_exact_across_all_kinds_and_lanes() {
+        for collect_uses in [false, true] {
+            let mask = scan_kind_mask(collect_uses);
+            let tbl = mask_to_lut32(mask);
+            let mut heads = [0u32; 16];
+            for kd in (0u32..=255).chain([256, 300, 1024, 65535]) {
+                let want = kd < 256 && (mask[(kd >> 6) as usize] & (1u64 << (kd & 63))) != 0;
+                for lane in 0..16usize {
+                    heads.fill((0xBEEFu32 << 16) | (k::E_LIT as u32));
+                    heads[lane] = (0xCAFEu32 << 16) | kd;
+                    let bits = scan_kind_hits_16(&heads, 0, &tbl);
+                    let expected = if want { 0xFu64 << (lane * 4) } else { 0 };
+                    assert_eq!(bits, expected, "uses={collect_uses} kd={kd} lane={lane}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn wave135_neon_append_parsed_helpers_bit_exact() {

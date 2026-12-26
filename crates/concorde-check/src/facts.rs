@@ -14,6 +14,8 @@ pub struct Facts {
     pub fields: FxMap<u32, Vec<u32>>,
     /// `enum` -> variant defs.
     pub variants: FxMap<u32, Vec<u32>>,
+    /// Explicit header enum discriminants: `Some(v)` when folded, `None` when deferred to const eval, absent if implicit.
+    pub discriminants: FxMap<u32, Option<i128>>,
     /// Per def: 0 unit, 1 tuple, 2 named (structs, variants).
     pub ctor: Vec<u8>,
     /// Associated fns that take `self`.
@@ -84,6 +86,35 @@ pub struct Facts {
 }
 
 impl Facts {
+    /// Returns the declared type of `owner`'s const parameter at written argument `index` (excluding lifetimes).
+    pub(crate) fn const_arg_ty(&self, owner: u32, index: usize) -> Option<u32> {
+        let param = self.param_defs.get(&owner)?.get(index)?;
+        self.const_param_ty.get(param).copied()
+    }
+
+    /// Evaluates a unit enum variant cast (`Enum::Variant as <target>`) using recorded header discriminants,
+    /// backtracking to the nearest preceding explicit discriminant; returns `None` for data-carrying enums or
+    /// unevaluated predecessor initializers.
+    pub(crate) fn variant_cast(&self, adt: u32, name: u32, target: &str) -> Option<u64> {
+        let vars = self.variants.get(&adt)?;
+        if vars.iter().any(|&v| self.ctor[v as usize] != 0 && self.fields.contains_key(&v)) {
+            return None;
+        }
+        let i = vars.iter().position(|&v| self.names[v as usize] == name)?;
+        if self.ctor[vars[i] as usize] != 0 {
+            return None;
+        }
+        let mut value = i as i128;
+        for (offset, v) in vars[..=i].iter().rev().enumerate() {
+            if let Some(&base) = self.discriminants.get(v) {
+                value = base?.checked_add(offset as i128)?;
+                break;
+            }
+        }
+        let n = concorde_ty::const_expr::cast_int(value, target)?;
+        u64::try_from(n).ok().or_else(|| i64::try_from(n).ok().map(|n| n as u64))
+    }
+
     pub fn def(&self, path: &str) -> Option<u32> {
         self.paths.find(path).next()
     }

@@ -3,7 +3,7 @@
 
 use super::cls::*;
 use super::merge::LOCAL_TAG;
-use super::simd::{skip_ident, skip_ws};
+use super::simd::{skip_ident_with, skip_ws_with};
 use super::symtab::SymTab;
 use super::token::*;
 use crate::token::{NO_SYM, TokenFlags as TF};
@@ -51,13 +51,20 @@ pub fn lex_file(src: Src, a: usize, out: &mut Out, tab: &mut SymTab) {
 /// boundary).
 pub fn lex_units(src: Src, mut p: usize, stop: usize, out: &mut Out, tab: &mut SymTab) -> usize {
     let (b, fe) = (src.b, src.fe);
+    let neon = concorde_cpu::Capabilities::global().has_neon();
     debug_assert!(stop <= fe);
     while p < stop {
         let c = src.at(p);
         match CLASS[c as usize] {
-            C_WS => p = skip_ws(b, p + 1, fe),
+            C_WS => {
+                p += 1;
+                // ~75% of whitespace in Rust source is a single `' '` between tokens; avoid NEON setup on 1-byte gaps.
+                if p < fe && CLASS[src.at(p) as usize] == C_WS {
+                    p = skip_ws_with(b, p + 1, fe, neon);
+                }
+            }
             cl @ (C_IDENT | C_IDENT_RBC) if cl == C_IDENT || !special_prefix(&src, c, p) => {
-                let mut e = skip_ident(b, p + 1, fe);
+                let mut e = skip_ident_with(b, p + 1, fe, neon);
                 if e < fe && src.at(e) >= 0x80 {
                     e = src.eat_id_cont(e);
                     if src.emoji_at(e) {

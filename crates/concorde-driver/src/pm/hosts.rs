@@ -1,6 +1,10 @@
 //! Parallel proc-macro host pool (`PmHost::expand_many`): dynamically dispatches invocations LPT-first across up to
 //! `CONCORDE_PM_HOSTS` processes (default `cpu_threads.clamp(1, 16)`), serializing `changes_state` (`expand_expr`)
 //! requests in invocation order so results are deterministic.
+//! Attribute proc-macros from crates that define mutable/interior-mutable process-local `static` state (e.g.
+//! `enum_dispatch`, `Atomic*`/`Mutex`/`OnceLock`/`lazy_static!`/`thread_local!`) run in strict invocation order on
+//! host 0 (the same process used by single-job `expand`), while stateless attribute macros (e.g. `tracing::instrument`),
+//! derives, and function-like macros run LPT-first in parallel across all hosts.
 
 use super::host::Host;
 use crate::libs::Graph;
@@ -211,8 +215,506 @@ pub struct Hosts {
     exe: PathBuf,
     env: Vec<(String, String)>,
     crates: CrateEnvs,
+    /// Per served proc-macro crate (`0..pms.len()`): whether its non-test sources declare mutable/interior-mutable
+    /// process-local static state, requiring attribute invocations from that crate to serialize on host 0.
+    serial_crates: Vec<bool>,
     /// The most hosts a turn runs on.
     size: usize,
+}
+
+/// Scans the proc-macro crate roots `roots` (in host `pms` order) and returns per-crate whether attribute invocations
+/// must serialize on host 0 (true whenever any non-test source file in the crate defines a mutable/interior-mutable
+/// `static`, `extern static`, `lazy_static!`, or `thread_local!`, or if the crate root cannot be read).
+pub fn scan_serial_crates(roots: &[PathBuf]) -> Vec<bool> {
+    let serial: Vec<bool> = roots
+        .iter()
+        .map(|root| crate::modwalk::crate_files_any(root, false, src_has_mutable_static).unwrap_or(true))
+        .collect();
+    if std::env::var_os("CONCORDE_PM_LOG").is_some() {
+        let stateful = serial.iter().filter(|&&b| b).count();
+        eprintln!("[pm] attribute-state scan: {stateful}/{} proc-macro crates stateful", serial.len());
+    }
+    serial
+}
+
+/// Convenience wrapper for [`scan_serial_crates`] directly from `graph` and `pms`.
+pub fn scan_serial_crates_in_graph(graph: &Graph, pms: &[usize]) -> Vec<bool> {
+    let roots: Vec<PathBuf> = pms.iter().map(|&i| graph.libs[i].root.clone()).collect();
+    scan_serial_crates(&roots)
+}
+
+#[inline]
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+#[inline]
+fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn skip_ws_and_comments(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i + 1 < b.len() && depth > 0 {
+                if b[i] == b'/' && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return b.len();
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn try_skip_raw_str(b: &[u8], i: usize) -> Option<usize> {
+    let mut k = i;
+    if matches!(b.get(k), Some(b'b' | b'c')) && b.get(k + 1) == Some(&b'r') {
+        k += 2;
+    } else if b.get(k) == Some(&b'r') {
+        k += 1;
+    } else {
+        return None;
+    }
+    let mut hashes = 0usize;
+    while b.get(k) == Some(&b'#') {
+        hashes += 1;
+        k += 1;
+    }
+    if b.get(k) != Some(&b'"') {
+        return None;
+    }
+    k += 1;
+    while k < b.len() {
+        if b[k] == b'"' {
+            let mut h = 0usize;
+            while h < hashes && b.get(k + 1 + h) == Some(&b'#') {
+                h += 1;
+            }
+            if h == hashes {
+                return Some(k + 1 + hashes);
+            }
+        }
+        k += 1;
+    }
+    Some(b.len())
+}
+
+fn skip_quoted_str(b: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i = (i + 2).min(b.len());
+        } else if b[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    b.len()
+}
+
+fn skip_char_or_lifetime(src: &str, i: usize) -> usize {
+    let b = src.as_bytes();
+    let next = b.get(i + 1).copied();
+    if next == Some(b'\\') {
+        let mut k = i + 2;
+        while k < b.len() {
+            if b[k] == b'\\' {
+                k = (k + 2).min(b.len());
+            } else if b[k] == b'\'' {
+                return k + 1;
+            } else {
+                k += 1;
+            }
+        }
+        return b.len();
+    }
+    if let Some(ch) = src[i + 1..].chars().next() {
+        let after = i + 1 + ch.len_utf8();
+        if b.get(after) == Some(&b'\'') {
+            return after + 1;
+        }
+    }
+    // Lifetime (`'static`, `'a`): consume the identifier so `'static` is never mistaken for `static`.
+    let mut k = i + 1;
+    if b.get(k).is_some_and(|&c| is_ident_start(c)) {
+        k += 1;
+        while k < b.len() && is_ident_cont(b[k]) {
+            k += 1;
+        }
+    }
+    k
+}
+
+fn skip_balanced(src: &str, mut i: usize, open: u8, close: u8) -> usize {
+    let b = src.as_bytes();
+    if b.get(i) != Some(&open) {
+        return i;
+    }
+    let mut depth = 1usize;
+    i += 1;
+    while i < b.len() && depth > 0 {
+        i = skip_ws_and_comments(b, i);
+        if i >= b.len() {
+            break;
+        }
+        if let Some(end) = try_skip_raw_str(b, i) {
+            i = end;
+        } else if b[i] == b'"' {
+            i = skip_quoted_str(b, i);
+        } else if matches!(b[i], b'b' | b'c') && b.get(i + 1) == Some(&b'"') {
+            i = skip_quoted_str(b, i + 1);
+        } else if b[i] == b'b' && b.get(i + 1) == Some(&b'\'') {
+            i = skip_char_or_lifetime(src, i + 1);
+        } else if b[i] == b'\'' {
+            i = skip_char_or_lifetime(src, i);
+        } else if b[i] == open {
+            depth += 1;
+            i += 1;
+        } else if b[i] == close {
+            depth -= 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Skips one item following `#[cfg(test)]` (including any stacked outer `#[...]` attributes, ending at top-level `;`
+/// or the closing `}` of the item's `{ ... }` body).
+fn skip_cfg_test_item(src: &str, mut i: usize) -> usize {
+    let b = src.as_bytes();
+    loop {
+        i = skip_ws_and_comments(b, i);
+        if b.get(i) == Some(&b'#') && b.get(i + 1) == Some(&b'[') {
+            i = skip_balanced(src, i + 1, b'[', b']');
+        } else {
+            break;
+        }
+    }
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    while i < b.len() {
+        i = skip_ws_and_comments(b, i);
+        if i >= b.len() {
+            break;
+        }
+        if let Some(end) = try_skip_raw_str(b, i) {
+            i = end;
+        } else if b[i] == b'"' {
+            i = skip_quoted_str(b, i);
+        } else if matches!(b[i], b'b' | b'c') && b.get(i + 1) == Some(&b'"') {
+            i = skip_quoted_str(b, i + 1);
+        } else if b[i] == b'b' && b.get(i + 1) == Some(&b'\'') {
+            i = skip_char_or_lifetime(src, i + 1);
+        } else if b[i] == b'\'' {
+            i = skip_char_or_lifetime(src, i);
+        } else {
+            match b[i] {
+                b'(' => {
+                    paren += 1;
+                    i += 1;
+                }
+                b')' => {
+                    paren = paren.saturating_sub(1);
+                    i += 1;
+                }
+                b'[' => {
+                    bracket += 1;
+                    i += 1;
+                }
+                b']' => {
+                    bracket = bracket.saturating_sub(1);
+                    i += 1;
+                }
+                b'{' => {
+                    i = skip_balanced(src, i, b'{', b'}');
+                    if paren == 0 && bracket == 0 {
+                        return i;
+                    }
+                }
+                b';' if paren == 0 && bracket == 0 => return i + 1,
+                _ => i += 1,
+            }
+        }
+    }
+    b.len()
+}
+
+/// Whether `ty` (the type text of `static NAME: TY = ...;`) is built purely from Rust primitive types, immutable
+/// references/slices/arrays/tuples, and `Option` — guaranteeing zero interior mutability. Any named user/library type
+/// (e.g. `AtomicBool`, `Mutex`, `OnceLock`, `LazyLock`, custom wrapper structs) returns `false` conservatively.
+fn is_provably_immutable_static_type(ty: &str) -> bool {
+    let b = ty.as_bytes();
+    let mut i = 0usize;
+    let mut saw_token = false;
+    while i < b.len() {
+        i = skip_ws_and_comments(b, i);
+        if i >= b.len() {
+            break;
+        }
+        let c = b[i];
+        if c == b'\'' {
+            i = skip_char_or_lifetime(ty, i);
+            saw_token = true;
+        } else if is_ident_start(c) {
+            let start = i;
+            i += 1;
+            while i < b.len() && is_ident_cont(b[i]) {
+                i += 1;
+            }
+            let id = &ty[start..i];
+            if !matches!(
+                id,
+                "bool"
+                    | "char"
+                    | "str"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "f32"
+                    | "f64"
+                    | "Option"
+                    | "core"
+                    | "std"
+                    | "option"
+            ) {
+                return false;
+            }
+            saw_token = true;
+        } else if c.is_ascii_digit() {
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            saw_token = true;
+        } else if matches!(c, b'&' | b'[' | b']' | b'(' | b')' | b',' | b';' | b':' | b'<' | b'>') {
+            i += 1;
+            saw_token = true;
+        } else {
+            return false;
+        }
+    }
+    saw_token
+}
+
+/// Conservatively detects whether Rust source text `src` defines any mutable or potentially interior-mutable
+/// process-local static state (`static mut`, `static ref`, `extern static`, non-primitive `static NAME: TY = ...`,
+/// `lazy_static!`, or `*thread_local!`), ignoring comments, string/char literals, `'static` lifetimes, `#[cfg(test)]`
+/// items, and `quote!`/`quote_spanned!`/`parse_quote!` token-emission blocks.
+pub(crate) fn src_has_mutable_static(src: &str) -> bool {
+    if !src.contains("static") && !src.contains("thread_local") {
+        return false;
+    }
+    let b = src.as_bytes();
+    let mut i = 0usize;
+    let mut after_dot = false;
+    while i < b.len() {
+        i = skip_ws_and_comments(b, i);
+        if i >= b.len() {
+            break;
+        }
+        if let Some(end) = try_skip_raw_str(b, i) {
+            i = end;
+            after_dot = false;
+            continue;
+        }
+        let c = b[i];
+        if c == b'"' {
+            i = skip_quoted_str(b, i);
+            after_dot = false;
+        } else if matches!(c, b'b' | b'c') && b.get(i + 1) == Some(&b'"') {
+            i = skip_quoted_str(b, i + 1);
+            after_dot = false;
+        } else if c == b'b' && b.get(i + 1) == Some(&b'\'') {
+            i = skip_char_or_lifetime(src, i + 1);
+            after_dot = false;
+        } else if c == b'\'' {
+            i = skip_char_or_lifetime(src, i);
+            after_dot = false;
+        } else if c == b'#' && b.get(i + 1) == Some(&b'[') {
+            let end = skip_balanced(src, i + 1, b'[', b']');
+            let inner = &src[i + 2..end.saturating_sub(1)];
+            let compact: String = inner.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
+            i = if compact == "cfg(test)" { skip_cfg_test_item(src, end) } else { end };
+            after_dot = false;
+        } else if c == b'r' && b.get(i + 1) == Some(&b'#') && b.get(i + 2).is_some_and(|&x| is_ident_start(x)) {
+            i += 3;
+            while i < b.len() && is_ident_cont(b[i]) {
+                i += 1;
+            }
+            after_dot = false;
+        } else if is_ident_start(c) {
+            let start = i;
+            i += 1;
+            while i < b.len() && is_ident_cont(b[i]) {
+                i += 1;
+            }
+            let id = &src[start..i];
+            let was_after_dot = after_dot;
+            after_dot = false;
+            if was_after_dot {
+                continue;
+            }
+            if matches!(id, "quote" | "quote_spanned" | "parse_quote" | "parse_quote_spanned") {
+                let k = skip_ws_and_comments(b, i);
+                if b.get(k) == Some(&b'!') {
+                    let g = skip_ws_and_comments(b, k + 1);
+                    if let Some(&open) = b.get(g)
+                        && let Some(close) = match open {
+                            b'(' => Some(b')'),
+                            b'[' => Some(b']'),
+                            b'{' => Some(b'}'),
+                            _ => None,
+                        }
+                    {
+                        i = skip_balanced(src, g, open, close);
+                    }
+                }
+            } else if id == "lazy_static" || id.ends_with("thread_local") {
+                let k = skip_ws_and_comments(b, i);
+                if b.get(k) == Some(&b'!') {
+                    return true;
+                }
+            } else if id == "static" {
+                let k = skip_ws_and_comments(b, i);
+                let (next_id, after_id) =
+                    if b.get(k) == Some(&b'r') && b.get(k + 1) == Some(&b'#') && b.get(k + 2).is_some_and(|&x| is_ident_start(x)) {
+                        let mut e = k + 3;
+                        while e < b.len() && is_ident_cont(b[e]) {
+                            e += 1;
+                        }
+                        (Some(&src[k + 2..e]), e)
+                    } else if b.get(k).is_some_and(|&x| is_ident_start(x)) {
+                        let mut e = k + 1;
+                        while e < b.len() && is_ident_cont(b[e]) {
+                            e += 1;
+                        }
+                        (Some(&src[k..e]), e)
+                    } else {
+                        (None, k)
+                    };
+                if matches!(next_id, Some("mut" | "ref")) {
+                    return true;
+                }
+                if next_id.is_some() {
+                    let colon = skip_ws_and_comments(b, after_id);
+                    if b.get(colon) == Some(&b':') {
+                        let ty_start = colon + 1;
+                        let mut j = ty_start;
+                        let (mut angle, mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize, 0usize);
+                        let mut term = 0u8;
+                        while j < b.len() {
+                            j = skip_ws_and_comments(b, j);
+                            if j >= b.len() {
+                                break;
+                            }
+                            if let Some(end) = try_skip_raw_str(b, j) {
+                                j = end;
+                            } else if b[j] == b'"' {
+                                j = skip_quoted_str(b, j);
+                            } else if matches!(b[j], b'b' | b'c') && b.get(j + 1) == Some(&b'"') {
+                                j = skip_quoted_str(b, j + 1);
+                            } else if b[j] == b'b' && b.get(j + 1) == Some(&b'\'') {
+                                j = skip_char_or_lifetime(src, j + 1);
+                            } else if b[j] == b'\'' {
+                                j = skip_char_or_lifetime(src, j);
+                            } else {
+                                match b[j] {
+                                    b'<' => {
+                                        angle += 1;
+                                        j += 1;
+                                    }
+                                    b'>' => {
+                                        angle = angle.saturating_sub(1);
+                                        j += 1;
+                                    }
+                                    b'(' => {
+                                        paren += 1;
+                                        j += 1;
+                                    }
+                                    b')' => {
+                                        paren = paren.saturating_sub(1);
+                                        j += 1;
+                                    }
+                                    b'[' => {
+                                        bracket += 1;
+                                        j += 1;
+                                    }
+                                    b']' => {
+                                        bracket = bracket.saturating_sub(1);
+                                        j += 1;
+                                    }
+                                    b'{' => {
+                                        brace += 1;
+                                        j += 1;
+                                    }
+                                    b'}' => {
+                                        brace = brace.saturating_sub(1);
+                                        j += 1;
+                                    }
+                                    b'=' | b';' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                                        term = b[j];
+                                        break;
+                                    }
+                                    _ => j += 1,
+                                }
+                            }
+                        }
+                        // `extern { static X: T; }` (no `=`) or any non-primitive static type is conservatively stateful.
+                        if term != b'=' || !is_provably_immutable_static_type(&src[ty_start..j]) {
+                            return true;
+                        }
+                        i = j + 1;
+                    }
+                }
+            }
+        } else {
+            after_dot = c == b'.';
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Whether `job` must run serially on host 0 in invocation order: true for attribute proc-macros whose defining crate
+/// declares (or conservatively may declare) mutable/interior-mutable static state.
+#[inline]
+fn is_serial_job(job: &PmJob, decls: &[(u32, PmDecl)], serial_crates: &[bool]) -> bool {
+    job.attr.is_some()
+        && decls
+            .get(job.index as usize)
+            .is_none_or(|&(pm_i, _)| serial_crates.get(pm_i as usize).copied().unwrap_or(true))
 }
 
 /// The most hosts a turn runs on: `CONCORDE_PM_HOSTS`, else up to 16 parallel hosts matching the machine's CPU thread
@@ -252,10 +754,25 @@ impl Hosts {
     /// Starts the hosts of `exe` and waits for the first: up to `initial_hosts(size)` hosts warm up immediately on a
     /// background thread, and `expand_many` grows lazily up to `size` whenever a turn has more jobs.
     /// `env` is what `proc_macro::tracked::env_var` sees first (`--env-set`); `crates` holds per-crate Cargo envs.
-    pub fn start(exe: &std::path::Path, env: &[(String, String)], crates: CrateEnvs) -> Result<Hosts, String> {
+    pub fn start(
+        exe: &std::path::Path,
+        env: &[(String, String)],
+        crates: CrateEnvs,
+        serial_crates: Vec<bool>,
+    ) -> Result<Hosts, String> {
         let first = Host::spawn(exe)?;
         let (exe, env, size) = (exe.to_path_buf(), env.to_vec(), size());
-        let mut h = Hosts { hosts: vec![first], ready: vec![false], arriving: None, planned: 1, exe, env, crates, size };
+        let mut h = Hosts {
+            hosts: vec![first],
+            ready: vec![false],
+            arriving: None,
+            planned: 1,
+            exe,
+            env,
+            crates,
+            serial_crates,
+            size,
+        };
         let warm = initial_hosts(size);
         if warm > 1 {
             h.grow(warm);
@@ -394,14 +911,23 @@ impl PmHost for Hosts {
     }
 
     fn expand_many(&mut self, jobs: &[PmJob], cx: &mut dyn PmServices) -> Vec<Result<PmOut, String>> {
-        let job_crates: Vec<usize> = jobs.iter().map(|j| self.crates.crate_for_span(j.globals[1], cx)).collect();
-        let n = self.size.min(jobs.len());
+        // Only attribute macros from stateful crates serialize on host 0; stateless attribute macros (e.g.
+        // `tracing::instrument`), derives, and function-like macros run in parallel across all hosts.
+        let mut parallel = 0usize;
+        let job_crates: Vec<usize> = jobs
+            .iter()
+            .map(|j| {
+                parallel += usize::from(!is_serial_job(j, &self.hosts[0].decls, &self.serial_crates));
+                self.crates.crate_for_span(j.globals[1], cx)
+            })
+            .collect();
+        let n = self.size.min(jobs.len()).min(1 + parallel);
         if n > 1 {
             self.grow(n);
             let n = n.min(self.planned);
             if n > 1 {
                 let decls = &self.hosts[0].decls;
-                return Turn::new(jobs, &job_crates, decls, n).run(self, cx);
+                return Turn::new(jobs, &job_crates, decls, &self.serial_crates, n).run(self, cx);
             }
         }
         jobs.iter()
@@ -426,8 +952,12 @@ struct Turn<'a> {
     jobs: &'a [PmJob],
     /// Per job: crate index into `Hosts::crates`.
     job_crates: &'a [usize],
-    /// Shared priority queue of remaining job indices, sorted descending by `job_weight` (LPT). Entries lazily skipped
-    /// via `in_pending` when `prefix` is pulled early for `changes_state` deadlock-freedom.
+    /// Per job: true iff this job is a stateful attribute macro that must execute in invocation order on host 0.
+    serial: Vec<bool>,
+    /// Front holds stateful attribute macros in ascending invocation order (dispatched exclusively to host 0); back
+    /// holds parallel jobs (stateless attributes, derives, bang macros) sorted ascending by weight so `pop_back`
+    /// dispatches LPT-first across all hosts. `in_pending` lazily skips parallel jobs pulled early via `prefix` for
+    /// `changes_state` deadlock-freedom.
     pending: VecDeque<usize>,
     in_pending: Vec<bool>,
     cur: Vec<Option<Run>>,
@@ -446,15 +976,32 @@ struct Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
-    fn new(jobs: &'a [PmJob], job_crates: &'a [usize], decls: &[(u32, PmDecl)], n: usize) -> Turn<'a> {
-        let mut order: Vec<(usize, usize)> =
-            jobs.iter().enumerate().map(|(j, job)| (job_weight(job, decls), j)).collect();
-        // Descending weight, tie-break by ascending original index for deterministic dispatch order.
-        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let pending: VecDeque<usize> = order.into_iter().map(|(_, j)| j).collect();
+    fn new(
+        jobs: &'a [PmJob],
+        job_crates: &'a [usize],
+        decls: &[(u32, PmDecl)],
+        serial_crates: &[bool],
+        n: usize,
+    ) -> Turn<'a> {
+        let mut serial = Vec::with_capacity(jobs.len());
+        let mut order: Vec<(usize, usize)> = Vec::with_capacity(jobs.len());
+        let mut pending = VecDeque::with_capacity(jobs.len());
+        for (j, job) in jobs.iter().enumerate() {
+            let is_serial = is_serial_job(job, decls, serial_crates);
+            serial.push(is_serial);
+            if is_serial {
+                pending.push_back(j);
+            } else {
+                order.push((job_weight(job, decls), j));
+            }
+        }
+        // Ascending weight, tie-break descending index so `pop_back` yields heaviest-first, lowest-index tie-break.
+        order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        pending.extend(order.into_iter().map(|(_, j)| j));
         Turn {
             jobs,
             job_crates,
+            serial,
             pending,
             in_pending: vec![true; jobs.len()],
             cur: (0..n).map(|_| None).collect(),
@@ -468,36 +1015,37 @@ impl<'a> Turn<'a> {
         }
     }
 
-    /// Removes stale tombstones from the front of `pending` and reports whether any undispatched jobs remain.
+    /// Removes stale parallel tombstones from the back of `pending` and reports whether any undispatched jobs remain.
     fn has_pending(&mut self) -> bool {
-        while let Some(&j) = self.pending.front() {
-            if self.in_pending[j] {
-                return true;
-            }
-            self.pending.pop_front();
+        while self.pending.back().is_some_and(|&j| !self.in_pending[j]) {
+            self.pending.pop_back();
         }
-        false
+        !self.pending.is_empty()
     }
 
-    /// Pops the next job for an idle host: heaviest remaining job (LPT), except pulls `self.prefix` in O(1) whenever
-    /// any host is parked on `changes_state` or this is the last unbusy live host (guaranteeing `self.prefix` always
-    /// makes forward progress and `changes_state` can never deadlock).
-    fn take_next(&mut self) -> Option<usize> {
+    /// Pops the next job for idle host `h`: stateful attribute macros go exclusively to host 0 in invocation order;
+    /// parallel jobs dispatch heaviest-first (LPT) across all hosts, pulling a parallel `self.prefix` early whenever
+    /// any host is parked on `changes_state` or this is the last unbusy live host (guaranteeing deadlock-freedom).
+    fn take_next(&mut self, h: usize) -> Option<usize> {
         let running = self.cur.iter().filter(|c| c.is_some()).count();
         let any_parked = self.parked.iter().any(Option::is_some);
         if self.prefix < self.jobs.len()
             && self.in_pending[self.prefix]
+            && !self.serial[self.prefix]
             && (any_parked || running + 1 >= self.live)
         {
             self.in_pending[self.prefix] = false;
             return Some(self.prefix);
         }
-        while let Some(j) = self.pending.pop_front() {
-            if std::mem::replace(&mut self.in_pending[j], false) {
-                return Some(j);
-            }
-        }
-        None
+        let j = if h == 0 && self.pending.front().is_some_and(|&j| self.serial[j]) {
+            self.pending.pop_front()?
+        } else if self.has_pending() && self.pending.back().is_some_and(|&j| !self.serial[j]) {
+            self.pending.pop_back()?
+        } else {
+            return None;
+        };
+        self.in_pending[j] = false;
+        Some(j)
     }
 
     fn advance_prefix(&mut self) {
@@ -643,7 +1191,7 @@ impl<'a> Turn<'a> {
 
     /// Sends host `h` its next dynamically-claimed LPT job (updating its per-crate Cargo env if the crate changed).
     fn next(&mut self, h: usize, host: &mut Host, crates: &CrateEnvs) {
-        let Some(j) = self.take_next() else { return };
+        let Some(j) = self.take_next(h) else { return };
         let job = &self.jobs[j];
         let c = self.job_crates[j];
         let t0 = Instant::now();
@@ -691,6 +1239,16 @@ impl<'a> Turn<'a> {
             self.res[run.job] = Some(Err(e.clone()));
         }
         self.mark_dead(h, &e);
+        // A replacement process would have lost host 0's prior stateful attribute registrations.
+        if h == 0 {
+            while let Some(&j) = self.pending.front()
+                && self.serial[j]
+            {
+                self.pending.pop_front();
+                self.in_pending[j] = false;
+                self.res[j] = Some(Err(e.clone()));
+            }
+        }
         if self.live == 0 {
             while let Some(j) = self.pending.pop_front() {
                 if std::mem::replace(&mut self.in_pending[j], false) {
@@ -804,26 +1362,113 @@ mod tests {
         // Job 0: tiny Debug, Job 1: medium Reflect, Job 2: big Logos, Job 3: small Debug.
         let jobs = vec![mk_job(0, 10), mk_job(1, 50), mk_job(2, 200), mk_job(3, 20)];
         let crates = vec![0; jobs.len()];
-        let mut turn = Turn::new(&jobs, &crates, &decls, 3);
+        let mut turn = Turn::new(&jobs, &crates, &decls, &[false], 3);
         let now = Instant::now();
         // Host 0 gets Logos (job 2) immediately at t = 0!
-        let j0 = turn.take_next().unwrap();
+        let j0 = turn.take_next(0).unwrap();
         assert_eq!(j0, 2);
         turn.cur[0] = Some(Run { job: j0, deadline: now, t0: now });
         // Host 1 gets Reflect (job 1).
-        let j1 = turn.take_next().unwrap();
+        let j1 = turn.take_next(1).unwrap();
         assert_eq!(j1, 1);
         turn.cur[1] = Some(Run { job: j1, deadline: now, t0: now });
         // Host 2 is the last live host (running + 1 == live == 3): must pull prefix (job 0) so `changes_state` cannot
         // deadlock even if jobs 2 and 1 both call `expand_expr`.
-        let j2 = turn.take_next().unwrap();
+        let j2 = turn.take_next(2).unwrap();
         assert_eq!(j2, 0);
         turn.cur[2] = Some(Run { job: j2, deadline: now, t0: now });
         // Once a host finishes, it picks up the remaining job 3 (skipping tombstoned job 0).
         turn.cur[2] = None;
-        assert_eq!(turn.take_next(), Some(3));
-        assert_eq!(turn.take_next(), None);
+        assert_eq!(turn.take_next(2), Some(3));
+        assert_eq!(turn.take_next(2), None);
         assert!(!turn.has_pending());
+    }
+
+    #[test]
+    fn attribute_registration_precedes_dispatch_even_with_a_parked_worker() {
+        let job = |attr, n| PmJob {
+            index: 0,
+            globals: [PmSpan::default(); 3],
+            attr,
+            input: vec![PmTok::default(); n],
+            node: 0,
+        };
+        let jobs = [job(Some(vec![]), 1), job(Some(vec![]), 40), job(None, 10)];
+        // Empty decls conservatively serializes attribute macros on host 0.
+        let mut turn = Turn::new(&jobs, &[0, 0, 0], &[], &[], 3);
+        assert_eq!(turn.take_next(0), Some(0));
+        assert_eq!(turn.take_next(1), Some(2));
+        // First registration done; later job awaits expand_expr. Idle worker must skip normally preferred prefix attr.
+        turn.prefix = 1;
+        turn.parked[1] = Some(vec![]);
+        assert_eq!(turn.take_next(2), None);
+        assert_eq!(turn.take_next(0), Some(1));
+        assert!(!turn.has_pending());
+    }
+
+    #[test]
+    fn stateless_attributes_run_parallel_while_stateful_attributes_serialize_on_host_zero() {
+        // Crate 0: stateless attribute macro (e.g. `instrument`). Crate 1: stateful attribute macro (e.g. `register`).
+        let decls = vec![
+            (0u32, PmDecl { name: "instrument".into(), kind: 1, index: 0, attrs: vec![] }),
+            (1u32, PmDecl { name: "register".into(), kind: 1, index: 1, attrs: vec![] }),
+        ];
+        let serial_crates = [false, true];
+        let attr_job = |index: u32, n: usize| PmJob {
+            index,
+            globals: [PmSpan::default(); 3],
+            attr: Some(vec![]),
+            input: vec![PmTok::default(); n],
+            node: 0,
+        };
+        // Jobs 0 & 2: stateless attrs (weights 10 & 100). Jobs 1 & 3: stateful attrs (must run on host 0 in order).
+        let jobs = [attr_job(0, 10), attr_job(1, 5), attr_job(0, 100), attr_job(1, 50)];
+        let mut turn = Turn::new(&jobs, &[0; 4], &decls, &serial_crates, 3);
+        // Host 0 drains stateful job 1 first; workers 1 & 2 run stateless attribute jobs 2 (heaviest) & 0 in parallel!
+        assert_eq!(turn.take_next(0), Some(1));
+        assert_eq!(turn.take_next(1), Some(2));
+        assert_eq!(turn.take_next(2), Some(0));
+        // Worker 1 finishes and cannot steal stateful job 3; only host 0 may run job 3.
+        assert_eq!(turn.take_next(1), None);
+        assert_eq!(turn.take_next(0), Some(3));
+        assert!(!turn.has_pending());
+    }
+
+    #[test]
+    fn detects_mutable_static_state_without_false_positives() {
+        // Stateless attribute macro (like `tracing_attributes::instrument`): `'static` lifetimes, immutable tables,
+        // `quote!`-emitted statics, comments/strings mentioning Mutex/lazy_static, and `#[cfg(test)]` statics.
+        let stateless = r##"
+            // static mut FAKE: usize = 0; lazy_static! { static ref X: Mutex<()> = ...; }
+            /* thread_local! { static Y: RefCell<u32> = ...; } */
+            const DOC: &'static str = "static FOO: AtomicBool = AtomicBool::new(false);";
+            const RAW: &str = r#"lazy_static! { static ref BAR: Mutex<u32> = Mutex::new(0); }"#;
+            static IMMUT_STR: &'static str = "ok";
+            static IMMUT_TABLE: &'static [(&'static str, usize)] = &[("a", 1)];
+            static IMMUT_OPT: core::option::Option<&'static str> = None;
+            #[proc_macro_attribute]
+            pub fn instrument(_attr: TokenStream, item: TokenStream) -> TokenStream {
+                let _ = quote! {
+                    static DEFAULT_VALUE: ::std::sync::OnceLock<String> = ::std::sync::OnceLock::new();
+                };
+                item
+            }
+            #[cfg(test)]
+            mod tests {
+                static TEST_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            }
+        "##;
+        assert!(!src_has_mutable_static(stateless));
+
+        // Stateful cases: Clori `register.rs` (`AtomicBool`), `enum_dispatch` (`lazy_static!`), `static mut`,
+        // `OnceLock`/`LazyLock`, `thread_local!`, custom wrapper struct, and `extern static`.
+        assert!(src_has_mutable_static("static REGISTERED: AtomicBool = AtomicBool::new(false);"));
+        assert!(src_has_mutable_static("lazy_static! { static ref TRAIT_DEFS: Mutex<Vec<u8>> = Mutex::new(vec![]); }"));
+        assert!(src_has_mutable_static("static mut COUNT: usize = 0;"));
+        assert!(src_has_mutable_static("fn f() { static CACHE: std::sync::OnceLock<String> = OnceLock::new(); }"));
+        assert!(src_has_mutable_static("std::thread_local! { static CELL: RefCell<u32> = RefCell::new(0); }"));
+        assert!(src_has_mutable_static("static REG: MyCustomRegistry = MyCustomRegistry::new();"));
+        assert!(src_has_mutable_static("extern \"C\" { static EXT_FLAG: usize; }"));
     }
 
     #[test]

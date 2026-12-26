@@ -18,33 +18,63 @@ pub(super) fn symbols(
 ) {
     let policy = cx.opt_policy();
     let mut spec_origins: Vec<(u32, u32)> = Vec::new();
-    if policy.vfe && !keep && cx.prior.is_none() {
-        if entry.is_some() {
+    let mut plan = if policy.vfe && !keep && cx.prior.is_none() {
+        // Finalize VFE tables and compute reachability BEFORE devirt/const_spec/arg_promo so all three
+        // interprocedural passes skip unreachable functions (~88% on small/medium crates, ~30% on `rustc`)
+        // and never let dead callers pollute `addr_taken` or `MAX_TOTAL_CLONES`.
+        crate::merge_data::finalize_vtable_method_relocs(&mut m.vtable_method_relocs);
+        m.virt_called = cx.sh.snapshot_virt_called();
+        let span = concorde_cpu::trace::span("lower: what the executable keeps");
+        let mut plan = concorde_codegen::strip::Funcs::reachable(m);
+        drop(span);
+        if entry.is_some() && policy.mid_opt.any() {
             let _s = concorde_cpu::trace::span("lower: vtable devirt + const_spec + arg_promo");
+            let mut live_fids = vec![false; m.n_funcs];
+            for (fid, &r) in plan.of_id.iter().enumerate() {
+                if r != u32::MAX && plan.live[r as usize] {
+                    live_fids[fid] = true;
+                }
+            }
             let ceval_sigs = cx.sh.snapshot_ceval_vtable_sigs();
-            super::devirt::devirt_vtable_calls(
+            let devirt_n = super::devirt::devirt_vtable_calls_live(
                 m,
                 |meth| cx.sh.vtable_in_ceval(meth),
                 &ceval_sigs,
-                policy.mid_opt.any(),
+                true,
+                Some((&plan.starts, &plan.live)),
             );
-            if policy.mid_opt.any() {
-                let aggressive_spec = matches!(
-                    cx.opt_mode,
-                    super::opt_mode::O3 | super::opt_mode::INTENSE_MIN..=250
-                );
-                spec_origins = super::const_spec::specialize_const_arg_calls(m, aggressive_spec);
-                super::arg_promo::promote_dead_and_readonly_args(m, cx.target.arch == concorde_load::Arch::X86_64);
+            let aggressive_spec = matches!(
+                cx.opt_mode,
+                super::opt_mode::O3 | super::opt_mode::INTENSE_MIN..=250
+            );
+            spec_origins = super::const_spec::specialize_const_arg_calls_live(
+                m,
+                aggressive_spec,
+                Some(&live_fids),
+            );
+            if m.n_funcs > live_fids.len() {
+                live_fids.resize(m.n_funcs, true);
+            }
+            let (p1, p2, p3, p4, p5, p6) = super::arg_promo::promote_dead_and_readonly_args_live(
+                m,
+                cx.target.arch == concorde_load::Arch::X86_64,
+                Some(&live_fids),
+            );
+            let promo_any = p1 + p2 + p3 + p4 + p5 + p6;
+            if devirt_n > 0 || !spec_origins.is_empty() || promo_any > 0 {
+                let span = concorde_cpu::trace::span("lower: what the executable keeps (post-opt)");
+                plan = concorde_codegen::strip::Funcs::reachable(m);
+                drop(span);
             }
         }
-        crate::merge_data::finalize_vtable_method_relocs(&mut m.vtable_method_relocs);
-        m.virt_called = cx.sh.snapshot_virt_called();
+        plan
     } else {
         m.virt_called.clear();
-    }
-    let span = concorde_cpu::trace::span("lower: what the executable keeps");
-    let mut plan = concorde_codegen::strip::Funcs::reachable(m);
-    drop(span);
+        let span = concorde_cpu::trace::span("lower: what the executable keeps");
+        let plan = concorde_codegen::strip::Funcs::reachable(m);
+        drop(span);
+        plan
+    };
     if policy.compact_eh {
         m.compact_eh = true;
     }
@@ -66,8 +96,14 @@ pub(super) fn symbols(
             );
         }
         if policy.icf {
-            let _s = concorde_cpu::trace::span("lower: fold identical functions (ICF)");
-            concorde_codegen::strip::fold_identical(m, &mut plan);
+            let full_icf = policy.mid_opt.any() || policy.compact_eh;
+            let _s = concorde_cpu::trace::span("lower: fold identical functions (ICF) + compact data");
+            if full_icf {
+                concorde_codegen::strip::fold_identical_ex(m, &mut plan, 2, true);
+                concorde_codegen::strip::compact_data(m, &mut plan);
+            } else {
+                concorde_codegen::strip::fold_identical_ex(m, &mut plan, 1, false);
+            }
         }
     }
     let mut names: Vec<Box<str>> = vec![Box::default(); m.n_funcs];

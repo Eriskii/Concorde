@@ -299,6 +299,7 @@ impl Writer<'_> {
             Kind::Bundle(
                 Shape::Reduce(..)
                     | Shape::OrderedReduce(..)
+                    | Shape::BoolCmpReduce { .. }
                     | Shape::Bin(
                         VecBinOp::MinS
                             | VecBinOp::MaxS
@@ -612,6 +613,52 @@ impl Writer<'_> {
                 }
                 a[0]
             }
+            Shape::BoolCmpReduce { is_and, is_eq, .. } => {
+                let dst = self.inst(node.members[0]).dst().expect("bool cmp reduce root has dst");
+                let n_vecs = a.len() / 2;
+                let xor_fast = !e.is_float() && (is_and == is_eq);
+                let vec = if xor_fast {
+                    let d0 = if self.p.consts[node.args[1]] == Some((0, 0)) {
+                        a[0]
+                    } else if self.p.consts[node.args[0]] == Some((0, 0)) {
+                        a[1]
+                    } else {
+                        self.bin(e, B::Xor, a[0], a[1])
+                    };
+                    if n_vecs == 2 {
+                        let d1 = if self.p.consts[node.args[3]] == Some((0, 0)) {
+                            a[2]
+                        } else if self.p.consts[node.args[2]] == Some((0, 0)) {
+                            a[3]
+                        } else {
+                            self.bin(e, B::Xor, a[2], a[3])
+                        };
+                        self.bin(VecElem::I8, B::Or, d0, d1)
+                    } else {
+                        d0
+                    }
+                } else {
+                    let m0 = self.bin(e, B::CmEq, a[0], a[1]);
+                    let m = if n_vecs == 2 {
+                        let m1 = self.bin(e, B::CmEq, a[2], a[3]);
+                        let comb = if e.is_float() && (is_and == is_eq) { B::And } else { B::Or };
+                        self.bin(VecElem::I8, comb, m0, m1)
+                    } else {
+                        m0
+                    };
+                    if e.is_float() && (is_and == is_eq) {
+                        self.un(VecElem::I8, U::Not, m)
+                    } else {
+                        m
+                    }
+                };
+                let any = self.push(Ty::I64, |d| Inst::VecAnyTrue { dst: d, vec });
+                // `is_and == true`: true iff `any == 0` (no mismatch / no equal lane); `is_and == false`: true iff `any != 0`.
+                let cmp_op = if is_and { ICmpOp::Eq } else { ICmpOp::Ne };
+                self.out.push(Inst::ICmpImm { dst, ty: Ty::I64, op: cmp_op, lhs: any, imm: 0 });
+                a[0]
+            }
+            Shape::TupleOut => a[0],
             Shape::Bin(op) => self.bin(e, op, a[0], a[1]),
             Shape::Un(op) => self.un(e, op, a[0]),
             Shape::RotImm(r) => {

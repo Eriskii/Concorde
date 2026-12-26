@@ -191,6 +191,7 @@
 #define SYM_S_RUSTC_NON_CONST_TRAIT_METHOD 134u
 #define SYM_S_REUSE 135u
 #define SYM_S_PIN 136u
-#define SYM_FIRST_DYNAMIC 137u
+#define SYM_S_K 137u
+#define SYM_FIRST_DYNAMIC 138u
 
 #endif

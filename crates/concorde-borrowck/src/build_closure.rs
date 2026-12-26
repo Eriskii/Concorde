@@ -32,7 +32,7 @@ pub(crate) fn summarize_closure(b: &B<'_, '_>, ci: usize) -> ClosureSummary {
     }
     let (mut rev_off, mut rev_data, mut stack) = (vec![], vec![], Vec::with_capacity(16));
     crate::check::build_csr(n_slots, &mut rev_off, &mut rev_data, &mut stack, |push| {
-        for &(from, to) in &b.ir.edges {
+        for &(from, to) in b.ir.edges.iter().chain(&b.k.summary_edges) {
             if (from as usize) < n_slots && (to as usize) < n_slots {
                 push(to as usize, from);
             }
@@ -166,18 +166,23 @@ impl B<'_, '_> {
             let lty = self.ir.locals[l as usize].ty;
             if v != NONE {
                 self.ir.param_vals.push(v);
-                // Preserve `VF_SPLIT_FUTURE` when an outer `let f = async { ... };` is captured by a later `async` block.
+                // Prior sibling closure / `async` block summaries are already computed: preserve `VF_SUMMARIZED`
+                // (return/capture split) or `VF_SPLIT_FUTURE` when captured by a later nested closure/`async` block.
                 let p = self.tb.body.parent[root as usize];
                 if p != concorde_check::ast::NONE
                     && self.kind(p) == k::STMT_LET
                     && let Some(&init) = self.kids(p).last()
                     && init != root
-                    && self.kind(init) == k::E_BLOCK
-                    && self.fl(init) & k::F_ASYNC != 0
+                    && matches!(self.kind(init), k::E_CLOSURE | k::E_BLOCK)
                     && let Some(&ici) = self.k.closures.get(&init)
                     && self.k.closure_summaries.get(ici).is_some_and(|s| s.known)
                 {
-                    self.set_val_flag(v, VF_SPLIT_FUTURE);
+                    if self.kind(init) == k::E_CLOSURE && self.cx.tys.kind(lty) == tk::CLOSURE {
+                        self.set_val_flag(v, VF_SUMMARIZED);
+                        self.k.val_closures.push((v, ici));
+                    } else if self.kind(init) == k::E_BLOCK && self.fl(init) & k::F_ASYNC != 0 {
+                        self.set_val_flag(v, VF_SPLIT_FUTURE);
+                    }
                 }
             }
             if all_by_val && !is_async_closure && (is_move_closure || !self.is_copy(lty)) {
@@ -298,6 +303,7 @@ impl B<'_, '_> {
             }
             if has_summary {
                 self.set_val_flag(r, VF_SUMMARIZED);
+                self.k.val_closures.push((r, ci));
             }
         } else if is_async_block && has_summary {
             self.set_val_flag(r, VF_SPLIT_FUTURE);

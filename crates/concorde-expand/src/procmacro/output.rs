@@ -355,8 +355,8 @@ impl Expander {
         let (kp, fp, lp, hp, ap, cp) = (
             out.kind.as_mut_ptr(),
             out.flags.as_mut_ptr(),
-            out.lo.as_mut_ptr(),
-            out.hi.as_mut_ptr(),
+            out.lo.tail_mut().as_mut_ptr(),
+            out.hi.tail_mut().as_mut_ptr(),
             out.aux.as_mut_ptr(),
             out.ctx.as_mut_ptr(),
         );
@@ -684,12 +684,12 @@ impl Expander {
         self.toks.aux.extend_from_slice(&staged.toks.aux);
         self.toks.ctx.extend_from_slice(&staged.toks.ctx);
         if shift == 0 || !has_local {
-            self.toks.lo.extend_from_slice(&staged.toks.lo);
-            self.toks.hi.extend_from_slice(&staged.toks.hi);
+            self.toks.lo.extend_from_col(&staged.toks.lo);
+            self.toks.hi.extend_from_col(&staged.toks.hi);
         } else {
             self.toks.lo.reserve(n);
             self.toks.hi.reserve(n);
-            for (&lo, &hi) in staged.toks.lo.iter().zip(&staged.toks.hi) {
+            for (&lo, &hi) in staged.toks.lo.iter().zip(staged.toks.hi.iter()) {
                 let adj = if lo >= local_base { shift } else { 0 };
                 self.toks.lo.push(lo.wrapping_add(adj));
                 self.toks.hi.push(hi.wrapping_add(adj));
@@ -717,8 +717,8 @@ impl Expander {
             (
                 out_toks.kind.as_mut_ptr().add(start),
                 out_toks.flags.as_mut_ptr().add(start),
-                out_toks.lo.as_mut_ptr().add(start),
-                out_toks.hi.as_mut_ptr().add(start),
+                out_toks.lo.tail_end_mut_ptr(),
+                out_toks.hi.tail_end_mut_ptr(),
                 out_toks.aux.as_mut_ptr().add(start),
                 out_toks.ctx.as_mut_ptr().add(start),
             )

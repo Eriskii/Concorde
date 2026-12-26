@@ -80,6 +80,166 @@ fn f() {
     assert!(two.contains(&k::E_BINARY), "{two:?}");
 }
 
+fn expand_function(code: &str) -> Expander {
+    let (mut ex, mut syn) = setup(code);
+    ex.start();
+    ex.run(&mut syn, 8).unwrap();
+    let f = ex.arena.children(0).find(|&c| ex.arena.kind(c) == k::FN).unwrap();
+    let leaves = ex.body_leaves(f as u32);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    ex
+}
+
+#[test]
+fn forwarded_statement_can_introduce_bindings_and_items() {
+    let ex = expand_function(r#"
+macro_rules! pair { () => { let x = 1; let y = x; }; }
+macro_rules! local { () => { fn inner() {} }; }
+macro_rules! invoke { ($e:expr) => { if true { $e; } }; }
+fn f() { invoke!(pair!()); invoke!(local!()); }
+"#);
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    let a = &ex.arena;
+    let mut roots = vec![];
+    for s in 0..a.len() {
+        if let Some(m) = a.statement_macro(s) {
+            let mut r = ex.expansions[ex.exp_of[&(m as u32)] as usize].root as usize;
+            while r < a.len() && a.parent[r] == m as u32 {
+                roots.push(a.kind(r));
+                r = a.end(r);
+            }
+        }
+    }
+    assert_eq!(roots, [k::STMT_LET, k::STMT_LET, k::FN]);
+}
+
+#[test]
+fn bare_macro_at_end_of_statement_list_keeps_statement_position() {
+    // 1. Direct chained form (may collapse in token space onto `STMT_MACRO`): still expands cleanly to `[NONE, STMT_LET]`.
+    let ex = expand_function(r#"
+macro_rules! empty { () => {}; }
+macro_rules! outer { () => { empty!() }; }
+macro_rules! declare { () => { let x = 1; x }; }
+macro_rules! chain { () => { declare!() }; }
+fn f() -> i32 { outer!(); chain!{} }
+"#);
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "{:?}", ex.syntax_errors);
+    let a = &ex.arena;
+    let stmt_roots: Vec<_> = (0..a.len())
+        .filter_map(|i| {
+            let m = a.statement_macro(i).or_else(|| (a.kind(i) == k::STMT_MACRO).then_some(i))?;
+            let &e = ex.exp_of.get(&(m as u32))?;
+            Some(ex.expansions[e as usize].root)
+        })
+        .collect();
+    assert_eq!(stmt_roots.len(), 2);
+    assert_eq!(stmt_roots[0], concorde_expand::arena::NONE);
+    assert_eq!(a.kind(stmt_roots[1] as usize), k::STMT_LET);
+
+    // 2. Unchained `STMT_EXPR(E_MACRO)` form (`#[allow(unused)]` disables token-space chaining): exercises
+    //    `Arena::statement_macro` directly on `STMT_EXPR` roots appended outside their parent's original subtree.
+    let ex2 = expand_function(r#"
+macro_rules! empty { () => {}; }
+macro_rules! outer { () => { #[allow(unused)] empty!() }; }
+macro_rules! declare { () => { let x = 1; x }; }
+macro_rules! chain { () => { #[allow(unused)] declare!() }; }
+fn f() -> i32 { outer!(); chain!{} }
+"#);
+    assert!(ex2.diags.is_empty(), "{:?}", ex2.diags);
+    assert!(ex2.syntax_errors.is_empty(), "{:?}", ex2.syntax_errors);
+    let a2 = &ex2.arena;
+    let roots2: Vec<_> = (0..a2.len())
+        .filter_map(|i| a2.statement_macro(i))
+        .map(|m| ex2.expansions[ex2.exp_of[&(m as u32)] as usize].root)
+        .collect();
+    assert_eq!(roots2.len(), 2);
+    assert_eq!(roots2[0], concorde_expand::arena::NONE);
+    assert_eq!(a2.kind(roots2[1] as usize), k::STMT_LET);
+}
+
+#[test]
+fn macro_tail_delimiters_determine_the_fragment() {
+    let ex = expand_function(r#"
+macro_rules! pair { () => { let x = 1; x }; }
+fn f() -> i32 { pair!{} }
+"#);
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    assert!(ex.expansions.iter().any(|e| ex.arena.kind(e.root as usize) == k::STMT_LET));
+
+    let ex = expand_function(r#"
+macro_rules! value { () => { 1 + 2 }; }
+macro_rules! forward { ($e:expr) => { $e }; }
+fn f() -> i32 { forward!(value!()) }
+"#);
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    assert!(ex.expansions.iter().any(|e| ex.arena.kind(e.root as usize) == k::E_BINARY));
+}
+
+#[test]
+fn statements_do_not_cross_expression_boundaries() {
+    for body in ["let _ = $e;", "($e);", "$e", "$e + 1;", "f($e);", "{ pair!() }"] {
+        let code = format!(
+            "macro_rules! pair {{ () => {{ let x = 1; x }}; }}
+             macro_rules! invoke {{ ($e:expr) => {{ {body} }}; }}
+             fn f() {{ invoke!(pair!()); }}"
+        );
+        let ex = expand_function(&code);
+        assert!(!ex.syntax_errors.is_empty(), "unexpectedly accepted {body}");
+    }
+    let ex = expand_function("macro_rules! pair { () => { let x = 1; x }; } fn f() { pair!() }");
+    assert!(!ex.syntax_errors.is_empty(), "unexpectedly accepted a non-braced tail");
+}
+
+#[test]
+fn k_hash_builtin_parses_in_body_while_keeping_variable_k() {
+    let ex = expand_function(
+        r#"
+fn f(k: u32) -> usize {
+    let _ = k + 1;
+    let k#deref(x) = k;
+    let _ = x;
+    const { k#offset_of(Self, Some.0) }
+}
+"#,
+    );
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "{:?}", ex.syntax_errors);
+    let kinds: Vec<u16> = (0..ex.arena.len()).map(|i| ex.arena.kind(i)).collect();
+    assert!(kinds.contains(&concorde_syntax::ast::E_BUILTIN), "expected E_BUILTIN for k#offset_of");
+    assert!(kinds.contains(&concorde_syntax::ast::PAT_BOX), "expected PAT_BOX for k#deref");
+}
+
+#[test]
+fn forwarded_expr_matches_single_opaque_tt_in_body() {
+    let ex = expand_function(
+        r#"
+macro_rules! probe {
+    (x) => { 10u32 };
+    ($i:ident) => { 20u32 };
+    ($t:tt) => { 30u32 };
+    ($($t:tt)*) => { 40u32 };
+}
+macro_rules! fwd { ($e:expr) => { probe!($e) }; }
+fn f() -> (u32, u32, u32) { (fwd!(x), fwd!(a::b), fwd!({ 3 })) }
+"#,
+    );
+    assert!(ex.diags.is_empty(), "{:?}", ex.diags);
+    assert!(ex.syntax_errors.is_empty(), "{:?}", ex.syntax_errors);
+    let lits: Vec<String> = ex
+        .expansions
+        .iter()
+        .filter_map(|e| {
+            let r = e.root as usize;
+            (e.root != concorde_expand::arena::NONE && ex.arena.kind(r) == k::E_LIT).then(|| {
+                let t = ex.arena.payload[r] as usize;
+                String::from_utf8_lossy(ex.src.text(ex.toks.lo[t], ex.toks.hi[t])).into_owned()
+            })
+        })
+        .collect();
+    assert_eq!(lits, ["30u32", "30u32", "30u32"]);
+}
+
 #[test]
 fn format_args_becomes_a_dedicated_node() {
     let code = r#"

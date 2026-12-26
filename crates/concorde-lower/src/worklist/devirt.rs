@@ -133,9 +133,9 @@ pub(super) fn inspect_callee_sig(ops: &[Op], f_lo: usize, n_ops: usize) -> Optio
                     let ao = ops[j];
                     let reg = ao.flags & 7;
                     if ao.code == OP_ARG {
-                        if reg < 4 {
+                        if reg < 8 {
                             rmask |= 1u8 << reg;
-                            if ao.ty == TY_I128 && reg + 1 < 4 {
+                            if ao.ty == TY_I128 && reg + 1 < 8 {
                                 rmask |= 1u8 << (reg + 1);
                             }
                         } else {
@@ -223,16 +223,19 @@ fn inspect_call_site(ops: &[Op], ci: usize, n_ops: usize) -> Option<CallSiteSig>
         while k < n_ops && matches!(ops[k].code, OP_RETVAL | OP_RETVALF) {
             let ro = ops[k];
             let reg = ro.flags & 7;
-            if reg >= 4 {
-                return None;
-            }
             if ro.code == OP_RETVALF {
+                if reg >= 4 {
+                    return None;
+                }
                 call_ret_fregs |= 1u8 << reg;
                 k += 1;
                 continue;
             }
+            if reg >= 8 {
+                return None;
+            }
             call_ret_regs |= 1u8 << reg;
-            if ro.ty == TY_I128 && reg + 1 < 4 {
+            if ro.ty == TY_I128 && reg + 1 < 8 {
                 call_ret_regs |= 1u8 << (reg + 1);
             }
             k += 1;
@@ -293,11 +296,24 @@ struct PolySite {
 /// Whole-program closed-world vtable devirtualization (1-impl direct + optional 2-impl & 3-impl exact guarded
 /// polymorphic dispatch when `allow_poly` is true).
 /// Returns total virtual call sites rewritten (`1-impl + 2-impl + 3-impl`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn devirt_vtable_calls(
     m: &mut ModuleBuf,
     ceval_blocked: impl Fn(u32) -> bool,
     ceval_sigs: &FxSet<(u32, u64)>,
     allow_poly: bool,
+) -> usize {
+    devirt_vtable_calls_live(m, ceval_blocked, ceval_sigs, allow_poly, None)
+}
+
+/// Reachability-gated vtable devirtualization: when `live_starts` (`(plan.starts, plan.live)`) is provided,
+/// skips virtual call sites inside unreachable functions and reuses the live start table for polymorphic expansion.
+pub(crate) fn devirt_vtable_calls_live(
+    m: &mut ModuleBuf,
+    ceval_blocked: impl Fn(u32) -> bool,
+    ceval_sigs: &FxSet<(u32, u64)>,
+    allow_poly: bool,
+    live_starts: Option<(&[u32], &[bool])>,
 ) -> usize {
     if m.virt_call_sites.is_empty() || m.vtable_method_sigs.is_empty() || m.relocs.is_empty() {
         m.vtable_method_sigs.clear();
@@ -378,6 +394,12 @@ pub(crate) fn devirt_vtable_calls(
         for &(idx, meth, sig_hash) in &sites {
             if sig_hash == 0 {
                 continue;
+            }
+            if let Some((starts, live)) = live_starts {
+                let k = starts.partition_point(|&st| st <= idx);
+                if k == 0 || !live[k - 1] {
+                    continue;
+                }
             }
             let Some(&tset) = key_targets.get(&(meth, sig_hash)) else {
                 continue;
@@ -486,7 +508,7 @@ pub(crate) fn devirt_vtable_calls(
     }
 
     let (rewritten_2, rewritten_3, rewritten_4) = if !poly_candidates.is_empty() {
-        expand_polymorphic_devirt(m, poly_candidates)
+        expand_polymorphic_devirt(m, poly_candidates, live_starts)
     } else {
         (0, 0, 0)
     };
@@ -510,17 +532,28 @@ pub(crate) fn devirt_vtable_calls(
 /// Expands validated 2-impl, 3-impl, and 4-impl polymorphic virtual call sites by rewriting each enclosing caller
 /// function at the tail of `m.ops[m.n_ops..]`, redirecting `m.func_first_op` and remapping all blocks owned by that
 /// function.
-fn expand_polymorphic_devirt(m: &mut ModuleBuf, mut poly_sites: Vec<PolySite>) -> (usize, usize, usize) {
+fn expand_polymorphic_devirt(
+    m: &mut ModuleBuf,
+    mut poly_sites: Vec<PolySite>,
+    live_starts: Option<(&[u32], &[bool])>,
+) -> (usize, usize, usize) {
     let orig_n_ops = m.n_ops;
     let orig_n_blocks = m.n_blocks;
     let n_funcs = m.n_funcs;
     let ops_cap = m.ops.as_slice().len();
     let blks_cap = m.block_first_op.as_slice().len();
 
-    // Build sorted list of all real function start op indices from `func_first_op`.
-    let zero_ffo_count = m.func_first_op.as_slice()[..n_funcs].iter().filter(|&&o| o == 0).count();
+    // Build sorted list of real function start op indices (reusing `live_starts` directly when available).
     let mut fn_starts: Vec<u32> = Vec::new();
-    {
+    if let Some((starts, live)) = live_starts {
+        let ops = &m.ops.as_slice()[..orig_n_ops];
+        for (&o, &is_live) in starts.iter().zip(live) {
+            if is_live && (o as usize) < orig_n_ops && ops[o as usize].code == OP_PROLOGUE {
+                fn_starts.push(o);
+            }
+        }
+    } else {
+        let zero_ffo_count = m.func_first_op.as_slice()[..n_funcs].iter().filter(|&&o| o == 0).count();
         let ffo = &m.func_first_op.as_slice()[..n_funcs];
         let ops = &m.ops.as_slice()[..orig_n_ops];
         for &o in ffo {
@@ -528,9 +561,9 @@ fn expand_polymorphic_devirt(m: &mut ModuleBuf, mut poly_sites: Vec<PolySite>) -
                 fn_starts.push(o);
             }
         }
+        fn_starts.sort_unstable();
+        fn_starts.dedup();
     }
-    fn_starts.sort_unstable();
-    fn_starts.dedup();
     if fn_starts.is_empty() {
         return (0, 0, 0);
     }

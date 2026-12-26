@@ -55,16 +55,11 @@ impl Fx<'_, '_, '_> {
             Some(c) if c.node == n => c.value_ty,
             _ => self.nty(n)?,
         };
-        // `const { .. }` runs at compile time; one of a zero-sized type (`const { assert!(..) }`) leaves nothing to
-        // do at run time. Others are their value, evaluated at compile time (`ceval.rs`: a const heap allocation of
-        // `ThinBox::new_unsize_zst`'s), else where they stand.
-        if self.fl(n) & k::F_CONST != 0 {
-            if self.tl(t)?.size == 0 {
-                return Ok(V::Zst);
-            }
-            if let Some(v) = self.const_block_evaluated(n, t)? {
-                return Ok(v);
-            }
+        // Inline `const { .. }` blocks (including ZST `const { assert!(...) }`) must succeed at compile time.
+        // Inside `ceval.mode`, lower the block body directly for the interpreter instead of recursing.
+        if self.fl(n) & k::F_CONST != 0 && !self.cx.ceval.mode {
+            let cv = self.cx.eval_anon(self.tb.def, n, &self.args, t)?;
+            return self.cval_value(&cv, t)?.ok_or_else(|| "inline const result has the wrong size".into());
         }
         if self.cx.prov.as_ref().is_some_and(|p| !p.ex.inline_asms.is_empty()) && self.fl(n) & k::F_BLOCK_LABEL == 0 {
             let kids = self.kids(n);
@@ -995,7 +990,7 @@ impl Fx<'_, '_, '_> {
         enum StagedRet {
             None,
             Scalar(u8, concorde_codegen::ir::Slot),
-            Multi([concorde_codegen::ir::Slot; 4], usize),
+            Multi([concorde_codegen::ir::Slot; 8], usize),
         }
         let mut staged = StagedRet::None;
         // A value being made in the sret place when the function returns early (`return` inside the value returned:
@@ -1069,7 +1064,7 @@ impl Fx<'_, '_, '_> {
                         staged = StagedRet::Scalar(TY_I128, s);
                     }
                 }
-                RetAbi::W24 | RetAbi::W32 => {
+                RetAbi::W24 | RetAbi::W32 | RetAbi::W40 | RetAbi::W48 | RetAbi::W56 | RetAbi::W64 => {
                     let n = abi.words() as usize;
                     if !need_stage
                         && let V::Mem(p) = v
@@ -1080,7 +1075,7 @@ impl Fx<'_, '_, '_> {
                         && o + p.off + rtl.size <= crate::place::reach(TY_I64)
                     {
                         let slot = o + p.off;
-                        let mut ws = [0 as concorde_codegen::ir::Slot; 4];
+                        let mut ws = [0 as concorde_codegen::ir::Slot; 8];
                         for (k, w) in ws[..n].iter_mut().enumerate() {
                             *w = slot + (k as u32) * 8;
                         }

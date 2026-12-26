@@ -223,12 +223,11 @@ impl Solver<'_> {
                     }
                 }
                 CandKind::Env => {
-                    // Prefer an exact match (no deferred proj) over a deferred match (docs/TYPES.md rule 664).
-                    // Also accept an exact match against the winning `Clause::Trait` args (verified by `CANDEVAL`),
-                    // and reject deferred matches equating an abstract/opaque projection with a distinct head
-                    // (e.g. `<<O as Iterator>::Item as Iterator>::Item = Ty` matching `<O as Iterator>::Item`).
-                    const ABSTRACT_PROJ: u32 =
-                        tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
+                    // An environment projection equality applies only when it matches the goal directly (`st.deferred`
+                    // empty) or matches the winning `Clause::Trait` args (whose deferred equalities were already
+                    // verified by `CANDEVAL`). Unrelated concrete projections can defer against any rigid head
+                    // including type params (`<() as Has>::X: Convert<Item = U>` does NOT imply `<T as Convert>::Item
+                    // = U` for `T: Convert`; docs/TYPES.md rule 664).
                     let cls = super::solver::env_clauses(self.table.envs, &self.envs, env);
                     let win_args = match cls.get(sel.rec as usize) {
                         Some(&Clause::Trait { args: wa, .. }) => Some(self.tcx.list(wa)),
@@ -246,25 +245,14 @@ impl Solver<'_> {
                                     break;
                                 }
                                 st.reset(0);
-                                if clause_matches(&self.tcx, al, args, st) {
-                                    if st.deferred.is_empty()
+                                if clause_matches(&self.tcx, al, args, st)
+                                    && (st.deferred.is_empty()
                                         || win_args.is_some_and(|wa| {
                                             al.len() >= ntr && al[..ntr] == wa[..] && al[ntr..] == args[ntr..]
-                                        })
-                                    {
-                                        found = Some(term);
-                                        break;
-                                    }
-                                    let is_abs_proj = |x: u32| {
-                                        x != 0
-                                            && x != UNSET
-                                            && x & CONST_TAG == 0
-                                            && self.tcx.kind(x) == tk::ALIAS_PROJ
-                                            && self.tcx.flags(x) & ABSTRACT_PROJ != 0
-                                    };
-                                    if st.deferred.iter().all(|&(p, t, _)| !is_abs_proj(p) && !is_abs_proj(t)) {
-                                        found = found.or(Some(term));
-                                    }
+                                        }))
+                                {
+                                    found = Some(term);
+                                    break;
                                 }
                             }
                         }
@@ -472,15 +460,15 @@ impl Solver<'_> {
                     })
             {
                 let mut elems_stack = [0u32; 8];
-                let elems_heap: Vec<u32>;
-                let elems: &[u32] = {
+                let mut elems_heap: Vec<u32>;
+                let elems: &mut [u32] = {
                     let l = self.tcx.list(e[2]);
                     if l.len() <= 8 {
                         elems_stack[..l.len()].copy_from_slice(l);
-                        &elems_stack[..l.len()]
+                        &mut elems_stack[..l.len()]
                     } else {
                         elems_heap = l.to_vec();
-                        &elems_heap
+                        &mut elems_heap
                     }
                 };
                 if !is_leaf_wake {
@@ -492,9 +480,9 @@ impl Solver<'_> {
                         return Step::Done(Answer::of(Status::Ambig));
                     }
                 }
-                let (canon, vars) = self.tcx.canonicalize_cow(elems);
-                let l = self.tcx.intern_args_list(&canon);
-                let cenv = self.child_env(env, &canon);
+                let vars = self.tcx.canonicalize_in_place_small(elems);
+                let l = self.tcx.intern_args_list(elems);
+                let cenv = self.child_env(env, elems);
                 let pkey = Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, l, cenv, 0]);
                 let mut last = if is_leaf_wake { Some(pkey) } else { None };
                 return match self.child(g, pkey, &mut last) {
@@ -535,15 +523,15 @@ impl Solver<'_> {
             };
             let e = self.tcx.ent(a2);
             let mut elems_stack = [0u32; 8];
-            let elems_heap: Vec<u32>;
-            let elems: &[u32] = {
+            let mut elems_heap: Vec<u32>;
+            let elems: &mut [u32] = {
                 let l = self.tcx.list(e[2]);
                 if l.len() <= 8 {
                     elems_stack[..l.len()].copy_from_slice(l);
-                    &elems_stack[..l.len()]
+                    &mut elems_stack[..l.len()]
                 } else {
                     elems_heap = l.to_vec();
-                    &elems_heap
+                    &mut elems_heap
                 }
             };
             if e[0] != tk::ALIAS_PROJ || self.tcx.kind(elems[0]) == tk::INFER {
@@ -558,9 +546,9 @@ impl Solver<'_> {
                 nw.idx += 1;
                 continue;
             }
-            let (canon, vars) = self.tcx.canonicalize_cow(elems);
-            let l = self.tcx.intern_args_list(&canon);
-            let cenv = self.child_env(env, &canon);
+            let vars = self.tcx.canonicalize_in_place_small(elems);
+            let l = self.tcx.intern_args_list(elems);
+            let cenv = self.child_env(env, elems);
             match self.child(g, Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, l, cenv, 0]), &mut nw.last) {
                 None => {
                     self.nodes[g as usize].work = Work::Norm(nw);

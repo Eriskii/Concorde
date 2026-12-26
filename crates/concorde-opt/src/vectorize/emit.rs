@@ -552,7 +552,9 @@ fn decide(
     };
     // Registers: every vector of a round is live at once in the worst case.
     let regs = if arm { 30 } else { 14 };
-    while uf > 1 && (uf * vf > p.max_lanes || pressure * uf > regs || known.is_some_and(|n| n < (uf * vf) as u64 * 2)) {
+    while uf > 1
+        && (uf * vf > p.max_lanes || pressure * uf > regs || known.is_some_and(|n| n < (uf * vf) as u64 * 2))
+    {
         uf /= 2;
     }
     Ok(uf)
@@ -1143,8 +1145,9 @@ impl<'a> Gen<'a> {
                 RedKind::Int(op) => op,
                 _ => VecBinOp::Or,
             };
-            // The second loop runs a few rounds at most.
-            let wanted = if second { 1 } else { vals.len().clamp(1, 8) };
+            // The second loop runs a few rounds at most; 4 parallel accumulators already saturate Apple Silicon's
+            // 4-wide NEON pipes (2-cycle latency) while avoiding callee-saved `d8..d15` spills and WAR register reuse!
+            let wanted = if second { 1 } else { vals.len().clamp(1, 4) };
             for _ in 1..wanted {
                 let init = match red.kind {
                     RedKind::Int(op) => self.early(|g| g.splat_const(red.elem, identity(red.elem, op))),
@@ -2212,6 +2215,23 @@ impl<'a> Gen<'a> {
                         && g.p.bundles[bid as usize].elem == int
                     {
                         return g.emit_bundle_eq(bid, invs, false, k);
+                    }
+                    // Directly invert integer relational comparisons (`!(a >= b) == (b > a)`, etc.) to eliminate
+                    // `VecUn(Not)` on ARM64 and avoid double-`Not` on x86_64 when `CmGeS` is emulated!
+                    if let Node::Cmp { elem: ce, op, a, b } = g.p.graph.at(mask)
+                        && !ce.is_float()
+                    {
+                        match op {
+                            Cmp::Ge => return g.compare(ce, Cmp::Gt, b, a, int, k),
+                            Cmp::GeU => return g.compare(ce, Cmp::GtU, b, a, int, k),
+                            Cmp::Gt if supports(g.target, VecOp::Bin(VecBinOp::CmGeS), ce) => {
+                                return g.compare(ce, Cmp::Ge, b, a, int, k);
+                            }
+                            Cmp::GtU if supports(g.target, VecOp::Bin(VecBinOp::CmGeU), ce) => {
+                                return g.compare(ce, Cmp::GeU, b, a, int, k);
+                            }
+                            _ => {}
+                        }
                     }
                     let m = g.mask(mask, int, k);
                     g.un(int, U::Not, m)

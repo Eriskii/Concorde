@@ -192,18 +192,22 @@ pub(crate) fn generate(
             lowered.m.n_funcs,
         );
         if free_before_codegen {
-            // Reclaim dead front-end (`rest`: `Loaded` + `Expander` + `Cols` + `TokBufs`), `sworld`, and `teardown`
-            // (`TypedBody`s + `OnDemand`) in parallel BEFORE `codegen` allocates output/SSA buffers under high RSS
-            // (`>= 50%` of watchdog limit) or before heavy `-O1..O4/-Os/-Oz` SSA lifting on large crates (`>= 4k` fns),
-            // cutting peak RSS by 2–4 GiB with zero overhead on `-O0` or small crates.
+            // Reclaim dead front-end (`rest`: `Loaded` + `Expander` + `Cols` + `TokBufs`), `sworld`, all non-`paths`
+            // `Facts` tables (keeping only `facts.paths` for codegen diagnostics), and `teardown` (`TypedBody`s +
+            // `OnDemand`) in parallel BEFORE `codegen` allocates output/SSA buffers under high RSS (`>= 50%` of
+            // watchdog limit), before heavy `-O1..O4/-Os/-Oz` SSA lifting on large crates (`>= 4k` fns), or on giant
+            // `-O0` modules (`>= 32k` fns), cutting peak RSS by 2–4 GiB with zero overhead on small `-O0` crates.
+            let mut facts = facts;
+            let paths = std::mem::take(&mut facts.paths);
             std::thread::scope(|scope| {
                 if let Some(pm) = pm {
                     scope.spawn(move || drop(pm));
                 }
+                scope.spawn(move || drop(facts));
                 spawn_teardown(scope, cfg.threads, teardown, Some(DropRest(rest)), sworld);
             });
-            let r = codegen(cfg, sc, cr, &mut lowered, &facts.paths, &mut gpu, None, awake);
-            std::mem::forget((gpu, facts, lowered));
+            let r = codegen(cfg, sc, cr, &mut lowered, &paths, &mut gpu, None, awake);
+            std::mem::forget((gpu, paths, lowered));
             r?;
             return Ok((None, None));
         }
@@ -363,13 +367,13 @@ pub(crate) fn paced_superopt_budget(opt_mode: u8, n_funcs: usize) -> concorde_su
             if n_funcs <= 1_000 {
                 Duration::from_millis(200)
             } else if n_funcs <= 3_000 {
-                Duration::from_millis(1_500)
+                Duration::from_secs(1)
             } else if n_funcs <= 12_000 {
-                Duration::from_secs(5)
+                Duration::from_millis(2_500)
             } else if n_funcs <= 40_000 {
-                Duration::from_secs(12)
+                Duration::from_secs(5)
             } else {
-                Duration::from_secs(20)
+                Duration::from_secs(8)
             }
         }
         _ => {
@@ -512,19 +516,56 @@ fn mask_cold_superopt_candidates(
         return Vec::new();
     }
     let mut masked = Vec::new();
-    let mut non_glue_active = 0usize;
-    let mut glue_fids = Vec::new();
-    for (fid, slot) in fns.iter().enumerate() {
-        let Some(f) = slot.as_ref() else { continue };
-        if f.is_cold || f.blocks.is_empty() {
-            continue;
+    let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16);
+    let (non_glue_active, glue_fids) = if workers > 1 && n >= 2_048 {
+        let chunk = 512usize;
+        let n_chunks = n.div_ceil(chunk);
+        let fns_ro: &[Option<concorde_opt::ir::SsaFn>] = &*fns;
+        let parts: Vec<std::sync::OnceLock<(usize, Vec<usize>)>> =
+            (0..n_chunks).map(|_| std::sync::OnceLock::new()).collect();
+        concorde_cpu::shared_pool().for_each_claimed(n_chunks, workers, |ci| {
+            let lo = ci * chunk;
+            let hi = (lo + chunk).min(n);
+            let mut active = 0usize;
+            let mut glue = Vec::new();
+            for (fid, slot) in fns_ro[lo..hi].iter().enumerate() {
+                let Some(f) = slot.as_ref() else { continue };
+                if f.is_cold || f.blocks.is_empty() {
+                    continue;
+                }
+                if is_cold_superopt_glue_name(&f.name) {
+                    glue.push(lo + fid);
+                } else {
+                    active += 1;
+                }
+            }
+            let _ = parts[ci].set((active, glue));
+        });
+        let mut active = 0usize;
+        let mut glue = Vec::new();
+        for cell in parts {
+            if let Some((a, mut g)) = cell.into_inner() {
+                active += a;
+                glue.append(&mut g);
+            }
         }
-        if is_cold_superopt_glue_name(&f.name) {
-            glue_fids.push(fid);
-        } else {
-            non_glue_active += 1;
+        (active, glue)
+    } else {
+        let mut active = 0usize;
+        let mut glue = Vec::new();
+        for (fid, slot) in fns.iter().enumerate() {
+            let Some(f) = slot.as_ref() else { continue };
+            if f.is_cold || f.blocks.is_empty() {
+                continue;
+            }
+            if is_cold_superopt_glue_name(&f.name) {
+                glue.push(fid);
+            } else {
+                active += 1;
+            }
         }
-    }
+        (active, glue)
+    };
     // Always keep cold glue available if a crate has almost nothing else (e.g. a tiny `fmt` test).
     if non_glue_active >= 64 {
         for fid in glue_fids {
@@ -538,7 +579,7 @@ fn mask_cold_superopt_candidates(
     // functions ranked by `static_superopt_hotness` (loop depth + bitwise/branch/SIMD yield + call fan-in).
     let top_k = match *budget {
         concorde_superopt::BudgetSpec::Duration(d) if d < std::time::Duration::from_secs(45) && n > 4_096 => {
-            if d <= std::time::Duration::from_secs(5) { 2_048 } else { 6_144 }
+            if d <= std::time::Duration::from_secs(3) { 2_048 } else { 6_144 }
         }
         _ => return masked,
     };
@@ -548,7 +589,6 @@ fn mask_cold_superopt_candidates(
     let fns_ro: &[Option<concorde_opt::ir::SsaFn>] = &*fns;
     let chunk = 256usize;
     let n_chunks = n.div_ceil(chunk);
-    let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 16);
     let mut ranked: Vec<(u64, u16, u32, usize)> = if workers > 1 && n >= 2_048 {
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
         let call_fan_in: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
@@ -786,9 +826,10 @@ pub(crate) fn codegen(
             };
             let t_imports = ms(t);
             let mut runs = vec![];
-            // Wave 58: Rodata deduplication & string-tail merging (`--merge-rodata`, auto-on in `-Os`/`-Oz`).
+            // Wave 58 + Wave 120 (`FTLC #6`): Rodata deduplication & string-tail merging (`--merge-rodata`, auto-on in
+            // `-O2`/`-O3`/`-O4`/`-Os`/`-Oz`, guarded off for `--incremental` `PatchMap` / `pm_host` / `build_script`).
             // Runs before `concorde-opt` so deduplicated rodata offsets lift straight into `NativeReloc::RodataAddr`.
-            let rodata_note = if cfg.merge_rodata && !cfg.pm_host && !cfg.build_script {
+            let rodata_note = if cfg.merge_rodata && !cfg.pm_host && !cfg.build_script && !use_patch_map {
                 let t_ro = Instant::now();
                 let st = concorde_codegen::strip::merge_rodata(m);
                 Some((st, ms(t_ro)))
@@ -872,14 +913,17 @@ pub(crate) fn codegen(
             } else {
                 None
             };
-            // Wave 58: Compact EH / LSDA deduplication (`--compact-eh`, auto-on in `-Oz`).
-            if cfg.compact_eh && !cfg.pm_host {
+            // Wave 58 + Wave 120 (`FTLC #6`): Compact EH / LSDA deduplication (`--compact-eh`, auto-on in
+            // `-O2`/`-O3`/`-O4`/`-Os`/`-Oz`, guarded off for `--incremental` `PatchMap` / `pm_host`).
+            if cfg.compact_eh && !cfg.pm_host && !use_patch_map {
                 m.compact_eh = true;
             }
-            // Strip local `LC_SYMTAB` symbols on ephemeral `/tmp/concorde-pm-*/host` binaries (shrinking `strtab` +
-            // SHA-256 `codesign` overhead by ~30-40%), restoring `m.names` afterwards if `undo` will hand the shared
-            // module back to the target program's build (`RUST_BACKTRACE=1` on the target binary stays 100% intact).
-            let saved_names = if cfg.pm_host && crate::pm::strip_host_syms() && !m.names.is_empty() {
+            // Wave 120 (`FTLC #6`): Strip local `LC_SYMTAB`/`.symtab` symbols AFTER `concorde-opt` (so optimizer name
+            // heuristics like `I-07` slab & cold-glue ranking stay 100% intact under `-O3 -C strip=symbols`) and
+            // BEFORE Mach-O/ELF codegen (`RUST_BACKTRACE=1` on default builds & `--incremental` `PatchMap` stay intact;
+            // restores `m.names` afterwards if `undo` will hand the shared module back to the target program's build).
+            let strip_local = !use_patch_map && (cfg.strip_syms || (cfg.pm_host && crate::pm::strip_host_syms()));
+            let saved_names = if strip_local && !m.names.is_empty() {
                 let replacement = if m.exports.is_empty() {
                     Vec::new()
                 } else {
@@ -909,7 +953,7 @@ pub(crate) fn codegen(
                     cfg.target,
                     cfg.output_kind,
                     cfg.static_pie,
-                    cfg.pm_host,
+                    strip_local,
                     ls,
                     paths,
                     cfg.keep_going,
@@ -929,7 +973,7 @@ pub(crate) fn codegen(
                     cfg.target,
                     cfg.output_kind,
                     cfg.static_pie,
-                    cfg.pm_host,
+                    strip_local,
                     ls,
                     paths,
                     cfg.keep_going,
@@ -1183,13 +1227,13 @@ mod tests {
         use concorde_superopt::BudgetSpec::Duration;
         use std::time::Duration as D;
 
-        // `-O3` fast zero-bloat tier: tiny crates/optfuzz stay <= 200ms, rustc gets 20s.
+        // `-O3` fast zero-bloat tier: tiny crates/optfuzz stay <= 200ms, rustc gets 8s (paired w/ plateau early-exit).
         assert_eq!(paced_superopt_budget(om::O3, 50), Duration(D::from_millis(200)));
         assert_eq!(paced_superopt_budget(om::O3, 1_000), Duration(D::from_millis(200)));
-        assert_eq!(paced_superopt_budget(om::O3, 2_500), Duration(D::from_millis(1_500)));
-        assert_eq!(paced_superopt_budget(om::O3, 8_000), Duration(D::from_secs(5)));
-        assert_eq!(paced_superopt_budget(om::O3, 25_000), Duration(D::from_secs(12)));
-        assert_eq!(paced_superopt_budget(om::O3, 210_000), Duration(D::from_secs(20)));
+        assert_eq!(paced_superopt_budget(om::O3, 2_500), Duration(D::from_secs(1)));
+        assert_eq!(paced_superopt_budget(om::O3, 8_000), Duration(D::from_millis(2_500)));
+        assert_eq!(paced_superopt_budget(om::O3, 25_000), Duration(D::from_secs(5)));
+        assert_eq!(paced_superopt_budget(om::O3, 210_000), Duration(D::from_secs(8)));
 
         // `-O4` / `-Omax` deep nuclear tier: tiny kernels get 1s, rustc gets 60s.
         assert_eq!(paced_superopt_budget(om::INTENSE_MIN, 128), Duration(D::from_secs(1)));
@@ -1284,14 +1328,14 @@ mod tests {
         assert!(!fns[1].as_ref().unwrap().is_cold);
         assert!(fns[2].as_ref().unwrap().is_cold, "pre-existing is_cold must remain true after restore");
 
-        // 3. Parallel giant-module Top-K path (`n > 4_096`, budget <= 5s -> top_k = 2_048): keeps top hot loop/bitwise
+        // 3. Parallel giant-module Top-K path (`n > 4_096`, budget <= 3s -> top_k = 2_048): keeps top hot loop/bitwise
         // functions unmasked, masks cold tail deterministically, and restores every masked flag cleanly.
         let mut giant: Vec<Option<SsaFn>> = Vec::with_capacity(4_500);
         for i in 0..4_500u32 {
             let hot = i < 16;
             giant.push(Some(mk_fn(i, &format!("fn_{i}"), if hot { 2 } else { 0 }, hot)));
         }
-        let fast_budget = concorde_superopt::BudgetSpec::Duration(D::from_secs(5));
+        let fast_budget = concorde_superopt::BudgetSpec::Duration(D::from_millis(2_500));
         let giant_masked = mask_cold_superopt_candidates(&mut giant, &fast_budget, 256);
         assert_eq!(giant_masked.len(), 4_500 - 2_048);
         for i in 0..16usize {

@@ -343,7 +343,7 @@ pub(crate) fn body_paths_with(
     m: &mut Meter,
 ) -> u32 {
     let mut nc = NameCache::<NAME_CACHE>::new();
-    body_paths_core::<false, NAME_CACHE>(t, a, d0, crates, b, cnt_max, locals_cap, locals_buf, out, m, &mut nc, None)
+    body_paths_core::<false, NAME_CACHE>(t, a, d0, crates, b, cnt_max, locals_cap, locals_buf, out, m, &mut nc, None, None)
         .expect("two-pass body_paths_core always returns Some")
 }
 
@@ -352,6 +352,7 @@ pub(crate) fn body_paths_with(
 /// caches per-block glob `use` containers lazily, and consults a worker-persistent 4096-entry module-scope [`ModCache`].
 /// Returns `None` on rare edge cases (`size > fuel::WALK`, missing owner def, or fuel overflow) so the caller falls
 /// back to exact two-pass `body_count` + `body_paths_with`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn body_paths_single_pass(
     t: &Tab<'_>,
@@ -364,12 +365,31 @@ pub(crate) fn body_paths_single_pass(
     nc: &mut NameCache<FAST_NAME_CACHE>,
     mc: &mut ModCache,
 ) -> Option<u32> {
+    let mut bg = BlockGlobs::new();
+    body_paths_single_pass_with(t, a, d0, crates, b, locals_buf, out, nc, mc, &mut bg)
+}
+
+/// Like [`body_paths_single_pass`], reusing a worker-persistent [`BlockGlobs`] so per-body setup avoids a 320-byte
+/// stack memset when `nb == 0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn body_paths_single_pass_with(
+    t: &Tab<'_>,
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    crates: &[[u32; 4]],
+    b: u32,
+    locals_buf: &mut Vec<[u32; 4]>,
+    out: &mut Vec<[u32; 3]>,
+    nc: &mut NameCache<FAST_NAME_CACHE>,
+    mc: &mut ModCache,
+    bg: &mut BlockGlobs,
+) -> Option<u32> {
     if a.size(b) > fuel::WALK {
         return None;
     }
     nc.reset();
     let mut m = Meter::default();
-    body_paths_core::<true, FAST_NAME_CACHE>(t, a, d0, crates, b, 0, 0, locals_buf, out, &mut m, nc, Some(mc))
+    body_paths_core::<true, FAST_NAME_CACHE>(t, a, d0, crates, b, 0, 0, locals_buf, out, &mut m, nc, Some(mc), Some(bg))
 }
 
 /// Monotonic 128-bit 2-hash bloom filter over local symbol IDs bound so far in a body (`SINGLE = true` fast path).
@@ -414,6 +434,7 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
     m: &mut Meter,
     nc: &mut NameCache<NC>,
     mut mc: Option<&mut ModCache>,
+    mut bg: Option<&mut BlockGlobs>,
 ) -> Option<u32> {
     let first_out = out.len();
     let mut o = 0u32;
@@ -480,7 +501,9 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
     for bi in 0..nb {
         block_end[bi] = blocks[bi].0.wrapping_add(a.size(blocks[bi].0));
     }
-    let mut block_globs = BlockGlobs::new();
+    if SINGLE && let Some(bg) = bg.as_deref_mut() {
+        bg.reset_range(nb);
+    }
     let mut nested_until = 0u32;
     let mut nested_def = NONE;
     let mut nested_binds = true;
@@ -518,7 +541,7 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
                 m,
                 d_no_generics,
                 mc.as_deref_mut(),
-                SINGLE.then_some(&mut block_globs),
+                bg.as_deref_mut(),
             )
         };
         emit_rec!(i, p);
@@ -582,8 +605,8 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
                 if nb < BODY_BLOCKS {
                     blocks[nb] = (i, bm);
                     block_end[nb] = i.wrapping_add(a.size(i));
-                    if SINGLE {
-                        block_globs.reset_slot(nb);
+                    if SINGLE && let Some(bg) = bg.as_deref_mut() {
+                        bg.reset_slot(nb);
                     }
                     nb += 1;
                 } else {
@@ -685,7 +708,7 @@ fn body_paths_core<const SINGLE: bool, const NC: usize>(
                         m,
                         d_no_generics && dd == d,
                         mc.as_deref_mut(),
-                        SINGLE.then_some(&mut block_globs),
+                        bg.as_deref_mut(),
                     );
                     p = def_site_retry(t, a, d0, crates, &wd, i, x, dd, mmd, p, &mut o, m);
                 }

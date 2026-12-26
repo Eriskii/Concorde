@@ -57,16 +57,20 @@ pub(crate) struct WellKnown {
     pub wrap: [u32; 8],
     /// Reference-stripping adapters (`Cloned`, `Copied`): `Item = T` from `I.INNER`, outer `&` in `INNER`.
     pub deref_item: [u32; 2],
-    /// `&mut self` `Iterator`/`Peekable` consumers reading only `Item` (`TOP`).
-    pub mut_item_consumers: [u32; 12],
-    /// By-value `self` `Iterator` consumers reading only `Item` (`TOP`); index 0 is `Iterator::collect`.
-    pub val_item_consumers: [u32; 12],
+    /// `&mut self` `Iterator`/`DoubleEndedIterator`/`Peekable` consumers reading only `Item` (`TOP`).
+    pub mut_item_consumers: [u32; 16],
+    /// By-value `self` `Iterator`/`DoubleEndedIterator` consumers reading only `Item` (`TOP`); index 0 is `Iterator::collect`.
+    pub val_item_consumers: [u32; 13],
     pub zip_fns: [u32; 2],
     pub vec_push: u32,
     pub vec_as_slice: [u32; 2],
     pub vec_adt: u32,
     pub flat_map_adt: u32,
     pub option_map: u32,
+    pub option_and_then: u32,
+    slice_iters: [u32; 2],
+    /// Borrowing iterator methods returning `Option<Self::Item>` directly (never a callback's return value).
+    item_projections: [u32; 6],
     pub slice_concat: [u32; 2],
     pub pin_as_ref: [u32; 2],
     pub future_poll: u32,
@@ -123,6 +127,12 @@ impl WellKnown {
     #[inline]
     pub fn is_deref_item_iter(&self, cx: &Cx<'_>, t: u32) -> bool {
         Self::adt_of(cx, t).is_some_and(|d| Self::has(&self.deref_item, d))
+    }
+
+    #[inline]
+    pub fn projects_slice_item(&self, cx: &Cx<'_>, recv_ty: u32, method: u32) -> bool {
+        Self::has(&self.item_projections, method)
+            && Self::adt_of(cx, recv_ty).is_some_and(|d| Self::has(&self.slice_iters, d))
     }
 
     /// `Some((I, false))` for predicate/observer adapters, `Some((I, true))` for mapping adapters.
@@ -421,7 +431,7 @@ impl SharedCache {
     #[inline]
     pub(crate) fn well_known(&self, cx: &Cx<'_>) -> &WellKnown {
         self.well_known.get_or_init(|| {
-            const PATHS: [&str; 59] = [
+            const PATHS: [&str; 66] = [
                 "alloc::vec::Vec",                                             // 0
                 "core::iter::adapters::peekable::Peekable",                    // 1
                 "core::option::Option",                                        // 2
@@ -481,6 +491,13 @@ impl SharedCache {
                 "core::iter::traits::iterator::Iterator::Item",                // 56
                 "core::future::future::Future",                                // 57
                 "core::future::future::Future::Output",                        // 58
+                "core::iter::traits::double_ended::DoubleEndedIterator::next_back", // 59
+                "core::iter::traits::double_ended::DoubleEndedIterator::nth_back",  // 60
+                "core::iter::traits::double_ended::DoubleEndedIterator::rfind",     // 61
+                "core::iter::traits::double_ended::DoubleEndedIterator::try_rfold", // 62
+                "core::iter::traits::double_ended::DoubleEndedIterator::rfold",     // 63
+                "core::slice::iter::Iter",                                     // 64
+                "core::slice::iter::IterMut",                                  // 65
             ];
             let found = cx.f.defs_many(&PATHS);
             let get = |i: usize| found[i].unwrap_or(u32::MAX);
@@ -494,8 +511,8 @@ impl SharedCache {
             let refcell_adt = get(6);
             let once_cell_adt = found[7].or(found[8]).unwrap_or(u32::MAX);
             let flat_map_adt = get(9);
-            // Single fast `(len, first_byte)`-dispatched pass over `cx.f.syms` for all 21 well-known names.
-            let mut syms = [u32::MAX; 21];
+            // Single fast `(len, first_byte)`-dispatched pass over `cx.f.syms` for all 22 well-known names.
+            let mut syms = [u32::MAX; 22];
             let mut left = syms.len();
             for (i, s) in cx.f.syms.iter().enumerate() {
                 let bytes = s.as_bytes();
@@ -519,6 +536,7 @@ impl SharedCache {
                     (7, b'n') if s == "next_if" => 2,
                     (7, b'r') if s == "replace" => 13,
                     (8, b'p') if s == "peek_mut" => 1,
+                    (8, b'a') if s == "and_then" => 21,
                     (8, b'a') if s == "as_slice" => 5,
                     (10, b'n') if s == "next_if_eq" => 3,
                     (10, b'I') if s == "IntoFuture" => 20,
@@ -567,11 +585,12 @@ impl SharedCache {
                 deref_item: [get(24), get(25)],
                 mut_item_consumers: [
                     get(26), get(27), get(28), get(29), get(30), get(31), get(32), get(33),
+                    get(59), get(60), get(61), get(62),
                     inh(s_peek, syms[0]), inh(s_peek, syms[1]), inh(s_peek, syms[2]), inh(s_peek, syms[3]),
                 ],
                 val_item_consumers: [
                     get(34), get(35), get(36), get(37), get(38), get(39),
-                    get(40), get(41), get(42), get(43), get(44), get(45),
+                    get(40), get(41), get(42), get(43), get(44), get(45), get(63),
                 ],
                 zip_fns: [get(46), get(47)],
                 vec_push: inh(s_vec, syms[4]),
@@ -579,6 +598,9 @@ impl SharedCache {
                 vec_adt,
                 flat_map_adt,
                 option_map: inh(s_opt, syms[7]),
+                option_and_then: inh(s_opt, syms[21]),
+                slice_iters: [get(64), get(65)],
+                item_projections: [get(26), get(28), get(31), get(59), get(60), get(61)],
                 slice_concat: [inh(s_slice, syms[8]), inh(s_slice, syms[9])],
                 pin_as_ref: [inh(s_pin, syms[10]), inh(s_pin, syms[11])],
                 future_poll: get(48),

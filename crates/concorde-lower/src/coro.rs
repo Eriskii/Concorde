@@ -56,7 +56,7 @@ impl Cx<'_> {
             }
             if self.coro.active.contains(&x) {
                 // Recursive async fn referencing itself by value (e.g. `Box::pin(self_fn()).await`): install a
-                // temporary placeholder shape (> 32B -> `RetAbi::Ind`/`ArgAbi::Ind`), keep it out of the shared
+                // temporary placeholder shape (> 64B -> `RetAbi::Ind`/`ArgAbi::Ind`), keep it out of the shared
                 // `LayoutTable`, and fixed-point verify once the outer measurement finishes.
                 if self.coro.placeholders.is_empty() {
                     self.coro.saved_table = self.lc.table.take();
@@ -65,7 +65,7 @@ impl Cx<'_> {
                     self.coro.placeholders.push(x);
                 }
                 let placeholder = Rc::new(CoroShape {
-                    locals: vec![concorde_layout::calc_coro::SavedLocal { size: 40, align: 8, niche: None }],
+                    locals: vec![concorde_layout::calc_coro::SavedLocal { size: 72, align: 8, niche: None }],
                     variant_fields: vec![vec![0]],
                     conflicts: vec![1],
                 });
@@ -365,6 +365,8 @@ impl Fx<'_, '_, '_> {
             ArgAbi::W16 => irtys.push(ParamIr::Ty(TY_I128)),
             ArgAbi::W24 => irtys.push(ParamIr::Words(3)),
             ArgAbi::W32 => irtys.push(ParamIr::Words(4)),
+            ArgAbi::W40 => irtys.push(ParamIr::Words(5)),
+            ArgAbi::W48 => irtys.push(ParamIr::Words(6)),
             ArgAbi::Ind => irtys.push(ParamIr::Ty(TY_PTR)),
         }
         irtys.push(ParamIr::Ty(TY_I64));

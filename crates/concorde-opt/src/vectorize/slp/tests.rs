@@ -1798,3 +1798,303 @@ fn wave119_slp_horizontal_fmin_fmax_and_x64_float_clamp() {
         assert_eq!(d0.to_bits(), d1.to_bits(), "bit-exact IEEE-754 fmin4_64 mismatch!");
     }
 }
+
+#[test]
+fn wave125_ftlc_slp_partial_eq_ret_phi_tuple_and_wide8_live_jit() {
+    // 1. `BoolCmpReduce`: out-of-order & swapped `#[derive(PartialEq)]` on `4x u32`:
+    //    `(a[2] == b[2]) & (b[0] == a[0]) & (a[3] == b[3]) & (b[1] == a[1])`
+    //    -> must emit `2x VecLoad + 1x VecBin(Xor) + 1x VecAnyTrue + 1x ICmpImm(Eq, 0)` on ALL 3 targets!
+    let (mut c, p) = Code::new(76, &[Ty::Ptr, Ty::Ptr, Ty::Ptr]);
+    let mut eqs = [Val::INVALID; 4];
+    for (idx, &(k, swap)) in [(2i32, false), (0, true), (3, false), (1, true)].iter().enumerate() {
+        let a = c.load(Ty::I32, p[0], k * 4);
+        let b = c.load(Ty::I32, p[1], k * 4);
+        let (lhs, rhs) = if swap { (b, a) } else { (a, b) };
+        eqs[idx] = c.def(Ty::I8, |dst| Inst::ICmp { dst, ty: Ty::I32, op: ICmpOp::Eq, lhs, rhs });
+    }
+    let e01 = c.def(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::And, lhs: eqs[0], rhs: eqs[1] });
+    let e23 = c.def(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::And, lhs: eqs[2], rhs: eqs[3] });
+    let all_eq = c.def(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::And, lhs: e01, rhs: e23 });
+    c.store(Ty::I8, p[2], 0, all_eq);
+    let eq4_u32 = c.end();
+
+    for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos, OptTarget::X86_64Linux] {
+        let (f, n, _) = check(&eq4_u32, target, 1, 0..64);
+        assert_eq!(n, 1, "4x u32 PartialEq must vectorize via BoolCmpReduce on {target:?}");
+        assert!(
+            f.blocks[0].insts.iter().any(|i| matches!(i, Inst::VecAnyTrue { .. }))
+                && f.blocks[0].insts.iter().any(|i| matches!(i, Inst::VecBin { op: VecBinOp::Xor, .. })),
+            "4x u32 PartialEq must use Xor + VecAnyTrue on {target:?}:\n{}",
+            crate::dump::text(&f)
+        );
+        assert!(
+            !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::ICmp { ty: Ty::I32, .. })),
+            "4x u32 PartialEq must eliminate all scalar I32 ICmps on {target:?}:\n{}",
+            crate::dump::text(&f)
+        );
+    }
+
+    // 2. `BoolCmpReduce`: 32B (`2x V128`) `4x u64` `any(a != b)` + `4x u32` `is_all_zero` (zero-Xor!) + `4x f32` IEEE-754 `==`!
+    let (mut c, p) = Code::new(77, &[Ty::Ptr, Ty::Ptr, Ty::Ptr]);
+    let mut nes = [Val::INVALID; 4];
+    for k in 0..4usize {
+        let a = c.load(Ty::I64, p[0], k as i32 * 8);
+        let b = c.load(Ty::I64, p[1], k as i32 * 8);
+        nes[k] = c.def(Ty::I8, |dst| Inst::ICmp { dst, ty: Ty::I64, op: ICmpOp::Ne, lhs: a, rhs: b });
+    }
+    let o01 = c.def(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::Or, lhs: nes[0], rhs: nes[1] });
+    let o23 = c.def(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::Or, lhs: nes[2], rhs: nes[3] });
+    let any_ne = c.def(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::Or, lhs: o01, rhs: o23 });
+    c.store(Ty::I8, p[2], 0, any_ne);
+    let ne4_u64 = c.end();
+
+    for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos, OptTarget::X86_64Linux] {
+        let (f, n, _) = check(&ne4_u64, target, 1, 0..64);
+        assert_eq!(n, 1, "32B 4x u64 any(a != b) must vectorize on {target:?}");
+        assert!(
+            f.blocks[0].insts.iter().any(|i| matches!(i, Inst::VecAnyTrue { .. })),
+            "32B 4x u64 any(!=) must emit VecAnyTrue on {target:?}"
+        );
+    }
+
+    let (mut c, p) = Code::new(78, &[Ty::Ptr, Ty::Ptr]);
+    let mut zs = [Val::INVALID; 4];
+    for k in 0..4usize {
+        let a = c.load(Ty::I32, p[0], k as i32 * 4);
+        zs[k] = c.def(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I32, op: ICmpOp::Eq, lhs: a, imm: 0 });
+    }
+    let z01 = c.def(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::And, lhs: zs[0], rhs: zs[1] });
+    let z23 = c.def(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::And, lhs: zs[2], rhs: zs[3] });
+    let all_z = c.def(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::And, lhs: z01, rhs: z23 });
+    c.store(Ty::I8, p[1], 0, all_z);
+    let is_zero4 = c.end();
+    for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
+        let (f, n, _) = check(&is_zero4, target, 1, 0..64);
+        assert_eq!(n, 1, "4x u32 is_all_zero must vectorize on {target:?}");
+        assert!(
+            !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::VecBin { op: VecBinOp::Xor, .. })),
+            "4x u32 is_all_zero must elide Xor-with-0 on {target:?}:\n{}",
+            crate::dump::text(&f)
+        );
+    }
+
+    let (mut c, p) = Code::new(79, &[Ty::Ptr, Ty::Ptr, Ty::Ptr]);
+    let mut feqs = [Val::INVALID; 4];
+    for k in 0..4usize {
+        let a = c.load(Ty::F32, p[0], k as i32 * 4);
+        let b = c.load(Ty::F32, p[1], k as i32 * 4);
+        feqs[k] = c.def(Ty::I8, |dst| Inst::FCmp { dst, ty: Ty::F32, op: FCmpOp::Eq, lhs: a, rhs: b });
+    }
+    let f01 = c.def(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::And, lhs: feqs[0], rhs: feqs[1] });
+    let f23 = c.def(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::And, lhs: feqs[2], rhs: feqs[3] });
+    let fall = c.def(Ty::I8, |dst| Inst::IntBin { dst, ty: Ty::I8, op: IntBinOp::And, lhs: f01, rhs: f23 });
+    c.store(Ty::I8, p[2], 0, fall);
+    let eq4_f32 = c.end();
+    for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
+        let (f, n, _) = check(&eq4_f32, target, 1, 0..64);
+        assert_eq!(n, 1, "4x f32 PartialEq must vectorize via BoolCmpReduce on {target:?}");
+        assert!(
+            f.blocks[0].insts.iter().any(|i| matches!(i, Inst::VecBin { elem: VecElem::F32, op: VecBinOp::CmEq, .. })),
+            "4x f32 PartialEq must use CmEq for IEEE-754 NaN/-0.0 exactness on {target:?}"
+        );
+    }
+
+    // 3. Zero-store multi-register `Ret` tuple SLP (`Shape::TupleOut`):
+    //    `fn add_vec4_ret(a: &[f32; 4], b: &[f32; 4]) -> (f32, f32, f32, f32)` (0 stores!).
+    let mut fret = SsaFn::new(80, "add_vec4_ret_w125".into());
+    let b0 = fret.new_block();
+    let pa = fret.new_val(Ty::Ptr);
+    let pb = fret.new_val(Ty::Ptr);
+    fret.params = vec![(AbiReg::Gpr(0), Ty::Ptr, pa), (AbiReg::Gpr(1), Ty::Ptr, pb)];
+    let mut insts = vec![
+        Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+        Inst::Param { dst: pb, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+    ];
+    let mut rets = Vec::new();
+    for k in 0..4u8 {
+        let la = fret.new_val(Ty::F32);
+        let lb = fret.new_val(Ty::F32);
+        let s = fret.new_val(Ty::F32);
+        insts.push(Inst::Load { dst: la, ty: Ty::F32, ptr: pa, off: k as i32 * 4 });
+        insts.push(Inst::Load { dst: lb, ty: Ty::F32, ptr: pb, off: k as i32 * 4 });
+        insts.push(Inst::FltBin { dst: s, ty: Ty::F32, op: FltBinOp::FAdd, lhs: la, rhs: lb });
+        rets.push((AbiReg::Fpr(k), Ty::F32, s));
+    }
+    fret.blocks[b0.index()].insts = insts;
+    fret.blocks[b0.index()].term = Terminator::Ret(rets);
+    fret.verify().unwrap();
+
+    for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos, OptTarget::X86_64Linux] {
+        let mut fv = fret.clone();
+        assert_eq!(runs_of_stores(&mut fv, target), 1, "zero-store 4x f32 Ret tuple must SLP-vectorize on {target:?}");
+        fv.verify().unwrap();
+        assert!(
+            fv.blocks[0].insts.iter().any(|i| matches!(i, Inst::VecBin { elem: VecElem::F32, op: VecBinOp::FAdd, .. })),
+            "zero-store Ret tuple must emit VecBin(FAdd) on {target:?}:\n{}",
+            crate::dump::text(&fv)
+        );
+        let mut da = [0u8; 16];
+        let mut db = [0u8; 16];
+        for k in 0..4 {
+            da[k * 4..(k + 1) * 4].copy_from_slice(&(1.25f32 * (k as f32 + 1.0)).to_le_bytes());
+            db[k * 4..(k + 1) * 4].copy_from_slice(&(-0.5f32 * (k as f32 + 2.0)).to_le_bytes());
+        }
+        let run_one = |f: &SsaFn| {
+            use crate::vectorize::interp::{Mem, Region, run as interpret};
+            let mut mem = Mem::new(vec![
+                Region { base: 0x1000, data: da.to_vec(), writable: false },
+                Region { base: 0x2000, data: db.to_vec(), writable: false },
+            ]);
+            interpret(f, &[0x1000, 0x2000], &mut mem, 10_000).unwrap().end
+        };
+        assert_eq!(run_one(&fret), run_one(&fv), "Ret tuple interpreter mismatch on {target:?}");
+    }
+
+    // 4. Widened 32B `StoreWide2` (`8x f32` = `2x V128`): `dst[0..8] = a[0..8] * k + b[0..8]`:
+    //    must form ONE unified `StoreWide2` sharing 1 single `VecSplat(k)` across both 16B halves!
+    let (mut c, p) = Code::new(81, &[Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::F32]);
+    let mut vals = Vec::new();
+    for k in 0..8i32 {
+        let a = c.load(Ty::F32, p[0], k * 4);
+        let b = c.load(Ty::F32, p[1], k * 4);
+        let m = c.def(Ty::F32, |dst| Inst::FltBin { dst, ty: Ty::F32, op: FltBinOp::FMul, lhs: a, rhs: p[3] });
+        vals.push(c.def(Ty::F32, |dst| Inst::FltBin { dst, ty: Ty::F32, op: FltBinOp::FAdd, lhs: m, rhs: b }));
+    }
+    for (k, &v) in vals.iter().enumerate() {
+        c.store(Ty::F32, p[2], k as i32 * 4, v);
+    }
+    let saxpy8 = c.end();
+    for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos, OptTarget::X86_64Linux] {
+        let (f, n, _) = check(&saxpy8, target, 1, 0..64);
+        assert_eq!(n, 1, "8x f32 saxpy should form 1 unified StoreWide2 tree on {target:?}");
+        assert_eq!(vector_stores(&f), 2, "8x f32 StoreWide2 must emit 2x VecStore on {target:?}");
+        let splats = f.blocks[0].insts.iter().filter(|i| matches!(i, Inst::VecSplat { .. })).count();
+        assert_eq!(splats, 1, "8x f32 StoreWide2 must share 1 single VecSplat on {target:?}:\n{}", crate::dump::text(&f));
+    }
+
+    // 5. Loop-header `Phi` backedge tuple SLP (`Shape::TupleOut`): 4 sibling `f32` accumulators updated from memory
+    //    inside a loop without any stores -> packs into `VecLoad + VecBin(FMul) + VecBin(FAdd)`!
+    let mut fphi = SsaFn::new(82, "phi_tuple4_f32_w125".into());
+    let pe0 = fphi.new_block();
+    let phdr = fphi.new_block();
+    let pexit = fphi.new_block();
+    let base = fphi.new_val(Ty::Ptr);
+    let n_it = fphi.new_val(Ty::I64);
+    let z_i = fphi.new_val(Ty::I64);
+    let z_f = fphi.new_val(Ty::F32);
+    let s_k = fphi.new_val(Ty::F32);
+    fphi.params = vec![
+        (AbiReg::Gpr(0), Ty::Ptr, base),
+        (AbiReg::Gpr(1), Ty::I64, n_it),
+        (AbiReg::Fpr(0), Ty::F32, s_k),
+    ];
+    fphi.blocks[pe0.index()].insts = vec![
+        Inst::Param { dst: base, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+        Inst::Param { dst: n_it, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+        Inst::Param { dst: s_k, ty: Ty::F32, reg: AbiReg::Fpr(0) },
+        Inst::Const { dst: z_i, ty: Ty::I64, val: 0 },
+        Inst::Const { dst: z_f, ty: Ty::F32, val: 0 },
+    ];
+    fphi.blocks[pe0.index()].term = Terminator::Jump(phdr);
+    let iv = fphi.new_val(Ty::I64);
+    let iv_n = fphi.new_val(Ty::I64);
+    let mut acc = [Val::INVALID; 4];
+    let mut acc_n = [Val::INVALID; 4];
+    for k in 0..4 {
+        acc[k] = fphi.new_val(Ty::F32);
+        acc_n[k] = fphi.new_val(Ty::F32);
+    }
+    let mut phis = vec![crate::ir::Phi { dst: iv, ty: Ty::I64, args: vec![(pe0, z_i), (phdr, iv_n)] }];
+    for k in 0..4 {
+        phis.push(crate::ir::Phi { dst: acc[k], ty: Ty::F32, args: vec![(pe0, z_f), (phdr, acc_n[k])] });
+    }
+    fphi.blocks[phdr.index()].phis = phis;
+    let mut linsts = Vec::new();
+    for k in 0..4i32 {
+        let a = fphi.new_val(Ty::F32);
+        let b = fphi.new_val(Ty::F32);
+        let m = fphi.new_val(Ty::F32);
+        linsts.push(Inst::Load { dst: a, ty: Ty::F32, ptr: base, off: k * 4 });
+        linsts.push(Inst::Load { dst: b, ty: Ty::F32, ptr: base, off: 16 + k * 4 });
+        linsts.push(Inst::FltBin { dst: m, ty: Ty::F32, op: FltBinOp::FMul, lhs: a, rhs: s_k });
+        linsts.push(Inst::FltBin { dst: acc_n[k as usize], ty: Ty::F32, op: FltBinOp::FAdd, lhs: m, rhs: b });
+    }
+    linsts.push(Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 });
+    fphi.blocks[phdr.index()].insts = linsts;
+    fphi.blocks[phdr.index()].term =
+        Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_n, rhs: n_it, then_bb: phdr, else_bb: pexit };
+    fphi.blocks[pexit.index()].term = Terminator::Ret(
+        (0..4u8).map(|k| (AbiReg::Fpr(k), Ty::F32, acc_n[k as usize])).collect(),
+    );
+    fphi.verify().unwrap();
+    for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
+        let mut fv = fphi.clone();
+        assert_eq!(runs_of_stores(&mut fv, target), 1, "4x f32 Phi backedge tuple must SLP-vectorize on {target:?}");
+        fv.verify().unwrap();
+        assert!(
+            fv.blocks[phdr.index()].insts.iter().any(|i| matches!(i, Inst::VecBin { elem: VecElem::F32, op: VecBinOp::FAdd, .. })),
+            "4x f32 Phi backedge tuple must emit VecBin(FAdd) on {target:?}:\n{}",
+            crate::dump::text(&fv)
+        );
+    }
+
+    // Live Apple Silicon MAP_JIT verification across ALL Wave 125 shapes (incl. NaN / -0.0 / single-lane diffs)!
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        use crate::vectorize::neon_tests::jit;
+        let mut v_eq4 = eq4_u32.clone();
+        assert_eq!(runs_of_stores(&mut v_eq4, OptTarget::Arm64Macos), 1);
+        let mut v_feq4 = eq4_f32.clone();
+        assert_eq!(runs_of_stores(&mut v_feq4, OptTarget::Arm64Macos), 1);
+        let mut v_sax8 = saxpy8.clone();
+        assert_eq!(runs_of_stores(&mut v_sax8, OptTarget::Arm64Macos), 1);
+        let j = jit(vec![
+            crate::emit_a64::compile_fn(&eq4_u32).expect("eq4_u32"),
+            crate::emit_a64::compile_fn(&v_eq4).expect("eq4_u32_v"),
+            crate::emit_a64::compile_fn(&eq4_f32).expect("eq4_f32"),
+            crate::emit_a64::compile_fn(&v_feq4).expect("eq4_f32_v"),
+            crate::emit_a64::compile_fn(&saxpy8).expect("saxpy8"),
+            crate::emit_a64::compile_fn(&v_sax8).expect("saxpy8_v"),
+        ]);
+        let u_s: extern "C" fn(*const u32, *const u32, *mut u8) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let u_v: extern "C" fn(*const u32, *const u32, *mut u8) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        for (a, b, expect) in [
+            ([1u32, 2, 3, 4], [1, 2, 3, 4], 1u8),
+            ([1u32, 2, 3, 4], [1, 2, 3, 5], 0),
+            ([1u32, 2, 3, 4], [9, 2, 3, 4], 0),
+            ([0xFFFF_FFFF, 0, 0x8000_0000, 42], [0xFFFF_FFFF, 0, 0x8000_0000, 42], 1),
+        ] {
+            let (mut r0, mut r1) = (9u8, 9u8);
+            u_s(a.as_ptr(), b.as_ptr(), &mut r0);
+            u_v(a.as_ptr(), b.as_ptr(), &mut r1);
+            assert_eq!((r0, r1), (expect, expect), "live JIT eq4_u32 mismatch on {a:?} vs {b:?}");
+        }
+        let f_s: extern "C" fn(*const f32, *const f32, *mut u8) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f2")).unwrap()) };
+        let f_v: extern "C" fn(*const f32, *const f32, *mut u8) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f3")).unwrap()) };
+        for (a, b, expect) in [
+            ([1.0f32, -0.0, 3.5, -4.0], [1.0, 0.0, 3.5, -4.0], 1u8),
+            ([1.0f32, f32::NAN, 3.5, -4.0], [1.0, f32::NAN, 3.5, -4.0], 0),
+            ([1.0f32, 2.0, 3.5, -4.0], [1.0, 2.0, 3.5, -4.5], 0),
+        ] {
+            let (mut r0, mut r1) = (9u8, 9u8);
+            f_s(a.as_ptr(), b.as_ptr(), &mut r0);
+            f_v(a.as_ptr(), b.as_ptr(), &mut r1);
+            assert_eq!((r0, r1), (expect, expect), "live JIT eq4_f32 mismatch on {a:?} vs {b:?}");
+        }
+        let s_s: extern "C" fn(*const f32, *const f32, *mut f32, f32) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f4")).unwrap()) };
+        let s_v: extern "C" fn(*const f32, *const f32, *mut f32, f32) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f5")).unwrap()) };
+        let xa = [1.0f32, -2.5, 3.25, 4.0, -5.5, 6.0, 7.75, -8.0];
+        let xb = [0.5f32, 1.5, -2.0, 3.0, 4.5, -5.0, 6.25, 7.0];
+        let (mut o0, mut o1) = ([0f32; 8], [0f32; 8]);
+        s_s(xa.as_ptr(), xb.as_ptr(), o0.as_mut_ptr(), 2.25);
+        s_v(xa.as_ptr(), xb.as_ptr(), o1.as_mut_ptr(), 2.25);
+        assert_eq!(o0.map(f32::to_bits), o1.map(f32::to_bits), "live JIT 8x f32 StoreWide2 mismatch!");
+    }
+}

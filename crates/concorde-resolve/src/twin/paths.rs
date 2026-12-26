@@ -192,18 +192,35 @@ fn self_res(d0: &[[u32; 4]], d: u32, o: &mut u32, m: &mut Meter) -> u32 {
     r
 }
 
-/// Direct-mapped worker-persistent cache of module-scope `lex_lookup` results (`(mm, cr, w, ns_key) -> (res, flags)`).
+/// Direct-mapped worker-persistent cache of module-scope `lex_lookup` results (`(mm, cr, w, ns0) -> (res, flags)`).
 /// Pure function of immutable `Tab` tables, shared across all bodies resolved on the same worker thread.
 pub const MOD_CACHE: usize = 4096;
 
 pub struct ModCache {
+    epoch: u32,
+    slot_epoch: [u32; MOD_CACHE],
     key: [[u32; 4]; MOD_CACHE],
     val: [[u32; 2]; MOD_CACHE],
 }
 
 impl ModCache {
     pub fn new() -> Self {
-        ModCache { key: [[NONE; 4]; MOD_CACHE], val: [[0; 2]; MOD_CACHE] }
+        ModCache {
+            epoch: 1,
+            slot_epoch: [0; MOD_CACHE],
+            key: [[NONE; 4]; MOD_CACHE],
+            val: [[0; 2]; MOD_CACHE],
+        }
+    }
+
+    /// O(1) epoch reset so a worker-persistent `ModCache` can be reused across resolver passes without a 96 KiB memset.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.slot_epoch = [0; MOD_CACHE];
+            self.epoch = 1;
+        }
     }
 }
 
@@ -229,28 +246,10 @@ pub(super) fn def_has_generics(a: &Arena<'_>, d0: &[[u32; 4]], d: u32, o: &mut u
     *o & ovf::FUEL != 0
 }
 
-/// `first_named`: the first segment `w` of a path written in def `d` (module `mm`, crate `cr`): generic parameters of
-/// the enclosing items, then the module scope; a single-segment type path also tries the value namespace.
-pub fn first_named(
-    t: &Tab<'_>,
-    a: &Arena<'_>,
-    d0: &[[u32; 4]],
-    d: u32,
-    mm: u32,
-    cr: u32,
-    w: u32,
-    ns0: u32,
-    ns_last: u32,
-    n: u32,
-    flags: &mut u32,
-    o: &mut u32,
-    m: &mut Meter,
-) -> u32 {
-    first_named_cached(t, a, d0, d, mm, cr, w, ns0, ns_last, n, flags, o, m, false, None)
-}
-
-/// Like [`first_named`], optionally skipping the generic-parameter chain walk when the caller already proved `d` has
-/// no enclosing `GENERICS` nodes (`d_no_generics`) and consulting a worker-persistent module-scope [`ModCache`].
+/// `first_named_cached`: first segment `w` of a path written in def `d` (module `mm`, crate `cr`) in namespace `ns0`:
+/// generic parameters of enclosing items, then the module scope. Skips the generic-parameter chain walk when the caller
+/// proved `d` has no enclosing `GENERICS` nodes (`d_no_generics`), and optionally consults a worker-persistent
+/// module-scope [`ModCache`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn first_named_cached(
     t: &Tab<'_>,
@@ -261,8 +260,6 @@ pub(super) fn first_named_cached(
     cr: u32,
     w: u32,
     ns0: u32,
-    ns_last: u32,
-    n: u32,
     flags: &mut u32,
     o: &mut u32,
     m: &mut Meter,
@@ -286,24 +283,19 @@ pub(super) fn first_named_cached(
             }
             if has_generics(kd) {
                 r = generics_lookup(a, d0, x, ns0, w, o, m);
-                if r == 0 && n == 1 && ns_last == NS_TYPE {
-                    r = generics_lookup(a, d0, x, NS_VALUE, w, o, m);
-                }
             }
             x = d0[x as usize][3];
         }
         m.note(class::DEFS, f);
     }
     if r == 0 {
-        let single_ty = n == 1 && ns_last == NS_TYPE;
-        let ns_key = ns0 | ((single_ty as u32) << 2);
         if let Some(mc) = mc {
             let h = w.wrapping_mul(0x9E37_79B1)
                 ^ mm.wrapping_mul(0x85EB_CA77)
                 ^ cr.wrapping_mul(0xC2B2_AE35)
-                ^ ns_key.wrapping_mul(0x27D4_EB2D);
+                ^ ns0.wrapping_mul(0x27D4_EB2D);
             let slot = ((h ^ (h >> 16)) as usize) & (MOD_CACHE - 1);
-            if mc.key[slot] == [mm, cr, w, ns_key] {
+            if mc.slot_epoch[slot] == mc.epoch && mc.key[slot] == [mm, cr, w, ns0] {
                 *flags |= mc.val[slot][1];
                 return mc.val[slot][0];
             }
@@ -316,14 +308,9 @@ pub(super) fn first_named_cached(
                     fl |= pf::AMBIGUOUS;
                 }
             }
-            if r == 0 && single_ty {
-                let l = t.lex_lookup(mm, cr, NS_VALUE, w, NONE, none3, o, m);
-                if l.status == LK_FOUND {
-                    r = l.res;
-                }
-            }
             if (*o & !before_o) & ovf::FUEL == 0 {
-                mc.key[slot] = [mm, cr, w, ns_key];
+                mc.slot_epoch[slot] = mc.epoch;
+                mc.key[slot] = [mm, cr, w, ns0];
                 mc.val[slot] = [r, fl];
             }
             *flags |= fl;
@@ -334,12 +321,6 @@ pub(super) fn first_named_cached(
             r = l.res;
             if l.flags & 1 != 0 {
                 *flags |= pf::AMBIGUOUS;
-            }
-        }
-        if r == 0 && single_ty {
-            let l = t.lex_lookup(mm, cr, NS_VALUE, w, NONE, none3, o, m);
-            if l.status == LK_FOUND {
-                r = l.res;
             }
         }
     }
@@ -487,7 +468,7 @@ pub fn resolve_segs(
             return err(n, pf::UNRESOLVED);
         }
         let ns0 = if n == 1 { ns_last } else { NS_TYPE };
-        r = first_named(t, a, d0, d, mm, cr, w, ns0, ns_last, n, &mut flags, o, m);
+        r = first_named_cached(t, a, d0, d, mm, cr, w, ns0, &mut flags, o, m, false, None);
         if r == 0 {
             return err(n, flags | pf::UNRESOLVED);
         }

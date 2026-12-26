@@ -78,7 +78,6 @@ fn wants_gpu() -> bool {
         }
         let bs = cli::is_cargo_build_script(rargs);
         cli::apply_units(args);
-        cli::apply_strip_symbols(rargs, bs);
         // Cap global `cpu_threads` before any pool (`shared_pool`, `Loader::shared`, `Syn::shared`, `pm::hosts`)
         // spawns so concurrent Cargo `concorde check` / `concorde build` / `build_script_build` workers saturate
         // cores cleanly without 6x14 = 84-thread oversubscription (load avg spikes).
@@ -117,7 +116,6 @@ fn wants_gpu() -> bool {
         return false;
     }
     cli::apply_units(args);
-    cli::apply_strip_symbols(args, false);
     concorde_cpu::Capabilities::global().has_gpu()
 }
 
@@ -352,15 +350,12 @@ fn main() {
         let (cfg, out) = dispatch_rustc(rargs);
         let t0 = std::time::Instant::now();
         cli::apply_units(args);
-        cli::apply_strip_symbols(rargs, cli::is_cargo_build_script(rargs));
         concorde_gpu::boot::main_entered();
         concorde_cpu::crash::install();
         let report = out.report;
         return run(cfg, None, Some(out), report, t0);
     }
     cli::apply_units(args);
-    let strip_args = rustc_args.unwrap_or(args);
-    cli::apply_strip_symbols(strip_args, rustc_args.is_some() && cli::is_cargo_build_script(strip_args));
     let env_inc = std::env::var("CONCORDE_INCREMENTAL").ok();
     if !defer_gpu_boot_for_incremental(args, env_inc.as_deref()) {
         concorde_gpu::boot::main_entered();

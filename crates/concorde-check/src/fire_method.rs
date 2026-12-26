@@ -64,6 +64,10 @@ impl Chk<'_> {
             }
             return Fire::Wait;
         };
+        if self.bi[bi].waiting_method == g {
+            self.bi[bi].waiting_method = crate::ast::NONE;
+            self.bi[bi].probe_limit = crate::ast::NONE;
+        }
         let item = pick.item;
         let mut fargs = self.fresh_args(item);
         // Turbofish (a const argument replaces the const parameter's placeholder).

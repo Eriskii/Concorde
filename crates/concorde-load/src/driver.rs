@@ -137,13 +137,24 @@ impl Loader {
             crates.push(std_crate_row(spec, &cfg, target));
             crate_cfg.push(cfg);
             let wanted = if target.no_std_only {
-                matches!(spec.name, "core" | "alloc" | "compiler_builtins")
-            } else if graph::PROC_MACRO_CRATES.contains(&spec.name) {
-                opts.proc_macro
-            } else if graph::TEST_CRATES.contains(&spec.name) {
-                opts.test
+                match opts.std_tier {
+                    StdTier::CoreOnly => matches!(spec.name, "core" | "compiler_builtins"),
+                    StdTier::CoreAlloc | StdTier::FullStd => matches!(spec.name, "core" | "alloc" | "compiler_builtins"),
+                }
             } else {
-                spec.default
+                match opts.std_tier {
+                    StdTier::CoreOnly => matches!(spec.name, "core" | "compiler_builtins"),
+                    StdTier::CoreAlloc => matches!(spec.name, "core" | "alloc" | "compiler_builtins"),
+                    StdTier::FullStd => {
+                        if graph::PROC_MACRO_CRATES.contains(&spec.name) {
+                            opts.proc_macro
+                        } else if graph::TEST_CRATES.contains(&spec.name) {
+                            opts.test
+                        } else {
+                            spec.default
+                        }
+                    }
+                }
             };
             if opts.std && wanted {
                 let root = vendor

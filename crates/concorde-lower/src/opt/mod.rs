@@ -1269,16 +1269,16 @@ mod tests {
             // 16-byte struct copy `[16..32) -> [32..48)` via `OP_COPYN(16)`!
             Op { code: OP_COPYN, ty: TY_I8, flags: 0, d: 32, a: 16, b: 16 },
             // Take `&struct` at 32 -> `&struct.hi` at 40 via `OP_ADDI(+8)` -> `OP_COPY` -> `OP_LOAD`!
-            Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: 64, a: 32, b: 0 },
-            Op { code: OP_ADDI, ty: TY_PTR, flags: 0, d: 72, a: 64, b: 8 },
-            Op { code: OP_COPY, ty: TY_PTR, flags: 0, d: 80, a: 72, b: 0 },
-            Op { code: OP_LOAD, ty: TY_I64, flags: 0, d: 88, a: 80, b: 0 },
-            // Store `x0 + hi` via `OP_FRAMEADDR(96)` -> `OP_STORE` -> `OP_COPYN(8)` -> `OP_RETI`.
-            Op { code: OP_ADD, ty: TY_I64, flags: 0, d: 104, a: 16, b: 88 },
-            Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: 112, a: 96, b: 0 },
-            Op { code: OP_STORE, ty: TY_I64, flags: 0, d: 112, a: 104, b: 0 },
-            Op { code: OP_COPYN, ty: TY_I8, flags: 0, d: 120, a: 96, b: 8 },
-            Op { code: OP_RETI, ty: TY_I64, flags: 0, d: 0, a: 120, b: 0 },
+            Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: 128, a: 32, b: 0 },
+            Op { code: OP_ADDI, ty: TY_PTR, flags: 0, d: 136, a: 128, b: 8 },
+            Op { code: OP_COPY, ty: TY_PTR, flags: 0, d: 144, a: 136, b: 0 },
+            Op { code: OP_LOAD, ty: TY_I64, flags: 0, d: 152, a: 144, b: 0 },
+            // Store `x0 + hi` via `OP_FRAMEADDR(160)` -> `OP_STORE` -> `OP_COPYN(8)` -> `OP_RETI`.
+            Op { code: OP_ADD, ty: TY_I64, flags: 0, d: 168, a: 16, b: 152 },
+            Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: 232, a: 160, b: 0 },
+            Op { code: OP_STORE, ty: TY_I64, flags: 0, d: 232, a: 168, b: 0 },
+            Op { code: OP_COPYN, ty: TY_I8, flags: 0, d: 240, a: 160, b: 8 },
+            Op { code: OP_RETI, ty: TY_I64, flags: 0, d: 0, a: 240, b: 0 },
         ];
         let mut bops = Vec::new();
         let (nlen, _) = optimize_fn_ir(&mut ops, &[], &mut bops, 0, OptCfg::from_mode(opt_mode::O2, false));
@@ -1317,15 +1317,15 @@ mod tests {
                 Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 },
                 Op { code: OP_PARAM, ty: TY_I64, flags: 1, d: 24, a: 0, b: 0 },
                 Op { code: OP_COPYN, ty: TY_I8, flags: 0, d: 32, a: 16, b: 16 },
-                Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: 64, a: 32, b: 0 },
-                Op { code: OP_ADDI, ty: TY_PTR, flags: 0, d: 72, a: 64, b: 8 },
-                Op { code: OP_COPY, ty: TY_PTR, flags: 0, d: 80, a: 72, b: 0 },
-                Op { code: OP_LOAD, ty: TY_I64, flags: 0, d: 88, a: 80, b: 0 },
-                Op { code: OP_ADD, ty: TY_I64, flags: 0, d: 104, a: 16, b: 88 },
-                Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: 112, a: 96, b: 0 },
-                Op { code: OP_STORE, ty: TY_I64, flags: 0, d: 112, a: 104, b: 0 },
-                Op { code: OP_COPYN, ty: TY_I8, flags: 0, d: 120, a: 96, b: 8 },
-                Op { code: OP_RETI, ty: TY_I64, flags: 0, d: 0, a: 120, b: 0 },
+                Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: 128, a: 32, b: 0 },
+                Op { code: OP_ADDI, ty: TY_PTR, flags: 0, d: 136, a: 128, b: 8 },
+                Op { code: OP_COPY, ty: TY_PTR, flags: 0, d: 144, a: 136, b: 0 },
+                Op { code: OP_LOAD, ty: TY_I64, flags: 0, d: 152, a: 144, b: 0 },
+                Op { code: OP_ADD, ty: TY_I64, flags: 0, d: 168, a: 16, b: 152 },
+                Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: 232, a: 160, b: 0 },
+                Op { code: OP_STORE, ty: TY_I64, flags: 0, d: 232, a: 168, b: 0 },
+                Op { code: OP_COPYN, ty: TY_I8, flags: 0, d: 240, a: 160, b: 8 },
+                Op { code: OP_RETI, ty: TY_I64, flags: 0, d: 0, a: 240, b: 0 },
             ] {
                 m.push(op);
             }
@@ -1728,5 +1728,50 @@ mod tests {
                 assert_eq!(jit.call_i64(sym_hash("_arg_entry"), x, y).unwrap(), w1.wrapping_add(w2).wrapping_add(w3));
             }
         }
+    }
+
+    #[test]
+    fn wave120_fold_const_branches_and_magic_div_respect_indirect_store() {
+        // 1. `lower.cfg::fold_const_branches`: earlier BB takes `OP_FRAMEADDR` of slot `64`; current BB writes
+        //    `OP_CONST 64 = 0`, mutates `*ptr = param` via `OP_STORE`, then branches `OP_JMPZ 64 -> blk0`.
+        //    `OP_STORE` MUST clear tracked `consts` so `OP_JMPZ` is NOT falsely folded into unconditional `OP_BR`!
+        let mut ops = vec![
+            Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: 128, b: 0 },
+            Op { code: OP_PARAM, ty: TY_I8, flags: 0, d: 16, a: 0, b: 0 },
+            Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: 24, a: 64, b: 0 },
+            Op { code: OP_BR, ty: TY_I8, flags: 0, d: 0, a: 1, b: 0 },
+            // BB1 (op 4): `OP_CONST 64 = 0; OP_STORE [24] = 16; OP_JMPZ 64 -> blk2`
+            Op { code: OP_CONST, ty: TY_I8, flags: 0, d: 64, a: 0, b: 0 },
+            Op { code: OP_STORE, ty: TY_I8, flags: 0, d: 24, a: 16, b: 0 },
+            Op { code: OP_JMPZ, ty: TY_I8, flags: 0, d: 0, a: 64, b: 2 },
+            Op { code: OP_RETI, ty: TY_I8, flags: 0, d: 0, a: 64, b: 0 },
+            // BB2 (op 8)
+            Op { code: OP_RETI, ty: TY_I8, flags: 0, d: 0, a: 16, b: 0 },
+        ];
+        let mut bops = vec![1u32, 4, 8];
+        let blocks = [0u32, 1, 2];
+        let _ = cfg::simplify_cfg(&mut ops, &blocks, &mut bops, 0);
+        assert!(
+            ops.iter().any(|o| o.code == OP_JMPZ && o.a == 64),
+            "OP_STORE through prior-BB OP_FRAMEADDR pointer must invalidate consts and keep OP_JMPZ: {ops:?}"
+        );
+
+        // 2. `gvn::magic_div_rewrite`: `OP_CONST 64 = 3; OP_STORE [24] = param; OP_UDIV 72 = param / 64`
+        //    MUST NOT rewrite `OP_UDIV` using stale constant divisor `3`!
+        let div_ops = vec![
+            Op { code: OP_PROLOGUE, ty: TY_I64, flags: 0, d: 0, a: 128, b: 0 },
+            Op { code: OP_PARAM, ty: TY_I64, flags: 0, d: 16, a: 0, b: 0 },
+            Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: 24, a: 64, b: 0 },
+            Op { code: OP_BR, ty: TY_I8, flags: 0, d: 0, a: 1, b: 0 },
+            Op { code: OP_CONST, ty: TY_I64, flags: 0, d: 64, a: 3, b: 0 },
+            Op { code: OP_STORE, ty: TY_I64, flags: 0, d: 24, a: 16, b: 0 },
+            Op { code: OP_UDIV, ty: TY_I64, flags: 0, d: 72, a: 16, b: 64 },
+            Op { code: OP_RETI, ty: TY_I64, flags: 0, d: 0, a: 72, b: 0 },
+        ];
+        let div_bops = [1u32, 4];
+        assert!(
+            gvn::magic_div_rewrite(&div_ops, &div_bops, 0).is_none(),
+            "OP_STORE must invalidate consts in magic_div_rewrite so OP_UDIV is not mis-folded"
+        );
     }
 }

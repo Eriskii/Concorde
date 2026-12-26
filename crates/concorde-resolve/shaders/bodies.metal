@@ -278,6 +278,8 @@ __attribute__((always_inline)) inline PathOut def_site(
             PathOut q = wd.qself
                 ? resolve_qself(t, a, d0, n_defs, dd, sm, scr, wd.sw, wd.cnt, wd.nt, wd.ns_last, sed, ovf)
                 : resolve_segs(t, a, d0, n_defs, dd, sm, scr, wd.sw, wd.cnt, wd.ns_last, sed, ovf);
+            if (wd.may_be_const && (q.flags & PF_UNRESOLVED) != 0u)
+                q = resolve_segs(t, a, d0, n_defs, dd, sm, scr, wd.sw, wd.cnt, NS_VALUE, sed, ovf);
             if (!(q.res == 0u || res_class(q.res) == RC_ERR || (q.flags & PF_UNRESOLVED) != 0u)) o = q;
         }
     }

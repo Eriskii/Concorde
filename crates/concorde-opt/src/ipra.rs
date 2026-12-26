@@ -142,6 +142,9 @@ pub struct Order {
     /// `callers[first[f]..first[f + 1]]`: the functions waiting for `f`.
     callers: Vec<u32>,
     first: Vec<u32>,
+    /// Optional LPT (Longest-Processing-Time-first) priority weight per function (`blocks + insts`, boosted by
+    /// heaviest waiting callers) so parallel workers claim giant functions first and eliminate long-tail stalls!
+    weight: Vec<u32>,
 }
 
 /// The lists `row(0..n)` turned around: `out[first[c]..first[c + 1]]` are the rows that hold `c`.
@@ -161,17 +164,43 @@ fn transpose<I: Iterator<Item = u32>>(n: usize, row: impl Fn(usize) -> I) -> (Ve
 }
 
 impl Order {
-    /// The order for a whole program (`canon` as in [`Calls::of`]).
+    /// The order for a whole program (`canon` as in [`Calls::of`]), weighted largest-first (FTLC #3 LPT).
     pub fn of_program(pool: &Pool, fns: &[Option<SsaFn>], canon: &[u32]) -> Order {
         let mut calls = vec![Calls { unknown: true, ..Calls::default() }; fns.len()];
-        let raw = DisjointMut::new(&mut calls);
+        let mut weight = vec![0u32; fns.len()];
+        let raw_c = DisjointMut::new(&mut calls);
+        let raw_w = DisjointMut::new(&mut weight);
         pool.for_each_claimed(fns.len(), 64, |f| {
             if let Some(body) = &fns[f] {
+                let w: u32 = body
+                    .blocks
+                    .iter()
+                    .map(|b| (b.insts.len() as u32).saturating_add(1))
+                    .fold(0u32, u32::saturating_add);
                 // SAFETY: each index is claimed by one thread.
-                unsafe { *raw.get_mut(f) = Calls::of(body, canon) };
+                unsafe {
+                    *raw_c.get_mut(f) = Calls::of(body, canon);
+                    *raw_w.get_mut(f) = w;
+                }
             }
         });
-        Order::new(&calls)
+        let mut order = Order::new(&calls);
+        // Propagate heaviest waiting caller weight downward one hop so callees blocking giant callers launch early!
+        for f in 0..fns.len() {
+            let (a, b) = (order.first[f] as usize, order.first[f + 1] as usize);
+            let mut max_caller = 0u32;
+            for &c in &order.callers[a..b] {
+                let cw = weight[c as usize];
+                if cw > max_caller {
+                    max_caller = cw;
+                }
+            }
+            if max_caller > 0 {
+                weight[f] = weight[f].saturating_add(max_caller);
+            }
+        }
+        order.weight = weight;
+        order
     }
 
     pub fn new(calls: &[Calls]) -> Order {
@@ -193,10 +222,10 @@ impl Order {
         }
         let of = level.as_slice();
         let (callers, first) = transpose(n, |f| calls[f].all.iter().copied().filter(move |&c| of[c as usize] < of[f]));
-        Order { level, callers, first }
+        Order { level, callers, first, weight: Vec::new() }
     }
 
-    /// Runs `f` once for every function on `pool`, each after the callees it waits for.
+    /// Runs `f` once for every function on `pool`, each after the callees it waits for (largest-first among ready fns).
     pub fn run(&self, pool: &Pool, f: impl Fn(u32) + Sync) {
         let n = self.level.len();
         let mut wait = vec![0u32; n];
@@ -211,6 +240,14 @@ impl Order {
                 ready_init[init_filled] = g + 1;
                 init_filled += 1;
             }
+        }
+        // FTLC #3 Largest-First (LPT): start the largest ready functions first so parallel workers never stall on a
+        // late giant function at the end of Stage 5!
+        if !self.weight.is_empty() && init_filled > 1 {
+            let weights = &self.weight;
+            ready_init[..init_filled].sort_unstable_by(|&a, &b| {
+                weights[(b - 1) as usize].cmp(&weights[(a - 1) as usize]).then_with(|| a.cmp(&b))
+            });
         }
         let ready: Vec<AtomicU32> = ready_init.into_iter().map(AtomicU32::new).collect();
         let (taken, filled) = (AtomicUsize::new(0), AtomicUsize::new(init_filled));

@@ -520,7 +520,25 @@ fn fold_const_branches(ops: &mut [Op], fn_block_ops: &[u32], fn_start: usize, sc
                 });
             }
         }
-        if matches!(op.code, OP_FRAMEADDR | OP_COPYN | OP_MEMCPY | OP_CALL | OP_CALLIND | OP_CALLEXT) {
+        if matches!(
+            op.code,
+            OP_FRAMEADDR
+                | OP_COPYN
+                | OP_MEMCPY
+                | OP_CALL
+                | OP_CALLIND
+                | OP_CALLEXT
+                | OP_STORE
+                | OP_STORE_IDX
+                | OP_ATOMIC_STORE
+                | OP_ATOMIC_XCHG
+                | OP_ATOMIC_CAS
+                | OP_FETCH_ADD..=OP_FETCH_NAND
+                | OP_VST
+                | OP_ZST
+                | OP_INSN
+                | OP_RAW_A64
+        ) {
             consts.clear();
         } else if op.code == OP_CONST && matches!(op.ty, TY_I8..=TY_I64 | TY_PTR) {
             let v = op.a as u64 | ((op.b as u64) << 32);

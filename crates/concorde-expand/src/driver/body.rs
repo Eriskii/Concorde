@@ -203,8 +203,8 @@ impl Expander {
                     let mut local = Toks {
                         kind: Vec::with_capacity(cap),
                         flags: Vec::with_capacity(cap),
-                        lo: Vec::with_capacity(cap),
-                        hi: Vec::with_capacity(cap),
+                        lo: crate::tok::PrefixCol::with_capacity(cap),
+                        hi: crate::tok::PrefixCol::with_capacity(cap),
                         aux: Vec::with_capacity(cap),
                         ctx: Vec::new(),
                     };
@@ -214,8 +214,8 @@ impl Expander {
                         let mut out = TokenOut {
                             kind: local.kind.as_mut_ptr(),
                             flags: local.flags.as_mut_ptr(),
-                            lo: local.lo.as_mut_ptr(),
-                            hi: local.hi.as_mut_ptr(),
+                            lo: local.lo.tail_mut().as_mut_ptr(),
+                            hi: local.hi.tail_mut().as_mut_ptr(),
                             aux: local.aux.as_mut_ptr(),
                             n: 0,
                         };
@@ -532,7 +532,7 @@ impl Expander {
                 break;
             }
             let before = self.expansions.len();
-            self.expand_macro_nodes(syn, todo, &mut st)?;
+            self.expand_macro_nodes(syn, todo, &mut st, MAX_BODY_ROUNDS)?;
             st.rounds += 1;
             // Nodes whose macro is not defined yet go back to the queue: stop when a round makes no progress.
             if self.expansions.len() == before {
@@ -557,23 +557,28 @@ impl Expander {
     /// `pattern_type!(u32 is 1..)`): the scan queues them with the calls of bodies, but they sit outside every body
     /// leaf, so no body round takes them. Each is expanded and its output parsed as a type under its node; an output
     /// holding further type macros takes another round (at most `max_rounds`). Calls whose macro is not found stay
-    /// queued. Returns what was expanded.
+    /// queued; ready calls past `max_rounds` return a recursion-limit error instead of leaving unexpanded types.
     pub fn expand_header_types(&mut self, syn: &mut dyn FragParser, max_rounds: usize) -> Result<BodyStats, String> {
         let mut st = BodyStats::default();
-        for _ in 0..max_rounds {
-            let (todo, keep): (Vec<u32>, Vec<u32>) = std::mem::take(&mut self.body_pending)
-                .into_iter()
-                .partition(|&n| self.arena.kind(n as usize) == k::TY_MACRO && !self.under_body_leaf(n));
-            self.body_pending = keep;
+        let mut start = 0;
+        loop {
+            // Keep body calls in `body_pending`; in later rounds only newly appended deferred calls / expansion
+            // outputs (`start..`) can contain new header type macros.
+            let mut pending = std::mem::take(&mut self.body_pending);
+            let todo: Vec<_> = pending
+                .extract_if(start.., |&mut n| self.arena.kind(n as usize) == k::TY_MACRO && !self.under_body_leaf(n))
+                .collect();
+            start = pending.len();
+            self.body_pending = pending;
             if todo.is_empty() {
                 break;
             }
             let before = self.expansions.len();
-            self.expand_macro_nodes(syn, todo, &mut st)?;
-            st.rounds += 1;
+            self.expand_macro_nodes(syn, todo, &mut st, max_rounds)?;
             if self.expansions.len() == before {
                 break;
             }
+            st.rounds += 1;
         }
         Ok(st)
     }

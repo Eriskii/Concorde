@@ -171,21 +171,39 @@ impl Expander {
     pub(crate) fn pm_tokens(&self, pieces: &[Piece]) -> Vec<PmTok> {
         let cap: usize = pieces
             .iter()
-            .map(|p| match *p {
-                Piece::Run(lo, hi) => hi.saturating_sub(lo),
-                Piece::Attr { content: (lo, hi), .. } => hi.saturating_sub(lo) + 3,
+            .map(|p| {
+                let (lo, hi, extra) = match *p {
+                    Piece::Run(lo, hi) => (lo, hi, 0),
+                    Piece::Attr { content: (lo, hi), .. } => (lo, hi, 3),
+                };
+                let groups = self.toks.flags[lo..hi].iter().filter(|&&f| f & F_EXPR_OPEN != 0).count();
+                hi.saturating_sub(lo) + extra + 2 * groups
             })
             .sum();
         let mut out = Vec::with_capacity(cap);
         let mut file_cache = (NO_FILE, u32::MAX, 0u32);
         let mut ext_cache: (u32, u32, Option<PmSpan>) = (u32::MAX, 0, None);
+        let append = |out: &mut Vec<PmTok>,
+                      lo: usize,
+                      hi: usize,
+                      file_cache: &mut (u32, u32, u32),
+                      ext_cache: &mut (u32, u32, Option<PmSpan>)| {
+            for i in lo..hi {
+                let tok = self.pm_tok(i, file_cache, ext_cache);
+                let span = tok.span;
+                let flags = if tok.tag == tag::DOC { 0 } else { self.toks.flags[i] };
+                if flags & F_EXPR_OPEN != 0 {
+                    out.push(PmTok { tag: tag::OPEN, kind: delim::NONE, span, ..Default::default() });
+                }
+                out.push(tok);
+                if flags & F_EXPR_CLOSE != 0 {
+                    out.push(PmTok { tag: tag::CLOSE, span, ..Default::default() });
+                }
+            }
+        };
         for p in pieces {
             match *p {
-                Piece::Run(lo, hi) => {
-                    for i in lo..hi {
-                        out.push(self.pm_tok(i, &mut file_cache, &mut ext_cache));
-                    }
-                }
+                Piece::Run(lo, hi) => append(&mut out, lo, hi, &mut file_cache, &mut ext_cache),
                 Piece::Attr { pound, content: (lo, hi) } => {
                     // `#[content]`, with the `#`'s span (rustc gives the attribute it makes the `cfg_attr`'s).
                     let span = self.pm_span_cached(pound, &mut file_cache, &mut ext_cache);
@@ -203,9 +221,7 @@ impl Expander {
                         span,
                         ..Default::default()
                     });
-                    for i in lo..hi {
-                        out.push(self.pm_tok(i, &mut file_cache, &mut ext_cache));
-                    }
+                    append(&mut out, lo, hi, &mut file_cache, &mut ext_cache);
                     out.push(PmTok { tag: tag::CLOSE, span, ..Default::default() });
                 }
             }
@@ -316,18 +332,23 @@ pub(super) fn spacing_after_src(src: &Source, lo: u32, hi: u32) -> u8 {
     if lo >= hi {
         return spacing::ALONE;
     }
-    let rest: &[u8] = if hi >= EXT_BASE {
-        src.ext.get((hi - EXT_BASE) as usize..).unwrap_or(&[])
+    let (c, next_b) = if hi >= EXT_BASE {
+        let idx = (hi - EXT_BASE) as usize;
+        let Some(&c) = src.ext.get(idx) else {
+            return spacing::ALONE;
+        };
+        (c, src.ext.get(idx + 1).copied())
     } else {
-        src.base.get(hi as usize..).unwrap_or(&[])
-    };
-    let Some(&c) = rest.first() else {
-        return spacing::ALONE;
+        let idx = hi as usize;
+        let Some(&c) = src.base.get(idx) else {
+            return spacing::ALONE;
+        };
+        (c, src.base.get(idx + 1).copied())
     };
     let cls = LUT[c as usize];
     if cls != SLASH {
         cls
-    } else if matches!(rest.get(1), Some(b'/') | Some(b'*')) {
+    } else if matches!(next_b, Some(b'/') | Some(b'*')) {
         spacing::ALONE
     } else {
         spacing::JOINT
@@ -353,5 +374,38 @@ pub fn literal_parts(kind: u8, text: &str, suffix_len: usize) -> (u8, u8, String
             (kind, hashes as u8, quoted(inner, '"'))
         }
         _ => (kind, 0, body.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::Arena;
+    use crate::driver::{ExpandInput, Expander};
+    use crate::tok::{Source, Symbols, Toks};
+
+    #[test]
+    fn pm_tokens_restores_delimiter_none_for_elided_expr_groups_and_skips_doc() {
+        let mut src = Source::new(b"a::b /// doc\n".to_vec());
+        let mut syms = Symbols::new(vec![], vec![]);
+        let sym_a = syms.intern(&mut src, b"a");
+        let sym_b = syms.intern(&mut src, b"b");
+        let mut toks = Toks::default();
+        // Token 0..=3: `a::b` marked with elided expr bounds (`F_EXPR_OPEN` on `a`, `F_EXPR_CLOSE` on `b`).
+        toks.push(kind::IDENT, F_EXPR_OPEN, 0, 1, sym_a, 0);
+        toks.push(kind::PUNCT, F_JOINT, 1, 2, b':' as u32, 0);
+        toks.push(kind::PUNCT, 0, 2, 3, b':' as u32, 0);
+        toks.push(kind::IDENT, F_EXPR_CLOSE | F_ALONE, 3, 4, sym_b, 0);
+        // Token 4: block doc comment with `DOC_BLOCK` (bit 3, same bit as `F_EXPR_CLOSE`) must NOT emit a stray CLOSE.
+        toks.push(kind::DOC, concorde_lex::TokenFlags::DOC_BLOCK, 5, 12, 0, 0);
+        let ex = Expander::new(ExpandInput { toks, src, syms, arena: Arena::default(), crates: vec![] });
+        let out = ex.pm_tokens(&[Piece::Run(0, 5)]);
+        assert_eq!(out[0].tag, tag::OPEN);
+        assert_eq!(out[0].kind, delim::NONE);
+        assert_eq!(out[1].text, "a");
+        assert_eq!(out[4].text, "b");
+        assert_eq!(out[5].tag, tag::CLOSE);
+        assert_eq!(out[6].tag, tag::DOC);
+        assert_eq!(out.len(), 7, "DOC_BLOCK on DOC token must not emit a stray Delimiter::None CLOSE");
     }
 }

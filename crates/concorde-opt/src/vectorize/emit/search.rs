@@ -52,8 +52,11 @@ pub(super) fn generate(
     } else {
         p.graph.nodes.iter().zip(&seen).filter(|n| *n.1 && elem_or_mask(*n.0)).count()
     };
+    let arm = !target.is_x86_64();
     let mut uf = force.unwrap_or(match ops {
+        0..=4 if arm => 8,
         0..=4 => 4,
+        5..=6 if arm => 4,
         5..=9 => 2,
         _ => 1,
     });
@@ -65,8 +68,12 @@ pub(super) fn generate(
         return Err("a search with too many vectors");
     }
     let block = (lanes * size) as u64;
+    // Scale scalar warmup & minimum trip count by element size so `u16`/`u32`/`u64` `slice::contains` enters SIMD
+    // at 48–96 bytes instead of waiting for 160–320 bytes!
+    let first_iters = (FIRST / size as u64).max(4);
+    let worth = (WORTH / size as u64).max(vf as u64 * 2);
     let known = p.counts.iter().try_fold(u64::MAX, |m, c| Some(m.min(c.konst?)));
-    if known.is_some_and(|n| n <= FIRST + WORTH) {
+    if known.is_some_and(|n| n <= first_iters + worth) {
         return Err("too few iterations");
     }
 
@@ -77,9 +84,9 @@ pub(super) fn generate(
     let (n, _) = g.iterations();
     let ty = s.limit.ty;
     let real = g.lin(&s.limit.rhs, ty);
-    let early = s.limit.after(FIRST).ok_or("a limit of too many terms")?;
+    let early = s.limit.after(first_iters).ok_or("a limit of too many terms")?;
     let early = g.lin(&early, ty);
-    let more = g.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I64, op: ICmpOp::UGt, lhs: n, imm: FIRST + WORTH });
+    let more = g.push(Ty::I8, |dst| Inst::ICmpImm { dst, ty: Ty::I64, op: ICmpOp::UGt, lhs: n, imm: first_iters + worth });
     let limit = g.push(ty, |dst| Inst::Select { dst, ty, cond: more, tval: early, fval: real });
     let left = new_block(g.f);
 
@@ -91,7 +98,7 @@ pub(super) fn generate(
     if !g.ivs.is_empty() {
         return Err("a search for something that depends on the counter");
     }
-    let at = load.start.add(&Lin::konst_of(64, FIRST * size as u64)).ok_or("an address of too many terms")?;
+    let at = load.start.add(&Lin::konst_of(64, first_iters * size as u64)).ok_or("an address of too many terms")?;
     let at = g.lin(&at, Ty::I64);
     let into = g.int_imm(IntBinOp::And, at, block - 1);
     let into = match size {
@@ -101,7 +108,7 @@ pub(super) fn generate(
     let ptr = g.int_imm(IntBinOp::And, at, !(block - 1));
     let ptr = g.int_imm(IntBinOp::Sub, ptr, load.off as u64);
     let ptr = g.push(Ty::Ptr, |dst| Inst::Bitcast { dst, dst_ty: Ty::Ptr, src: ptr });
-    let from = g.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: FIRST });
+    let from = g.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: first_iters });
     let index = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: from, rhs: into });
 
     // ── The first block ──
@@ -116,8 +123,8 @@ pub(super) fn generate(
     let mut hits = g.hits(s.stop, e, lanes, load.group, ptr);
     let (found, on) = (new_block(g.f), new_block(g.f));
     let mut from_first = whole;
-    // The original loop has found nothing in the last `FIRST` elements before; what lies before those is not its.
-    if lanes as u64 > FIRST + 1 {
+    // The original loop has found nothing in the last `first_iters` elements before; what lies before those is not its.
+    if lanes as u64 > first_iters + 1 {
         from_first = new_block(g.f);
         g.any(&hits, from_first, on);
         g.cur = from_first;
@@ -128,9 +135,9 @@ pub(super) fn generate(
         };
         let into = g.splat(e, into);
         for (k, h) in hits.iter_mut().enumerate() {
-            // (Lane numbers are small, so a signed comparison does.)
+            // Use unsigned comparison so lane 127 (`next = 128 = 0x80` in `I8` for 128B/iter searches!) never wraps negative!
             let next = g.lanes_const(e, |i| i + 1 + k as u64 * e.lanes() as u64);
-            let ours = g.bin(e, VecBinOp::CmGtS, next, into);
+            let ours = g.bin(e, VecBinOp::CmGtU, next, into);
             *h = g.bin(e, VecBinOp::And, *h, ours);
         }
     }
@@ -267,6 +274,8 @@ fn generate_multi(
     let arm = !target.is_x86_64();
     let max_bytes = if bundle_id.is_some() {
         if target.is_x86_64() && max_size >= 32 { 64 } else { 128 }
+    } else if arm && s.loads.len() == 2 && ops <= 4 {
+        128
     } else if s.loads.len() == 2 && (ops <= 4 || (arm && ops <= 6)) {
         64
     } else {
@@ -274,6 +283,8 @@ fn generate_multi(
     };
     let mut uf = force.unwrap_or(if bundle_id.is_some() {
         if target.is_x86_64() && max_size >= 32 { 1 } else { 2 }
+    } else if arm && s.loads.len() == 2 && ops <= 4 {
+        8
     } else if s.loads.len() == 2 && (ops <= 4 || (arm && ops <= 6)) {
         4
     } else if ops <= 5 {

@@ -170,6 +170,39 @@ fn block_items_and_block_uses() {
 }
 
 #[test]
+fn type_lookup_precedes_const_argument_fallback() {
+    let b = bodies(
+        "type Byte = u8; fn make() -> Byte { 1 }
+         struct List<T, const N: usize>([T; N]);
+         fn f() {
+             fn char() -> char { 'x' }
+             let _ = |c: char| c;
+             char();
+             use make as Byte;
+             const N: usize = 1;
+             let _: List<Byte, N>;
+             Byte();
+             fn ValueOnly() {}
+             let _: ValueOnly;
+             let _: N;
+             let _: List<Byte, N<>>;
+             let _: List<Byte, N>;
+         }",
+    );
+    bodies_equal_twin(&b.w.r, &b.w.stack, &b.w.corpus, &b.w.corpus.body_nodes());
+    assert_eq!(b.get("char", 0), "prim char", "nested signature");
+    assert_eq!(b.get("char", 1), "prim char", "closure annotation");
+    assert_eq!(b.get("char", 2), "fn t::f::char");
+    assert_eq!(b.get("Byte", 0), "ty_alias t::Byte", "a value import does not shadow a type");
+    assert_eq!(b.get("Byte", 1), "fn t::make");
+    assert_eq!(b.get("N", 0), "const t::f::N");
+    assert_eq!(b.get("ValueOnly", 0), "none", "a function is not a type");
+    assert_eq!(b.get("N", 1), "none", "a const argument cached as a value is not a type");
+    assert_eq!(b.get("N<>", 0), "none", "only a bare identifier can be reinterpreted as a const");
+    assert_eq!(b.get("N", 2), "const t::f::N");
+}
+
+#[test]
 fn struct_literal_base_is_a_value() {
     // The struct's path names a type; `..base` after it is an expression, here a local (it resolved in the type
     // namespace and failed) or a call.
@@ -547,4 +580,54 @@ fn block_glob_use_skips_private_items_like_libc_c_enum_vis() {
     assert_eq!(b.get("PUB2", 0), "const t::c_enum_vis::priv2::PUB2");
     assert_eq!(b.get("PRIV_ON_1", 2), "const t::c_enum_vis::priv2::PRIV_ON_1");
     bodies_equal_twin(&b.w.r, &b.w.stack, &b.w.corpus, &b.w.corpus.body_nodes());
+}
+
+#[test]
+fn resolve_block_value_and_item_value_distinguish_sibling_blocks() {
+    use concorde_resolve::consts::{dk, slot};
+    use concorde_resolve::twin::{resolve_block_value, resolve_item_value};
+
+    let b = bodies(
+        "const OUTER: usize = 9;
+         fn f() {
+             {
+                 const N: usize = 1;
+                 fn first() -> [u8; N] { [0; N] }
+             }
+             {
+                 const N: usize = 2;
+                 fn second() -> [u8; N] { [0; N] }
+             }
+             fn top() -> [u8; OUTER] { [0; OUTER] }
+         }",
+    );
+    let inp = b.w.corpus.input();
+    let arena = concorde_resolve::twin::arena(&inp.arena, inp.hygiene);
+    let d0 = &b.w.r.d0.as_slice()[..b.w.r.n(slot::DEFS)];
+    let sym_n = b.w.sym("N");
+    let sym_outer = b.w.sym("OUTER");
+    let def_of = |name: &str, kind: u32| -> Vec<u32> {
+        let s = b.w.sym(name);
+        d0.iter()
+            .enumerate()
+            .filter_map(|(i, row)| ((row[1] & 0xFF) == kind && row[2] == s).then_some(i as u32))
+            .collect()
+    };
+    let const_ns = def_of("N", dk::CONST);
+    assert_eq!(const_ns.len(), 2, "two sibling block const N defs");
+    let first = def_of("first", dk::FN)[0];
+    let second = def_of("second", dk::FN)[0];
+    let top = def_of("top", dk::FN)[0];
+    let outer = def_of("OUTER", dk::CONST)[0];
+
+    let r1 = resolve_block_value(&b.w.r, &arena, first, sym_n).expect("first sees block 1 N");
+    let r2 = resolve_block_value(&b.w.r, &arena, second, sym_n).expect("second sees block 2 N");
+    assert_ne!(r1, r2, "sibling blocks must resolve to distinct const N defs");
+    assert_eq!(res::payload(r1), const_ns[0]);
+    assert_eq!(res::payload(r2), const_ns[1]);
+    assert_eq!(resolve_block_value(&b.w.r, &arena, top, sym_outer), None, "OUTER is module-level, not block-local");
+
+    assert_eq!(resolve_item_value(&b.w.r, &arena, first, [sym_n].into_iter()), Some(r1));
+    assert_eq!(resolve_item_value(&b.w.r, &arena, second, [sym_n].into_iter()), Some(r2));
+    assert_eq!(resolve_item_value(&b.w.r, &arena, top, [sym_outer].into_iter()), Some(res::def(outer)));
 }

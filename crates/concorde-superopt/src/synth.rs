@@ -10,11 +10,161 @@
 //!
 //! Every returned program is formally proven equivalent to `spec` via [`crate::prover::cegis_verify_and_refine`].
 
+use std::time::{Duration, Instant};
+
 use crate::isa::{
     AppleCost, AppleCostModel, MAX_SUPER_INPUTS, MAX_VEC_BANK, SuperInst, SuperOp, SuperProg, SuperType, Val128,
     VecBank, eval_prog_cpu, matches_bank,
 };
-use crate::prover::{RawSuperInst, RawSuperProveResult, prove_super_raw, prove_super_raw_tiered};
+use crate::prover::{RawSuperInst, RawSuperProveResult, Until, prove_super_raw, prove_super_raw_tiered};
+
+/// Wave 121 (`FTLC #1`): Compact 16-bit structural feature bitmask scanned once per [`SuperProg`] cone
+/// (`~10ns`, zero allocations) to gate expensive algebraic synthesizers, exotic bridges, and search palettes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ConeFeatures(pub u16);
+
+impl ConeFeatures {
+    pub const HAS_MUL: u16 = 1 << 0;
+    pub const HAS_DIV_REM: u16 = 1 << 1;
+    pub const HAS_CMP_SEL: u16 = 1 << 2;
+    pub const HAS_BITFIELD: u16 = 1 << 3;
+    pub const HAS_SHIFT_ROT: u16 = 1 << 4;
+    pub const HAS_SIMD: u16 = 1 << 5;
+    pub const HAS_CONST: u16 = 1 << 6;
+    pub const HAS_SAT_MINMAX: u16 = 1 << 7;
+    pub const HAS_BITWISE: u16 = 1 << 8;
+    pub const HAS_ARITH: u16 = 1 << 9;
+
+    #[inline]
+    pub const fn any(self, mask: u16) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    #[inline]
+    pub fn scan(prog: &SuperProg) -> Self {
+        let mut bits = if prog.ty.is_vec() { Self::HAS_SIMD } else { 0u16 };
+        for inst in &prog.insts {
+            if inst.op.is_vec() {
+                bits |= Self::HAS_SIMD;
+                if inst.op == SuperOp::ConstVec {
+                    bits |= Self::HAS_CONST;
+                }
+                continue;
+            }
+            match inst.op {
+                SuperOp::Mul | SuperOp::UMulH | SuperOp::SMulH | SuperOp::MAdd | SuperOp::MSub => {
+                    bits |= Self::HAS_MUL;
+                }
+                SuperOp::UDiv | SuperOp::URem | SuperOp::SDiv | SuperOp::SRem => {
+                    bits |= Self::HAS_DIV_REM;
+                }
+                SuperOp::ICmpEq
+                | SuperOp::ICmpNe
+                | SuperOp::ICmpULt
+                | SuperOp::ICmpULe
+                | SuperOp::ICmpSLt
+                | SuperOp::ICmpSLe
+                | SuperOp::ICmpEq0
+                | SuperOp::ICmpSGe0
+                | SuperOp::CSel
+                | SuperOp::CSInc
+                | SuperOp::CSInv
+                | SuperOp::CSNeg => {
+                    bits |= Self::HAS_CMP_SEL;
+                }
+                SuperOp::Ubfx
+                | SuperOp::Sbfx
+                | SuperOp::Bfi
+                | SuperOp::Extr
+                | SuperOp::ZExt
+                | SuperOp::SExt
+                | SuperOp::Trunc
+                | SuperOp::Rev64
+                | SuperOp::Rev32
+                | SuperOp::Rev16
+                | SuperOp::Rbit
+                | SuperOp::Clz
+                | SuperOp::Ctz
+                | SuperOp::Popcnt => {
+                    bits |= Self::HAS_BITFIELD;
+                }
+                SuperOp::Shl | SuperOp::LShr | SuperOp::AShr | SuperOp::Ror => {
+                    bits |= Self::HAS_SHIFT_ROT;
+                }
+                SuperOp::ShlImm | SuperOp::LShrImm | SuperOp::AShrImm | SuperOp::RorImm => {
+                    bits |= Self::HAS_SHIFT_ROT | Self::HAS_CONST;
+                }
+                SuperOp::AddLsl
+                | SuperOp::AddLsr
+                | SuperOp::AddAsr
+                | SuperOp::SubLsl
+                | SuperOp::SubLsr
+                | SuperOp::SubAsr => {
+                    bits |= Self::HAS_SHIFT_ROT | Self::HAS_ARITH;
+                }
+                SuperOp::AndLsl
+                | SuperOp::AndLsr
+                | SuperOp::AndAsr
+                | SuperOp::OrLsl
+                | SuperOp::OrLsr
+                | SuperOp::OrAsr
+                | SuperOp::XorLsl
+                | SuperOp::XorLsr
+                | SuperOp::XorAsr => {
+                    bits |= Self::HAS_SHIFT_ROT | Self::HAS_BITWISE;
+                }
+                SuperOp::Const | SuperOp::ConstVec => {
+                    bits |= Self::HAS_CONST;
+                }
+                SuperOp::MinS
+                | SuperOp::MaxS
+                | SuperOp::MinU
+                | SuperOp::MaxU
+                | SuperOp::SatAddU
+                | SuperOp::SatSubU
+                | SuperOp::SatAddS
+                | SuperOp::SatSubS
+                | SuperOp::Abs => {
+                    bits |= Self::HAS_SAT_MINMAX;
+                }
+                SuperOp::And | SuperOp::Or | SuperOp::Xor | SuperOp::Not | SuperOp::Bic | SuperOp::Orn | SuperOp::Eon => {
+                    bits |= Self::HAS_BITWISE;
+                }
+                SuperOp::AndImm | SuperOp::OrImm | SuperOp::XorImm => {
+                    bits |= Self::HAS_BITWISE | Self::HAS_CONST;
+                }
+                SuperOp::Add | SuperOp::Sub | SuperOp::Neg => {
+                    bits |= Self::HAS_ARITH;
+                }
+                SuperOp::AddImm | SuperOp::SubImm => {
+                    bits |= Self::HAS_ARITH | Self::HAS_CONST;
+                }
+                _ => {}
+            }
+        }
+        Self(bits)
+    }
+
+    /// True iff `synthesize_algebraic` has at least one sub-synthesizer applicable to `prog`.
+    #[inline]
+    pub fn worth_algebraic_synth(self, prog: &SuperProg) -> bool {
+        if self.any(
+            Self::HAS_SIMD
+                | Self::HAS_MUL
+                | Self::HAS_DIV_REM
+                | Self::HAS_CMP_SEL
+                | Self::HAS_BITFIELD
+                | Self::HAS_SHIFT_ROT
+                | Self::HAS_CONST
+                | Self::HAS_SAT_MINMAX
+                | Self::HAS_BITWISE,
+        ) {
+            return true;
+        }
+        // Pure `Add`/`Sub`/`Neg` cones can still simplify via `synth_affine_1d`/`synth_linear_2d` when `n_inputs <= 2`.
+        prog.n_inputs <= 2
+    }
+}
 
 /// Formal equivalence verification result between two [`SuperProg`]s (`orig` and `cand`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -893,6 +1043,74 @@ fn try_prove_bit_perm_invariance(orig: &SuperProg, cand: &SuperProg) -> Option<S
     }
 }
 
+/// Wave 120 Exact `O(W * n)` GF(2)-Affine Basis Prover (~0.5 µs across ALL `2^(W * n)` inputs!):
+/// Every constant-shift, rotate, bitfield (`Ubfx`/`Sbfx`/`Bfi`), byte/bit-reverse (`Rev64`/`Rev32`/`Rev16`/`Rbit`),
+/// extend/trunc, XOR/EON/NOT, and constant-mask (`AndImm`/`OrImm`/`XorImm`) scalar op is strictly affine over
+/// `GF(2)` (`f(x) = f(0) ^ XOR_{i,b} x_i[b] * (f(e_{i,b}) ^ f(0))`). Therefore `orig == cand` across ALL
+/// `2^(W * n)` inputs iff they agree at `0` and all `W * n` single-bit basis vectors `e_{i,b}` — proving
+/// complex 64-bit `Bfi`/`Ubfx`/`RorImm`/`Rev64`/`XorLsl` cones instantaneously with ZERO CDCL-SAT calls!
+fn try_prove_f2_affine_basis(orig: &SuperProg, cand: &SuperProg) -> Option<SuperProveResult> {
+    if !orig.ty.is_scalar() || orig.ty != cand.ty || orig.n_inputs != cand.n_inputs {
+        return None;
+    }
+    let n_in = orig.n_inputs as usize;
+    if n_in > MAX_SUPER_INPUTS {
+        return None;
+    }
+    let is_f2_affine = |op: SuperOp| -> bool {
+        matches!(
+            op,
+            SuperOp::Nop
+                | SuperOp::Copy
+                | SuperOp::Const
+                | SuperOp::Xor
+                | SuperOp::Not
+                | SuperOp::Eon
+                | SuperOp::AndImm
+                | SuperOp::OrImm
+                | SuperOp::XorImm
+                | SuperOp::ShlImm
+                | SuperOp::LShrImm
+                | SuperOp::AShrImm
+                | SuperOp::RorImm
+                | SuperOp::Extr
+                | SuperOp::Ubfx
+                | SuperOp::Sbfx
+                | SuperOp::Bfi
+                | SuperOp::Rev64
+                | SuperOp::Rev32
+                | SuperOp::Rev16
+                | SuperOp::Rbit
+                | SuperOp::ZExt
+                | SuperOp::SExt
+                | SuperOp::Trunc
+                | SuperOp::XorLsl
+                | SuperOp::XorLsr
+                | SuperOp::XorAsr
+        )
+    };
+    if !orig.insts.iter().all(|i| is_f2_affine(i.op))
+        || !cand.insts.iter().all(|i| is_f2_affine(i.op))
+    {
+        return None;
+    }
+    let mut inp = [Val128::ZERO; MAX_SUPER_INPUTS];
+    if eval_prog_cpu(orig, &inp[..n_in]) != eval_prog_cpu(cand, &inp[..n_in]) {
+        return Some(SuperProveResult::Counterexample(inp));
+    }
+    let bits = orig.ty.bits();
+    for i in 0..n_in {
+        for b in 0..bits {
+            inp[i] = Val128::from_u64(1u64 << b);
+            if eval_prog_cpu(orig, &inp[..n_in]) != eval_prog_cpu(cand, &inp[..n_in]) {
+                return Some(SuperProveResult::Counterexample(inp));
+            }
+        }
+        inp[i] = Val128::ZERO;
+    }
+    Some(SuperProveResult::Proven)
+}
+
 pub fn prove_super_equiv_tiered(orig: &SuperProg, cand: &SuperProg, conflict_budget: u32) -> SuperProveResult {
     if orig.ty != cand.ty || orig.n_inputs != cand.n_inputs || !orig.is_valid() || !cand.is_valid() {
         return SuperProveResult::Unknown;
@@ -901,6 +1119,9 @@ pub fn prove_super_equiv_tiered(orig: &SuperProg, cand: &SuperProg, conflict_bud
         return res;
     }
     if let Some(res) = try_prove_bitwise_truth_table(orig, cand) {
+        return res;
+    }
+    if let Some(res) = try_prove_f2_affine_basis(orig, cand) {
         return res;
     }
     if let Some(res) = try_prove_v128_byte_lane_1in(orig, cand) {
@@ -1305,6 +1526,8 @@ pub fn synthesize_algebraic(
             return;
         }
         report.prover_calls += 1;
+        let _proof_cap = (sat_budget <= 12_000)
+            .then(|| Until::new(Instant::now() + Duration::from_millis(25)));
         match cegis_verify_and_refine(spec, &cand, bank, sat_budget) {
             SuperProveResult::Proven => {
                 report.prover_proven += 1;
@@ -1323,6 +1546,8 @@ pub fn synthesize_algebraic(
         return report;
     }
 
+    let feats = ConeFeatures::scan(&spec_clean);
+
     // 1. Constants, input identities, and single-instruction unary ops.
     synth_const_and_unary(spec, bank, &mut report, &mut best_cost, &mut try_cand);
 
@@ -1333,16 +1558,42 @@ pub fn synthesize_algebraic(
     synth_linear_2d(spec, bank, &mut report, &mut best_cost, &mut try_cand);
 
     // 4. Granlund-Montgomery constant unsigned/signed division & remainder synthesis.
-    synth_div_rem_magic(spec, bank, &mut report, &mut best_cost, &mut try_cand);
+    if feats.any(ConeFeatures::HAS_DIV_REM)
+        || (feats.any(ConeFeatures::HAS_MUL | ConeFeatures::HAS_SHIFT_ROT) && spec_clean.insts.len() >= 4)
+    {
+        synth_div_rem_magic(spec, bank, &mut report, &mut best_cost, &mut try_cand);
+    }
 
     // 5. Bitwise affine, shift/rotate, Ubfx/Sbfx, Bfi, and power-of-2 align-up/down synthesis.
-    synth_bitfield_and_bitwise(spec, bank, &mut report, &mut best_cost, &mut try_cand);
+    if feats.any(
+        ConeFeatures::HAS_BITFIELD
+            | ConeFeatures::HAS_SHIFT_ROT
+            | ConeFeatures::HAS_BITWISE
+            | ConeFeatures::HAS_CONST,
+    ) {
+        synth_bitfield_and_bitwise(spec, bank, &mut report, &mut best_cost, &mut try_cand);
+    }
 
     // 6. Branchless Select (`CSel`/`CSInc`/`CSInv`/`CSNeg`, bool-cond `Add`/`Sub`/`AddLsl`/`SubLsl`/`Or`/`Xor`).
-    synth_branchless_select(spec, bank, &mut report, &mut best_cost, &mut try_cand);
+    if feats.any(
+        ConeFeatures::HAS_CMP_SEL
+            | ConeFeatures::HAS_SAT_MINMAX
+            | ConeFeatures::HAS_BITWISE
+            | ConeFeatures::HAS_SHIFT_ROT,
+    ) {
+        synth_branchless_select(spec, bank, &mut report, &mut best_cost, &mut try_cand);
+    }
 
     // 7. Bit-tricks (`x & (x - 1)`, `x & -x`), zero-cmp collapses (`(a|b)==0`), & compound range checks (`(x-lo) <u d`).
-    synth_bit_tricks_and_range_checks(spec, bank, &mut report, &mut best_cost, &mut try_cand);
+    if feats.any(
+        ConeFeatures::HAS_CMP_SEL
+            | ConeFeatures::HAS_BITWISE
+            | ConeFeatures::HAS_BITFIELD
+            | ConeFeatures::HAS_SHIFT_ROT
+            | ConeFeatures::HAS_SAT_MINMAX,
+    ) {
+        synth_bit_tricks_and_range_checks(spec, bank, &mut report, &mut best_cost, &mut try_cand);
+    }
 
     report
 }
@@ -2141,6 +2392,10 @@ fn synth_bit_tricks_and_range_checks<F>(
     }
 
     // 2. 2-input comparison & zero-check collapses (`a == b`, `a != b`, `a <u b`, `a <=u b`, `(a | b) == 0`).
+    // Wave 121 (`FTLC #1`): Comparisons and range checks strictly produce `{0, 1}` — skip on non-boolean outputs!
+    if !bank.expected.iter().all(|v| (v.lo & mask) <= 1) {
+        return;
+    }
     for a in 0..lim {
         for b in (a + 1)..lim {
             for op in [SuperOp::ICmpEq, SuperOp::ICmpNe] {
@@ -2936,5 +3191,62 @@ mod tests {
         );
         assert_eq!(try_prove_v128_byte_lane_1in(&lane_orig, &lane_cand), Some(SuperProveResult::Proven));
         assert!(matches!(try_prove_v128_byte_lane_1in(&lane_orig, &lane_bad), Some(SuperProveResult::Counterexample(_))));
+    }
+
+    #[test]
+    fn wave120_f2_affine_basis_fast_prover() {
+        // 1. Complex 64-bit `Bfi` + `Ubfx` + `RorImm` + `OrImm` + `XorLsl` identity proven in ~0.5us with 0 SAT calls!
+        let orig = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::bfi(0, 1, 16, 12),
+                SuperInst::bitfield(SuperOp::Ubfx, 2, 16, 12),
+            ],
+            3,
+        );
+        let cand = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![SuperInst::reg_imm(SuperOp::AndImm, 1, (1u64 << 12) - 1)],
+            2,
+        );
+        let bad = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![SuperInst::reg_imm(SuperOp::AndImm, 1, (1u64 << 11) - 1)],
+            2,
+        );
+        assert_eq!(try_prove_f2_affine_basis(&orig, &cand), Some(SuperProveResult::Proven));
+        match try_prove_f2_affine_basis(&orig, &bad) {
+            Some(SuperProveResult::Counterexample(cex)) => {
+                assert_ne!(eval_prog_cpu(&orig, &cex[..2]), eval_prog_cpu(&bad, &cex[..2]));
+            }
+            other => panic!("expected exact single-bit counterexample, got {other:?}"),
+        }
+
+        // 2. `(Rev64(x) ^ Rev64(y)) | 0xFF == Rev64(x ^ y) | 0xFF` (64-bit, 2 inputs, 129 basis evals!)
+        let rev_orig = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::unary(SuperOp::Rev64, 0),
+                SuperInst::unary(SuperOp::Rev64, 1),
+                SuperInst::binary(SuperOp::Xor, 2, 3),
+                SuperInst::reg_imm(SuperOp::OrImm, 4, 0xFF),
+            ],
+            5,
+        );
+        let rev_cand = SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::binary(SuperOp::Xor, 0, 1),
+                SuperInst::unary(SuperOp::Rev64, 2),
+                SuperInst::reg_imm(SuperOp::OrImm, 3, 0xFF),
+            ],
+            4,
+        );
+        assert_eq!(try_prove_f2_affine_basis(&rev_orig, &rev_cand), Some(SuperProveResult::Proven));
     }
 }

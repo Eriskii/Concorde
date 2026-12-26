@@ -76,10 +76,10 @@ pub struct Renames {
     pub(super) globs_by_mod: concorde_cpu::FxMap<(u16, u32), Vec<u32>>,
     /// Declared live `mod <name>` items indexed by `(crate, parent_mod_sym, name)` (`NONE` for crate root).
     pub(super) submods: concorde_cpu::FxSet<(u16, u32, u32)>,
-    /// `E_BLOCK` nodes directly containing at least one `USE_TREE`.
+    /// `E_BLOCK` nodes directly containing at least one `USE_TREE` or `extern crate` alias.
     pub(super) block_anchors: concorde_cpu::FxSet<u32>,
-    /// `extern crate name as alias;` items: `(crate, alias) -> name`.
-    pub(super) externs: concorde_cpu::FxMap<(u16, u32), u32>,
+    /// `extern crate name as alias;` items: `(crate, alias) -> [(anchor, source_name)]` (`anchor == NONE` for root).
+    pub(super) externs: concorde_cpu::FxMap<(u16, u32), super::SmallBuf<(u32, u32), 1>>,
     /// All alias symbol names introduced by `use ... as alias;` across loaded crates.
     pub(super) alias_names: concorde_cpu::FxSet<u32>,
     /// `#[macro_use] extern crate name;` declarations by crate, in declaration order.
@@ -416,7 +416,7 @@ impl Expander {
         match e {
             UseEntry::Extern { cr, anchor, alias, target, macro_use_node } => {
                 if alias != NONE {
-                    r.externs.insert((cr, alias), target);
+                    r.externs.entry((cr, alias)).or_default().push((anchor, target));
                 }
                 if macro_use_node != NONE
                     && let Some(filter) = self.extern_macro_use(macro_use_node as usize)
@@ -426,7 +426,7 @@ impl Expander {
                         entry.push(MacroUseExtern { node: macro_use_node, anchor, target, filter });
                     }
                 }
-                r.rev += 1;
+                record_anchor(r, anchor);
             }
             UseEntry::Mod { cr, parent_mod_sym, name } => {
                 if r.submods.insert((cr, parent_mod_sym, name)) {
@@ -634,10 +634,10 @@ impl Expander {
 
 /// Whether any of the 16 `head` words at `heads[off..off + 16]` has AST kind in `{MOD(2), EXTERN_CRATE(4), USE_TREE(6)}`.
 #[inline(always)]
-fn has_use_kind_16(heads: &[u32], off: usize) -> bool {
+fn has_use_kind_16(heads: &[u32], off: usize, neon: bool) -> bool {
     const _: () = assert!(k::MOD == 2 && k::EXTERN_CRATE == 4 && USE_TREE == 6);
     #[cfg(target_arch = "aarch64")]
-    if concorde_cpu::Capabilities::global().has_neon() {
+    if neon {
         use std::arch::aarch64::*;
         // SAFETY: caller guarantees `off + 16 <= heads.len()` and NEON is verified.
         unsafe {
@@ -656,6 +656,8 @@ fn has_use_kind_16(heads: &[u32], off: usize) -> bool {
             return vmaxvq_u32(acc) != 0;
         }
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = neon;
     let mut any = false;
     for &h in &heads[off..off + 16] {
         any |= matches!((h & 0xFFFF) as u16, k::EXTERN_CRATE | k::MOD | USE_TREE);
@@ -668,9 +670,10 @@ fn has_use_kind_16(heads: &[u32], off: usize) -> bool {
 #[inline]
 fn scan_use_kinds(heads: &[u32], mut on_hit: impl FnMut(usize)) {
     let len = heads.len();
+    let neon = concorde_cpu::Capabilities::global().has_neon();
     let mut off = 0usize;
     while off < len {
-        while off + 16 <= len && !has_use_kind_16(heads, off) {
+        while off + 16 <= len && !has_use_kind_16(heads, off, neon) {
             off += 16;
         }
         let end = (off + 16).min(len);

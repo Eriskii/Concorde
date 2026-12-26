@@ -223,7 +223,7 @@ fn promote_non_escaping_frameaddr_with(ops: &mut [Op], lim: u32, sc: &mut SroaSc
         match op.code {
             OP_FRAMEADDR => {
                 mark_bad(bad_temp, op.a as usize, 1);
-                mark_bad(bad_copy, op.a as usize, 32);
+                mark_bad(bad_copy, op.a as usize, 64);
             }
             OP_COPYN => {
                 let n = op.b.max(1) as usize;
@@ -448,14 +448,14 @@ fn promote_non_escaping_frameaddr_with(ops: &mut [Op], lim: u32, sc: &mut SroaSc
         }
     }
 
-    // Reject any root whose promoted target range overlaps any surviving escaping `OP_FRAMEADDR` `[esc_a, esc_a + 32)`.
+    // Reject any root whose promoted target range overlaps any surviving escaping `OP_FRAMEADDR` `[esc_a, esc_a + 64)`.
     let mut esc_ranges: Vec<(u32, u32)> = Vec::new();
     for &a in &untracked_fa {
-        esc_ranges.push((a, a.saturating_add(32)));
+        esc_ranges.push((a, a.saturating_add(64)));
     }
     for (rid, &(_, a)) in roots.iter().enumerate() {
         if root_escaped[rid] {
-            esc_ranges.push((a, a.saturating_add(32)));
+            esc_ranges.push((a, a.saturating_add(64)));
         }
     }
     if !esc_ranges.is_empty() {

@@ -561,7 +561,12 @@ fn front_snapshot_std_only_precompile_and_extend() {
         // `use`s of the snapshot's own crates must be known.
         r#"
 use std::cell::Cell;
-thread_local!(static PLAIN: Cell<i32> = const { Cell::new(4) });
+thread_local! {
+    /// Expansion calls helpers re-exported within precompiled prefix.
+    static PLAIN: Cell<i32> = const { Cell::new(4) };
+    #[cfg(any())]
+    static DISABLED: u8 = 2;
+}
 std::thread_local! { static LATE: String = String::from("late"); }
 fn main() {
     let v = vec![1, 2, 3];
@@ -613,7 +618,17 @@ fn main() {
     );
     assert!(ex.syntax_errors.is_empty());
     assert_eq!(ex.pending_calls(), 0);
-    assert!(ex.crates.iter().any(|c| c.name == "hello"));
+    let root = ex.crates.iter().find(|c| c.name == "hello").unwrap().root;
+    let has_key = |name: &str| {
+        (root as usize..ex.arena.len()).any(|i| {
+            ex.arena.kind(i) == concorde_expand::arena::k::CONST
+                && !ex.is_dead(i)
+                && ex.sym_text(ex.arena.payload[i]) == name
+        })
+    };
+    assert!(has_key("PLAIN"));
+    assert!(has_key("LATE"));
+    assert!(!has_key("DISABLED"));
     assert!(ld.file_tok.windows(2).all(|w| w[0] <= w[1]));
 
     if concorde_cpu::Capabilities::global().has_gpu() && concorde_gpu::MetalContext::empty().is_ok() {

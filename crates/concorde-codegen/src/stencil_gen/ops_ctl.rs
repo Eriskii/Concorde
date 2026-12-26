@@ -286,8 +286,8 @@ pub fn define(g: &mut Gen) {
     a.br(16);
     g.def(OP_TAILCALLIND, TY_I64, 0, a);
     g.each_ty(OP_RETVAL, &ALL_TYS, |ty, a| stv(a, ty, 0, S_D));
-    // High 64-bit return words (`x1..=x3`): `(OP_RETVAL, TY_I64, sub = 1..=3)`.
-    for k in 1..=3u8 {
+    // High 64-bit return words (`x1..=x7`): `(OP_RETVAL, TY_I64, sub = 1..=7)` (covers 17..=64B `W24..W64` returns).
+    for k in 1..=7u8 {
         let mut a = Asm::new();
         stv(&mut a, TY_I64, k as u32, S_D);
         g.def(OP_RETVAL, TY_I64, k, a);

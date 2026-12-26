@@ -487,6 +487,81 @@ impl Folder for Subst<'_> {
     }
 }
 
+/// Inline-small canonical variable mapping (`0..=4` inference vars on the stack with zero heap allocations,
+/// spilling to `Vec<u32>` only when a goal mentions `> 4` distinct inference vars).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CanonVars {
+    Inline([u32; 4], u8),
+    Heap(Vec<u32>),
+}
+
+impl Default for CanonVars {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline([0; 4], 0)
+    }
+}
+
+impl CanonVars {
+    #[inline]
+    pub fn new() -> Self {
+        Self::Inline([0; 4], 0)
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline(buf, n) => &buf[..*n as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn intern(&mut self, v: u32) -> u32 {
+        if let Some(k) = self.as_slice().iter().position(|&x| x == v) {
+            return k as u32;
+        }
+        match self {
+            Self::Inline(buf, n) => {
+                let len = *n as usize;
+                if len < 4 {
+                    buf[len] = v;
+                    *n = (len + 1) as u8;
+                    len as u32
+                } else {
+                    let mut vec = Vec::with_capacity(8);
+                    vec.extend_from_slice(buf);
+                    vec.push(v);
+                    *self = Self::Heap(vec);
+                    4
+                }
+            }
+            Self::Heap(vec) => {
+                vec.push(v);
+                (vec.len() - 1) as u32
+            }
+        }
+    }
+
+    #[inline]
+    pub fn into_vec(self) -> Vec<u32> {
+        match self {
+            Self::Inline(_, 0) => Vec::new(),
+            Self::Inline(buf, n) => buf[..n as usize].to_vec(),
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+impl std::ops::Deref for CanonVars {
+    type Target = [u32];
+
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
 /// Renumbers inference variables by first occurrence; `vars` receives the original ids in canonical order.
 pub struct Canon {
     pub vars: Vec<u32>,
@@ -507,6 +582,24 @@ impl Folder for Canon {
                 }
             };
             return Fold::Replace(tcx.infer(k as u32, class));
+        }
+        Fold::Keep
+    }
+}
+
+struct SmallCanon {
+    vars: CanonVars,
+}
+
+impl Folder for SmallCanon {
+    fn mask(&self) -> u32 {
+        tf::HAS_INFER
+    }
+
+    fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
+        if let Some((v, class)) = tcx.as_infer(t) {
+            let k = self.vars.intern(v);
+            return Fold::Replace(tcx.infer(k, class));
         }
         Fold::Keep
     }
@@ -562,18 +655,12 @@ impl Folder for Replace<'_> {
 
 impl Tcx {
     #[inline]
-    fn canon_var(c: &mut Canon, v: u32) -> u32 {
-        match c.vars.iter().position(|&x| x == v) {
-            Some(k) => k as u32,
-            None => {
-                c.vars.push(v);
-                (c.vars.len() - 1) as u32
-            }
-        }
+    fn canon_var(c: &mut SmallCanon, v: u32) -> u32 {
+        c.vars.intern(v)
     }
 
     #[inline]
-    fn canon_elem(&mut self, e: u32, c: &mut Canon) -> u32 {
+    fn canon_elem(&mut self, e: u32, c: &mut SmallCanon) -> u32 {
         if e == UNSET || e == 0 {
             return e;
         }
@@ -677,18 +764,24 @@ impl Tcx {
         self.fold(e, c)
     }
 
-    /// Canonicalizes `elems` in place (zero heap allocation for the canonical element slice), returning the original
-    /// variable ids in canonical order (empty when no element mentions an inference variable).
+    /// Canonicalizes `elems` in place with inline stack storage for `0..=4` inference vars (zero heap allocations).
     #[inline]
-    pub fn canonicalize_in_place(&mut self, elems: &mut [u32]) -> Vec<u32> {
+    pub fn canonicalize_in_place_small(&mut self, elems: &mut [u32]) -> CanonVars {
         if elems.iter().all(|&e| self.arg_flags(e) & tf::HAS_INFER == 0) {
-            return Vec::new();
+            return CanonVars::new();
         }
-        let mut c = Canon { vars: Vec::new() };
+        let mut c = SmallCanon { vars: CanonVars::new() };
         for slot in elems.iter_mut() {
             *slot = self.canon_elem(*slot, &mut c);
         }
         c.vars
+    }
+
+    /// Canonicalizes `elems` in place (zero heap allocation for the canonical element slice), returning the original
+    /// variable ids in canonical order (empty when no element mentions an inference variable).
+    #[inline]
+    pub fn canonicalize_in_place(&mut self, elems: &mut [u32]) -> Vec<u32> {
+        self.canonicalize_in_place_small(elems).into_vec()
     }
 
     /// Canonical form of a list of arguments: (new list id, original variable ids in canonical order).
@@ -696,39 +789,27 @@ impl Tcx {
         if elems.iter().all(|&e| self.arg_flags(e) & tf::HAS_INFER == 0) {
             return (elems.to_vec(), Vec::new());
         }
-        let mut c = Canon { vars: Vec::new() };
+        let mut c = SmallCanon { vars: CanonVars::new() };
         let out = elems.iter().map(|&e| self.canon_elem(e, &mut c)).collect();
+        (out, c.vars.into_vec())
+    }
+
+    /// Zero-allocation canonical form of a single type/const with inline stack storage for `0..=4` inference vars.
+    #[inline]
+    pub fn canonicalize_one_small(&mut self, t: u32) -> (u32, CanonVars) {
+        if t == UNSET || t == 0 {
+            return (t, CanonVars::new());
+        }
+        let mut c = SmallCanon { vars: CanonVars::new() };
+        let out = self.canon_elem(t, &mut c);
         (out, c.vars)
     }
 
     /// Zero-allocation canonical form of a single type/const when it contains no inference variables.
     #[inline]
     pub fn canonicalize_one(&mut self, t: u32) -> (u32, Vec<u32>) {
-        if t == UNSET || t == 0 {
-            return (t, Vec::new());
-        }
-        if t & CONST_TAG == 0 {
-            let e = self.ent(t);
-            if e[3] & tf::HAS_INFER == 0 {
-                return (t, Vec::new());
-            }
-            if e[0] == tk::INFER {
-                return (self.infer(0, e[2]), vec![e[1]]);
-            }
-            if matches!(e[0], tk::REF | tk::REF_MUT | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT) {
-                let inner = self.ent(e[1]);
-                if inner[0] == tk::INFER {
-                    let nv = self.infer(0, inner[2]);
-                    let out = if nv == e[1] { t } else { self.mk(e[0], nv, 0) };
-                    return (out, vec![inner[1]]);
-                }
-            }
-        } else if self.const_flags(t & !CONST_TAG) & tf::HAS_INFER == 0 {
-            return (t, Vec::new());
-        }
-        let mut c = Canon { vars: Vec::new() };
-        let out = self.fold(t, &mut c);
-        (out, c.vars)
+        let (out, vars) = self.canonicalize_one_small(t);
+        (out, vars.into_vec())
     }
 
     /// Zero-allocation canonical form of an argument slice when no element contains inference variables.
@@ -737,9 +818,9 @@ impl Tcx {
         if elems.iter().all(|&e| self.arg_flags(e) & tf::HAS_INFER == 0) {
             return (std::borrow::Cow::Borrowed(elems), Vec::new());
         }
-        let mut c = Canon { vars: Vec::new() };
+        let mut c = SmallCanon { vars: CanonVars::new() };
         let out = elems.iter().map(|&e| self.canon_elem(e, &mut c)).collect();
-        (std::borrow::Cow::Owned(out), c.vars)
+        (std::borrow::Cow::Owned(out), c.vars.into_vec())
     }
 
     /// Maps canonical variable `k` back to `vars[k]` in `t`.
@@ -1166,5 +1247,28 @@ mod tests {
         let adt_c = t.adt(15, &[v0, c_inf]);
         let vt_c = [c_val];
         assert_eq!(t.resolve_all(adt_c, &vt_c), t.fold(adt_c, &mut Resolve { vt: &vt_c, consts: true }));
+
+        // `CanonVars` stays inline on `<= 4` distinct inference vars and spills seamlessly to heap on `5+`.
+        let mut ip_small = [tup_hi, adt_hi, proj_hi, u];
+        let small_vars = t.canonicalize_in_place_small(&mut ip_small);
+        assert!(matches!(small_vars, CanonVars::Inline(_, 2)));
+        assert_eq!(&*small_vars, &[9u32, 5u32]);
+        assert_eq!(ip_small, ip);
+
+        let v10 = t.infer(10, 0);
+        let v11 = t.infer(11, 0);
+        let v12 = t.infer(12, 0);
+        let v13 = t.infer(13, 0);
+        let v14 = t.infer(14, 0);
+        let mut ip_many = [v14, v12, v10, v11, v13, v12];
+        let spill_vars = t.canonicalize_in_place_small(&mut ip_many);
+        assert!(matches!(spill_vars, CanonVars::Heap(_)));
+        assert_eq!(&*spill_vars, &[14u32, 12, 10, 11, 13]);
+        assert_eq!(ip_many, [t.infer(0, 0), t.infer(1, 0), t.infer(2, 0), t.infer(3, 0), t.infer(4, 0), t.infer(1, 0)]);
+
+        let (c_one_s, v_one_s) = t.canonicalize_one_small(ref_v5);
+        assert!(matches!(v_one_s, CanonVars::Inline(_, 1)));
+        assert_eq!(c_one_s, c_one);
+        assert_eq!(&*v_one_s, &[5u32]);
     }
 }

@@ -132,6 +132,18 @@ impl Fx<'_, '_, '_> {
             && matches!(retl.size, 1 | 2 | 4)
             && let Some((_, signed)) = self.cx.tint(et)
         {
+            if self.cx.target.arch == concorde_load::Arch::Aarch64
+                && rtl.size == 16
+                && let Some(sz) = Self::neon_sz_bits(retl.size)
+            {
+                let base = match (op == "saturating_sub", signed) {
+                    (false, true) => 0x4E21_0C00,  // sqadd
+                    (false, false) => 0x6E21_0C00, // uqadd
+                    (true, true) => 0x4E21_2C00,   // sqsub
+                    (true, false) => 0x6E21_2C00,  // uqsub
+                };
+                return Ok(Some(self.emit_neon_bin16(ins[0], ins[1], base | sz, &rtl)));
+            }
             return Ok(Some(self.simd_saturating_swar(ins[0], ins[1], &rtl, retl.size, signed, op == "saturating_sub")));
         }
         let out = self.obj(rtl.size, rtl.align);

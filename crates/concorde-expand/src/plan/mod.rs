@@ -339,7 +339,59 @@ fn run(
                                 && t.flags[hi as usize - 1] & F_EXPR_CLOSE == 0)
                             || (t.flags[lo as usize] & F_EXPR_OPEN != 0
                                 && crate::frag::Rec { v: t.view(), end: hi as usize }.after_tt(lo as usize) == hi));
-                    if can_mark_opaque {
+                    // A `:path` fragment accepts TypePath syntax (`Punctuated<Meta, Token![,]>::parse_terminated`
+                    // without `::` before `<`). When spliced into expression or pattern position, insert invisible
+                    // `::` turbofish tokens (`F_INVIS`, skipped by `stringify!`/`tokens_to_string`, parsed as `::`
+                    // by `concorde-syntax`) before any depth-0 `IDENT <` so `<` is never misparsed as `E_BINARY`.
+                    let mut turbo_splits: Vec<u32> = Vec::new();
+                    if fk == FK_PATH && hi > lo + 2 {
+                        let v = t.view();
+                        let mut j = lo as usize;
+                        let end = hi as usize;
+                        let mut depth = 0u32;
+                        while j < end {
+                            if kind::is_open(t.kind[j]) {
+                                j = group_end(&v, j, end) + 1;
+                                continue;
+                            }
+                            if t.kind[j] == kind::PUNCT && t.aux[j] == b'<' as u32 {
+                                if depth == 0 && j > lo as usize && t.kind[j - 1] == kind::IDENT {
+                                    turbo_splits.push(j as u32);
+                                }
+                                depth += 1;
+                            } else if depth > 0
+                                && t.kind[j] == kind::PUNCT
+                                && t.aux[j] == b'>' as u32
+                                && !(j > lo as usize && t.kind[j - 1] == kind::PUNCT && t.aux[j - 1] == b'-' as u32)
+                            {
+                                depth -= 1;
+                            }
+                            j += 1;
+                        }
+                    }
+                    if !turbo_splits.is_empty() {
+                        let first = p.out.ops.len();
+                        let mut cur = lo;
+                        for sp in turbo_splits {
+                            ok!(p.copy_with(P_COPY_ARG, cur, sp - cur, 0, 0));
+                            let bpos = t.lo[sp as usize];
+                            ok!(p.push(
+                                P_EMIT | PF_CONT | (kind::PUNCT as u32) << 8 | ((F_INVIS | F_JOINT) as u32) << 16,
+                                bpos,
+                                bpos,
+                                b':' as u32,
+                                0,
+                                1,
+                            ));
+                            ok!(p.emit(kind::PUNCT, F_INVIS, bpos, bpos, b':' as u32, 0));
+                            cur = sp;
+                        }
+                        let end_flags = if can_mark_opaque { alone | PF_EXPR_CLOSE } else { alone };
+                        ok!(p.copy_with(P_COPY_ARG, cur, hi - cur, 0, end_flags));
+                        if can_mark_opaque {
+                            p.out.ops[first][0] |= PF_EXPR_OPEN;
+                        }
+                    } else if can_mark_opaque {
                         let first = p.out.ops.len();
                         ok!(p.copy_with(P_COPY_ARG, lo, hi - lo, 0, alone | PF_EXPR_CLOSE));
                         p.out.ops[first][0] |= PF_EXPR_OPEN;

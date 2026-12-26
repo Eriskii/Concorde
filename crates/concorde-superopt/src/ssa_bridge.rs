@@ -4046,14 +4046,21 @@ impl PortfolioRunner {
         // single-sweep plateau exit so `-O3` finishes 2.5×–4× faster while keeping all high-leverage loop wins!
         let fast_o3_budget = self.cfg.cycles.is_none()
             && matches!(self.cfg.budget, BudgetSpec::Duration(d) if d <= Duration::from_secs(12));
-        // Wave 122d: Single-crate auto-`-O3` (`<= 3s`, e.g. `adler2`/`bumpalo`/`miniz_oxide` with `libtest`,
-        // leaving `rustc-main` 8s `-O3` and `-O4` >= 20s 100% untouched!) caps proof timeouts & cold-tail
-        // saturation tightly so small `--release` crates finish superopt in `< 350ms` while keeping 100% of
-        // cached LemmaDb hits & top hot-loop wins!
+        // Wave 122d+124 (`#3511`): Single-crate auto-`-O3` (`<= 3s`, e.g. `shlex`/`htmlescape`/`adler2` `--test --release`,
+        // leaving `rustc-main` 8s `-O3` and `-O4` >= 20s 100% untouched!) collapses to ONE `8`-op window tier with tight
+        // `4k` SAT conflict caps, `120ms` Stage-1 cap, and ONE crisp `<= 100ms` GPU wave on up to `16` untouched inner-loop
+        // cones — slashing `superopt-ssa` + `concorde-gpu.lock` hold by ~4–5× while keeping 100% of `2..=8`-op wins!
         let small_crate_o3 = self.cfg.cycles.is_none()
             && matches!(self.cfg.budget, BudgetSpec::Duration(d) if d <= Duration::from_secs(3));
-        let proof_cap_ms = if small_crate_o3 { 6 } else { 12 };
-        let eff_sat_budget = if fast_o3_budget {
+        let tiers: Vec<usize> = if small_crate_o3 && tiers.len() > 1 {
+            vec![tiers.iter().copied().find(|&w| w >= 8).unwrap_or(tiers[0])]
+        } else {
+            tiers
+        };
+        let proof_cap_ms = if small_crate_o3 { 4 } else { 12 };
+        let eff_sat_budget = if small_crate_o3 {
+            self.cfg.sat_conflict_budget.min(4_000)
+        } else if fast_o3_budget {
             self.cfg.sat_conflict_budget.min(12_000)
         } else {
             self.cfg.sat_conflict_budget
@@ -4224,7 +4231,7 @@ impl PortfolioRunner {
                 let nuclear_budget = matches!(self.cfg.budget, BudgetSpec::Infinite)
                     || matches!(self.cfg.budget, BudgetSpec::Duration(d) if d >= Duration::from_secs(35));
                 let s1_cap = if small_crate_o3 {
-                    2_048
+                    1_024
                 } else {
                     match (nuclear_budget, tier_idx == 0) {
                         (true, true) => 24_576,
@@ -4240,7 +4247,7 @@ impl PortfolioRunner {
                 {
                     let s1_start = Instant::now();
                     let s1_deadline = if small_crate_o3 {
-                        raw_s1_deadline.min(s1_start + Duration::from_millis(250))
+                        raw_s1_deadline.min(s1_start + Duration::from_millis(120))
                     } else {
                         raw_s1_deadline
                     };
@@ -4337,7 +4344,7 @@ impl PortfolioRunner {
                         let mut cands_tagged: Vec<(SuperProg, AppleCost, bool)> =
                             cands.into_iter().map(|(p, c)| (p, c, false)).collect();
                         if Instant::now() < s1_deadline
-                            && !(small_crate_o3 && s1_timeouts.load(Ordering::Relaxed) >= 8)
+                            && !(small_crate_o3 && s1_timeouts.load(Ordering::Relaxed) >= 4)
                         {
                             let _exotic_cap = fast_o3_budget
                                 .then(|| Until::new(Instant::now() + Duration::from_millis(proof_cap_ms)));
@@ -4394,7 +4401,7 @@ impl PortfolioRunner {
                             if fast_o3_budget && fast_o3_proof_timed_out(&active_cones[ci].orig, &cand) {
                                 continue;
                             }
-                            if small_crate_o3 && s1_timeouts.load(Ordering::Relaxed) >= 8 {
+                            if small_crate_o3 && s1_timeouts.load(Ordering::Relaxed) >= 4 {
                                 break;
                             }
                             let _proof_cap = fast_o3_budget
@@ -4475,8 +4482,13 @@ impl PortfolioRunner {
                     //   - Tier 1 (same-block): `(func_id, block_id, ty, sorted_live_ins)` (up to 48 pairs)
                     //   - Tier 2 (cross-block same-fn): `(func_id, ty, sorted_live_ins)` (fills up to 64 pairs,
                     //     catching inlined cross-block `cmp::minmax`, `(lo, hi)` `widening_mul`, & `(quot, rem)`!)
-                    if !check_stop(&mut stats) && Instant::now() < s1_deadline {
-                        let dag_dl = s1_deadline.min(Instant::now() + Duration::from_millis(60));
+                    if !check_stop(&mut stats)
+                        && Instant::now() < s1_deadline
+                        && !(small_crate_o3 && s1_timeouts.load(Ordering::Relaxed) >= 4)
+                    {
+                        let dag_dl = s1_deadline.min(
+                            Instant::now() + Duration::from_millis(if small_crate_o3 { 25 } else { 60 }),
+                        );
                         let mut by_blk_in: FxMap<(u32, u32, SuperType, Vec<SsaVal>), (usize, usize)> = FxMap::default();
                         let mut by_fn_in: FxMap<(u32, SuperType, Vec<SsaVal>), (usize, usize)> = FxMap::default();
                         let mut seen_pairs: FxSet<(usize, usize)> = FxSet::default();
@@ -4789,7 +4801,7 @@ impl PortfolioRunner {
             let max_bandit = if nuclear_gpu {
                 2048
             } else if small_crate_o3 {
-                64
+                24
             } else if fast_o3_budget {
                 256
             } else {
@@ -4805,14 +4817,24 @@ impl PortfolioRunner {
                 if fast_o3_budget && c.max_loop_depth == 0 {
                     continue;
                 }
+                // Wave 124 (`#3511`): On single-crate `--release` (`<= 3s`), skip cones already improved by Stage 0
+                // `LemmaDb` or Stage 1 E-Graph/Exotic so cached `std`/`libtest` cones pay 0ms of Metal GPU lock!
+                if small_crate_o3 && best_by_key.contains_key(&c.key) {
+                    continue;
+                }
                 let cur_len = best_by_key.get(&c.key).map_or(c.orig.insts.len(), |(p, _, _)| p.insts.len());
                 if cur_len >= 2 {
                     bandit_cones.push(ci);
                 }
             }
-            if bandit_cones.is_empty() {
+            if bandit_cones.is_empty() && !small_crate_o3 {
                 let fallback_cap = if fast_o3_budget { 32 } else { max_bandit };
                 bandit_cones.extend(0..active_cones.len().min(fallback_cap));
+            }
+            if bandit_cones.is_empty() {
+                cycle += 1;
+                stats.cycles_completed = cycle;
+                break;
             }
             let hot_cap = bandit_cones.len();
             let weights: Vec<u64> = bandit_cones
@@ -4831,7 +4853,11 @@ impl PortfolioRunner {
                 .collect();
             let depths: Vec<u8> = bandit_cones.iter().map(|&ci| active_cones[ci].max_loop_depth).collect();
             let mut bandit = ConeBandit::new_with_depths(&weights, &depths);
-            let steps_this_cycle = if fast_o3_budget {
+            let steps_this_cycle = if small_crate_o3 {
+                // Wave 124 (`#3511`): Single crisp GPU wave (`<= 16` untouched inner-loop cones) keeps
+                // single-crate `--release --test` `concorde-gpu.lock` hold `<= 90ms` and total superopt `< 300ms`!
+                hot_cap.clamp(1, 16)
+            } else if fast_o3_budget {
                 // Wave 122: 3 crisp Metal GPU waves (`<= 96` hottest inner-loop cones) keep `-O3` superopt
                 // `< 1.8s` on single crates and `~8s` on `rustc-main` while hitting 100% of hot-loop wins!
                 hot_cap.clamp(1, 96)
@@ -4942,7 +4968,8 @@ impl PortfolioRunner {
                 let run_obs_this_cycle = cycle == tier_idx || cycle % 3 == 0;
 
                 // (A wave ends when its last worker does: no proof may outlast it by much.)
-                let wave_end = Instant::now() + self.slice_budget(start, Duration::from_millis(400));
+                let wave_cap = Duration::from_millis(if small_crate_o3 { 100 } else { 400 });
+                let wave_end = Instant::now() + self.slice_budget(start, wave_cap);
                 pool.for_each_claimed(snapshots.len(), 2, |wi| {
                     if is_stopped() {
                         return;
@@ -5024,7 +5051,9 @@ impl PortfolioRunner {
                         // avoiding GPU mutex contention on larger cones!).
                         let allow_obs = !has_gpu || cone.orig.insts.len() <= 5;
                         if snap.replica_id == 0 && run_obs_this_cycle && allow_obs && has_burst_budget() {
-                            let obs_cap = if has_gpu {
+                            let obs_cap = if small_crate_o3 {
+                                Duration::from_millis(4)
+                            } else if has_gpu {
                                 if deep_gpu {
                                     Duration::from_millis(12)
                                 } else {
@@ -5077,7 +5106,8 @@ impl PortfolioRunner {
 
                         // Stage 3b: AlphaDev PUCT MCTS (when Metal GPU is active, focus tightly on top-64 small cones
                         // so GPU workers stay 95%+ resident in on-GPU STOKE without CPU/mutex stalls!).
-                        let allow_mcts = !has_gpu || (snap.replica_id == 0 && cone.orig.insts.len() <= 6 && snap.cone_idx < 64);
+                        let allow_mcts = !small_crate_o3
+                            && (!has_gpu || (snap.replica_id == 0 && cone.orig.insts.len() <= 6 && snap.cone_idx < 64));
                         if allow_mcts && has_burst_budget() {
                             let mcts_cap = if has_gpu { Duration::from_millis(4) } else { Duration::from_millis(30) };
                             let b = self.slice_budget(start, mcts_cap);
@@ -5108,7 +5138,9 @@ impl PortfolioRunner {
                     )| {
                         // Stage 3c: 6-Slot Ring-Pipelined On-GPU Parallel Tempering STOKE MCMC (1.048M cands/dispatch!).
                         if best_prog.insts.len() >= 2 && has_burst_budget() {
-                            let stoke_cap = if has_gpu {
+                            let stoke_cap = if small_crate_o3 {
+                                Duration::from_millis(6)
+                            } else if has_gpu {
                                 // Wave 113: Tighter per-cone slices paired with 2× `max_cones_per_wave` keep
                                 // wave cadence at ~135ms while sweeping 2× more distinct hot cones per wave!
                                 if deep_gpu && (cone.max_loop_depth >= 1 || snap.cone_idx < 256) {

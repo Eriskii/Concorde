@@ -1092,8 +1092,11 @@ impl Walk<'_> {
     /// Walks the crate dependency graph wave-by-wave (deterministic BFS), reading & parsing newly discovered
     /// manifests in parallel on `concorde_cpu::shared_pool()` when a wave has `>= 4` crates.
     fn walk_bfs(&mut self, root: &Path, user_src: Option<&str>, search: &[String], cargo: bool) -> Result<(), String> {
-        let user_wanted =
+        let mut user_wanted =
             Self::collect_wanted_in(&mut self.dir_manifests, root, user_src, &self.cfg.externs, search, cargo)?;
+        if cargo {
+            prune_unreferenced_cargo_externs(root, user_src, self.cfg.edition, &mut user_wanted);
+        }
         // `(parent_idx: None for user crate else Some(i), wanted edges)` for the current BFS wave.
         let mut wave_edges: Vec<(Option<usize>, Vec<(String, PathBuf)>)> = vec![(None, user_wanted)];
         for depth in 0u32.. {
@@ -1184,6 +1187,155 @@ impl Walk<'_> {
         }
         Ok(())
     }
+}
+
+/// True when byte `b` can be part of a Rust identifier (`[A-Za-z0-9_]`).
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// True when `src` contains a word-bounded occurrence of identifier `name` (conservative: includes comments/strings
+/// so we never false-prune an active crate reference).
+fn source_mentions_ident(src: &str, name: &str) -> bool {
+    let hay = src.as_bytes();
+    let needle = name.as_bytes();
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = src[start..].find(name) {
+        let pos = start + rel;
+        let left_ok = pos == 0 || !is_ident_byte(hay[pos - 1]);
+        let end = pos + needle.len();
+        let right_ok = end == hay.len() || !is_ident_byte(hay[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// True when `src` contains a word-bounded `include!` invocation (which could splice arbitrary Rust source).
+fn source_has_include_macro(src: &str) -> bool {
+    let hay = src.as_bytes();
+    let needle = "include";
+    let mut start = 0;
+    while let Some(rel) = src[start..].find(needle) {
+        let pos = start + rel;
+        let left_ok = pos == 0 || !is_ident_byte(hay[pos - 1]);
+        let mut i = pos + needle.len();
+        if left_ok && (i == hay.len() || !is_ident_byte(hay[i])) {
+            while i < hay.len() && hay[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if hay.get(i) == Some(&b'!') {
+                return true;
+            }
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Conservative check for out-of-line `mod foo;` declarations (returns `false` for inline `mod foo { ... }`).
+fn has_external_mod_decl(src: &str) -> bool {
+    let hay = src.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = src[start..].find("mod") {
+        let pos = start + rel;
+        let left_ok = pos == 0 || !is_ident_byte(hay[pos - 1]);
+        let after = pos + 3;
+        if left_ok && after < hay.len() && hay[after].is_ascii_whitespace() {
+            let mut i = after;
+            while i < hay.len() && hay[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let id_start = i;
+            if hay[i..].starts_with(b"r#") {
+                i += 2;
+            }
+            while i < hay.len() && is_ident_byte(hay[i]) {
+                i += 1;
+            }
+            if i > id_start {
+                while i < hay.len() && hay[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if hay.get(i) == Some(&b';') {
+                    return true;
+                }
+            }
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Collects crate names passed with `--extern force:...` in the current process arguments.
+fn forced_extern_names() -> Vec<String> {
+    let mut forced = Vec::new();
+    let mut args = std::env::args();
+    while let Some(a) = args.next() {
+        let val = if a == "--extern" {
+            args.next()
+        } else {
+            a.strip_prefix("--extern=").map(str::to_string)
+        };
+        let Some(v) = val else { continue };
+        let spec = v.split_once('=').map_or(v.as_str(), |(s, _)| s);
+        if let Some((mods, name)) = spec.rsplit_once(':')
+            && mods.split(',').any(|m| m == "force")
+        {
+            forced.push(name.to_string());
+        }
+    }
+    forced
+}
+
+/// Edition 2018+ Cargo lazy `--extern` pruning: Cargo passes every `[dev-dependencies]` / `[dependencies]` crate to
+/// every target (`tests/*.rs`, `bin`, etc.), even when unreferenced. `rustc` only loads an `--extern` crate (and its
+/// trait impls!) when referenced or passed with `force:`; eagerly loading unreferenced crates (like `serde_json` into
+/// `hybrid-array/tests/mod.rs`) leaks foreign impls (`impl PartialEq<Value> for u8`) that break inference (`E0282`).
+///
+/// Ultra-conservative: only runs for Edition >= 2018 Cargo invocations when there are NO direct proc-macro `.dylib`/
+/// `.so`/`.dll` externs and NO `include!` macros anywhere in the user crate's files, and keeps every `--extern force:`
+/// crate plus every crate whose identifier appears anywhere in any source file of the user crate.
+fn prune_unreferenced_cargo_externs(
+    root: &Path,
+    user_src: Option<&str>,
+    edition: u16,
+    wanted: &mut Vec<(String, PathBuf)>,
+) {
+    if edition < 2018 || wanted.len() < 2 {
+        return;
+    }
+    if wanted.iter().any(|(_, p)| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e, "dylib" | "so" | "dll"))
+    }) {
+        return;
+    }
+    let owned_files: Vec<(PathBuf, String)>;
+    let texts: Vec<&str> = match user_src {
+        Some(s) if !has_external_mod_decl(s) => vec![s],
+        _ => {
+            owned_files = crate::modwalk::crate_files(root);
+            if owned_files.is_empty() {
+                return;
+            }
+            owned_files.iter().map(|(_, s)| s.as_str()).collect()
+        }
+    };
+    if texts.iter().any(|s| source_has_include_macro(s)) {
+        return;
+    }
+    let forced = forced_extern_names();
+    wanted.retain(|(name, _)| {
+        forced.iter().any(|f| f == name) || texts.iter().any(|s| source_mentions_ident(s, name))
+    });
 }
 
 /// The library graph of a build of `root` (the user crate's root file) with `cfg`'s `--extern`s and `-L`s.
@@ -1485,6 +1637,65 @@ mod tests {
         let deferred = finalize_manifest_for_files(&base, &root, root_src, &[lib_rs.clone(), sub_rs.clone()]);
         assert_eq!(deferred.std_tier, Some(concorde_load::StdTier::CoreAlloc));
         assert_eq!(deferred.to_text(), eager.to_text());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edition2018_prunes_unreferenced_cargo_externs_soundly() {
+        let dir = std::env::temp_dir().join(format!("concorde-libs-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root_rs = dir.join("mod.rs");
+        let sub_rs = dir.join("sub.rs");
+        let src_inline = "use hybrid_array::Array;\nmod allocating { pub fn x() {} }\n#[test] fn t() { assert_eq!(&[1u8][..], &[]); }\n";
+        std::fs::write(&root_rs, src_inline).unwrap();
+
+        // 1. Edition 2024: prunes unreferenced `serde_json`, keeps referenced `hybrid_array`.
+        let mut w = vec![
+            ("hybrid_array".into(), dir.join("libhybrid_array-1.rlib")),
+            ("serde_json".into(), dir.join("libserde_json-1.rlib")),
+        ];
+        prune_unreferenced_cargo_externs(&root_rs, Some(src_inline), 2024, &mut w);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].0, "hybrid_array");
+
+        // 2. Edition 2015: keeps all externs untouched.
+        let mut w15 = vec![
+            ("hybrid_array".into(), dir.join("libhybrid_array-1.rlib")),
+            ("serde_json".into(), dir.join("libserde_json-1.rlib")),
+        ];
+        prune_unreferenced_cargo_externs(&root_rs, Some(src_inline), 2015, &mut w15);
+        assert_eq!(w15.len(), 2);
+
+        // 3. Direct proc-macro `.dylib` extern: conservative skip (keeps all).
+        let mut wpm = vec![
+            ("hybrid_array".into(), dir.join("libhybrid_array-1.rlib")),
+            ("serde_json".into(), dir.join("libserde_json-1.rlib")),
+            ("serde_derive".into(), dir.join("libserde_derive-1.dylib")),
+        ];
+        prune_unreferenced_cargo_externs(&root_rs, Some(src_inline), 2021, &mut wpm);
+        assert_eq!(wpm.len(), 3);
+
+        // 4. `include!` present: conservative skip (keeps all).
+        let src_inc = "use hybrid_array::Array;\ninclude!(\"gen.rs\");\n";
+        let mut winc = vec![
+            ("hybrid_array".into(), dir.join("libhybrid_array-1.rlib")),
+            ("serde_json".into(), dir.join("libserde_json-1.rlib")),
+        ];
+        prune_unreferenced_cargo_externs(&root_rs, Some(src_inc), 2021, &mut winc);
+        assert_eq!(winc.len(), 2);
+
+        // 5. External `mod sub;` referencing `serde_json` in `sub.rs`: keeps both.
+        let src_ext = "use hybrid_array::Array;\nmod sub;\n";
+        std::fs::write(&root_rs, src_ext).unwrap();
+        std::fs::write(&sub_rs, "pub fn j() { let _ = serde_json::Value::Null; }\n").unwrap();
+        let mut wext = vec![
+            ("hybrid_array".into(), dir.join("libhybrid_array-1.rlib")),
+            ("serde_json".into(), dir.join("libserde_json-1.rlib")),
+        ];
+        prune_unreferenced_cargo_externs(&root_rs, Some(src_ext), 2021, &mut wext);
+        assert_eq!(wext.len(), 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -578,17 +578,30 @@ impl Chk<'_> {
             }
             return Fire::Wait;
         };
-        for (j, &a) in args.iter().enumerate() {
-            let ga = base + a;
-            if bound_formals {
-                self.coerce_site(bi, ga, ats[j], formals[j]);
-            }
-        }
+        // Register `FnOnce::Output` projection before argument coercions, and mark unresolved formal inputs
+        // `cm::ARG_EXPECTED` so an outer expected return type (e.g. `let _: IResult<&[u8], ..> = length_data(..)(b"...")`
+        // in `nom-7`) resolves `?I = &[u8]` before `&[u8; N]` locks `?I` without unsizing.
         let out = self.fresh();
         let alias = self.mk_alias(out_item, &[callee_ty, tup]);
         self.push_proj(bi, alias, out);
         let t = self.ty[p.node as usize];
         self.unify(t, out);
+        for (j, &a) in args.iter().enumerate() {
+            let ga = base + a;
+            if bound_formals {
+                let n0 = self.pend.len();
+                self.coerce_site(bi, ga, ats[j], formals[j]);
+                if self.pend.len() > n0
+                    && self.pend[n0].kind == pk::COERCE
+                    && self.pend[n0].c == cm::PLAIN
+                {
+                    let formal_ty = self.shallow(formals[j]);
+                    if self.is_unresolved_var(formal_ty) {
+                        self.pend[n0].c = cm::ARG_EXPECTED;
+                    }
+                }
+            }
+        }
         let d = if call_def != 0 { call_def } else { self.f.lookup(&format!("core::ops::{name}")) };
         if d != NONE {
             self.callee.insert(p.node, Callee { def: d, args: vec![callee_ty, tup] });

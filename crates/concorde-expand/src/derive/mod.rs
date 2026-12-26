@@ -335,7 +335,7 @@ pub(crate) fn item_info_with(ex: &Expander, item: usize, need: ItemInfoNeed) -> 
     let a = &ex.arena;
     let kd = a.kind(item);
     let mut info = ItemInfo {
-        name: ex.sym_text(a.payload[item]),
+        name: ident_text(ex, a.payload[item]),
         is_enum: kd == k::ENUM,
         is_union: kd == k::UNION,
         params: vec![],

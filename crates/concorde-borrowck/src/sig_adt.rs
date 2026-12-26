@@ -3,7 +3,7 @@
 use crate::cache::{SharedCache, SmallU32};
 use crate::sig::{
     A_NAMED, A_PARAM, A_SELF, A_STATIC, Arena, Scope, Sig, W, adt_leading_lt_split, gather_generics, is_elided,
-    is_named, is_param, is_ty, reaches,
+    is_named, is_param, is_ty, params_only_in_assoc, reaches,
 };
 use concorde_syntax::ast as k;
 use concorde_ty::solve_cpu::World;
@@ -151,6 +151,311 @@ fn adt_top_aligned(wk: &mut W<'_, '_>, fty: u32, is_top: &dyn Fn(u64) -> bool, d
         }
     }
     true
+}
+
+/// How `impl<...> Trait<...> for SelfTy { type Assoc = Rhs; }` propagates regions from `SelfTy` into `Assoc`.
+#[derive(Clone, Copy, Debug)]
+pub enum AssocForward {
+    /// Conservative fallback: cannot prove `Assoc` drops `SelfTy`'s regions.
+    Opaque,
+    /// `SelfTy` is `&'x [mut] P` dropping `'x` (neither in trait args nor `Rhs`), and `P` only appears as `P::Assoc`.
+    RefForward,
+    /// `SelfTy` is `Adt<'x..., P0, ...>` dropping all `'x...`, with `proj_mask` params only in `Pi::Assoc` and
+    /// `bare_mask` params appearing directly in `Rhs`.
+    AdtForward { proj_mask: u32, bare_mask: u32 },
+}
+
+/// Checks whether every occurrence of `sym` in AST type `t` is projected through `sym::<assoc_sym>` (or
+/// `<sym as Trait>::<assoc_sym>` where the trait's last segment matches `trait_sym`).
+fn param_only_in_same_assoc(ar: Arena<'_>, t: u32, sym: u32, assoc_sym: u32, trait_sym: u32, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let t = ar.strip_parens(t);
+    match ar.kind(t) {
+        k::TY_PATH => {
+            if ar.flags(t) & k::F_QSELF != 0 {
+                let mut kids = ar.kids(t);
+                let Some(qself) = kids.next() else { return false };
+                let segs: Vec<u32> = kids.filter(|&c| ar.kind(c) == k::PATH_SEG).collect();
+                let qself_is_sym = ar.single_seg_sym(qself, false) == Some(sym);
+                if qself_is_sym {
+                    let Some(&last) = segs.last() else { return false };
+                    let trait_ok = segs
+                        .len()
+                        .checked_sub(2)
+                        .and_then(|i| segs.get(i))
+                        .is_some_and(|&ts| ar.payload(ts) == trait_sym);
+                    if !trait_ok || ar.payload(last) != assoc_sym || ar.seg_has_args(last) {
+                        return false;
+                    }
+                } else if !param_only_in_same_assoc(ar, qself, sym, assoc_sym, trait_sym, depth + 1) {
+                    return false;
+                }
+                for seg in segs {
+                    let (_, tys) = ar.seg_lts_tys(seg);
+                    if !tys.as_slice().iter().all(|&a| param_only_in_same_assoc(ar, a, sym, assoc_sym, trait_sym, depth + 1)) {
+                        return false;
+                    }
+                }
+                true
+            } else {
+                let mut segs = ar.kids(t).filter(|&c| ar.kind(c) == k::PATH_SEG);
+                let Some(s0) = segs.next() else { return true };
+                let s1 = segs.next();
+                if ar.payload(s0) == sym {
+                    let Some(s1) = s1 else { return false };
+                    if segs.next().is_some()
+                        || ar.seg_has_args(s0)
+                        || ar.seg_has_args(s1)
+                        || ar.flags(s1) & k::F_PAREN_ARGS != 0
+                        || ar.payload(s1) != assoc_sym
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+                for seg in std::iter::once(s0).chain(s1).chain(segs) {
+                    let (_, tys) = ar.seg_lts_tys(seg);
+                    if !tys.as_slice().iter().all(|&a| param_only_in_same_assoc(ar, a, sym, assoc_sym, trait_sym, depth + 1)) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+        k::TY_TUPLE | k::TY_SLICE | k::TY_ARRAY | k::TY_REF | k::TY_PTR | k::TY_FN | k::TY_PAREN => ar
+            .kids(t)
+            .filter(|&c| is_ty(ar.kind(c)))
+            .all(|c| param_only_in_same_assoc(ar, c, sym, assoc_sym, trait_sym, depth + 1)),
+        k::TY_NEVER => true,
+        _ => false,
+    }
+}
+
+/// Summarizes how `impl<...> Trait<...> for SelfTy { type <assoc_sym> = Rhs; }` forwards regions of `SelfTy`.
+pub fn assoc_impl_forward_step(
+    ar: Arena<'_>,
+    impl_node: u32,
+    assoc_node: u32,
+    assoc_sym: u32,
+    trait_sym: u32,
+) -> AssocForward {
+    if ar.kind(impl_node) != k::IMPL || ar.flags(impl_node) & k::F_TRAIT == 0 || ar.kind(assoc_node) != k::TYPE_ALIAS {
+        return AssocForward::Opaque;
+    }
+    let mut ty_kids = ar.kids(impl_node).filter(|&c| is_ty(ar.kind(c)));
+    let (Some(trait_ty), Some(raw_st)) = (ty_kids.next(), ty_kids.next()) else { return AssocForward::Opaque };
+    let Some(rhs) = ar.kids(assoc_node).filter(|&c| is_ty(ar.kind(c))).last() else { return AssocForward::Opaque };
+    let st = ar.strip_parens(raw_st);
+    let mut sc = Scope::default();
+    gather_generics(ar, impl_node, &mut sc);
+    let mut wk = W::new(ar, &sc, 0, 2048);
+    let mut trait_atoms = vec![];
+    wk.atoms(trait_ty, &mut trait_atoms);
+    let mut rhs_atoms = vec![];
+    wk.atoms(rhs, &mut rhs_atoms);
+    let lt_leaks = |lt_atom: u64, extra: &[u64]| -> bool {
+        if !(is_named(lt_atom) || is_elided(lt_atom)) {
+            return true;
+        }
+        let hit = |atoms: &[u64]| {
+            if is_elided(lt_atom) {
+                atoms.iter().any(|&a| is_elided(a))
+            } else {
+                atoms.iter().any(|&a| a == lt_atom || reaches(&sc, lt_atom, a))
+            }
+        };
+        hit(&trait_atoms) || hit(&rhs_atoms) || hit(extra)
+    };
+    if ar.is_plain_ref(st) {
+        let (lt, inner) = ar.ref_parts(st);
+        let Some(ix) = inner else { return AssocForward::Opaque };
+        let Some(p_sym) = ar.single_seg_sym(ix, false) else { return AssocForward::Opaque };
+        if !sc.params.contains(&p_sym) {
+            return AssocForward::Opaque;
+        }
+        let mut inner_atoms = vec![];
+        wk.atoms(ix, &mut inner_atoms);
+        let top_lt = wk.lifetime(lt);
+        if lt_leaks(top_lt, &inner_atoms) {
+            return AssocForward::Opaque;
+        }
+        let pa = A_PARAM | p_sym as u64;
+        if !rhs_atoms.contains(&pa) || param_only_in_same_assoc(ar, rhs, p_sym, assoc_sym, trait_sym, 0) {
+            return AssocForward::RefForward;
+        }
+        return AssocForward::Opaque;
+    }
+    let Some(seg) = ar.last_plain_seg(st) else { return AssocForward::Opaque };
+    let (lts, tys) = ar.seg_lts_tys(seg);
+    if tys.len() > 32 {
+        return AssocForward::Opaque;
+    }
+    if lts.is_empty()
+        && (trait_atoms.iter().any(|&a| is_elided(a)) || rhs_atoms.iter().any(|&a| is_elided(a)))
+    {
+        return AssocForward::Opaque;
+    }
+    for &l in lts.as_slice() {
+        let la = wk.lifetime(Some(l));
+        if la != A_STATIC && lt_leaks(la, &[]) {
+            return AssocForward::Opaque;
+        }
+    }
+    let (mut proj_mask, mut bare_mask) = (0u32, 0u32);
+    for (k, &t) in tys.as_slice().iter().enumerate() {
+        let Some(p_sym) = ar.single_seg_sym(t, false) else { return AssocForward::Opaque };
+        if !sc.params.contains(&p_sym) {
+            return AssocForward::Opaque;
+        }
+        let pa = A_PARAM | p_sym as u64;
+        // If `trait_ty` mentions `p_sym` (e.g. `impl<V> Tr<V> for Adt<V>`), be conservative.
+        if trait_atoms.contains(&pa) {
+            return AssocForward::Opaque;
+        }
+        if !rhs_atoms.contains(&pa) {
+            continue;
+        }
+        if param_only_in_same_assoc(ar, rhs, p_sym, assoc_sym, trait_sym, 0) {
+            proj_mask |= 1u32 << k;
+        } else {
+            bare_mask |= 1u32 << k;
+        }
+    }
+    AssocForward::AdtForward { proj_mask, bare_mask }
+}
+
+/// Whether `impl<'a, ...> Trait for &'a [mut] T` drops its outer reference lifetime `'a` from every associated type
+/// in `assoc_nodes` (and `'a` does not appear inside `T`).
+pub fn trait_ref_impl_drops_lt(ar: Arena<'_>, impl_node: u32, assoc_nodes: &[u32]) -> bool {
+    if assoc_nodes.is_empty() || ar.kind(impl_node) != k::IMPL || ar.flags(impl_node) & k::F_TRAIT == 0 {
+        return false;
+    }
+    let Some(st) = ar.kids(impl_node).filter(|&c| is_ty(ar.kind(c))).nth(1).map(|t| ar.strip_parens(t)) else {
+        return false;
+    };
+    if !ar.is_plain_ref(st) {
+        return false;
+    }
+    let (lt, inner) = ar.ref_parts(st);
+    let mut sc = Scope::default();
+    gather_generics(ar, impl_node, &mut sc);
+    let mut wk = W::new(ar, &sc, 0, 2048);
+    let top_lt = wk.lifetime(lt);
+    if !(is_named(top_lt) || is_elided(top_lt)) {
+        return false;
+    }
+    let mentions = |atoms: &[u64]| {
+        if is_elided(top_lt) {
+            atoms.iter().any(|&a| is_elided(a))
+        } else {
+            atoms.iter().any(|&a| a == top_lt || reaches(&sc, top_lt, a))
+        }
+    };
+    let mut atoms = vec![];
+    if let Some(ix) = inner {
+        wk.atoms(ix, &mut atoms);
+        if mentions(&atoms) {
+            return false;
+        }
+    }
+    for &an in assoc_nodes {
+        if ar.kind(an) != k::TYPE_ALIAS {
+            return false;
+        }
+        let Some(rhs) = ar.kids(an).filter(|&c| is_ty(ar.kind(c))).last() else { return false };
+        atoms.clear();
+        wk.atoms(rhs, &mut atoms);
+        if mentions(&atoms) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks a tuple trait impl `impl<...> Trait for (E0, ..., E_{k-1})` over all `assoc_nodes`:
+/// - `Some(true)`: every `Ei` is `&[mut] Ti` and all associated types drop every outer reference lifetime.
+/// - `Some(false)`: every `Ei` is a bare type param `Pi` and all associated types only mention `Pi` inside `Pi::Assoc`.
+/// - `None`: unsafe or non-matching shape.
+pub fn trait_tuple_impl_assoc_only(
+    ar: Arena<'_>,
+    impl_node: u32,
+    assoc_nodes: &[u32],
+    arity: usize,
+) -> Option<bool> {
+    if assoc_nodes.is_empty() || arity == 0 || ar.kind(impl_node) != k::IMPL || ar.flags(impl_node) & k::F_TRAIT == 0 {
+        return None;
+    }
+    let st = ar.strip_parens(ar.kids(impl_node).filter(|&c| is_ty(ar.kind(c))).nth(1)?);
+    if ar.kind(st) != k::TY_TUPLE {
+        return None;
+    }
+    let mut elems = SmallU32::default();
+    for c in ar.kids(st).filter(|&c| is_ty(ar.kind(c))) {
+        elems.push(ar.strip_parens(c));
+    }
+    if elems.len() != arity {
+        return None;
+    }
+    let mut sc = Scope::default();
+    gather_generics(ar, impl_node, &mut sc);
+    if elems.as_slice().iter().all(|&e| ar.is_plain_ref(e)) {
+        let mut wk = W::new(ar, &sc, 0, 2048);
+        let mut top_lts: Vec<u64> = Vec::with_capacity(arity);
+        let mut atoms = vec![];
+        for &e in elems.as_slice() {
+            let (lt, inner) = ar.ref_parts(e);
+            let tlt = wk.lifetime(lt);
+            if !(is_named(tlt) || is_elided(tlt)) {
+                return None;
+            }
+            if let Some(ix) = inner {
+                atoms.clear();
+                wk.atoms(ix, &mut atoms);
+                if (is_elided(tlt) && atoms.iter().any(|&a| is_elided(a)))
+                    || (!is_elided(tlt) && atoms.iter().any(|&a| a == tlt || reaches(&sc, tlt, a)))
+                {
+                    return None;
+                }
+            }
+            top_lts.push(tlt);
+        }
+        for &an in assoc_nodes {
+            if ar.kind(an) != k::TYPE_ALIAS {
+                return None;
+            }
+            let rhs = ar.kids(an).filter(|&c| is_ty(ar.kind(c))).last()?;
+            atoms.clear();
+            wk.atoms(rhs, &mut atoms);
+            for &tlt in &top_lts {
+                if (is_elided(tlt) && atoms.iter().any(|&a| is_elided(a)))
+                    || (!is_elided(tlt) && atoms.iter().any(|&a| a == tlt || reaches(&sc, tlt, a)))
+                {
+                    return None;
+                }
+            }
+        }
+        return Some(true);
+    }
+    let mut params = SmallU32::default();
+    for &e in elems.as_slice() {
+        let sym = ar.single_seg_sym(e, false)?;
+        if !sc.params.contains(&sym) {
+            return None;
+        }
+        params.push(sym);
+    }
+    for &an in assoc_nodes {
+        if ar.kind(an) != k::TYPE_ALIAS {
+            return None;
+        }
+        let rhs = ar.kids(an).filter(|&c| is_ty(ar.kind(c))).last()?;
+        if !params_only_in_assoc(ar, rhs, params.as_slice(), 0) {
+            return None;
+        }
+    }
+    Some(false)
 }
 
 /// Whether `impl<...> Trait for Adt<'a, Rest...>` has an associated type (`Deref::Target` / `Iterator::Item`)

@@ -284,10 +284,10 @@ fn encode_write_bound(direct_words: u8) -> u8 {
 /// Conservative attribute classification for known C libc / system imports (`_`-prefix tolerant).
 #[inline]
 pub(crate) fn classify_ext_import(sym: &str) -> FnAttrs {
-    let base = sym.strip_prefix('_').unwrap_or(sym);
+    let base = sym.trim_start_matches('_');
     match base {
         // Read-only, never-unwinding C memory/string inspection routines (never capture pointer args!).
-        "memcmp" | "bcmp" | "strlen" | "strnlen" | "memchr" | "strchr" | "strcmp" | "strncmp" => FnAttrs {
+        "memcmp" | "bcmp" | "strlen" | "strnlen" | "memchr" | "memrchr" | "strchr" | "strcmp" | "strncmp" => FnAttrs {
             bits: FnAttrs::NO_UNWIND | FnAttrs::READ_ONLY,
             no_capture: FnAttrs::ALL_NC_MASK,
             arg_readonly: FnAttrs::ALL_NC_MASK,
@@ -300,12 +300,23 @@ pub(crate) fn classify_ext_import(sym: &str) -> FnAttrs {
             arg_readonly: 1u16 << 1,
             ..FnAttrs::default()
         },
-        // Non-capturing never-unwinding C memory/lock routines.
+        // Non-capturing never-unwinding C memory / allocator / deallocator / lock routines.
         "memset"
         | "bzero"
-        | "_bzero"
         | "free"
+        | "malloc"
+        | "calloc"
+        | "aligned_alloc"
         | "malloc_size"
+        | "rdl_alloc"
+        | "rdl_alloc_zeroed"
+        | "rdl_dealloc"
+        | "rust_alloc"
+        | "rust_alloc_zeroed"
+        | "rust_dealloc"
+        | "concorde_slab_alloc"
+        | "concorde_slab_alloc_zeroed"
+        | "concorde_slab_dealloc"
         | "pthread_mutex_lock"
         | "pthread_mutex_unlock"
         | "os_unfair_lock_lock"
@@ -320,15 +331,11 @@ pub(crate) fn classify_ext_import(sym: &str) -> FnAttrs {
             arg_readonly: 0,
             ..FnAttrs::default()
         },
-        // Known never-unwinding C libc / Darwin runtime routines (may write/return pointer).
-        "malloc"
-        | "calloc"
-        | "realloc"
+        // Known never-unwinding C libc / Darwin runtime routines (may return/capture pointer args, e.g. `realloc`).
+        "realloc"
         | "posix_memalign"
-        | "aligned_alloc"
         | "abort"
         | "exit"
-        | "_exit"
         | "close"
         | "open"
         | "mmap"
@@ -345,27 +352,13 @@ pub(crate) fn classify_ext_import(sym: &str) -> FnAttrs {
         | "pthread_key_delete"
         | "pthread_getspecific"
         | "pthread_setspecific"
-        | "_rdl_alloc"
-        | "_rdl_alloc_zeroed"
-        | "_rdl_dealloc"
-        | "_rdl_realloc"
-        | "_rust_alloc"
-        | "_rust_alloc_zeroed"
-        | "_rust_dealloc"
-        | "_rust_realloc"
-        | "__rdl_alloc"
-        | "__rdl_alloc_zeroed"
-        | "__rdl_dealloc"
-        | "__rdl_realloc"
-        | "__rust_alloc"
-        | "__rust_alloc_zeroed"
-        | "__rust_dealloc"
-        | "__rust_realloc"
-        | "_udivti3"
-        | "_divti3"
-        | "_umodti3"
-        | "_modti3"
-        | "_multi3" => FnAttrs::from_bits(FnAttrs::NO_UNWIND),
+        | "rdl_realloc"
+        | "rust_realloc"
+        | "udivti3"
+        | "divti3"
+        | "umodti3"
+        | "modti3"
+        | "multi3" => FnAttrs::from_bits(FnAttrs::NO_UNWIND),
         // Unknown / unwinding imports (`_Unwind_Resume`, `__rust_start_panic`, arbitrary FFI): fully conservative!
         _ => FnAttrs::default(),
     }
@@ -952,13 +945,31 @@ fn scan_no_capture_local(
                     Inst::Copy { dst, src, .. }
                     | Inst::Bitcast { dst, src, .. }
                     | Inst::PtrIdx { dst, base: src, .. }
-                    | Inst::IntBinImm { dst, op: IntBinOp::Add | IntBinOp::Sub, lhs: src, .. } => {
-                        (dst, derived[src.index()])
-                    }
+                    | Inst::Trunc { dst, src, .. }
+                    | Inst::ZExt { dst, src, .. }
+                    | Inst::SExt { dst, src, .. }
+                    | Inst::IntUn { dst, src, .. }
+                    | Inst::IntBinImm {
+                        dst,
+                        op:
+                            IntBinOp::Add
+                            | IntBinOp::Sub
+                            | IntBinOp::And
+                            | IntBinOp::Or
+                            | IntBinOp::Xor
+                            | IntBinOp::LShr
+                            | IntBinOp::Shl,
+                        lhs: src,
+                        ..
+                    } => (dst, derived[src.index()]),
                     Inst::Select { dst, tval, fval, .. }
-                    | Inst::IntBin { dst, op: IntBinOp::Add | IntBinOp::Sub, lhs: tval, rhs: fval, .. } => {
-                        (dst, derived[tval.index()] | derived[fval.index()])
-                    }
+                    | Inst::IntBin {
+                        dst,
+                        op: IntBinOp::Add | IntBinOp::Sub | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor,
+                        lhs: tval,
+                        rhs: fval,
+                        ..
+                    } => (dst, derived[tval.index()] | derived[fval.index()]),
                     _ => continue,
                 };
                 let cur = derived[dst.index()];
@@ -1384,11 +1395,28 @@ fn scan_no_capture_local(
                 | Inst::Prefetch { .. }
                 | Inst::Copy { .. }
                 | Inst::Bitcast { .. }
+                | Inst::Trunc { .. }
+                | Inst::ZExt { .. }
+                | Inst::SExt { .. }
+                | Inst::IntUn { .. }
                 | Inst::ICmp { .. }
                 | Inst::ICmpImm { .. }
                 | Inst::Select { .. }
-                | Inst::IntBin { op: IntBinOp::Add | IntBinOp::Sub, .. }
-                | Inst::IntBinImm { op: IntBinOp::Add | IntBinOp::Sub, .. } => {}
+                | Inst::IntBin {
+                    op: IntBinOp::Add | IntBinOp::Sub | IntBinOp::And | IntBinOp::Or | IntBinOp::Xor,
+                    ..
+                }
+                | Inst::IntBinImm {
+                    op:
+                        IntBinOp::Add
+                        | IntBinOp::Sub
+                        | IntBinOp::And
+                        | IntBinOp::Or
+                        | IntBinOp::Xor
+                        | IntBinOp::LShr
+                        | IntBinOp::Shl,
+                    ..
+                } => {}
                 Inst::Load { ty, ptr, off, .. } => {
                     let mp = derived[ptr.index()];
                     for (k, &r) in TRACKED_GPRS.iter().enumerate() {
@@ -6761,8 +6789,9 @@ mod tests {
         }
 
         let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3), None];
-        let (attrs, _, _) = analyze_and_prune_tracking_opts(&mut fns, &m, false);
+        let (attrs, _, _) = analyze_and_prune_tracking_opts(&mut fns, &m, true);
 
+        assert!(attrs[0].arg_no_capture(0), "untouched Gpr(0) proves full alias analysis ran");
         assert!(!attrs[0].arg_no_capture(2), "1-hop SlotCopy into escaped slot MUST clear no_capture on Gpr(2)");
         assert!(!attrs[0].arg_readonly(2), "1-hop SlotCopy into escaped slot MUST clear arg_readonly on Gpr(2)");
         assert_eq!(
@@ -6792,5 +6821,135 @@ mod tests {
             "DSE MUST preserve caller's &[&buf] SlotStores (off 0 & 8) before calling f0:\n{}",
             crate::dump::text(caller)
         );
+    }
+
+    /// Wave 124:
+    /// 1. `classify_ext_import` classifies `concorde_slab_{alloc,alloc_zeroed,dealloc}` + `rdl_dealloc` + `memrchr`
+    ///    with `NO_UNWIND` + `no_capture`, pruning dead lpads on slab-allocated callsites!
+    /// 2. Pure bitwise/shift/cast ops (`TaggedPtr` `(p & !7)` untagging, `(p & 7) == 0` alignment checks) preserve
+    ///    `no_capture` + `arg_readonly` when the derived pointer is only inspected/read, while keeping `arg_access_max_bytes`
+    ///    unbounded (`None`) and soundly clearing `no_capture` if the derived pointer is returned or stored!
+    #[test]
+    fn wave124_slab_ext_nounwind_and_tagged_ptr_bitwise_nocapture() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 8, funcs: 4, blocks: 8 }).unwrap();
+        m.n_funcs = 4;
+        let imp_slab_alloc = m.import("_concorde_slab_alloc").0;
+        let imp_slab_dealloc = m.import("_concorde_slab_dealloc").0;
+        let imp_resume = m.import("_Unwind_Resume").0;
+
+        // f0: calls `_concorde_slab_alloc` & `_concorde_slab_dealloc` with dead lpads -> BOTH lpads pruned, NO_UNWIND!
+        let mut f0 = SsaFn::new(0, "_w124_slab_lpad_prune".into());
+        {
+            let b0 = f0.new_block();
+            let b1 = f0.new_block();
+            let b2 = f0.new_block();
+            let b_lp = f0.new_block();
+            let p = f0.new_val(Ty::Ptr);
+            let sz = f0.new_val(Ty::I64);
+            let al = f0.new_val(Ty::I64);
+            let q = f0.new_val(Ty::Ptr);
+            f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, sz)];
+            f0.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Const { dst: al, ty: Ty::I64, val: 8 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(imp_slab_alloc),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz), (AbiReg::Gpr(1), Ty::I64, al)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, q)],
+                    lpad: Some(b_lp),
+                    lpad_catch: false,
+                })),
+            ];
+            f0.blocks[b0.index()].term = Terminator::Jump(b1);
+            f0.blocks[b1.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(imp_slab_dealloc),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, sz), (AbiReg::Gpr(2), Ty::I64, al)],
+                rets: vec![],
+                lpad: Some(b_lp),
+                lpad_catch: false,
+            }))];
+            f0.blocks[b1.index()].term = Terminator::Jump(b2);
+            f0.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, q)]);
+            f0.blocks[b_lp.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(imp_resume),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            }))];
+            f0.blocks[b_lp.index()].term = Terminator::Trap;
+        }
+
+        // f1 (`TaggedPtr` read-only untag `(p & !7)` -> `Load`): preserves `no_capture(0)` + `arg_readonly(0)`,
+        // keeps `arg_access_max_bytes(0) == None`!
+        let mut f1 = SsaFn::new(1, "_w124_tagged_ptr_read".into());
+        {
+            let b0 = f1.new_block();
+            let p = f1.new_val(Ty::I64);
+            let untagged = f1.new_val(Ty::I64);
+            let uptr = f1.new_val(Ty::Ptr);
+            let loaded = f1.new_val(Ty::I64);
+            f1.params = vec![(AbiReg::Gpr(0), Ty::I64, p)];
+            f1.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::IntBinImm { dst: untagged, ty: Ty::I64, op: IntBinOp::And, lhs: p, imm: !7u64 },
+                Inst::Bitcast { dst: uptr, dst_ty: Ty::Ptr, src: untagged },
+                Inst::Load { dst: loaded, ty: Ty::I64, ptr: uptr, off: 0 },
+            ];
+            f1.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, loaded)]);
+        }
+
+        // f2 (negative guard: returns `(p & !7)` -> MUST clear `no_capture(0)`!):
+        let mut f2 = SsaFn::new(2, "_w124_tagged_ptr_return_escapes".into());
+        {
+            let b0 = f2.new_block();
+            let p = f2.new_val(Ty::I64);
+            let untagged = f2.new_val(Ty::I64);
+            f2.params = vec![(AbiReg::Gpr(0), Ty::I64, p)];
+            f2.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::IntBinImm { dst: untagged, ty: Ty::I64, op: IntBinOp::And, lhs: p, imm: !7u64 },
+            ];
+            f2.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, untagged)]);
+        }
+
+        // f3 (negative guard: stores `(p | 1)` into `[out]` -> MUST clear `no_capture(0)`!):
+        let mut f3 = SsaFn::new(3, "_w124_tagged_ptr_store_escapes".into());
+        {
+            let b0 = f3.new_block();
+            let p = f3.new_val(Ty::I64);
+            let out = f3.new_val(Ty::Ptr);
+            let tagged = f3.new_val(Ty::I64);
+            f3.params = vec![(AbiReg::Gpr(0), Ty::I64, p), (AbiReg::Gpr(1), Ty::Ptr, out)];
+            f3.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: out, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+                Inst::IntBinImm { dst: tagged, ty: Ty::I64, op: IntBinOp::Or, lhs: p, imm: 1 },
+                Inst::Store { ty: Ty::I64, ptr: out, off: 0, val: tagged },
+            ];
+            f3.blocks[b0.index()].term = Terminator::Ret(vec![]);
+        }
+
+        let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3)];
+        let (attrs, pruned, _) = analyze_and_prune_tracking_opts(&mut fns, &m, true);
+
+        assert_eq!(pruned, 2, "both _concorde_slab_alloc and _concorde_slab_dealloc dead lpads must prune");
+        assert!(attrs[0].is_nounwind(), "slab alloc+dealloc wrapper must infer NO_UNWIND");
+        // Once the dead `_Unwind_Resume(p)` lpad is pruned, re-running alias analysis proves `no_capture(0)`!
+        let (attrs_post, _, _) = analyze_and_prune_tracking_opts(&mut fns, &m, true);
+        assert!(attrs_post[0].arg_no_capture(0), "_concorde_slab_dealloc must preserve arg_no_capture(0)");
+
+        assert!(attrs[1].arg_no_capture(0), "TaggedPtr read-only untag (p & !7) -> Load must preserve no_capture(0)");
+        assert!(attrs[1].arg_readonly(0), "TaggedPtr read-only untag (p & !7) -> Load must preserve arg_readonly(0)");
+        assert_eq!(
+            attrs[1].arg_access_max_bytes(0),
+            None,
+            "untagged Load(p & !7) has unknown offset and must leave arg_access_max_bytes(0) unbounded"
+        );
+
+        assert!(!attrs[2].arg_no_capture(0), "returning (p & !7) MUST clear no_capture(0)");
+        assert!(!attrs[3].arg_no_capture(0), "storing (p | 1) to memory MUST clear no_capture(0)");
     }
 }

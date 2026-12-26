@@ -370,7 +370,8 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
         let stripped = strip_block_comments(&templates.join("\n"));
         if all_templates_known
             && !noreturn
-            && try_emit_x86_div(ex, call, &stripped, &ops, &x86_regs, &x86_same_out)
+            && (try_emit_x86_div(ex, call, &stripped, &ops, &x86_regs, &x86_same_out)
+                || try_emit_x86_sse_math(ex, call, &stripped, &ops, &x86_same_out))
         {
             return Ok(());
         }
@@ -1942,4 +1943,153 @@ fn try_emit_x86_div(
     }
     emit_s(ex, &["}"]);
     true
+}
+
+/// Lowers x86_64 scalar SSE/FMA math `asm!` (`sqrtss`, `sqrtsd`, `vfmadd{213,132,231}{ss,sd}`, `vfmadd{ss,sd}`,
+/// e.g. `libm::math::arch::x86::{sqrt,sqrtf,fma,fmaf}`) directly to `#![no_std]`-safe `::core::arch::x86_64`
+/// intrinsics / expressions instead of leaving outputs uninitialized.
+fn try_emit_x86_sse_math(
+    ex: &mut Expander,
+    call: &Call,
+    stripped: &str,
+    ops: &[ParsedOp],
+    outs: &[Option<(usize, usize)>],
+) -> bool {
+    let line = stripped.trim().trim_end_matches(';').trim();
+    if line.is_empty() || line.contains('\n') || line.contains(';') {
+        return false;
+    }
+    let (mnem, rest) = match line.find(|c: char| c.is_ascii_whitespace()) {
+        Some(p) => (&line[..p], line[p..].trim()),
+        None => return false,
+    };
+    let args: Vec<&str> = rest.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let resolve_op = |arg: &str| -> Option<usize> {
+        let inner = arg.strip_prefix('{')?.strip_suffix('}')?;
+        let op_ref = inner.split_once(':').map_or(inner, |(r, _)| r);
+        let idx = if op_ref.is_empty() {
+            0
+        } else if let Ok(i) = op_ref.parse::<usize>() {
+            i
+        } else {
+            ops.iter().position(|o| o.name.as_deref() == Some(op_ref))?
+        };
+        (idx < ops.len()).then_some(idx)
+    };
+
+    let t = call.path_tok as usize;
+    let (sp0, sp1, ctx) = (ex.toks.lo[t], ex.toks.hi[t], ex.toks.ctx[t]);
+    let emit_s = |ex: &mut Expander, toks: &[&str]| {
+        for &tok in toks {
+            match tok {
+                "(" => { ex.toks.push(kind::OPEN_PAREN, 0, sp0, sp1, b'(' as u32, 0); }
+                ")" => { ex.toks.push(kind::CLOSE_PAREN, 0, sp0, sp1, b')' as u32, 0); }
+                "{" => { ex.toks.push(kind::OPEN_BRACE, 0, sp0, sp1, b'{' as u32, 0); }
+                "}" => { ex.toks.push(kind::CLOSE_BRACE, 0, sp0, sp1, b'}' as u32, 0); }
+                "::" => {
+                    ex.toks.push(kind::PUNCT, F_JOINT, sp0, sp1, b':' as u32, 0);
+                    ex.toks.push(kind::PUNCT, 0, sp0, sp1, b':' as u32, 0);
+                }
+                s if s.len() == 1 && !s.as_bytes()[0].is_ascii_alphanumeric() && s != "_" => {
+                    ex.toks.push(kind::PUNCT, 0, sp0, sp1, s.as_bytes()[0] as u32, 0);
+                }
+                name => {
+                    let s = ex.syms.intern(&mut ex.src, name.as_bytes());
+                    ex.toks.push(kind::IDENT, 0, sp0, sp1, s, ctx);
+                }
+            }
+        }
+    };
+
+    match (mnem, args.as_slice()) {
+        ("sqrtss" | "sqrtsd", [dst_a, src_a]) => {
+            let (Some(di), Some(si)) = (resolve_op(dst_a), resolve_op(src_a)) else { return false };
+            let (Some(out_expr), Some(src_in)) = (outs.get(di).copied().flatten(), ops[si].in_expr) else {
+                return false;
+            };
+            let is_f64 = mnem == "sqrtsd";
+            emit_s(ex, &["{", "let", "__concorde_sse_src", ":", if is_f64 { "f64" } else { "f32" }, "=", "("]);
+            ex.toks.copy_range(src_in.0, src_in.1);
+            emit_s(ex, &[")", ";"]);
+            ex.toks.copy_range(out_expr.0, out_expr.1);
+            if is_f64 {
+                emit_s(
+                    ex,
+                    &[
+                        "=", "::", "core", "::", "arch", "::", "x86_64", "::", "_mm_cvtsd_f64", "(",
+                        "::", "core", "::", "arch", "::", "x86_64", "::", "_mm_sqrt_sd", "(",
+                        "::", "core", "::", "arch", "::", "x86_64", "::", "_mm_setzero_pd", "(", ")", ",",
+                        "::", "core", "::", "arch", "::", "x86_64", "::", "_mm_set_sd", "(", "__concorde_sse_src", ")",
+                        ")", ")", ";", "}",
+                    ],
+                );
+            } else {
+                emit_s(
+                    ex,
+                    &[
+                        "=", "::", "core", "::", "arch", "::", "x86_64", "::", "_mm_cvtss_f32", "(",
+                        "::", "core", "::", "arch", "::", "x86_64", "::", "_mm_sqrt_ss", "(",
+                        "::", "core", "::", "arch", "::", "x86_64", "::", "_mm_set_ss", "(", "__concorde_sse_src", ")",
+                        ")", ")", ";", "}",
+                    ],
+                );
+            }
+            true
+        }
+        (
+            "vfmadd213ss" | "vfmadd213sd" | "vfmadd132ss" | "vfmadd132sd" | "vfmadd231ss" | "vfmadd231sd",
+            [o0, o1, o2],
+        ) => {
+            let (Some(i0), Some(i1), Some(i2)) = (resolve_op(o0), resolve_op(o1), resolve_op(o2)) else {
+                return false;
+            };
+            let (ai, bi, ci) = if mnem.starts_with("vfmadd213") {
+                (i0, i1, i2)
+            } else if mnem.starts_with("vfmadd132") {
+                (i0, i2, i1)
+            } else {
+                (i1, i2, i0)
+            };
+            let (Some(out_expr), Some(a_in), Some(b_in), Some(c_in)) =
+                (outs.get(i0).copied().flatten(), ops[ai].in_expr, ops[bi].in_expr, ops[ci].in_expr)
+            else {
+                return false;
+            };
+            let ty = if mnem.ends_with("sd") { "f64" } else { "f32" };
+            emit_s(ex, &["{", "let", "__concorde_fma_a", ":", ty, "=", "("]);
+            ex.toks.copy_range(a_in.0, a_in.1);
+            emit_s(ex, &[")", ";", "let", "__concorde_fma_b", ":", ty, "=", "("]);
+            ex.toks.copy_range(b_in.0, b_in.1);
+            emit_s(ex, &[")", ";", "let", "__concorde_fma_c", ":", ty, "=", "("]);
+            ex.toks.copy_range(c_in.0, c_in.1);
+            emit_s(ex, &[")", ";"]);
+            ex.toks.copy_range(out_expr.0, out_expr.1);
+            emit_s(ex, &["=", "__concorde_fma_a", "*", "__concorde_fma_b", "+", "__concorde_fma_c", ";", "}"]);
+            true
+        }
+        ("vfmaddss" | "vfmaddsd", [dst_a, a_a, b_a, c_a]) => {
+            let (Some(di), Some(ai), Some(bi), Some(ci)) =
+                (resolve_op(dst_a), resolve_op(a_a), resolve_op(b_a), resolve_op(c_a))
+            else {
+                return false;
+            };
+            let (Some(out_expr), Some(a_in), Some(b_in), Some(c_in)) =
+                (outs.get(di).copied().flatten(), ops[ai].in_expr, ops[bi].in_expr, ops[ci].in_expr)
+            else {
+                return false;
+            };
+            let ty = if mnem.ends_with("sd") { "f64" } else { "f32" };
+            emit_s(ex, &["{", "let", "__concorde_fma_a", ":", ty, "=", "("]);
+            ex.toks.copy_range(a_in.0, a_in.1);
+            emit_s(ex, &[")", ";", "let", "__concorde_fma_b", ":", ty, "=", "("]);
+            ex.toks.copy_range(b_in.0, b_in.1);
+            emit_s(ex, &[")", ";", "let", "__concorde_fma_c", ":", ty, "=", "("]);
+            ex.toks.copy_range(c_in.0, c_in.1);
+            emit_s(ex, &[")", ";"]);
+            ex.toks.copy_range(out_expr.0, out_expr.1);
+            emit_s(ex, &["=", "__concorde_fma_a", "*", "__concorde_fma_b", "+", "__concorde_fma_c", ";", "}"]);
+            true
+        }
+        _ => false,
+    }
 }

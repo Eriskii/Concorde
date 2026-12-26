@@ -821,6 +821,211 @@ pub mod m_wgpu {
         let _r = &mut *parent_raw;
         *scope.0
     }
+    pub struct RenderState<'scope, 'a, 'b> {
+        pub pass: PassState<'scope, 'a, 'b>,
+        pub immediate_slots_set: u32,
+        pub active_occlusion_query: Option<(u32, u32)>,
+    }
+    fn mark_slots(slots: &mut u32) { *slots |= 1; }
+    fn check_query(q: &Option<(u32, u32)>) -> bool { q.is_some() }
+    pub fn render_pass_region_free_fields<'s>(device: &'s u32, parent_raw: &mut u32) -> u32 {
+        let scope = {
+            let mut depth = 0u32;
+            let mut state = RenderState {
+                pass: PassState {
+                    base: EncodingState { raw: parent_raw, depth: &mut depth },
+                    scope: UsageScope(device),
+                },
+                immediate_slots_set: 0,
+                active_occlusion_query: None,
+            };
+            mark_slots(&mut state.immediate_slots_set);
+            let _ = check_query(&state.active_occlusion_query);
+            use_pass(&mut state.pass);
+            let trackers = state.pass.scope;
+            *parent_raw += 1;
+            trackers
+        };
+        let _r = &mut *parent_raw;
+        *scope.0
+    }
+}
+
+// 14. jaq-core-3.1.0: omitted leading lifetime on `Import<&'s str, P>` (+ soundness negative).
+mod m_jaq {
+    pub struct Import<'a, S, P> {
+        pub parent: &'a P,
+        pub path: &'a S,
+        pub meta: &'a Option<u32>,
+    }
+    pub struct Loader<'s> {
+        pub saved: Option<&'s str>,
+    }
+    impl<'s> Loader<'s> {
+        fn find<P>(&mut self, import: Import<&'s str, P>) -> &'s str {
+            self.saved = Some(*import.path);
+            *import.path
+        }
+        pub fn load_with_local_meta(&mut self, p: &u32, path: &'s str) -> &'s str {
+            let meta = Some(42u32);
+            self.find(Import { parent: p, path: &path, meta: &meta })
+        }
+    }
+    fn leak_elided_import(imp: Import<u32, u32>) -> &u32 {
+        imp.meta.as_ref().unwrap()
+    }
+    pub fn omitted_lt_adt_leak_must_reject() -> &'static u32 {
+        let p = 1u32;
+        let s = 2u32;
+        let meta = Some(3u32);
+        leak_elided_import(Import { parent: &p, path: &s, meta: &meta })
+    }
+}
+
+// 15. combine-4.6.10: `(&mut self.1, &mut self.0).parse_mode(state)` (+ soundness negative).
+mod m_combine {
+    pub trait Parser {
+        type Output;
+        type State;
+        fn parse_mode(&mut self, state: &mut Self::State) -> Result<Self::Output, ()>;
+    }
+    impl<'a, P: Parser + ?Sized> Parser for &'a mut P {
+        type Output = P::Output;
+        type State = P::State;
+        fn parse_mode(&mut self, state: &mut Self::State) -> Result<Self::Output, ()> {
+            (**self).parse_mode(state)
+        }
+    }
+    impl<A: Parser, B: Parser> Parser for (A, B) {
+        type Output = (A::Output, B::Output);
+        type State = (A::State, B::State);
+        fn parse_mode(&mut self, state: &mut Self::State) -> Result<Self::Output, ()> {
+            Ok((self.0.parse_mode(&mut state.0)?, self.1.parse_mode(&mut state.1)?))
+        }
+    }
+    pub struct Chainl1<P, Op>(pub P, pub Op);
+    impl<P: Parser, Op: Parser> Chainl1<P, Op> {
+        pub fn parse_loop(&mut self, child_state: &mut (Op::State, P::State)) -> Option<(Op::Output, P::Output)> {
+            let mut out = None;
+            for _ in 0..3 {
+                if let Ok(pair) = (&mut self.1, &mut self.0).parse_mode(child_state) {
+                    out = Some(pair);
+                }
+            }
+            out
+        }
+    }
+    pub trait BadParser {
+        type State;
+        fn step(&mut self, state: &mut Self::State);
+    }
+    impl<'a, P> BadParser for &'a mut P {
+        type State = Option<&'a mut P>;
+        fn step(&mut self, _state: &mut Self::State) {}
+    }
+    impl<A: BadParser, B: BadParser> BadParser for (A, B) {
+        type State = (A::State, B::State);
+        fn step(&mut self, state: &mut Self::State) {
+            self.0.step(&mut state.0);
+            self.1.step(&mut state.1);
+        }
+    }
+    pub fn bad_ref_tuple_assoc_must_reject<'a>(
+        a: &'a mut u32,
+        b: &'a mut u32,
+        state: &mut (Option<&'a mut u32>, Option<&'a mut u32>),
+    ) {
+        for _ in 0..2 {
+            (&mut *a, &mut *b).step(state);
+        }
+    }
+}
+
+// 16. wit-parser-0.254.0: region-free `Drop` field (`RawTable<usize>`) alongside `Vec<&'local T>` (+ soundness negative).
+mod m_wit_parser {
+    use core::marker::PhantomData;
+    pub struct RawTable<T>(PhantomData<T>);
+    impl<T> Drop for RawTable<T> {
+        fn drop(&mut self) {}
+    }
+    pub struct MiniIndexMap<K, V> {
+        pub indices: RawTable<usize>,
+        pub entries: Vec<(K, V)>,
+    }
+    pub struct Resolver {
+        pub decl_lists: Vec<u32>,
+    }
+    impl Resolver {
+        pub fn resolve_decl_lists(&mut self) {
+            let decl_lists = core::mem::take(&mut self.decl_lists);
+            let mut map: MiniIndexMap<usize, (&u32, usize)> = MiniIndexMap {
+                indices: RawTable(PhantomData),
+                entries: Vec::new(),
+            };
+            if let Some(first) = decl_lists.first() {
+                map.entries.push((0, (first, 1)));
+            }
+            let _ = map.entries.len();
+            self.decl_lists = decl_lists;
+        }
+    }
+    pub struct DropWithRef<'a>(pub &'a u32);
+    impl Drop for DropWithRef<'_> {
+        fn drop(&mut self) {}
+    }
+    pub fn drop_with_ref_must_reject() {
+        let decl_lists = vec![1u32, 2u32];
+        let _guard = DropWithRef(&decl_lists[0]);
+        let _moved = decl_lists;
+    }
+}
+
+// 17. wasmparser-0.254.0: `visit_operator(&mut SingleFrameAdapter { current_frame: &local, visitor: &mut OperatorFactory })` (+ soundness negative).
+mod m_wasmparser {
+    pub struct Operator<'a>(pub &'a [u8]);
+    pub trait VisitOp<'a> {
+        type Output;
+    }
+    pub struct SingleFrameAdapter<'b, V> {
+        pub current_frame: &'b u32,
+        pub visitor: V,
+    }
+    impl<'a, V: VisitOp<'a>> VisitOp<'a> for SingleFrameAdapter<'_, V> {
+        type Output = V::Output;
+    }
+    impl<'a, V: VisitOp<'a>> VisitOp<'a> for &mut V {
+        type Output = V::Output;
+    }
+    pub struct OperatorFactory;
+    impl<'a> VisitOp<'a> for OperatorFactory {
+        type Output = Operator<'a>;
+    }
+    pub struct LeakFactory<'b>(pub &'b u32);
+    impl<'a, 'b> VisitOp<'a> for LeakFactory<'b> {
+        type Output = &'b u32;
+    }
+    #[derive(Clone)]
+    pub struct Reader<'a>(pub &'a [u8]);
+    impl<'a> Reader<'a> {
+        fn visit_operator<T: VisitOp<'a>>(&mut self, _visitor: &mut T) -> Result<T::Output, ()> {
+            Err(())
+        }
+        pub fn peek_operator(&self) -> Result<Operator<'a>, ()> {
+            let local_frame = 7u32;
+            self.clone().visit_operator(&mut SingleFrameAdapter {
+                current_frame: &local_frame,
+                visitor: &mut OperatorFactory,
+            })
+        }
+        pub fn peek_leak_must_reject<'b>(&self) -> Result<&'b u32, ()> {
+            let local_frame = 7u32;
+            let local_val = 9u32;
+            self.clone().visit_operator(&mut SingleFrameAdapter {
+                current_frame: &local_frame,
+                visitor: &mut LeakFactory(&local_val),
+            })
+        }
+    }
 }
 "#;
         let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
@@ -862,6 +1067,15 @@ pub mod m_wgpu {
             "w122_bck::m_rustls::{impl#3}::first_handshake_message",
             "w122_bck::m_rustls::{impl#3}::borrowing_err_must_reject",
             "w122_bck::m_wgpu::render_pass",
+            "w122_bck::m_wgpu::render_pass_region_free_fields",
+            "w122_bck::m_jaq::{impl#0}::load_with_local_meta",
+            "w122_bck::m_jaq::omitted_lt_adt_leak_must_reject",
+            "w122_bck::m_combine::{impl#2}::parse_loop",
+            "w122_bck::m_combine::bad_ref_tuple_assoc_must_reject",
+            "w122_bck::m_wit_parser::{impl#1}::resolve_decl_lists",
+            "w122_bck::m_wit_parser::drop_with_ref_must_reject",
+            "w122_bck::m_wasmparser::{impl#4}::peek_operator",
+            "w122_bck::m_wasmparser::{impl#4}::peek_leak_must_reject",
         ]
         .into_iter()
         .map(String::from)
@@ -910,6 +1124,10 @@ pub mod m_wgpu {
         let must_reject = [
             "w122_bck::m_bevy_reflect::extract_if_local_elem_must_reject",
             "w122_bck::m_rustls::{impl#3}::borrowing_err_must_reject",
+            "w122_bck::m_jaq::omitted_lt_adt_leak_must_reject",
+            "w122_bck::m_combine::bad_ref_tuple_assoc_must_reject",
+            "w122_bck::m_wit_parser::drop_with_ref_must_reject",
+            "w122_bck::m_wasmparser::{impl#4}::peek_leak_must_reject",
         ];
         let mut rejected = vec![];
         for be in &errs {

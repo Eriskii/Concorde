@@ -583,10 +583,13 @@ fn run_fuel(
             }
             (true, false) | (false, true) => {
                 let (v, other) = if pe[0] == tk::INFER { (pe, t) } else { (te, p) };
-                if v[2] != 0 && tcx.kind(other) == tk::ALIAS_PROJ {
-                    // An integer/float class variable cannot bind directly to an unnormalized projection
-                    // (e.g. `impl<A: Array> From<&[A::Item]> for SmallVec<A>` matched against `&[{integer}]`);
-                    // defer so `CANDEVAL` normalizes the projection first and then checks `class_ok`.
+                if (v[2] != 0 || (mode == Mode::Pat && pe[0] == tk::ALIAS_PROJ))
+                    && tcx.kind(other) == tk::ALIAS_PROJ
+                {
+                    // Defer integer/float class vars AND any pattern-side impl-header projection matched against a
+                    // goal infer var (e.g. `impl<C: Premultiply> BlendWith for Alpha<C, C::Scalar>` matched against
+                    // `Alpha<Rgb<S, ?0>, ?0>`): binding `?0 = C::Scalar` eagerly triggers a false `header_cycle`
+                    // (`?0 -> C -> ?0`) before `CANDEVAL` can normalize `C::Scalar` to `?0`!
                     st.deferred.push((p, t, mode == Mode::Pat));
                     continue;
                 }

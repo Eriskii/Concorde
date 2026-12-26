@@ -737,6 +737,28 @@ pub fn select_fn_with_context_pin_for_target(
         }
     }
 
+    // Wave 124: Zero-copy `Ptr <-> I64` (and same-width scalar GPR) `Inst::Bitcast` VReg aliasing!
+    // On ARM64, `Ptr` and `I64` share identical 64-bit GPRs; aliasing `val_vreg[dst] = val_vreg[src]` in RPO order
+    // eliminates overlapping-live-range `mov x8, x7` / `mov x20, x24` copies AND cuts callee-saved GPR pressure!
+    for &b in &f.rpo() {
+        for inst in &f.blocks[b.index()].insts {
+            if let Inst::Bitcast { dst, dst_ty, src } = *inst
+                && dst.is_valid()
+                && src.is_valid()
+                && dst != src
+                && dst.index() < n_vals
+                && src.index() < n_vals
+            {
+                let src_ty = f.val_ty(src);
+                let same_gpr_bits = matches!((src_ty, dst_ty), (Ty::Ptr, Ty::I64) | (Ty::I64, Ty::Ptr))
+                    || (src_ty == dst_ty && src_ty.is_scalar_gpr() && src_ty != Ty::I128);
+                if same_gpr_bits {
+                    val_vreg[dst.index()] = val_vreg[src.index()];
+                }
+            }
+        }
+    }
+
     // Entry-block ABI parameter moves (parallel copy from physical `x0..x8`/`d0..d7` + stack param loads).
     if !f.params.is_empty() {
         let mut entry_copies: Vec<CopyMove> = Vec::new();
@@ -2865,7 +2887,10 @@ impl<'a> SelCx<'a> {
                         out.push(MInst::FMovGpr { dst: self.vreg(dst), src: self.vreg(src), is64: src_ty == Ty::F64, to_fpr: false });
                     }
                     (false, false) => {
-                        out.push(MInst::Mov { dst: self.vreg(dst), src: self.vreg(src), class: RegClass::Gpr });
+                        let (d, s) = (self.vreg(dst), self.vreg(src));
+                        if d != s {
+                            out.push(MInst::Mov { dst: d, src: s, class: RegClass::Gpr });
+                        }
                     }
                     (true, true) => {
                         out.push(MInst::Mov { dst: self.vreg(dst), src: self.vreg(src), class: RegClass::Fpr });

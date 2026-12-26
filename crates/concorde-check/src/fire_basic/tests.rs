@@ -2318,6 +2318,107 @@ pub fn either_deref_iter_count() {
     assert_eq!(iter.next(), Some(0));
     assert_eq!(iter.count(), 9);
 }
+
+// 29. ring AES-GCM: `Rw::walk` must rewrite `(tk::FN_PTR, k::TY_FN)` anon consts inside `Block` fn ptr args.
+mod m_ring_aes {
+    use core::mem::MaybeUninit;
+    pub const BLOCK_LEN: usize = 16;
+    pub type Block = [u8; BLOCK_LEN];
+    pub struct Key(u32);
+    pub fn encrypt_block(a: Block, key: &Key, f: unsafe extern "C" fn(&Block, *mut Block, &Key)) -> Block {
+        let mut out = MaybeUninit::<Block>::uninit();
+        unsafe {
+            f(&a, out.as_mut_ptr(), key);
+            out.assume_init()
+        }
+    }
+}
+
+// 30. bitvec: `prepare_sig_consts` must traverse `TY_MACRO` expansions so `const A: mk_arr!(20)` evaluates.
+mod m_bitvec_macro {
+    macro_rules! mk_arr {
+        ($n:expr) => {
+            [u8; ($n + 7) / 8]
+        };
+    }
+    pub const A: mk_arr!(20) = [0u8; 3];
+    pub fn bitvec_ty_macro_const() -> usize {
+        A.len()
+    }
+}
+
+// 31. heapless: GAT `Storage::Buffer<T>` struct unsizing normalizes `last_field_ty` and skips tail-only param `S`.
+mod m_heapless {
+    use core::cell::{Cell, UnsafeCell};
+    pub trait Storage {
+        type Buffer<T>: ?Sized;
+    }
+    pub struct OwnedStorage<const N: usize>;
+    pub struct ViewStorage;
+    impl<const N: usize> Storage for OwnedStorage<N> {
+        type Buffer<T> = [T; N];
+    }
+    impl Storage for ViewStorage {
+        type Buffer<T> = [T];
+    }
+    pub struct QueueInner<T, S: Storage + ?Sized> {
+        pub head: usize,
+        pub buf: UnsafeCell<S::Buffer<Cell<T>>>,
+    }
+    pub fn unsize_queue(q: &QueueInner<u8, OwnedStorage<4>>) -> &QueueInner<u8, ViewStorage> {
+        q
+    }
+}
+
+// 32. p256 / crypto-bigint: header const macro `nlimbs!(256)` + `<U128>::LIMBS / 2` + `U64::LIMBS * 3`.
+mod m_cbi {
+    macro_rules! nlimbs {
+        ($b:expr) => {
+            $b / 64
+        };
+    }
+    pub struct Uint<const LIMBS: usize>(pub [u64; LIMBS]);
+    impl<const LIMBS: usize> Uint<LIMBS> {
+        pub const LIMBS: usize = LIMBS;
+    }
+    pub type U64 = Uint<1>;
+    pub type U128 = Uint<{ nlimbs!(128) }>;
+    pub type U256 = Uint<{ nlimbs!(256) }>;
+    pub trait ConcatMixed<Rhs = Self> {
+        type MixedOutput;
+        fn concat_mixed(&self, rhs: &Rhs) -> Self::MixedOutput;
+    }
+    impl ConcatMixed<Uint<{ <U128>::LIMBS / 2 }>> for U128 {
+        type MixedOutput = Uint<{ U64::LIMBS * 3 }>;
+        fn concat_mixed(&self, _rhs: &Uint<{ <U128>::LIMBS / 2 }>) -> Self::MixedOutput {
+            Uint([0; 3])
+        }
+    }
+    pub fn concat_u128_u64(a: U128, b: U64, c: U256) -> (Uint<3>, usize) {
+        (a.concat_mixed(&b), c.0.len())
+    }
+}
+
+// 33. nom-7 `tests/issues.rs:69`: `length_data(be_u16)(b"012346")` resolves `?I = &[u8]` from `FnOnce::Output` before coercion.
+mod m_nom7_call {
+    fn be_u16(i: &[u8]) -> Result<(&[u8], u16), ()> {
+        Ok((i, 0))
+    }
+    fn length_data<I, F>(mut f: F) -> impl FnMut(I) -> Result<(I, I), ()>
+    where
+        F: FnMut(I) -> Result<(I, u16), ()>,
+    {
+        move |i: I| {
+            let (rest, _) = f(i)?;
+            let (rest2, _) = f(rest)?;
+            Ok((rest2, rest2))
+        }
+    }
+    pub fn nom7_length_data_call() -> Result<(&'static [u8], &'static [u8]), ()> {
+        let mut p = length_data(be_u16);
+        p(b"012346")
+    }
+}
 "#;
     let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
     let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -2369,6 +2470,11 @@ pub fn either_deref_iter_count() {
         "w122_chk::crypto_bigint_u256_bytes",
         "w122_chk::bitstream_io_checked_signed",
         "w122_chk::either_deref_iter_count",
+        "w122_chk::m_ring_aes::encrypt_block",
+        "w122_chk::m_bitvec_macro::bitvec_ty_macro_const",
+        "w122_chk::m_heapless::unsize_queue",
+        "w122_chk::m_cbi::concat_u128_u64",
+        "w122_chk::m_nom7_call::nom7_length_data_call",
     ]
     .into_iter()
     .map(String::from)
@@ -2412,7 +2518,13 @@ pub fn either_deref_iter_count() {
 
     // Verify `ring_array_split_map_be_bytes` & `bitstream_io_checked_signed`: zero `{const-error}` / `HAS_ERROR`
     // types in either body (const generics `ON = 2` and `MAX = 8` must bind to concrete `ck::VALUE`).
-    for suffix in ["::ring_array_split_map_be_bytes", "::bitstream_io_checked_signed"] {
+    for suffix in [
+        "::ring_array_split_map_be_bytes",
+        "::bitstream_io_checked_signed",
+        "::m_ring_aes::encrypt_block",
+        "::m_bitvec_macro::bitvec_ty_macro_const",
+        "::m_cbi::concat_u128_u64",
+    ] {
         let bi = user_paths.iter().position(|p| p.ends_with(suffix)).unwrap();
         for (ni, &t) in typed[bi].ty.iter().enumerate() {
             if t != 0 && t != crate::ast::NONE {

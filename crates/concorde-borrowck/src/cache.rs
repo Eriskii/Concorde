@@ -214,6 +214,7 @@ pub struct SharedCache {
     struct_fields: Mutex<FxMap<u32, Option<Arc<[u8]>>>>,
     assoc_param_pos: Mutex<FxMap<(u32, u32), Option<usize>>>,
     future_out_only_assoc: Mutex<FxMap<u32, bool>>,
+    trait_ref_drops_lt: Mutex<FxMap<(u32, u8), bool>>,
 }
 
 static SHARED_CACHE: Mutex<Option<Arc<SharedCache>>> = Mutex::new(None);
@@ -281,6 +282,7 @@ impl SharedCache {
             struct_fields: Mutex::new(FxMap::default()),
             assoc_param_pos: Mutex::new(FxMap::default()),
             future_out_only_assoc: Mutex::new(FxMap::default()),
+            trait_ref_drops_lt: Mutex::new(FxMap::default()),
         }
     }
 
@@ -426,12 +428,41 @@ impl SharedCache {
         if let Some(s) = stripe.lock().unwrap_or_else(|e| e.into_inner()).get(&d) {
             return s.clone();
         }
+        let mut omitted_lt_adt_ntys = [0u8; 32];
+        if let Some(&fn_ty) = cx.w.ty_of.get(d as usize)
+            && cx.tys.ok(fn_ty)
+            && cx.tys.ent(fn_ty)[0] == tk::FN_PTR
+        {
+            let parts = cx.tys.list(cx.tys.ent(fn_ty)[1]);
+            if parts.len() >= 2 {
+                for (i, &pt) in parts[1..parts.len() - 1].iter().enumerate().take(32) {
+                    if !cx.tys.ok(pt) {
+                        continue;
+                    }
+                    let pe = cx.tys.ent(pt);
+                    let adt_ty = if matches!(pe[0], tk::REF | tk::REF_MUT) && cx.tys.ok(pe[1]) { pe[1] } else { pt };
+                    let ae = cx.tys.ent(adt_ty);
+                    if ae[0] == tk::ADT && cx.tys.lifetimes.get(&ae[1]) == Some(&1) {
+                        let n_tys = cx
+                            .tys
+                            .list(ae[2])
+                            .iter()
+                            .filter(|&&a| a & concorde_ty::consts::CONST_TAG == 0)
+                            .count();
+                        if (1..=255).contains(&n_tys) {
+                            omitted_lt_adt_ntys[i] = n_tys as u8;
+                        }
+                    }
+                }
+            }
+        }
         let parsed = Arc::new(crate::sig::read_with_future_syms(
             cx.ar,
             cx.w,
             d,
             edition_2024,
             self.well_known(cx).sym_future_output,
+            omitted_lt_adt_ntys,
         ));
         let mut g = stripe.lock().unwrap_or_else(|e| e.into_inner());
         g.entry(d).or_insert(parsed).clone()
@@ -695,14 +726,17 @@ impl SharedCache {
             }
             tk::ADT => {
                 let adt = e[1];
+                let args = cx.tys.list(e[2]);
                 if cx.tys.drop_adts.contains_key(&adt) {
-                    return true;
+                    return cx.tys.lifetimes.contains_key(&adt)
+                        || args.iter().any(|&a| {
+                            a & concorde_ty::consts::CONST_TAG == 0 && carries_in_env(cx, a, env, env_len, depth + 1)
+                        });
                 }
                 let wk = self.well_known(cx);
                 if WellKnown::has(&wk.no_drop_wrappers, adt) {
                     return false;
                 }
-                let args = cx.tys.list(e[2]);
                 if adt == cx.tys.boxed || WellKnown::eq(wk.vec_adt, adt) {
                     return args
                         .first()
@@ -865,6 +899,95 @@ impl SharedCache {
         })
     }
 
+    /// Whether `recv_ty` is `&'a mut T` (or a tuple of `&mut Ti`) implementing trait `tr` such that none of `tr`'s
+    /// associated types carry the outer `&mut` lifetime(s) (`combine::Parser` for `&'a mut P` / `(A, B)` / `(&mut A, &mut B)`).
+    pub fn trait_ref_mut_drops_outer_lt(&self, cx: &Cx<'_>, tr: u32, recv_ty: u32) -> bool {
+        if !cx.tys.ok(recv_ty) {
+            return false;
+        }
+        let re = cx.tys.ent(recv_ty);
+        let arity: u8 = match re[0] {
+            tk::REF_MUT => 0,
+            tk::TUPLE => {
+                let elems = cx.tys.list(re[1]);
+                if elems.is_empty()
+                    || elems.len() > 255
+                    || !elems.iter().all(|&el| cx.tys.ok(el) && cx.tys.kind(el) == tk::REF_MUT)
+                {
+                    return false;
+                }
+                elems.len() as u8
+            }
+            _ => return false,
+        };
+        let cache_key = (tr, arity);
+        if let Some(&hit) = self.trait_ref_drops_lt.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key) {
+            return hit;
+        }
+        let res = (|| {
+            let assoc_items = cx.w.trait_tys.get(&tr).filter(|ts| !ts.is_empty())?;
+            let &seg = cx.w.tseg.get(tr as usize)?;
+            if seg[0] >= seg[2] || (seg[2] as usize) > cx.w.tent.len() {
+                return Some(false);
+            }
+            let collect_assocs = |imp_def: u32| -> Option<SmallU32> {
+                let mut nodes = SmallU32::default();
+                for &ai in assoc_items {
+                    let ad = cx.w.assoc_like(imp_def, ai)?;
+                    let an = def_node(cx, ad);
+                    if an == u32::MAX {
+                        return None;
+                    }
+                    nodes.push(an);
+                }
+                Some(nodes)
+            };
+            let ref_impls_ok = || {
+                let mut saw_ref = false;
+                for entry in &cx.w.tent[seg[0] as usize..seg[2] as usize] {
+                    let imp = &cx.w.impls[entry[2] as usize];
+                    if cx.tys.ok(imp.self_ty) && cx.tys.kind(imp.self_ty) == tk::REF_MUT {
+                        saw_ref = true;
+                        let Some(anodes) = collect_assocs(imp.def) else { return false };
+                        if !crate::sig::trait_ref_impl_drops_lt(cx.ar, def_node(cx, imp.def), anodes.as_slice()) {
+                            return false;
+                        }
+                    }
+                }
+                saw_ref
+            };
+            if arity == 0 {
+                return Some(ref_impls_ok());
+            }
+            let mut saw_tuple = false;
+            let mut needs_ref_check = false;
+            for entry in &cx.w.tent[seg[0] as usize..seg[2] as usize] {
+                let imp = &cx.w.impls[entry[2] as usize];
+                if cx.tys.ok(imp.self_ty)
+                    && cx.tys.kind(imp.self_ty) == tk::TUPLE
+                    && cx.tys.list(cx.tys.ent(imp.self_ty)[1]).len() == arity as usize
+                {
+                    saw_tuple = true;
+                    let Some(anodes) = collect_assocs(imp.def) else { return Some(false) };
+                    match crate::sig::trait_tuple_impl_assoc_only(
+                        cx.ar,
+                        def_node(cx, imp.def),
+                        anodes.as_slice(),
+                        arity as usize,
+                    ) {
+                        Some(true) => {}
+                        Some(false) => needs_ref_check = true,
+                        None => return Some(false),
+                    }
+                }
+            }
+            Some(saw_tuple && (!needs_ref_check || ref_impls_ok()))
+        })()
+        .unwrap_or(false);
+        self.trait_ref_drops_lt.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, res);
+        res
+    }
+
     /// Cached per-field region bucket masks for multi-region struct `adt` (`sig::struct_field_buckets`).
     pub fn struct_field_buckets(&self, cx: &Cx<'_>, adt: u32) -> Option<Arc<[u8]>> {
         if let Some(hit) = self.struct_fields.lock().unwrap_or_else(|e| e.into_inner()).get(&adt) {
@@ -878,6 +1001,37 @@ impl SharedCache {
             .map(Arc::<[u8]>::from);
         self.struct_fields.lock().unwrap_or_else(|e| e.into_inner()).insert(adt, val.clone());
         val
+    }
+}
+
+/// Whether type `t` (with enclosing ADT generic args in `env[..env_len]`) can carry any lifetime/region that a
+/// `Drop` impl on `t` might observe. Region-free fields implementing `Drop` (e.g. `String`, `RawTable<usize>` inside
+/// `IndexMap`) cannot access sibling borrowed references on drop.
+fn carries_in_env(cx: &Cx<'_>, t: u32, env: &[&[u32]; 8], env_len: usize, depth: u32) -> bool {
+    if depth >= 12 || !cx.tys.ok(t) {
+        return true;
+    }
+    let e = cx.tys.ent(t);
+    match e[0] {
+        tk::PARAM => {
+            if env_len == 0 {
+                return true;
+            }
+            env[env_len - 1].get(e[1] as usize).copied().is_none_or(|s| {
+                s & concorde_ty::consts::CONST_TAG == 0 && carries_in_env(cx, s, env, env_len - 1, depth + 1)
+            })
+        }
+        tk::REF | tk::REF_MUT | tk::DYN | tk::CLOSURE | tk::ALIAS_OPAQUE | tk::ALIAS_PROJ | tk::ALIAS_INHERENT
+        | tk::ALIAS_FREE | tk::INFER | tk::ERROR => true,
+        tk::ARRAY | tk::SLICE | tk::PTR_CONST | tk::PTR_MUT => carries_in_env(cx, e[1], env, env_len, depth + 1),
+        tk::TUPLE => cx.tys.list(e[1]).iter().any(|&x| carries_in_env(cx, x, env, env_len, depth + 1)),
+        tk::ADT => {
+            cx.tys.lifetimes.contains_key(&e[1])
+                || cx.tys.list(e[2]).iter().any(|&a| {
+                    a & concorde_ty::consts::CONST_TAG == 0 && carries_in_env(cx, a, env, env_len, depth + 1)
+                })
+        }
+        _ => false,
     }
 }
 

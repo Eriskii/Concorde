@@ -13,8 +13,9 @@ use concorde_syntax::ast as k;
 use concorde_ty::solve_cpu::World;
 
 pub use crate::sig_adt::{
-    Sigs, assoc_ty_impl_inner_only, assoc_ty_param_index, future_adt_output_only_assoc, pin_shared_self_of,
-    self_ref_of, struct_field_buckets,
+    AssocForward, Sigs, assoc_impl_forward_step, assoc_ty_impl_inner_only, assoc_ty_param_index,
+    future_adt_output_only_assoc, pin_shared_self_of, self_ref_of, struct_field_buckets, trait_ref_impl_drops_lt,
+    trait_tuple_impl_assoc_only,
 };
 pub(crate) use crate::sig_out::adt_leading_lt_split;
 use crate::sig_out::{
@@ -84,6 +85,9 @@ pub struct Sig {
     /// `&[mut] self` trait method whose return type does not mention the `&self` lifetime and only mentions `Self`
     /// via associated-type projections (`Self::Assoc`), e.g. `Parser::parse(&mut self, i: I) -> IResult<I, Self::Output, Self::Error>`.
     pub self_assoc_only_in_out: bool,
+    /// Stronger than `self_assoc_only_in_out`: BOTH the return type AND every `&mut` parameter (`state: &mut Self::PartialState`)
+    /// never mention the `&self` lifetime and only mention `Self` via associated-type projections (`Self::Assoc`).
+    pub self_assoc_only_everywhere: bool,
 }
 
 /// The header arena (the merged tree `World::defs[..].node` indexes).
@@ -562,16 +566,19 @@ impl Input {
 
 /// Reads the signature of fn def `def`.
 pub fn read(ar: Arena<'_>, w: &World, def: u32, edition_2024: bool) -> Sig {
-    read_with_future_syms(ar, w, def, edition_2024, [u32::MAX; 3])
+    read_with_future_syms(ar, w, def, edition_2024, [u32::MAX; 3], [0; 32])
 }
 
-/// Reads the signature of fn def `def`, recognizing RPIT/RPITIT `impl [Into]Future<Output = T>` via `future_syms`.
+/// Reads the signature of fn def `def`, recognizing RPIT/RPITIT `impl [Into]Future<Output = T>` via `future_syms`
+/// and omitted leading lifetimes on single-lifetime multi-region ADT parameters (`Import<&'s str, P>`) via
+/// `omitted_lt_adt_ntys` (per-parameter expected count of explicit type arguments, or `0`).
 pub(crate) fn read_with_future_syms(
     ar: Arena<'_>,
     w: &World,
     def: u32,
     edition_2024: bool,
     future_syms: [u32; 3],
+    omitted_lt_adt_ntys: [u8; 32],
 ) -> Sig {
     let node = w.defs.get(def as usize).map_or(u32::MAX, |d| d.node);
     if ar.kind(node) != k::FN {
@@ -692,13 +699,38 @@ pub(crate) fn read_with_future_syms(
     sc.cb_outlives = cb_outlives;
     let mut wk = W::new(ar, &sc, 0, 8192);
     let mut inputs: Vec<Input> = vec![];
+    let mut param_tys = SmallU32::default();
     if let Some(params) = ar.kids(node).find(|&c| ar.kind(c) == k::PARAMS) {
         for p in ar.kids(params) {
             match ar.kind(p) {
-                k::SELF_PARAM => inputs.push(self_input(&mut wk, p)),
+                k::SELF_PARAM => {
+                    inputs.push(self_input(&mut wk, p));
+                    param_tys.push(u32::MAX);
+                }
                 k::PARAM => {
                     let ty = ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last();
                     let mut inp = ty.map_or_else(Input::default, |t| input_of(&mut wk, t));
+                    if let Some(t) = ty
+                        && let Some(&expected_ntys) = omitted_lt_adt_ntys.get(inputs.len())
+                        && expected_ntys > 0
+                    {
+                        let st = ar.strip_parens(t);
+                        let is_omitted_lt_adt = |node_t: u32| {
+                            ar.last_plain_seg(node_t).is_some_and(|seg| {
+                                let (lts, tys) = ar.seg_lts_tys(seg);
+                                lts.is_empty() && tys.len() == expected_ntys as usize
+                            })
+                        };
+                        if inp.top.is_none() && is_omitted_lt_adt(st) {
+                            inp.top = Some(wk.lifetime(None));
+                        } else if inp.top.is_some()
+                            && inp.adt_top_in_ref.is_none()
+                            && ar.is_plain_ref(st)
+                            && ar.ref_parts(st).1.is_some_and(is_omitted_lt_adt)
+                        {
+                            inp.adt_top_in_ref = Some(wk.lifetime(None));
+                        }
+                    }
                     if inp.cb_out.is_empty()
                         && inp.inner.len() == 1
                         && is_param(inp.inner[0])
@@ -708,6 +740,7 @@ pub(crate) fn read_with_future_syms(
                         inp.cb_out.extend_from_slice(rets);
                     }
                     inputs.push(inp);
+                    param_tys.push(ty.unwrap_or(u32::MAX));
                 }
                 _ => {}
             }
@@ -1028,6 +1061,21 @@ pub(crate) fn read_with_future_syms(
     if ret_self_assoc_sym.is_some() && flows.iter().any(|f| f[0] == 0 && f[2] != OUT) {
         ret_self_assoc_sym = None;
     }
+    let self_assoc_only_everywhere = self_ref != 0
+        && ar.kind(pnode) == k::TRAIT
+        && (ret.is_none() || self_assoc_only_in_out)
+        && {
+            let self_lt = inputs.first().and_then(|i| i.top);
+            inputs.iter().enumerate().skip(1).all(|(j, inp)| {
+                !inp.mutable
+                    || (!self_lt.is_some_and(|slt| inp.inner.iter().any(|&a| reaches(&sc, slt, a)))
+                        && param_tys
+                            .as_slice()
+                            .get(j)
+                            .copied()
+                            .is_some_and(|pt| pt != u32::MAX && self_only_in_assoc(ar, pt, 0)))
+            })
+        };
     Sig {
         flows,
         conds,
@@ -1048,12 +1096,19 @@ pub(crate) fn read_with_future_syms(
         is_passthrough,
         returns_split_future: (is_async_fn && !returns_split_out) || returns_split_impl_future,
         self_assoc_only_in_out,
+        self_assoc_only_everywhere,
     }
 }
 
 /// True if every occurrence of `Self` inside type AST node `t` is projected through an associated type
 /// (`Self::Assoc` or `<Self as Trait>::Assoc`), never bare `Self`.
 fn self_only_in_assoc(ar: Arena<'_>, t: u32, depth: u32) -> bool {
+    params_only_in_assoc(ar, t, &[ar.sym_self], depth)
+}
+
+/// True if every occurrence of any symbol in `syms` inside type AST node `t` is projected through an associated type
+/// (`P::Assoc` or `<P as Trait>::Assoc`), never bare `P`.
+pub(crate) fn params_only_in_assoc(ar: Arena<'_>, t: u32, syms: &[u32], depth: u32) -> bool {
     if depth > 16 {
         return false;
     }
@@ -1063,13 +1118,13 @@ fn self_only_in_assoc(ar: Arena<'_>, t: u32, depth: u32) -> bool {
             if ar.flags(t) & k::F_QSELF != 0 {
                 let mut kids = ar.kids(t);
                 let Some(qself) = kids.next() else { return false };
-                let qself_is_bare_self = ar.single_seg_sym(qself, false) == Some(ar.sym_self);
-                if !qself_is_bare_self && !self_only_in_assoc(ar, qself, depth + 1) {
+                let qself_is_bare_sym = ar.single_seg_sym(qself, false).is_some_and(|s| syms.contains(&s));
+                if !qself_is_bare_sym && !params_only_in_assoc(ar, qself, syms, depth + 1) {
                     return false;
                 }
                 for seg in kids.filter(|&c| ar.kind(c) == k::PATH_SEG) {
                     let (_, tys) = ar.seg_lts_tys(seg);
-                    if !tys.as_slice().iter().all(|&a| self_only_in_assoc(ar, a, depth + 1)) {
+                    if !tys.as_slice().iter().all(|&a| params_only_in_assoc(ar, a, syms, depth + 1)) {
                         return false;
                     }
                 }
@@ -1078,12 +1133,12 @@ fn self_only_in_assoc(ar: Arena<'_>, t: u32, depth: u32) -> bool {
                 let mut segs = ar.kids(t).filter(|&c| ar.kind(c) == k::PATH_SEG);
                 let Some(s0) = segs.next() else { return true };
                 let s1 = segs.next();
-                if ar.payload(s0) == ar.sym_self && s1.is_none() {
+                if syms.contains(&ar.payload(s0)) && s1.is_none() {
                     return false;
                 }
                 for seg in std::iter::once(s0).chain(s1).chain(segs) {
                     let (_, tys) = ar.seg_lts_tys(seg);
-                    if !tys.as_slice().iter().all(|&a| self_only_in_assoc(ar, a, depth + 1)) {
+                    if !tys.as_slice().iter().all(|&a| params_only_in_assoc(ar, a, syms, depth + 1)) {
                         return false;
                     }
                 }
@@ -1091,7 +1146,7 @@ fn self_only_in_assoc(ar: Arena<'_>, t: u32, depth: u32) -> bool {
             }
         }
         k::TY_TUPLE | k::TY_SLICE | k::TY_ARRAY | k::TY_REF | k::TY_PTR | k::TY_FN | k::TY_PAREN => {
-            ar.kids(t).filter(|&c| is_ty(ar.kind(c))).all(|c| self_only_in_assoc(ar, c, depth + 1))
+            ar.kids(t).filter(|&c| is_ty(ar.kind(c))).all(|c| params_only_in_assoc(ar, c, syms, depth + 1))
         }
         _ => false,
     }

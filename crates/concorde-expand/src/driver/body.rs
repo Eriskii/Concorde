@@ -582,7 +582,169 @@ impl Expander {
             }
             st.rounds += 1;
         }
+        self.expand_header_const_macros();
         Ok(st)
+    }
+
+    /// Expands macro calls inside header `ARRAY_LEN` (`92`) and `CONST_ARG` (`94`) leaves (e.g. `crypto-bigint`'s
+    /// `pub type U256 = Uint<{ nlimbs!(256) }>;`), rewriting each leaf's token slice in place and lowering any
+    /// transcribed `$crate` to `crate` or `::<dep>` so `concorde-check`'s `anon/const_eval` folds it directly.
+    fn expand_header_const_macros(&mut self) {
+        const ARRAY_LEN: u16 = 92;
+        const CONST_ARG: u16 = 94;
+        let mut nodes: Vec<u32> = Vec::new();
+        let n_arena = self.arena.len();
+        let n_toks = self.toks.len();
+        for i in 0..n_arena {
+            let kd = self.arena.kind(i);
+            if !matches!(kd, ARRAY_LEN | CONST_ARG) || self.dead[i] != 0 || self.arena.size[i] != 1 {
+                continue;
+            }
+            let (tlo, thi) = (self.arena.tok_lo[i] as usize, (self.arena.tok_hi[i] as usize).min(n_toks));
+            let has_bang = (tlo..thi).any(|k| {
+                self.toks.kind[k] == kind::PUNCT
+                    && self.toks.aux[k] == b'!' as u32
+                    && self.toks.flags[k] & F_JOINT == 0
+                    && k + 1 < thi
+                    && kind::is_open(self.toks.kind[k + 1])
+            });
+            if has_bang && !self.under_body_leaf(i as u32) {
+                nodes.push(i as u32);
+            }
+        }
+        if nodes.is_empty() {
+            return;
+        }
+        for node in nodes {
+            let ni = node as usize;
+            let (mut cur_lo, mut cur_hi) = (
+                self.arena.tok_lo[ni] as usize,
+                (self.arena.tok_hi[ni] as usize).min(self.toks.len()),
+            );
+            let mut changed = false;
+            for _ in 0..16 {
+                let mut reps: Vec<(usize, usize, usize, usize)> = Vec::new();
+                let mut i = cur_lo;
+                while i < cur_hi {
+                    if let Some((end, m, call)) = self.const_macro_call_at(node, i, cur_hi) {
+                        let out_lo = self.toks.len();
+                        if self.expand_call(m, &call, None, false).is_ok() {
+                            reps.push((i, end, out_lo, self.toks.len()));
+                            i = end;
+                            continue;
+                        }
+                        self.truncate_toks(out_lo);
+                    }
+                    i += 1;
+                }
+                if reps.is_empty() {
+                    break;
+                }
+                let node_crate = self.crate_of(node);
+                let new_lo = self.toks.len();
+                let mut pos = cur_lo;
+                for (clo, chi, rlo, rhi) in reps {
+                    self.toks.copy_range(pos, clo);
+                    let need_paren = rhi > rlo + 1
+                        && !(kind::is_open(self.toks.kind[rlo])
+                            && group_end(&self.toks.view(), rlo, rhi) == rhi - 1);
+                    if need_paren {
+                        let (plo, phi) = self.src.add(b"(");
+                        self.toks.push(kind::OPEN_PAREN, 0, plo, phi, b'(' as u32, 0);
+                    }
+                    self.copy_const_tokens_resolving_dollar_crate(node_crate, rlo, rhi);
+                    if need_paren {
+                        let (plo, phi) = self.src.add(b")");
+                        self.toks.push(kind::CLOSE_PAREN, 0, plo, phi, b')' as u32, 0);
+                    }
+                    pos = chi;
+                }
+                self.toks.copy_range(pos, cur_hi);
+                cur_lo = new_lo;
+                cur_hi = self.toks.len();
+                changed = true;
+            }
+            if changed {
+                self.arena.tok_lo[ni] = cur_lo as u32;
+                self.arena.tok_hi[ni] = cur_hi as u32;
+            }
+        }
+    }
+
+    fn const_macro_call_at(&self, node: u32, start: usize, hi: usize) -> Option<(usize, u32, crate::builtins::Call)> {
+        let t = &self.toks;
+        let is_colon2 = |k: usize| {
+            k + 1 < hi && t.kind[k] == kind::PUNCT && t.aux[k] == b':' as u32 && t.aux[k + 1] == b':' as u32
+        };
+        let global = is_colon2(start);
+        let mut i = if global { start + 2 } else { start };
+        let mut segs: Vec<(u32, u32)> = Vec::new();
+        while i < hi && t.kind[i] == kind::IDENT {
+            segs.push((t.aux[i], i as u32));
+            i += 1;
+            if is_colon2(i) {
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        if segs.is_empty()
+            || segs[0].0 == concorde_lex::sym::MACRO_RULES
+            || i + 2 >= hi
+            || t.kind[i] != kind::PUNCT
+            || t.aux[i] != b'!' as u32
+            || t.flags[i] & F_JOINT != 0
+        {
+            return None;
+        }
+        let open = i + 1;
+        if !kind::is_open(t.kind[open]) {
+            return None;
+        }
+        let close = group_end(&t.view(), open, hi);
+        if close >= hi {
+            return None;
+        }
+        let m = self.resolve_path(node, &segs, global)?;
+        let bid = self.macros[m as usize].builtin;
+        if crate::builtins::is_item(bid) || matches!(bid, crate::builtins::BI_GLOBAL_ASM | crate::builtins::BI_NAKED_ASM)
+        {
+            return None;
+        }
+        Some((close + 1, m, crate::builtins::Call { node, args: (open + 1, close), path_tok: segs[0].1 }))
+    }
+
+    fn copy_const_tokens_resolving_dollar_crate(&mut self, node_crate: u16, lo: usize, hi: usize) {
+        for j in lo..hi {
+            if self.toks.kind[j] == kind::IDENT && self.toks.aux[j] == DOLLAR_CRATE {
+                let target = self.dollar_crate_of(j as u32);
+                let ctx = self.toks.ctx[j];
+                if target.is_none() || target == Some(node_crate) {
+                    let (slo, shi) = self.src.add(b"crate");
+                    self.toks.push(kind::IDENT, 0, slo, shi, concorde_lex::sym::KW_CRATE, ctx);
+                } else {
+                    let tc = target.unwrap();
+                    let dep_name = self
+                        .crates
+                        .get(node_crate as usize)
+                        .and_then(|c| c.deps.iter().find_map(|(n, id)| (*id == tc).then(|| n.clone())))
+                        .or_else(|| self.crates.get(tc as usize).map(|c| c.name.clone()));
+                    if let Some(name) = dep_name {
+                        let (clo, chi) = self.src.add(b":");
+                        self.toks.push(kind::PUNCT, F_JOINT, clo, chi, b':' as u32, ctx);
+                        self.toks.push(kind::PUNCT, 0, clo, chi, b':' as u32, ctx);
+                        let sym = self.syms.intern(&mut self.src, name.as_bytes());
+                        let (nlo, nhi) = self.src.add(name.as_bytes());
+                        self.toks.push(kind::IDENT, 0, nlo, nhi, sym, ctx);
+                    } else {
+                        let (slo, shi) = self.src.add(b"crate");
+                        self.toks.push(kind::IDENT, 0, slo, shi, concorde_lex::sym::KW_CRATE, ctx);
+                    }
+                }
+            } else {
+                self.toks.copy_range(j, j + 1);
+            }
+        }
     }
 
     /// Whether `n` lies inside an opaque leaf of a header (`FN_BODY`, `CONST_INIT`, `ARRAY_LEN`, `DISCR`,

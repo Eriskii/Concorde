@@ -64,18 +64,18 @@ fn run_with_attrs_pass(
     }
 
     let mut progress = 0usize;
-    let (p1, mut ptr_origin) = rewrite_stack_addr_derefs(f, dom_preds);
+    let (p1, mut ptr_origin) = rewrite_stack_addr_derefs(f, dom_preds, false);
     progress += p1;
     let p_ro = elide_readonly_rodata_slot_copies(f, attrs, dom_preds);
     if p_ro > 0 {
         progress += p_ro;
-        let (p1r, po_r) = rewrite_stack_addr_derefs(f, dom_preds);
+        let (p1r, po_r) = rewrite_stack_addr_derefs(f, dom_preds, true);
         progress += p1r;
         ptr_origin = po_r;
     }
     if mem_opt::elide_copies_cached(f, attrs, dom_preds) {
         progress += 1;
-        let (p1b, po2) = rewrite_stack_addr_derefs(f, dom_preds);
+        let (p1b, po2) = rewrite_stack_addr_derefs(f, dom_preds, true);
         progress += p1b;
         ptr_origin = po2;
     }
@@ -84,12 +84,9 @@ fn run_with_attrs_pass(
     let esc_ranges = compute_slot_esc_ranges(f, attrs, true, rpo_opt);
     let p3 = decompose_mixed_width_slots(f, &esc_ranges);
     progress += p3;
-    let esc_for_split = if p3 > 0 {
-        Some(compute_slot_esc_ranges(f, attrs, true, rpo_opt))
-    } else {
-        None
-    };
-    progress += split_aggregate_slots(f, esc_for_split.as_deref().unwrap_or(&esc_ranges));
+    // `decompose_mixed_width_slots` only rewrites unescaped `SlotLoad`/`SlotStore`s and never changes
+    // `StackAddr`/`Load`/`Store`/`MemCpy`/`Call`, so `esc_ranges` stays valid for `split_aggregate_slots`.
+    progress += split_aggregate_slots(f, &esc_ranges);
     progress
 }
 
@@ -129,11 +126,11 @@ fn compute_slot_esc_ranges(
     // positive pointer arithmetic like `Add(base, +56)` in reversed loops!), while `cur_off` is the exact
     // current byte offset for direct `Load`/`Store`/`VecLoad`/`VecStore`/`MemCpy`/bounded-`Call` accesses.
     let mut ptr_origin: Vec<Option<(SlotId, i64, i64)>> = vec![None; nv];
-    // Track `StackAddr` slot provenance across `SlotStore -> SlotLoad` hops (zero-alloc in the common case where no
-    // `StackAddr` is stored into a slot) so dynamic/negative `PtrIdx`/`IntBin` on a reloaded stack pointer still
-    // conservatively poisons `[0..u32::MAX)` on the origin slot!
-    let mut slot_stored_origins: Vec<Vec<SlotId>> = vec![Vec::new(); ns];
-    let mut loaded_origins: Vec<Vec<SlotId>> = vec![Vec::new(); nv];
+    // Track `StackAddr` slot provenance across `SlotStore -> SlotLoad` hops lazily (0 allocations in the 99% case
+    // where no `StackAddr` is stored into a slot) so dynamic/negative `PtrIdx`/`IntBin` on a reloaded stack pointer
+    // still conservatively poisons `[0..u32::MAX)` on the origin slot!
+    let mut slot_stored_origins: Vec<Vec<SlotId>> = Vec::new();
+    let mut loaded_origins: Vec<Vec<SlotId>> = Vec::new();
     let push_uniq = |dst: &mut Vec<SlotId>, s: SlotId| {
         if !dst.contains(&s) {
             dst.push(s);
@@ -143,8 +140,10 @@ fn compute_slot_esc_ranges(
         if let Some((s, _, _)) = po[v.index()] {
             push_uniq(out, s);
         }
-        for &s in &lo[v.index()] {
-            push_uniq(out, s);
+        if !lo.is_empty() {
+            for &s in &lo[v.index()] {
+                push_uniq(out, s);
+            }
         }
     };
     for &b in rpo {
@@ -159,7 +158,7 @@ fn compute_slot_esc_ranges(
                 Inst::Copy { dst, src, .. } => {
                     ptr_origin[dst.index()] = ptr_origin[src.index()];
                     const_val[dst.index()] = const_val[src.index()];
-                    if !loaded_origins[src.index()].is_empty() {
+                    if !loaded_origins.is_empty() && !loaded_origins[src.index()].is_empty() {
                         loaded_origins[dst.index()] = loaded_origins[src.index()].clone();
                     }
                 }
@@ -169,7 +168,7 @@ fn compute_slot_esc_ranges(
                 {
                     ptr_origin[dst.index()] = ptr_origin[src.index()];
                     const_val[dst.index()] = const_val[src.index()];
-                    if !loaded_origins[src.index()].is_empty() {
+                    if !loaded_origins.is_empty() && !loaded_origins[src.index()].is_empty() {
                         loaded_origins[dst.index()] = loaded_origins[src.index()].clone();
                     }
                 }
@@ -178,7 +177,7 @@ fn compute_slot_esc_ranges(
                         let cur = off.wrapping_add(imm as i64);
                         ptr_origin[dst.index()] = Some((s, orig.min(cur), cur));
                     }
-                    if !loaded_origins[lhs.index()].is_empty() {
+                    if !loaded_origins.is_empty() && !loaded_origins[lhs.index()].is_empty() {
                         loaded_origins[dst.index()] = loaded_origins[lhs.index()].clone();
                     }
                 }
@@ -187,7 +186,7 @@ fn compute_slot_esc_ranges(
                         let cur = off.wrapping_sub(imm as i64);
                         ptr_origin[dst.index()] = Some((s, orig.min(cur), cur));
                     }
-                    if !loaded_origins[lhs.index()].is_empty() {
+                    if !loaded_origins.is_empty() && !loaded_origins[lhs.index()].is_empty() {
                         loaded_origins[dst.index()] = loaded_origins[lhs.index()].clone();
                     }
                 }
@@ -199,11 +198,22 @@ fn compute_slot_esc_ranges(
                         let cur = off.wrapping_add(k);
                         ptr_origin[dst.index()] = Some((s, orig.min(cur), cur));
                     }
-                    let mut tmp = Vec::new();
-                    collect_origins(lhs, &ptr_origin, &loaded_origins, &mut tmp);
-                    collect_origins(rhs, &ptr_origin, &loaded_origins, &mut tmp);
-                    if !tmp.is_empty() && ptr_origin[dst.index()].is_none() {
-                        loaded_origins[dst.index()] = tmp;
+                    if ptr_origin[dst.index()].is_none()
+                        && (ptr_origin[lhs.index()].is_some()
+                            || ptr_origin[rhs.index()].is_some()
+                            || (!loaded_origins.is_empty()
+                                && (!loaded_origins[lhs.index()].is_empty()
+                                    || !loaded_origins[rhs.index()].is_empty())))
+                    {
+                        let mut tmp = Vec::new();
+                        collect_origins(lhs, &ptr_origin, &loaded_origins, &mut tmp);
+                        collect_origins(rhs, &ptr_origin, &loaded_origins, &mut tmp);
+                        if !tmp.is_empty() {
+                            if loaded_origins.is_empty() {
+                                loaded_origins.resize(nv, Vec::new());
+                            }
+                            loaded_origins[dst.index()] = tmp;
+                        }
                     }
                 }
                 Inst::PtrIdx { dst, base, idx, scale } => {
@@ -212,20 +222,34 @@ fn compute_slot_esc_ranges(
                     {
                         let cur = off.wrapping_add(iv.wrapping_shl(scale as u32));
                         ptr_origin[dst.index()] = Some((s, orig.min(cur), cur));
-                    } else if !loaded_origins[base.index()].is_empty() {
+                    } else if !loaded_origins.is_empty() && !loaded_origins[base.index()].is_empty() {
                         loaded_origins[dst.index()] = loaded_origins[base.index()].clone();
                     }
                 }
                 Inst::SlotStore { ty, slot, val, .. } if matches!(ty, Ty::Ptr | Ty::I64) => {
-                    let mut tmp = Vec::new();
-                    collect_origins(val, &ptr_origin, &loaded_origins, &mut tmp);
-                    for s in tmp {
-                        push_uniq(&mut slot_stored_origins[slot.index()], s);
+                    if ptr_origin[val.index()].is_some()
+                        || (!loaded_origins.is_empty() && !loaded_origins[val.index()].is_empty())
+                    {
+                        let mut tmp = Vec::new();
+                        collect_origins(val, &ptr_origin, &loaded_origins, &mut tmp);
+                        if !tmp.is_empty() {
+                            if slot_stored_origins.is_empty() {
+                                slot_stored_origins.resize(ns, Vec::new());
+                            }
+                            for s in tmp {
+                                push_uniq(&mut slot_stored_origins[slot.index()], s);
+                            }
+                        }
                     }
                 }
                 Inst::SlotLoad { dst, ty, slot, .. }
-                    if matches!(ty, Ty::Ptr | Ty::I64) && !slot_stored_origins[slot.index()].is_empty() =>
+                    if matches!(ty, Ty::Ptr | Ty::I64)
+                        && !slot_stored_origins.is_empty()
+                        && !slot_stored_origins[slot.index()].is_empty() =>
                 {
+                    if loaded_origins.is_empty() {
+                        loaded_origins.resize(nv, Vec::new());
+                    }
                     loaded_origins[dst.index()] = slot_stored_origins[slot.index()].clone();
                 }
                 _ => {}
@@ -281,19 +305,23 @@ fn compute_slot_esc_ranges(
                     if let Some((s, _, _)) = ptr_origin.get(rhs.index()).copied().flatten() {
                         add_range(&mut esc, s, 0, u32::MAX);
                     }
-                    for &s in &loaded_origins[lhs.index()] {
-                        add_range(&mut esc, s, 0, u32::MAX);
-                    }
-                    for &s in &loaded_origins[rhs.index()] {
-                        add_range(&mut esc, s, 0, u32::MAX);
+                    if !loaded_origins.is_empty() {
+                        for &s in &loaded_origins[lhs.index()] {
+                            add_range(&mut esc, s, 0, u32::MAX);
+                        }
+                        for &s in &loaded_origins[rhs.index()] {
+                            add_range(&mut esc, s, 0, u32::MAX);
+                        }
                     }
                 }
                 Inst::LoadIdx { base, idx, .. } => {
                     if let Some((s, _, _)) = ptr_origin.get(base.index()).copied().flatten() {
                         add_range(&mut esc, s, 0, u32::MAX);
                     }
-                    for &s in &loaded_origins[base.index()] {
-                        add_range(&mut esc, s, 0, u32::MAX);
+                    if !loaded_origins.is_empty() {
+                        for &s in &loaded_origins[base.index()] {
+                            add_range(&mut esc, s, 0, u32::MAX);
+                        }
                     }
                     mark_unbounded(&mut esc, idx);
                 }
@@ -301,8 +329,10 @@ fn compute_slot_esc_ranges(
                     if let Some((s, _, _)) = ptr_origin.get(base.index()).copied().flatten() {
                         add_range(&mut esc, s, 0, u32::MAX);
                     }
-                    for &s in &loaded_origins[base.index()] {
-                        add_range(&mut esc, s, 0, u32::MAX);
+                    if !loaded_origins.is_empty() {
+                        for &s in &loaded_origins[base.index()] {
+                            add_range(&mut esc, s, 0, u32::MAX);
+                        }
                     }
                     mark_unbounded(&mut esc, idx);
                     mark_unbounded(&mut esc, val);
@@ -1325,6 +1355,7 @@ fn elide_readonly_rodata_slot_copies(
 fn rewrite_stack_addr_derefs(
     f: &mut SsaFn,
     dom_preds: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+    force_dce: bool,
 ) -> (usize, Vec<Option<(SlotId, i64)>>) {
     if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::StackAddr { .. }))) {
         return (0, Vec::new());
@@ -1417,6 +1448,7 @@ fn rewrite_stack_addr_derefs(
     let mut slot_ptr: FxMap<(u32, u32), (SlotId, i64)> = FxMap::default();
     let mut slot_const: FxMap<(u32, u32), u64> = FxMap::default();
     let mut rewrites = 0usize;
+    let mut has_ptr_slot_store = false;
     for &bb in rpo {
         let bi = bb.index();
         slot_ptr.clear();
@@ -1499,6 +1531,7 @@ fn rewrite_stack_addr_derefs(
                     if ty.bytes() == 8 {
                         let sole = is_sole_8b_write(slot, off);
                         if let Some(orig) = ptr_origin[val.index()] {
+                            has_ptr_slot_store = true;
                             slot_ptr.insert((slot.0, off), orig);
                             if sole {
                                 sole_slot_ptr.insert((slot.0, off), (bb, ii, orig));
@@ -1600,6 +1633,7 @@ fn rewrite_stack_addr_derefs(
                         slot_const.retain(|&(s, o), _| s != slot.0 || o + 8 <= lo || o >= hi);
                         if ty.bytes() == 8 {
                             if let Some(orig) = ptr_origin[val.index()] {
+                                has_ptr_slot_store = true;
                                 slot_ptr.insert((slot.0, rel), orig);
                             }
                             if let Some(c) = const_val[val.index()] {
@@ -1696,6 +1730,7 @@ fn rewrite_stack_addr_derefs(
                         slot_const.retain(|&(s, o), _| s != slot.0 || o + 8 <= lo || o >= hi);
                         if ty.bytes() == 8 {
                             if let Some(orig) = ptr_origin[val.index()] {
+                                has_ptr_slot_store = true;
                                 slot_ptr.insert((slot.0, rel), orig);
                             }
                             if let Some(cv) = const_val[val.index()] {
@@ -1769,10 +1804,12 @@ fn rewrite_stack_addr_derefs(
     // so `StackAddr` dies and SROA + `mem2reg` promote the entire struct to pure registers (0 stack bytes!).
     rewrites += dissolve_vec_slot_ops(f, &mut ptr_origin, &const_val);
 
-    // Iteratively DCE dead pure pointer ops, dead `SlotLoad`s, and provably-dead pointer-temp `SlotStore`s so
-    // non-escaping `StackAddr`s stored into `frame_slot` pointer temps (e.g. `vsimd::tools::transmute_copy(&a)`
-    // where `lift.rs` already lowered every deref to `SlotLoad`/`SlotStore`, leaving `rewrites == 0`!) vanish cleanly!
-    rewrites += dce_dead_pure_addr_ops(f, &ptr_origin);
+    // Iteratively DCE dead pure pointer ops, dead `SlotLoad`s, and provably-dead pointer-temp `SlotStore`s ONLY when
+    // derefs were rewritten OR a `StackAddr` was stored into a `SlotStore` (e.g. `vsimd::tools::transmute_copy(&a)`),
+    // and count ONLY dissolved `StackAddr`s toward `rewrites` so we never trigger spurious extra SROA rounds!
+    if force_dce || rewrites > 0 || has_ptr_slot_store {
+        rewrites += dce_dead_pure_addr_ops(f, &ptr_origin);
+    }
     (rewrites, ptr_origin)
 }
 
@@ -2021,11 +2058,52 @@ fn dissolve_vec_slot_ops(
     rewrites
 }
 
+#[inline]
+fn merge_sorted_intervals(v: &mut Vec<(u32, u32)>) {
+    if v.len() <= 1 {
+        return;
+    }
+    v.sort_unstable();
+    let mut w = 0usize;
+    for r in 1..v.len() {
+        let (lo, hi) = v[r];
+        if lo <= v[w].1 {
+            if hi > v[w].1 {
+                v[w].1 = hi;
+            }
+        } else {
+            w += 1;
+            v[w] = (lo, hi);
+        }
+    }
+    v.truncate(w + 1);
+}
+
+#[inline]
+fn overlaps_merged(v: &[(u32, u32)], lo: u32, hi: u32) -> bool {
+    if v.len() <= 8 {
+        for &(rlo, rhi) in v {
+            if rlo >= hi {
+                return false;
+            }
+            if rhi > lo {
+                return true;
+            }
+        }
+        return false;
+    }
+    let idx = v.partition_point(|&(rlo, _)| rlo < hi);
+    idx > 0 && v[idx - 1].1 > lo
+}
+
+/// Iteratively DCEs dead pure address ops (Step 1, O(N) compaction) and dead unread `SlotStore`s holding
+/// non-escaping `StackAddr` pointer temps (Step 2, O(N) compaction + merged read intervals). Returns ONLY the
+/// number of dissolved `Inst::StackAddr` instructions so ordinary scalar DCE never inflates SROA site counts
+/// or triggers redundant `sroa`/`mem2reg` rounds!
 fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) -> usize {
     let nv = f.val_ty.len();
     let ns = f.slots.len();
     let mut uses = vec![0u32; nv];
-    let mut has_slot_store = false;
     for b in &f.blocks {
         for phi in &b.phis {
             for &(_, v) in &phi.args {
@@ -2033,23 +2111,34 @@ fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) -
             }
         }
         for inst in &b.insts {
-            if matches!(inst, Inst::SlotStore { .. }) {
-                has_slot_store = true;
-            }
             inst.for_each_use(|v| uses[v.index()] = uses[v.index()].saturating_add(1));
         }
         b.term.for_each_use(|v| uses[v.index()] = uses[v.index()].saturating_add(1));
     }
 
-    let mut deleted = 0usize;
+    let mut deleted_stack_addrs = 0usize;
+    let mut keep: Vec<bool> = Vec::new();
+    let mut live_reads: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut copy_reads: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut esc_reads: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut dyn_esc_reads: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut esc_val: Vec<bool> = Vec::new();
+    let mut dyn_esc_val: Vec<bool> = Vec::new();
+    let mut min_real_esc: Vec<u32> = Vec::new();
+
     let mut changed = true;
     while changed {
         changed = false;
-        // 1. Delete dead pure address ops and dead `SlotLoad`s (0 uses).
+        // 1. Delete dead pure address ops and dead `SlotLoad`s (0 uses) via O(N) backward mark + forward compact!
         for b in &mut f.blocks {
-            let mut i = b.insts.len();
-            while i > 0 {
-                i -= 1;
+            let len = b.insts.len();
+            if len == 0 {
+                continue;
+            }
+            let mut any_dead = false;
+            keep.clear();
+            keep.resize(len, true);
+            for i in (0..len).rev() {
                 let is_dead_pure = match b.insts[i] {
                     Inst::StackAddr { dst, .. }
                     | Inst::SlotLoad { dst, .. }
@@ -2063,21 +2152,27 @@ fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) -
                     _ => false,
                 };
                 if is_dead_pure {
+                    if matches!(b.insts[i], Inst::StackAddr { .. }) {
+                        deleted_stack_addrs += 1;
+                    }
                     b.insts[i].for_each_use(|v| uses[v.index()] = uses[v.index()].saturating_sub(1));
-                    b.insts.remove(i);
-                    deleted += 1;
+                    keep[i] = false;
+                    any_dead = true;
                     changed = true;
                 }
             }
+            if any_dead {
+                let mut idx = 0usize;
+                b.insts.retain(|_| {
+                    let k = keep[idx];
+                    idx += 1;
+                    k
+                });
+            }
         }
 
-        if !has_slot_store {
-            continue;
-        }
-
-        // 2. Delete `SlotStore(s, off, ptr_val)` where `ptr_val` is `StackAddr`-derived (or any unread scalar),
-        //    NO live `SlotLoad`/`SlotCopy` reads `[off, off + sz)` on `s`, AND no truly-escaping `StackAddr(s, e)`
-        //    with `e <= off` exists!
+        // 2. Delete `SlotStore(s, off, ptr_val)` where NO live `SlotLoad`/`SlotCopy` reads `[off, off + sz)` on `s`
+        //    AND no truly-escaping `StackAddr(s, e)` with `e <= off` exists!
         //    Compute `esc_val` starting ONLY from real escapes (calls, terminators, phis, unknown loads/stores,
         //    non-offset arithmetic, and `SlotCopy`-read bytes) and propagate backward through pure pointer ops AND
         //    through `(SlotLoad -> SlotStore)` chains ONLY when the `SlotLoad`'s `dst` is itself `esc_val`!
@@ -2085,10 +2180,26 @@ fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) -
         //    an escaping `PtrIdx` clamps `min_real_esc[slot] = 0` inside the fixed-point loop (even across multi-hop
         //    `SlotStore -> SlotLoad`), while a dead `!esc_val` `PtrIdx` (e.g. dead `vsimd` `V256` branches!) never
         //    poisons the slot!
-        let mut live_reads: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ns];
-        let mut copy_reads: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ns];
-        let mut esc_val = vec![false; nv];
-        let mut dyn_esc_val = vec![false; nv];
+        if live_reads.is_empty() {
+            live_reads.resize_with(ns, Vec::new);
+            copy_reads.resize_with(ns, Vec::new);
+            esc_reads.resize_with(ns, Vec::new);
+            dyn_esc_reads.resize_with(ns, Vec::new);
+            esc_val.resize(nv, false);
+            dyn_esc_val.resize(nv, false);
+            min_real_esc.resize(ns, u32::MAX);
+        } else {
+            for v in &mut live_reads {
+                v.clear();
+            }
+            for v in &mut copy_reads {
+                v.clear();
+            }
+            esc_val.fill(false);
+            dyn_esc_val.fill(false);
+        }
+
+        let mut any_slot_store = false;
         for b in &f.blocks {
             for phi in &b.phis {
                 for &(_, v) in &phi.args {
@@ -2106,13 +2217,15 @@ fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) -
                         live_reads[src_slot.index()].push(range);
                         copy_reads[src_slot.index()].push(range);
                     }
+                    Inst::SlotStore { .. } => {
+                        any_slot_store = true;
+                    }
                     Inst::StackAddr { .. }
                     | Inst::Copy { .. }
                     | Inst::Bitcast { .. }
                     | Inst::IntBinImm { op: IntBinOp::Add | IntBinOp::Sub, .. }
                     | Inst::IntBin { op: IntBinOp::Add, .. }
-                    | Inst::PtrIdx { .. }
-                    | Inst::SlotStore { .. } => {}
+                    | Inst::PtrIdx { .. } => {}
                     _ => {
                         let is_dyn = matches!(inst, Inst::IntBin { .. });
                         inst.for_each_use(|v| {
@@ -2125,17 +2238,18 @@ fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) -
                 }
             }
         }
-        let is_read = |si: usize, lo: u32, hi: u32| -> bool {
-            live_reads[si].iter().any(|&(rlo, rhi)| rlo < hi && lo < rhi)
-        };
-        let is_copy_read = |si: usize, lo: u32, hi: u32| -> bool {
-            copy_reads[si].iter().any(|&(rlo, rhi)| rlo < hi && lo < rhi)
-        };
+        if !any_slot_store {
+            continue;
+        }
+        for si in 0..ns {
+            merge_sorted_intervals(&mut live_reads[si]);
+            merge_sorted_intervals(&mut copy_reads[si]);
+        }
+
         // Propagate `esc_val` & `dyn_esc_val` backward through pure ptr ops, `SlotStore`s feeding escaping
         // `SlotLoad`s / `SlotCopy`s, AND `SlotStore`s into bytes visible through any escaping `StackAddr(slot, eo)`
         // (`hi > min_real_esc[slot]`), iterating to a fixed point so multi-hop pointer chains (`slot_name -> p_name
         // -> slot_pred -> p_pred -> slot_env -> p_env -> Call`) are never falsely deleted.
-        let mut min_real_esc = vec![u32::MAX; ns];
         let mut prop = true;
         while prop {
             prop = false;
@@ -2150,8 +2264,12 @@ fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) -
                     }
                 }
             }
-            let mut esc_reads: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ns];
-            let mut dyn_esc_reads: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ns];
+            for v in &mut esc_reads {
+                v.clear();
+            }
+            for v in &mut dyn_esc_reads {
+                v.clear();
+            }
             for b in &f.blocks {
                 for inst in &b.insts {
                     match *inst {
@@ -2172,20 +2290,24 @@ fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) -
                     }
                 }
             }
+            for si in 0..ns {
+                merge_sorted_intervals(&mut esc_reads[si]);
+                merge_sorted_intervals(&mut dyn_esc_reads[si]);
+            }
             for b in &f.blocks {
                 for inst in &b.insts {
                     if let Inst::SlotStore { ty, slot, off, val } = *inst {
                         let lo = off;
                         let hi = off.saturating_add(ty.bytes());
-                        let feeds_esc = hi > min_real_esc[slot.index()]
-                            || is_copy_read(slot.index(), lo, hi)
-                            || esc_reads[slot.index()].iter().any(|&(rlo, rhi)| rlo < hi && lo < rhi);
+                        let si = slot.index();
+                        let feeds_esc = hi > min_real_esc[si]
+                            || overlaps_merged(&copy_reads[si], lo, hi)
+                            || overlaps_merged(&esc_reads[si], lo, hi);
                         if feeds_esc && !esc_val[val.index()] {
                             esc_val[val.index()] = true;
                             prop = true;
                         }
-                        let feeds_dyn = dyn_esc_reads[slot.index()].iter().any(|&(rlo, rhi)| rlo < hi && lo < rhi);
-                        if feeds_dyn && !dyn_esc_val[val.index()] {
+                        if overlaps_merged(&dyn_esc_reads[si], lo, hi) && !dyn_esc_val[val.index()] {
                             dyn_esc_val[val.index()] = true;
                             prop = true;
                         }
@@ -2212,24 +2334,37 @@ fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) -
             }
         }
 
-        // Now remove dead unread `SlotStore`s strictly below `min_real_esc[slot]` with 0 overlapping reads!
+        // Now remove dead unread `SlotStore`s strictly below `min_real_esc[slot]` with 0 overlapping reads (O(N))!
         for b in &mut f.blocks {
-            let mut i = b.insts.len();
-            while i > 0 {
-                i -= 1;
-                if let Inst::SlotStore { ty, slot, off, val } = b.insts[i]
+            let len = b.insts.len();
+            if len == 0 {
+                continue;
+            }
+            let mut any_dead = false;
+            keep.clear();
+            keep.resize(len, true);
+            for (i, inst) in b.insts.iter().enumerate() {
+                if let Inst::SlotStore { ty, slot, off, val } = *inst
                     && off.saturating_add(ty.bytes()) <= min_real_esc[slot.index()]
-                    && !is_read(slot.index(), off, off.saturating_add(ty.bytes()))
+                    && !overlaps_merged(&live_reads[slot.index()], off, off.saturating_add(ty.bytes()))
                 {
                     uses[val.index()] = uses[val.index()].saturating_sub(1);
-                    b.insts.remove(i);
-                    deleted += 1;
+                    keep[i] = false;
+                    any_dead = true;
                     changed = true;
                 }
             }
+            if any_dead {
+                let mut idx = 0usize;
+                b.insts.retain(|_| {
+                    let k = keep[idx];
+                    idx += 1;
+                    k
+                });
+            }
         }
     }
-    deleted
+    deleted_stack_addrs
 }
 
 /// Computes a boundary-respecting scalar chunk plan `Vec<(rel_off, Ty)>` covering `[0..len)` capped at `max_chunks`.
@@ -2280,10 +2415,24 @@ fn scalarize_slot_copies(
     rpo_hint: Option<&[BlockId]>,
 ) -> usize {
     let mut has_copy_or_memcpy = false;
+    let mut need_esc_ranges = false;
     for b in &f.blocks {
-        if b.insts.iter().any(|i| matches!(i, Inst::SlotCopy { .. } | Inst::MemCpy { .. })) {
-            has_copy_or_memcpy = true;
-            break;
+        for inst in &b.insts {
+            match *inst {
+                Inst::SlotCopy { len, .. } => {
+                    has_copy_or_memcpy = true;
+                    if len > 32 && len <= MAX_SCALARIZE_COPY_BYTES {
+                        need_esc_ranges = true;
+                    }
+                }
+                Inst::MemCpy { len, .. } => {
+                    has_copy_or_memcpy = true;
+                    if len > 32 && len <= MAX_SCALARIZE_MEMCPY_BYTES {
+                        need_esc_ranges = true;
+                    }
+                }
+                _ => {}
+            }
         }
     }
     if !has_copy_or_memcpy {
@@ -2292,11 +2441,16 @@ fn scalarize_slot_copies(
 
     let ns = f.slots.len();
     // Collect per-slot known scalar access boundaries `(off, off + sz)` AND exact non-`MemCpy` escaped
-    // intervals (`esc_ranges`) so a bounded escape at offset 0 in a monolithic `lift.rs` frame slot never
-    // blocks scalarizing disjoint non-escaping temps above it!
+    // intervals (`esc_ranges`, computed lazily ONLY when a `33..=128 B` `SlotCopy` or `33..=64 B` `MemCpy`
+    // exists!) so a bounded escape at offset 0 in a monolithic `lift.rs` frame slot never blocks scalarizing
+    // disjoint non-escaping temps above it!
     let mut slot_bounds: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ns];
     let mut slot_copies: Vec<(SlotId, u32, SlotId, u32, u32)> = Vec::new();
-    let esc_ranges = compute_slot_esc_ranges(f, attrs, false, rpo_hint);
+    let esc_ranges = if need_esc_ranges {
+        compute_slot_esc_ranges(f, attrs, false, rpo_hint)
+    } else {
+        Vec::new()
+    };
     for b in &f.blocks {
         for inst in &b.insts {
             match *inst {
@@ -2416,10 +2570,17 @@ fn scalarize_slot_copies(
                     // Shredding a `33..=128 B` copy between two escaped regions cannot be promoted by `mem2reg` —
                     // it only explodes a compact 6-insn NEON `ldp/stp q` `SlotCopy` into 22..28 scalar `[sp]` ops
                     // and destroys `mem_opt` copy elision (`#2363` §2)!
-                    let src_unesc = !overlaps_esc(&esc_ranges[src_slot.index()], src_off, src_off.saturating_add(len));
-                    let dst_unesc = !overlaps_esc(&esc_ranges[dst_slot.index()], dst_off, dst_off.saturating_add(len));
                     let has_scalar_access = len <= 32
-                        || ((src_unesc || dst_unesc)
+                        || (len <= max_len
+                            && (!overlaps_esc(
+                                &esc_ranges[src_slot.index()],
+                                src_off,
+                                src_off.saturating_add(len),
+                            ) || !overlaps_esc(
+                                &esc_ranges[dst_slot.index()],
+                                dst_off,
+                                dst_off.saturating_add(len),
+                            ))
                             && (slot_bounds[src_slot.index()]
                                 .iter()
                                 .any(|&(lo, hi)| lo < src_off.saturating_add(len) && src_off < hi)
@@ -2552,7 +2713,7 @@ fn scalarize_slot_copies(
     if scalarized > 0 {
         // Delete now-unused `StackAddr`s and dead unread `SlotStore`s from scalarized `SlotCopy`/`MemCpy`s
         // BEFORE Phase 3/4 checks `min_esc_off`, unlocking immediate `mem2reg` promotion!
-        dce_dead_pure_addr_ops(f, ptr_origin);
+        let _ = dce_dead_pure_addr_ops(f, ptr_origin);
     }
 
     scalarized

@@ -29,12 +29,14 @@ impl Fx<'_, '_, '_> {
     }
 
     /// Scans backwards within the current straight-line basic block for an `OP_CONST` defining `slot` (tracing
-    /// through `OP_COPY`/`OP_ZEXT`/`OP_SEXT`, stopping at any control flow, call, store, `OP_FRAMEADDR`, or overlap).
+    /// through `OP_COPY`/`OP_COPYN`/`OP_ZEXT`/`OP_TRUNC`, stopping at any control flow, call, store, `OP_FRAMEADDR`,
+    /// or overlap).
     fn const_u64_of(&self, mut slot: Slot, mut sz: u32) -> Option<u64> {
         let ops = self.b.m.ops.as_slice();
         let start = self.b.first_op();
         let end = self.b.m.n_ops;
         let lo = end.saturating_sub(64).max(start);
+        let mut mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
         for i in (lo..end).rev() {
             let op = ops[i];
             match op.code {
@@ -57,7 +59,7 @@ impl Fx<'_, '_, '_> {
                 | OP_MEMCPY
                 | OP_FRAMEADDR => return None,
                 OP_CONST if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) == sz => {
-                    return Some((op.a as u64) | ((op.b as u64) << 32));
+                    return Some(((op.a as u64) | ((op.b as u64) << 32)) & mask);
                 }
                 OP_COPY if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) == sz => {
                     slot = op.a;
@@ -72,10 +74,13 @@ impl Fx<'_, '_, '_> {
                         }
                     }
                 }
-                OP_ZEXT if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) == sz => {
+                OP_ZEXT | OP_TRUNC if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) == sz => {
                     let src_ty = (op.flags & 7) as u8;
                     slot = op.a;
                     sz = 1u32 << TY_LOG2[src_ty as usize];
+                    if op.code == OP_ZEXT && sz < 8 {
+                        mask &= (1u64 << (sz * 8)) - 1;
+                    }
                 }
                 _ => {
                     let d_sz = 1u32 << TY_LOG2[op.ty as usize];
@@ -87,6 +92,172 @@ impl Fx<'_, '_, '_> {
             }
         }
         None
+    }
+
+    /// Recovers a uniform compile-time constant lane value `k` from a vector place `pl` (`n` lanes of `esz` bytes,
+    /// `n * esz == 16`), supporting both lane-by-lane `OP_CONST` stores (`uint16x8_t(4, 4, ...)`) and `rodata`
+    /// `OP_GLOBALADDR` constants.
+    fn const_uniform_lane_of_vec(&self, pl: Pl, esz: u32, n: usize) -> Option<u64> {
+        if n == 0 || n * esz as usize != 16 || !matches!(esz, 1 | 2 | 4) {
+            return None;
+        }
+        let ops = self.b.m.ops.as_slice();
+        let start = self.b.first_op();
+        let end = self.b.m.n_ops;
+        let lo = end.saturating_sub(n * 8 + 64).max(start);
+        match pl.b {
+            crate::fx::Base::Fr(fr) => {
+                let base = fr.checked_add(pl.off)?;
+                let lane_mask = (1u64 << (esz * 8)) - 1;
+                let mut found: Vec<Option<u64>> = vec![None; n];
+                let mut need = n;
+                let mut targets: Vec<Option<Slot>> = (0..n).map(|k| Some(base + (k as u32) * esz)).collect();
+                for i in (lo..end).rev() {
+                    if need == 0 {
+                        break;
+                    }
+                    let op = ops[i];
+                    match op.code {
+                        OP_PROLOGUE
+                        | OP_BR
+                        | OP_JMPNZ
+                        | OP_JMPZ
+                        | OP_BR_OVF
+                        | OP_JMP_EQ..=OP_JMP_SLE
+                        | OP_RET
+                        | OP_RETI
+                        | OP_TRAP
+                        | OP_CALL
+                        | OP_CALLIND
+                        | OP_CALLEXT
+                        | OP_TAILCALL
+                        | OP_TAILCALLIND
+                        | OP_STORE
+                        | OP_STORE_IDX
+                        | OP_MEMCPY
+                        | OP_FRAMEADDR => return None,
+                        OP_CONST => {
+                            let d_sz = 1u32 << TY_LOG2[op.ty as usize];
+                            let val = (op.a as u64) | ((op.b as u64) << 32);
+                            for k in 0..n {
+                                if let Some(t) = targets[k]
+                                    && t >= op.d
+                                    && t.saturating_add(esz) <= op.d.saturating_add(d_sz)
+                                {
+                                    let shift = (t - op.d) * 8;
+                                    found[k] = Some((val >> shift) & lane_mask);
+                                    targets[k] = None;
+                                    need -= 1;
+                                } else if let Some(t) = targets[k]
+                                    && t < op.d.saturating_add(d_sz)
+                                    && t.saturating_add(esz) > op.d
+                                {
+                                    return None;
+                                }
+                            }
+                        }
+                        OP_COPY => {
+                            let d_sz = 1u32 << TY_LOG2[op.ty as usize];
+                            for k in 0..n {
+                                if let Some(t) = targets[k]
+                                    && t < op.d.saturating_add(d_sz)
+                                    && t.saturating_add(esz) > op.d
+                                {
+                                    if t >= op.d && t.saturating_add(esz) <= op.d.saturating_add(d_sz) {
+                                        targets[k] = Some(op.a + (t - op.d));
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                        OP_COPYN => {
+                            let d_hi = op.d.saturating_add(op.b);
+                            for k in 0..n {
+                                if let Some(t) = targets[k]
+                                    && t < d_hi
+                                    && t.saturating_add(esz) > op.d
+                                {
+                                    if t >= op.d && t.saturating_add(esz) <= d_hi {
+                                        targets[k] = Some(op.a + (t - op.d));
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            let d_sz = 1u32 << TY_LOG2[op.ty as usize];
+                            let writes_d = !matches!(op.code, OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK);
+                            if writes_d {
+                                for k in 0..n {
+                                    if let Some(t) = targets[k]
+                                        && t < op.d.saturating_add(d_sz)
+                                        && t.saturating_add(esz) > op.d
+                                    {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if need != 0 {
+                    return None;
+                }
+                let first = found[0]?;
+                found.iter().all(|&x| x == Some(first)).then_some(first)
+            }
+            crate::fx::Base::Ptr(mut ptr_slot) => {
+                let mut add = pl.off as u64;
+                for i in (lo..end).rev() {
+                    let op = ops[i];
+                    match op.code {
+                        OP_PROLOGUE
+                        | OP_BR
+                        | OP_JMPNZ
+                        | OP_JMPZ
+                        | OP_BR_OVF
+                        | OP_JMP_EQ..=OP_JMP_SLE
+                        | OP_RET
+                        | OP_RETI
+                        | OP_TRAP
+                        | OP_CALL
+                        | OP_CALLIND
+                        | OP_CALLEXT
+                        | OP_TAILCALL
+                        | OP_TAILCALLIND
+                        | OP_STORE
+                        | OP_STORE_IDX
+                        | OP_MEMCPY
+                        | OP_FRAMEADDR => return None,
+                        OP_GLOBALADDR if op.d == ptr_slot && (op.flags & 7) == 1 => {
+                            let off = (op.a as u64).checked_add(add)? as usize;
+                            let bytes = self.b.m.rodata.get(off..off + 16)?;
+                            let w0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                            let w1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                            return (w0 == w1).then(|| Self::uniform_lane(w0, esz)).flatten();
+                        }
+                        OP_COPY if op.d == ptr_slot && matches!(op.ty, TY_PTR | TY_I64) => {
+                            ptr_slot = op.a;
+                        }
+                        OP_ADDI if op.d == ptr_slot && matches!(op.ty, TY_PTR | TY_I64) => {
+                            add = add.checked_add(op.b as u64)?;
+                            ptr_slot = op.a;
+                        }
+                        _ => {
+                            let d_sz = 1u32 << TY_LOG2[op.ty as usize];
+                            let writes_d = !matches!(op.code, OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK);
+                            if writes_d && ptr_slot < op.d.saturating_add(d_sz) && ptr_slot.saturating_add(8) > op.d {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     /// Recovers a compile-time constant `[u32; len]` array from `pl` (either frame stores emitted immediately before
@@ -346,6 +517,67 @@ impl Fx<'_, '_, '_> {
         let out = self.obj(8, rtl.align);
         self.st(out, TY_I64, val);
         self.load_v(out, rtl)
+    }
+
+    /// ARM64 NEON size-field encoding (`bits 23..=22`) for 1-, 2-, and 4-byte integer lanes.
+    #[inline]
+    pub(crate) const fn neon_sz_bits(esz: u32) -> Option<u32> {
+        match esz {
+            1 => Some(0),
+            2 => Some(1 << 22),
+            4 => Some(2 << 22),
+            _ => None,
+        }
+    }
+
+    /// Emits an atomic 1-input 16B ARM64 NEON bundle (`OP_VLD(0) -> OP_INSN(word) -> OP_VST(0)`),
+    /// lifted directly into SSA `Inst::VecUn` by `concorde-opt/src/lift.rs`.
+    pub(crate) fn emit_neon_un16(&mut self, ap: Pl, word: u32, rtl: &crate::ty::TL) -> V {
+        let out = self.obj(16, rtl.align.max(16));
+        let oa = self.addr_as(out, crate::coro_live::EV_DEF);
+        let a = self.addr_deferred(ap, crate::coro_live::EV_USE);
+        self.b.vld(TY_I128, 0, a, 0);
+        self.b.insn(word);
+        self.b.vst(TY_I128, 0, oa, 0);
+        self.load_v(out, rtl)
+    }
+
+    /// Emits an atomic 2-input 16B ARM64 NEON bundle (`OP_VLD(0) -> OP_VLD(1) -> OP_INSN(word) -> OP_VST(0)`),
+    /// lifted directly into SSA `Inst::VecBin` by `concorde-opt/src/lift.rs`.
+    pub(crate) fn emit_neon_bin16(&mut self, ap: Pl, bp: Pl, word: u32, rtl: &crate::ty::TL) -> V {
+        let out = self.obj(16, rtl.align.max(16));
+        let oa = self.addr_as(out, crate::coro_live::EV_DEF);
+        let a = self.addr_deferred(ap, crate::coro_live::EV_USE);
+        let b = self.addr_deferred(bp, crate::coro_live::EV_USE);
+        self.b.vld(TY_I128, 0, a, 0);
+        self.b.vld(TY_I128, 1, b, 0);
+        self.b.insn(word);
+        self.b.vst(TY_I128, 0, oa, 0);
+        self.load_v(out, rtl)
+    }
+
+    /// Emits an atomic 16B -> 8B ARM64 NEON narrowing extract bundle (`xtn.8b` or `xtn.4h`), lifted to
+    /// `Inst::VecBin(UnzipEven) + Inst::VecExtract(I64, 0)` by `concorde-opt/src/lift.rs`.
+    fn emit_neon_xtn(&mut self, ap: Pl, word: u32, rtl: &crate::ty::TL) -> V {
+        let out = self.obj(8, rtl.align.max(8));
+        let oa = self.addr_as(out, crate::coro_live::EV_DEF);
+        let a = self.addr_deferred(ap, crate::coro_live::EV_USE);
+        self.b.vld(TY_I128, 0, a, 0);
+        self.b.insn(word);
+        self.b.vst(TY_I64, 0, oa, 0);
+        self.load_v(out, rtl)
+    }
+
+    /// Emits an atomic 16B ARM64 NEON horizontal min/max reduction (`umaxv`/`smaxv`/`uminv`/`sminv` + `fmov w0, s0`
+    /// + `OP_RETVAL`), lifted directly to `Inst::VecReduce` by `concorde-opt/src/lift.rs`.
+    fn emit_neon_reduce16(&mut self, ap: Pl, word: u32, ety: u8) -> V {
+        let a = self.addr_deferred(ap, crate::coro_live::EV_USE);
+        self.b.vld(TY_I128, 0, a, 0);
+        self.b.insn(word);
+        self.b.insn(0x1E26_0000); // fmov w0, s0
+        let d = self.tmp(ety);
+        self.b.op(OP_RETVAL, ety, 0, d, 0, 0);
+        V::Sc(d, ety)
     }
 
     /// Wraps `(lo, hi)` `TY_I64` results back into a 16-byte vector `V`.
@@ -685,7 +917,7 @@ impl Fx<'_, '_, '_> {
         let vtl = self.tl(vt)?;
         let rtl = self.tl(ret)?;
 
-        // ---- Pure 64-bit register SWAR fast paths for 8-byte & 16-byte integer/bitwise ops ----
+        // ---- Native 16B ARM64 NEON bundles + 64-bit register SWAR fast paths for integer/bitwise ops ----
         if matches!(op, "and" | "or" | "xor") && vtl.size == rtl.size {
             let code = match op {
                 "and" => OP_AND,
@@ -699,6 +931,16 @@ impl Fx<'_, '_, '_> {
                 return Ok(Some(self.vec_ret_u64(d, &rtl)));
             }
             if vtl.size == 16 {
+                if self.cx.target.arch == concorde_load::Arch::Aarch64 {
+                    let word = match op {
+                        "and" => 0x4E21_1C00, // and.16b v0, v0, v1
+                        "or" => 0x4EA1_1C00,  // orr.16b v0, v0, v1
+                        _ => 0x6E21_1C00,     // eor.16b v0, v0, v1
+                    };
+                    let ap = self.v_place(vals[0].0, &vtl);
+                    let bp = self.v_place(vals[1].0, &vtl);
+                    return Ok(Some(self.emit_neon_bin16(ap, bp, word, &rtl)));
+                }
                 let (a_lo, a_hi) = self.vec_load_2x64(vals[0].0, &vtl);
                 let (b_lo, b_hi) = self.vec_load_2x64(vals[1].0, &vtl);
                 let d_lo = self.b.bin_new(code, TY_I64, a_lo, b_lo);
@@ -714,6 +956,14 @@ impl Fx<'_, '_, '_> {
                 return Ok(Some(self.vec_ret_u64(d, &rtl)));
             }
             if vtl.size == 16 {
+                if self.cx.target.arch == concorde_load::Arch::Aarch64
+                    && let Some(sz) = Self::neon_sz_bits(esz)
+                {
+                    let base = if op == "add" { 0x4E21_8400 } else { 0x6E21_8400 };
+                    let ap = self.v_place(vals[0].0, &vtl);
+                    let bp = self.v_place(vals[1].0, &vtl);
+                    return Ok(Some(self.emit_neon_bin16(ap, bp, base | sz, &rtl)));
+                }
                 let (a_lo, a_hi) = self.vec_load_2x64(vals[0].0, &vtl);
                 let (b_lo, b_hi) = self.vec_load_2x64(vals[1].0, &vtl);
                 let (d_lo, d_hi) = if op == "add" {
@@ -746,6 +996,25 @@ impl Fx<'_, '_, '_> {
                 }
             }
             if vtl.size == 16 {
+                if self.cx.target.arch == concorde_load::Arch::Aarch64 && matches!(esz, 1 | 2 | 4) {
+                    let bp = self.v_place(vals[1].0, &vtl);
+                    if let Some(k) = self.const_uniform_lane_of_vec(bp, esz, n as usize) {
+                        let bits = esz * 8;
+                        let sh = (k as u32) & (bits - 1);
+                        let ap = self.v_place(vals[0].0, &vtl);
+                        if sh == 0 {
+                            return Ok(Some(self.load_v(ap, &rtl)));
+                        }
+                        let word = if is_shl {
+                            0x4F00_5400 | ((bits + sh) << 16)
+                        } else if signed {
+                            0x4F00_0400 | ((2 * bits - sh) << 16)
+                        } else {
+                            0x6F00_0400 | ((2 * bits - sh) << 16)
+                        };
+                        return Ok(Some(self.emit_neon_un16(ap, word, &rtl)));
+                    }
+                }
                 let (a_lo, a_hi) = self.vec_load_2x64(vals[0].0, &vtl);
                 let (b_lo, b_hi) = self.vec_load_2x64(vals[1].0, &vtl);
                 if let (Some(w0), Some(w1)) = (self.const_u64_of(b_lo, 8), self.const_u64_of(b_hi, 8))
@@ -770,7 +1039,7 @@ impl Fx<'_, '_, '_> {
             }
         }
 
-        // ---- Pure 64-bit register SWAR comparisons (`vceq_u8`, `vcltz_s8`, `vcge_s8`, `vcgez_s8`, etc.) ----
+        // ---- Native 16B ARM64 NEON + 64-bit register SWAR comparisons (`vceq`, `vcgt`, `vcge`, `vclt`, `vcle`) ----
         if let Some(cmp) = op.strip_prefix("").filter(|o| matches!(*o, "eq" | "ne" | "lt" | "le" | "gt" | "ge")) {
             let (rt, _) = self.vec_shape(ret)?;
             let rl = self.tl(rt)?;
@@ -783,6 +1052,29 @@ impl Fx<'_, '_, '_> {
                     return Ok(Some(self.vec_ret_u64(d, &rtl)));
                 }
                 if vtl.size == 16 && rtl.size == 16 {
+                    if self.cx.target.arch == concorde_load::Arch::Aarch64
+                        && let Some(sz) = Self::neon_sz_bits(esz)
+                    {
+                        let ap = self.v_place(vals[0].0, &vtl);
+                        let bp = self.v_place(vals[1].0, &vtl);
+                        if cmp == "ne" {
+                            let eq = self.emit_neon_bin16(ap, bp, 0x6E21_8C00 | sz, &rtl);
+                            let eqp = self.v_place(eq, &rtl);
+                            return Ok(Some(self.emit_neon_un16(eqp, 0x6E20_5800, &rtl))); // mvn.16b
+                        }
+                        let (x, y, base) = match (cmp, signed) {
+                            ("eq", _) => (ap, bp, 0x6E21_8C00),     // cmeq
+                            ("gt", true) => (ap, bp, 0x4E21_3400),  // cmgt
+                            ("lt", true) => (bp, ap, 0x4E21_3400),  // cmgt(b, a)
+                            ("ge", true) => (ap, bp, 0x4E21_3C00),  // cmge
+                            (_, true) => (bp, ap, 0x4E21_3C00),     // cmge(b, a)
+                            ("gt", false) => (ap, bp, 0x6E21_3400), // cmhi
+                            ("lt", false) => (bp, ap, 0x6E21_3400), // cmhi(b, a)
+                            ("ge", false) => (ap, bp, 0x6E21_3C00), // cmhs
+                            (_, false) => (bp, ap, 0x6E21_3C00),    // cmhs(b, a)
+                        };
+                        return Ok(Some(self.emit_neon_bin16(x, y, base | sz, &rtl)));
+                    }
                     let (a_lo, a_hi) = self.vec_load_2x64(vals[0].0, &vtl);
                     let (b_lo, b_hi) = self.vec_load_2x64(vals[1].0, &vtl);
                     let d_lo = self.swar_cmp64(cmp, signed, a_lo, b_lo, esz);
@@ -937,14 +1229,22 @@ impl Fx<'_, '_, '_> {
                             return Ok(Some(self.vec_ret_2x64(lo, hi, &rtl)));
                         }
                     }
-                    // `[u16/i16; 8] -> [u8/i8; 8]` (10-op SWAR pack for `vshrn_n_u16`!)
+                    // `[u16/i16; 8] -> [u8/i8; 8]` (native ARM64 `xtn.8b` or 10-op SWAR pack for `vshrn_n_u16`!)
                     if esz == 2 && rsz == 1 && n == 8 && vtl.size == 16 && rtl.size == 8 {
+                        if self.cx.target.arch == concorde_load::Arch::Aarch64 {
+                            let ap = self.v_place(vals[0].0, &vtl);
+                            return Ok(Some(self.emit_neon_xtn(ap, 0x0E21_2800, &rtl))); // xtn.8b
+                        }
                         let (lo, hi) = self.vec_load_2x64(vals[0].0, &vtl);
                         let packed = self.swar_pack_u16x8_to_u8x8(lo, hi);
                         return Ok(Some(self.vec_ret_u64(packed, &rtl)));
                     }
-                    // `[u32/i32; 4] -> [u16/i16; 4]` (7-op SWAR pack!)
+                    // `[u32/i32; 4] -> [u16/i16; 4]` (native ARM64 `xtn.4h` or 7-op SWAR pack!)
                     if esz == 4 && rsz == 2 && n == 4 && vtl.size == 16 && rtl.size == 8 {
+                        if self.cx.target.arch == concorde_load::Arch::Aarch64 {
+                            let ap = self.v_place(vals[0].0, &vtl);
+                            return Ok(Some(self.emit_neon_xtn(ap, 0x0E61_2800, &rtl))); // xtn.4h
+                        }
                         let (lo, hi) = self.vec_load_2x64(vals[0].0, &vtl);
                         let packed = self.swar_pack_u32x4_to_u16x4(lo, hi);
                         return Ok(Some(self.vec_ret_u64(packed, &rtl)));
@@ -1148,13 +1448,59 @@ impl Fx<'_, '_, '_> {
                     && idxs.iter().all(|&ix| (ix as u64) < 2 * n)
                 {
                     let n32 = n as u32;
-                    // Pure-register SWAR byte-reverse fast paths (`vrev64`, `vrev32`, `vrev16` — `memchr`/`vsimd`!):
+                    // Native ARM64 16B NEON `uzp1`/`uzp2`/`zip1`/`zip2` fast paths (`base64-simd`, `uuid-simd`, `vsimd`!).
+                    if self.cx.target.arch == concorde_load::Arch::Aarch64
+                        && !float
+                        && vtl.size == 16
+                        && rtl.size == 16
+                        && rn == n
+                        && let Some(sz) = Self::neon_sz_bits(esz)
+                    {
+                        let half = (n as usize) / 2;
+                        let is_uzp1 = idxs.iter().enumerate().all(|(i, &ix)| ix == (2 * i) as u32);
+                        let is_uzp2 = !is_uzp1 && idxs.iter().enumerate().all(|(i, &ix)| ix == (2 * i + 1) as u32);
+                        let is_zip1 = !is_uzp1
+                            && !is_uzp2
+                            && (0..half).all(|k| idxs[2 * k] == k as u32 && idxs[2 * k + 1] == n32 + k as u32);
+                        let is_zip2 = !is_uzp1
+                            && !is_uzp2
+                            && !is_zip1
+                            && (0..half).all(|k| {
+                                idxs[2 * k] == (half + k) as u32 && idxs[2 * k + 1] == n32 + (half + k) as u32
+                            });
+                        let base = if is_uzp1 {
+                            Some(0x4E01_1800) // uzp1
+                        } else if is_uzp2 {
+                            Some(0x4E01_5800) // uzp2
+                        } else if is_zip1 {
+                            Some(0x4E01_3800) // zip1
+                        } else if is_zip2 {
+                            Some(0x4E01_7800) // zip2
+                        } else {
+                            None
+                        };
+                        if let Some(base) = base {
+                            return Ok(Some(self.emit_neon_bin16(a, b, base | sz, &rtl)));
+                        }
+                    }
+                    // Native ARM64 16B NEON + 64-bit SWAR byte-reverse fast paths (`vrev64`, `vrev32`, `vrev16`!):
                     if !float && esz == 1 && (rn == 8 || rn == 16) && idxs.iter().all(|&ix| ix < n32) {
                         let is_rev = |chunk: usize| -> bool {
                             idxs.chunks_exact(chunk)
                                 .enumerate()
                                 .all(|(c, ch)| ch.iter().enumerate().all(|(j, &ix)| ix == (c * chunk + chunk - 1 - j) as u32))
                         };
+                        if self.cx.target.arch == concorde_load::Arch::Aarch64 && rn == 16 && vtl.size == 16 {
+                            if is_rev(8) {
+                                return Ok(Some(self.emit_neon_un16(a, 0x4E20_0800, &rtl))); // rev64.16b
+                            }
+                            if is_rev(4) {
+                                return Ok(Some(self.emit_neon_un16(a, 0x6E20_0800, &rtl))); // rev32.16b
+                            }
+                            if is_rev(2) {
+                                return Ok(Some(self.emit_neon_un16(a, 0x4E20_1800, &rtl))); // rev16.16b
+                            }
+                        }
                         if is_rev(8) {
                             for q in 0..(rn as u32 / 8) {
                                 let w = self.ld(a.at(q * 8), TY_I64);
@@ -1293,9 +1639,21 @@ impl Fx<'_, '_, '_> {
                 let res = if esz == 8 { w } else { self.int_conv(w, TY_I64, ety, false) };
                 return Ok(Some(V::Sc(res, ety)));
             }
-            // Branchless binary-tree `OP_SELECT` for integer `min`/`max` reductions (`vmaxvq_u8`, `vminvq_u8` in
-            // `vsimd`/`base64-simd`/`uuid-simd`!): zero basic blocks, O(log n) depth instead of `n - 1` branches!
+            // Native ARM64 16B NEON horizontal min/max (`umaxv`/`smaxv`/`uminv`/`sminv` — `encoding_rs`/`simdutf8`
+            // `vmaxvq_u8`, `vsimd`, `memchr`!) or branchless binary-tree `OP_SELECT` fallback.
             if !float && start.is_none() && matches!(red, "max" | "min") && ety != TY_I128 {
+                if self.cx.target.arch == concorde_load::Arch::Aarch64
+                    && vtl.size == 16
+                    && let Some(sz) = Self::neon_sz_bits(esz)
+                {
+                    let base = match (red == "max", signed) {
+                        (true, false) => 0x6E30_A800,  // umaxv
+                        (true, true) => 0x4E30_A800,   // smaxv
+                        (false, false) => 0x6E31_A800, // uminv
+                        (false, true) => 0x4E31_A800,  // sminv
+                    };
+                    return Ok(Some(self.emit_neon_reduce16(a, base | sz, ety)));
+                }
                 let cmp = if signed { OP_ICMP_SLT } else { OP_ICMP_ULT };
                 let is_max = red == "max";
                 let mut cur: Vec<Slot> = (0..n).map(|i| self.lane(a, i, esz, ety)).collect();

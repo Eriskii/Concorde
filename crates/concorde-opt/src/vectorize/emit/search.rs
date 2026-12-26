@@ -38,7 +38,11 @@ pub(super) fn generate(
     target: OptTarget,
     force: Option<u32>,
 ) -> Result<(), &'static str> {
-    if s.loads.len() >= 2 {
+    let first_load = &p.accesses[s.loads[0]];
+    if s.loads.len() >= 2
+        || first_load.bundle.is_some()
+        || p.groups[first_load.group as usize].step != (first_load.elem.bits() / 8) as i64
+    {
         return generate_multi(f, p, s, preds, target, force);
     }
     let seen = p.needed();
@@ -255,14 +259,34 @@ fn generate_multi(
     target: OptTarget,
     force: Option<u32>,
 ) -> Result<(), &'static str> {
+    if s.loads.iter().any(|&i| p.groups[p.accesses[i].group as usize].step <= 0) {
+        return Err("non-positive stride in search");
+    }
     let seen = p.needed();
     let vf = 128 / narrowest(p, &seen);
     let bundle_id = s.loads.first().and_then(|&i| p.accesses[i].bundle).filter(|&bid| {
         s.loads.iter().all(|&i| p.accesses[i].bundle == Some(bid))
     });
     let max_size = match bundle_id {
-        Some(bid) => p.groups[p.bundles[bid as usize].group as usize].step as u32,
-        None => s.loads.iter().map(|&i| p.accesses[i].elem.bits() / 8).max().unwrap_or(1),
+        Some(bid) => {
+            let b = &p.bundles[bid as usize];
+            let step = p.groups[b.group as usize].step as u32;
+            step.max(b.n as u32 * (b.elem.bits() / 8))
+        }
+        None => s
+            .loads
+            .iter()
+            .map(|&i| {
+                let a = &p.accesses[i];
+                let step = p.groups[a.group as usize].step as u32;
+                let span = a.bundle.map_or(a.elem.bits() / 8, |bid| {
+                    let b = &p.bundles[bid as usize];
+                    b.n as u32 * (b.elem.bits() / 8)
+                });
+                step.max(span)
+            })
+            .max()
+            .unwrap_or(1),
     };
     let (pre, outside) = preheader(f, p, preds)?;
     let is_lut = supports(target, VecOp::Tbl, VecElem::I8) && byte_set_mask(&p.graph, s.stop).is_some();
@@ -405,7 +429,10 @@ fn generate_multi(
         };
         let within = g.int_imm(IntBinOp::And, addr, PAGE - 1);
         let bytes_left = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: page_c, rhs: within });
-        let elems_left = g.int_imm(IntBinOp::LShr, bytes_left, max_size.trailing_zeros() as u64);
+        // Use `next_power_of_two()` so non-power-of-two strides (e.g. 12B/24B 3-field structs) conservatively
+        // under-approximate `elems_left` and never read past the 4 KiB page boundary!
+        let shift = max_size.next_power_of_two().trailing_zeros() as u64;
+        let elems_left = if shift == 0 { bytes_left } else { g.int_imm(IntBinOp::LShr, bytes_left, shift) };
         let lt = g.push(Ty::I8, |dst| Inst::ICmp { dst, ty: Ty::I64, op: ICmpOp::ULt, lhs: elems_left, rhs: safe });
         safe = g.push(Ty::I64, |dst| Inst::Select { dst, ty: Ty::I64, cond: lt, tval: elems_left, fval: safe });
     } else {
@@ -413,18 +440,25 @@ fn generate_multi(
             let a = &p.accesses[li];
             let pos = used_groups.iter().position(|&gi| gi == a.group as usize).expect("used group");
             let base_p = ptrs_o[pos];
-            let addr = if a.off == 0 {
+            let off = a.bundle.map_or(a.off, |bid| p.bundles[bid as usize].off);
+            let addr = if off == 0 {
                 base_p
             } else {
-                g.int_imm(IntBinOp::Add, base_p, a.off as u64)
+                g.int_imm(IntBinOp::Add, base_p, off as u64)
             };
             let within = g.int_imm(IntBinOp::And, addr, PAGE - 1);
             let bytes_left = g.push(Ty::I64, |dst| Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Sub, lhs: page_c, rhs: within });
-            let sz = a.elem.bits() / 8;
-            let elems_left = if sz == 1 {
+            let step = p.groups[a.group as usize].step as u32;
+            let span = a.bundle.map_or(a.elem.bits() / 8, |bid| {
+                let b = &p.bundles[bid as usize];
+                b.n as u32 * (b.elem.bits() / 8)
+            });
+            let sz = step.max(span);
+            let shift = sz.next_power_of_two().trailing_zeros() as u64;
+            let elems_left = if shift == 0 {
                 bytes_left
             } else {
-                g.int_imm(IntBinOp::LShr, bytes_left, sz.trailing_zeros() as u64)
+                g.int_imm(IntBinOp::LShr, bytes_left, shift)
             };
             let lt = g.push(Ty::I8, |dst| Inst::ICmp { dst, ty: Ty::I64, op: ICmpOp::ULt, lhs: elems_left, rhs: safe });
             safe = g.push(Ty::I64, |dst| Inst::Select { dst, ty: Ty::I64, cond: lt, tval: elems_left, fval: safe });

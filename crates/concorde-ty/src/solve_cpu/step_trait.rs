@@ -425,7 +425,7 @@ impl Solver<'_> {
                     NormSelf::Done(a) => return Step::Done(a),
                     NormSelf::Proceed => {}
                 }
-                let asm = self.assemble(tr, goal, env);
+                let asm = self.assemble(tr, goal, env, key.0[3] != 0);
                 if asm.neg || asm.cands.is_empty() {
                     return Step::Done(Answer::of(if asm.reserved && !asm.neg { Status::Ambig } else { Status::No }));
                 }
@@ -477,7 +477,7 @@ impl Solver<'_> {
                     NormSelf::Done(a) => return Step::Done(a),
                     NormSelf::Proceed => {}
                 }
-                let asm = self.assemble(tr, goal, env);
+                let asm = self.assemble(tr, goal, env, key.0[3] != 0);
                 if asm.neg || asm.cands.is_empty() {
                     return Step::Done(Answer::of(if asm.reserved && !asm.neg { Status::Ambig } else { Status::No }));
                 }
@@ -658,7 +658,7 @@ impl Solver<'_> {
                 }
             }
         }
-        let tkey = Key([super::goal::op::TRAIT << 24 | key.def(), key.0[1], key.0[2], 0]);
+        let tkey = Key([super::goal::op::TRAIT << 24 | key.def(), key.0[1], key.0[2], key.0[3]]);
         let mut last0 = if flags & EVAL_ASKED_TRAIT != 0 { Some(tkey) } else { None };
         let Some((tid, sel)) = self.child(g, tkey, &mut last0) else {
             self.nodes[g as usize].work = Work::EvalFast(flags | EVAL_ASKED_TRAIT);

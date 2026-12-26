@@ -313,6 +313,8 @@ fn field_mask_slots(mask: u8, t: u32, i: u32, tail: &[Proj]) -> Option<Slots> {
     let has_deref = tail.iter().any(is_deref);
     let first_deref = tail.first().is_some_and(is_deref);
     match mask {
+        // A field mentioning neither bucket (verified region-free by `field_bucket_mask_at`) holds no loans.
+        0 => Some(Slots::empty()),
         1 => Some(Slots::one(t, t)),
         2 => Some(Slots::one(i, i)),
         m if m & 4 != 0 && !has_deref => Some(Slots::one(t, i)),
@@ -566,15 +568,22 @@ impl B<'_, '_> {
             else {
                 break;
             };
+            let fdef = self.cx.f.fields.get(&adt).and_then(|fs| fs.get(idx as usize)).copied();
+            let fty = fdef.map_or(0, |d| self.cx.w.ty_of.get(d as usize).copied().unwrap_or(0));
+            if mask & 3 == 0 {
+                // Region-free field (`naga::valid::ImmediateSlots` in wgpu-core's `State`): only trust it when the
+                // declared type really carries no loans, else keep the enclosing (conservative) mask.
+                if self.cx.tys.ok(fty) && !self.carries(fty) {
+                    cur_mask = Some(0);
+                    consumed += 1;
+                }
+                break;
+            }
             cur_mask = Some(mask);
             consumed += 1;
             if mask & 4 == 0 {
                 break;
             }
-            let Some(fdef) = self.cx.f.fields.get(&adt).and_then(|fs| fs.get(idx as usize)).copied() else {
-                break;
-            };
-            let fty = self.cx.w.ty_of.get(fdef as usize).copied().unwrap_or(0);
             if !self.cx.tys.ok(fty) || self.cx.tys.kind(fty) != tk::ADT {
                 break;
             }
@@ -1144,6 +1153,11 @@ impl B<'_, '_> {
         if n_derefs == 0 {
             let v = self.root_val(p);
             let field_mask = self.field_bucket_mask(p, root_ty);
+            if field_mask == Some(0) {
+                // Borrowing a region-free field of a multi-region struct reads and writes back no loans (without
+                // this, `&mut state.immediate_slots_set` merged `state.INNER` into `state.TOP` via `t.INNER`).
+                return;
+            }
             let field_sb = match field_mask {
                 Some(1) => Some(TOP),
                 Some(2) => Some(INNER),

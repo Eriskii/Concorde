@@ -157,7 +157,7 @@ fn machine(r: &Rec, mut i: usize, entry: u8) -> u32 {
                 }
             }
             M_PATH => {
-                if r.p(i, b'<') {
+                if r.p(i, b'<') && !r.p2(i, b'<', b'=') {
                     let a = skip_angle(r, i);
                     if a == NONE || !r.p2(a as usize, b':', b':') {
                         return NONE;
@@ -175,7 +175,7 @@ fn machine(r: &Rec, mut i: usize, entry: u8) -> u32 {
                     if r.p2(i, b':', b':') && (r.p(i + 2, b'<') || r.k(i + 2) == kind::OPEN_PAREN) {
                         i += 2;
                     }
-                    if r.p(i, b'<') {
+                    if r.p(i, b'<') && !r.p2(i, b'<', b'=') {
                         let a = skip_angle(r, i);
                         if a == NONE {
                             return NONE;

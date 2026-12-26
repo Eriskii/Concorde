@@ -190,6 +190,9 @@ pub(super) fn eval_const_span(
         let alias = lookup_mod_def(d.r, module, NS_TYPE, sym, |def| w.kind(def) == dk::TY_ALIAS)?;
         ty_prim_layout(tcx, w.ty_of[alias as usize])
     });
+    // Strip angle brackets on qualified inherent assoc const paths (`<U128>::LIMBS` -> `U128::LIMBS`) before
+    // folding global `::` paths and passing tokens to `const_expr::eval_with`.
+    let folded = strip_angle_const_paths(&folded);
     // Fold leading-`::` global paths (`::crypto_bigint::Limb::BITS` from `$crate::Limb::BITS` in downstream crates)
     // before handing tokens to `const_expr::eval_with`, which expects paths to start with an identifier.
     let folded = fold_global_const_paths(&folded, &|segs| {
@@ -224,6 +227,47 @@ pub(super) fn eval_const_span(
         values.borrow_mut().push((it, v));
         Some(v as i128)
     })
+}
+
+/// Strips `<...>` from qualified inherent const paths in expression position (`<U128>::LIMBS` -> `U128::LIMBS`,
+/// `<::krate::U128>::LIMBS` -> `::krate::U128::LIMBS`).
+fn strip_angle_const_paths<'a>(toks: &'a [String]) -> std::borrow::Cow<'a, [String]> {
+    if !toks.iter().any(|t| t == "<") {
+        return std::borrow::Cow::Borrowed(toks);
+    }
+    let is_ident = |s: &str| s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+    let mut out: Vec<String> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let prev_is_expr_end = out.last().is_some_and(|p| {
+            is_ident(p) || p.starts_with(|c: char| c.is_ascii_digit()) || p == ")" || p == ":"
+        });
+        if !prev_is_expr_end && toks[i] == "<" {
+            let mut j = i + 1;
+            if j + 1 < toks.len() && toks[j] == ":" && toks[j + 1] == ":" {
+                j += 2;
+            }
+            if j < toks.len() && is_ident(&toks[j]) {
+                j += 1;
+                while j + 2 < toks.len() && toks[j] == ":" && toks[j + 1] == ":" && is_ident(&toks[j + 2]) {
+                    j += 3;
+                }
+                if j + 3 < toks.len()
+                    && toks[j] == ">"
+                    && toks[j + 1] == ":"
+                    && toks[j + 2] == ":"
+                    && is_ident(&toks[j + 3])
+                {
+                    out.extend(toks[i + 1..j].iter().cloned());
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Replaces leading-`::` global paths (`::krate::Type::CONST`) in expression position with their decimal literal.
@@ -355,15 +399,34 @@ fn resolve_path_const_val(
         }
         if idx + 2 == segs.len() && matches!(dk_, dk::TY_ALIAS | dk::STRUCT | dk::ENUM | dk::UNION) {
             let last_sym = segs[segs.len() - 1];
+            let alias_ty = if dk_ == dk::TY_ALIAS { w.ty_of[target as usize] } else { 0 };
             let simp = if dk_ == dk::TY_ALIAS {
-                concorde_ty::solve_cpu::simp_of(tcx, w.ty_of[target as usize])
+                concorde_ty::solve_cpu::simp_of(tcx, alias_ty)
             } else {
                 (14u32 << 24) | (target & 0xFF_FFFF)
             };
             if let Some(recs) = facts.inherent.get(&simp) {
                 let key = concorde_ty::solve_cpu::world::NS_VALUE | (last_sym & 0x7FFF_FFFF);
-                if let Some(it) = recs.iter().find_map(|&ri| w.assoc.get(&(w.impls[ri as usize].def, key)).copied()) {
-                    return const_item_value_depth(d, w, facts, tcx, it, depth + 1).map(i128::from);
+                if let Some((imp_def, it)) = recs
+                    .iter()
+                    .find_map(|&ri| {
+                        let imp_def = w.impls[ri as usize].def;
+                        w.assoc.get(&(imp_def, key)).copied().map(|it| (imp_def, it))
+                    })
+                {
+                    if let Some(v) = const_item_value_depth(d, w, facts, tcx, it, depth + 1) {
+                        return Some(i128::from(v));
+                    }
+                    // Instantiated inherent assoc const forwarding a const generic param of the impl's ADT
+                    // (e.g. `U128::LIMBS` where `type U128 = Uint<2>` and `impl<const LIMBS: usize> Uint<LIMBS> { pub const LIMBS: usize = LIMBS; }`).
+                    if dk_ == dk::TY_ALIAS
+                        && alias_ty != 0
+                        && (alias_ty as usize) < tcx.n_ents()
+                        && tcx.kind(alias_ty) == tk::ADT
+                        && let Some(v) = instantiated_const_param_assoc(d, w, facts, tcx, imp_def, it, alias_ty)
+                    {
+                        return Some(v);
+                    }
                 }
             }
         }
@@ -371,6 +434,59 @@ fn resolve_path_const_val(
     }
     let it = find_const_in_mod(r, w, cur_cidx, *segs.last()?)?;
     const_item_value_depth(d, w, facts, tcx, it, depth + 1).map(i128::from)
+}
+
+/// Evaluates an inherent associated const `it` of `imp_def` whose initializer is a bare const-param identifier
+/// (e.g. `impl<const LIMBS: usize> Uint<LIMBS> { pub const LIMBS: usize = LIMBS; }`) instantiated at concrete `adt_ty`.
+fn instantiated_const_param_assoc(
+    d: &Dump<'_>,
+    w: &World,
+    facts: &crate::facts::Facts,
+    tcx: &Tcx,
+    imp_def: u32,
+    it: u32,
+    adt_ty: u32,
+) -> Option<i128> {
+    let node = w.defs.get(it as usize)?.node;
+    if node == u32::MAX {
+        return None;
+    }
+    let init = d.children(node).into_iter().find(|&c| d.kind(c) == k::CONST_INIT)?;
+    let p = &d.c.parsed;
+    let (t0, t1) = (p.ast.tok_lo.as_slice()[init as usize] as usize, p.ast.tok_hi.as_slice()[init as usize] as usize);
+    if t1 != t0 + 1 || p.lex.kind.as_slice()[t0] != concorde_lex::TokenKind::Ident as u8 {
+        return None;
+    }
+    let sym = p.lex.aux.as_slice()[t0];
+    let pds = facts.param_defs.get(&imp_def)?;
+    let param_idx = pds
+        .iter()
+        .position(|&pd| w.kind(pd) == dk::CONST_PARAM && w.defs[pd as usize].name == sym)? as u32;
+    let imp_self = w.ty_of[imp_def as usize];
+    if imp_self == 0 || (imp_self as usize) >= tcx.n_ents() || tcx.kind(imp_self) != tk::ADT {
+        return None;
+    }
+    let imp_args = tcx.list(tcx.ent(imp_self)[2]);
+    let adt_args = tcx.list(tcx.ent(adt_ty)[2]);
+    if imp_args.len() != adt_args.len() {
+        return None;
+    }
+    let pos = imp_args.iter().position(|&a| {
+        a & CONST_TAG != 0 && {
+            let l = tcx.list(a & !CONST_TAG);
+            l.len() >= 2 && l[0] == ck::PARAM && l[1] == param_idx
+        }
+    })?;
+    let val = adt_args[pos];
+    if val & CONST_TAG == 0 {
+        return None;
+    }
+    let vl = tcx.list(val & !CONST_TAG);
+    if vl.len() >= 4 && vl[0] == ck::VALUE {
+        let bits = (vl[2] as u64) | ((vl[3] as u64) << 32);
+        return Some(i128::from(bits));
+    }
+    None
 }
 
 /// The value of const item `it` of an integer type whose initializer is an expression of literals, primitive

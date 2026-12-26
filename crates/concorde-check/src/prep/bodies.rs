@@ -477,39 +477,63 @@ pub fn prepare_sig_consts(
         let (ftl, ltl) = (ast.tok_lo.as_slice()[node as usize], ast.tok_lo.as_slice()[len as usize]);
         let Some(&fnode) = src.fn_by_tok.get(&ftl) else { continue };
         let a = &ex.arena;
+        let a_len = a.len();
         let end = a.end(fnode as usize);
+        let push_macro_exp = |stack: &mut Vec<(usize, usize)>, i: usize| {
+            if let Some(&e) = ex.exp_of.get(&(i as u32)) {
+                let mut r = ex.expansions[e as usize].root;
+                while r != crate::ast::NONE && (r as usize) < a_len && a.parent[r as usize] == i as u32 && a.size[r as usize] != 0 {
+                    let ru = r as usize;
+                    let rend = a.end(ru);
+                    stack.push((ru, rend));
+                    r = r.saturating_add(a.size[ru]);
+                }
+            }
+        };
         let leaf = if end - fnode as usize >= 64 {
             let map = item_leaf_idx.entry(fnode).or_insert_with(|| {
                 let mut m = FxMap::default();
-                let mut i = fnode as usize;
-                while i < end {
-                    let kd = a.kind(i);
-                    if matches!(kd, k::ARRAY_LEN | k::CONST_ARG | k::DISCR) {
-                        m.entry(a.tok_lo[i]).or_insert(i);
-                    }
-                    if i > fnode as usize && kd == k::FN_BODY {
-                        i = a.end(i).max(i + 1);
-                    } else {
-                        i += 1;
+                let mut stack = vec![(fnode as usize, end)];
+                while let Some((start, stop)) = stack.pop() {
+                    let mut i = start;
+                    while i < stop {
+                        let kd = a.kind(i);
+                        if matches!(kd, k::ARRAY_LEN | k::CONST_ARG | k::DISCR) {
+                            m.entry(a.tok_lo[i]).or_insert(i);
+                        }
+                        if kd == k::TY_MACRO {
+                            push_macro_exp(&mut stack, i);
+                        }
+                        if i > fnode as usize && kd == k::FN_BODY {
+                            i = a.end(i).max(i + 1);
+                        } else {
+                            i += 1;
+                        }
                     }
                 }
                 m
             });
             map.get(&ltl).copied()
         } else {
-            let mut i = fnode as usize;
+            let mut stack = vec![(fnode as usize, end)];
             let mut found = None;
-            while i < end {
-                let kd = a.kind(i);
-                if matches!(kd, k::ARRAY_LEN | k::CONST_ARG | k::DISCR) && a.tok_lo[i] == ltl {
-                    found = Some(i);
-                    break;
-                }
-                // Signature consts live in item/impl headers, never inside a nested function body.
-                if i > fnode as usize && kd == k::FN_BODY {
-                    i = a.end(i).max(i + 1);
-                } else {
-                    i += 1;
+            'scan: while let Some((start, stop)) = stack.pop() {
+                let mut i = start;
+                while i < stop {
+                    let kd = a.kind(i);
+                    if matches!(kd, k::ARRAY_LEN | k::CONST_ARG | k::DISCR) && a.tok_lo[i] == ltl {
+                        found = Some(i);
+                        break 'scan;
+                    }
+                    if kd == k::TY_MACRO {
+                        push_macro_exp(&mut stack, i);
+                    }
+                    // Signature consts live in item/impl headers, never inside a nested function body.
+                    if i > fnode as usize && kd == k::FN_BODY {
+                        i = a.end(i).max(i + 1);
+                    } else {
+                        i += 1;
+                    }
                 }
             }
             found

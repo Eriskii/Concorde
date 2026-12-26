@@ -226,9 +226,43 @@ impl Solver<'_> {
 
     pub(crate) fn max_var(&self, elems: &[u32]) -> u32 {
         let mut m = 0;
+        for &e in elems {
+            if e != UNSET && e != 0 && e & CONST_TAG != 0 {
+                if let [ck::INFER, v, 2, ..] = *self.tcx.list(e & !CONST_TAG) {
+                    m = m.max(v + 1);
+                }
+            }
+        }
         self.tcx.visit_nodes(elems, tf::HAS_INFER, |tcx, x| {
             if let Some((v, _)) = tcx.as_infer(x) {
                 m = m.max(v + 1);
+            } else {
+                let e = tcx.ent(x);
+                match e[0] {
+                    tk::ARRAY => {
+                        if let [ck::INFER, v, 2, ..] = *tcx.list(e[2]) {
+                            m = m.max(v + 1);
+                        }
+                    }
+                    tk::ADT
+                    | tk::ALIAS_PROJ
+                    | tk::ALIAS_OPAQUE
+                    | tk::ALIAS_INHERENT
+                    | tk::ALIAS_FREE
+                    | tk::FN_DEF
+                    | tk::CLOSURE
+                        if e[2] != 0 && e[2] != UNSET =>
+                    {
+                        for &a in tcx.list(e[2]) {
+                            if a & CONST_TAG != 0
+                                && let [ck::INFER, v, 2, ..] = *tcx.list(a & !CONST_TAG)
+                            {
+                                m = m.max(v + 1);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
             false
         });
@@ -758,7 +792,7 @@ impl Solver<'_> {
             &ext
         };
         for (k, &t) in b.iter().enumerate() {
-            if t == UNSET || k >= vars.len() {
+            if t == UNSET || k >= vars.len() || vars[k] & CONST_TAG != 0 {
                 continue;
             }
             let val = self.tcx.uncanon(t, map);
@@ -2133,5 +2167,366 @@ mod tests {
         // 3. Unconstrained `const N: usize` with no binding obligation MUST remain `Status::Err`!
         let unb = s.eval(8, &[ref_alpha, ref_slice], 0);
         assert_eq!(unb.ans.status, Status::Err);
+    }
+
+    /// `palette-0.7.7` (`src/rgb.rs:381` + `src/cast/as_components_traits.rs:222`):
+    /// An `Env` trait clause on a concrete/structural type (`Srgb: RgbStandard<Space = Srgb>`, `[T; N]: ArrayExt`)
+    /// that does NOT bind this associated item (`TransferFn`, `Item`) falls back to the concrete `Impl` instead of
+    /// returning `Status::Rigid`, while a bare type parameter (`P: RgbStandard`) remains strictly `Status::Rigid`.
+    #[test]
+    fn structural_env_clause_without_item_binding_falls_back_to_impl_proj() {
+        let mut tcx = tcx();
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let n_param = tcx.intern_list(&[ck::PARAM, 1, 0, 0]);
+        let arr_p0_n = tcx.mk(tk::ARRAY, p0, n_param);
+
+        // Defs:
+        //  1: trait RgbStandard { type Space (2); type TransferFn (3); }
+        //  4: struct Srgb
+        //  5: impl RgbStandard for Srgb (6: Space = Srgb, 7: TransferFn = Srgb)
+        //  8: trait ArrayExt { type Item (9); }
+        // 10: impl<T, const N: usize> ArrayExt for [T; N] (11: Item = T)
+        let srgb = tcx.adt(4, &[]);
+        let tr_srgb = tcx.intern_list(&[srgb]);
+        let tr_arr = tcx.intern_list(&[arr_p0_n]);
+        let tr_p0 = tcx.intern_list(&[p0]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, 0, 0),       // 0
+                (dk::TRAIT, 0, 1),     // 1: RgbStandard
+                (dk::ASSOC_TY, 1, 2),  // 2: Space
+                (dk::ASSOC_TY, 1, 3),  // 3: TransferFn
+                (dk::STRUCT, 0, 4),    // 4: Srgb
+                (dk::IMPL, 0, 5),      // 5: impl RgbStandard for Srgb
+                (dk::ASSOC_TY, 5, 2),  // 6: Space = Srgb
+                (dk::ASSOC_TY, 5, 3),  // 7: TransferFn = Srgb
+                (dk::TRAIT, 0, 8),     // 8: ArrayExt
+                (dk::ASSOC_TY, 8, 9),  // 9: Item
+                (dk::IMPL, 0, 10),     // 10: impl<T, const N> ArrayExt for [T; N]
+                (dk::ASSOC_TY, 10, 9), // 11: Item = T
+            ],
+            &[0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0],
+        );
+        wb.imp(imp(&tcx, 5, 1, srgb, tr_srgb, 0));
+        wb.w.assoc.insert((5, 2), 6);
+        wb.w.ty_of[6] = srgb;
+        wb.w.assoc.insert((5, 3), 7);
+        wb.w.ty_of[7] = srgb;
+
+        wb.imp(imp(&tcx, 10, 8, arr_p0_n, tr_arr, 0));
+        wb.w.assoc.insert((10, 9), 11);
+        wb.w.ty_of[11] = p0;
+
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+        let env = s.add_env(vec![
+            Clause::Trait { trait_def: 1, args: tr_srgb },
+            Clause::Proj { item: 2, args: tr_srgb, term: srgb },
+            Clause::Trait { trait_def: 8, args: tr_arr },
+            Clause::Trait { trait_def: 1, args: tr_p0 },
+            Clause::Proj { item: 2, args: tr_p0, term: srgb },
+        ]);
+
+        // 1. `<Srgb as RgbStandard>::TransferFn` normalizes to `Srgb` even though `Env` only binds `Space`!
+        let p_tf = s.project(3, &[srgb], env);
+        assert_eq!((p_tf.ans.status, p_tf.ans.term), (Status::Ok, srgb));
+
+        // 2. `<[T; N] as ArrayExt>::Item` normalizes to `T` even though `[T; N]: ArrayExt` is in `Env`!
+        let p_item = s.project(9, &[arr_p0_n], env);
+        assert_eq!((p_item.ans.status, p_item.ans.term), (Status::Ok, p0));
+
+        // 3. Soundness: bare param `<P as RgbStandard>::TransferFn` MUST remain `Status::Rigid`!
+        let p_rigid = s.project(3, &[p0], env);
+        assert_eq!(p_rigid.ans.status, Status::Rigid);
+    }
+
+    /// `palette-0.7.7` (`src/blend/pre_alpha.rs:332`):
+    /// `impl<C: Premultiply, const N: usize> MyAsRef<[C::Scalar]> for PreAlpha<C>
+    ///  where PreAlpha<C>: ArrayCast<Array = [C::Scalar; N]>`
+    /// has a projection (`C::Scalar`) inside the `want` term `[C::Scalar; ?N]` of `Obl::Proj`. `Canon`/`Uncanon`
+    /// must preserve the solver-local const infer var `[ck::INFER, v, 1, 0]` across `op::NORM` so `unify_tgt` binds
+    /// `N` to the outer `ck::PARAM`!
+    #[test]
+    fn const_param_survives_proj_containing_want_normalization() {
+        let mut tcx = tcx();
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let n_param = tcx.intern_list(&[ck::PARAM, 1, 0, 0]);
+
+        // Defs:
+        // 1: trait Premultiply { type Scalar (2); }
+        // 3: trait ArrayCast { type Array (4); }
+        // 5: trait MyAsRef<U> {}
+        // 6: struct PreAlpha<C>
+        // 7: impl<C: Premultiply, const N: usize> MyAsRef<[C::Scalar]> for PreAlpha<C>
+        //    where PreAlpha<C>: ArrayCast<Array = [C::Scalar; N]>
+        let tr_p0 = tcx.intern_list(&[p0]);
+        let scalar_p0 = tcx.mk(tk::ALIAS_PROJ, 2, tr_p0);
+        let slice_scalar = tcx.mk(tk::SLICE, scalar_p0, 0);
+        let arr_scalar_n = tcx.mk(tk::ARRAY, scalar_p0, n_param);
+        let pre_p0 = tcx.adt(6, &[p0]);
+        let tr_pre_p0 = tcx.intern_list(&[pre_p0]);
+        let proj_ac_pre = tcx.mk(tk::ALIAS_PROJ, 4, tr_pre_p0);
+        let tr_asref_p = tcx.intern_list(&[pre_p0, slice_scalar]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, 0, 0),      // 0
+                (dk::TRAIT, 0, 1),    // 1: Premultiply
+                (dk::ASSOC_TY, 1, 2), // 2: Scalar
+                (dk::TRAIT, 0, 3),    // 3: ArrayCast
+                (dk::ASSOC_TY, 3, 4), // 4: Array
+                (dk::TRAIT, 0, 5),    // 5: MyAsRef
+                (dk::STRUCT, 0, 6),   // 6: PreAlpha
+                (dk::IMPL, 0, 7),     // 7: impl MyAsRef
+            ],
+            &[0, 1, 0, 1, 0, 2, 1, 2],
+        );
+        wb.imp(imp(&tcx, 7, 5, pre_p0, tr_asref_p, 0));
+        wb.pred(7, pk::TRAIT, pk::TAG_PRED, tr_p0, 1);
+        wb.pred(7, pk::TRAIT, pk::TAG_PRED, tr_pre_p0, 3);
+        wb.pred(7, pk::PROJ, pk::TAG_PRED, proj_ac_pre, arr_scalar_n);
+
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+        let env = s.add_env(vec![
+            Clause::Trait { trait_def: 1, args: tr_p0 },
+            Clause::Trait { trait_def: 3, args: tr_pre_p0 },
+            Clause::Proj { item: 4, args: tr_pre_p0, term: arr_scalar_n },
+        ]);
+
+        let sol = s.eval(5, &[pre_p0, slice_scalar], env);
+        assert_eq!(sol.ans.status, Status::Ok);
+        assert_eq!(s.tcx.list(sol.ans.args), &[p0, CONST_TAG | n_param]);
+    }
+
+    /// `palette-0.7.7` (`src/blend/test.rs:22` `Alpha<Rgb<Linear<Srgb>, ?0>, ?0>: BlendWith`):
+    /// `impl<C: Premultiply> BlendWith for Alpha<C, C::Scalar>` matched against `Alpha<Rgb<S, ?0>, ?0>` where `?0`
+    /// is a general inference var (`class == 0`) must defer the pattern-side projection `(C::Scalar, ?0)` instead of
+    /// binding `?0 = C::Scalar` eagerly and triggering a false `header_cycle` (`?0 -> C -> ?0`)!
+    #[test]
+    fn impl_header_proj_matched_against_general_infer_var_defers_instead_of_header_cycle() {
+        let mut tcx = tcx();
+        let f32_ty = ty::FLOAT0 + 1;
+        let f64_ty = ty::FLOAT0 + 2;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let p1 = tcx.mk(tk::PARAM, 1, 0);
+
+        // Defs:
+        //  1: trait Real {}
+        //  2: trait Premultiply { type Scalar (3); }
+        //  4: trait BlendWith {}
+        //  5: struct Rgb<S, T>
+        //  6: struct Alpha<C, T>
+        //  7: struct Srgb
+        //  8: impl Real for f32
+        //  9: impl Real for f64
+        // 10: impl<S, T: Real> Premultiply for Rgb<S, T> (11: type Scalar = T)
+        // 12: impl<C: Premultiply> BlendWith for Alpha<C, C::Scalar>
+        let tr_f32 = tcx.intern_list(&[f32_ty]);
+        let tr_f64 = tcx.intern_list(&[f64_ty]);
+        let tr_p0 = tcx.intern_list(&[p0]);
+        let tr_p1 = tcx.intern_list(&[p1]);
+        let rgb_p0_p1 = tcx.adt(5, &[p0, p1]);
+        let tr_rgb_p = tcx.intern_list(&[rgb_p0_p1]);
+        let scalar_p0 = tcx.mk(tk::ALIAS_PROJ, 3, tr_p0);
+        let alpha_p0_scalar = tcx.adt(6, &[p0, scalar_p0]);
+        let tr_alpha_p = tcx.intern_list(&[alpha_p0_scalar]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, 0, 0),       // 0
+                (dk::TRAIT, 0, 1),     // 1: Real
+                (dk::TRAIT, 0, 2),     // 2: Premultiply
+                (dk::ASSOC_TY, 2, 3),  // 3: Scalar
+                (dk::TRAIT, 0, 4),     // 4: BlendWith
+                (dk::STRUCT, 0, 5),    // 5: Rgb
+                (dk::STRUCT, 0, 6),    // 6: Alpha
+                (dk::STRUCT, 0, 7),    // 7: Srgb
+                (dk::IMPL, 0, 8),      // 8: impl Real for f32
+                (dk::IMPL, 0, 9),      // 9: impl Real for f64
+                (dk::IMPL, 0, 10),     // 10: impl Premultiply for Rgb<S, T>
+                (dk::ASSOC_TY, 10, 3), // 11: Scalar = T
+                (dk::IMPL, 0, 12),     // 12: impl BlendWith for Alpha<C, C::Scalar>
+            ],
+            &[0, 1, 1, 0, 1, 2, 2, 0, 0, 0, 2, 0, 1],
+        );
+        wb.imp(imp(&tcx, 8, 1, f32_ty, tr_f32, 0));
+        wb.imp(imp(&tcx, 9, 1, f64_ty, tr_f64, 0));
+        wb.imp(imp(&tcx, 10, 2, rgb_p0_p1, tr_rgb_p, 0));
+        wb.pred(10, pk::TRAIT, pk::TAG_PRED, tr_p1, 1);
+        wb.w.assoc.insert((10, 3), 11);
+        wb.w.ty_of[11] = p1;
+        wb.imp(imp(&tcx, 12, 4, alpha_p0_scalar, tr_alpha_p, 0));
+        wb.pred(12, pk::TRAIT, pk::TAG_PRED, tr_p0, 2);
+
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+
+        let srgb = s.tcx.adt(7, &[]);
+        let v0 = s.tcx.infer(0, 0); // general infer var (`class == 0`)!
+        let rgb_v0 = s.tcx.adt(5, &[srgb, v0]);
+        let alpha_v0 = s.tcx.adt(6, &[rgb_v0, v0]);
+
+        // Must be `Status::Ambig` (matching `Alpha`'s impl at deref step 0), NEVER `Status::No`!
+        let amb = s.eval(4, &[alpha_v0], 0);
+        assert_eq!(amb.ans.status, Status::Ambig);
+
+        // Once `?0` resolves to `f32`, `Alpha<Rgb<Srgb, f32>, f32>: BlendWith` succeeds with `Status::Ok`!
+        let rgb_f32 = s.tcx.adt(5, &[srgb, f32_ty]);
+        let alpha_f32 = s.tcx.adt(6, &[rgb_f32, f32_ty]);
+        let ok = s.eval(4, &[alpha_f32], 0);
+        assert_eq!(ok.ans.status, Status::Ok);
+    }
+
+    /// `hybrid-array-0.4.15` (`src/lib.rs:219, 224` + `src/traits.rs:27-38`, unblocks `aes`):
+    /// `trait ArraySize { type ArrayType<T>: IntoIterator<Item = T>; }` with lang trait `Iterator` (`lk::ITERATOR`):
+    /// projecting `<<<U as ArraySize>::ArrayType<T> as IntoIterator>::IntoIter as Iterator>::Item` must follow the
+    /// alias-bound selection on lang trait `Iterator` -> `<<U as ArraySize>::ArrayType<T> as IntoIterator>::Item`
+    /// -> `T` instead of failing with `Status::Err(Why::Builtin)`!
+    #[test]
+    fn gat_alias_bound_normalizes_lang_trait_iterator_item() {
+        let mut tcx = tcx();
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let p1 = tcx.mk(tk::PARAM, 1, 0);
+
+        // Defs:
+        // 1: trait Iterator (lang: lk::ITERATOR) { type Item (2); }
+        // 3: trait IntoIterator { type Item (4); type IntoIter (5): Iterator<Item = Self::Item>; }
+        // 6: trait ArraySize { type ArrayType<T> (7): IntoIterator<Item = T>; }
+        // 8: trait PlainIter { type It (9): Iterator; } (unconstrained Item -> stays Rigid, not Why::Builtin!)
+        let tr_p0 = tcx.intern_list(&[p0]);
+        let tr_p0_p1 = tcx.intern_list(&[p0, p1]);
+        let into_item_p0 = tcx.mk(tk::ALIAS_PROJ, 4, tr_p0);
+        let into_iter_p0 = tcx.mk(tk::ALIAS_PROJ, 5, tr_p0);
+        let tr_into_iter_p0 = tcx.intern_list(&[into_iter_p0]);
+        let iter_item_of_into_iter = tcx.mk(tk::ALIAS_PROJ, 2, tr_into_iter_p0);
+
+        let arr_type_p0_p1 = tcx.mk(tk::ALIAS_PROJ, 7, tr_p0_p1);
+        let tr_arr_type = tcx.intern_list(&[arr_type_p0_p1]);
+        let into_item_of_arr = tcx.mk(tk::ALIAS_PROJ, 4, tr_arr_type);
+
+        let plain_it_p0 = tcx.mk(tk::ALIAS_PROJ, 9, tr_p0);
+        let tr_plain_it = tcx.intern_list(&[plain_it_p0]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, 0, 0),      // 0
+                (dk::TRAIT, 0, 1),    // 1: Iterator (lang)
+                (dk::ASSOC_TY, 1, 2), // 2: Iterator::Item
+                (dk::TRAIT, 0, 3),    // 3: IntoIterator
+                (dk::ASSOC_TY, 3, 4), // 4: IntoIterator::Item
+                (dk::ASSOC_TY, 3, 5), // 5: IntoIterator::IntoIter
+                (dk::TRAIT, 0, 6),    // 6: ArraySize
+                (dk::ASSOC_TY, 6, 7), // 7: ArraySize::ArrayType<T>
+                (dk::TRAIT, 0, 8),    // 8: PlainIter
+                (dk::ASSOC_TY, 8, 9), // 9: PlainIter::It
+            ],
+            &[0, 1, 1, 1, 1, 1, 1, 2, 1, 1],
+        );
+        wb.lang(1, super::super::consts::lk::ITERATOR);
+        // `IntoIterator::IntoIter: Iterator<Item = Self::Item>`
+        wb.pred(5, pk::TRAIT, pk::TAG_BOUND, tr_into_iter_p0, 1);
+        wb.pred(5, pk::PROJ, pk::TAG_BOUND, iter_item_of_into_iter, into_item_p0);
+        // `ArraySize::ArrayType<T>: IntoIterator<Item = T>`
+        wb.pred(7, pk::TRAIT, pk::TAG_BOUND, tr_arr_type, 3);
+        wb.pred(7, pk::PROJ, pk::TAG_BOUND, into_item_of_arr, p1);
+        // `PlainIter::It: Iterator` (no `Item = ...` bound)
+        wb.pred(9, pk::TRAIT, pk::TAG_BOUND, tr_plain_it, 1);
+
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+        let env = s.add_env(vec![
+            Clause::Trait { trait_def: 6, args: tr_p0 }, // U: ArraySize
+            Clause::Trait { trait_def: 8, args: tr_p0 }, // P: PlainIter
+        ]);
+
+        // 1. `<<<U as ArraySize>::ArrayType<T> as IntoIterator>::IntoIter as Iterator>::Item` -> `T`!
+        let u_arr_t = s.tcx.mk(tk::ALIAS_PROJ, 7, tr_p0_p1);
+        let tr_u_arr_t = s.tcx.intern_list(&[u_arr_t]);
+        let u_into_iter = s.tcx.mk(tk::ALIAS_PROJ, 5, tr_u_arr_t);
+        let p = s.project(2, &[u_into_iter], env);
+        assert_eq!((p.ans.status, p.ans.term), (Status::Ok, p1));
+
+        // 2. Unconstrained `<<P as PlainIter>::It as Iterator>::Item` stays `Status::Rigid` (NOT `Why::Builtin`)!
+        let pr = s.project(2, &[plain_it_p0], env);
+        assert_eq!(pr.ans.status, Status::Rigid);
+    }
+
+    /// Regression test for `#3538`/`#3539`/`#3540`/`#3537`:
+    /// `step_proj`'s `Env -> Impl` fallback MUST evaluate where-clauses via `op::EVAL` AND reject blanket impls
+    /// (`self_ty == tk::PARAM`):
+    /// - `where &'a F: IntoIterator<Item = u8>` with `impl<I: Iterator> IntoIterator for I { type IntoIter = I; }`
+    ///   (`derive_more-2.1.1`, `strsim::generic_jaro`) MUST keep `<&'a F as IntoIterator>::IntoIter` `Status::Rigid`!
+    /// - `where [T]: Index<I>` with conditional non-blanket `impl<T, I: SliceIndex<[T]>> Index<I> for [T]
+    ///   { type Output = <I as SliceIndex<[T]>>::Output; }` (`hybrid-array-0.4.15`) MUST keep
+    ///   `<[T] as Index<I>>::Output` `Status::Rigid` (NOT `Status::Err`!) when `I: SliceIndex<[T]>` is not in `env`!
+    #[test]
+    fn env_proj_fallback_requires_evaluated_non_blanket_impl() {
+        let mut tcx = tcx();
+        let u8_ty = ty::UINT0;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let p1 = tcx.mk(tk::PARAM, 1, 0);
+        let ref_p0 = tcx.mk(tk::REF, p0, 0);
+        let slice_p0 = tcx.mk(tk::SLICE, p0, 0);
+
+        // Defs:
+        //  1: trait Iterator { type Item (2); }
+        //  3: trait IntoIterator { type Item (4); type IntoIter (5); }
+        //  6: impl<I: Iterator> IntoIterator for I (7: IntoIter = I)
+        //  8: trait SliceIndex<T> { type Output (9); }
+        // 10: trait Index<I> { type Output (11); }
+        // 12: impl<T, I: SliceIndex<[T]>> Index<I> for [T] (13: Output = <I as SliceIndex<[T]>>::Output)
+        let tr_p0 = tcx.intern_list(&[p0]);
+        let tr_ref_p0 = tcx.intern_list(&[ref_p0]);
+        let tr_si_p = tcx.intern_list(&[p1, slice_p0]);
+        let tr_idx_p = tcx.intern_list(&[slice_p0, p1]);
+        let si_out_p = tcx.mk(tk::ALIAS_PROJ, 9, tr_si_p);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, 0, 0),        // 0
+                (dk::TRAIT, 0, 1),      // 1: Iterator
+                (dk::ASSOC_TY, 1, 2),   // 2: Iterator::Item
+                (dk::TRAIT, 0, 3),      // 3: IntoIterator
+                (dk::ASSOC_TY, 3, 4),   // 4: IntoIterator::Item
+                (dk::ASSOC_TY, 3, 5),   // 5: IntoIterator::IntoIter
+                (dk::IMPL, 0, 6),       // 6: impl<I: Iterator> IntoIterator for I
+                (dk::ASSOC_TY, 6, 5),   // 7: IntoIter = I
+                (dk::TRAIT, 0, 8),      // 8: SliceIndex<T>
+                (dk::ASSOC_TY, 8, 9),   // 9: SliceIndex::Output
+                (dk::TRAIT, 0, 10),     // 10: Index<I>
+                (dk::ASSOC_TY, 10, 11), // 11: Index::Output
+                (dk::IMPL, 0, 12),      // 12: impl<T, I: SliceIndex<[T]>> Index<I> for [T]
+                (dk::ASSOC_TY, 12, 11), // 13: Output = <I as SliceIndex<[T]>>::Output
+            ],
+            &[0, 1, 1, 1, 1, 1, 1, 0, 2, 2, 2, 2, 2, 0],
+        );
+        wb.imp(imp(&tcx, 6, 3, p0, tr_p0, 0));
+        wb.pred(6, pk::TRAIT, pk::TAG_PRED, tr_p0, 1);
+        wb.w.assoc.insert((6, 5), 7);
+        wb.w.ty_of[7] = p0;
+
+        wb.imp(imp(&tcx, 12, 10, slice_p0, tr_idx_p, 0));
+        wb.pred(12, pk::TRAIT, pk::TAG_PRED, tr_si_p, 8);
+        wb.w.assoc.insert((12, 11), 13);
+        wb.w.ty_of[13] = si_out_p;
+
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+        let env = s.add_env(vec![
+            Clause::Trait { trait_def: 3, args: tr_ref_p0 },
+            Clause::Proj { item: 4, args: tr_ref_p0, term: u8_ty },
+            Clause::Trait { trait_def: 10, args: tr_idx_p },
+        ]);
+
+        // 1. `<&'a F as IntoIterator>::IntoIter` MUST stay `Status::Rigid` (NOT `&'a F`!).
+        let p_into = s.project(5, &[ref_p0], env);
+        assert_eq!(p_into.ans.status, Status::Rigid);
+        assert_ne!(p_into.ans.term, ref_p0);
+
+        // 2. `<[T] as Index<I>>::Output` MUST stay `Status::Rigid` when `I: SliceIndex<[T]>` is not in `env`!
+        let p_idx = s.project(11, &[slice_p0, p1], env);
+        assert_eq!(p_idx.ans.status, Status::Rigid);
     }
 }

@@ -244,8 +244,15 @@ fn run_with_attrs_pass(
             && ctx.loops.len() <= MAX_LICM_LOOPS
             && run_licm_with_ctx(f, &mut ctx, attrs, ro_data)
         {
-            crate::mem_opt::run_with_attrs_and_ro(f, attrs, ro_data);
-            ctx.refresh(f);
+            if crate::mem_opt::run_with_attrs_and_ro(f, attrs, ro_data) {
+                crate::sccp::run(f);
+                ctx.refresh(f);
+                if !ctx.loops.is_empty() && ctx.loops.len() <= MAX_LICM_LOOPS {
+                    let _ = run_licm_with_ctx(f, &mut ctx, attrs, ro_data);
+                }
+            } else {
+                ctx.refresh(f);
+            }
         }
     }
 
@@ -10742,5 +10749,174 @@ mod tests {
             }
         }
         assert!(unswitched_count > 50, "expected >= 50 unswitches across 5000 random fns, got {unswitched_count}");
+    }
+
+    /// Wave 124: After `unswitch_loops_with_ctx` + `run_licm_with_ctx` + `mem_opt::run_with_attrs_and_ro`
+    /// forwards a stack `SlotLoad` in the read-only unswitched clone (exact `hashbrown::lookup_loop` foldhash
+    /// seed/state pattern!), running `sccp::run` + a second `run_licm_with_ctx` must fold and hoist the
+    /// newly loop-invariant `Xor` / `ZExt(I128)` / `Shl` chain completely out of the hot `flag == 0` loop!
+    #[test]
+    fn wave124_unswitch_mem_opt_unlocks_sccp_and_second_licm() {
+        let mut f = SsaFn::new(0, "_w124_unswitch_post_mem_opt_licm".into());
+        let slot0 = f.new_slot(8, 8, 0);
+        let p_arr = f.new_val(Ty::Ptr);
+        let p_n = f.new_val(Ty::I64);
+        let p_flag = f.new_val(Ty::I64);
+        let p_seed = f.new_val(Ty::I64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, p_arr),
+            (AbiReg::Gpr(1), Ty::I64, p_n),
+            (AbiReg::Gpr(2), Ty::I64, p_flag),
+            (AbiReg::Gpr(3), Ty::I64, p_seed),
+        ];
+
+        let b0 = f.new_block();
+        let b_hdr = f.new_block();
+        let b_a = f.new_block();
+        let b_b = f.new_block();
+        let b_latch = f.new_block();
+        let b_exit = f.new_block();
+
+        let z0 = f.new_val(Ty::I64);
+        let c1 = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_arr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p_flag, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: p_seed, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            Inst::SlotStore { slot: slot0, off: 0, ty: Ty::I64, val: c1 },
+        ];
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: p_n,
+            imm: 0,
+            then_bb: b_exit,
+            else_bb: b_hdr,
+        };
+
+        let iv = f.new_val(Ty::I64);
+        let acc = f.new_val(Ty::I64);
+        let iv_next = f.new_val(Ty::I64);
+        let acc_next = f.new_val(Ty::I64);
+        let elem = f.new_val(Ty::I64);
+        f.blocks[b_hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z0), (b_latch, iv_next)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(b0, z0), (b_latch, acc_next)] },
+        ];
+        f.blocks[b_hdr.index()].insts = vec![Inst::LoadIdx { dst: elem, ty: Ty::I64, base: p_arr, idx: iv, scale: 3 }];
+        f.blocks[b_hdr.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: p_flag,
+            imm: 0,
+            then_bb: b_a,
+            else_bb: b_b,
+        };
+
+        // `flag == 0` hot arm: ONLY reads `Slot(0)` (constant `1` once unswitched!), then computes an
+        // invariant `Xor` + `ZExt(I128)` + `Shl(64)` + `LShr(64)` + `Trunc` chain!
+        let s_a = f.new_val(Ty::I64);
+        let x_a = f.new_val(Ty::I64);
+        let xz_a = f.new_val(Ty::I128);
+        let xsh_a = f.new_val(Ty::I128);
+        let xsr_a = f.new_val(Ty::I128);
+        let xt_a = f.new_val(Ty::I64);
+        let out_a = f.new_val(Ty::I64);
+        f.blocks[b_a.index()].insts = vec![
+            Inst::SlotLoad { dst: s_a, slot: slot0, off: 0, ty: Ty::I64 },
+            Inst::IntBin { dst: x_a, ty: Ty::I64, op: IntBinOp::Xor, lhs: s_a, rhs: p_seed },
+            Inst::ZExt { dst: xz_a, dst_ty: Ty::I128, src_ty: Ty::I64, src: x_a },
+            Inst::IntBinImm { dst: xsh_a, ty: Ty::I128, op: IntBinOp::Shl, lhs: xz_a, imm: 64 },
+            Inst::IntBinImm { dst: xsr_a, ty: Ty::I128, op: IntBinOp::LShr, lhs: xsh_a, imm: 64 },
+            Inst::Trunc { dst: xt_a, dst_ty: Ty::I64, src_ty: Ty::I128, src: xsr_a },
+            Inst::IntBin { dst: out_a, ty: Ty::I64, op: IntBinOp::Add, lhs: elem, rhs: xt_a },
+        ];
+        f.blocks[b_a.index()].term = Terminator::Jump(b_latch);
+
+        // `flag != 0` arm mutates `Slot(0)` so `Slot(0)` CANNOT be forwarded or hoisted before unswitching!
+        let s_b = f.new_val(Ty::I64);
+        let s_b_next = f.new_val(Ty::I64);
+        let out_b = f.new_val(Ty::I64);
+        f.blocks[b_b.index()].insts = vec![
+            Inst::SlotLoad { dst: s_b, slot: slot0, off: 0, ty: Ty::I64 },
+            Inst::IntBin { dst: s_b_next, ty: Ty::I64, op: IntBinOp::Add, lhs: s_b, rhs: elem },
+            Inst::SlotStore { slot: slot0, off: 0, ty: Ty::I64, val: s_b_next },
+            Inst::IntBin { dst: out_b, ty: Ty::I64, op: IntBinOp::Xor, lhs: s_b_next, rhs: p_seed },
+        ];
+        f.blocks[b_b.index()].term = Terminator::Jump(b_latch);
+
+        let step_v = f.new_val(Ty::I64);
+        let ret_v = f.new_val(Ty::I64);
+        f.blocks[b_latch.index()].phis = vec![Phi { dst: step_v, ty: Ty::I64, args: vec![(b_a, out_a), (b_b, out_b)] }];
+        f.blocks[b_latch.index()].insts = vec![
+            Inst::IntBin { dst: acc_next, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: step_v },
+            Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[b_latch.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: iv_next,
+            rhs: p_n,
+            then_bb: b_hdr,
+            else_bb: b_exit,
+        };
+        f.blocks[b_exit.index()].phis = vec![Phi { dst: ret_v, ty: Ty::I64, args: vec![(b0, z0), (b_latch, acc_next)] }];
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret_v)]);
+        f.verify().expect("valid SSA before");
+
+        let cfg = OptConfig::for_mode(3);
+        let st = run_with_attrs_and_ro(&mut f, &cfg, None, None);
+        assert!(st.changed);
+        f.verify().expect("valid SSA after");
+
+        // The unswitched `flag == 0` hot loop MUST have ZERO `I128` `ZExt`/`Shl`/`LShr` ops remaining in-loop!
+        let in_loop_i128 = f
+            .blocks
+            .iter()
+            .filter(|b| b.loop_depth > 0)
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| {
+                matches!(
+                    i,
+                    Inst::ZExt { dst_ty: Ty::I128, .. } | Inst::IntBinImm { ty: Ty::I128, .. }
+                )
+            })
+            .count();
+        assert_eq!(
+            in_loop_i128, 0,
+            "post-unswitch mem_opt -> sccp -> second LICM must hoist all I128 seed ops out of hot loop:\n{}",
+            crate::dump::text(&f)
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 8 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w124_unswitch_post_mem_opt_licm".into()];
+            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).expect("compile"))];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let f_jit: extern "C" fn(*const u64, u64, u64, u64) -> u64 = unsafe {
+                std::mem::transmute(jit.fn_addr(sym_hash("_w124_unswitch_post_mem_opt_licm")).unwrap() as usize)
+            };
+            let arr: [u64; 5] = [10, 20, 30, 40, 50];
+            let seed = 0x517c_c1b7_2722_0a95u64;
+            let exp_a: u64 = arr.iter().fold(0u64, |acc, &x| acc.wrapping_add(x.wrapping_add(1u64 ^ seed)));
+            let mut s = 1u64;
+            let mut exp_b = 0u64;
+            for &x in &arr {
+                s = s.wrapping_add(x);
+                exp_b = exp_b.wrapping_add(s ^ seed);
+            }
+            assert_eq!(f_jit(arr.as_ptr(), 5, 0, seed), exp_a, "flag==0 branch must match bit-exact");
+            assert_eq!(f_jit(arr.as_ptr(), 5, 1, seed), exp_b, "flag!=0 branch must match bit-exact");
+            assert_eq!(f_jit(arr.as_ptr(), 0, 0, seed), 0, "n==0 must return 0");
+        }
     }
 }

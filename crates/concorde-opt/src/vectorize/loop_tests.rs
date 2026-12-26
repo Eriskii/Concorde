@@ -5926,6 +5926,131 @@ fn wave126_gvn_v128_struct32_eq_scan_keeps_unroll4x_fast_path_live_jit() {
     }
 }
 
+/// Wave 124 (`#3529` P0 self-host `-O2`/`-O3` regression): Single-load strided bundle searches
+/// (`Vec<(u32, usize)>::iter().find(|(k, _)| *k == key)`, `step = 16, elem = I32`, AND `(u64, u64)` `step = 16,
+/// elem = I64` right up to a 4 KiB page boundary!) MUST route to `generate_multi` (never single-load `generate()`,
+/// which used `elem.bytes()` instead of `group.step`!) and match scalar bit-for-bit across all lengths, hit
+/// indices, and pages!
+#[test]
+fn wave124_strided_single_load_bundle_search_and_non_pow2_page_safety_live_jit() {
+    let build_strided_find = |stride: u64, key_ty: Ty| -> SsaFn {
+        let mut f = SsaFn::new(0, format!("find_s{stride}_{key_ty:?}"));
+        let e0 = f.new_block();
+        let head = f.new_block();
+        let body = f.new_block();
+        let step_bb = f.new_block();
+        let hit_bb = f.new_block();
+        let miss_bb = f.new_block();
+        let (ptr, len, key) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64), f.new_val(key_ty));
+        let (span, end) = (f.new_val(Ty::I64), f.new_val(Ty::Ptr));
+        let (cur, cur_n, k) = (f.new_val(Ty::Ptr), f.new_val(Ty::Ptr), f.new_val(key_ty));
+        let miss_val = f.new_val(Ty::Ptr);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, ptr),
+            (AbiReg::Gpr(1), Ty::I64, len),
+            (AbiReg::Gpr(2), key_ty, key),
+        ];
+        f.blocks[e0.index()].insts = vec![
+            Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: key, ty: key_ty, reg: AbiReg::Gpr(2) },
+            Inst::IntBinImm { dst: span, ty: Ty::I64, op: IntBinOp::Shl, lhs: len, imm: stride.trailing_zeros() as u64 },
+            Inst::IntBin { dst: end, ty: Ty::Ptr, op: IntBinOp::Add, lhs: ptr, rhs: span },
+            Inst::Const { dst: miss_val, ty: Ty::Ptr, val: 0 },
+        ];
+        f.blocks[e0.index()].term = Terminator::Jump(head);
+        f.blocks[head.index()].phis = vec![Phi { dst: cur, ty: Ty::Ptr, args: vec![(e0, ptr), (step_bb, cur_n)] }];
+        f.blocks[head.index()].term =
+            Terminator::BrICmp { ty: Ty::Ptr, op: ICmpOp::Ne, lhs: cur, rhs: end, then_bb: body, else_bb: miss_bb };
+        f.blocks[body.index()].insts = vec![Inst::Load { dst: k, ty: key_ty, ptr: cur, off: 0 }];
+        f.blocks[body.index()].term =
+            Terminator::BrICmp { ty: key_ty, op: ICmpOp::Eq, lhs: k, rhs: key, then_bb: hit_bb, else_bb: step_bb };
+        f.blocks[step_bb.index()].insts =
+            vec![Inst::IntBinImm { dst: cur_n, ty: Ty::Ptr, op: IntBinOp::Add, lhs: cur, imm: stride }];
+        f.blocks[step_bb.index()].term = Terminator::Jump(head);
+        f.blocks[hit_bb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, cur)]);
+        f.blocks[miss_bb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, miss_val)]);
+        f.verify().unwrap();
+        f
+    };
+
+    for (stride, key_ty, ksz) in [(16u64, Ty::I32, 4usize), (16u64, Ty::I64, 8usize)] {
+        let f = build_strided_find(stride, key_ty);
+        for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
+            for force in [None, Some(1)] {
+                let mut fv = f.clone();
+                let mut why = None;
+                let hits = vectorize_loops(&mut fv, target, force, &mut |_, _, w| why = Some(w));
+                if force.is_some() {
+                    assert_eq!(hits, 1, "forced strided search stride={stride} {key_ty:?} failed on {target:?}: {why:?}");
+                }
+                fv.verify().unwrap();
+                for &n in &[0usize, 1, 3, 4, 7, 8, 15, 16, 24, 33, 64] {
+                    let total_bytes = n * stride as usize;
+                    // Place the end of the array EXACTLY on a 4 KiB page boundary so any page overrun faults!
+                    let base = 0x10_1000u64 - total_bytes as u64;
+                    for target_idx in [0usize, 5, n / 2, n.saturating_sub(1), usize::MAX] {
+                        let mut data = vec![0u8; total_bytes];
+                        for i in 0..n {
+                            let bytes = (i as u64).to_le_bytes();
+                            data[i * stride as usize..i * stride as usize + ksz].copy_from_slice(&bytes[..ksz]);
+                        }
+                        let want_key = if target_idx < n { target_idx as u64 } else { 9999u64 };
+                        let args = [base as u128, n as u128, want_key as u128];
+                        let [ra, rb] = [&f, &fv].map(|func| {
+                            let mut mem = Mem::new(vec![Region { base, data: data.clone(), writable: false }]);
+                            run(func, &args, &mut mem, 200_000).unwrap().end
+                        });
+                        assert_eq!(
+                            ra, rb,
+                            "strided search mismatch target={target:?} force={force:?} stride={stride} {key_ty:?} n={n} target_idx={target_idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        let f32 = build_strided_find(16, Ty::I32);
+        let mut f32v = f32.clone();
+        assert_eq!(vectorize_loops(&mut f32v, OptTarget::Arm64Macos, Some(1), &mut |_, _, _| ()), 1);
+        let f64 = build_strided_find(16, Ty::I64);
+        let mut f64v = f64.clone();
+        assert_eq!(vectorize_loops(&mut f64v, OptTarget::Arm64Macos, Some(1), &mut |_, _, _| ()), 1);
+        let jit = super::neon_tests::jit(vec![
+            crate::emit_a64::compile_fn(&f32).unwrap(),
+            crate::emit_a64::compile_fn(&f32v).unwrap(),
+            crate::emit_a64::compile_fn(&f64).unwrap(),
+            crate::emit_a64::compile_fn(&f64v).unwrap(),
+        ]);
+        let s32: extern "C" fn(*const u8, u64, u32) -> *const u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+        let v32: extern "C" fn(*const u8, u64, u32) -> *const u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
+        let s64: extern "C" fn(*const u8, u64, u64) -> *const u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f2")).unwrap()) };
+        let v64: extern "C" fn(*const u8, u64, u64) -> *const u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f3")).unwrap()) };
+        let buf32: Vec<(u32, usize)> = (0..64u32).map(|i| (i, i as usize * 10)).collect();
+        let p32 = buf32.as_ptr() as *const u8;
+        for len in [0usize, 1, 5, 8, 16, 24, 33, 64] {
+            for key in [0u32, 5, 7, 8, 23, 31, 63, 999] {
+                assert_eq!(s32(p32, len as u64, key), v32(p32, len as u64, key), "JIT SmallMap stride=16 u32 len={len} key={key}");
+            }
+        }
+        let buf64: Vec<(u64, u64)> = (0..64u64).map(|i| (i, i * 10)).collect();
+        let p64 = buf64.as_ptr() as *const u8;
+        for len in [0usize, 1, 5, 8, 16, 24, 33, 64] {
+            for key in [0u64, 5, 7, 8, 23, 31, 63, 999] {
+                assert_eq!(s64(p64, len as u64, key), v64(p64, len as u64, key), "JIT stride=16 u64 len={len} key={key}");
+            }
+        }
+    }
+}
+
 #[test]
 fn show_case() {
     let k: usize = std::env::var("CASE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);

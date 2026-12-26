@@ -8447,16 +8447,19 @@ pub fn select_executable_mt_guard(
 // Wave 118: 100% MT-Safe Lock-Free `mimalloc`-Style Per-Thread `GlobalKind::Tls` Slab Entrypoints
 // =================================================================================================
 
-/// Shared global metadata (`320 B`, 64B-aligned in `ModuleBuf::data`) for Wave 118–128 15-class MT-TLS slab:
-/// - `+0`: `arena_base: AtomicU64` (`2 MiB`-superpage-aligned base of 960 MiB lazy-demand RW VA reservation!)
-/// - `+8`: `bank_pool: AtomicU64` (64 KiB `mmap(RW)` permanent pool of 128 × 512B `ThreadBank`s — 0 thread-exit UAF!)
-/// - `+16`: `next_bank_id: AtomicU64` (claimed ONCE per OS thread lifetime when recycled bitmasks are empty)
-/// - `+24`: `key_state: AtomicU64` (`0=uninit`, `1=creating`, `2=ready`, `3=failed` for `pthread_key_create`)
-/// - `+32..152`: `class_va_cursor[15]: [AtomicU64; 15]` (lock-free 64 KiB chunk claiming per size class!)
-/// - `+152`: `free_bank_mask_lo: AtomicU64` (Wave 128 ABA-free 64-bit recycled bank bitmap for banks `0..63`!)
-/// - `+160`: `free_bank_mask_hi: AtomicU64` (Wave 128 ABA-free 64-bit recycled bank bitmap for banks `64..127`!)
-/// - `+168`: `pthread_key: u64` (zero-initialized 8B `pthread_key_t` slot for thread-exit bank recycling)
-/// - `+192..312`: `central_heads[15]: [AtomicU64; 15]` (64B cache-line isolated lock-free pre-faulted batch pool!)
+/// Wave 132: 128-byte Apple Silicon (`hw.cachelinesize == 128`) zero-false-sharing `MT_GLOBAL_STATE` (`1280 B`,
+/// strictly 128B-aligned in `ModuleBuf::data` via `m.add_data(&init, 128)`):
+/// - **Line 0 `[0..128)` — 100% READ-ONLY AFTER PROCESS STARTUP (ZERO atomic writes EVER -> pinned in Shared L1D!):**
+///   - `+0..8`:    `arena_base` (read by EVERY inlined `dealloc`/`realloc` across all threads)
+///   - `+8..16`:   `bank_pool` (read on thread init)
+///   - `+16..24`:  `pthread_key` (read on thread init)
+///   - `+32..64`:  `class_cap_lut[16]: [u16; 16]` (immutable; shares Line 0 with `arena_base`!)
+///   - `+64..128`: `sz_class_lut[0..64]: [u8; 64]` (immutable `1..=512 B` hot classes; shares Line 0!)
+/// - **Lines 1..4 `[128..576)` — 100% IMMUTABLE**: `sz_class_lut[64..512]` (`513..=4096 B`!)
+/// - **Line 5 `[640..768)` — THREAD LIFECYCLE ATOMICS (128B-isolated from read-only Lines 0..4!):**
+///   - `+640`: `next_bank_id`, `+648`: `key_state`, `+656`: `free_bank_mask_lo`, `+664`: `free_bank_mask_hi`
+/// - **Lines 6..7 `[768..1024)` — CHUNK REFILL ATOMICS (128B-isolated!):** `class_va_cursor[15]: [AtomicU64; 15]`
+/// - **Lines 8..9 `[1024..1280)` — CENTRAL FREELIST ATOMICS (128B-isolated!):** `central_heads[15]: [AtomicU64; 15]`
 pub const MT_GLOBAL_ARENA_OFF: i32 = 0;
 /// Wave 127+129: Non-canonical `-64 GiB` initial sentinel for `MT_GLOBAL_ARENA_OFF`!
 /// For EVERY 64-bit user-space pointer `ptr` in `[0 .. 2^57)` (including `0` and low `brk` Linux addresses!),
@@ -8464,23 +8467,22 @@ pub const MT_GLOBAL_ARENA_OFF: i32 = 0;
 /// `chk_arena_bb` (`if arena == 0`) from ALL inlined & out-of-line MT-TLS dealloc/realloc paths!
 pub const MT_UNINIT_ARENA: u64 = 0xFFFF_FFF0_0000_0000u64;
 pub const MT_GLOBAL_BANK_POOL_OFF: i32 = 8;
-pub const MT_GLOBAL_NEXT_BANK_OFF: i32 = 16;
-pub const MT_GLOBAL_KEY_STATE_OFF: i32 = 24;
-pub const MT_GLOBAL_CLASS_CUR_OFF: i32 = 32;
-pub const MT_GLOBAL_FREE_BANK_LO_OFF: i32 = 152;
-pub const MT_GLOBAL_FREE_BANK_HI_OFF: i32 = 160;
-pub const MT_GLOBAL_PTHREAD_KEY_OFF: i32 = 168;
-pub const MT_GLOBAL_CENTRAL_HEADS_OFF: i32 = 192;
-/// Wave 130+131: Immutable L1-resident LUTs on separate 64B cache lines (0 false sharing with atomics!):
-/// - `+320..352`: `[u16; 16]` mapping class index `c` -> exact byte stride/capacity `SLAB_CLASSES[c]`!
-/// - `+384..896`: `[u8; 512]` mapping `((size - 1) | (align - 1)) >> 3` (`0..=511`) -> exact class `0..=12` (`16..=4096 B`)!
-///   (`<= 512 B` still touches ONLY the first 64-byte L1 cache line `+384..448`, exact same 2-insn `add + ldrb`!)
-pub const MT_GLOBAL_CLASS_CAP_LUT_OFF: i32 = 320;
-pub const MT_GLOBAL_SZ_CLASS_LUT_OFF: i32 = 384;
-pub const MT_GLOBAL_STATE_SIZE: usize = 896;
+pub const MT_GLOBAL_PTHREAD_KEY_OFF: i32 = 16;
+pub const MT_GLOBAL_CLASS_CAP_LUT_OFF: i32 = 32;
+pub const MT_GLOBAL_SZ_CLASS_LUT_OFF: i32 = 64;
+pub const MT_GLOBAL_NEXT_BANK_OFF: i32 = 640;
+pub const MT_GLOBAL_KEY_STATE_OFF: i32 = 648;
+pub const MT_GLOBAL_FREE_BANK_LO_OFF: i32 = 656;
+pub const MT_GLOBAL_FREE_BANK_HI_OFF: i32 = 664;
+pub const MT_GLOBAL_CLASS_CUR_OFF: i32 = 768;
+pub const MT_GLOBAL_CENTRAL_HEADS_OFF: i32 = 1024;
+pub const MT_GLOBAL_STATE_SIZE: usize = 1280;
 pub const MT_MAX_BANKS: u64 = 128;
 pub const MT_BANK_POOL_BYTES: u64 = MT_MAX_BANKS * MT_BANK_STRIDE; // 65536 B (64 KiB)
-pub const MT_CHUNK_HDR_BYTES: u64 = 64;
+/// Wave 132: 128-byte Apple Silicon chunk header isolates read-only `owner` (`chunk + 0`) from `obj[0]`
+/// (`chunk + 128`) so mutating `obj[0]` NEVER invalidates `owner` on other cores freeing `obj[1..N]`!
+/// Preserves exact object counts for all large classes (`512B: 127`, `1K: 63`, `2K: 31`, `4K: 15` / `64 KiB` chunk).
+pub const MT_CHUNK_HDR_BYTES: u64 = 128;
 /// Wave 129: `16 KiB` single-page chunk mask (`!(16384 - 1)` = `!0x3FFF`) — 1-instruction ARM64 `and`!
 pub const MT_CHUNK_MASK: u64 = !(MT_CHUNK_BYTES - 1);
 
@@ -10631,7 +10633,9 @@ pub fn synthesize_slab_rdl_fns(
             let off = MT_GLOBAL_CLASS_CAP_LUT_OFF as usize + c * 2;
             init[off..off + 2].copy_from_slice(&(bytes as u16).to_le_bytes());
         }
-        m.add_data(&init, 64)
+        // Wave 132: 128-byte Apple Silicon cache-line alignment guarantees Line 0 (`arena_base` + `cap_lut` +
+        // `sz_lut[0..64]`) NEVER straddles or false-shares with atomic lines (`>= +640`)!
+        m.add_data(&init, 128)
     } else {
         state_off
     };
@@ -26010,5 +26014,99 @@ mod tests {
         let run: extern "C" fn() -> u64 =
             unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w130c_i128_no_trunc")).unwrap() as usize) };
         assert_eq!(run(), 1, "u64::MAX < (u128::from(u64::MAX) + 1) MUST take then_bb (1), NEVER 0!");
+    }
+
+    #[test]
+    fn wave132_apple_silicon_128b_cacheline_isolation_and_8thread_cgu_live_jit() {
+        // 1. Structural 128-byte Apple Silicon (`hw.cachelinesize == 128`) cache-line isolation proofs:
+        //    - Line 0 `[0..128)` holds ALL three hottest read-only globals (`arena_base`, `cap_lut`, `sz_lut[0..64]`)!
+        //    - ALL mutable atomics live on strictly disjoint 128B cache lines (`>= 640`, `>= 768`, `>= 1024`)!
+        assert_eq!(MT_GLOBAL_STATE_SIZE % 128, 0);
+        assert_eq!(MT_GLOBAL_ARENA_OFF, 0);
+        assert!(MT_GLOBAL_CLASS_CAP_LUT_OFF + 32 <= 128, "cap_lut must fit inside read-only Line 0!");
+        assert!(MT_GLOBAL_SZ_CLASS_LUT_OFF + 64 <= 128, "hot <=512B sz_lut[0..64] must fit inside read-only Line 0!");
+        let ro_end = MT_GLOBAL_SZ_CLASS_LUT_OFF + (MT_SLAB_MAX_BYTES as i32 / 8);
+        assert!(MT_GLOBAL_NEXT_BANK_OFF >= ((ro_end + 127) & !127), "lifecycle atomics must start on fresh 128B line!");
+        assert_eq!(MT_GLOBAL_FREE_BANK_HI_OFF, MT_GLOBAL_FREE_BANK_LO_OFF + 8, "free_bank_mask_hi must be lo + 8!");
+        assert_eq!(MT_GLOBAL_CLASS_CUR_OFF % 128, 0);
+        assert!(MT_GLOBAL_CLASS_CUR_OFF >= MT_GLOBAL_FREE_BANK_HI_OFF + 8);
+        assert_eq!(MT_GLOBAL_CENTRAL_HEADS_OFF % 128, 0);
+        assert!(MT_GLOBAL_CENTRAL_HEADS_OFF >= MT_GLOBAL_CLASS_CUR_OFF + 15 * 8);
+        assert_eq!(MT_CHUNK_HDR_BYTES, 128, "chunk owner (+0) must be on its own 128B cache line disjoint from obj[0]!");
+
+        // 2. Synthesize MT-TLS slab and verify 128B data alignment + live 8-thread CGU-style producer/consumer torture!
+        let mut m = mk_empty_module();
+        m.dylibs.push("/usr/lib/libz.1.dylib".into());
+        let mut fns: Vec<Option<SsaFn>> = ["___rdl_alloc", "___rdl_alloc_zeroed", "___rdl_dealloc", "___rdl_realloc"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut ff = SsaFn::new(i as u32, name.into());
+                let b = ff.new_block();
+                ff.blocks[b.index()].term = Terminator::Ret(Vec::new());
+                Some(ff)
+            })
+            .collect();
+        let layout = synthesize_slab_rdl_fns(&mut fns, &mut m, OptTarget::Arm64Macos, false).expect("MT-TLS slab");
+        assert_eq!(layout.state_off % 128, 0, "MT_GLOBAL_STATE data offset must be 128B-aligned!");
+
+        let all: Vec<SsaFn> = fns.into_iter().flatten().collect();
+        let jit = jit_compile_module(&mut m, &all);
+        assert!(jit.mt_state_ptr.is_some(), "TestJit must locate MT_GLOBAL_STATE");
+
+        let rdl_alloc: extern "C" fn(usize, usize) -> *mut u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("___rdl_alloc")).unwrap() as usize) };
+        let rdl_dealloc: extern "C" fn(*mut u8, usize, usize) =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("___rdl_dealloc")).unwrap() as usize) };
+        let rdl_realloc: extern "C" fn(*mut u8, usize, usize, usize) -> *mut u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("___rdl_realloc")).unwrap() as usize) };
+
+        // First allocation from a fresh 64 KiB chunk MUST be at `chunk_base + 128` (128B-aligned, disjoint from `owner`!).
+        let p0 = rdl_alloc(4096, 64);
+        assert_eq!((p0 as usize) & (MT_CHUNK_BYTES as usize - 1), 128, "obj[0] MUST start at chunk_base + 128!");
+        rdl_dealloc(p0, 4096, 64);
+
+        // Simulate `rustc` CGU fan-out: main thread allocates 8 batches of 256 objects (`16..=4096 B`) and hands them
+        // to 8 parallel worker threads that simultaneously mutate, realloc (`<=4096 B`), and cross-thread free them!
+        let mut batches: Vec<Vec<(usize, usize)>> = (0..8)
+            .map(|tid| {
+                (0..256)
+                    .map(|k| {
+                        let sz = SLAB_CLASSES[(tid + k) % MT_SLAB_NUM_CLASSES] as usize;
+                        let p = rdl_alloc(sz, 8);
+                        assert!(!p.is_null());
+                        unsafe { std::ptr::write_bytes(p, ((tid * 31 + k) & 0xFF) as u8, sz) };
+                        (p as usize, sz)
+                    })
+                    .collect()
+            })
+            .collect();
+        let handles: Vec<_> = batches
+            .drain(..)
+            .enumerate()
+            .map(|(tid, batch)| {
+                std::thread::spawn(move || {
+                    for (k, (addr, sz)) in batch.into_iter().enumerate() {
+                        let p = addr as *mut u8;
+                        let exp = ((tid * 31 + k) & 0xFF) as u8;
+                        assert_eq!(unsafe { *p }, exp);
+                        assert_eq!(unsafe { *p.add(sz - 1) }, exp);
+                        if k % 4 == 0 && sz < MT_SLAB_MAX_BYTES as usize {
+                            let nsz = (sz * 2).min(MT_SLAB_MAX_BYTES as usize);
+                            let q = rdl_realloc(p, sz, 8, nsz);
+                            assert!(!q.is_null());
+                            assert_eq!(unsafe { *q }, exp);
+                            assert_eq!(unsafe { *q.add(sz - 1) }, exp);
+                            rdl_dealloc(q, nsz, 8);
+                        } else {
+                            rdl_dealloc(p, sz, 8);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

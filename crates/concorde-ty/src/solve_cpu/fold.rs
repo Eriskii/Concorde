@@ -574,8 +574,16 @@ impl Folder for Canon {
 
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
         if t & CONST_TAG != 0 {
-            if let [ck::INFER, _, 1, ..] = *tcx.list(t & !CONST_TAG) {
-                return Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::INFER, 0, 0, 0]));
+            if let [ck::INFER, v, tag @ (1 | 2), ..] = *tcx.list(t & !CONST_TAG) {
+                let rec = if tag == 1 { v | CONST_TAG } else { v };
+                let k = match self.vars.iter().position(|&x| x == rec) {
+                    Some(k) => k,
+                    None => {
+                        self.vars.push(rec);
+                        self.vars.len() - 1
+                    }
+                };
+                return Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::INFER, k as u32, 2, 0]));
             }
             return Fold::Keep;
         }
@@ -604,8 +612,10 @@ impl Folder for SmallCanon {
 
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
         if t & CONST_TAG != 0 {
-            if let [ck::INFER, _, 1, ..] = *tcx.list(t & !CONST_TAG) {
-                return Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::INFER, 0, 0, 0]));
+            if let [ck::INFER, v, tag @ (1 | 2), ..] = *tcx.list(t & !CONST_TAG) {
+                let rec = if tag == 1 { v | CONST_TAG } else { v };
+                let k = self.vars.intern(rec);
+                return Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::INFER, k, 2, 0]));
             }
             return Fold::Keep;
         }
@@ -946,6 +956,16 @@ impl Tcx {
             }
 
             fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
+                if t & CONST_TAG != 0 {
+                    if let [ck::INFER, k, 2, ..] = *tcx.list(t & !CONST_TAG)
+                        && (k as usize) < self.0.len()
+                    {
+                        let rec = self.0[k as usize];
+                        let (v, tag) = if rec & CONST_TAG != 0 { (rec & !CONST_TAG, 1) } else { (rec, 2) };
+                        return Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::INFER, v, tag, 0]));
+                    }
+                    return Fold::Keep;
+                }
                 match tcx.as_infer(t) {
                     Some((k, class)) if (k as usize) < self.0.len() => {
                         Fold::Replace(tcx.infer(self.0[k as usize], class))

@@ -590,7 +590,19 @@ fn vec_pack_seeds(w: &View, seg: &Segment, uses: &[u32]) -> Vec<VecPackSeed> {
         let Inst::VecSplat { elem: VecElem::I64, src: lo, .. } = insts[splat_idx as usize] else {
             continue;
         };
-        if lo == hi || (seg.find(w.defs, lo).is_none() && seg.find(w.defs, hi).is_none()) {
+        let same_whole = matches!(
+            (w.defs.inst(w.f, lo), w.defs.inst(w.f, hi)),
+            (
+                Some(Inst::VecExtract { elem: e0, vec: v0, lane: 0, .. }),
+                Some(Inst::VecExtract { elem: e1, vec: v1, lane: 1, .. }),
+            ) if e0.bits() == 64 && e1.bits() == 64 && v0 == v1
+        );
+        let both_const = matches!(
+            (w.defs.inst(w.f, lo), w.defs.inst(w.f, hi)),
+            (Some(Inst::Const { .. }), Some(Inst::Const { .. }))
+        );
+        if lo == hi || (!same_whole && !both_const && seg.find(w.defs, lo).is_none() && seg.find(w.defs, hi).is_none())
+        {
             continue;
         }
         out.push(VecPackSeed { members: vec![idx as u32, splat_idx], lanes: vec![Arg::Val(lo), Arg::Val(hi)] });
@@ -739,6 +751,57 @@ fn bool_cmp_reduce_seeds(w: &View, seg: &Segment, uses: &[u32]) -> Vec<BoolCmpRe
     out
 }
 
+/// Unwraps an `sroa`-packed 2x`F32`-in-`I64` pair (`Or(ZExt(Bitcast(I32, f0)), Shl(ZExt(Bitcast(I32, f1)), 32))`)
+/// in either operand order so split-body loops with `I64`-packed `Vec4` phis (`glam_loop`) expose their 4x`F32` roots.
+fn unpack_f32_pair(w: &View, seg: &Segment, v: Val) -> Option<(Val, Val)> {
+    let insts = &w.f.blocks[seg.block].insts[seg.start..seg.end];
+    let strip_copy = |mut x: Val| -> Val {
+        for _ in 0..4 {
+            if let Some(j) = seg.find(w.defs, x)
+                && let Inst::Copy { src, .. } = insts[j as usize]
+            {
+                x = src;
+            } else {
+                break;
+            }
+        }
+        x
+    };
+    let j = seg.find(w.defs, strip_copy(v))?;
+    let Inst::IntBin { ty: Ty::I64, op: IntBinOp::Or, lhs, rhs, .. } = insts[j as usize] else {
+        return None;
+    };
+    let as_zext_f32 = |x: Val| -> Option<Val> {
+        let mut x = strip_copy(x);
+        if let Some(idx) = seg.find(w.defs, x)
+            && let Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::And, lhs: inner, imm: 0xFFFF_FFFF, .. } =
+                insts[idx as usize]
+        {
+            x = strip_copy(inner);
+        }
+        let idx = seg.find(w.defs, x)?;
+        let Inst::ZExt { dst_ty: Ty::I64, src, .. } = insts[idx as usize] else { return None };
+        let bidx = seg.find(w.defs, strip_copy(src))?;
+        let Inst::Bitcast { dst_ty: Ty::I32, src: f, .. } = insts[bidx as usize] else { return None };
+        let f = strip_copy(f);
+        (w.f.val_ty(f) == Ty::F32).then_some(f)
+    };
+    let as_shl32_f32 = |x: Val| -> Option<Val> {
+        let idx = seg.find(w.defs, strip_copy(x))?;
+        let Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::Shl, lhs: z, imm: 32, .. } = insts[idx as usize] else {
+            return None;
+        };
+        as_zext_f32(z)
+    };
+    if let (Some(f0), Some(f1)) = (as_zext_f32(lhs), as_shl32_f32(rhs)) {
+        return Some((f0, f1));
+    }
+    if let (Some(f0), Some(f1)) = (as_zext_f32(rhs), as_shl32_f32(lhs)) {
+        return Some((f0, f1));
+    }
+    None
+}
+
 /// Finds zero-store straight-line tuple roots from multi-register `Terminator::Ret`, sibling successor `Phi` args,
 /// or enclosing loop-header backedge `Phi`s (e.g. `glam` `Mat4 * Vec4` loops split across a branch!).
 fn tuple_out_seeds(w: &View, seg: &Segment, loop_hdr: Option<BlockId>) -> Vec<TupleOutSeed> {
@@ -751,19 +814,30 @@ fn tuple_out_seeds(w: &View, seg: &Segment, loop_hdr: Option<BlockId>) -> Vec<Tu
         if vals.len() < 2 {
             return;
         }
-        // Group consecutive same-`VecElem` distinct values defined inside `seg`.
+        // Group consecutive same-`VecElem` distinct values defined inside `seg`, unwrapping `sroa`-packed
+        // 2x`F32`-in-`I64` pairs into their underlying `F32` lanes.
         let mut by_elem: Vec<(VecElem, Vec<Val>)> = Vec::new();
-        for &v in vals {
+        let mut push_one = |v: Val| {
             if seg.find(w.defs, v).is_none() {
-                continue;
+                return;
             }
-            let Some(elem) = VecElem::of(w.f.val_ty(v)) else { continue };
+            let Some(elem) = VecElem::of(w.f.val_ty(v)) else { return };
             if let Some((_, list)) = by_elem.iter_mut().find(|(e, _)| *e == elem) {
                 if !list.contains(&v) {
                     list.push(v);
                 }
             } else {
                 by_elem.push((elem, vec![v]));
+            }
+        };
+        for &v in vals {
+            if w.f.val_ty(v) == Ty::I64
+                && let Some((f0, f1)) = unpack_f32_pair(w, seg, v)
+            {
+                push_one(f0);
+                push_one(f1);
+            } else {
+                push_one(v);
             }
         }
         for (elem, list) in by_elem {

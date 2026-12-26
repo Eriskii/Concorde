@@ -3098,3 +3098,218 @@ fn ring_link_name_eagerly_expands_nested_user_macros_in_attr() {
     assert!(joined.contains(r#"#[cfg_attr(all(), link_name = "ring_core_0_17_14__cfg_sym")]"#), "attrs:\n{joined}");
     assert!(joined.contains(r#"#[link_name = "ring_core_0_17_14__bssl_constant_time_test_main"]"#), "attrs:\n{joined}");
 }
+
+#[test]
+fn wast_derive_on_raw_keyword_struct_names_emits_raw_idents() {
+    let src = r#"
+        #[rustc_builtin_macro] macro_rules! Debug { () => {}; }
+        #[rustc_builtin_macro] macro_rules! Copy { () => {}; }
+        #[rustc_builtin_macro] macro_rules! Clone { () => {}; }
+
+        macro_rules! custom_keyword {
+            ($name:ident = $kw:expr) => {
+                #[derive(Debug, Copy, Clone)]
+                pub struct $name(pub u32);
+            };
+        }
+
+        custom_keyword!(r#do = "do");
+        custom_keyword!(r#extern = "extern");
+        custom_keyword!(r#else = "else");
+        custom_keyword!(r#if = "if");
+        custom_keyword!(r#loop = "loop");
+        custom_keyword!(r#mut = "mut");
+        custom_keyword!(r#type = "type");
+        custom_keyword!(r#ref = "ref");
+        custom_keyword!(r#final = "final");
+        custom_keyword!(r#try = "try");
+        custom_keyword!(r#struct = "struct");
+        custom_keyword!(r#async = "async");
+    "#;
+    let (ex, _syn) = expand_snippet(src, 2021, false);
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let derived: String = ex
+        .expansions
+        .iter()
+        .filter(|e| e.macro_id == concorde_expand::arena::NONE)
+        .map(|e| tokens_to_string(&ex.toks, &ex.src, &ex.syms, e.lo as usize, e.hi as usize))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for kw in ["do", "extern", "else", "if", "loop", "mut", "type", "ref", "final", "try", "struct", "async"] {
+        assert!(derived.contains(&format!("for r#{kw}")), "missing `for r#{kw}` in derive:\n{derived}");
+        assert!(derived.contains(&format!("\"{kw}\"")), "Debug must print unprefixed `\"{kw}\"`: \n{derived}");
+    }
+}
+
+#[test]
+fn crypto_bigint_header_const_arg_and_array_len_expand_macros() {
+    let src = r#"
+        pub struct Limb;
+        impl Limb { pub const BITS: usize = 64; }
+        pub struct Uint<const LIMBS: usize>([u64; LIMBS]);
+
+        macro_rules! nlimbs {
+            ($bits:expr) => {
+                $bits / $crate::Limb::BITS
+            };
+        }
+
+        macro_rules! impl_uint_aliases {
+            ($(($name:ident, $bits:expr)),+) => {
+                $(
+                    pub type $name = Uint<{ nlimbs!($bits) }>;
+                )+
+            };
+        }
+
+        impl_uint_aliases!((U256, 256), (U384, 384));
+
+        pub type DoubleArr = [u8; nlimbs!(256) * 2];
+        pub type MaskArr = [u8; (!0usize) & 7];
+    "#;
+    let (mut ex, mut syn) = expand_snippet(src, 2021, false);
+    ex.expand_header_types(&mut syn, 64).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let consts: Vec<String> = (0..ex.arena.len())
+        .filter(|&i| matches!(ex.arena.kind(i), 92 | 94) && !ex.is_dead(i))
+        .map(|i| tokens_to_string(&ex.toks, &ex.src, &ex.syms, ex.arena.tok_lo[i] as usize, ex.arena.tok_hi[i] as usize))
+        .collect();
+    let joined = consts.join("\n");
+    assert!(joined.contains("256 / crate::Limb::BITS"), "U256 const arg not expanded:\n{joined}");
+    assert!(joined.contains("384 / crate::Limb::BITS"), "U384 const arg not expanded:\n{joined}");
+    assert!(joined.contains("(256 / crate::Limb::BITS) * 2"), "precedence parens missing in array len:\n{joined}");
+    assert!(joined.contains("(! 0usize) & 7") || joined.contains("(!0usize) & 7"), "unary ! corrupted:\n{joined}");
+    assert!(!joined.contains("nlimbs!"), "unexpanded nlimbs! remained:\n{joined}");
+    assert!(!joined.contains("$crate"), "raw $crate leaked into const arg:\n{joined}");
+}
+
+#[test]
+fn x86_64_libm_sse_sqrt_and_fma_asm_lower_to_real_math() {
+    let src = r#"
+        #[rustc_builtin_macro] macro_rules! asm { () => {}; }
+
+        pub fn sqrtf(mut x: f32) -> f32 {
+            unsafe { asm!("sqrtss {x}, {x}", x = inout(xmm_reg) x, options(nostack, nomem, pure)) };
+            x
+        }
+        pub fn sqrt(mut x: f64) -> f64 {
+            unsafe { asm!("sqrtsd {x}, {x}", x = inout(xmm_reg) x, options(nostack, nomem, pure)) };
+            x
+        }
+        pub unsafe fn fma_fma3(mut x: f64, y: f64, z: f64) -> f64 {
+            asm!("vfmadd213sd {x}, {y}, {z}", x = inout(xmm_reg) x, y = in(xmm_reg) y, z = in(xmm_reg) z, options(nostack, nomem, pure));
+            x
+        }
+        pub unsafe fn fma_fma4(mut x: f32, y: f32, z: f32) -> f32 {
+            asm!("vfmaddss {x}, {x}, {y}, {z}", x = inout(xmm_reg) x, y = in(xmm_reg) y, z = in(xmm_reg) z, options(nostack, nomem, pure));
+            x
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(src, 2021, false);
+    ex.opts.target_x86_64 = true;
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 4);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert!(ex.inline_asms.is_empty());
+    let mut expanded = String::new();
+    for e in &ex.expansions {
+        let (lo, hi) = if e.lo < e.hi {
+            (e.lo as usize, e.hi as usize)
+        } else if e.root != concorde_expand::arena::NONE {
+            let r = e.root as usize;
+            (ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize)
+        } else {
+            continue;
+        };
+        expanded.push_str(&tokens_to_string(&ex.toks, &ex.src, &ex.syms, lo, hi));
+        expanded.push('\n');
+    }
+    assert!(!expanded.contains("MaybeUninit"), "x86 SSE math must not emit MaybeUninit:\n{expanded}");
+    assert!(expanded.contains("_mm_sqrt_ss") && expanded.contains("_mm_cvtss_f32"), "missing sqrtss:\n{expanded}");
+    assert!(expanded.contains("_mm_sqrt_sd") && expanded.contains("_mm_cvtsd_f64"), "missing sqrtsd:\n{expanded}");
+    assert!(expanded.contains("__concorde_fma_a * __concorde_fma_b + __concorde_fma_c"), "missing fma:\n{expanded}");
+}
+
+#[test]
+fn encode_unicode_expr_fragment_cast_followed_by_le_and_chained_as() {
+    let src = r#"
+        macro_rules! check_pair {
+            ($a:expr, $b:expr) => {
+                let _ = ($a, $b);
+            };
+        }
+
+        pub fn oks(u8c: u8, other: u32, c: char) {
+            check_pair!(u8c == other as u8, other as u8 <= 127 && c == other as u8 as char);
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(src, 2021, false);
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 1);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+}
+
+#[test]
+fn zbus_path_fragment_with_type_generics_parses_as_expr_path_not_binary_lt() {
+    let src = r#"
+        #[rustc_builtin_macro] macro_rules! stringify { () => {}; }
+
+        pub struct S<T>(core::marker::PhantomData<T>);
+        impl<T> S<T> { pub fn f() -> u32 { 42 } }
+        pub struct Punctuated<T, P>(core::marker::PhantomData<(T, P)>);
+        impl<T, P> Punctuated<T, P> { pub fn parse_terminated() -> u32 { 7 } }
+
+        macro_rules! call_path {
+            ($p:path) => {{
+                let _s: &'static str = stringify!($p);
+                ($p)()
+            }};
+        }
+
+        pub fn test_paths() -> (u32, u32) {
+            (call_path!(S<u8>::f), call_path!(Punctuated<u8, Option<u16>>::parse_terminated))
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(src, 2021, false);
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    // Must parse `S<u8>::f` and `Punctuated<u8, Option<u16>>::parse_terminated` as `E_PATH`, NEVER `E_BINARY` (`<`)!
+    let has_e_binary = (0..ex.arena.len())
+        .any(|i| ex.arena.kind(i) == concorde_syntax::ast::E_BINARY && !ex.is_dead(i));
+    assert!(!has_e_binary, "generic `:path` in expr position was misparsed as E_BINARY (`<`)!");
+    // `stringify!($p)` must still omit the invisible `::` turbofish tokens.
+    let expanded: String = ex
+        .expansions
+        .iter()
+        .filter_map(|e| {
+            let (lo, hi) = if e.lo < e.hi {
+                (e.lo as usize, e.hi as usize)
+            } else if e.root != concorde_expand::arena::NONE {
+                let r = e.root as usize;
+                (ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize)
+            } else {
+                return None;
+            };
+            Some(tokens_to_string(&ex.toks, &ex.src, &ex.syms, lo, hi))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(expanded.contains("\"S<u8>::f\""), "stringify!($p) changed:\n{expanded}");
+}

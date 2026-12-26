@@ -14,7 +14,7 @@ use concorde_ty::solve_cpu::tcx::dyn_parts;
 const DEPTH: u32 = 8;
 
 impl Chk<'_> {
-    /// The type of the last field of the struct type `t` (shallow-resolved), if `t` is a struct with fields.
+    /// The type of the last field of the struct type `t` (normalized and shallow-resolved), if `t` is a struct with fields.
     fn last_field_ty(&mut self, t: u32) -> Option<u32> {
         let e = self.ent(t);
         if e[0] != tk::ADT || self.w.kind(e[1]) != dk::STRUCT {
@@ -23,7 +23,31 @@ impl Chk<'_> {
         let &f = self.f.fields.get(&e[1])?.last()?;
         let args = self.list(e[2]);
         let ft = self.s.tcx.subst(self.w.ty_of[f as usize], &args);
+        let ft = if self.inf.cur_body != UNSET
+            && ft & CONST_TAG == 0
+            && self.s.tcx.arg_flags(ft) & concorde_ty::consts::tf::HAS_PROJ != 0
+        {
+            self.norm_now(self.inf.cur_body as usize, ft)
+        } else {
+            ft
+        };
         Some(self.shallow(ft))
+    }
+
+    /// Whether generic parameter `param_idx` of struct `adt` appears in its last field and in none of its earlier
+    /// fields (e.g. `S` in `QueueInner<T, S: Storage> { ..., buf: UnsafeCell<S::Buffer<Cell<T>>> }` in `heapless`).
+    fn is_tail_only_param(&self, adt: u32, param_idx: u32) -> bool {
+        let Some(fields) = self.f.fields.get(&adt) else { return false };
+        let Some((&last, earlier)) = fields.split_last() else { return false };
+        let mentions = |t: u32| {
+            t != 0
+                && t != UNSET
+                && t & CONST_TAG == 0
+                && self.s.tcx.any_node(t, concorde_ty::consts::tf::HAS_PARAM, &|tcx, y| {
+                    tcx.kind(y) == tk::PARAM && tcx.ent(y)[1] == param_idx
+                })
+        };
+        mentions(self.w.ty_of[last as usize]) && earlier.iter().all(|&f| !mentions(self.w.ty_of[f as usize]))
     }
 
     /// The type at the end of `t`'s chain of last struct fields (rustc's `struct_tail`), shallow-resolved.
@@ -251,9 +275,11 @@ impl Chk<'_> {
             let (la, lb) = (self.list(ea[2]), self.list(eb[2]));
             let (Some(fa), Some(fb)) = (self.last_field_ty(a), self.last_field_ty(b)) else { return };
             // Arguments equal on both sides, or not part of the tail, unify; the ones the tail unsizes stay apart.
-            for (&x, &y) in la.iter().zip(lb.iter()) {
+            for (idx, (&x, &y)) in la.iter().zip(lb.iter()).enumerate() {
                 let (sx, sy) = (self.shallow(x), self.shallow(y));
-                let tail_arg = (sx == fa && sy == fb) || (self.unsized_tail(sy) && !self.unsized_tail(sx));
+                let tail_arg = (sx == fa && sy == fb)
+                    || (self.unsized_tail(sy) && !self.unsized_tail(sx))
+                    || self.is_tail_only_param(ea[1], idx as u32);
                 if !tail_arg {
                     self.unify(x, y);
                 }

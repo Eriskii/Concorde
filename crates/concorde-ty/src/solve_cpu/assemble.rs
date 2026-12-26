@@ -371,10 +371,10 @@ impl Solver<'_> {
         })
     }
 
-    pub(crate) fn assemble(&mut self, tr: u32, goal: &[u32], env: u32) -> Assembled {
+    pub(crate) fn assemble(&mut self, tr: u32, goal: &[u32], env: u32, skip_env: bool) -> Assembled {
         let mut a = Assembled { cands: CandList::new(), neg: false, reserved: false };
         // where-clauses: skip TLS `with_ustate` completely when env is empty (~50% of goals) or only exact matches hit.
-        let env_cls = super::solver::env_clauses(self.table.envs, &self.envs, env);
+        let env_cls = if skip_env { &[] } else { super::solver::env_clauses(self.table.envs, &self.envs, env) };
         if !env_cls.is_empty() {
             const ABSTRACT_PROJ: u32 =
                 tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;

@@ -409,7 +409,11 @@ impl B<'_, '_> {
                                     .map_or(&[], |a| a.1.as_slice())
                             });
                             if !args.is_empty()
-                                && !cond.iter().any(|&p| param_carries_with(cx, shared, self.carry_memo, d, p, args))
+                                && !cond.iter().any(|&p| {
+                                    param_carries_with(cx, shared, self.carry_memo, d, p, args)
+                                        && !(dst == OUT
+                                            && proj_out_drops_param_regions(cx, shared, self.carry_memo, d, p, args))
+                                })
                             {
                                 continue;
                             }
@@ -719,11 +723,12 @@ impl B<'_, '_> {
         if mutable && sig.known && !sig.flows.iter().any(|&[src, _, dst, _]| src == 0 && (dst != OUT || ret_carries)) {
             return BorrowRead::WriteOnly;
         }
-        let (self_adt_inner, self_adt_top, ret_self_assoc_sym, self_assoc_only_in_out) = (
+        let (self_adt_inner, self_adt_top, ret_self_assoc_sym, self_assoc_only_in_out, self_assoc_only_everywhere) = (
             sig.self_adt_inner_only,
             sig.self_adt_top_only,
             sig.ret_self_assoc_sym,
             sig.self_assoc_only_in_out,
+            sig.self_assoc_only_everywhere,
         );
         let wk = self.shared.well_known(self.cx);
         if WellKnown::has(&wk.pin_as_ref, d)
@@ -769,6 +774,11 @@ impl B<'_, '_> {
             {
                 return BorrowRead::InnerOnly;
             }
+        }
+        if self_assoc_only_everywhere
+            && self.shared.trait_ref_mut_drops_outer_lt(self.cx, self.cx.w.parent(d), recv_ty)
+        {
+            return BorrowRead::InnerOnly;
         }
         if (self_adt_inner || self_adt_top) && (self.is_multi_region_adt(recv_ty) || self.is_single_ref_wrapper_ty(recv_ty)) {
             return if self_adt_inner { BorrowRead::InnerOnly } else { BorrowRead::TopOnly };
@@ -912,6 +922,23 @@ fn ty_only_param_regions(cx: &crate::Cx<'_>, t: u32, depth: u32) -> bool {
     }
 }
 
+/// Resolves `(param_index_in_args, concrete_arg_ty)` for type param `sym` (`SELF_COND` = 0) of fn `d`.
+fn param_arg_of(cx: &crate::Cx<'_>, d: u32, sym: u32, args: &[u32]) -> Option<(usize, u32)> {
+    if sym == crate::sig::SELF_COND {
+        return args.first().copied().map(|t| (0, t));
+    }
+    for owner in [d, cx.w.parent(d)] {
+        let Some(pds) = cx.f.param_defs.get(&owner) else { continue };
+        for &pd in pds {
+            if cx.w.defs.get(pd as usize).is_some_and(|x| x.name == sym) {
+                let &idx = cx.f.param_index.get(&pd)?;
+                return args.get(idx as usize).copied().map(|t| (idx as usize, t));
+            }
+        }
+    }
+    None
+}
+
 /// Whether type parameter `sym` of fn `d` (or of its impl or trait; `SELF_COND`: the trait's `Self`) is
 /// instantiated in `args` with a type that can hold a region (unknown: yes).
 fn param_carries_with(
@@ -922,21 +949,161 @@ fn param_carries_with(
     sym: u32,
     args: &[u32],
 ) -> bool {
-    if sym == crate::sig::SELF_COND {
-        return args.first().is_none_or(|&t| shared.carries_fast(cx, t, carry_memo));
+    param_arg_of(cx, d, sym, args).is_none_or(|(_, t)| shared.carries_fast(cx, t, carry_memo))
+}
+
+/// Whether every mention of type parameter `sym` in fn `d`'s lowered return type is inside `<Param as Trait>::Assoc`
+/// projections whose concrete impls for `args[param_idx]` drop all regions of `args[param_idx]` (e.g.
+/// `BinaryReader::visit_operator(&mut SingleFrameAdapter { visitor: &mut OperatorFactory }) -> Result<T::Output>`).
+fn proj_out_drops_param_regions(
+    cx: &crate::Cx<'_>,
+    shared: &SharedCache,
+    carry_memo: &mut FxMap<u32, bool>,
+    d: u32,
+    sym: u32,
+    args: &[u32],
+) -> bool {
+    let Some((p_idx, concrete_t)) = param_arg_of(cx, d, sym, args) else { return false };
+    let fn_ty = cx.w.ty_of.get(d as usize).copied().unwrap_or(0);
+    if !cx.tys.ok(fn_ty) || cx.tys.ent(fn_ty)[0] != tk::FN_PTR {
+        return false;
     }
-    for owner in [d, cx.w.parent(d)] {
-        let Some(pds) = cx.f.param_defs.get(&owner) else { continue };
-        for &pd in pds {
-            if cx.w.defs.get(pd as usize).is_some_and(|x| x.name == sym) {
-                return cx
-                    .f
-                    .param_index
-                    .get(&pd)
-                    .and_then(|&i| args.get(i as usize))
-                    .is_none_or(|&t| shared.carries_fast(cx, t, carry_memo));
+    let Some(&ret_ty) = cx.tys.list(cx.tys.ent(fn_ty)[1]).last() else { return false };
+    let mut assocs = SmallU32::default();
+    fn collect_ret_projs(cx: &crate::Cx<'_>, t: u32, p_idx: u32, assocs: &mut SmallU32, depth: u32) -> bool {
+        if depth >= 10 || !cx.tys.ok(t) {
+            return false;
+        }
+        let e = cx.tys.ent(t);
+        match e[0] {
+            tk::PARAM => e[1] != p_idx,
+            tk::ALIAS_PROJ => {
+                let pargs = cx.tys.list(e[2]);
+                let Some(&self_arg) = pargs.first() else { return false };
+                if self_arg & concorde_ty::consts::CONST_TAG == 0
+                    && cx.tys.ok(self_arg)
+                    && cx.tys.ent(self_arg)[0] == tk::PARAM
+                    && cx.tys.ent(self_arg)[1] == p_idx
+                {
+                    if !assocs.as_slice().contains(&e[1]) {
+                        assocs.push(e[1]);
+                    }
+                    pargs[1..].iter().all(|&a| {
+                        a & concorde_ty::consts::CONST_TAG != 0 || collect_ret_projs(cx, a, p_idx, assocs, depth + 1)
+                    })
+                } else {
+                    pargs.iter().all(|&a| {
+                        a & concorde_ty::consts::CONST_TAG != 0 || collect_ret_projs(cx, a, p_idx, assocs, depth + 1)
+                    })
+                }
             }
+            tk::ADT => cx.tys.list(e[2]).iter().all(|&a| {
+                a & concorde_ty::consts::CONST_TAG != 0 || collect_ret_projs(cx, a, p_idx, assocs, depth + 1)
+            }),
+            tk::TUPLE => cx.tys.list(e[1]).iter().all(|&a| collect_ret_projs(cx, a, p_idx, assocs, depth + 1)),
+            tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::ARRAY | tk::SLICE => {
+                collect_ret_projs(cx, e[1], p_idx, assocs, depth + 1)
+            }
+            tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::STR | tk::NEVER => true,
+            _ => false,
         }
     }
-    true
+    if !collect_ret_projs(cx, ret_ty, p_idx as u32, &mut assocs, 0) || assocs.is_empty() {
+        return false;
+    }
+    assocs
+        .as_slice()
+        .iter()
+        .all(|&ai| assoc_item_drops_self_regions(cx, shared, carry_memo, ai, concrete_t, 0))
+}
+
+fn assoc_item_drops_self_regions(
+    cx: &crate::Cx<'_>,
+    shared: &SharedCache,
+    carry_memo: &mut FxMap<u32, bool>,
+    assoc_item: u32,
+    concrete_t: u32,
+    depth: u32,
+) -> bool {
+    if depth >= 6 || !cx.tys.ok(concrete_t) {
+        return false;
+    }
+    if !shared.carries_fast(cx, concrete_t, carry_memo) {
+        return true;
+    }
+    let tr = cx.w.parent(assoc_item);
+    let Some(assoc_sym) = cx.w.defs.get(assoc_item as usize).map(|d| d.name) else { return false };
+    let Some(trait_sym) = cx.w.defs.get(tr as usize).map(|d| d.name) else { return false };
+    let Some(&seg) = cx.w.tseg.get(tr as usize) else { return false };
+    if seg[0] >= seg[2] || (seg[2] as usize) > cx.w.tent.len() {
+        return false;
+    }
+    let entries = &cx.w.tent[seg[0] as usize..seg[2] as usize];
+    if entries.iter().any(|en| {
+        let st = cx.w.impls[en[2] as usize].self_ty;
+        cx.tys.ok(st) && cx.tys.kind(st) == tk::PARAM
+    }) {
+        return false;
+    }
+    let ce = cx.tys.ent(concrete_t);
+    match ce[0] {
+        tk::REF | tk::REF_MUT => {
+            let mut saw = false;
+            for en in entries {
+                let imp = &cx.w.impls[en[2] as usize];
+                if cx.tys.ok(imp.self_ty) && cx.tys.kind(imp.self_ty) == ce[0] {
+                    saw = true;
+                    let Some(ad) = cx.w.assoc_like(imp.def, assoc_item) else { return false };
+                    let imp_node = cx.w.defs.get(imp.def as usize).map_or(u32::MAX, |x| x.node);
+                    let assoc_node = cx.w.defs.get(ad as usize).map_or(u32::MAX, |x| x.node);
+                    if !matches!(
+                        crate::sig::assoc_impl_forward_step(cx.ar, imp_node, assoc_node, assoc_sym, trait_sym),
+                        crate::sig::AssocForward::RefForward
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            saw && assoc_item_drops_self_regions(cx, shared, carry_memo, assoc_item, ce[1], depth + 1)
+        }
+        tk::ADT => {
+            let adt = ce[1];
+            let mut ty_args = SmallU32::default();
+            for &a in cx.tys.list(ce[2]) {
+                if a & concorde_ty::consts::CONST_TAG == 0 {
+                    ty_args.push(a);
+                }
+            }
+            let mut saw = false;
+            for en in entries {
+                let imp = &cx.w.impls[en[2] as usize];
+                if cx.tys.ok(imp.self_ty) {
+                    let ie = cx.tys.ent(imp.self_ty);
+                    if ie[0] == tk::ADT && ie[1] == adt {
+                        saw = true;
+                        let Some(ad) = cx.w.assoc_like(imp.def, assoc_item) else { return false };
+                        let imp_node = cx.w.defs.get(imp.def as usize).map_or(u32::MAX, |x| x.node);
+                        let assoc_node = cx.w.defs.get(ad as usize).map_or(u32::MAX, |x| x.node);
+                        let crate::sig::AssocForward::AdtForward { proj_mask, bare_mask } =
+                            crate::sig::assoc_impl_forward_step(cx.ar, imp_node, assoc_node, assoc_sym, trait_sym)
+                        else {
+                            return false;
+                        };
+                        for (k, &arg) in ty_args.as_slice().iter().enumerate().take(32) {
+                            if (bare_mask >> k) & 1 != 0 && shared.carries_fast(cx, arg, carry_memo) {
+                                return false;
+                            }
+                            if (proj_mask >> k) & 1 != 0
+                                && !assoc_item_drops_self_regions(cx, shared, carry_memo, assoc_item, arg, depth + 1)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            saw
+        }
+        _ => false,
+    }
 }

@@ -2544,3 +2544,223 @@ fn wave123_slp_glam_split_loop_preheader_gather_live_jit() {
         assert_eq!(o0.map(f32::to_bits), o1.map(f32::to_bits), "live JIT glam split-loop mismatch!");
     }
 }
+
+/// Wave 124: Verifies (1) `glam_loop` bit-packed 2x`F32`-in-`I64` loop-header `Phi` backedge unwrapping
+/// (`Or(ZExt(Bitcast(I32, f0)), Shl(ZExt(Bitcast(I32, f1)), 32))`) into 4x`F32` `TupleOut` SLP + preheader
+/// Mat4 gather hoisting, AND (2) cross-block `VecPack` (`VecInsert(VecSplat(I64, VecExtract(0, v)), 1, VecExtract(1, v))`)
+/// folding directly to `Copy(v)` with live M5 `MAP_JIT` bit-exact verification!
+#[test]
+fn wave124_slp_glam_packed_i64_f32_phis_and_cross_block_vecpack_live_jit() {
+    use crate::ir::{AbiReg, Phi, VecBinOp, VecElem};
+
+    // Part 1: Split-body `glam_loop` where `acc: Vec4` is carried as TWO `I64` phis (`acc_lo`, `acc_hi`),
+    // unpacked via `Bitcast(F32, Trunc(I32, _))` / `LShr(_, 32)` and repacked via `Or(ZExt(Bitcast), Shl(32))`.
+    let mut f = SsaFn::new(0, "glam_packed".into());
+    let pre = f.new_block();
+    let hdr = f.new_block();
+    let branch_t = f.new_block();
+    let latch = f.new_block();
+    let exit = f.new_block();
+
+    let mat_p = f.new_val(Ty::Ptr);
+    let pts_p = f.new_val(Ty::Ptr);
+    let n_it = f.new_val(Ty::I64);
+    let out_p = f.new_val(Ty::Ptr);
+    f.params = vec![
+        (AbiReg::Gpr(0), Ty::Ptr, mat_p),
+        (AbiReg::Gpr(1), Ty::Ptr, pts_p),
+        (AbiReg::Gpr(2), Ty::I64, n_it),
+        (AbiReg::Gpr(3), Ty::Ptr, out_p),
+    ];
+    let z64 = f.new_val(Ty::I64);
+    let mut m = [[Val::INVALID; 4]; 4];
+    let mut pre_insts = vec![
+        Inst::Param { dst: mat_p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+        Inst::Param { dst: pts_p, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+        Inst::Param { dst: n_it, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+        Inst::Param { dst: out_p, ty: Ty::Ptr, reg: AbiReg::Gpr(3) },
+        Inst::Const { dst: z64, ty: Ty::I64, val: 0 },
+    ];
+    for c in 0..4 {
+        for r in 0..4 {
+            let v = f.new_val(Ty::F32);
+            m[c][r] = v;
+            pre_insts.push(Inst::Load { dst: v, ty: Ty::F32, ptr: mat_p, off: ((c * 4 + r) * 4) as i32 });
+        }
+    }
+    f.blocks[pre.index()].insts = pre_insts;
+    f.blocks[pre.index()].term = Terminator::Jump(hdr);
+
+    let iv = f.new_val(Ty::I64);
+    let iv_next = f.new_val(Ty::I64);
+    let acc_lo = f.new_val(Ty::I64);
+    let acc_hi = f.new_val(Ty::I64);
+    let pack_lo = f.new_val(Ty::I64);
+    let pack_hi = f.new_val(Ty::I64);
+    f.blocks[hdr.index()].phis = vec![
+        Phi { dst: iv, ty: Ty::I64, args: vec![(pre, z64), (latch, iv_next)] },
+        Phi { dst: acc_lo, ty: Ty::I64, args: vec![(pre, z64), (latch, pack_lo)] },
+        Phi { dst: acc_hi, ty: Ty::I64, args: vec![(pre, z64), (latch, pack_hi)] },
+    ];
+
+    let mut h_insts = Vec::new();
+    let off = f.new_val(Ty::I64);
+    let p_cur = f.new_val(Ty::Ptr);
+    h_insts.push(Inst::IntBinImm { dst: off, ty: Ty::I64, op: IntBinOp::Shl, lhs: iv, imm: 4 });
+    h_insts.push(Inst::IntBin { dst: p_cur, ty: Ty::Ptr, op: IntBinOp::Add, lhs: pts_p, rhs: off });
+    let pv: [Val; 4] = std::array::from_fn(|c| {
+        let v = f.new_val(Ty::F32);
+        h_insts.push(Inst::Load { dst: v, ty: Ty::F32, ptr: p_cur, off: (c * 4) as i32 });
+        v
+    });
+    // Unpack 4 `f32` accumulators from `(acc_lo, acc_hi)`
+    let mut unpack2 = |src: Val| -> (Val, Val) {
+        let t0 = f.new_val(Ty::I32);
+        let f0 = f.new_val(Ty::F32);
+        let hi_sh = f.new_val(Ty::I64);
+        let t1 = f.new_val(Ty::I32);
+        let f1 = f.new_val(Ty::F32);
+        h_insts.push(Inst::Trunc { dst: t0, src_ty: Ty::I64, dst_ty: Ty::I32, src });
+        h_insts.push(Inst::Bitcast { dst: f0, dst_ty: Ty::F32, src: t0 });
+        h_insts.push(Inst::IntBinImm { dst: hi_sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: src, imm: 32 });
+        h_insts.push(Inst::Trunc { dst: t1, src_ty: Ty::I64, dst_ty: Ty::I32, src: hi_sh });
+        h_insts.push(Inst::Bitcast { dst: f1, dst_ty: Ty::F32, src: t1 });
+        (f0, f1)
+    };
+    let (a0, a1) = unpack2(acc_lo);
+    let (a2, a3) = unpack2(acc_hi);
+    let acc = [a0, a1, a2, a3];
+    let mut acc_next = [Val::INVALID; 4];
+    for r in 0..4 {
+        let mut cur = acc[r];
+        for c in 0..4 {
+            let prod = f.new_val(Ty::F32);
+            let sum = f.new_val(Ty::F32);
+            h_insts.push(Inst::FltBin { dst: prod, ty: Ty::F32, op: FltBinOp::FMul, lhs: m[c][r], rhs: pv[c] });
+            h_insts.push(Inst::FltBin { dst: sum, ty: Ty::F32, op: FltBinOp::FAdd, lhs: cur, rhs: prod });
+            cur = sum;
+        }
+        acc_next[r] = cur;
+    }
+    // Repack 4 `f32` results back into `I64` pairs `(pack_lo, pack_hi)`
+    let mut pack2 = |f0: Val, f1: Val, dst: Val| {
+        let b0 = f.new_val(Ty::I32);
+        let z0 = f.new_val(Ty::I64);
+        let b1 = f.new_val(Ty::I32);
+        let z1 = f.new_val(Ty::I64);
+        let s1 = f.new_val(Ty::I64);
+        h_insts.push(Inst::Bitcast { dst: b0, dst_ty: Ty::I32, src: f0 });
+        h_insts.push(Inst::ZExt { dst: z0, src_ty: Ty::I32, dst_ty: Ty::I64, src: b0 });
+        h_insts.push(Inst::Bitcast { dst: b1, dst_ty: Ty::I32, src: f1 });
+        h_insts.push(Inst::ZExt { dst: z1, src_ty: Ty::I32, dst_ty: Ty::I64, src: b1 });
+        h_insts.push(Inst::IntBinImm { dst: s1, ty: Ty::I64, op: IntBinOp::Shl, lhs: z1, imm: 32 });
+        h_insts.push(Inst::IntBin { dst, ty: Ty::I64, op: IntBinOp::Or, lhs: z0, rhs: s1 });
+    };
+    pack2(acc_next[0], acc_next[1], pack_lo);
+    pack2(acc_next[2], acc_next[3], pack_hi);
+    let bit0 = f.new_val(Ty::I64);
+    h_insts.push(Inst::IntBinImm { dst: bit0, ty: Ty::I64, op: IntBinOp::And, lhs: iv, imm: 1 });
+    f.blocks[hdr.index()].insts = h_insts;
+    f.blocks[hdr.index()].term =
+        Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: bit0, imm: 0, then_bb: branch_t, else_bb: latch };
+    f.blocks[branch_t.index()].term = Terminator::Jump(latch);
+    f.blocks[latch.index()].insts =
+        vec![Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+    f.blocks[latch.index()].term =
+        Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_next, rhs: n_it, then_bb: hdr, else_bb: exit };
+    f.blocks[exit.index()].insts = vec![
+        Inst::Store { ty: Ty::I64, ptr: out_p, off: 0, val: pack_lo },
+        Inst::Store { ty: Ty::I64, ptr: out_p, off: 8, val: pack_hi },
+    ];
+    f.blocks[exit.index()].term = Terminator::Ret(vec![]);
+    f.verify().unwrap();
+
+    // Part 2: Cross-block `VecPack`: `v = VecLoad` + `lo/hi = VecExtract(0/1, v)` in `bb0`, repacked in `bb1`!
+    let mut fp = SsaFn::new(1, "xblk_pack".into());
+    let b0 = fp.new_block();
+    let b1 = fp.new_block();
+    let pin = fp.new_val(Ty::Ptr);
+    let pout = fp.new_val(Ty::Ptr);
+    let v_in = fp.new_val(Ty::V128);
+    let elo = fp.new_val(Ty::I64);
+    let ehi = fp.new_val(Ty::I64);
+    fp.params = vec![(AbiReg::Gpr(0), Ty::Ptr, pin), (AbiReg::Gpr(1), Ty::Ptr, pout)];
+    fp.blocks[b0.index()].insts = vec![
+        Inst::Param { dst: pin, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+        Inst::Param { dst: pout, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+        Inst::VecLoad { dst: v_in, ptr: pin, off: 0 },
+        Inst::VecExtract { dst: elo, dst_ty: Ty::I64, elem: VecElem::I64, vec: v_in, lane: 0 },
+        Inst::VecExtract { dst: ehi, dst_ty: Ty::I64, elem: VecElem::I64, vec: v_in, lane: 1 },
+    ];
+    fp.blocks[b0.index()].term = Terminator::Jump(b1);
+    let sp = fp.new_val(Ty::V128);
+    let ins = fp.new_val(Ty::V128);
+    fp.blocks[b1.index()].insts = vec![
+        Inst::VecSplat { dst: sp, elem: VecElem::I64, src: elo },
+        Inst::VecInsert { dst: ins, elem: VecElem::I64, vec: sp, lane: 1, val: ehi },
+        Inst::VecStore { ptr: pout, off: 0, val: ins },
+    ];
+    fp.blocks[b1.index()].term = Terminator::Ret(vec![]);
+    fp.verify().unwrap();
+
+    for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
+        let mut fv = f.clone();
+        assert!(runs_of_stores(&mut fv, target) >= 1, "glam packed I64 loop must SLP-vectorize on {target:?}");
+        fv.verify().unwrap();
+        let hdr_fmuls = fv.blocks[hdr.index()]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::VecBin { elem: VecElem::F32, op: VecBinOp::FMul, .. }))
+            .count();
+        let hdr_fadds = fv.blocks[hdr.index()]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::VecBin { elem: VecElem::F32, op: VecBinOp::FAdd, .. }))
+            .count();
+        assert_eq!(hdr_fmuls, 4, "expected 4 VecBin(FMul) in packed glam hdr on {target:?}");
+        assert_eq!(hdr_fadds, 4, "expected 4 VecBin(FAdd) in packed glam hdr on {target:?}");
+
+        let mut fpv = fp.clone();
+        assert!(runs_of_stores(&mut fpv, target) >= 1, "cross-block VecPack must fold on {target:?}");
+        fpv.verify().unwrap();
+        assert!(
+            !fpv.blocks[b1.index()].insts.iter().any(|i| matches!(i, Inst::VecSplat { .. } | Inst::VecInsert { .. })),
+            "cross-block VecPack must eliminate VecSplat+VecInsert on {target:?}:\n{}",
+            crate::dump::text(&fpv)
+        );
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        use crate::vectorize::neon_tests::jit;
+        let mut fv = f.clone();
+        assert!(runs_of_stores(&mut fv, OptTarget::Arm64Macos) >= 1);
+        let mut fpv = fp.clone();
+        assert!(runs_of_stores(&mut fpv, OptTarget::Arm64Macos) >= 1);
+        let j = jit(vec![
+            crate::emit_a64::compile_fn(&f).expect("gs"),
+            crate::emit_a64::compile_fn(&fv).expect("gv"),
+            crate::emit_a64::compile_fn(&fpv).expect("xp"),
+        ]);
+        let gs: extern "C" fn(*const f32, *const f32, u64, *mut f32) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let gv: extern "C" fn(*const f32, *const f32, u64, *mut f32) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        let xp: extern "C" fn(*const u8, *mut u8) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f2")).unwrap()) };
+        let mat_data: [f32; 16] = [
+            1.5, -0.25, 0.5, 0.0, 0.75, 2.0, -0.5, 0.0, -0.25, 0.5, 0.75, 0.0, 10.0, -5.0, 3.0, 1.0,
+        ];
+        let pts_data: Vec<f32> = (0..64).map(|i| (i as f32) * 0.25 - 4.0).collect();
+        let (mut o0, mut o1) = ([0f32; 4], [0f32; 4]);
+        gs(mat_data.as_ptr(), pts_data.as_ptr(), 16, o0.as_mut_ptr());
+        gv(mat_data.as_ptr(), pts_data.as_ptr(), 16, o1.as_mut_ptr());
+        assert_eq!(o0.map(f32::to_bits), o1.map(f32::to_bits), "live JIT glam packed I64 mismatch!");
+
+        let src_b: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let mut dst_b = [0u8; 16];
+        xp(src_b.as_ptr(), dst_b.as_mut_ptr());
+        assert_eq!(dst_b, src_b, "live JIT cross-block VecPack mismatch!");
+    }
+}

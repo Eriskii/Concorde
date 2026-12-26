@@ -150,7 +150,7 @@ impl Solver<'_> {
             node.work = Work::Proj(pw);
             Step::Wait
         };
-        let (_, sel) = match sel_opt {
+        let (_, mut sel) = match sel_opt {
             Some(s) => s,
             None => {
                 if self.tcx.kind(args[0]) == tk::INFER {
@@ -178,6 +178,79 @@ impl Solver<'_> {
             term: tcx.alias(item, args),
             ..Default::default()
         };
+        let mut env_term: Option<u32> = None;
+        if sel.status == Status::Ok && sel.cand == CandKind::Env {
+            // An environment projection equality applies only when it matches the goal directly (`st.deferred`
+            // empty) or matches the winning `Clause::Trait` args (whose deferred equalities were already
+            // verified by `CANDEVAL`). Unrelated concrete projections can defer against any rigid head
+            // including type params (`<() as Has>::X: Convert<Item = U>` does NOT imply `<T as Convert>::Item
+            // = U` for `T: Convert`; docs/TYPES.md rule 664).
+            let cls = super::solver::env_clauses(self.table.envs, &self.envs, env);
+            let win_args = match cls.get(sel.rec as usize) {
+                Some(&Clause::Trait { args: wa, .. }) => Some(self.tcx.list(wa)),
+                _ => None,
+            };
+            env_term = with_ustate(0, |st| {
+                let mut found = None;
+                for &c in cls {
+                    if let Clause::Proj { item: it, args: a, term } = c
+                        && it == item
+                    {
+                        let al = self.tcx.list(a);
+                        if al == args {
+                            found = Some(term);
+                            break;
+                        }
+                        st.reset(0);
+                        if clause_matches(&self.tcx, al, args, st)
+                            && (st.deferred.is_empty()
+                                || win_args.is_some_and(|wa| {
+                                    al.len() >= ntr && al[..ntr] == wa[..] && al[ntr..] == args[ntr..]
+                                }))
+                        {
+                            found = Some(term);
+                            break;
+                        }
+                    }
+                }
+                found
+            });
+            // If `env` has a trait bound on a concrete/structural type (`Srgb: RgbStandard<Space = Srgb>`,
+            // `[T; N]: ArrayExt`) that does NOT constrain this associated item (`TransferFn`, `Item`), do not let
+            // the unconstrained `Env` clause shadow a concrete `Impl` (`palette` `rgb.rs:381`,
+            // `cast/as_components_traits.rs:222`). Re-select with `skip_env = 1` (still evaluating impl where-clauses
+            // in `env`); fall back to rigid if no unique `Impl` applies.
+            if env_term.is_none()
+                && env != 0
+                && args[0] != 0
+                && args[0] != UNSET
+                && args[0] & CONST_TAG == 0
+                && !matches!(
+                    self.tcx.kind(args[0]),
+                    tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_FREE | tk::INFER | tk::ERROR
+                )
+            {
+                let l = if args.len() == ntr { key.0[1] } else { self.tcx.intern_args_list(&args[..ntr]) };
+                // Must use `op::EVAL` (not `op::TRAIT`) so a lone impl's where-clauses are actually proved in `env`
+                // (otherwise `impl<I: Iterator> IntoIterator for I` on `&'a F` in `derive_more`/`strsim`, or
+                // `impl<T, I: SliceIndex<[T]>> Index<I> for [T]` in `hybrid-array`, or blanket `IntoCam16Unclamped`
+                // in `palette` would falsely select by header alone and corrupt rigid `Env` projections!), and
+                // require a non-blanket impl (`self_ty != tk::PARAM`).
+                let tkey_impl = Key([op::EVAL << 24 | trait_def & 0xFF_FFFF, l, env, 1]);
+                match self.child(g, tkey_impl, &mut last[0]) {
+                    None => return save_wait(&mut self.nodes[g as usize], reuse, last, sel_opt),
+                    Some(s2)
+                        if s2.1.status == Status::Ok
+                            && s2.1.cand == CandKind::Impl
+                            && self.tcx.kind(self.w.impls[s2.1.rec as usize].self_ty) != tk::PARAM =>
+                    {
+                        sel = s2.1;
+                        sel_opt = Some(s2);
+                    }
+                    Some(_) => return Step::Done(rigid_ans(&mut self.tcx)),
+                }
+            }
+        }
         let term = match sel.status {
             Status::Ok => match sel.cand {
                 CandKind::Impl => {
@@ -222,47 +295,10 @@ impl Solver<'_> {
                         }
                     }
                 }
-                CandKind::Env => {
-                    // An environment projection equality applies only when it matches the goal directly (`st.deferred`
-                    // empty) or matches the winning `Clause::Trait` args (whose deferred equalities were already
-                    // verified by `CANDEVAL`). Unrelated concrete projections can defer against any rigid head
-                    // including type params (`<() as Has>::X: Convert<Item = U>` does NOT imply `<T as Convert>::Item
-                    // = U` for `T: Convert`; docs/TYPES.md rule 664).
-                    let cls = super::solver::env_clauses(self.table.envs, &self.envs, env);
-                    let win_args = match cls.get(sel.rec as usize) {
-                        Some(&Clause::Trait { args: wa, .. }) => Some(self.tcx.list(wa)),
-                        _ => None,
-                    };
-                    let found = with_ustate(0, |st| {
-                        let mut found = None;
-                        for &c in cls {
-                            if let Clause::Proj { item: it, args: a, term } = c
-                                && it == item
-                            {
-                                let al = self.tcx.list(a);
-                                if al == args {
-                                    found = Some(term);
-                                    break;
-                                }
-                                st.reset(0);
-                                if clause_matches(&self.tcx, al, args, st)
-                                    && (st.deferred.is_empty()
-                                        || win_args.is_some_and(|wa| {
-                                            al.len() >= ntr && al[..ntr] == wa[..] && al[ntr..] == args[ntr..]
-                                        }))
-                                {
-                                    found = Some(term);
-                                    break;
-                                }
-                            }
-                        }
-                        found
-                    });
-                    match found {
-                        Some(t) => Some(t),
-                        None => return Step::Done(rigid_ans(&mut self.tcx)),
-                    }
-                }
+                CandKind::Env => match env_term {
+                    Some(t) => Some(t),
+                    None => return Step::Done(rigid_ans(&mut self.tcx)),
+                },
                 CandKind::Builtin => match self.builtin_proj(item, args) {
                     BiProj::Term(t) => Some(t),
                     // `<T as Pointee>::Metadata` of a type the environment knows to be `Sized` is `()`.
@@ -271,10 +307,16 @@ impl Solver<'_> {
                     {
                         Some(crate::consts::ty::UNIT)
                     }
-                    BiProj::Rigid => return Step::Done(rigid_ans(&mut self.tcx)),
-                    // An alias-bound selection (`assemble`, `alias_bound_args`) of a trait that is not built in: the
-                    // projection on the alias is rigid.
-                    BiProj::Unsupported if sel.rec == 0 && self.w.lk(trait_def) == 0 => {
+                    BiProj::Rigid => match self.alias_bound_proj(item, args) {
+                        Some(t) => Some(t),
+                        None => return Step::Done(rigid_ans(&mut self.tcx)),
+                    },
+                    // An alias-bound selection (`assemble`, `alias_bound_args`) — including lang traits (`Iterator`,
+                    // `Future`, `Deref`, `AsyncIterator`) whose `builtin_proj` only handles coroutines/closures and
+                    // returns `Unsupported` on `ALIAS_PROJ` (`hybrid-array` `ArraySize::ArrayType<T>: IntoIterator<Item = T>`).
+                    BiProj::Unsupported
+                        if sel.rec == 0 && (self.w.lk(trait_def) == 0 || self.tcx.kind(args[0]) == tk::ALIAS_PROJ) =>
+                    {
                         match self.alias_bound_proj(item, args) {
                             Some(t) => Some(t),
                             None => return Step::Done(rigid_ans(&mut self.tcx)),

@@ -614,6 +614,11 @@ impl Rw<'_, '_> {
             (tk::REF | tk::REF_MUT, k::TY_REF) => {
                 d.children(n).into_iter().filter(|&c| d.kind(c) != k::LIFETIME).collect()
             }
+            (tk::FN_PTR, k::TY_FN) => d
+                .children(n)
+                .into_iter()
+                .filter(|&c| (k::TY_PATH..=k::TY_TYPEOF).contains(&d.kind(c)))
+                .collect(),
             (tk::ADT | tk::ALIAS_FREE, k::TY_PATH) => seg_type_args(d, n),
             (tk::ALIAS_PROJ, k::TY_PATH) if d.flags(n) & k::F_QSELF != 0 => {
                 let kids = d.children(n);

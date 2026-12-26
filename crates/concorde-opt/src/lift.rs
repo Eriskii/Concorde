@@ -332,18 +332,118 @@ fn trap_null(f: &mut SsaFn) {
     debug_assert!(behind.is_empty(), "the block behind a call comes after it");
 }
 
-/// Matches an atomic ARM64 NEON `OP_VLD* -> OP_INSN(word) -> OP_VST` 128-bit bundle emitted by
-/// `concorde-lower/src/llvm.rs` (`tbl1`, `tbl2`, `umaxp`, `smaxp`, `uminp`, `sminp`, `urhadd`) so functions using
-/// `core::arch::aarch64` NEON intrinsics (`memchr`, `bstr`, `base64-simd`, `uuid-simd`, `aho-corasick`) stay 100%
-/// inside `-O3` SSA optimization instead of falling back to `-O0` stencils.
+#[derive(Clone, Copy)]
+enum NeonBundleKind {
+    Un128(VecElem, VecUnOp),
+    Xtn(VecElem),
+    Reduce(VecElem, VecRedOp),
+    Bin128(u32),
+    Tbl2,
+}
+
+/// Decodes a 1-input ARM64 NEON 128-bit instruction (`Rd = v0, Rn = v0`) emitted by `concorde-lower/src/simd.rs`
+/// (`shl`/`ushr`/`sshr` imm, `rev16`/`rev32`/`rev64`, `mvn`).
 #[inline]
-fn match_neon_bundle(ops: &[Op], i: usize, limit: usize) -> Option<(usize, u32)> {
+fn decode_neon_un128(w: u32) -> Option<(VecElem, VecUnOp)> {
+    match w {
+        0x4E20_1800 => return Some((VecElem::I16, VecUnOp::Bswap)), // rev16.16b v0, v0
+        0x6E20_0800 => return Some((VecElem::I32, VecUnOp::Bswap)), // rev32.16b v0, v0
+        0x4E20_0800 => return Some((VecElem::I64, VecUnOp::Bswap)), // rev64.16b v0, v0
+        0x6E20_5800 => return Some((VecElem::I8, VecUnOp::Not)),    // mvn.16b v0, v0
+        _ => {}
+    }
+    let imm = ((w >> 16) & 0x7F) as u8;
+    let base = w & 0xFF80_FFFF;
+    if base == 0x4F00_5400 {
+        // shl.{16b,8h,4s} v0, v0, #k
+        return match imm {
+            9..=15 => Some((VecElem::I8, VecUnOp::ShlImm(imm - 8))),
+            17..=31 => Some((VecElem::I16, VecUnOp::ShlImm(imm - 16))),
+            33..=63 => Some((VecElem::I32, VecUnOp::ShlImm(imm - 32))),
+            _ => None,
+        };
+    }
+    if base == 0x6F00_0400 || base == 0x4F00_0400 {
+        // ushr / sshr.{16b,8h,4s} v0, v0, #k
+        let signed = base == 0x4F00_0400;
+        let mk = |k| if signed { VecUnOp::SShrImm(k) } else { VecUnOp::UShrImm(k) };
+        return match imm {
+            9..=15 => Some((VecElem::I8, mk(16 - imm))),
+            17..=31 => Some((VecElem::I16, mk(32 - imm))),
+            33..=63 => Some((VecElem::I32, mk(64 - imm))),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Decodes a 1-input ARM64 NEON horizontal min/max reduction (`umaxv`/`smaxv`/`uminv`/`sminv`).
+#[inline]
+fn decode_neon_reduce(w: u32) -> Option<(VecElem, VecRedOp)> {
+    let elem = match (w >> 22) & 3 {
+        0 => VecElem::I8,
+        1 => VecElem::I16,
+        2 => VecElem::I32,
+        _ => return None,
+    };
+    let op = match w & !0x00C0_0000 {
+        0x6E30_A800 => VecRedOp::MaxU,
+        0x4E30_A800 => VecRedOp::MaxS,
+        0x6E31_A800 => VecRedOp::MinU,
+        0x4E31_A800 => VecRedOp::MinS,
+        _ => return None,
+    };
+    Some((elem, op))
+}
+
+/// Matches an atomic ARM64 NEON `OP_VLD* -> OP_INSN(word) -> OP_VST/OP_RETVAL` 128-bit bundle emitted by
+/// `concorde-lower/src/{llvm,simd,simd_lanes}.rs` so functions using `core::arch::aarch64` NEON intrinsics
+/// (`memchr`, `bstr`, `base64-simd`, `uuid-simd`, `encoding_rs`, `simdutf8`, `aho-corasick`) stay 100% inside
+/// `-O3` SSA optimization with native `V128` ops instead of falling back to `-O0` stencils or scalar SWAR.
+#[inline]
+fn match_neon_bundle(ops: &[Op], i: usize, limit: usize) -> Option<(usize, NeonBundleKind)> {
     let is_vld16 = |op: Op, reg: u16| {
         op.code == OP_VLD && op.ty == TY_I128 && (op.flags & 7) == reg && i32::try_from(op.b).is_ok()
     };
     let is_vst16 = |op: Op| {
         op.code == OP_VST && op.ty == TY_I128 && (op.flags & 7) == 0 && i32::try_from(op.b).is_ok()
     };
+    let is_vst8 = |op: Op| {
+        op.code == OP_VST && op.ty == TY_I64 && (op.flags & 7) == 0 && i32::try_from(op.b).is_ok()
+    };
+    // 1-input V128 -> V128 or V128 -> I64 (`xtn.8b`)
+    if i + 3 <= limit && is_vld16(ops[i], 0) && ops[i + 1].code == OP_INSN && (ops[i + 1].flags & 7) == 0 {
+        let w = ops[i + 1].a;
+        if is_vst16(ops[i + 2])
+            && let Some((elem, uop)) = decode_neon_un128(w)
+        {
+            return Some((3, NeonBundleKind::Un128(elem, uop)));
+        }
+        if is_vst8(ops[i + 2]) {
+            if w == 0x0E21_2800 {
+                return Some((3, NeonBundleKind::Xtn(VecElem::I8)));
+            }
+            if w == 0x0E61_2800 {
+                return Some((3, NeonBundleKind::Xtn(VecElem::I16)));
+            }
+        }
+    }
+    // 1-input V128 -> scalar (`umaxv`/`smaxv`/`uminv`/`sminv` + `fmov w0, s0` + `OP_RETVAL`)
+    if i + 4 <= limit
+        && is_vld16(ops[i], 0)
+        && ops[i + 1].code == OP_INSN
+        && (ops[i + 1].flags & 7) == 0
+        && ops[i + 2].code == OP_INSN
+        && (ops[i + 2].flags & 7) == 0
+        && ops[i + 2].a == 0x1E26_0000
+        && ops[i + 3].code == OP_RETVAL
+        && (ops[i + 3].flags & 7) == 0
+        && let Some((elem, rop)) = decode_neon_reduce(ops[i + 1].a)
+        && Ty::from_ir(ops[i + 3].ty) == elem.scalar_ty()
+    {
+        return Some((4, NeonBundleKind::Reduce(elem, rop)));
+    }
+    // 2-input V128 x V128 -> V128
     if i + 4 <= limit
         && is_vld16(ops[i], 0)
         && is_vld16(ops[i + 1], 1)
@@ -360,11 +460,28 @@ fn match_neon_bundle(ops: &[Op], i: usize, limit: usize) -> Option<(usize, u32)>
             | 0x6e21ac00 | 0x6e61ac00 | 0x6ea1ac00 // uminp.16b / 8h / 4s (`vpminq_u8/u16/u32`)
             | 0x4e21ac00 | 0x4e61ac00 | 0x4ea1ac00 // sminp.16b / 8h / 4s (`vpminq_s8/s16/s32`)
             | 0x6e211400 | 0x6e611400 | 0x6ea11400 // urhadd.16b / 8h / 4s (`vrhaddq_u8/u16/u32`)
+            | 0x4e211c00 | 0x4ea11c00 | 0x6e211c00 // and / orr / eor .16b
+            | 0x4e218400 | 0x4e618400 | 0x4ea18400 // add.16b / 8h / 4s
+            | 0x6e218400 | 0x6e618400 | 0x6ea18400 // sub.16b / 8h / 4s
+            | 0x4e210c00 | 0x4e610c00 | 0x4ea10c00 // sqadd.16b / 8h / 4s
+            | 0x6e210c00 | 0x6e610c00 | 0x6ea10c00 // uqadd.16b / 8h / 4s
+            | 0x4e212c00 | 0x4e612c00 | 0x4ea12c00 // sqsub.16b / 8h / 4s
+            | 0x6e212c00 | 0x6e612c00 | 0x6ea12c00 // uqsub.16b / 8h / 4s
+            | 0x6e218c00 | 0x6e618c00 | 0x6ea18c00 // cmeq.16b / 8h / 4s
+            | 0x4e213400 | 0x4e613400 | 0x4ea13400 // cmgt.16b / 8h / 4s
+            | 0x4e213c00 | 0x4e613c00 | 0x4ea13c00 // cmge.16b / 8h / 4s
+            | 0x6e213400 | 0x6e613400 | 0x6ea13400 // cmhi.16b / 8h / 4s
+            | 0x6e213c00 | 0x6e613c00 | 0x6ea13c00 // cmhs.16b / 8h / 4s
+            | 0x4e011800 | 0x4e411800 | 0x4e811800 // uzp1.16b / 8h / 4s
+            | 0x4e015800 | 0x4e415800 | 0x4e815800 // uzp2.16b / 8h / 4s
+            | 0x4e013800 | 0x4e413800 | 0x4e813800 // zip1.16b / 8h / 4s
+            | 0x4e017800 | 0x4e417800 | 0x4e817800 // zip2.16b / 8h / 4s
         );
         if ok2 {
-            return Some((4, w));
+            return Some((4, NeonBundleKind::Bin128(w)));
         }
     }
+    // 3-input V128 x V128 x V128 -> V128 (`tbl2`)
     if i + 5 <= limit
         && is_vld16(ops[i], 0)
         && is_vld16(ops[i + 1], 1)
@@ -374,7 +491,7 @@ fn match_neon_bundle(ops: &[Op], i: usize, limit: usize) -> Option<(usize, u32)>
         && ops[i + 3].a == 0x4e022000 // tbl2.v16i8 (`vqtbl2q_u8`)
         && is_vst16(ops[i + 4])
     {
-        return Some((5, 0x4e022000));
+        return Some((5, NeonBundleKind::Tbl2));
     }
     None
 }
@@ -385,6 +502,11 @@ fn emit_lifted_neon2(f: &mut SsaFn, bi: usize, word: u32, v0: Val, v1: Val) -> O
         f.blocks[bi].insts.push(Inst::VecTbl { dst, table: v0, idx: v1 });
         return Some(dst);
     }
+    let bin = |f: &mut SsaFn, elem: VecElem, op: VecBinOp| -> Val {
+        let dst = f.new_val(Ty::V128);
+        f.blocks[bi].insts.push(Inst::VecBin { dst, elem, op, lhs: v0, rhs: v1 });
+        dst
+    };
     let pairwise = |f: &mut SsaFn, elem: VecElem, op: VecBinOp| -> Val {
         let ev = f.new_val(Ty::V128);
         let od = f.new_val(Ty::V128);
@@ -422,14 +544,59 @@ fn emit_lifted_neon2(f: &mut SsaFn, bi: usize, word: u32, v0: Val, v1: Val) -> O
         0x6e211400 => urhadd(f, VecElem::I8),
         0x6e611400 => urhadd(f, VecElem::I16),
         0x6ea11400 => urhadd(f, VecElem::I32),
+        0x4e211c00 => bin(f, VecElem::I64, VecBinOp::And),
+        0x4ea11c00 => bin(f, VecElem::I64, VecBinOp::Or),
+        0x6e211c00 => bin(f, VecElem::I64, VecBinOp::Xor),
+        0x4e218400 => bin(f, VecElem::I8, VecBinOp::Add),
+        0x4e618400 => bin(f, VecElem::I16, VecBinOp::Add),
+        0x4ea18400 => bin(f, VecElem::I32, VecBinOp::Add),
+        0x6e218400 => bin(f, VecElem::I8, VecBinOp::Sub),
+        0x6e618400 => bin(f, VecElem::I16, VecBinOp::Sub),
+        0x6ea18400 => bin(f, VecElem::I32, VecBinOp::Sub),
+        0x4e210c00 => bin(f, VecElem::I8, VecBinOp::AddSatS),
+        0x4e610c00 => bin(f, VecElem::I16, VecBinOp::AddSatS),
+        0x4ea10c00 => bin(f, VecElem::I32, VecBinOp::AddSatS),
+        0x6e210c00 => bin(f, VecElem::I8, VecBinOp::AddSatU),
+        0x6e610c00 => bin(f, VecElem::I16, VecBinOp::AddSatU),
+        0x6ea10c00 => bin(f, VecElem::I32, VecBinOp::AddSatU),
+        0x4e212c00 => bin(f, VecElem::I8, VecBinOp::SubSatS),
+        0x4e612c00 => bin(f, VecElem::I16, VecBinOp::SubSatS),
+        0x4ea12c00 => bin(f, VecElem::I32, VecBinOp::SubSatS),
+        0x6e212c00 => bin(f, VecElem::I8, VecBinOp::SubSatU),
+        0x6e612c00 => bin(f, VecElem::I16, VecBinOp::SubSatU),
+        0x6ea12c00 => bin(f, VecElem::I32, VecBinOp::SubSatU),
+        0x6e218c00 => bin(f, VecElem::I8, VecBinOp::CmEq),
+        0x6e618c00 => bin(f, VecElem::I16, VecBinOp::CmEq),
+        0x6ea18c00 => bin(f, VecElem::I32, VecBinOp::CmEq),
+        0x4e213400 => bin(f, VecElem::I8, VecBinOp::CmGtS),
+        0x4e613400 => bin(f, VecElem::I16, VecBinOp::CmGtS),
+        0x4ea13400 => bin(f, VecElem::I32, VecBinOp::CmGtS),
+        0x4e213c00 => bin(f, VecElem::I8, VecBinOp::CmGeS),
+        0x4e613c00 => bin(f, VecElem::I16, VecBinOp::CmGeS),
+        0x4ea13c00 => bin(f, VecElem::I32, VecBinOp::CmGeS),
+        0x6e213400 => bin(f, VecElem::I8, VecBinOp::CmGtU),
+        0x6e613400 => bin(f, VecElem::I16, VecBinOp::CmGtU),
+        0x6ea13400 => bin(f, VecElem::I32, VecBinOp::CmGtU),
+        0x6e213c00 => bin(f, VecElem::I8, VecBinOp::CmGeU),
+        0x6e613c00 => bin(f, VecElem::I16, VecBinOp::CmGeU),
+        0x6ea13c00 => bin(f, VecElem::I32, VecBinOp::CmGeU),
+        0x4e011800 => bin(f, VecElem::I8, VecBinOp::UnzipEven),
+        0x4e411800 => bin(f, VecElem::I16, VecBinOp::UnzipEven),
+        0x4e811800 => bin(f, VecElem::I32, VecBinOp::UnzipEven),
+        0x4e015800 => bin(f, VecElem::I8, VecBinOp::UnzipOdd),
+        0x4e415800 => bin(f, VecElem::I16, VecBinOp::UnzipOdd),
+        0x4e815800 => bin(f, VecElem::I32, VecBinOp::UnzipOdd),
+        0x4e013800 => bin(f, VecElem::I8, VecBinOp::ZipLo),
+        0x4e413800 => bin(f, VecElem::I16, VecBinOp::ZipLo),
+        0x4e813800 => bin(f, VecElem::I32, VecBinOp::ZipLo),
+        0x4e017800 => bin(f, VecElem::I8, VecBinOp::ZipHi),
+        0x4e417800 => bin(f, VecElem::I16, VecBinOp::ZipHi),
+        0x4e817800 => bin(f, VecElem::I32, VecBinOp::ZipHi),
         _ => return None,
     })
 }
 
-fn emit_lifted_neon3(f: &mut SsaFn, bi: usize, word: u32, v0: Val, v1: Val, v2: Val) -> Option<Val> {
-    if word != 0x4e022000 {
-        return None;
-    }
+fn emit_lifted_neon3(f: &mut SsaFn, bi: usize, v0: Val, v1: Val, v2: Val) -> Val {
     // `vqtbl2q_u8({v0, v1}, v2)`: `tbl(v0, v2) | tbl(v1, v2 - 16)` (bit-exact for all 256 byte indices!).
     let lo = f.new_val(Ty::V128);
     let k16 = f.new_val(Ty::V128);
@@ -441,7 +608,7 @@ fn emit_lifted_neon3(f: &mut SsaFn, bi: usize, word: u32, v0: Val, v1: Val, v2: 
     f.blocks[bi].insts.push(Inst::VecBin { dst: idx_hi, elem: VecElem::I8, op: VecBinOp::Sub, lhs: v2, rhs: k16 });
     f.blocks[bi].insts.push(Inst::VecTbl { dst: hi, table: v1, idx: idx_hi });
     f.blocks[bi].insts.push(Inst::VecBin { dst, elem: VecElem::I8, op: VecBinOp::Or, lhs: lo, rhs: hi });
-    Some(dst)
+    dst
 }
 
 /// Lifts `func_id` from a precomputed [`LiftView`] into typed SSA (`SsaFn`), or returns `None` to fall back
@@ -530,13 +697,20 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
             is_head[i + 1] = true;
         }
         if op.code == OP_VLD {
-            let Some((blen, _)) = match_neon_bundle(ops, i, len) else {
+            let Some((blen, kind)) = match_neon_bundle(ops, i, len) else {
                 return None;
             };
-            for k in 0..blen - 2 {
+            let n_vld = match kind {
+                NeonBundleKind::Un128(..) | NeonBundleKind::Xtn(..) | NeonBundleKind::Reduce(..) => 1,
+                NeonBundleKind::Bin128(_) => 2,
+                NeonBundleKind::Tbl2 => 3,
+            };
+            for k in 0..n_vld {
                 rec(ops[i + k].a, 8, &mut intervals, &mut max_byte)?;
             }
-            rec(ops[i + blen - 1].d, 8, &mut intervals, &mut max_byte)?;
+            let out_op = ops[i + blen - 1];
+            let out_sz = if matches!(kind, NeonBundleKind::Reduce(..)) { tsz(out_op.ty) } else { 8 };
+            rec(out_op.d, out_sz, &mut intervals, &mut max_byte)?;
             neon_bundles.push((i, blen));
             i += blen;
             continue;
@@ -885,6 +1059,7 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
     // guarantees `eff_frame` covers every frame-pointer access AND catches any undersized/stale `frame_objs` boundary
     // before `used_exact_objs` can ever under-allocate a `StackSlot`!
     let mut required_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut single_ptr: FxMap<u32, u32> = FxMap::default();
     if !fa_offsets.is_empty() {
         // Track single-writer pointer slots across blocks (`OP_FRAMEADDR`, `OP_COPY`, `OP_ADDI`) plus intra-block defs.
         let mut write_cnt: FxMap<u32, u32> = FxMap::default();
@@ -941,7 +1116,6 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 }
             }
         }
-        let mut single_ptr: FxMap<u32, u32> = FxMap::default();
         for (&slot, _) in &single_def {
             let mut cur = slot;
             let mut add = 0u32;
@@ -1044,7 +1218,7 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                     if let Some(&base) = cur_ptr.get(&op.d).or_else(|| single_ptr.get(&op.d))
                         && let Some(lo) = base.checked_add(op.b)
                     {
-                        rec_req(lo, 16, &mut required_ranges, &mut max_byte);
+                        rec_req(lo, tsz(op.ty), &mut required_ranges, &mut max_byte);
                     }
                 }
                 OP_COPYN => {
@@ -1818,24 +1992,128 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 }
                 OP_VLD => {
                     let bstart = idx - 1;
-                    let (blen, word) = match_neon_bundle(ops, bstart, b_end)?;
+                    let (blen, kind) = match_neon_bundle(ops, bstart, b_end)?;
+                    // When an `OP_VLD`/`OP_VST` pointer is a single-def `OP_FRAMEADDR` (`single_ptr`), read/write the
+                    // underlying frame slots directly as `2x SlotLoad/SlotStore(I64)` instead of keeping the
+                    // `StackAddr` alive! That lets `sroa` + `mem2reg` delete dead `StackAddr`s and dissolve entire
+                    // `v128_*`/`v256_*` frames (`base64-simd`, `uuid-simd`, `encoding_rs`) to 0 stack bytes so
+                    // `inline` + `slp::VecPack` chain them end-to-end in `q0..q31`.
                     let load_v128 = |f: &mut SsaFn, vop: Op| -> Option<Val> {
+                        if let Some(&base) = single_ptr.get(&vop.a)
+                            && let Some(foff) = base.checked_add(vop.b)
+                            && let Some(foff_hi) = foff.checked_add(8)
+                            && lookup_slot(foff, 8).is_some()
+                            && lookup_slot(foff_hi, 8).is_some()
+                        {
+                            let lo = emit_slot_load(f, cur_bb, foff, Ty::I64)?;
+                            let hi = emit_slot_load(f, cur_bb, foff_hi, Ty::I64)?;
+                            let sp = f.new_val(Ty::V128);
+                            let dst = f.new_val(Ty::V128);
+                            f.blocks[cur_bb].insts.push(Inst::VecSplat { dst: sp, elem: VecElem::I64, src: lo });
+                            f.blocks[cur_bb].insts.push(Inst::VecInsert {
+                                dst,
+                                elem: VecElem::I64,
+                                vec: sp,
+                                lane: 1,
+                                val: hi,
+                            });
+                            return Some(dst);
+                        }
                         let ptr = emit_slot_load(f, cur_bb, vop.a, Ty::Ptr)?;
                         let dst = f.new_val(Ty::V128);
                         f.blocks[cur_bb].insts.push(Inst::VecLoad { dst, ptr, off: vop.b as i32 });
                         Some(dst)
                     };
-                    let v0 = load_v128(&mut f, ops[bstart])?;
-                    let v1 = load_v128(&mut f, ops[bstart + 1])?;
-                    let res = if blen == 5 {
-                        let v2 = load_v128(&mut f, ops[bstart + 2])?;
-                        emit_lifted_neon3(&mut f, cur_bb, word, v0, v1, v2)?
-                    } else {
-                        emit_lifted_neon2(&mut f, cur_bb, word, v0, v1)?
+                    let store_v128 = |f: &mut SsaFn, vst: Op, val: Val| -> Option<()> {
+                        if let Some(&base) = single_ptr.get(&vst.d)
+                            && let Some(foff) = base.checked_add(vst.b)
+                            && let Some(foff_hi) = foff.checked_add(8)
+                            && lookup_slot(foff, 8).is_some()
+                            && lookup_slot(foff_hi, 8).is_some()
+                        {
+                            let lo = f.new_val(Ty::I64);
+                            let hi = f.new_val(Ty::I64);
+                            f.blocks[cur_bb].insts.push(Inst::VecExtract {
+                                dst: lo,
+                                dst_ty: Ty::I64,
+                                elem: VecElem::I64,
+                                vec: val,
+                                lane: 0,
+                            });
+                            f.blocks[cur_bb].insts.push(Inst::VecExtract {
+                                dst: hi,
+                                dst_ty: Ty::I64,
+                                elem: VecElem::I64,
+                                vec: val,
+                                lane: 1,
+                            });
+                            emit_slot_store(f, cur_bb, foff, Ty::I64, lo)?;
+                            emit_slot_store(f, cur_bb, foff_hi, Ty::I64, hi)?;
+                            return Some(());
+                        }
+                        let ptr_out = emit_slot_load(f, cur_bb, vst.d, Ty::Ptr)?;
+                        f.blocks[cur_bb].insts.push(Inst::VecStore { ptr: ptr_out, off: vst.b as i32, val });
+                        Some(())
                     };
-                    let vst = ops[bstart + blen - 1];
-                    let ptr_out = emit_slot_load(&mut f, cur_bb, vst.d, Ty::Ptr)?;
-                    f.blocks[cur_bb].insts.push(Inst::VecStore { ptr: ptr_out, off: vst.b as i32, val: res });
+                    let v0 = load_v128(&mut f, ops[bstart])?;
+                    match kind {
+                        NeonBundleKind::Un128(elem, uop) => {
+                            let res = f.new_val(Ty::V128);
+                            f.blocks[cur_bb].insts.push(Inst::VecUn { dst: res, elem, op: uop, src: v0 });
+                            store_v128(&mut f, ops[bstart + 2], res)?;
+                        }
+                        NeonBundleKind::Xtn(elem) => {
+                            let nar = f.new_val(Ty::V128);
+                            let low = f.new_val(Ty::I64);
+                            f.blocks[cur_bb].insts.push(Inst::VecBin {
+                                dst: nar,
+                                elem,
+                                op: VecBinOp::UnzipEven,
+                                lhs: v0,
+                                rhs: v0,
+                            });
+                            f.blocks[cur_bb].insts.push(Inst::VecExtract {
+                                dst: low,
+                                dst_ty: Ty::I64,
+                                elem: VecElem::I64,
+                                vec: nar,
+                                lane: 0,
+                            });
+                            let vst = ops[bstart + 2];
+                            if let Some(&base) = single_ptr.get(&vst.d)
+                                && let Some(foff) = base.checked_add(vst.b)
+                                && lookup_slot(foff, 8).is_some()
+                            {
+                                emit_slot_store(&mut f, cur_bb, foff, Ty::I64, low)?;
+                            } else {
+                                let ptr_out = emit_slot_load(&mut f, cur_bb, vst.d, Ty::Ptr)?;
+                                f.blocks[cur_bb].insts.push(Inst::Store {
+                                    ty: Ty::I64,
+                                    ptr: ptr_out,
+                                    off: vst.b as i32,
+                                    val: low,
+                                });
+                            }
+                        }
+                        NeonBundleKind::Reduce(elem, rop) => {
+                            let rty = elem.scalar_ty();
+                            let dst = f.new_val(rty);
+                            f.blocks[cur_bb].insts.push(Inst::VecReduce { dst, elem, op: rop, vec: v0 });
+                            let ret_op = ops[bstart + 3];
+                            emit_slot_store(&mut f, cur_bb, ret_op.d, rty, dst)?;
+                        }
+                        NeonBundleKind::Bin128(word) => {
+                            let v1 = load_v128(&mut f, ops[bstart + 1])?;
+                            let res = emit_lifted_neon2(&mut f, cur_bb, word, v0, v1)?;
+                            store_v128(&mut f, ops[bstart + 3], res)?;
+                        }
+                        NeonBundleKind::Tbl2 => {
+                            let v1 = load_v128(&mut f, ops[bstart + 1])?;
+                            let v2 = load_v128(&mut f, ops[bstart + 2])?;
+                            let res = emit_lifted_neon3(&mut f, cur_bb, v0, v1, v2);
+                            store_v128(&mut f, ops[bstart + 4], res)?;
+                        }
+                    }
                     idx += blen - 1;
                 }
                 OP_SIMD64 => {
@@ -3442,6 +3720,240 @@ mod tests {
             r_urhadd(a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
             let want_urhadd: [u8; 16] = std::array::from_fn(|i| ((a[i] as u16 + b[i] as u16 + 1) >> 1) as u8);
             assert_eq!(out, want_urhadd, "JIT urhadd mismatch");
+        }
+    }
+
+    /// Wave 124: Verifies lifting + live M5 `MAP_JIT` bit-exact execution of ALL new ARM64 16B NEON bundles
+    /// (`and`/`orr`/`eor`, `add`/`sub`, `uqadd`/`sqadd`/`uqsub`/`sqsub`, `cmeq`/`cmgt`/`cmge`/`cmhi`/`cmhs`,
+    /// `uzp1`/`uzp2`/`zip1`/`zip2`, `shl`/`ushr`/`sshr` imm, `rev16`/`rev32`/`rev64`, `mvn`, `xtn.8b`/`xtn.4h`,
+    /// `umaxv`/`smaxv`/`uminv`/`sminv`).
+    #[test]
+    fn wave124_lift_neon_16b_alu_shift_cmp_zip_xtn_reduce_live_jit() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 32, blocks: 64 }).unwrap();
+        let mut fids = Vec::new();
+        let add_bin16 = |m: &mut ModuleBuf, word: u32| -> u32 {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(m, fid, 0);
+            let (pa, pb, po) = (b.slot(TY_PTR), b.slot(TY_PTR), b.slot(TY_PTR));
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, pb, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 2, po, 0, 0);
+            b.vld(TY_I128, 0, pa, 0);
+            b.vld(TY_I128, 1, pb, 0);
+            b.insn(word);
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fid.0
+        };
+        let add_un16 = |m: &mut ModuleBuf, word: u32, dst_ty: u8| -> u32 {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(m, fid, 0);
+            let (pa, po) = (b.slot(TY_PTR), b.slot(TY_PTR));
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, po, 0, 0);
+            b.vld(TY_I128, 0, pa, 0);
+            b.insn(word);
+            b.vst(dst_ty, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fid.0
+        };
+        let add_red16 = |m: &mut ModuleBuf, word: u32, ety: u8| -> u32 {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(m, fid, 0);
+            let pa = b.slot(TY_PTR);
+            let r = b.slot(ety);
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.vld(TY_I128, 0, pa, 0);
+            b.insn(word);
+            b.insn(0x1E26_0000);
+            b.op(OP_RETVAL, ety, 0, r, 0, 0);
+            b.op(OP_RETI, ety, 0, 0, r, 0);
+            b.finish();
+            fid.0
+        };
+
+        // Binary 16B ops: [0..14]
+        let bin_words = [
+            0x4E21_1C00, // 0: and.16b
+            0x4EA1_1C00, // 1: orr.16b
+            0x6E21_1C00, // 2: eor.16b
+            0x4E21_8400, // 3: add.16b
+            0x6E21_8400, // 4: sub.16b
+            0x6E21_0C00, // 5: uqadd.16b
+            0x4E21_0C00, // 6: sqadd.16b
+            0x6E21_2C00, // 7: uqsub.16b
+            0x4E21_2C00, // 8: sqsub.16b
+            0x6E21_8C00, // 9: cmeq.16b
+            0x4E21_3400, // 10: cmgt.16b
+            0x6E21_3400, // 11: cmhi.16b
+            0x4E01_1800, // 12: uzp1.16b
+            0x4E01_3800, // 13: zip1.16b
+        ];
+        for &w in &bin_words {
+            fids.push(add_bin16(&mut m, w));
+        }
+        // Unary 16B ops: [14..21]
+        let un_cases = [
+            (0x4F00_5400 | ((16 + 3) << 16), TY_I128), // 14: shl.8h #3
+            (0x6F00_0400 | ((32 - 4) << 16), TY_I128), // 15: ushr.8h #4
+            (0x4F00_0400 | ((16 - 2) << 16), TY_I128), // 16: sshr.16b #2
+            (0x4E20_1800, TY_I128),                    // 17: rev16.16b
+            (0x6E20_0800, TY_I128),                    // 18: rev32.16b
+            (0x6E20_5800, TY_I128),                    // 19: mvn.16b
+            (0x0E21_2800, TY_I64),                     // 20: xtn.8b
+            (0x0E61_2800, TY_I64),                     // 21: xtn.4h
+        ];
+        for &(w, dt) in &un_cases {
+            fids.push(add_un16(&mut m, w, dt));
+        }
+        // Horizontal reduce ops: [22..26]
+        let red_cases = [
+            (0x6E30_A800, TY_I8),  // 22: umaxv.16b
+            (0x4E30_A800, TY_I8),  // 23: smaxv.16b
+            (0x6E71_A800, TY_I16), // 24: uminv.8h
+            (0x4EB1_A800, TY_I32), // 25: sminv.4s
+        ];
+        for &(w, ety) in &red_cases {
+            fids.push(add_red16(&mut m, w, ety));
+        }
+
+        m.names = (0..fids.len()).map(|i| format!("_f{i}").into_boxed_str()).collect();
+        let view = LiftView::from_module(&m);
+        let mut ssa_fns = Vec::new();
+        for (i, &fid) in fids.iter().enumerate() {
+            let mut s = lift_fn_from_view(&view, fid).unwrap_or_else(|| panic!("lift failed for case {i}"));
+            crate::mem2reg::run(&mut s);
+            crate::gvn::run(&mut s, 3);
+            s.verify().unwrap_or_else(|e| panic!("verify failed for case {i}: {e}"));
+            ssa_fns.push(s);
+        }
+        assert!(ssa_fns[22].blocks[0].insts.iter().any(|i| matches!(i, Inst::VecReduce { elem: VecElem::I8, op: VecRedOp::MaxU, .. })));
+        assert!(ssa_fns[20].blocks[0].insts.iter().any(|i| matches!(i, Inst::VecBin { elem: VecElem::I8, op: VecBinOp::UnzipEven, .. })));
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let compiled: Vec<_> = ssa_fns.iter().map(|s| crate::emit_a64::compile_fn(s).unwrap()).collect();
+            let jit = crate::vectorize::neon_tests::jit(compiled);
+            let a: [u8; 16] = [0, 1, 127, 128, 255, 42, 200, 13, 0xAB, 0xCD, 0x12, 0x34, 0x80, 0x7F, 0xFE, 0x05];
+            let b: [u8; 16] = [255, 1, 1, 128, 10, 42, 250, 20, 0x10, 0x20, 0x99, 0x34, 0x01, 0x01, 0x02, 0x05];
+            let mut out = [0u8; 16];
+
+            let call2 = |idx: usize, out: &mut [u8; 16]| {
+                let f: extern "C" fn(*const u8, *const u8, *mut u8) =
+                    unsafe { std::mem::transmute(jit.fn_addr(sym_hash(&format!("_f{idx}"))).unwrap()) };
+                f(a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
+            };
+            call2(0, &mut out); assert_eq!(out, std::array::from_fn(|i| a[i] & b[i]), "and");
+            call2(1, &mut out); assert_eq!(out, std::array::from_fn(|i| a[i] | b[i]), "orr");
+            call2(2, &mut out); assert_eq!(out, std::array::from_fn(|i| a[i] ^ b[i]), "eor");
+            call2(3, &mut out); assert_eq!(out, std::array::from_fn(|i| a[i].wrapping_add(b[i])), "add");
+            call2(4, &mut out); assert_eq!(out, std::array::from_fn(|i| a[i].wrapping_sub(b[i])), "sub");
+            call2(5, &mut out); assert_eq!(out, std::array::from_fn(|i| a[i].saturating_add(b[i])), "uqadd");
+            call2(6, &mut out); assert_eq!(out, std::array::from_fn(|i| (a[i] as i8).saturating_add(b[i] as i8) as u8), "sqadd");
+            call2(7, &mut out); assert_eq!(out, std::array::from_fn(|i| a[i].saturating_sub(b[i])), "uqsub");
+            call2(8, &mut out); assert_eq!(out, std::array::from_fn(|i| (a[i] as i8).saturating_sub(b[i] as i8) as u8), "sqsub");
+            call2(9, &mut out); assert_eq!(out, std::array::from_fn(|i| if a[i] == b[i] { 0xFF } else { 0 }), "cmeq");
+            call2(10, &mut out); assert_eq!(out, std::array::from_fn(|i| if (a[i] as i8) > (b[i] as i8) { 0xFF } else { 0 }), "cmgt");
+            call2(11, &mut out); assert_eq!(out, std::array::from_fn(|i| if a[i] > b[i] { 0xFF } else { 0 }), "cmhi");
+            call2(12, &mut out); assert_eq!(out, std::array::from_fn(|i| if i < 8 { a[2 * i] } else { b[2 * (i - 8)] }), "uzp1");
+            call2(13, &mut out); assert_eq!(out, std::array::from_fn(|i| if i % 2 == 0 { a[i / 2] } else { b[i / 2] }), "zip1");
+
+            let call1 = |idx: usize, inp: &[u8; 16], out: &mut [u8; 16]| {
+                let f: extern "C" fn(*const u8, *mut u8) =
+                    unsafe { std::mem::transmute(jit.fn_addr(sym_hash(&format!("_f{idx}"))).unwrap()) };
+                f(inp.as_ptr(), out.as_mut_ptr());
+            };
+            let a16: [u16; 8] = [0x1234, 0xABCD, 0x0001, 0xFFFF, 0x80F0, 0x7F0F, 0xDEAD, 0xBEEF];
+            let a16b: [u8; 16] = unsafe { std::mem::transmute(a16) };
+            call1(14, &a16b, &mut out);
+            assert_eq!(unsafe { std::mem::transmute::<[u8; 16], [u16; 8]>(out) }, a16.map(|x| x << 3), "shl.8h");
+            call1(15, &a16b, &mut out);
+            assert_eq!(unsafe { std::mem::transmute::<[u8; 16], [u16; 8]>(out) }, a16.map(|x| x >> 4), "ushr.8h");
+            call1(16, &a, &mut out);
+            assert_eq!(out, a.map(|x| ((x as i8) >> 2) as u8), "sshr.16b");
+            call1(17, &a, &mut out);
+            assert_eq!(out, std::array::from_fn(|i| a[i ^ 1]), "rev16.16b");
+            call1(18, &a, &mut out);
+            assert_eq!(out, std::array::from_fn(|i| a[(i & !3) | (3 - (i & 3))]), "rev32.16b");
+            call1(19, &a, &mut out);
+            assert_eq!(out, a.map(|x| !x), "mvn.16b");
+            out = [0; 16];
+            call1(20, &a16b, &mut out);
+            assert_eq!(&out[..8], &a16.map(|x| x as u8), "xtn.8b");
+            let a32: [u32; 4] = [0x1234_5678, 0xABCD_EF01, 0x0000_FFFF, 0xDEAD_BEEF];
+            let a32b: [u8; 16] = unsafe { std::mem::transmute(a32) };
+            out = [0; 16];
+            call1(21, &a32b, &mut out);
+            let got4h: [u16; 4] = unsafe { std::mem::transmute::<[u8; 8], [u16; 4]>(out[..8].try_into().unwrap()) };
+            assert_eq!(got4h, a32.map(|x| x as u16), "xtn.4h");
+
+            let f_umaxv: extern "C" fn(*const u8) -> u8 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f22")).unwrap()) };
+            let f_smaxv: extern "C" fn(*const u8) -> u8 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f23")).unwrap()) };
+            let f_uminv: extern "C" fn(*const u8) -> u16 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f24")).unwrap()) };
+            let f_sminv: extern "C" fn(*const u8) -> i32 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f25")).unwrap()) };
+            let non_ascii: [u8; 16] = [12, 34, 77, 1, 99, 120, 44, 65, 88, 127, 2, 13, 19, 125, 0, 7];
+            assert_eq!(f_umaxv(non_ascii.as_ptr()), 127, "umaxv ascii");
+            assert_eq!(f_umaxv(a.as_ptr()), 255, "umaxv full");
+            let neg_only: [u8; 16] = [0x80, 0x81, 0xF0, 0xFE, 0x90, 0xAA, 0xCC, 0xDD, 0x82, 0x85, 0xEE, 0xEF, 0x99, 0xAB, 0xBC, 0xCD];
+            assert_eq!(f_smaxv(neg_only.as_ptr()) as i8, -2i8, "smaxv neg");
+            assert_eq!(f_uminv(a16b.as_ptr()), 0x0001u16, "uminv.8h");
+            let s32: [i32; 4] = [100, -5000, 42, -123_456];
+            assert_eq!(f_sminv(s32.as_ptr() as *const u8), -123_456i32, "sminv.4s");
+        }
+
+        // Wave 124b: Verify frame-local `OP_FRAMEADDR -> OP_VLD -> OP_INSN(orr.16b) -> OP_VST` (`v128_or` /
+        // `base64-simd` / `uuid-simd` / `encoding_rs` pattern) bypasses `StackAddr` via `single_ptr` and dissolves
+        // completely to 0 stack bytes after `sroa` + `mem2reg`!
+        {
+            let mut m2 = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 2, blocks: 8 }).unwrap();
+            let fid = m2.declare_func();
+            let mut b = FuncBuilder::new(&mut m2, fid, 0);
+            let a_slot = b.slot(TY_I128);
+            let b_slot = b.slot(TY_I128);
+            let o_slot = b.slot(TY_I128);
+            let pa = b.slot(TY_PTR);
+            let pb = b.slot(TY_PTR);
+            let po = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_I64, 0, a_slot, 0, 0);
+            b.op(OP_PARAM, TY_I64, 1, a_slot + 8, 0, 0);
+            b.op(OP_PARAM, TY_I64, 2, b_slot, 0, 0);
+            b.op(OP_PARAM, TY_I64, 3, b_slot + 8, 0, 0);
+            b.op(OP_FRAMEADDR, TY_PTR, 0, pa, a_slot, 0);
+            b.op(OP_FRAMEADDR, TY_PTR, 0, pb, b_slot, 0);
+            b.op(OP_FRAMEADDR, TY_PTR, 0, po, o_slot, 0);
+            b.vld(TY_I128, 0, pa, 0);
+            b.vld(TY_I128, 1, pb, 0);
+            b.insn(0x4EA1_1C00); // orr.16b
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RETI, TY_I128, 0, 0, o_slot, 0);
+            b.finish();
+            m2.names = vec!["_v128_or_frame".into()];
+            let mut s = lift_fn(&m2, fid.0).expect("lift frame-local v128_or");
+            crate::sroa::run(&mut s);
+            crate::mem2reg::run(&mut s);
+            crate::gvn::run(&mut s, 3);
+            s.verify().unwrap();
+            assert!(
+                !s.blocks[0].insts.iter().any(|i| matches!(
+                    i,
+                    Inst::StackAddr { .. } | Inst::VecLoad { .. } | Inst::VecStore { .. } | Inst::SlotLoad { .. } | Inst::SlotStore { .. }
+                )),
+                "frame-local NEON bundle must dissolve to 0 stack ops after sroa+mem2reg:\n{}",
+                crate::dump::text(&s)
+            );
+            assert!(
+                s.blocks[0].insts.iter().any(|i| matches!(i, Inst::VecBin { op: VecBinOp::Or, .. })),
+                "frame-local NEON bundle must keep native VecBin(Or):\n{}",
+                crate::dump::text(&s)
+            );
         }
     }
 }

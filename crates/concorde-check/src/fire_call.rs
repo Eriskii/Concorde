@@ -586,7 +586,8 @@ impl Chk<'_> {
         self.push_proj(bi, alias, out);
         let t = self.ty[p.node as usize];
         let st = self.shallow(t);
-        let call_has_expect = !self.is_infer(st) || self.ref_expect.contains_key(&p.node);
+        let call_has_expect =
+            !self.is_infer(st) || self.ref_expect.contains_key(&p.node) || self.in_expected_position(bi, p.node - base);
         self.unify(t, out);
         for (j, &a) in args.iter().enumerate() {
             let ga = base + a;

@@ -607,6 +607,12 @@ impl<'w> Solver<'w> {
     /// Build-wide cache key for a list-payload goal `Key` (`op::EVAL` / `op::PROJ`) using a stack slice.
     #[inline]
     fn shared_key_for_list_goal(&self, key: Key) -> Option<SharedKey> {
+        // Never cache or look up `skip_env != 0` (`key.0[3] != 0`) goals under the normal `SharedKey`:
+        // otherwise `step_proj`'s `Env -> Impl` fallback (`skip_env = 1`) poisons `SharedGoalCache` with
+        // `Status::No` for an `Env`-satisfied trait goal (`typenum-1.20.1` `UInt<Ul, Bl>: LenFoo`)!
+        if key.0[3] != 0 {
+            return None;
+        }
         let l = self.tcx.list(key.0[1]);
         if l.len() > 4 {
             return None;
@@ -1584,5 +1590,57 @@ mod tests {
             s.resolve_instance(2, &[arr_999], 0),
             super::super::resolve::Instance::Unresolved(Status::No, _)
         ));
+    }
+
+    /// Wave 126 (`typenum-1.20.1`, `#3586`): `step_proj`'s `Env -> Impl` fallback (`op::EVAL` with `key.0[3] = 1`,
+    /// `skip_env = 1`) MUST NOT write into or read from `SharedGoalCache` under the `skip_env = 0` key!
+    /// Otherwise projecting `<UInt<Ul, Bl> as LenFoo>::Foo` in an env containing `UInt<Ul, Bl>: LenFoo` runs
+    /// `impl<U: Copy, B> LenFoo for UInt<U, B>` with `skip_env = 1`, fails `Ul: Copy` (`Status::No`, `rounds >= 3`),
+    /// and poisons `SharedGoalCache` so the subsequent normal `eval(LenFoo, &[UInt<Ul, Bl>], env)` fails with `No`!
+    #[test]
+    fn skip_env_proj_fallback_never_poisons_shared_goal_cache() {
+        use crate::consts::pk;
+        let mut tcx = tcx();
+        let u = tcx.mk(tk::PARAM, 0, 1);
+        let b = tcx.mk(tk::PARAM, 1, 2);
+        let uint_ub = tcx.adt(4, &[u, b]);
+        let tref_uint = tcx.intern_list(&[uint_ub]);
+        let tref_u = tcx.intern_list(&[u]);
+        tcx.freeze();
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),    // 1: Copy
+                (dk::TRAIT, 0, 2),    // 2: LenFoo
+                (dk::ASSOC_TY, 2, 3), // 3: LenFoo::Foo
+                (dk::STRUCT, 0, 4),   // 4: UInt<U, B>
+                (dk::IMPL, 0, 5),     // 5: impl<U: Copy, B> LenFoo for UInt<U, B>
+                (dk::ASSOC_TY, 5, 3), // 6: type Foo = ()
+            ],
+            &[0, 1, 1, 0, 2, 2, 0],
+        );
+        wb.imp(imp(&tcx, 5, 2, uint_ub, tref_uint, 0));
+        wb.pred(5, pk::TRAIT, pk::TAG_PRED, tref_u, 1);
+        wb.w.ty_of[6] = ty::UNIT;
+        wb.w.assoc.insert((5, super::super::world::NS_TYPE | 3), 6);
+        let mut w = wb.build();
+        w.set_envs(
+            vec![vec![Clause::Trait { trait_def: 2, args: tref_uint }]],
+            super::super::tcx::FxMap::default(),
+        );
+
+        let mut s1 = Solver::new(&w, tcx.clone());
+        let p = s1.project(3, &[uint_ub], 1);
+        assert_eq!(p.ans.status, Status::Rigid, "unproved impl where-clause must keep projection rigid");
+
+        // Fresh solver sharing `tcx.shared_goals`: normal `skip_env = 0` eval MUST still see `Env` (`Status::Ok`)!
+        let mut s2 = Solver::new(&w, tcx);
+        let ev = s2.eval(2, &[uint_ub], 1);
+        assert_eq!(
+            (ev.ans.status, ev.ans.cand),
+            (Status::Ok, CandKind::Env),
+            "skip_env = 1 Status::No must never poison SharedGoalCache for skip_env = 0 Env clause!"
+        );
     }
 }

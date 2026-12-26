@@ -68,6 +68,16 @@ impl Cx<'_> {
                     None
                 } else {
                     match self.resolve_instance(meth, &cargs) {
+                        // An `extern "rust-call"` trait method (`Fn::call`, `FnMut::call_mut`, `FnOnce::call_once`, ...)
+                        // implemented by a real Rust `fn` item (`&mut F`, `&F`, `Box<F>`, `Arc<F>`, custom `impl Fn*`):
+                        // the vtable slot receives unpacked `(self_ptr, arg0, arg1, ...)` (matching `dyn Fn*` callers
+                        // and builtin `Fn*` shims), while the impl item takes `(self_or_ref, (arg0, arg1, ...))`.
+                        // (Closure bodies have `def >= self.w.defs.len()` and already take `(env_ptr, arg0, arg1, ...)`.)
+                        Instance::Item { def, .. }
+                            if (def as usize) < self.w.defs.len() && self.abi_name(meth) == Some("rust-call") =>
+                        {
+                            Some(Key::new(kind::ONCE, meth, cargs.clone()))
+                        }
                         // A method that tracks where its trait declaration does not: the call through the vtable passes
                         // no location, so the slot is the shim that passes the definition's.
                         Instance::Item { def, args } if self.track_caller(def) && !self.track_caller(meth) => {
@@ -546,7 +556,7 @@ impl Fx<'_, '_, '_> {
 impl Cx<'_> {
     /// Whether trait method `meth`, with the trait's arguments `cargs` (`Self` first, a concrete type), takes `self` by
     /// value: its first input is `Self` itself.
-    fn self_by_value(&mut self, meth: u32, cargs: &[u32]) -> bool {
+    pub(crate) fn self_by_value(&mut self, meth: u32, cargs: &[u32]) -> bool {
         let sig = self.w.ty_of[meth as usize];
         if sig == 0 || self.tkind(sig) != tk::FN_PTR {
             return false;

@@ -28870,7 +28870,6 @@ mod tests {
         // 5) Live Apple Silicon `MAP_JIT` execution of 2-insn/3-insn `bfi` LEB128 + `crc32w`/`crc32cw` + `udot`/`sdot`!
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            use std::arch::aarch64::{int8x16_t, int32x4_t, uint8x16_t, uint32x4_t};
             use std::ffi::c_void;
             unsafe extern "C" {
                 fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
@@ -28883,8 +28882,10 @@ mod tests {
             let leb3_code = [0x1200_1800u32, 0x3319_1820, 0x3312_1840, RET]; // + bfi w0,w2,#14,#7; ret
             let crc32w_code = [0x1AC1_4800u32, RET]; // crc32w w0, w0, w1; ret
             let crc32cw_code = [0x1AC1_5800u32, RET]; // crc32cw w0, w0, w1; ret
-            let udot_code = [0x6E82_9420u32, RET]; // udot v0.4s, v1.16b, v2.16b; ret
-            let sdot_code = [0x4E82_9420u32, RET]; // sdot v0.4s, v1.16b, v2.16b; ret
+            // Pointer-ABI thunks (`ldr q0,[x0]; ldr q1,[x1]; ldr q2,[x2]; udot/sdot v0.4s,v1.16b,v2.16b; str q0,[x3]; ret`)
+            // so live JIT verification is independent of compiler `extern "C"` `#[repr(simd)]` register ABI!
+            let udot_code = [0x3DC0_0000u32, 0x3DC0_0021, 0x3DC0_0042, 0x6E82_9420, 0x3D80_0060, RET];
+            let sdot_code = [0x3DC0_0000u32, 0x3DC0_0021, 0x3DC0_0042, 0x4E82_9420, 0x3D80_0060, RET];
 
             let page = 16384usize;
             unsafe {
@@ -28903,9 +28904,9 @@ mod tests {
                 let f_leb3: extern "C" fn(u32, u32, u32) -> u32 = std::mem::transmute((ptr as *const u32).add(8));
                 let f_crcw: extern "C" fn(u32, u32) -> u32 = std::mem::transmute((ptr as *const u32).add(16));
                 let f_crccw: extern "C" fn(u32, u32) -> u32 = std::mem::transmute((ptr as *const u32).add(24));
-                let f_udot: extern "C" fn(uint32x4_t, uint8x16_t, uint8x16_t) -> uint32x4_t =
+                let f_udot: extern "C" fn(*const u32, *const u8, *const u8, *mut u32) =
                     std::mem::transmute((ptr as *const u32).add(32));
-                let f_sdot: extern "C" fn(int32x4_t, int8x16_t, int8x16_t) -> int32x4_t =
+                let f_sdot: extern "C" fn(*const u32, *const u8, *const u8, *mut u32) =
                     std::mem::transmute((ptr as *const u32).add(40));
 
                 assert_eq!(f_leb2(0xFF, 0xAB), (0xFF & 0x7F) | ((0xAB & 0x7F) << 7));
@@ -28916,16 +28917,14 @@ mod tests {
                     crc32_step(0x1234_5678, 0x9ABC_DEF0, 32, CRC32C_CASTAGNOLI_POLY)
                 );
 
-                let v_acc: uint32x4_t = std::mem::transmute([10u32, 20, 30, 40]);
-                let v_b: uint8x16_t = std::mem::transmute(bytes.to_lanes_u8());
-                let v_ones: uint8x16_t = std::mem::transmute([1u8; 16]);
-                let u_got: [u32; 4] = std::mem::transmute(f_udot(v_acc, v_b, v_ones));
+                let v_acc = [10u32, 20, 30, 40];
+                let v_b = bytes.to_lanes_u8();
+                let v_ones = [1u8; 16];
+                let mut u_got = [0u32; 4];
+                f_udot(v_acc.as_ptr(), v_b.as_ptr(), v_ones.as_ptr(), u_got.as_mut_ptr());
                 assert_eq!(u_got, eval_exotic_prog(&udot_sum, &[acc, bytes]).to_lanes_u32());
-                let s_got: [u32; 4] = std::mem::transmute(f_sdot(
-                    std::mem::transmute(v_acc),
-                    std::mem::transmute(v_b),
-                    std::mem::transmute(v_ones),
-                ));
+                let mut s_got = [0u32; 4];
+                f_sdot(v_acc.as_ptr(), v_b.as_ptr(), v_ones.as_ptr(), s_got.as_mut_ptr());
                 assert_eq!(s_got, eval_exotic_prog(&sdot_sum, &[acc, bytes]).to_lanes_u32());
 
                 munmap(ptr, page);

@@ -610,8 +610,10 @@ impl<'m, 'c, 'a> Mangler<'m, 'c, 'a> {
                 self.ident(0, tag);
             }
             kind::ONCE
-                if self.cx.def_name(key.def) == "call_once"
-                    && key.args.first().is_some_and(|&t| self.cx.ent(t)[0] != tk::FN_PTR) =>
+                if key.args.first().is_some_and(|&t| {
+                    let k = self.cx.ent(t)[0];
+                    k != tk::FN_PTR && ((k != tk::CLOSURE && k != tk::FN_DEF) || self.cx.def_name(key.def) == "call_once")
+                }) =>
             {
                 self.sc.out.push_str("NS");
                 self.path(key.def, &key.args);

@@ -335,11 +335,37 @@ fn trap_null(f: &mut SsaFn) {
 #[derive(Clone, Copy)]
 enum NeonBundleKind {
     Un128(VecElem, VecUnOp),
+    DupLane(VecElem, u8),
+    SplatScalar(VecElem),
     Xtn(VecElem),
+    Xtl(VecElem, bool),
     Reduce(VecElem, VecRedOp),
     Bin128(u32),
+    Shr128(VecElem, bool),
     Tbl2,
     Bsl,
+}
+
+/// Decodes a 1-input ARM64 NEON element broadcast `dup.{16b,8h,4s,2d} v0, v0[lane]` (`0x4E00_0400 | (imm5 << 16)`).
+/// Uses `F32`/`F64` for 4B/8B lanes so `VecExtract + VecSplat` stays 100% in SIMD/FP registers (0 GPR bounce) and
+/// unlocks `fmul`/`fmla` by-element fusion in `isel_vec.rs`!
+#[inline]
+fn decode_neon_dup_lane(w: u32) -> Option<(VecElem, u8)> {
+    if (w & 0xFFE0_FFFF) != 0x4E00_0400 {
+        return None;
+    }
+    let imm5 = ((w >> 16) & 0x1F) as u8;
+    if (imm5 & 1) != 0 {
+        Some((VecElem::I8, imm5 >> 1))
+    } else if (imm5 & 3) == 2 {
+        Some((VecElem::I16, imm5 >> 2))
+    } else if (imm5 & 7) == 4 {
+        Some((VecElem::F32, imm5 >> 3))
+    } else if (imm5 & 15) == 8 {
+        Some((VecElem::F64, imm5 >> 4))
+    } else {
+        None
+    }
 }
 
 /// Decodes a 1-input ARM64 NEON 128-bit instruction (`Rd = v0, Rn = v0`) emitted by `concorde-lower/src/simd.rs`
@@ -415,19 +441,28 @@ fn match_neon_bundle(ops: &[Op], i: usize, limit: usize) -> Option<(usize, NeonB
     let is_vld16 = |op: Op, reg: u16| {
         op.code == OP_VLD && op.ty == TY_I128 && (op.flags & 7) == reg && i32::try_from(op.b).is_ok()
     };
+    let is_vld8 = |op: Op| {
+        op.code == OP_VLD && op.ty == TY_I64 && (op.flags & 7) == 0 && i32::try_from(op.b).is_ok()
+    };
+    let is_vld_ty = |op: Op, ty: u8| {
+        op.code == OP_VLD && op.ty == ty && (op.flags & 7) == 0 && i32::try_from(op.b).is_ok()
+    };
     let is_vst16 = |op: Op| {
         op.code == OP_VST && op.ty == TY_I128 && (op.flags & 7) == 0 && i32::try_from(op.b).is_ok()
     };
     let is_vst8 = |op: Op| {
         op.code == OP_VST && op.ty == TY_I64 && (op.flags & 7) == 0 && i32::try_from(op.b).is_ok()
     };
-    // 1-input V128 -> V128 or V128 -> I64 (`xtn.8b`)
+    // 1-input V128 -> V128 (`Un128` / `DupLane`) or V128 -> I64 (`xtn`)
     if i + 3 <= limit && is_vld16(ops[i], 0) && ops[i + 1].code == OP_INSN && (ops[i + 1].flags & 7) == 0 {
         let w = ops[i + 1].a;
-        if is_vst16(ops[i + 2])
-            && let Some((elem, uop)) = decode_neon_un128(w)
-        {
-            return Some((3, NeonBundleKind::Un128(elem, uop)));
+        if is_vst16(ops[i + 2]) {
+            if let Some((elem, uop)) = decode_neon_un128(w) {
+                return Some((3, NeonBundleKind::Un128(elem, uop)));
+            }
+            if let Some((elem, lane)) = decode_neon_dup_lane(w) {
+                return Some((3, NeonBundleKind::DupLane(elem, lane)));
+            }
         }
         if is_vst8(ops[i + 2]) {
             if w == 0x0E21_2800 {
@@ -436,6 +471,30 @@ fn match_neon_bundle(ops: &[Op], i: usize, limit: usize) -> Option<(usize, NeonB
             if w == 0x0E61_2800 {
                 return Some((3, NeonBundleKind::Xtn(VecElem::I16)));
             }
+        }
+    }
+    // 1-input scalar/8B -> V128 (`sxtl`/`uxtl` widening or `f32`/`f64` `dup.{4s,2d} v0, v0[0]` splat)
+    if i + 3 <= limit && ops[i + 1].code == OP_INSN && (ops[i + 1].flags & 7) == 0 && is_vst16(ops[i + 2]) {
+        let w = ops[i + 1].a;
+        if is_vld8(ops[i]) {
+            let xtl = match w {
+                0x0F08_A400 => Some((VecElem::I8, true)),
+                0x2F08_A400 => Some((VecElem::I8, false)),
+                0x0F10_A400 => Some((VecElem::I16, true)),
+                0x2F10_A400 => Some((VecElem::I16, false)),
+                0x0F20_A400 => Some((VecElem::I32, true)),
+                0x2F20_A400 => Some((VecElem::I32, false)),
+                _ => None,
+            };
+            if let Some((elem, signed)) = xtl {
+                return Some((3, NeonBundleKind::Xtl(elem, signed)));
+            }
+        }
+        if is_vld_ty(ops[i], TY_F32) && w == 0x4E04_0400 {
+            return Some((3, NeonBundleKind::SplatScalar(VecElem::F32)));
+        }
+        if is_vld_ty(ops[i], TY_F64) && w == 0x4E08_0400 {
+            return Some((3, NeonBundleKind::SplatScalar(VecElem::F64)));
         }
     }
     // 1-input V128 -> scalar (`umaxv`/`smaxv`/`uminv`/`sminv` + `fmov w0, s0` + `OP_RETVAL`)
@@ -500,9 +559,34 @@ fn match_neon_bundle(ops: &[Op], i: usize, limit: usize) -> Option<(usize, NeonB
             | 0x4e21e400 | 0x4e61e400 // fcmeq.4s / 2d
             | 0x6ea1e400 | 0x6ee1e400 // fcmgt.4s / 2d
             | 0x6e21e400 | 0x6e61e400 // fcmge.4s / 2d
+            | 0x6e214400 | 0x6e614400 | 0x6ea14400 // ushl.16b / 8h / 4s
         );
         if ok2 {
             return Some((4, NeonBundleKind::Bin128(w)));
+        }
+    }
+    // 2-input variable right-shift V128 x V128 -> V128 (`neg v1, v1` + `ushl`/`sshl v0, v0, v1`)
+    if i + 5 <= limit
+        && is_vld16(ops[i], 0)
+        && is_vld16(ops[i + 1], 1)
+        && ops[i + 2].code == OP_INSN
+        && (ops[i + 2].flags & 7) == 0
+        && ops[i + 3].code == OP_INSN
+        && (ops[i + 3].flags & 7) == 0
+        && is_vst16(ops[i + 4])
+    {
+        let (w_neg, w_sh) = (ops[i + 2].a, ops[i + 3].a);
+        let shr = match (w_neg, w_sh) {
+            (0x6E20_B821, 0x6E21_4400) => Some((VecElem::I8, false)),
+            (0x6E60_B821, 0x6E61_4400) => Some((VecElem::I16, false)),
+            (0x6EA0_B821, 0x6EA1_4400) => Some((VecElem::I32, false)),
+            (0x6E20_B821, 0x4E21_4400) => Some((VecElem::I8, true)),
+            (0x6E60_B821, 0x4E61_4400) => Some((VecElem::I16, true)),
+            (0x6EA0_B821, 0x4EA1_4400) => Some((VecElem::I32, true)),
+            _ => None,
+        };
+        if let Some((elem, signed)) = shr {
+            return Some((5, NeonBundleKind::Shr128(elem, signed)));
         }
     }
     // 3-input V128 x V128 x V128 -> V128 (`tbl2` or `bsl.16b`)
@@ -653,6 +737,9 @@ fn emit_lifted_neon2(f: &mut SsaFn, bi: usize, word: u32, v0: Val, v1: Val) -> O
         0x6ee1e400 => bin(f, VecElem::F64, VecBinOp::CmGtS),
         0x6e21e400 => bin(f, VecElem::F32, VecBinOp::CmGeS),
         0x6e61e400 => bin(f, VecElem::F64, VecBinOp::CmGeS),
+        0x6e214400 => bin(f, VecElem::I8, VecBinOp::Shl),
+        0x6e614400 => bin(f, VecElem::I16, VecBinOp::Shl),
+        0x6ea14400 => bin(f, VecElem::I32, VecBinOp::Shl),
         _ => return None,
     })
 }
@@ -762,8 +849,13 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 return None;
             };
             let n_vld = match kind {
-                NeonBundleKind::Un128(..) | NeonBundleKind::Xtn(..) | NeonBundleKind::Reduce(..) => 1,
-                NeonBundleKind::Bin128(_) => 2,
+                NeonBundleKind::Un128(..)
+                | NeonBundleKind::DupLane(..)
+                | NeonBundleKind::SplatScalar(..)
+                | NeonBundleKind::Xtn(..)
+                | NeonBundleKind::Xtl(..)
+                | NeonBundleKind::Reduce(..) => 1,
+                NeonBundleKind::Bin128(_) | NeonBundleKind::Shr128(..) => 2,
                 NeonBundleKind::Tbl2 | NeonBundleKind::Bsl => 3,
             };
             for k in 0..n_vld {
@@ -2116,14 +2208,49 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                         f.blocks[cur_bb].insts.push(Inst::VecStore { ptr: ptr_out, off: vst.b as i32, val });
                         Some(())
                     };
-                    let v0 = load_v128(&mut f, ops[bstart])?;
+                    let load_scalar_vld = |f: &mut SsaFn, vop: Op, ty: Ty| -> Option<Val> {
+                        let sz = ty.bytes() as u32;
+                        if let Some(&base) = single_ptr.get(&vop.a)
+                            && let Some(foff) = base.checked_add(vop.b)
+                            && lookup_slot(foff, sz).is_some()
+                        {
+                            return emit_slot_load(f, cur_bb, foff, ty);
+                        }
+                        let ptr = emit_slot_load(f, cur_bb, vop.a, Ty::Ptr)?;
+                        let dst = f.new_val(ty);
+                        f.blocks[cur_bb].insts.push(Inst::Load { dst, ty, ptr, off: vop.b as i32 });
+                        Some(dst)
+                    };
                     match kind {
                         NeonBundleKind::Un128(elem, uop) => {
+                            let v0 = load_v128(&mut f, ops[bstart])?;
                             let res = f.new_val(Ty::V128);
                             f.blocks[cur_bb].insts.push(Inst::VecUn { dst: res, elem, op: uop, src: v0 });
                             store_v128(&mut f, ops[bstart + 2], res)?;
                         }
+                        NeonBundleKind::DupLane(elem, lane) => {
+                            let v0 = load_v128(&mut f, ops[bstart])?;
+                            let lane_ty = elem.scalar_ty();
+                            let sc = f.new_val(lane_ty);
+                            let res = f.new_val(Ty::V128);
+                            f.blocks[cur_bb].insts.push(Inst::VecExtract {
+                                dst: sc,
+                                dst_ty: lane_ty,
+                                elem,
+                                vec: v0,
+                                lane,
+                            });
+                            f.blocks[cur_bb].insts.push(Inst::VecSplat { dst: res, elem, src: sc });
+                            store_v128(&mut f, ops[bstart + 2], res)?;
+                        }
+                        NeonBundleKind::SplatScalar(elem) => {
+                            let sc = load_scalar_vld(&mut f, ops[bstart], elem.scalar_ty())?;
+                            let res = f.new_val(Ty::V128);
+                            f.blocks[cur_bb].insts.push(Inst::VecSplat { dst: res, elem, src: sc });
+                            store_v128(&mut f, ops[bstart + 2], res)?;
+                        }
                         NeonBundleKind::Xtn(elem) => {
+                            let v0 = load_v128(&mut f, ops[bstart])?;
                             let nar = f.new_val(Ty::V128);
                             let low = f.new_val(Ty::I64);
                             f.blocks[cur_bb].insts.push(Inst::VecBin {
@@ -2156,7 +2283,17 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                                 });
                             }
                         }
+                        NeonBundleKind::Xtl(elem, signed) => {
+                            let low = load_scalar_vld(&mut f, ops[bstart], Ty::I64)?;
+                            let sp = f.new_val(Ty::V128);
+                            let res = f.new_val(Ty::V128);
+                            f.blocks[cur_bb].insts.push(Inst::VecSplat { dst: sp, elem: VecElem::I64, src: low });
+                            let uop = if signed { VecUnOp::ExtLoS } else { VecUnOp::ExtLoU };
+                            f.blocks[cur_bb].insts.push(Inst::VecUn { dst: res, elem, op: uop, src: sp });
+                            store_v128(&mut f, ops[bstart + 2], res)?;
+                        }
                         NeonBundleKind::Reduce(elem, rop) => {
+                            let v0 = load_v128(&mut f, ops[bstart])?;
                             let rty = elem.scalar_ty();
                             let dst = f.new_val(rty);
                             f.blocks[cur_bb].insts.push(Inst::VecReduce { dst, elem, op: rop, vec: v0 });
@@ -2164,17 +2301,28 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                             emit_slot_store(&mut f, cur_bb, ret_op.d, rty, dst)?;
                         }
                         NeonBundleKind::Bin128(word) => {
+                            let v0 = load_v128(&mut f, ops[bstart])?;
                             let v1 = load_v128(&mut f, ops[bstart + 1])?;
                             let res = emit_lifted_neon2(&mut f, cur_bb, word, v0, v1)?;
                             store_v128(&mut f, ops[bstart + 3], res)?;
                         }
+                        NeonBundleKind::Shr128(elem, signed) => {
+                            let v0 = load_v128(&mut f, ops[bstart])?;
+                            let v1 = load_v128(&mut f, ops[bstart + 1])?;
+                            let res = f.new_val(Ty::V128);
+                            let op = if signed { VecBinOp::AShr } else { VecBinOp::LShr };
+                            f.blocks[cur_bb].insts.push(Inst::VecBin { dst: res, elem, op, lhs: v0, rhs: v1 });
+                            store_v128(&mut f, ops[bstart + 4], res)?;
+                        }
                         NeonBundleKind::Tbl2 => {
+                            let v0 = load_v128(&mut f, ops[bstart])?;
                             let v1 = load_v128(&mut f, ops[bstart + 1])?;
                             let v2 = load_v128(&mut f, ops[bstart + 2])?;
                             let res = emit_lifted_neon3(&mut f, cur_bb, v0, v1, v2);
                             store_v128(&mut f, ops[bstart + 4], res)?;
                         }
                         NeonBundleKind::Bsl => {
+                            let v0 = load_v128(&mut f, ops[bstart])?;
                             let v1 = load_v128(&mut f, ops[bstart + 1])?;
                             let v2 = load_v128(&mut f, ops[bstart + 2])?;
                             let res = f.new_val(Ty::V128);
@@ -4162,6 +4310,177 @@ mod tests {
             let no = [99u32, 88, 77, 66];
             f_bsl(mask.as_ptr(), yes.as_ptr(), no.as_ptr(), uo.as_mut_ptr());
             assert_eq!(uo, [11, 88, 33, 66], "bsl.16b");
+        }
+    }
+
+    #[test]
+    fn wave126_lift_neon_xtl_dup_splat_and_var_shift_live_jit() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 12, blocks: 24 }).unwrap();
+        let mut fids = Vec::new();
+        // 0: uxtl.8h (8B -> 16B widening, `vmovl_u8`)
+        {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let pa = b.slot(TY_PTR);
+            let po = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, po, 0, 0);
+            b.vld(TY_I64, 0, pa, 0);
+            b.insn(0x2F08_A400); // uxtl.8h v0, v0
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fids.push(fid.0);
+        }
+        // 1: sxtl.4s (8B -> 16B signed widening, `vmovl_s16`)
+        {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let pa = b.slot(TY_PTR);
+            let po = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, po, 0, 0);
+            b.vld(TY_I64, 0, pa, 0);
+            b.insn(0x0F10_A400); // sxtl.4s v0, v0
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fids.push(fid.0);
+        }
+        // 2: dup.4s v0, v0[2] (`vdupq_laneq_f32::<2>`)
+        {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let pa = b.slot(TY_PTR);
+            let po = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, po, 0, 0);
+            b.vld(TY_I128, 0, pa, 0);
+            b.insn(0x4E14_0400); // dup.4s v0, v0[2]
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fids.push(fid.0);
+        }
+        // 3: splat f32 scalar (`vld(TY_F32)` + `dup.4s v0, v0[0]`)
+        {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let pa = b.slot(TY_PTR);
+            let po = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, po, 0, 0);
+            b.vld(TY_F32, 0, pa, 0);
+            b.insn(0x4E04_0400); // dup.4s v0, v0[0]
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fids.push(fid.0);
+        }
+        // 4: variable unsigned right shift u32x4 (`neg.4s v1, v1` + `ushl.4s v0, v0, v1`)
+        {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let pa = b.slot(TY_PTR);
+            let pb = b.slot(TY_PTR);
+            let po = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, pb, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 2, po, 0, 0);
+            b.vld(TY_I128, 0, pa, 0);
+            b.vld(TY_I128, 1, pb, 0);
+            b.insn(0x6EA0_B821); // neg.4s v1, v1
+            b.insn(0x6EA1_4400); // ushl.4s v0, v0, v1
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fids.push(fid.0);
+        }
+        // 5: variable left shift u16x8 (`ushl.8h v0, v0, v1`)
+        {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let pa = b.slot(TY_PTR);
+            let pb = b.slot(TY_PTR);
+            let po = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, pb, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 2, po, 0, 0);
+            b.vld(TY_I128, 0, pa, 0);
+            b.vld(TY_I128, 1, pb, 0);
+            b.insn(0x6E61_4400); // ushl.8h v0, v0, v1
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fids.push(fid.0);
+        }
+
+        m.names = (0..fids.len()).map(|i| format!("_f{i}").into_boxed_str()).collect();
+        let view = LiftView::from_module(&m);
+        let mut ssa_fns = Vec::new();
+        for (i, &fid) in fids.iter().enumerate() {
+            let mut s = lift_fn_from_view(&view, fid).unwrap_or_else(|| panic!("lift failed for case {i}"));
+            crate::mem2reg::run(&mut s);
+            crate::gvn::run(&mut s, 3);
+            s.verify().unwrap_or_else(|e| panic!("verify failed for case {i}: {e}"));
+            ssa_fns.push(s);
+        }
+        assert!(ssa_fns[0].blocks[0].insts.iter().any(|i| matches!(i, Inst::VecUn { op: VecUnOp::ExtLoU, elem: VecElem::I8, .. })));
+        assert!(ssa_fns[1].blocks[0].insts.iter().any(|i| matches!(i, Inst::VecUn { op: VecUnOp::ExtLoS, elem: VecElem::I16, .. })));
+        assert!(ssa_fns[2].blocks[0].insts.iter().any(|i| matches!(i, Inst::VecExtract { elem: VecElem::F32, lane: 2, .. })));
+        assert!(ssa_fns[3].blocks[0].insts.iter().any(|i| matches!(i, Inst::VecSplat { elem: VecElem::F32, .. })));
+        assert!(ssa_fns[4].blocks[0].insts.iter().any(|i| matches!(i, Inst::VecBin { op: VecBinOp::LShr, elem: VecElem::I32, .. })));
+        assert!(ssa_fns[5].blocks[0].insts.iter().any(|i| matches!(i, Inst::VecBin { op: VecBinOp::Shl, elem: VecElem::I16, .. })));
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let compiled: Vec<_> = ssa_fns.iter().map(|s| crate::emit_a64::compile_fn(s).unwrap()).collect();
+            let jit = crate::vectorize::neon_tests::jit(compiled);
+
+            let f_uxtl: extern "C" fn(*const u8, *mut u16) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+            let in8 = [0u8, 1, 127, 128, 200, 255, 42, 99];
+            let mut out16 = [0u16; 8];
+            f_uxtl(in8.as_ptr(), out16.as_mut_ptr());
+            assert_eq!(out16, in8.map(u16::from), "uxtl.8h");
+
+            let f_sxtl: extern "C" fn(*const i16, *mut i32) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
+            let in16 = [-32768i16, -1, 0, 32767];
+            let mut out32 = [0i32; 4];
+            f_sxtl(in16.as_ptr(), out32.as_mut_ptr());
+            assert_eq!(out32, in16.map(i32::from), "sxtl.4s");
+
+            let f_dup: extern "C" fn(*const f32, *mut f32) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f2")).unwrap()) };
+            let inf = [1.5f32, -2.5, 42.25, 9.0];
+            let mut outf = [0f32; 4];
+            f_dup(inf.as_ptr(), outf.as_mut_ptr());
+            assert_eq!(outf, [42.25, 42.25, 42.25, 42.25], "dup.4s[2]");
+
+            let f_splat: extern "C" fn(*const f32, *mut f32) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f3")).unwrap()) };
+            let s = -7.125f32;
+            f_splat(&s, outf.as_mut_ptr());
+            assert_eq!(outf, [-7.125; 4], "splat f32");
+
+            let f_shr: extern "C" fn(*const u32, *const u32, *mut u32) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f4")).unwrap()) };
+            let va = [0x8000_0010u32, 0xFFFF_FFFF, 0x1234_5678, 0x0000_00F0];
+            let vb = [3u32, 16, 4, 1];
+            let mut uo32 = [0u32; 4];
+            f_shr(va.as_ptr(), vb.as_ptr(), uo32.as_mut_ptr());
+            assert_eq!(uo32, std::array::from_fn(|i| va[i] >> vb[i]), "var LShr u32x4");
+
+            let f_shl: extern "C" fn(*const u16, *const u16, *mut u16) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f5")).unwrap()) };
+            let sa = [1u16, 2, 3, 4, 0x1234, 0x00FF, 0x8001, 7];
+            let sb = [0u16, 1, 2, 3, 4, 8, 1, 15];
+            let mut uo16 = [0u16; 8];
+            f_shl(sa.as_ptr(), sb.as_ptr(), uo16.as_mut_ptr());
+            assert_eq!(uo16, std::array::from_fn(|i| sa[i] << sb[i]), "var Shl u16x8");
         }
     }
 }

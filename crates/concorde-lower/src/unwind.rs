@@ -165,7 +165,10 @@ impl<'m> Fx<'_, '_, 'm> {
                 let pl = match v {
                     V::Mem(p) => p,
                     V::Sc(s, _) => Pl { b: crate::fx::Base::Fr(s), off: 0, meta: None },
-                    V::Zst => self.obj(0, 1),
+                    V::Zst => {
+                        let align = self.tl(t)?.align;
+                        self.obj(0, align)
+                    }
                 };
                 self.hold_part(pl, t, false);
             }

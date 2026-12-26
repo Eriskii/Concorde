@@ -2371,7 +2371,24 @@ fn eliminate_redundant_addrs_a64(
     // - `pack_hi[d] = Some(hi)` (only when `xLo` is known zero-extended to `<= 32` bits & `d != hi`).
     let mut pack_lo: [Option<u8>; 29] = [None; 29];
     let mut pack_hi: [Option<u8>; 29] = [None; 29];
+    let mut gpr_alias: [u8; 29] = core::array::from_fn(|i| i as u8);
     let mut zext32_mask = 0u32;
+    let canon_gpr = |r: u8, alias: &[u8; 29]| -> u8 {
+        if (r as usize) < 29 { alias[r as usize] } else { r }
+    };
+    let set_gpr_alias = |alias: &mut [u8; 29], d: u8, s: u8| {
+        if (d as usize) >= 29 {
+            return;
+        }
+        let target = if (s as usize) < 29 { alias[s as usize] } else { d };
+        // Break any existing aliases pointing to `d` first (re-rooting to another member isn't needed; reset to self).
+        for (i, a) in alias.iter_mut().enumerate() {
+            if *a == d {
+                *a = i as u8;
+            }
+        }
+        alias[d as usize] = if target == d { d } else { target };
+    };
     let kill_mem_reg = |mc: &mut [Option<(VReg, i32, MemSize, VReg)>; 8], r: u8| {
         for slot in mc.iter_mut() {
             if let Some((b, _, _, v)) = *slot
@@ -2384,6 +2401,7 @@ fn eliminate_redundant_addrs_a64(
     let kill_alu_pack = |ac: &mut [Option<(AluCseKey, u8)>; 8],
                          plo: &mut [Option<u8>; 29],
                          phi: &mut [Option<u8>; 29],
+                         alias: &mut [u8; 29],
                          z32: &mut u32,
                          r: u8| {
         for slot in ac.iter_mut() {
@@ -2401,6 +2419,15 @@ fn eliminate_redundant_addrs_a64(
         if (r as usize) < 29 {
             plo[r as usize] = None;
             phi[r as usize] = None;
+            // Re-root any remaining registers aliased to `r` onto the lowest sibling so they stay aliased!
+            let mut new_root: Option<u8> = None;
+            for (i, a) in alias.iter_mut().enumerate() {
+                if i != r as usize && *a == r {
+                    let nr = *new_root.get_or_insert(i as u8);
+                    *a = nr;
+                }
+            }
+            alias[r as usize] = r;
             *z32 &= !(1u32 << r);
         }
         for s in plo.iter_mut() {
@@ -2478,7 +2505,7 @@ fn eliminate_redundant_addrs_a64(
                             kill_cache_reg(&mut cache, dst.phys_num());
                             cache[dst.phys_num() as usize] = Some(key);
                             kill_mem_reg(&mut mem_cache, dst.phys_num());
-                            kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                            kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, dst.phys_num());
                         }
                     }
                     continue;
@@ -2486,13 +2513,13 @@ fn eliminate_redundant_addrs_a64(
                 for r in [0u8, 1, 16, 17] {
                     kill_cache_reg(&mut cache, r);
                     kill_mem_reg(&mut mem_cache, r);
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, r);
                 }
                 if dst.is_phys() && (dst.phys_num() as usize) < 29 {
                     kill_cache_reg(&mut cache, dst.phys_num());
                     cache[dst.phys_num() as usize] = Some(key);
                     kill_mem_reg(&mut mem_cache, dst.phys_num());
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, dst.phys_num());
                 }
             }
             MInst::GlobalAddr { dst, kind } => {
@@ -2508,7 +2535,7 @@ fn eliminate_redundant_addrs_a64(
                             kill_cache_reg(&mut cache, dst.phys_num());
                             cache[dst.phys_num() as usize] = Some(key);
                             kill_mem_reg(&mut mem_cache, dst.phys_num());
-                            kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                            kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, dst.phys_num());
                         }
                     }
                     continue;
@@ -2517,7 +2544,7 @@ fn eliminate_redundant_addrs_a64(
                     kill_cache_reg(&mut cache, dst.phys_num());
                     cache[dst.phys_num() as usize] = Some(key);
                     kill_mem_reg(&mut mem_cache, dst.phys_num());
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, dst.phys_num());
                 }
             }
             MInst::SlotAddr { dst, slot, off } if dst.is_phys() && (dst.phys_num() as usize) < 29 => {
@@ -2533,13 +2560,13 @@ fn eliminate_redundant_addrs_a64(
                     kill_cache_reg(&mut cache, dst.phys_num());
                     cache[dst.phys_num() as usize] = Some(key);
                     kill_mem_reg(&mut mem_cache, dst.phys_num());
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, dst.phys_num());
                     continue;
                 }
                 kill_cache_reg(&mut cache, dst.phys_num());
                 cache[dst.phys_num() as usize] = Some(key);
                 kill_mem_reg(&mut mem_cache, dst.phys_num());
-                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, dst.phys_num());
             }
             MInst::AddSubImm { dst, is64: true, is_sub, lhs, imm12, shift12 }
                 if dst.is_phys() && (dst.phys_num() as usize) < 29 && lhs.is_phys() && lhs.phys_num() < 29 =>
@@ -2558,7 +2585,7 @@ fn eliminate_redundant_addrs_a64(
                         cache[dst.phys_num() as usize] = Some(key);
                     }
                     kill_mem_reg(&mut mem_cache, dst.phys_num());
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, dst.phys_num());
                     continue;
                 }
                 kill_cache_reg(&mut cache, dst.phys_num());
@@ -2566,7 +2593,7 @@ fn eliminate_redundant_addrs_a64(
                     cache[dst.phys_num() as usize] = Some(key);
                 }
                 kill_mem_reg(&mut mem_cache, dst.phys_num());
-                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, dst.phys_num());
             }
             MInst::ShiftImm { dst, is64, kind, lhs, amt }
                 if dst.is_phys() && (dst.phys_num() as usize) < 29 && lhs.is_phys() && (lhs.phys_num() < 29 || lhs == PHYS_XZR) =>
@@ -2587,7 +2614,7 @@ fn eliminate_redundant_addrs_a64(
                     };
                     kill_cache_reg(&mut cache, d_r);
                     kill_mem_reg(&mut mem_cache, d_r);
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d_r);
                     zext32_mask |= 1u32 << d_r;
                     continue;
                 }
@@ -2602,7 +2629,7 @@ fn eliminate_redundant_addrs_a64(
                     *inst = MInst::Mov { dst, src: VReg::phys(prev_r), class: RegClass::Gpr };
                     kill_cache_reg(&mut cache, d_r);
                     kill_mem_reg(&mut mem_cache, d_r);
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d_r);
                     if out_zext32 {
                         zext32_mask |= 1u32 << d_r;
                     }
@@ -2610,7 +2637,7 @@ fn eliminate_redundant_addrs_a64(
                 }
                 kill_cache_reg(&mut cache, d_r);
                 kill_mem_reg(&mut mem_cache, d_r);
-                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d_r);
                 if out_zext32 {
                     zext32_mask |= 1u32 << d_r;
                 }
@@ -2638,14 +2665,14 @@ fn eliminate_redundant_addrs_a64(
                     rhs = VReg::phys(lo_r);
                     *inst = MInst::AluShift { dst, is64: false, op: AluOp::Orr, lhs: PHYS_XZR, rhs, shift, amt: 0 };
                 }
-                let l_r = lhs.phys_num();
-                let r_r = rhs.phys_num();
-                let (kl, kr) = if amt == 0 && matches!(op, AluOp::Add | AluOp::And | AluOp::Orr | AluOp::Eor) {
-                    (l_r.min(r_r), l_r.max(r_r))
-                } else {
-                    (l_r, r_r)
-                };
-                let key = AluCseKey::AluShift { is64, op, lhs: kl, rhs: kr, shift, amt };
+                let raw_l = lhs.phys_num();
+                let raw_r = rhs.phys_num();
+                let l_r = canon_gpr(raw_l, &gpr_alias);
+                let r_r = canon_gpr(raw_r, &gpr_alias);
+                let norm_shift = if amt == 0 { ShiftKind::Lsl } else { shift };
+                let is_comm = amt == 0 && matches!(op, AluOp::Add | AluOp::And | AluOp::Orr | AluOp::Eor);
+                let (kl, kr) = if is_comm { (l_r.min(r_r), l_r.max(r_r)) } else { (l_r, r_r) };
+                let key = AluCseKey::AluShift { is64, op, lhs: kl, rhs: kr, shift: norm_shift, amt };
                 if let Some(prev_r) = alu_cache.iter().flatten().find_map(|&(k, r)| (k == key).then_some(r)) {
                     if d_r == prev_r {
                         *inst = MInst::Nop;
@@ -2655,29 +2682,37 @@ fn eliminate_redundant_addrs_a64(
                     *inst = MInst::Mov { dst, src: VReg::phys(prev_r), class: RegClass::Gpr };
                     kill_cache_reg(&mut cache, d_r);
                     kill_mem_reg(&mut mem_cache, d_r);
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d_r);
+                    set_gpr_alias(&mut gpr_alias, d_r, prev_r);
                     if !is64 {
                         zext32_mask |= 1u32 << d_r;
                     }
                     continue;
                 }
-                let lo_is_zext32 = lhs == PHYS_XZR || ((l_r as usize) < 29 && (zext32_mask & (1u32 << l_r)) != 0);
+                let lo_is_zext32 = lhs == PHYS_XZR || ((raw_l as usize) < 29 && (zext32_mask & (1u32 << raw_l)) != 0);
+                // If `d_r` is about to clobber itself as an input, check whether a sibling reg holds its old value
+                // (so `kill_alu_pack` will re-root `d_r`'s alias class to `alt_d`, preserving the CSE key!).
+                let alt_d = (0..29u8).find(|&i| i != d_r && gpr_alias[i as usize] == d_r);
                 kill_cache_reg(&mut cache, d_r);
                 kill_mem_reg(&mut mem_cache, d_r);
-                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d_r);
                 if !is64 {
                     zext32_mask |= 1u32 << d_r;
                 }
                 if is64 && op == AluOp::Orr && shift == ShiftKind::Lsl && amt == 32 {
-                    if (l_r as usize) < 29 && d_r != l_r {
-                        pack_lo[d_r as usize] = Some(l_r);
+                    if (raw_l as usize) < 29 && d_r != raw_l {
+                        pack_lo[d_r as usize] = Some(raw_l);
                     }
-                    if lo_is_zext32 && (r_r as usize) < 29 && d_r != r_r {
-                        pack_hi[d_r as usize] = Some(r_r);
+                    if lo_is_zext32 && (raw_r as usize) < 29 && d_r != raw_r {
+                        pack_hi[d_r as usize] = Some(raw_r);
                     }
                 }
-                if d_r != l_r && d_r != r_r {
-                    push_alu(&mut alu_cache, &mut alu_next, key, d_r);
+                let cache_l = if l_r == d_r { alt_d.unwrap_or(l_r) } else { l_r };
+                let cache_r = if r_r == d_r { alt_d.unwrap_or(r_r) } else { r_r };
+                if d_r != cache_l && d_r != cache_r {
+                    let (ckl, ckr) = if is_comm { (cache_l.min(cache_r), cache_l.max(cache_r)) } else { (cache_l, cache_r) };
+                    let cache_key = AluCseKey::AluShift { is64, op, lhs: ckl, rhs: ckr, shift: norm_shift, amt };
+                    push_alu(&mut alu_cache, &mut alu_next, cache_key, d_r);
                 }
             }
             MInst::Bitfield { dst, is64, signed, src, lsb, width }
@@ -2699,7 +2734,7 @@ fn eliminate_redundant_addrs_a64(
                     *inst = MInst::Mov { dst, src: VReg::phys(prev_r), class: RegClass::Gpr };
                     kill_cache_reg(&mut cache, d_r);
                     kill_mem_reg(&mut mem_cache, d_r);
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d_r);
                     if out_zext32 {
                         zext32_mask |= 1u32 << d_r;
                     }
@@ -2707,7 +2742,7 @@ fn eliminate_redundant_addrs_a64(
                 }
                 kill_cache_reg(&mut cache, d_r);
                 kill_mem_reg(&mut mem_cache, d_r);
-                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d_r);
                 if out_zext32 {
                     zext32_mask |= 1u32 << d_r;
                 }
@@ -2734,7 +2769,7 @@ fn eliminate_redundant_addrs_a64(
                     *inst = MInst::Mov { dst, src: VReg::phys(prev_r), class: RegClass::Gpr };
                     kill_cache_reg(&mut cache, d_r);
                     kill_mem_reg(&mut mem_cache, d_r);
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d_r);
                     if out_zext32 {
                         zext32_mask |= 1u32 << d_r;
                     }
@@ -2742,7 +2777,7 @@ fn eliminate_redundant_addrs_a64(
                 }
                 kill_cache_reg(&mut cache, d_r);
                 kill_mem_reg(&mut mem_cache, d_r);
-                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d_r);
                 if out_zext32 {
                     zext32_mask |= 1u32 << d_r;
                 }
@@ -2769,7 +2804,7 @@ fn eliminate_redundant_addrs_a64(
                     *inst = MInst::Mov { dst, src: VReg::phys(prev_r), class: RegClass::Gpr };
                     kill_cache_reg(&mut cache, d_r);
                     kill_mem_reg(&mut mem_cache, d_r);
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d_r);
                     if out_zext32 {
                         zext32_mask |= 1u32 << d_r;
                     }
@@ -2777,7 +2812,7 @@ fn eliminate_redundant_addrs_a64(
                 }
                 kill_cache_reg(&mut cache, d_r);
                 kill_mem_reg(&mut mem_cache, d_r);
-                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d_r);
                 if out_zext32 {
                     zext32_mask |= 1u32 << d_r;
                 }
@@ -2813,7 +2848,7 @@ fn eliminate_redundant_addrs_a64(
                                 if size.class() == RegClass::Gpr && dst.is_phys() && dst.phys_num() < 29 {
                                     kill_cache_reg(&mut cache, dst.phys_num());
                                     kill_mem_reg(&mut mem_cache, dst.phys_num());
-                                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, dst.phys_num());
                                     if matches!(size, MemSize::U8 | MemSize::U16 | MemSize::U32) {
                                         zext32_mask |= 1u32 << dst.phys_num();
                                     }
@@ -2853,7 +2888,7 @@ fn eliminate_redundant_addrs_a64(
                         }
                         kill_cache_reg(&mut cache, dst.phys_num());
                         kill_mem_reg(&mut mem_cache, dst.phys_num());
-                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, dst.phys_num());
                         if matches!(size, MemSize::U8 | MemSize::U16 | MemSize::U32) {
                             zext32_mask |= 1u32 << dst.phys_num();
                         }
@@ -2861,7 +2896,7 @@ fn eliminate_redundant_addrs_a64(
                     }
                     kill_cache_reg(&mut cache, dst.phys_num());
                     kill_mem_reg(&mut mem_cache, dst.phys_num());
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, dst.phys_num());
                     if matches!(size, MemSize::U8 | MemSize::U16 | MemSize::U32) {
                         zext32_mask |= 1u32 << dst.phys_num();
                     }
@@ -2869,7 +2904,7 @@ fn eliminate_redundant_addrs_a64(
                         for r in 15..=17u8 {
                             kill_cache_reg(&mut cache, r);
                             kill_mem_reg(&mut mem_cache, r);
-                            kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
+                            kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, r);
                         }
                     }
                     if dst != base && !(inst_clobbers_scratch_gpr(inst, slot_offs) && (15..=17).contains(&base.phys_num())) {
@@ -2879,7 +2914,7 @@ fn eliminate_redundant_addrs_a64(
                     if size.class() == RegClass::Gpr && dst.is_phys() && dst.phys_num() < 29 {
                         kill_cache_reg(&mut cache, dst.phys_num());
                         kill_mem_reg(&mut mem_cache, dst.phys_num());
-                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, dst.phys_num());
                         if matches!(size, MemSize::U8 | MemSize::U16 | MemSize::U32) {
                             zext32_mask |= 1u32 << dst.phys_num();
                         }
@@ -2888,7 +2923,7 @@ fn eliminate_redundant_addrs_a64(
                         for r in 15..=17u8 {
                             kill_cache_reg(&mut cache, r);
                             kill_mem_reg(&mut mem_cache, r);
-                            kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
+                            kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, r);
                         }
                     }
                 }
@@ -2900,7 +2935,7 @@ fn eliminate_redundant_addrs_a64(
                     if d.is_phys() && (d.phys_num() as usize) < 29 {
                         kill_cache_reg(&mut cache, d.phys_num());
                         kill_mem_reg(&mut mem_cache, d.phys_num());
-                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d.phys_num());
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d.phys_num());
                         if matches!(size, MemSize::U8 | MemSize::U16 | MemSize::U32) {
                             zext32_mask |= 1u32 << d.phys_num();
                         }
@@ -2955,7 +2990,7 @@ fn eliminate_redundant_addrs_a64(
                     for r in 15..=17u8 {
                         kill_cache_reg(&mut cache, r);
                         kill_mem_reg(&mut mem_cache, r);
-                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, r);
                     }
                 }
                 // Exact `U64` store-to-load forwarding (and `PHYS_XZR` for unsigned widths!) with zero alias assumptions!
@@ -3001,7 +3036,10 @@ fn eliminate_redundant_addrs_a64(
                         !matches!(*k, AddrCacheKey::AddImm { base_r, .. } if base_r == d_r)
                     });
                     kill_mem_reg(&mut mem_cache, d_r);
-                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, d_r);
+                    if src.is_phys() && (src.phys_num() as usize) < 29 {
+                        set_gpr_alias(&mut gpr_alias, d_r, src.phys_num());
+                    }
                     if src_zext32 {
                         zext32_mask |= 1u32 << d_r;
                     }
@@ -3013,7 +3051,7 @@ fn eliminate_redundant_addrs_a64(
                 for r in 0..29u8 {
                     if (clob & (1u32 << r)) != 0 {
                         kill_cache_reg(&mut cache, r);
-                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, r);
                     }
                 }
             }
@@ -3023,6 +3061,7 @@ fn eliminate_redundant_addrs_a64(
                 alu_cache.fill(None);
                 pack_lo.fill(None);
                 pack_hi.fill(None);
+                gpr_alias = core::array::from_fn(|i| i as u8);
                 zext32_mask = 0;
             }
             ref other => {
@@ -3049,7 +3088,7 @@ fn eliminate_redundant_addrs_a64(
                     if is_gpr && (r as usize) < 29 {
                         kill_cache_reg(&mut cache, r);
                         kill_mem_reg(&mut mem_cache, r);
-                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, r);
                         if defines_zext_bits(other, VReg::phys(r), 32) {
                             zext32_mask |= 1u32 << r;
                         }
@@ -3059,7 +3098,7 @@ fn eliminate_redundant_addrs_a64(
                     for r in 15..=17u8 {
                         kill_cache_reg(&mut cache, r);
                         kill_mem_reg(&mut mem_cache, r);
-                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut gpr_alias, &mut zext32_mask, r);
                     }
                 }
             }
@@ -6871,9 +6910,12 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
                             }
                         }
                     }
-                    MInst::TlsAddr { .. } => {
+                    MInst::TlsAddr { dst, .. } => {
                         for ri in [0usize, 1, 16, 17] {
                             cg[ri] = None;
+                        }
+                        if dst.is_phys() && (dst.phys_num() as usize) < 31 {
+                            cg[dst.phys_num() as usize] = None;
                         }
                     }
                     MInst::ParCopy(_) => {
@@ -7563,9 +7605,13 @@ fn dedup_immutable_callee_saved_and_shrink_frame_a64(mf: &mut MFunc) {
                         }
                     }
                 }
-                MInst::TlsAddr { .. } => {
+                MInst::TlsAddr { dst, .. } => {
                     for r in [0usize, 1, 16, 17] {
                         epoch[r] = epoch[r].wrapping_add(1);
+                    }
+                    if dst.is_phys() && (dst.phys_num() as usize) < 29 {
+                        let d = dst.phys_num() as usize;
+                        epoch[d] = epoch[d].wrapping_add(1);
                     }
                 }
                 _ => {
@@ -9620,7 +9666,12 @@ fn compute_entry_param_regs(mf: &MFunc) -> (u32, bool) {
     }
     let kill_in_inst = |inst: &MInst, mask: &mut u32| match *inst {
         MInst::Call { clobber_gpr, .. } => *mask &= !clobber_gpr,
-        MInst::TlsAddr { .. } => *mask &= !0x0003_0003,
+        MInst::TlsAddr { dst, .. } => {
+            *mask &= !0x0003_0003;
+            if dst.is_phys() && dst.phys_num() < 29 {
+                *mask &= !(1u32 << dst.phys_num());
+            }
+        }
         MInst::ParCopy(_) => *mask = 0,
         _ => {
             for_each_phys_def(inst, |r, is_gpr| {
@@ -10513,9 +10564,14 @@ fn propagate_forward_gpr_copies(insts: &mut [MInst], slot_offs: &[u32]) {
                 }
                 continue;
             }
-            MInst::TlsAddr { .. } => {
+            MInst::TlsAddr { dst, .. } => {
+                let d_opt = (dst.is_phys() && dst.phys_num() < 29).then_some(dst.phys_num());
                 for r in 0..29usize {
-                    if r <= 18 || copy_src[r] <= 18 {
+                    if r <= 18
+                        || copy_src[r] <= 18
+                        || d_opt == Some(r as u8)
+                        || d_opt == Some(copy_src[r])
+                    {
                         copy_src[r] = u8::MAX;
                     }
                 }
@@ -11122,9 +11178,12 @@ fn compute_exit_copy_a64(insts: &[MInst], slot_offs: &[u32], mut copy_src: [u8; 
                     }
                 }
             }
-            MInst::TlsAddr { .. } => {
+            MInst::TlsAddr { dst, .. } => {
                 for r in [0u8, 1, 16, 17] {
                     kill_copy(&mut copy_src, r);
+                }
+                if dst.is_phys() && dst.phys_num() < 29 {
+                    kill_copy(&mut copy_src, dst.phys_num());
                 }
             }
             MInst::MemCpy { .. } | MInst::SlotCopy { .. } => {
@@ -14331,9 +14390,12 @@ fn eliminate_redundant_moves(
                     }
                 }
             }
-            MInst::TlsAddr { .. } => {
+            MInst::TlsAddr { dst, .. } => {
                 for r in [0u8, 1, 16, 17] {
                     kill_copy(&mut copy_src, &mut from_inherited, r);
+                }
+                if dst.is_phys() && dst.phys_num() < 29 {
+                    kill_copy(&mut copy_src, &mut from_inherited, dst.phys_num());
                 }
             }
             MInst::MemCpy { .. } | MInst::SlotCopy { .. } => {
@@ -15655,7 +15717,12 @@ fn pair_adjacent_ldp_stp(
         if is_entry_bb {
             match *inst {
                 MInst::Call { clobber_gpr, .. } => *entry_mask &= !clobber_gpr,
-                MInst::TlsAddr { .. } => *entry_mask &= !0x0003_0003,
+                MInst::TlsAddr { dst, .. } => {
+                    *entry_mask &= !0x0003_0003;
+                    if dst.is_phys() && dst.phys_num() < 29 {
+                        *entry_mask &= !(1u32 << dst.phys_num());
+                    }
+                }
                 MInst::ParCopy(_) => *entry_mask = 0,
                 MInst::Mov { dst, src, class: RegClass::Gpr }
                     if dst.is_phys() && dst.phys_num() < 29 && src.is_phys() && src.phys_num() < 29 =>
@@ -20187,6 +20254,65 @@ mod tests {
             mf_hi3.blocks[0].insts.iter().any(|i| matches!(i, MInst::VecSplat { elem: VecElem::F64, .. })),
             "Ret(ret_fpr_mask=1) MUST preserve `dup.2d` on v0: {:?}",
             mf_hi3.blocks[0].insts
+        );
+    }
+
+    #[test]
+    fn wave126_alu_cse_gpr_alias_collapses_swisstable_probe_duplicates() {
+        // Exact hot `TyCtxt::mk_args` SwissTable probe sequence from `rustc-main`:
+        //   add x10, x1, x9; add x9, x1, x9
+        //   and x9, x0, x9;  and x10, x10, x0
+        //   sub x9, x19, x9, lsl #3; sub x21, x19, x10, lsl #3
+        let (x0, x1, x9, x10, x19, x21) =
+            (VReg::phys(0), VReg::phys(1), VReg::phys(9), VReg::phys(10), VReg::phys(19), VReg::phys(21));
+        let mut mf = make_mfunc(vec![
+            MInst::AluShift { dst: x10, is64: true, op: AluOp::Add, lhs: x1, rhs: x9, shift: ShiftKind::Lsl, amt: 0 },
+            MInst::AluShift { dst: x9, is64: true, op: AluOp::Add, lhs: x1, rhs: x9, shift: ShiftKind::Lsl, amt: 0 },
+            MInst::AluShift { dst: x9, is64: true, op: AluOp::And, lhs: x0, rhs: x9, shift: ShiftKind::Lsl, amt: 0 },
+            MInst::AluShift { dst: x10, is64: true, op: AluOp::And, lhs: x10, rhs: x0, shift: ShiftKind::Lsl, amt: 0 },
+            MInst::AluShift { dst: x9, is64: true, op: AluOp::Sub, lhs: x19, rhs: x9, shift: ShiftKind::Lsl, amt: 3 },
+            MInst::AluShift { dst: x21, is64: true, op: AluOp::Sub, lhs: x19, rhs: x10, shift: ShiftKind::Lsl, amt: 3 },
+            MInst::AluShift { dst: x0, is64: true, op: AluOp::Eor, lhs: x9, rhs: x21, shift: ShiftKind::Lsl, amt: 0 },
+            MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+        ]);
+        run(&mut mf);
+        let alu_cnt = mf.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, MInst::AluShift { op: AluOp::Add | AluOp::And | AluOp::Sub, .. }))
+            .count();
+        assert!(
+            alu_cnt <= 3,
+            "6 duplicate SwissTable probe ALU ops must collapse to <=3 via gpr_alias CSE (got {alu_cnt}): {:?}",
+            mf.blocks[0].insts
+        );
+    }
+
+    #[test]
+    fn wave126_tls_addr_kills_callee_saved_dst_copy_and_const() {
+        // Exact `crossbeam-channel` SIGSEGV repro: `mov x20, x24; TlsAddr { dst: x20 }; ldrb w9, [x20, #8]`.
+        // `TlsAddr` writes callee-saved `dst = x20`, so `copy_src[20] = 24` MUST be killed before `[x20, #8]`!
+        let (x0, x20, x24) = (VReg::phys(0), VReg::phys(20), VReg::phys(24));
+        let mut mf = make_mfunc(vec![
+            MInst::MovImm { dst: x24, is64: true, val: 1 },
+            MInst::Mov { dst: x20, src: x24, class: RegClass::Gpr },
+            MInst::TlsAddr { dst: x20, tlv: 0 },
+            MInst::LdrImm { dst: x0, size: MemSize::U8, base: x20, off: 8 },
+            MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+        ]);
+        run(&mut mf);
+        let ldr = mf.blocks[0]
+            .insts
+            .iter()
+            .find_map(|i| match *i {
+                MInst::LdrImm { base, off: 8, .. } => Some(base),
+                _ => None,
+            })
+            .expect("load from TlsAddr result must survive");
+        assert_eq!(
+            ldr, x20,
+            "TlsAddr must kill copy_src[x20] so [x20, #8] is NEVER rewritten to [x24, #8]: {:?}",
+            mf.blocks[0].insts
         );
     }
 }

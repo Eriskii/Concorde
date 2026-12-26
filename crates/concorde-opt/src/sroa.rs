@@ -3494,7 +3494,8 @@ fn promote_uncaptured_escaped_fields(
     esc_ranges: &[Vec<(u32, u32)>],
     rpo_hint: Option<&[BlockId]>,
 ) -> usize {
-    const MAX_SHADOW_FIELDS: usize = 8;
+    const MAX_SHADOW_FIELDS: usize = 4;
+    const MAX_TOTAL_SYNC_OPS: u32 = 24;
     let ns = f.slots.len();
     let nb = f.blocks.len();
     if ns == 0 || nb == 0 || nb > 512 {
@@ -3504,8 +3505,11 @@ fn promote_uncaptured_escaped_fields(
         return 0;
     }
 
-    // 1. Identify unwind-only landing-pad blocks (`lpad_reach`). Bail conservatively if any catching landing pad
-    //    exists or any landing-pad block can reach a normal `Ret` / `TailCall`.
+    // 1. Identify unwind-only landing-pad blocks (`lpad_reach`) and blocks reaching a normal `Ret`/`TailCall`
+    //    (`reach_normal_exit`). Bail conservatively if any catching landing pad exists or any `lpad` block reaches
+    //    a normal exit. Strictly diverging cold panic blocks (`!reach_normal_exit[bi] && !lpad_reach[bi]`, e.g.
+    //    `panic_bounds_check`/`panic_fmt(&fmt_args)`) can NEVER return into normal execution, so they get full
+    //    pre-call writebacks without poisoning capture bounds on hot normal-path fields!
     let mut lpad_reach = vec![false; nb];
     let mut wl: Vec<usize> = Vec::new();
     for blk in &f.blocks {
@@ -3549,16 +3553,24 @@ fn promote_uncaptured_escaped_fields(
     for (idx, &bb) in rpo.iter().enumerate() {
         rpo_pos[bb.index()] = idx as u32;
     }
-    // Lightweight predecessor count + unique predecessor + loop-block detector.
+    // Lightweight predecessor lists (for `reach_normal_exit` backward BFS) + unique pred + loop-block detector.
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
     let mut pred_cnt = vec![0u32; nb];
     let mut sole_pred = vec![BlockId(u32::MAX); nb];
     let mut in_loop = vec![false; nb];
+    let mut reach_normal_exit = vec![false; nb];
+    let mut rwl: Vec<usize> = Vec::new();
     for &bb in rpo {
         let bi = bb.index();
         let bp = rpo_pos[bi];
+        if !lpad_reach[bi] && matches!(f.blocks[bi].term, Terminator::Ret(_) | Terminator::TailCall { .. }) {
+            reach_normal_exit[bi] = true;
+            rwl.push(bi);
+        }
         f.blocks[bi].for_each_succ(|s| {
             let si = s.index();
             if si < nb {
+                preds[si].push(bi);
                 pred_cnt[si] = pred_cnt[si].saturating_add(1);
                 sole_pred[si] = bb;
                 if rpo_pos[si] <= bp {
@@ -3568,18 +3580,39 @@ fn promote_uncaptured_escaped_fields(
             }
         });
     }
+    while let Some(bi) = rwl.pop() {
+        for &p in &preds[bi] {
+            if !lpad_reach[p] && !reach_normal_exit[p] {
+                reach_normal_exit[p] = true;
+                rwl.push(p);
+            }
+        }
+    }
 
-    // 2. Single RPO pass tracking exact `(slot, off)` origins of `StackAddr`-derived values + `slot_captured`
-    //    on normal execution paths, plus `slot_used_in_lpad` on unwind-only landing-pad blocks.
+    // 2. Single RPO pass tracking exact `(slot, orig_off, cur_off)` origins of `StackAddr`-derived values +
+    //    byte-offset `slot_min_cap[si]` on `reach_normal_exit` paths (so a captured object at a higher offset in a
+    //    monolithic `lift.rs` frame slot never poisons uncaptured hot fields below it, and cold diverging panic
+    //    blocks never poison hot normal paths!), plus `slot_used_in_lpad` on unwind-only landing-pad blocks.
     let nv = f.val_ty.len();
     let mut const_val: Vec<Option<i64>> = vec![None; nv];
-    let mut ptr_origin: Vec<Option<(SlotId, i64)>> = vec![None; nv];
-    let mut slot_captured: Vec<bool> = f.slots.iter().map(|s| s.dead || !s.escaped).collect();
+    let mut ptr_origin: Vec<Option<(SlotId, i64, i64)>> = vec![None; nv];
+    let mut slot_min_cap: Vec<u32> = f
+        .slots
+        .iter()
+        .map(|s| if s.dead || !s.escaped { 0 } else { u32::MAX })
+        .collect();
     let mut slot_used_in_lpad = vec![false; ns];
+    let mark_cap = |smc: &mut [u32], s: SlotId, orig_off: i64| {
+        let co = if orig_off < 0 { 0 } else { (orig_off as u64).min(u32::MAX as u64) as u32 };
+        if co < smc[s.index()] {
+            smc[s.index()] = co;
+        }
+    };
 
     for &bb in rpo {
         let bi = bb.index();
         let is_lp = lpad_reach[bi];
+        let normal = reach_normal_exit[bi];
         for inst in &f.blocks[bi].insts {
             if is_lp {
                 match *inst {
@@ -3599,7 +3632,7 @@ fn promote_uncaptured_escaped_fields(
                     const_val[dst.index()] = Some(val as i64);
                 }
                 Inst::StackAddr { dst, slot, off } => {
-                    ptr_origin[dst.index()] = Some((slot, off as i64));
+                    ptr_origin[dst.index()] = Some((slot, off as i64, off as i64));
                 }
                 Inst::Copy { dst, src, .. } => {
                     const_val[dst.index()] = const_val[src.index()];
@@ -3613,58 +3646,60 @@ fn promote_uncaptured_escaped_fields(
                     ptr_origin[dst.index()] = ptr_origin[src.index()];
                 }
                 Inst::IntBinImm { dst, ty, op: IntBinOp::Add, lhs, imm } if matches!(ty, Ty::Ptr | Ty::I64) => {
-                    if let Some((s, off)) = ptr_origin[lhs.index()] {
+                    if let Some((s, orig, off)) = ptr_origin[lhs.index()] {
                         if let Some(no) = off.checked_add(imm as i64) {
-                            ptr_origin[dst.index()] = Some((s, no));
-                        } else {
-                            slot_captured[s.index()] = true;
+                            ptr_origin[dst.index()] = Some((s, orig.min(no), no));
+                        } else if normal {
+                            slot_min_cap[s.index()] = 0;
                         }
                     }
                 }
                 Inst::IntBinImm { dst, ty, op: IntBinOp::Sub, lhs, imm } if matches!(ty, Ty::Ptr | Ty::I64) => {
-                    if let Some((s, off)) = ptr_origin[lhs.index()] {
+                    if let Some((s, orig, off)) = ptr_origin[lhs.index()] {
                         if let Some(no) = off.checked_sub(imm as i64) {
-                            ptr_origin[dst.index()] = Some((s, no));
-                        } else {
-                            slot_captured[s.index()] = true;
+                            ptr_origin[dst.index()] = Some((s, orig.min(no), no));
+                        } else if normal {
+                            slot_min_cap[s.index()] = 0;
                         }
                     }
                 }
                 Inst::IntBin { dst, ty, op: IntBinOp::Add, lhs, rhs } if matches!(ty, Ty::Ptr | Ty::I64) => {
-                    if let (Some((s, off)), Some(k)) = (ptr_origin[lhs.index()], const_val[rhs.index()]) {
+                    if let (Some((s, orig, off)), Some(k)) = (ptr_origin[lhs.index()], const_val[rhs.index()]) {
                         if let Some(no) = off.checked_add(k) {
-                            ptr_origin[dst.index()] = Some((s, no));
-                        } else {
-                            slot_captured[s.index()] = true;
+                            ptr_origin[dst.index()] = Some((s, orig.min(no), no));
+                        } else if normal {
+                            slot_min_cap[s.index()] = 0;
                         }
-                    } else if let (Some(k), Some((s, off))) = (const_val[lhs.index()], ptr_origin[rhs.index()]) {
+                    } else if let (Some(k), Some((s, orig, off))) = (const_val[lhs.index()], ptr_origin[rhs.index()]) {
                         if let Some(no) = off.checked_add(k) {
-                            ptr_origin[dst.index()] = Some((s, no));
-                        } else {
-                            slot_captured[s.index()] = true;
+                            ptr_origin[dst.index()] = Some((s, orig.min(no), no));
+                        } else if normal {
+                            slot_min_cap[s.index()] = 0;
                         }
-                    } else {
-                        if let Some((s, _)) = ptr_origin[lhs.index()] {
-                            slot_captured[s.index()] = true;
+                    } else if normal {
+                        if let Some((s, _, _)) = ptr_origin[lhs.index()] {
+                            slot_min_cap[s.index()] = 0;
                         }
-                        if let Some((s, _)) = ptr_origin[rhs.index()] {
-                            slot_captured[s.index()] = true;
+                        if let Some((s, _, _)) = ptr_origin[rhs.index()] {
+                            slot_min_cap[s.index()] = 0;
                         }
                     }
                 }
                 Inst::PtrIdx { dst, base, idx, scale } => {
-                    if let Some((s, _)) = ptr_origin[idx.index()] {
-                        slot_captured[s.index()] = true;
+                    if normal
+                        && let Some((s, _, _)) = ptr_origin[idx.index()]
+                    {
+                        slot_min_cap[s.index()] = 0;
                     }
-                    if let Some((s, off)) = ptr_origin[base.index()] {
+                    if let Some((s, orig, off)) = ptr_origin[base.index()] {
                         if let Some(iv) = const_val[idx.index()]
                             && scale <= 4
                             && let Some(delta) = iv.checked_shl(scale as u32)
                             && let Some(no) = off.checked_add(delta)
                         {
-                            ptr_origin[dst.index()] = Some((s, no));
-                        } else {
-                            slot_captured[s.index()] = true;
+                            ptr_origin[dst.index()] = Some((s, orig.min(no), no));
+                        } else if normal {
+                            slot_min_cap[s.index()] = 0;
                         }
                     }
                 }
@@ -3673,23 +3708,24 @@ fn promote_uncaptured_escaped_fields(
         }
     }
 
-    // Verify no normal-path instruction, Phi, or Terminator captures any candidate slot!
+    // Verify capture bounds on `reach_normal_exit` paths (strictly diverging panic blocks `!reach_normal_exit`
+    // can never return to normal paths and receive full pre-call writebacks in Step 5!).
     for &bb in rpo {
         let bi = bb.index();
-        if lpad_reach[bi] {
+        if lpad_reach[bi] || !reach_normal_exit[bi] {
             continue;
         }
         let blk = &f.blocks[bi];
         for phi in &blk.phis {
             for &(_, v) in &phi.args {
-                if let Some((s, _)) = ptr_origin[v.index()] {
-                    slot_captured[s.index()] = true;
+                if let Some((s, orig, _)) = ptr_origin[v.index()] {
+                    mark_cap(&mut slot_min_cap, s, orig);
                 }
             }
         }
         blk.term.for_each_use(|v| {
-            if let Some((s, _)) = ptr_origin[v.index()] {
-                slot_captured[s.index()] = true;
+            if let Some((s, orig, _)) = ptr_origin[v.index()] {
+                mark_cap(&mut slot_min_cap, s, orig);
             }
         });
         for inst in &blk.insts {
@@ -3705,14 +3741,14 @@ fn promote_uncaptured_escaped_fields(
                 | Inst::ICmp { .. }
                 | Inst::ICmpImm { .. } => {}
                 Inst::SlotStore { val, .. } => {
-                    if let Some((s, _)) = ptr_origin[val.index()] {
-                        slot_captured[s.index()] = true;
+                    if let Some((s, orig, _)) = ptr_origin[val.index()] {
+                        mark_cap(&mut slot_min_cap, s, orig);
                     }
                 }
                 Inst::Load { .. } | Inst::VecLoad { .. } | Inst::MemCpy { .. } => {}
                 Inst::Store { val, .. } | Inst::VecStore { val, .. } => {
-                    if let Some((s, _)) = ptr_origin[val.index()] {
-                        slot_captured[s.index()] = true;
+                    if let Some((s, orig, _)) = ptr_origin[val.index()] {
+                        mark_cap(&mut slot_min_cap, s, orig);
                     }
                 }
                 Inst::Call(ref ci) => match ci.target {
@@ -3728,34 +3764,34 @@ fn promote_uncaptured_escaped_fields(
                                         && cont != bb
                             );
                         for &(reg, _, v) in &ci.args {
-                            if let Some((s, _)) = ptr_origin[v.index()] {
+                            if let Some((s, orig, _)) = ptr_origin[v.index()] {
                                 let ok_nc = matches!(reg, AbiReg::Gpr(r) if r <= 8 && ca.arg_no_capture(r));
                                 let needs_rl_maybe = !ca.is_readonly()
                                     && !ca.is_nomem()
                                     && !matches!(reg, AbiReg::Gpr(r) if ca.arg_readonly(r));
                                 if !ok_nc || (needs_rl_maybe && !lpad_cont_ok) {
-                                    slot_captured[s.index()] = true;
+                                    mark_cap(&mut slot_min_cap, s, orig);
                                 }
                             }
                         }
                     }
                     _ => {
                         if let CallTarget::Indirect(fp) = ci.target
-                            && let Some((s, _)) = ptr_origin[fp.index()]
+                            && let Some((s, orig, _)) = ptr_origin[fp.index()]
                         {
-                            slot_captured[s.index()] = true;
+                            mark_cap(&mut slot_min_cap, s, orig);
                         }
                         for &(_, _, v) in &ci.args {
-                            if let Some((s, _)) = ptr_origin[v.index()] {
-                                slot_captured[s.index()] = true;
+                            if let Some((s, orig, _)) = ptr_origin[v.index()] {
+                                mark_cap(&mut slot_min_cap, s, orig);
                             }
                         }
                     }
                 },
                 _ => {
                     inst.for_each_use(|v| {
-                        if let Some((s, _)) = ptr_origin[v.index()] {
-                            slot_captured[s.index()] = true;
+                        if let Some((s, orig, _)) = ptr_origin[v.index()] {
+                            mark_cap(&mut slot_min_cap, s, orig);
                         }
                     });
                 }
@@ -3763,26 +3799,23 @@ fn promote_uncaptured_escaped_fields(
         }
     }
 
-    if slot_captured.iter().all(|&c| c) {
+    if slot_min_cap.iter().all(|&c| c == 0) {
         return 0;
     }
 
-    // 3. Collect uniform scalar `(slot, off, ty)` field accesses on uncaptured escaped slots.
-    //    Reject any field that has mixed-width/overlapping `SlotLoad`/`SlotStore` accesses (across ALL blocks).
+    // 3. Collect uniform-width scalar `(slot, off, ty)` field accesses on uncaptured subranges of escaped slots
+    //    (allowing mixed `Ty::Ptr` / `Ty::I64` on the same 8-byte pointer field since `mem2reg` bridges them!).
     let mut slot_accs: Vec<Vec<(u32, u32, Ty, bool)>> = vec![Vec::new(); ns]; // (off, hi, ty, is_store)
-    for (bi, blk) in f.blocks.iter().enumerate() {
-        let is_lp = lpad_reach[bi];
+    for blk in &f.blocks {
         for inst in &blk.insts {
             match *inst {
-                Inst::SlotLoad { ty, slot, off, .. } if !slot_captured[slot.index()] => {
+                Inst::SlotLoad { ty, slot, off, .. } if slot_min_cap[slot.index()] > 0 => {
                     slot_accs[slot.index()].push((off, off.saturating_add(ty.bytes()), ty, false));
                 }
-                Inst::SlotStore { ty, slot, off, .. } if !slot_captured[slot.index()] => {
+                Inst::SlotStore { ty, slot, off, .. } if slot_min_cap[slot.index()] > 0 => {
                     slot_accs[slot.index()].push((off, off.saturating_add(ty.bytes()), ty, true));
                 }
-                _ => {
-                    let _ = is_lp;
-                }
+                _ => {}
             }
         }
     }
@@ -3795,25 +3828,37 @@ fn promote_uncaptured_escaped_fields(
         loads: u32,
         stores: u32,
         non_sync: u32,
-        sync_wb: u32,
-        sync_rl: u32,
+        hot_sync_wb: u32,
+        hot_sync_rl: u32,
+        total_sync: u32,
         in_loop_non_sync: bool,
         shadow: SlotId,
     }
 
     // Helper: returns `(needs_writeback_before, needs_reload_after)` for instruction `inst` w.r.t. `(slot, off, sz)`.
-    let sync_kind = |inst: &Inst, slot: SlotId, off: u32, sz: u32| -> (bool, bool) {
+    // On strictly diverging blocks (`!normal_block`), EVERY `Call` writes back (so `panic_fmt`/unwind pads see live
+    // values), and only non-`lpad` mutating calls reload!
+    let sync_kind = |inst: &Inst, slot: SlotId, off: u32, sz: u32, normal_block: bool| -> (bool, bool) {
         let lo = off as u64;
         let hi = lo.saturating_add(sz as u64);
         match *inst {
             Inst::Call(ref ci) => {
+                if !normal_block {
+                    let rl = ci.lpad.is_none()
+                        && !matches!(
+                            ci.target,
+                            CallTarget::Direct(cid)
+                                if attrs.get(cid as usize).is_some_and(|ca| ca.is_readonly() || ca.is_nomem())
+                        );
+                    return (true, rl);
+                }
                 let mut wb = ci.lpad.is_some() && slot_used_in_lpad[slot.index()];
                 let mut rl = false;
                 if let CallTarget::Direct(cid) = ci.target
                     && let Some(&ca) = attrs.get(cid as usize)
                 {
                     for &(reg, _, v) in &ci.args {
-                        if let Some((s, aoff)) = ptr_origin[v.index()]
+                        if let Some((s, _, aoff)) = ptr_origin[v.index()]
                             && s == slot
                             && let AbiReg::Gpr(r) = reg
                         {
@@ -3850,12 +3895,12 @@ fn promote_uncaptured_escaped_fields(
                 (wb, rl)
             }
             Inst::MemCpy { dst, src, len } => {
-                let wb = ptr_origin[src.index()].is_some_and(|(s, soff)| {
+                let wb = ptr_origin[src.index()].is_some_and(|(s, _, soff)| {
                     s == slot
                         && (soff < 0
                             || ((soff as u64) < hi && lo < (soff as u64).saturating_add(len as u64)))
                 });
-                let rl = ptr_origin[dst.index()].is_some_and(|(s, doff)| {
+                let rl = ptr_origin[dst.index()].is_some_and(|(s, _, doff)| {
                     s == slot
                         && (doff < 0
                             || ((doff as u64) < hi && lo < (doff as u64).saturating_add(len as u64)))
@@ -3863,7 +3908,7 @@ fn promote_uncaptured_escaped_fields(
                 (wb, rl)
             }
             Inst::Load { ty, ptr, off: ioff, .. } => {
-                let wb = ptr_origin[ptr.index()].is_some_and(|(s, boff)| {
+                let wb = ptr_origin[ptr.index()].is_some_and(|(s, _, boff)| {
                     if s != slot {
                         return false;
                     }
@@ -3875,7 +3920,7 @@ fn promote_uncaptured_escaped_fields(
                 (wb, false)
             }
             Inst::VecLoad { ptr, off: ioff, .. } => {
-                let wb = ptr_origin[ptr.index()].is_some_and(|(s, boff)| {
+                let wb = ptr_origin[ptr.index()].is_some_and(|(s, _, boff)| {
                     if s != slot {
                         return false;
                     }
@@ -3887,7 +3932,7 @@ fn promote_uncaptured_escaped_fields(
                 (wb, false)
             }
             Inst::Store { ty, ptr, off: ioff, .. } => {
-                let rl = ptr_origin[ptr.index()].is_some_and(|(s, boff)| {
+                let rl = ptr_origin[ptr.index()].is_some_and(|(s, _, boff)| {
                     if s != slot {
                         return false;
                     }
@@ -3899,7 +3944,7 @@ fn promote_uncaptured_escaped_fields(
                 (false, rl)
             }
             Inst::VecStore { ptr, off: ioff, .. } => {
-                let rl = ptr_origin[ptr.index()].is_some_and(|(s, boff)| {
+                let rl = ptr_origin[ptr.index()].is_some_and(|(s, _, boff)| {
                     if s != slot {
                         return false;
                     }
@@ -3916,7 +3961,8 @@ fn promote_uncaptured_escaped_fields(
 
     let mut cands: Vec<FieldCand> = Vec::new();
     for si in 0..ns {
-        if slot_captured[si] || slot_accs[si].len() < 3 {
+        let min_cap = slot_min_cap[si];
+        if min_cap == 0 || slot_accs[si].len() < 3 {
             continue;
         }
         let ivs = &mut slot_accs[si];
@@ -3935,20 +3981,29 @@ fn promote_uncaptured_escaped_fields(
             let comp = &ivs[i..j];
             i = j;
 
+            // Field must sit strictly below `slot_min_cap[si]` (uncaptured subrange)!
+            if comp_hi > min_cap {
+                continue;
+            }
             let sz = comp_hi.saturating_sub(comp_lo);
-            let ty = comp[0].2;
+            let first_ty = comp[0].2;
             if !matches!(sz, 1 | 2 | 4 | 8)
-                || !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Ptr | Ty::F32 | Ty::F64)
+                || !matches!(first_ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Ptr | Ty::F32 | Ty::F64)
             {
                 continue;
             }
-            // Require uniform exact offset & type, and must overlap `esc_ranges[si]` (non-overlapping already split!).
+            // Must overlap `esc_ranges[si]` (non-overlapping fields were already split by Phase 4!).
             if !overlaps_esc(&esc_ranges[si], comp_lo, comp_hi) {
                 continue;
             }
-            if !comp.iter().all(|&(lo, hi, t, _)| lo == comp_lo && hi == comp_hi && t == ty) {
+            let compat_ty = |t: Ty| {
+                t == first_ty || (matches!(first_ty, Ty::Ptr | Ty::I64) && matches!(t, Ty::Ptr | Ty::I64))
+            };
+            if !comp.iter().all(|&(lo, hi, t, _)| lo == comp_lo && hi == comp_hi && compat_ty(t)) {
                 continue;
             }
+            // Prefer `Ty::Ptr` when mixed `Ptr`/`I64` (matches `mem2reg::prefer`!).
+            let ty = if comp.iter().any(|&(_, _, t, _)| t == Ty::Ptr) { Ty::Ptr } else { first_ty };
             let mut loads = 0u32;
             let mut stores = 0u32;
             for &(_, _, _, is_st) in comp {
@@ -3968,8 +4023,9 @@ fn promote_uncaptured_escaped_fields(
                 loads: 0,
                 stores: 0,
                 non_sync: 0,
-                sync_wb: 0,
-                sync_rl: 0,
+                hot_sync_wb: 0,
+                hot_sync_rl: 0,
+                total_sync: 0,
                 in_loop_non_sync: false,
                 shadow: SlotId(u32::MAX),
             });
@@ -3979,12 +4035,14 @@ fn promote_uncaptured_escaped_fields(
         return 0;
     }
 
-    // 4. Measure exact normal-path accesses, sync-boundary ops (for guaranteed 1-round termination!), and sync counts.
+    // 4. Measure exact normal-path accesses, sync-boundary ops (for guaranteed 1-round termination!), and hot/total sync counts.
     for &bb in rpo {
         let bi = bb.index();
         if lpad_reach[bi] {
             continue;
         }
+        let normal = reach_normal_exit[bi];
+        let is_hot = normal && !f.blocks[bi].is_cold;
         let insts = &f.blocks[bi].insts;
         let is_entry = bb == BlockId::ENTRY;
         let blk_loop = in_loop[bi];
@@ -3992,7 +4050,7 @@ fn promote_uncaptured_escaped_fields(
             let sz = c.ty.bytes();
             for (ii, inst) in insts.iter().enumerate() {
                 match *inst {
-                    Inst::SlotLoad { slot, off, .. } if slot == c.slot && off == c.off => {
+                    Inst::SlotLoad { slot, off, .. } if normal && slot == c.slot && off == c.off => {
                         c.loads += 1;
                         // Check if this load is a sync-boundary reload (immediately after a reload-sync or ENTRY params).
                         let mut k = ii;
@@ -4000,16 +4058,17 @@ fn promote_uncaptured_escaped_fields(
                             k -= 1;
                         }
                         let is_sync_rl = if k > 0 {
-                            sync_kind(&insts[k - 1], c.slot, c.off, sz).1
+                            sync_kind(&insts[k - 1], c.slot, c.off, sz, true).1
                                 || (is_entry && insts[..k].iter().all(|x| matches!(x, Inst::Param { .. })))
                         } else if is_entry {
                             true
                         } else if pred_cnt[bi] == 1 {
                             let pbi = sole_pred[bi].index();
-                            f.blocks[pbi]
-                                .insts
-                                .last()
-                                .is_some_and(|li| matches!(li, Inst::Call(ci) if ci.lpad.is_some()) && sync_kind(li, c.slot, c.off, sz).1)
+                            let p_norm = reach_normal_exit[pbi];
+                            f.blocks[pbi].insts.last().is_some_and(|li| {
+                                matches!(li, Inst::Call(ci) if ci.lpad.is_some())
+                                    && sync_kind(li, c.slot, c.off, sz, p_norm).1
+                            })
                         } else {
                             false
                         };
@@ -4020,14 +4079,14 @@ fn promote_uncaptured_escaped_fields(
                             }
                         }
                     }
-                    Inst::SlotStore { slot, off, .. } if slot == c.slot && off == c.off => {
+                    Inst::SlotStore { slot, off, .. } if normal && slot == c.slot && off == c.off => {
                         c.stores += 1;
                         // Check if this store is a sync-boundary writeback (immediately before a writeback-sync).
                         let mut k = ii + 1;
                         while k < insts.len() && matches!(insts[k], Inst::SlotStore { slot: s2, .. } if s2 == c.slot) {
                             k += 1;
                         }
-                        let is_sync_wb = k < insts.len() && sync_kind(&insts[k], c.slot, c.off, sz).0;
+                        let is_sync_wb = k < insts.len() && sync_kind(&insts[k], c.slot, c.off, sz, true).0;
                         if !is_sync_wb {
                             c.non_sync += 1;
                             if blk_loop {
@@ -4035,13 +4094,20 @@ fn promote_uncaptured_escaped_fields(
                             }
                         }
                     }
+                    Inst::SlotLoad { .. } | Inst::SlotStore { .. } => {}
                     _ => {
-                        let (wb, rl) = sync_kind(inst, c.slot, c.off, sz);
+                        let (wb, rl) = sync_kind(inst, c.slot, c.off, sz, normal);
                         if wb {
-                            c.sync_wb += 1;
+                            c.total_sync += 1;
+                            if is_hot {
+                                c.hot_sync_wb += 1;
+                            }
                         }
                         if rl {
-                            c.sync_rl += 1;
+                            c.total_sync += 1;
+                            if is_hot {
+                                c.hot_sync_rl += 1;
+                            }
                         }
                     }
                 }
@@ -4053,21 +4119,24 @@ fn promote_uncaptured_escaped_fields(
         c.non_sync >= 2
             && c.loads >= 1
             && c.stores >= 1
-            && (c.loads + c.stores >= c.sync_wb + c.sync_rl + 3
-                || (c.in_loop_non_sync && c.sync_wb + c.sync_rl <= 4))
+            && c.total_sync <= MAX_TOTAL_SYNC_OPS
+            && (c.loads + c.stores >= c.hot_sync_wb + c.hot_sync_rl + 3
+                || (c.in_loop_non_sync && c.hot_sync_wb + c.hot_sync_rl <= 4))
     });
     if cands.is_empty() {
         return 0;
     }
 
     cands.sort_unstable_by(|a, b| {
-        let sa = (a.loads + a.stores) as i64 - (a.sync_wb + a.sync_rl) as i64 + if a.in_loop_non_sync { 8 } else { 0 };
-        let sb = (b.loads + b.stores) as i64 - (b.sync_wb + b.sync_rl) as i64 + if b.in_loop_non_sync { 8 } else { 0 };
+        let sa = (a.loads + a.stores) as i64 - (a.hot_sync_wb + a.hot_sync_rl) as i64
+            + if a.in_loop_non_sync { 8 } else { 0 };
+        let sb = (b.loads + b.stores) as i64 - (b.hot_sync_wb + b.hot_sync_rl) as i64
+            + if b.in_loop_non_sync { 8 } else { 0 };
         sb.cmp(&sa).then_with(|| a.slot.0.cmp(&b.slot.0)).then_with(|| a.off.cmp(&b.off))
     });
     cands.truncate(MAX_SHADOW_FIELDS);
 
-    // 5. Allocate non-escaping shadow scalar slots and rewrite normal-path accesses + sync writebacks/reloads.
+    // 5. Allocate non-escaping shadow scalar slots and rewrite normal-path + diverging-block accesses & syncs.
     for c in &mut cands {
         let sz = c.ty.bytes();
         c.shadow = f.new_slot(sz, sz, u32::MAX);
@@ -4096,6 +4165,7 @@ fn promote_uncaptured_escaped_fields(
         if lpad_reach[bi] || rpo_pos[bi] == u32::MAX {
             continue;
         }
+        let normal = reach_normal_exit[bi];
         let is_entry = bi == BlockId::ENTRY.index();
         let skip_init = if is_entry {
             let p = f.blocks[bi].insts.iter().take_while(|i| matches!(i, Inst::Param { .. })).count();
@@ -4134,7 +4204,7 @@ fn promote_uncaptured_escaped_fields(
                     let mut reloads: [bool; MAX_SHADOW_FIELDS] = [false; MAX_SHADOW_FIELDS];
                     let mut any_rl = false;
                     for (ci, c) in cands.iter().enumerate() {
-                        let (wb, rl) = sync_kind(&other, c.slot, c.off, c.ty.bytes());
+                        let (wb, rl) = sync_kind(&other, c.slot, c.off, c.ty.bytes(), normal);
                         if wb {
                             let wb_v = f.new_val(c.ty);
                             out.push(Inst::SlotLoad { dst: wb_v, ty: c.ty, slot: c.shadow, off: 0 });
@@ -4155,7 +4225,7 @@ fn promote_uncaptured_escaped_fields(
                                     deferred_reloads[cbi].push(ci);
                                 }
                             }
-                        } else {
+                        } else if !is_lpad_call {
                             for (ci, c) in cands.iter().enumerate() {
                                 if reloads[ci] {
                                     let rl_v = f.new_val(c.ty);
@@ -6073,5 +6143,162 @@ mod tests {
             "capturing callee MUST block shadow-promotion of [s_cap + 8]:\n{}",
             crate::dump::text(&f_cap)
         );
+    }
+
+    /// Wave 126 (`#3611`): Verifies monolithic `SlotId(0)` shadow promotion with:
+    /// 1. Mixed `Ty::Ptr` loads + `Ty::I64` stores on the same 8-byte cursor `[s + 8]`,
+    /// 2. Cold diverging `panic_fmt` block (`!reach_normal_exit`, `Terminator::Trap`) capturing `&s[0]`
+    ///    without poisoning hot normal-path promotion (while still writing back `[s + 8]` before `panic_fmt`!),
+    /// 3. Higher-offset captured object `[s + 32]` (`slot_min_cap == 32`) allowing `[s + 8]` (`16 <= 32`)
+    ///    to promote while soundly blocking `[s + 40]` (`48 > 32`), plus guaranteed 1-round termination!
+    #[test]
+    fn wave126_shadow_promote_mixed_ptr_i64_cold_panic_and_subrange_min_cap() {
+        let mut ca_nc = FnAttrs::default();
+        ca_nc.no_capture = 1 << 0;
+        let ca_cap = FnAttrs::default();
+        let attrs = vec![FnAttrs::default(), ca_nc, ca_cap];
+
+        let mut f = SsaFn::new(0, "_w126_monolithic_decoder_cursor".into());
+        let b_entry = f.new_block();
+        let b_panic = f.new_block();
+        let b_slow = f.new_block();
+        let b_join = f.new_block();
+        let b_after = f.new_block();
+        f.blocks[b_panic.index()].is_cold = true;
+
+        // Monolithic 64B frame slot:
+        // - `[0..32)` = uncaptured decoder (`[8..16)` = mixed Ptr/I64 cursor!)
+        // - `[32..64)` = captured object passed to `ca_cap` (`slot_min_cap == 32`) with `[40..48)` field
+        let s = f.new_slot(64, 8, 0);
+        let p_in = f.new_val(Ty::Ptr);
+        let cond = f.new_val(Ty::I64);
+        let p_dec = f.new_val(Ty::Ptr);
+        let p_hi = f.new_val(Ty::Ptr);
+        let p_pan = f.new_val(Ty::Ptr);
+        let c1 = f.new_val(Ty::I64);
+        let cur0 = f.new_val(Ty::Ptr);
+        let cur0_i = f.new_val(Ty::I64);
+        let cur1 = f.new_val(Ty::I64);
+        let cur2 = f.new_val(Ty::Ptr);
+        let cur2_i = f.new_val(Ty::I64);
+        let cur3 = f.new_val(Ty::I64);
+        let cur4 = f.new_val(Ty::Ptr);
+        let hi0 = f.new_val(Ty::I64);
+        let hi1 = f.new_val(Ty::I64);
+        let hi2 = f.new_val(Ty::I64);
+        let hi3 = f.new_val(Ty::I64);
+        let cur_end = f.new_val(Ty::Ptr);
+
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p_in), (AbiReg::Gpr(1), Ty::I64, cond)];
+        f.blocks[b_entry.index()].insts = vec![
+            Inst::Param { dst: p_in, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: cond, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            Inst::StackAddr { dst: p_dec, slot: s, off: 0 },
+            Inst::StackAddr { dst: p_hi, slot: s, off: 32 },
+            // Mixed Ptr/I64 cursor writes/reads at off=8:
+            Inst::SlotStore { ty: Ty::Ptr, slot: s, off: 8, val: p_in },
+            Inst::SlotLoad { dst: cur0, ty: Ty::Ptr, slot: s, off: 8 },
+            Inst::Bitcast { dst: cur0_i, dst_ty: Ty::I64, src: cur0 },
+            Inst::IntBin { dst: cur1, ty: Ty::I64, op: IntBinOp::Add, lhs: cur0_i, rhs: c1 },
+            Inst::SlotStore { ty: Ty::I64, slot: s, off: 8, val: cur1 },
+            // Captured upper field at off=40 (MUST NOT promote because p_hi at off=32 is captured!):
+            Inst::SlotStore { ty: Ty::I64, slot: s, off: 40, val: cond },
+            Inst::SlotLoad { dst: hi0, ty: Ty::I64, slot: s, off: 40 },
+            Inst::IntBin { dst: hi1, ty: Ty::I64, op: IntBinOp::Add, lhs: hi0, rhs: c1 },
+            Inst::SlotStore { ty: Ty::I64, slot: s, off: 40, val: hi1 },
+        ];
+        f.blocks[b_entry.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: cond,
+            imm: 99,
+            then_bb: b_panic,
+            else_bb: b_slow,
+        };
+
+        // Cold diverging panic block capturing `&s[0]` into `panic_fmt` (must NOT poison normal paths!).
+        f.blocks[b_panic.index()].insts = vec![
+            Inst::StackAddr { dst: p_pan, slot: s, off: 0 },
+            Inst::SlotStore { ty: Ty::Ptr, slot: s, off: 16, val: p_pan },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_pan)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f.blocks[b_panic.index()].term = Terminator::Trap;
+
+        f.blocks[b_slow.index()].insts = vec![
+            Inst::SlotLoad { dst: cur2, ty: Ty::Ptr, slot: s, off: 8 },
+            Inst::Bitcast { dst: cur2_i, dst_ty: Ty::I64, src: cur2 },
+            Inst::IntBin { dst: cur3, ty: Ty::I64, op: IntBinOp::Add, lhs: cur2_i, rhs: c1 },
+            Inst::SlotStore { ty: Ty::I64, slot: s, off: 8, val: cur3 },
+            Inst::SlotLoad { dst: hi2, ty: Ty::I64, slot: s, off: 40 },
+            Inst::IntBin { dst: hi3, ty: Ty::I64, op: IntBinOp::Add, lhs: hi2, rhs: c1 },
+            Inst::SlotStore { ty: Ty::I64, slot: s, off: 40, val: hi3 },
+        ];
+        f.blocks[b_slow.index()].term = Terminator::Jump(b_join);
+
+        f.blocks[b_join.index()].insts = vec![
+            Inst::SlotLoad { dst: cur4, ty: Ty::Ptr, slot: s, off: 8 },
+            Inst::SlotStore { ty: Ty::Ptr, slot: s, off: 8, val: cur4 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1), // no_capture(0) on [0..32)
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_dec)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2), // capturing on [32..64)
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_hi)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f.blocks[b_join.index()].term = Terminator::Jump(b_after);
+
+        f.blocks[b_after.index()].insts = vec![Inst::SlotLoad { dst: cur_end, ty: Ty::Ptr, slot: s, off: 8 }];
+        f.blocks[b_after.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, cur_end)]);
+
+        f.verify().unwrap();
+        let p1 = run_with_attrs(&mut f, Some(&attrs));
+        assert!(p1 > 0, "mixed Ptr/I64 cursor at [s+8] below min_cap=32 with cold panic_fmt MUST promote");
+        let _ = crate::mem2reg::run(&mut f);
+        f.verify().unwrap();
+
+        // 1. Hot `[s + 8]` cursor loads/stores in `b_slow` MUST vanish completely into GPRs!
+        assert!(
+            !f.blocks[b_slow.index()]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::SlotLoad { slot, off: 8, .. } | Inst::SlotStore { slot, off: 8, .. } if *slot == s)),
+            "b_slow must have ZERO [s + 8] stack ops after mixed Ptr/I64 shadow promotion:\n{}",
+            crate::dump::text(&f)
+        );
+        // 2. Cold diverging `b_panic` MUST write back `[s + 8]` BEFORE calling `panic_fmt`!
+        let pan_insts = &f.blocks[b_panic.index()].insts;
+        let pan_call = pan_insts.iter().position(|i| matches!(i, Inst::Call(_))).unwrap();
+        assert!(
+            pan_insts[..pan_call].iter().any(|i| matches!(i, Inst::SlotStore { slot, off: 8, .. } if *slot == s)),
+            "b_panic must write back [s + 8] BEFORE panic_fmt:\n{}",
+            crate::dump::text(&f)
+        );
+        // 3. Captured upper field `[s + 40]` (`48 > min_cap=32`) MUST remain untouched in `b_slow`!
+        assert!(
+            f.blocks[b_slow.index()]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::SlotLoad { slot, off: 40, .. } if *slot == s)),
+            "captured upper field [s + 40] above min_cap=32 MUST NOT be shadow-promoted:\n{}",
+            crate::dump::text(&f)
+        );
+        // 4. Round 2 MUST terminate with 0!
+        let p2 = run_with_attrs(&mut f, Some(&attrs));
+        assert_eq!(p2, 0, "Round 2 must terminate cleanly with 0:\n{}", crate::dump::text(&f));
     }
 }

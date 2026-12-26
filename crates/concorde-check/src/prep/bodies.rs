@@ -15,7 +15,7 @@ use concorde_cpu::FxMap;
 use concorde_expand::driver::Expander;
 use concorde_expand::syntax_glue::Syn;
 use concorde_front::World;
-use concorde_resolve::consts::{NS_TYPE, NS_VALUE, dk, res};
+use concorde_resolve::consts::{NS_TYPE, NS_VALUE, QUERY_GENERIC_ARG, dk, res};
 use concorde_resolve::query::{Query, QueryResult};
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
@@ -958,6 +958,7 @@ fn resolve_bodies(
                 && let Some(hit) = match q.ns {
                     NS_VALUE => super::block_value(dump, def, name),
                     NS_TYPE => super::block_type(dump, def, name),
+                    QUERY_GENERIC_ARG => super::block_type(dump, def, name).or_else(|| super::block_value(dump, def, name)),
                     _ => None,
                 }
             {

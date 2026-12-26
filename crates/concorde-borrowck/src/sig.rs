@@ -19,7 +19,7 @@ pub use crate::sig_adt::{
 };
 pub(crate) use crate::sig_out::adt_leading_lt_split;
 use crate::sig_out::{
-    is_impl_future_ret, output_atoms, ref_only_self_lt_split, single_ref_in_wrapper, single_ref_wrapper_arg,
+    is_impl_future_ret, output_atoms, ref_only_self_lt_split, ref_wrapper_arg_with_extras, single_ref_in_wrapper,
     tuple_lt_split,
 };
 
@@ -598,9 +598,13 @@ pub(crate) fn read_with_future_syms(
                 let mut wk = W::new(ar, &sc, 1 << 20, 4096);
                 let split = if ar.kind(st) == k::TY_PATH
                     && ar.flags(st) & k::F_QSELF == 0
-                    && let Some(ft) = single_ref_wrapper_arg(ar, st)
+                    && let Some((ft, extra)) = ref_wrapper_arg_with_extras(ar, st)
                 {
-                    Some(wk.ref_atoms(ft))
+                    let (top, mut inner, mutable) = wk.ref_atoms(ft);
+                    for ex in extra {
+                        wk.atoms(ex, &mut inner);
+                    }
+                    Some((top, inner, mutable))
                 } else {
                     adt_leading_lt_split(&mut wk, st).map(|(top, inner)| (top, inner, false))
                 };

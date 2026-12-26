@@ -584,7 +584,8 @@ pub(crate) fn compute_func_order_with_ranges(
     }
 
     // 2. Build weighted hot-only outgoing call graph, estimated hot code bytes, and intrinsic loop/switch heat.
-    //    Direct `Call`/`TailCall` weight = `2 << (loop_depth.min(4) * 3)` (`>= 2`; `>= 16` inside loops);
+    //    Direct `Call`/`TailCall` weight = `(2 << (loop_depth.min(3) * 2)).min(32)` (`2` at depth 0, `8` at depth 1,
+    //    `32` at depth >= 2; discounted to `2` for unlikely `< 20%` BPI in-loop slow paths);
     //    indirect `GlobalAddr` ref weight = `1` (strictly distinguished from direct calls!).
     let mut adj: Vec<Vec<(u32, u64)>> = vec![Vec::new(); n];
     let mut est_bytes: Vec<u64> = vec![16; n];
@@ -729,7 +730,7 @@ pub(crate) fn compute_func_order_with_ranges(
                 } else {
                     has_indirect_ref[vi] = true;
                 }
-                if w >= 16 {
+                if w >= 8 {
                     in_loop_callers[vi] = in_loop_callers[vi].saturating_add(1);
                 }
             }
@@ -830,7 +831,7 @@ pub(crate) fn compute_func_order_with_ranges(
                 }
                 if reachable_u && back_gain < 2048 {
                     let hv = fn_heat[vi];
-                    let back = if (w >= 16 || has_switch[u]) && hv >= 64 {
+                    let back = if (w >= 8 || has_switch[u]) && hv >= 64 {
                         (hv / 6).min(1024)
                     } else if hv >= 256 {
                         (hv / 8).min(768)
@@ -916,10 +917,10 @@ pub(crate) fn compute_func_order_with_ranges(
         if merged_bytes > max_bytes || merged_len > MAX_CLUSTER_FUNCS {
             continue;
         }
-        // Avoid diluting a >=8 KiB hot cluster with non-loop (`w < 16`) cold/lukewarm (`< peak/6`) members so the
+        // Avoid diluting a >=8 KiB hot cluster with non-loop (`w < 8`) cold/lukewarm (`< peak/6`) members so the
         // first 192 KiB Apple Silicon L1i working set stays 100% pure hot code!
         if (w <= 1
-            || (w < 16 && fn_heat[vi].saturating_mul(6) < clusters[cu].peak_heat))
+            || (w < 8 && fn_heat[vi].saturating_mul(6) < clusters[cu].peak_heat))
             && clusters[cu].bytes >= PAGE_DENSE_BYTES / 2
         {
             continue;
@@ -2321,5 +2322,73 @@ mod tests {
         assert_eq!(cold_count, 1, "only Trap block should be cold; got {:?}", f.blocks.iter().map(|b| b.is_cold).collect::<Vec<_>>());
         assert!(matches!(f.blocks.last().unwrap().term, Terminator::Trap), "Trap block must sit at the cold tail");
         assert!(f.blocks.iter().any(|b| b.loop_depth == 1 && !b.is_cold), "hot copy loop must stay non-cold!");
+    }
+
+    /// Wave 126: Depth-1 hot loop call weight is `w = 2 << (1 * 2) = 8`. Verify `compute_func_order` counts
+    /// depth-1 loop callers in `in_loop_callers`, propagates backward heat, and clusters the depth-1 hot callee
+    /// ahead of non-loop callers!
+    #[test]
+    fn wave126_depth1_loop_call_weight_8_counts_in_loop_callers_and_ranks_hot() {
+        use concorde_codegen::ir::Caps;
+        use concorde_gpu::MetalContext;
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 64, funcs: 4, blocks: 8 }).unwrap();
+        m.n_funcs = 4;
+        m.entry_func = 0;
+        m.names = vec!["_entry".into(), "_depth1_callee".into(), "_nonloop_callee".into(), "_cold_caller".into()];
+
+        // fn 0 (entry): calls fn 1 inside a depth-1 loop (`w = 8`), and calls fn 2 at depth 0 (`w = 2`).
+        let mut f0 = SsaFn::new(0, "_entry".into());
+        let p0 = f0.new_val(Ty::I64);
+        f0.params.push((AbiReg::Gpr(0), Ty::I64, p0));
+        let b0 = f0.new_block();
+        let b_loop = f0.new_block();
+        let b_exit = f0.new_block();
+        f0.blocks[b_loop.index()].loop_depth = 1;
+        f0.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f0.blocks[b0.index()].term = Terminator::Jump(b_loop);
+        f0.blocks[b_loop.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(1),
+            args: vec![],
+            rets: vec![],
+            lpad: None,
+            lpad_catch: false,
+        }))];
+        f0.blocks[b_loop.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: p0,
+            imm: 0,
+            then_bb: b_loop,
+            else_bb: b_exit,
+        };
+        f0.blocks[b_exit.index()].term = Terminator::Ret(vec![]);
+
+        let make_leaf = |fid: u32, name: &str| {
+            let mut f = SsaFn::new(fid, name.into());
+            let b = f.new_block();
+            f.blocks[b.index()].term = Terminator::Ret(vec![]);
+            f
+        };
+        let f1 = make_leaf(1, "_depth1_callee");
+        let f2 = make_leaf(2, "_nonloop_callee");
+        let f3 = make_leaf(3, "_cold_caller");
+
+        let fns = vec![Some(f0), Some(f1), Some(f2), Some(f3)];
+        let order = compute_func_order(&fns, &m);
+        let pos1 = order.iter().position(|&id| id == 1).unwrap();
+        let pos2 = order.iter().position(|&id| id == 2).unwrap();
+        assert_eq!(order[0], 0, "entry must be first");
+        assert!(pos1 < pos2, "depth-1 loop callee (fn 1, w=8) must place ahead of depth-0 callee (fn 2, w=2); order={order:?}");
     }
 }

@@ -260,6 +260,79 @@ impl Fx<'_, '_, '_> {
         fx.finish_shim_call(Key::item(def, key.args), &vals, ret)
     }
 
+    /// Vtable shim (`kind::ONCE`) for an `extern "rust-call"` trait method (`Fn::call`, `FnMut::call_mut`,
+    /// `FnOnce::call_once`, ...) implemented by a real Rust `fn` item (`&mut F`, `&F`, `Box<F>`, `Arc<F>`, or
+    /// custom `impl Fn*`): receives unpacked `(self_ptr, arg0, arg1, ...)` matching `dyn Fn*` callers, packs
+    /// `(arg0, arg1, ...)` into the argument tuple, loads `self` when passed by value, and forwards to `Key::item`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lower_rust_call_vtable_shim(
+        cx: &mut Cx<'_>,
+        m: &mut ModuleBuf,
+        meth: u32,
+        cargs: &[u32],
+        st: u32,
+        def: u32,
+        args: Vec<u32>,
+        fid: FuncId,
+    ) -> R<()> {
+        let tb = cx.body_of(def)?;
+        let mut fx = Fx::new(cx, m, fid, tb.clone(), args.clone());
+        let ret = fx.mono(tb.ret)?;
+        fx.ret_ty = ret;
+        let item_pts = tb.params.iter().map(|&p| fx.mono(p)).collect::<R<Vec<_>>>()?;
+        if item_pts.len() != 2 {
+            return Err(format!(
+                "rust-call vtable shim for {} expected 2 params, got {}",
+                fx.cx.path(def),
+                item_pts.len()
+            ));
+        }
+        let (self_param_ty, tup_ty) = (item_pts[0], item_pts[1]);
+        let ins = fx.field_tys(tup_ty, 0)?;
+        let ptr_t = fx.cx.tcx().mk(tk::PTR_MUT, st, 0);
+        let mut pts = Vec::with_capacity(1 + ins.len() + 1);
+        pts.push(ptr_t);
+        pts.extend_from_slice(&ins);
+        let caller_tracks = fx.cx.track_caller(meth);
+        if caller_tracks {
+            pts.push(fx.cx.loc_ref_ty()?);
+        }
+        let pls = fx.incoming(&pts, ret)?;
+        fx.begin_body();
+        let data = fx.ld(pls[0], TY_PTR);
+        let recv = if fx.cx.self_by_value(meth, cargs) {
+            let stl = fx.tl(self_param_ty)?;
+            (fx.load_v(fx.deref_slot(data), &stl), self_param_ty)
+        } else {
+            (V::Sc(data, TY_PTR), self_param_ty)
+        };
+        let ttl = fx.tl(tup_ty)?;
+        let tp = fx.obj(ttl.size, ttl.align);
+        for (i, (&pl, &at)) in pls[1..1 + ins.len()].iter().zip(&ins).enumerate() {
+            let atl = fx.tl(at)?;
+            let v = fx.load_v(pl, &atl);
+            let fp = fx.field_pl(tp, tup_ty, 0, i)?;
+            fx.store_v(fp, v, &atl);
+        }
+        let tv = fx.load_v(tp, &ttl);
+        let mut vals = vec![recv, (tv, tup_ty)];
+        if fx.cx.track_caller(def) {
+            let loc = if caller_tracks {
+                let loc_pl = pls[1 + ins.len()];
+                V::Sc(fx.ld(loc_pl, TY_PTR), TY_PTR)
+            } else {
+                let byte = fx.def_site_byte();
+                let at = fx.cx.line_col(byte);
+                let off = fx.cx.location_data(fx.b.m, at)?;
+                let p = fx.tmp(TY_PTR);
+                fx.b.global_addr(p, false, off);
+                V::Sc(p, TY_PTR)
+            };
+            vals.push((loc, fx.cx.loc_ref_ty()?));
+        }
+        fx.finish_shim_call(Key::item(def, args), &vals, ret)
+    }
+
     /// `kind::VIRT`: `ReifyShim` of a virtual trait method on `dyn Tr`.
     pub fn lower_virtual_shim(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
         let sig = cx.w.ty_of[key.def as usize];

@@ -134,7 +134,7 @@ impl Fx<'_, '_, '_> {
                 self.st(p, ty, s);
                 p
             }
-            V::Zst => self.obj(0, 1),
+            V::Zst => self.obj(0, tl.align),
         }
     }
 

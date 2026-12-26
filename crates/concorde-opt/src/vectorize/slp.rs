@@ -48,24 +48,174 @@ fn strip_copy_val(f: &SsaFn, defs: &Defs, mut v: Val) -> Val {
     v
 }
 
-/// Fast O(N) `V128` pack/constant/splat/load cleanup pass (zero cost when `f.val_ty` has no `Ty::V128`):
-/// - `VecInsert(VecSplat(I64, Const(lo)), 1, Const(hi))` -> `VecConst { lo, hi }` (kills `8x mov/movk + dup.2d + mov.d`)
+/// Checks whether `w` consists of identical `elem`-sized integer lanes, returning that lane value.
+fn uniform_vec_lane(w: u64, elem: VecElem) -> Option<u64> {
+    let bits = elem.bits();
+    if elem.is_float() || bits > 64 {
+        return None;
+    }
+    let lane = if bits == 64 { w } else { w & ((1u64 << bits) - 1) };
+    let mut rep = 0u64;
+    for i in 0..(64 / bits) {
+        rep |= lane << (i * bits);
+    }
+    (rep == w).then_some(lane)
+}
+
+/// Promotes paired `(Phi<I64>, Phi<I64>)` in the same block (produced when SROA splits a 16B NEON vector
+/// across a loop header or `if`/`else` merge!) into a single `Phi<V128>` + top-of-block `VecExtract(0/1)`.
+/// The subsequent `fold_vec_packs` round collapses every `VecInsert(VecSplat(phi_lo), 1, phi_hi)` -> `Copy(phi_vec)`
+/// and DCE kills all backedge `mov.d` GPR bounces (`glam` `acc`/`a3`, `uuid-simd`, `base64-simd`, `encoding_rs`).
+fn promote_vec_phis(f: &mut SsaFn) -> usize {
+    let defs = Defs::new(f);
+    let mut phi_block: Vec<Option<(usize, usize)>> = vec![None; f.val_ty.len()];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (pi, p) in b.phis.iter().enumerate() {
+            if p.ty == Ty::I64 {
+                phi_block[p.dst.index()] = Some((bi, pi));
+            }
+        }
+    }
+    let mut candidates: Vec<(usize, Val, Val)> = Vec::new();
+    let mut seen: std::collections::HashSet<(Val, Val)> = std::collections::HashSet::new();
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let Inst::VecInsert { elem: VecElem::I64, vec, lane: 1, val: hi_raw, .. } = *inst {
+                let v_sp = strip_copy_val(f, &defs, vec);
+                let Some(Inst::VecSplat { elem: VecElem::I64, src: lo_raw, .. }) = defs.inst(f, v_sp) else {
+                    continue;
+                };
+                let lo = strip_copy_val(f, &defs, *lo_raw);
+                let hi = strip_copy_val(f, &defs, hi_raw);
+                if lo == hi {
+                    continue;
+                }
+                if let (Some((b0, _)), Some((b1, _))) = (phi_block[lo.index()], phi_block[hi.index()])
+                    && b0 == b1
+                    && seen.insert((lo, hi))
+                {
+                    candidates.push((b0, lo, hi));
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut promoted = 0usize;
+    let mut used_phi: Vec<bool> = vec![false; f.val_ty.len()];
+    for (pb, lo_val, hi_val) in candidates {
+        if used_phi[lo_val.index()] || used_phi[hi_val.index()] {
+            continue;
+        }
+        let Some(p_lo) = f.blocks[pb].phis.iter().find(|p| p.dst == lo_val).cloned() else {
+            continue;
+        };
+        let Some(p_hi) = f.blocks[pb].phis.iter().find(|p| p.dst == hi_val).cloned() else {
+            continue;
+        };
+        if p_lo.args.len() != p_hi.args.len() || p_lo.args.is_empty() {
+            continue;
+        }
+        enum EdgeSrc {
+            VecVal(Val),
+            SelfLoop,
+            ConstPair(u64, u64),
+        }
+        let mut edge_srcs: Vec<(BlockId, EdgeSrc)> = Vec::with_capacity(p_lo.args.len());
+        let mut ok = true;
+        for &(pred, alo) in &p_lo.args {
+            let Some(&(_, ahi)) = p_hi.args.iter().find(|&&(pr, _)| pr == pred) else {
+                ok = false;
+                break;
+            };
+            let rlo = strip_copy_val(f, &defs, alo);
+            let rhi = strip_copy_val(f, &defs, ahi);
+            if rlo == lo_val && rhi == hi_val {
+                edge_srcs.push((pred, EdgeSrc::SelfLoop));
+                continue;
+            }
+            if let (
+                Some(&Inst::VecExtract { elem: e0, vec: v0, lane: 0, .. }),
+                Some(&Inst::VecExtract { elem: e1, vec: v1, lane: 1, .. }),
+            ) = (defs.inst(f, rlo), defs.inst(f, rhi))
+                && e0.bits() == 64
+                && e1.bits() == 64
+            {
+                let (rv0, rv1) = (strip_copy_val(f, &defs, v0), strip_copy_val(f, &defs, v1));
+                if rv0 == rv1 {
+                    edge_srcs.push((pred, EdgeSrc::VecVal(rv0)));
+                    continue;
+                }
+            }
+            if let (Some(&Inst::Const { val: c0, .. }), Some(&Inst::Const { val: c1, .. })) =
+                (defs.inst(f, rlo), defs.inst(f, rhi))
+            {
+                edge_srcs.push((pred, EdgeSrc::ConstPair(c0, c1)));
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if !ok || !edge_srcs.iter().any(|(_, s)| matches!(s, EdgeSrc::VecVal(_))) {
+            continue;
+        }
+        let phi_vec = f.new_val(Ty::V128);
+        let mut v_args: Vec<(BlockId, Val)> = Vec::with_capacity(edge_srcs.len());
+        for (pred, src) in edge_srcs {
+            let v = match src {
+                EdgeSrc::VecVal(v) => v,
+                EdgeSrc::SelfLoop => phi_vec,
+                EdgeSrc::ConstPair(lo, hi) => {
+                    let cv = f.new_val(Ty::V128);
+                    let p_insts = &mut f.blocks[pred.index()].insts;
+                    let ins = if matches!(p_insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some()) {
+                        p_insts.len() - 1
+                    } else {
+                        p_insts.len()
+                    };
+                    p_insts.insert(ins, Inst::VecConst { dst: cv, lo, hi });
+                    cv
+                }
+            };
+            v_args.push((pred, v));
+        }
+        f.blocks[pb].phis.retain(|p| p.dst != lo_val && p.dst != hi_val);
+        f.blocks[pb].phis.push(crate::ir::Phi { dst: phi_vec, ty: Ty::V128, args: v_args });
+        f.blocks[pb].insts.splice(
+            0..0,
+            [
+                Inst::VecExtract { dst: lo_val, dst_ty: Ty::I64, elem: VecElem::I64, vec: phi_vec, lane: 0 },
+                Inst::VecExtract { dst: hi_val, dst_ty: Ty::I64, elem: VecElem::I64, vec: phi_vec, lane: 1 },
+            ],
+        );
+        used_phi[lo_val.index()] = true;
+        used_phi[hi_val.index()] = true;
+        promoted += 1;
+    }
+    promoted
+}
+
+/// Fast O(N) `V128` pack/constant/splat/shift/load/store cleanup pass (zero cost when `f.val_ty` has no `Ty::V128`):
+/// - Promotes paired `(Phi<I64>, Phi<I64>)` -> `Phi<V128>` (`glam` `acc`/`a3`, `uuid-simd`, `base64-simd`, `encoding_rs`)
+/// - `VecInsert(VecSplat(I64, Const(lo)), 1, Const(hi))` -> `VecConst { lo, hi }`
 /// - `VecSplat(I64, Const(c))` -> `VecConst { lo: c, hi: c }`
-/// - `VecInsert(VecSplat(I64, VecExtract(I64, 0, v)), 1, VecExtract(I64, 1, v))` -> `Copy(v)` (chains NEON ops in `q0..q31`!)
-/// - `VecInsert(VecSplat(I64, x), 1, x)` -> `Copy(v)` if `x = VecExtract(I64, 0, VecSplat(v))`, else `Copy(splat)`
-/// - `VecInsert(VecSplat(I64, Load(I64, p, off)), 1, Load(I64, p, off + 8))` (same block, no intervening write, single-use)
-///   -> `VecLoad { ptr: p, off }` (kills `ldp x + dup.2d + mov.d` -> 1 `ldr q`!).
+/// - `VecInsert(v, 1, VecExtract(1, v))` and `VecInsert(uniform_v, 1, VecExtract(0, uniform_v))` -> `Copy(v)`
+/// - `VecInsert(VecSplat(I64, VecExtract(I64, 0, v)), 1, VecExtract(I64, 1, v))` -> `Copy(v)`
+/// - `VecBin(Shl|LShr|AShr, lhs, uniform_const_k)` -> `VecUn(ShlImm|UShrImm|SShrImm, lhs)` (`vshrq_n_u16/u32`!)
+/// - `VecInsert(VecSplat(I64, Load(I64, p, off)), 1, Load(I64, p, off + 8))` -> `VecLoad { ptr: p, off }`
+/// - Adjacent `Store(I64, p, off, VecExtract(0, v))` + `Store(I64, p, off + 8, VecExtract(1, v))` -> `VecStore`.
 fn fold_vec_packs(f: &mut SsaFn) -> usize {
     if !f.val_ty.contains(&Ty::V128) {
         return 0;
     }
-    let mut total = 0usize;
-    for _round in 0..2 {
+    let mut total = promote_vec_phis(f);
+    for _round in 0..3 {
         let defs = Defs::new(f);
         let mut uses = Vec::new();
         fill_uses(f, &mut uses);
         let mut round_done = 0usize;
-        let mut dead_loads: Vec<(usize, usize)> = Vec::new();
+        let mut dead_insts: Vec<(usize, usize)> = Vec::new();
         for bi in 0..f.blocks.len() {
             let n_insts = f.blocks[bi].insts.len();
             for ii in 0..n_insts {
@@ -75,6 +225,36 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                         let s = strip_copy_val(f, &defs, src);
                         if let Some(&Inst::Const { val, .. }) = defs.inst(f, s) {
                             f.blocks[bi].insts[ii] = Inst::VecConst { dst, lo: val, hi: val };
+                            round_done += 1;
+                        }
+                    }
+                    Inst::VecBin { dst, elem, op: op @ (VecBinOp::Shl | VecBinOp::LShr | VecBinOp::AShr), lhs, rhs }
+                        if !elem.is_float() =>
+                    {
+                        let r = strip_copy_val(f, &defs, rhs);
+                        let lane_k = match defs.inst(f, r).cloned() {
+                            Some(Inst::VecConst { lo, hi, .. }) if lo == hi => uniform_vec_lane(lo, elem),
+                            Some(Inst::VecSplat { elem: se, src, .. }) if se == elem => {
+                                let sv = strip_copy_val(f, &defs, src);
+                                match defs.inst(f, sv) {
+                                    Some(&Inst::Const { val, .. }) => Some(val),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(k) = lane_k {
+                            let sh = ((k as u32) & (elem.bits() - 1)) as u8;
+                            if sh == 0 {
+                                f.blocks[bi].insts[ii] = Inst::Copy { dst, ty: Ty::V128, src: lhs };
+                            } else {
+                                let uop = match op {
+                                    VecBinOp::Shl => crate::ir::VecUnOp::ShlImm(sh),
+                                    VecBinOp::LShr => crate::ir::VecUnOp::UShrImm(sh),
+                                    _ => crate::ir::VecUnOp::SShrImm(sh),
+                                };
+                                f.blocks[bi].insts[ii] = Inst::VecUn { dst, elem, op: uop, src: lhs };
+                            }
                             round_done += 1;
                         }
                     }
@@ -100,11 +280,40 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                     Inst::VecInsert { dst, elem: VecElem::I64, vec, lane: 1, val: hi_raw } => {
                         let v_sp = strip_copy_val(f, &defs, vec);
                         let hi = strip_copy_val(f, &defs, hi_raw);
+                        if let Some(&Inst::VecExtract { elem: e1, vec: v1, lane: 1, .. }) = defs.inst(f, hi)
+                            && e1.bits() == 64
+                            && strip_copy_val(f, &defs, v1) == v_sp
+                        {
+                            f.blocks[bi].insts[ii] = Inst::Copy { dst, ty: Ty::V128, src: v_sp };
+                            round_done += 1;
+                            continue;
+                        }
                         let lo = match defs.inst(f, v_sp).cloned() {
                             Some(Inst::VecSplat { elem: VecElem::I64, src, .. }) => strip_copy_val(f, &defs, src),
-                            Some(Inst::VecConst { lo: c0, hi: c1, .. }) if c0 == c1 => {
+                            Some(Inst::VecSplat { .. }) => {
+                                if let Some(&Inst::VecExtract { elem: e0, vec: v0, lane: 0, .. }) = defs.inst(f, hi)
+                                    && e0.bits() == 64
+                                    && strip_copy_val(f, &defs, v0) == v_sp
+                                {
+                                    f.blocks[bi].insts[ii] = Inst::Copy { dst, ty: Ty::V128, src: v_sp };
+                                    round_done += 1;
+                                }
+                                continue;
+                            }
+                            Some(Inst::VecConst { lo: c0, hi: c1, .. }) => {
                                 if let Some(&Inst::Const { val: c_hi, .. }) = defs.inst(f, hi) {
-                                    f.blocks[bi].insts[ii] = Inst::VecConst { dst, lo: c0, hi: c_hi };
+                                    f.blocks[bi].insts[ii] = if c_hi == c1 {
+                                        Inst::Copy { dst, ty: Ty::V128, src: v_sp }
+                                    } else {
+                                        Inst::VecConst { dst, lo: c0, hi: c_hi }
+                                    };
+                                    round_done += 1;
+                                } else if c0 == c1
+                                    && let Some(&Inst::VecExtract { elem: e0, vec: v0, lane: 0, .. }) = defs.inst(f, hi)
+                                    && e0.bits() == 64
+                                    && strip_copy_val(f, &defs, v0) == v_sp
+                                {
+                                    f.blocks[bi].insts[ii] = Inst::Copy { dst, ty: Ty::V128, src: v_sp };
                                     round_done += 1;
                                 }
                                 continue;
@@ -121,11 +330,14 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                         if lo == hi {
                             let repl = match defs.inst(f, lo).cloned() {
                                 Some(Inst::VecExtract { elem: e0, vec: sv, lane: 0, .. })
-                                    if e0.bits() == 64
-                                        && matches!(
-                                            defs.inst(f, strip_copy_val(f, &defs, sv)),
-                                            Some(Inst::VecSplat { .. })
-                                        ) =>
+                                    if e0.bits() == 64 && {
+                                        let rsv = strip_copy_val(f, &defs, sv);
+                                        match defs.inst(f, rsv) {
+                                            Some(Inst::VecSplat { .. }) => true,
+                                            Some(Inst::VecConst { lo: a, hi: b, .. }) => a == b,
+                                            _ => false,
+                                        }
+                                    } =>
                                 {
                                     strip_copy_val(f, &defs, sv)
                                 }
@@ -149,9 +361,7 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                                 continue;
                             }
                         }
-                        if uses[lo.index()] == 1
-                            && uses[hi.index()] == 1
-                            && let Some((b0, i0)) = defs.pos(lo)
+                        if let Some((b0, i0)) = defs.pos(lo)
                             && let Some((b1, i1)) = defs.pos(hi)
                             && b0 == bi
                             && b1 == bi
@@ -176,8 +386,33 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                             });
                             if safe {
                                 f.blocks[bi].insts[ii] = Inst::VecLoad { dst, ptr: p0, off: off0 };
-                                dead_loads.push((bi, i0));
-                                dead_loads.push((bi, i1));
+                                if uses[lo.index()] == 1 {
+                                    dead_insts.push((bi, i0));
+                                }
+                                if uses[hi.index()] == 1 {
+                                    dead_insts.push((bi, i1));
+                                }
+                                round_done += 1;
+                            }
+                        }
+                    }
+                    Inst::Store { ty: Ty::I64, ptr: p0, off: off0, val: v0_raw } if ii + 1 < n_insts => {
+                        let v0 = strip_copy_val(f, &defs, v0_raw);
+                        if let Some(&Inst::VecExtract { elem: e0, vec: vec0, lane: 0, .. }) = defs.inst(f, v0)
+                            && e0.bits() == 64
+                            && let Inst::Store { ty: Ty::I64, ptr: p1, off: off1, val: v1_raw } =
+                                f.blocks[bi].insts[ii + 1]
+                            && strip_copy_val(f, &defs, p0) == strip_copy_val(f, &defs, p1)
+                            && off0.checked_add(8) == Some(off1)
+                        {
+                            let v1 = strip_copy_val(f, &defs, v1_raw);
+                            if let Some(&Inst::VecExtract { elem: e1, vec: vec1, lane: 1, .. }) = defs.inst(f, v1)
+                                && e1.bits() == 64
+                                && strip_copy_val(f, &defs, vec0) == strip_copy_val(f, &defs, vec1)
+                            {
+                                f.blocks[bi].insts[ii] =
+                                    Inst::VecStore { ptr: p0, off: off0, val: strip_copy_val(f, &defs, vec0) };
+                                dead_insts.push((bi, ii + 1));
                                 round_done += 1;
                             }
                         }
@@ -186,9 +421,13 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                 }
             }
         }
-        for (bi, idx) in dead_loads {
+        dead_insts.sort_unstable();
+        dead_insts.dedup();
+        for &(bi, idx) in dead_insts.iter().rev() {
             if let Some(d) = f.blocks[bi].insts[idx].dst() {
                 f.blocks[bi].insts[idx] = Inst::Const { dst: d, ty: Ty::I64, val: 0 };
+            } else {
+                f.blocks[bi].insts.remove(idx);
             }
         }
         total += round_done;

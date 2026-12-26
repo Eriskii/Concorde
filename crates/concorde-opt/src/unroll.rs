@@ -437,6 +437,9 @@ pub fn partial(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>) -> usize {
         let mut n_insts = 0usize;
         let mut has_call = false;
         for b in &f.blocks {
+            if b.is_cold || matches!(b.term, Terminator::Trap | Terminator::Unreachable) {
+                continue;
+            }
             n_insts += b.insts.len();
             if !has_call && b.insts.iter().any(|i| matches!(i, Inst::Call(_))) {
                 has_call = true;

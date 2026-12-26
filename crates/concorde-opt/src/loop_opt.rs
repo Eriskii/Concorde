@@ -654,9 +654,6 @@ fn promote_tail_calls_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
         return 0;
     }
     let has_escaped_live = f.slots.iter().any(|s| !s.dead && s.escaped);
-    if has_escaped_live && attrs.is_none() {
-        return 0;
-    }
 
     // Fast O(nb) pre-scan: skip allocating `PtrTable`/`pred_cnt` when no block has a candidate tail call.
     let find_tail_call_idx = |insts: &[Inst]| -> Option<usize> {
@@ -696,17 +693,125 @@ fn promote_tail_calls_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
         return 0;
     }
 
-    // If any live slot has its address taken, prove EVERY live escaped slot is strictly uncaptured (never stored
-    // in memory/globals/closures or passed to a non-`no_capture` callee) so popping `f`'s frame is 100% sound.
-    let ptrs_opt = if has_escaped_live {
+    // Wave 126: Path-sensitive escaped-slot capture check!
+    // Even if a function has a captured stack slot in a cold `panic!`/`bug!`/`unwrap()` block (passing `&fmt_args`
+    // to `panic_fmt`) or a disjoint sibling `match` arm, popping `f`'s stack frame at tail-call block `bi` is 100%
+    // sound whenever NO instruction that can publish/capture a `!uncap` slot pointer can reach `bi:call_idx` AND
+    // `ci` itself passes no stack-slot pointer!
+    let (ptrs_opt, has_cap_ptr, cap_reached_in, inst_captures_cap) = if has_escaped_live {
         let ptrs = PtrTable::build(f);
-        let uncap = crate::mem_opt::compute_uncaptured_slots(f, &ptrs, attrs);
-        if f.slots.iter().enumerate().any(|(si, s)| !s.dead && s.escaped && !uncap[si]) {
-            return 0;
+        let uncap = if attrs.is_some() {
+            crate::mem_opt::compute_uncaptured_slots(f, &ptrs, attrs)
+        } else {
+            vec![false; f.slots.len()]
+        };
+        let cap_slots: Vec<bool> =
+            f.slots.iter().enumerate().map(|(si, s)| !s.dead && s.escaped && !uncap[si]).collect();
+        let any_cap_slot = cap_slots.iter().any(|&c| c);
+        if !any_cap_slot {
+            (Some(ptrs), Vec::new(), Vec::new(), false)
+        } else {
+            let nv = f.val_ty.len();
+            let mut seen_slot_addr = vec![false; f.slots.len()];
+            let mut cap_ptr = vec![false; nv];
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    if let Inst::StackAddr { dst, slot, .. } = *inst {
+                        let si = slot.index();
+                        if si < cap_slots.len() && cap_slots[si] {
+                            seen_slot_addr[si] = true;
+                            cap_ptr[dst.index()] = true;
+                        }
+                    }
+                }
+            }
+            // Conservatively bail if any captured live slot has no explicit `StackAddr` (e.g. implicit frame object).
+            if cap_slots.iter().enumerate().any(|(si, &c)| c && !seen_slot_addr[si]) {
+                return 0;
+            }
+            // Forward fixpoint taint propagation across all value-transforming instructions & Phis.
+            loop {
+                let mut changed = false;
+                for b in &f.blocks {
+                    for phi in &b.phis {
+                        if !cap_ptr[phi.dst.index()] && phi.args.iter().any(|&(_, u)| cap_ptr[u.index()]) {
+                            cap_ptr[phi.dst.index()] = true;
+                            changed = true;
+                        }
+                    }
+                    for inst in &b.insts {
+                        if matches!(
+                            inst,
+                            Inst::Load { .. }
+                                | Inst::LoadIdx { .. }
+                                | Inst::SlotLoad { .. }
+                                | Inst::VecLoad { .. }
+                                | Inst::ICmp { .. }
+                                | Inst::ICmpImm { .. }
+                                | Inst::FCmp { .. }
+                                | Inst::Call(_)
+                                | Inst::AtomicLoad { .. }
+                                | Inst::AtomicRmw { .. }
+                                | Inst::AtomicCas { .. }
+                        ) {
+                            continue;
+                        }
+                        if let Some(dst) = inst.dst()
+                            && !cap_ptr[dst.index()]
+                        {
+                            let mut any = false;
+                            inst.for_each_use(|u| {
+                                if cap_ptr[u.index()] {
+                                    any = true;
+                                }
+                            });
+                            if any {
+                                cap_ptr[dst.index()] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+
+            let mut block_cap = vec![false; nb];
+            for (bi, b) in f.blocks.iter().enumerate() {
+                if b.insts.iter().any(|i| inst_may_capture_slot_ptr(i, &cap_ptr)) {
+                    block_cap[bi] = true;
+                }
+            }
+            // Forward reachability: `cap_in[s]` is true iff some block `p` that can reach `s` (along normal or lpad
+            // edges) executes a capturing instruction before leaving `p`.
+            let mut cap_in = vec![false; nb];
+            let mut work: Vec<usize> = (0..nb).filter(|&b| block_cap[b]).collect();
+            let mut pushed_out = block_cap;
+            while let Some(u) = work.pop() {
+                let mut mark_succ = |s: BlockId| {
+                    let si = s.index();
+                    if si < nb && !cap_in[si] {
+                        cap_in[si] = true;
+                        if !pushed_out[si] {
+                            pushed_out[si] = true;
+                            work.push(si);
+                        }
+                    }
+                };
+                f.blocks[u].term.for_each_succ(&mut mark_succ);
+                for inst in &f.blocks[u].insts {
+                    if let Inst::Call(ci) = inst
+                        && let Some(lp) = ci.lpad
+                    {
+                        mark_succ(lp);
+                    }
+                }
+            }
+            (Some(ptrs), cap_ptr, cap_in, true)
         }
-        Some(ptrs)
     } else {
-        None
+        (None, Vec::new(), Vec::new(), false)
     };
 
     let mut is_lpad = vec![false; nb];
@@ -746,10 +851,21 @@ fn promote_tail_calls_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
         let Inst::Call(ref ci) = f.blocks[bi].insts[call_idx] else {
             continue;
         };
+        if inst_captures_cap {
+            if cap_reached_in[bi]
+                || f.blocks[bi].insts[..call_idx].iter().any(|i| inst_may_capture_slot_ptr(i, &has_cap_ptr))
+            {
+                continue;
+            }
+        }
         if let Some(ref ptrs) = ptrs_opt {
-            let arg_uses_slot = ci.args.iter().any(|&(_, _, v)| matches!(ptrs.loc_of_ptr(v, 0, 1).base, MemBase::Slot(_)));
+            let val_is_slot = |v: Val| {
+                matches!(ptrs.loc_of_ptr(v, 0, 1).base, MemBase::Slot(_))
+                    || has_cap_ptr.get(v.index()).copied().unwrap_or(false)
+            };
+            let arg_uses_slot = ci.args.iter().any(|&(_, _, v)| val_is_slot(v));
             let target_uses_slot = match ci.target {
-                CallTarget::Indirect(v) => matches!(ptrs.loc_of_ptr(v, 0, 1).base, MemBase::Slot(_)),
+                CallTarget::Indirect(v) => val_is_slot(v),
                 _ => false,
             };
             if arg_uses_slot || target_uses_slot {
@@ -828,6 +944,62 @@ fn promote_tail_calls_pass(f: &mut SsaFn, attrs: Option<&[FnAttrs]>) -> usize {
     promoted
 }
 
+/// Returns `true` if `inst` may publish/capture a value tainted by a possibly-captured stack slot (`cap_ptr`).
+fn inst_may_capture_slot_ptr(inst: &Inst, cap_ptr: &[bool]) -> bool {
+    match *inst {
+        Inst::StackAddr { .. }
+        | Inst::Param { .. }
+        | Inst::ParamAddr { .. }
+        | Inst::Const { .. }
+        | Inst::Const128 { .. }
+        | Inst::GlobalAddr { .. }
+        | Inst::Copy { .. }
+        | Inst::Bitcast { .. }
+        | Inst::ZExt { .. }
+        | Inst::SExt { .. }
+        | Inst::Trunc { .. }
+        | Inst::PtrIdx { .. }
+        | Inst::IntBin { .. }
+        | Inst::IntBinImm { .. }
+        | Inst::IntUn { .. }
+        | Inst::IntOvf { .. }
+        | Inst::Select { .. }
+        | Inst::ICmp { .. }
+        | Inst::ICmpImm { .. }
+        | Inst::FCmp { .. }
+        | Inst::Load { .. }
+        | Inst::LoadIdx { .. }
+        | Inst::SlotLoad { .. }
+        | Inst::VecLoad { .. }
+        | Inst::Prefetch { .. }
+        | Inst::VecConst { .. }
+        | Inst::VecSplat { .. }
+        | Inst::VecInsert { .. }
+        | Inst::VecExtract { .. }
+        | Inst::VecBin { .. }
+        | Inst::VecUn { .. }
+        | Inst::VecBsl { .. }
+        | Inst::VecTbl { .. }
+        | Inst::VecAnyTrue { .. } => false,
+        // Writing a non-slot-pointer value INTO a stack slot only initializes the slot; storing a slot pointer
+        // into memory/another slot publishes it!
+        Inst::Store { val, .. }
+        | Inst::StoreIdx { val, .. }
+        | Inst::SlotStore { val, .. }
+        | Inst::VecStore { val, .. } => cap_ptr[val.index()],
+        // Calls, MemCpy, Atomics, and any other side-effecting ops conservatively capture any `cap_ptr` operand.
+        _ => {
+            let mut any = false;
+            inst.for_each_use(|u| {
+                if cap_ptr[u.index()] {
+                    any = true;
+                }
+            });
+            any
+        }
+    }
+}
+
 // ── 1. Tail-Recursion-to-Loop Elimination (TCE) ──────────────────────────────────────────────────────────
 
 fn eliminate_tail_recursion(f: &mut SsaFn) -> usize {
@@ -838,13 +1010,18 @@ fn eliminate_tail_recursion_pass(f: &mut SsaFn) -> usize {
     if f.blocks.is_empty() || !f.blocks[0].phis.is_empty() {
         return 0;
     }
-    // Don't apply TCE if any stack slot address escapes (could be passed into self-call).
-    if f.slots.iter().any(|s| s.escaped) {
+    if f.blocks[0].insts.iter().any(|i| matches!(i, Inst::ParamAddr { .. })) {
         return 0;
     }
+    // Wave 126: Already-promoted `Terminator::TailCall`s are proven frame-safe (even when dead or cold-panic
+    // escaped slots exist in `f`!); only gate direct `Call + Ret` fallback upgrades on `!has_live_escaped`.
+    let has_live_escaped = f.slots.iter().any(|s| !s.dead && s.escaped);
 
     let fid = f.func_id;
     let params = f.params.clone();
+    if params.iter().any(|&(r, _, _)| matches!(r, crate::ir::AbiReg::Stack { .. })) {
+        return 0;
+    }
 
     // First upgrade direct self-call immediately followed by matching `Ret` into `Terminator::TailCall`
     // (when `lpad.is_none()` and no stack slots could be live across the tail call).
@@ -856,7 +1033,7 @@ fn eliminate_tail_recursion_pass(f: &mut SsaFn) -> usize {
             {
                 tail_blocks.push(BlockId(bi as u32));
             }
-            Terminator::Ret(ret_vals) => {
+            Terminator::Ret(ret_vals) if !has_live_escaped => {
                 if let Some(Inst::Call(ci)) = f.blocks[bi].insts.last()
                     && ci.target == CallTarget::Direct(fid)
                     && ci.lpad.is_none()
@@ -11363,6 +11540,133 @@ mod tests {
             muls_in_loop, 1,
             "serial FxHasher slice loop must stay 1x (not 4x unrolled!), got {muls_in_loop} Muls:\n{}",
             crate::dump::text(&f)
+        );
+    }
+
+    /// Wave 126: Path-sensitive escaped-slot tail-call promotion + TCE!
+    /// 1) A cold `panic_fmt(&fmt_slot)` block (or disjoint sibling match arm) that captures a local stack slot must
+    ///    NOT block `TailCall` promotion OR self-tail-recursion-to-loop elimination on the hot path!
+    /// 2) When a capturing call/store of `&slot` DOES lie on a path reaching the tail call (or the call itself takes
+    ///    `&slot`), `promote_tail_calls` MUST soundly reject promotion (`0` promoted)!
+    #[test]
+    fn wave126_path_sensitive_tail_call_and_tce_with_cold_panic_slot_and_capture_soundness() {
+        use crate::ir::CallInfo;
+        // Case A: Self-recursive function with a cold panic branch that takes `StackAddr(slot)` (hoisted to `bb0`!)
+        // and passes it to an external `panic_fmt` call (`Trap`), while the hot branch self-tail-calls `fid = 0`!
+        let mut f_ok = SsaFn::new(0, "_self_rec_with_cold_panic".into());
+        let slot = f_ok.new_slot(32, 8, 0);
+        f_ok.slots[slot.index()].escaped = true;
+        let p_n = f_ok.new_val(Ty::I64);
+        let p_acc = f_ok.new_val(Ty::I64);
+        f_ok.params.push((AbiReg::Gpr(0), Ty::I64, p_n));
+        f_ok.params.push((AbiReg::Gpr(1), Ty::I64, p_acc));
+
+        let b0 = f_ok.new_block();
+        let b_panic = f_ok.new_block();
+        let b_check = f_ok.new_block();
+        let b_done = f_ok.new_block();
+        let b_rec = f_ok.new_block();
+
+        let s_addr = f_ok.new_val(Ty::Ptr);
+        f_ok.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_n, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_acc, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::StackAddr { dst: s_addr, slot, off: 0 },
+        ];
+        f_ok.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::SLt,
+            lhs: p_n,
+            imm: 0,
+            then_bb: b_panic,
+            else_bb: b_check,
+        };
+        // Cold panic branch captures `s_addr` and traps (cannot reach `b_rec`!).
+        f_ok.blocks[b_panic.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Ext(0),
+            args: vec![(AbiReg::Gpr(0), Ty::Ptr, s_addr)],
+            rets: vec![],
+            lpad: None,
+            lpad_catch: false,
+        }))];
+        f_ok.blocks[b_panic.index()].term = Terminator::Trap;
+
+        f_ok.blocks[b_check.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: p_n,
+            imm: 0,
+            then_bb: b_done,
+            else_bb: b_rec,
+        };
+        f_ok.blocks[b_done.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, p_acc)]);
+
+        let n_m1 = f_ok.new_val(Ty::I64);
+        let acc_p = f_ok.new_val(Ty::I64);
+        let r_rec = f_ok.new_val(Ty::I64);
+        f_ok.blocks[b_rec.index()].insts = vec![
+            Inst::IntBinImm { dst: n_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: p_n, imm: 1 },
+            Inst::IntBin { dst: acc_p, ty: Ty::I64, op: IntBinOp::Add, lhs: p_acc, rhs: p_n },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, n_m1), (AbiReg::Gpr(1), Ty::I64, acc_p)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r_rec)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f_ok.blocks[b_rec.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_rec)]);
+        f_ok.verify().expect("valid SSA before");
+
+        let n_tc = promote_tail_calls(&mut f_ok, None);
+        assert_eq!(n_tc, 1, "cold panic slot must NOT block hot-path TailCall promotion!");
+        f_ok.verify().expect("valid SSA after tail-call promotion");
+
+        let n_tce = eliminate_tail_recursion(&mut f_ok);
+        assert_eq!(n_tce, 1, "promoted self-TailCall with cold panic slot must convert to zero-frame loop!");
+        f_ok.verify().expect("valid SSA after TCE");
+        assert!(
+            !f_ok.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.target == CallTarget::Direct(0)))),
+            "self-recursive call must be eliminated into a loop"
+        );
+
+        // Case B (Soundness negative test): `s_addr` IS passed to an unknown external call in `bb0` BEFORE jumping
+        // to `b_tail` -> external call could stash `&slot` in a global, so `b_tail` MUST NOT become a `TailCall`!
+        let mut f_bad = SsaFn::new(1, "_captured_before_tail".into());
+        let s2 = f_bad.new_slot(16, 8, 0);
+        f_bad.slots[s2.index()].escaped = true;
+        let x0 = f_bad.new_val(Ty::I64);
+        f_bad.params.push((AbiReg::Gpr(0), Ty::I64, x0));
+        let bb0 = f_bad.new_block();
+        let bb1 = f_bad.new_block();
+        let sa2 = f_bad.new_val(Ty::Ptr);
+        f_bad.blocks[bb0.index()].insts = vec![
+            Inst::Param { dst: x0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::StackAddr { dst: sa2, slot: s2, off: 0 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(1),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, sa2)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f_bad.blocks[bb0.index()].term = Terminator::Jump(bb1);
+        let r2 = f_bad.new_val(Ty::I64);
+        f_bad.blocks[bb1.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(2),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, x0)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r2)],
+            lpad: None,
+            lpad_catch: false,
+        }))];
+        f_bad.blocks[bb1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r2)]);
+        f_bad.verify().expect("valid SSA before");
+
+        assert_eq!(
+            promote_tail_calls(&mut f_bad, None),
+            0,
+            "capturing call reaching tail-call block MUST soundly reject TailCall promotion!"
         );
     }
 }

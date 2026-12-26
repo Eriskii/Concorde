@@ -422,7 +422,10 @@ impl Fx<'_, '_, '_> {
                 }
             }
             let pl = match a {
-                ArgAbi::Zst => self.obj(0, 1),
+                ArgAbi::Zst => {
+                    let align = self.tl(t)?.align;
+                    self.obj(0, align)
+                }
                 ArgAbi::Ind => Pl { b: Base::Ptr(slots[si]), off: 0, meta: None },
                 _ => Pl { b: Base::Fr(slots[si]), off: 0, meta: None },
             };
@@ -630,6 +633,13 @@ impl Fx<'_, '_, '_> {
             [st, tup, ..] => (*st, *tup),
             _ => return Err("Fn* shim without its arguments".into()),
         };
+        // Normal `extern "rust-call"` trait impl (`&mut F`, `&F`, `Box<F>`, `Arc<F>`, custom `impl Fn*`):
+        // vtable slot receives unpacked `(self_ptr, arg0, arg1, ...)`; pack them into the tuple and call `Key::item`.
+        if let concorde_ty::solve_cpu::Instance::Item { def, args } = cx.resolve_instance(key.def, &key.args)
+            && (def as usize) < cx.w.defs.len()
+        {
+            return Self::lower_rust_call_vtable_shim(cx, m, key.def, &key.args, st, def, args, fid);
+        }
         let (sk, se) = (cx.tkind(st), cx.ent(st));
         // A closure's own record has its return type (the signature in its type may keep a variable the body decided).
         let (tb, cret, fargs) = if sk == tk::CLOSURE {

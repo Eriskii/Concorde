@@ -41,6 +41,18 @@ pub(crate) fn single_arg_wrapper_ty(ar: Arena<'_>, t: u32) -> Option<u32> {
     (lts.is_empty() && tys.len() == 1).then(|| tys[0])
 }
 
+/// If `TY_PATH` `t` has no lifetime args and at least one type arg where the first is a non-pin `TY_REF`
+/// (e.g. `Option<&T>`, `Result<&T, E>`), returns `(first_ref, extra_type_args)`.
+pub(crate) fn ref_wrapper_arg_with_extras(ar: Arena<'_>, t: u32) -> Option<(u32, Vec<u32>)> {
+    let seg = ar.last_plain_seg(t)?;
+    let (lts, tys) = ar.seg_lts_tys(seg);
+    if !lts.is_empty() || tys.is_empty() {
+        return None;
+    }
+    let ft = ar.strip_parens(tys[0]);
+    ar.is_plain_ref(ft).then(|| (ft, tys[1..].to_vec()))
+}
+
 /// If `TY_PATH` `t` has no lifetime args and exactly one type arg which is a non-pin `TY_REF`, returns that node.
 pub(crate) fn single_ref_wrapper_arg(ar: Arena<'_>, t: u32) -> Option<u32> {
     let ft = ar.strip_parens(single_arg_wrapper_ty(ar, t)?);
@@ -360,8 +372,10 @@ pub(crate) fn output_atoms(
         }
         return (fix(vec![wk.lifetime(lt)]), fix(inner), 0);
     }
-    // Wrapper like `Option<&'a [mut] T>` or `Result<&'a [mut] T, E>`.
-    if let Some(seg) = ar.last_plain_seg(t) {
+    // Wrapper like `Option<&'a [mut] T>`, `Result<&'a [mut] T, E>`, or `Option<Result<&'a [mut] T, E>>`.
+    let mut cur_w = t;
+    for _ in 0..2 {
+        let Some(seg) = ar.last_plain_seg(cur_w) else { break };
         let (lts, tys) = ar.seg_lts_tys(seg);
         if lts.is_empty() && !tys.is_empty() {
             let ft = ar.strip_parens(tys[0]);
@@ -376,7 +390,12 @@ pub(crate) fn output_atoms(
                 }
                 return (fix(top), fix(inner), 0);
             }
+            if tys.len() == 1 {
+                cur_w = ft;
+                continue;
+            }
         }
+        break;
     }
     // Bare `Self` on `impl<...> Adt<'static, Rest...>` preserves the `TOP` (`'static`) vs `INNER` (`Rest...`) split
     // (e.g. `impl<T> Parser<'static, BufferedInput<T>> { fn new(iter: T) -> Self }` keeps `T` strictly in `OUT.INNER`,

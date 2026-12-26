@@ -1294,14 +1294,51 @@ fn forced_extern_names() -> Vec<String> {
     forced
 }
 
+/// True when `path` is a proc-macro dynamic library artifact (`.dylib`, `.so`, `.dll`).
+fn is_proc_macro_artifact(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e, "dylib" | "so" | "dll"))
+}
+
+/// Companion runtime crate base name for a proc-macro crate (e.g. `serde_derive` -> `serde`, `zbus_macros` -> `zbus`,
+/// `derive_more_impl` -> `derive_more`). Kept alongside the proc-macro because expansions often emit `::<base>::...`
+/// paths even when user source only names the proc-macro crate.
+fn proc_macro_companion_base(name: &str) -> Option<&str> {
+    const SUFFIXES: &[&str] = &[
+        "_proc_macros",
+        "_proc_macro",
+        "_attributes",
+        "_internals",
+        "_internal",
+        "_codegen",
+        "_derive",
+        "_macros",
+        "_macro",
+        "_impl",
+    ];
+    for suffix in SUFFIXES {
+        if let Some(base) = name.strip_suffix(suffix)
+            && !base.is_empty()
+        {
+            return Some(base);
+        }
+    }
+    None
+}
+
 /// Edition 2018+ Cargo lazy `--extern` pruning: Cargo passes every `[dev-dependencies]` / `[dependencies]` crate to
 /// every target (`tests/*.rs`, `bin`, etc.), even when unreferenced. `rustc` only loads an `--extern` crate (and its
-/// trait impls!) when referenced or passed with `force:`; eagerly loading unreferenced crates (like `serde_json` into
-/// `hybrid-array/tests/mod.rs`) leaks foreign impls (`impl PartialEq<Value> for u8`) that break inference (`E0282`).
+/// trait impls!) when referenced or passed with `force:`; eagerly loading unreferenced crates (like `criterion` /
+/// `serde_json` / `serde_value` into `hybrid-array/tests/mod.rs` or `quick-xml`) leaks foreign impls
+/// (`impl PartialEq<Value> for u8`) that break inference (`E0282`).
 ///
-/// Ultra-conservative: only runs for Edition >= 2018 Cargo invocations when there are NO direct proc-macro `.dylib`/
-/// `.so`/`.dll` externs and NO `include!` macros anywhere in the user crate's files, and keeps every `--extern force:`
-/// crate plus every crate whose identifier appears anywhere in any source file of the user crate.
+/// Conservative: only runs for Edition >= 2018 Cargo invocations when NO `include!` macro appears in the user crate's
+/// files. Always keeps:
+/// - every proc-macro `.dylib`/`.so`/`.dll` extern itself (never pruned),
+/// - every companion runtime crate of a direct proc-macro extern (e.g. `serde` for `serde_derive`),
+/// - every `--extern force:` crate, and
+/// - every crate whose identifier appears anywhere in any source file of the user crate.
 fn prune_unreferenced_cargo_externs(
     root: &Path,
     user_src: Option<&str>,
@@ -1309,13 +1346,6 @@ fn prune_unreferenced_cargo_externs(
     wanted: &mut Vec<(String, PathBuf)>,
 ) {
     if edition < 2018 || wanted.len() < 2 {
-        return;
-    }
-    if wanted.iter().any(|(_, p)| {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e, "dylib" | "so" | "dll"))
-    }) {
         return;
     }
     let owned_files: Vec<(PathBuf, String)>;
@@ -1333,8 +1363,16 @@ fn prune_unreferenced_cargo_externs(
         return;
     }
     let forced = forced_extern_names();
-    wanted.retain(|(name, _)| {
-        forced.iter().any(|f| f == name) || texts.iter().any(|s| source_mentions_ident(s, name))
+    let pm_companions: Vec<String> = wanted
+        .iter()
+        .filter(|(_, p)| is_proc_macro_artifact(p))
+        .filter_map(|(n, _)| proc_macro_companion_base(n).map(str::to_string))
+        .collect();
+    wanted.retain(|(name, path)| {
+        is_proc_macro_artifact(path)
+            || forced.iter().any(|f| f == name)
+            || pm_companions.iter().any(|c| c == name)
+            || texts.iter().any(|s| source_mentions_ident(s, name))
     });
 }
 
@@ -1667,14 +1705,28 @@ mod tests {
         prune_unreferenced_cargo_externs(&root_rs, Some(src_inline), 2015, &mut w15);
         assert_eq!(w15.len(), 2);
 
-        // 3. Direct proc-macro `.dylib` extern: conservative skip (keeps all).
+        // 3. Direct proc-macro `.dylib` extern: never pruned, its companion runtime crate (`serde` for
+        // `serde_derive`) is preserved, while unreferenced unrelated regular dev-deps (`criterion`, `serde_json`,
+        // `serde_value`) ARE pruned (fixes `quick-xml` without breaking proc-macro crates).
         let mut wpm = vec![
             ("hybrid_array".into(), dir.join("libhybrid_array-1.rlib")),
+            ("criterion".into(), dir.join("libcriterion-1.rlib")),
             ("serde_json".into(), dir.join("libserde_json-1.rlib")),
+            ("serde_value".into(), dir.join("libserde_value-1.rlib")),
+            ("serde".into(), dir.join("libserde-1.rlib")),
             ("serde_derive".into(), dir.join("libserde_derive-1.dylib")),
+            ("zbus_macros".into(), dir.join("libzbus_macros-1.so")),
+            ("zbus".into(), dir.join("libzbus-1.rlib")),
         ];
         prune_unreferenced_cargo_externs(&root_rs, Some(src_inline), 2021, &mut wpm);
-        assert_eq!(wpm.len(), 3);
+        let pm_names: Vec<&str> = wpm.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(pm_names, vec!["hybrid_array", "serde", "serde_derive", "zbus_macros", "zbus"]);
+        assert_eq!(proc_macro_companion_base("serde_derive"), Some("serde"));
+        assert_eq!(proc_macro_companion_base("zbus_macros"), Some("zbus"));
+        assert_eq!(proc_macro_companion_base("derive_more_impl"), Some("derive_more"));
+        assert_eq!(proc_macro_companion_base("typetag_impl"), Some("typetag"));
+        assert_eq!(proc_macro_companion_base("schemars_derive"), Some("schemars"));
+        assert_eq!(proc_macro_companion_base("async_trait"), None);
 
         // 4. `include!` present: conservative skip (keeps all).
         let src_inc = "use hybrid_array::Array;\ninclude!(\"gen.rs\");\n";

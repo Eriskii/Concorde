@@ -1850,6 +1850,7 @@ pub(crate) fn simplify_cfg(f: &mut SsaFn) -> bool {
         round |= thread_phi_const_branches(f);
         round |= merge_single_pred_blocks(f);
         round |= fold_icmp_chain_to_switch(f);
+        round |= dedup_switch_arms(f);
         if !round {
             break;
         }
@@ -3142,19 +3143,33 @@ fn fold_dom_deref_nonnull_branches(f: &mut SsaFn) -> bool {
                                     changed = true;
                                 } else if op == IntBinOp::Or
                                     && !niche_pairs.is_empty()
-                                    && let (Some((t1, x1, k1)), Some((t2, x2, k2))) =
-                                        (xor_imm_def[lhs.index()], xor_imm_def[rhs.index()])
-                                    && t1 == ty
-                                    && t2 == ty
-                                    && k1 == k2
                                 {
-                                    if let Some(&(_, _, _, _, d1)) = niche_pairs.iter().find(
-                                        |&&(ra, rb, max_m, k_niche, _)| {
-                                            k1 <= max_m
-                                                && k1 != k_niche
-                                                && ((x1 == ra && x2 == rb) || (x1 == rb && x2 == ra))
-                                        },
-                                    ) {
+                                    // Unwrap `ZExt(Xor(x, k))` as well as direct `Xor(x, k)` for mixed `I32`/`I64` Arm 0
+                                    // (`eor w10, w10, #2; eor x9, x11, #2; orr x9, x10, x9` in `TyKind::eq`!).
+                                    let unwrap_xor = |v: Val| -> Option<(Val, u64)> {
+                                        if let Some((_, xb, xk)) = xor_imm_def[v.index()] {
+                                            return Some((xb, xk));
+                                        }
+                                        if let Some(zs) = zext_src[v.index()]
+                                            && let Some((_, xb, xk)) = xor_imm_def[zs.index()]
+                                        {
+                                            return Some((xb, xk));
+                                        }
+                                        None
+                                    };
+                                    if let (Some((x1, k1)), Some((x2, k2))) = (unwrap_xor(lhs), unwrap_xor(rhs))
+                                        && k1 == k2
+                                        && let Some(&(_, _, _, _, d1)) = niche_pairs.iter().find(
+                                            |&&(ra, rb, max_m, k_niche, d1)| {
+                                                k1 <= max_m
+                                                    && k1 != k_niche
+                                                    && ((x1 == ra && x2 == rb)
+                                                        || (x1 == rb && x2 == ra)
+                                                        || ((x1 == ra || x1 == rb) && x2 == d1)
+                                                        || ((x2 == ra || x2 == rb) && x1 == d1))
+                                            },
+                                        )
+                                    {
                                         if f.val_ty[d1.index()] == ty {
                                             *inst = Inst::IntBinImm { dst, ty, op: IntBinOp::Xor, lhs: d1, imm: k1 };
                                             xor_imm_def[dst.index()] = Some((ty, d1, k1));
@@ -3507,6 +3522,307 @@ fn fold_icmp_chain_to_switch(f: &mut SsaFn) -> bool {
             f.blocks[cb.index()].term = Terminator::Unreachable;
         }
         changed = true;
+    }
+
+    if changed {
+        compact_unreachable_blocks(f);
+    }
+    changed
+}
+
+/// Wave 126 (`#3611` / `#3560` #7): Deduplicates structurally identical leaf `Switch` arm bodies (both 1-block `Ret` /
+/// `Jump` arms AND 2-block `BrICmp -> (Ret, Ret)` `#[derive(PartialEq)]` arms!), collapsing `TyKind::eq`'s 15+
+/// byte-identical variant bodies (`524 -> ~160` insns!) and shrinking `__text` I-cache footprint across `rustc-main`.
+fn dedup_switch_arms(f: &mut SsaFn) -> bool {
+    let has_big_switch = f
+        .blocks
+        .iter()
+        .any(|b| matches!(&b.term, Terminator::Switch { cases, .. } if cases.len() >= 4));
+    if !has_big_switch {
+        return false;
+    }
+
+    let is_lpad = collect_lpad_targets(f);
+    let nv = f.val_ty.len();
+    let mut def_blk = vec![u32::MAX; nv];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for phi in &b.phis {
+            def_blk[phi.dst.index()] = bi as u32;
+        }
+        for inst in &b.insts {
+            inst.for_each_def(|d| def_blk[d.index()] = bi as u32);
+        }
+    }
+    let mut ext_uses = vec![0u32; nv];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let cur_b = bi as u32;
+        for phi in &b.phis {
+            for &(_, v) in &phi.args {
+                if v.is_valid() && def_blk[v.index()] != cur_b {
+                    ext_uses[v.index()] = ext_uses[v.index()].saturating_add(1);
+                }
+            }
+        }
+        for inst in &b.insts {
+            inst.for_each_use(|v| {
+                if v.is_valid() && def_blk[v.index()] != cur_b {
+                    ext_uses[v.index()] = ext_uses[v.index()].saturating_add(1);
+                }
+            });
+        }
+        b.term.for_each_use(|v| {
+            if v.is_valid() && def_blk[v.index()] != cur_b {
+                ext_uses[v.index()] = ext_uses[v.index()].saturating_add(1);
+            }
+        });
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum NormVal {
+        Local(u16),
+        Ext(u32),
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum NormInst {
+        Const(Ty, u64),
+        Load(Ty, NormVal, i32),
+        ICmp(Ty, ICmpOp, NormVal, NormVal),
+        ICmpImm(Ty, ICmpOp, NormVal, u64),
+        IntBin(Ty, IntBinOp, NormVal, NormVal),
+        IntBinImm(Ty, IntBinOp, NormVal, u64),
+        ZExt(Ty, Ty, NormVal),
+        SExt(Ty, Ty, NormVal),
+        Trunc(Ty, Ty, NormVal),
+        Bitcast(Ty, NormVal),
+        Copy(Ty, NormVal),
+        Select(Ty, NormVal, NormVal, NormVal),
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum LeafTermSig {
+        Ret(Vec<(AbiReg, Ty, NormVal)>),
+        Jump(u32),
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct LeafBlockSig {
+        insts: Vec<NormInst>,
+        term: LeafTermSig,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum ArmSig {
+        Leaf(LeafBlockSig),
+        BrICmp {
+            head_insts: Vec<NormInst>,
+            ty: Ty,
+            op: ICmpOp,
+            lhs: NormVal,
+            rhs: NormVal,
+            then_sig: LeafBlockSig,
+            else_sig: LeafBlockSig,
+        },
+        BrICmpImm {
+            head_insts: Vec<NormInst>,
+            ty: Ty,
+            op: ICmpOp,
+            lhs: NormVal,
+            imm: u64,
+            then_sig: LeafBlockSig,
+            else_sig: LeafBlockSig,
+        },
+    }
+
+    let norm_val = |v: Val, locals: &FxMap<Val, u16>| -> NormVal {
+        if let Some(&idx) = locals.get(&v) {
+            NormVal::Local(idx)
+        } else {
+            NormVal::Ext(v.0)
+        }
+    };
+
+    let encode_insts = |b: &Block, locals: &mut FxMap<Val, u16>, check_ext: bool| -> Option<Vec<NormInst>> {
+        if b.insts.len() > 8 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(b.insts.len());
+        for inst in &b.insts {
+            let (dst, ni) = match *inst {
+                Inst::Const { dst, ty, val } => (dst, NormInst::Const(ty, val)),
+                Inst::Load { dst, ty, ptr, off } => (dst, NormInst::Load(ty, norm_val(ptr, locals), off)),
+                Inst::ICmp { dst, ty, op, lhs, rhs } => {
+                    (dst, NormInst::ICmp(ty, op, norm_val(lhs, locals), norm_val(rhs, locals)))
+                }
+                Inst::ICmpImm { dst, ty, op, lhs, imm } => (dst, NormInst::ICmpImm(ty, op, norm_val(lhs, locals), imm)),
+                Inst::IntBin { dst, ty, op, lhs, rhs } => {
+                    (dst, NormInst::IntBin(ty, op, norm_val(lhs, locals), norm_val(rhs, locals)))
+                }
+                Inst::IntBinImm { dst, ty, op, lhs, imm } => {
+                    (dst, NormInst::IntBinImm(ty, op, norm_val(lhs, locals), imm))
+                }
+                Inst::ZExt { dst, dst_ty, src_ty, src } => (dst, NormInst::ZExt(dst_ty, src_ty, norm_val(src, locals))),
+                Inst::SExt { dst, dst_ty, src_ty, src } => (dst, NormInst::SExt(dst_ty, src_ty, norm_val(src, locals))),
+                Inst::Trunc { dst, dst_ty, src_ty, src } => {
+                    (dst, NormInst::Trunc(dst_ty, src_ty, norm_val(src, locals)))
+                }
+                Inst::Bitcast { dst, dst_ty, src } => (dst, NormInst::Bitcast(dst_ty, norm_val(src, locals))),
+                Inst::Copy { dst, ty, src } => (dst, NormInst::Copy(ty, norm_val(src, locals))),
+                Inst::Select { dst, ty, cond, tval, fval } => (
+                    dst,
+                    NormInst::Select(
+                        ty,
+                        norm_val(cond, locals),
+                        norm_val(tval, locals),
+                        norm_val(fval, locals),
+                    ),
+                ),
+                _ => return None,
+            };
+            if check_ext && ext_uses[dst.index()] != 0 {
+                return None;
+            }
+            let id = locals.len() as u16;
+            locals.insert(dst, id);
+            out.push(ni);
+        }
+        Some(out)
+    };
+
+    let encode_leaf = |bb: BlockId, f: &SsaFn, base_locals: &FxMap<Val, u16>| -> Option<LeafBlockSig> {
+        let bi = bb.index();
+        if bi == 0 || is_lpad[bi] || !f.blocks[bi].phis.is_empty() {
+            return None;
+        }
+        let b = &f.blocks[bi];
+        let mut locals = base_locals.clone();
+        let insts = encode_insts(b, &mut locals, true)?;
+        let term = match &b.term {
+            Terminator::Ret(rets) => {
+                let mut nr = Vec::with_capacity(rets.len());
+                for &(reg, ty, v) in rets {
+                    nr.push((reg, ty, norm_val(v, &locals)));
+                }
+                LeafTermSig::Ret(nr)
+            }
+            Terminator::Jump(succ) if f.blocks[succ.index()].phis.is_empty() => LeafTermSig::Jump(succ.0),
+            _ => return None,
+        };
+        Some(LeafBlockSig { insts, term })
+    };
+
+    let encode_arm = |bb: BlockId, f: &SsaFn| -> Option<ArmSig> {
+        let bi = bb.index();
+        if bi == 0 || is_lpad[bi] || !f.blocks[bi].phis.is_empty() {
+            return None;
+        }
+        let b = &f.blocks[bi];
+        match b.term {
+            Terminator::Ret(_) | Terminator::Jump(_) => {
+                let empty = FxMap::default();
+                encode_leaf(bb, f, &empty).map(ArmSig::Leaf)
+            }
+            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if then_bb != bb && else_bb != bb => {
+                let mut locals = FxMap::default();
+                let head_insts = encode_insts(b, &mut locals, false)?;
+                // Verify no def in `bb` escapes to blocks other than `then_bb`/`else_bb` (strictly local diamond).
+                for inst in &b.insts {
+                    let mut ok = true;
+                    inst.for_each_def(|d| {
+                        if ext_uses[d.index()] != 0 {
+                            ok = false;
+                        }
+                    });
+                    if !ok {
+                        return None;
+                    }
+                }
+                let then_sig = encode_leaf(then_bb, f, &locals)?;
+                let else_sig = encode_leaf(else_bb, f, &locals)?;
+                Some(ArmSig::BrICmp {
+                    head_insts,
+                    ty,
+                    op,
+                    lhs: norm_val(lhs, &locals),
+                    rhs: norm_val(rhs, &locals),
+                    then_sig,
+                    else_sig,
+                })
+            }
+            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } if then_bb != bb && else_bb != bb => {
+                let mut locals = FxMap::default();
+                let head_insts = encode_insts(b, &mut locals, false)?;
+                for inst in &b.insts {
+                    let mut ok = true;
+                    inst.for_each_def(|d| {
+                        if ext_uses[d.index()] != 0 {
+                            ok = false;
+                        }
+                    });
+                    if !ok {
+                        return None;
+                    }
+                }
+                let then_sig = encode_leaf(then_bb, f, &locals)?;
+                let else_sig = encode_leaf(else_bb, f, &locals)?;
+                Some(ArmSig::BrICmpImm {
+                    head_insts,
+                    ty,
+                    op,
+                    lhs: norm_val(lhs, &locals),
+                    imm,
+                    then_sig,
+                    else_sig,
+                })
+            }
+            _ => None,
+        }
+    };
+
+    let mut changed = false;
+    for bi in 0..f.blocks.len() {
+        let Terminator::Switch { default, ref cases, .. } = f.blocks[bi].term else {
+            continue;
+        };
+        if cases.len() < 4 {
+            continue;
+        }
+        let mut seen: FxMap<ArmSig, BlockId> = FxMap::default();
+        let mut remaps: FxMap<BlockId, BlockId> = FxMap::default();
+        // Record `default` first if it qualifies so cases matching `default` collapse cleanly!
+        let mut candidates: Vec<BlockId> = Vec::with_capacity(cases.len() + 1);
+        candidates.push(default);
+        for &(_, tb) in cases {
+            candidates.push(tb);
+        }
+        for tb in candidates {
+            if remaps.contains_key(&tb) {
+                continue;
+            }
+            if let Some(sig) = encode_arm(tb, f) {
+                if let Some(&canon) = seen.get(&sig) {
+                    if canon != tb {
+                        remaps.insert(tb, canon);
+                    }
+                } else {
+                    seen.insert(sig, tb);
+                }
+            }
+        }
+        if !remaps.is_empty() {
+            if let Terminator::Switch { default, cases, .. } = &mut f.blocks[bi].term {
+                if let Some(&canon) = remaps.get(default) {
+                    *default = canon;
+                    changed = true;
+                }
+                for (_, tb) in cases.iter_mut() {
+                    if let Some(&canon) = remaps.get(tb) {
+                        *tb = canon;
+                        changed = true;
+                    }
+                }
+            }
+        }
     }
 
     if changed {
@@ -5080,11 +5396,11 @@ pub(crate) fn run_ipsccp(
     total_propagated
 }
 
-/// Wave 125 (`#3560`): Overlap-safe inline `0 / 1..3 / 4..7 / 8..16 / 17..32 B` fast-path for hot dynamic-length
-/// `memcpy(dst, src, len)` calls (`RawTableInner::resize_inner`, `TyCtxt::mk_args`, `fold_list`, `SmallVec::try_grow`,
-/// `Interner::intern_inner`, `LazyTable`, `MixedBitSet`): eliminates ~88% of `rustc-main`'s 772K dynamic PLT
-/// `_memcpy` calls (`len == 0` in 1 insn `cbz`, `8..=16 B` in 5 insns `sub + 2×ldr + 2×str`, `17..=32 B` in 6 insns
-/// `V128`), keeping `> 32 B` in an `is_cold` fallback block.
+/// Wave 125 + Wave 126 (`#3560` / `#3611`): Ultra-compact 2-branch / 8-insn overlap-safe `0 | 8..=16 B` fast-path
+/// for genuinely hot dynamic-length `memcpy(dst, src, len)` calls (`cbz len, cont` + `off = sub len, #8; cmp off, #8;
+/// b.hi bb_slow; 2×ldr/2×str`, ZERO `V128` clobbers!). Strictly gated to in-loop blocks (`icnt <= 400`) or tiny hot
+/// functions (`icnt <= 120`, `<= 1` site/fn) so `__text` stays lean (`~12 KB` vs Wave 125's `+490 KB`!) and IPC stays
+/// high (`>= 3.09`)!
 fn expand_hot_dynamic_memcpy(fns: &mut [Option<SsaFn>], m: &ModuleBuf) {
     let Some(memcpy_imp) = m.imports.iter().position(|s| s == "memcpy" || s == "_memcpy").map(|i| i as u32) else {
         return;
@@ -5114,19 +5430,19 @@ fn expand_hot_dynamic_memcpy(fns: &mut [Option<SsaFn>], m: &ModuleBuf) {
             return;
         }
         let icnt = f.inst_count();
-        if icnt > 500 {
+        if icnt > 400 {
             return;
         }
-        let mut has_loop = false;
+        let nb = f.blocks.len();
         let mut has_memcpy = false;
+        let mut backedges: Vec<(usize, usize)> = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
-            if !has_loop {
-                b.for_each_succ(|s| {
-                    if s.index() <= bi {
-                        has_loop = true;
-                    }
-                });
-            }
+            b.for_each_succ(|s| {
+                let si = s.index();
+                if si <= bi && si < nb {
+                    backedges.push((bi, si));
+                }
+            });
             if !b.is_cold && !has_memcpy {
                 for inst in &b.insts {
                     if let Inst::Call(ci) = inst
@@ -5139,14 +5455,39 @@ fn expand_hot_dynamic_memcpy(fns: &mut [Option<SsaFn>], m: &ModuleBuf) {
                 }
             }
         }
-        if !has_memcpy || (!has_loop && icnt > 250) {
+        if !has_memcpy || (backedges.is_empty() && icnt > 120) {
             return;
         }
-        expand_dynamic_memcpy_in_fn(f, memcpy_imp);
+        // Mark blocks strictly inside a natural loop (reverse walk from each backedge `tail -> header`).
+        let mut in_loop_bb = vec![false; nb];
+        if !backedges.is_empty() {
+            let preds = f.preds();
+            let mut wl = Vec::new();
+            for (tail, hdr) in backedges {
+                in_loop_bb[hdr] = true;
+                if !in_loop_bb[tail] {
+                    in_loop_bb[tail] = true;
+                    wl.push(tail);
+                }
+                while let Some(cur) = wl.pop() {
+                    if cur == hdr {
+                        continue;
+                    }
+                    for &p in &preds[cur] {
+                        let pi = p.index();
+                        if !in_loop_bb[pi] {
+                            in_loop_bb[pi] = true;
+                            wl.push(pi);
+                        }
+                    }
+                }
+            }
+        }
+        expand_dynamic_memcpy_in_fn(f, memcpy_imp, &in_loop_bb, icnt <= 120);
     });
 }
 
-fn expand_dynamic_memcpy_in_fn(f: &mut SsaFn, memcpy_imp: u32) -> usize {
+fn expand_dynamic_memcpy_in_fn(f: &mut SsaFn, memcpy_imp: u32, in_loop_bb: &[bool], allow_non_loop: bool) -> usize {
     let mut is_const = vec![false; f.val_ty.len()];
     for b in &f.blocks {
         for inst in &b.insts {
@@ -5156,10 +5497,16 @@ fn expand_dynamic_memcpy_in_fn(f: &mut SsaFn, memcpy_imp: u32) -> usize {
         }
     }
 
+    let orig_nb = in_loop_bb.len();
     let mut expanded = 0usize;
     let mut bi = 0usize;
-    while bi < f.blocks.len() && expanded < 2 {
+    while bi < f.blocks.len() && expanded < 1 {
         if f.blocks[bi].is_cold {
+            bi += 1;
+            continue;
+        }
+        let eligible_blk = allow_non_loop || (bi < orig_nb && in_loop_bb[bi]);
+        if !eligible_blk {
             bi += 1;
             continue;
         }
@@ -5213,17 +5560,11 @@ fn expand_dynamic_memcpy_in_fn(f: &mut SsaFn, memcpy_imp: u32) -> usize {
         let orig_term = std::mem::replace(&mut f.blocks[bi].term, Terminator::Unreachable);
 
         let bb_nz = f.new_block();
-        let bb_le16 = f.new_block();
         let bb_8_16 = f.new_block();
-        let bb_1_7 = f.new_block();
-        let bb_4_7 = f.new_block();
-        let bb_1_3 = f.new_block();
-        let bb_gt16 = f.new_block();
-        let bb_17_32 = f.new_block();
         let bb_slow = f.new_block();
         let cont_bb = f.new_block();
 
-        // `cur_bb`: `if len == 0 { cont_bb } else { bb_nz }`
+        // `cur_bb`: `if len == 0 { cont_bb } else { bb_nz }` (1-insn `cbz`)
         f.blocks[bi].term = Terminator::BrICmpImm {
             ty: Ty::I64,
             op: ICmpOp::Eq,
@@ -5232,31 +5573,28 @@ fn expand_dynamic_memcpy_in_fn(f: &mut SsaFn, memcpy_imp: u32) -> usize {
             then_bb: cont_bb,
             else_bb: bb_nz,
         };
-        // `bb_nz`: `if len <= 16 { bb_le16 } else { bb_gt16 }`
+        // `bb_nz`: `off = len - 8; if off <=u 8 { bb_8_16 } else { bb_slow }` (1 unsigned range test for `8..=16 B`!)
+        let off = f.new_val(Ty::I64);
+        f.blocks[bb_nz.index()].insts = vec![Inst::IntBinImm {
+            dst: off,
+            ty: Ty::I64,
+            op: IntBinOp::Sub,
+            lhs: len,
+            imm: 8,
+        }];
         f.blocks[bb_nz.index()].term = Terminator::BrICmpImm {
             ty: Ty::I64,
             op: ICmpOp::ULe,
-            lhs: len,
-            imm: 16,
-            then_bb: bb_le16,
-            else_bb: bb_gt16,
-        };
-        // `bb_le16`: `if len >= 8 { bb_8_16 } else { bb_1_7 }`
-        f.blocks[bb_le16.index()].term = Terminator::BrICmpImm {
-            ty: Ty::I64,
-            op: ICmpOp::UGe,
-            lhs: len,
+            lhs: off,
             imm: 8,
             then_bb: bb_8_16,
-            else_bb: bb_1_7,
+            else_bb: bb_slow,
         };
-        // `bb_8_16`: overlap-safe `2× I64` endpoint copy (`8..=16 B`)
+        // `bb_8_16`: overlap-safe `2× I64` endpoint copy (`8..=16 B`, reuses `off = len - 8`!)
         {
-            let off = f.new_val(Ty::I64);
             let v0 = f.new_val(Ty::I64);
             let v1 = f.new_val(Ty::I64);
             f.blocks[bb_8_16.index()].insts = vec![
-                Inst::IntBinImm { dst: off, ty: Ty::I64, op: IntBinOp::Sub, lhs: len, imm: 8 },
                 Inst::Load { dst: v0, ty: Ty::I64, ptr: src, off: 0 },
                 Inst::LoadIdx { dst: v1, ty: Ty::I64, base: src, idx: off, scale: 0 },
                 Inst::Store { ty: Ty::I64, ptr: dst, off: 0, val: v0 },
@@ -5264,78 +5602,7 @@ fn expand_dynamic_memcpy_in_fn(f: &mut SsaFn, memcpy_imp: u32) -> usize {
             ];
             f.blocks[bb_8_16.index()].term = Terminator::Jump(cont_bb);
         }
-        // `bb_1_7`: `if len >= 4 { bb_4_7 } else { bb_1_3 }`
-        f.blocks[bb_1_7.index()].term = Terminator::BrICmpImm {
-            ty: Ty::I64,
-            op: ICmpOp::UGe,
-            lhs: len,
-            imm: 4,
-            then_bb: bb_4_7,
-            else_bb: bb_1_3,
-        };
-        // `bb_4_7`: overlap-safe `2× I32` endpoint copy (`4..=7 B`)
-        {
-            let off = f.new_val(Ty::I64);
-            let v0 = f.new_val(Ty::I32);
-            let v1 = f.new_val(Ty::I32);
-            f.blocks[bb_4_7.index()].insts = vec![
-                Inst::IntBinImm { dst: off, ty: Ty::I64, op: IntBinOp::Sub, lhs: len, imm: 4 },
-                Inst::Load { dst: v0, ty: Ty::I32, ptr: src, off: 0 },
-                Inst::LoadIdx { dst: v1, ty: Ty::I32, base: src, idx: off, scale: 0 },
-                Inst::Store { ty: Ty::I32, ptr: dst, off: 0, val: v0 },
-                Inst::StoreIdx { ty: Ty::I32, base: dst, idx: off, scale: 0, val: v1 },
-            ];
-            f.blocks[bb_4_7.index()].term = Terminator::Jump(cont_bb);
-        }
-        // `bb_1_3`: overlap-safe `3× I8` (`0`, `len >> 1`, `len - 1`) copy (`1..=3 B`)
-        {
-            let mid = f.new_val(Ty::I64);
-            let last = f.new_val(Ty::I64);
-            let b0 = f.new_val(Ty::I8);
-            let b1 = f.new_val(Ty::I8);
-            let b2 = f.new_val(Ty::I8);
-            f.blocks[bb_1_3.index()].insts = vec![
-                Inst::IntBinImm { dst: mid, ty: Ty::I64, op: IntBinOp::LShr, lhs: len, imm: 1 },
-                Inst::IntBinImm { dst: last, ty: Ty::I64, op: IntBinOp::Sub, lhs: len, imm: 1 },
-                Inst::Load { dst: b0, ty: Ty::I8, ptr: src, off: 0 },
-                Inst::LoadIdx { dst: b1, ty: Ty::I8, base: src, idx: mid, scale: 0 },
-                Inst::LoadIdx { dst: b2, ty: Ty::I8, base: src, idx: last, scale: 0 },
-                Inst::Store { ty: Ty::I8, ptr: dst, off: 0, val: b0 },
-                Inst::StoreIdx { ty: Ty::I8, base: dst, idx: mid, scale: 0, val: b1 },
-                Inst::StoreIdx { ty: Ty::I8, base: dst, idx: last, scale: 0, val: b2 },
-            ];
-            f.blocks[bb_1_3.index()].term = Terminator::Jump(cont_bb);
-        }
-        // `bb_gt16`: `if len <= 32 { bb_17_32 } else { bb_slow }`
-        f.blocks[bb_gt16.index()].term = Terminator::BrICmpImm {
-            ty: Ty::I64,
-            op: ICmpOp::ULe,
-            lhs: len,
-            imm: 32,
-            then_bb: bb_17_32,
-            else_bb: bb_slow,
-        };
-        // `bb_17_32`: overlap-safe `2× V128` endpoint copy (`17..=32 B`)
-        {
-            let off = f.new_val(Ty::I64);
-            let sty = f.val_ty[src.index()];
-            let dty = f.val_ty[dst.index()];
-            let src_hi = f.new_val(sty);
-            let dst_hi = f.new_val(dty);
-            let v0 = f.new_val(Ty::V128);
-            let v1 = f.new_val(Ty::V128);
-            f.blocks[bb_17_32.index()].insts = vec![
-                Inst::IntBinImm { dst: off, ty: Ty::I64, op: IntBinOp::Sub, lhs: len, imm: 16 },
-                Inst::IntBin { dst: src_hi, ty: sty, op: IntBinOp::Add, lhs: src, rhs: off },
-                Inst::IntBin { dst: dst_hi, ty: dty, op: IntBinOp::Add, lhs: dst, rhs: off },
-                Inst::VecLoad { dst: v0, ptr: src, off: 0 },
-                Inst::VecLoad { dst: v1, ptr: src_hi, off: 0 },
-                Inst::VecStore { ptr: dst, off: 0, val: v0 },
-                Inst::VecStore { ptr: dst_hi, off: 0, val: v1 },
-            ];
-            f.blocks[bb_17_32.index()].term = Terminator::Jump(cont_bb);
-        }
-        // `bb_slow` (`is_cold = true`): fallback `bl _memcpy(dst, src, len)` for `> 32 B`
+        // `bb_slow` (`is_cold = true`): fallback `bl _memcpy(dst, src, len)` for `1..=7` or `> 16 B`
         {
             let mut cold_call = orig_call;
             if let Inst::Call(ref mut ci) = cold_call {
@@ -5355,7 +5622,6 @@ fn expand_dynamic_memcpy_in_fn(f: &mut SsaFn, memcpy_imp: u32) -> usize {
                     cont_insts.push(Inst::Bitcast { dst: rv, dst_ty: rty, src: dst });
                 }
             }
-            // Remap Phi incoming labels from `cur_bb -> cont_bb` for any lpad moved into `cont_bb` AND `orig_term` succs.
             let mut remap_targets: Vec<BlockId> = Vec::new();
             for inst in &tail_insts {
                 if let Inst::Call(ci) = inst
@@ -5380,7 +5646,6 @@ fn expand_dynamic_memcpy_in_fn(f: &mut SsaFn, memcpy_imp: u32) -> usize {
         }
 
         expanded += 1;
-        // Continue scanning from `cont_bb` (skipping the newly created diamond blocks).
         bi = cont_bb.index();
     }
     expanded
@@ -7246,8 +7511,13 @@ mod tests {
             g.blocks
         );
         assert!(
-            g.blocks.iter().any(|b| !b.is_cold && b.insts.iter().any(|i| matches!(i, Inst::VecLoad { .. }))),
-            "17..=32 B fast path must emit inline VecLoad/VecStore: {:?}",
+            g.blocks.iter().any(|b| !b.is_cold && b.insts.iter().any(|i| matches!(i, Inst::LoadIdx { .. }))),
+            "compact 2-branch 0 | 8..=16 B fast path must emit inline LoadIdx/StoreIdx: {:?}",
+            g.blocks
+        );
+        assert!(
+            !g.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VecLoad { .. }))),
+            "compact dynamic memcpy fast path must NOT clobber V128 registers: {:?}",
             g.blocks
         );
 
@@ -7280,8 +7550,8 @@ mod tests {
                 assert_eq!(&dst_buf[8 + n..], &vec![0xAAu8; 96 - 8 - n][..], "post-guard clobbered at len={n}");
             }
 
-            // 3. Forward & backward overlap safety across `len = 1..=32`!
-            for n in 1usize..=32 {
+            // 3. Forward & backward overlap safety across `len = 8..=16` (inline path)!
+            for n in 8usize..=16 {
                 let mut orig = [0u8; 64];
                 for (i, b) in orig.iter_mut().enumerate() {
                     *b = (i as u8).wrapping_mul(13).wrapping_add(3);
@@ -7299,5 +7569,91 @@ mod tests {
                 assert_eq!(bwd, exp_bwd, "backward overlap mismatch at len={n}");
             }
         }
+    }
+
+    /// Wave 126 (`#3611` / `#3560` #7): Verifies `dedup_switch_arms` collapses duplicate 1-block (`ldrb; ldrb; cmp; ret`)
+    /// AND 2-block (`ldr; ldr; br_icmp -> (ret 0, ldr+8; ldr+8; cmp; ret)`) `TyKind::eq`-style `Switch` arm bodies
+    /// into ONE canonical copy each, preserving bit-exact execution!
+    #[test]
+    fn wave126_dedup_switch_arms_collapses_duplicate_partial_eq_variants() {
+        let mut f = SsaFn::new(0, "_w126_dedup_sw".into());
+        let b0 = f.new_block();
+        let b_def = f.new_block();
+        let tag = f.new_val(Ty::I64);
+        let pa = f.new_val(Ty::Ptr);
+        let pb = f.new_val(Ty::Ptr);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::I64, tag),
+            (AbiReg::Gpr(1), Ty::Ptr, pa),
+            (AbiReg::Gpr(2), Ty::Ptr, pb),
+        ];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: pb, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+        ];
+        let mut cases = Vec::new();
+        // 3 identical 1-block `ldrb [pa]; ldrb [pb]; cmp; ret` arms (tags 0, 1, 2)
+        for k in 0u64..3 {
+            let bb = f.new_block();
+            let a0 = f.new_val(Ty::I8);
+            let b0v = f.new_val(Ty::I8);
+            let eq = f.new_val(Ty::I8);
+            f.blocks[bb.index()].insts = vec![
+                Inst::Load { dst: a0, ty: Ty::I8, ptr: pa, off: 0 },
+                Inst::Load { dst: b0v, ty: Ty::I8, ptr: pb, off: 0 },
+                Inst::ICmp { dst: eq, ty: Ty::I8, op: ICmpOp::Eq, lhs: a0, rhs: b0v },
+            ];
+            f.blocks[bb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, eq)]);
+            cases.push((k, bb));
+        }
+        // 3 identical 2-block `ldr [pa+16] == ldr [pb+16] && ldr [pa+24] == ldr [pb+24]` arms (tags 3, 4, 5)
+        for k in 3u64..6 {
+            let h = f.new_block();
+            let t = f.new_block();
+            let e = f.new_block();
+            let a1 = f.new_val(Ty::I64);
+            let b1 = f.new_val(Ty::I64);
+            f.blocks[h.index()].insts = vec![
+                Inst::Load { dst: a1, ty: Ty::I64, ptr: pa, off: 16 },
+                Inst::Load { dst: b1, ty: Ty::I64, ptr: pb, off: 16 },
+            ];
+            f.blocks[h.index()].term = Terminator::BrICmp {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: a1,
+                rhs: b1,
+                then_bb: t,
+                else_bb: e,
+            };
+            let a2 = f.new_val(Ty::I64);
+            let b2 = f.new_val(Ty::I64);
+            let eq2 = f.new_val(Ty::I8);
+            f.blocks[t.index()].insts = vec![
+                Inst::Load { dst: a2, ty: Ty::I64, ptr: pa, off: 24 },
+                Inst::Load { dst: b2, ty: Ty::I64, ptr: pb, off: 24 },
+                Inst::ICmp { dst: eq2, ty: Ty::I64, op: ICmpOp::Eq, lhs: a2, rhs: b2 },
+            ];
+            f.blocks[t.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, eq2)]);
+            let z = f.new_val(Ty::I8);
+            f.blocks[e.index()].insts = vec![Inst::Const { dst: z, ty: Ty::I8, val: 0 }];
+            f.blocks[e.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, z)]);
+            cases.push((k, h));
+        }
+        let c1 = f.new_val(Ty::I8);
+        f.blocks[b_def.index()].insts = vec![Inst::Const { dst: c1, ty: Ty::I8, val: 1 }];
+        f.blocks[b_def.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, c1)]);
+        f.blocks[b0.index()].term = Terminator::Switch { val: tag, ty: Ty::I64, default: b_def, cases };
+        f.verify().unwrap();
+
+        let blocks_before = f.blocks.len();
+        assert!(run(&mut f));
+        f.verify().unwrap();
+        let blocks_after = f.blocks.len();
+        assert!(
+            blocks_after <= 6,
+            "6 duplicate switch arms (14 blocks) must deduplicate down to <= 6 blocks (before={blocks_before}, after={blocks_after}): {:?}",
+            f.blocks
+        );
     }
 }

@@ -1089,6 +1089,7 @@ mod m_granit {
     }
 
     pub struct BufferedInput<T>(pub T);
+    #[derive(Clone, PartialEq, Eq)]
     pub struct Event<'input>(pub &'input str);
     pub struct Parser<'input, T> {
         pub input: T,
@@ -1124,6 +1125,36 @@ mod m_granit {
             events.push(ev);
         }
         events
+    }
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct ScanErr(pub u32);
+    pub struct Stack {
+        pub ev: Event<'static>,
+        pub err: ScanErr,
+    }
+    impl Stack {
+        pub fn peek(&mut self) -> Option<Result<&Event<'static>, ScanErr>> {
+            Some(Ok(&self.ev))
+        }
+        pub fn peek_borrowing_err(&mut self) -> Option<Result<&Event<'static>, &ScanErr>> {
+            Some(Err(&self.err))
+        }
+        pub fn next_event(&mut self) -> Option<Result<Event<'static>, ScanErr>> {
+            Some(Ok(self.ev.clone()))
+        }
+    }
+    pub fn next_with_repeated_peek(stack: &mut Stack) -> Option<Result<Event<'static>, ScanErr>> {
+        let peeked = stack.peek().map(Result::<&_, _>::cloned);
+        let second = stack.peek().map(Result::<&_, _>::cloned);
+        let _ = second == peeked;
+        let next = stack.next_event();
+        let _ = next == peeked;
+        next
+    }
+    pub fn peek_borrowing_err_must_reject(stack: &mut Stack) {
+        let peeked = stack.peek_borrowing_err().map(Result::<&_, _>::cloned);
+        let _next = stack.next_event();
+        let _ = peeked.is_some();
     }
 }
 
@@ -1302,6 +1333,8 @@ mod m_wit_map {
             "w122_bck::m_granit::chain_drain_local_ref_must_reject",
             "w122_bck::m_granit::parse_owned_iter",
             "w122_bck::m_granit::parse_borrowed_str_must_reject",
+            "w122_bck::m_granit::next_with_repeated_peek",
+            "w122_bck::m_granit::peek_borrowing_err_must_reject",
             "w122_bck::m_wit_map::{impl#2}::resolve_all",
             "w122_bck::m_wit_map::deref_map_ref_after_drop_must_reject",
             "w122_bck::m_wit_map::store_map_ref_after_move_must_reject",
@@ -1363,6 +1396,7 @@ mod m_wit_map {
             "w122_bck::m_wast::{impl#0}::resolve_func_bad_must_reject",
             "w122_bck::m_granit::chain_drain_local_ref_must_reject",
             "w122_bck::m_granit::parse_borrowed_str_must_reject",
+            "w122_bck::m_granit::peek_borrowing_err_must_reject",
             "w122_bck::m_wit_map::deref_map_ref_after_drop_must_reject",
             "w122_bck::m_wit_map::store_map_ref_after_move_must_reject",
         ];

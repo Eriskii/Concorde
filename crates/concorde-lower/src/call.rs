@@ -944,6 +944,10 @@ impl Fx<'_, '_, '_> {
                 let meta = pl.meta.ok_or("dyn place without a vtable")?;
                 let mut vals = vec![(V::Sc(data, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, tyc::UNIT, 0))];
                 vals.extend(self.eval_args(argn)?);
+                if self.cx.track_caller(method) {
+                    let loc = self.caller_arg()?;
+                    vals.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));
+                }
                 let fp = self.vtable_fn(meta, slot);
                 let before = self.b.m.n_ops;
                 let v = self.with_call_dest(ret, rdst, |fx| fx.emit_call(Target::Indirect(fp), &vals, ret))?;
@@ -1260,8 +1264,25 @@ impl Fx<'_, '_, '_> {
                 let (recv, rt) = *vals.first().ok_or("virtual call without a receiver")?;
                 let (d, vt) = self.dyn_receiver(recv, rt)?;
                 let fp = self.vtable_fn(vt, slot);
-                let mut v2 = vals.clone();
-                v2[0] = (V::Sc(d, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, tyc::UNIT, 0));
+                // `extern "rust-call"` vtable slots take unpacked `(data_ptr, arg0, arg1, ...)` while explicit
+                // `Fn*::call*` calls (including blanket forwarding impls like `impl FnMut for &mut F` when
+                // `F = dyn FnMut`) pass a packed argument tuple in `vals[1]`.
+                let mut v2 = if self.cx.abi_name(method) == Some("rust-call") && vals.len() == 2 {
+                    let (tv, tt) = vals[1];
+                    let ttl = self.tl(tt)?;
+                    let tp = self.v_place(tv, &ttl);
+                    let mut unpacked = vec![(V::Sc(d, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, tyc::UNIT, 0))];
+                    for (i, ft) in self.field_tys(tt, 0)?.into_iter().enumerate() {
+                        let fp = self.field_pl(tp, tt, 0, i)?;
+                        let ftl = self.tl(ft)?;
+                        unpacked.push((self.load_v(fp, &ftl), ft));
+                    }
+                    unpacked
+                } else {
+                    let mut v2 = vals.clone();
+                    v2[0] = (V::Sc(d, TY_PTR), self.cx.tcx().mk(tk::PTR_MUT, tyc::UNIT, 0));
+                    v2
+                };
                 if self.cx.track_caller(def) {
                     let loc = self.caller_arg()?;
                     v2.push((V::Sc(loc, TY_PTR), self.cx.loc_ref_ty()?));

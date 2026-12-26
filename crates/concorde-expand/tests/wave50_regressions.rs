@@ -3352,3 +3352,36 @@ fn ed2024_expr_fragment_struct_patterns_let_chains_and_block_conditions() {
     assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
     assert_eq!(ex.expansions.len(), 12, "expected all 12 id_expr! invocations to expand cleanly");
 }
+
+#[test]
+fn derive_default_enum_respects_cfg_attr_default_and_nested_cfg_attr() {
+    let src = r#"
+        #[derive(Default)]
+        pub enum Mode {
+            #[cfg_attr(false, default)]
+            Off,
+            #[cfg_attr(true, doc = "active", default)]
+            On,
+            Other,
+        }
+
+        #[derive(Default)]
+        pub enum Nested {
+            First,
+            #[cfg_attr(all(), cfg_attr(not(any()), default))]
+            Second,
+        }
+    "#;
+    let (ex, _syn) = expand_snippet(src, 2024, false);
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let expanded: String = ex
+        .expansions
+        .iter()
+        .map(|e| tokens_to_string(&ex.toks, &ex.src, &ex.syms, e.lo as usize, e.hi as usize))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(expanded.contains("Mode::On") || expanded.contains("Mode :: On"), "Mode::default() must pick cfg_attr(true, default) variant:\n{expanded}");
+    assert!(!expanded.contains("Mode::Off") && !expanded.contains("Mode :: Off"), "Mode::default() must skip cfg_attr(false, default):\n{expanded}");
+    assert!(expanded.contains("Nested::Second") || expanded.contains("Nested :: Second"), "Nested::default() must handle nested cfg_attr:\n{expanded}");
+}

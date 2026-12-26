@@ -323,7 +323,7 @@ impl Fx<'_, '_, '_> {
     }
 
     /// Whether the place expression `n` is being written or mutably borrowed (decides `IndexMut` and `DerefMut`).
-    pub fn is_mut_context(&self, n: u32) -> bool {
+    pub fn is_mut_context(&mut self, n: u32) -> bool {
         let p = self.tb.body.parent[n as usize];
         if p == u32::MAX {
             return false;
@@ -338,6 +338,14 @@ impl Fx<'_, '_, '_> {
                 .any(|&arm| self.kids(arm).first().is_some_and(|&pat| self.pat_has_ref_mut(pat))),
             k::STMT_LET | k::E_LET if self.kids(p)[0] != n => self.pat_has_ref_mut(self.kids(p)[0]),
             k::E_FIELD | k::E_TUPLE_FIELD | k::E_INDEX | k::E_PAREN => self.kids(p)[0] == n && self.is_mut_context(p),
+            // Chained deref (`**find += 1000` through `FindMut<Box<u32>>`, `*v[0] = 5` through `Vec<&mut u32>`):
+            // propagates mutability unless `n` is a raw pointer or `&T` (which dereferences by copying the pointer).
+            k::E_UNARY if self.fl(p) & 3 == k::U_DEREF && self.kids(p)[0] == n => {
+                let raw_or_shared = self
+                    .ety(n)
+                    .is_ok_and(|t| matches!(self.cx.tkind(t), tk::REF | tk::PTR_CONST | tk::PTR_MUT));
+                !raw_or_shared && self.is_mut_context(p)
+            }
             _ => self
                 .tb
                 .adj

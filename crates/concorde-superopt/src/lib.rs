@@ -1422,7 +1422,7 @@ mod tests {
             }
             fb.finish();
         }
-        let stats = superopt_module(&mut big, SuperoptCfg::o3(1000));
+        let stats = superopt_module(&mut big, SuperoptCfg::o3(5000));
         eprintln!(
             "[superopt 50k-fn scale] windows={} unique={} cache_hits={} rewrites={} ops_saved={} elapsed={}ms",
             stats.windows_scanned,

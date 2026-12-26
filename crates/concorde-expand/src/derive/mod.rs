@@ -305,6 +305,66 @@ pub fn name_str(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
 }
 
+/// Whether attribute token list `lo..hi` activates a bare `#[default]` attribute (directly or through active
+/// `cfg_attr(pred, ...)` wrappers, recursively).
+fn attr_list_has_default(ex: &Expander, cr: usize, lo: usize, hi: usize) -> bool {
+    let t = &ex.toks;
+    for (mut a, mut b) in split_commas(t, lo, hi) {
+        while a + 2 <= b
+            && t.kind[a] == kind::OPEN_PAREN
+            && t.flags[a] & F_INVIS != 0
+            && group_end(&t.view(), a, b) == b - 1
+        {
+            a += 1;
+            b -= 1;
+        }
+        if a >= b || t.kind[a] != kind::IDENT {
+            continue;
+        }
+        let name = ex.syms.text(&ex.src, t.aux[a]);
+        if name == b"default" && a + 1 == b {
+            return true;
+        }
+        if name == b"cfg_attr" && a + 1 < b && kind::is_open(t.kind[a + 1]) {
+            let end = group_end(&t.view(), a + 1, b);
+            let parts = split_commas(t, a + 2, end);
+            if parts.len() >= 2 {
+                let cx = crate::cfg::CfgCx { t, src: &ex.src, syms: &ex.syms };
+                if cx.eval(&ex.crates[cr].cfg, parts[0].0, parts[0].1).unwrap_or(false)
+                    && parts[1..].iter().any(|&(pa, pb)| attr_list_has_default(ex, cr, pa, pb))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether enum variant node `v` carries `#[default]` directly or through an active `#[cfg_attr(pred, default)]`.
+fn variant_is_default(ex: &Expander, item: usize, v: usize) -> bool {
+    let a = &ex.arena;
+    let t = &ex.toks;
+    let cr = ex.crate_of(item as u32) as usize;
+    a.children(v).any(|x| {
+        if a.kind(x) != k::ATTR {
+            return false;
+        }
+        let name = ex.syms.text(&ex.src, a.payload[x]);
+        if name == b"default" {
+            return true;
+        }
+        if name == b"cfg_attr" {
+            let (lo, hi) = (a.tok_lo[x] as usize, a.tok_hi[x] as usize);
+            if let Some(open) = (lo..hi).find(|&i| t.kind[i] == kind::OPEN_BRACKET) {
+                let close = group_end(&t.view(), open, hi);
+                return attr_list_has_default(ex, cr, open + 1, close);
+            }
+        }
+        false
+    })
+}
+
 fn fields_of(ex: &Expander, item: usize, f: usize, need_tys: bool, need_defaults: bool) -> Vec<FieldInfo> {
     let a = &ex.arena;
     a.children(f)
@@ -403,9 +463,7 @@ pub(crate) fn item_info_with(ex: &Expander, item: usize, need: ItemInfoNeed) -> 
                     let fields = fnode
                         .map(|f| fields_of(ex, item, f, need.field_tys, need.field_defaults))
                         .unwrap_or_default();
-                    let is_default = a
-                        .children(c)
-                        .any(|x| a.kind(x) == k::ATTR && ex.syms.text(&ex.src, a.payload[x]) == b"default");
+                    let is_default = variant_is_default(ex, item, c);
                     if need.header_clauses
                         && let Some(f) = fnode
                     {
@@ -424,11 +482,7 @@ pub(crate) fn item_info_with(ex: &Expander, item: usize, need: ItemInfoNeed) -> 
                     {
                         projections(ex, item, f, &info.type_params, &mut info.projections);
                     }
-                    if need.check_enum_default
-                        && info.variants.is_empty()
-                        && a.children(c)
-                            .any(|x| a.kind(x) == k::ATTR && ex.syms.text(&ex.src, a.payload[x]) == b"default")
-                    {
+                    if need.check_enum_default && info.variants.is_empty() && variant_is_default(ex, item, c) {
                         info.variants.push(VariantInfo {
                             name: String::new(),
                             named: false,

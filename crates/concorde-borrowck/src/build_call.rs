@@ -115,14 +115,15 @@ impl B<'_, '_> {
                 let pin_as_mut_split_fut = (r != NONE && is_method && WellKnown::has(&wk.pin_as_ref, d))
                     .then(|| kids.first().and_then(|&k0| self.local_val_of_path(k0)).and_then(|lv| self.split_fut_ref_val(lv)))
                     .flatten();
-                // `Option<&'s [mut] T>::{and_then, map}(fn_item)` where `fn_item` (e.g. `Option::take`) only reads
-                // `INNER` (`T`) into `OUT`, dropping the outer `'s` slot borrow.
+                // `Option<&'s [mut] T>::{and_then, map}(fn_item)` or `Option<Result<&'s [mut] T, E>>::map(Result::cloned)`
+                // where `fn_item` only reads `INNER` into `OUT`, dropping the outer `'s` borrow (requiring `E` to carry
+                // no regions so `TOP` holds only `'s`).
                 let item_inner_only = is_method
                     && r != NONE
                     && inputs.len() == 2
                     && (WellKnown::eq(wk.option_and_then, d) || WellKnown::eq(wk.option_map, d))
                     && self.has_val_flag(inputs[0], VF_SPLIT_OUT)
-                    && self.is_single_ref_wrapper_ty(recv_ty)
+                    && (self.is_single_ref_wrapper_ty(recv_ty) || self.is_option_of_ref_wrapper_region_free_rest(recv_ty))
                     && kids.get(2).is_some_and(|&a| self.fn_item_reads_inner(a));
                 let ed = self.fn_edition(d);
                 let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
@@ -540,6 +541,31 @@ impl B<'_, '_> {
             self.unreachable();
         }
         r
+    }
+
+    /// Whether `t` is a 1-arg wrapper (`Option<W>`) around a ref-wrapper ADT (`Result<&T, E>`) whose extra type args
+    /// (`E`) carry no regions, so `Option::map(Result::cloned)` drops the outer `'s` borrow without dropping any loan in `E`.
+    fn is_option_of_ref_wrapper_region_free_rest(&mut self, t: u32) -> bool {
+        if !self.cx.tys.ok(t) {
+            return false;
+        }
+        let e = self.cx.tys.ent(t);
+        if e[0] != tk::ADT || self.cx.tys.lifetimes.contains_key(&e[1]) {
+            return false;
+        }
+        let args = self.cx.tys.list(e[2]);
+        if args.len() != 1 || args[0] & concorde_ty::consts::CONST_TAG != 0 || !self.cx.tys.ok(args[0]) {
+            return false;
+        }
+        let ie = self.cx.tys.ent(args[0]);
+        if ie[0] != tk::ADT || self.cx.tys.lifetimes.contains_key(&ie[1]) {
+            return false;
+        }
+        let iargs = self.cx.tys.list(ie[2]);
+        let Some(&first) = iargs.first() else { return false };
+        first & concorde_ty::consts::CONST_TAG == 0
+            && matches!(self.cx.tys.kind(first), tk::REF | tk::REF_MUT)
+            && iargs[1..].iter().all(|&a| a & concorde_ty::consts::CONST_TAG != 0 || !self.carries(a))
     }
 
     /// True iff `a` is a known `FN_DEF` (such as `Option::take`) whose flows only project `arg0.INNER -> OUT`

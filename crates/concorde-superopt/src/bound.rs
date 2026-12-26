@@ -207,7 +207,7 @@ impl<'a> Fuel<'a> {
             *self.pool -= run;
             self.left -= run;
             self.run += run;
-            self.chunk = (self.chunk.max(run) * 2).min(self.most);
+            self.chunk = self.chunk.max(run).saturating_mul(2).min(self.most);
         }
         self.run -= n;
         self.taken += n;

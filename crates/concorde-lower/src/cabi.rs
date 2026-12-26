@@ -295,7 +295,7 @@ impl Fx<'_, '_, '_> {
             let tl = self.tl(t)?;
             let Some(ty) = tl.sc else {
                 match self.c_class(t)? {
-                    CClass::Ignore => out.push(self.obj(0, 1)),
+                    CClass::Ignore => out.push(self.obj(0, tl.align)),
                     CClass::Words(n) => {
                         let pl = self.obj(tl.size.max(8 * n), tl.align.max(8));
                         if !is_darwin && tl.align >= 16 {
@@ -450,7 +450,7 @@ impl Fx<'_, '_, '_> {
             let tl = self.tl(t)?;
             let Some(ty) = tl.sc else {
                 match self.sysv_class(t)? {
-                    SysVClass::Ignore => out.push(self.obj(0, 1)),
+                    SysVClass::Ignore => out.push(self.obj(0, tl.align)),
                     SysVClass::Memory => {
                         if tl.align >= 16 {
                             stk = align_stk(stk, 16);

@@ -2097,13 +2097,14 @@ fn run_with_budget(
                     && cur_in_depth <= 4
                     && (!bi_is_cold || caller_alloc_grow_only);
                 let allow_tiny = tiny_budget_ok && cur_in_depth < TINY_LEAF_MAX_DEPTH && !caller_alloc_grow_only;
-                // Wave 122: Pure-leaf sole-caller-fn kernel budget (e.g. `sha256_digest_round_x2` 32× inside
-                // `sha256_digest_block_u32`, `blake3::g`, unrolled `rustc` decode helpers): ZERO cross-binary fanout
-                // (`caller_fn_cnt == 1 && !addr_taken` dead-strips the callee once all sites inline!).
+                // Wave 122 / Wave 126: Pure-leaf sole-caller-fn kernel budget (e.g. `sha256_digest_round_x2` 32× inside
+                // `sha256_digest_block_u32`, `blake3::portable::round` 7× `#[inline(always)]` inside `compress_pre` so
+                // `[u32; 16]` state promotes to registers via SROA): ZERO cross-binary fanout (`caller_fn_cnt == 1 &&
+                // !addr_taken` dead-strips the callee once all sites inline!).
                 let sole_leaf_budget_ok = !bi_is_cold
                     && !caller_alloc_grow_only
                     && cur_in_depth <= 2
-                    && caller_insts < 3600
+                    && caller_insts < 4096
                     && normal_inlines < 72
                     && budget.hot_small_helper_max >= 80;
                 if !allow_normal && !allow_always && !allow_tiny && !sole_leaf_budget_ok {
@@ -2227,12 +2228,15 @@ fn run_with_budget(
                     let is_sole_caller_fn_leaf = sole_leaf_budget_ok
                         && caller_fn_cnt_ref[cid] == 1
                         && !addr_ref[cid]
-                        && call_cnt_ref[cid] <= 40
                         && sum.is_leaf
                         && !sum.has_loop
                         && !sum.has_lpad
-                        && sum.eff_cost <= 96
-                        && sum.total_insts <= 140;
+                        && ((call_cnt_ref[cid] <= 40 && sum.eff_cost <= 96 && sum.total_insts <= 140)
+                            || (is_always_hint
+                                && (has_stack_arg || has_int_const_arg)
+                                && call_cnt_ref[cid] <= 12
+                                && sum.eff_cost <= 480
+                                && sum.total_insts <= 720));
                     let allow_here = allow_normal
                         || is_sole_caller_fn_leaf
                         || ((is_always_hint
@@ -2307,7 +2311,7 @@ fn run_with_budget(
                     let max_cap = if use_tiny_bypass {
                         TINY_LEAF_MAX_CALLER_INSTS
                     } else if is_sole_caller_fn_leaf {
-                        budget.max_caller_insts.max(3600)
+                        budget.max_caller_insts.max(4096)
                     } else if is_always_hint
                         || alloc_wrapper_ok
                         || folded_insts_opt.is_some()
@@ -10084,5 +10088,64 @@ mod tests {
             !should_inline_with_raw(sum, 230, false, 6, 0, false, 3, 520, 0, false, false, &b_o2),
             "monotone: -O2 must stay conservative on 230-inst multi-caller loop helper"
         );
+    }
+
+    /// Wave 126 (`#3569` / `#3611` `blake3::portable::round`): A `#[inline(always)]` pure-leaf computational kernel
+    /// (~320 hot insts) called 7× solely from one caller (`compress_pre`) with a stack state ptr & const round index
+    /// must inline all 7 calls at `-O3` so `[u32; 16]` state promotes to registers via SROA, while the same kernel
+    /// shared across 2 callers stays outlined.
+    #[test]
+    fn wave126_sole_caller_always_leaf_inlines_blake3_round_7x() {
+        let make_round = |fid: u32| -> SsaFn {
+            let mut f = SsaFn::new(fid, "blake3::portable::round".into());
+            let b = f.new_block();
+            let p_state = f.new_val(Ty::Ptr);
+            let p_round = f.new_val(Ty::I64);
+            f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p_state), (AbiReg::Gpr(1), Ty::I64, p_round)];
+            f.blocks[b.index()].insts = vec![
+                Inst::Param { dst: p_state, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: p_round, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            ];
+            let mut acc = p_round;
+            for _ in 0..310 {
+                let nxt = f.new_val(Ty::I64);
+                f.blocks[b.index()].insts.push(Inst::IntBinImm {
+                    dst: nxt,
+                    ty: Ty::I64,
+                    op: IntBinOp::Add,
+                    lhs: acc,
+                    imm: 1,
+                });
+                acc = nxt;
+            }
+            f.blocks[b.index()].insts.push(Inst::Store { ty: Ty::I64, ptr: p_state, off: 0, val: acc });
+            f.blocks[b.index()].term = Terminator::Ret(vec![]);
+            f
+        };
+
+        let mut m = empty_mod(2, 0);
+        m.set_fn_hint(1, FN_HINT_INLINE_ALWAYS);
+        m.exports = vec![("compress_pre".into(), 0)];
+        let mut f_caller = SsaFn::new(0, "blake3::portable::compress_pre".into());
+        let slot = f_caller.new_slot(64, 4, 0);
+        let b = f_caller.new_block();
+        let sp = f_caller.new_val(Ty::Ptr);
+        f_caller.blocks[b.index()].insts.push(Inst::StackAddr { dst: sp, slot, off: 0 });
+        for r in 0..7u64 {
+            let rc = f_caller.new_val(Ty::I64);
+            f_caller.blocks[b.index()].insts.push(Inst::Const { dst: rc, ty: Ty::I64, val: r });
+            f_caller.blocks[b.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, sp), (AbiReg::Gpr(1), Ty::I64, rc)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })));
+        }
+        f_caller.blocks[b.index()].term = Terminator::Ret(vec![]);
+
+        let mut fns = vec![Some(f_caller), Some(make_round(1))];
+        let (inl, _) = run_with_ranges(&mut fns, &m, &OptConfig::for_mode(3), None);
+        assert_eq!(inl, 7, "all 7 blake3::portable::round calls must inline into sole caller compress_pre!");
     }
 }

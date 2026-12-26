@@ -1660,7 +1660,6 @@ fn check_temp_crate(name: &str, src: &str, fns: &[&str]) -> Vec<(String, Verdict
     let want: Vec<String> = fns.iter().map(|f| format!("{name}::{f}")).collect();
     let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
     let _ = std::fs::remove_file(&path);
-    drop(world);
 
     let lang = Lang::new(&prep.facts);
     let body_refs: Vec<&Body> = prep.bodies.iter().collect();
@@ -1857,7 +1856,6 @@ pub fn curl_socket_ptr(m: &mut Multi) -> *const u8 {
     ];
     let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
     let _ = std::fs::remove_file(&path);
-    drop(world);
 
     let lang = Lang::new(&prep.facts);
     let body_refs: Vec<&Body> = prep.bodies.iter().collect();
@@ -2418,8 +2416,24 @@ mod m_nom7_call {
         let mut p = length_data(be_u16);
         p(b"012346")
     }
+    pub trait InputTake {}
+    impl InputTake for &[u8] {}
+    fn be_u16_gen<I: InputTake, E>(i: I) -> Result<(I, u16), E> {
+        Ok((i, 0))
+    }
+    fn length_data_gen<I: InputTake, E, F>(mut f: F) -> impl FnMut(I) -> Result<(I, I), E>
+    where
+        F: FnMut(I) -> Result<(I, u16), E>,
+    {
+        move |i: I| {
+            let (rest, _) = f(i)?;
+            let (rest2, _) = f(rest)?;
+            Ok((rest2, rest2))
+        }
+    }
     pub fn nom7_length_data_let_annotated() {
         let _: Result<(&[u8], &[u8]), ()> = length_data(be_u16)(b"012346");
+        let _: Result<(&[u8], &[u8]), (&[u8], u8)> = length_data_gen(be_u16_gen)(b"012346");
     }
 }
 
@@ -2580,7 +2594,6 @@ mod m_bitvec_block_type {
     .collect();
     let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
     let _ = std::fs::remove_file(&path);
-    drop(world);
 
     let lang = Lang::new(&prep.facts);
     let body_refs: Vec<&Body> = prep.bodies.iter().collect();
@@ -2645,5 +2658,28 @@ mod m_bitvec_block_type {
                 }
             }
         }
+    }
+
+    // Verify `m_bitvec_block_type::static_data_block_type::DATA` `ARRAY_LEN` (`elts::<Celled>(20)`) resolves
+    // block-local `type Celled` through `QUERY_GENERIC_ARG` and type-checks `Verdict::Clean`.
+    let dump = crate::prep::dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
+    let mut bsrc = crate::prep::BodySrc::new(&world).expect("BodySrc::new");
+    let refs = crate::prep::WorldRefs {
+        corpus: &world.corpus,
+        resolved: &world.resolved,
+        ctx: &world.ctx,
+        bodies: world.bodies.as_ref(),
+        merged_old: &world.merged_old,
+    };
+    let sig_bodies =
+        crate::prep::prepare_sig_consts(&mut world.ex, &refs, &dump, &mut bsrc, &prep.facts, &prep.sworld, &|_| false)
+            .expect("prepare_sig_consts");
+    assert!(!sig_bodies.is_empty(), "expected sig_consts for m_bitvec_block_type::DATA");
+    let sig_refs: Vec<&crate::ast::Body> = sig_bodies.iter().collect();
+    let mut schk = Chk::new(&prep.facts, &prep.sworld, Solver::new(&prep.sworld, chk.s.tcx), &lang, sig_refs);
+    schk.run();
+    let (_, sig_verdicts) = schk.typed_with_verdicts(true);
+    for (sb, sv) in sig_bodies.iter().zip(&sig_verdicts) {
+        assert_eq!(sv, &Verdict::Clean, "sig_const def={} sig_len={} failed: {sv:?}", sb.def, sb.sig_len);
     }
 }

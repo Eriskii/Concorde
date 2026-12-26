@@ -604,6 +604,34 @@ impl Fx<'_, '_, '_> {
         self.load_v(out, rtl)
     }
 
+    /// Emits an atomic 8B -> 16B ARM64 NEON widening bundle (`uxtl`/`sxtl.{8h,4s,2d}`), lifted directly to
+    /// `Inst::VecUn(ExtLoU/ExtLoS)` by `concorde-opt/src/lift.rs` (`vmovl_u8`/`vmovl_s8`/`vmovl_u16`/`vmovl_u32`).
+    fn emit_neon_xtl(&mut self, ap: Pl, word: u32, rtl: &crate::ty::TL) -> V {
+        let out = self.obj(16, rtl.align.max(16));
+        let oa = self.addr_as(out, crate::coro_live::EV_DEF);
+        let a = self.addr_deferred(ap, crate::coro_live::EV_USE);
+        self.b.vld(TY_I64, 0, a, 0);
+        self.b.insn(word);
+        self.b.vst(TY_I128, 0, oa, 0);
+        self.load_v(out, rtl)
+    }
+
+    /// Emits an atomic 2-input 16B ARM64 NEON variable right-shift bundle (`neg v1, v1` + `ushl`/`sshl v0, v0, v1`),
+    /// lifted to `Inst::VecBin(LShr/AShr)` by `concorde-opt/src/lift.rs` (and constant-folded to 1-insn `ushr`/`sshr`
+    /// once `sccp` collapses `core_arch`'s `if N == bits` guard!).
+    fn emit_neon_shr16(&mut self, ap: Pl, bp: Pl, sz: u32, signed: bool, rtl: &crate::ty::TL) -> V {
+        let out = self.obj(16, rtl.align.max(16));
+        let oa = self.addr_as(out, crate::coro_live::EV_DEF);
+        let a = self.addr_deferred(ap, crate::coro_live::EV_USE);
+        let b = self.addr_deferred(bp, crate::coro_live::EV_USE);
+        self.b.vld(TY_I128, 0, a, 0);
+        self.b.vld(TY_I128, 1, b, 0);
+        self.b.insn(0x6E20_B821 | sz); // neg.{16b,8h,4s} v1, v1
+        self.b.insn((if signed { 0x4E21_4400 } else { 0x6E21_4400 }) | sz); // sshl / ushl v0, v0, v1
+        self.b.vst(TY_I128, 0, oa, 0);
+        self.load_v(out, rtl)
+    }
+
     /// Emits an atomic 16B ARM64 NEON horizontal min/max reduction (`umaxv`/`smaxv`/`uminv`/`sminv` + `fmov w0, s0`
     /// + `OP_RETVAL`), lifted directly to `Inst::VecReduce` by `concorde-opt/src/lift.rs`.
     fn emit_neon_reduce16(&mut self, ap: Pl, word: u32, ety: u8) -> V {
@@ -930,6 +958,20 @@ impl Fx<'_, '_, '_> {
                     return Ok(Some(self.vec_ret_2x64(w, w, &rtl)));
                 }
             }
+            if self.cx.target.arch == concorde_load::Arch::Aarch64
+                && rtl.size == 16
+                && matches!(ety, TY_F32 | TY_F64)
+            {
+                let xp = self.obj(etl.size, etl.align);
+                self.st(xp, ety, x);
+                let out = self.obj(16, rtl.align.max(16));
+                let oa = self.addr_as(out, crate::coro_live::EV_DEF);
+                let xpa = self.addr_deferred(xp, crate::coro_live::EV_USE);
+                self.b.vld(ety, 0, xpa, 0);
+                self.b.insn(if ety == TY_F32 { 0x4E04_0400 } else { 0x4E08_0400 }); // dup.{4s,2d} v0, v0[0]
+                self.b.vst(TY_I128, 0, oa, 0);
+                return Ok(Some(self.load_v(out, &rtl)));
+            }
             let out = self.obj(rtl.size, rtl.align);
             for i in 0..n {
                 self.st(out.at(i as u32 * etl.size), ety, x);
@@ -1033,11 +1075,11 @@ impl Fx<'_, '_, '_> {
             }
             if vtl.size == 16 {
                 if self.cx.target.arch == concorde_load::Arch::Aarch64 && matches!(esz, 1 | 2 | 4) {
+                    let ap = self.v_place(vals[0].0, &vtl);
                     let bp = self.v_place(vals[1].0, &vtl);
                     if let Some(k) = self.const_uniform_lane_of_vec(bp, esz, n as usize) {
                         let bits = esz * 8;
                         let sh = (k as u32) & (bits - 1);
-                        let ap = self.v_place(vals[0].0, &vtl);
                         if sh == 0 {
                             return Ok(Some(self.load_v(ap, &rtl)));
                         }
@@ -1049,6 +1091,14 @@ impl Fx<'_, '_, '_> {
                             0x6F00_0400 | ((2 * bits - sh) << 16)
                         };
                         return Ok(Some(self.emit_neon_un16(ap, word, &rtl)));
+                    }
+                    // Variable (or cross-branch `if N == bits` in `core_arch::vshrq_n_*`) 16B NEON shift:
+                    // lifted to `VecBin(Shl/LShr/AShr)` and folded to 1-insn `ushr`/`sshr`/`shl` after `sccp`!
+                    if let Some(sz) = Self::neon_sz_bits(esz) {
+                        if is_shl {
+                            return Ok(Some(self.emit_neon_bin16(ap, bp, 0x6E21_4400 | sz, &rtl))); // ushl
+                        }
+                        return Ok(Some(self.emit_neon_shr16(ap, bp, sz, signed, &rtl)));
                     }
                 }
                 let (a_lo, a_hi) = self.vec_load_2x64(vals[0].0, &vtl);
@@ -1309,6 +1359,18 @@ impl Fx<'_, '_, '_> {
                         let (lo, hi) = self.vec_load_2x64(vals[0].0, &vtl);
                         let packed = self.swar_pack_u32x4_to_u16x4(lo, hi);
                         return Ok(Some(self.vec_ret_u64(packed, &rtl)));
+                    }
+                    // 8B -> 16B widening `simd_cast` (`vmovl_u8`/`s8`/`u16`/`s16`/`u32`/`s32` in `uuid-simd`!):
+                    if self.cx.target.arch == concorde_load::Arch::Aarch64
+                        && vtl.size == 8
+                        && rtl.size == 16
+                        && rsz == esz * 2
+                        && matches!(esz, 1 | 2 | 4)
+                    {
+                        let base = if signed { 0x0F00_A400 } else { 0x2F00_A400 };
+                        let word = base | ((esz * 8) << 16); // sxtl/uxtl .{8h,4s,2d} v0, v0
+                        let ap = self.v_place(vals[0].0, &vtl);
+                        return Ok(Some(self.emit_neon_xtl(ap, word, &rtl)));
                     }
                 }
             }
@@ -1649,6 +1711,14 @@ impl Fx<'_, '_, '_> {
                         }
                         if idxs.iter().enumerate().all(|(i, &ix)| ix == n32 + i as u32) {
                             return Ok(Some(self.load_v(b, &rtl)));
+                        }
+                        // Single-lane broadcast (`vdupq_laneq_f32::<k>` / `vdupq_laneq_u*` in `glam`!):
+                        // emit 1-insn `dup.{16b,8h,4s,2d} v0, v0[lane]` instead of a 16B `tbl.16b` index constant!
+                        let k0 = idxs[0];
+                        if idxs.iter().all(|&ix| ix == k0) {
+                            let (src_pl, lane) = if k0 < n32 { (a, k0) } else { (b, k0 - n32) };
+                            let imm5 = ((2 * lane + 1) << esz.trailing_zeros()) & 0x1F;
+                            return Ok(Some(self.emit_neon_un16(src_pl, 0x4E00_0400 | (imm5 << 16), &rtl)));
                         }
                         let mut tbl = [0u8; 16];
                         for (i, &ix) in idxs.iter().enumerate() {

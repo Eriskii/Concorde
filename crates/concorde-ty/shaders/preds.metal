@@ -195,17 +195,17 @@ TY_INLINE bool put_projection(
     thread const PCtx& c, thread Rows& r, uint owner, uint tags, uint bound_node, uint tdef, uint bound_list,
     uint name, uint term
 ) {
-    uint hops[3];
+    uint hops[MAX_ASSOC_HOPS];
     uint nh = 0u;
     uint item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, tdef, name, hops, nh);
     uint i = r.at + r.n;
-    uint hl[3] = {0u, 0u, 0u};
+    uint hl[MAX_ASSOC_HOPS];
     uint n0 = 0u, nfin = 0u;
     bool bad = (item == NONE || bound_list == 0u || bound_list == UNSET);
     if (!bad) {
         n0 = c.pool[bound_list - 1u];
         nfin = n0;
-        for (uint hop = 0u; hop < nh && !bad; hop++) {  // fuel: bounded (nh <= 3)
+        for (uint hop = 0u; hop < nh && !bad; hop++) {  // fuel: bounded (nh <= MAX_ASSOC_HOPS)
             uint l = w_out(c, hops[hop]);
             if (l == 0u || l == UNSET) { bad = true; break; }
             hl[hop] = l;
@@ -224,7 +224,7 @@ TY_INLINE bool put_projection(
             FUEL_STEP(c.nt.fu, f, PRED_PROJ_ARGS);
             // Back through the hops to the argument of the bound's ref that argument `k` is, or what a hop writes there.
             uint idx = k, v = NONE;
-            for (uint h = nh; h > 0u; h--) {  // fuel: bounded (nh <= 3)
+            for (uint h = nh; h > 0u; h--) {  // fuel: bounded (nh <= MAX_ASSOC_HOPS)
                 if (idx == 0u) continue;
                 uint nb = (h == 1u) ? n0 : c.pool[hl[h - 2u] - 1u];
                 uint a = c.pool[hl[h - 1u] + idx];

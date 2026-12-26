@@ -76,14 +76,17 @@ pub const SLAB_CLASS_SPAN: u64 = 1u64 << SLAB_CLASS_SHIFT;
 pub const SLAB_TOTAL_SPAN: u64 = SLAB_CLASS_SPAN * (SLAB_CLASSES.len() as u64);
 /// Demand-committed physical slab chunk size for ST slab (64 KiB).
 pub const SLAB_CHUNK_BYTES: u64 = 65_536;
-/// Wave 129b (`#3251`/`#3252` Stage-2 `< 93.86s` sweet spot): Cap MT-TLS slab at `<= 512 B` (10 classes `0..=9`,
-/// capturing `95%+` of all `rustc` small allocs at `0.45 ns/op`!) and route `> 512 B` (`1/2/4/8/16 KiB` `RawTable`
-/// / medium `Vec` growths) directly to Apple `xzone` (`_malloc`/`_calloc`/`_realloc`/`_free` unified medium-page pool!).
-pub const MT_SLAB_NUM_CLASSES: usize = 10;
-pub const MT_SLAB_MAX_BYTES: u32 = 512;
+/// Wave 131 (`#3413` `SIGPROF` + `mprof` data-driven optimum): Widen MT-TLS slab to `<= 4096 B` (13 classes
+/// `0..=12`: `16..=4096 B`) with `64 KiB` (`MT_CHUNK_BYTES = 65_536`) demand-paged chunks (`15..4,092` objects/chunk!).
+/// Eliminates `90.3%` of all remaining `libsystem_malloc` `malloc+realloc` calls (`38,358 / 42,490` calls on `rustc-main`
+/// compiling `hashbrown`: `___rdl_realloc` `<=512->1024`, `RawVecInner::finish_grow`, `RawTableInner::fallible_with_capacity`,
+/// `ThinVec::reserve`, `RawVecInner::try_allocate_in`) and Apple `xzone`'s `13.5%` `MADV_FREE`/re-fault loop, while
+/// routing `> 4096 B` (`8/16 KiB` sparse buffers, `<10%` of calls) directly to Apple `xzone`/libc!
+pub const MT_SLAB_NUM_CLASSES: usize = 13;
+pub const MT_SLAB_MAX_BYTES: u32 = 4096;
 pub const MT_SLAB_TOTAL_SPAN: u64 = SLAB_CLASS_SPAN * (MT_SLAB_NUM_CLASSES as u64);
-/// Wave 129b: `64 KiB` (`0x10000`) demand-paged MT-TLS chunks for the 10 small classes (`16..=512 B`,
-/// `127..4,092` objects/chunk!): `4×` fewer `bb_refill` / `ldaddal` / `__text_cold` hits than `16 KiB` chunks
+/// Wave 129b+131: `64 KiB` (`0x10000`) demand-paged MT-TLS chunks for the 13 classes (`16..=4096 B`,
+/// `15..4,092` objects/chunk!): `4×` fewer `bb_refill` / `ldaddal` / `__text_cold` hits than `16 KiB` chunks
 /// with IDENTICAL 16 KiB demand-paged RSS (`0` trailing-page `vm_fault`s until a class exceeds 16 KiB!).
 pub const MT_CHUNK_BYTES: u64 = 65_536;
 /// Wave 128 (`jemalloc`/`Go` superpage yoink): `2 MiB` superpage alignment for the 960 MiB contiguous VA arena
@@ -8468,12 +8471,13 @@ pub const MT_GLOBAL_FREE_BANK_LO_OFF: i32 = 152;
 pub const MT_GLOBAL_FREE_BANK_HI_OFF: i32 = 160;
 pub const MT_GLOBAL_PTHREAD_KEY_OFF: i32 = 168;
 pub const MT_GLOBAL_CENTRAL_HEADS_OFF: i32 = 192;
-/// Wave 130: Immutable L1-resident LUTs on separate 64B cache lines (0 false sharing with atomics!):
-/// - `+320..384`: `[u8; 64]` mapping `((size - 1) | (align - 1)) >> 3` (`0..=63`) -> exact class `0..=9` (`16..=512 B`)!
-/// - `+384..416`: `[u16; 16]` mapping class index `c` -> exact byte stride/capacity `SLAB_CLASSES[c]`!
-pub const MT_GLOBAL_SZ_CLASS_LUT_OFF: i32 = 320;
-pub const MT_GLOBAL_CLASS_CAP_LUT_OFF: i32 = 384;
-pub const MT_GLOBAL_STATE_SIZE: usize = 448;
+/// Wave 130+131: Immutable L1-resident LUTs on separate 64B cache lines (0 false sharing with atomics!):
+/// - `+320..352`: `[u16; 16]` mapping class index `c` -> exact byte stride/capacity `SLAB_CLASSES[c]`!
+/// - `+384..896`: `[u8; 512]` mapping `((size - 1) | (align - 1)) >> 3` (`0..=511`) -> exact class `0..=12` (`16..=4096 B`)!
+///   (`<= 512 B` still touches ONLY the first 64-byte L1 cache line `+384..448`, exact same 2-insn `add + ldrb`!)
+pub const MT_GLOBAL_CLASS_CAP_LUT_OFF: i32 = 320;
+pub const MT_GLOBAL_SZ_CLASS_LUT_OFF: i32 = 384;
+pub const MT_GLOBAL_STATE_SIZE: usize = 896;
 pub const MT_MAX_BANKS: u64 = 128;
 pub const MT_BANK_POOL_BYTES: u64 = MT_MAX_BANKS * MT_BANK_STRIDE; // 65536 B (64 KiB)
 pub const MT_CHUNK_HDR_BYTES: u64 = 64;
@@ -10300,26 +10304,44 @@ fn build_mt_tls_rdl_realloc_fn(
         ty: Ty::Ptr,
         args: vec![(bb_cross_pop, new_head), (bb_cross_bump, bump_p), (bb_cross_refill, ref_p)],
     });
-    // Wave 119–129: In `bb_cross_copy_free`, `old_size <= cap(c_old) < new_size <= 2048 B` ALWAYS (`copy_len == old_size`!).
-    // 100% 0-call inline NEON copy across ALL 12 MT-TLS classes (`0..=2048 B`, ZERO `_platform_memmove` calls!):
+    // Wave 119–131: In `bb_cross_copy_free`, `old_size <= cap(c_old) < new_size <= 4096 B` ALWAYS (`copy_len == old_size <= 2048 B`!).
+    // 100% 0-call inline NEON copy across ALL 13 MT-TLS classes (`0..=2048 B`, ZERO `_platform_memmove` calls!):
+    // - `65..=2048 B` (checked FIRST in 1 branch!): 64B/iter `4× V128` loop + 1-shot overlapping 64B tail;
     // - `<= 16 B`: 1× `V128`; `17..=24 B`: `V128 + I64`; `25..=32 B`: `2× V128`; `33..=48 B`: `3× V128`;
-    //   `49..=64 B`: `4× V128` (ALL straight-line, ZERO loops!);
-    // - `65..=2048 B`: 64B/iter `4× V128` loop + 1-shot overlapping 64B tail (ZERO 16B tail loop!).
+    //   `49..=64 B`: `4× V128` (ALL straight-line, ZERO loops, max 3 branches!).
     let bb_copy16 = f.new_block();
     let bb_chk24 = f.new_block();
     let bb_copy24 = f.new_block();
-    let bb_chk32 = f.new_block();
     let bb_copy32 = f.new_block();
     let bb_chk48 = f.new_block();
     let bb_copy48 = f.new_block();
-    let bb_chk64 = f.new_block();
     let bb_copy64 = f.new_block();
     let bb_copy64_init = f.new_block();
     let bb_copy64_loop = f.new_block();
     let bb_copy64_tail = f.new_block();
     let bb_cross_free = f.new_block();
 
+    // Wave 131: Binary-split copy dispatch: check `old_size > 64` FIRST (1 branch instead of 5 for every
+    // `65..=2048 B` Vec/RawTable growth!), then split `<= 64` at `<= 32` (max 3 branches for all small sizes!).
+    let bb_le64 = f.new_block();
+    let bb_le32 = f.new_block();
     f.blocks[bb_cross_copy_free.index()].term = Terminator::BrICmpImm {
+        ty: Ty::I64,
+        op: ICmpOp::UGt,
+        lhs: old_size,
+        imm: 64,
+        then_bb: bb_copy64_init,
+        else_bb: bb_le64,
+    };
+    f.blocks[bb_le64.index()].term = Terminator::BrICmpImm {
+        ty: Ty::I64,
+        op: ICmpOp::ULe,
+        lhs: old_size,
+        imm: 32,
+        then_bb: bb_le32,
+        else_bb: bb_chk48,
+    };
+    f.blocks[bb_le32.index()].term = Terminator::BrICmpImm {
         ty: Ty::I64,
         op: ICmpOp::ULe,
         lhs: old_size,
@@ -10341,7 +10363,7 @@ fn build_mt_tls_rdl_realloc_fn(
         lhs: old_size,
         imm: 24,
         then_bb: bb_copy24,
-        else_bb: bb_chk32,
+        else_bb: bb_copy32,
     };
 
     let v24a = f.new_val(Ty::V128);
@@ -10354,14 +10376,6 @@ fn build_mt_tls_rdl_realloc_fn(
     ]);
     f.blocks[bb_copy24.index()].term = Terminator::Jump(bb_cross_free);
 
-    f.blocks[bb_chk32.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::ULe,
-        lhs: old_size,
-        imm: 32,
-        then_bb: bb_copy32,
-        else_bb: bb_chk48,
-    };
     let (v32a, v32b) = (f.new_val(Ty::V128), f.new_val(Ty::V128));
     f.blocks[bb_copy32.index()].insts.extend([
         Inst::VecLoad { dst: v32a, ptr, off: 0 },
@@ -10377,7 +10391,7 @@ fn build_mt_tls_rdl_realloc_fn(
         lhs: old_size,
         imm: 48,
         then_bb: bb_copy48,
-        else_bb: bb_chk64,
+        else_bb: bb_copy64,
     };
     let (v48a, v48b, v48c) = (f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128));
     f.blocks[bb_copy48.index()].insts.extend([
@@ -10390,14 +10404,6 @@ fn build_mt_tls_rdl_realloc_fn(
     ]);
     f.blocks[bb_copy48.index()].term = Terminator::Jump(bb_cross_free);
 
-    f.blocks[bb_chk64.index()].term = Terminator::BrICmpImm {
-        ty: Ty::I64,
-        op: ICmpOp::ULe,
-        lhs: old_size,
-        imm: 64,
-        then_bb: bb_copy64,
-        else_bb: bb_copy64_init,
-    };
     let (v64a, v64b, v64c, v64d) = (f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128));
     f.blocks[bb_copy64.index()].insts.extend([
         Inst::VecLoad { dst: v64a, ptr, off: 0 },
@@ -10616,8 +10622,8 @@ pub fn synthesize_slab_rdl_fns(
     let eff_state_off = if use_mt_tls {
         let mut init = [0u8; MT_GLOBAL_STATE_SIZE];
         init[0..8].copy_from_slice(&MT_UNINIT_ARENA.to_le_bytes());
-        // Wave 130: Compile-time immutable L1-resident LUTs (`size_m1_div8_to_class[64]` + `class_to_bytes[16]`):
-        for q in 0..64usize {
+        // Wave 130+131: Compile-time immutable L1-resident LUTs (`size_m1_div8_to_class[512]` + `class_to_bytes[16]`):
+        for q in 0..(MT_SLAB_MAX_BYTES as usize / 8) {
             let sz = ((q + 1) * 8) as u32;
             init[MT_GLOBAL_SZ_CLASS_LUT_OFF as usize + q] = slab_class_for_layout(sz, 1).unwrap() as u8;
         }
@@ -20800,15 +20806,28 @@ mod tests {
             p_chain = q;
             cur_s = next_s;
         }
-        let p1k = rdl_realloc(p_chain, 512, 8, 1024);
-        assert!(
-            (p1k as usize).wrapping_sub(arena_base) >= MT_SLAB_TOTAL_SPAN as usize,
-            "Wave 129b: 512->1024 MUST hand off to Apple xzone/libc!"
-        );
-        for i in 0..512usize {
-            assert_eq!(unsafe { *p1k.add(i) }, (i as u8).wrapping_mul(7).wrapping_add(3));
+        // Wave 131: 512 -> 1024 -> 2048 -> 4096 stays 100% inside MT-TLS slab; 4096 -> 8192 hands off to xzone/libc!
+        for &next_s in &[1024usize, 2048, 4096] {
+            let q = rdl_realloc(p_chain, cur_s, 8, next_s);
+            assert!((q as usize).wrapping_sub(arena_base) < MT_SLAB_TOTAL_SPAN as usize);
+            for i in 0..cur_s {
+                assert_eq!(unsafe { *q.add(i) }, (i as u8).wrapping_mul(7).wrapping_add(3));
+            }
+            for i in cur_s..next_s {
+                unsafe { *q.add(i) = (i as u8).wrapping_mul(7).wrapping_add(3) };
+            }
+            p_chain = q;
+            cur_s = next_s;
         }
-        rdl_dealloc(p1k, 1024, 8);
+        let p8k = rdl_realloc(p_chain, 4096, 8, 8192);
+        assert!(
+            (p8k as usize).wrapping_sub(arena_base) >= MT_SLAB_TOTAL_SPAN as usize,
+            "Wave 131: 4096->8192 MUST hand off to Apple xzone/libc!"
+        );
+        for i in 0..4096usize {
+            assert_eq!(unsafe { *p8k.add(i) }, (i as u8).wrapping_mul(7).wrapping_add(3));
+        }
+        rdl_dealloc(p8k, 8192, 8);
 
         // Multi-chunk virgin OS-zeroed `___rdl_alloc_zeroed(512, 64)` (135 × 512B crosses a 64 KiB chunk
         // boundary via our zero-`mprotect`, zero-`_memset` `bb_refill_zero` fast path!).
@@ -25544,8 +25563,8 @@ mod tests {
         ]);
         f_arena2.blocks[ba2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ab2)]);
 
-        assert_eq!(MT_CHUNK_BYTES, 65_536, "Wave 129b: 64 KiB demand-paged chunks for 4× fewer refills!");
-        assert_eq!(MT_SLAB_MAX_BYTES, 512, "Wave 129b: cap MT-TLS slab at 512 B (`>512 B` -> xzone)!");
+        assert_eq!(MT_CHUNK_BYTES, 65_536, "Wave 129b+131: 64 KiB demand-paged chunks for 4× fewer refills!");
+        assert_eq!(MT_SLAB_MAX_BYTES, 4096, "Wave 131: MT-TLS slab covers <= 4096 B (`>4096 B` -> xzone)!");
         assert!(crate::isel::encode_logical_imm(MT_CHUNK_MASK, true).is_some(), "MT_CHUNK_MASK must be 1-insn ARM64 `and`!");
 
         let mut all2: Vec<SsaFn> = fns2.into_iter().flatten().collect();
@@ -25568,16 +25587,16 @@ mod tests {
         let ret_p = std::thread::spawn(move || run_med(p_in_addr as *mut u8, 64) as usize).join().unwrap();
         assert_ne!(ret_p, 0);
 
-        // Verify `<= 512 B` stays in MT-TLS slab, `1024/2048/4096/8192/16384 B` routes cleanly to Apple `xzone`, AND
-        // `run_dr` exercises in-place same-class return + `bb_cross_refill` + `<= 64 B` straight-line + `65..=512 B`
-        // 1-shot overlapping 64B tail copy across awkward non-multiple-of-16 sizes (`17, 25, 37, 53, 65, 129, 333, 512`)!
+        // Verify `<= 4096 B` stays in MT-TLS slab, `8192/16384 B` routes cleanly to Apple `xzone`, AND
+        // `run_dr` exercises in-place same-class return + `bb_cross_refill` + `<= 64 B` straight-line + `65..=4096 B`
+        // 1-shot overlapping 64B tail copy across awkward non-multiple-of-16 sizes (`17..=4096`)!
         let arena2 = get_arena2() as usize;
-        for &big_sz in &[1024usize, 2048, 4096, 8192, 16384] {
+        for &big_sz in &[8192usize, 16384] {
             let bp = rdl_alloc(big_sz, 16);
             assert!(!bp.is_null() && (bp as usize) % 16 == 0);
             assert!(
                 (bp as usize).wrapping_sub(arena2) >= MT_SLAB_TOTAL_SPAN as usize,
-                "Wave 129b: {big_sz}B MUST route directly to xzone/libc, NOT MT-TLS slab!"
+                "Wave 131: {big_sz}B MUST route directly to xzone/libc, NOT MT-TLS slab!"
             );
             rdl_dealloc(bp, big_sz, 16);
         }
@@ -25592,9 +25611,10 @@ mod tests {
         for i in 17..24usize {
             unsafe { *p_g.add(i) = (i as u8).wrapping_mul(11).wrapping_add(5) };
         }
-        // Cross-class awkward sizes exercising `bb_cross_refill` + `bb_copy24/32/48/64` + `bb_copy64_loop` + `bb_copy64_tail`!
+        // Cross-class awkward sizes exercising `bb_cross_refill` + `bb_copy24/32/48/64` + `bb_copy64_loop` + `bb_copy64_tail`
+        // ALL the way through classes 10/11/12 (`512 -> 768 -> 1024 -> 1536 -> 2048 -> 3584 -> 4096`)!
         let mut cur_sz = 24usize;
-        for &next_sz in &[25usize, 37, 53, 65, 129, 333, 512] {
+        for &next_sz in &[25usize, 37, 53, 65, 129, 333, 512, 768, 1024, 1536, 2048, 3584, 4096] {
             let q = run_dr(p_g, cur_sz, 8, next_sz);
             assert!(!q.is_null());
             assert!((q as usize).wrapping_sub(arena2) < MT_SLAB_TOTAL_SPAN as usize);
@@ -25602,7 +25622,7 @@ mod tests {
                 assert_eq!(
                     unsafe { *q.add(i) },
                     (i as u8).wrapping_mul(11).wrapping_add(5),
-                    "Wave 129 realloc {cur_sz}->{next_sz} corrupted byte {i}!"
+                    "Wave 131 realloc {cur_sz}->{next_sz} corrupted byte {i}!"
                 );
             }
             for i in cur_sz..next_sz {
@@ -25611,14 +25631,16 @@ mod tests {
             p_g = q;
             cur_sz = next_sz;
         }
-        rdl_dealloc(p_g, cur_sz, 8);
+        // In-place same-class `3584 -> 4096` (already at 4096) & shrink `4096 -> 2500` stay in-place!
+        assert_eq!(run_dr(p_g, 4096, 8, 2500), p_g);
+        rdl_dealloc(p_g, 2500, 8);
     }
 
     #[test]
     fn wave130_mt_tls_l1_lut_512b_dyn_align_alloc_and_realloc_live_jit() {
-        // 1. Exhaustively verify the compile-time 64-byte L1 LUT `size_m1_div8_to_class[64]` over ALL 3,584
-        //    `(1..=512 × [1, 2, 4, 8, 16, 32, 64])` MT-TLS layout pairs + `class_to_bytes[16]` over all 15 classes!
-        let mut sz_lut = [0u8; 64];
+        // 1. Exhaustively verify the compile-time 512-byte L1 LUT `size_m1_div8_to_class[512]` over ALL 28,672
+        //    `(1..=4096 × [1, 2, 4, 8, 16, 32, 64])` MT-TLS layout pairs + `class_to_bytes[16]` over all 15 classes!
+        let mut sz_lut = [0u8; MT_SLAB_MAX_BYTES as usize / 8];
         for (q, slot) in sz_lut.iter_mut().enumerate() {
             *slot = slab_class_for_layout(((q + 1) * 8) as u32, 1).unwrap() as u8;
         }

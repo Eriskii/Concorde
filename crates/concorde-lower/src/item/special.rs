@@ -1126,7 +1126,17 @@ impl Fx<'_, '_, '_> {
                         32
                     };
                     if rtl.l.size <= max_sz {
-                        let old_obj = self.take_sret_dst(ret).unwrap_or_else(|| self.obj(rtl.size, rtl.align));
+                        let is_built = self.is_built_arg(v1);
+                        let old_obj = if is_built || !matches!(v1, V::Mem(_)) {
+                            self.take_sret_dst(ret).unwrap_or_else(|| self.obj(rtl.size, rtl.align))
+                        } else {
+                            self.obj(rtl.size, rtl.align)
+                        };
+                        let v1 = if path == "core::ptr::replace" {
+                            self.snapshot_ptr_arg(v1, &rtl)
+                        } else {
+                            v1
+                        };
                         self.consume_built_arg(v1);
                         self.copy(old_obj, pl, rtl.size);
                         self.store_v(pl, v1, &rtl);

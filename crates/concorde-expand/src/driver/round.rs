@@ -287,6 +287,7 @@ impl Expander {
         if self.pending.is_empty()
             && self.derive_pending.is_empty()
             && !attr_actionable
+            && self.attr_value_pending.is_empty()
             && self.unlinked.is_empty()
             && !has_pm_parked
         {
@@ -478,13 +479,14 @@ impl Expander {
         derive_still.append(&mut self.derive_pending);
         self.derive_pending = derive_still;
         if outs.is_empty() {
+            let attr_vals = self.expand_attr_values();
             // The files of `mod name;` declarations the last round's outputs made: another round expands them.
             let loaded = self.load_macro_mods(syn)?;
-            if !loaded {
+            if !loaded && !attr_vals {
                 self.quiescent_epoch = self.item_epoch;
             }
             self.stats.push(st.clone());
-            return Ok(loaded.then_some(st));
+            return Ok((loaded || attr_vals).then_some(st));
         }
         if !outs.is_sorted_by_key(|o| o.lo) {
             outs.sort_by_key(|o| o.lo);

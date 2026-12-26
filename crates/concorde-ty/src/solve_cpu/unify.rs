@@ -121,6 +121,30 @@ fn shallow(tcx: &Tcx, st: &UState, mut t: u32) -> u32 {
     t
 }
 
+/// Follows solver-local const inference variable bindings (`[ck::INFER, v, 1, ..]`) at the head of const `c`.
+#[inline]
+fn shallow_const(tcx: &Tcx, st: &UState, mut c: u32) -> u32 {
+    c = tcx.resolve_const(c);
+    if st.ivar.is_empty() {
+        return c;
+    }
+    for _ in 0..64 {
+        if c & CONST_TAG == 0 {
+            break;
+        }
+        let l = tcx.list(c & !CONST_TAG);
+        if l.len() >= 3 && l[0] == ck::INFER && l[2] == 1 {
+            let b = st.var(l[1]);
+            if b != UNSET {
+                c = tcx.resolve_const(b);
+                continue;
+            }
+        }
+        break;
+    }
+    c
+}
+
 #[inline]
 fn occurs(tcx: &Tcx, st: &UState, v: u32, t: u32, occ: &mut Vec<u32>) -> bool {
     if t == UNSET || t == 0 {
@@ -463,8 +487,8 @@ fn run_fuel(
             return false;
         }
         if p & CONST_TAG != 0 {
-            let p = tcx.resolve_const(p);
-            let t = tcx.resolve_const(t);
+            let p = shallow_const(tcx, st, p);
+            let t = shallow_const(tcx, st, t);
             if p == t && !(mode == Mode::Pat && tcx.arg_flags(p) & tf::HAS_PARAM != 0) {
                 continue;
             }
@@ -493,6 +517,31 @@ fn run_fuel(
                     stack.push((st.pbind[idx], t, Mode::Tgt));
                 }
                 continue;
+            }
+            // Solver-local impl const-parameter variables (`[ck::INFER, v, 1, 0]`): bind to concrete consts from
+            // where-clause obligations (e.g. `impl<C, T, const N: usize> TryFrom<&[T]> for &Alpha<C, T> where
+            // Alpha<C, T>: ArrayCast<Array = [T; N]>`).
+            let p_local = (pc.len() >= 3 && pc[0] == ck::INFER && pc[2] == 1).then(|| pc[1]);
+            let t_local = (tc.len() >= 3 && tc[0] == ck::INFER && tc[2] == 1).then(|| tc[1]);
+            match (p_local, t_local) {
+                (Some(pv), Some(tv)) => {
+                    if pv != tv {
+                        if pv > tv {
+                            st.set_var(pv, t, false);
+                        } else {
+                            st.set_var(tv, p, false);
+                        }
+                    }
+                    continue;
+                }
+                (Some(v), None) | (None, Some(v)) => {
+                    let (other, oc) = if p_local.is_some() { (t, tc) } else { (p, pc) };
+                    if !matches!(oc[0], ck::ERROR | ck::INFER) {
+                        st.set_var(v, other, false);
+                    }
+                    continue;
+                }
+                (None, None) => {}
             }
             // The checker's const variables are not canonicalized: they match anything here, as errors do.
             if [pc[0], tc[0]].iter().any(|&k| matches!(k, ck::ERROR | ck::UNEVAL | ck::INFER)) {

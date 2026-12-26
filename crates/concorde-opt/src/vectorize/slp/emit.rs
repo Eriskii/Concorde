@@ -15,6 +15,8 @@ pub struct Plan {
     ord_steps: Vec<(OrdArg, OrdArg)>,
     /// Lanes that are also needed as scalars.
     wanted: Vec<(usize, usize)>,
+    /// Optional unique-predecessor successor block into which each `wanted` `VecExtract` can be sunk out of a loop.
+    sink_to: Vec<Option<BlockId>>,
     consts: Vec<Option<(u64, u64)>>,
     /// Splats of values from outside the loop.
     outside: Vec<bool>,
@@ -36,7 +38,11 @@ pub struct Plan {
 
 pub fn plan(t: Tree) -> Plan {
     let consts = t.nodes.iter().map(|n| (n.kind == Kind::Const).then(|| t.bits(n))).collect();
-    let outside = |n: &Node| matches!(n.kind, Kind::Splat(v) if t.before_loop(v));
+    let outside = |n: &Node| match n.kind {
+        Kind::Splat(v) => t.before_loop(v),
+        Kind::Gather => t.gather_before_loop(&n.lanes),
+        _ => false,
+    };
     let outside = t.nodes.iter().map(outside).collect();
     let has_const = supports(t.target, VecOp::Const, VecElem::I8);
     let has_low = supports(t.target, VecOp::Low, VecElem::F64);
@@ -52,8 +58,17 @@ pub fn plan(t: Tree) -> Plan {
     let has_cmgtu_i64 = supports(t.target, VecOp::Bin(VecBinOp::CmGtU), VecElem::I64);
     let has_fcmge = supports(t.target, VecOp::Bin(VecBinOp::CmGeS), VecElem::F32);
     let has_ext_lo_s = supports(t.target, VecOp::Un(VecUnOp::ExtLoS), VecElem::I8);
+    let wanted = t.wanted();
+    let sink_to = wanted
+        .iter()
+        .map(|&(n, k)| match t.nodes[n].lanes[k] {
+            Arg::Val(v) => t.sink_extract_target(v),
+            Arg::Imm(_) => None,
+        })
+        .collect();
     Plan {
-        wanted: t.wanted(),
+        wanted,
+        sink_to,
         consts,
         outside,
         has_const,
@@ -87,6 +102,8 @@ struct Writer<'a> {
     /// In front of the loop.
     early: Vec<Inst>,
     has_early: bool,
+    /// `VecExtract` instructions sunk out of the loop into unique-predecessor exit blocks.
+    sunk: FxMap<BlockId, Vec<Inst>>,
     /// `base + (idx << scale)`
     addrs: FxMap<(Val, Val, u8), Val>,
     /// Shared `VecLoad`s and `Unzip`s across sibling `Shape::LoadStride` bundles in the same tree.
@@ -95,7 +112,8 @@ struct Writer<'a> {
 }
 
 /// Replaces the tree's scalar instructions. Constants go to the end of `pre`, if there is a block before the loop.
-pub fn write(f: &mut SsaFn, w: (&Defs, &[Vec<BlockId>]), seg: &Segment, p: &Plan, pre: Option<BlockId>) {
+/// Returns `(succ_bb, count)` for every unique-predecessor successor block that received sunk `VecExtract`s.
+pub fn write(f: &mut SsaFn, w: (&Defs, &[Vec<BlockId>]), seg: &Segment, p: &Plan, pre: Option<BlockId>) -> Vec<(BlockId, usize)> {
     debug_assert!(View { f, defs: w.0, preds: w.1 }.f.blocks.len() > seg.block);
     let mut g = Writer {
         f,
@@ -107,6 +125,7 @@ pub fn write(f: &mut SsaFn, w: (&Defs, &[Vec<BlockId>]), seg: &Segment, p: &Plan
         out: Vec::with_capacity(seg.len()),
         early: Vec::new(),
         has_early: pre.is_some(),
+        sunk: FxMap::default(),
         addrs: FxMap::default(),
         vloads: FxMap::default(),
         unzips: FxMap::default(),
@@ -121,11 +140,18 @@ pub fn write(f: &mut SsaFn, w: (&Defs, &[Vec<BlockId>]), seg: &Segment, p: &Plan
             _ => {}
         }
     }
-    let (out, early) = (g.out, g.early);
+    let (out, early, sunk) = (g.out, g.early, g.sunk);
     f.blocks[seg.block].insts.splice(seg.start..seg.end, out);
     if let Some(b) = pre {
         f.blocks[b.index()].insts.extend(early);
     }
+    let mut sunk_blocks: Vec<(BlockId, usize)> = Vec::with_capacity(sunk.len());
+    for (bb, exts) in sunk {
+        let cnt = exts.len();
+        f.blocks[bb.index()].insts.splice(0..0, exts);
+        sunk_blocks.push((bb, cnt));
+    }
+    sunk_blocks
 }
 
 impl Writer<'_> {
@@ -300,6 +326,8 @@ impl Writer<'_> {
                 Shape::Reduce(..)
                     | Shape::OrderedReduce(..)
                     | Shape::BoolCmpReduce { .. }
+                    | Shape::VecPack
+                    | Shape::Simd64Bin(..)
                     | Shape::Bin(
                         VecBinOp::MinS
                             | VecBinOp::MaxS
@@ -336,6 +364,28 @@ impl Writer<'_> {
                 let src = self.val(src);
                 self.vec(|dst| Inst::VecSplat { dst, elem: e, src })
             }
+            Kind::Gather if p.outside[n] => {
+                let mut v = Val::INVALID;
+                for (k, &a) in node.lanes.iter().enumerate() {
+                    let val = match a {
+                        Arg::Val(x) => x,
+                        Arg::Imm(c) => {
+                            let ty = e.scalar_ty();
+                            self.before(ty, |dst| Inst::Const { dst, ty, val: c })
+                        }
+                    };
+                    v = if k == 0 {
+                        if self.p.has_low {
+                            self.before(Ty::V128, |dst| Inst::VecLow { dst, elem: e, val })
+                        } else {
+                            self.before(Ty::V128, |dst| Inst::VecSplat { dst, elem: e, src: val })
+                        }
+                    } else {
+                        self.before(Ty::V128, |dst| Inst::VecInsert { dst, elem: e, vec: v, lane: k as u8, val })
+                    };
+                }
+                v
+            }
             Kind::Gather => {
                 let mut v = Val::INVALID;
                 for (k, &a) in node.lanes.iter().enumerate() {
@@ -359,9 +409,14 @@ impl Writer<'_> {
             }
         };
         self.vals[n] = Some(v);
-        for &(_, k) in p.wanted.iter().filter(|x| x.0 == n) {
+        for (wi, &(_, k)) in p.wanted.iter().enumerate().filter(|(_, x)| x.0 == n) {
             let Arg::Val(dst) = node.lanes[k] else { continue };
-            self.out.push(Inst::VecExtract { dst, dst_ty: self.f.val_ty(dst), elem: e, vec: v, lane: k as u8 });
+            let ext = Inst::VecExtract { dst, dst_ty: self.f.val_ty(dst), elem: e, vec: v, lane: k as u8 };
+            if let Some(succ) = p.sink_to[wi] {
+                self.sunk.entry(succ).or_default().push(ext);
+            } else {
+                self.out.push(ext);
+            }
         }
         v
     }
@@ -659,6 +714,15 @@ impl Writer<'_> {
                 a[0]
             }
             Shape::TupleOut => a[0],
+            Shape::VecPack => {
+                let dst = self.inst(node.members[0]).dst().expect("VecPack root has dst");
+                self.out.push(Inst::Copy { dst, ty: Ty::V128, src: a[0] });
+                a[0]
+            }
+            Shape::Simd64Bin(sub_elem, sub_op, inv) => {
+                let v = self.bin(sub_elem, sub_op, a[0], a[1]);
+                if inv { self.un(sub_elem, VecUnOp::Not, v) } else { v }
+            }
             Shape::Bin(op) => self.bin(e, op, a[0], a[1]),
             Shape::Un(op) => self.un(e, op, a[0]),
             Shape::RotImm(r) => {

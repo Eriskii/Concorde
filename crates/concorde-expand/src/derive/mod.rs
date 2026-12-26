@@ -13,8 +13,53 @@ pub(crate) use batch::{Gen, generate_with_custom};
 use crate::arena::{NONE, k};
 use crate::builtins::*;
 use crate::driver::Expander;
-use crate::print::tokens_to_string;
+use crate::print::{push_token, space_between, tokens_to_string};
 use crate::tok::*;
+
+/// Formats tokens `lo..hi` of `item` for derive text generation, resolving any macro-transcribed `$crate` token
+/// (`DOLLAR_CRATE`) to `crate` (same crate) or `::<dep>` (defining crate) so the re-lexed derive impl parses cleanly.
+fn derive_tokens_to_string(ex: &Expander, item: usize, lo: usize, hi: usize) -> String {
+    let t = &ex.toks;
+    if !(lo..hi).any(|i| t.kind[i] == kind::IDENT && t.aux[i] == DOLLAR_CRATE) {
+        return tokens_to_string(t, &ex.src, &ex.syms, lo, hi);
+    }
+    let item_crate = ex.crate_of(item as u32);
+    let mut s = String::new();
+    let mut prev: Option<usize> = None;
+    for i in lo..hi {
+        if t.flags[i] & F_INVIS != 0 || t.kind[i] == kind::DOC {
+            continue;
+        }
+        if let Some(p) = prev
+            && space_between(t, &ex.src, &ex.syms, p, i)
+        {
+            s.push(' ');
+        }
+        if t.kind[i] == kind::IDENT && t.aux[i] == DOLLAR_CRATE {
+            match ex.dollar_crate_of(i as u32) {
+                None => s.push_str("crate"),
+                Some(tc) if tc == item_crate => s.push_str("crate"),
+                Some(tc) => {
+                    let dep = ex
+                        .crates
+                        .get(item_crate as usize)
+                        .and_then(|c| c.deps.iter().find_map(|(n, id)| (*id == tc).then_some(n.as_str())))
+                        .or_else(|| ex.crates.get(tc as usize).map(|c| c.name.as_str()));
+                    if let Some(name) = dep {
+                        s.push_str("::");
+                        s.push_str(name);
+                    } else {
+                        s.push_str("crate");
+                    }
+                }
+            }
+        } else {
+            push_token(&mut s, t, &ex.src, &ex.syms, i);
+        }
+        prev = Some(i);
+    }
+    s
+}
 
 /// One field of a struct or variant.
 pub struct FieldInfo {
@@ -113,7 +158,7 @@ pub(crate) struct ItemInfoNeed {
     pub check_enum_default: bool,
 }
 
-fn ty_params_text(ex: &Expander, g: usize, info: &mut ItemInfo, header_clauses: bool) {
+fn ty_params_text(ex: &Expander, item: usize, g: usize, info: &mut ItemInfo, header_clauses: bool) {
     let a = &ex.arena;
     for p in a.children(g) {
         if ex.is_dead(p) {
@@ -154,7 +199,7 @@ fn ty_params_text(ex: &Expander, g: usize, info: &mut ItemInfo, header_clauses: 
             }
             i += 1;
         }
-        let text = tokens_to_string(&ex.toks, &ex.src, &ex.syms, start, end);
+        let text = derive_tokens_to_string(ex, item, start, end);
         let name = ex.sym_text(a.payload[p]);
         match pk {
             k::LIFETIME_PARAM => {
@@ -178,13 +223,15 @@ fn ty_params_text(ex: &Expander, g: usize, info: &mut ItemInfo, header_clauses: 
     }
 }
 
-/// `T::Name` occurrences in the types of the fields below `f` (T among `tparams`).
-fn projections(ex: &Expander, f: usize, tparams: &[String], out: &mut Vec<String>) {
+/// `T::Name` (and GAT `T::Name<Args>`, chained `T::Name<Args>::Sub`) occurrences in field types below `f`.
+fn projections(ex: &Expander, item: usize, f: usize, tparams: &[String], out: &mut Vec<String>) {
     if tparams.is_empty() {
         return;
     }
     let a = &ex.arena;
     let t = &ex.toks;
+    let is_p = |i: usize, ch: u8| t.kind[i] == kind::PUNCT && t.aux[i] == ch as u32;
+    let is_c2 = |i: usize, hi: usize| i + 1 < hi && is_p(i, b':') && is_p(i + 1, b':');
     for c in a.children(f) {
         if a.kind(c) != k::FIELD || ex.is_dead(c) {
             continue;
@@ -196,23 +243,46 @@ fn projections(ex: &Expander, f: usize, tparams: &[String], out: &mut Vec<String
         };
         let (lo, hi) = (a.tok_lo[ty] as usize, a.tok_hi[ty] as usize);
         for i in lo..hi.saturating_sub(3) {
-            if t.kind[i] == kind::IDENT
-                && t.kind[i + 1] == kind::PUNCT
-                && t.aux[i + 1] == b':' as u32
-                && t.kind[i + 2] == kind::PUNCT
-                && t.aux[i + 2] == b':' as u32
-                && t.kind[i + 3] == kind::IDENT
-            {
+            if t.kind[i] == kind::IDENT && is_c2(i + 1, hi) && t.kind[i + 3] == kind::IDENT {
                 let bytes = ex.syms.text(&ex.src, t.aux[i]);
-                let preceded_by_path_sep = i >= lo + 2
-                    && t.kind[i - 1] == kind::PUNCT
-                    && t.aux[i - 1] == b':' as u32
-                    && t.kind[i - 2] == kind::PUNCT
-                    && t.aux[i - 2] == b':' as u32;
+                let preceded_by_path_sep = i >= lo + 2 && is_c2(i - 2, hi);
                 if let Some(tp) = tparams.iter().find(|tp| tp.as_bytes() == bytes)
                     && !preceded_by_path_sep
                 {
-                    let proj = format!("{tp}::{}", ex.sym_text(t.aux[i + 3]));
+                    let mut end = i + 4;
+                    loop {
+                        let g = if end + 2 < hi && is_c2(end, hi) && is_p(end + 2, b'<') { end + 2 } else { end };
+                        if g < hi && is_p(g, b'<') {
+                            let mut depth = 0u32;
+                            let mut j = g;
+                            while j < hi {
+                                if kind::is_open(t.kind[j]) {
+                                    j = group_end(&t.view(), j, hi) + 1;
+                                    continue;
+                                }
+                                if is_p(j, b'<') {
+                                    depth += 1;
+                                } else if is_p(j, b'>') && !(j > g && is_p(j - 1, b'-')) {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        end = j + 1;
+                                        break;
+                                    }
+                                }
+                                j += 1;
+                            }
+                        }
+                        if end + 2 < hi && is_c2(end, hi) && t.kind[end + 2] == kind::IDENT {
+                            end += 3;
+                            continue;
+                        }
+                        break;
+                    }
+                    let proj = if end == i + 4 {
+                        format!("{tp}::{}", ex.sym_text(t.aux[i + 3]))
+                    } else {
+                        format!("{tp}::{}{}", ex.sym_text(t.aux[i + 3]), derive_tokens_to_string(ex, item, i + 4, end))
+                    };
                     if !out.contains(&proj) {
                         out.push(proj);
                     }
@@ -235,7 +305,7 @@ pub fn name_str(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
 }
 
-fn fields_of(ex: &Expander, f: usize, need_tys: bool, need_defaults: bool) -> Vec<FieldInfo> {
+fn fields_of(ex: &Expander, item: usize, f: usize, need_tys: bool, need_defaults: bool) -> Vec<FieldInfo> {
     let a = &ex.arena;
     a.children(f)
         .filter(|&c| a.kind(c) == k::FIELD && !ex.is_dead(c))
@@ -244,7 +314,7 @@ fn fields_of(ex: &Expander, f: usize, need_tys: bool, need_defaults: bool) -> Ve
                 a.children(c)
                     .filter(|&x| a.kind(x) != k::ATTR && a.kind(x) != k::CONST_INIT)
                     .last()
-                    .map(|t| tokens_to_string(&ex.toks, &ex.src, &ex.syms, a.tok_lo[t] as usize, a.tok_hi[t] as usize))
+                    .map(|t| derive_tokens_to_string(ex, item, a.tok_lo[t] as usize, a.tok_hi[t] as usize))
                     .unwrap_or_default()
             } else {
                 String::new()
@@ -252,7 +322,7 @@ fn fields_of(ex: &Expander, f: usize, need_tys: bool, need_defaults: bool) -> Ve
             let default = if need_defaults {
                 a.children(c)
                     .find(|&x| a.kind(x) == k::CONST_INIT)
-                    .map(|d| tokens_to_string(&ex.toks, &ex.src, &ex.syms, a.tok_lo[d] as usize, a.tok_hi[d] as usize))
+                    .map(|d| derive_tokens_to_string(ex, item, a.tok_lo[d] as usize, a.tok_hi[d] as usize))
             } else {
                 None
             };
@@ -287,7 +357,7 @@ pub(crate) fn item_info_with(ex: &Expander, item: usize, need: ItemInfoNeed) -> 
                     info.packed |= (lo..hi)
                         .any(|i| ex.toks.kind[i] == kind::IDENT && ex.syms.text(&ex.src, ex.toks.aux[i]) == b"packed");
                 } else if need.header_clauses && aname == b"coerce_shared" {
-                    let text = tokens_to_string(&ex.toks, &ex.src, &ex.syms, a.tok_lo[c] as usize, a.tok_hi[c] as usize);
+                    let text = derive_tokens_to_string(ex, item, a.tok_lo[c] as usize, a.tok_hi[c] as usize);
                     if let (Some(l), Some(r)) = (text.find('('), text.rfind(')'))
                         && l < r
                     {
@@ -295,14 +365,13 @@ pub(crate) fn item_info_with(ex: &Expander, item: usize, need: ItemInfoNeed) -> 
                     }
                 }
             }
-            k::GENERICS => ty_params_text(ex, c, &mut info, need.header_clauses),
+            k::GENERICS => ty_params_text(ex, item, c, &mut info, need.header_clauses),
             k::WHERE if need.header_clauses => {
                 for p in a.children(c) {
                     if !ex.is_dead(p) {
-                        info.where_preds.push(tokens_to_string(
-                            &ex.toks,
-                            &ex.src,
-                            &ex.syms,
+                        info.where_preds.push(derive_tokens_to_string(
+                            ex,
+                            item,
                             a.tok_lo[p] as usize,
                             a.tok_hi[p] as usize,
                         ));
@@ -316,12 +385,12 @@ pub(crate) fn item_info_with(ex: &Expander, item: usize, need: ItemInfoNeed) -> 
                         name: info.name.clone(),
                         named: fl & (1 << 10) != 0,
                         tuple: fl & (1 << 11) != 0,
-                        fields: fields_of(ex, c, need.field_tys, need.field_defaults),
+                        fields: fields_of(ex, item, c, need.field_tys, need.field_defaults),
                         is_default: false,
                     });
                 }
                 if need.header_clauses {
-                    projections(ex, c, &info.type_params, &mut info.projections);
+                    projections(ex, item, c, &info.type_params, &mut info.projections);
                 }
             }
             k::VARIANT => {
@@ -331,14 +400,16 @@ pub(crate) fn item_info_with(ex: &Expander, item: usize, need: ItemInfoNeed) -> 
                 if need.variants {
                     let fl = a.flags(c);
                     let fnode = a.children(c).find(|&x| a.kind(x) == k::FIELDS);
-                    let fields = fnode.map(|f| fields_of(ex, f, need.field_tys, need.field_defaults)).unwrap_or_default();
+                    let fields = fnode
+                        .map(|f| fields_of(ex, item, f, need.field_tys, need.field_defaults))
+                        .unwrap_or_default();
                     let is_default = a
                         .children(c)
                         .any(|x| a.kind(x) == k::ATTR && ex.syms.text(&ex.src, a.payload[x]) == b"default");
                     if need.header_clauses
                         && let Some(f) = fnode
                     {
-                        projections(ex, f, &info.type_params, &mut info.projections);
+                        projections(ex, item, f, &info.type_params, &mut info.projections);
                     }
                     info.variants.push(VariantInfo {
                         name: ident_text(ex, a.payload[c]),
@@ -351,7 +422,7 @@ pub(crate) fn item_info_with(ex: &Expander, item: usize, need: ItemInfoNeed) -> 
                     if need.header_clauses && !info.type_params.is_empty()
                         && let Some(f) = a.children(c).find(|&x| a.kind(x) == k::FIELDS)
                     {
-                        projections(ex, f, &info.type_params, &mut info.projections);
+                        projections(ex, item, f, &info.type_params, &mut info.projections);
                     }
                     if need.check_enum_default
                         && info.variants.is_empty()

@@ -428,3 +428,68 @@ pub mod const_eval {
     assert_eq!(saw_interpret_mk, 2, "expected interpret::MemoryKind in both Map and take()");
     assert_eq!(saw_const_eval_mk, 1, "expected crate::const_eval::MemoryKind");
 }
+
+#[test]
+fn leading_colons_extern_crate_self_alias_beats_local_mod_shadow() {
+    // Regression for darling-0.24.1 `tests/custom_crate.rs`: `mod darling {}` shadows `darling` in the crate root,
+    // while `use ::darling::{self as renamed_darling}` / `use ::darling as direct_alias` must resolve in the extern
+    // prelude (not the local `mod darling {}`), matching on GPU (`imports.metal`), CPU (`imports.rs`), and Twin.
+    let stack = concorde_resolve::harness::Stack::new().unwrap();
+    let dir = common::tmp_dir("darling_custom_crate");
+    let specs = vec![
+        concorde_resolve::harness::write_crate(
+            &dir,
+            "darling",
+            &[("lib.rs", "pub mod Error { pub fn mk() -> u32 { 42 } } pub struct Flag;")],
+            2021,
+            &[],
+        ),
+        concorde_resolve::harness::write_crate(
+            &dir,
+            "app",
+            &[(
+                "lib.rs",
+                r#"
+                mod darling {}
+                use ::darling::{self as renamed_darling, Flag};
+                use ::darling as direct_alias;
+                const _: () = {
+                    use renamed_darling as _darling;
+                    pub fn f() -> u32 { _darling::Error::mk() }
+                };
+                "#,
+            )],
+            2021,
+            &[("darling", 0)],
+        ),
+    ];
+    let corpus = concorde_resolve::harness::Corpus::build_opts(&stack, specs, true).unwrap();
+    let input = corpus.input();
+    let gpu = concorde_resolve::resolve_headers(&stack.ctx, &input).unwrap();
+    let cpu = concorde_resolve::cpu::resolve_cpu(&input, true);
+    let gi = gpu.imports();
+    assert_eq!(gi.len(), cpu.t.imports.len(), "GPU and CPU import count must match");
+    for (k, im) in gi.iter().enumerate() {
+        assert_eq!(im.res, cpu.t.import_res(k), "GPU and CPU import {k} must match bit-for-bit");
+    }
+    assert_eq!(gpu.paths(), cpu.paths, "GPU and CPU paths must match bit-for-bit");
+    let w = World::of(stack, corpus, gpu);
+    check(&w, &[
+        ("app", "", "renamed_darling", T, "mod darling"),
+        ("app", "", "direct_alias", T, "mod darling"),
+        ("app", "", "Flag", T, "struct darling::Flag"),
+        ("app", "", "renamed_darling::Error::mk", V, "fn darling::Error::mk"),
+        ("app", "", "direct_alias::Error::mk", V, "fn darling::Error::mk"),
+    ]);
+    let head = w.corpus.parsed.ast.head.as_slice();
+    let body_nodes: Vec<u32> = (0..head.len() as u32)
+        .filter(|&i| (head[i as usize] & 0xFFFF) as u16 == concorde_syntax::ast::FN_BODY)
+        .collect();
+    let br = common::bodies_equal_twin(&w.r, &w.stack, &w.corpus, &body_nodes);
+    let has_mk = br.recs.iter().any(|rec| {
+        rec[2] & pf::UNRESOLVED == 0
+            && concorde_resolve::consts::res::class(rec[1]) == concorde_resolve::consts::res::DEF
+            && w.text(rec[1]) == "fn darling::Error::mk"
+    });
+    assert!(has_mk, "expected `_darling::Error::mk` inside `const _: ()` to resolve to `fn darling::Error::mk`");
+}

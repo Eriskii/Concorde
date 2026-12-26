@@ -123,7 +123,7 @@ TY_INLINE uint nth_seg(thread const KidCtx& c, uint first, uint end, uint n) {
 
 // Pushes the associated-type binding kids of trait segment `seg` (paren `Fn(..) -> R` sugar or `<.., Item = T>`).
 TY_INLINE void push_trait_bindings(thread const KidCtx& c, thread Kids& k, uint w, uint seg, uint td) {
-    uint hops[3];
+    uint hops[MAX_ASSOC_HOPS];
     uint nh = 0u;
     if ((flags_of(c.head[seg]) & A_F_PAREN_ARGS) != 0u) {
         uint item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, td, c.sym_output, hops, nh);
@@ -233,7 +233,7 @@ TY_INLINE uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids
         return info;
     }
     // Type-relative and qualified paths: find the associated item and the bounds that lead to it.
-    uint hops[3];
+    uint hops[MAX_ASSOC_HOPS];
     uint nh = 0u, item = NONE, mode = 0u, an_t = 0u, an_g = 0u;
     uint name_seg = nth_seg(c, ch, end, nseg - 1u);
     uint name = (name_seg == NONE) ? NONE : c.payload[name_seg];
@@ -285,7 +285,7 @@ TY_INLINE uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids
         if (mode == 2u) {
             item = find_assoc(c.head, c.size, c.ppos, c.pres, c.pflags, c.nt, tdef, name, hops, nh);
             if (item == NONE) { info.z = 6u; return info; }
-            for (uint i = 0u; i < nh; i++) push_kid(k, w, kid_w(c, hops[i]));  // fuel: bounded (nh <= 3)
+            for (uint i = 0u; i < nh; i++) push_kid(k, w, kid_w(c, hops[i]));  // fuel: bounded (nh <= MAX_ASSOC_HOPS)
         }
     } else {
         if (rest != 1u || (!uqself && nseg < 2u) || (uqself && nseg != 1u)) { info.z = 5u; return info; }
@@ -324,7 +324,7 @@ TY_INLINE uint4 path_kids(thread const KidCtx& c, uint w, uint node, thread Kids
             mode = 3u;
             push_kid(k, w, bw);
         }
-        for (uint i = 0u; i < nh; i++) push_kid(k, w, kid_w(c, hops[i]));  // fuel: bounded (nh <= 3)
+        for (uint i = 0u; i < nh; i++) push_kid(k, w, kid_w(c, hops[i]));  // fuel: bounded (nh <= MAX_ASSOC_HOPS)
     }
     if (name_seg != NONE) an_g = push_seg_args(c, k, w, name_seg);
     info.x = an_t | (nh << 8) | (an_g << 16) | (mode << 28);

@@ -308,6 +308,16 @@ impl<'w> Chk<'w> {
         {
             return false;
         }
+        // Confirm `s: Deref` is not already disproven (`Status::No`, e.g. `Either<Range<{int}>, RangeFrom<{int}>>`
+        // where `Range<_>` never implements `Deref`): `solve_proj` turns `Why::Child` on `HAS_INFER` args into `Ambig`,
+        // which would otherwise falsely hold `iter.count()` past `int_fallback` (`either` `src/lib.rs:1795`).
+        let prev_eval = self.use_eval;
+        self.use_eval = true;
+        let deref_st = self.solve_trait(bi, self.lang.deref, &[s], false);
+        self.use_eval = prev_eval;
+        if deref_st == Status::No {
+            return false;
+        }
         self.solve_proj(bi, self.lang.deref_target, &[s]) == Err(Status::Ambig)
     }
 

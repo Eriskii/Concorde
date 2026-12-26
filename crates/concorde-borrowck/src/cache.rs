@@ -57,6 +57,9 @@ pub(crate) struct WellKnown {
     pub wrap: [u32; 8],
     /// Reference-stripping adapters (`Cloned`, `Copied`): `Item = T` from `I.INNER`, outer `&` in `INNER`.
     pub deref_item: [u32; 2],
+    /// Extracting predicate iterators (`Vec`/`VecDeque`/`BTreeMap`/`BTreeSet`/`LinkedList`/`HashMap`/`HashSet`
+    /// `ExtractIf`): `Item = T` from `self.INNER`, `&mut self` + predicate closure in `INNER`.
+    pub extract_if: [u32; 7],
     /// `&mut self` `Iterator`/`DoubleEndedIterator`/`Peekable` consumers reading only `Item` (`TOP`).
     pub mut_item_consumers: [u32; 16],
     /// By-value `self` `Iterator`/`DoubleEndedIterator` consumers reading only `Item` (`TOP`); index 0 is `Iterator::collect`.
@@ -136,6 +139,11 @@ impl WellKnown {
     }
 
     #[inline]
+    pub fn is_extract_if(&self, cx: &Cx<'_>, t: u32) -> bool {
+        Self::adt_of(cx, t).is_some_and(|d| Self::has(&self.extract_if, d))
+    }
+
+    #[inline]
     pub fn projects_slice_item(&self, cx: &Cx<'_>, recv_ty: u32, method: u32) -> bool {
         Self::has(&self.item_projections, method)
             && Self::adt_of(cx, recv_ty).is_some_and(|d| Self::has(&self.slice_iters, d))
@@ -165,7 +173,11 @@ impl WellKnown {
     pub fn is_split_iter_adapter(&self, cx: &Cx<'_>, mut t: u32) -> bool {
         for _ in 0..8 {
             let Some(adt) = Self::adt_of(cx, t) else { return false };
-            if Self::has(&self.pred, adt) || Self::has(&self.map, adt) || Self::has(&self.deref_item, adt) {
+            if Self::has(&self.pred, adt)
+                || Self::has(&self.map, adt)
+                || Self::has(&self.deref_item, adt)
+                || Self::has(&self.extract_if, adt)
+            {
                 return true;
             }
             if Self::has(&self.wrap, adt) {
@@ -450,7 +462,7 @@ impl SharedCache {
     #[inline]
     pub(crate) fn well_known(&self, cx: &Cx<'_>) -> &WellKnown {
         self.well_known.get_or_init(|| {
-            const PATHS: [&str; 67] = [
+            const PATHS: [&str; 74] = [
                 "alloc::vec::Vec",                                             // 0
                 "core::iter::adapters::peekable::Peekable",                    // 1
                 "core::option::Option",                                        // 2
@@ -518,6 +530,13 @@ impl SharedCache {
                 "core::slice::iter::Iter",                                     // 64
                 "core::slice::iter::IterMut",                                  // 65
                 "core::iter::adapters::chain::Chain",                          // 66
+                "alloc::vec::extract_if::ExtractIf",                           // 67
+                "alloc::collections::vec_deque::extract_if::ExtractIf",        // 68
+                "alloc::collections::btree::map::ExtractIf",                   // 69
+                "alloc::collections::btree::set::ExtractIf",                   // 70
+                "alloc::collections::linked_list::ExtractIf",                  // 71
+                "std::collections::hash::map::ExtractIf",                      // 72
+                "std::collections::hash::set::ExtractIf",                      // 73
             ];
             let found = cx.f.defs_many(&PATHS);
             let get = |i: usize| found[i].unwrap_or(u32::MAX);
@@ -603,6 +622,7 @@ impl SharedCache {
                 map: [get(14), get(15), flat_map_adt, get(16)],
                 wrap: [get(17), get(18), get(19), get(20), get(21), get(22), peekable_adt, get(23)],
                 deref_item: [get(24), get(25)],
+                extract_if: [get(67), get(68), get(69), get(70), get(71), get(72), get(73)],
                 mut_item_consumers: [
                     get(26), get(27), get(28), get(29), get(30), get(31), get(32), get(33),
                     get(59), get(60), get(61), get(62),

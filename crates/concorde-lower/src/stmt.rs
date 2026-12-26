@@ -7207,4 +7207,139 @@ mod tests {
         assert_eq!(step_sum_fn(vals.as_ptr(), 5, 3), 10 + 40);
         assert_eq!(step_sum_fn(vals.as_ptr(), 5, u64::MAX), 10, "step_by(usize::MAX) must yield element 0 without OOB!");
     }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn wave123_vec_push_self_elem_snapshot_before_grow_one_poison_live_arm64_jit() {
+        use crate::opt::OptCfg;
+        use crate::worklist::opt_mode;
+        use concorde_codegen::builder::FuncBuilder;
+        use concorde_codegen::ir::{Caps, FN_HINT_COLD, ModuleBuf};
+        use concorde_codegen::jit::{JitConfig, JitImage};
+        use concorde_codegen::opcodes::{
+            OP_ADDI, OP_ARG, OP_CALL, OP_JMP_ULE, OP_LOAD, OP_PARAM, OP_PTRIDX, OP_STORE, TY_I64, TY_PTR,
+        };
+        use concorde_codegen::patch::sym_hash;
+        use concorde_gpu::MetalContext;
+
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 32 }).unwrap();
+        let f_grow = m.declare_func();
+        let f_push0 = m.declare_func();
+        m.names = vec![Box::default(); m.n_funcs];
+        m.names[f_grow.0 as usize] = "_w123_grow_and_poison".into();
+        m.names[f_push0.0 as usize] = "_w123_push_v0_16b".into();
+        m.exports.push(("_w123_push_v0_16b".into(), f_push0.0));
+        m.entry_func = f_push0.0;
+        m.set_fn_hint(f_grow.0, FN_HINT_COLD);
+
+        // Func 0: simulates `RawVec::grow_one`: copies `len=1` 16B element from `old_ptr` -> `alt_ptr`,
+        // POISONS `old_ptr[0..2]` with `0xDEAD_BEEF`, swaps `v.ptr = alt_ptr`, sets `v.cap = 4`.
+        {
+            let mut b = FuncBuilder::new(&mut m, f_grow, 128);
+            let entry = b.new_block();
+            b.place(entry);
+            let vp = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, vp, 0, 0);
+            let old_p = b.slot(TY_PTR);
+            b.op(OP_LOAD, TY_PTR, 0, old_p, vp, 0);
+            let new_p = b.slot(TY_PTR);
+            b.op(OP_LOAD, TY_PTR, 0, new_p, vp, 24);
+            let e0 = b.slot(TY_I64);
+            let e1 = b.slot(TY_I64);
+            b.op(OP_LOAD, TY_I64, 0, e0, old_p, 0);
+            b.op(OP_LOAD, TY_I64, 0, e1, old_p, 8);
+            b.op(OP_STORE, TY_I64, 0, new_p, e0, 0);
+            b.op(OP_STORE, TY_I64, 0, new_p, e1, 8);
+            let poison = b.konst_new(TY_I64, 0xDEAD_BEEF_DEAD_BEEFu64);
+            b.op(OP_STORE, TY_I64, 0, old_p, poison, 0);
+            b.op(OP_STORE, TY_I64, 0, old_p, poison, 8);
+            b.op(OP_STORE, TY_PTR, 0, vp, new_p, 0);
+            let cap4 = b.konst_new(TY_I64, 4);
+            b.op(OP_STORE, TY_I64, 0, vp, cap4, 8);
+            b.ret();
+            b.finish();
+        }
+
+        // Func 1: exact `vec_or_string_push_fast` CFG for `v.push(v[0])` on a 16B `Copy` struct:
+        // snapshots `*old_ptr` BEFORE `cap <= len -> grow_one`, then stores into `new_ptr[len]`.
+        {
+            let mut b = FuncBuilder::new(&mut m, f_push0, 160);
+            let (entry, store_blk, slow, done) = (b.new_block(), b.new_block(), b.new_block(), b.new_block());
+            b.place(entry);
+            let vp = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, vp, 0, 0);
+            let old_p = b.slot(TY_PTR);
+            b.op(OP_LOAD, TY_PTR, 0, old_p, vp, 0);
+            let len = b.slot(TY_I64);
+            let cap = b.slot(TY_I64);
+            b.op(OP_LOAD, TY_I64, 0, len, vp, 16);
+            b.op(OP_LOAD, TY_I64, 0, cap, vp, 8);
+            // Snapshot `v[0]` (16B) before `grow_one` can poison/free `old_p`!
+            let s0 = b.slot(TY_I64);
+            let s1 = b.slot(TY_I64);
+            b.op(OP_LOAD, TY_I64, 0, s0, old_p, 0);
+            b.op(OP_LOAD, TY_I64, 0, s1, old_p, 8);
+            b.jmp_cmp(OP_JMP_ULE, TY_I64, cap, len, slow);
+            b.br(store_blk);
+
+            b.place(slow);
+            b.op(OP_ARG, TY_PTR, 0, 0, vp, 0);
+            b.op(OP_CALL, TY_I64, 0, 0, f_grow.0, 0);
+            b.br(store_blk);
+
+            b.place(store_blk);
+            let ptr = b.slot(TY_PTR);
+            b.op(OP_LOAD, TY_PTR, 0, ptr, vp, 0);
+            let dst = b.slot(TY_PTR);
+            b.op(OP_PTRIDX, TY_I64, 4, dst, ptr, len);
+            b.op(OP_STORE, TY_I64, 0, dst, s0, 0);
+            b.op(OP_STORE, TY_I64, 0, dst, s1, 8);
+            let nlen = b.slot(TY_I64);
+            b.imm(OP_ADDI, TY_I64, nlen, len, 1);
+            b.op(OP_STORE, TY_I64, 0, vp, nlen, 16);
+            b.br(done);
+
+            b.place(done);
+            b.ret_val(TY_I64, nlen);
+            b.finish();
+        }
+
+        let mut plan = concorde_codegen::strip::Funcs::reachable(&m);
+        crate::peephole::optimize_and_prune_reachable(
+            &mut m,
+            &mut plan,
+            false,
+            true,
+            true,
+            false,
+            OptCfg::from_mode(opt_mode::O3, false),
+        );
+        let mut jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).expect("JIT load");
+
+        #[repr(C)]
+        struct MockVec16 {
+            ptr: *mut [u64; 2],
+            cap: u64,
+            len: u64,
+            alt_ptr: *mut [u64; 2],
+        }
+        let mut old_buf = [[0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64]];
+        let mut new_buf = [[0u64; 2]; 4];
+        let mut mv = MockVec16 {
+            ptr: old_buf.as_mut_ptr(),
+            cap: 1,
+            len: 1,
+            alt_ptr: new_buf.as_mut_ptr(),
+        };
+        let nlen = jit.call_i64(sym_hash("_w123_push_v0_16b"), (&mut mv as *mut MockVec16) as i64, 0).unwrap();
+        assert_eq!(nlen, 2);
+        assert_eq!(old_buf[0], [0xDEAD_BEEF_DEAD_BEEF, 0xDEAD_BEEF_DEAD_BEEF], "old buffer must be poisoned");
+        assert_eq!(new_buf[0], [0x1111_2222_3333_4444, 0x5555_6666_7777_8888]);
+        assert_eq!(
+            new_buf[1],
+            [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+            "v.push(v[0]) must store snapshotted value, never poisoned/freed heap memory!"
+        );
+    }
 }

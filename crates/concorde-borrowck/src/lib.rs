@@ -679,6 +679,149 @@ pub fn petgraph_dinics_blocking_flow<G: PetGraph>(
     let mut edge_to: Vec<Option<G::EdgeRef>> = Vec::new();
     while pet_augment(&network, level_edges, visited, &mut edge_to) {}
 }
+// 11. futures-lite `io.rs:98`: `fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<&[u8], ()>>`
+// must set `self_ref = true` for `Pin<&mut Self>` so `&[u8]` elides from `self`, not `cx`.
+pub mod m_futures_lite {
+    use core::pin::Pin;
+    use core::task::{Context, Poll};
+    pub trait AsyncBufRead {
+        fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<&[u8], ()>>;
+        fn consume(self: Pin<&mut Self>, amt: usize);
+    }
+    pub fn read_until_step<R: AsyncBufRead + Unpin>(mut reader: Pin<&mut R>, cx: &mut Context<'_>) -> Poll<usize> {
+        let available = match reader.as_mut().poll_fill_buf(cx) {
+            Poll::Ready(Ok(b)) => b,
+            Poll::Ready(Err(())) => return Poll::Ready(0),
+            Poll::Pending => return Poll::Pending,
+        };
+        let n = available.len();
+        reader.as_mut().consume(n);
+        let _ = cx;
+        Poll::Ready(n)
+    }
+}
+
+// 12. bevy_reflect `structs.rs:364`: `Vec::extract_if` keeps predicate captures (`&mut i`) in `INNER`
+// while yielding items from `self.INNER` (`TOP`), without losing soundness if elements borrow a local.
+pub mod m_bevy_reflect {
+    use std::borrow::Cow;
+    pub struct DynStruct {
+        pub names: Vec<Cow<'static, str>>,
+        pub fields: Vec<u32>,
+    }
+    impl DynStruct {
+        pub fn remove_at(&mut self, index: usize) -> Option<(Cow<'static, str>, u32)> {
+            let mut i = 0usize;
+            let mut extract = self.names.extract_if(0..self.names.len(), |_n| {
+                let take = i == index;
+                i += 1;
+                take
+            });
+            let name = extract.nth(0)?;
+            extract.for_each(drop);
+            Some((name, self.fields.remove(index)))
+        }
+    }
+    pub fn extract_if_local_elem_must_reject() -> &'static str {
+        let local = String::from("boom");
+        let mut v: Vec<&str> = vec![&local];
+        let mut ex = v.extract_if(.., |_| true);
+        let s = ex.next().unwrap();
+        ex.for_each(drop);
+        s
+    }
+}
+
+// 13. rustls `conn.rs:757`: `Result::map` keeps direct `E` flow separate from callback-mediated `T -> U` flow
+// so `into_owned()` + non-borrowing `E` releases `&mut self.buf`, while borrowing `E` is still rejected.
+pub mod m_rustls {
+    pub struct Msg<'a>(&'a mut [u8]);
+    impl Msg<'_> {
+        pub fn into_owned(self) -> Msg<'static> { unreachable!() }
+    }
+    pub struct Plain<'a>(&'a mut [u8]);
+    impl<'a> TryFrom<Plain<'a>> for Msg<'a> {
+        type Error = u32;
+        fn try_from(p: Plain<'a>) -> Result<Self, u32> { Ok(Msg(p.0)) }
+    }
+    pub struct Core;
+    impl Core {
+        pub fn deframe<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<Plain<'a>>, u32> {
+            Ok(Some(Plain(buf)))
+        }
+        pub fn deframe_borrowing_err<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<Plain<'a>>, &'a mut [u8]> {
+            Err(buf)
+        }
+    }
+    pub struct Conn {
+        core: Core,
+        buf: Vec<u8>,
+    }
+    impl Conn {
+        pub fn first_handshake_message(&mut self) -> Result<Option<Msg<'static>>, u32> {
+            let res = self
+                .core
+                .deframe(&mut self.buf)
+                .map(|opt| opt.map(|pm| Msg::try_from(pm).map(|m| m.into_owned())));
+            match res? {
+                Some(Ok(msg)) => {
+                    self.buf.clear();
+                    Ok(Some(msg))
+                }
+                Some(Err(e)) => Err(e),
+                None => Ok(None),
+            }
+        }
+        pub fn borrowing_err_must_reject(&mut self) {
+            let res = self
+                .core
+                .deframe_borrowing_err(&mut self.buf)
+                .map(|opt| opt.map(|pm| Msg::try_from(pm).map(|m| m.into_owned())));
+            self.buf.clear();
+            if let Err(e) = res {
+                let _ = e.len();
+            }
+        }
+    }
+}
+
+// 14. wgpu-core `command/render.rs:2375,2720`: nested top-aligned multi-region ADT field projection
+// (`state.pass.scope` in `State<'scope, 'a, 'b> -> PassState<'scope, 'a, 'b>`) reads only `TOP` (`'scope`),
+// keeping block-local `&mut depth` and `parent_raw` strictly in `INNER`.
+pub mod m_wgpu {
+    pub struct UsageScope<'scope>(pub &'scope u32);
+    pub struct EncodingState<'a, 'b> {
+        pub raw: &'a mut u32,
+        pub depth: &'b mut u32,
+    }
+    pub struct PassState<'scope, 'a, 'b> {
+        pub base: EncodingState<'a, 'b>,
+        pub scope: UsageScope<'scope>,
+    }
+    pub struct State<'scope, 'a, 'b> {
+        pub pass: PassState<'scope, 'a, 'b>,
+    }
+    fn use_pass(_: &mut PassState<'_, '_, '_>) {}
+    fn use_parts(_: &mut u32, _: &mut UsageScope<'_>) {}
+    pub fn render_pass<'s>(device: &'s u32, parent_raw: &mut u32) -> u32 {
+        let scope = {
+            let mut depth = 0u32;
+            let mut state = State {
+                pass: PassState {
+                    base: EncodingState { raw: parent_raw, depth: &mut depth },
+                    scope: UsageScope(device),
+                },
+            };
+            use_pass(&mut state.pass);
+            use_parts(state.pass.base.raw, &mut state.pass.scope);
+            let trackers = state.pass.scope;
+            *parent_raw += 1;
+            trackers
+        };
+        let _r = &mut *parent_raw;
+        *scope.0
+    }
+}
 "#;
         let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -713,6 +856,12 @@ pub fn petgraph_dinics_blocking_flow<G: PetGraph>(
             "w122_bck::m_nom7::{impl#1}::iter_indices",
             "w122_bck::m_nom7::{impl#1}::iter_elements",
             "w122_bck::petgraph_dinics_blocking_flow",
+            "w122_bck::m_futures_lite::read_until_step",
+            "w122_bck::m_bevy_reflect::{impl#0}::remove_at",
+            "w122_bck::m_bevy_reflect::extract_if_local_elem_must_reject",
+            "w122_bck::m_rustls::{impl#3}::first_handshake_message",
+            "w122_bck::m_rustls::{impl#3}::borrowing_err_must_reject",
+            "w122_bck::m_wgpu::render_pass",
         ]
         .into_iter()
         .map(String::from)
@@ -726,7 +875,7 @@ pub fn petgraph_dinics_blocking_flow<G: PetGraph>(
         let user_paths: Vec<&str> = prep.body_paths.iter().map(String::as_str).collect();
         let mut chk = Chk::new(&prep.facts, &prep.sworld, Solver::new(&prep.sworld, prep.tcx), &lang, body_refs);
         chk.run();
-        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        let (typed, verdicts) = chk.typed_with_verdicts(true);
         for (p, v) in user_paths.iter().zip(&verdicts) {
             assert_eq!(v, &Verdict::Clean, "typeck failed for {p}: {v:?}");
         }
@@ -758,9 +907,20 @@ pub fn petgraph_dinics_blocking_flow<G: PetGraph>(
         let typed_arcs: Vec<Arc<TypedBody>> = typed.into_iter().map(Arc::new).collect();
         let which = vec![true; typed_arcs.len()];
         let (errs, _) = check_all(&cx, &typed_arcs, &which, 1);
+        let must_reject = [
+            "w122_bck::m_bevy_reflect::extract_if_local_elem_must_reject",
+            "w122_bck::m_rustls::{impl#3}::borrowing_err_must_reject",
+        ];
+        let mut rejected = vec![];
         for be in &errs {
             let p = user_paths[be.index];
-            assert!(be.errors.is_empty(), "borrowck failed for {p}: {:?}", be.errors);
+            if must_reject.contains(&p) {
+                assert!(!be.errors.is_empty(), "soundness regression: {p} must fail borrowck!");
+                rejected.push(p);
+            } else {
+                assert!(be.errors.is_empty(), "borrowck failed for {p}: {:?}", be.errors);
+            }
         }
+        assert_eq!(rejected.len(), must_reject.len(), "missing expected rejections: {rejected:?}");
     }
 }

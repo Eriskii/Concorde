@@ -142,6 +142,8 @@ fn has_seed<'a>(insts: impl Iterator<Item = &'a Inst>) -> bool {
             has_red = true;
         } else if matches!(i, Inst::Select { .. } | Inst::FltBin { op: FltBinOp::FAdd | FltBinOp::FMul, .. }) {
             has_red = true;
+        } else if matches!(i, Inst::VecInsert { elem: VecElem::I64, lane: 1, .. }) {
+            return true;
         }
         if has_red && n_loads >= 2 {
             return true;
@@ -150,10 +152,15 @@ fn has_seed<'a>(insts: impl Iterator<Item = &'a Inst>) -> bool {
     false
 }
 
-/// Whether the terminator of `b` can seed a zero-store `Shape::TupleOut` (`Ret` with >= 2 values or successor with >= 2 phis).
-fn has_tuple_term_seed(f: &SsaFn, b: &crate::ir::Block) -> bool {
+/// Whether the terminator of `b` (or its enclosing loop header's backedge phis) can seed a zero-store `Shape::TupleOut`.
+fn has_tuple_term_seed(f: &SsaFn, b: &crate::ir::Block, loop_hdr: Option<BlockId>) -> bool {
     if b.insts.len() < 2 {
         return false;
+    }
+    if let Some(hdr) = loop_hdr
+        && f.blocks[hdr.index()].phis.len() >= 2
+    {
+        return true;
     }
     match &b.term {
         Terminator::Ret(rets) => rets.len() >= 2,
@@ -170,7 +177,7 @@ fn has_tuple_term_seed(f: &SsaFn, b: &crate::ir::Block) -> bool {
 }
 
 fn has_block_seed(f: &SsaFn, b: &crate::ir::Block) -> bool {
-    has_seed(b.insts.iter()) || has_tuple_term_seed(f, b)
+    has_seed(b.insts.iter()) || has_tuple_term_seed(f, b, None) || (b.phis.len() >= 2 && b.insts.len() >= 2)
 }
 
 /// What tells one place in a segment from the others while it changes.
@@ -240,7 +247,11 @@ fn straight_with(f: &mut SsaFn, target: OptTarget, least: i32, said: &mut Said, 
         if f.blocks[b].is_cold || !is_reachable {
             continue;
         }
-        let tuple_tail = has_tuple_term_seed(f, &f.blocks[b]);
+        let loop_hdr = dom_forest.as_ref().and_then(|(_, forest)| {
+            let li = forest.of_block[b];
+            (li != NONE).then(|| forest.loops[li as usize].header)
+        });
+        let tuple_tail = has_tuple_term_seed(f, &f.blocks[b], loop_hdr);
         if !tuple_tail && !has_seed(f.blocks[b].insts.iter()) {
             continue;
         }
@@ -266,7 +277,7 @@ fn straight_with(f: &mut SsaFn, target: OptTarget, least: i32, said: &mut Said, 
                         let mut seg = Segment::new(&w, vals, b, start);
                         next = seg.end.max(start) + 1;
                         let (plan, has_runs) =
-                            pick(&w, uses, vals, &mut seg, target, pre, least, full_only, &mut tried, said);
+                            pick(&w, uses, vals, &mut seg, target, pre, loop_hdr, least, full_only, &mut tried, said);
                         let Some(plan) = plan else {
                             if full_only && !has_runs {
                                 may_have_partial_runs = false;
@@ -278,7 +289,7 @@ fn straight_with(f: &mut SsaFn, target: OptTarget, least: i32, said: &mut Said, 
                         let early = pre_block.map(|p| (p, f.blocks[p.index()].insts.len()));
                         let old = &f.blocks[b].insts[from..seg.end];
                         old.iter().for_each(|i| i.for_each_use(|v| uses[v.index()] -= 1));
-                        emit::write(f, (&defs, &preds), &seg, &plan, pre_block);
+                        let sunk_blocks = emit::write(f, (&defs, &preds), &seg, &plan, pre_block);
                         uses.resize(f.val_ty.len(), 0);
                         let end = seg.end + f.blocks[b].insts.len() - len;
                         let mut new = f.blocks[b].insts[from..end].iter().collect::<Vec<_>>();
@@ -287,7 +298,37 @@ fn straight_with(f: &mut SsaFn, target: OptTarget, least: i32, said: &mut Said, 
                             new.extend(&f.blocks[p.index()].insts[n..]);
                             defs.again(f, p, n);
                         }
+                        for &(sb, cnt) in &sunk_blocks {
+                            new.extend(&f.blocks[sb.index()].insts[..cnt]);
+                            defs.again(f, sb, 0);
+                        }
                         new.into_iter().for_each(|i| i.for_each_use(|v| uses[v.index()] += 1));
+                        // Sweep pure vector ops in `from..end` whose multi-use consumers (e.g. `memchr::Three`
+                        // shared `VecSplat(I64)`s) all vanished into `Shape::Simd64Bin` bundles.
+                        let mut dead_any = false;
+                        let mut di = end;
+                        while di > from {
+                            di -= 1;
+                            let inst = &f.blocks[b].insts[di];
+                            if matches!(
+                                inst,
+                                Inst::VecSplat { .. }
+                                    | Inst::VecBin { .. }
+                                    | Inst::VecUn { .. }
+                                    | Inst::VecExtract { .. }
+                                    | Inst::VecInsert { .. }
+                                    | Inst::VecConst { .. }
+                            ) && let Some(d) = inst.dst()
+                                && uses[d.index()] == 0
+                            {
+                                let rem = f.blocks[b].insts.remove(di);
+                                rem.for_each_use(|v| uses[v.index()] -= 1);
+                                dead_any = true;
+                            }
+                        }
+                        if dead_any {
+                            defs.again(f, BlockId(b as u32), from);
+                        }
                         debug_assert!(f.val_ty.len() > 4096 || *uses == all_uses(f));
                         work += len;
                         if work > WORK {
@@ -317,6 +358,7 @@ fn pick(
     seg: &mut Segment,
     target: OptTarget,
     pre: Option<(BlockId, &DomTree)>,
+    loop_hdr: Option<BlockId>,
     least: i32,
     full_only: bool,
     tried: &mut Vec<Seed>,
@@ -324,17 +366,24 @@ fn pick(
 ) -> (Option<emit::Plan>, bool) {
     let runs = runs(w, seg);
     let has_runs = !runs.is_empty();
-    let (reds, flt_reds, bool_reds, tuple_outs) = if full_only {
+    let (reds, flt_reds, bool_reds, vec_packs, tuple_outs) = if full_only {
         (
             reduce_seeds(w, seg, uses),
             flt_reduce_seeds(w, seg, uses),
             bool_cmp_reduce_seeds(w, seg, uses),
-            tuple_out_seeds(w, seg),
+            vec_pack_seeds(w, seg, uses),
+            tuple_out_seeds(w, seg, loop_hdr),
         )
     } else {
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
     };
-    if !has_runs && reds.is_empty() && flt_reds.is_empty() && bool_reds.is_empty() && tuple_outs.is_empty() {
+    if !has_runs
+        && reds.is_empty()
+        && flt_reds.is_empty()
+        && bool_reds.is_empty()
+        && vec_packs.is_empty()
+        && tuple_outs.is_empty()
+    {
         return (None, false);
     }
     seg.order(w, vals);
@@ -427,6 +476,21 @@ fn pick(
             lanes /= 2;
         }
     }
+    // Try `VecPack` (`VecInsert(VecSplat(I64, lo), 1, hi)`) BEFORE horizontal `reds` so 16B-aligned SIMD
+    // chains (`memchr`/`bstr`/`base64-simd`/`uuid-simd`) pack contiguously (`4x VecLoad`) instead of stride-2!
+    for vp in vec_packs {
+        let seed = (Some(u32::MAX - 4), Vec::new(), vp.members[0] as u64, 2);
+        if tried.contains(&seed) {
+            continue;
+        }
+        tried.push(seed);
+        let mut t = Tree::new(w, seg, uses, target, pre);
+        let gain = t.grow_vec_pack(vp.members, vp.lanes).map(|()| t.gain());
+        said(w.f, seg.block, 2, gain);
+        if gain.is_some_and(|g| g >= least) {
+            return (Some(emit::plan(t)), has_runs);
+        }
+    }
     for red in reds {
         let lanes = red.leaves.len();
         let seed = (Some(u32::MAX), Vec::new(), red.members[0] as u64, lanes);
@@ -503,6 +567,35 @@ struct BoolCmpReduceSeed {
 struct TupleOutSeed {
     elem: VecElem,
     lanes: Vec<Arg>,
+}
+
+struct VecPackSeed {
+    members: Vec<u32>,
+    lanes: Vec<Arg>,
+}
+
+/// Finds `VecInsert(VecSplat(I64, lo), 1, hi)` 16B vector builds in `seg` (e.g. `sroa`-dissolved feeds into
+/// lifted NEON `vpmaxq_u8`/`vqtbl1q_u8`/`vqtbl2q_u8` in `memchr`, `bstr`, `base64-simd`, and `uuid-simd`).
+fn vec_pack_seeds(w: &View, seg: &Segment, uses: &[u32]) -> Vec<VecPackSeed> {
+    let insts = &w.f.blocks[seg.block].insts[seg.start..seg.end];
+    let mut out = Vec::new();
+    for (idx, inst) in insts.iter().enumerate() {
+        let Inst::VecInsert { elem: VecElem::I64, vec: v0, lane: 1, val: hi, .. } = *inst else {
+            continue;
+        };
+        if uses[v0.index()] != 1 {
+            continue;
+        }
+        let Some(splat_idx) = seg.find(w.defs, v0) else { continue };
+        let Inst::VecSplat { elem: VecElem::I64, src: lo, .. } = insts[splat_idx as usize] else {
+            continue;
+        };
+        if lo == hi || (seg.find(w.defs, lo).is_none() && seg.find(w.defs, hi).is_none()) {
+            continue;
+        }
+        out.push(VecPackSeed { members: vec![idx as u32, splat_idx], lanes: vec![Arg::Val(lo), Arg::Val(hi)] });
+    }
+    out
 }
 
 /// Extracts a single-use equality/inequality comparison leaf (`ICmp`, `ICmpImm`, or `FCmp`) at segment index `idx`.
@@ -646,8 +739,9 @@ fn bool_cmp_reduce_seeds(w: &View, seg: &Segment, uses: &[u32]) -> Vec<BoolCmpRe
     out
 }
 
-/// Finds zero-store straight-line tuple roots from multi-register `Terminator::Ret` or sibling successor `Phi` args.
-fn tuple_out_seeds(w: &View, seg: &Segment) -> Vec<TupleOutSeed> {
+/// Finds zero-store straight-line tuple roots from multi-register `Terminator::Ret`, sibling successor `Phi` args,
+/// or enclosing loop-header backedge `Phi`s (e.g. `glam` `Mat4 * Vec4` loops split across a branch!).
+fn tuple_out_seeds(w: &View, seg: &Segment, loop_hdr: Option<BlockId>) -> Vec<TupleOutSeed> {
     let blk = &w.f.blocks[seg.block];
     if seg.end != blk.insts.len() {
         return Vec::new();
@@ -707,7 +801,7 @@ fn tuple_out_seeds(w: &View, seg: &Segment) -> Vec<TupleOutSeed> {
                     seen_succ.push(s);
                 }
             });
-            for s in seen_succ {
+            for &s in &seen_succ {
                 let phis = &w.f.blocks[s.index()].phis;
                 if phis.len() < 2 {
                     continue;
@@ -717,6 +811,22 @@ fn tuple_out_seeds(w: &View, seg: &Segment) -> Vec<TupleOutSeed> {
                     .filter_map(|p| p.args.iter().find(|&&(bb, _)| bb == from).map(|&(_, v)| v))
                     .collect();
                 push_groups(&vals, false, &mut out);
+            }
+            // Split-body loop: a block in a loop (e.g. `glam_loop` header before `if rcp > 0.0`) computes
+            // updated 4-lane accumulator values fed back to `loop_hdr.phis` via the loop latch!
+            if let Some(hdr) = loop_hdr
+                && !seen_succ.contains(&hdr)
+            {
+                let phis = &w.f.blocks[hdr.index()].phis;
+                if phis.len() >= 2 {
+                    let vals: Vec<Val> = phis
+                        .iter()
+                        .filter_map(|p| {
+                            p.args.iter().find_map(|&(_, v)| seg.find(w.defs, v).map(|_| v))
+                        })
+                        .collect();
+                    push_groups(&vals, false, &mut out);
+                }
             }
         }
     }

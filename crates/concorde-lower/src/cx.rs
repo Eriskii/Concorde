@@ -945,18 +945,48 @@ impl<'a> Cx<'a> {
         found
     }
 
-    /// Calls `f` with the name of every attribute of the fn `def` in the expander's arena.
+    /// Calls `f` with the name of every attribute of the fn `def` in the expander's arena (unwrapping active
+    /// `#[cfg_attr(pred, attr, ...)]`, e.g. `eyre`'s `#[cfg_attr(track_caller, track_caller)]`).
     fn arena_attrs(&self, def: u32, mut f: impl FnMut(&str)) {
         let Some(p) = self.prov.as_ref() else { return };
         let node = self.w.defs[def as usize].node;
         let tl = p.refs.corpus.parsed.ast.tok_lo.as_slice()[node as usize];
         let Some(&fnode) = p.src.fn_by_tok.get(&tl) else { return };
         let a = &p.ex.arena;
+        let mut has_cfg_attr = false;
         for c in a.children(fnode as usize) {
             if a.kind(c) == concorde_syntax::ast::ATTR
                 && let Some(s) = self.f.syms.get(a.payload[c] as usize)
             {
-                f(s);
+                if s == "cfg_attr" {
+                    has_cfg_attr = true;
+                } else {
+                    f(s);
+                }
+            }
+        }
+        if has_cfg_attr {
+            for (lo, hi) in p.ex.effective_attrs(fnode as usize) {
+                let mut cur = lo;
+                let mut last_ident = None;
+                while cur < hi {
+                    let tk = p.ex.toks.kind[cur];
+                    if tk == concorde_expand::tok::kind::IDENT {
+                        last_ident = Some(cur);
+                        cur += 1;
+                    } else if tk == concorde_expand::tok::kind::PUNCT
+                        && p.ex.src.text(p.ex.toks.lo[cur], p.ex.toks.hi[cur]) == b":"
+                    {
+                        cur += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(id_tok) = last_ident
+                    && let Ok(name) = std::str::from_utf8(p.ex.src.text(p.ex.toks.lo[id_tok], p.ex.toks.hi[id_tok]))
+                {
+                    f(name);
+                }
             }
         }
     }

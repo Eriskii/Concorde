@@ -887,6 +887,17 @@ fn scan_no_capture_local(
 
     let rpo = f.rpo();
     let reach_exit = blocks_reaching_normal_exit(f, &rpo);
+    // Defense-in-depth: treat any slot whose `escaped` flag is set OR whose address is taken via
+    // `StackAddr` anywhere in `rpo` as escaped so a stale `escaped = false` flag can never mislead
+    // `no_capture`, `slot_derived`, `slot_g_off`, or `ret_fresh_noalias`.
+    let mut slot_esc: Vec<bool> = f.slots.iter().map(|s| s.escaped).collect();
+    for &bb in &rpo {
+        for inst in &f.blocks[bb.index()].insts {
+            if let Inst::StackAddr { slot, .. } = *inst {
+                slot_esc[slot.index()] = true;
+            }
+        }
+    }
     // Propagate derived param masks through pointer-preserving SSA ops, Phis, and UNESCAPED local slots
     // (e.g. `SetLenOnDrop { len: &mut self.len }` inside `Vec::extend_with`!) to true fixed point;
     // if a pathological huge CFG does not converge within `max_iters`, conservatively bail with `no_capture = 0`!
@@ -908,7 +919,7 @@ fn scan_no_capture_local(
             }
             for inst in &blk.insts {
                 match *inst {
-                    Inst::SlotStore { slot, val, .. } if !f.slots[slot.index()].escaped => {
+                    Inst::SlotStore { slot, val, .. } if !slot_esc[slot.index()] => {
                         let cur = slot_derived[slot.index()];
                         let nxt = cur | derived[val.index()];
                         if nxt != cur {
@@ -917,7 +928,7 @@ fn scan_no_capture_local(
                         }
                         continue;
                     }
-                    Inst::SlotCopy { dst_slot, src_slot, .. } if !f.slots[dst_slot.index()].escaped => {
+                    Inst::SlotCopy { dst_slot, src_slot, .. } if !slot_esc[dst_slot.index()] => {
                         let cur = slot_derived[dst_slot.index()];
                         let nxt = cur | slot_derived[src_slot.index()];
                         if nxt != cur {
@@ -926,7 +937,7 @@ fn scan_no_capture_local(
                         }
                         continue;
                     }
-                    Inst::SlotLoad { dst, slot, .. } if !f.slots[slot.index()].escaped => {
+                    Inst::SlotLoad { dst, slot, .. } if !slot_esc[slot.index()] => {
                         let cur = derived[dst.index()];
                         let nxt = cur | slot_derived[slot.index()];
                         if nxt != cur {
@@ -1200,7 +1211,7 @@ fn scan_no_capture_local(
                         val_fresh[dst.index()] = val_fresh[lhs.index()];
                     }
                 }
-                Inst::SlotStore { slot, val, .. } if !f.slots[slot.index()].escaped => {
+                Inst::SlotStore { slot, val, .. } if !slot_esc[slot.index()] => {
                     let si = slot.index();
                     let dv = derived[val.index()];
                     for (k, &r) in TRACKED_GPRS.iter().enumerate() {
@@ -1213,12 +1224,12 @@ fn scan_no_capture_local(
                         }
                     }
                 }
-                Inst::SlotCopy { dst_slot, .. } if !f.slots[dst_slot.index()].escaped => {
+                Inst::SlotCopy { dst_slot, .. } if !slot_esc[dst_slot.index()] => {
                     slot_g_off[dst_slot.index()] = [Some(None); 4];
                 }
                 Inst::SlotLoad { dst, slot, off, .. } => {
                     let si = slot.index();
-                    if !f.slots[si].escaped {
+                    if !slot_esc[si] {
                         for k in 0..4 {
                             if let Some(Some(o)) = slot_g_off[si][k] {
                                 g_off[dst.index()][k] = Some(o);
@@ -1280,6 +1291,41 @@ fn scan_no_capture_local(
         let vf = val_fresh[v.index()];
         vf != FRESH_NONE && vf != FRESH_INT_PARAM && !is_const_zero[v.index()]
     };
+    let mut slot_has_fresh = vec![false; f.slots.len()];
+    if !f.slots.is_empty() && (0..nv).any(|vi| is_fresh_non_zero(Val(vi as u32))) {
+        let mut sf_converged = false;
+        for _ in 0..max_iters {
+            let mut ch = false;
+            for &bb in &rpo {
+                for inst in &f.blocks[bb.index()].insts {
+                    match *inst {
+                        Inst::SlotStore { slot, val, .. } if !slot_esc[slot.index()] && is_fresh_non_zero(val) => {
+                            if !slot_has_fresh[slot.index()] {
+                                slot_has_fresh[slot.index()] = true;
+                                ch = true;
+                            }
+                        }
+                        Inst::SlotCopy { dst_slot, src_slot, .. }
+                            if !slot_esc[dst_slot.index()] && slot_has_fresh[src_slot.index()] =>
+                        {
+                            if !slot_has_fresh[dst_slot.index()] {
+                                slot_has_fresh[dst_slot.index()] = true;
+                                ch = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !ch {
+                sf_converged = true;
+                break;
+            }
+        }
+        if !sf_converged {
+            local_ret_fresh_noalias = false;
+        }
+    }
     for &bb in &rpo {
         let bi = bb.index();
         let blk = &f.blocks[bi];
@@ -1298,10 +1344,18 @@ fn scan_no_capture_local(
                             local_ret_fresh_noalias = false;
                         }
                     }
-                    Inst::SlotStore { slot, val, .. } if f.slots[slot.index()].escaped => {
+                    Inst::SlotStore { slot, val, .. } if slot_esc[slot.index()] => {
                         if is_fresh_non_zero(val) {
                             local_ret_fresh_noalias = false;
                         }
+                    }
+                    Inst::SlotCopy { dst_slot, src_slot, .. } if slot_esc[dst_slot.index()] => {
+                        if slot_has_fresh[src_slot.index()] {
+                            local_ret_fresh_noalias = false;
+                        }
+                    }
+                    Inst::SlotLoad { slot, .. } if !slot_esc[slot.index()] && slot_has_fresh[slot.index()] => {
+                        local_ret_fresh_noalias = false;
                     }
                     Inst::Call(ref ci) => {
                         let is_mem_write_dst_ext = matches!(
@@ -1326,7 +1380,6 @@ fn scan_no_capture_local(
                 | Inst::GlobalAddr { .. }
                 | Inst::ParamAddr { .. }
                 | Inst::SlotLoad { .. }
-                | Inst::SlotCopy { .. }
                 | Inst::Fence { .. }
                 | Inst::Prefetch { .. }
                 | Inst::Copy { .. }
@@ -1419,8 +1472,13 @@ fn scan_no_capture_local(
                     local_nc &= !derived[idx.index()];
                 }
                 Inst::SlotStore { slot, val, .. } => {
-                    if f.slots[slot.index()].escaped {
+                    if slot_esc[slot.index()] {
                         local_nc &= !derived[val.index()];
+                    }
+                }
+                Inst::SlotCopy { dst_slot, src_slot, .. } => {
+                    if slot_esc[dst_slot.index()] {
+                        local_nc &= !slot_derived[src_slot.index()];
                     }
                 }
                 Inst::Store { ty, ptr, off, val } => {
@@ -6557,5 +6615,182 @@ mod tests {
         let f1_opt = fns[1].as_ref().unwrap();
         f1_opt.verify().unwrap();
         assert_eq!(f1_opt.blocks.len(), 1, "f1 must collapse to 1 clean block with 0 lpads");
+    }
+
+    /// Wave 123 P0 (`fluent-uri-0.4.1` `uri_to_iri`, `#3461`):
+    /// Storing an entry param pointer (`Gpr(2)`) into an UNESCAPED slot (`s_tmp`), then `SlotCopy`ing
+    /// `s_tmp -> s_esc` (escaped, whose `StackAddr` is passed to a callee like `FlattenCompat::next`)
+    /// MUST clear `no_capture` / `arg_readonly` / `arg_access_max_bytes` on `Gpr(2)` (both 1-hop and
+    /// 2-hop `s_tmp -> s_mid -> s_esc`, and even if `s_esc.escaped` was stale `false` with `StackAddr`),
+    /// so caller DSE (`mem_opt::run_with_attrs`) NEVER deletes the caller's initializing `SlotStore`!
+    /// Also verifies `RET_FRESH` (`local_ret_fresh_noalias`) is cleared when a fresh `_malloc` pointer
+    /// escapes via `SlotStore(!escaped) -> SlotCopy(escaped) -> StackAddr -> Call`.
+    #[test]
+    fn wave123_slotcopy_into_escaped_slot_captures_param_and_fresh_alloc() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 8, funcs: 5, blocks: 8 }).unwrap();
+        m.n_funcs = 5;
+        let imp_iter_next = m.import("_fluent_iter_next").0;
+        let imp_malloc = m.import("_malloc").0;
+
+        // f0 (1-hop `SlotStore(s_tmp, v2) -> SlotCopy(s_esc, s_tmp) -> call ext(&s_esc)` — exact `remove_dot_segments$spec6717` shape!):
+        let mut f0 = SsaFn::new(0, "_w123_slotcopy_1hop".into());
+        {
+            let b0 = f0.new_block();
+            let s_tmp = f0.new_slot(16, 8, 0);
+            let s_esc = f0.new_slot(16, 8, 16);
+            f0.slots[s_esc.index()].escaped = true;
+            let v0 = f0.new_val(Ty::Ptr);
+            let v2 = f0.new_val(Ty::I64);
+            let v_sa = f0.new_val(Ty::Ptr);
+            let v_out = f0.new_val(Ty::I64);
+            f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, v0), (AbiReg::Gpr(2), Ty::I64, v2)];
+            f0.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: v0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: v2, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+                Inst::SlotStore { ty: Ty::I64, slot: s_tmp, off: 0, val: v2 },
+                Inst::SlotCopy { dst_slot: s_esc, dst_off: 0, src_slot: s_tmp, src_off: 0, len: 16 },
+                Inst::StackAddr { dst: v_sa, slot: s_esc, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(imp_iter_next),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, v_sa)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, v_out)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f0.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_out)]);
+        }
+
+        // f1 (2-hop `s_tmp -> s_mid -> s_esc` with stale `s_esc.escaped == false` but live `StackAddr(s_esc)`!):
+        let mut f1 = SsaFn::new(1, "_w123_slotcopy_2hop_stale_esc".into());
+        {
+            let b0 = f1.new_block();
+            let s_tmp = f1.new_slot(16, 8, 0);
+            let s_mid = f1.new_slot(16, 8, 16);
+            let s_esc = f1.new_slot(16, 8, 32);
+            // Deliberately leave `s_esc.escaped = false` to test `StackAddr`-backed `slot_esc` defense-in-depth!
+            let v2 = f1.new_val(Ty::Ptr);
+            let v_sa = f1.new_val(Ty::Ptr);
+            let v_out = f1.new_val(Ty::I64);
+            f1.params = vec![(AbiReg::Gpr(2), Ty::Ptr, v2)];
+            f1.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: v2, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+                Inst::SlotStore { ty: Ty::Ptr, slot: s_tmp, off: 0, val: v2 },
+                Inst::SlotCopy { dst_slot: s_mid, dst_off: 0, src_slot: s_tmp, src_off: 0, len: 16 },
+                Inst::SlotCopy { dst_slot: s_esc, dst_off: 0, src_slot: s_mid, src_off: 0, len: 16 },
+                Inst::StackAddr { dst: v_sa, slot: s_esc, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(imp_iter_next),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, v_sa)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, v_out)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f1.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_out)]);
+        }
+
+        // f2 (caller like `fluent_uri::normalize::normalize`: initializes `s_slice = [buf_ptr, buf_len]`
+        // and passes `&s_slice` in `Gpr(2)` to `f0` — `mem_opt` DSE MUST NOT delete `SlotStore(s_slice)`!):
+        let mut f2 = SsaFn::new(2, "_w123_normalize_caller".into());
+        {
+            let b0 = f2.new_block();
+            let s_slice = f2.new_slot(16, 8, 0);
+            f2.slots[s_slice.index()].escaped = true;
+            let p_buf = f2.new_val(Ty::Ptr);
+            let c_ptr = f2.new_val(Ty::I64);
+            let c_len = f2.new_val(Ty::I64);
+            let p_slice = f2.new_val(Ty::Ptr);
+            let p_slice_i64 = f2.new_val(Ty::I64);
+            let ret = f2.new_val(Ty::I64);
+            f2.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p_buf), (AbiReg::Gpr(1), Ty::I64, c_ptr)];
+            f2.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: p_buf, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: c_ptr, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Const { dst: c_len, ty: Ty::I64, val: 16 },
+                Inst::SlotStore { ty: Ty::I64, slot: s_slice, off: 0, val: c_ptr },
+                Inst::SlotStore { ty: Ty::I64, slot: s_slice, off: 8, val: c_len },
+                Inst::StackAddr { dst: p_slice, slot: s_slice, off: 0 },
+                Inst::Bitcast { dst: p_slice_i64, dst_ty: Ty::I64, src: p_slice },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_buf), (AbiReg::Gpr(2), Ty::I64, p_slice_i64)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, ret)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f2.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]);
+        }
+
+        // f3 (`local_ret_fresh_noalias` escape via `SlotStore(!escaped) -> SlotCopy(escaped) -> Call`):
+        // Returns fresh `_malloc` ptr, but leaks a copy of it into an escaped slot passed to an ext call!
+        let mut f3 = SsaFn::new(3, "_w123_fresh_escapes_via_slotcopy".into());
+        {
+            let b0 = f3.new_block();
+            let s_tmp = f3.new_slot(8, 8, 0);
+            let s_esc = f3.new_slot(8, 8, 8);
+            f3.slots[s_esc.index()].escaped = true;
+            let sz = f3.new_val(Ty::I64);
+            let ptr = f3.new_val(Ty::Ptr);
+            let sa = f3.new_val(Ty::Ptr);
+            let ignored = f3.new_val(Ty::I64);
+            f3.params = vec![(AbiReg::Gpr(0), Ty::I64, sz)];
+            f3.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(imp_malloc),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, ptr)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::SlotStore { ty: Ty::Ptr, slot: s_tmp, off: 0, val: ptr },
+                Inst::SlotCopy { dst_slot: s_esc, dst_off: 0, src_slot: s_tmp, src_off: 0, len: 8 },
+                Inst::StackAddr { dst: sa, slot: s_esc, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(imp_iter_next),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, sa)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, ignored)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f3.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, ptr)]);
+        }
+
+        let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3), None];
+        let (attrs, _, _) = analyze_and_prune_tracking_opts(&mut fns, &m, false);
+
+        assert!(!attrs[0].arg_no_capture(2), "1-hop SlotCopy into escaped slot MUST clear no_capture on Gpr(2)");
+        assert!(!attrs[0].arg_readonly(2), "1-hop SlotCopy into escaped slot MUST clear arg_readonly on Gpr(2)");
+        assert_eq!(
+            attrs[0].arg_access_max_bytes(2),
+            None,
+            "1-hop SlotCopy into escaped slot MUST leave arg_access_max_bytes(2) unbounded (None), not Some(0)!"
+        );
+
+        assert!(
+            !attrs[1].arg_no_capture(2),
+            "2-hop SlotCopy into StackAddr-escaped slot MUST clear no_capture on Gpr(2)"
+        );
+        assert_eq!(attrs[1].arg_access_max_bytes(2), None);
+
+        assert!(
+            !attrs[3].returns_fresh_alloc(),
+            "fresh _malloc ptr copied via SlotStore->SlotCopy(escaped)->Call MUST NOT infer RET_FRESH!"
+        );
+
+        let caller = fns[2].as_mut().unwrap();
+        let _ = crate::mem_opt::run_with_attrs(caller, Some(&attrs));
+        caller.verify().unwrap();
+        let kept_0 = caller.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotStore { off: 0, .. }));
+        let kept_8 = caller.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotStore { off: 8, .. }));
+        assert!(
+            kept_0 && kept_8,
+            "DSE MUST preserve caller's &[&buf] SlotStores (off 0 & 8) before calling f0:\n{}",
+            crate::dump::text(caller)
+        );
     }
 }

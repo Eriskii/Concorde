@@ -179,6 +179,7 @@ impl Expander {
             attr_names_scanned: p.attr_names_scanned,
             attr_uses_rev: 0,
             attr_pending: p.attr_pending,
+            attr_value_pending: vec![],
             generic_assert: Default::default(),
             lanes: vec![],
             bg_drops: BgDrops::default(),

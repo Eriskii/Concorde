@@ -2809,3 +2809,292 @@ fn expr_fragment_accepts_leading_or_pat_in_for_and_let_like_anyhow_ensure() {
     assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
     assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
 }
+
+#[test]
+fn portable_atomic_aarch64_inline_asm_lse_and_llsc_blocks() {
+    let src = r#"
+        #[rustc_builtin_macro] macro_rules! concat { () => {}; }
+        #[rustc_builtin_macro] macro_rules! asm { () => {}; }
+
+        macro_rules! start_lse {
+            () => { ".arch_extension lse" };
+        }
+
+        pub unsafe fn cas_add(dst: *mut u128, val_lo: u64, val_hi: u64) -> (u64, u64) {
+            let (mut prev_lo, mut prev_hi): (u64, u64);
+            asm!(
+                start_lse!(),
+                "ldp x6, x7, [{dst}]",
+                "2:",
+                    "mov {tmp_lo}, x6",
+                    "mov {tmp_hi}, x7",
+                    "adds x4, x6, {val_lo}",
+                    "adc x5, x7, {val_hi}",
+                    concat!("casp", "a", "l", " x6, x7, x4, x5, [{dst}]"),
+                    "cmp {tmp_hi}, x7",
+                    "ccmp {tmp_lo}, x6, #0, eq",
+                    "b.ne 2b",
+                dst = in(reg) dst,
+                val_lo = in(reg) val_lo,
+                val_hi = in(reg) val_hi,
+                tmp_lo = out(reg) _,
+                tmp_hi = out(reg) _,
+                out("x6") prev_lo,
+                out("x7") prev_hi,
+                out("x4") _,
+                out("x5") _,
+                options(nostack),
+            );
+            (prev_lo, prev_hi)
+        }
+
+        pub unsafe fn llsc_cmpxchg(
+            dst: *mut u128,
+            old_lo: u64,
+            old_hi: u64,
+            new_lo: u64,
+            new_hi: u64,
+        ) -> (u64, u64) {
+            let (mut prev_lo, mut prev_hi): (u64, u64);
+            asm!(
+                "2:",
+                    "ldaxp {prev_lo}, {prev_hi}, [{dst}]",
+                    "cmp {prev_lo}, {old_lo}",
+                    "ccmp {prev_hi}, {old_hi}, #0, eq",
+                    "csel {tmp_lo}, {new_lo}, {prev_lo}, eq",
+                    "csel {tmp_hi}, {new_hi}, {prev_hi}, eq",
+                    "stlxp {r:w}, {tmp_lo}, {tmp_hi}, [{dst}]",
+                    "cbnz {r:w}, 2b",
+                dst = in(reg) dst,
+                old_lo = in(reg) old_lo,
+                old_hi = in(reg) old_hi,
+                new_lo = in(reg) new_lo,
+                new_hi = in(reg) new_hi,
+                prev_lo = out(reg) prev_lo,
+                prev_hi = out(reg) prev_hi,
+                r = out(reg) _,
+                tmp_lo = out(reg) _,
+                tmp_hi = out(reg) _,
+                options(nostack),
+            );
+            (prev_lo, prev_hi)
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(src, 2021, false);
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 2);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(ex.inline_asms.len(), 2);
+    // `.arch_extension lse` emits 0 words: 9 instructions total in `cas_add`, `b.ne 2b` jumps back 7 insns (-7).
+    assert_eq!(ex.inline_asms[0].insns.len(), 9);
+    assert_eq!(ex.inline_asms[0].insns[8], 0x5400_0001 | (((-7i32 as u32) & 0x7_FFFF) << 5));
+    // 7 instructions in `llsc_cmpxchg`, `cbnz` jumps back 6 insns (-6).
+    assert_eq!(ex.inline_asms[1].insns.len(), 7);
+}
+
+#[test]
+fn combine_derive_with_dollar_crate_in_where_clause_parses() {
+    let src = r#"
+        #[rustc_builtin_macro] macro_rules! Clone { () => {}; }
+        #[rustc_builtin_macro] macro_rules! Copy { () => {}; }
+
+        pub mod stream {
+            pub trait StreamOnce { type Token; type Range; type Position; type Error; }
+            pub trait Stream: StreamOnce {}
+        }
+        pub mod error {
+            pub trait ParseError<T, R, P> {}
+        }
+
+        macro_rules! combine_parser_impl {
+            ($(#[$derive:meta])* pub struct $name:ident; [$($tp:tt)*] ($input:ty)) => {
+                $(#[$derive])*
+                pub struct $name<$($tp)*>
+                where
+                    <$input as $crate::stream::StreamOnce>::Error:
+                        $crate::error::ParseError<
+                            <$input as $crate::stream::StreamOnce>::Token,
+                            <$input as $crate::stream::StreamOnce>::Range,
+                            <$input as $crate::stream::StreamOnce>::Position,
+                        >,
+                    $input: $crate::stream::Stream,
+                {
+                    pub x: u8,
+                }
+            };
+        }
+
+        combine_parser_impl! {
+            #[derive(Copy, Clone)]
+            pub struct Digit;
+            [Input]
+            (Input)
+        }
+    "#;
+    let (ex, _syn) = expand_snippet(src, 2021, false);
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let derived: String = ex
+        .expansions
+        .iter()
+        .filter(|e| e.macro_id == concorde_expand::arena::NONE)
+        .map(|e| tokens_to_string(&ex.toks, &ex.src, &ex.syms, e.lo as usize, e.hi as usize))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(derived.contains("crate::stream::StreamOnce"), "expected resolved crate path in derive:\n{derived}");
+    assert!(!derived.contains("as $crate"), "raw $crate leaked into derive:\n{derived}");
+}
+
+#[test]
+fn crc_derive_clone_preserves_gat_args_on_associated_type_projection() {
+    let src = r#"
+        #[rustc_builtin_macro] macro_rules! Clone { () => {}; }
+
+        pub trait Implementation {
+            type Data<W>;
+        }
+
+        #[derive(Clone)]
+        pub struct Crc<W, I: Implementation> {
+            data: I::Data<W>,
+        }
+    "#;
+    let (ex, _syn) = expand_snippet(src, 2021, false);
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let derived: String = ex
+        .expansions
+        .iter()
+        .filter(|e| e.macro_id == concorde_expand::arena::NONE)
+        .map(|e| tokens_to_string(&ex.toks, &ex.src, &ex.syms, e.lo as usize, e.hi as usize))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(derived.contains("I::Data < W >:"), "expected GAT bound `I::Data < W >:` in derive:\n{derived}");
+    assert!(!derived.contains("I::Data :"), "truncated non-GAT bound leaked:\n{derived}");
+}
+
+#[test]
+fn ring_link_name_eagerly_expands_nested_user_macros_in_attr() {
+    let src = r#"
+        #[rustc_builtin_macro] macro_rules! concat { () => {}; }
+        #[rustc_builtin_macro] macro_rules! stringify { () => {}; }
+        #[rustc_builtin_macro] macro_rules! env { () => {}; }
+
+        macro_rules! core_name_and_version {
+            () => {
+                concat!(
+                    env!("CARGO_PKG_NAME"),
+                    "_core_",
+                    env!("CARGO_PKG_VERSION_MAJOR"),
+                    "_",
+                    env!("CARGO_PKG_VERSION_MINOR"),
+                    "_",
+                    env!("CARGO_PKG_VERSION_PATCH"),
+                    "_",
+                    env!("CARGO_PKG_VERSION_PRE"),
+                )
+            };
+        }
+
+        macro_rules! prefix {
+            () => { concat!(core_name_and_version!(), "_") };
+        }
+
+        macro_rules! prefixed_item {
+            { $attr:ident $name:ident { $item:item } } => {
+                #[$attr = concat!(prefix!(), stringify!($name))]
+                $item
+            };
+        }
+
+        extern "C" {
+            prefixed_item! {
+                link_name
+                CRYPTO_memcmp
+                {
+                    fn CRYPTO_memcmp(a: *const u8, b: *const u8, len: usize) -> i32;
+                }
+            }
+        }
+
+        #[unsafe(export_name = concat!(prefix!(), "exported"))]
+        pub fn exported() {}
+
+        #[cfg_attr(all(), link_name = concat!(prefix!(), "cfg_sym"))]
+        extern "C" {
+            fn cfg_sym();
+        }
+
+        pub fn body_extern() {
+            extern "C" {
+                prefixed_item! {
+                    link_name
+                    bssl_constant_time_test_main
+                    {
+                        fn bssl_constant_time_test_main() -> i32;
+                    }
+                }
+            }
+            let _ = bssl_constant_time_test_main;
+        }
+    "#;
+    let bytes = src.as_bytes();
+    let lex = CpuLexer::new(1).lex_blocking(bytes, &[0, bytes.len() as u32]).unwrap();
+    let mut toks = Toks {
+        kind: lex.kind().to_vec(),
+        flags: lex.flags().to_vec(),
+        lo: lex.lo().to_vec().into(),
+        hi: lex.hi().to_vec().into(),
+        aux: lex.aux().to_vec(),
+        ctx: vec![0; lex.kind().len()],
+    };
+    let src_buf = Source::new(bytes.to_vec());
+    let syms = Symbols::new(lex.sym_lo().to_vec(), lex.sym_hi().to_vec());
+    let mut syn = Syn::new(1).unwrap();
+    let parsed = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+    assert!(parsed.errors.is_empty());
+    toks.ctx.resize(toks.len(), 0);
+    let mut ex = Expander::new(ExpandInput {
+        toks,
+        src: src_buf,
+        syms,
+        arena: parsed.arena.into_arena(),
+        crates: vec![CrateInfo {
+            name: "ring".into(),
+            edition: 2021,
+            root: 0,
+            cfg: concorde_expand::cfg::CfgSet::default(),
+            env: vec![
+                ("CARGO_PKG_NAME".into(), "ring".into()),
+                ("CARGO_PKG_VERSION_MAJOR".into(), "0".into()),
+                ("CARGO_PKG_VERSION_MINOR".into(), "17".into()),
+                ("CARGO_PKG_VERSION_PATCH".into(), "14".into()),
+                ("CARGO_PKG_VERSION_PRE".into(), String::new()),
+            ],
+            deps: vec![],
+        }],
+    });
+    ex.start();
+    ex.run(&mut syn, 64).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let attrs: Vec<String> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::ATTR && !ex.is_dead(i))
+        .map(|i| tokens_to_string(&ex.toks, &ex.src, &ex.syms, ex.arena.tok_lo[i] as usize, ex.arena.tok_hi[i] as usize))
+        .collect();
+    let joined = attrs.join("\n");
+    assert!(joined.contains(r#"#[link_name = "ring_core_0_17_14__CRYPTO_memcmp"]"#), "attrs:\n{joined}");
+    assert!(joined.contains(r#"#[unsafe(export_name = "ring_core_0_17_14__exported")]"#), "attrs:\n{joined}");
+    assert!(joined.contains(r#"#[cfg_attr(all(), link_name = "ring_core_0_17_14__cfg_sym")]"#), "attrs:\n{joined}");
+    assert!(joined.contains(r#"#[link_name = "ring_core_0_17_14__bssl_constant_time_test_main"]"#), "attrs:\n{joined}");
+}

@@ -59,6 +59,13 @@ pub enum Shape {
     /// Virtual zero-store root for multi-register `Ret` or sibling `Phi` backedge tuples (`1x` or `2x V128`):
     /// its child bundles stay externally visible in `wanted()`, automatically emitting `VecExtract` into the original `Val`s.
     TupleOut,
+    /// Root for a 2x`I64` -> `V128` vector build (`VecInsert(VecSplat(I64, lo), 1, hi)`), e.g. feeding lifted NEON
+    /// `vpmaxq_u8`/`vqtbl1q_u8`/`vqtbl2q_u8` (`memchr`, `bstr`, `base64-simd`, `uuid-simd`): replaces the build with
+    /// the packed `V128` directly via `Inst::Copy`.
+    VecPack,
+    /// Two 64-bit `OP_SIMD64` sequences (`VecExtract(I64, 0, [VecUn(Not)?] VecBin(sub_elem, op, va, vb))`)
+    /// packed directly into one native 128-bit `VecBin(sub_elem, op)` (+ `VecUn(Not)` when `.2 == true`).
+    Simd64Bin(VecElem, VecBinOp, bool),
     Load,
     /// Stride-2 or stride-4 AoS deinterleave load (`(stride, field)` with `field < stride`) into 1 full `V128`.
     LoadStride(u8, u8),
@@ -275,8 +282,68 @@ fn split(t: &Tree, inst: &Inst) -> Option<Split> {
         Inst::FltToInt { dst_ty, src_ty, signed, src, .. } if src_ty.bits() == dst_ty.bits() => {
             (Shape::ToInt(e(src_ty)?, signed), e(dst_ty)?, vec![(e(src_ty)?, V(src))])
         }
+        Inst::VecExtract { dst_ty: crate::ir::Ty::I64, elem: VecElem::I64, lane: 0, vec, .. } => {
+            let (sub_elem, sub_op, inv, ..) = match_simd64_lane(t.w.f, t.w.defs, vec)?;
+            (Shape::Simd64Bin(sub_elem, sub_op, inv), VecElem::I64, vec![])
+        }
         _ => return None,
     })
+}
+
+/// Operand of a 64-bit `OP_SIMD64` sequence whose low and high 64-bit halves are identical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Simd64Operand {
+    /// `VecSplat(I64, src)` -> scalar `I64` lane input (`splat_val`, `src`).
+    Splat64(Val, Val),
+    /// `VecConst { lo, hi }` with `lo == hi` -> 64-bit constant lane input.
+    Const64(u64),
+    /// Duplicated `V128` vector (`VecSplat(I8|I16|I32, _)`, e.g. GVN-folded needle splat) usable directly as `Whole`.
+    DupVec(Val),
+}
+
+fn simd64_operand(f: &crate::ir::SsaFn, defs: &crate::scev::Defs, v: Val) -> Option<Simd64Operand> {
+    match *defs.inst(f, v)? {
+        Inst::VecSplat { elem: VecElem::I64, src, .. } => Some(Simd64Operand::Splat64(v, src)),
+        Inst::VecConst { lo, hi, .. } if lo == hi => Some(Simd64Operand::Const64(lo)),
+        Inst::VecSplat { .. } => Some(Simd64Operand::DupVec(v)),
+        _ => None,
+    }
+}
+
+/// Matches the `[VecUn(Not)?] VecBin(sub_elem, cmp_op, va, vb)` tree emitted by `lift.rs` for `OP_SIMD64`.
+/// Returns `(sub_elem, sub_op, inv, bin_val, un_val, va_op, vb_op)`.
+#[allow(clippy::type_complexity)]
+fn match_simd64_lane(
+    f: &crate::ir::SsaFn,
+    defs: &crate::scev::Defs,
+    vec: Val,
+) -> Option<(VecElem, VecBinOp, bool, Val, Option<Val>, Simd64Operand, Simd64Operand)> {
+    let (inv, un_val, bin_val) = match *defs.inst(f, vec)? {
+        Inst::VecUn { op: VecUnOp::Not, src, .. } => (true, Some(vec), src),
+        _ => (false, None, vec),
+    };
+    let Inst::VecBin {
+        elem: sub_elem,
+        op:
+            sub_op @ (VecBinOp::CmEq
+            | VecBinOp::CmLtS
+            | VecBinOp::CmGtS
+            | VecBinOp::CmGeS
+            | VecBinOp::CmGtU
+            | VecBinOp::CmGeU),
+        lhs: va,
+        rhs: vb,
+        ..
+    } = *defs.inst(f, bin_val)?
+    else {
+        return None;
+    };
+    if sub_elem.is_float() || sub_elem == VecElem::I64 {
+        return None;
+    }
+    let op_a = simd64_operand(f, defs, va)?;
+    let op_b = simd64_operand(f, defs, vb)?;
+    Some((sub_elem, sub_op, inv, bin_val, un_val, op_a, op_b))
 }
 
 fn abs_select(t: &Tree, ty: crate::ir::Ty, cond: Val, tval: Val, fval: Val) -> Option<Split> {
@@ -448,6 +515,17 @@ impl<'a> Tree<'a> {
         self.pre.is_some_and(|(p, dom)| dom.dominates(self.w.defs.block(v), p))
     }
 
+    /// Whether every lane of a `Kind::Gather` is already available before the loop (constants or loop-invariant
+    /// values dominated by `pre`), so the gather can be hoisted into `pre` at zero per-iteration cost (`glam` `Mat4`!).
+    pub fn gather_before_loop(&self, lanes: &[Arg]) -> bool {
+        self.pre.is_some()
+            && !lanes.is_empty()
+            && lanes.iter().all(|&a| match a {
+                Arg::Imm(_) => true,
+                Arg::Val(v) => self.before_loop(v),
+            })
+    }
+
     pub fn inst(&self, at: u32) -> &'a Inst {
         &self.w.f.blocks[self.seg.block].insts[self.seg.start + at as usize]
     }
@@ -507,6 +585,13 @@ impl<'a> Tree<'a> {
             Shape::TupleOut => {
                 let bits = n * elem.bits() as usize;
                 (bits == 128 || bits == 256) && has(VecOp::Lane, elem)
+            }
+            Shape::VecPack => n == 2 && elem == VecElem::I64,
+            Shape::Simd64Bin(sub_elem, sub_op, inv) => {
+                n == 2
+                    && elem == VecElem::I64
+                    && has(VecOp::Bin(sub_op), sub_elem)
+                    && (!inv || has(VecOp::Un(VecUnOp::Not), sub_elem))
             }
             Shape::BoolCmpReduce { is_and, is_eq, .. } => {
                 let bits = n * elem.bits() as usize;
@@ -866,11 +951,28 @@ impl<'a> Tree<'a> {
         Some(())
     }
 
+    /// Root for a 2x`I64` -> `V128` vector build (`VecInsert(VecSplat(I64, lo), 1, hi)`), replacing the build
+    /// directly with the packed `V128` when `[lo, hi]` forms a profitable vector tree (never a `Gather`/`Splat`).
+    pub fn grow_vec_pack(&mut self, members: Vec<u32>, lanes: Vec<Arg>) -> Option<()> {
+        if lanes.len() != 2 {
+            return None;
+        }
+        let n = self.bundle(Shape::VecPack, VecElem::I64, Vec::new(), members)?;
+        let v = self.value(lanes, VecElem::I64, 0);
+        if matches!(self.nodes[v].kind, Kind::Gather | Kind::Splat(_)) {
+            self.cut(n);
+            return None;
+        }
+        self.nodes[n].args.push(v);
+        Some(())
+    }
+
     /// Adds a bundle, unless its instructions cannot be done at one time.
     fn bundle(&mut self, shape: Shape, elem: VecElem, lanes: Vec<Arg>, members: Vec<u32>) -> Option<usize> {
         let n = self.nodes.len();
         let lane_cnt = match shape {
             Shape::Reduce(_, l) | Shape::OrderedReduce(_, l) | Shape::BoolCmpReduce { lanes: l, .. } => l as usize,
+            Shape::VecPack => 2,
             _ if !lanes.is_empty() => lanes.len(),
             _ => members.len(),
         };
@@ -906,6 +1008,8 @@ impl<'a> Tree<'a> {
                 Shape::Reduce(..)
                     | Shape::OrderedReduce(..)
                     | Shape::BoolCmpReduce { .. }
+                    | Shape::VecPack
+                    | Shape::Simd64Bin(..)
                     | Shape::Bin(
                         VecBinOp::MinS
                             | VecBinOp::MaxS
@@ -1026,6 +1130,9 @@ impl<'a> Tree<'a> {
         if shape == Shape::Load {
             return self.load(lanes, elem, members, &parts);
         }
+        if let Shape::Simd64Bin(sub_elem, sub_op, inv) = shape {
+            return self.simd64_bin(lanes, sub_elem, sub_op, inv, members, &parts, depth);
+        }
         if parts.iter().any(|p| p.0 != shape || p.1 != elem) {
             shape = mixed(&parts)?;
         }
@@ -1036,6 +1143,8 @@ impl<'a> Tree<'a> {
                 | Shape::StoreInterleave2
                 | Shape::StoreInterleave4
                 | Shape::Reduce(..)
+                | Shape::VecPack
+                | Shape::Simd64Bin(..)
                 | Shape::Cmp(..)
                 | Shape::MaskBin(..)
                 | Shape::MaskNot
@@ -1351,6 +1460,107 @@ impl<'a> Tree<'a> {
         Some(self.nodes.len() - 1)
     }
 
+    /// Packs two 64-bit `OP_SIMD64` comparison sequences (`VecExtract(I64, 0, [VecUn(Not)?] VecBin(sub_elem, sub_op))`)
+    /// directly into one native 128-bit `VecBin(sub_elem, sub_op)` (+ `VecUn(Not)` when `inv`), eliminating all
+    /// `dup.2d` / `mov.d` GPR↔NEON domain crossings on `memchr`, `bstr`, `base64-simd`, and `uuid-simd`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn simd64_bin(
+        &mut self,
+        lanes: Vec<Arg>,
+        sub_elem: VecElem,
+        sub_op: VecBinOp,
+        inv: bool,
+        mut members: Vec<u32>,
+        parts: &[(Shape, VecElem, Vec<(VecElem, Arg)>)],
+        depth: u32,
+    ) -> Option<usize> {
+        let shape = Shape::Simd64Bin(sub_elem, sub_op, inv);
+        if lanes.len() != 2 || parts.iter().any(|p| p.0 != shape) {
+            return None;
+        }
+        let mut info = Vec::with_capacity(2);
+        for &m in &members {
+            let Inst::VecExtract { vec, .. } = *self.inst(m) else { return None };
+            let (_, _, _, bin_val, un_val, op_a, op_b) = match_simd64_lane(self.w.f, self.w.defs, vec)?;
+            info.push((bin_val, un_val, op_a, op_b));
+        }
+        let (bin0, un0, a0, b0) = info[0];
+        let (bin1, un1, mut a1, mut b1) = info[1];
+        // For commutative `CmEq`, align `DupVec` with `DupVec` or higher `alike` score across lanes.
+        if sub_op == VecBinOp::CmEq {
+            let score = |x: Simd64Operand, y: Simd64Operand| -> i32 {
+                match (x, y) {
+                    (Simd64Operand::DupVec(u), Simd64Operand::DupVec(v)) if u == v => 20,
+                    (Simd64Operand::Splat64(_, u), Simd64Operand::Splat64(_, v)) => self.alike(Arg::Val(u), Arg::Val(v), 2),
+                    (Simd64Operand::Const64(_), Simd64Operand::Const64(_)) => 4,
+                    _ => -10,
+                }
+            };
+            if score(a0, b1) + score(b0, a1) > score(a0, a1) + score(b0, b1) {
+                std::mem::swap(&mut a1, &mut b1);
+            }
+        }
+        // Absorb single-use internal `VecUn(Not)` and `VecBin` (and single-use `VecSplat(I64)`) in `seg`.
+        let mut absorb = |v: Val| {
+            if self.uses[v.index()] == 1
+                && let Some(idx) = self.seg.find(self.w.defs, v)
+                && !members.contains(&idx)
+                && self.owner[idx as usize] == NONE
+            {
+                members.push(idx);
+            }
+        };
+        for (bin_val, un_val, op_a, op_b) in [(bin0, un0, a0, b0), (bin1, un1, a1, b1)] {
+            if let Some(u) = un_val {
+                absorb(u);
+            }
+            absorb(bin_val);
+            if let Simd64Operand::Splat64(sv, _) = op_a {
+                absorb(sv);
+            }
+            if let Simd64Operand::Splat64(sv, _) = op_b {
+                absorb(sv);
+            }
+        }
+        let start = self.nodes.len();
+        let n = self.bundle(shape, VecElem::I64, lanes, members)?;
+        for (x, y) in [(a0, a1), (b0, b1)] {
+            let arg_node = match (x, y) {
+                (Simd64Operand::DupVec(u), Simd64Operand::DupVec(v)) if u == v => {
+                    if let Some(existing) = self.nodes.iter().position(|nd| nd.kind == Kind::Whole(u)) {
+                        existing
+                    } else if self.nodes.len() < MAX_NODES {
+                        self.nodes.push(Node {
+                            kind: Kind::Whole(u),
+                            elem: VecElem::I64,
+                            lanes: Vec::new(),
+                            members: Vec::new(),
+                            args: Vec::new(),
+                        });
+                        self.nodes.len() - 1
+                    } else {
+                        self.cut(start);
+                        return None;
+                    }
+                }
+                (Simd64Operand::DupVec(_), _) | (_, Simd64Operand::DupVec(_)) => {
+                    self.cut(start);
+                    return None;
+                }
+                (x, y) => {
+                    let to_arg = |op: Simd64Operand| match op {
+                        Simd64Operand::Splat64(_, s) => Arg::Val(s),
+                        Simd64Operand::Const64(c) => Arg::Imm(c),
+                        Simd64Operand::DupVec(_) => unreachable!(),
+                    };
+                    self.value(vec![to_arg(x), to_arg(y)], VecElem::I64, depth + 1)
+                }
+            };
+            self.nodes[n].args.push(arg_node);
+        }
+        Some(n)
+    }
+
     // ── Operands of commutative operations ──
 
     /// Swaps operands so that those of neighbouring lanes go together.
@@ -1432,6 +1642,134 @@ impl<'a> Tree<'a> {
         matches!((lane(x), lane(y)), (Some((a, i)), Some((b, j))) if a == b && j == i + 1)
     }
 
+    /// Collects all `VecSplat(I64, src)` values whose uses are 100% consumed by `Shape::Simd64Bin` bundles in this
+    /// tree (including multi-use splats shared across sibling `Simd64Bin`s like `memchr::Three`).
+    fn dead_simd64_splats(&self) -> Vec<(Val, Val)> {
+        let mut hits: Vec<(Val, Val, u32)> = Vec::new();
+        for n in &self.nodes {
+            if !matches!(n.kind, Kind::Bundle(Shape::Simd64Bin(..))) {
+                continue;
+            }
+            for &m in &n.members[..n.lanes.len().min(n.members.len())] {
+                let Inst::VecExtract { vec, .. } = *self.inst(m) else { continue };
+                let Some((_, _, _, bin_val, un_val, op_a, op_b)) = match_simd64_lane(self.w.f, self.w.defs, vec) else {
+                    continue;
+                };
+                if self.uses[bin_val.index()] != 1 || un_val.is_some_and(|u| self.uses[u.index()] != 1) {
+                    continue;
+                }
+                for op in [op_a, op_b] {
+                    if let Simd64Operand::Splat64(sv, src) = op {
+                        if let Some(e) = hits.iter_mut().find(|x| x.0 == sv) {
+                            e.2 += 1;
+                        } else {
+                            hits.push((sv, src, 1));
+                        }
+                    }
+                }
+            }
+        }
+        hits.into_iter().filter(|&(sv, _, c)| c >= self.uses[sv.index()]).map(|(sv, src, _)| (sv, src)).collect()
+    }
+
+    /// If `v` is an externally-wanted scalar lane inside a loop block whose remaining external uses all live under
+    /// a single unique-predecessor successor `succ_bb` (e.g. `memchr`'s cold match-exit block), returns `Some(succ_bb)`
+    /// so `slp/emit.rs` can sink the `VecExtract` out of the hot loop completely!
+    pub fn sink_extract_target(&self, v: Val) -> Option<BlockId> {
+        let (_, dom) = self.pre?;
+        let src_bb = BlockId(self.seg.block as u32);
+        let mut succs: Vec<BlockId> = Vec::new();
+        self.w.f.blocks[self.seg.block].for_each_succ(|s| {
+            if s != src_bb && self.w.preds[s.index()].as_slice() == [src_bb] && !succs.contains(&s) {
+                succs.push(s);
+            }
+        });
+        if succs.is_empty() {
+            return None;
+        }
+        // Reject if `v` has any external use remaining in `src_bb` (phis, unowned insts, or terminator).
+        let src = &self.w.f.blocks[self.seg.block];
+        for phi in &src.phis {
+            if phi.args.iter().any(|&(_, a)| a == v) {
+                return None;
+            }
+        }
+        let mut hit = false;
+        src.term.for_each_use(|u| {
+            if u == v {
+                hit = true;
+            }
+        });
+        if hit {
+            return None;
+        }
+        for (idx, inst) in src.insts.iter().enumerate() {
+            let owned = idx >= self.seg.start && idx < self.seg.end && self.owner[idx - self.seg.start] != NONE;
+            if owned {
+                continue;
+            }
+            inst.for_each_use(|u| {
+                if u == v {
+                    hit = true;
+                }
+            });
+            if hit {
+                return None;
+            }
+        }
+        // Every external use in other blocks must be dominated by the SAME unique-predecessor successor `target`
+        // (and not reside in `target.phis`, since the sunk `VecExtract` is inserted at `target.insts[0]`).
+        let mut target: Option<BlockId> = None;
+        for (bi, blk) in self.w.f.blocks.iter().enumerate() {
+            if bi == self.seg.block {
+                continue;
+            }
+            let bb = BlockId(bi as u32);
+            let mut in_phi = false;
+            for phi in &blk.phis {
+                if phi.args.iter().any(|&(_, a)| a == v) {
+                    in_phi = true;
+                    break;
+                }
+            }
+            let mut in_body = false;
+            if !in_phi {
+                for inst in &blk.insts {
+                    inst.for_each_use(|u| {
+                        if u == v {
+                            in_body = true;
+                        }
+                    });
+                    if in_body {
+                        break;
+                    }
+                }
+                if !in_body {
+                    blk.term.for_each_use(|u| {
+                        if u == v {
+                            in_body = true;
+                        }
+                    });
+                }
+            }
+            if !in_phi && !in_body {
+                continue;
+            }
+            let dom_succ = succs.iter().copied().find(|&s| dom.dominates(s, bb))?;
+            if in_phi && bb == dom_succ {
+                return None;
+            }
+            if let Some(prev) = target {
+                if prev != dom_succ {
+                    return None;
+                }
+            } else {
+                target = Some(dom_succ);
+            }
+        }
+        target
+    }
+
     // ── Cost ──
 
     /// How many uses of each lane of the bundles the tree itself replaces; the others need the lane as a scalar.
@@ -1441,12 +1779,14 @@ impl<'a> Tree<'a> {
             if !matches!(n.kind, Kind::Bundle(_)) || matches!(n.kind, Kind::Bundle(Shape::TupleOut)) {
                 continue;
             }
-            for &a in &n.args {
-                // (In another order, some lanes may be there twice and others not at all.)
-                if let Kind::Bundle(_) | Kind::Perm(_) = self.nodes[a].kind {
-                    for l in &self.nodes[a].lanes {
-                        if let Arg::Val(v) = *l {
-                            inside.push((v, 1));
+            if !matches!(n.kind, Kind::Bundle(Shape::Simd64Bin(..))) {
+                for &a in &n.args {
+                    // (In another order, some lanes may be there twice and others not at all.)
+                    if let Kind::Bundle(_) | Kind::Perm(_) = self.nodes[a].kind {
+                        for l in &self.nodes[a].lanes {
+                            if let Arg::Val(v) = *l {
+                                inside.push((v, 1));
+                            }
                         }
                     }
                 }
@@ -1469,6 +1809,9 @@ impl<'a> Tree<'a> {
                     self.inst(m).for_each_use(|v| inside.push((v, 1)));
                 }
             }
+        }
+        for (_, src) in self.dead_simd64_splats() {
+            inside.push((src, 1));
         }
         inside.sort_unstable();
         let mut out = Vec::new();
@@ -1574,6 +1917,12 @@ impl<'a> Tree<'a> {
                         saved - (cmp_cost + combine + inv + 6)
                     }
                     Shape::TupleOut => 0,
+                    Shape::VecPack => 4 * n.members.len() as i32,
+                    Shape::Simd64Bin(_, _, inv) => {
+                        let inv_cost = if inv { 2 } else { 0 };
+                        // Replaces 2x (`VecBin` + `VecExtract` + optional `VecUn(Not)`) with 1x (`VecBin` + optional `Not`).
+                        2 * (6 + inv_cost) - (2 + inv_cost)
+                    }
                     Shape::Load => memory - 2 - self.address_cost(n),
                     Shape::LoadStride(stride, field) => {
                         let unzip = if supports(self.target, VecOp::Bin(VecBinOp::UnzipEven), n.elem) { 2 } else { 6 };
@@ -1683,9 +2032,13 @@ impl<'a> Tree<'a> {
                     }
                 }
                 Kind::Gather => {
-                    let each = if n.elem.is_float() { 2 } else { 4 };
-                    let free = if n.elem.is_float() { 1 } else { 0 };
-                    -each * (count - free)
+                    if self.gather_before_loop(&n.lanes) {
+                        0
+                    } else {
+                        let each = if n.elem.is_float() { 2 } else { 4 };
+                        let free = if n.elem.is_float() { 1 } else { 0 };
+                        -each * (count - free)
+                    }
                 }
                 Kind::Whole(_) => {
                     // Single-use `VecExtract` lanes absorbed via a full-width `Whole` disappear (dual of `wanted()`).
@@ -1713,7 +2066,14 @@ impl<'a> Tree<'a> {
                 },
             };
         }
+        // Every `VecSplat(I64)` whose uses are 100% eliminated by `Simd64Bin` bundles saves 1 GPR->NEON crossing (`+4`).
+        gain += 4 * self.dead_simd64_splats().len() as i32;
         for (n, k) in self.wanted() {
+            if let Arg::Val(v) = self.nodes[n].lanes[k]
+                && self.sink_extract_target(v).is_some()
+            {
+                continue;
+            }
             gain -= match self.nodes[n].elem.is_float() {
                 true if k == 0 => 0,
                 true => 2,

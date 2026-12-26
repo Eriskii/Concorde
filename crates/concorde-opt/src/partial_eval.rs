@@ -6478,16 +6478,34 @@ pub(crate) fn fold_value_if_chains_in_fn_for_target(f: &mut SsaFn, target: OptTa
         return 0;
     }
     let (allow_vec_tbl, use_vec_const) = vec_tbl_caps(target);
-    let preds = f.preds();
+    let mut preds = f.preds();
     let mut const_val: Vec<Option<u64>> = vec![None; f.val_ty.len()];
+    let mut val_uses: Vec<u32> = vec![0; f.val_ty.len()];
     for b in &f.blocks {
+        for phi in &b.phis {
+            for &(_, v) in &phi.args {
+                if let Some(c) = val_uses.get_mut(v.index()) {
+                    *c = c.saturating_add(1);
+                }
+            }
+        }
         for inst in &b.insts {
             if let Inst::Const { dst, ty, val } = *inst
                 && ty.is_scalar_gpr()
             {
                 const_val[dst.index()] = Some(val & ty.mask_u64());
             }
+            inst.for_each_use(|v| {
+                if let Some(c) = val_uses.get_mut(v.index()) {
+                    *c = c.saturating_add(1);
+                }
+            });
         }
+        b.term.for_each_use(|v| {
+            if let Some(c) = val_uses.get_mut(v.index()) {
+                *c = c.saturating_add(1);
+            }
+        });
     }
 
     #[derive(Clone, Copy)]
@@ -6515,18 +6533,25 @@ pub(crate) fn fold_value_if_chains_in_fn_for_target(f: &mut SsaFn, target: OptTa
                 && dst == lhs
                 && sty == ty
             {
-                Some((base_x, sub_lo & mask))
+                Some((dst, base_x, sub_lo & mask))
             } else {
                 None
             }
         });
         if !is_head {
-            let allowed = if sub_def.is_some() { 1 } else { 0 };
+            let allowed = if let Some((sub_dst, _, _)) = sub_def {
+                if val_uses.get(sub_dst.index()).copied().unwrap_or(u32::MAX) != 1 {
+                    return None;
+                }
+                1
+            } else {
+                0
+            };
             if blk.insts.len() != allowed {
                 return None;
             }
         }
-        let (x, lo, hi, arm_bb, next_bb) = if let Some((base_x, lo)) = sub_def {
+        let (x, lo, hi, arm_bb, next_bb) = if let Some((_, base_x, lo)) = sub_def {
             match op {
                 ICmpOp::ULe => (base_x, lo, lo.checked_add(imm_m)?, then_bb, else_bb),
                 ICmpOp::ULt if imm_m > 0 => (base_x, lo, lo.checked_add(imm_m - 1)?, then_bb, else_bb),
@@ -6584,7 +6609,7 @@ pub(crate) fn fold_value_if_chains_in_fn_for_target(f: &mut SsaFn, target: OptTa
     let mut folded = 0usize;
 
     for bi in 0..n_blocks {
-        if consumed[bi] {
+        if consumed[bi] || (bi != 0 && preds[bi].is_empty()) {
             continue;
         }
         let start_bb = BlockId(bi as u32);
@@ -6644,14 +6669,63 @@ pub(crate) fn fold_value_if_chains_in_fn_for_target(f: &mut SsaFn, target: OptTa
         let last_test = *chain_mid.last().unwrap_or(&start_bb);
         let Some(default_val) = arm_const_for_sink(f, else_bb, last_test, sink) else { continue };
 
-        // For `ChainSink::Merge`, ensure EVERY predecessor of `merge_bb` comes exclusively from this chain!
+        let mut chain_tests: Vec<BlockId> = Vec::with_capacity(1 + chain_mid.len());
+        chain_tests.push(start_bb);
+        chain_tests.extend_from_slice(&chain_mid);
+
+        // For `ChainSink::Merge`, `merge_bb` AND shared constant trampoline arms (`bb18`/`bb20`/`bb21` in split
+        // binary-search matches like `bound::super_steps`!) MAY have live predecessors outside this chain!
+        // Only remove Phi entries for direct chain edges and trampoline arms whose predecessors are 100% inside
+        // `chain_tests` (and whose defined constants have no uses outside `mbb.phis[0]`); keep all live shared
+        // and external Phi predecessors intact so SSA dominance & semantics stay 100% sound!
+        let mut direct_test_preds: Vec<BlockId> = Vec::new();
+        let mut dead_arms: Vec<BlockId> = Vec::new();
         if let ChainSink::Merge { bb: mbb, .. } = sink {
-            let mut allowed_preds: Vec<BlockId> = Vec::new();
-            for &(tb, cl, _) in &links {
-                allowed_preds.push(if cl.arm_bb == mbb { tb } else { cl.arm_bb });
+            if f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Call(c) if c.lpad == Some(mbb))) {
+                continue;
             }
-            allowed_preds.push(if else_bb == mbb { last_test } else { else_bb });
-            if !preds[mbb.index()].iter().all(|p| allowed_preds.contains(p)) {
+            let mut chain_arms: Vec<BlockId> = Vec::new();
+            for &(tb, cl, _) in &links {
+                if cl.arm_bb == mbb {
+                    if !direct_test_preds.contains(&tb) {
+                        direct_test_preds.push(tb);
+                    }
+                } else if !chain_arms.contains(&cl.arm_bb) {
+                    chain_arms.push(cl.arm_bb);
+                }
+            }
+            if else_bb == mbb {
+                if !direct_test_preds.contains(&last_test) {
+                    direct_test_preds.push(last_test);
+                }
+            } else if !chain_arms.contains(&else_bb) {
+                chain_arms.push(else_bb);
+            }
+            for &ab in &chain_arms {
+                if preds[ab.index()].iter().all(|p| chain_tests.contains(p)) {
+                    dead_arms.push(ab);
+                }
+            }
+            let mut dead_def_ok = true;
+            for &da in &dead_arms {
+                for inst in &f.blocks[da.index()].insts {
+                    if let Some(d) = inst.dst() {
+                        let phi_uses = f.blocks[mbb.index()].phis[0]
+                            .args
+                            .iter()
+                            .filter(|&&(pr, v)| pr == da && v == d)
+                            .count() as u32;
+                        if val_uses.get(d.index()).copied().unwrap_or(u32::MAX) != phi_uses {
+                            dead_def_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !dead_def_ok {
+                    break;
+                }
+            }
+            if !dead_def_ok {
                 continue;
             }
         }
@@ -6693,6 +6767,20 @@ pub(crate) fn fold_value_if_chains_in_fn_for_target(f: &mut SsaFn, target: OptTa
         emit.push(Inst::Select { dst: sel64, ty: Ty::I64, cond: in_range, tval: val64, fval: def_c });
         let res = convert_i64_to_ret(f, &mut emit, sel64, out_ty);
 
+        // Detach old edges of all folded chain test blocks from `preds` BEFORE mutating terminators!
+        for &tb in &chain_tests {
+            let mut old_succs = Vec::new();
+            f.blocks[tb.index()].term.for_each_succ(|s| old_succs.push(s));
+            for s in old_succs {
+                preds[s.index()].retain(|&p| p != tb);
+            }
+        }
+        for &mb in &chain_mid {
+            consumed[mb.index()] = true;
+            f.blocks[mb.index()].insts.clear();
+            f.blocks[mb.index()].term = Terminator::Unreachable;
+        }
+
         f.blocks[bi].insts.extend(emit);
         match sink {
             ChainSink::Ret(_) => {
@@ -6700,11 +6788,21 @@ pub(crate) fn fold_value_if_chains_in_fn_for_target(f: &mut SsaFn, target: OptTa
             }
             ChainSink::Merge { bb: mbb, .. } => {
                 f.blocks[bi].term = Terminator::Jump(mbb);
-                f.blocks[mbb.index()].phis[0].args = vec![(start_bb, res)];
+                let phi = &mut f.blocks[mbb.index()].phis[0];
+                phi.args.retain(|&(pr, _)| {
+                    pr != start_bb && !direct_test_preds.contains(&pr) && !dead_arms.contains(&pr)
+                });
+                phi.args.push((start_bb, res));
+                for &da in &dead_arms {
+                    consumed[da.index()] = true;
+                    preds[mbb.index()].retain(|&p| p != da);
+                    f.blocks[da.index()].insts.clear();
+                    f.blocks[da.index()].term = Terminator::Unreachable;
+                }
+                if !preds[mbb.index()].contains(&start_bb) {
+                    preds[mbb.index()].push(start_bb);
+                }
             }
-        }
-        for mb in chain_mid {
-            consumed[mb.index()] = true;
         }
         folded += 1;
     }
@@ -6904,7 +7002,7 @@ pub fn fold_constant_if_chains_in_fn(f: &mut SsaFn) -> usize {
 
     let mut consumed = vec![false; n_blocks];
     for bi in 0..n_blocks {
-        if consumed[bi] {
+        if consumed[bi] || (bi != 0 && preds[bi].is_empty()) {
             continue;
         }
         let start_bb = BlockId(bi as u32);
@@ -29888,6 +29986,175 @@ mod tests {
         }
         for (tag, want) in [(0i64, 1010i64), (1, 1025), (2, 0), (3, 1040), (4, 1080)] {
             assert_eq!(jit.call_i64(sym_hash("_i17_w132_exh_merge_pair"), tag, 0).unwrap(), want, "exh_pair({tag})");
+        }
+    }
+
+    /// Wave 123 (`#3467`/`#3468` P0 Concorde `--release` self-hosting fix): reproduces the exact
+    /// `bound::super_steps` split-match shared-trampoline CFG where two `if/else` sub-chains (`x < 104` and
+    /// `x >= 104`) share constant trampoline arms `bb_8 (8)`, `bb_1 (1)`, `bb_16 (16)` merging into one `Phi`
+    /// inside a loop. Previously `fold_value_if_chains_in_fn_for_target` overwrote `mbb.phis[0].args =
+    /// vec![(start_bb, res)]` without checking whether shared trampoline arms still had live external
+    /// predecessors — silently miscompiling `x >= 104` AND leaving broken SSA dominance that crashed
+    /// `clone::repair` (`clone.rs:251`) during `loop_opt::unswitch`!
+    #[test]
+    fn wave123_value_if_chain_shared_trampoline_preserves_phi_and_ssa_live_jit() {
+        let mut f = SsaFn::new(0, "_w123_shared_trampoline_chain".into());
+        let b0 = f.new_block();
+        let b_hdr = f.new_block();
+        let b_hi0 = f.new_block(); // x == 104 -> b16, else b_hi1
+        let b_hi1 = f.new_block(); // x == 107 -> b16, else b_hi2
+        let b_hi2 = f.new_block(); // x == 123 -> b16, else b_hi3
+        let b_hi3 = f.new_block(); // x == 124 -> b8,  else b1
+        let b_lo_split = f.new_block(); // x < 92 -> b_lo_low, else b_lo0
+        let b_lo0 = f.new_block(); // x == 92  -> b8,  else b_lo1
+        let b_lo1 = f.new_block(); // x == 96  -> b8,  else b_lo2
+        let b_lo2 = f.new_block(); // x == 103 -> b16, else b1
+        let b_lo_low = f.new_block(); // x == 88 -> b8, else b1
+        let b8 = f.new_block();
+        let b1 = f.new_block();
+        let b16 = f.new_block();
+        let b_merge = f.new_block();
+        let b_exit = f.new_block();
+
+        let p_x = f.new_val(Ty::I32);
+        let p_flag = f.new_val(Ty::I32);
+        let z0 = f.new_val(Ty::I32);
+        let c8 = f.new_val(Ty::I32);
+        let c1 = f.new_val(Ty::I32);
+        let c16 = f.new_val(Ty::I32);
+        let iv = f.new_val(Ty::I32);
+        let acc = f.new_val(Ty::I32);
+        let w = f.new_val(Ty::I32);
+        let acc_next = f.new_val(Ty::I32);
+        let iv_next = f.new_val(Ty::I32);
+        let cur_x = f.new_val(Ty::I32);
+        let bonus = f.new_val(Ty::I32);
+        let acc_fin = f.new_val(Ty::I64);
+
+        f.params = vec![(AbiReg::Gpr(0), Ty::I32, p_x), (AbiReg::Gpr(1), Ty::I32, p_flag)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_x, ty: Ty::I32, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_flag, ty: Ty::I32, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: z0, ty: Ty::I32, val: 0 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Jump(b_hdr);
+
+        f.blocks[b_hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I32, args: vec![(b0, z0), (b_merge, iv_next)] },
+            Phi { dst: acc, ty: Ty::I32, args: vec![(b0, z0), (b_merge, acc_next)] },
+        ];
+        f.blocks[b_hdr.index()].insts = vec![
+            Inst::IntBin { dst: cur_x, ty: Ty::I32, op: IntBinOp::Add, lhs: p_x, rhs: iv },
+        ];
+        f.blocks[b_hdr.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I32,
+            op: ICmpOp::ULt,
+            lhs: cur_x,
+            imm: 104,
+            then_bb: b_lo_split,
+            else_bb: b_hi0,
+        };
+
+        f.blocks[b_hi0.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I32, op: ICmpOp::Eq, lhs: cur_x, imm: 104, then_bb: b16, else_bb: b_hi1 };
+        f.blocks[b_hi1.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I32, op: ICmpOp::Eq, lhs: cur_x, imm: 107, then_bb: b16, else_bb: b_hi2 };
+        f.blocks[b_hi2.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I32, op: ICmpOp::Eq, lhs: cur_x, imm: 123, then_bb: b16, else_bb: b_hi3 };
+        f.blocks[b_hi3.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I32, op: ICmpOp::Eq, lhs: cur_x, imm: 124, then_bb: b8, else_bb: b1 };
+
+        f.blocks[b_lo_split.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I32,
+            op: ICmpOp::ULt,
+            lhs: cur_x,
+            imm: 92,
+            then_bb: b_lo_low,
+            else_bb: b_lo0,
+        };
+        f.blocks[b_lo0.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I32, op: ICmpOp::Eq, lhs: cur_x, imm: 92, then_bb: b8, else_bb: b_lo1 };
+        f.blocks[b_lo1.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I32, op: ICmpOp::Eq, lhs: cur_x, imm: 96, then_bb: b8, else_bb: b_lo2 };
+        f.blocks[b_lo2.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I32, op: ICmpOp::Eq, lhs: cur_x, imm: 103, then_bb: b16, else_bb: b1 };
+        f.blocks[b_lo_low.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I32, op: ICmpOp::Eq, lhs: cur_x, imm: 88, then_bb: b8, else_bb: b1 };
+
+        f.blocks[b8.index()].insts = vec![Inst::Const { dst: c8, ty: Ty::I32, val: 8 }];
+        f.blocks[b8.index()].term = Terminator::Jump(b_merge);
+        f.blocks[b1.index()].insts = vec![Inst::Const { dst: c1, ty: Ty::I32, val: 1 }];
+        f.blocks[b1.index()].term = Terminator::Jump(b_merge);
+        f.blocks[b16.index()].insts = vec![Inst::Const { dst: c16, ty: Ty::I32, val: 16 }];
+        f.blocks[b16.index()].term = Terminator::Jump(b_merge);
+
+        f.blocks[b_merge.index()].phis = vec![Phi {
+            dst: w,
+            ty: Ty::I32,
+            args: vec![(b8, c8), (b1, c1), (b16, c16)],
+        }];
+        f.blocks[b_merge.index()].insts = vec![
+            Inst::IntBin { dst: acc_next, ty: Ty::I32, op: IntBinOp::Add, lhs: acc, rhs: w },
+            Inst::IntBinImm { dst: iv_next, ty: Ty::I32, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[b_merge.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I32,
+            op: ICmpOp::ULt,
+            lhs: iv_next,
+            imm: 4,
+            then_bb: b_hdr,
+            else_bb: b_exit,
+        };
+
+        f.blocks[b_exit.index()].insts = vec![
+            Inst::IntBin { dst: bonus, ty: Ty::I32, op: IntBinOp::Add, lhs: acc_next, rhs: p_flag },
+            Inst::ZExt { dst: acc_fin, dst_ty: Ty::I64, src_ty: Ty::I32, src: bonus },
+        ];
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc_fin)]);
+        f.verify().expect("valid SSA before value-if-chain fold");
+
+        // Both sub-chains (`b_hi0..b_hi3` and `b_lo0..b_lo2`) must fold while preserving shared trampoline
+        // Phi preds (`b8`, `b1`) still used by `b_lo_low`!
+        let folded = fold_value_if_chains_in_fn_for_target(&mut f, OptTarget::Arm64Macos);
+        assert_eq!(folded, 2, "both disjoint sub-chains must fold cleanly");
+        f.verify().expect("valid SSA immediately after fold_value_if_chains_in_fn_for_target");
+
+        // Run SCCP + full `loop_opt` (incl. `unswitch` -> `clone::repair`!) — MUST NOT panic!
+        crate::sccp::run(&mut f);
+        f.verify().expect("valid SSA after sccp");
+        let cfg = crate::OptConfig::for_mode(3);
+        let _ = crate::loop_opt::run(&mut f, &cfg);
+        f.verify().expect("valid SSA after full loop_opt");
+
+        // Live Apple Silicon ARM64 `MAP_JIT` verification across every key in `80..=130`!
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::builder::FuncBuilder;
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::opcodes::{OP_RET, TY_I8};
+            use concorde_codegen::patch::sym_hash;
+
+            let mut m = dummy_module();
+            let fid = m.declare_func();
+            let mut fb = FuncBuilder::new(&mut m, fid, 0);
+            fb.op(OP_RET, TY_I8, 0, 0, 0, 0);
+            fb.finish();
+            m.names = vec![f.name.as_str().into()];
+            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).unwrap())];
+            let mut jit =
+                JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).expect("JitImage::load");
+            let step_weight = |x: i64| -> i64 {
+                match x {
+                    88 | 92 | 96 | 124 => 8,
+                    103 | 104 | 107 | 123 => 16,
+                    _ => 1,
+                }
+            };
+            for x0 in 80i64..=130 {
+                let want = (0..4).map(|k| step_weight(x0 + k)).sum::<i64>() + 7;
+                let got = jit.call_i64(sym_hash("_w123_shared_trampoline_chain"), x0, 7).unwrap();
+                assert_eq!(got, want, "mismatch at x0={x0}");
+            }
         }
     }
 }

@@ -573,6 +573,12 @@ impl Folder for Canon {
     }
 
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
+        if t & CONST_TAG != 0 {
+            if let [ck::INFER, _, 1, ..] = *tcx.list(t & !CONST_TAG) {
+                return Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::INFER, 0, 0, 0]));
+            }
+            return Fold::Keep;
+        }
         if let Some((v, class)) = tcx.as_infer(t) {
             let k = match self.vars.iter().position(|&x| x == v) {
                 Some(k) => k,
@@ -597,6 +603,12 @@ impl Folder for SmallCanon {
     }
 
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
+        if t & CONST_TAG != 0 {
+            if let [ck::INFER, _, 1, ..] = *tcx.list(t & !CONST_TAG) {
+                return Fold::Replace(CONST_TAG | tcx.intern_list(&[ck::INFER, 0, 0, 0]));
+            }
+            return Fold::Keep;
+        }
         if let Some((v, class)) = tcx.as_infer(t) {
             let k = self.vars.intern(v);
             return Fold::Replace(tcx.infer(k, class));
@@ -607,7 +619,7 @@ impl Folder for SmallCanon {
 
 /// Substitutes inference variables by their bindings (`UNSET` = unbound), following chains. `consts`: the table is
 /// the body checker's, which binds its const variables too (a solver table binds types only; a const variable in a
-/// goal is the checker's).
+/// goal is the checker's, while solver-local impl const-parameter variables carry tag `1` in word 2).
 pub struct Resolve<'a> {
     pub vt: &'a [u32],
     pub consts: bool,
@@ -621,7 +633,8 @@ impl Folder for Resolve<'_> {
     fn visit(&mut self, tcx: &mut Tcx, t: u32) -> Fold {
         let v = if t & CONST_TAG != 0 {
             match *tcx.list(t & !CONST_TAG) {
-                [ck::INFER, v, ..] if self.consts => Some(v),
+                [ck::INFER, v, tag, ..] if self.consts || tag == 1 => Some(v),
+                [ck::INFER, v] if self.consts => Some(v),
                 _ => None,
             }
         } else {

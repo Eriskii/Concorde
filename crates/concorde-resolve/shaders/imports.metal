@@ -87,7 +87,13 @@ __attribute__((noinline)) ImportF process_import_ool(
                 ? look_make(LK_FOUND, res_make(RC_DEF, t.cinfo[w.cont].x), PUBLIC, 0u)
                 : look_make(LK_ABSENT, 0u, 0u, 0u);
         } else if (w.cont == NONE) {
-            r = first_seg_lookup(t, m, cr, is2015, ns, nm, NONE, own, ovf);
+            if (!is2015 && nseg == 2u && segw[off] == SEG_ROOT) {
+                uint c2 = (ns == NS_TYPE) ? ext_find(t, cr, nm, ovf) : NONE;
+                r = (c2 == NONE) ? look_make(LK_ABSENT, 0u, 0u, 0u)
+                                 : look_make(LK_FOUND, res_make(RC_DEF, t.croot_def[c2]), PUBLIC, 0u);
+            } else {
+                r = first_seg_lookup(t, m, cr, is2015, ns, nm, NONE, own, ovf);
+            }
         } else {
             r = look_in(t, w.cont, ns, nm, NONE, own, m, ovf);
         }

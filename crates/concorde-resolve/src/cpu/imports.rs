@@ -76,7 +76,9 @@ impl Tables {
                     ABS
                 }
             } else if cont == NONE {
-                if is2015 {
+                if !is2015 && nseg == 2 && im.segs[0] == seg::ROOT {
+                    if ns == NS_TYPE { self.ext_root(im.krate, nm).unwrap_or(ABS) } else { ABS }
+                } else if is2015 {
                     let root = self.croot[im.krate as usize];
                     let r = self.look_in(root, ns, nm, NONE, own, root);
                     if r.st == St::Absent && ns == NS_TYPE { self.ext_root(im.krate, nm).unwrap_or(r) } else { r }

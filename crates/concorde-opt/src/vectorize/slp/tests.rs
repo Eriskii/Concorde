@@ -2098,3 +2098,449 @@ fn wave125_ftlc_slp_partial_eq_ret_phi_tuple_and_wide8_live_jit() {
         assert_eq!(o0.map(f32::to_bits), o1.map(f32::to_bits), "live JIT 8x f32 StoreWide2 mismatch!");
     }
 }
+
+/// Wave 123: Packs `OP_SIMD64` (`VecExtract(I64, 0, VecBin(I8, CmEq, VecSplat(I64, _), needle_v))`) pairs +
+/// `VecInsert(VecSplat(I64, lo), 1, hi)` (`Shape::VecPack`) into full 128-bit `V128` (`VecLoad` + `VecBin(CmEq)` +
+/// `VecBin(Or)`), sinks cold-exit `VecExtract`s out of hot loops, and handles multi-use shared `VecSplat(I64)`s
+/// (`memchr::One` / `memchr::Three` / `bstr` / `base64-simd` / `uuid-simd`) with live M5 `MAP_JIT` verification!
+#[test]
+fn wave123_slp_memchr_simd64_vecpack_and_cold_sink_live_jit() {
+    use crate::ir::{AbiReg, Phi, VecBinOp, VecElem};
+
+    // 1. `memchr::One` 64-byte loop: 4x16B `Load(I64)` -> `OP_SIMD64(CmEq)` -> `Or` -> `VecPack` -> `vpmaxq_u8` ->
+    //    `BrICmpImm(Ne, 0, bb_match, bb_latch)`, with `bb_match` reading `eq0_lo | eq0_hi` (external uses in exit!).
+    let build_memchr1 = || -> (SsaFn, BlockId, BlockId) {
+        let mut f = SsaFn::new(0, "memchr1".into());
+        let entry = f.new_block();
+        let loop_bb = f.new_block();
+        let latch_bb = f.new_block();
+        let match_bb = f.new_block();
+        let miss_bb = f.new_block();
+
+        let p_in = f.new_val(Ty::Ptr);
+        let end_in = f.new_val(Ty::Ptr);
+        let needle_b = f.new_val(Ty::I8);
+        let needle_v = f.new_val(Ty::V128);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, p_in),
+            (AbiReg::Gpr(1), Ty::Ptr, end_in),
+            (AbiReg::Gpr(2), Ty::I8, needle_b),
+        ];
+        f.blocks[entry.index()].insts = vec![
+            Inst::Param { dst: p_in, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: end_in, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: needle_b, ty: Ty::I8, reg: AbiReg::Gpr(2) },
+            Inst::VecSplat { dst: needle_v, elem: VecElem::I8, src: needle_b },
+        ];
+        f.blocks[entry.index()].term = Terminator::Jump(loop_bb);
+
+        let cur = f.new_val(Ty::Ptr);
+        let next_cur = f.new_val(Ty::Ptr);
+        f.blocks[loop_bb.index()].phis.push(Phi {
+            dst: cur,
+            ty: Ty::Ptr,
+            args: vec![(entry, p_in), (latch_bb, next_cur)],
+        });
+        let mut insts = Vec::new();
+        let mut eqs = [(Val::INVALID, Val::INVALID); 4];
+        for c in 0..4usize {
+            let off = (c * 16) as i32;
+            let lo = f.new_val(Ty::I64);
+            let hi = f.new_val(Ty::I64);
+            let vlo = f.new_val(Ty::V128);
+            let vhi = f.new_val(Ty::V128);
+            let cmp_lo = f.new_val(Ty::V128);
+            let cmp_hi = f.new_val(Ty::V128);
+            let e_lo = f.new_val(Ty::I64);
+            let e_hi = f.new_val(Ty::I64);
+            insts.push(Inst::Load { dst: lo, ty: Ty::I64, ptr: cur, off });
+            insts.push(Inst::Load { dst: hi, ty: Ty::I64, ptr: cur, off: off + 8 });
+            insts.push(Inst::VecSplat { dst: vlo, elem: VecElem::I64, src: lo });
+            insts.push(Inst::VecSplat { dst: vhi, elem: VecElem::I64, src: hi });
+            insts.push(Inst::VecBin { dst: cmp_lo, elem: VecElem::I8, op: VecBinOp::CmEq, lhs: vlo, rhs: needle_v });
+            insts.push(Inst::VecBin { dst: cmp_hi, elem: VecElem::I8, op: VecBinOp::CmEq, lhs: vhi, rhs: needle_v });
+            insts.push(Inst::VecExtract { dst: e_lo, dst_ty: Ty::I64, elem: VecElem::I64, vec: cmp_lo, lane: 0 });
+            insts.push(Inst::VecExtract { dst: e_hi, dst_ty: Ty::I64, elem: VecElem::I64, vec: cmp_hi, lane: 0 });
+            eqs[c] = (e_lo, e_hi);
+        }
+        let or01_lo = f.new_val(Ty::I64);
+        let or01_hi = f.new_val(Ty::I64);
+        let or23_lo = f.new_val(Ty::I64);
+        let or23_hi = f.new_val(Ty::I64);
+        let or_lo = f.new_val(Ty::I64);
+        let or_hi = f.new_val(Ty::I64);
+        insts.push(Inst::IntBin { dst: or01_lo, ty: Ty::I64, op: IntBinOp::Or, lhs: eqs[0].0, rhs: eqs[1].0 });
+        insts.push(Inst::IntBin { dst: or01_hi, ty: Ty::I64, op: IntBinOp::Or, lhs: eqs[0].1, rhs: eqs[1].1 });
+        insts.push(Inst::IntBin { dst: or23_lo, ty: Ty::I64, op: IntBinOp::Or, lhs: eqs[2].0, rhs: eqs[3].0 });
+        insts.push(Inst::IntBin { dst: or23_hi, ty: Ty::I64, op: IntBinOp::Or, lhs: eqs[2].1, rhs: eqs[3].1 });
+        insts.push(Inst::IntBin { dst: or_lo, ty: Ty::I64, op: IntBinOp::Or, lhs: or01_lo, rhs: or23_lo });
+        insts.push(Inst::IntBin { dst: or_hi, ty: Ty::I64, op: IntBinOp::Or, lhs: or01_hi, rhs: or23_hi });
+
+        let vp0 = f.new_val(Ty::V128);
+        let vp1 = f.new_val(Ty::V128);
+        let ev = f.new_val(Ty::V128);
+        let od = f.new_val(Ty::V128);
+        let mx = f.new_val(Ty::V128);
+        let nz = f.new_val(Ty::I64);
+        insts.push(Inst::VecSplat { dst: vp0, elem: VecElem::I64, src: or_lo });
+        insts.push(Inst::VecInsert { dst: vp1, elem: VecElem::I64, vec: vp0, lane: 1, val: or_hi });
+        insts.push(Inst::VecBin { dst: ev, elem: VecElem::I8, op: VecBinOp::UnzipEven, lhs: vp1, rhs: vp1 });
+        insts.push(Inst::VecBin { dst: od, elem: VecElem::I8, op: VecBinOp::UnzipOdd, lhs: vp1, rhs: vp1 });
+        insts.push(Inst::VecBin { dst: mx, elem: VecElem::I8, op: VecBinOp::MaxU, lhs: ev, rhs: od });
+        insts.push(Inst::VecExtract { dst: nz, dst_ty: Ty::I64, elem: VecElem::I64, vec: mx, lane: 0 });
+        f.blocks[loop_bb.index()].insts = insts;
+        f.blocks[loop_bb.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: nz, imm: 0, then_bb: match_bb, else_bb: latch_bb };
+
+        f.blocks[latch_bb.index()].insts =
+            vec![Inst::IntBinImm { dst: next_cur, ty: Ty::Ptr, op: IntBinOp::Add, lhs: cur, imm: 64 }];
+        f.blocks[latch_bb.index()].term =
+            Terminator::BrICmp { ty: Ty::Ptr, op: ICmpOp::ULt, lhs: next_cur, rhs: end_in, then_bb: loop_bb, else_bb: miss_bb };
+
+        // Cold match block uses `eqs[0]` & `eqs[1]` externally (tests cold-exit `VecExtract` sinking!).
+        let m0 = f.new_val(Ty::I64);
+        let m1 = f.new_val(Ty::I64);
+        let m_all = f.new_val(Ty::I64);
+        let off_diff = f.new_val(Ty::I64);
+        let p_i = f.new_val(Ty::I64);
+        let c_i = f.new_val(Ty::I64);
+        let tag = f.new_val(Ty::I64);
+        let res = f.new_val(Ty::I64);
+        f.blocks[match_bb.index()].insts = vec![
+            Inst::IntBin { dst: m0, ty: Ty::I64, op: IntBinOp::Or, lhs: eqs[0].0, rhs: eqs[0].1 },
+            Inst::IntBin { dst: m1, ty: Ty::I64, op: IntBinOp::Or, lhs: eqs[1].0, rhs: eqs[1].1 },
+            Inst::IntBin { dst: m_all, ty: Ty::I64, op: IntBinOp::Xor, lhs: m0, rhs: m1 },
+            Inst::Bitcast { dst: p_i, dst_ty: Ty::I64, src: p_in },
+            Inst::Bitcast { dst: c_i, dst_ty: Ty::I64, src: cur },
+            Inst::IntBin { dst: off_diff, ty: Ty::I64, op: IntBinOp::Sub, lhs: c_i, rhs: p_i },
+            Inst::IntBinImm { dst: tag, ty: Ty::I64, op: IntBinOp::Add, lhs: off_diff, imm: 1 },
+            Inst::IntBin { dst: res, ty: Ty::I64, op: IntBinOp::Xor, lhs: tag, rhs: m_all },
+        ];
+        f.blocks[match_bb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
+
+        let zero = f.new_val(Ty::I64);
+        f.blocks[miss_bb.index()].insts = vec![Inst::Const { dst: zero, ty: Ty::I64, val: 0 }];
+        f.blocks[miss_bb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, zero)]);
+        f.verify().unwrap();
+        (f, loop_bb, match_bb)
+    };
+
+    let (mc1, loop_bb, match_bb) = build_memchr1();
+    for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
+        let mut fv = mc1.clone();
+        assert!(runs_of_stores(&mut fv, target) >= 1, "memchr1 must SLP-pack on {target:?}");
+        fv.verify().unwrap();
+        let l_insts = &fv.blocks[loop_bb.index()].insts;
+        let vloads = l_insts.iter().filter(|i| matches!(i, Inst::VecLoad { .. })).count();
+        let cmeqs = l_insts.iter().filter(|i| matches!(i, Inst::VecBin { elem: VecElem::I8, op: VecBinOp::CmEq, .. })).count();
+        let splat64 = l_insts.iter().filter(|i| matches!(i, Inst::VecSplat { elem: VecElem::I64, .. })).count();
+        let ins64 = l_insts.iter().filter(|i| matches!(i, Inst::VecInsert { elem: VecElem::I64, .. })).count();
+        let exts_loop = l_insts.iter().filter(|i| matches!(i, Inst::VecExtract { .. })).count();
+        let exts_match = fv.blocks[match_bb.index()].insts.iter().filter(|i| matches!(i, Inst::VecExtract { .. })).count();
+        assert_eq!(vloads, 4, "expected 4 VecLoads in loop on {target:?}:\n{}", crate::dump::text(&fv));
+        assert_eq!(cmeqs, 4, "expected 4 VecBin(CmEq) in loop on {target:?}:\n{}", crate::dump::text(&fv));
+        assert_eq!(splat64, 0, "expected 0 VecSplat(I64) in loop on {target:?}:\n{}", crate::dump::text(&fv));
+        assert_eq!(ins64, 0, "expected 0 VecInsert(I64) in loop on {target:?}:\n{}", crate::dump::text(&fv));
+        assert_eq!(exts_loop, 1, "only vpmax exit test VecExtract may stay in loop on {target:?}:\n{}", crate::dump::text(&fv));
+        assert_eq!(exts_match, 4, "4 cold-exit VecExtracts must sink to match_bb on {target:?}:\n{}", crate::dump::text(&fv));
+    }
+
+    // 2. `memchr::Three` multi-use shared `VecSplat(I64)` + external-use soundness check on `load_lo`.
+    let build_memchr3 = |extra_use_load_lo: bool| -> SsaFn {
+        let mut f = SsaFn::new(0, "memchr3".into());
+        let bb = f.new_block();
+        let p = f.new_val(Ty::Ptr);
+        let n1 = f.new_val(Ty::I8);
+        let n2 = f.new_val(Ty::I8);
+        let n3 = f.new_val(Ty::I8);
+        let vn1 = f.new_val(Ty::V128);
+        let vn2 = f.new_val(Ty::V128);
+        let vn3 = f.new_val(Ty::V128);
+        let lo = f.new_val(Ty::I64);
+        let hi = f.new_val(Ty::I64);
+        let vlo = f.new_val(Ty::V128);
+        let vhi = f.new_val(Ty::V128);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, p),
+            (AbiReg::Gpr(1), Ty::I8, n1),
+            (AbiReg::Gpr(2), Ty::I8, n2),
+            (AbiReg::Gpr(3), Ty::I8, n3),
+        ];
+        let mut insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: n1, ty: Ty::I8, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: n2, ty: Ty::I8, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: n3, ty: Ty::I8, reg: AbiReg::Gpr(3) },
+            Inst::VecSplat { dst: vn1, elem: VecElem::I8, src: n1 },
+            Inst::VecSplat { dst: vn2, elem: VecElem::I8, src: n2 },
+            Inst::VecSplat { dst: vn3, elem: VecElem::I8, src: n3 },
+            Inst::Load { dst: lo, ty: Ty::I64, ptr: p, off: 0 },
+            Inst::Load { dst: hi, ty: Ty::I64, ptr: p, off: 8 },
+            Inst::VecSplat { dst: vlo, elem: VecElem::I64, src: lo },
+            Inst::VecSplat { dst: vhi, elem: VecElem::I64, src: hi },
+        ];
+        let mut res_lo = Val::INVALID;
+        let mut res_hi = Val::INVALID;
+        for vn in [vn1, vn2, vn3] {
+            let cl = f.new_val(Ty::V128);
+            let ch = f.new_val(Ty::V128);
+            let el = f.new_val(Ty::I64);
+            let eh = f.new_val(Ty::I64);
+            insts.push(Inst::VecBin { dst: cl, elem: VecElem::I8, op: VecBinOp::CmEq, lhs: vlo, rhs: vn });
+            insts.push(Inst::VecBin { dst: ch, elem: VecElem::I8, op: VecBinOp::CmEq, lhs: vhi, rhs: vn });
+            insts.push(Inst::VecExtract { dst: el, dst_ty: Ty::I64, elem: VecElem::I64, vec: cl, lane: 0 });
+            insts.push(Inst::VecExtract { dst: eh, dst_ty: Ty::I64, elem: VecElem::I64, vec: ch, lane: 0 });
+            if res_lo == Val::INVALID {
+                res_lo = el;
+                res_hi = eh;
+            } else {
+                let nl = f.new_val(Ty::I64);
+                let nh = f.new_val(Ty::I64);
+                insts.push(Inst::IntBin { dst: nl, ty: Ty::I64, op: IntBinOp::Or, lhs: res_lo, rhs: el });
+                insts.push(Inst::IntBin { dst: nh, ty: Ty::I64, op: IntBinOp::Or, lhs: res_hi, rhs: eh });
+                res_lo = nl;
+                res_hi = nh;
+            }
+        }
+        let vp0 = f.new_val(Ty::V128);
+        let vp1 = f.new_val(Ty::V128);
+        let ev = f.new_val(Ty::V128);
+        let od = f.new_val(Ty::V128);
+        let mx = f.new_val(Ty::V128);
+        let out = f.new_val(Ty::I64);
+        insts.push(Inst::VecSplat { dst: vp0, elem: VecElem::I64, src: res_lo });
+        insts.push(Inst::VecInsert { dst: vp1, elem: VecElem::I64, vec: vp0, lane: 1, val: res_hi });
+        insts.push(Inst::VecBin { dst: ev, elem: VecElem::I8, op: VecBinOp::UnzipEven, lhs: vp1, rhs: vp1 });
+        insts.push(Inst::VecBin { dst: od, elem: VecElem::I8, op: VecBinOp::UnzipOdd, lhs: vp1, rhs: vp1 });
+        insts.push(Inst::VecBin { dst: mx, elem: VecElem::I8, op: VecBinOp::MaxU, lhs: ev, rhs: od });
+        insts.push(Inst::VecExtract { dst: out, dst_ty: Ty::I64, elem: VecElem::I64, vec: mx, lane: 0 });
+        let ret_v = if extra_use_load_lo {
+            let x = f.new_val(Ty::I64);
+            insts.push(Inst::IntBin { dst: x, ty: Ty::I64, op: IntBinOp::Xor, lhs: out, rhs: lo });
+            x
+        } else {
+            out
+        };
+        f.blocks[bb.index()].insts = insts;
+        f.blocks[bb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret_v)]);
+        f.verify().unwrap();
+        f
+    };
+
+    let mc3_pure = build_memchr3(false);
+    let mc3_ext = build_memchr3(true);
+    for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
+        let mut fv = mc3_pure.clone();
+        assert!(runs_of_stores(&mut fv, target) >= 1, "memchr3 must SLP-pack on {target:?}");
+        fv.verify().unwrap();
+        let bi = &fv.blocks[0].insts;
+        assert_eq!(bi.iter().filter(|i| matches!(i, Inst::VecLoad { .. })).count(), 1);
+        assert_eq!(bi.iter().filter(|i| matches!(i, Inst::VecBin { elem: VecElem::I8, op: VecBinOp::CmEq, .. })).count(), 3);
+        assert_eq!(bi.iter().filter(|i| matches!(i, Inst::VecSplat { elem: VecElem::I64, .. })).count(), 0);
+
+        let mut fe = mc3_ext.clone();
+        assert!(runs_of_stores(&mut fe, target) >= 1, "memchr3 with external load_lo must SLP-pack on {target:?}");
+        fe.verify().unwrap();
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        use crate::vectorize::neon_tests::jit;
+        let mut v_mc1 = mc1.clone();
+        assert!(runs_of_stores(&mut v_mc1, OptTarget::Arm64Macos) >= 1);
+        let mut v_mc3 = mc3_pure.clone();
+        assert!(runs_of_stores(&mut v_mc3, OptTarget::Arm64Macos) >= 1);
+        let mut v_mc3e = mc3_ext.clone();
+        assert!(runs_of_stores(&mut v_mc3e, OptTarget::Arm64Macos) >= 1);
+
+        let j = jit(vec![
+            crate::emit_a64::compile_fn(&mc1).expect("mc1"),
+            crate::emit_a64::compile_fn(&v_mc1).expect("mc1_v"),
+            crate::emit_a64::compile_fn(&mc3_pure).expect("mc3"),
+            crate::emit_a64::compile_fn(&v_mc3).expect("mc3_v"),
+            crate::emit_a64::compile_fn(&mc3_ext).expect("mc3e"),
+            crate::emit_a64::compile_fn(&v_mc3e).expect("mc3e_v"),
+        ]);
+        let f1_s: extern "C" fn(*const u8, *const u8, u8) -> u64 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let f1_v: extern "C" fn(*const u8, *const u8, u8) -> u64 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        let mut hay = [b'a'; 256];
+        assert_eq!(f1_s(hay.as_ptr(), unsafe { hay.as_ptr().add(256) }, b'Z'), 0);
+        assert_eq!(f1_v(hay.as_ptr(), unsafe { hay.as_ptr().add(256) }, b'Z'), 0);
+        for pos in [0usize, 1, 7, 8, 15, 16, 31, 47, 63, 64, 127, 199, 255] {
+            hay[pos] = b'Z';
+            let r_s = f1_s(hay.as_ptr(), unsafe { hay.as_ptr().add(256) }, b'Z');
+            let r_v = f1_v(hay.as_ptr(), unsafe { hay.as_ptr().add(256) }, b'Z');
+            assert_eq!(r_v, r_s, "live JIT memchr1 mismatch at pos={pos}");
+            assert_ne!(r_v, 0, "must detect needle at pos={pos}");
+            hay[pos] = b'a';
+        }
+        let f3_s: extern "C" fn(*const u8, u8, u8, u8) -> u64 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f2")).unwrap()) };
+        let f3_v: extern "C" fn(*const u8, u8, u8, u8) -> u64 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f3")).unwrap()) };
+        let f3e_s: extern "C" fn(*const u8, u8, u8, u8) -> u64 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f4")).unwrap()) };
+        let f3e_v: extern "C" fn(*const u8, u8, u8, u8) -> u64 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f5")).unwrap()) };
+        for sample in [
+            [b'a'; 16],
+            *b"01234567X9abcdef",
+            *b"0123456789abcdeY",
+            *b"Z123456789abcdef",
+            *b"0123X56789aYcdeZ",
+        ] {
+            assert_eq!(f3_v(sample.as_ptr(), b'X', b'Y', b'Z'), f3_s(sample.as_ptr(), b'X', b'Y', b'Z'));
+            assert_eq!(f3e_v(sample.as_ptr(), b'X', b'Y', b'Z'), f3e_s(sample.as_ptr(), b'X', b'Y', b'Z'));
+        }
+    }
+}
+
+/// Wave 123: Split-body `glam` `Mat4 * Vec4` loop (with an inner `if` branch separating `hdr` from the latch!)
+/// seeds its 4x`f32` loop-header `Phi` backedges via `tuple_out_seeds(loop_hdr)` AND hoists loop-invariant
+/// `Mat4` column `Kind::Gather`s into the preheader (`0` per-iteration gather cost, live M5 `MAP_JIT` exact!).
+#[test]
+fn wave123_slp_glam_split_loop_preheader_gather_live_jit() {
+    use crate::ir::{AbiReg, FltBinOp, Phi, VecBinOp, VecElem};
+
+    let mut f = SsaFn::new(0, "glam_split_loop".into());
+    let pre = f.new_block();
+    let hdr = f.new_block();
+    let branch_t = f.new_block();
+    let latch = f.new_block();
+    let exit = f.new_block();
+
+    let mat = f.new_val(Ty::Ptr);
+    let pts = f.new_val(Ty::Ptr);
+    let n_it = f.new_val(Ty::I64);
+    let out_p = f.new_val(Ty::Ptr);
+    let z0 = f.new_val(Ty::I64);
+    let fzero = f.new_val(Ty::F32);
+    f.params = vec![
+        (AbiReg::Gpr(0), Ty::Ptr, mat),
+        (AbiReg::Gpr(1), Ty::Ptr, pts),
+        (AbiReg::Gpr(2), Ty::I64, n_it),
+        (AbiReg::Gpr(3), Ty::Ptr, out_p),
+    ];
+    let mut pre_insts = vec![
+        Inst::Param { dst: mat, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+        Inst::Param { dst: pts, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+        Inst::Param { dst: n_it, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+        Inst::Param { dst: out_p, ty: Ty::Ptr, reg: AbiReg::Gpr(3) },
+        Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        Inst::Const { dst: fzero, ty: Ty::F32, val: 0 },
+    ];
+    // 4x4 Mat4 loaded as 16 scalar f32s in the preheader (simulating LICM-hoisted Mat4 columns).
+    let mut m = [[Val::INVALID; 4]; 4];
+    for col in 0..4usize {
+        for row in 0..4usize {
+            let v = f.new_val(Ty::F32);
+            pre_insts.push(Inst::Load { dst: v, ty: Ty::F32, ptr: mat, off: ((col * 4 + row) * 4) as i32 });
+            m[col][row] = v;
+        }
+    }
+    f.blocks[pre.index()].insts = pre_insts;
+    f.blocks[pre.index()].term = Terminator::Jump(hdr);
+
+    let iv = f.new_val(Ty::I64);
+    let iv_next = f.new_val(Ty::I64);
+    let mut acc = [Val::INVALID; 4];
+    let mut acc_next = [Val::INVALID; 4];
+    f.blocks[hdr.index()].phis.push(Phi { dst: iv, ty: Ty::I64, args: vec![(pre, z0), (latch, iv_next)] });
+    for r in 0..4 {
+        acc[r] = f.new_val(Ty::F32);
+        acc_next[r] = f.new_val(Ty::F32);
+        f.blocks[hdr.index()]
+            .phis
+            .push(Phi { dst: acc[r], ty: Ty::F32, args: vec![(pre, fzero), (latch, acc_next[r])] });
+    }
+    let mut h_insts = Vec::new();
+    let ptr_off = f.new_val(Ty::I64);
+    let p_cur = f.new_val(Ty::Ptr);
+    h_insts.push(Inst::IntBinImm { dst: ptr_off, ty: Ty::I64, op: IntBinOp::Shl, lhs: iv, imm: 4 });
+    h_insts.push(Inst::IntBin { dst: p_cur, ty: Ty::Ptr, op: IntBinOp::Add, lhs: pts, rhs: ptr_off });
+    let mut pv = [Val::INVALID; 4];
+    for c in 0..4 {
+        pv[c] = f.new_val(Ty::F32);
+        h_insts.push(Inst::Load { dst: pv[c], ty: Ty::F32, ptr: p_cur, off: (c * 4) as i32 });
+    }
+    // `acc_next = acc + m.col0*p.x + m.col1*p.y + m.col2*p.z + m.col3*p.w`
+    for r in 0..4 {
+        let mut cur = acc[r];
+        for c in 0..4 {
+            let prod = f.new_val(Ty::F32);
+            let sum = if c == 3 { acc_next[r] } else { f.new_val(Ty::F32) };
+            h_insts.push(Inst::FltBin { dst: prod, ty: Ty::F32, op: FltBinOp::FMul, lhs: m[c][r], rhs: pv[c] });
+            h_insts.push(Inst::FltBin { dst: sum, ty: Ty::F32, op: FltBinOp::FAdd, lhs: cur, rhs: prod });
+            cur = sum;
+        }
+    }
+    // Inner conditional branch splitting `hdr` from `latch` (like `Vec3A::normalize_or_zero()`!).
+    let bit0 = f.new_val(Ty::I64);
+    h_insts.push(Inst::IntBinImm { dst: bit0, ty: Ty::I64, op: IntBinOp::And, lhs: iv, imm: 1 });
+    f.blocks[hdr.index()].insts = h_insts;
+    f.blocks[hdr.index()].term =
+        Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: bit0, imm: 0, then_bb: branch_t, else_bb: latch };
+
+    f.blocks[branch_t.index()].term = Terminator::Jump(latch);
+    f.blocks[latch.index()].insts =
+        vec![Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+    f.blocks[latch.index()].term =
+        Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_next, rhs: n_it, then_bb: hdr, else_bb: exit };
+
+    f.blocks[exit.index()].insts = (0..4)
+        .map(|r| Inst::Store { ty: Ty::F32, ptr: out_p, off: (r * 4) as i32, val: acc_next[r] })
+        .collect();
+    f.blocks[exit.index()].term = Terminator::Ret(vec![]);
+    f.verify().unwrap();
+
+    for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
+        let mut fv = f.clone();
+        assert!(runs_of_stores(&mut fv, target) >= 1, "glam split loop must SLP-vectorize on {target:?}");
+        fv.verify().unwrap();
+        let hdr_fmuls = fv.blocks[hdr.index()]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::VecBin { elem: VecElem::F32, op: VecBinOp::FMul, .. }))
+            .count();
+        let hdr_fadds = fv.blocks[hdr.index()]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::VecBin { elem: VecElem::F32, op: VecBinOp::FAdd, .. }))
+            .count();
+        let pre_inserts = fv.blocks[pre.index()]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::VecInsert { elem: VecElem::F32, .. }))
+            .count();
+        assert_eq!(hdr_fmuls, 4, "expected 4 VecBin(FMul) in split-loop hdr on {target:?}:\n{}", crate::dump::text(&fv));
+        assert_eq!(hdr_fadds, 4, "expected 4 VecBin(FAdd) in split-loop hdr on {target:?}:\n{}", crate::dump::text(&fv));
+        assert!(pre_inserts >= 12, "Mat4 column gathers must hoist into preheader on {target:?}:\n{}", crate::dump::text(&fv));
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        use crate::vectorize::neon_tests::jit;
+        let mut fv = f.clone();
+        assert!(runs_of_stores(&mut fv, OptTarget::Arm64Macos) >= 1);
+        let j = jit(vec![
+            crate::emit_a64::compile_fn(&f).expect("glam_s"),
+            crate::emit_a64::compile_fn(&fv).expect("glam_v"),
+        ]);
+        let gs: extern "C" fn(*const f32, *const f32, u64, *mut f32) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let gv: extern "C" fn(*const f32, *const f32, u64, *mut f32) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        let mat_data: [f32; 16] = [
+            1.5, -0.25, 0.5, 0.0, 0.75, 2.0, -0.5, 0.0, -0.25, 0.5, 0.75, 0.0, 10.0, -5.0, 3.0, 1.0,
+        ];
+        let pts_data: Vec<f32> = (0..64).map(|i| (i as f32) * 0.25 - 4.0).collect();
+        let (mut o0, mut o1) = ([0f32; 4], [0f32; 4]);
+        gs(mat_data.as_ptr(), pts_data.as_ptr(), 16, o0.as_mut_ptr());
+        gv(mat_data.as_ptr(), pts_data.as_ptr(), 16, o1.as_mut_ptr());
+        assert_eq!(o0.map(f32::to_bits), o1.map(f32::to_bits), "live JIT glam split-loop mismatch!");
+    }
+}

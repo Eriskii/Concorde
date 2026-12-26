@@ -1461,9 +1461,15 @@ impl Cx<'_> {
     }
 }
 
-/// Whether `t` has a const (array length or generic argument) that is not a value yet.
+/// Whether `t` has a const (array length or generic argument) that is not a value yet for layout computation.
+/// Function pointers (`FN_PTR`) and ZST fn items (`FN_DEF`) always have layout-independent fixed representation, so
+/// unevaluated array lengths inside type-aliased fn-ptr params/returns (e.g. `ring::aead::quic::Algorithm::new_mask`)
+/// never need field AST re-pairing.
 fn unevaluated(tcx: &concorde_ty::solve_cpu::Tcx, t: u32) -> bool {
     if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.n_ents() {
+        return false;
+    }
+    if matches!(tcx.kind(t), concorde_ty::consts::tk::FN_PTR | concorde_ty::consts::tk::FN_DEF) {
         return false;
     }
     let mut kids = vec![];
@@ -1670,5 +1676,31 @@ mod tests {
         assert_eq!(Rc::strong_count(&v), 1);
         drop(reused);
         assert_eq!(Rc::strong_count(&v), 1);
+    }
+
+    #[test]
+    fn unevaluated_ignores_fn_ptr_and_fn_def_with_uneval_array_params() {
+        use super::unevaluated;
+        use concorde_ty::consts::{CONST_TAG, ck, tk, ty};
+        use concorde_ty::solve_cpu::Tcx;
+
+        let mut ents = vec![[0u32; 4]; ty::N_PRESEEDED as usize];
+        ents[ty::UINT0 as usize] = [tk::UINT, 0, 0, 0];
+        ents[(ty::UINT0 + 5) as usize] = [tk::UINT, 5, 0, 0];
+        let mut tcx = Tcx::from_frozen_tables(&ents, &[0]);
+        let uneval_c = tcx.intern_list(&[ck::ERROR, concorde_ty::consts::err::CONST_EXPR, 0, 0]);
+        let arr_uneval = tcx.mk(tk::ARRAY, ty::UINT0, uneval_c);
+        assert!(unevaluated(&tcx, arr_uneval), "direct array with unevaluated length must still be detected");
+
+        // `fn([u8; SAMPLE_LEN]) -> [u8; 5]` (e.g. `ring::aead::quic::Algorithm::new_mask`):
+        let five = tcx.intern_list(&[ck::VALUE, ty::UINT0 + 5, 5, 0]);
+        let arr5 = tcx.mk(tk::ARRAY, ty::UINT0, five);
+        let sig = tcx.intern_list(&[0, arr_uneval, arr5]);
+        let fn_ptr = tcx.mk(tk::FN_PTR, sig, 0);
+        assert!(!unevaluated(&tcx, fn_ptr), "FN_PTR layout is fixed 8B regardless of param/ret array lengths");
+
+        let fn_def_args = tcx.intern_list(&[CONST_TAG | uneval_c]);
+        let fn_def = tcx.mk(tk::FN_DEF, 1, fn_def_args);
+        assert!(!unevaluated(&tcx, fn_def), "FN_DEF is always ZST regardless of const args");
     }
 }

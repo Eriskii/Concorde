@@ -109,10 +109,12 @@ impl Fx<'_, '_, '_> {
         self.inline_scratch[depth].locals.clear();
         let mut complex_params = [(0u32, Pl { b: Base::Fr(0), off: 0, meta: None }, 0u32); PM_MAX_PARAMS];
         let mut n_complex = 0usize;
-        for (&pat, &(v, pt)) in param_pats[..n_params].iter().zip(vals.iter()) {
+        let has_caps = !cl.caps.is_empty();
+        for (idx, (&pat, &(v, pt))) in param_pats[..n_params].iter().zip(vals.iter()).enumerate() {
             let simple_ident = is_simple_ident_pat(body, pat);
             let addr = !simple_ident || param_slot_addressed(&tb, body_node, pat);
-            let pl = self.bind_inline_arg(&mut snap, v, pt, addr)?;
+            let may_alias = self.inline_arg_may_alias(vals, idx, has_caps);
+            let pl = self.bind_inline_arg(&mut snap, v, pt, addr, may_alias)?;
             if simple_ident {
                 self.inline_scratch[depth].locals.insert(pat, (pl, pt));
             } else {

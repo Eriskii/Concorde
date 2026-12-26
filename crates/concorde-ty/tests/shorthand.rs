@@ -32,6 +32,25 @@ impl<X> Boxed<X> { pub fn err<T>(self) -> Self::Error where Self: TryInto<T> { l
 pub trait Float { type Unsigned; const SIGN_MASK: <Self>::Unsigned; fn mask(&self) -> <Self>::Unsigned; fn raw(&self) -> <(Self)>::Unsigned; }
 impl Float for f32 { type Unsigned = u32; const SIGN_MASK: <Self>::Unsigned = 0; const SIGN_MASK_PAREN: <(Self)>::Unsigned = 0; fn mask(&self) -> <Self>::Unsigned { 0 } fn raw(&self) -> <(Self)>::Unsigned { 0 } }
 pub fn uq_param<T: Float>(x: <(T)>::Unsigned) -> <T>::Unsigned { x }
+// Petgraph-style 4-hop diamond supertrait hierarchy (`IntoEdgesDirected -> IntoEdges -> IntoEdgeReferences -> Data -> GraphBase::NodeId`).
+pub trait GraphBase { type NodeId; type EdgeId; }
+pub trait Data: GraphBase { type NodeWeight; }
+pub trait GraphRef: GraphBase {}
+pub trait IntoEdgeReferences: Data { type EdgeRef; }
+pub trait IntoNeighbors: GraphRef { type Neighbors; }
+pub trait IntoEdges: IntoEdgeReferences + IntoNeighbors { type Edges; }
+pub trait IntoNeighborsDirected: IntoNeighbors { type NeighborsDirected; }
+pub trait IntoEdgesDirected: IntoEdges + IntoNeighborsDirected { type EdgesDirected; fn edges_directed(self, a: Self::NodeId) -> Self::EdgesDirected; }
+pub struct Reversed<G>(G);
+impl<G: IntoEdgesDirected> GraphBase for Reversed<G> { type NodeId = G::NodeId; type EdgeId = G::EdgeId; }
+impl<G: IntoEdgesDirected> Data for Reversed<G> { type NodeWeight = G::NodeWeight; }
+impl<G: IntoEdgesDirected> GraphRef for Reversed<G> {}
+impl<G: IntoEdgesDirected> IntoEdgeReferences for Reversed<G> { type EdgeRef = G::EdgeRef; }
+impl<G: IntoEdgesDirected> IntoNeighbors for Reversed<G> { type Neighbors = G::Neighbors; }
+impl<G: IntoEdgesDirected> IntoEdges for Reversed<G> { type Edges = G::Edges; }
+impl<G: IntoEdgesDirected> IntoNeighborsDirected for Reversed<G> { type NeighborsDirected = G::NeighborsDirected; }
+impl<G: IntoEdgesDirected> IntoEdgesDirected for Reversed<G> { type EdgesDirected = G::EdgesDirected; fn edges_directed(self, a: Self::NodeId) -> Self::Edges { loop {} } }
+pub fn deep_diamond<G: IntoEdgesDirected>(n: G::NodeId) -> G::EdgeId { loop {} }
 "#;
 
 /// Every shorthand W node's alias type against the twin's, and the static kid counts with their row room.
@@ -80,6 +99,9 @@ fn twenty_arguments() {
         ("sh::{impl#1}::mask", "-> <f32 as sh::Float>::Unsigned".to_string()),
         ("sh::{impl#1}::raw", "-> <f32 as sh::Float>::Unsigned".to_string()),
         ("sh::uq_param", "fn(<T as sh::Float>::Unsigned) -> <T as sh::Float>::Unsigned".to_string()),
+        ("sh::IntoEdgesDirected::edges_directed", "fn(Self, <Self as sh::GraphBase>::NodeId) -> <Self as sh::IntoEdgesDirected>::EdgesDirected".to_string()),
+        ("sh::{impl#9}::edges_directed", "fn(sh::Reversed<G>, <sh::Reversed<G> as sh::GraphBase>::NodeId) -> <sh::Reversed<G> as sh::IntoEdges>::Edges".to_string()),
+        ("sh::deep_diamond", "fn(<G as sh::GraphBase>::NodeId) -> <G as sh::GraphBase>::EdgeId".to_string()),
     ] {
         let line = find(&format!("\t{name}\t"));
         assert!(line.contains(&want), "{name}: {line}\n  want {want}");

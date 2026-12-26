@@ -8,7 +8,7 @@ use super::goal::*;
 use super::solver::{Solver, Step, Work};
 use super::tcx::Tcx;
 use super::unify::{UState, unify_tgt};
-use crate::consts::{CONST_TAG, EMPTY_LIST, UNSET, pk, tf, tk};
+use crate::consts::{CONST_TAG, EMPTY_LIST, UNSET, ck, pk, tf, tk};
 
 /// Inline-small argument list for [`Obl::Trait`]: avoids a heap `Vec<u32>` on 99.9% of trait obligations (`len <= 4`).
 #[derive(Clone, Debug)]
@@ -235,20 +235,118 @@ impl Solver<'_> {
         m
     }
 
-    /// The arguments an impl is instantiated with: variable `base + p` for type parameter `p`, and for a const
-    /// parameter the const its header matched (consts are not inferred; one left unmatched becomes the error const
-    /// in `subst`).
-    fn fresh_params(&mut self, np: u32, base: u32, pbind: &[u32]) -> Vec<u32> {
+    /// Bitmask of impl parameter indices `p < 64` that appear in a const-parameter position (`ck::PARAM`) within
+    /// `def`'s active where-clause predicates or header-deferred pairs. Only called when an impl leaves at least one
+    /// parameter unbound by its header.
+    fn impl_const_param_mask(&self, def: u32, deferred: &[(u32, u32, bool)]) -> u64 {
+        let mut mask = 0u64;
+        let mut stack = Vec::new();
+        for &pr in self.preds(def) {
+            if pr.tags & pk::TAG_PRED == 0 || pr.neg {
+                continue;
+            }
+            match pr.kind {
+                pk::TRAIT if pr.a != 0 && pr.a != UNSET => {
+                    for &x in self.tcx.list(pr.a) {
+                        if self.tcx.arg_flags(x) & tf::HAS_PARAM != 0 {
+                            stack.push(x);
+                        }
+                    }
+                }
+                pk::PROJ => {
+                    if self.tcx.arg_flags(pr.a) & tf::HAS_PARAM != 0 {
+                        stack.push(pr.a);
+                    }
+                    if self.tcx.arg_flags(pr.b) & tf::HAS_PARAM != 0 {
+                        stack.push(pr.b);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &(p, _, from_pat) in deferred {
+            if from_pat && self.tcx.arg_flags(p) & tf::HAS_PARAM != 0 {
+                stack.push(p);
+            }
+        }
+        let mut kids = Vec::new();
+        while let Some(x) = stack.pop() {
+            if x == 0 || x == UNSET {
+                continue;
+            }
+            if x & CONST_TAG != 0 {
+                let l = self.tcx.list(x & !CONST_TAG);
+                if l.len() >= 2 && l[0] == ck::PARAM && l[1] < 64 {
+                    mask |= 1u64 << l[1];
+                } else {
+                    for a in self.tcx.uneval_args(x) {
+                        if self.tcx.arg_flags(a) & tf::HAS_PARAM != 0 {
+                            stack.push(a);
+                        }
+                    }
+                }
+                continue;
+            }
+            if self.tcx.flags(x) & tf::HAS_PARAM == 0 {
+                continue;
+            }
+            kids.clear();
+            self.tcx.kids(x, &mut kids);
+            for &k in &kids {
+                if self.tcx.arg_flags(k) & tf::HAS_PARAM != 0 {
+                    stack.push(k);
+                }
+            }
+        }
+        mask
+    }
+
+    /// The arguments an impl is instantiated with: variable `base + p` for type parameter `p`, for a matched const
+    /// parameter the const its header matched, and for an unmatched const parameter (`const_mask` bit set) a
+    /// solver-local const inference variable `[ck::INFER, base + p, 1, 0]` so where-clauses can bind it.
+    fn fresh_params(&mut self, np: u32, base: u32, pbind: &[u32], const_mask: u64) -> Vec<u32> {
         (0..np)
             .map(|p| match pbind.get(p as usize) {
                 Some(&c) if c != UNSET && c & CONST_TAG != 0 => c,
+                _ if p < 64 && (const_mask >> p) & 1 != 0 => {
+                    CONST_TAG | self.tcx.intern_list(&[ck::INFER, base + p, 1, 0])
+                }
                 _ => self.tcx.infer(base + p, 0),
             })
             .collect()
     }
 
     pub(crate) fn has_local_var(&self, t: u32, ng: u32) -> bool {
-        t != UNSET && self.tcx.any_node(t, tf::HAS_INFER, &|tcx, x| matches!(tcx.as_infer(x), Some((v, _)) if v >= ng))
+        if t == UNSET || t == 0 {
+            return false;
+        }
+        if t & CONST_TAG != 0 {
+            return matches!(self.tcx.list(t & !CONST_TAG), [ck::INFER, v, 1, ..] if *v >= ng);
+        }
+        self.tcx.any_node(t, tf::HAS_INFER, &|tcx, x| {
+            if matches!(tcx.as_infer(x), Some((v, _)) if v >= ng) {
+                return true;
+            }
+            let e = tcx.ent(x);
+            match e[0] {
+                tk::ARRAY => matches!(tcx.list(e[2]), [ck::INFER, v, 1, ..] if *v >= ng),
+                tk::ADT
+                | tk::ALIAS_PROJ
+                | tk::ALIAS_OPAQUE
+                | tk::ALIAS_INHERENT
+                | tk::ALIAS_FREE
+                | tk::FN_DEF
+                | tk::CLOSURE
+                    if e[2] != 0 && e[2] != UNSET =>
+                {
+                    tcx.list(e[2]).iter().any(|&a| {
+                        a & CONST_TAG != 0
+                            && matches!(tcx.list(a & !CONST_TAG), [ck::INFER, v, 1, ..] if *v >= ng)
+                    })
+                }
+                _ => false,
+            }
+        })
     }
 
     /// Class (`0`/`1`/`2`) of each existential response var `ng..` mentioned in `ts` (empty when none are present).
@@ -329,18 +427,26 @@ impl Solver<'_> {
                             ..Default::default()
                         });
                     }
+                    let const_mask = if (has_obls || !st.deferred.is_empty()) && st.pbind.contains(&UNSET) {
+                        self.impl_const_param_mask(im.def, &st.deferred)
+                    } else {
+                        0
+                    };
                     let mut fresh_stack = [0u32; 8];
                     let fresh_heap: Vec<u32>;
                     let fresh: &[u32] = if np <= 8 {
                         for p in 0..np as usize {
                             fresh_stack[p] = match st.pbind.get(p) {
                                 Some(&c) if c != UNSET && c & CONST_TAG != 0 => c,
+                                _ if p < 64 && (const_mask >> p) & 1 != 0 => {
+                                    CONST_TAG | self.tcx.intern_list(&[ck::INFER, ng + p as u32, 1, 0])
+                                }
                                 _ => self.tcx.infer(ng + p as u32, 0),
                             };
                         }
                         &fresh_stack[..np as usize]
                     } else {
-                        fresh_heap = self.fresh_params(np, ng, &st.pbind);
+                        fresh_heap = self.fresh_params(np, ng, &st.pbind, const_mask);
                         &fresh_heap
                     };
                     let total_vars = (ng + np) as usize;
@@ -803,7 +909,73 @@ impl Solver<'_> {
                     &mut elems_heap
                 }
             };
-            if self.tcx.as_infer(elems[0]).is_some() {
+            if let Some((_, cls)) = self.tcx.as_infer(elems[0]) {
+                // Float class variable (`{float}`): probe the two stable float primitives (`f32`, `f64`) when the
+                // projection's other args and target `term` are concrete (`bevy_math` `Vec<{float}>: TryStableInterpolate`
+                // via `impl<V: NormedVectorSpace<Scalar = f32>> StableInterpolate for V`!).
+                if cls == 2 {
+                    let orig_self = elems[0];
+                    let mut want = [self.resolved(w, term)];
+                    if self.norm_all_in_obl(g, w, i, &mut elems[1..]).is_none()
+                        || self.norm_all_in_obl(g, w, i, &mut want).is_none()
+                    {
+                        return OblRes::Wait;
+                    }
+                    let want = want[0];
+                    if self.tcx.arg_flags(want) & (tf::HAS_INFER | tf::HAS_PROJ) == 0
+                        && elems[1..].iter().all(|&x| self.tcx.arg_flags(x) & (tf::HAS_INFER | tf::HAS_PROJ) == 0)
+                    {
+                        let f32_ty = crate::consts::ty::FLOAT0 + 1;
+                        let f64_ty = crate::consts::ty::FLOAT0 + 2;
+                        elems[0] = f32_ty;
+                        let l32 = self.tcx.intern_args_list(elems);
+                        let env32 = self.child_env(w.env, elems);
+                        let k32 = Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, l32, env32, 0]);
+                        elems[0] = f64_ty;
+                        let l64 = self.tcx.intern_args_list(elems);
+                        let env64 = self.child_env(w.env, elems);
+                        let k64 = Key([op::PROJ << 24 | e[1] & 0xFF_FFFF, l64, env64, 0]);
+                        let r32 = self.child(g, k32, w.last.slot_mut(i, 0));
+                        let r64 = self.child(g, k64, w.last.slot_mut(i, 1));
+                        let (Some((_, a32)), Some((_, a64))) = (r32, r64) else {
+                            return OblRes::Wait;
+                        };
+                        let check = |a: Answer| -> Option<bool> {
+                            match a.status {
+                                Status::Ok | Status::Rigid => {
+                                    if a.term == UNSET
+                                        || a.term == 0
+                                        || self.tcx.arg_flags(a.term) & tf::HAS_INFER != 0
+                                    {
+                                        None
+                                    } else {
+                                        Some(a.term == want)
+                                    }
+                                }
+                                Status::No | Status::Err => Some(false),
+                                Status::Ambig | Status::None => None,
+                            }
+                        };
+                        return match (check(a32), check(a64)) {
+                            (Some(true), Some(false)) => {
+                                if unify_tgt(&self.tcx, orig_self, f32_ty, &mut w.st) {
+                                    OblRes::Done
+                                } else {
+                                    OblRes::Fail(Answer::of(Status::No))
+                                }
+                            }
+                            (Some(false), Some(true)) => {
+                                if unify_tgt(&self.tcx, orig_self, f64_ty, &mut w.st) {
+                                    OblRes::Done
+                                } else {
+                                    OblRes::Fail(Answer::of(Status::No))
+                                }
+                            }
+                            (Some(false), Some(false)) => OblRes::Fail(Answer::of(Status::No)),
+                            _ => OblRes::Stuck,
+                        };
+                    }
+                }
                 return OblRes::Stuck;
             }
             // The projection's own arguments and the term are normalized too: `<<Map<I, F> as Iterator>::Item
@@ -919,7 +1091,12 @@ impl Solver<'_> {
                 if !super::unify::unify_args(&self.tcx, self.tcx.list(b.tref), self.tcx.list(a.tref), &mut st, false) {
                     return Step::Done(Answer::of(Status::No));
                 }
-                let fresh = self.fresh_params(np, 0, &st.pbind);
+                let const_mask = if st.pbind.contains(&UNSET) {
+                    self.impl_const_param_mask(b.def, &st.deferred)
+                } else {
+                    0
+                };
+                let fresh = self.fresh_params(np, 0, &st.pbind, const_mask);
                 st.ivar = st.pbind.clone();
                 let obls = self.impl_obls(b.def, &fresh);
                 let env = self.env_of_def(a.def);
@@ -1715,5 +1892,246 @@ mod tests {
         assert_eq!(*last.slot_mut(0, 1), Some(k0));
         *last.slot_mut(4, 0) = Some(k4);
         assert_eq!(*last.slot_mut(4, 0), Some(k4));
+    }
+
+    /// Wave 123 (`#3459` `bevy_math-0.20.1` `Vec<{float}>: TryStableInterpolate` via `NormedVectorSpace<Scalar = f32>`):
+    /// A `{float}` class variable constrained by a projection equality `<{float} as VectorSpace>::Scalar == f32`
+    /// where `f32` projects to `f32` and `f64` projects to `f64` must disambiguate `{float} = f32` instead of
+    /// staying `Ambig` and falling back to `f64`!
+    #[test]
+    fn float_class_var_proj_equality_disambiguates_f32_vs_f64() {
+        let mut tcx = tcx();
+        let f32_ty = ty::FLOAT0 + 1;
+        let f64_ty = ty::FLOAT0 + 2;
+        let u8_ty = ty::UINT0;
+        let p0 = tcx.mk(tk::PARAM, 0, 1);
+        let p1 = tcx.mk(tk::PARAM, 1, 2);
+
+        // Defs:
+        // 0: mod
+        // 1: trait VS { type Scalar; } (2: VS::Scalar)
+        // 3: trait NVS: VS {}
+        // 4: trait SI {}
+        // 5: trait TSI { type Error; } (6: TSI::Error)
+        // 7: struct Vec<T>
+        // 8: struct Infallible
+        // 9: struct VecErr<E>
+        // 10: impl VS for f32 (11: type Scalar = f32)
+        // 12: impl VS for f64 (13: type Scalar = f64)
+        // 14: impl NVS for f32
+        // 15: impl NVS for f64
+        // 16: impl<V: NVS + <V as VS>::Scalar == f32> SI for V
+        // 17: impl<T: SI> TSI for T (18: type Error = Infallible)
+        // 19: impl<E, T: TSI + <T as TSI>::Error == E> TSI for Vec<T> (20: type Error = VecErr<E>)
+        // 21: trait SameScalar {} (both f32 and f64 project to f32 -> stays Ambig!)
+        // 22: impl<V: NVS + <V as VS>::Scalar == u8> BadSI for V (neither matches -> Status::No!)
+        let vec_p1 = tcx.adt(7, &[p1]);
+        let inf_ty = tcx.adt(8, &[]);
+        let vec_err_p0 = tcx.adt(9, &[p0]);
+        let vec_err_inf = tcx.adt(9, &[inf_ty]);
+
+        let tr_f32 = tcx.intern_list(&[f32_ty]);
+        let tr_f64 = tcx.intern_list(&[f64_ty]);
+        let tr_p0 = tcx.intern_list(&[p0]);
+        let tr_p1 = tcx.intern_list(&[p1]);
+        let tr_vec_p1 = tcx.intern_list(&[vec_p1]);
+
+        let vs_scalar_p0 = tcx.alias(2, &[p0]);
+        let tsi_err_p1 = tcx.alias(6, &[p1]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),    // 1: VS
+                (dk::ASSOC_TY, 1, 2), // 2: VS::Scalar
+                (dk::TRAIT, 0, 3),    // 3: NVS
+                (dk::TRAIT, 0, 4),    // 4: SI
+                (dk::TRAIT, 0, 5),    // 5: TSI
+                (dk::ASSOC_TY, 5, 6), // 6: TSI::Error
+                (dk::STRUCT, 0, 7),   // 7: Vec<T>
+                (dk::STRUCT, 0, 8),   // 8: Infallible
+                (dk::STRUCT, 0, 9),   // 9: VecErr<E>
+                (dk::IMPL, 0, 10),    // 10: impl VS for f32
+                (dk::ASSOC_TY, 10, 2), // 11: Scalar = f32
+                (dk::IMPL, 0, 12),    // 12: impl VS for f64
+                (dk::ASSOC_TY, 12, 2), // 13: Scalar = f64
+                (dk::IMPL, 0, 14),    // 14: impl NVS for f32
+                (dk::IMPL, 0, 15),    // 15: impl NVS for f64
+                (dk::IMPL, 0, 16),    // 16: impl<V: NVS<Scalar=f32>> SI for V
+                (dk::IMPL, 0, 17),    // 17: impl<T: SI> TSI for T
+                (dk::ASSOC_TY, 17, 6), // 18: Error = Infallible
+                (dk::IMPL, 0, 19),    // 19: impl<E, T: TSI<Error=E>> TSI for Vec<T>
+                (dk::ASSOC_TY, 19, 6), // 20: Error = VecErr<E>
+                (dk::TRAIT, 0, 21),   // 21: BadSI (Scalar == u8)
+                (dk::IMPL, 0, 22),    // 22: impl<V: NVS<Scalar=u8>> BadSI for V
+            ],
+            &[0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 2, 0, 1, 1],
+        );
+        wb.imp(imp(&tcx, 10, 1, f32_ty, tr_f32, 0));
+        wb.w.assoc.insert((10, 2), 11);
+        wb.w.ty_of[11] = f32_ty;
+        wb.imp(imp(&tcx, 12, 1, f64_ty, tr_f64, 0));
+        wb.w.assoc.insert((12, 2), 13);
+        wb.w.ty_of[13] = f64_ty;
+        wb.imp(imp(&tcx, 14, 3, f32_ty, tr_f32, 0));
+        wb.imp(imp(&tcx, 15, 3, f64_ty, tr_f64, 0));
+
+        wb.imp(imp(&tcx, 16, 4, p0, tr_p0, 0));
+        wb.pred(16, pk::TRAIT, pk::TAG_PRED, tr_p0, 3);
+        wb.pred(16, pk::PROJ, pk::TAG_PRED, vs_scalar_p0, f32_ty);
+
+        wb.imp(imp(&tcx, 17, 5, p0, tr_p0, 0));
+        wb.pred(17, pk::TRAIT, pk::TAG_PRED, tr_p0, 4);
+        wb.w.assoc.insert((17, 6), 18);
+        wb.w.ty_of[18] = inf_ty;
+
+        wb.imp(imp(&tcx, 19, 5, vec_p1, tr_vec_p1, 0));
+        wb.pred(19, pk::TRAIT, pk::TAG_PRED, tr_p1, 5);
+        wb.pred(19, pk::PROJ, pk::TAG_PRED, tsi_err_p1, p0);
+        wb.w.assoc.insert((19, 6), 20);
+        wb.w.ty_of[20] = vec_err_p0;
+
+        wb.imp(imp(&tcx, 22, 21, p0, tr_p0, 0));
+        wb.pred(22, pk::TRAIT, pk::TAG_PRED, tr_p0, 3);
+        wb.pred(22, pk::PROJ, pk::TAG_PRED, vs_scalar_p0, u8_ty);
+
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+
+        // 1. `{float}: SI`, `{float}: TSI`, and `Vec<{float}>: TSI` MUST succeed and bind `{float} = f32`!
+        let flt_var = s.tcx.infer(7, 2);
+        let sol_si = s.eval(4, &[flt_var], 0);
+        assert_eq!((sol_si.ans.status, s.bindings(&sol_si)), (Status::Ok, vec![(7, f32_ty)]));
+        let sol_tsi = s.eval(5, &[flt_var], 0);
+        assert_eq!((sol_tsi.ans.status, s.bindings(&sol_tsi)), (Status::Ok, vec![(7, f32_ty)]));
+        let vec_flt = s.tcx.adt(7, &[flt_var]);
+        let sol = s.eval(5, &[vec_flt], 0);
+        assert_eq!(sol.ans.status, Status::Ok);
+        assert_eq!(s.bindings(&sol), vec![(7, f32_ty)]);
+
+        // 2. `<Vec<f32> as TSI>::Error` normalizes to `VecErr<Infallible>`!
+        let vec_f32 = s.tcx.adt(7, &[f32_ty]);
+        let proj = s.project(6, &[vec_f32], 0);
+        assert_eq!((proj.ans.status, proj.ans.term), (Status::Ok, vec_err_inf));
+
+        // 3. `{float}: BadSI` (`Scalar == u8`, neither `f32` nor `f64` matches) MUST fail with `Status::No`!
+        let bad = s.eval(21, &[flt_var], 0);
+        assert_eq!(bad.ans.status, Status::No);
+    }
+
+    /// `palette-0.7.7` (`src/hsl.rs:608` / `src/alpha/alpha.rs:789`):
+    /// `impl<'a, C, T, const N: usize> TryFrom<&'a [T]> for &'a Alpha<C, T> where Alpha<C, T>: ArrayCast<Array = [T; N]>`
+    /// leaves `const N: usize` absent from the impl header; where-clause projection equality binds `N = 4` so both
+    /// trait evaluation (`&Alpha<u8, f32>: TryFrom<&[f32]>`) and associated-type projection (`type Error = [T; N]`)
+    /// succeed, while conflicting const bounds (`4` vs `5`) reject with `Status::No`.
+    #[test]
+    fn where_clause_proj_binds_unconstrained_const_param() {
+        let mut tcx = tcx();
+        let u8_ty = ty::UINT0;
+        let f32_ty = ty::FLOAT0 + 1;
+        let usize_ty = ty::UINT0 + 5;
+        let p0 = tcx.mk(tk::PARAM, 0, 0);
+        let p1 = tcx.mk(tk::PARAM, 1, 0);
+        let n_param = tcx.intern_list(&[ck::PARAM, 2, 0, 0]);
+        let c4 = tcx.intern_list(&[ck::VALUE, usize_ty, 4, 0]);
+        let c5 = tcx.intern_list(&[ck::VALUE, usize_ty, 5, 0]);
+
+        // Defs:
+        //  1: trait ArrayCast { type Array (2); }
+        //  3: trait OtherCast { type Array (4); }
+        //  5: trait MyTryFrom<U> { type Err (6); }
+        //  7: trait ConflictTryFrom<U> {}
+        //  8: trait UnboundTryFrom<U> {}
+        //  9: struct Alpha<C, T>
+        // 10: impl<C, T> ArrayCast for Alpha<C, T> (11: type Array = [T; 4])
+        // 12: impl<C, T> OtherCast for Alpha<C, T> (13: type Array = [T; 5])
+        // 14: impl<C, T, const N: usize> MyTryFrom<&[T]> for &Alpha<C, T>
+        //     where Alpha<C, T>: ArrayCast<Array = [T; N]> (15: type Err = [T; N])
+        // 16: impl<C, T, const N: usize> ConflictTryFrom<&[T]> for &Alpha<C, T>
+        //     where Alpha<C, T>: ArrayCast<Array = [T; N]>, Alpha<C, T>: OtherCast<Array = [T; N]>
+        // 17: impl<C, T, const N: usize> UnboundTryFrom<&[T]> for &Alpha<C, T>
+        //     where Alpha<C, T>: ArrayCast (N never constrained -> Why::Unbound!)
+        let alpha_p0_p1 = tcx.adt(9, &[p0, p1]);
+        let ref_alpha_p = tcx.mk(tk::REF, alpha_p0_p1, 0);
+        let slice_p1 = tcx.mk(tk::SLICE, p1, 0);
+        let ref_slice_p1 = tcx.mk(tk::REF, slice_p1, 0);
+        let arr_p1_4 = tcx.mk(tk::ARRAY, p1, c4);
+        let arr_p1_5 = tcx.mk(tk::ARRAY, p1, c5);
+        let arr_p1_n = tcx.mk(tk::ARRAY, p1, n_param);
+
+        let tr_alpha_p = tcx.intern_list(&[alpha_p0_p1]);
+        let tr_try_p = tcx.intern_list(&[ref_alpha_p, ref_slice_p1]);
+        let proj_ac_alpha = tcx.mk(tk::ALIAS_PROJ, 2, tr_alpha_p);
+        let proj_oc_alpha = tcx.mk(tk::ALIAS_PROJ, 4, tr_alpha_p);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, 0, 0),       // 0
+                (dk::TRAIT, 0, 1),     // 1: ArrayCast
+                (dk::ASSOC_TY, 1, 2),  // 2: ArrayCast::Array
+                (dk::TRAIT, 0, 3),     // 3: OtherCast
+                (dk::ASSOC_TY, 3, 4),  // 4: OtherCast::Array
+                (dk::TRAIT, 0, 5),     // 5: MyTryFrom
+                (dk::ASSOC_TY, 5, 6),  // 6: MyTryFrom::Err
+                (dk::TRAIT, 0, 7),     // 7: ConflictTryFrom
+                (dk::TRAIT, 0, 8),     // 8: UnboundTryFrom
+                (dk::STRUCT, 0, 9),    // 9: Alpha
+                (dk::IMPL, 0, 10),     // 10: impl ArrayCast for Alpha<C, T>
+                (dk::ASSOC_TY, 10, 2), // 11: Array = [T; 4]
+                (dk::IMPL, 0, 12),     // 12: impl OtherCast for Alpha<C, T>
+                (dk::ASSOC_TY, 12, 4), // 13: Array = [T; 5]
+                (dk::IMPL, 0, 14),     // 14: impl MyTryFrom
+                (dk::ASSOC_TY, 14, 6), // 15: Err = [T; N]
+                (dk::IMPL, 0, 16),     // 16: impl ConflictTryFrom
+                (dk::IMPL, 0, 17),     // 17: impl UnboundTryFrom
+            ],
+            &[0, 1, 0, 1, 0, 2, 0, 2, 2, 2, 2, 0, 2, 0, 3, 0, 3, 3],
+        );
+
+        wb.imp(imp(&tcx, 10, 1, alpha_p0_p1, tr_alpha_p, 0));
+        wb.w.assoc.insert((10, 2), 11);
+        wb.w.ty_of[11] = arr_p1_4;
+        wb.imp(imp(&tcx, 12, 3, alpha_p0_p1, tr_alpha_p, 0));
+        wb.w.assoc.insert((12, 4), 13);
+        wb.w.ty_of[13] = arr_p1_5;
+
+        wb.imp(imp(&tcx, 14, 5, ref_alpha_p, tr_try_p, 0));
+        wb.pred(14, pk::TRAIT, pk::TAG_PRED, tr_alpha_p, 1);
+        wb.pred(14, pk::PROJ, pk::TAG_PRED, proj_ac_alpha, arr_p1_n);
+        wb.w.assoc.insert((14, 6), 15);
+        wb.w.ty_of[15] = arr_p1_n;
+
+        wb.imp(imp(&tcx, 16, 7, ref_alpha_p, tr_try_p, 0));
+        wb.pred(16, pk::TRAIT, pk::TAG_PRED, tr_alpha_p, 1);
+        wb.pred(16, pk::PROJ, pk::TAG_PRED, proj_ac_alpha, arr_p1_n);
+        wb.pred(16, pk::TRAIT, pk::TAG_PRED, tr_alpha_p, 3);
+        wb.pred(16, pk::PROJ, pk::TAG_PRED, proj_oc_alpha, arr_p1_n);
+
+        wb.imp(imp(&tcx, 17, 8, ref_alpha_p, tr_try_p, 0));
+        wb.pred(17, pk::TRAIT, pk::TAG_PRED, tr_alpha_p, 1);
+
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+
+        let alpha_u8_f32 = s.tcx.adt(9, &[u8_ty, f32_ty]);
+        let ref_alpha = s.tcx.mk(tk::REF, alpha_u8_f32, 0);
+        let slice_f32 = s.tcx.mk(tk::SLICE, f32_ty, 0);
+        let ref_slice = s.tcx.mk(tk::REF, slice_f32, 0);
+        let arr_f32_4 = s.tcx.mk(tk::ARRAY, f32_ty, c4);
+
+        // 1. Positive: `&Alpha<u8, f32>: MyTryFrom<&[f32]>` binds `N = 4` and projects `Err = [f32; 4]`!
+        let sol = s.eval(5, &[ref_alpha, ref_slice], 0);
+        assert_eq!(sol.ans.status, Status::Ok);
+        assert_eq!(s.tcx.list(sol.ans.args), &[u8_ty, f32_ty, CONST_TAG | c4]);
+        let proj = s.project(6, &[ref_alpha, ref_slice], 0);
+        assert_eq!((proj.ans.status, proj.ans.term), (Status::Ok, arr_f32_4));
+
+        // 2. Soundness: conflicting `Array = [T; N]` (`4` vs `5`) MUST fail with `Status::No`!
+        let bad = s.eval(7, &[ref_alpha, ref_slice], 0);
+        assert_eq!(bad.ans.status, Status::No);
+
+        // 3. Unconstrained `const N: usize` with no binding obligation MUST remain `Status::Err`!
+        let unb = s.eval(8, &[ref_alpha, ref_slice], 0);
+        assert_eq!(unb.ans.status, Status::Err);
     }
 }

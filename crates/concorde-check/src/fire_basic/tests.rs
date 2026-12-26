@@ -2215,6 +2215,109 @@ pub mod m_itertools {
         }
     }
 }
+
+// 20. bitvec `domain.rs:323`: concrete `TryInto::Error` projection with `ParamEnv` `TryFrom` + blanket `TryFrom`
+// settles as rigid projection at phase 2 instead of leaving `E0282` (`InferLeft`).
+pub trait RefLike {
+    type Ref;
+}
+pub struct AddrA<T>(core::marker::PhantomData<T>);
+pub struct AddrB<T>(core::marker::PhantomData<T>);
+impl<T> RefLike for AddrA<T> { type Ref = T; }
+impl<T> RefLike for AddrB<T> { type Ref = T; }
+pub fn bitvec_try_into_rigid_err<A: RefLike, B: RefLike>(body: A::Ref) -> B::Ref
+where
+    B::Ref: TryFrom<A::Ref>,
+{
+    body.try_into().unwrap_or_else(|_| unreachable!())
+}
+
+// 21. bevy_ecs `query/iter.rs:2483`: fixed-point `normalize_env_clauses` propagates
+// `<<EntityList as IntoIterator>::IntoIter as Iterator>::Item = <EntityList as IntoIterator>::Item`
+// into `<EntityList as IntoIterator>::Item: EntityEq`.
+pub trait EntityEq {}
+pub trait EntitySetIter: Iterator<Item: EntityEq> {}
+pub trait EntitySet: IntoIterator<IntoIter: EntitySetIter> {}
+pub fn query_many_inner<I: Iterator<Item: EntityEq>, L: IntoIterator<IntoIter = I>>(_: L) {}
+pub fn bevy_ecs_query_many_unique<I: EntitySetIter, L: EntitySet<IntoIter = I>>(list: L) {
+    query_many_inner::<I, L>(list);
+}
+
+// 22. ring `aead/gcm/fallback.rs:255`: `u64::from_be_bytes` (`[u8; size_of::<Self>()]`) folds `size_of::<Self>()`
+// to `8`, letting `ArraySplitMap<I, O, CN, ON>` bind `CN = 8` and `ON = 2` (NOT `{const-error}`).
+pub trait ArraySplitMap<I, O, const CN: usize, const ON: usize> {
+    fn array_split_map(self, f: impl Fn([I; CN]) -> O) -> [O; ON];
+}
+impl<I, O> ArraySplitMap<I, O, 4, 4> for [I; 16] {
+    fn array_split_map(self, _f: impl Fn([I; 4]) -> O) -> [O; 4] { unreachable!() }
+}
+impl<I, O> ArraySplitMap<I, O, 8, 2> for [I; 16] {
+    fn array_split_map(self, _f: impl Fn([I; 8]) -> O) -> [O; 2] { unreachable!() }
+}
+pub fn ring_array_split_map_be_bytes(input: &[[u8; 16]]) -> [u64; 2] {
+    let mut out = [0u64; 2];
+    input.into_iter().for_each(|&block| {
+        let words = block.array_split_map(u64::from_be_bytes);
+        out = words;
+    });
+    out
+}
+
+// 23. crypto-bigint / p256: `Uint<{ 256 / crate::Limb::BITS }>` evaluates inherent associated const `Limb::BITS`
+// inside a `k::CONST_ARG` expression so `U128` (`Uint<2>`) and `U256` (`Uint<4>`) stay distinct impls.
+pub struct Limb(pub u64);
+impl Limb {
+    pub const BITS: usize = 64;
+}
+pub struct BigUintC<const LIMBS: usize>([u64; LIMBS]);
+pub type U128C = BigUintC<{ 128 / crate::Limb::BITS }>;
+pub type U256C = BigUintC<{ 256 / crate::Limb::BITS }>;
+pub trait ArrEnc {
+    type ByteSize;
+}
+impl ArrEnc for U128C { type ByteSize = [u8; 16]; }
+impl ArrEnc for U256C { type ByteSize = [u8; 32]; }
+pub fn crypto_bigint_u256_bytes(_: <U256C as ArrEnc>::ByteSize) -> [u8; 32] {
+    [0u8; 32]
+}
+
+// 24. bitstream-io `CheckedSigned::new`: `SignedBitCount<?MAX>: From<SignedBitCount<8>>` via blanket
+// `impl<T> From<T> for T` binds `?MAX = 8` from `goal[1]` into `tref[1]`.
+pub struct BitCnt<const MAX: u32>(pub u32);
+pub struct CheckedS<const MAX: u32, S>(pub BitCnt<MAX>, pub S);
+impl<const MAX: u32, S> CheckedS<MAX, S> {
+    pub fn new(count: impl TryInto<BitCnt<MAX>>, value: S) -> Result<Self, ()> {
+        Ok(Self(count.try_into().map_err(|_| ())?, value))
+    }
+}
+pub fn bitstream_io_checked_signed() -> Result<CheckedS<8, i8>, ()> {
+    CheckedS::new(BitCnt::<8>(8), -128i8)
+}
+
+// 25. either `src/lib.rs:1795`: `deref_tail_open` checks `eval(Deref) != No` so `Either<Range<{int}>, RangeFrom<{int}>>`
+// picks `Iterator::count` before `int_fallback`, unifying `9` with `usize` (NOT `i32`).
+pub enum MyEither<L, R> { Left(L), Right(R) }
+impl<L: core::ops::Deref, R: core::ops::Deref<Target = L::Target>> core::ops::Deref for MyEither<L, R> {
+    type Target = L::Target;
+    fn deref(&self) -> &Self::Target {
+        match self { MyEither::Left(l) => l, MyEither::Right(r) => r }
+    }
+}
+impl<L: Iterator, R: Iterator<Item = L::Item>> Iterator for MyEither<L, R> {
+    type Item = L::Item;
+    fn next(&mut self) -> Option<Self::Item> {
+        match self { MyEither::Left(l) => l.next(), MyEither::Right(r) => r.next() }
+    }
+}
+pub fn either_deref_iter_count() {
+    let x = 3;
+    let mut iter = match x {
+        3 => MyEither::Left(0..10),
+        _ => MyEither::Right(17..),
+    };
+    assert_eq!(iter.next(), Some(0));
+    assert_eq!(iter.count(), 9);
+}
 "#;
     let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
     let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -2260,6 +2363,12 @@ pub mod m_itertools {
         "w122_chk::serde_json_from_iter",
         "w122_chk::clap_required_if_eq_any",
         "w122_chk::m_itertools::{impl#0}::fold",
+        "w122_chk::bitvec_try_into_rigid_err",
+        "w122_chk::bevy_ecs_query_many_unique",
+        "w122_chk::ring_array_split_map_be_bytes",
+        "w122_chk::crypto_bigint_u256_bytes",
+        "w122_chk::bitstream_io_checked_signed",
+        "w122_chk::either_deref_iter_count",
     ]
     .into_iter()
     .map(String::from)
@@ -2298,6 +2407,32 @@ pub mod m_itertools {
                 crate::capture_place::VALUE,
                 "`self as *mut Self` inside closure must capture by reborrow, not move"
             );
+        }
+    }
+
+    // Verify `ring_array_split_map_be_bytes` & `bitstream_io_checked_signed`: zero `{const-error}` / `HAS_ERROR`
+    // types in either body (const generics `ON = 2` and `MAX = 8` must bind to concrete `ck::VALUE`).
+    for suffix in ["::ring_array_split_map_be_bytes", "::bitstream_io_checked_signed"] {
+        let bi = user_paths.iter().position(|p| p.ends_with(suffix)).unwrap();
+        for (ni, &t) in typed[bi].ty.iter().enumerate() {
+            if t != 0 && t != crate::ast::NONE {
+                assert_eq!(
+                    chk.s.tcx.arg_flags(t) & concorde_ty::consts::tf::HAS_ERROR,
+                    0,
+                    "{suffix} node {ni} retained error/const-error type {t}"
+                );
+            }
+        }
+        for (ci, c) in typed[bi].callee.values().enumerate() {
+            for &a in &c.1 {
+                if a != 0 && a != crate::ast::NONE {
+                    assert_eq!(
+                        chk.s.tcx.arg_flags(a) & concorde_ty::consts::tf::HAS_ERROR,
+                        0,
+                        "{suffix} callee {ci} arg {a} retained error/const-error"
+                    );
+                }
+            }
         }
     }
 }

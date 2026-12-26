@@ -247,7 +247,7 @@ impl Expander {
         mods
     }
 
-    fn dollar_crate_of(&self, tok: u32) -> Option<u16> {
+    pub(crate) fn dollar_crate_of(&self, tok: u32) -> Option<u16> {
         let ctx = self.toks.ctx[tok as usize];
         self.hyg.dollar_crate_macro(ctx).map(|m| self.macros[m as usize].crate_id)
     }

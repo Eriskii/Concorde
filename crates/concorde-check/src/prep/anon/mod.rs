@@ -194,7 +194,7 @@ impl Rw<'_, '_> {
     /// `sizes::U4::USIZE`, `{ Lang::A as u8 }`).
     fn impl_len_const(&self, tcx: &mut Tcx, n: u32) -> Option<u32> {
         if let Some(it) = self.len_item(n) {
-            return Some(eval_const_item(self.d, self.w, tcx, it, true));
+            return Some(eval_const_item(self.d, self.w, self.facts, tcx, it, true));
         }
         let (p, r) = (&self.d.c.parsed, self.d.r);
         let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
@@ -273,7 +273,7 @@ impl Rw<'_, '_> {
             if ty != 0
                 && let Some(item) = self.inherent_assoc_const(tcx, ty, segs[1])
             {
-                return Some(eval_const_item(self.d, self.w, tcx, item, false));
+                return Some(eval_const_item(self.d, self.w, self.facts, tcx, item, false));
             }
             return None;
         }
@@ -324,7 +324,7 @@ impl Rw<'_, '_> {
                     return Some(usize_value(tcx, v));
                 }
                 if let Some(item) = self.inherent_assoc_const(tcx, ty, last_sym)
-                    && let Some(v) = const_item_value(self.d, self.w, tcx, item)
+                    && let Some(v) = const_item_value(self.d, self.w, self.facts, tcx, item)
                 {
                     return Some(usize_value(tcx, v));
                 }
@@ -335,7 +335,7 @@ impl Rw<'_, '_> {
             return None;
         }
         let it = find_const_in_mod(r, self.w, cur_cidx, *segs.last()?)?;
-        Some(eval_const_item(self.d, self.w, tcx, it, true))
+        Some(eval_const_item(self.d, self.w, self.facts, tcx, it, true))
     }
 
     /// Generic arguments carried by an anonymous const `[ck::UNEVAL, def, args, 3 | n << 2]`: omits unmentioned type
@@ -428,8 +428,21 @@ impl Rw<'_, '_> {
         }
         let p = &self.d.c.parsed;
         let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
-        let v = eval_const_span(self.d, self.w, tcx, self.def, t0, t1, &skip_syms, 0)?;
+        let v = eval_const_span(self.d, self.w, self.facts, tcx, self.def, t0, t1, &skip_syms, 0)?;
         u64::try_from(v).ok()
+    }
+
+    /// Expected `usize` type check for a `k::CONST_ARG` node so `array_len` only folds integer `usize` const args
+    /// (e.g. `pub type U256 = Uint<{ nlimbs!(256) }>;` in `crypto-bigint`).
+    fn const_arg_is_usize(&self, n: u32) -> bool {
+        let parent = self.d.c.parsed.ast.parent.as_slice();
+        let seg = parent[n as usize];
+        let Some(r) = self.paths.get(parent[seg as usize]) else { return false };
+        if res::class(r) != res::DEF {
+            return false;
+        }
+        let i = self.d.children(seg).into_iter().take_while(|&c| c != n).filter(|&c| self.d.kind(c) != k::LIFETIME).count();
+        self.facts.const_arg_ty(res::payload(r), i) == Some(concorde_ty::consts::ty::UINT0 + 5)
     }
 
     /// The replacement of the kid `c` (a const, or an error type in a const's place) written by node `n`.
@@ -440,7 +453,7 @@ impl Rw<'_, '_> {
         let item = |s: &Self, tcx: &mut Tcx| {
             let it = s.const_item(n)?;
             if s.values_only
-                && let Some(v) = const_item_value(s.d, s.w, tcx, it)
+                && let Some(v) = const_item_value(s.d, s.w, s.facts, tcx, it)
             {
                 return Some(usize_value(tcx, v));
             }
@@ -458,7 +471,7 @@ impl Rw<'_, '_> {
                 if let Some(v) = literal_len(self.d, n) {
                     return Some(usize_value(tcx, v));
                 }
-                if self.d.kind(n) == k::ARRAY_LEN
+                if (self.d.kind(n) == k::ARRAY_LEN || self.const_arg_is_usize(n))
                     && let Some(v) = self.array_len(tcx, n)
                 {
                     return Some(usize_value(tcx, v));

@@ -756,4 +756,113 @@ impl Expander {
             outs.push(o);
         }
     }
+
+    /// Collects `(val_lo, val_hi)` ranges of `<key> = <expr>` inside attribute content `lo..hi` where `<key>` is a
+    /// semantic string attribute (`link_name`, `export_name`, `link_section`, `path`), recursing into `unsafe(...)`
+    /// and true `cfg_attr(pred, ...)` wrappers.
+    fn collect_attr_value_macros(&self, cr: usize, lo: usize, hi: usize, out: &mut Vec<(usize, usize)>) {
+        let t = &self.toks;
+        for (a, b) in split_commas(t, lo, hi) {
+            let (a, b) = self.strip_invis_parens(a, b);
+            if a >= b || t.kind[a] != kind::IDENT {
+                continue;
+            }
+            let name = self.syms.text(&self.src, t.aux[a]);
+            if name == b"unsafe" && a + 1 < b && kind::is_open(t.kind[a + 1]) {
+                let end = group_end(&t.view(), a + 1, b);
+                self.collect_attr_value_macros(cr, a + 2, end, out);
+            } else if name == b"cfg_attr" && a + 1 < b && kind::is_open(t.kind[a + 1]) {
+                let end = group_end(&t.view(), a + 1, b);
+                let parts = split_commas(t, a + 2, end);
+                if let Some(&(p0, p1)) = parts.first() {
+                    let cx = crate::cfg::CfgCx { t, src: &self.src, syms: &self.syms };
+                    if cx.eval(&self.crates[cr].cfg, p0, p1).unwrap_or(false) {
+                        for &(sa, sb) in &parts[1..] {
+                            self.collect_attr_value_macros(cr, sa, sb, out);
+                        }
+                    }
+                }
+            } else if matches!(name, b"link_name" | b"export_name" | b"link_section" | b"path")
+                && a + 2 < b
+                && t.kind[a + 1] == kind::PUNCT
+                && t.aux[a + 1] == b'=' as u32
+                && t.flags[a + 1] & F_JOINT == 0
+            {
+                out.push((a + 2, b));
+            }
+        }
+    }
+
+    /// Expands eager key-value macro calls inside semantic attributes (`link_name`, `export_name`, `link_section`,
+    /// `path`, including inside `unsafe(...)` and `cfg_attr(...)`), rewriting each `k::ATTR` node's token span in place
+    /// so downstream stages see the expanded string literal (e.g. `ring`'s `#[link_name = concat!(prefix!(), stringify!($name))]`).
+    /// Returns `true` if at least one attribute value expanded.
+    pub(crate) fn expand_attr_values(&mut self) -> bool {
+        if self.attr_value_pending.is_empty() {
+            return false;
+        }
+        let attrs = std::mem::take(&mut self.attr_value_pending);
+        let mut still = Vec::new();
+        let mut expanded_any = false;
+        for attr in attrs {
+            let ai = attr as usize;
+            if self.dead[ai] != 0 {
+                continue;
+            }
+            let cr = self.crate_of(attr) as usize;
+            let (tlo, thi) = (self.arena.tok_lo[ai] as usize, (self.arena.tok_hi[ai] as usize).min(self.toks.len()));
+            let (clo, chi) = self.attr_content(ai);
+            let mut targets = Vec::new();
+            self.collect_attr_value_macros(cr, clo, chi, &mut targets);
+            if targets.is_empty() {
+                continue;
+            }
+            let mut reps: Vec<(usize, usize, usize, usize)> = Vec::new();
+            let mut any_unresolved = false;
+            for (vlo, vhi) in targets {
+                let (mut cur_lo, mut cur_hi) = (vlo, vhi);
+                let mut any = false;
+                for _ in 0..16 {
+                    let (x, y) = self.strip_invis_parens(cur_lo, cur_hi);
+                    let Some((segs, global, open)) = crate::builtins::lit::call_path(self, x, y) else { break };
+                    let Some(m) = self.resolve_path(attr, &segs, global) else {
+                        any_unresolved = true;
+                        break;
+                    };
+                    let call = Call { node: attr, args: (open + 1, y - 1), path_tok: segs[0].1 };
+                    let out_lo = self.toks.len();
+                    if self.expand_call(m, &call, None, false).is_ok() {
+                        cur_lo = out_lo;
+                        cur_hi = self.toks.len();
+                        any = true;
+                    } else {
+                        self.truncate_toks(out_lo);
+                        any_unresolved = true;
+                        break;
+                    }
+                }
+                if any {
+                    reps.push((vlo, vhi, cur_lo, cur_hi));
+                }
+            }
+            if !reps.is_empty() {
+                let new_lo = self.toks.len();
+                let mut cur = tlo;
+                for (vlo, vhi, rlo, rhi) in reps {
+                    self.toks.copy_range(cur, vlo);
+                    self.toks.copy_range(rlo, rhi);
+                    cur = vhi;
+                }
+                self.toks.copy_range(cur, thi);
+                self.arena.tok_lo[ai] = new_lo as u32;
+                self.arena.tok_hi[ai] = self.toks.len() as u32;
+                expanded_any = true;
+            }
+            if any_unresolved {
+                still.push(attr);
+            }
+        }
+        self.attr_value_pending = still;
+        expanded_any
+    }
 }

@@ -1026,13 +1026,13 @@ fn run_licm_with_ctx(
 /// header and whose `then_bb`/`else_bb` both lie in the loop) into a single preheader guard selecting between two
 /// specialized dead-branch-folded loop copies (`L_true` and `L_false`).
 fn unswitch_loops_with_ctx(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
-    const MAX_UNSWITCH_BLOCKS: usize = 12;
+    const MAX_SCAN_UNSWITCH_BLOCKS: usize = 32;
     if ctx.loops.is_empty() || f.blocks.len() > 256 {
         return 0;
     }
     let has_cand = ctx.loops.iter().any(|lp| {
         lp.header != BlockId::ENTRY
-            && lp.body.len() <= MAX_UNSWITCH_BLOCKS
+            && lp.body.len() <= MAX_SCAN_UNSWITCH_BLOCKS
             && lp.body.iter().any(|&bi| {
                 matches!(
                     f.blocks[bi as usize].term,
@@ -1050,13 +1050,14 @@ fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
     const MAX_UNSWITCHES_PER_FN: usize = 4;
     const MAX_UNSWITCH_BLOCKS: usize = 12;
     const MAX_UNSWITCH_INSTS: usize = 56;
-    // Wave 122d: Trivial-bypass unswitching (`if map.is_empty() { continue; }` / `if !flag { continue; }` at loop
-    // header where the bypass arm jumps straight back to `hdr` or exits): the cloned bypass loop collapses to <= 2
-    // blocks (~4 insts) after `simplify_cfg` (ZERO body bloat!), while making the heavy body unconditionally executed
-    // so `run_licm_with_ctx` immediately hoists all read-only loop-invariant loads (`map.ctrl`, `bucket_mask`, `seed`)!
-    const MAX_TRIVIAL_UNSWITCH_BLOCKS: usize = 32;
-    const MAX_TRIVIAL_UNSWITCH_INSTS: usize = 240;
-    const MAX_BYPASS_BLOCK_INSTS: usize = 8;
+    // Wave 123: Exact net-duplicated-cost unswitching!
+    // When an invariant branch inside a loop splits into a trivial bypass (`if map.is_empty() { continue; }`) OR
+    // two disjoint subgraphs (`if cond { probe_a } else { probe_b }`, as in `hashbrown::lookup_loop`!), `simplify_cfg`
+    // immediately deletes each dead half in its clone. Measuring ONLY the net duplicated blocks/insts (blocks
+    // reachable from BOTH arms or before `br_bb`) eliminates loop-invariant branches, critical-edge trampolines,
+    // and unlocks `run_licm_with_ctx` hoisting with ZERO body bloat!
+    const MAX_SCAN_UNSWITCH_BLOCKS: usize = 32;
+    const MAX_SCAN_UNSWITCH_INSTS: usize = 240;
 
     let mut unswitched = 0usize;
     for iter in 0..MAX_UNSWITCHES_PER_FN {
@@ -1097,7 +1098,7 @@ fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
                 || f.blocks[hdr.index()].is_cold
                 || is_lpad[hdr.index()]
                 || !dom.is_reachable(hdr)
-                || lp.body.len() > MAX_TRIVIAL_UNSWITCH_BLOCKS
+                || lp.body.len() > MAX_SCAN_UNSWITCH_BLOCKS
                 || lp.body.len() < 2
             {
                 continue;
@@ -1107,7 +1108,7 @@ fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
             for &bi in &lp.body {
                 let b = &f.blocks[bi as usize];
                 total_insts += b.insts.len() + b.phis.len();
-                if total_insts > MAX_TRIVIAL_UNSWITCH_INSTS || matches!(b.term, Terminator::Switch { .. }) {
+                if total_insts > MAX_SCAN_UNSWITCH_INSTS || matches!(b.term, Terminator::Switch { .. }) {
                     bad = true;
                     break;
                 }
@@ -1119,7 +1120,7 @@ fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
             if bad {
                 continue;
             }
-            let trivial_only = lp.body.len() > MAX_UNSWITCH_BLOCKS || total_insts > MAX_UNSWITCH_INSTS;
+            let needs_net_cost = lp.body.len() > MAX_UNSWITCH_BLOCKS || total_insts > MAX_UNSWITCH_INSTS;
             let pre_preds: Vec<BlockId> = preds[hdr.index()]
                 .iter()
                 .copied()
@@ -1134,28 +1135,60 @@ fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
                         db != hdr && !lp.body.contains(&db.0) && dom.dominates(db, hdr)
                     })
             };
-            let is_trivial_bypass = |target: BlockId| -> bool {
-                let b = &f.blocks[target.index()];
-                if b.insts.len() > MAX_BYPASS_BLOCK_INSTS {
-                    return false;
-                }
-                let mut ok = true;
-                b.term.for_each_succ(|s| {
-                    if lp.body.contains(&s.0) && s != hdr {
-                        ok = false;
-                    }
-                });
-                ok
-            };
             let mut body_blocks: Vec<BlockId> = lp.body.iter().map(|&b| BlockId(b)).collect();
             body_blocks.sort_unstable_by_key(|b| b.0);
             if let Some(pos) = body_blocks.iter().position(|&b| b == hdr) {
                 body_blocks.swap(0, pos);
             }
-            for &bb in &body_blocks {
-                if trivial_only && bb != hdr {
-                    continue;
+            // Computes exact net duplicated `(blocks, insts)` after `simplify_cfg` drops each clone's unreachable half:
+            //   `reach_mask[idx]` bit 0 = reachable in `then` clone (`br_bb -> then_bb`),
+            //   `reach_mask[idx]` bit 1 = reachable in `else` clone (`br_bb -> else_bb`).
+            // Only blocks with `reach_mask == 3` survive in BOTH clones (net added code size!).
+            let net_dup_cost = |br_bb: BlockId, then_bb: BlockId, else_bb: BlockId| -> (usize, usize) {
+                let nb = body_blocks.len();
+                let mut mask = [0u8; MAX_SCAN_UNSWITCH_BLOCKS];
+                let pos_of = |b: BlockId| -> Option<usize> { body_blocks.iter().position(|&x| x == b) };
+                let mut stack = [0usize; MAX_SCAN_UNSWITCH_BLOCKS];
+                for (bit, forced_target) in [(1u8, then_bb), (2u8, else_bb)] {
+                    mask[0] |= bit;
+                    let mut sp = 1usize;
+                    stack[0] = 0;
+                    while sp > 0 {
+                        sp -= 1;
+                        let cur_b = body_blocks[stack[sp]];
+                        if cur_b == br_bb {
+                            if let Some(ni) = pos_of(forced_target)
+                                && (mask[ni] & bit) == 0
+                            {
+                                mask[ni] |= bit;
+                                stack[sp] = ni;
+                                sp += 1;
+                            }
+                        } else {
+                            f.blocks[cur_b.index()].term.for_each_succ(|s| {
+                                if let Some(ni) = pos_of(s)
+                                    && (mask[ni] & bit) == 0
+                                {
+                                    mask[ni] |= bit;
+                                    stack[sp] = ni;
+                                    sp += 1;
+                                }
+                            });
+                        }
+                    }
                 }
+                let mut dup_blocks = 0usize;
+                let mut dup_insts = 0usize;
+                for i in 0..nb {
+                    if mask[i] == 3 {
+                        let b = &f.blocks[body_blocks[i].index()];
+                        dup_blocks += 1;
+                        dup_insts += b.insts.len() + b.phis.len();
+                    }
+                }
+                (dup_blocks, dup_insts)
+            };
+            for &bb in &body_blocks {
                 let term = f.blocks[bb.index()].term.clone();
                 let found = match term {
                     Terminator::BrIf { cond, then_bb, else_bb }
@@ -1186,8 +1219,11 @@ fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
                     _ => None,
                 };
                 if let Some((then_bb, else_bb)) = found {
-                    if trivial_only && !is_trivial_bypass(then_bb) && !is_trivial_bypass(else_bb) {
-                        continue;
+                    if needs_net_cost {
+                        let (dup_b, dup_i) = net_dup_cost(bb, then_bb, else_bb);
+                        if dup_b > MAX_UNSWITCH_BLOCKS || dup_i > MAX_UNSWITCH_INSTS {
+                            continue;
+                        }
                     }
                     cand = Some((hdr, body_blocks, bb, term, then_bb, else_bb, pre_preds));
                     break;
@@ -10553,5 +10589,158 @@ mod tests {
             assert_eq!(f_jit(&live_map, keys.as_ptr(), 4), expected, "non-empty map must match bit-exact!");
             assert_eq!(f_jit(&live_map, keys.as_ptr(), 0), 0, "n == 0 must return 0!");
         }
+    }
+
+    #[test]
+    fn wave123_disjoint_subgraph_net_cost_unswitch_eliminates_hashbrown_fn_cmp_live_jit() {
+        // Exact `hashbrown-0.17.2` `lookup_loop` disjoint-subgraph invariant branch (> 56 total insts,
+        // > 12 total blocks, but ONLY ~12 shared insts duplicated because `probe_a` and `probe_b` are disjoint!):
+        //   bb_hdr: load k; if flag == 0 -> bb_probe_a (35 insts) else bb_probe_b (35 insts) -> bb_latch
+        // Net-duplicated-cost unswitching MUST hoist `flag == 0` out of the loop, leaving ZERO in-loop `flag`
+        // branches, ZERO critical-edge trampolines, and bit-exact live ARM64 M5 `JitImage` results!
+        let mut f = SsaFn::new(0, "_w123_disjoint_unswitch".into());
+        let b0 = f.new_block();
+        let b_hdr = f.new_block();
+        let b_a0 = f.new_block();
+        let b_a1 = f.new_block();
+        let b_b0 = f.new_block();
+        let b_b1 = f.new_block();
+        let b_latch = f.new_block();
+        let b_exit = f.new_block();
+
+        let p_arr = f.new_val(Ty::Ptr);
+        let p_n = f.new_val(Ty::I64);
+        let p_flag = f.new_val(Ty::I64);
+        let z0 = f.new_val(Ty::I64);
+        let iv = f.new_val(Ty::I64);
+        let acc = f.new_val(Ty::I64);
+        let elem = f.new_val(Ty::I64);
+        let acc_a = f.new_val(Ty::I64);
+        let acc_b = f.new_val(Ty::I64);
+        let acc_next = f.new_val(Ty::I64);
+        let iv_next = f.new_val(Ty::I64);
+        let ret_v = f.new_val(Ty::I64);
+
+        f.params.extend([
+            (AbiReg::Gpr(0), Ty::Ptr, p_arr),
+            (AbiReg::Gpr(1), Ty::I64, p_n),
+            (AbiReg::Gpr(2), Ty::I64, p_flag),
+        ]);
+        f.blocks[b0.index()].insts.extend([
+            Inst::Param { dst: p_arr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p_flag, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ]);
+        f.blocks[b0.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: p_n, imm: 0, then_bb: b_exit, else_bb: b_hdr };
+
+        f.blocks[b_hdr.index()].phis.extend([
+            Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z0), (b_latch, iv_next)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(b0, z0), (b_latch, acc_next)] },
+        ]);
+        f.blocks[b_hdr.index()].insts.push(Inst::LoadIdx { dst: elem, ty: Ty::I64, base: p_arr, idx: iv, scale: 3 });
+        f.blocks[b_hdr.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: p_flag, imm: 0, then_bb: b_a0, else_bb: b_b0 };
+
+        // Disjoint heavy branch A (36 insts) and branch B (36 insts) -> total > 76 > MAX_UNSWITCH_INSTS(56),
+        // yet net duplicated cost is only `b_hdr + b_latch` (~6 insts)!
+        let mut va = elem;
+        for s in 0..34u64 {
+            let nxt = f.new_val(Ty::I64);
+            let op = if s % 2 == 0 { IntBinOp::Add } else { IntBinOp::Xor };
+            f.blocks[b_a0.index()].insts.push(Inst::IntBinImm { dst: nxt, ty: Ty::I64, op, lhs: va, imm: s + 3 });
+            va = nxt;
+        }
+        f.blocks[b_a0.index()].term = Terminator::Jump(b_a1);
+        f.blocks[b_a1.index()].insts.push(Inst::IntBin { dst: acc_a, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: va });
+        f.blocks[b_a1.index()].term = Terminator::Jump(b_latch);
+
+        let mut vb = elem;
+        for s in 0..34u64 {
+            let nxt = f.new_val(Ty::I64);
+            let op = if s % 2 == 0 { IntBinOp::Xor } else { IntBinOp::Add };
+            f.blocks[b_b0.index()].insts.push(Inst::IntBinImm { dst: nxt, ty: Ty::I64, op, lhs: vb, imm: s + 7 });
+            vb = nxt;
+        }
+        f.blocks[b_b0.index()].term = Terminator::Jump(b_b1);
+        f.blocks[b_b1.index()].insts.push(Inst::IntBin { dst: acc_b, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: vb });
+        f.blocks[b_b1.index()].term = Terminator::Jump(b_latch);
+
+        f.blocks[b_latch.index()].phis.push(Phi { dst: acc_next, ty: Ty::I64, args: vec![(b_a1, acc_a), (b_b1, acc_b)] });
+        f.blocks[b_latch.index()].insts.push(Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 });
+        f.blocks[b_latch.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_next, rhs: p_n, then_bb: b_hdr, else_bb: b_exit };
+
+        f.blocks[b_exit.index()].phis.push(Phi { dst: ret_v, ty: Ty::I64, args: vec![(b0, z0), (b_latch, acc_next)] });
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret_v)]);
+        f.verify().expect("valid SSA before disjoint unswitch");
+
+        let cfg = OptConfig::for_mode(3);
+        let st = run_with_attrs_and_ro(&mut f, &cfg, None, None);
+        assert!(st.changed);
+        f.verify().expect("valid SSA after disjoint unswitch");
+
+        let in_loop_flag_br = f
+            .blocks
+            .iter()
+            .filter(|b| b.loop_depth > 0)
+            .filter(|b| matches!(b.term, Terminator::BrICmpImm { lhs, .. } if lhs == p_flag))
+            .count();
+        assert_eq!(
+            in_loop_flag_br, 0,
+            "disjoint-subgraph unswitching MUST hoist `p_flag == 0` completely out of the loop:\n{}",
+            crate::dump::text(&f)
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 8 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w123_disjoint_unswitch".into()];
+            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).expect("compile"))];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let f_jit: extern "C" fn(*const u64, u64, u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w123_disjoint_unswitch")).unwrap() as usize) };
+            let arr: [u64; 5] = [10, 20, 30, 40, 50];
+            let mut exp_a = 0u64;
+            let mut exp_b = 0u64;
+            for &x in &arr {
+                let mut a = x;
+                let mut b = x;
+                for s in 0..34u64 {
+                    a = if s % 2 == 0 { a.wrapping_add(s + 3) } else { a ^ (s + 3) };
+                    b = if s % 2 == 0 { b ^ (s + 7) } else { b.wrapping_add(s + 7) };
+                }
+                exp_a = exp_a.wrapping_add(a);
+                exp_b = exp_b.wrapping_add(b);
+            }
+            assert_eq!(f_jit(arr.as_ptr(), 5, 0), exp_a, "flag==0 branch must match bit-exact");
+            assert_eq!(f_jit(arr.as_ptr(), 5, 1), exp_b, "flag!=0 branch must match bit-exact");
+            assert_eq!(f_jit(arr.as_ptr(), 0, 0), 0, "n==0 must return 0");
+        }
+    }
+
+    #[test]
+    fn wave123_unswitch_random_functions_do_the_same() {
+        let mut unswitched_count = 0usize;
+        for seed in 0..5000u64 {
+            let before = crate::exec::random(seed);
+            let mut f = before.clone();
+            let mut ctx = LoopCtx::compute(&mut f);
+            let n = unswitch_loops_with_ctx(&mut f, &mut ctx);
+            if n > 0 {
+                unswitched_count += n;
+                f.verify().unwrap_or_else(|e| {
+                    panic!("seed {seed} verify failed after unswitch: {e}\nBEFORE:\n{}\nAFTER:\n{}", crate::dump::text(&before), crate::dump::text(&f))
+                });
+                crate::exec::same(&before, &f);
+            }
+        }
+        assert!(unswitched_count > 50, "expected >= 50 unswitches across 5000 random fns, got {unswitched_count}");
     }
 }

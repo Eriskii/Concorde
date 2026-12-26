@@ -599,7 +599,24 @@ impl Fx<'_, '_, '_> {
         }
     }
 
-    pub(super) fn bind_inline_arg(&mut self, snap: &mut InlineSnap, v: V, pt: u32, addr: bool) -> R<Pl> {
+    /// Whether sibling arguments (or closure captures) in an inlined call could mutate caller stack memory
+    /// (`Base::Fr`/`Base::Far`), making direct `!was_built` aliasing of a by-value aggregate unsound (e.g.
+    /// `s.mutate_and_read(s.a)` where `&mut self` mutates `s.a` before reading `c`).
+    pub(super) fn inline_arg_may_alias(&mut self, vals: &[(V, u32)], idx: usize, has_caps: bool) -> bool {
+        use concorde_ty::consts::tk;
+        if has_caps {
+            return true;
+        }
+        vals.iter().enumerate().any(|(j, &(_, ot))| {
+            j != idx
+                && !matches!(
+                    self.cx.tkind(ot),
+                    tk::BOOL | tk::CHAR | tk::INT | tk::UINT | tk::FLOAT | tk::NEVER | tk::FN_DEF | tk::FN_PTR
+                )
+        })
+    }
+
+    pub(super) fn bind_inline_arg(&mut self, snap: &mut InlineSnap, v: V, pt: u32, addr: bool, may_alias: bool) -> R<Pl> {
         let mut was_built = false;
         if let V::Mem(q) = v
             && let Some(i) = self.built_args.iter().position(|&b| crate::expr::same_pl(b, q))
@@ -618,7 +635,14 @@ impl Fx<'_, '_, '_> {
             // A `built_args` place is already an exclusively owned object (freshly built by `arg_value` or a
             // single-use unaliased caller param/local), so even an addressed/mutated inlined param can reuse it
             // directly without a redundant stack copy (`intern_ty(kind)` -> `Hash::hash(&kind)`!).
-            V::Mem(p) if p.meta.is_none() && (was_built || (!addr && matches!(p.b, Base::Fr(_) | Base::Far(_)))) => p,
+            // For non-`built_args` stack locals (`Base::Fr`/`Base::Far`), direct reuse is only sound when no sibling
+            // argument or closure capture can mutate caller stack memory (`!may_alias`).
+            V::Mem(p)
+                if p.meta.is_none()
+                    && (was_built || (!addr && !may_alias && matches!(p.b, Base::Fr(_) | Base::Far(_)))) =>
+            {
+                p
+            }
             other => {
                 let p = self.obj(tl.size, tl.align);
                 self.store_v(p, other, &tl);
@@ -1049,9 +1073,10 @@ impl Fx<'_, '_, '_> {
 
         let mut snap = self.snapshot_inline();
         self.inline_scratch[depth].locals.clear();
-        for (&bnode, &(v, pt)) in param_nodes[..n_params].iter().zip(vals.iter()) {
+        for (idx, (&bnode, &(v, pt))) in param_nodes[..n_params].iter().zip(vals.iter()).enumerate() {
             let addr = param_slot_addressed(&tb, scan_root, bnode);
-            let pl = self.bind_inline_arg(&mut snap, v, pt, addr)?;
+            let may_alias = self.inline_arg_may_alias(vals, idx, false);
+            let pl = self.bind_inline_arg(&mut snap, v, pt, addr, may_alias)?;
             self.inline_scratch[depth].locals.insert(bnode, (pl, pt));
         }
         self.inline_scratch[depth].args.clear();

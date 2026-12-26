@@ -992,18 +992,20 @@ pub(crate) fn read_with_future_syms(
     let self_adt_top_only = !adt_inner_used && !self_adt_inner_only;
     let arg_adt_inner_only =
         arg_adt_used.iter().enumerate().fold(0u32, |m, (i, &used)| if used { m } else { m | (1u32 << i) });
-    raw.sort_unstable();
+    // Keep direct (`cb_only == false`) and callback-mediated (`cb_only == true`) flows with the same endpoints
+    // separate so e.g. `Result::map(self: Result<T, E>, op: F) -> Result<U, E>` checks `carries(E)` independently
+    // of `cb_param_mask` on `T -> U` (`rustls::conn::first_handshake_message`).
+    raw.sort_unstable_by_key(|&(f, via, cb)| (f, cb, via));
     let mut flows: Vec<Flow> = vec![];
     let mut conds: Vec<Vec<u32>> = vec![];
     let mut cb_arg_flows = 0u64;
     let mut i = 0;
     while i < raw.len() {
         let f = raw[i].0;
+        let cb_only = raw[i].2;
         let mut c: Vec<u32> = vec![];
         let mut always = false;
-        let mut cb_only = true;
-        while i < raw.len() && raw[i].0 == f {
-            cb_only &= raw[i].2;
+        while i < raw.len() && raw[i].0 == f && raw[i].2 == cb_only {
             match raw[i].1 {
                 0 => always = true,
                 A_SELF => c.push(SELF_COND),
@@ -1148,7 +1150,7 @@ fn self_input(wk: &mut W<'_, '_>, p: u32) -> Input {
         return ar.kids(p).filter(|&x| is_ty(ar.kind(x))).last().map_or_else(Input::default, |t| {
             let st = ar.strip_parens(t);
             let mut i = input_of(wk, t);
-            i.self_ref = ar.is_plain_ref(st);
+            i.self_ref = ar.is_plain_ref(st) || single_ref_in_wrapper(wk, st, 0).is_some();
             i
         });
     }

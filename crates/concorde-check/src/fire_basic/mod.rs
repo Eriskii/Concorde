@@ -529,7 +529,7 @@ impl Chk<'_> {
             None
         };
         let fp = Self::hash_resolved(ra);
-        if self.pend[i].seen == fp {
+        if self.pend[i].seen == fp && !(self.phase >= 2 && concrete) {
             return Fire::Wait;
         }
         let res = self.solve_proj_resolved(bi, e[1], ra);
@@ -548,6 +548,14 @@ impl Chk<'_> {
                 }
                 let term = if rigid { term } else { self.norm_aliases(bi, term) };
                 self.unify(p.b, term);
+                Fire::Done
+            }
+            Err(Status::Ambig) if self.phase >= 2 && concrete => {
+                // Concrete projection arguments with no remaining inference variables (e.g. `TryInto::Error` where
+                // `ParamEnv` holds `B: TryFrom<A>` alongside an ambiguous blanket `TryFrom`): settle as the rigid
+                // projection rather than leaving `p.b` as an unbound inference variable (`E0282`).
+                let rigid = self.mk_alias(e[1], ra);
+                self.unify(p.b, rigid);
                 Fire::Done
             }
             Err(Status::Ambig) => {

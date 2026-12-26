@@ -397,6 +397,263 @@ fn is_unreachable_unchecked_name(name: &str) -> bool {
     name == "core::hint::unreachable_unchecked" || name.ends_with("::core::hint::unreachable_unchecked")
 }
 
+/// Wave 123 (`#3385` `base64-simd` / `uuid-simd`): Intra-block `SlotStore(const) -> SlotLoad -> BrIf/BrICmp/Switch`
+/// branch folding on functions with escaped slots BEFORE Tarjan SCC builds the call graph!
+/// `vsimd::unified::{and, or, lt, add, sub_sat}` store `is_pod_type!(V, V256) == false` through an escaped mega-slot
+/// (`s0: 3776B`, escaped by `tc(&a)`), leaving a dead `if false` branch with a self-recursive call to `unified::*`
+/// alive during Stage 2 so Tarjan SCC falsely marks them recursive and blocks `#[inline(always)]` inlining.
+fn fold_pre_scc_const_slot_branches(fns: &mut [Option<SsaFn>], cgscc: Option<&CgsccCtx<'_>>) {
+    let n = fns.len();
+    if n == 0 {
+        return;
+    }
+    let fns_raw = DisjointMut::new(fns);
+    shared_pool().for_each_claimed(n, 32, |fid| {
+        // SAFETY: each `fid` in `0..n` is claimed by at most one worker thread.
+        let slot = unsafe { fns_raw.get_mut(fid) };
+        let Some(f) = slot.as_mut() else { return };
+        if f.is_cold || f.blocks.len() <= 1 || !f.slots.iter().any(|s| !s.dead && s.escaped) {
+            return;
+        }
+        let mut any_folded = false;
+        for _ in 0..3 {
+            if !fold_const_slot_branches_in_fn(f) {
+                break;
+            }
+            any_folded = true;
+            if let Some(ctx) = cgscc {
+                if !ctx.skip_sccp {
+                    crate::sccp::run_with_all_data(f, ctx.vt_opt, ctx.rodata_opt, ctx.ro_data_opt);
+                }
+                if !ctx.skip_sroa && f.slots.iter().any(|s| !s.dead) {
+                    let s = crate::sroa::run_with_attrs(f, ctx.fn_attrs_opt);
+                    if s > 0 && !ctx.skip_mem2reg {
+                        crate::mem2reg::run(f);
+                    }
+                }
+            } else {
+                crate::sccp::run_with_module_data(f, None, None);
+            }
+            if f.blocks.len() <= 1 {
+                break;
+            }
+        }
+        let _ = any_folded;
+    });
+}
+
+/// Sound intra-block `SlotStore(const) -> SlotLoad` constant propagation strictly within a single basic block
+/// (valid even on `escaped` slots because NO intervening `Store`/`Call`/`SlotCopy`/`MemCpy`/`Atomic`/`Fence`
+/// can alias the slot between the `SlotStore` and `SlotLoad`), folding constant `BrIf`/`BrICmp`/`BrICmpImm`/`Switch`
+/// terminators to `Terminator::Jump` and cleaning dropped successor Phis. Strictly restricted to `ty.is_scalar_gpr()`
+/// so 128-bit (`Ty::I128`) or vector/float values are never truncated.
+fn fold_const_slot_branches_in_fn(f: &mut SsaFn) -> bool {
+    let mut folded_edges: Vec<(BlockId, Vec<BlockId>)> = Vec::new();
+    let mut const_map: FxMap<u32, (Ty, u64)> = FxMap::default();
+    let mut slot_consts: Vec<(SlotId, u32, u32, Ty, u64)> = Vec::new();
+    for bi in 0..f.blocks.len() {
+        let has_cond_term = matches!(
+            f.blocks[bi].term,
+            Terminator::BrIf { .. }
+                | Terminator::BrICmp { .. }
+                | Terminator::BrICmpImm { .. }
+                | Terminator::Switch { .. }
+        );
+        if !has_cond_term
+            || !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::SlotLoad { .. }))
+        {
+            continue;
+        }
+        const_map.clear();
+        slot_consts.clear();
+        for inst in &f.blocks[bi].insts {
+            match *inst {
+                Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => {
+                    const_map.insert(dst.0, (ty, val & ty.mask_u64()));
+                }
+                Inst::Copy { dst, ty, src } if ty.is_scalar_gpr() => {
+                    if let Some(&(_, v)) = const_map.get(&src.0) {
+                        const_map.insert(dst.0, (ty, v & ty.mask_u64()));
+                    }
+                }
+                Inst::ZExt { dst, dst_ty, src_ty, src }
+                    if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
+                {
+                    if let Some(&(_, v)) = const_map.get(&src.0) {
+                        const_map.insert(dst.0, (dst_ty, (v & src_ty.mask_u64()) & dst_ty.mask_u64()));
+                    }
+                }
+                Inst::SExt { dst, dst_ty, src_ty, src }
+                    if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
+                {
+                    if let Some(&(_, v)) = const_map.get(&src.0) {
+                        let bits = src_ty.bits();
+                        let sh = 64u32.saturating_sub(bits);
+                        let sext = (((v & src_ty.mask_u64()) << sh) as i64 >> sh) as u64;
+                        const_map.insert(dst.0, (dst_ty, sext & dst_ty.mask_u64()));
+                    }
+                }
+                Inst::Trunc { dst, dst_ty, src_ty, src }
+                    if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
+                {
+                    if let Some(&(_, v)) = const_map.get(&src.0) {
+                        const_map.insert(dst.0, (dst_ty, v & dst_ty.mask_u64()));
+                    }
+                }
+                Inst::IntBin { dst, ty, op, lhs, rhs } if ty.is_scalar_gpr() => {
+                    if let (Some(&(_, lv)), Some(&(_, rv))) = (const_map.get(&lhs.0), const_map.get(&rhs.0))
+                        && let Some(res) = crate::sccp::fold_int_bin(ty, op, lv, rv)
+                    {
+                        const_map.insert(dst.0, (ty, res & ty.mask_u64()));
+                    }
+                }
+                Inst::IntBinImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
+                    if let Some(&(_, lv)) = const_map.get(&lhs.0)
+                        && let Some(res) = crate::sccp::fold_int_bin(ty, op, lv, imm)
+                    {
+                        const_map.insert(dst.0, (ty, res & ty.mask_u64()));
+                    }
+                }
+                Inst::ICmp { dst, ty, op, lhs, rhs } if ty.is_scalar_gpr() => {
+                    if let (Some(&(_, lv)), Some(&(_, rv))) = (const_map.get(&lhs.0), const_map.get(&rhs.0))
+                        && let Some(res) = crate::sccp::fold_icmp(ty, op, lv, rv)
+                    {
+                        const_map.insert(dst.0, (Ty::I8, res & 1));
+                    }
+                }
+                Inst::ICmpImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
+                    if let Some(&(_, lv)) = const_map.get(&lhs.0)
+                        && let Some(res) = crate::sccp::fold_icmp(ty, op, lv, imm)
+                    {
+                        const_map.insert(dst.0, (Ty::I8, res & 1));
+                    }
+                }
+                Inst::SlotStore { ty, slot, off, val } => {
+                    let sz = ty.bytes() as u32;
+                    let end = off.saturating_add(sz);
+                    slot_consts.retain(|&(s, o, l, _, _)| s != slot || end <= o || o.saturating_add(l) <= off);
+                    if ty.is_scalar_gpr()
+                        && let Some(&(_, v)) = const_map.get(&val.0)
+                        && slot_consts.len() < 32
+                    {
+                        slot_consts.push((slot, off, sz, ty, v & ty.mask_u64()));
+                    }
+                }
+                Inst::SlotLoad { dst, ty, slot, off } if ty.is_scalar_gpr() => {
+                    let sz = ty.bytes() as u32;
+                    if let Some(&(_, _, _, _, v)) =
+                        slot_consts.iter().find(|&&(s, o, l, t, _)| s == slot && o == off && l == sz && t == ty)
+                    {
+                        const_map.insert(dst.0, (ty, v));
+                    }
+                }
+                // Whitelist strictly non-memory-writing ops; every store/call/copy/atomic/fence clears `slot_consts`.
+                Inst::Const { .. }
+                | Inst::Const128 { .. }
+                | Inst::Copy { .. }
+                | Inst::Param { .. }
+                | Inst::StackAddr { .. }
+                | Inst::GlobalAddr { .. }
+                | Inst::ParamAddr { .. }
+                | Inst::IntBin { .. }
+                | Inst::IntBinImm { .. }
+                | Inst::IntUn { .. }
+                | Inst::FltBin { .. }
+                | Inst::FltUn { .. }
+                | Inst::MAdd { .. }
+                | Inst::ICmp { .. }
+                | Inst::ICmpImm { .. }
+                | Inst::FCmp { .. }
+                | Inst::Select { .. }
+                | Inst::ZExt { .. }
+                | Inst::SExt { .. }
+                | Inst::Trunc { .. }
+                | Inst::IntToFlt { .. }
+                | Inst::FltToInt { .. }
+                | Inst::FpExt { .. }
+                | Inst::FpTrunc { .. }
+                | Inst::Bitcast { .. }
+                | Inst::IntOvf { .. }
+                | Inst::PtrIdx { .. }
+                | Inst::Load { .. }
+                | Inst::LoadIdx { .. }
+                | Inst::SlotLoad { .. }
+                | Inst::Prefetch { .. }
+                | Inst::VecSplat { .. }
+                | Inst::VecConst { .. }
+                | Inst::VecLoad { .. }
+                | Inst::VecBin { .. }
+                | Inst::VecUn { .. }
+                | Inst::VecBsl { .. }
+                | Inst::VecExtract { .. } => {}
+                _ => {
+                    slot_consts.clear();
+                }
+            }
+        }
+        let target_opt: Option<(BlockId, Vec<BlockId>)> = match &f.blocks[bi].term {
+            Terminator::BrIf { cond, then_bb, else_bb } => const_map.get(&cond.0).map(|&(_, c)| {
+                let (keep, drop) = if c != 0 { (*then_bb, *else_bb) } else { (*else_bb, *then_bb) };
+                (keep, if drop != keep { vec![drop] } else { Vec::new() })
+            }),
+            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if ty.is_scalar_gpr() => {
+                if let (Some(&(_, lv)), Some(&(_, rv))) = (const_map.get(&lhs.0), const_map.get(&rhs.0))
+                    && let Some(res) = crate::sccp::fold_icmp(*ty, *op, lv, rv)
+                {
+                    let (keep, drop) = if res != 0 { (*then_bb, *else_bb) } else { (*else_bb, *then_bb) };
+                    Some((keep, if drop != keep { vec![drop] } else { Vec::new() }))
+                } else {
+                    None
+                }
+            }
+            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } if ty.is_scalar_gpr() => {
+                if let Some(&(_, lv)) = const_map.get(&lhs.0)
+                    && let Some(res) = crate::sccp::fold_icmp(*ty, *op, lv, *imm)
+                {
+                    let (keep, drop) = if res != 0 { (*then_bb, *else_bb) } else { (*else_bb, *then_bb) };
+                    Some((keep, if drop != keep { vec![drop] } else { Vec::new() }))
+                } else {
+                    None
+                }
+            }
+            Terminator::Switch { val, ty, cases, default } if ty.is_scalar_gpr() => {
+                const_map.get(&val.0).map(|&(_, c)| {
+                    let c = c & ty.mask_u64();
+                    let keep = cases.iter().find(|&&(k, _)| (k & ty.mask_u64()) == c).map_or(*default, |&(_, t)| t);
+                    let mut drops = Vec::new();
+                    for &(_, t) in cases {
+                        if t != keep && !drops.contains(&t) {
+                            drops.push(t);
+                        }
+                    }
+                    if *default != keep && !drops.contains(default) {
+                        drops.push(*default);
+                    }
+                    (keep, drops)
+                })
+            }
+            _ => None,
+        };
+        if let Some((keep, drops)) = target_opt {
+            f.blocks[bi].term = Terminator::Jump(keep);
+            folded_edges.push((BlockId(bi as u32), drops));
+        }
+    }
+    if folded_edges.is_empty() {
+        return false;
+    }
+    for (pred, drops) in folded_edges {
+        for drop_bb in drops {
+            if drop_bb.index() < f.blocks.len() {
+                for phi in &mut f.blocks[drop_bb.index()].phis {
+                    phi.args.retain(|&(b, _)| b != pred);
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Lowers every direct call/tail-call to `core::hint::unreachable_unchecked` into `Terminator::Unreachable`
 /// (truncating the block cleanly and updating dropped successor Phis) and folds single-sided branches to pure
 /// `Unreachable` blocks straight into `Terminator::Jump(live_bb)`.
@@ -1399,6 +1656,14 @@ fn run_with_budget(
     // Lower `core::hint::unreachable_unchecked` calls/branches to `Terminator::Unreachable` before building the
     // call graph & callee summaries (deletes `bl unreachable_unchecked` and dead branches across all of `rustc`!).
     lower_unreachable_unchecked(fns, m, &canon_of);
+    // Wave 123 (`#3385` `base64-simd` / `uuid-simd` `vsimd::unified::*`): Fold intra-block `SlotStore(const) ->
+    // SlotLoad -> BrIf/BrICmp/Switch` branches on escaped slots BEFORE Tarjan SCC builds the call graph!
+    // `vsimd::unified::{and, or, lt, add, sub_sat}` store `is_pod_type!(V, V256) == false` through an escaped mega-slot
+    // (`s0: 3776B`, escaped by `tc(&a)`), leaving a dead `if false` branch with a self-recursive call to `unified::*`
+    // alive during Stage 2 so Tarjan SCC falsely marks them recursive and blocks all `#[inline(always)]` inlining!
+    if !budget.is_round2 && cfg.opt_mode >= 2 {
+        fold_pre_scc_const_slot_branches(fns, cgscc);
+    }
     let canon_of_ref: &[u32] = &canon_of;
     let resolve_canon = |id: u32| -> u32 { canon_of_ref.get(id as usize).copied().unwrap_or(id) };
 
@@ -2038,9 +2303,14 @@ fn run_with_budget(
                     };
                     let eff_hot = eff_sum.hot_insts.min(eff_sum.total_insts);
                     let eff_weighted = eff_hot + (eff_sum.total_insts.saturating_sub(eff_hot) + 3) / 4;
+                    let slot_cap = if is_always_hint && sum.is_leaf && eff_sum.eff_cost <= 48 {
+                        budget.max_caller_slot_bytes.max(131_072)
+                    } else {
+                        budget.max_caller_slot_bytes
+                    };
                     if caller_insts + eff_weighted > max_cap
                         || raw_caller_insts + eff_sum.total_insts > max_cap.saturating_mul(3)
-                        || caller_slot_bytes.saturating_add(sum.slot_bytes) > budget.max_caller_slot_bytes
+                        || caller_slot_bytes.saturating_add(sum.slot_bytes) > slot_cap
                     {
                         continue;
                     }
@@ -2439,10 +2709,15 @@ fn run_with_budget(
                                 };
                                 let eff_hot = eff_sum.hot_insts.min(eff_sum.total_insts);
                                 let eff_weighted = eff_hot + (eff_sum.total_insts.saturating_sub(eff_hot) + 3) / 4;
+                                let slot_cap = if is_always_hint && sum.is_leaf && eff_sum.eff_cost <= 48 {
+                                    budget.max_caller_slot_bytes.max(131_072)
+                                } else {
+                                    budget.max_caller_slot_bytes
+                                };
                                 if (!caller_alloc_grow_only || alloc_wrapper_ok)
                                     && caller_insts + eff_weighted <= max_cap
                                     && raw_caller_insts + eff_sum.total_insts <= max_cap.saturating_mul(3)
-                                    && caller_slot_bytes.saturating_add(sum.slot_bytes) <= budget.max_caller_slot_bytes
+                                    && caller_slot_bytes.saturating_add(sum.slot_bytes) <= slot_cap
                                     && (use_tiny_bypass
                                         || alloc_wrapper_ok
                                         || should_inline_with_raw(
@@ -9387,5 +9662,121 @@ mod tests {
         fns_multi.push(Some(make_leaf70(16, "_w122_shared_leaf70")));
         let (inl_multi, _) = run_with_ranges(&mut fns_multi, &m_multi, &OptConfig::for_mode(3), None);
         assert_eq!(inl_multi, 0, "70-insn unhinted leaf shared across 16 callers must stay outlined!");
+    }
+
+    #[test]
+    fn wave123_vsimd_escaped_slot_const_branch_shatters_fake_self_recursion_and_inlines() {
+        // Mirrors `vsimd::unified::and<NEON, V128>` (`#3385` `base64-simd` / `uuid-simd`):
+        // - fn 1 (`#[inline(always)]`) has an escaped 3776B mega-slot `s0`, stores `0u8` (`is_pod_type!(V128, V256)`)
+        //   through `s0+65 -> s0+64 -> s0+66`, and branches on it:
+        //   - dead `bb1` calls fn 1 recursively (`and::<NEON, V128>` inside dead `V256` branch -> fake self-recursion!)
+        //   - live `bb2` computes `a & b` and returns!
+        // - fn 0 (`encode_simd`) calls fn 1 12 times (`12 * 3776B = 45,312B > 36,864B` default slot cap).
+        // Pre-SCC const-slot branch folding MUST delete dead `bb1`, shatter fake self-recursion, and inline ALL 12 calls!
+        let mut m = empty_mod(2, 0);
+        m.set_fn_hint(1, FN_HINT_INLINE_ALWAYS);
+
+        let mut f_cal = SsaFn::new(1, "_w123_vsimd_unified_and".into());
+        let s0 = f_cal.new_slot(3776, 16, 0);
+        f_cal.slots[s0.index()].escaped = true;
+        let b0 = f_cal.new_block();
+        let b1 = f_cal.new_block();
+        let b2 = f_cal.new_block();
+        let p0 = f_cal.new_val(Ty::I64);
+        let p1 = f_cal.new_val(Ty::I64);
+        f_cal.params.push((AbiReg::Gpr(0), Ty::I64, p0));
+        f_cal.params.push((AbiReg::Gpr(1), Ty::I64, p1));
+        let c0 = f_cal.new_val(Ty::I8);
+        let v5 = f_cal.new_val(Ty::I8);
+        let v6 = f_cal.new_val(Ty::I8);
+        let v7 = f_cal.new_val(Ty::I8);
+        f_cal.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c0, ty: Ty::I8, val: 0 },
+            Inst::SlotStore { ty: Ty::I8, slot: s0, off: 65, val: c0 },
+            Inst::SlotLoad { dst: v5, ty: Ty::I8, slot: s0, off: 65 },
+            Inst::SlotStore { ty: Ty::I8, slot: s0, off: 64, val: v5 },
+            Inst::SlotLoad { dst: v6, ty: Ty::I8, slot: s0, off: 64 },
+            Inst::SlotStore { ty: Ty::I8, slot: s0, off: 66, val: v6 },
+            Inst::SlotLoad { dst: v7, ty: Ty::I8, slot: s0, off: 66 },
+        ];
+        f_cal.blocks[b0.index()].term = Terminator::BrIf { cond: v7, then_bb: b1, else_bb: b2 };
+        let rec_r = f_cal.new_val(Ty::I64);
+        f_cal.blocks[b1.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(1),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, p0), (AbiReg::Gpr(1), Ty::I64, p1)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, rec_r)],
+            lpad: None,
+            lpad_catch: false,
+        }))];
+        f_cal.blocks[b1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rec_r)]);
+        let addr = f_cal.new_val(Ty::Ptr);
+        let res = f_cal.new_val(Ty::I64);
+        f_cal.blocks[b2.index()].insts = vec![
+            Inst::StackAddr { dst: addr, slot: s0, off: 0 },
+            Inst::SlotStore { ty: Ty::Ptr, slot: s0, off: 2688, val: addr },
+            Inst::IntBin { dst: res, ty: Ty::I64, op: IntBinOp::And, lhs: p0, rhs: p1 },
+        ];
+        f_cal.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
+
+        let mut f_caller = SsaFn::new(0, "_w123_encode_simd".into());
+        let bc = f_caller.new_block();
+        let x0 = f_caller.new_val(Ty::I64);
+        let x1 = f_caller.new_val(Ty::I64);
+        f_caller.params.push((AbiReg::Gpr(0), Ty::I64, x0));
+        f_caller.params.push((AbiReg::Gpr(1), Ty::I64, x1));
+        f_caller.blocks[bc.index()].insts = vec![
+            Inst::Param { dst: x0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: x1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+        ];
+        let mut cur = x0;
+        for _ in 0..12 {
+            let nxt = f_caller.new_val(Ty::I64);
+            f_caller.blocks[bc.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, cur), (AbiReg::Gpr(1), Ty::I64, x1)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, nxt)],
+                lpad: None,
+                lpad_catch: false,
+            })));
+            cur = nxt;
+        }
+        f_caller.blocks[bc.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, cur)]);
+
+        let mut fns = vec![Some(f_caller), Some(f_cal)];
+        let (inl, _) = run_with_ranges(&mut fns, &m, &OptConfig::for_mode(3), None);
+        assert_eq!(
+            inl, 12,
+            "all 12 calls to vsimd-style #[inline(always)] leaf with dead self-recursive V256 branch must inline!"
+        );
+
+        // Negative soundness check: an intervening `Store` to an escaped pointer MUST invalidate `slot_consts`!
+        let mut f_store = SsaFn::new(0, "_w123_store_invalidates_escaped_slot".into());
+        let se = f_store.new_slot(16, 8, 0);
+        f_store.slots[se.index()].escaped = true;
+        let bs0 = f_store.new_block();
+        let bs1 = f_store.new_block();
+        let bs2 = f_store.new_block();
+        let ptr = f_store.new_val(Ty::Ptr);
+        let z = f_store.new_val(Ty::I8);
+        let one = f_store.new_val(Ty::I8);
+        let ld = f_store.new_val(Ty::I8);
+        f_store.params.push((AbiReg::Gpr(0), Ty::Ptr, ptr));
+        f_store.blocks[bs0.index()].insts = vec![
+            Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: z, ty: Ty::I8, val: 0 },
+            Inst::Const { dst: one, ty: Ty::I8, val: 1 },
+            Inst::SlotStore { ty: Ty::I8, slot: se, off: 0, val: z },
+            Inst::Store { ty: Ty::I8, ptr, off: 0, val: one },
+            Inst::SlotLoad { dst: ld, ty: Ty::I8, slot: se, off: 0 },
+        ];
+        f_store.blocks[bs0.index()].term = Terminator::BrIf { cond: ld, then_bb: bs1, else_bb: bs2 };
+        f_store.blocks[bs1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, one)]);
+        f_store.blocks[bs2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, z)]);
+        assert!(
+            !fold_const_slot_branches_in_fn(&mut f_store),
+            "intervening Store to unknown pointer must invalidate escaped slot_consts!"
+        );
     }
 }

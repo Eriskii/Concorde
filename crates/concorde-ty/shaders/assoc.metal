@@ -116,6 +116,8 @@ TY_INLINE uint next_super_bound(
 }
 
 // Out-of-line read-only table view (no `thread` pointer) and return structs (by-value `TyFuel`: docs/GPU-SAFETY.md).
+#define MAX_ASSOC_HOPS 8u
+
 struct NameTabVal {
     device const ulong* ekey;
     device const uint* eval;
@@ -127,9 +129,7 @@ struct NameTabVal {
 
 struct AssocF {
     uint item;
-    uint h0;
-    uint h1;
-    uint h2;
+    uint hops[MAX_ASSOC_HOPS];
     uint nh;
     TyFuel tf;
 };
@@ -137,26 +137,34 @@ struct AssocF {
 struct ParamBoundF {
     uint bound;
     uint item;
-    uint h0;
-    uint h1;
-    uint h2;
+    uint hops[MAX_ASSOC_HOPS];
     uint nh;
     TyFuel tf;
 };
 
-// Finds the assoc type `name` in trait `t0` or its supertraits (depth <= 3). Fills `hops` with the supertrait bound
-// nodes on the way (their trait refs, lowered with `Self`, give each step's arguments) and returns the item.
+// Finds the assoc type `name` in trait `t0` or its supertraits (depth <= MAX_ASSOC_HOPS). Fills `hops` with the
+// supertrait bound nodes on the way (their trait refs, lowered with `Self`, give each step's arguments) and returns
+// the item. Tracks visited traits by best depth to prevent exponential blowup on diamond hierarchies (e.g. petgraph).
 __attribute__((noinline)) AssocF find_assoc_ool(
     device const uint* head, device const uint* size, device const uint* ppos, device const uint* pres,
     device const uint* pflags, thread const NameTabVal& tv, uint t0, uint name, TyFuel tf
 ) {
-    AssocF r = {NONE, 0u, 0u, 0u, 0u, tf};
+    AssocF r;
+    r.item = NONE;
+    for (uint i = 0u; i < MAX_ASSOC_HOPS; i++) r.hops[i] = 0u;  // fuel: bounded (MAX_ASSOC_HOPS)
+    r.nh = 0u;
+    r.tf = tf;
     NameTab t = {tv.ekey, tv.eval, tv.seg, tv.d1, tv.d0, tv.sb, &r.tf};
     uint a = lookup_assoc_ty(t, t0, name);
     if (a != NONE) { r.item = a; return r; }
-    uint hops[3] = {0u, 0u, 0u};
-    SuperIter it[3];
+    uint hops[MAX_ASSOC_HOPS];
+    SuperIter it[MAX_ASSOC_HOPS];
+    uint path_tr[MAX_ASSOC_HOPS];
+    uint seen_tr[16];
+    uint seen_d[16];
+    uint n_seen = 0u;
     uint depth = 0u;
+    path_tr[0] = t0;
     it[0] = super_iter(size, t.d0[t0].x);
     for (uint f = 0u;;) {
         FUEL_STEP(&r.tf, f, ASSOC_SEARCH);
@@ -170,18 +178,38 @@ __attribute__((noinline)) AssocF find_assoc_ool(
         }
         uint t1 = bound_trait(ppos, pres, pflags, t, b);
         if (t1 == NONE) continue;
+        bool on_path = false;
+        for (uint k = 0u; k <= depth; k++) {  // fuel: bounded (depth < MAX_ASSOC_HOPS)
+            if (path_tr[k] == t1) { on_path = true; break; }
+        }
+        if (on_path) continue;
         hops[depth] = b;
         a = lookup_assoc_ty(t, t1, name);
         if (a != NONE) {
             r.item = a;
-            r.h0 = hops[0];
-            r.h1 = hops[1];
-            r.h2 = hops[2];
             r.nh = depth + 1u;
+            for (uint i = 0u; i < r.nh; i++) r.hops[i] = hops[i];  // fuel: bounded (nh <= MAX_ASSOC_HOPS)
             return r;
         }
-        if (depth < 2u) {
+        if (depth + 1u < MAX_ASSOC_HOPS) {
+            bool skip = false;
+            bool found_seen = false;
+            for (uint k = 0u; k < n_seen; k++) {  // fuel: bounded (n_seen <= 16)
+                if (seen_tr[k] == t1) {
+                    found_seen = true;
+                    if (depth >= seen_d[k]) skip = true;
+                    else seen_d[k] = depth;
+                    break;
+                }
+            }
+            if (skip) continue;
+            if (!found_seen && n_seen < 16u) {
+                seen_tr[n_seen] = t1;
+                seen_d[n_seen] = depth;
+                n_seen++;
+            }
             depth++;
+            path_tr[depth] = t1;
             it[depth] = super_iter(size, t.d0[t1].x);
         }
     }
@@ -196,9 +224,7 @@ TY_INLINE uint find_assoc(
     AssocF r = find_assoc_ool(head, size, ppos, pres, pflags, tv, t0, name, *t.fu);
     *t.fu = r.tf;
     nh = r.nh;
-    if (r.nh > 0u) hops[0] = r.h0;
-    if (r.nh > 1u) hops[1] = r.h1;
-    if (r.nh > 2u) hops[2] = r.h2;
+    for (uint i = 0u; i < r.nh; i++) hops[i] = r.hops[i];  // fuel: bounded (nh <= MAX_ASSOC_HOPS)
     return r.item;
 }
 
@@ -211,9 +237,14 @@ __attribute__((noinline)) ParamBoundF find_param_bound_ool(
     device const uint* pres, device const uint* pflags, thread const NameTabVal& tv, uint at_node, uint target_cls,
     uint target, uint name, TyFuel tf
 ) {
-    ParamBoundF r = {NONE, NONE, 0u, 0u, 0u, 0u, tf};
+    ParamBoundF r;
+    r.bound = NONE;
+    r.item = NONE;
+    for (uint i = 0u; i < MAX_ASSOC_HOPS; i++) r.hops[i] = 0u;  // fuel: bounded (MAX_ASSOC_HOPS)
+    r.nh = 0u;
+    r.tf = tf;
     NameTab t = {tv.ekey, tv.eval, tv.seg, tv.d1, tv.d0, tv.sb, &r.tf};
-    uint hops[3] = {0u, 0u, 0u};
+    uint hops[MAX_ASSOC_HOPS];
     uint nh = 0u;
     // The parameter's own bounds.
     if (target_cls == RC_DEF) {
@@ -225,8 +256,8 @@ __attribute__((noinline)) ParamBoundF find_param_bound_ool(
                 if (tr != NONE) {
                     uint item = find_assoc(head, size, ppos, pres, pflags, t, tr, name, hops, nh);
                     if (item != NONE) {
-                        r.bound = c; r.item = item;
-                        r.h0 = hops[0]; r.h1 = hops[1]; r.h2 = hops[2]; r.nh = nh;
+                        r.bound = c; r.item = item; r.nh = nh;
+                        for (uint i = 0u; i < nh; i++) r.hops[i] = hops[i];  // fuel: bounded (nh <= MAX_ASSOC_HOPS)
                         return r;
                     }
                 }
@@ -271,8 +302,8 @@ __attribute__((noinline)) ParamBoundF find_param_bound_ool(
                                 if (tr != NONE) {
                                     uint item = find_assoc(head, size, ppos, pres, pflags, t, tr, name, hops, nh);
                                     if (item != NONE) {
-                                        r.bound = x; r.item = item;
-                                        r.h0 = hops[0]; r.h1 = hops[1]; r.h2 = hops[2]; r.nh = nh;
+                                        r.bound = x; r.item = item; r.nh = nh;
+                                        for (uint i = 0u; i < nh; i++) r.hops[i] = hops[i];  // fuel: bounded (nh <= MAX_ASSOC_HOPS)
                                         return r;
                                     }
                                 }
@@ -299,9 +330,7 @@ TY_INLINE uint find_param_bound(
     *t.fu = r.tf;
     item = r.item;
     nh = r.nh;
-    if (r.nh > 0u) hops[0] = r.h0;
-    if (r.nh > 1u) hops[1] = r.h1;
-    if (r.nh > 2u) hops[2] = r.h2;
+    for (uint i = 0u; i < r.nh; i++) hops[i] = r.hops[i];  // fuel: bounded (nh <= MAX_ASSOC_HOPS)
     return r.bound;
 }
 

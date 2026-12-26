@@ -251,6 +251,9 @@ pub struct Expander {
     pub(crate) attr_uses_rev: u64,
     /// Items with an attribute naming an attribute macro, found by the scan, not expanded yet.
     pub(crate) attr_pending: Vec<u32>,
+    /// Semantic `k::ATTR` nodes (`link_name`, `export_name`, `link_section`, `path`, `unsafe`, `cfg_attr`) whose
+    /// value contains a macro invocation (`= ...!(...)`) pending eager expansion.
+    pub(crate) attr_value_pending: Vec<u32>,
     /// Per crate: `#![feature(generic_assert)]` (`builtins/asserting.rs`), read on the first `assert!`.
     pub(crate) generic_assert: std::sync::OnceLock<Vec<bool>>,
     /// The workers' scratch of the depth-first rounds (`dfs.rs`), kept from round to round.
@@ -392,6 +395,7 @@ impl Expander {
             attr_names_scanned: 0,
             attr_uses_rev: 0,
             attr_pending: vec![],
+            attr_value_pending: vec![],
             generic_assert: Default::default(),
             lanes: vec![],
             bg_drops: BgDrops::default(),
@@ -514,6 +518,7 @@ impl Expander {
             attr_names_scanned: self.attr_names_scanned,
             attr_uses_rev: self.attr_uses_rev,
             attr_pending: vec![],
+            attr_value_pending: vec![],
             generic_assert: self.generic_assert.clone(),
             lanes: vec![],
             bg_drops: BgDrops::default(),

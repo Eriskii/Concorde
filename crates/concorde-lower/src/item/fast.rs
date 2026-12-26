@@ -1159,6 +1159,24 @@ impl Fx<'_, '_, '_> {
         found
     }
 
+    /// Materializes a by-value argument `v` living behind a pointer (`V::Mem(Pl { b: Base::Ptr(_) })`) into a
+    /// register or fresh stack object BEFORE an operation that may reallocate/free heap memory (e.g.
+    /// `RawVec::grow_one` in `vec_or_string_push_fast` / `index_vec_push_fast`), preventing use-after-free on
+    /// `v.push(v[0])`!
+    pub(super) fn snapshot_ptr_arg(&mut self, v: V, tl: &crate::ty::TL) -> V {
+        if let V::Mem(p) = v
+            && matches!(p.b, Base::Ptr(_))
+        {
+            if let Some(sc) = tl.sc {
+                return V::Sc(self.ld(p, sc), sc);
+            }
+            let tmp = self.obj(tl.size, tl.align);
+            self.store_v(tmp, v, tl);
+            return V::Mem(tmp);
+        }
+        v
+    }
+
     /// Inline fast path for `Vec::<T>::push` (`<= 16 B` non-ZST `!needs_drop` OR scalar `needs_drop` like `Box<T>`)
     /// and ASCII `String::push`, active at BOTH `-O0` and `-O1+`:
     /// - Under `-O1+` for `!needs_drop(T)`, the slow block calls `#[cold]` `RawVec::<T, A>::grow_one(&mut vec.buf)`
@@ -1201,6 +1219,7 @@ impl Fx<'_, '_, '_> {
             let buf_args = self.cx.list(buf_args_id);
             if buf_args.len() == 2 {
                 let etl = self.tl(offs.elem_ty)?;
+                let v1 = self.snapshot_ptr_arg(v1, &etl);
                 let (store_blk, slow, done) = (self.b.new_block(), self.b.new_block(), self.b.new_block());
                 self.b.jmp_cmp(OP_JMP_ULE, TY_I64, cap, len, slow);
                 self.goto(store_blk);
@@ -1628,6 +1647,7 @@ impl Fx<'_, '_, '_> {
             return Ok(None);
         }
         let etl = self.tl(offs.elem_ty)?;
+        let v1 = self.snapshot_ptr_arg(v1, &etl);
         let vp_slot = self.sc(v0, TY_PTR)?;
         let vp = Pl::ptr(vp_slot);
         let (len, cap) = (self.ld(vp.at(base_off + offs.len_off), TY_I64), self.ld(vp.at(base_off + offs.cap_off), TY_I64));

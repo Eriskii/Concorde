@@ -405,6 +405,14 @@ impl Cx<'_> {
         }
         let mut seeded = false;
         let kind = self.tkind(t);
+        if kind == tk::ALIAS_OPAQUE {
+            if let Ok(h) = self.reveal(t) {
+                seeded = true;
+                if h != t {
+                    self.seed_fn_def_opaques(h, seen);
+                }
+            }
+        }
         if matches!(kind, tk::FN_DEF | tk::CLOSURE) {
             let e = self.ent(t);
             let sig = self.w.ty_of.get(e[1] as usize).copied().unwrap_or(0);
@@ -446,6 +454,15 @@ impl Cx<'_> {
             return;
         }
         let kind = self.tkind(t);
+        if kind == tk::ALIAS_OPAQUE {
+            if let Ok(h) = self.reveal(t)
+                && h != t
+                && !pairs.iter().any(|&(ph, _)| ph == h)
+            {
+                pairs.push((h, t));
+                self.fn_def_opaque_pairs(h, pairs, seen);
+            }
+        }
         if matches!(kind, tk::FN_DEF | tk::CLOSURE) {
             let e = self.ent(t);
             let sig = self.w.ty_of.get(e[1] as usize).copied().unwrap_or(0);
@@ -922,6 +939,12 @@ impl Cx<'_> {
             Err(e) => {
                 let mut seen = FxSet::default();
                 if self.seed_fn_def_opaques(t, &mut seen) {
+                    self.lc.clear_cache();
+                    if compound {
+                        self.shapes_seen.remove(&t);
+                        self.coro.seen.remove(&t);
+                        let _ = self.prepare_compound_layout(t);
+                    }
                     self.lc.layout_of(t).map_err(|e2| format!("layout of {}: {e2:?}", self.show(t)))?
                 } else {
                     return Err(format!("layout of {}: {e:?}", self.show(t)));

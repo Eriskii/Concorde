@@ -448,10 +448,13 @@ impl Chk<'_> {
                     self.bind_const_positions(a, c, bad);
                 }
             }
-            // For builtin `Fn*` impls, const variables can also live on the callable's input tuple (`tref[1]`, e.g.
-            // `ConcreteInt::U32<?N>: FnOnce(([?T; 1],))` where `tref[1] = ([u32; ?N],)`): bind them from `goal[j]`.
-            if sol.ans.cand == CandKind::Builtin && self.open_const(c) {
-                self.bind_const_positions(c, a, bad);
+            // Const variables can also live on the candidate's side (`tref[j]`):
+            // - Builtin `Fn*` impls: `ConcreteInt::U32<?N>: FnOnce(([?T; 1],))` where `tref[1] = ([u32; ?N],)`.
+            // - Blanket `Impl`s like `impl<T> From<T> for T` (`SignedBitCount<?MAX>: From<SignedBitCount<8>>` in
+            //   `bitstream-io`'s `CheckedSigned::new`): `T` instantiates to `SignedBitCount<?MAX>`, so `tref[1]`
+            //   holds `?MAX` while `goal[1]` holds the concrete `8`.
+            if matches!(sol.ans.cand, CandKind::Builtin | CandKind::Impl) && self.open_const(c) {
+                self.bind_const_positions(c, a, tf::HAS_INFER);
             }
         }
     }

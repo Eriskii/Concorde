@@ -840,6 +840,11 @@ fn strip_leading_label(s: &str) -> Option<(&str, &str)> {
     Some((lbl, s[colon + 1..].trim()))
 }
 
+fn is_noop_directive(line: &str) -> bool {
+    let head = line.split_whitespace().next().unwrap_or("");
+    head.eq_ignore_ascii_case(".arch_extension") || head.eq_ignore_ascii_case(".arch")
+}
+
 fn assemble_block(stripped: &str, insns: &mut Vec<u32>) -> Result<(), String> {
     let mut labels: Vec<(usize, &str)> = Vec::new();
     let mut lines: Vec<&str> = Vec::new();
@@ -849,7 +854,7 @@ fn assemble_block(stripped: &str, insns: &mut Vec<u32>) -> Result<(), String> {
             labels.push((lines.len(), lbl));
             s = rest;
         }
-        if !s.is_empty() {
+        if !s.is_empty() && !is_noop_directive(s) {
             lines.push(s);
         }
     }
@@ -1169,6 +1174,146 @@ fn assemble_line_with_labels(line: &str, pc: usize, labels: &[(usize, &str)]) ->
                 _ => Err(format!("register operand required for `{mnem}` in `{line}`")),
             }
         }
+        "ldp" | "stp" => {
+            if !matches!(ops.len(), 3 | 4) {
+                return Err(format!("expected 3 or 4 operands in `{line}`"));
+            }
+            let ((w1, rt1), (w2, rt2)) = (gp(0)?, gp(1)?);
+            chk_w(w1 == w2)?;
+            let (base_s, off) = if ops.len() == 3 {
+                let inner = ops[2]
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .ok_or_else(|| format!("invalid memory operand `{}` in `{line}`", ops[2]))?;
+                (inner, 0i64)
+            } else {
+                let base_s = ops[2]
+                    .strip_prefix('[')
+                    .ok_or_else(|| format!("invalid memory operand `{}` in `{line}`", ops[2]))?;
+                let imm_s = ops[3]
+                    .strip_suffix(']')
+                    .ok_or_else(|| format!("invalid memory operand `{}` in `{line}`", ops[3]))?;
+                let raw = parse_imm_i64_or_u64(imm_s).ok_or_else(|| format!("invalid immediate in `{line}`"))?;
+                (base_s, raw as i64)
+            };
+            let rn = parse_base_reg(base_s).ok_or_else(|| format!("invalid base reg `{base_s}` in `{line}`"))?;
+            let scale = if w1 { 8i64 } else { 4i64 };
+            if off % scale != 0 || !(-64..=63).contains(&(off / scale)) {
+                return Err(format!("memory offset out of range in `{line}`"));
+            }
+            let imm7 = ((off / scale) as i32 as u32) & 0x7F;
+            let base = (if w1 { 0xA900_0000u32 } else { 0x2900_0000 }) | if mnem == "ldp" { 0x0040_0000 } else { 0 };
+            Ok(base | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1)
+        }
+        "ldiapp" | "stilp" => {
+            need(3)?;
+            let ((w1, rt1), (w2, rt2)) = (gp(0)?, gp(1)?);
+            chk_w(w1 == w2)?;
+            let rn = parse_mem_base(ops[2], line)?;
+            let base = (if w1 { 0xD900_1800u32 } else { 0x9900_1800 }) | if mnem == "ldiapp" { 0x0040_0000 } else { 0 };
+            Ok(base | (rt2 << 16) | (rn << 5) | rt1)
+        }
+        "ldar" | "ldarb" | "ldarh" | "stlr" | "stlrb" | "stlrh" => {
+            need(2)?;
+            let (wt, rt) = gp(0)?;
+            let rn = parse_mem_base(ops[1], line)?;
+            let size: u32 = match mnem.as_bytes().last() {
+                Some(b'b') => { chk_w(!wt)?; 0 }
+                Some(b'h') => { chk_w(!wt)?; 1 }
+                _ => if wt { 3 } else { 2 },
+            };
+            let base = if mnem.starts_with("ld") { 0x08DF_FC00u32 } else { 0x089F_FC00 };
+            Ok((size << 30) | base | (rn << 5) | rt)
+        }
+        "ldxp" | "ldaxp" => {
+            need(3)?;
+            let ((w1, rt1), (w2, rt2)) = (gp(0)?, gp(1)?);
+            chk_w(w1 == w2)?;
+            let rn = parse_mem_base(ops[2], line)?;
+            let o0 = u32::from(mnem == "ldaxp");
+            Ok((if w1 { 0xC87F_0000 } else { 0x887F_0000 }) | (o0 << 15) | (rt2 << 10) | (rn << 5) | rt1)
+        }
+        "stxp" | "stlxp" => {
+            need(4)?;
+            let ((ws, rs), (w1, rt1), (w2, rt2)) = (gp(0)?, gp(1)?, gp(2)?);
+            chk_w(!ws && w1 == w2)?;
+            let rn = parse_mem_base(ops[3], line)?;
+            let o0 = u32::from(mnem == "stlxp");
+            Ok((if w1 { 0xC820_0000 } else { 0x8820_0000 }) | (rs << 16) | (o0 << 15) | (rt2 << 10) | (rn << 5) | rt1)
+        }
+        "ldxr" | "ldaxr" | "ldxrb" | "ldaxrb" | "ldxrh" | "ldaxrh" => {
+            need(2)?;
+            let (wt, rt) = gp(0)?;
+            let rn = parse_mem_base(ops[1], line)?;
+            let size: u32 = match mnem.as_bytes().last() {
+                Some(b'b') => { chk_w(!wt)?; 0 }
+                Some(b'h') => { chk_w(!wt)?; 1 }
+                _ => if wt { 3 } else { 2 },
+            };
+            let o0 = u32::from(mnem.starts_with("lda"));
+            Ok((size << 30) | 0x085F_7C00 | (o0 << 15) | (rn << 5) | rt)
+        }
+        "stxr" | "stlxr" | "stxrb" | "stlxrb" | "stxrh" | "stlxrh" => {
+            need(3)?;
+            let ((ws, rs), (wt, rt)) = (gp(0)?, gp(1)?);
+            chk_w(!ws)?;
+            let rn = parse_mem_base(ops[2], line)?;
+            let size: u32 = match mnem.as_bytes().last() {
+                Some(b'b') => { chk_w(!wt)?; 0 }
+                Some(b'h') => { chk_w(!wt)?; 1 }
+                _ => if wt { 3 } else { 2 },
+            };
+            let o0 = u32::from(mnem.starts_with("stl"));
+            Ok((size << 30) | 0x0800_7C00 | (rs << 16) | (o0 << 15) | (rn << 5) | rt)
+        }
+        "casp" | "caspa" | "caspl" | "caspal" => {
+            need(5)?;
+            let ((ws, rs), (ws2, rs2), (wt, rt), (wt2, rt2)) = (gp(0)?, gp(1)?, gp(2)?, gp(3)?);
+            chk_w(ws == ws2 && ws == wt && ws == wt2)?;
+            if rs & 1 != 0 || rs2 != rs + 1 || rt & 1 != 0 || rt2 != rt + 1 {
+                return Err(format!("casp requires even/odd register pairs in `{line}`"));
+            }
+            let rn = parse_mem_base(ops[4], line)?;
+            let suffix = &mnem[4..];
+            let l_bit = u32::from(suffix.contains('a'));
+            let o0 = u32::from(suffix.contains('l'));
+            Ok((if ws { 0x4820_7C00 } else { 0x0820_7C00 }) | (l_bit << 22) | (rs << 16) | (o0 << 15) | (rn << 5) | rt)
+        }
+        "cas" | "casa" | "casl" | "casal"
+        | "casb" | "casab" | "caslb" | "casalb"
+        | "cash" | "casah" | "caslh" | "casalh" => {
+            need(3)?;
+            let ((ws, rs), (wt, rt)) = (gp(0)?, gp(1)?);
+            chk_w(ws == wt)?;
+            let rn = parse_mem_base(ops[2], line)?;
+            let (core, size): (&str, u32) = match mnem.as_bytes().last() {
+                Some(b'b') => { chk_w(!ws)?; (&mnem[..mnem.len() - 1], 0) }
+                Some(b'h') => { chk_w(!ws)?; (&mnem[..mnem.len() - 1], 1) }
+                _ => (&mnem, if ws { 3 } else { 2 }),
+            };
+            let suffix = &core[3..];
+            let l_bit = u32::from(suffix.contains('a'));
+            let o0 = u32::from(suffix.contains('l'));
+            Ok((size << 30) | 0x08A0_7C00 | (l_bit << 22) | (rs << 16) | (o0 << 15) | (rn << 5) | rt)
+        }
+        "ldclrp" | "ldclrpa" | "ldclrpl" | "ldclrpal"
+        | "ldsetp" | "ldsetpa" | "ldsetpl" | "ldsetpal"
+        | "swpp" | "swppa" | "swppl" | "swppal" => {
+            need(3)?;
+            let ((w1, rt1), (w2, rt2)) = (gp(0)?, gp(1)?);
+            chk_w(w1 && w2)?;
+            let rn = parse_mem_base(ops[2], line)?;
+            let (opc, suffix): (u32, &str) = if let Some(s) = mnem.strip_prefix("ldclrp") {
+                (1, s)
+            } else if let Some(s) = mnem.strip_prefix("ldsetp") {
+                (3, s)
+            } else {
+                (8, &mnem[4..])
+            };
+            let a_bit = u32::from(suffix.contains('a'));
+            let r_bit = u32::from(suffix.contains('l'));
+            Ok(0x1920_0000 | (a_bit << 23) | (r_bit << 22) | (rt2 << 16) | (opc << 12) | (rn << 5) | rt1)
+        }
         "ldrb" | "ldrh" | "ldr" | "strb" | "strh" | "str" => {
             if !matches!(ops.len(), 2 | 3) {
                 return Err(format!("expected 2 or 3 operands in `{line}`"));
@@ -1286,6 +1431,38 @@ fn assemble_line_with_labels(line: &str, pc: usize, labels: &[(usize, &str)]) ->
             }
             Err(format!("invalid operand `{op2}` in `{line}`"))
         }
+        "adc" | "adcs" | "sbc" | "sbcs" => {
+            need(3)?;
+            let ((w, rd), (wn, rn), (wm, rm)) = (gp(0)?, gp(1)?, gp(2)?);
+            chk_w(w == wn && w == wm)?;
+            const OPS: &[(&str, u32)] = &[("adc", 0x1A00_0000), ("adcs", 0x3A00_0000), ("sbc", 0x5A00_0000), ("sbcs", 0x7A00_0000)];
+            Ok(sf(w) | lookup_ci(OPS, &mnem).unwrap() | (rm << 16) | (rn << 5) | rd)
+        }
+        "neg" | "negs" | "ngc" | "ngcs" => {
+            need(2)?;
+            let ((w, rd), (wm, rm)) = (gp(0)?, gp(1)?);
+            chk_w(w == wm)?;
+            const OPS: &[(&str, u32)] = &[("neg", 0x4B00_03E0), ("negs", 0x6B00_03E0), ("ngc", 0x5A00_03E0), ("ngcs", 0x7A00_03E0)];
+            Ok(sf(w) | lookup_ci(OPS, &mnem).unwrap() | (rm << 16) | rd)
+        }
+        "ccmp" | "ccmn" => {
+            need(4)?;
+            let (w, rn) = gp(0)?;
+            let nzcv = imm32(ops[2])?;
+            if nzcv > 15 {
+                return Err(format!("{mnem} nzcv immediate out of range in `{line}`"));
+            }
+            let base = sf(w) | (if mnem == "ccmp" { 0x7A40_0000 } else { 0x3A40_0000 }) | (cond(3)? << 12) | (rn << 5) | nzcv;
+            if let Some((wm, rm)) = parse_gp_reg(ops[1]) {
+                chk_w(w == wm)?;
+                return Ok(base | (rm << 16));
+            }
+            let imm5 = imm32(ops[1])?;
+            if imm5 > 31 {
+                return Err(format!("{mnem} immediate out of range in `{line}`"));
+            }
+            Ok(base | (imm5 << 16) | 0x0800)
+        }
         "csel" | "csinc" | "csinv" | "csneg" => {
             need(4)?;
             let ((w, rd), (wn, rn), (wm, rm)) = (gp(0)?, gp(1)?, gp(2)?);
@@ -1384,6 +1561,9 @@ fn assemble_line_with_labels(line: &str, pc: usize, labels: &[(usize, &str)]) ->
                 ("fpcr", 0x3_4400), ("fpsr", 0x3_4420), ("dit", 0x3_42A0), ("nzcv", 0x3_4200), ("daif", 0x3_4220),
                 ("dczid_el0", 0x3_00E0), ("ctr_el0", 0x3_0020), ("midr_el1", 0x0_0000), ("mpidr_el1", 0x0_00A0),
                 ("currentel", 0x0_4240),
+                ("id_aa64isar0_el1", 0x0_0600), ("id_aa64isar1_el1", 0x0_0620),
+                ("id_aa64isar2_el1", 0x0_0640), ("id_aa64isar3_el1", 0x0_0660),
+                ("id_aa64mmfr2_el1", 0x0_0740),
             ];
             if mnem == "mrs" {
                 let (w, rd) = gp(0)?;
@@ -1476,6 +1656,14 @@ fn parse_base_reg(s: &str) -> Option<u32> {
         return Some(31);
     }
     parse_gp_reg(s).filter(|&(is64, r)| is64 && r < 31).map(|(_, r)| r)
+}
+
+fn parse_mem_base(op: &str, line: &str) -> Result<u32, String> {
+    let inner = op
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| format!("invalid memory operand `{op}` in `{line}`"))?;
+    parse_base_reg(inner).ok_or_else(|| format!("invalid base reg `{inner}` in `{line}`"))
 }
 
 fn parse_fp_reg(s: &str) -> Option<(char, u32)> {

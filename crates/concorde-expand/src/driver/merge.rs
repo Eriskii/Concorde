@@ -29,6 +29,8 @@ enum Ev {
     Link,
     /// A parenthesized node that is an invisible group (`F_PAREN_INVISIBLE`).
     Invis,
+    /// A semantic attribute whose `= ...!(...)` value contains a macro call pending eager expansion.
+    AttrVal,
 }
 
 /// Copies `src` into `dst`, adding `delta` (wrapping) to each element (NEON-vectorized on AArch64).
@@ -418,6 +420,10 @@ impl Expander {
                         item_ev = true;
                     }
                     Ev::Invis => self.arena.head[i as usize] |= crate::arena::F_PAREN_INVISIBLE << 16,
+                    Ev::AttrVal => {
+                        self.attr_value_pending.push(i);
+                        item_ev = true;
+                    }
                 }
             }
             if item_ev {
@@ -532,6 +538,27 @@ impl Expander {
                     let p = a.payload[i];
                     if self.odd_attrs.odd(p) && self.odd_attrs.checks(crate_of_cached(i)) {
                         odd.push(i as u32);
+                    }
+                    if (a.tok_hi[i] as usize).saturating_sub(a.tok_lo[i] as usize) >= 9
+                        && matches!(
+                            self.syms.text(&self.src, p),
+                            b"link_name" | b"export_name" | b"link_section" | b"path" | b"unsafe" | b"cfg_attr"
+                        )
+                    {
+                        let (tlo, thi) = (a.tok_lo[i] as usize, (a.tok_hi[i] as usize).min(self.toks.len()));
+                        let (mut has_eq, mut has_bang) = (false, false);
+                        for k in tlo..thi {
+                            if self.toks.kind[k] == kind::PUNCT {
+                                if self.toks.aux[k] == b'=' as u32 {
+                                    has_eq = true;
+                                } else if self.toks.aux[k] == b'!' as u32 {
+                                    has_bang = true;
+                                }
+                            }
+                        }
+                        if has_eq && has_bang {
+                            evs.push((i as u32, Ev::AttrVal));
+                        }
                     }
                     if p == self.names.doc && self.is_desugared_doc(self.attr_content(i).0) {
                         kills.push((i as u32, (i + a.size[i] as usize) as u32));

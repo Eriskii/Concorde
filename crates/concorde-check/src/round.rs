@@ -28,116 +28,124 @@ fn norm_sig_ty(s: &mut Solver<'_>, env: u32, t: u32) -> u32 {
 /// contain a normalizable associated type (e.g. `where P: Fn(Self::Item) -> bool` inside
 /// `impl<T: InputIter> InputTakeAtPosition for T { type Item = <T as InputIter>::Item; }`).
 /// Returns `env` unchanged when no clause has projections or none normalize further.
-fn normalize_env_clauses(s: &mut Solver<'_>, env: u32) -> u32 {
+fn normalize_env_clauses(s: &mut Solver<'_>, mut env: u32) -> u32 {
     if env == 0 {
         return 0;
     }
-    let has_proj = s.env_list(env).iter().any(|c| match *c {
-        Clause::Trait { args, .. } => {
-            s.tcx.list(args).iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PROJ != 0)
+    // Iterate to a fixed point (bounded at 4 passes): pass 1 may normalize a `Clause::Proj` LHS
+    // (e.g. `<<EntityList as IntoIterator>::IntoIter as Iterator>::Item = <EntityList as IntoIterator>::Item`
+    // into `<I as Iterator>::Item = <EntityList as IntoIterator>::Item`), which then lets pass 2 normalize
+    // dependent `Clause::Trait` clauses (`<I as Iterator>::Item: EntityEquivalent` ->
+    // `<EntityList as IntoIterator>::Item: EntityEquivalent`, `bevy_ecs` `QueryManyUniqueIter::new`).
+    for _ in 0..4 {
+        let has_proj = s.env_list(env).iter().any(|c| match *c {
+            Clause::Trait { args, .. } => {
+                s.tcx.list(args).iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PROJ != 0)
+            }
+            Clause::Proj { args, term, .. } => {
+                s.tcx.arg_flags(term) & tf::HAS_PROJ != 0
+                    || s.tcx.list(args).iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PROJ != 0)
+            }
+        });
+        if !has_proj {
+            return env;
         }
-        Clause::Proj { args, term, .. } => {
-            s.tcx.arg_flags(term) & tf::HAS_PROJ != 0
-                || s.tcx.list(args).iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PROJ != 0)
-        }
-    });
-    if !has_proj {
-        return env;
-    }
-    let mut clauses: Vec<Clause> = s.env_list(env).to_vec();
-    let mut keep = vec![true; clauses.len()];
-    let mut any_changed = false;
-    for (idx, slot) in clauses.iter_mut().enumerate() {
-        match *slot {
-            Clause::Trait { trait_def, args } => {
-                let al = s.tcx.list(args);
-                if !al.iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PROJ != 0) {
-                    continue;
+        let mut clauses: Vec<Clause> = s.env_list(env).to_vec();
+        let mut keep = vec![true; clauses.len()];
+        let mut any_changed = false;
+        for (idx, slot) in clauses.iter_mut().enumerate() {
+            match *slot {
+                Clause::Trait { trait_def, args } => {
+                    let al = s.tcx.list(args);
+                    if !al.iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PROJ != 0) {
+                        continue;
+                    }
+                    let old = al.to_vec();
+                    let mut changed = false;
+                    let mut new_al = Vec::with_capacity(old.len());
+                    for a in old {
+                        let na = norm_sig_ty(s, env, a);
+                        changed |= na != a;
+                        new_al.push(na);
+                    }
+                    if changed {
+                        // Never emit a `Sized` / `MetaSized` / `PointeeSized` env clause for a structural/concrete type
+                        // (`u32: Sized`, `(K, V): Sized`, `Result<T, E>: Sized`), nor any fully concrete `Trait` clause
+                        // (`HAS_PARAM == 0`): `Builtin`/`Impl` proves those structurally, whereas putting `(K, V): Sized`
+                        // or `Result<T, E>: Sized` or `u32: Sized` in `ParamEnv` hijacks `(?B1, ?B2): Sized` /
+                        // `Result<?U, ?E>: Sized` / `{integer}: Sized` and falsely binds the inference variable!
+                        let is_sized_lang = matches!(
+                            s.w.lk(trait_def),
+                            concorde_ty::solve_cpu::consts::lk::SIZED
+                                | concorde_ty::solve_cpu::consts::lk::META_SIZED
+                                | concorde_ty::solve_cpu::consts::lk::POINTEE_SIZED
+                        );
+                        let sized_non_param = is_sized_lang
+                            && new_al
+                                .first()
+                                .is_some_and(|&a| !matches!(s.tcx.kind(a), tk::PARAM | tk::ALIAS_PROJ));
+                        if sized_non_param {
+                            keep[idx] = false;
+                            any_changed = true;
+                        } else if new_al.iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PARAM != 0) {
+                            let nl = s.tcx.intern_list(&new_al);
+                            *slot = Clause::Trait { trait_def, args: nl };
+                            any_changed = true;
+                        }
+                    }
                 }
-                let old = al.to_vec();
-                let mut changed = false;
-                let mut new_al = Vec::with_capacity(old.len());
-                for a in old {
-                    let na = norm_sig_ty(s, env, a);
-                    changed |= na != a;
-                    new_al.push(na);
-                }
-                if changed {
-                    // Never emit a `Sized` / `MetaSized` / `PointeeSized` env clause for a structural/concrete type
-                    // (`u32: Sized`, `(K, V): Sized`, `Result<T, E>: Sized`), nor any fully concrete `Trait` clause
-                    // (`HAS_PARAM == 0`): `Builtin`/`Impl` proves those structurally, whereas putting `(K, V): Sized`
-                    // or `Result<T, E>: Sized` or `u32: Sized` in `ParamEnv` hijacks `(?B1, ?B2): Sized` /
-                    // `Result<?U, ?E>: Sized` / `{integer}: Sized` and falsely binds the inference variable!
-                    let is_sized_lang = matches!(
-                        s.w.lk(trait_def),
-                        concorde_ty::solve_cpu::consts::lk::SIZED
-                            | concorde_ty::solve_cpu::consts::lk::META_SIZED
-                            | concorde_ty::solve_cpu::consts::lk::POINTEE_SIZED
-                    );
-                    let sized_non_param = is_sized_lang
-                        && new_al
-                            .first()
-                            .is_some_and(|&a| !matches!(s.tcx.kind(a), tk::PARAM | tk::ALIAS_PROJ));
-                    if sized_non_param {
-                        keep[idx] = false;
-                        any_changed = true;
-                    } else if new_al.iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PARAM != 0) {
-                        let nl = s.tcx.intern_list(&new_al);
-                        *slot = Clause::Trait { trait_def, args: nl };
-                        any_changed = true;
+                Clause::Proj { item, args, term } => {
+                    let al = s.tcx.list(args);
+                    let args_have_proj = al.iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PROJ != 0);
+                    let term_has_proj = s.tcx.arg_flags(term) & tf::HAS_PROJ != 0;
+                    if !args_have_proj && !term_has_proj {
+                        continue;
+                    }
+                    let old = al.to_vec();
+                    let mut changed = false;
+                    let mut new_al = Vec::with_capacity(old.len());
+                    for a in old {
+                        let na = norm_sig_ty(s, env, a);
+                        changed |= na != a;
+                        new_al.push(na);
+                    }
+                    let nt = norm_sig_ty(s, env, term);
+                    changed |= nt != term;
+                    if changed {
+                        let lhs = s.tcx.alias(item, &new_al);
+                        // Never emit a tautological or cyclic projection clause (`<U as Iterator>::Item == <U as Iterator>::Item`
+                        // from normalizing `<<I::Item as IntoIterator>::IntoIter as Iterator>::Item == <I::Item as IntoIterator>::Item`
+                        // in `core::iter::adapters::flatten`): a self-referential `Proj` clause loops `Solver::project`
+                        // into a cycle and breaks `FlattenCompat<I, U>: Iterator`!
+                        if nt == lhs {
+                            keep[idx] = false;
+                            any_changed = true;
+                        } else if nt & CONST_TAG == 0
+                            && s.tcx.any_node(nt, tf::HAS_PROJ, &|_, y| y == lhs)
+                        {
+                            // Cyclic RHS mentions LHS: leave the original clause untouched.
+                        } else {
+                            let nl = s.tcx.intern_list(&new_al);
+                            *slot = Clause::Proj { item, args: nl, term: nt };
+                            any_changed = true;
+                        }
                     }
                 }
             }
-            Clause::Proj { item, args, term } => {
-                let al = s.tcx.list(args);
-                let args_have_proj = al.iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PROJ != 0);
-                let term_has_proj = s.tcx.arg_flags(term) & tf::HAS_PROJ != 0;
-                if !args_have_proj && !term_has_proj {
-                    continue;
-                }
-                let old = al.to_vec();
-                let mut changed = false;
-                let mut new_al = Vec::with_capacity(old.len());
-                for a in old {
-                    let na = norm_sig_ty(s, env, a);
-                    changed |= na != a;
-                    new_al.push(na);
-                }
-                let nt = norm_sig_ty(s, env, term);
-                changed |= nt != term;
-                if changed {
-                    let lhs = s.tcx.alias(item, &new_al);
-                    // Never emit a tautological or cyclic projection clause (`<U as Iterator>::Item == <U as Iterator>::Item`
-                    // from normalizing `<<I::Item as IntoIterator>::IntoIter as Iterator>::Item == <I::Item as IntoIterator>::Item`
-                    // in `core::iter::adapters::flatten`): a self-referential `Proj` clause loops `Solver::project`
-                    // into a cycle and breaks `FlattenCompat<I, U>: Iterator`!
-                    if nt == lhs {
-                        keep[idx] = false;
-                        any_changed = true;
-                    } else if nt & CONST_TAG == 0
-                        && s.tcx.any_node(nt, tf::HAS_PROJ, &|_, y| y == lhs)
-                    {
-                        // Cyclic RHS mentions LHS: leave the original clause untouched.
-                    } else {
-                        let nl = s.tcx.intern_list(&new_al);
-                        *slot = Clause::Proj { item, args: nl, term: nt };
-                        any_changed = true;
-                    }
-                }
+        }
+        if !any_changed {
+            return env;
+        }
+        // Deduplicate after in-place normalization so no duplicate `FnOnce` / trait clauses exist.
+        let mut deduped = Vec::with_capacity(clauses.len());
+        for (c, k) in clauses.into_iter().zip(keep) {
+            if k && !deduped.contains(&c) {
+                deduped.push(c);
             }
         }
+        env = s.add_env(deduped);
     }
-    if !any_changed {
-        return env;
-    }
-    // Deduplicate after in-place normalization so no duplicate `FnOnce` / trait clauses exist.
-    let mut deduped = Vec::with_capacity(clauses.len());
-    for (c, k) in clauses.into_iter().zip(keep) {
-        if k && !deduped.contains(&c) {
-            deduped.push(c);
-        }
-    }
-    s.add_env(deduped)
+    env
 }
 
 fn is_body_item_kind(kd: u32) -> bool {

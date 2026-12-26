@@ -145,15 +145,29 @@ fn tests(f: &SsaFn, forest: &LoopForest, preds: &[Vec<BlockId>], l: usize) -> Ve
         let panics = e.is_cold || matches!(e.term, Terminator::Trap | Terminator::Unreachable);
         (forest.contains(l, on) && !forest.contains(l, exit) && !panics).then_some(on)
     };
+    let all_latches_exit = lp.latches.iter().all(|&b| stays(b).is_some());
+    // Wave 123: Even when a single latch already has an early-hit exit (`bb6: if key == want -> hit else bb5`, as
+    // in `hashbrown`'s inner BitMask match loop!), a thin top-test header (`bb5: if bm == 0 -> miss else bb6`,
+    // `<= 2` non-free insts) still forces TWO branches (`b.ne bb5; b hit`) on every hit! Rotating ONLY that thin
+    // header lets `bb6` emit ONE `b.eq hit` falling straight into `bb5` (`cbnz bm_next, bb6`) -> `miss`!
+    let thin_hdr_early_exit = all_latches_exit
+        && lp.latches.len() == 1
+        && lp.latches[0] != lp.header
+        && {
+            let hdr_n = f.blocks[lp.header.index()].insts.iter().filter(|i| !free(i)).count();
+            let latch_n = f.blocks[lp.latches[0].index()].insts.iter().filter(|i| !free(i)).count();
+            hdr_n <= 2 && latch_n > hdr_n
+        };
     if f.blocks[lp.header.index()].is_cold
         || lp.header == BlockId::ENTRY
-        || lp.latches.iter().all(|&b| stays(b).is_some())
+        || (all_latches_exit && !thin_hdr_early_exit)
     {
         return out;
     }
+    let max_b = if thin_hdr_early_exit { 1 } else { MAX_BLOCKS };
     let mut b = lp.header;
     let mut insts = 0;
-    while out.len() < MAX_BLOCKS && forest.of_block[b.index()] == l as u32 {
+    while out.len() < max_b && forest.of_block[b.index()] == l as u32 {
         let block = &f.blocks[b.index()];
         insts += block.insts.iter().filter(|i| !free(i)).count();
         let alone = out.last().is_none_or(|&p| preds[b.index()] == [p]);
@@ -247,6 +261,42 @@ mod tests {
         testgen::same(&b.f, &f, 0).unwrap();
         crate::sccp::run(&mut f);
         assert!(f.blocks.iter().all(|b| b.phis.len() <= 2), "{}", crate::dump::text(&f));
+    }
+
+    /// Wave 123: `hashbrown` inner BitMask match loop (`header: if bm == 0 -> miss else body; body: if key == want ->
+    /// hit else header`): thin top-test header rotates even though latch has an early-hit exit, turning `body`'s
+    /// double-branch (`b.ne header; b hit`) into a single `b.eq hit` falling straight into `cbnz bm_next, body`!
+    #[test]
+    fn wave123_rotates_thin_header_even_with_early_exit_latch_like_hashbrown_bitmask() {
+        let (mut b, ps) = Build::new(2, 6);
+        let zero = b.konst(0);
+        let one = b.konst(1);
+        b.jump(1);
+        // bb1 (thin header): if bm == 0 -> bb3 (miss) else bb2 (match body)
+        b.to(1);
+        let bm = b.phi(&[(0, ps[0])]);
+        b.br(ICmpOp::Eq, bm, zero, 3, 2);
+        // bb2 (latch with early hit exit!): computes key match + next bm; if match -> bb4 (hit) else bb1
+        b.to(2);
+        let bm_m1 = b.imm(IntBinOp::Sub, bm, 1);
+        let bm_next = b.bin(IntBinOp::And, bm, bm_m1);
+        let mix = b.bin(IntBinOp::Xor, bm, ps[1]);
+        b.br(ICmpOp::Eq, mix, one, 4, 1);
+        b.arg(bm, 2, bm_next);
+        // bb3 (miss): ret 0
+        b.to(3);
+        b.ret(&[zero]);
+        // bb4 (hit): ret bm
+        b.to(4);
+        b.ret(&[bm]);
+
+        let mut f = b.f.clone();
+        assert_eq!(run(&mut f), 1, "thin BitMask header must rotate even with early-exit latch");
+        f.verify().unwrap();
+        testgen::same(&b.f, &f, 0).unwrap();
+        crate::sccp::run(&mut f);
+        // Strictly idempotent: running again must NOT re-rotate the heavy match body!
+        assert_eq!(run(&mut f), 0, "rotated BitMask loop must be strictly idempotent");
     }
 
     #[test]

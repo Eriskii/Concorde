@@ -547,13 +547,47 @@ impl B<'_, '_> {
         })
     }
 
-    /// If `p` projects directly into a field of a multi-region struct, returns its bucket mask from
-    /// `sig::struct_field_buckets` (bit 0 = `TOP`, bit 1 = `INNER`, bit 2 = `outer_ref_top`, bit 4 = `outer_ref_inner`).
+    /// Walks consecutive `Proj::Field` steps starting at `projs` through a multi-region struct (and any nested
+    /// top-aligned non-ref ADT fields whose `(TOP, INNER)` buckets align 1-to-1 with the parent, e.g.
+    /// `State.pass.scope` in `wgpu-core`), returning `(mask, consumed_projs)`.
+    fn field_bucket_mask_at(&mut self, projs: &[Proj], mut cur_ty: u32) -> Option<(u8, usize)> {
+        let mut cur_mask = None;
+        let mut consumed = 0usize;
+        for proj in projs {
+            let Proj::Field(idx) = *proj else { break };
+            if idx >= UNION_FIELD {
+                break;
+            }
+            let Some(adt) = self.adt_def(cur_ty) else { break };
+            let Some(mask) = self
+                .sigs
+                .struct_field_buckets(self.shared, self.cx, adt)
+                .and_then(|b| b.get(idx as usize).copied())
+            else {
+                break;
+            };
+            cur_mask = Some(mask);
+            consumed += 1;
+            if mask & 4 == 0 {
+                break;
+            }
+            let Some(fdef) = self.cx.f.fields.get(&adt).and_then(|fs| fs.get(idx as usize)).copied() else {
+                break;
+            };
+            let fty = self.cx.w.ty_of.get(fdef as usize).copied().unwrap_or(0);
+            if !self.cx.tys.ok(fty) || self.cx.tys.kind(fty) != tk::ADT {
+                break;
+            }
+            cur_ty = fty;
+        }
+        cur_mask.map(|m| (m, consumed))
+    }
+
+    /// If `p` projects directly into a field (or nested top-aligned ADT field) of a multi-region struct, returns its
+    /// bucket mask from `sig::struct_field_buckets`.
     fn field_bucket_mask(&mut self, p: &Place, root_ty: u32) -> Option<u8> {
-        let Some(&Proj::Field(idx)) = p.projs.first() else { return None };
         let rty = match p.root { Root::Local(l) => self.ir.locals[l as usize].ty, _ => root_ty };
-        let adt = (idx < UNION_FIELD).then(|| self.adt_def(rty)).flatten()?;
-        self.sigs.struct_field_buckets(self.shared, self.cx, adt).and_then(|b| b.get(idx as usize).copied())
+        self.field_bucket_mask_at(&p.projs, rty).map(|(m, _)| m)
     }
 
     /// The slots the value at place `p` holds its loans in: `(top sources, inner sources)`.
@@ -563,20 +597,18 @@ impl B<'_, '_> {
             return Slots::empty();
         }
         let (t, i) = (Ir::slot(v, TOP), Ir::slot(v, INNER));
-        if let Some(mask) = self.field_bucket_mask(p, root_ty)
-            && let Some(s) = field_mask_slots(mask, t, i, &p.projs[1..])
+        let rty = match p.root { Root::Local(l) => self.ir.locals[l as usize].ty, _ => root_ty };
+        if let Some((mask, consumed)) = self.field_bucket_mask_at(&p.projs, rty)
+            && let Some(s) = field_mask_slots(mask, t, i, &p.projs[consumed..])
         {
             return s;
         }
-        let rty = match p.root { Root::Local(l) => self.ir.locals[l as usize].ty, _ => root_ty };
         if p.projs.len() >= 2
             && matches!(p.projs[0], Proj::Deref(Ptr::Shared | Ptr::Mut))
-            && let Proj::Field(idx) = p.projs[1]
-            && idx < UNION_FIELD
             && let Some(tv) = self.temp_ref_val(v)
-            && let Some(adt) = self.cx.tys.pointee(rty).and_then(|pty| self.adt_def(pty))
-            && let Some(mask) = self.sigs.struct_field_buckets(self.shared, self.cx, adt).and_then(|b| b.get(idx as usize).copied())
-            && let Some(s) = field_mask_slots(mask, Ir::slot(tv, TOP), Ir::slot(tv, INNER), &p.projs[2..])
+            && let Some(pty) = self.cx.tys.pointee(rty)
+            && let Some((mask, consumed)) = self.field_bucket_mask_at(&p.projs[1..], pty)
+            && let Some(s) = field_mask_slots(mask, Ir::slot(tv, TOP), Ir::slot(tv, INNER), &p.projs[1 + consumed..])
         {
             return s;
         }

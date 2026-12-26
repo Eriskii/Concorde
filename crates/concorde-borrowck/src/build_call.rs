@@ -255,12 +255,23 @@ impl B<'_, '_> {
                         r,
                         if ret_is_output_only_future { VF_SPLIT_FUTURE } else { VF_SPLIT_FUTURE_ITER },
                     );
-                } else if r != NONE && inputs.len() == 1 && wk.is_deref_item_iter(cx, ty) {
+                } else if r != NONE && sig.self_ref == 0 && inputs.len() == 1 && wk.is_deref_item_iter(cx, ty) {
                     if inputs[0] != NONE {
                         if recv_is_split_val || (recv_ty != 0 && wk.is_split_iter_adapter(cx, recv_ty)) {
                             push_flow_same(&mut self.ir.edges, inputs[0], r);
                         } else {
                             push_flow_swap(&mut self.ir.edges, inputs[0], r);
+                        }
+                    }
+                } else if r != NONE && inputs.len() >= 2 && wk.is_extract_if(cx, ty) {
+                    let edges = &mut self.ir.edges;
+                    if inputs[0] != NONE {
+                        push_flow_swap(edges, inputs[0], r);
+                        push_flow(edges, inputs[0], INNER, r, INNER);
+                    }
+                    for &inp in &inputs[1..] {
+                        if inp != NONE {
+                            push_flow(edges, inp, ALL, r, INNER);
                         }
                     }
                 } else if r != NONE

@@ -170,7 +170,7 @@ pub static STD_GRAPH: [CrateSpec; 25] = [
         features: &[],
         deps: &[("alloc", "alloc"), ("libc", "libc"), SW_CORE, ("unwind", "unwind")]
     ),
-    krate!("panic_abort", 2024, "panic_abort/src/lib.rs", features: &[], deps: &[SW_CORE]),
+    krate!("panic_abort", 2024, "panic_abort/src/lib.rs", features: &[], deps: &[("alloc", "alloc"), SW_CORE]),
     krate!(
         "cfg_if",
         2018,
@@ -377,6 +377,10 @@ mod tests {
         for (c, _, _) in MACRO_MODULES {
             assert_eq!(STD_GRAPH[*c as usize].name, "libc");
         }
+        // Rust 1.101+ `panic_abort` unconditionally imports `alloc::boxed::Box` and `alloc::panicking::PanicPayload`.
+        let panic_abort = &STD_GRAPH[crate_id("panic_abort").unwrap() as usize];
+        assert!(panic_abort.deps.contains(&("alloc", "alloc")));
+        assert!(panic_abort.deps.contains(&SW_CORE));
     }
 
     #[test]

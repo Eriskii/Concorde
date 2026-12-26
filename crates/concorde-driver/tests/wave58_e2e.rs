@@ -431,3 +431,39 @@ fn main() {
     assert!(oz_size <= o0_size, "expected -Oz ({oz_size} B) <= -O0 ({o0_size} B)");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn panic_abort_compiles_cleanly_without_trapping_stubs() {
+    if !has_gpu() {
+        return;
+    }
+    let dir = make_temp("panic_abort");
+    let src = dir.join("main.rs");
+    let bin = dir.join("app");
+    std::fs::write(
+        &src,
+        "fn main() {\n    if std::env::args().nth(1).as_deref() == Some(\"panic\") {\n        panic!(\"boom\");\n    }\n    println!(\"ok\");\n}\n",
+    )
+    .unwrap();
+
+    let out = Command::new(concorde_bin())
+        .arg(&src)
+        .args(["--edition", "2024", "-C", "panic=abort", "-C", "opt-level=3", "-o"])
+        .arg(&bin)
+        .output()
+        .expect("compile panic=abort");
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "panic=abort compile failed:\n{combined}");
+    assert!(
+        !combined.contains("failed to compile") && !combined.contains("__rust_panic_cleanup"),
+        "unexpected lowering warning under -C panic=abort:\n{combined}"
+    );
+
+    let ok_run = Command::new(&bin).output().expect("run ok");
+    assert!(ok_run.status.success(), "ok run failed");
+    assert_eq!(String::from_utf8_lossy(&ok_run.stdout).trim(), "ok");
+
+    let panic_run = Command::new(&bin).arg("panic").output().expect("run panic");
+    assert!(!panic_run.status.success(), "panicking under panic=abort must abort");
+    let _ = std::fs::remove_dir_all(&dir);
+}

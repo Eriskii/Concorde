@@ -43,6 +43,18 @@ pub(super) fn is_expr(tcx: &Tcx, c: u32) -> bool {
 }
 
 #[inline]
+pub(super) fn is_const_item_uneval(tcx: &Tcx, c: u32) -> bool {
+    if c == concorde_ty::consts::UNSET {
+        return false;
+    }
+    let id = c & !CONST_TAG;
+    id != 0 && (id as usize) <= tcx.pool_len() && {
+        let l = tcx.list(id);
+        l.len() == 4 && l[0] == ck::UNEVAL && l[2] == 0 && l[3] == CONST_ITEM
+    }
+}
+
+#[inline]
 pub(super) fn valid_list(tcx: &Tcx, id: u32) -> bool {
     id != 0 && id != concorde_ty::consts::UNSET && (id as usize) <= tcx.pool_len()
 }
@@ -95,6 +107,29 @@ fn has_candidate_with_memo(tcx: &Tcx, t: u32, memo: &[u8]) -> bool {
 #[inline]
 pub(super) fn is_cand_arg_memo(tcx: &Tcx, x: u32, memo: &[u8]) -> bool {
     if x & CONST_TAG != 0 { is_expr(tcx, x) } else { has_candidate_with_memo(tcx, x, memo) }
+}
+
+fn has_const_item_uneval(tcx: &Tcx, t: u32, depth: u8) -> bool {
+    if depth > 6 || t == 0 || t as usize >= tcx.n_ents() {
+        return false;
+    }
+    let [kd, a, b, _] = tcx.ent(t);
+    match kd {
+        tk::ARRAY => is_const_item_uneval(tcx, CONST_TAG | b) || has_const_item_uneval(tcx, a, depth + 1),
+        tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => has_const_item_uneval(tcx, a, depth + 1),
+        tk::TUPLE => valid_list(tcx, a) && tcx.list(a).iter().any(|&c| has_const_item_uneval(tcx, c, depth + 1)),
+        tk::ADT | tk::ALIAS_FREE | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT => {
+            valid_list(tcx, b)
+                && tcx.list(b).iter().any(|&c| {
+                    if c & CONST_TAG != 0 {
+                        is_const_item_uneval(tcx, c)
+                    } else {
+                        has_const_item_uneval(tcx, c, depth + 1)
+                    }
+                })
+        }
+        _ => false,
+    }
 }
 
 /// Whether `t` has a const of the header lowering's `ERROR(const-expr)` or an error type (a candidate for `Rw`),
@@ -462,6 +497,15 @@ impl Rw<'_, '_> {
         if c & CONST_TAG == 0 {
             return (tcx.kind(c) == tk::ERROR && self.d.kind(n) == k::TY_PATH).then(|| item(self, tcx)).flatten();
         }
+        if is_const_item_uneval(tcx, c) {
+            if self.values_only {
+                let it = tcx.list(c & !CONST_TAG)[1];
+                if let Some(v) = const_item_value(self.d, self.w, self.facts, tcx, it) {
+                    return Some(usize_value(tcx, v));
+                }
+            }
+            return None;
+        }
         if !is_expr(tcx, c) {
             return None;
         }
@@ -561,7 +605,7 @@ impl Rw<'_, '_> {
         if t == 0 || t & CONST_TAG != 0 || t as usize >= tcx.n_ents() {
             return t;
         }
-        if self.memo.get(t as usize) == Some(&1) {
+        if self.memo.get(t as usize) == Some(&1) && !(self.values_only && has_const_item_uneval(tcx, t, 0)) {
             return t;
         }
         let d = self.d;
@@ -747,21 +791,32 @@ impl Rw<'_, '_> {
     }
 
     pub(super) fn walk_bound_args(&mut self, tcx: &mut Tcx, args: &[u32], b: u32, ws: Option<u32>) -> Vec<u32> {
-        let mut out = if let Some(seg) = paren_bound_seg(self.d, b) {
+        let old_self = args.first().copied();
+        let (mut out, explicit_end) = if let Some(seg) = paren_bound_seg(self.d, b) {
             let mut args = args.to_vec();
             if let Some(tup) = args.get_mut(1) {
                 let (inputs, _) = paren_bound_tys(self.d, seg);
                 *tup = self.walk_paren_inputs(tcx, *tup, inputs);
             }
-            args
+            let len = args.len();
+            (args, len)
         } else {
-            self.walk_trait_args(tcx, args, b)
+            let syn_len = seg_type_args(self.d, b).len();
+            (self.walk_trait_args(tcx, args, b), 1 + syn_len)
         };
         if let Some(ws_node) = ws
             && !out.is_empty()
             && is_cand_arg(tcx, out[0])
         {
-            out[0] = self.walk_kid(tcx, out[0], ws_node);
+            let new_self = self.walk_kid(tcx, out[0], ws_node);
+            out[0] = new_self;
+            if Some(new_self) != old_self {
+                for arg in out.iter_mut().skip(explicit_end) {
+                    if Some(*arg) == old_self {
+                        *arg = new_self;
+                    }
+                }
+            }
         }
         out
     }
@@ -940,7 +995,11 @@ pub(super) fn anon_consts(
             if r.tref != 0
                 && r.tref != u32::MAX
                 && tcx_ref.list(r.tref).iter().skip(1).any(|&a| {
-                    if a & CONST_TAG != 0 { is_expr(tcx_ref, a) } else { memo.get(a as usize) == Some(&2) }
+                    if a & CONST_TAG != 0 {
+                        is_expr(tcx_ref, a) || is_const_item_uneval(tcx_ref, a)
+                    } else {
+                        memo.get(a as usize) == Some(&2) || has_const_item_uneval(tcx_ref, a, 0)
+                    }
                 })
             {
                 tref_recs.entry(r.def).or_default().push(ri);
@@ -970,7 +1029,7 @@ pub(super) fn anon_consts(
                 if t != 0
                     && (t as usize) < tcx_ref.n_ents()
                     && (!matches!(def.kind, dk::FN | dk::ASSOC_FN) || tcx_ref.kind(t) == tk::FN_PTR)
-                    && memo.get(t as usize) == Some(&2)
+                    && (memo.get(t as usize) == Some(&2) || (def.kind == dk::IMPL && has_const_item_uneval(tcx_ref, t, 0)))
                 {
                     cands.push(def);
                 }

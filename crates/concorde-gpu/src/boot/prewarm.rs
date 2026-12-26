@@ -457,6 +457,7 @@ mod tests {
 
     #[test]
     fn a_context_adopts_the_boot_built_library_and_pipeline() {
+        let _shared = crate::guard::test_shared_lock();
         prewarm(&[SPEC]);
         prewarm(&[SPEC]); // same label and source: skipped
         assert_eq!(registry().all.iter().filter(|b| b.label == "boot_unit").count(), 1);
@@ -486,6 +487,7 @@ mod tests {
 
     #[test]
     fn a_different_source_is_not_adopted_and_a_bad_library_reports_its_error() {
+        let _shared = crate::guard::test_shared_lock();
         const BAD: LibrarySpec<'static> = LibrarySpec {
             label: "boot_unit_bad",
             sources: &[("bad.metal", "this is not metal")],

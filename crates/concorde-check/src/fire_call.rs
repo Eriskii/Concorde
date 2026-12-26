@@ -585,18 +585,22 @@ impl Chk<'_> {
         let alias = self.mk_alias(out_item, &[callee_ty, tup]);
         self.push_proj(bi, alias, out);
         let t = self.ty[p.node as usize];
+        let st = self.shallow(t);
+        let call_has_expect = !self.is_infer(st) || self.ref_expect.contains_key(&p.node);
         self.unify(t, out);
         for (j, &a) in args.iter().enumerate() {
             let ga = base + a;
             if bound_formals {
                 let n0 = self.pend.len();
                 self.coerce_site(bi, ga, ats[j], formals[j]);
-                if self.pend.len() > n0
+                if call_has_expect
+                    && self.pend.len() > n0
                     && self.pend[n0].kind == pk::COERCE
                     && self.pend[n0].c == cm::PLAIN
                 {
                     let formal_ty = self.shallow(formals[j]);
                     if self.is_unresolved_var(formal_ty) {
+                        self.ref_expect.insert(p.node, ());
                         self.pend[n0].c = cm::ARG_EXPECTED;
                     }
                 }

@@ -266,6 +266,9 @@ pub(crate) const VF_SPLIT_FUTURE: u8 = 1 << 4;
 /// Iterator or collection (`Map`, `Take`, `Filter`, `Vec`, `[Fut; N]`) whose elements are split futures:
 /// `TOP` holds `Future::Output` loans only, `INNER` holds all future capture + iterator loans.
 pub(crate) const VF_SPLIT_FUTURE_ITER: u8 = 1 << 5;
+/// Split shared-ref map (`IndexMap<K, (&'local T<'a>, usize)>`) or `&&'local T<'a>` borrowed from one:
+/// `TOP` holds `{ &'map, 'local }` (both outer shared refs), `INNER` holds only `'a`.
+pub(crate) const VF_DOUBLE_REF_TOP: u8 = 1 << 6;
 
 /// The walk's reusable per-body maps/stacks (cleared between bodies).
 #[derive(Default)]
@@ -621,6 +624,14 @@ impl B<'_, '_> {
         {
             return s;
         }
+        if self.has_val_flag(v, VF_DOUBLE_REF_TOP)
+            && p.projs.first() == Some(&Proj::Deref(Ptr::Shared))
+            && p.projs
+                .iter()
+                .all(|x| !matches!(x, Proj::Deref(Ptr::Mut | Ptr::Raw { .. })))
+        {
+            return Slots::one(t, i);
+        }
         match p.projs.iter().position(|x| matches!(x, Proj::Deref(Ptr::Shared | Ptr::Mut | Ptr::Raw { .. }))) {
             None => Slots::one(t, i),
             Some(0) => Slots::one(i, i),
@@ -724,6 +735,31 @@ impl B<'_, '_> {
             }
             _ => false,
         }
+    }
+
+    /// Whether `t` is `&T` or a tuple with exactly one `&T` element and all other elements region-free (`!carries`),
+    /// e.g. `(&'local ast::World<'a>, usize)` stored in `IndexMap<Id, (&'local ast::World<'a>, usize)>`.
+    pub(crate) fn is_shared_ref_or_ref_tuple(&mut self, t: u32) -> bool {
+        if !self.cx.tys.ok(t) {
+            return false;
+        }
+        let e = self.cx.tys.ent(t);
+        if e[0] == tk::REF {
+            return true;
+        }
+        if e[0] == tk::TUPLE {
+            let elems = self.cx.tys.list(e[1]);
+            let mut refs = 0u32;
+            for &el in elems {
+                if self.cx.tys.ok(el) && self.cx.tys.kind(el) == tk::REF {
+                    refs += 1;
+                } else if self.carries(el) {
+                    return false;
+                }
+            }
+            return refs == 1;
+        }
+        false
     }
 
     /// Recovers variant-specific field lifetime slots when reading a direct by-value binding from a
@@ -1016,6 +1052,12 @@ impl B<'_, '_> {
                     && self.cx.tys.kind(o.ty) == tk::ADT
                     && self.shared.well_known(self.cx).is_cell_ty(self.cx, o.ty);
                 self.reborrow_flows(&p, o.root_ty, t, mutable, cell_wb, read);
+                if !mutable
+                    && self.has_val_flag(rv, VF_DOUBLE_REF_TOP)
+                    && self.is_shared_ref_or_ref_tuple(o.ty)
+                {
+                    self.set_val_flag(t, VF_DOUBLE_REF_TOP);
+                }
             }
         }
         t

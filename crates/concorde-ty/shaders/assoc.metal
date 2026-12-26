@@ -341,7 +341,7 @@ TY_INLINE uint elem_flags(device const uint4* ents, device const uint* pool, uin
         uint c = e & ~CONST_TAG;
         uint ck = pool[c];
         if (ck == CK_PARAM) return TF_HAS_PARAM;
-        if (ck == CK_UNEVAL) return TF_HAS_PARAM;
+        if (ck == CK_UNEVAL) return (pool[c + 2u] != 0u && pool[c + 2u] != UNSET) ? TF_HAS_PARAM : 0u;
         if (ck == CK_ERROR) return TF_HAS_ERROR | (pool[c + 1u] != 0u ? TF_HAS_UNSUPPORTED : 0u);
         return 0u;
     }

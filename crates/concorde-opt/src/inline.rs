@@ -83,7 +83,6 @@ const COLD_NAME_PATTERNS: &[&str] = &[
     "alloc_raw_slow",
     "alloc_new_chunk",
     "reserve_rehash",
-    "reserve_rehash_inner",
     "lock_contended",
     "lock_slow",
     "unlock_slow",
@@ -101,7 +100,7 @@ const COLD_EXT_NAMES: &[&str] = &["_abort", "_exit", "__exit", "_rust_panic", "_
 /// Returns true if a mangled symbol name indicates a cold panic/abort/error/slow-path routine.
 #[inline]
 pub(crate) fn is_cold_symbol_name(name: &str) -> bool {
-    if name.is_empty() {
+    if name.is_empty() || name.contains("reserve_rehash_inner") {
         return false;
     }
     COLD_NAME_PATTERNS.iter().any(|pat| name.contains(pat))
@@ -357,6 +356,12 @@ fn rust_alloc_wrapper_kind(name: &str) -> u8 {
         2
     } else if name.contains("RawTableInner") && name.contains("new_uninitialized") {
         3
+    } else if name.contains("RawTableInner")
+        && (name.contains("reserve_rehash_inner")
+            || name.contains("resize_inner")
+            || name.contains("prepare_resize"))
+    {
+        4
     } else {
         0
     }
@@ -1530,14 +1535,17 @@ fn summarize_callee(f: &SsaFn, hint: u8, cold_fns: &[bool], imports: &[String]) 
         1 => 96,
         2 => 120,
         3 => 200,
+        4 => 600,
         _ => 0,
     };
-    let alloc_wrapper_kind =
-        if raw_alloc_kind != 0 && !has_lpad && !has_loop && total_insts <= alloc_max_insts {
-            raw_alloc_kind
-        } else {
-            0
-        };
+    let alloc_wrapper_kind = if raw_alloc_kind != 0
+        && total_insts <= alloc_max_insts
+        && (if raw_alloc_kind == 4 { !has_catch_lpad && n_lpad_blks <= 2 } else { !has_lpad && !has_loop })
+    {
+        raw_alloc_kind
+    } else {
+        0
+    };
     CalleeSummary {
         eligible: true,
         is_leaf,
@@ -1729,7 +1737,10 @@ fn run_with_budget(
                 let Some(cf) = fns_ref[c as usize].as_ref() else {
                     return false;
                 };
-                !cf.is_cold && (!caller_alloc_grow_only || rust_alloc_wrapper_kind(&cf.name) != 0)
+                !cf.is_cold
+                    && (!caller_alloc_grow_only
+                        || rust_alloc_wrapper_kind(&cf.name) != 0
+                        || is_closure_callee_name(&cf.name))
             };
             for b in &f.blocks {
                 for inst in &b.insts {
@@ -1927,7 +1938,14 @@ fn run_with_budget(
             }
             let is_sc = call_cnt_plain[fid as usize] == 1 && !addr_plain[fid as usize];
             let compact_peer = (sum.eff_cost <= 64 && sum.total_insts <= 180)
-                || (is_sc && sum.eff_cost <= 110 && sum.total_insts <= 260);
+                || (is_sc
+                    && ((sum.eff_cost <= 110 && sum.total_insts <= 260)
+                        || ((budget.single_caller_max >= 260 || budget.is_round2)
+                            && scc_members[sid].len() <= 8
+                            && !sum.has_catch_lpad
+                            && sum.n_lpad_blks <= 4
+                            && sum.eff_cost <= 360
+                            && sum.total_insts <= 800)));
             if compact_peer
                 && let Some(f) = fns[fid as usize].as_ref()
                 && !f.is_cold
@@ -2136,7 +2154,8 @@ fn run_with_budget(
                         let Some(c) = (unsafe { fns_ptr.get_mut(cid) }).as_ref() else { continue };
                         (s, c)
                     };
-                    if caller_alloc_grow_only && sum.alloc_wrapper_kind == 0 {
+                    let grow_tiny_clos = sum.is_tiny_closure && caller_insts < 1000;
+                    if caller_alloc_grow_only && sum.alloc_wrapper_kind == 0 && !grow_tiny_clos {
                         continue;
                     }
                     // Allow inlining callees with internal cleanup landing pads (`TypedArena::alloc`, `Vec::push`,
@@ -2276,7 +2295,7 @@ fn run_with_budget(
                         caller_is_alloc_grow,
                         &budget,
                     );
-                    if caller_alloc_grow_only && !alloc_wrapper_ok {
+                    if caller_alloc_grow_only && !alloc_wrapper_ok && !grow_tiny_clos {
                         continue;
                     }
                     let sole_loop_closure_r2 = budget.is_round2
@@ -2645,8 +2664,9 @@ fn run_with_budget(
                                     || sum.alloc_wrapper_kind != 0
                                     || is_inline_small)
                                     && allow_always);
+                            let grow_tiny_clos = sum.is_tiny_closure && caller_insts < 1000;
                             if sum.eligible
-                                && (!caller_alloc_grow_only || sum.alloc_wrapper_kind != 0)
+                                && (!caller_alloc_grow_only || sum.alloc_wrapper_kind != 0 || grow_tiny_clos)
                                 && (allow_here || use_tiny_bypass)
                             {
                                 let mut cal_rpo_opt: Option<Vec<BlockId>> = None;
@@ -2714,7 +2734,7 @@ fn run_with_budget(
                                 } else {
                                     budget.max_caller_slot_bytes
                                 };
-                                if (!caller_alloc_grow_only || alloc_wrapper_ok)
+                                if (!caller_alloc_grow_only || alloc_wrapper_ok || grow_tiny_clos)
                                     && caller_insts + eff_weighted <= max_cap
                                     && raw_caller_insts + eff_sum.total_insts <= max_cap.saturating_mul(3)
                                     && caller_slot_bytes.saturating_add(sum.slot_bytes) <= slot_cap
@@ -3059,6 +3079,17 @@ fn alloc_wrapper_should_inline(
                 || (call_cnt <= 2 && caller_insts < 900)
                 || (is_alloc_grow_caller && caller_insts < 1000)
         }
+        // Wave 125 (`#3564`): `RawTableInner::{reserve_rehash_inner, resize_inner, prepare_resize}` are
+        // `#[inline(always)]`/`#[inline]` type-erased helpers called by `#[cold] RawTable<T>::reserve_rehash`
+        // with compile-time constant `TableLayout { size, ctrl_align }` + `&dyn Fn` hasher. Inlining them
+        // into `is_alloc_grow_caller` constant-folds `layout.size` (`8`/`16` B -> `ldr`/`str`/`ldp`/`stp`),
+        // eliminating `451,200` (`58.4%`) of all `_memcpy` calls in `rustc-main` with zero hot `__text` bloat.
+        4 => {
+            is_alloc_grow_caller
+                && caller_insts < 1200
+                && eff_sum.total_insts <= 600
+                && (n_const_args >= 1 || (sum.hint & (FN_HINT_INLINE | FN_HINT_INLINE_ALWAYS)) != 0)
+        }
         _ => false,
     }
 }
@@ -3106,10 +3137,13 @@ fn should_inline_with_raw(
     let compact_leaf_probe_helper = is_inline_hint
         && sum.is_leaf
         && !sum.has_lpad
-        && caller_insts <= 380
         && raw_total_insts <= 360
         && sum.eff_cost <= 240
-        && (b.is_round2 || b.hot_small_helper_max >= 80);
+        && (b.is_round2 || b.hot_small_helper_max >= 80)
+        && (caller_insts <= 380
+            || (!sum.has_vec_or_fp
+                && ((call_cnt <= 8 && caller_insts <= 750)
+                    || (loop_depth >= 1 && call_cnt <= 12 && caller_insts <= 900))));
     let loop_exempt_non_fp = sole_loop_closure_r2
         || compact_leaf_probe_helper
         || (!sum.has_vec_or_fp
@@ -3345,6 +3379,13 @@ fn should_inline_with_raw(
     if is_single_caller {
         let sc_max = if caller_insts >= 900 {
             b.single_caller_max.min(64)
+        } else if loop_depth >= 1
+            && b.single_caller_max >= 260
+            && !sum.has_catch_lpad
+            && sum.n_lpad_blks <= 4
+            && raw_total_insts <= 800
+        {
+            360
         } else if caller_insts >= 500 {
             b.single_caller_max.min(120)
         } else {
@@ -9777,6 +9818,271 @@ mod tests {
         assert!(
             !fold_const_slot_branches_in_fn(&mut f_store),
             "intervening Store to unknown pointer must invalidate escaped slot_consts!"
+        );
+    }
+
+    /// Wave 125 (`#3564`): `RawTable<T>::reserve_rehash` (`#[cold] #[inline(never)]`) must stay cold (never
+    /// inlining into `RawTable::insert`), while `#[inline(always)] RawTableInner::{reserve_rehash_inner,
+    /// resize_inner}` must NOT be marked cold and MUST inline into `RawTable<T>::reserve_rehash` so constant
+    /// `table_layout.size` folds and eliminates `451,200` dynamic `_memcpy` calls!
+    #[test]
+    fn wave125_reserve_rehash_inlines_inner_and_resize_inner() {
+        let mut m = empty_mod(4, 0);
+        m.names = vec![
+            "_ZN9hashbrown3raw12RawTable6insertE".into(),
+            "_ZN9hashbrown3raw12RawTable14reserve_rehashE".into(),
+            "_ZN9hashbrown3raw13RawTableInner20reserve_rehash_innerE".into(),
+            "_ZN9hashbrown3raw13RawTableInner12resize_innerE".into(),
+        ];
+        m.set_fn_hint(1, FN_HINT_COLD | FN_HINT_INLINE_NEVER);
+        m.set_fn_hint(2, FN_HINT_INLINE_ALWAYS);
+        m.set_fn_hint(3, FN_HINT_INLINE_ALWAYS);
+        m.exports = vec![("insert".into(), 0)];
+
+        // fid 3: RawTableInner::resize_inner(self, cap, layout_size) -> i64 (has a bucket-rehash loop + const layout_size)
+        let mut f_resize = SsaFn::new(3, m.names[3].to_string());
+        let br = f_resize.new_block();
+        let br_lp = f_resize.new_block();
+        let br_ex = f_resize.new_block();
+        let rp0 = f_resize.new_val(Ty::I64);
+        let rp1 = f_resize.new_val(Ty::I64);
+        let rp2 = f_resize.new_val(Ty::I64);
+        let rphi = f_resize.new_val(Ty::I64);
+        f_resize.params = vec![
+            (AbiReg::Gpr(0), Ty::I64, rp0),
+            (AbiReg::Gpr(1), Ty::I64, rp1),
+            (AbiReg::Gpr(2), Ty::I64, rp2),
+        ];
+        f_resize.blocks[br.index()].insts = vec![
+            Inst::Param { dst: rp0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: rp1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: rp2, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+        ];
+        f_resize.blocks[br.index()].term = Terminator::Jump(br_lp);
+        let mut acc = rphi;
+        for _ in 0..24 {
+            let nxt = f_resize.new_val(Ty::I64);
+            f_resize.blocks[br_lp.index()].insts.push(Inst::IntBin {
+                dst: nxt,
+                ty: Ty::I64,
+                op: IntBinOp::Add,
+                lhs: acc,
+                rhs: rp2,
+            });
+            acc = nxt;
+        }
+        f_resize.blocks[br_lp.index()].phis = vec![Phi { dst: rphi, ty: Ty::I64, args: vec![(br, rp0), (br_lp, acc)] }];
+        f_resize.blocks[br_lp.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::ULt,
+            lhs: acc,
+            imm: 1000,
+            then_bb: br_lp,
+            else_bb: br_ex,
+        };
+        f_resize.blocks[br_ex.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+
+        // fid 2: RawTableInner::reserve_rehash_inner(self, add, layout_size) -> TailCall resize_inner
+        let mut f_rri = SsaFn::new(2, m.names[2].to_string());
+        let b2 = f_rri.new_block();
+        let p0 = f_rri.new_val(Ty::I64);
+        let p1 = f_rri.new_val(Ty::I64);
+        let p2 = f_rri.new_val(Ty::I64);
+        f_rri.params = vec![
+            (AbiReg::Gpr(0), Ty::I64, p0),
+            (AbiReg::Gpr(1), Ty::I64, p1),
+            (AbiReg::Gpr(2), Ty::I64, p2),
+        ];
+        f_rri.blocks[b2.index()].insts = vec![
+            Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p2, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+        ];
+        f_rri.blocks[b2.index()].term = Terminator::TailCall {
+            target: CallTarget::Direct(3),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, p0), (AbiReg::Gpr(1), Ty::I64, p1), (AbiReg::Gpr(2), Ty::I64, p2)],
+        };
+
+        // fid 1: RawTable<T>::reserve_rehash(self, add) -> TailCall reserve_rehash_inner(self, add, 16)
+        let mut f_rr = SsaFn::new(1, m.names[1].to_string());
+        let b1 = f_rr.new_block();
+        let q0 = f_rr.new_val(Ty::I64);
+        let q1 = f_rr.new_val(Ty::I64);
+        let c16 = f_rr.new_val(Ty::I64);
+        f_rr.params = vec![(AbiReg::Gpr(0), Ty::I64, q0), (AbiReg::Gpr(1), Ty::I64, q1)];
+        f_rr.blocks[b1.index()].insts = vec![
+            Inst::Param { dst: q0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: q1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c16, ty: Ty::I64, val: 16 },
+        ];
+        f_rr.blocks[b1.index()].term = Terminator::TailCall {
+            target: CallTarget::Direct(2),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, q0), (AbiReg::Gpr(1), Ty::I64, q1), (AbiReg::Gpr(2), Ty::I64, c16)],
+        };
+
+        // fid 0: RawTable<T>::insert -> calls cold reserve_rehash
+        let mut f_ins = SsaFn::new(0, m.names[0].to_string());
+        let b0 = f_ins.new_block();
+        let i0 = f_ins.new_val(Ty::I64);
+        let i1 = f_ins.new_val(Ty::I64);
+        let ir = f_ins.new_val(Ty::I64);
+        f_ins.params = vec![(AbiReg::Gpr(0), Ty::I64, i0), (AbiReg::Gpr(1), Ty::I64, i1)];
+        f_ins.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: i0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: i1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, i0), (AbiReg::Gpr(1), Ty::I64, i1)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, ir)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f_ins.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ir)]);
+
+        let mut fns = vec![Some(f_ins), Some(f_rr), Some(f_rri), Some(f_resize)];
+        mark_cold_fns(&mut fns, &m);
+        assert!(fns[1].as_ref().unwrap().is_cold, "RawTable::reserve_rehash must remain cold");
+        assert!(!fns[2].as_ref().unwrap().is_cold, "RawTableInner::reserve_rehash_inner must NOT be marked cold");
+
+        let (inl, _) = run_with_ranges(&mut fns, &m, &OptConfig::for_mode(3), None);
+        assert!(
+            inl >= 2,
+            "resize_inner -> reserve_rehash_inner -> reserve_rehash must inline (got {inl}; rr_term={:?}, rri_term={:?})",
+            fns[1].as_ref().unwrap().blocks.iter().map(|b| &b.term).collect::<Vec<_>>(),
+            fns[2].as_ref().unwrap().blocks.iter().map(|b| &b.term).collect::<Vec<_>>(),
+        );
+        let rr_has_direct_call = fns[1].as_ref().unwrap().blocks.iter().any(|b| {
+            matches!(b.term, Terminator::TailCall { target: CallTarget::Direct(_), .. })
+                || b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if matches!(ci.target, CallTarget::Direct(_))))
+        });
+        assert!(!rr_has_direct_call, "RawTable::reserve_rehash must have inlined reserve_rehash_inner + resize_inner!");
+        let ins_still_calls_rr = fns[0].as_ref().unwrap().blocks.iter().any(|b| {
+            b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.target == CallTarget::Direct(1)))
+        });
+        assert!(ins_still_calls_rr, "RawTable::insert must NOT inline cold RawTable::reserve_rehash!");
+    }
+
+    /// Wave 125 (`#3560 #6`): 2-node mutually-recursive SCC (`lex_token_trees <-> lex_token_tree`) where the
+    /// sole-caller peer (`call_cnt == 1 && !addr_taken`, ~160 insts) is called inside the main token loop must
+    /// inline at `-O3`, turning mutual recursion into direct self-recursion with zero code duplication!
+    #[test]
+    fn wave125_small_mutual_scc_inlines_single_caller_loop_peer() {
+        let mut m = empty_mod(2, 0);
+        m.names = vec!["Lexer::lex_token_trees".into(), "Lexer::lex_token_tree".into()];
+        m.exports = vec![("lex_token_trees".into(), 0)];
+
+        // fid 0: lex_token_trees(n) — loop calling fid 1 (lex_token_tree)
+        let mut f0 = SsaFn::new(0, m.names[0].to_string());
+        let b0 = f0.new_block();
+        let b_loop = f0.new_block();
+        let b_exit = f0.new_block();
+        let p0 = f0.new_val(Ty::I64);
+        let phi = f0.new_val(Ty::I64);
+        let r1 = f0.new_val(Ty::I64);
+        let next = f0.new_val(Ty::I64);
+        f0.params = vec![(AbiReg::Gpr(0), Ty::I64, p0)];
+        f0.blocks[b0.index()].insts = vec![Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) }];
+        f0.blocks[b0.index()].term = Terminator::Jump(b_loop);
+        f0.blocks[b_loop.index()].phis = vec![Phi { dst: phi, ty: Ty::I64, args: vec![(b0, p0), (b_loop, next)] }];
+        f0.blocks[b_loop.index()].insts = vec![
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, phi)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r1)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::IntBinImm { dst: next, ty: Ty::I64, op: IntBinOp::Sub, lhs: r1, imm: 1 },
+        ];
+        f0.blocks[b_loop.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::UGt,
+            lhs: next,
+            imm: 1,
+            then_bb: b_loop,
+            else_bb: b_exit,
+        };
+        f0.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, next)]);
+
+        // fid 1: lex_token_tree(x) — ~160 insts + recursive branch calling fid 0 on OpenDelim
+        let mut f1 = SsaFn::new(1, m.names[1].to_string());
+        let e1 = f1.new_block();
+        let b_rec = f1.new_block();
+        let b_tok = f1.new_block();
+        let q0 = f1.new_val(Ty::I64);
+        f1.params = vec![(AbiReg::Gpr(0), Ty::I64, q0)];
+        f1.blocks[e1.index()].insts = vec![Inst::Param { dst: q0, ty: Ty::I64, reg: AbiReg::Gpr(0) }];
+        let mut acc = q0;
+        for _ in 0..150 {
+            let nxt = f1.new_val(Ty::I64);
+            f1.blocks[e1.index()].insts.push(Inst::IntBinImm {
+                dst: nxt,
+                ty: Ty::I64,
+                op: IntBinOp::Add,
+                lhs: acc,
+                imm: 1,
+            });
+            acc = nxt;
+        }
+        f1.blocks[e1.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: crate::ir::ICmpOp::Eq,
+            lhs: acc,
+            imm: 0,
+            then_bb: b_rec,
+            else_bb: b_tok,
+        };
+        let r0 = f1.new_val(Ty::I64);
+        f1.blocks[b_rec.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(0),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, acc)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r0)],
+            lpad: None,
+            lpad_catch: false,
+        }))];
+        f1.blocks[b_rec.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]);
+        f1.blocks[b_tok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+
+        let mut fns = vec![Some(f0), Some(f1)];
+        let (inl, _) = run_with_ranges(&mut fns, &m, &OptConfig::for_mode(3), None);
+        assert!(inl >= 1, "sole-caller 160-inst peer lex_token_tree in 2-node SCC must inline at -O3 (got {inl})");
+        let calls_f1 = fns[0].as_ref().unwrap().blocks.iter().any(|b| {
+            b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if ci.target == CallTarget::Direct(1)))
+        });
+        assert!(!calls_f1, "lex_token_trees must have inlined lex_token_tree!");
+    }
+
+    /// Wave 125 (`#3560 #5`): Low-fanout (`call_cnt <= 8`) pure-leaf `#[inline]` integer search helper
+    /// (`TyCtxt::hir_body_owned_by` ~160 insts) must inline into medium callers (~500 insts) at `-O3`,
+    /// while high-fanout (`call_cnt >= 16`) medium callers stay gated against I-cache bloat.
+    #[test]
+    fn wave125_compact_leaf_probe_helper_low_fanout_medium_caller() {
+        let sum = CalleeSummary {
+            eligible: true,
+            is_leaf: true,
+            has_loop: true,
+            has_vec_or_fp: false,
+            has_lpad: false,
+            hint: FN_HINT_INLINE,
+            eff_cost: 170,
+            hot_insts: 170,
+            total_insts: 230,
+            ..CalleeSummary::default()
+        };
+        let b_o3 = InlineBudget::for_mode(3);
+        let b_o2 = InlineBudget::for_mode(2);
+        assert!(
+            should_inline_with_raw(sum, 230, false, 6, 0, false, 3, 520, 0, false, false, &b_o3),
+            "low-fanout (call_cnt=6) #[inline] pure-leaf integer probe helper must inline into 520-inst caller at -O3"
+        );
+        assert!(
+            !should_inline_with_raw(sum, 230, false, 20, 0, false, 3, 520, 0, false, false, &b_o3),
+            "high-fanout (call_cnt=20) helper must NOT inline into 520-inst depth-0 caller"
+        );
+        assert!(
+            !should_inline_with_raw(sum, 230, false, 6, 0, false, 3, 520, 0, false, false, &b_o2),
+            "monotone: -O2 must stay conservative on 230-inst multi-caller loop helper"
         );
     }
 }

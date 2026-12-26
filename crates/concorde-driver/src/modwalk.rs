@@ -111,6 +111,20 @@ impl<'a> Scan<'a> {
                 && let Some((hashes, body)) = raw_str_start(b, self.i)
             {
                 return Some(Tok::Str(self.skip_raw_str(hashes, body)));
+            } else if c == b'r'
+                && b.get(self.i + 1) == Some(&b'#')
+                && b.get(self.i + 2).is_some_and(|&x| x.is_ascii_alphabetic() || x == b'_' || x >= 0x80)
+            {
+                let start = self.i;
+                let mut k = start + 2;
+                while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                    k += 1;
+                }
+                if k < b.len() && b[k] >= 0x80 {
+                    k = self.src[k..].find(|ch: char| !(ch.is_alphanumeric() || ch == '_')).map_or(self.src.len(), |d| k + d);
+                }
+                self.i = k;
+                return Some(Tok::Word(&self.src[start..k]));
             } else if c == b'"' {
                 return Some(Tok::Str(self.skip_str()));
             } else if c == b'\'' {
@@ -1038,6 +1052,21 @@ mod tests {
         assert_eq!(par_data, ser_data);
         assert_eq!(merged_env, ser_env);
         assert_eq!(merged_env, vec!["ENV_0", "ENV_4", "ENV_8", "ENV_12"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn raw_ident_mod_decl_walks_child_file_like_flume_async() {
+        let d = std::env::temp_dir().join(format!("concorde-modwalk-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let lib_rs = d.join("lib.rs");
+        let async_rs = d.join("async.rs");
+        std::fs::write(&lib_rs, "pub mod r#async;\nconst S: &str = r#\"raw string\"#;\n").unwrap();
+        std::fs::write(&async_rs, "use futures_core::Stream;\npub fn f() {}\n").unwrap();
+        let files = crate_files(&lib_rs);
+        assert_eq!(files.len(), 2, "expected lib.rs + async.rs, got: {:?}", files.iter().map(|f| &f.0).collect::<Vec<_>>());
+        assert!(files.iter().any(|(_, t)| t.contains("futures_core")));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -864,8 +864,23 @@ pub(crate) fn read_with_future_syms(
     if let Some(rt) = ret {
         let self_lt = if self_ref != 0 { inputs.first().and_then(|i| i.top) } else { None };
         let lead_lt = inputs.first().and_then(|i| i.top);
-        let (otop, oinner) = if let Some(llt) = lead_lt
-            && let Some((ot, oi, tmask)) = tuple_lt_split(&mut wk, rt, llt, elided_to)
+        let mut_arg_lt = {
+            let mut found = None;
+            for inp in inputs.iter().skip(1) {
+                if inp.mutable && let Some(t) = inp.top {
+                    if found.is_none() {
+                        found = Some(t);
+                    } else {
+                        found = None;
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        let (otop, oinner) = if let Some((ot, oi, tmask)) = lead_lt
+            .and_then(|llt| tuple_lt_split(&mut wk, rt, llt, elided_to))
+            .or_else(|| mut_arg_lt.and_then(|mlt| tuple_lt_split(&mut wk, rt, mlt, elided_to)))
         {
             tuple_inner_only_mask = tmask;
             if let Some(slt) = self_lt

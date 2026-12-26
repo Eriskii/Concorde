@@ -5126,10 +5126,10 @@ fn scan_fn_alloc_mask(f: &SsaFn, syms: &AllocSymbols) -> u8 {
         for b in &f.blocks {
             for inst in &b.insts {
                 match *inst {
-                    Inst::AtomicLoad { .. }
-                    | Inst::AtomicStore { .. }
-                    | Inst::AtomicRmw { .. }
-                    | Inst::AtomicCas { .. } => mask |= ALLOC_MASK_HAS_ATOMIC,
+                    Inst::AtomicLoad { ord, .. } | Inst::AtomicStore { ord, .. } if ord != AtomicOrd::Relaxed => {
+                        mask |= ALLOC_MASK_HAS_ATOMIC;
+                    }
+                    Inst::AtomicRmw { .. } | Inst::AtomicCas { .. } => mask |= ALLOC_MASK_HAS_ATOMIC,
                     Inst::Fence { .. } => mask |= ALLOC_MASK_HAS_FENCE,
                     _ => {}
                 }
@@ -5602,15 +5602,16 @@ pub fn elide_local_atomics(
     fn_attrs: Option<&[FnAttrs]>,
 ) -> AtomicElideStats {
     let mut stats = AtomicElideStats::default();
+    // Wave 133b (`#3602`/`#3604` P0 soundness): `concorde-lower/src/intrinsics.rs` lowers `core::hint::black_box`,
+    // `volatile_load`, and `volatile_store` to `AtomicLoad`/`AtomicStore` with `AtomicOrd::Relaxed`. NEVER downgrade
+    // `Relaxed` load/store to plain `Load`/`Store` (otherwise SROA/DCE deletes `black_box` and MMIO volatile accesses;
+    // `Relaxed` already emits a plain 1-cycle `ldr`/`str`/`mov` with 0 barrier cost on both ARM64 & x86_64!).
     let has_atomic = f.blocks.iter().any(|b| {
         b.insts.iter().any(|i| {
             matches!(
                 i,
-                Inst::AtomicLoad { .. }
-                    | Inst::AtomicStore { .. }
-                    | Inst::AtomicRmw { .. }
-                    | Inst::AtomicCas { .. }
-            )
+                Inst::AtomicLoad { ord, .. } | Inst::AtomicStore { ord, .. } if *ord != AtomicOrd::Relaxed
+            ) || matches!(i, Inst::AtomicRmw { .. } | Inst::AtomicCas { .. })
         })
     });
     if !has_atomic || f.slots.is_empty() {
@@ -5653,10 +5654,10 @@ pub fn elide_local_atomics(
 
     for bi in 0..f.blocks.len() {
         let block_hits = f.blocks[bi].insts.iter().any(|inst| match *inst {
-            Inst::AtomicLoad { ptr, .. }
-            | Inst::AtomicStore { ptr, .. }
-            | Inst::AtomicRmw { ptr, .. }
-            | Inst::AtomicCas { ptr, .. } => ptr_slot[ptr.index()].is_some(),
+            Inst::AtomicLoad { ord, ptr, .. } | Inst::AtomicStore { ord, ptr, .. } => {
+                ord != AtomicOrd::Relaxed && ptr_slot[ptr.index()].is_some()
+            }
+            Inst::AtomicRmw { ptr, .. } | Inst::AtomicCas { ptr, .. } => ptr_slot[ptr.index()].is_some(),
             _ => false,
         });
         if !block_hits {
@@ -5666,11 +5667,15 @@ pub fn elide_local_atomics(
         let mut out = Vec::with_capacity(old.len() + 8);
         for inst in old {
             match inst {
-                Inst::AtomicLoad { dst, ty, ptr, .. } if ptr_slot[ptr.index()].is_some() => {
+                Inst::AtomicLoad { dst, ty, ord, ptr }
+                    if ord != AtomicOrd::Relaxed && ptr_slot[ptr.index()].is_some() =>
+                {
                     out.push(Inst::Load { dst, ty, ptr, off: 0 });
                     stats.loads += 1;
                 }
-                Inst::AtomicStore { ty, ptr, val, .. } if ptr_slot[ptr.index()].is_some() => {
+                Inst::AtomicStore { ty, ord, ptr, val }
+                    if ord != AtomicOrd::Relaxed && ptr_slot[ptr.index()].is_some() =>
+                {
                     out.push(Inst::Store { ty, ptr, off: 0, val });
                     stats.stores += 1;
                 }
@@ -5823,32 +5828,20 @@ pub fn analyze_threading(fns: &[Option<SsaFn>], m: &ModuleBuf, elf_lib: bool) ->
 /// (caller MUST have verified `analyze_threading(...) == ThreadingMode::StaticSingleThreaded`!).
 pub fn elide_all_atomics_in_fn(f: &mut SsaFn) -> AtomicElideStats {
     let mut stats = AtomicElideStats::default();
-    let has_any = f.blocks.iter().any(|b| {
-        b.insts.iter().any(|i| {
-            matches!(
-                i,
-                Inst::AtomicLoad { .. }
-                    | Inst::AtomicStore { .. }
-                    | Inst::AtomicRmw { .. }
-                    | Inst::AtomicCas { .. }
-                    | Inst::Fence { .. }
-            )
-        })
-    });
+    // Wave 133b (`#3602`/`#3604` P0 soundness): Preserve `AtomicLoad(Relaxed)` & `AtomicStore(Relaxed)` untouched
+    // because `concorde-lower` lowers `core::hint::black_box`, `volatile_load`, and `volatile_store` to `Relaxed`!
+    let is_elidable = |i: &Inst| {
+        matches!(
+            i,
+            Inst::AtomicLoad { ord, .. } | Inst::AtomicStore { ord, .. } if *ord != AtomicOrd::Relaxed
+        ) || matches!(i, Inst::AtomicRmw { .. } | Inst::AtomicCas { .. } | Inst::Fence { .. })
+    };
+    let has_any = f.blocks.iter().any(|b| b.insts.iter().any(is_elidable));
     if !has_any {
         return stats;
     }
     for bi in 0..f.blocks.len() {
-        let blk_has = f.blocks[bi].insts.iter().any(|i| {
-            matches!(
-                i,
-                Inst::AtomicLoad { .. }
-                    | Inst::AtomicStore { .. }
-                    | Inst::AtomicRmw { .. }
-                    | Inst::AtomicCas { .. }
-                    | Inst::Fence { .. }
-            )
-        });
+        let blk_has = f.blocks[bi].insts.iter().any(is_elidable);
         if !blk_has {
             continue;
         }
@@ -5856,11 +5849,11 @@ pub fn elide_all_atomics_in_fn(f: &mut SsaFn) -> AtomicElideStats {
         let mut out = Vec::with_capacity(old.len() + 8);
         for inst in old {
             match inst {
-                Inst::AtomicLoad { dst, ty, ptr, .. } => {
+                Inst::AtomicLoad { dst, ty, ord, ptr } if ord != AtomicOrd::Relaxed => {
                     out.push(Inst::Load { dst, ty, ptr, off: 0 });
                     stats.loads += 1;
                 }
-                Inst::AtomicStore { ty, ptr, val, .. } => {
+                Inst::AtomicStore { ty, ord, ptr, val } if ord != AtomicOrd::Relaxed => {
                     out.push(Inst::Store { ty, ptr, off: 0, val });
                     stats.stores += 1;
                 }
@@ -12759,14 +12752,94 @@ fn classify_dyn_slab_fast_call(
     }
 }
 
-/// Wave 118–121: Direct-class AND dynamic-size (`<= 256 B` guarded alloc + all-15-class dealloc) inline fast-path
+/// Wave 133: Computes the Lowest Common Dominator (LCA) of `bbs` in `dom`, lifted strictly outside any natural
+/// loop (`loop_depth == 0`) so hoisted `_tlv_get_addr`, `gstate`, and `arena_base` NEVER execute inside a loop
+/// AND NEVER pollute fast early-return / cache-hit paths before the first branch dominating all slab sites!
+fn mt_hoist_lca(dom: &DomTree, f: &SsaFn, bbs: &[BlockId]) -> BlockId {
+    let mut iter = bbs.iter().copied();
+    let Some(mut cur) = iter.next() else {
+        return BlockId::ENTRY;
+    };
+    for mut b in iter {
+        let mut a = cur;
+        while a != b {
+            if dom.rpo_idx[a.index()] > dom.rpo_idx[b.index()] {
+                let p = dom.idom[a.index()];
+                if p == u32::MAX || p == a.0 {
+                    a = BlockId::ENTRY;
+                    break;
+                }
+                a = BlockId(p);
+            } else {
+                let p = dom.idom[b.index()];
+                if p == u32::MAX || p == b.0 {
+                    b = BlockId::ENTRY;
+                    break;
+                }
+                b = BlockId(p);
+            }
+        }
+        cur = if a == b { a } else { BlockId::ENTRY };
+        if cur == BlockId::ENTRY {
+            break;
+        }
+    }
+    while f.blocks[cur.index()].loop_depth > 0 && cur != BlockId::ENTRY {
+        let p = dom.idom[cur.index()];
+        if p == u32::MAX || p == cur.0 {
+            return BlockId::ENTRY;
+        }
+        cur = BlockId(p);
+    }
+    cur
+}
+
+/// Wave 133: Safe SSA insertion point inside `bb` that sits right after `Inst::Param`s when `bb == ENTRY`
+/// (preserving `is_slab_tls_bank_load(ENTRY, n_params)` for `I-02 × I-07`!) and BEFORE both `earliest_site`
+/// and any `lpad`-throwing `Call` when sunk into a non-entry dominator block!
+fn mt_safe_insert_pos(f: &SsaFn, bb: BlockId, earliest_site: Option<usize>) -> usize {
+    let insts = &f.blocks[bb.index()].insts;
+    if bb == BlockId::ENTRY {
+        return insts.iter().take_while(|i| matches!(i, Inst::Param { .. })).count();
+    }
+    let first_lpad = insts
+        .iter()
+        .position(|i| matches!(i, Inst::Call(ci) if ci.lpad.is_some()))
+        .unwrap_or(insts.len());
+    earliest_site.unwrap_or(insts.len()).min(first_lpad)
+}
+
+/// Wave 133: Returns `true` iff `start` can reach a normal `Terminator::Ret` without entering any block in `sites`.
+/// Used on macOS (where `_tlv_get_addr` is an indirect `blr x16` call that kills shrink-wrapping!) to avoid
+/// hoisting `_tlv_get_addr` into `BlockId::ENTRY` for `<= 2` conditional non-loop sites (e.g. `Drop` of 2 empty `Vec`s).
+fn can_reach_ret_avoiding_blocks(f: &SsaFn, start: BlockId, sites: &FxSet<BlockId>) -> bool {
+    if sites.contains(&start) {
+        return false;
+    }
+    let mut visited = vec![false; f.blocks.len()];
+    let mut stack = vec![start];
+    visited[start.index()] = true;
+    while let Some(bb) = stack.pop() {
+        let blk = &f.blocks[bb.index()];
+        if matches!(blk.term, Terminator::Ret(_)) {
+            return true;
+        }
+        blk.term.for_each_succ(|s| {
+            let si = s.index();
+            if !visited[si] && !sites.contains(&s) {
+                visited[si] = true;
+                stack.push(s);
+            }
+        });
+    }
+    false
+}
+
+/// Wave 118–133: Direct-class AND dynamic-size (`<= 4096 B` guarded alloc + all-13-class dealloc) inline fast-path
 /// injector for the 100% MT-safe `GlobalKind::Tls` `mimalloc` slab!
-/// - Hoists **ONE** `my_bank = *GlobalAddr(Tls(tlv_idx))` at `BlockId::ENTRY` (valid across the ENTIRE function,
-///   including across arbitrary calls and inside EVERY hot loop — 0 calls, 0 locks, 0 atomics inside loops!).
-/// - Same-class `__rdl_realloc` needs ZERO TLS lookup (6 insns, always inline!).
-/// - Same-block consecutive same-class allocations fuse into **ONE** `my_bank == 0` check + **ONE** `bump_cur` load/store!
-/// - Wave 121: Hot dynamic-size `Vec`/`String`/`RawTable` allocations (`size <= 256 B`, `const_align <= 64`) and
-///   dynamic-size deallocations (`16..=16384 B`) inline straight onto the hoisted `my_bank` (0 calls in loops!).
+/// - Wave 133: Places `my_bank = *GlobalAddr(Tls(tlv_idx))`, `gstate`, and `arena_base` at their exact
+///   `loop_depth == 0` Dominator LCA (`mt_hoist_lca`) instead of unconditionally polluting `BlockId::ENTRY` —
+///   keeping fast cache-hit / early-return / empty-Drop paths 100% zero-`_tlv_get_addr` & frameless!
 fn inline_mt_tls_slab_fast_paths(
     f: &mut SsaFn,
     syms: &AllocSymbols,
@@ -12857,7 +12930,12 @@ fn inline_mt_tls_slab_fast_paths(
         }
     }
 
-    let my_bank = if do_bank_inline && total_done < MAX_INLINE_PER_FN {
+    if all_ops.is_empty() && dyn_realloc_ops.is_empty() && (!do_bank_inline || (bank_sites.is_empty() && dyn_sites.is_empty())) {
+        return stats;
+    }
+    let dom = DomTree::compute(f);
+
+    let (my_bank, bank_hoist_loc): (Option<Val>, Option<(BlockId, usize)>) = if do_bank_inline && total_done < MAX_INLINE_PER_FN {
         let budget = MAX_INLINE_PER_FN - total_done;
         bank_sites.sort_unstable_by(|a, b| b.4.cmp(&a.4).then_with(|| a.0.0.cmp(&b.0.0)).then_with(|| a.1.cmp(&b.1)));
         bank_sites.truncate(budget);
@@ -12868,65 +12946,92 @@ fn inline_mt_tls_slab_fast_paths(
         } else {
             dyn_sites.clear();
         }
-        let insert_pos = f.blocks[BlockId::ENTRY.index()]
-            .insts
-            .iter()
-            .take_while(|i| matches!(i, Inst::Param { .. }))
-            .count();
-        let tls_slot = f.new_val(Ty::Ptr);
-        let bank_val = f.new_val(Ty::Ptr);
-        f.blocks[BlockId::ENTRY.index()].insts.insert(
-            insert_pos,
-            Inst::GlobalAddr { dst: tls_slot, kind: GlobalKind::Tls(tlv_idx) },
-        );
-        f.blocks[BlockId::ENTRY.index()].insts.insert(
-            insert_pos + 1,
-            Inst::Load { dst: bank_val, ty: Ty::Ptr, ptr: tls_slot, off: 0 },
-        );
-        for s in &mut all_ops {
-            if s.0 == BlockId::ENTRY && s.1 >= insert_pos {
-                s.1 += 2;
-            }
+        let mut site_bbs: Vec<BlockId> = Vec::with_capacity(bank_sites.len() + dyn_sites.len());
+        for s in &bank_sites {
+            site_bbs.push(s.0);
         }
-        for s in &mut dyn_realloc_ops {
-            if s.0 == BlockId::ENTRY && s.1 >= insert_pos {
-                s.1 += 2;
-            }
+        for s in &dyn_sites {
+            site_bbs.push(s.0);
         }
-        for (bb, mut ii, fk, c, _) in bank_sites {
-            if bb == BlockId::ENTRY && ii >= insert_pos {
-                ii += 2;
-            }
-            let const_la = if matches!(fk, SlabFastKind::Alloc | SlabFastKind::AllocZeroed) {
-                if let Inst::Call(ci) = &f.blocks[bb.index()].insts[ii] {
-                    find_gpr_arg(&ci.args, 0)
-                        .and_then(|sv| cval.get(sv.index()).copied().flatten())
-                        .zip(find_gpr_arg(&ci.args, 1).and_then(|av| cval.get(av.index()).copied().flatten()))
-                } else {
-                    None
+        let bank_lca = mt_hoist_lca(&dom, f, &site_bbs);
+        let any_site_in_entry = site_bbs.contains(&BlockId::ENTRY);
+        let skip_entry_tlv_on_fast_ret = layout.macos
+            && !has_loop_site
+            && bank_lca == BlockId::ENTRY
+            && !any_site_in_entry
+            && site_bbs.len() <= 2
+            && {
+                let mut set = FxSet::default();
+                for &b in &site_bbs {
+                    set.insert(b);
                 }
-            } else if fk == SlabFastKind::Dealloc {
-                if let Inst::Call(ci) = &f.blocks[bb.index()].insts[ii] {
-                    find_gpr_arg(&ci.args, 1)
-                        .and_then(|sv| cval.get(sv.index()).copied().flatten())
-                        .zip(find_gpr_arg(&ci.args, 2).and_then(|av| cval.get(av.index()).copied().flatten()))
-                } else {
-                    None
-                }
-            } else {
-                None
+                can_reach_ret_avoiding_blocks(f, BlockId::ENTRY, &set)
             };
-            all_ops.push((bb, ii, fk, c, const_la));
-        }
-        for (bb, mut ii, dfk, _) in dyn_sites {
-            if bb == BlockId::ENTRY && ii >= insert_pos {
-                ii += 2;
+        if skip_entry_tlv_on_fast_ret {
+            (None, None)
+        } else {
+            let earliest_in_lca = bank_sites
+                .iter()
+                .filter(|s| s.0 == bank_lca)
+                .map(|s| s.1)
+                .chain(dyn_sites.iter().filter(|s| s.0 == bank_lca).map(|s| s.1))
+                .min();
+            let insert_pos = mt_safe_insert_pos(f, bank_lca, earliest_in_lca);
+            let tls_slot = f.new_val(Ty::Ptr);
+            let bank_val = f.new_val(Ty::Ptr);
+            f.blocks[bank_lca.index()].insts.insert(
+                insert_pos,
+                Inst::GlobalAddr { dst: tls_slot, kind: GlobalKind::Tls(tlv_idx) },
+            );
+            f.blocks[bank_lca.index()].insts.insert(
+                insert_pos + 1,
+                Inst::Load { dst: bank_val, ty: Ty::Ptr, ptr: tls_slot, off: 0 },
+            );
+            for s in &mut all_ops {
+                if s.0 == bank_lca && s.1 >= insert_pos {
+                    s.1 += 2;
+                }
             }
-            dyn_ops.push((bb, ii, dfk));
+            for s in &mut dyn_realloc_ops {
+                if s.0 == bank_lca && s.1 >= insert_pos {
+                    s.1 += 2;
+                }
+            }
+            for (bb, mut ii, fk, c, _) in bank_sites {
+                if bb == bank_lca && ii >= insert_pos {
+                    ii += 2;
+                }
+                let const_la = if matches!(fk, SlabFastKind::Alloc | SlabFastKind::AllocZeroed) {
+                    if let Inst::Call(ci) = &f.blocks[bb.index()].insts[ii] {
+                        find_gpr_arg(&ci.args, 0)
+                            .and_then(|sv| cval.get(sv.index()).copied().flatten())
+                            .zip(find_gpr_arg(&ci.args, 1).and_then(|av| cval.get(av.index()).copied().flatten()))
+                    } else {
+                        None
+                    }
+                } else if fk == SlabFastKind::Dealloc {
+                    if let Inst::Call(ci) = &f.blocks[bb.index()].insts[ii] {
+                        find_gpr_arg(&ci.args, 1)
+                            .and_then(|sv| cval.get(sv.index()).copied().flatten())
+                            .zip(find_gpr_arg(&ci.args, 2).and_then(|av| cval.get(av.index()).copied().flatten()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                all_ops.push((bb, ii, fk, c, const_la));
+            }
+            for (bb, mut ii, dfk, _) in dyn_sites {
+                if bb == bank_lca && ii >= insert_pos {
+                    ii += 2;
+                }
+                dyn_ops.push((bb, ii, dfk));
+            }
+            (Some(bank_val), Some((bank_lca, insert_pos)))
         }
-        Some(bank_val)
     } else {
-        None
+        (None, None)
     };
 
     if all_ops.is_empty() && dyn_ops.is_empty() && dyn_realloc_ops.is_empty() {
@@ -13206,12 +13311,13 @@ fn inline_mt_tls_slab_fast_paths(
         ops.push(TlsOp::DynRealloc(bb, ii, c_old_opt));
     }
 
-    // Wave 124+130: Share ONE entry-hoisted `gstate = GlobalAddr(Data(state_off))` (and `arena_base` when needed)
-    // alongside `my_bank` across multi-site (`>= 2`) or loop-resident alloc/dealloc/realloc functions!
-    // Inserted RIGHT AFTER `my_bank` (preserving `is_slab_tls_bank_load` for `I-02 × I-07` TLS pinning!).
-    let mut arena_sites = 0usize;
+    // Wave 124+130+133: Share ONE LCA-hoisted `gstate = GlobalAddr(Data(state_off))` (and `arena_base` at its own
+    // LCA when needed!) across multi-site (`>= 2`) or loop-resident alloc/dealloc/realloc functions!
+    // Preserves contiguous `[GlobalAddr(Tls), Load(bank)]` for `is_slab_tls_bank_load` (`I-02 × I-07`) AND keeps
+    // fast early-return paths completely free of `adrp+add gstate` and `ldr arena`!
+    let mut arena_bbs: Vec<BlockId> = Vec::new();
     let mut has_loop_arena_site = false;
-    let mut gstate_sites = 0usize;
+    let mut gstate_bbs: Vec<BlockId> = Vec::new();
     let mut has_loop_gstate_site = false;
     for op in &ops {
         let (needs_gstate, needs_arena, site_bb) = match *op {
@@ -13225,76 +13331,104 @@ fn inline_mt_tls_slab_fast_paths(
         if let Some(bb) = site_bb {
             let in_loop = f.blocks[bb.index()].loop_depth >= 1;
             if needs_gstate {
-                gstate_sites += 1;
+                gstate_bbs.push(bb);
                 has_loop_gstate_site |= in_loop;
             }
             if needs_arena {
-                arena_sites += 1;
+                arena_bbs.push(bb);
                 has_loop_arena_site |= in_loop;
             }
         }
     }
-    let hoist_gstate = gstate_sites >= 2 || has_loop_gstate_site;
-    let hoist_arena = arena_sites >= 2 || has_loop_arena_site;
-    let (hoisted_gstate, hoisted_arena) = if hoist_gstate {
-        let base_pos = f.blocks[BlockId::ENTRY.index()]
-            .insts
-            .iter()
-            .take_while(|i| matches!(i, Inst::Param { .. }))
-            .count();
-        let arena_insert_pos = if my_bank.is_some() { base_pos + 2 } else { base_pos };
-        let gstate = f.new_val(Ty::Ptr);
-        f.blocks[BlockId::ENTRY.index()].insts.insert(
-            arena_insert_pos,
-            Inst::GlobalAddr { dst: gstate, kind: GlobalKind::Data(layout.state_off) },
-        );
-        let (arena_opt, shift) = if hoist_arena {
-            let arena_val = f.new_val(Ty::I64);
-            f.blocks[BlockId::ENTRY.index()].insts.insert(
-                arena_insert_pos + 1,
-                Inst::Load { dst: arena_val, ty: Ty::I64, ptr: gstate, off: MT_GLOBAL_ARENA_OFF },
-            );
-            (Some(arena_val), 2usize)
-        } else {
-            (None, 1usize)
-        };
-        for op in &mut ops {
+    let hoist_gstate = gstate_bbs.len() >= 2 || has_loop_gstate_site;
+    let hoist_arena = arena_bbs.len() >= 2 || has_loop_arena_site;
+    let earliest_op_in_bb = |ops_ref: &[TlsOp], target_bb: BlockId| -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut rec = |ii: usize| best = Some(best.map_or(ii, |b| b.min(ii)));
+        for op in ops_ref {
             match op {
                 TlsOp::Single(bb, ii, _, _)
                 | TlsOp::DynAlloc(bb, ii, _)
                 | TlsOp::DynDealloc(bb, ii)
                 | TlsOp::DynRealloc(bb, ii, _) => {
-                    if *bb == BlockId::ENTRY && *ii >= arena_insert_pos {
+                    if *bb == target_bb {
+                        rec(*ii);
+                    }
+                }
+                TlsOp::FusedSameAlloc(bb, _, run) => {
+                    if *bb == target_bb {
+                        for r in run {
+                            rec(r.0);
+                        }
+                    }
+                }
+                TlsOp::FusedMixedAlloc(bb, run) => {
+                    if *bb == target_bb {
+                        for r in run {
+                            rec(r.0);
+                        }
+                    }
+                }
+                TlsOp::FusedCrossOomSameAlloc { bb0, ii0, bb1, ii1, .. } => {
+                    if *bb0 == target_bb {
+                        rec(*ii0);
+                    }
+                    if *bb1 == target_bb {
+                        rec(*ii1);
+                    }
+                }
+                TlsOp::FusedSameDealloc(bb, _, run) => {
+                    if *bb == target_bb {
+                        for r in run {
+                            rec(r.0);
+                        }
+                    }
+                }
+            }
+        }
+        best
+    };
+    let shift_ops_in_bb = |ops_mut: &mut [TlsOp], target_bb: BlockId, insert_pos: usize, shift: usize| {
+        for op in ops_mut {
+            match op {
+                TlsOp::Single(bb, ii, _, _)
+                | TlsOp::DynAlloc(bb, ii, _)
+                | TlsOp::DynDealloc(bb, ii)
+                | TlsOp::DynRealloc(bb, ii, _) => {
+                    if *bb == target_bb && *ii >= insert_pos {
                         *ii += shift;
                     }
                 }
                 TlsOp::FusedSameAlloc(bb, _, run) => {
-                    if *bb == BlockId::ENTRY {
+                    if *bb == target_bb {
                         for r in run.iter_mut() {
-                            if r.0 >= arena_insert_pos {
+                            if r.0 >= insert_pos {
                                 r.0 += shift;
                             }
                         }
                     }
                 }
                 TlsOp::FusedMixedAlloc(bb, run) => {
-                    if *bb == BlockId::ENTRY {
+                    if *bb == target_bb {
                         for r in run.iter_mut() {
-                            if r.0 >= arena_insert_pos {
+                            if r.0 >= insert_pos {
                                 r.0 += shift;
                             }
                         }
                     }
                 }
-                TlsOp::FusedCrossOomSameAlloc { bb0, ii0, .. } => {
-                    if *bb0 == BlockId::ENTRY && *ii0 >= arena_insert_pos {
+                TlsOp::FusedCrossOomSameAlloc { bb0, ii0, bb1, ii1, .. } => {
+                    if *bb0 == target_bb && *ii0 >= insert_pos {
                         *ii0 += shift;
+                    }
+                    if *bb1 == target_bb && *ii1 >= insert_pos {
+                        *ii1 += shift;
                     }
                 }
                 TlsOp::FusedSameDealloc(bb, _, run) => {
-                    if *bb == BlockId::ENTRY {
+                    if *bb == target_bb {
                         for r in run.iter_mut() {
-                            if r.0 >= arena_insert_pos {
+                            if r.0 >= insert_pos {
                                 r.0 += shift;
                             }
                         }
@@ -13302,6 +13436,55 @@ fn inline_mt_tls_slab_fast_paths(
                 }
             }
         }
+    };
+    let (hoisted_gstate, hoisted_arena) = if hoist_gstate {
+        let gstate_lca = mt_hoist_lca(&dom, f, &gstate_bbs);
+        let mut gs_pos = mt_safe_insert_pos(f, gstate_lca, earliest_op_in_bb(&ops, gstate_lca));
+        // Never split or displace the contiguous `[GlobalAddr(Tls), Load(bank)]` pair!
+        if let Some((b_bb, b_pos)) = bank_hoist_loc
+            && gstate_lca == b_bb
+            && gs_pos >= b_pos
+            && gs_pos < b_pos + 2
+        {
+            gs_pos = b_pos + 2;
+        }
+        let gstate = f.new_val(Ty::Ptr);
+        f.blocks[gstate_lca.index()].insts.insert(
+            gs_pos,
+            Inst::GlobalAddr { dst: gstate, kind: GlobalKind::Data(layout.state_off) },
+        );
+        let arena_opt = if hoist_arena {
+            let arena_lca = mt_hoist_lca(&dom, f, &arena_bbs);
+            if arena_lca == gstate_lca {
+                let arena_val = f.new_val(Ty::I64);
+                f.blocks[gstate_lca.index()].insts.insert(
+                    gs_pos + 1,
+                    Inst::Load { dst: arena_val, ty: Ty::I64, ptr: gstate, off: MT_GLOBAL_ARENA_OFF },
+                );
+                shift_ops_in_bb(&mut ops, gstate_lca, gs_pos, 2);
+                Some(arena_val)
+            } else {
+                shift_ops_in_bb(&mut ops, gstate_lca, gs_pos, 1);
+                let mut ar_pos = mt_safe_insert_pos(f, arena_lca, earliest_op_in_bb(&ops, arena_lca));
+                if let Some((b_bb, b_pos)) = bank_hoist_loc
+                    && arena_lca == b_bb
+                    && ar_pos >= b_pos
+                    && ar_pos < b_pos + 2
+                {
+                    ar_pos = b_pos + 2;
+                }
+                let arena_val = f.new_val(Ty::I64);
+                f.blocks[arena_lca.index()].insts.insert(
+                    ar_pos,
+                    Inst::Load { dst: arena_val, ty: Ty::I64, ptr: gstate, off: MT_GLOBAL_ARENA_OFF },
+                );
+                shift_ops_in_bb(&mut ops, arena_lca, ar_pos, 1);
+                Some(arena_val)
+            }
+        } else {
+            shift_ops_in_bb(&mut ops, gstate_lca, gs_pos, 1);
+            None
+        };
         (Some(gstate), arena_opt)
     } else {
         (None, None)
@@ -26108,5 +26291,379 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn wave133_mt_tls_lca_hoist_preserves_frameless_fast_path_and_loop_invariance_live_jit() {
+        let mut m = mk_empty_module();
+        m.dylibs.push("/usr/lib/libz.1.dylib".into());
+        let mut fns: Vec<Option<SsaFn>> = ["___rdl_alloc", "___rdl_alloc_zeroed", "___rdl_dealloc", "___rdl_realloc"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut ff = SsaFn::new(i as u32, name.into());
+                let b = ff.new_block();
+                ff.blocks[b.index()].term = Terminator::Ret(Vec::new());
+                Some(ff)
+            })
+            .collect();
+        let layout = synthesize_slab_rdl_fns(&mut fns, &mut m, OptTarget::Arm64Macos, false).expect("MT-TLS slab");
+        let syms = AllocSymbols::from_module(&m, &fns);
+        let tlv_idx = layout.tls_bank_tlv.unwrap();
+
+        // 1. Cache-hit early-return function (`if hit != 0 { return 77 } else { alloc+dealloc+alloc+dealloc }`):
+        //    `GlobalAddr(Tls)` + `gstate` + `arena` MUST sink into `b_miss` (`!= BlockId::ENTRY`) so `b_entry -> b_hit`
+        //    executes ZERO `_tlv_get_addr`, ZERO `GlobalAddr`, ZERO `Load(arena)`!
+        let mut f_cache = SsaFn::new(4, "_w133_cache_hit_lca".into());
+        let b_ent = f_cache.new_block();
+        let b_hit = f_cache.new_block();
+        let b_miss = f_cache.new_block();
+        let hit = f_cache.new_val(Ty::I64);
+        f_cache.params.push((AbiReg::Gpr(0), Ty::I64, hit));
+        f_cache.blocks[b_ent.index()].insts.push(Inst::Param { dst: hit, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f_cache.blocks[b_ent.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: hit,
+            imm: 0,
+            then_bb: b_hit,
+            else_bb: b_miss,
+        };
+        let c77 = f_cache.new_val(Ty::I64);
+        f_cache.blocks[b_hit.index()].insts.push(Inst::Const { dst: c77, ty: Ty::I64, val: 77 });
+        f_cache.blocks[b_hit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c77)]);
+
+        let sz32 = f_cache.new_val(Ty::I64);
+        let al8 = f_cache.new_val(Ty::I64);
+        let p1 = f_cache.new_val(Ty::Ptr);
+        let p2 = f_cache.new_val(Ty::Ptr);
+        let c42 = f_cache.new_val(Ty::I64);
+        let r1 = f_cache.new_val(Ty::I64);
+        f_cache.blocks[b_miss.index()].insts.extend([
+            Inst::Const { dst: sz32, ty: Ty::I64, val: 32 },
+            Inst::Const { dst: al8, ty: Ty::I64, val: 8 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, sz32), (AbiReg::Gpr(1), Ty::I64, al8)],
+                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p1)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Const { dst: c42, ty: Ty::I64, val: 42 },
+            Inst::Store { ty: Ty::I64, ptr: p1, off: 0, val: c42 },
+            Inst::Load { dst: r1, ty: Ty::I64, ptr: p1, off: 0 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![
+                    (AbiReg::Gpr(0), Ty::Ptr, p1),
+                    (AbiReg::Gpr(1), Ty::I64, sz32),
+                    (AbiReg::Gpr(2), Ty::I64, al8),
+                ],
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, sz32), (AbiReg::Gpr(1), Ty::I64, al8)],
+                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p2)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![
+                    (AbiReg::Gpr(0), Ty::Ptr, p2),
+                    (AbiReg::Gpr(1), Ty::I64, sz32),
+                    (AbiReg::Gpr(2), Ty::I64, al8),
+                ],
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ]);
+        f_cache.blocks[b_miss.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r1)]);
+
+        let st_c = inline_slab_fast_paths(&mut f_cache, &syms, layout);
+        assert_eq!(st_c.alloc_fast_paths, 2);
+        assert_eq!(st_c.dealloc_fast_paths, 2);
+        assert!(
+            !f_cache.blocks[b_ent.index()].insts.iter().any(|i| matches!(i, Inst::GlobalAddr { .. })),
+            "Wave 133: ENTRY must have ZERO GlobalAddr(Tls/Data) when all slab sites live under b_miss!"
+        );
+        assert!(
+            f_cache.blocks[b_miss.index()].insts.iter().any(|i| matches!(i, Inst::GlobalAddr { kind: GlobalKind::Tls(t), .. } if *t == tlv_idx)),
+            "Wave 133: GlobalAddr(Tls) must be hoisted into b_miss (LCA of all sites)!"
+        );
+        verify_all(&f_cache);
+
+        // 2. Guarded loop (`if n == 0 { return 0 } else { preheader -> loop(0..n) { alloc+dealloc } }`):
+        //    `GlobalAddr(Tls)` + `gstate` + `arena` MUST sink into `b_pre` (`!= ENTRY`, `loop_depth == 0`) — ZERO
+        //    `_tlv_get_addr` on `n == 0` AND ZERO `_tlv_get_addr` inside `b_loop`!
+        let mut f_loop = SsaFn::new(5, "_w133_guarded_loop_lca".into());
+        let l_ent = f_loop.new_block();
+        let l_pre = f_loop.new_block();
+        let l_hdr = f_loop.new_block();
+        let l_exit = f_loop.new_block();
+        f_loop.blocks[l_hdr.index()].loop_depth = 1;
+        let n_arg = f_loop.new_val(Ty::I64);
+        f_loop.params.push((AbiReg::Gpr(0), Ty::I64, n_arg));
+        f_loop.blocks[l_ent.index()].insts.push(Inst::Param { dst: n_arg, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f_loop.blocks[l_ent.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: n_arg,
+            imm: 0,
+            then_bb: l_exit,
+            else_bb: l_pre,
+        };
+        let c0 = f_loop.new_val(Ty::I64);
+        let lsz = f_loop.new_val(Ty::I64);
+        let lal = f_loop.new_val(Ty::I64);
+        f_loop.blocks[l_pre.index()].insts.extend([
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: lsz, ty: Ty::I64, val: 64 },
+            Inst::Const { dst: lal, ty: Ty::I64, val: 8 },
+        ]);
+        f_loop.blocks[l_pre.index()].term = Terminator::Jump(l_hdr);
+        let iv = f_loop.new_val(Ty::I64);
+        let iv_next = f_loop.new_val(Ty::I64);
+        let lp = f_loop.new_val(Ty::Ptr);
+        f_loop.blocks[l_hdr.index()].phis.push(Phi { dst: iv, ty: Ty::I64, args: vec![(l_pre, c0), (l_hdr, iv_next)] });
+        f_loop.blocks[l_hdr.index()].insts.extend([
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, lsz), (AbiReg::Gpr(1), Ty::I64, lal)],
+                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, lp)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![
+                    (AbiReg::Gpr(0), Ty::Ptr, lp),
+                    (AbiReg::Gpr(1), Ty::I64, lsz),
+                    (AbiReg::Gpr(2), Ty::I64, lal),
+                ],
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ]);
+        f_loop.blocks[l_hdr.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: iv_next,
+            rhs: n_arg,
+            then_bb: l_hdr,
+            else_bb: l_exit,
+        };
+        let res_l = f_loop.new_val(Ty::I64);
+        f_loop.blocks[l_exit.index()].phis.push(Phi {
+            dst: res_l,
+            ty: Ty::I64,
+            args: vec![(l_ent, n_arg), (l_hdr, iv_next)],
+        });
+        f_loop.blocks[l_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res_l)]);
+
+        let st_l = inline_slab_fast_paths(&mut f_loop, &syms, layout);
+        assert_eq!(st_l.alloc_fast_paths, 1);
+        assert_eq!(st_l.dealloc_fast_paths, 1);
+        assert!(
+            !f_loop.blocks[l_ent.index()].insts.iter().any(|i| matches!(i, Inst::GlobalAddr { .. })),
+            "Wave 133: guarded loop ENTRY must NOT hoist GlobalAddr(Tls/Data)!"
+        );
+        assert!(
+            f_loop.blocks[l_pre.index()].insts.iter().any(|i| matches!(i, Inst::GlobalAddr { kind: GlobalKind::Tls(t), .. } if *t == tlv_idx)),
+            "Wave 133: guarded loop GlobalAddr(Tls) MUST land in preheader l_pre (loop_depth == 0)!"
+        );
+        assert!(
+            !f_loop.blocks[l_hdr.index()].insts.iter().any(|i| matches!(i, Inst::GlobalAddr { .. })),
+            "Wave 133: loop header must contain ZERO GlobalAddr(Tls/Data)!"
+        );
+        verify_all(&f_loop);
+
+        // 3. 2-Vec Drop fast-return frameless preservation (`if cap1 != 0 { dealloc(p1) } if cap2 != 0 { dealloc(p2) }`):
+        //    On macOS, when both Vecs can be empty (ENTRY reaches Ret avoiding both sites!), MUST NOT hoist
+        //    `_tlv_get_addr` into ENTRY so empty-Drop stays 100% frameless!
+        let mut f_drop = SsaFn::new(6, "_w133_empty_drop_frameless".into());
+        let d_ent = f_drop.new_block();
+        let d_f1 = f_drop.new_block();
+        let d_chk2 = f_drop.new_block();
+        let d_f2 = f_drop.new_block();
+        let d_ret = f_drop.new_block();
+        let (dp1, dc1, dp2, dc2) = (
+            f_drop.new_val(Ty::Ptr),
+            f_drop.new_val(Ty::I64),
+            f_drop.new_val(Ty::Ptr),
+            f_drop.new_val(Ty::I64),
+        );
+        f_drop.params.extend([
+            (AbiReg::Gpr(0), Ty::Ptr, dp1),
+            (AbiReg::Gpr(1), Ty::I64, dc1),
+            (AbiReg::Gpr(2), Ty::Ptr, dp2),
+            (AbiReg::Gpr(3), Ty::I64, dc2),
+        ]);
+        f_drop.blocks[d_ent.index()].insts.extend([
+            Inst::Param { dst: dp1, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: dc1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: dp2, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: dc2, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+        ]);
+        f_drop.blocks[d_ent.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: dc1,
+            imm: 0,
+            then_bb: d_f1,
+            else_bb: d_chk2,
+        };
+        let dsz = f_drop.new_val(Ty::I64);
+        let dal = f_drop.new_val(Ty::I64);
+        f_drop.blocks[d_f1.index()].insts.extend([
+            Inst::Const { dst: dsz, ty: Ty::I64, val: 32 },
+            Inst::Const { dst: dal, ty: Ty::I64, val: 8 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![
+                    (AbiReg::Gpr(0), Ty::Ptr, dp1),
+                    (AbiReg::Gpr(1), Ty::I64, dsz),
+                    (AbiReg::Gpr(2), Ty::I64, dal),
+                ],
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ]);
+        f_drop.blocks[d_f1.index()].term = Terminator::Jump(d_chk2);
+        f_drop.blocks[d_chk2.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: dc2,
+            imm: 0,
+            then_bb: d_f2,
+            else_bb: d_ret,
+        };
+        let dsz2 = f_drop.new_val(Ty::I64);
+        let dal2 = f_drop.new_val(Ty::I64);
+        f_drop.blocks[d_f2.index()].insts.extend([
+            Inst::Const { dst: dsz2, ty: Ty::I64, val: 32 },
+            Inst::Const { dst: dal2, ty: Ty::I64, val: 8 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![
+                    (AbiReg::Gpr(0), Ty::Ptr, dp2),
+                    (AbiReg::Gpr(1), Ty::I64, dsz2),
+                    (AbiReg::Gpr(2), Ty::I64, dal2),
+                ],
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ]);
+        f_drop.blocks[d_f2.index()].term = Terminator::Jump(d_ret);
+        f_drop.blocks[d_ret.index()].term = Terminator::Ret(Vec::new());
+
+        let st_d = inline_slab_fast_paths(&mut f_drop, &syms, layout);
+        assert_eq!(st_d.dealloc_fast_paths, 0, "Wave 133: 2-Vec empty-Drop MUST NOT hoist _tlv_get_addr into ENTRY!");
+        assert!(!f_drop.blocks[d_ent.index()].insts.iter().any(|i| matches!(i, Inst::GlobalAddr { .. })));
+        verify_all(&f_drop);
+
+        // 4. Live Apple Silicon MAP_JIT execution of all 3 functions!
+        let mut all: Vec<SsaFn> = fns.into_iter().flatten().collect();
+        all.push(f_cache);
+        all.push(f_loop);
+        all.push(f_drop);
+        let jit = jit_compile_module(&mut m, &all);
+        let run_cache: extern "C" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w133_cache_hit_lca")).unwrap() as usize) };
+        let run_loop: extern "C" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w133_guarded_loop_lca")).unwrap() as usize) };
+        let run_drop: extern "C" fn(*mut u8, u64, *mut u8, u64) =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w133_empty_drop_frameless")).unwrap() as usize) };
+        let rdl_alloc: extern "C" fn(usize, usize) -> *mut u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("___rdl_alloc")).unwrap() as usize) };
+
+        assert_eq!(run_cache(1), 77);
+        assert_eq!(run_cache(0), 42);
+        assert_eq!(run_loop(0), 0);
+        assert_eq!(run_loop(64), 64);
+        run_drop(std::ptr::null_mut(), 0, std::ptr::null_mut(), 0);
+        let qa = rdl_alloc(32, 8);
+        let qb = rdl_alloc(32, 8);
+        run_drop(qa, 1, qb, 1);
+    }
+
+    #[test]
+    fn wave133b_relaxed_black_box_and_volatile_preserved_through_alloc_opt_sroa_dce() {
+        // Wave 133b (`#3602`/`#3604` P0 soundness): `concorde-lower/src/intrinsics.rs` lowers `core::hint::black_box`,
+        // `volatile_load`, and `volatile_store` to `AtomicLoad(Relaxed)` / `AtomicStore(Relaxed)`.
+        // Verify BOTH `I-09a` (`elide_local_atomics`) AND `I-09b` (`elide_all_atomics_in_fn`) NEVER downgrade
+        // `AtomicOrd::Relaxed` loads/stores (so `sroa` + `mem2reg` + `sccp` + `dce` NEVER delete `black_box` or
+        // volatile MMIO accesses!), while STILL downgrading `Acquire`/`Release` loads/stores + `AtomicRmw`!
+        let mut m = mk_empty_module();
+        let mut f = SsaFn::new(0, "_w133b_black_box_volatile".into());
+        let b0 = f.new_block();
+        let s_bb = f.new_slot(8, 8, 0); // local stack slot for `black_box(x)`
+        let s_ac = f.new_slot(8, 8, 8); // local stack slot for `Acquire`/`Release` atomic
+        let x = f.new_val(Ty::I64);
+        let p_mmio = f.new_val(Ty::Ptr);
+        f.params.extend([(AbiReg::Gpr(0), Ty::I64, x), (AbiReg::Gpr(1), Ty::Ptr, p_mmio)]);
+
+        let p_bb = f.new_val(Ty::Ptr);
+        let bb_out = f.new_val(Ty::I64);
+        let p_ac = f.new_val(Ty::Ptr);
+        let ac_out = f.new_val(Ty::I64);
+        let sum = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts.extend([
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_mmio, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            // 1. Local `black_box(x)` (`Store` + `AtomicLoad(Relaxed)` on local stack slot — result unused if dead,
+            //    plus `AtomicStore(Relaxed)` volatile write to `p_mmio`!).
+            Inst::StackAddr { dst: p_bb, slot: s_bb, off: 0 },
+            Inst::Store { ty: Ty::I64, ptr: p_bb, off: 0, val: x },
+            Inst::AtomicLoad { dst: bb_out, ty: Ty::I64, ord: AtomicOrd::Relaxed, ptr: p_bb },
+            Inst::AtomicStore { ty: Ty::I64, ord: AtomicOrd::Relaxed, ptr: p_mmio, val: bb_out },
+            // 2. Local non-escaping `AtomicStore(Release)` + `AtomicLoad(Acquire)` (MUST STILL be downgraded!).
+            Inst::StackAddr { dst: p_ac, slot: s_ac, off: 0 },
+            Inst::AtomicStore { ty: Ty::I64, ord: AtomicOrd::Release, ptr: p_ac, val: x },
+            Inst::AtomicLoad { dst: ac_out, ty: Ty::I64, ord: AtomicOrd::Acquire, ptr: p_ac },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: bb_out, rhs: ac_out },
+        ]);
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+
+        let st_local = elide_local_atomics(&mut f, &m.imports, None);
+        assert_eq!(st_local.loads, 1, "Acquire local load MUST still be downgraded by I-09a");
+        assert_eq!(st_local.stores, 1, "Release local store MUST still be downgraded by I-09a");
+
+        // Running I-09b static single-threaded elision MUST ALSO preserve both `Relaxed` ops untouched!
+        let st_static = elide_all_atomics_in_fn(&mut f);
+        assert_eq!(st_static.loads, 0, "I-09b MUST NOT downgrade Relaxed AtomicLoad (`black_box`/`volatile_load`)!");
+        assert_eq!(st_static.stores, 0, "I-09b MUST NOT downgrade Relaxed AtomicStore (`volatile_store`)!");
+
+        // Run full Stage-3 scalarization + SCCP/DCE + GVN (`sroa` -> `mem2reg` -> `sccp` -> `gvn`): BOTH `Relaxed` ops MUST survive!
+        crate::sroa::run(&mut f);
+        crate::mem2reg::run(&mut f);
+        crate::sccp::run(&mut f);
+        crate::gvn::run(&mut f, 3);
+        verify_all(&f);
+
+        let has_relaxed_ld = f.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| matches!(i, Inst::AtomicLoad { ord: AtomicOrd::Relaxed, .. }))
+        });
+        let has_relaxed_st = f.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| matches!(i, Inst::AtomicStore { ord: AtomicOrd::Relaxed, .. }))
+        });
+        assert!(has_relaxed_ld, "black_box AtomicLoad(Relaxed) MUST survive alloc_opt + sroa + mem2reg + sccp + dce!");
+        assert!(has_relaxed_st, "volatile_store AtomicStore(Relaxed) MUST survive alloc_opt + sroa + mem2reg + sccp + dce!");
+
+        // Live Apple Silicon MAP_JIT execution check!
+        let jit = jit_compile_module(&mut m, &[f]);
+        let run: extern "C" fn(u64, *mut u64) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w133b_black_box_volatile")).unwrap() as usize) };
+        let mut mmio = 0u64;
+        assert_eq!(run(21, &mut mmio as *mut u64), 42);
+        assert_eq!(mmio, 21);
     }
 }

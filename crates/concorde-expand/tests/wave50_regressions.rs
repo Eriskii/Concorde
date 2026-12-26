@@ -3313,3 +3313,42 @@ fn zbus_path_fragment_with_type_generics_parses_as_expr_path_not_binary_lt() {
         .join("\n");
     assert!(expanded.contains("\"S<u8>::f\""), "stringify!($p) changed:\n{expanded}");
 }
+
+#[test]
+fn ed2024_expr_fragment_struct_patterns_let_chains_and_block_conditions() {
+    let src = r#"
+        struct S { f: u32 }
+        struct T { g: u32 }
+        fn get_s() -> S { S { f: 10 } }
+        fn get_t() -> T { T { g: 20 } }
+        fn get_arr() -> [S; 2] { [S { f: 1 }, S { f: 2 }] }
+
+        macro_rules! id_expr { ($e:expr) => { $e }; }
+
+        pub fn check_all(c: bool) -> u32 {
+            let r1 = id_expr!(if let S { f } = get_s() { f } else { 0 });
+            let r2 = id_expr!(if let S { f } = get_s() && let T { g } = get_t() { f + g } else { 0 });
+            let r3 = id_expr!(if const { true } { 11 } else { 0 });
+            let r4 = id_expr!(if unsafe { true } { 12 } else { 0 });
+            let r5 = id_expr!(if { true } { 13 } else { 0 });
+            let r6 = id_expr!(match unsafe { 2u32 } { 2 => 14, _ => 0 });
+            let r7 = id_expr!(match const { 3u32 } { 3 => 15, _ => 0 });
+            let r8 = id_expr!(if c && unsafe { true } && let Some(v) = Some(16u32) { v } else { 0 });
+            let r9 = id_expr!(if let Some(x) = if c { Some(1u32) } else { None } { x } else { 0 });
+            let mut sum = 0u32;
+            id_expr!(for S { f } in get_arr() { sum += f; });
+            id_expr!(for i in 0.. { sum += i; if i == 2 { break; } });
+            id_expr!(while let S { f } = get_s() { sum += f; break; });
+            r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + sum
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(src, 2024, false);
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(ex.expansions.len(), 12, "expected all 12 id_expr! invocations to expand cleanly");
+}

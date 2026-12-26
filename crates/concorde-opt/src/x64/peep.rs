@@ -3853,8 +3853,13 @@ pub fn run(mf: &mut X64Func) {
         }
     }
 
-    // Recompute exact `pred_cnt` AFTER Passes 2.5, 2.6 (tail-duplication adds new edges!) and 3.5 (cold sinking),
-    // BEFORE single-pred trampoline inlining steals any trampoline block's body!
+    // Pass 3.6: Pre-header outer-loop latch placement + identical-tail merging (turns 2-taken-branch
+    // inner-exit -> outer-latch -> outer-header chains like `swisstable_probe` hit/miss into 1 taken
+    // branch + fallthrough into `hdr`, matching Clang `-O3`!).
+    place_outer_loop_latches_before_header_x64(mf);
+
+    // Recompute exact `pred_cnt` AFTER Passes 2.5, 2.6 (tail-duplication adds new edges!), 3.5 (cold sinking),
+    // and 3.6 (outer-loop latch placement), BEFORE single-pred trampoline inlining steals any trampoline body!
     pred_cnt.fill(0);
     if nb > 0 {
         pred_cnt[0] = 1;
@@ -4017,6 +4022,305 @@ pub fn run(mf: &mut X64Func) {
 
     // Pass 4.5: Prepare entry early-return fast paths for `x64::emit::detect_entry_shrink_wrap_x64`.
     prep_entry_shrink_wrap_x64(mf);
+}
+
+/// Pass 3.6: Pre-header outer-loop latch placement + identical-tail merging.
+///
+/// When an outer loop header `hdr` (entered from lower-depth `pre`) has a small taken-branch-reached backedge latch
+/// `latch > hdr` (e.g. `cmp ptr, end; jne hdr; jmp exit` reached via `break`/inner-loop exits), moving `latch`
+/// (plus an optional sibling `hit` block that either jumps to `latch` or shares its exact tail) immediately BEFORE
+/// `hdr` turns `inner_exit ->(taken)-> latch ->(taken)-> hdr` into `inner_exit ->(taken)-> latch ->(fallthrough)-> hdr`
+/// (1 taken branch per outer iteration instead of 2, matching Clang `-O3`'s `swisstable_probe` layout!).
+fn place_outer_loop_latches_before_header_x64(mf: &mut X64Func) {
+    let nb = mf.blocks.len();
+    if nb < 5 {
+        return;
+    }
+    let has_nested = mf.blocks.iter().any(|b| !b.is_cold && b.loop_depth >= 2);
+    if !has_nested {
+        return;
+    }
+
+    let mut is_lpad = vec![false; nb];
+    let mut fallen_into = vec![false; nb];
+    for bi in 0..nb {
+        if mf.blocks[bi].insts.is_empty() {
+            continue;
+        }
+        for inst in &mf.blocks[bi].insts {
+            if let X64Inst::Call { lpad: Some(lp), .. } = *inst
+                && (lp as usize) < nb
+            {
+                is_lpad[lp as usize] = true;
+            }
+        }
+        let ends_term = matches!(
+            mf.blocks[bi].insts.last(),
+            Some(
+                X64Inst::Jmp(_)
+                    | X64Inst::Ret { .. }
+                    | X64Inst::TailCall { .. }
+                    | X64Inst::Trap
+                    | X64Inst::JmpTable { .. }
+            )
+        );
+        if !ends_term
+            && let Some(nxt) = ((bi + 1)..nb).find(|&k| !mf.blocks[k].insts.is_empty())
+        {
+            fallen_into[nxt] = true;
+        }
+    }
+
+    let backedge_header_of = |bi: usize| -> Option<usize> {
+        let blk = &mf.blocks[bi];
+        if blk.is_cold || is_lpad[bi] || blk.loop_depth < 1 || blk.insts.len() < 2 || blk.insts.len() > 8 {
+            return None;
+        }
+        // Reject blocks with calls or earlier control-flow jumps inside their body.
+        let len = blk.insts.len();
+        if blk.insts[..len - 2].iter().any(|i| {
+            i.is_call_like()
+                || matches!(
+                    i,
+                    X64Inst::Jmp(_)
+                        | X64Inst::Jcc { .. }
+                        | X64Inst::JmpFcc { .. }
+                        | X64Inst::JmpTable { .. }
+                        | X64Inst::Ret { .. }
+                        | X64Inst::TailCall { .. }
+                        | X64Inst::Trap
+                )
+        }) {
+            return None;
+        }
+        let X64Inst::Jcc { target: t, .. } = blk.insts[len - 2] else {
+            return None;
+        };
+        let X64Inst::Jmp(o) = blk.insts[len - 1] else {
+            return None;
+        };
+        let (tu, ou) = (t as usize, o as usize);
+        if tu >= nb || ou >= nb || tu == ou {
+            return None;
+        }
+        let d = blk.loop_depth;
+        if tu < bi && mf.blocks[tu].loop_depth == d && !mf.blocks[tu].is_cold && mf.blocks[ou].loop_depth < d {
+            Some(tu)
+        } else if ou < bi && mf.blocks[ou].loop_depth == d && !mf.blocks[ou].is_cold && mf.blocks[tu].loop_depth < d {
+            Some(ou)
+        } else {
+            None
+        }
+    };
+
+    // Collect `(hdr, optional_hit, latch, strip_tail_from_hit)` moves.
+    let mut moves: Vec<(usize, Option<(usize, bool)>, usize)> = Vec::new();
+    let mut moved = vec![false; nb];
+    let mut claimed_hdr = vec![false; nb];
+    for hdr in 1..nb {
+        let hblk = &mf.blocks[hdr];
+        if hblk.is_cold || is_lpad[hdr] || hblk.loop_depth == 0 || hblk.insts.is_empty() || claimed_hdr[hdr] {
+            continue;
+        }
+        let Some(pre) = (0..hdr).rev().find(|&k| !mf.blocks[k].insts.is_empty()) else {
+            continue;
+        };
+        if mf.blocks[pre].loop_depth >= hblk.loop_depth {
+            continue;
+        }
+        // Require a nested deeper loop inside `(hdr..)` before the latch so this only fires on true
+        // outer loops whose inner exits jump to the latch (never simple straight-line single loops).
+        let mut best_latch: Option<usize> = None;
+        for bi in (hdr + 1)..nb {
+            if moved[bi] || fallen_into[bi] {
+                continue;
+            }
+            if backedge_header_of(bi) == Some(hdr)
+                && best_latch.is_none_or(|cur| mf.blocks[bi].insts.len() < mf.blocks[cur].insts.len())
+            {
+                best_latch = Some(bi);
+            }
+        }
+        let Some(latch) = best_latch else {
+            continue;
+        };
+        if !mf.blocks[(hdr + 1)..latch].iter().any(|b| !b.is_cold && b.loop_depth > hblk.loop_depth) {
+            continue;
+        }
+        // Optionally pair one sibling `hit` block that either ends in `Jmp(latch)` or shares `latch`'s exact
+        // instruction sequence as its suffix (stripping the duplicated suffix so `hit` falls straight into `latch`!).
+        let llen = mf.blocks[latch].insts.len();
+        let mut opt_hit: Option<(usize, bool)> = None;
+        for bi in (hdr + 1)..nb {
+            if bi == latch || moved[bi] || fallen_into[bi] || is_lpad[bi] {
+                continue;
+            }
+            let b = &mf.blocks[bi];
+            if b.is_cold || b.loop_depth != hblk.loop_depth || b.insts.len() < 2 || b.insts.len() > 8 {
+                continue;
+            }
+            let is_clean_prefix = |slice: &[X64Inst]| {
+                slice.iter().all(|i| {
+                    !i.is_call_like()
+                        && !matches!(
+                            i,
+                            X64Inst::Jmp(_)
+                                | X64Inst::Jcc { .. }
+                                | X64Inst::JmpFcc { .. }
+                                | X64Inst::JmpTable { .. }
+                                | X64Inst::Ret { .. }
+                                | X64Inst::TailCall { .. }
+                                | X64Inst::Trap
+                        )
+                })
+            };
+            let inst_eq = |a: &X64Inst, b: &X64Inst| -> bool {
+                match (a, b) {
+                    (
+                        X64Inst::Cmp { is64: a0, lhs: a1, rhs: a2 },
+                        X64Inst::Cmp { is64: b0, lhs: b1, rhs: b2 },
+                    ) => a0 == b0 && a1 == b1 && a2 == b2,
+                    (
+                        X64Inst::CmpImm { is64: a0, lhs: a1, imm: a2 },
+                        X64Inst::CmpImm { is64: b0, lhs: b1, imm: b2 },
+                    ) => a0 == b0 && a1 == b1 && a2 == b2,
+                    (
+                        X64Inst::Test { is64: a0, lhs: a1, rhs: a2 },
+                        X64Inst::Test { is64: b0, lhs: b1, rhs: b2 },
+                    ) => a0 == b0 && a1 == b1 && a2 == b2,
+                    (
+                        X64Inst::TestImm { is64: a0, lhs: a1, imm: a2 },
+                        X64Inst::TestImm { is64: b0, lhs: b1, imm: b2 },
+                    ) => a0 == b0 && a1 == b1 && a2 == b2,
+                    (
+                        X64Inst::Alu { dst: a0, is64: a1, op: a2, lhs: a3, rhs: a4 },
+                        X64Inst::Alu { dst: b0, is64: b1, op: b2, lhs: b3, rhs: b4 },
+                    ) => a0 == b0 && a1 == b1 && a2 == b2 && a3 == b3 && a4 == b4,
+                    (
+                        X64Inst::AluImm { dst: a0, is64: a1, op: a2, lhs: a3, imm: a4 },
+                        X64Inst::AluImm { dst: b0, is64: b1, op: b2, lhs: b3, imm: b4 },
+                    ) => a0 == b0 && a1 == b1 && a2 == b2 && a3 == b3 && a4 == b4,
+                    (
+                        X64Inst::Mov { dst: a0, src: a1, class: a2 },
+                        X64Inst::Mov { dst: b0, src: b1, class: b2 },
+                    ) => a0 == b0 && a1 == b1 && a2 == b2,
+                    (
+                        X64Inst::Jcc { cc: a0, target: a1 },
+                        X64Inst::Jcc { cc: b0, target: b1 },
+                    ) => a0 == b0 && a1 == b1,
+                    (X64Inst::Jmp(a0), X64Inst::Jmp(b0)) => a0 == b0,
+                    _ => false,
+                }
+            };
+            if matches!(b.insts.last(), Some(&X64Inst::Jmp(t)) if t == latch as u32)
+                && is_clean_prefix(&b.insts[..b.insts.len() - 1])
+            {
+                opt_hit = Some((bi, false));
+                break;
+            }
+            if b.insts.len() > llen
+                && b.insts[b.insts.len() - llen..]
+                    .iter()
+                    .zip(&mf.blocks[latch].insts)
+                    .all(|(x, y)| inst_eq(x, y))
+                && is_clean_prefix(&b.insts[..b.insts.len() - llen])
+            {
+                opt_hit = Some((bi, true));
+                break;
+            }
+        }
+
+        claimed_hdr[hdr] = true;
+        moved[latch] = true;
+        if let Some((hit, _)) = opt_hit {
+            moved[hit] = true;
+        }
+        moves.push((hdr, opt_hit, latch));
+    }
+
+    if moves.is_empty() {
+        return;
+    }
+
+    // Materialize explicit fallthrough `Jmp(next_non_empty)` on every block so arbitrary reordering is 100% CFG-exact.
+    for bi in 0..nb {
+        if mf.blocks[bi].insts.is_empty() {
+            continue;
+        }
+        let ends_term = matches!(
+            mf.blocks[bi].insts.last(),
+            Some(
+                X64Inst::Jmp(_)
+                    | X64Inst::Ret { .. }
+                    | X64Inst::TailCall { .. }
+                    | X64Inst::Trap
+                    | X64Inst::JmpTable { .. }
+            )
+        );
+        if !ends_term
+            && let Some(nxt) = ((bi + 1)..nb).find(|&k| !mf.blocks[k].insts.is_empty())
+        {
+            mf.blocks[bi].insts.push(X64Inst::Jmp(nxt as u32));
+        }
+    }
+
+    // Strip duplicated latch suffix from paired `hit` blocks (now falling straight through into `latch`).
+    for &(_, opt_hit, latch) in &moves {
+        if let Some((hit, true)) = opt_hit {
+            let llen = mf.blocks[latch].insts.len();
+            let new_len = mf.blocks[hit].insts.len() - llen;
+            mf.blocks[hit].insts.truncate(new_len);
+            mf.blocks[hit].insts.push(X64Inst::Jmp(latch as u32));
+            mf.blocks[hit].succs = vec![latch as u32];
+        }
+    }
+
+    // Build new block order inserting `[hit?, latch]` immediately before each target `hdr`.
+    let mut order: Vec<usize> = Vec::with_capacity(nb);
+    for bi in 0..nb {
+        if moved[bi] {
+            continue;
+        }
+        if let Some(&(_, opt_hit, latch)) = moves.iter().find(|&&(h, _, _)| h == bi) {
+            if let Some((hit, _)) = opt_hit {
+                order.push(hit);
+            }
+            order.push(latch);
+        }
+        order.push(bi);
+    }
+    debug_assert_eq!(order.len(), nb);
+
+    let mut remap = vec![0u32; nb];
+    for (new_i, &old_i) in order.iter().enumerate() {
+        remap[old_i] = new_i as u32;
+    }
+    let mut old_blocks: Vec<Option<super::mir::X64Block>> = mf.blocks.drain(..).map(Some).collect();
+    let mut new_blocks = Vec::with_capacity(nb);
+    for &old_i in &order {
+        let mut blk = old_blocks[old_i].take().unwrap();
+        for inst in &mut blk.insts {
+            match inst {
+                X64Inst::Jmp(t) | X64Inst::Jcc { target: t, .. } | X64Inst::JmpFcc { target: t, .. } => {
+                    *t = remap[*t as usize];
+                }
+                X64Inst::JmpTable { targets, .. } => {
+                    for t in targets {
+                        *t = remap[*t as usize];
+                    }
+                }
+                X64Inst::Call { lpad: Some(lp), .. } => {
+                    *lp = remap[*lp as usize];
+                }
+                _ => {}
+            }
+        }
+        for s in &mut blk.succs {
+            *s = remap[*s as usize];
+        }
+        new_blocks.push(blk);
+    }
+    mf.blocks = new_blocks;
 }
 
 /// Exact physical XMM register bitmask read by `inst` (including spill stores and `Ret.ret_xmm_mask`).
@@ -6221,5 +6525,115 @@ mod tests {
             "arm b2 before exit b4 must invert to single Jcc(B, 0) fallthrough: {:?}",
             mf.blocks[2].insts
         );
+    }
+
+    #[test]
+    fn wave125_x64_swisstable_preheader_latch_placement_and_no_inloop_nop() {
+        use super::super::mir::{R8, R9, RAX, RBX, RCX, RDI, RDX, RSI};
+        let (rax, rbx, rcx, rdi, rdx, rsi, r8, r9) = (
+            X64Reg::phys(RAX),
+            X64Reg::phys(RBX),
+            X64Reg::phys(RCX),
+            X64Reg::phys(RDI),
+            X64Reg::phys(RDX),
+            X64Reg::phys(RSI),
+            X64Reg::phys(R8),
+            X64Reg::phys(R9),
+        );
+        // Outer loop (`b1`, depth 1) + inner probe loop (`b2`, depth 2) with hit (`b3`) and miss/latch (`b4`)
+        // duplicating the outer latch `cmp rax, r9; jne b1; jmp b5`.
+        // Pass 3.6 + Pass 4 must merge `b3`'s identical latch tail into `b4`, place `[hit, latch]` right before
+        // `hdr` (with `b0` jumping once to `hdr`), and invert `latch` to `je exit` falling straight through into `hdr`!
+        let mut mf = make_func(vec![
+            // b0: preheader (depth 0)
+            X64Block {
+                insts: vec![X64Inst::MovImm { dst: rcx, is64: true, val: 0 }, X64Inst::Jmp(1)],
+                succs: vec![1],
+                loop_depth: 0,
+                is_cold: false,
+            },
+            // b1: outer loop header (depth 1), falls into inner loop b2
+            X64Block {
+                insts: vec![
+                    X64Inst::Load { dst: rsi, size: X64MemSize::U64, mem: X64Mem::BaseDisp { base: rax, disp: 0 } },
+                    X64Inst::Lea { dst: rax, mem: X64Mem::BaseDisp { base: rax, disp: 8 } },
+                    X64Inst::Alu { dst: rbx, is64: true, op: X64AluOp::And, lhs: rsi, rhs: r8 },
+                    X64Inst::Jmp(2),
+                ],
+                succs: vec![2],
+                loop_depth: 1,
+                is_cold: false,
+            },
+            // b2: inner probe loop (depth 2)
+            X64Block {
+                insts: vec![
+                    X64Inst::Load {
+                        dst: rdx,
+                        size: X64MemSize::U8,
+                        mem: X64Mem::Sib { base: rdi, idx: rbx, scale: 1, disp: 0 },
+                    },
+                    X64Inst::CmpImm { is64: false, lhs: rdx, imm: 0 },
+                    X64Inst::Jcc { cc: X64Cc::E, target: 3 },
+                    X64Inst::CmpImm { is64: false, lhs: rdx, imm: 255 },
+                    X64Inst::Jcc { cc: X64Cc::E, target: 4 },
+                    X64Inst::Lea { dst: rbx, mem: X64Mem::BaseDisp { base: rbx, disp: 1 } },
+                    X64Inst::Alu { dst: rbx, is64: true, op: X64AluOp::And, lhs: rbx, rhs: r8 },
+                    X64Inst::Jmp(2),
+                ],
+                succs: vec![3, 4, 2],
+                loop_depth: 2,
+                is_cold: false,
+            },
+            // b3: hit (depth 1), shares identical outer-latch suffix with b4
+            X64Block {
+                insts: vec![
+                    X64Inst::Lea { dst: rcx, mem: X64Mem::Sib { base: rcx, idx: rbx, scale: 1, disp: 1 } },
+                    X64Inst::Cmp { is64: true, lhs: rax, rhs: r9 },
+                    X64Inst::Jcc { cc: X64Cc::Ne, target: 1 },
+                    X64Inst::Jmp(5),
+                ],
+                succs: vec![1, 5],
+                loop_depth: 1,
+                is_cold: false,
+            },
+            // b4: miss/outer latch (depth 1)
+            X64Block {
+                insts: vec![
+                    X64Inst::Cmp { is64: true, lhs: rax, rhs: r9 },
+                    X64Inst::Jcc { cc: X64Cc::Ne, target: 1 },
+                    X64Inst::Jmp(5),
+                ],
+                succs: vec![1, 5],
+                loop_depth: 1,
+                is_cold: false,
+            },
+            // b5: exit (depth 0)
+            X64Block {
+                insts: vec![
+                    X64Inst::Mov { dst: rax, src: rcx, class: X64RegClass::Gpr },
+                    X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
+                ],
+                succs: vec![],
+                loop_depth: 0,
+                is_cold: false,
+            },
+        ]);
+        mf.has_fp = true;
+        mf.saved_gpr_mask = 0b00001; // bit 0 = RBX (written in b1/b2)
+        run(&mut mf);
+        // After Pass 3.6 + Pass 4:
+        // - b0 jumps to b3 (hdr)
+        // - b1 (hit) is just `lea rcx, [rcx + rbx + 1]` falling through into b2 (latch)
+        // - b2 (latch) is `cmp rax, r9; je b5` falling straight through into b3 (hdr) — 0 taken backedge branch!
+        assert_eq!(mf.blocks[1].insts.len(), 1, "hit block must drop duplicate latch tail and fall into latch: {:?}", mf.blocks[1].insts);
+        assert!(
+            matches!(mf.blocks[2].insts.as_slice(), [X64Inst::Cmp { .. }, X64Inst::Jcc { cc: X64Cc::E, target: 5 }]),
+            "outer latch before hdr must invert to single not-taken `je exit` fallthrough: {:?}",
+            mf.blocks[2].insts
+        );
+        // Verify emitted code is valid and has zero `check` violations!
+        assert_eq!(super::super::check::lost_flags(&mf), None);
+        let code = super::super::emit::emit_fn(&mf).expect("emit preheader latch layout");
+        assert!(!code.bytes.is_empty());
     }
 }

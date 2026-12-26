@@ -50,6 +50,11 @@ pub fn deranged_u8(x: RangedU8<1, { u8::MAX }>) {}
 pub fn deranged_i8(x: RangedI8<{ i8::MIN }, { i8::MAX }>) {}
 pub fn deranged_u128(x: RangedU128<1, { u128::MAX }>) {}
 pub fn deranged_i128(x: RangedI128<{ i128::MIN }, { i128::MAX }>) {}
+pub const SLOTS: usize = 4096;
+pub type ArrAlias<T, const N: usize> = [T; N];
+pub struct Wrap<T, const N: usize>([T; N]);
+pub type WrapAlias<T, const N: usize> = Wrap<T, N>;
+pub fn alias_const_item(x: ArrAlias<usize, SLOTS>, y: WrapAlias<u8, SLOTS>) {}
 "#;
 
 #[test]
@@ -93,6 +98,7 @@ fn defaults_read_the_use_sites_arguments() {
             "deranged_i128",
             "fn(defaults::RangedI128<170141183460469231731687303715884105728, 170141183460469231731687303715884105727>)",
         ),
+        ("alias_const_item", "fn([usize; {const ..}], defaults::Wrap<u8, {const ..}>)"),
     ];
     for (name, ty) in want {
         let line = sig(name);

@@ -2764,3 +2764,85 @@ fn wave124_slp_glam_packed_i64_f32_phis_and_cross_block_vecpack_live_jit() {
         assert_eq!(dst_b, src_b, "live JIT cross-block VecPack mismatch!");
     }
 }
+
+/// Wave 125: Verifies O(N) `fold_vec_packs` eliminates (1) `VecInsert(VecSplat(Const), 1, Const)` -> `VecConst`,
+/// (2) `VecInsert(VecSplat(VecExtract(0, VecSplat(I8, x))), 1, same)` -> `Copy(VecSplat(I8, x))`, and
+/// (3) adjacent `Load(I64, p, 0) + Load(I64, p, 8)` -> `VecLoad` with live M5 `MAP_JIT` verification!
+#[test]
+fn wave125_fold_vec_packs_const_splat_and_load_live_jit() {
+    use crate::ir::{AbiReg, VecBinOp, VecElem};
+
+    let mut f = SsaFn::new(0, "fold_packs".into());
+    let b0 = f.new_block();
+    let pin = f.new_val(Ty::Ptr);
+    let pout = f.new_val(Ty::Ptr);
+    let needle = f.new_val(Ty::I8);
+    f.params = vec![
+        (AbiReg::Gpr(0), Ty::Ptr, pin),
+        (AbiReg::Gpr(1), Ty::Ptr, pout),
+        (AbiReg::Gpr(2), Ty::I8, needle),
+    ];
+    let clo = f.new_val(Ty::I64);
+    let chi = f.new_val(Ty::I64);
+    let sp_c = f.new_val(Ty::V128);
+    let vc = f.new_val(Ty::V128);
+    let sp_n = f.new_val(Ty::V128);
+    let ex_n = f.new_val(Ty::I64);
+    let sp_n2 = f.new_val(Ty::V128);
+    let vn = f.new_val(Ty::V128);
+    let l0 = f.new_val(Ty::I64);
+    let l1 = f.new_val(Ty::I64);
+    let sp_l = f.new_val(Ty::V128);
+    let vl = f.new_val(Ty::V128);
+    let x1 = f.new_val(Ty::V128);
+    let x2 = f.new_val(Ty::V128);
+    f.blocks[b0.index()].insts = vec![
+        Inst::Param { dst: pin, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+        Inst::Param { dst: pout, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+        Inst::Param { dst: needle, ty: Ty::I8, reg: AbiReg::Gpr(2) },
+        Inst::Const { dst: clo, ty: Ty::I64, val: 0x0706_0504_0302_0100 },
+        Inst::Const { dst: chi, ty: Ty::I64, val: 0x0F0E_0D0C_0B0A_0908 },
+        Inst::VecSplat { dst: sp_c, elem: VecElem::I64, src: clo },
+        Inst::VecInsert { dst: vc, elem: VecElem::I64, vec: sp_c, lane: 1, val: chi },
+        Inst::VecSplat { dst: sp_n, elem: VecElem::I8, src: needle },
+        Inst::VecExtract { dst: ex_n, dst_ty: Ty::I64, elem: VecElem::I64, vec: sp_n, lane: 0 },
+        Inst::VecSplat { dst: sp_n2, elem: VecElem::I64, src: ex_n },
+        Inst::VecInsert { dst: vn, elem: VecElem::I64, vec: sp_n2, lane: 1, val: ex_n },
+        Inst::Load { dst: l0, ty: Ty::I64, ptr: pin, off: 0 },
+        Inst::Load { dst: l1, ty: Ty::I64, ptr: pin, off: 8 },
+        Inst::VecSplat { dst: sp_l, elem: VecElem::I64, src: l0 },
+        Inst::VecInsert { dst: vl, elem: VecElem::I64, vec: sp_l, lane: 1, val: l1 },
+        Inst::VecBin { dst: x1, elem: VecElem::I8, op: VecBinOp::Xor, lhs: vl, rhs: vc },
+        Inst::VecBin { dst: x2, elem: VecElem::I8, op: VecBinOp::Add, lhs: x1, rhs: vn },
+        Inst::VecStore { ptr: pout, off: 0, val: x2 },
+    ];
+    f.blocks[b0.index()].term = Terminator::Ret(vec![]);
+    f.verify().unwrap();
+
+    let mut fv = f.clone();
+    assert!(runs_of_stores(&mut fv, OptTarget::Arm64Macos) >= 3);
+    fv.verify().unwrap();
+    let insts = &fv.blocks[b0.index()].insts;
+    assert!(insts.iter().any(|i| matches!(i, Inst::VecConst { lo: 0x0706_0504_0302_0100, hi: 0x0F0E_0D0C_0B0A_0908, .. })), "must fold Const pair -> VecConst");
+    assert!(insts.iter().any(|i| matches!(i, Inst::VecLoad { .. })), "must fold adjacent Load(I64) -> VecLoad");
+    assert!(!insts.iter().any(|i| matches!(i, Inst::VecInsert { .. } | Inst::VecExtract { .. } | Inst::Load { .. })), "must eliminate all VecInsert/VecExtract/Load(I64):\n{}", crate::dump::text(&fv));
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        use crate::vectorize::neon_tests::jit;
+        let j = jit(vec![
+            crate::emit_a64::compile_fn(&f).unwrap(),
+            crate::emit_a64::compile_fn(&fv).unwrap(),
+        ]);
+        let fs: extern "C" fn(*const u8, *mut u8, u8) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let fv_fn: extern "C" fn(*const u8, *mut u8, u8) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        let inp: [u8; 16] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
+        let (mut o0, mut o1) = ([0u8; 16], [0u8; 16]);
+        fs(inp.as_ptr(), o0.as_mut_ptr(), 7);
+        fv_fn(inp.as_ptr(), o1.as_mut_ptr(), 7);
+        assert_eq!(o0, o1, "live JIT fold_vec_packs mismatch!");
+    }
+}

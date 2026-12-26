@@ -470,6 +470,7 @@ mod tests {
     /// never has more in flight.
     #[test]
     fn at_most_max_live_command_buffers_are_in_flight() {
+        let _excl = crate::guard::test_exclusive_lock();
         let mut ctx = MetalContext::empty().unwrap();
         ops::register(&mut ctx).unwrap();
         let buf = ctx.alloc_buffer::<u32>(1024).unwrap();
@@ -489,6 +490,7 @@ mod tests {
     /// work goes before the next batch of a search that always has one ready.
     #[test]
     fn searches_and_other_work_take_turns() {
+        let _excl = crate::guard::test_exclusive_lock();
         let end = |queued| {
             end_turn(&mut lock(&FLIGHTS), queued);
             if WAITERS.load(Acquire) != 0 {
@@ -529,6 +531,7 @@ mod tests {
     /// A batch of `commit_notify` from one context waits for a command buffer of another, and the other way around.
     #[test]
     fn a_search_batch_waits_for_other_contexts() {
+        let _excl = crate::guard::test_exclusive_lock();
         let (a, mut b) = (MetalContext::empty().unwrap(), MetalContext::empty().unwrap());
         ops::register(&mut b).unwrap();
         let buf = b.alloc_buffer::<u32>(1024).unwrap();
@@ -568,6 +571,7 @@ mod tests {
     /// running, with its kernel's name; once it completed, with its queue and GPU times.
     #[test]
     fn the_report_tells_queued_from_completed_and_names_the_kernels() {
+        let _excl = crate::guard::test_exclusive_lock();
         let mut ctx = MetalContext::empty().unwrap();
         ops::register(&mut ctx).unwrap();
         let buf = ctx.alloc_buffer::<u32>(1024).unwrap();

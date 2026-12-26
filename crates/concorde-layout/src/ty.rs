@@ -16,6 +16,10 @@ const MAX_DEPTH: u32 = 400;
 pub struct LayoutCx<C: TyCx> {
     pub tcx: C,
     cache: FxMap<C::Ty, Result<L, LayoutError>>,
+    /// Active by-value types currently being laid out on the call stack (detects direct & mutual
+    /// infinite-size cycles like `struct Loop(Loop)` at depth 1 instead of recursing `MAX_DEPTH`
+    /// frames deep and overflowing `-O0` 2 MiB test-thread stacks!).
+    visiting: Vec<C::Ty>,
     depth: u32,
     /// Layouts shared with other contexts (`LayoutTable`): looked up before one is computed, and a computed one put
     /// there, for the types `TyCx::shared_index` gives a place in it.
@@ -58,11 +62,18 @@ enum Tail {
 
 impl<C: TyCx> LayoutCx<C> {
     pub fn new(tcx: C) -> Self {
-        LayoutCx { tcx, cache: FxMap::default(), depth: 0, table: None, policy: LayoutPolicy::RustcExact }
+        LayoutCx {
+            tcx,
+            cache: FxMap::default(),
+            visiting: Vec::new(),
+            depth: 0,
+            table: None,
+            policy: LayoutPolicy::RustcExact,
+        }
     }
 
     pub fn with_policy(tcx: C, policy: LayoutPolicy) -> Self {
-        LayoutCx { tcx, cache: FxMap::default(), depth: 0, table: None, policy }
+        LayoutCx { tcx, cache: FxMap::default(), visiting: Vec::new(), depth: 0, table: None, policy }
     }
 
     pub fn policy(&self) -> LayoutPolicy {
@@ -111,12 +122,14 @@ impl<C: TyCx> LayoutCx<C> {
             self.cache.insert(t, Ok(l.clone()));
             return Ok(l);
         }
-        if self.depth >= MAX_DEPTH {
+        if self.depth >= MAX_DEPTH || self.visiting.contains(&t) {
             return Err(LayoutError::TooDeep);
         }
+        self.visiting.push(t);
         self.depth += 1;
         let r = self.uncached(t).map(std::sync::Arc::new);
         self.depth -= 1;
+        self.visiting.pop();
         if let (Ok(l), Some(tb), Some(i)) = (&r, &self.table, self.tcx.shared_index(t)) {
             tb.put(i, l);
         }
@@ -654,11 +667,28 @@ mod tests {
                         maybe_unsized: false,
                         special_no_niche: false,
                     })),
-                    // 5: struct Loop(Loop); (infinite size)
+                    // 5: struct Loop(Loop); (direct infinite size)
                     5 => Kind::Adt(Rc::new(Adt {
                         kind: AdtKind::Struct,
                         repr: Repr::default(),
                         variants: vec![vec![5]],
+                        discrs: vec![],
+                        maybe_unsized: false,
+                        special_no_niche: false,
+                    })),
+                    // 6 <-> 7: struct MutualA(MutualB); struct MutualB(MutualA); (mutual infinite size)
+                    6 => Kind::Adt(Rc::new(Adt {
+                        kind: AdtKind::Struct,
+                        repr: Repr::default(),
+                        variants: vec![vec![7]],
+                        discrs: vec![],
+                        maybe_unsized: false,
+                        special_no_niche: false,
+                    })),
+                    7 => Kind::Adt(Rc::new(Adt {
+                        kind: AdtKind::Struct,
+                        repr: Repr::default(),
+                        variants: vec![vec![6]],
                         discrs: vec![],
                         maybe_unsized: false,
                         special_no_niche: false,
@@ -676,5 +706,7 @@ mod tests {
         assert_eq!(cx.layout_of(3).unwrap_err(), LayoutError::ReprConflict);
         assert_eq!(cx.layout_of(4).unwrap_err(), LayoutError::ReprConflict);
         assert_eq!(cx.layout_of(5).unwrap_err(), LayoutError::TooDeep);
+        assert_eq!(cx.layout_of(6).unwrap_err(), LayoutError::TooDeep);
+        assert_eq!(cx.layout_of(7).unwrap_err(), LayoutError::TooDeep);
     }
 }

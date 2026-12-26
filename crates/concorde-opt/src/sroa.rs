@@ -87,6 +87,13 @@ fn run_with_attrs_pass(
     // `decompose_mixed_width_slots` only rewrites unescaped `SlotLoad`/`SlotStore`s and never changes
     // `StackAddr`/`Load`/`Store`/`MemCpy`/`Call`, so `esc_ranges` stays valid for `split_aggregate_slots`.
     progress += split_aggregate_slots(f, &esc_ranges);
+    // Phase 5 (Stage-2 / `-O2+` only when interprocedural `FnAttrs` are available — zero Stage-1 `lift` overhead!):
+    // Promote hot scalar fields of uncaptured escaped structs (e.g. `MetadataDecodeContext.opaque.current` in
+    // `provide_extern::generics_of` & `Ty::decode`, or `Vec.len` in `Lexer::lex_token_trees`) into non-escaping
+    // shadow slots synced ONLY around `no_capture` calls/sync ops so `mem2reg` promotes every diamond & loop to GPRs!
+    if let Some(fa) = attrs {
+        progress += promote_uncaptured_escaped_fields(f, fa, &esc_ranges, rpo_opt);
+    }
     progress
 }
 
@@ -1448,7 +1455,23 @@ fn rewrite_stack_addr_derefs(
     let mut slot_ptr: FxMap<(u32, u32), (SlotId, i64)> = FxMap::default();
     let mut slot_const: FxMap<(u32, u32), u64> = FxMap::default();
     let mut rewrites = 0usize;
-    let mut has_ptr_slot_store = false;
+    let mut ptr_slot_stores: Vec<(SlotId, u32)> = Vec::new();
+    let mut dyn_stack_ptr: Vec<bool> = Vec::new();
+    let mut direct_esc_off: Vec<u32> = vec![u32::MAX; ns];
+    let mark_direct_esc = |deo: &mut [u32], orig: Option<(SlotId, i64)>| {
+        if let Some((s, off)) = orig {
+            let eo = if off < 0 { 0 } else { (off as u64).min(u32::MAX as u64) as u32 };
+            if eo < deo[s.index()] {
+                deo[s.index()] = eo;
+            }
+        }
+    };
+    let mark_dyn_ptr = |dsp: &mut Vec<bool>, nv: usize, dst: Val| {
+        if dsp.is_empty() {
+            dsp.resize(nv, false);
+        }
+        dsp[dst.index()] = true;
+    };
     for &bb in rpo {
         let bi = bb.index();
         slot_ptr.clear();
@@ -1514,6 +1537,8 @@ fn rewrite_stack_addr_derefs(
                     }
                     if let Some(o) = ptr_origin[src.index()] {
                         ptr_origin[dst.index()] = Some(o);
+                    } else if !dyn_stack_ptr.is_empty() && dyn_stack_ptr[src.index()] {
+                        dyn_stack_ptr[dst.index()] = true;
                     }
                 }
                 Inst::Select { dst, tval, fval, .. } => {
@@ -1521,6 +1546,11 @@ fn rewrite_stack_addr_derefs(
                         && o1 == o2
                     {
                         ptr_origin[dst.index()] = Some(o1);
+                    } else if ptr_origin[tval.index()].is_some()
+                        || ptr_origin[fval.index()].is_some()
+                        || (!dyn_stack_ptr.is_empty() && (dyn_stack_ptr[tval.index()] || dyn_stack_ptr[fval.index()]))
+                    {
+                        mark_dyn_ptr(&mut dyn_stack_ptr, nv, dst);
                     }
                 }
                 Inst::SlotStore { ty, slot, off, val } => {
@@ -1531,11 +1561,13 @@ fn rewrite_stack_addr_derefs(
                     if ty.bytes() == 8 {
                         let sole = is_sole_8b_write(slot, off);
                         if let Some(orig) = ptr_origin[val.index()] {
-                            has_ptr_slot_store = true;
+                            ptr_slot_stores.push((slot, off.saturating_add(8)));
                             slot_ptr.insert((slot.0, off), orig);
                             if sole {
                                 sole_slot_ptr.insert((slot.0, off), (bb, ii, orig));
                             }
+                        } else if !dyn_stack_ptr.is_empty() && dyn_stack_ptr[val.index()] {
+                            ptr_slot_stores.push((slot, off.saturating_add(8)));
                         }
                         if let Some(c) = const_val[val.index()] {
                             slot_const.insert((slot.0, off), c);
@@ -1585,6 +1617,7 @@ fn rewrite_stack_addr_derefs(
                     slot_ptr.retain(|&(s, o), _| s != dst_slot.0 || o + 8 <= lo || o >= hi);
                     slot_const.retain(|&(s, o), _| s != dst_slot.0 || o + 8 <= lo || o >= hi);
                     for (no, orig) in snap_ptr {
+                        ptr_slot_stores.push((dst_slot, no.saturating_add(8)));
                         slot_ptr.insert((dst_slot.0, no), orig);
                     }
                     for (no, c) in snap_const {
@@ -1616,6 +1649,8 @@ fn rewrite_stack_addr_derefs(
                                 const_val[dst.index()] = Some(c);
                             }
                         }
+                    } else {
+                        mark_direct_esc(&mut direct_esc_off, ptr_origin[ptr.index()]);
                     }
                 }
                 Inst::Store { ty, ptr, off, val } => {
@@ -1633,14 +1668,18 @@ fn rewrite_stack_addr_derefs(
                         slot_const.retain(|&(s, o), _| s != slot.0 || o + 8 <= lo || o >= hi);
                         if ty.bytes() == 8 {
                             if let Some(orig) = ptr_origin[val.index()] {
-                                has_ptr_slot_store = true;
+                                ptr_slot_stores.push((slot, rel.saturating_add(8)));
                                 slot_ptr.insert((slot.0, rel), orig);
+                            } else if !dyn_stack_ptr.is_empty() && dyn_stack_ptr[val.index()] {
+                                ptr_slot_stores.push((slot, rel.saturating_add(8)));
                             }
                             if let Some(c) = const_val[val.index()] {
                                 slot_const.insert((slot.0, rel), c);
                             }
                         }
                     } else {
+                        mark_direct_esc(&mut direct_esc_off, ptr_origin[ptr.index()]);
+                        mark_direct_esc(&mut direct_esc_off, ptr_origin[val.index()]);
                         slot_ptr.clear();
                         slot_const.clear();
                     }
@@ -1682,12 +1721,15 @@ fn rewrite_stack_addr_derefs(
                         slot_ptr.retain(|&(s, o), _| s != ds.0 || o + 8 <= drel || o >= hi);
                         slot_const.retain(|&(s, o), _| s != ds.0 || o + 8 <= drel || o >= hi);
                         for (no, orig) in snap_ptr {
+                            ptr_slot_stores.push((ds, no.saturating_add(8)));
                             slot_ptr.insert((ds.0, no), orig);
                         }
                         for (no, c) in snap_const {
                             slot_const.insert((ds.0, no), c);
                         }
                     } else {
+                        mark_direct_esc(&mut direct_esc_off, ptr_origin[dst.index()]);
+                        mark_direct_esc(&mut direct_esc_off, ptr_origin[src.index()]);
                         slot_ptr.clear();
                         slot_const.clear();
                     }
@@ -1711,6 +1753,8 @@ fn rewrite_stack_addr_derefs(
                                 const_val[dst.index()] = Some(cv);
                             }
                         }
+                    } else {
+                        mark_direct_esc(&mut direct_esc_off, ptr_origin[base.index()]);
                     }
                 }
                 Inst::StoreIdx { ty, base, idx, scale, val } => {
@@ -1730,24 +1774,41 @@ fn rewrite_stack_addr_derefs(
                         slot_const.retain(|&(s, o), _| s != slot.0 || o + 8 <= lo || o >= hi);
                         if ty.bytes() == 8 {
                             if let Some(orig) = ptr_origin[val.index()] {
-                                has_ptr_slot_store = true;
+                                ptr_slot_stores.push((slot, rel.saturating_add(8)));
                                 slot_ptr.insert((slot.0, rel), orig);
+                            } else if !dyn_stack_ptr.is_empty() && dyn_stack_ptr[val.index()] {
+                                ptr_slot_stores.push((slot, rel.saturating_add(8)));
                             }
                             if let Some(cv) = const_val[val.index()] {
                                 slot_const.insert((slot.0, rel), cv);
                             }
                         }
                     } else {
+                        mark_direct_esc(&mut direct_esc_off, ptr_origin[base.index()]);
+                        mark_direct_esc(&mut direct_esc_off, ptr_origin[val.index()]);
                         slot_ptr.clear();
                         slot_const.clear();
                     }
                 }
-                Inst::Call(_)
-                | Inst::AtomicStore { .. }
-                | Inst::AtomicRmw { .. }
-                | Inst::AtomicCas { .. }
-                | Inst::Fence { .. }
-                | Inst::VecStore { .. } => {
+                Inst::Call(ref ci) => {
+                    for &(_, _, a) in &ci.args {
+                        mark_direct_esc(&mut direct_esc_off, ptr_origin[a.index()]);
+                    }
+                    slot_ptr.clear();
+                    slot_const.clear();
+                }
+                Inst::AtomicStore { val, .. } | Inst::AtomicRmw { val, .. } => {
+                    mark_direct_esc(&mut direct_esc_off, ptr_origin[val.index()]);
+                    slot_ptr.clear();
+                    slot_const.clear();
+                }
+                Inst::AtomicCas { expected, desired, .. } => {
+                    mark_direct_esc(&mut direct_esc_off, ptr_origin[expected.index()]);
+                    mark_direct_esc(&mut direct_esc_off, ptr_origin[desired.index()]);
+                    slot_ptr.clear();
+                    slot_const.clear();
+                }
+                Inst::Fence { .. } | Inst::VecStore { .. } => {
                     slot_ptr.clear();
                     slot_const.clear();
                 }
@@ -1756,6 +1817,8 @@ fn rewrite_stack_addr_derefs(
                         && let Some(no) = off.checked_add(imm as i64)
                     {
                         ptr_origin[dst.index()] = Some((slot, no));
+                    } else if !dyn_stack_ptr.is_empty() && dyn_stack_ptr[lhs.index()] {
+                        dyn_stack_ptr[dst.index()] = true;
                     }
                 }
                 Inst::IntBinImm { dst, op: IntBinOp::Sub, lhs, imm, .. } => {
@@ -1763,6 +1826,8 @@ fn rewrite_stack_addr_derefs(
                         && let Some(no) = off.checked_sub(imm as i64)
                     {
                         ptr_origin[dst.index()] = Some((slot, no));
+                    } else if !dyn_stack_ptr.is_empty() && dyn_stack_ptr[lhs.index()] {
+                        dyn_stack_ptr[dst.index()] = true;
                     }
                 }
                 Inst::IntBin { dst, op: IntBinOp::Add, lhs, rhs, .. } => {
@@ -1776,6 +1841,11 @@ fn rewrite_stack_addr_derefs(
                         && let Some(no) = off.checked_add(c as i64)
                     {
                         ptr_origin[dst.index()] = Some((slot, no));
+                    } else if ptr_origin[lhs.index()].is_some()
+                        || ptr_origin[rhs.index()].is_some()
+                        || (!dyn_stack_ptr.is_empty() && (dyn_stack_ptr[lhs.index()] || dyn_stack_ptr[rhs.index()]))
+                    {
+                        mark_dyn_ptr(&mut dyn_stack_ptr, nv, dst);
                     }
                 }
                 Inst::PtrIdx { dst, base, idx, scale } => {
@@ -1785,11 +1855,16 @@ fn rewrite_stack_addr_derefs(
                         && let Some(no) = off.checked_add(delta)
                     {
                         ptr_origin[dst.index()] = Some((slot, no));
+                    } else if ptr_origin[base.index()].is_some()
+                        || (!dyn_stack_ptr.is_empty() && dyn_stack_ptr[base.index()])
+                    {
+                        mark_dyn_ptr(&mut dyn_stack_ptr, nv, dst);
                     }
                 }
                 _ => {}
             }
         }
+        f.blocks[bi].term.for_each_use(|v| mark_direct_esc(&mut direct_esc_off, ptr_origin[v.index()]));
         visited[bi] = true;
         if !slot_ptr.is_empty() {
             out_ptr[bi] = Some(slot_ptr.clone());
@@ -1804,11 +1879,18 @@ fn rewrite_stack_addr_derefs(
     // so `StackAddr` dies and SROA + `mem2reg` promote the entire struct to pure registers (0 stack bytes!).
     rewrites += dissolve_vec_slot_ops(f, &mut ptr_origin, &const_val);
 
-    // Iteratively DCE dead pure pointer ops, dead `SlotLoad`s, and provably-dead pointer-temp `SlotStore`s ONLY when
-    // derefs were rewritten OR a `StackAddr` was stored into a `SlotStore` (e.g. `vsimd::tools::transmute_copy(&a)`),
-    // and count ONLY dissolved `StackAddr`s toward `rewrites` so we never trigger spurious extra SROA rounds!
-    if force_dce || rewrites > 0 || has_ptr_slot_store {
-        rewrites += dce_dead_pure_addr_ops(f, &ptr_origin);
+    // Iteratively DCE dead pure pointer ops, dead `SlotLoad`s, and (ONLY when a stack-derived pointer was stored
+    // into a `SlotStore` strictly below any directly-escaping `StackAddr` on that slot!) provably-dead pointer-temp
+    // `SlotStore`s. Skips Step 2's fixed-point escape analysis on 99.5%+ of `rustc` functions while keeping `vsimd`
+    // dead `tc(&a)` frame dissolution 100% intact! Only bump `rewrites` by 1 when `rewrites == 0 && dissolved > 0`
+    // so we never inflate SROA site counts!
+    let has_cand_ptr_slot_store =
+        !ptr_slot_stores.is_empty() && ptr_slot_stores.iter().any(|&(s, hi)| hi <= direct_esc_off[s.index()]);
+    if force_dce || rewrites > 0 || has_cand_ptr_slot_store {
+        let dissolved = dce_dead_pure_addr_ops(f, &ptr_origin, has_cand_ptr_slot_store);
+        if rewrites == 0 && dissolved > 0 {
+            rewrites += 1;
+        }
     }
     (rewrites, ptr_origin)
 }
@@ -2096,11 +2178,11 @@ fn overlaps_merged(v: &[(u32, u32)], lo: u32, hi: u32) -> bool {
     idx > 0 && v[idx - 1].1 > lo
 }
 
-/// Iteratively DCEs dead pure address ops (Step 1, O(N) compaction) and dead unread `SlotStore`s holding
-/// non-escaping `StackAddr` pointer temps (Step 2, O(N) compaction + merged read intervals). Returns ONLY the
-/// number of dissolved `Inst::StackAddr` instructions so ordinary scalar DCE never inflates SROA site counts
-/// or triggers redundant `sroa`/`mem2reg` rounds!
-fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) -> usize {
+/// Iteratively DCEs dead pure address ops (Step 1, O(N) compaction) and, when `run_step2` is true, dead unread
+/// `SlotStore`s holding non-escaping `StackAddr` pointer temps (Step 2, O(N) compaction + merged read intervals).
+/// Returns ONLY the number of dissolved `Inst::StackAddr` instructions so ordinary scalar DCE never inflates SROA
+/// site counts or triggers redundant `sroa`/`mem2reg` rounds!
+fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>], run_step2: bool) -> usize {
     let nv = f.val_ty.len();
     let ns = f.slots.len();
     let mut uses = vec![0u32; nv];
@@ -2169,6 +2251,9 @@ fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>]) -
                     k
                 });
             }
+        }
+        if !run_step2 {
+            continue;
         }
 
         // 2. Delete `SlotStore(s, off, ptr_val)` where NO live `SlotLoad`/`SlotCopy` reads `[off, off + sz)` on `s`
@@ -2711,9 +2796,10 @@ fn scalarize_slot_copies(
     }
 
     if scalarized > 0 {
-        // Delete now-unused `StackAddr`s and dead unread `SlotStore`s from scalarized `SlotCopy`/`MemCpy`s
-        // BEFORE Phase 3/4 checks `min_esc_off`, unlocking immediate `mem2reg` promotion!
-        let _ = dce_dead_pure_addr_ops(f, ptr_origin);
+        // Delete now-unused `StackAddr`s from scalarized `SlotCopy`/`MemCpy`s BEFORE Phase 3/4 checks
+        // `esc_ranges` (Step 1 only; if any dead pointer-temp `SlotStore` remains, the next `sroa` round's
+        // `rewrite_stack_addr_derefs` runs Step 2!).
+        let _ = dce_dead_pure_addr_ops(f, ptr_origin, false);
     }
 
     scalarized
@@ -3392,6 +3478,714 @@ fn split_aggregate_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) -> usize
     }
 
     created
+}
+
+/// Wave 125 (`#3560` #6/#8, `#3564` #2): Shadow-register promotion for hot scalar fields of **uncaptured**
+/// escaped stack slots (`MetadataDecodeContext.opaque.current`, `Lexer` / `Vec` headers, `serde_json` parsers).
+///
+/// When an escaped slot `s` is never captured into memory on normal execution paths (only passed to `no_capture`
+/// direct calls or synced via exact `MemCpy`/`Load`/`Store`/`SlotCopy`), any heavily-accessed uniform scalar field
+/// `(s, off, ty)` overlapping `esc_ranges[s]` is redirected to a fresh non-escaping shadow slot `shadow` (which
+/// `mem2reg` immediately promotes to pure GPRs + `Phi`s across all diamonds and LEB128/push loops!), emitting
+/// minimal writebacks before and reloads after the few sync points that actually observe/mutate `[off, off + sz)`.
+fn promote_uncaptured_escaped_fields(
+    f: &mut SsaFn,
+    attrs: &[FnAttrs],
+    esc_ranges: &[Vec<(u32, u32)>],
+    rpo_hint: Option<&[BlockId]>,
+) -> usize {
+    const MAX_SHADOW_FIELDS: usize = 8;
+    let ns = f.slots.len();
+    let nb = f.blocks.len();
+    if ns == 0 || nb == 0 || nb > 512 {
+        return 0;
+    }
+    if !f.slots.iter().any(|s| !s.dead && s.escaped) {
+        return 0;
+    }
+
+    // 1. Identify unwind-only landing-pad blocks (`lpad_reach`). Bail conservatively if any catching landing pad
+    //    exists or any landing-pad block can reach a normal `Ret` / `TailCall`.
+    let mut lpad_reach = vec![false; nb];
+    let mut wl: Vec<usize> = Vec::new();
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            if let Inst::Call(ref ci) = *inst
+                && let Some(lp) = ci.lpad
+            {
+                if ci.lpad_catch {
+                    return 0;
+                }
+                let li = lp.index();
+                if li < nb && !lpad_reach[li] {
+                    lpad_reach[li] = true;
+                    wl.push(li);
+                }
+            }
+        }
+    }
+    while let Some(bi) = wl.pop() {
+        if matches!(f.blocks[bi].term, Terminator::Ret(_) | Terminator::TailCall { .. }) {
+            return 0;
+        }
+        f.blocks[bi].for_each_succ(|s| {
+            let si = s.index();
+            if si < nb && !lpad_reach[si] {
+                lpad_reach[si] = true;
+                wl.push(si);
+            }
+        });
+    }
+
+    let owned_rpo;
+    let rpo: &[BlockId] = match rpo_hint {
+        Some(r) if !r.is_empty() => r,
+        _ => {
+            owned_rpo = f.rpo();
+            &owned_rpo
+        }
+    };
+    let mut rpo_pos = vec![u32::MAX; nb];
+    for (idx, &bb) in rpo.iter().enumerate() {
+        rpo_pos[bb.index()] = idx as u32;
+    }
+    // Lightweight predecessor count + unique predecessor + loop-block detector.
+    let mut pred_cnt = vec![0u32; nb];
+    let mut sole_pred = vec![BlockId(u32::MAX); nb];
+    let mut in_loop = vec![false; nb];
+    for &bb in rpo {
+        let bi = bb.index();
+        let bp = rpo_pos[bi];
+        f.blocks[bi].for_each_succ(|s| {
+            let si = s.index();
+            if si < nb {
+                pred_cnt[si] = pred_cnt[si].saturating_add(1);
+                sole_pred[si] = bb;
+                if rpo_pos[si] <= bp {
+                    in_loop[bi] = true;
+                    in_loop[si] = true;
+                }
+            }
+        });
+    }
+
+    // 2. Single RPO pass tracking exact `(slot, off)` origins of `StackAddr`-derived values + `slot_captured`
+    //    on normal execution paths, plus `slot_used_in_lpad` on unwind-only landing-pad blocks.
+    let nv = f.val_ty.len();
+    let mut const_val: Vec<Option<i64>> = vec![None; nv];
+    let mut ptr_origin: Vec<Option<(SlotId, i64)>> = vec![None; nv];
+    let mut slot_captured: Vec<bool> = f.slots.iter().map(|s| s.dead || !s.escaped).collect();
+    let mut slot_used_in_lpad = vec![false; ns];
+
+    for &bb in rpo {
+        let bi = bb.index();
+        let is_lp = lpad_reach[bi];
+        for inst in &f.blocks[bi].insts {
+            if is_lp {
+                match *inst {
+                    Inst::StackAddr { slot, .. } | Inst::SlotLoad { slot, .. } | Inst::SlotStore { slot, .. } => {
+                        slot_used_in_lpad[slot.index()] = true;
+                    }
+                    Inst::SlotCopy { dst_slot, src_slot, .. } => {
+                        slot_used_in_lpad[dst_slot.index()] = true;
+                        slot_used_in_lpad[src_slot.index()] = true;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            match *inst {
+                Inst::Const { dst, val, .. } => {
+                    const_val[dst.index()] = Some(val as i64);
+                }
+                Inst::StackAddr { dst, slot, off } => {
+                    ptr_origin[dst.index()] = Some((slot, off as i64));
+                }
+                Inst::Copy { dst, src, .. } => {
+                    const_val[dst.index()] = const_val[src.index()];
+                    ptr_origin[dst.index()] = ptr_origin[src.index()];
+                }
+                Inst::Bitcast { dst, dst_ty, src }
+                    if matches!(dst_ty, Ty::Ptr | Ty::I64)
+                        && matches!(f.val_ty[src.index()], Ty::Ptr | Ty::I64) =>
+                {
+                    const_val[dst.index()] = const_val[src.index()];
+                    ptr_origin[dst.index()] = ptr_origin[src.index()];
+                }
+                Inst::IntBinImm { dst, ty, op: IntBinOp::Add, lhs, imm } if matches!(ty, Ty::Ptr | Ty::I64) => {
+                    if let Some((s, off)) = ptr_origin[lhs.index()] {
+                        if let Some(no) = off.checked_add(imm as i64) {
+                            ptr_origin[dst.index()] = Some((s, no));
+                        } else {
+                            slot_captured[s.index()] = true;
+                        }
+                    }
+                }
+                Inst::IntBinImm { dst, ty, op: IntBinOp::Sub, lhs, imm } if matches!(ty, Ty::Ptr | Ty::I64) => {
+                    if let Some((s, off)) = ptr_origin[lhs.index()] {
+                        if let Some(no) = off.checked_sub(imm as i64) {
+                            ptr_origin[dst.index()] = Some((s, no));
+                        } else {
+                            slot_captured[s.index()] = true;
+                        }
+                    }
+                }
+                Inst::IntBin { dst, ty, op: IntBinOp::Add, lhs, rhs } if matches!(ty, Ty::Ptr | Ty::I64) => {
+                    if let (Some((s, off)), Some(k)) = (ptr_origin[lhs.index()], const_val[rhs.index()]) {
+                        if let Some(no) = off.checked_add(k) {
+                            ptr_origin[dst.index()] = Some((s, no));
+                        } else {
+                            slot_captured[s.index()] = true;
+                        }
+                    } else if let (Some(k), Some((s, off))) = (const_val[lhs.index()], ptr_origin[rhs.index()]) {
+                        if let Some(no) = off.checked_add(k) {
+                            ptr_origin[dst.index()] = Some((s, no));
+                        } else {
+                            slot_captured[s.index()] = true;
+                        }
+                    } else {
+                        if let Some((s, _)) = ptr_origin[lhs.index()] {
+                            slot_captured[s.index()] = true;
+                        }
+                        if let Some((s, _)) = ptr_origin[rhs.index()] {
+                            slot_captured[s.index()] = true;
+                        }
+                    }
+                }
+                Inst::PtrIdx { dst, base, idx, scale } => {
+                    if let Some((s, _)) = ptr_origin[idx.index()] {
+                        slot_captured[s.index()] = true;
+                    }
+                    if let Some((s, off)) = ptr_origin[base.index()] {
+                        if let Some(iv) = const_val[idx.index()]
+                            && scale <= 4
+                            && let Some(delta) = iv.checked_shl(scale as u32)
+                            && let Some(no) = off.checked_add(delta)
+                        {
+                            ptr_origin[dst.index()] = Some((s, no));
+                        } else {
+                            slot_captured[s.index()] = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Verify no normal-path instruction, Phi, or Terminator captures any candidate slot!
+    for &bb in rpo {
+        let bi = bb.index();
+        if lpad_reach[bi] {
+            continue;
+        }
+        let blk = &f.blocks[bi];
+        for phi in &blk.phis {
+            for &(_, v) in &phi.args {
+                if let Some((s, _)) = ptr_origin[v.index()] {
+                    slot_captured[s.index()] = true;
+                }
+            }
+        }
+        blk.term.for_each_use(|v| {
+            if let Some((s, _)) = ptr_origin[v.index()] {
+                slot_captured[s.index()] = true;
+            }
+        });
+        for inst in &blk.insts {
+            match *inst {
+                Inst::StackAddr { .. }
+                | Inst::SlotLoad { .. }
+                | Inst::SlotCopy { .. }
+                | Inst::Copy { .. }
+                | Inst::Bitcast { .. }
+                | Inst::IntBinImm { op: IntBinOp::Add | IntBinOp::Sub, .. }
+                | Inst::IntBin { op: IntBinOp::Add, .. }
+                | Inst::PtrIdx { .. }
+                | Inst::ICmp { .. }
+                | Inst::ICmpImm { .. } => {}
+                Inst::SlotStore { val, .. } => {
+                    if let Some((s, _)) = ptr_origin[val.index()] {
+                        slot_captured[s.index()] = true;
+                    }
+                }
+                Inst::Load { .. } | Inst::VecLoad { .. } | Inst::MemCpy { .. } => {}
+                Inst::Store { val, .. } | Inst::VecStore { val, .. } => {
+                    if let Some((s, _)) = ptr_origin[val.index()] {
+                        slot_captured[s.index()] = true;
+                    }
+                }
+                Inst::Call(ref ci) => match ci.target {
+                    CallTarget::Direct(cid) if (cid as usize) < attrs.len() => {
+                        let ca = attrs[cid as usize];
+                        let lpad_cont_ok = ci.lpad.is_none()
+                            || matches!(
+                                blk.term,
+                                Terminator::Jump(cont)
+                                    if cont.index() < nb
+                                        && pred_cnt[cont.index()] == 1
+                                        && !lpad_reach[cont.index()]
+                                        && cont != bb
+                            );
+                        for &(reg, _, v) in &ci.args {
+                            if let Some((s, _)) = ptr_origin[v.index()] {
+                                let ok_nc = matches!(reg, AbiReg::Gpr(r) if r <= 8 && ca.arg_no_capture(r));
+                                let needs_rl_maybe = !ca.is_readonly()
+                                    && !ca.is_nomem()
+                                    && !matches!(reg, AbiReg::Gpr(r) if ca.arg_readonly(r));
+                                if !ok_nc || (needs_rl_maybe && !lpad_cont_ok) {
+                                    slot_captured[s.index()] = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let CallTarget::Indirect(fp) = ci.target
+                            && let Some((s, _)) = ptr_origin[fp.index()]
+                        {
+                            slot_captured[s.index()] = true;
+                        }
+                        for &(_, _, v) in &ci.args {
+                            if let Some((s, _)) = ptr_origin[v.index()] {
+                                slot_captured[s.index()] = true;
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    inst.for_each_use(|v| {
+                        if let Some((s, _)) = ptr_origin[v.index()] {
+                            slot_captured[s.index()] = true;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    if slot_captured.iter().all(|&c| c) {
+        return 0;
+    }
+
+    // 3. Collect uniform scalar `(slot, off, ty)` field accesses on uncaptured escaped slots.
+    //    Reject any field that has mixed-width/overlapping `SlotLoad`/`SlotStore` accesses (across ALL blocks).
+    let mut slot_accs: Vec<Vec<(u32, u32, Ty, bool)>> = vec![Vec::new(); ns]; // (off, hi, ty, is_store)
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        let is_lp = lpad_reach[bi];
+        for inst in &blk.insts {
+            match *inst {
+                Inst::SlotLoad { ty, slot, off, .. } if !slot_captured[slot.index()] => {
+                    slot_accs[slot.index()].push((off, off.saturating_add(ty.bytes()), ty, false));
+                }
+                Inst::SlotStore { ty, slot, off, .. } if !slot_captured[slot.index()] => {
+                    slot_accs[slot.index()].push((off, off.saturating_add(ty.bytes()), ty, true));
+                }
+                _ => {
+                    let _ = is_lp;
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct FieldCand {
+        slot: SlotId,
+        off: u32,
+        ty: Ty,
+        loads: u32,
+        stores: u32,
+        non_sync: u32,
+        sync_wb: u32,
+        sync_rl: u32,
+        in_loop_non_sync: bool,
+        shadow: SlotId,
+    }
+
+    // Helper: returns `(needs_writeback_before, needs_reload_after)` for instruction `inst` w.r.t. `(slot, off, sz)`.
+    let sync_kind = |inst: &Inst, slot: SlotId, off: u32, sz: u32| -> (bool, bool) {
+        let lo = off as u64;
+        let hi = lo.saturating_add(sz as u64);
+        match *inst {
+            Inst::Call(ref ci) => {
+                let mut wb = ci.lpad.is_some() && slot_used_in_lpad[slot.index()];
+                let mut rl = false;
+                if let CallTarget::Direct(cid) = ci.target
+                    && let Some(&ca) = attrs.get(cid as usize)
+                {
+                    for &(reg, _, v) in &ci.args {
+                        if let Some((s, aoff)) = ptr_origin[v.index()]
+                            && s == slot
+                            && let AbiReg::Gpr(r) = reg
+                        {
+                            if !ca.is_nomem() {
+                                let disjoint = ca.arg_access_max_bytes(r).is_some_and(|m| {
+                                    aoff >= 0
+                                        && ((aoff as u64).saturating_add(m as u64) <= lo || (aoff as u64) >= hi)
+                                });
+                                if !disjoint {
+                                    wb = true;
+                                }
+                            }
+                            if !ca.is_readonly() && !ca.is_nomem() && !ca.arg_readonly(r) {
+                                let disjoint = ca.arg_write_max_bytes(r).is_some_and(|m| {
+                                    aoff >= 0
+                                        && ((aoff as u64).saturating_add(m as u64) <= lo || (aoff as u64) >= hi)
+                                });
+                                if !disjoint {
+                                    rl = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                (wb, rl)
+            }
+            Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
+                let wb = src_slot == slot
+                    && (src_off as u64) < hi
+                    && lo < (src_off as u64).saturating_add(len as u64);
+                let rl = dst_slot == slot
+                    && (dst_off as u64) < hi
+                    && lo < (dst_off as u64).saturating_add(len as u64);
+                (wb, rl)
+            }
+            Inst::MemCpy { dst, src, len } => {
+                let wb = ptr_origin[src.index()].is_some_and(|(s, soff)| {
+                    s == slot
+                        && (soff < 0
+                            || ((soff as u64) < hi && lo < (soff as u64).saturating_add(len as u64)))
+                });
+                let rl = ptr_origin[dst.index()].is_some_and(|(s, doff)| {
+                    s == slot
+                        && (doff < 0
+                            || ((doff as u64) < hi && lo < (doff as u64).saturating_add(len as u64)))
+                });
+                (wb, rl)
+            }
+            Inst::Load { ty, ptr, off: ioff, .. } => {
+                let wb = ptr_origin[ptr.index()].is_some_and(|(s, boff)| {
+                    if s != slot {
+                        return false;
+                    }
+                    match boff.checked_add(ioff as i64) {
+                        Some(t) if t >= 0 => (t as u64) < hi && lo < (t as u64).saturating_add(ty.bytes() as u64),
+                        _ => true,
+                    }
+                });
+                (wb, false)
+            }
+            Inst::VecLoad { ptr, off: ioff, .. } => {
+                let wb = ptr_origin[ptr.index()].is_some_and(|(s, boff)| {
+                    if s != slot {
+                        return false;
+                    }
+                    match boff.checked_add(ioff as i64) {
+                        Some(t) if t >= 0 => (t as u64) < hi && lo < (t as u64).saturating_add(16),
+                        _ => true,
+                    }
+                });
+                (wb, false)
+            }
+            Inst::Store { ty, ptr, off: ioff, .. } => {
+                let rl = ptr_origin[ptr.index()].is_some_and(|(s, boff)| {
+                    if s != slot {
+                        return false;
+                    }
+                    match boff.checked_add(ioff as i64) {
+                        Some(t) if t >= 0 => (t as u64) < hi && lo < (t as u64).saturating_add(ty.bytes() as u64),
+                        _ => true,
+                    }
+                });
+                (false, rl)
+            }
+            Inst::VecStore { ptr, off: ioff, .. } => {
+                let rl = ptr_origin[ptr.index()].is_some_and(|(s, boff)| {
+                    if s != slot {
+                        return false;
+                    }
+                    match boff.checked_add(ioff as i64) {
+                        Some(t) if t >= 0 => (t as u64) < hi && lo < (t as u64).saturating_add(16),
+                        _ => true,
+                    }
+                });
+                (false, rl)
+            }
+            _ => (false, false),
+        }
+    };
+
+    let mut cands: Vec<FieldCand> = Vec::new();
+    for si in 0..ns {
+        if slot_captured[si] || slot_accs[si].len() < 3 {
+            continue;
+        }
+        let ivs = &mut slot_accs[si];
+        ivs.sort_unstable_by_key(|&(lo, hi, _, _)| (lo, hi));
+        let mut i = 0usize;
+        while i < ivs.len() {
+            let comp_lo = ivs[i].0;
+            let mut comp_hi = ivs[i].1;
+            let mut j = i + 1;
+            while j < ivs.len() && ivs[j].0 < comp_hi {
+                if ivs[j].1 > comp_hi {
+                    comp_hi = ivs[j].1;
+                }
+                j += 1;
+            }
+            let comp = &ivs[i..j];
+            i = j;
+
+            let sz = comp_hi.saturating_sub(comp_lo);
+            let ty = comp[0].2;
+            if !matches!(sz, 1 | 2 | 4 | 8)
+                || !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Ptr | Ty::F32 | Ty::F64)
+            {
+                continue;
+            }
+            // Require uniform exact offset & type, and must overlap `esc_ranges[si]` (non-overlapping already split!).
+            if !overlaps_esc(&esc_ranges[si], comp_lo, comp_hi) {
+                continue;
+            }
+            if !comp.iter().all(|&(lo, hi, t, _)| lo == comp_lo && hi == comp_hi && t == ty) {
+                continue;
+            }
+            let mut loads = 0u32;
+            let mut stores = 0u32;
+            for &(_, _, _, is_st) in comp {
+                if is_st {
+                    stores += 1;
+                } else {
+                    loads += 1;
+                }
+            }
+            if loads == 0 || stores == 0 || loads + stores < 3 {
+                continue;
+            }
+            cands.push(FieldCand {
+                slot: SlotId(si as u32),
+                off: comp_lo,
+                ty,
+                loads: 0,
+                stores: 0,
+                non_sync: 0,
+                sync_wb: 0,
+                sync_rl: 0,
+                in_loop_non_sync: false,
+                shadow: SlotId(u32::MAX),
+            });
+        }
+    }
+    if cands.is_empty() {
+        return 0;
+    }
+
+    // 4. Measure exact normal-path accesses, sync-boundary ops (for guaranteed 1-round termination!), and sync counts.
+    for &bb in rpo {
+        let bi = bb.index();
+        if lpad_reach[bi] {
+            continue;
+        }
+        let insts = &f.blocks[bi].insts;
+        let is_entry = bb == BlockId::ENTRY;
+        let blk_loop = in_loop[bi];
+        for c in &mut cands {
+            let sz = c.ty.bytes();
+            for (ii, inst) in insts.iter().enumerate() {
+                match *inst {
+                    Inst::SlotLoad { slot, off, .. } if slot == c.slot && off == c.off => {
+                        c.loads += 1;
+                        // Check if this load is a sync-boundary reload (immediately after a reload-sync or ENTRY params).
+                        let mut k = ii;
+                        while k > 0 && matches!(insts[k - 1], Inst::SlotLoad { slot: s2, .. } if s2 == c.slot) {
+                            k -= 1;
+                        }
+                        let is_sync_rl = if k > 0 {
+                            sync_kind(&insts[k - 1], c.slot, c.off, sz).1
+                                || (is_entry && insts[..k].iter().all(|x| matches!(x, Inst::Param { .. })))
+                        } else if is_entry {
+                            true
+                        } else if pred_cnt[bi] == 1 {
+                            let pbi = sole_pred[bi].index();
+                            f.blocks[pbi]
+                                .insts
+                                .last()
+                                .is_some_and(|li| matches!(li, Inst::Call(ci) if ci.lpad.is_some()) && sync_kind(li, c.slot, c.off, sz).1)
+                        } else {
+                            false
+                        };
+                        if !is_sync_rl {
+                            c.non_sync += 1;
+                            if blk_loop {
+                                c.in_loop_non_sync = true;
+                            }
+                        }
+                    }
+                    Inst::SlotStore { slot, off, .. } if slot == c.slot && off == c.off => {
+                        c.stores += 1;
+                        // Check if this store is a sync-boundary writeback (immediately before a writeback-sync).
+                        let mut k = ii + 1;
+                        while k < insts.len() && matches!(insts[k], Inst::SlotStore { slot: s2, .. } if s2 == c.slot) {
+                            k += 1;
+                        }
+                        let is_sync_wb = k < insts.len() && sync_kind(&insts[k], c.slot, c.off, sz).0;
+                        if !is_sync_wb {
+                            c.non_sync += 1;
+                            if blk_loop {
+                                c.in_loop_non_sync = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        let (wb, rl) = sync_kind(inst, c.slot, c.off, sz);
+                        if wb {
+                            c.sync_wb += 1;
+                        }
+                        if rl {
+                            c.sync_rl += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    cands.retain(|c| {
+        c.non_sync >= 2
+            && c.loads >= 1
+            && c.stores >= 1
+            && (c.loads + c.stores >= c.sync_wb + c.sync_rl + 3
+                || (c.in_loop_non_sync && c.sync_wb + c.sync_rl <= 4))
+    });
+    if cands.is_empty() {
+        return 0;
+    }
+
+    cands.sort_unstable_by(|a, b| {
+        let sa = (a.loads + a.stores) as i64 - (a.sync_wb + a.sync_rl) as i64 + if a.in_loop_non_sync { 8 } else { 0 };
+        let sb = (b.loads + b.stores) as i64 - (b.sync_wb + b.sync_rl) as i64 + if b.in_loop_non_sync { 8 } else { 0 };
+        sb.cmp(&sa).then_with(|| a.slot.0.cmp(&b.slot.0)).then_with(|| a.off.cmp(&b.off))
+    });
+    cands.truncate(MAX_SHADOW_FIELDS);
+
+    // 5. Allocate non-escaping shadow scalar slots and rewrite normal-path accesses + sync writebacks/reloads.
+    for c in &mut cands {
+        let sz = c.ty.bytes();
+        c.shadow = f.new_slot(sz, sz, u32::MAX);
+    }
+
+    // Initialize every shadow slot from `(s, off)` right after leading `Inst::Param`s in `BlockId::ENTRY`.
+    {
+        let entry = &mut f.blocks[BlockId::ENTRY.index()].insts;
+        let param_end = entry.iter().take_while(|i| matches!(i, Inst::Param { .. })).count();
+        let mut init_insts = Vec::with_capacity(cands.len() * 2);
+        for c in &cands {
+            let init_v = f.new_val(c.ty);
+            init_insts.push(Inst::SlotLoad { dst: init_v, ty: c.ty, slot: c.slot, off: c.off });
+            init_insts.push(Inst::SlotStore { ty: c.ty, slot: c.shadow, off: 0, val: init_v });
+        }
+        let tail = f.blocks[BlockId::ENTRY.index()].insts.split_off(param_end);
+        f.blocks[BlockId::ENTRY.index()].insts.extend(init_insts);
+        f.blocks[BlockId::ENTRY.index()].insts.extend(tail);
+    }
+
+    // Rewrite every non-`lpad_reach` block in one clean pass. For unwinding `Call`s (`lpad.is_some()`),
+    // `SsaFn::verify` requires the `Call` to remain the final instruction of its block, so post-call reloads are
+    // deferred into `deferred_reloads[cont_bb]` and prepended to the single-pred normal continuation block!
+    let mut deferred_reloads: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    for bi in 0..nb {
+        if lpad_reach[bi] || rpo_pos[bi] == u32::MAX {
+            continue;
+        }
+        let is_entry = bi == BlockId::ENTRY.index();
+        let skip_init = if is_entry {
+            let p = f.blocks[bi].insts.iter().take_while(|i| matches!(i, Inst::Param { .. })).count();
+            p + cands.len() * 2
+        } else {
+            0
+        };
+        let cont_bb_opt = match f.blocks[bi].term {
+            Terminator::Jump(cont) if cont.index() < nb => Some(cont.index()),
+            _ => None,
+        };
+        let old = std::mem::take(&mut f.blocks[bi].insts);
+        let mut out = Vec::with_capacity(old.len() + 8);
+        for (idx, inst) in old.into_iter().enumerate() {
+            if idx < skip_init {
+                out.push(inst);
+                continue;
+            }
+            match inst {
+                Inst::SlotLoad { dst, ty, slot, off } => {
+                    if let Some(c) = cands.iter().find(|c| c.slot == slot && c.off == off) {
+                        out.push(Inst::SlotLoad { dst, ty, slot: c.shadow, off: 0 });
+                    } else {
+                        out.push(Inst::SlotLoad { dst, ty, slot, off });
+                    }
+                }
+                Inst::SlotStore { ty, slot, off, val } => {
+                    if let Some(c) = cands.iter().find(|c| c.slot == slot && c.off == off) {
+                        out.push(Inst::SlotStore { ty, slot: c.shadow, off: 0, val });
+                    } else {
+                        out.push(Inst::SlotStore { ty, slot, off, val });
+                    }
+                }
+                other => {
+                    let is_lpad_call = matches!(other, Inst::Call(ref ci) if ci.lpad.is_some());
+                    let mut reloads: [bool; MAX_SHADOW_FIELDS] = [false; MAX_SHADOW_FIELDS];
+                    let mut any_rl = false;
+                    for (ci, c) in cands.iter().enumerate() {
+                        let (wb, rl) = sync_kind(&other, c.slot, c.off, c.ty.bytes());
+                        if wb {
+                            let wb_v = f.new_val(c.ty);
+                            out.push(Inst::SlotLoad { dst: wb_v, ty: c.ty, slot: c.shadow, off: 0 });
+                            out.push(Inst::SlotStore { ty: c.ty, slot: c.slot, off: c.off, val: wb_v });
+                        }
+                        if rl {
+                            reloads[ci] = true;
+                            any_rl = true;
+                        }
+                    }
+                    out.push(other);
+                    if any_rl {
+                        if is_lpad_call
+                            && let Some(cbi) = cont_bb_opt
+                        {
+                            for (ci, &r) in reloads.iter().enumerate().take(cands.len()) {
+                                if r {
+                                    deferred_reloads[cbi].push(ci);
+                                }
+                            }
+                        } else {
+                            for (ci, c) in cands.iter().enumerate() {
+                                if reloads[ci] {
+                                    let rl_v = f.new_val(c.ty);
+                                    out.push(Inst::SlotLoad { dst: rl_v, ty: c.ty, slot: c.slot, off: c.off });
+                                    out.push(Inst::SlotStore { ty: c.ty, slot: c.shadow, off: 0, val: rl_v });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        f.blocks[bi].insts = out;
+    }
+    for (bi, rls) in deferred_reloads.into_iter().enumerate() {
+        if rls.is_empty() {
+            continue;
+        }
+        let mut pre = Vec::with_capacity(rls.len() * 2 + f.blocks[bi].insts.len());
+        for ci in rls {
+            let c = cands[ci];
+            let rl_v = f.new_val(c.ty);
+            pre.push(Inst::SlotLoad { dst: rl_v, ty: c.ty, slot: c.slot, off: c.off });
+            pre.push(Inst::SlotStore { ty: c.ty, slot: c.shadow, off: 0, val: rl_v });
+        }
+        pre.append(&mut f.blocks[bi].insts);
+        f.blocks[bi].insts = pre;
+    }
+
+    cands.len()
 }
 
 #[cfg(test)]
@@ -5110,6 +5904,174 @@ mod tests {
                 .any(|i| matches!(i, Inst::SlotStore { slot, off: 0, .. } if *slot == sg)),
             "SlotStore at off=0 reachable via escaping negative PtrIdx must NOT be deleted:\n{}",
             crate::dump::text(&g)
+        );
+    }
+
+    /// Wave 125 (`#3560` #6/#8, `#3564` #2): Exact `provide_extern::generics_of` / `Ty::decode` decoder-cursor
+    /// shadow-register promotion test + `lpad` writeback soundness + capture rejection + 1-round termination!
+    #[test]
+    fn wave125_promote_uncaptured_escaped_decoder_cursor_and_lpad_soundness() {
+        // Callee 1: `no_capture(0)` mutating `decode(&mut ctx)`
+        let mut ca_nc = FnAttrs::default();
+        ca_nc.no_capture = 1 << 0;
+        // Callee 2: capturing `escape(&mut ctx)` (`no_capture == 0`)
+        let ca_cap = FnAttrs::default();
+        let attrs = vec![FnAttrs::default(), ca_nc, ca_cap];
+
+        // Build `generics_of`-shaped function:
+        // - `s_ctx` (`64 B` escaped struct, `cursor` at `off = 8`!)
+        // - 2 consecutive LEB128-style diamond blocks reading & advancing `[s_ctx + 8]` with ZERO intervening calls
+        // - Followed by 1 `no_capture` `Call(Direct(1), [StackAddr(s_ctx, 0)])` (with an unwind-only `lpad` touching `s_ctx`!)
+        // - Followed by a final read of `[s_ctx + 8]`!
+        let build_decoder = |callee_id: u32, with_lpad: bool| -> (SsaFn, SlotId, BlockId, BlockId, BlockId) {
+            let mut f = SsaFn::new(0, "_w125_generics_of_cursor".into());
+            let b_entry = f.new_block();
+            let b_slow1 = f.new_block();
+            let b_join1 = f.new_block();
+            let b_slow2 = f.new_block();
+            let b_join2 = f.new_block();
+            let b_after_call = f.new_block();
+            let b_lpad = f.new_block();
+
+            let s_ctx = f.new_slot(64, 8, 0);
+            let p0 = f.new_val(Ty::Ptr);
+            let cond = f.new_val(Ty::I64);
+            let c1 = f.new_val(Ty::I64);
+            let c0 = f.new_val(Ty::I64);
+            let ctx_addr = f.new_val(Ty::Ptr);
+            let cur0 = f.new_val(Ty::I64);
+            let cur1 = f.new_val(Ty::I64);
+            let cur2 = f.new_val(Ty::I64);
+            let cur3 = f.new_val(Ty::I64);
+            let cur4 = f.new_val(Ty::I64);
+            let cur5 = f.new_val(Ty::I64);
+            let cur6 = f.new_val(Ty::I64);
+            let cur_end = f.new_val(Ty::I64);
+            let lp_addr = f.new_val(Ty::Ptr);
+
+            f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p0), (AbiReg::Gpr(1), Ty::I64, cond)];
+            f.blocks[b_entry.index()].insts = vec![
+                Inst::Param { dst: p0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: cond, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+                Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+                Inst::StackAddr { dst: ctx_addr, slot: s_ctx, off: 0 },
+                Inst::SlotStore { ty: Ty::I64, slot: s_ctx, off: 8, val: c0 },
+                Inst::SlotLoad { dst: cur0, ty: Ty::I64, slot: s_ctx, off: 8 },
+                Inst::IntBin { dst: cur1, ty: Ty::I64, op: IntBinOp::Add, lhs: cur0, rhs: c1 },
+                Inst::SlotStore { ty: Ty::I64, slot: s_ctx, off: 8, val: cur1 },
+            ];
+            f.blocks[b_entry.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Ne,
+                lhs: cond,
+                imm: 0,
+                then_bb: b_slow1,
+                else_bb: b_join1,
+            };
+            f.blocks[b_slow1.index()].insts = vec![
+                Inst::SlotLoad { dst: cur2, ty: Ty::I64, slot: s_ctx, off: 8 },
+                Inst::IntBin { dst: cur3, ty: Ty::I64, op: IntBinOp::Add, lhs: cur2, rhs: c1 },
+                Inst::SlotStore { ty: Ty::I64, slot: s_ctx, off: 8, val: cur3 },
+            ];
+            f.blocks[b_slow1.index()].term = Terminator::Jump(b_join1);
+
+            f.blocks[b_join1.index()].insts = vec![
+                Inst::SlotLoad { dst: cur4, ty: Ty::I64, slot: s_ctx, off: 8 },
+                Inst::IntBin { dst: cur5, ty: Ty::I64, op: IntBinOp::Add, lhs: cur4, rhs: c1 },
+                Inst::SlotStore { ty: Ty::I64, slot: s_ctx, off: 8, val: cur5 },
+            ];
+            f.blocks[b_join1.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Ne,
+                lhs: cond,
+                imm: 1,
+                then_bb: b_slow2,
+                else_bb: b_join2,
+            };
+            f.blocks[b_slow2.index()].insts = vec![
+                Inst::SlotLoad { dst: cur6, ty: Ty::I64, slot: s_ctx, off: 8 },
+                Inst::SlotStore { ty: Ty::I64, slot: s_ctx, off: 8, val: cur6 },
+            ];
+            f.blocks[b_slow2.index()].term = Terminator::Jump(b_join2);
+
+            f.blocks[b_join2.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(callee_id),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, ctx_addr)],
+                rets: vec![],
+                lpad: with_lpad.then_some(b_lpad),
+                lpad_catch: false,
+            }))];
+            f.blocks[b_join2.index()].term = Terminator::Jump(b_after_call);
+
+            f.blocks[b_after_call.index()].insts = vec![
+                Inst::SlotLoad { dst: cur_end, ty: Ty::I64, slot: s_ctx, off: 8 },
+            ];
+            f.blocks[b_after_call.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, cur_end)]);
+
+            f.blocks[b_lpad.index()].insts = vec![
+                Inst::StackAddr { dst: lp_addr, slot: s_ctx, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, lp_addr)],
+                    rets: vec![],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f.blocks[b_lpad.index()].term = Terminator::Trap;
+
+            (f, s_ctx, b_join1, b_join2, b_lpad)
+        };
+
+        // 1. Uncaptured `no_capture` callee + unwind-only `lpad`: MUST promote `[s_ctx + 8]` to pure SSA Phis across
+        //    both diamonds, keeping ONLY 1 writeback before `Call` + 1 reload after `Call`, and terminate on round 2!
+        let (mut f, s_ctx, b_join1, b_join2, b_lpad) = build_decoder(1, true);
+        f.verify().unwrap();
+        let p1 = run_with_attrs(&mut f, Some(&attrs));
+        assert!(p1 > 0, "must shadow-promote hot cursor field on uncaptured escaped struct");
+        let _ = crate::mem2reg::run(&mut f);
+        f.verify().unwrap();
+
+        // Zero `[s_ctx + 8]` loads or stores left in `b_join1` (all promoted to Phi registers)!
+        assert!(
+            !f.blocks[b_join1.index()]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::SlotLoad { slot, off: 8, .. } | Inst::SlotStore { slot, off: 8, .. } if *slot == s_ctx)),
+            "b_join1 must have ZERO [s_ctx + 8] stack loads/stores after shadow promotion + mem2reg:\n{}",
+            crate::dump::text(&f)
+        );
+        // `b_join2` MUST have a writeback `SlotStore(s_ctx, 8)` BEFORE the `Call` (so both callee & lpad see live value)!
+        let j2 = &f.blocks[b_join2.index()].insts;
+        let call_pos = j2.iter().position(|i| matches!(i, Inst::Call(_))).unwrap();
+        assert!(
+            j2[..call_pos].iter().any(|i| matches!(i, Inst::SlotStore { slot, off: 8, .. } if *slot == s_ctx)),
+            "must write back cursor to [s_ctx + 8] BEFORE Call(decode, &s_ctx):\n{}",
+            crate::dump::text(&f)
+        );
+        assert!(
+            f.blocks[b_lpad.index()].phis.is_empty(),
+            "unwind-only lpad must never receive shadow Phi nodes:\n{}",
+            crate::dump::text(&f)
+        );
+        // Round 2 MUST terminate immediately with 0 (no infinite sroa+mem2reg re-promotion loop)!
+        let p2 = run_with_attrs(&mut f, Some(&attrs));
+        assert_eq!(p2, 0, "Round 2 of sroa::run_with_attrs must terminate cleanly with 0:\n{}", crate::dump::text(&f));
+
+        // 2. Capturing callee (`!arg_no_capture(0)`): MUST NOT shadow-promote!
+        let (mut f_cap, s_cap, b_join1_cap, _, _) = build_decoder(2, false);
+        f_cap.verify().unwrap();
+        let _ = run_with_attrs(&mut f_cap, Some(&attrs));
+        let _ = crate::mem2reg::run(&mut f_cap);
+        f_cap.verify().unwrap();
+        assert!(
+            f_cap.blocks[b_join1_cap.index()]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::SlotLoad { slot, off: 8, .. } if *slot == s_cap)),
+            "capturing callee MUST block shadow-promotion of [s_cap + 8]:\n{}",
+            crate::dump::text(&f_cap)
         );
     }
 }

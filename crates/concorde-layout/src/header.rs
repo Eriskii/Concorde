@@ -182,8 +182,47 @@ impl<'a> HeaderCx<'a> {
             }
             // A projection that normalizes to an unsized type (`c: <[i32] as Mirror>::Assoc`, tests/ui
             // `offset-of/offset-of-slice-normalized.rs`; rustc asks `is_sized` of the normalized type).
+            // When the projection stays rigid (e.g. `S::Buffer<T>` where `trait Storage { type Buffer<T>: ?Sized; }`
+            // in `heapless::spsc::QueueInner<T, S>`), check the associated type's own item bounds and `owner`'s
+            // where-clauses for `Sized`; if neither establishes `Sized`, the tail field may be unsized!
             tk::ALIAS_PROJ | tk::ALIAS_INHERENT | tk::ALIAS_FREE => match self.normalize(t) {
                 Ok(n) if n != t => self.may_be_unsized(n, owner, depth + 1),
+                _ if e[0] == tk::ALIAS_PROJ => {
+                    let sized = self.solver.w.lang_def[0];
+                    let w = self.solver.w;
+                    let item = e[1];
+                    let item_sized = (item as usize) < w.pred_first.len()
+                        && w.preds_of(item).iter().any(|p| {
+                            p.kind == concorde_ty::consts::pk::TRAIT
+                                && p.b == sized
+                                && !p.neg
+                                && p.a != 0
+                                && self.solver.tcx.list(p.a).first().is_some_and(|&self_ty| {
+                                    let se = self.solver.tcx.ent(self_ty);
+                                    se[0] == tk::ALIAS_PROJ && se[1] == item
+                                })
+                        });
+                    if item_sized {
+                        return false;
+                    }
+                    let (mut d, mut n) = (owner, 0);
+                    while d != u32::MAX && n < 4 {
+                        let has = (d as usize) < w.pred_first.len()
+                            && w.preds_of(d).iter().any(|p| {
+                                p.kind == concorde_ty::consts::pk::TRAIT
+                                    && p.b == sized
+                                    && !p.neg
+                                    && p.a != 0
+                                    && self.solver.tcx.list(p.a).first() == Some(&t)
+                            });
+                        if has {
+                            return false;
+                        }
+                        d = w.parent(d);
+                        n += 1;
+                    }
+                    true
+                }
                 _ => false,
             },
             _ => false,

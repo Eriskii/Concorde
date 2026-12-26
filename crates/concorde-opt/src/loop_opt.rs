@@ -416,8 +416,14 @@ pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
     }
 
     // 8. A few iterations in one.
+    //    Wave 125 (`#3560 #9` `TyCtxt::mk_args` / `mk_type_list`): Do NOT 4x partially unroll read-only non-vector
+    //    serial hash-mix loops (`h = (ror(h, k) ^ elem) * K` / `(h ^ elem) * K` where a loop-carried Phi has a
+    //    strictly serial `Mul` + `Xor`/`Ror`/`Shift` recurrence!). On Apple Silicon the 4-5 cycle serial `Mul` chain
+    //    already hides the single branch for free, while 4x `group()` unrolling adds +15 setup/remainder insns +
+    //    callee-saved register spills on short `len = 1..3` slice hashes!
     let mut cfg_dirty = false;
     let mut done = std::mem::take(&mut f.vec_done);
+    mark_serial_hash_loops_done(f, &loops, &mut done);
     let feats = crate::FnFeatures::scan(f);
     if check::pass(f, "loop_opt.unroll", |f| crate::unroll::partial_with_features(f, cfg.opt_mode, &mut done, feats)) > 0 {
         stats.changed = true;
@@ -461,6 +467,155 @@ pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
     // 10. One copy of the loop per state, whatever the copies look like together (`loop_depth` stays what it was).
     let split = check::pass(f, "loop_opt.machines", |f| crate::states::run(f, cfg.opt_mode, false));
     stats.changed || split > 0
+}
+
+/// Wave 125 (`#3560 #9`): Detects compact read-only non-vector loops whose loop-carried `Phi` forms a strictly
+/// serial hash-mix recurrence (`Mul` + `Xor`/`Ror`/`Shl`/`LShr`, e.g. `FxHasher::write_usize` in `TyCtxt::mk_args`
+/// / `mk_type_list` hashing `len = 1..3` slices) and appends their header Phis to `done` so `unroll::partial` does
+/// not bloat them with a 4× `group()` prologue + remainder epilogue.
+fn mark_serial_hash_loops_done(f: &SsaFn, loops: &[NaturalLoop], done: &mut Vec<Val>) {
+    let nv = f.val_ty.len();
+    if nv == 0 {
+        return;
+    }
+    let mut def_inst: Option<Vec<Option<(u32, usize)>>> = None;
+    for lp in loops {
+        if lp.body.len() > 4 || lp.latches.len() != 1 {
+            continue;
+        }
+        let hdr = lp.header;
+        let hdr_phis = &f.blocks[hdr.index()].phis;
+        if hdr_phis.is_empty() || hdr_phis.iter().any(|p| done.contains(&p.dst)) {
+            continue;
+        }
+        let mut pure_scalar_ro = true;
+        let mut has_mul = false;
+        let mut has_mix = false;
+        let mut body_insts = 0usize;
+        for &bi in &lp.body {
+            let b = &f.blocks[bi as usize];
+            body_insts += b.insts.len();
+            if body_insts > 24 {
+                pure_scalar_ro = false;
+                break;
+            }
+            for inst in &b.insts {
+                if inst.may_write_mem()
+                    || matches!(
+                        *inst,
+                        Inst::Call(_)
+                            | Inst::VecLoad { .. }
+                            | Inst::VecStore { .. }
+                            | Inst::VecBin { .. }
+                            | Inst::VecUn { .. }
+                            | Inst::VecBsl { .. }
+                            | Inst::VecTbl { .. }
+                            | Inst::VecAnyTrue { .. }
+                    )
+                {
+                    pure_scalar_ro = false;
+                    break;
+                }
+                match *inst {
+                    Inst::IntBin { op: IntBinOp::Mul, .. } | Inst::IntBinImm { op: IntBinOp::Mul, .. } => {
+                        has_mul = true;
+                    }
+                    Inst::IntBin {
+                        op: IntBinOp::Xor | IntBinOp::Ror | IntBinOp::Shl | IntBinOp::LShr,
+                        ..
+                    }
+                    | Inst::IntBinImm {
+                        op: IntBinOp::Xor | IntBinOp::Ror | IntBinOp::Shl | IntBinOp::LShr,
+                        ..
+                    } => {
+                        has_mix = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !pure_scalar_ro {
+                break;
+            }
+        }
+        if !pure_scalar_ro || !has_mul || !has_mix {
+            continue;
+        }
+        let defs = def_inst.get_or_insert_with(|| {
+            let mut d = vec![None; nv];
+            for (bi, blk) in f.blocks.iter().enumerate() {
+                for (ii, inst) in blk.insts.iter().enumerate() {
+                    if let Some(dst) = inst.dst() {
+                        d[dst.index()] = Some((bi as u32, ii));
+                    }
+                }
+            }
+            d
+        });
+        let latch = lp.latches[0];
+        let mut is_serial_hash = false;
+        for phi in hdr_phis {
+            if !matches!(phi.ty, Ty::I32 | Ty::I64 | Ty::I128) {
+                continue;
+            }
+            let Some(&(_, back_v)) = phi.args.iter().find(|&&(p, _)| p == latch) else {
+                continue;
+            };
+            let mut stk: Vec<(Val, bool, bool, u8)> = vec![(back_v, false, false, 0)];
+            let mut visited: [Val; 16] = [Val::INVALID; 16];
+            let mut n_vis = 0usize;
+            while let Some((cur, seen_mul, seen_mix, depth)) = stk.pop() {
+                if cur == phi.dst {
+                    if seen_mul && seen_mix {
+                        is_serial_hash = true;
+                        break;
+                    }
+                    continue;
+                }
+                if depth >= 8 || visited[..n_vis].contains(&cur) {
+                    continue;
+                }
+                if n_vis < visited.len() {
+                    visited[n_vis] = cur;
+                    n_vis += 1;
+                }
+                let Some((db, di)) = defs[cur.index()] else {
+                    continue;
+                };
+                if !lp.body.contains(&db) {
+                    continue;
+                }
+                let inst = &f.blocks[db as usize].insts[di];
+                let (m, x) = match *inst {
+                    Inst::IntBin { op: IntBinOp::Mul, .. } | Inst::IntBinImm { op: IntBinOp::Mul, .. } => {
+                        (true, seen_mix)
+                    }
+                    Inst::IntBin {
+                        op: IntBinOp::Xor | IntBinOp::Ror | IntBinOp::Shl | IntBinOp::LShr,
+                        ..
+                    }
+                    | Inst::IntBinImm {
+                        op: IntBinOp::Xor | IntBinOp::Ror | IntBinOp::Shl | IntBinOp::LShr,
+                        ..
+                    } => (seen_mul, true),
+                    Inst::IntBin { op: IntBinOp::Add | IntBinOp::Sub | IntBinOp::Or | IntBinOp::And, .. }
+                    | Inst::IntBinImm { op: IntBinOp::Add | IntBinOp::Sub | IntBinOp::Or | IntBinOp::And, .. }
+                    | Inst::Copy { .. }
+                    | Inst::Bitcast { .. }
+                    | Inst::ZExt { .. }
+                    | Inst::SExt { .. }
+                    | Inst::Trunc { .. } => (seen_mul, seen_mix),
+                    _ => continue,
+                };
+                inst.for_each_use(|u| stk.push((u, m, x, depth + 1)));
+            }
+            if is_serial_hash {
+                break;
+            }
+        }
+        if is_serial_hash {
+            done.extend(hdr_phis.iter().map(|p| p.dst));
+        }
+    }
 }
 
 /// Moves computations to where they are needed and removes what value ranges decide. Returns whether blocks changed.
@@ -4176,10 +4331,18 @@ fn run_licm_pass(
         let mut to_hoist: Vec<(u32, usize)> = Vec::new();
         let mut hoisted_set: FxSet<(u32, usize)> = FxSet::default();
 
+        let hdr_is_cold = f.blocks[hdr.index()].is_cold;
+        let hdr_depth = f.blocks[hdr.index()].loop_depth;
+        let loop_total_insts: usize = ordered_blocks.iter().map(|&bi| f.blocks[bi as usize].insts.len()).sum();
+
         // Fixed-point loop to find all invariant instructions (bounded to 6 passes).
         for _ in 0..6 {
             let mut progress = false;
             for &bi in &ordered_blocks {
+                // Wave 125: Never hoist panic descriptors / cold-arm ops out of `is_cold` blocks into hot preheaders.
+                if !hdr_is_cold && f.blocks[bi as usize].is_cold {
+                    continue;
+                }
                 let sure_limit = hdr_chain_sure.iter().find(|&&(hb, _)| hb == bi).map_or(0, |&(_, s)| s);
                 for (ii, inst) in f.blocks[bi as usize].insts.iter().enumerate() {
                     let always_runs = ii < sure_limit;
@@ -4418,10 +4581,88 @@ fn run_licm_pass(
             }
         }
 
+        // Wave 125: Register-pressure-aware LICM pruning for large loops (`>= 80` body insts, e.g. `miniz_oxide`
+        // `decompress_fast`/`compress_normal` and large `rustc` loops): do NOT hoist single-use 1-cycle cheap GPR
+        // ops (`Const`/`Copy`/`Bitcast`/`*Addr`/`IntBinImm`/`ICmp*`/`ZExt`/`SExt`/`Trunc`) out of non-header
+        // conditional same-depth blocks unless consumed by another hoisted instruction (keeps live-across-loop GPR
+        // pressure below 26 regs and prevents stack spills on hot pointers like `look_up`!).
+        if loop_total_insts >= 80 && !to_hoist.is_empty() {
+            let mut in_loop_uses = vec![0u32; nv];
+            for &bi in &ordered_blocks {
+                let b = &f.blocks[bi as usize];
+                for phi in &b.phis {
+                    for &(_, v) in &phi.args {
+                        in_loop_uses[v.index()] = in_loop_uses[v.index()].saturating_add(1);
+                    }
+                }
+                for inst in &b.insts {
+                    inst.for_each_use(|v| {
+                        in_loop_uses[v.index()] = in_loop_uses[v.index()].saturating_add(1);
+                    });
+                }
+                b.term.for_each_use(|v| {
+                    in_loop_uses[v.index()] = in_loop_uses[v.index()].saturating_add(1);
+                });
+            }
+            let mut keep_hoist = vec![true; to_hoist.len()];
+            let mut hoisted_uses = vec![0u32; nv];
+            for &(bi, ii) in &to_hoist {
+                f.blocks[bi as usize].insts[ii].for_each_use(|v| {
+                    hoisted_uses[v.index()] = hoisted_uses[v.index()].saturating_add(1);
+                });
+            }
+            for hi in (0..to_hoist.len()).rev() {
+                let (bi, ii) = to_hoist[hi];
+                let sure_limit = hdr_chain_sure.iter().find(|&&(hb, _)| hb == bi).map_or(0, |&(_, s)| s);
+                if ii < sure_limit || f.blocks[bi as usize].loop_depth > hdr_depth {
+                    continue;
+                }
+                let inst = &f.blocks[bi as usize].insts[ii];
+                let is_cheap_1c = matches!(
+                    *inst,
+                    Inst::Const { .. }
+                        | Inst::Copy { .. }
+                        | Inst::Bitcast { .. }
+                        | Inst::StackAddr { .. }
+                        | Inst::GlobalAddr { .. }
+                        | Inst::ParamAddr { .. }
+                        | Inst::IntBinImm { .. }
+                        | Inst::ICmp { .. }
+                        | Inst::ICmpImm { .. }
+                        | Inst::ZExt { .. }
+                        | Inst::SExt { .. }
+                        | Inst::Trunc { .. }
+                );
+                if !is_cheap_1c {
+                    continue;
+                }
+                let Some(dst) = inst.dst() else { continue };
+                if f.val_ty[dst.index()] == Ty::V128 {
+                    continue;
+                }
+                if in_loop_uses[dst.index()] <= 1 && hoisted_uses[dst.index()] == 0 {
+                    keep_hoist[hi] = false;
+                    hoisted_set.remove(&(bi, ii));
+                    inst.for_each_use(|v| {
+                        hoisted_uses[v.index()] = hoisted_uses[v.index()].saturating_sub(1);
+                    });
+                }
+            }
+            let mut ki = 0usize;
+            to_hoist.retain(|_| {
+                let k = keep_hoist[ki];
+                ki += 1;
+                k
+            });
+        }
+
         // Also check for expensive multi-instruction immediates baked into `IntBinImm` / `ICmpImm` inside the loop
         // (e.g. 64-bit `Mul` constants like `0x517cc1b727220a95`) so we can split them into a preheader `Inst::Const`!
         let mut has_expensive_imm = false;
         for &bi in &ordered_blocks {
+            if !hdr_is_cold && f.blocks[bi as usize].is_cold {
+                continue;
+            }
             for inst in &f.blocks[bi as usize].insts {
                 match *inst {
                     Inst::IntBinImm { ty, op, imm, .. } if !crate::gvn::is_cheap_a64_imm(ty, op, imm) => {
@@ -4532,6 +4773,9 @@ fn run_licm_pass(
                 }
             }
             for &bi in &ordered_blocks {
+                if !hdr_is_cold && f.blocks[bi as usize].is_cold {
+                    continue;
+                }
                 let n = f.blocks[bi as usize].insts.len();
                 for ii in 0..n {
                     let inst = f.blocks[bi as usize].insts[ii].clone();
@@ -8416,7 +8660,10 @@ mod tests {
             .flat_map(|b| &b.insts)
             .filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. }))
             .count();
-        assert_eq!(n_muls, 5, "Wave 115 unroll.rs 4x-unrolls tight FxHash loop (4 main + 1 remainder)!");
+        assert_eq!(
+            n_muls, 1,
+            "Wave 125 (#3560 #9): serial FxHash slice loop stays 1x (avoids 4x unroll bloat on short len=1..3 mk_args/mk_type_list!)"
+        );
 
         // 3. Known-large constant-trip (`0..64`) memory store loop: MUST vectorize (`VecStore`) or 4x-unroll!
         let mut f_const = SsaFn::new(2, "_w88_const64_store".into());
@@ -10918,5 +11165,204 @@ mod tests {
             assert_eq!(f_jit(arr.as_ptr(), 5, 1, seed), exp_b, "flag!=0 branch must match bit-exact");
             assert_eq!(f_jit(arr.as_ptr(), 0, 0, seed), 0, "n==0 must return 0");
         }
+    }
+
+    /// Wave 125: LICM must NEVER hoist panic/cold-block ops (`GlobalAddr`/`Const`) out of `is_cold` blocks into
+    /// hot loop preheaders, AND in large high-pressure loops (`>= 80` body insts) must NOT hoist single-use 1-cycle
+    /// cheap GPR ops (`IntBinImm`/`ICmpImm`) from non-header conditional blocks while STILL hoisting `always_runs`
+    /// header ops and invariant `Load` chains!
+    #[test]
+    fn wave125_licm_skips_cold_blocks_and_prunes_large_loop_single_use_cheap_ops() {
+        let mut f = SsaFn::new(0, "_w125_licm_regpressure_cold".into());
+        let p_ctx = f.new_val(Ty::Ptr);
+        let p_n = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p_ctx), (AbiReg::Gpr(1), Ty::I64, p_n)];
+        f.param_readonly.insert(p_ctx);
+        f.param_word_freeze.push((p_ctx, u64::MAX));
+
+        let b0 = f.new_block();
+        let b_hdr = f.new_block();
+        let b_cond = f.new_block();
+        let b_cold = f.new_block();
+        let b_latch = f.new_block();
+        let b_exit = f.new_block();
+        f.blocks[b_cold.index()].is_cold = true;
+
+        let z0 = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_ctx, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Jump(b_hdr);
+
+        let iv = f.new_val(Ty::I64);
+        let acc = f.new_val(Ty::I64);
+        let iv_next = f.new_val(Ty::I64);
+        let acc_next = f.new_val(Ty::I64);
+        let hot_ptr = f.new_val(Ty::Ptr);
+        let hot_val = f.new_val(Ty::I64);
+        f.blocks[b_hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z0), (b_latch, iv_next)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(b0, z0), (b_latch, acc_next)] },
+        ];
+        // Header (`always_runs`): invariant `AddImm` + `Load` MUST hoist even in a large loop!
+        f.blocks[b_hdr.index()].insts = vec![
+            Inst::IntBinImm { dst: hot_ptr, ty: Ty::Ptr, op: IntBinOp::Add, lhs: p_ctx, imm: 72 },
+            Inst::Load { dst: hot_val, ty: Ty::I64, ptr: hot_ptr, off: 0 },
+        ];
+        f.blocks[b_hdr.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: iv,
+            imm: 999999,
+            then_bb: b_cold,
+            else_bb: b_cond,
+        };
+
+        // Cold block inside loop: `GlobalAddr` must NEVER hoist into the hot preheader!
+        let cold_ga = f.new_val(Ty::Ptr);
+        let cold_i = f.new_val(Ty::I64);
+        f.blocks[b_cold.index()].insts = vec![
+            Inst::GlobalAddr { dst: cold_ga, kind: crate::ir::GlobalKind::Rodata(42) },
+            Inst::Bitcast { dst: cold_i, dst_ty: Ty::I64, src: cold_ga },
+        ];
+        f.blocks[b_cold.index()].term = Terminator::Jump(b_latch);
+
+        // Conditional non-header block padded to `>= 80` total loop insts with a single-use cheap `IntBinImm(Add, p_ctx, 3272)`
+        // feeding a variant `LoadIdx` (must NOT hoist!), PLUS an invariant `IntBinImm(Add, p_ctx, 128)` feeding an invariant
+        // `Load` (MUST stay hoisted because its hoisted `Load` consumer depends on it!).
+        let cond_ptr = f.new_val(Ty::Ptr);
+        let cond_v = f.new_val(Ty::I64);
+        let inv_lptr = f.new_val(Ty::Ptr);
+        let inv_lv = f.new_val(Ty::I64);
+        let mut cond_insts = vec![
+            Inst::IntBinImm { dst: cond_ptr, ty: Ty::Ptr, op: IntBinOp::Add, lhs: p_ctx, imm: 3272 },
+            Inst::LoadIdx { dst: cond_v, ty: Ty::I64, base: cond_ptr, idx: iv, scale: 3 },
+            Inst::IntBinImm { dst: inv_lptr, ty: Ty::Ptr, op: IntBinOp::Add, lhs: p_ctx, imm: 128 },
+            Inst::Load { dst: inv_lv, ty: Ty::I64, ptr: inv_lptr, off: 0 },
+        ];
+        let mut cur = f.new_val(Ty::I64);
+        cond_insts.push(Inst::IntBin { dst: cur, ty: Ty::I64, op: IntBinOp::Add, lhs: cond_v, rhs: inv_lv });
+        for k in 0..80u64 {
+            let nxt = f.new_val(Ty::I64);
+            cond_insts.push(Inst::IntBinImm { dst: nxt, ty: Ty::I64, op: IntBinOp::Xor, lhs: cur, imm: k + 1 });
+            cur = nxt;
+        }
+        f.blocks[b_cond.index()].insts = cond_insts;
+        f.blocks[b_cond.index()].term = Terminator::Jump(b_latch);
+
+        let step_v = f.new_val(Ty::I64);
+        f.blocks[b_latch.index()].phis = vec![Phi { dst: step_v, ty: Ty::I64, args: vec![(b_cold, cold_i), (b_cond, cur)] }];
+        let s1 = f.new_val(Ty::I64);
+        f.blocks[b_latch.index()].insts = vec![
+            Inst::IntBin { dst: s1, ty: Ty::I64, op: IntBinOp::Add, lhs: step_v, rhs: hot_val },
+            Inst::IntBin { dst: acc_next, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: s1 },
+            Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[b_latch.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: iv_next,
+            rhs: p_n,
+            then_bb: b_hdr,
+            else_bb: b_exit,
+        };
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc_next)]);
+        f.verify().expect("valid SSA before");
+
+        let mut ctx = LoopCtx::compute(&mut f);
+        assert!(run_licm_with_ctx(&mut f, &mut ctx, None, None));
+        f.verify().expect("valid SSA after");
+
+        // Preheader (`b0`) must contain `hot_ptr`/`hot_val` and `inv_lptr`/`inv_lv`, but MUST NOT contain `cold_ga`
+        // (from `is_cold` block) or `cond_ptr` (single-use cheap `AddImm` in conditional block of large loop)!
+        let pre_defs: Vec<Val> = f.blocks[b0.index()].insts.iter().filter_map(|i| i.dst()).collect();
+        assert!(pre_defs.contains(&hot_ptr), "always_runs header AddImm must hoist");
+        assert!(pre_defs.contains(&hot_val), "always_runs header Load must hoist");
+        assert!(pre_defs.contains(&inv_lptr), "AddImm feeding a hoisted Load must stay hoisted");
+        assert!(pre_defs.contains(&inv_lv), "invariant readonly Load must hoist");
+        assert!(!pre_defs.contains(&cold_ga), "cold-block GlobalAddr must NOT hoist into hot preheader");
+        assert!(!pre_defs.contains(&cond_ptr), "single-use cheap AddImm in conditional block of >=80-insn loop must NOT hoist");
+    }
+
+    /// Wave 125 (`#3560 #9` `TyCtxt::mk_args` / `mk_type_list`): A read-only slice `FxHasher` loop
+    /// (`h = (ror(h, 59) ^ *p) * K`) has a strictly serial 5-cycle `Mul`+`Xor`/`Ror` recurrence and MUST NOT
+    /// be bloated with 4× `group()` partial unrolling!
+    #[test]
+    fn wave125_serial_slice_hash_loop_skips_4x_partial_unroll_for_mk_args() {
+        let mut f = SsaFn::new(0, "_w125_fxhash_slice_mk_args".into());
+        let p_ptr = f.new_val(Ty::Ptr);
+        let p_n = f.new_val(Ty::I64);
+        let p_seed = f.new_val(Ty::I64);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, p_ptr),
+            (AbiReg::Gpr(1), Ty::I64, p_n),
+            (AbiReg::Gpr(2), Ty::I64, p_seed),
+        ];
+
+        let b0 = f.new_block();
+        let b_hdr = f.new_block();
+        let b_body = f.new_block();
+        let b_exit = f.new_block();
+
+        let z0 = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p_seed, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Jump(b_hdr);
+
+        let iv = f.new_val(Ty::I64);
+        let h = f.new_val(Ty::I64);
+        let iv_next = f.new_val(Ty::I64);
+        let h_next = f.new_val(Ty::I64);
+        f.blocks[b_hdr.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z0), (b_body, iv_next)] },
+            Phi { dst: h, ty: Ty::I64, args: vec![(b0, p_seed), (b_body, h_next)] },
+        ];
+        f.blocks[b_hdr.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: iv,
+            rhs: p_n,
+            then_bb: b_body,
+            else_bb: b_exit,
+        };
+
+        let elem = f.new_val(Ty::I64);
+        let rot = f.new_val(Ty::I64);
+        let xr = f.new_val(Ty::I64);
+        f.blocks[b_body.index()].insts = vec![
+            Inst::LoadIdx { dst: elem, ty: Ty::I64, base: p_ptr, idx: iv, scale: 3 },
+            Inst::IntBinImm { dst: rot, ty: Ty::I64, op: IntBinOp::Ror, lhs: h, imm: 59 },
+            Inst::IntBin { dst: xr, ty: Ty::I64, op: IntBinOp::Xor, lhs: rot, rhs: elem },
+            Inst::IntBinImm { dst: h_next, ty: Ty::I64, op: IntBinOp::Mul, lhs: xr, imm: 0x517c_c1b7_2722_0a95 },
+            Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[b_body.index()].term = Terminator::Jump(b_hdr);
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, h)]);
+        f.verify().expect("valid SSA before");
+
+        let cfg = OptConfig::for_mode(3);
+        let _ = run(&mut f, &cfg);
+        let _ = finish(&mut f, &cfg);
+        f.verify().expect("valid SSA after");
+
+        // Must stay 1x (single Mul in loop, NO 4x unroll prologue/epilogue bloat!).
+        let muls_in_loop = f
+            .blocks
+            .iter()
+            .filter(|b| b.loop_depth > 0)
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Mul, .. } | Inst::IntBinImm { op: IntBinOp::Mul, .. }))
+            .count();
+        assert_eq!(
+            muls_in_loop, 1,
+            "serial FxHasher slice loop must stay 1x (not 4x unrolled!), got {muls_in_loop} Muls:\n{}",
+            crate::dump::text(&f)
+        );
     }
 }

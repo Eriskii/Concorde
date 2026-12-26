@@ -15,7 +15,7 @@ use concorde_cpu::FxMap;
 use concorde_expand::driver::Expander;
 use concorde_expand::syntax_glue::Syn;
 use concorde_front::World;
-use concorde_resolve::consts::{NS_VALUE, dk, res};
+use concorde_resolve::consts::{NS_TYPE, NS_VALUE, dk, res};
 use concorde_resolve::query::{Query, QueryResult};
 use concorde_ty::dump::Dump;
 use concorde_ty::solve_cpu::World as SWorld;
@@ -951,14 +951,17 @@ fn resolve_bodies(
         let b = &mut bodies[bi];
         let def = b.def;
         for q in qs {
-            // Signature anonymous consts are parsed after body resolution: bare value names see enclosing
+            // Signature anonymous consts are parsed after body resolution: bare value/type names see enclosing
             // blocks of `def` before the module, never sibling blocks in the same function.
             if b.sig_len != 0
-                && q.ns == NS_VALUE
                 && let [name] = q.segs[..]
-                && let Some(value) = super::block_value(dump, def, name)
+                && let Some(hit) = match q.ns {
+                    NS_VALUE => super::block_value(dump, def, name),
+                    NS_TYPE => super::block_type(dump, def, name),
+                    _ => None,
+                }
             {
-                b.res[q.node as usize] = value;
+                b.res[q.node as usize] = hit;
                 continue;
             }
             q2.push(Query { segs: q.segs, scope: scope_of(def), def, ns: q.ns });

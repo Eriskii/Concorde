@@ -88,6 +88,10 @@ fn skip_expr_in(r: &Rec, start: usize, allow_2024: bool) -> u32 {
     // The `if` / `while` / `match` / `for` whose block (their next `{` group) is still to come: a token after a
     // complete operand of their head does not end the expression (`for x in v {`, `if a {`).
     let mut heads = 0u32;
+    // Inside a `let PAT =` or `for PAT in` pattern: `{ .. }` is a struct pattern, never the `if`/`while`/`for` body.
+    let mut in_pat = false;
+    // The immediately preceding token was a `..` range operator (`for i in 0.. { .. }`, `for _ in .. { .. }`).
+    let mut after_range = false;
     // The complete operand before `i` ended with a group or a literal: a `{` cannot continue it (only a path takes a
     // struct literal's braces).
     let mut closed = false;
@@ -99,6 +103,8 @@ fn skip_expr_in(r: &Rec, start: usize, allow_2024: bool) -> u32 {
             break;
         }
         let k = r.v.kind[i];
+        let prev_range = after_range;
+        after_range = false;
         closed = false;
         if prefix && r.p(i, b'#') && r.k(i + 1) == kind::OPEN_BRACKET {
             // An outer attribute before an operand (`#[a] 1`, `x + #[a] 2`): the operand is still to come.
@@ -117,7 +123,10 @@ fn skip_expr_in(r: &Rec, start: usize, allow_2024: bool) -> u32 {
             if g == NONE {
                 return NONE;
             }
-            if k == kind::OPEN_BRACE && heads > 0 {
+            // A `{ .. }` closes an `if`/`while`/`match`/`for` head only after a complete condition/scrutinee/iterator
+            // (or `..` range), never when `{ .. }` is a struct pattern (`if let S { f } = ..`, `for S { f } in ..`) or
+            // a prefix block operand (`if const { .. }`, `if unsafe { .. }`, `if { .. }`, `else { .. }`).
+            if k == kind::OPEN_BRACE && heads > 0 && !in_pat && (!prefix || prev_range) {
                 heads -= 1;
             }
             i = g as usize;
@@ -186,11 +195,18 @@ fn skip_expr_in(r: &Rec, start: usize, allow_2024: bool) -> u32 {
             if c == b':' && len == 1 && !(i > start && r.lifetime(i - 1)) {
                 break;
             }
+            if c == b'=' && len == 1 {
+                in_pat = false;
+            }
+            after_range = c == b'.' && len == 2;
             i += len;
             prefix = c != b'?';
         } else if r.kw(i, KW_IF) || r.kw(i, KW_WHILE) || r.kw(i, KW_MATCH) || r.kw(i, KW_FOR) {
             let is_for = r.kw(i, KW_FOR);
             heads += 1;
+            if is_for {
+                in_pat = true;
+            }
             i += 1;
             // Leading `|` of an or-pattern (`for | _x in ...`), not a closure parameter list.
             if is_for && r.p(i, b'|') && !r.p2(i, b'|', b'|') {
@@ -198,6 +214,7 @@ fn skip_expr_in(r: &Rec, start: usize, allow_2024: bool) -> u32 {
             }
             prefix = true;
         } else if r.kw(i, KW_LET) {
+            in_pat = true;
             i += 1;
             // Leading `|` of an or-pattern (`if let | Some(x) = ...`, `while let | A = ...`).
             if r.p(i, b'|') && !r.p2(i, b'|', b'|') {
@@ -205,6 +222,9 @@ fn skip_expr_in(r: &Rec, start: usize, allow_2024: bool) -> u32 {
             }
             prefix = true;
         } else {
+            if r.kw(i, KW_IN) {
+                in_pat = false;
+            }
             // A keyword that takes an operand (`return`, `break`, `let`, `else`, `in`, ...) leaves the expression
             // expecting one; a literal, a name, `true`, `self`, `.await`, `continue` complete one. A label does neither.
             prefix = match k {

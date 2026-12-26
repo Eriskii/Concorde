@@ -420,7 +420,12 @@ impl<'a> SelCx<'a> {
     /// CSE-ing repeated immediates within the same basic block.
     fn mat_imm(&mut self, out: &mut Vec<X64Inst>, is64: bool, val: u64) -> X64Reg {
         let norm = if is64 { val } else { val & 0xFFFF_FFFF };
-        if is64 && fit_i32(norm, true).is_none() && self.cur_bi > 0 && self.f.blocks[self.cur_bi].loop_depth >= 1 {
+        if is64
+            && fit_i32(norm, true).is_none()
+            && self.cur_bi > 0
+            && self.f.blocks[self.cur_bi].loop_depth >= 1
+            && !self.f.blocks[self.cur_bi].is_cold
+        {
             if let Some(&r) = self.entry_big_consts.get(&norm) {
                 return r;
             }
@@ -5180,5 +5185,68 @@ mod tests {
         assert!(ins.iter().any(|i| matches!(i, X64Inst::Load { size: X64MemSize::U8, .. })));
         assert!(ins.iter().any(|i| matches!(i, X64Inst::Load { size: X64MemSize::S16, .. })));
         assert!(ins.iter().any(|i| matches!(i, X64Inst::Load { size: X64MemSize::S32, .. })));
+    }
+
+    #[test]
+    fn wave125_x64_isel_cold_block_does_not_share_entry_hoisted_movabs() {
+        let mut f = SsaFn::new(0, "_w125_x64_cold_movabs".into());
+        let b_entry = f.new_block();
+        let b_hot = f.new_block();
+        let b_cold = f.new_block();
+        let b_exit = f.new_block();
+        f.blocks[b_hot.index()].loop_depth = 1;
+        f.blocks[b_cold.index()].loop_depth = 1;
+        f.blocks[b_cold.index()].is_cold = true;
+
+        let p = f.new_val(Ty::I64);
+        let c_hot = f.new_val(Ty::I64);
+        let h_mul = f.new_val(Ty::I64);
+        let cond = f.new_val(Ty::I8);
+        let c_cold = f.new_val(Ty::I64);
+        let cold_mul = f.new_val(Ty::I64);
+        let cold_res = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::I64, p)];
+
+        f.blocks[b_entry.index()].insts = vec![Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) }];
+        f.blocks[b_entry.index()].term = Terminator::Jump(b_hot);
+
+        f.blocks[b_hot.index()].insts = vec![
+            Inst::Const { dst: c_hot, ty: Ty::I64, val: 0x9e37_79b9_7f4a_7c15 },
+            Inst::IntBin { dst: h_mul, ty: Ty::I64, op: IntBinOp::Mul, lhs: p, rhs: c_hot },
+            Inst::ICmpImm { dst: cond, ty: Ty::I64, op: ICmpOp::Eq, lhs: h_mul, imm: 0 },
+        ];
+        f.blocks[b_hot.index()].term = Terminator::BrIf { cond, then_bb: b_cold, else_bb: b_exit };
+
+        f.blocks[b_cold.index()].insts = vec![
+            Inst::Const { dst: c_cold, ty: Ty::I64, val: 0x9e37_79b9_7f4a_7c15 },
+            Inst::IntBin { dst: cold_mul, ty: Ty::I64, op: IntBinOp::Mul, lhs: p, rhs: c_cold },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(0),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, cold_mul)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, cold_res)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f.blocks[b_cold.index()].term = Terminator::Trap;
+
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, h_mul)]);
+
+        let mf = select_fn(&f, &X64Target::MACOS).expect("x64 isel");
+        let entry_const = mf.blocks[b_entry.index()].insts.iter().find_map(|i| match *i {
+            X64Inst::MovImm { dst, is64: true, val: 0x9e37_79b9_7f4a_7c15 } => Some(dst),
+            _ => None,
+        });
+        let entry_reg = entry_const.expect("hot loop 64-bit constant must be hoisted to entry");
+        // Cold block MUST materialize its own local `movabs` instead of reusing `entry_reg` across its cold call!
+        let cold_const = mf.blocks[b_cold.index()].insts.iter().find_map(|i| match *i {
+            X64Inst::MovImm { dst, is64: true, val: 0x9e37_79b9_7f4a_7c15 } => Some(dst),
+            _ => None,
+        });
+        assert!(
+            cold_const.is_some_and(|r| r != entry_reg),
+            "cold block must NOT share entry-hoisted movabs {entry_reg:?}: {:?}",
+            mf.blocks[b_cold.index()].insts
+        );
     }
 }

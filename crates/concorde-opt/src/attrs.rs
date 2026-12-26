@@ -331,6 +331,20 @@ pub(crate) fn classify_ext_import(sym: &str) -> FnAttrs {
             arg_readonly: 0,
             ..FnAttrs::default()
         },
+        // Pure 128-bit compiler-rt integer multiply (never touches memory, never traps, never unwinds).
+        "multi3" => FnAttrs {
+            bits: FnAttrs::ALL,
+            no_capture: FnAttrs::ALL_NC_MASK,
+            arg_readonly: FnAttrs::ALL_NC_MASK,
+            ..FnAttrs::default()
+        },
+        // Memory-free 128-bit compiler-rt integer div/rem (may trap on div-by-zero, so not speculative `PURE`).
+        "udivti3" | "divti3" | "umodti3" | "modti3" => FnAttrs {
+            bits: FnAttrs::NO_UNWIND | FnAttrs::READ_ONLY | FnAttrs::NO_MEM,
+            no_capture: FnAttrs::ALL_NC_MASK,
+            arg_readonly: FnAttrs::ALL_NC_MASK,
+            ..FnAttrs::default()
+        },
         // Known never-unwinding C libc / Darwin runtime routines (may return/capture pointer args, e.g. `realloc`).
         "realloc"
         | "posix_memalign"
@@ -353,12 +367,7 @@ pub(crate) fn classify_ext_import(sym: &str) -> FnAttrs {
         | "pthread_getspecific"
         | "pthread_setspecific"
         | "rdl_realloc"
-        | "rust_realloc"
-        | "udivti3"
-        | "divti3"
-        | "umodti3"
-        | "modti3"
-        | "multi3" => FnAttrs::from_bits(FnAttrs::NO_UNWIND),
+        | "rust_realloc" => FnAttrs::from_bits(FnAttrs::NO_UNWIND),
         // Unknown / unwinding imports (`_Unwind_Resume`, `__rust_start_panic`, arbitrary FFI): fully conservative!
         _ => FnAttrs::default(),
     }
@@ -366,6 +375,8 @@ pub(crate) fn classify_ext_import(sym: &str) -> FnAttrs {
 
 const VAL_RODATA: u8 = 1 << 0;
 const VAL_NONZERO: u8 = 1 << 1;
+const VAL_STACK: u8 = 1 << 2;
+const VAL_PTR_FLAGS: u8 = VAL_RODATA | VAL_STACK;
 
 fn scan_fn_local(fid: usize, f: &SsaFn, fns: &[Option<SsaFn>], ext_attrs: &[u8], out_edges: &mut Vec<u32>) -> (u8, bool) {
     let n = fns.len();
@@ -381,7 +392,7 @@ fn scan_fn_local(fid: usize, f: &SsaFn, fns: &[Option<SsaFn>], ext_attrs: &[u8],
         &rpo_vec
     };
 
-    // Quick 1-pass tracking of immutable rodata pointers and non-zero constants (for safe div-by-zero check).
+    // Quick 1-pass tracking of immutable rodata pointers, frame-local stack pointers, and non-zero constants.
     let mut val_flags = vec![0u8; f.val_ty.len()];
 
     for &bb in rpo {
@@ -393,11 +404,17 @@ fn scan_fn_local(fid: usize, f: &SsaFn, fns: &[Option<SsaFn>], ext_attrs: &[u8],
                         val_flags[dst.index()] |= VAL_NONZERO;
                     }
                 }
+                Inst::StackAddr { dst, .. } => {
+                    val_flags[dst.index()] |= VAL_STACK;
+                }
                 Inst::Copy { dst, src, .. } => {
                     val_flags[dst.index()] = val_flags[src.index()];
                 }
                 Inst::Bitcast { dst, src, .. } => {
-                    val_flags[dst.index()] = val_flags[src.index()] & VAL_RODATA;
+                    val_flags[dst.index()] = val_flags[src.index()] & VAL_PTR_FLAGS;
+                }
+                Inst::Select { dst, tval, fval, .. } => {
+                    val_flags[dst.index()] = val_flags[tval.index()] & val_flags[fval.index()] & VAL_PTR_FLAGS;
                 }
                 Inst::GlobalAddr { dst, kind } => match kind {
                     GlobalKind::Rodata(_) => {
@@ -410,9 +427,10 @@ fn scan_fn_local(fid: usize, f: &SsaFn, fns: &[Option<SsaFn>], ext_attrs: &[u8],
                     _ => {}
                 },
                 Inst::IntBinImm { dst, op: IntBinOp::Add | IntBinOp::Sub, lhs, .. } => {
-                    if (val_flags[lhs.index()] & VAL_RODATA) != 0 {
-                        val_flags[dst.index()] |= VAL_RODATA;
-                    }
+                    val_flags[dst.index()] |= val_flags[lhs.index()] & VAL_PTR_FLAGS;
+                }
+                Inst::PtrIdx { dst, base, .. } => {
+                    val_flags[dst.index()] |= val_flags[base.index()] & VAL_PTR_FLAGS;
                 }
                 Inst::IntBin { op: IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem, rhs, .. } => {
                     // Division by runtime divisor may trap (disqualifies speculative `PURE`).
@@ -423,26 +441,42 @@ fn scan_fn_local(fid: usize, f: &SsaFn, fns: &[Option<SsaFn>], ext_attrs: &[u8],
                 Inst::IntBinImm { ty, op, imm, .. } if op.may_trap_by(ty, imm) => bits &= !FnAttrs::PURE,
                 // Frame-local stack slot ops NEVER touch caller-visible memory!
                 Inst::SlotLoad { .. } | Inst::SlotStore { .. } | Inst::SlotCopy { .. } => {}
-                // Caller-visible memory reads (immutable rodata reads preserve `NO_MEM | PURE`!).
+                // Caller-visible memory reads (immutable rodata and frame-local stack reads preserve `NO_MEM | PURE`!).
                 Inst::Load { ptr, .. } | Inst::VecLoad { ptr, .. } => {
-                    if (val_flags[ptr.index()] & VAL_RODATA) == 0 {
+                    if (val_flags[ptr.index()] & VAL_PTR_FLAGS) == 0 {
                         bits &= !(FnAttrs::NO_MEM | FnAttrs::PURE);
                     }
                 }
                 Inst::LoadIdx { base, .. } => {
-                    if (val_flags[base.index()] & VAL_RODATA) == 0 {
+                    if (val_flags[base.index()] & VAL_PTR_FLAGS) == 0 {
                         bits &= !(FnAttrs::NO_MEM | FnAttrs::PURE);
                     }
                 }
                 Inst::AtomicLoad { .. } => {
-                    bits &= !(FnAttrs::NO_MEM | FnAttrs::PURE);
+                    // `core::hint::black_box` & `ptr::read_volatile` lower to `AtomicLoad` (and `Acquire`/`SeqCst`
+                    // loads synchronize with cross-thread writes) — MUST clear `READ_ONLY` as well as `NO_MEM | PURE`
+                    // so LICM/GVN/SCCP never hoist work across `black_box` or treat volatile reads as side-effect-free!
+                    bits &= !(FnAttrs::READ_ONLY | FnAttrs::NO_MEM | FnAttrs::PURE);
                 }
-                // Caller-visible memory writes (do not unwind).
-                Inst::Store { .. }
-                | Inst::StoreIdx { .. }
-                | Inst::VecStore { .. }
-                | Inst::MemCpy { .. }
-                | Inst::AtomicStore { .. }
+                // Caller-visible memory writes (frame-local stack writes preserve `READ_ONLY | NO_MEM | PURE`!).
+                Inst::Store { ptr, .. } | Inst::VecStore { ptr, .. } => {
+                    if (val_flags[ptr.index()] & VAL_STACK) == 0 {
+                        bits &= !(FnAttrs::READ_ONLY | FnAttrs::NO_MEM | FnAttrs::PURE);
+                    }
+                }
+                Inst::StoreIdx { base, .. } => {
+                    if (val_flags[base.index()] & VAL_STACK) == 0 {
+                        bits &= !(FnAttrs::READ_ONLY | FnAttrs::NO_MEM | FnAttrs::PURE);
+                    }
+                }
+                Inst::MemCpy { dst, src, .. } => {
+                    if (val_flags[dst.index()] & VAL_STACK) == 0 {
+                        bits &= !(FnAttrs::READ_ONLY | FnAttrs::NO_MEM | FnAttrs::PURE);
+                    } else if (val_flags[src.index()] & VAL_PTR_FLAGS) == 0 {
+                        bits &= !(FnAttrs::NO_MEM | FnAttrs::PURE);
+                    }
+                }
+                Inst::AtomicStore { .. }
                 | Inst::AtomicRmw { .. }
                 | Inst::AtomicCas { .. }
                 | Inst::Fence { .. } => {
@@ -687,9 +721,15 @@ fn classify_ext_g0(sym: &str) -> (bool, bool, bool, bool) {
         | "strlen"
         | "strnlen"
         | "memchr"
+        | "memrchr"
         | "strchr"
         | "strcmp"
-        | "strncmp" => (false, true, false, false),
+        | "strncmp"
+        | "multi3"
+        | "udivti3"
+        | "divti3"
+        | "umodti3"
+        | "modti3" => (false, true, false, false),
         "memcpy" | "memmove" | "memset" | "bzero" => (false, false, true, false),
         _ => (false, false, false, false),
     }
@@ -1448,6 +1488,9 @@ fn scan_no_capture_local(
                             local_acc[k] = 0xFF;
                         }
                     }
+                    if live_exit {
+                        local_g0_words = 0xFF;
+                    }
                 }
                 Inst::MemCpy { dst, src, len } => {
                     let md = derived[dst.index()];
@@ -1552,8 +1595,21 @@ fn scan_no_capture_local(
                             }
                         }
                     }
-                    if live_exit && !safe_target[ptr.index()] {
-                        local_g0_words = 0xFF;
+                    if live_exit && local_g0_words != 0xFF {
+                        if (mp & 1) != 0 {
+                            if let Some(bo) = g_off[ptr.index()][0].and_then(|b| b.checked_add(off)) {
+                                local_g0_words |= mark_word_range(bo, 16);
+                            } else {
+                                local_g0_words = 0xFF;
+                            }
+                        } else if !safe_target[ptr.index()] {
+                            let vf = val_fresh[ptr.index()];
+                            if vf < n as u32 {
+                                g0_fresh_deps.push(vf);
+                            } else {
+                                local_g0_words = 0xFF;
+                            }
+                        }
                     }
                 }
                 Inst::AtomicStore { ptr, val, .. } | Inst::AtomicRmw { ptr, val, .. } => {
@@ -6951,5 +7007,159 @@ mod tests {
 
         assert!(!attrs[2].arg_no_capture(0), "returning (p & !7) MUST clear no_capture(0)");
         assert!(!attrs[3].arg_no_capture(0), "storing (p | 1) to memory MUST clear no_capture(0)");
+    }
+
+    /// Wave 125:
+    /// 1. `PtrIdx(GlobalAddr(Rodata), idx) -> Load` and local `StackAddr -> PtrIdx -> Store/Load` + `MemCpy`
+    ///    from rodata into local stack preserve `NO_UNWIND | READ_ONLY | NO_MEM | PURE`.
+    /// 2. `___multi3` preserves `PURE | NO_MEM`, while `___udivti3` preserves `NO_UNWIND | READ_ONLY | NO_MEM`
+    ///    (without `PURE` due to potential div-by-zero trap).
+    /// 3. `VecStore(Gpr(0), 0, VecConst)` preserves `WRITES_G0_G8_ONLY` and `arg_write_max_bytes(0) == Some(16)`,
+    ///    while `VecStore(Gpr(1), 0, VecConst)` clears `WRITES_G0_G8_ONLY`.
+    #[test]
+    fn wave125_rodata_stack_ptridx_pure_i128_rt_and_vecstore_g0_only() {
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 8, funcs: 6, blocks: 8 }).unwrap();
+        m.n_funcs = 6;
+        let imp_multi3 = m.import("___multi3").0;
+        let imp_udivti3 = m.import("___udivti3").0;
+
+        // f0: `PtrIdx(Rodata, idx) -> Load` + `StackAddr -> PtrIdx -> Store/Load` + `MemCpy(stack, rodata, 16)` -> PURE!
+        let mut f0 = SsaFn::new(0, "rodata_stack_lut".into());
+        {
+            let b0 = f0.new_block();
+            let s = f0.new_slot(32, 8, 0);
+            let idx = f0.new_val(Ty::I64);
+            let ro = f0.new_val(Ty::Ptr);
+            let ro_p = f0.new_val(Ty::Ptr);
+            let lv = f0.new_val(Ty::I64);
+            let sp = f0.new_val(Ty::Ptr);
+            let sp_i = f0.new_val(Ty::Ptr);
+            let rv = f0.new_val(Ty::I64);
+            f0.params = vec![(AbiReg::Gpr(0), Ty::I64, idx)];
+            f0.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: idx, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::GlobalAddr { dst: ro, kind: GlobalKind::Rodata(0) },
+                Inst::PtrIdx { dst: ro_p, base: ro, idx, scale: 3 },
+                Inst::Load { dst: lv, ty: Ty::I64, ptr: ro_p, off: 0 },
+                Inst::StackAddr { dst: sp, slot: s, off: 0 },
+                Inst::MemCpy { dst: sp, src: ro, len: 16 },
+                Inst::PtrIdx { dst: sp_i, base: sp, idx, scale: 3 },
+                Inst::Store { ty: Ty::I64, ptr: sp_i, off: 0, val: lv },
+                Inst::Load { dst: rv, ty: Ty::I64, ptr: sp_i, off: 0 },
+            ];
+            f0.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rv)]);
+        }
+
+        // f1: calls `___multi3` -> PURE | NO_MEM!
+        let mut f1 = SsaFn::new(1, "mul_i128".into());
+        {
+            let b0 = f1.new_block();
+            let a = f1.new_val(Ty::I64);
+            let r = f1.new_val(Ty::I64);
+            f1.params = vec![(AbiReg::Gpr(0), Ty::I64, a)];
+            f1.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(imp_multi3),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, a)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f1.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+        }
+
+        // f2: calls `___udivti3` -> NO_UNWIND | READ_ONLY | NO_MEM, NOT PURE!
+        let mut f2 = SsaFn::new(2, "div_i128".into());
+        {
+            let b0 = f2.new_block();
+            let a = f2.new_val(Ty::I64);
+            let r = f2.new_val(Ty::I64);
+            f2.params = vec![(AbiReg::Gpr(0), Ty::I64, a)];
+            f2.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Ext(imp_udivti3),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, a)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f2.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+        }
+
+        // f3: `VecStore(Gpr(0), 0, VecConst(0, 0))` -> WRITES_G0_G8_ONLY & arg_write_max_bytes(0) == Some(16)!
+        let mut f3 = SsaFn::new(3, "zero_self_16b".into());
+        {
+            let b0 = f3.new_block();
+            let p = f3.new_val(Ty::Ptr);
+            let z = f3.new_val(Ty::V128);
+            f3.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p)];
+            f3.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::VecConst { dst: z, lo: 0, hi: 0 },
+                Inst::VecStore { ptr: p, off: 0, val: z },
+            ];
+            f3.blocks[b0.index()].term = Terminator::Ret(vec![]);
+        }
+
+        // f4: `VecStore(Gpr(1), 0, VecConst(0, 0))` -> must NOT infer WRITES_G0_G8_ONLY!
+        let mut f4 = SsaFn::new(4, "zero_arg1_16b".into());
+        {
+            let b0 = f4.new_block();
+            let p0 = f4.new_val(Ty::Ptr);
+            let p1 = f4.new_val(Ty::Ptr);
+            let z = f4.new_val(Ty::V128);
+            f4.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p0), (AbiReg::Gpr(1), Ty::Ptr, p1)];
+            f4.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: p0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: p1, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+                Inst::VecConst { dst: z, lo: 0, hi: 0 },
+                Inst::VecStore { ptr: p1, off: 0, val: z },
+            ];
+            f4.blocks[b0.index()].term = Terminator::Ret(vec![]);
+        }
+
+        // f5: `core::hint::black_box` shape (`AtomicLoad` from local stack + `Store` to local stack) ->
+        // MUST NEVER infer `READ_ONLY`, `NO_MEM`, `PURE`, or `WRITES_G0_G8_ONLY` (prevents LICM/DCE from
+        // hoisting or deleting work across `black_box` or `ptr::read_volatile`!).
+        let mut f5 = SsaFn::new(5, "black_box_barrier".into());
+        {
+            let b0 = f5.new_block();
+            let s_src = f5.new_slot(16, 8, 0);
+            let s_dst = f5.new_slot(16, 8, 16);
+            let x = f5.new_val(Ty::I64);
+            let p_src = f5.new_val(Ty::Ptr);
+            let p_dst = f5.new_val(Ty::Ptr);
+            let v = f5.new_val(Ty::I64);
+            f5.params = vec![(AbiReg::Gpr(0), Ty::I64, x)];
+            f5.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::SlotStore { ty: Ty::I64, slot: s_src, off: 0, val: x },
+                Inst::StackAddr { dst: p_src, slot: s_src, off: 0 },
+                Inst::StackAddr { dst: p_dst, slot: s_dst, off: 0 },
+                Inst::AtomicLoad { dst: v, ty: Ty::I64, ptr: p_src, ord: crate::ir::AtomicOrd::Relaxed },
+                Inst::Store { ty: Ty::I64, ptr: p_dst, off: 0, val: v },
+            ];
+            f5.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v)]);
+        }
+
+        let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3), Some(f4), Some(f5)];
+        let (attrs, _, _) = analyze_and_prune_tracking_opts(&mut fns, &m, true);
+
+        assert!(attrs[0].is_pure() && attrs[0].is_nomem() && attrs[0].is_readonly(), "rodata PtrIdx + local stack ops must infer PURE");
+        assert!(attrs[1].is_pure() && attrs[1].is_nomem(), "___multi3 wrapper must infer PURE | NO_MEM");
+        assert!(attrs[2].is_nounwind() && attrs[2].is_readonly() && attrs[2].is_nomem(), "___udivti3 wrapper must infer NO_UNWIND | READ_ONLY | NO_MEM");
+        assert!(!attrs[2].is_pure(), "___udivti3 may trap on div-by-zero and must NOT infer PURE");
+        assert!(attrs[3].writes_g0_g8_only(), "VecStore(Gpr(0), 0, z) must infer WRITES_G0_G8_ONLY");
+        assert_eq!(attrs[3].arg_write_max_bytes(0), Some(16), "VecStore(Gpr(0), 0, z) writes exactly 16 bytes");
+        assert!(!attrs[4].writes_g0_g8_only(), "VecStore(Gpr(1), 0, z) must NOT infer WRITES_G0_G8_ONLY");
+        assert!(attrs[5].is_nounwind(), "black_box AtomicLoad barrier still does not unwind");
+        assert!(!attrs[5].is_readonly(), "black_box AtomicLoad barrier MUST NOT infer READ_ONLY");
+        assert!(!attrs[5].is_nomem() && !attrs[5].is_pure(), "black_box AtomicLoad barrier MUST NOT infer NO_MEM/PURE");
+        assert!(!attrs[5].writes_g0_g8_only(), "black_box AtomicLoad barrier MUST NOT infer WRITES_G0_G8_ONLY");
     }
 }

@@ -37,17 +37,183 @@ pub fn run_with_features(f: &mut SsaFn, target: OptTarget, feats: crate::FnFeatu
     filled + runs_of_stores(f, target)
 }
 
+fn strip_copy_val(f: &SsaFn, defs: &Defs, mut v: Val) -> Val {
+    for _ in 0..8 {
+        if let Some(Inst::Copy { src, .. }) = defs.inst(f, v) {
+            v = *src;
+        } else {
+            break;
+        }
+    }
+    v
+}
+
+/// Fast O(N) `V128` pack/constant/splat/load cleanup pass (zero cost when `f.val_ty` has no `Ty::V128`):
+/// - `VecInsert(VecSplat(I64, Const(lo)), 1, Const(hi))` -> `VecConst { lo, hi }` (kills `8x mov/movk + dup.2d + mov.d`)
+/// - `VecSplat(I64, Const(c))` -> `VecConst { lo: c, hi: c }`
+/// - `VecInsert(VecSplat(I64, VecExtract(I64, 0, v)), 1, VecExtract(I64, 1, v))` -> `Copy(v)` (chains NEON ops in `q0..q31`!)
+/// - `VecInsert(VecSplat(I64, x), 1, x)` -> `Copy(v)` if `x = VecExtract(I64, 0, VecSplat(v))`, else `Copy(splat)`
+/// - `VecInsert(VecSplat(I64, Load(I64, p, off)), 1, Load(I64, p, off + 8))` (same block, no intervening write, single-use)
+///   -> `VecLoad { ptr: p, off }` (kills `ldp x + dup.2d + mov.d` -> 1 `ldr q`!).
+fn fold_vec_packs(f: &mut SsaFn) -> usize {
+    if !f.val_ty.contains(&Ty::V128) {
+        return 0;
+    }
+    let mut total = 0usize;
+    for _round in 0..2 {
+        let defs = Defs::new(f);
+        let mut uses = Vec::new();
+        fill_uses(f, &mut uses);
+        let mut round_done = 0usize;
+        let mut dead_loads: Vec<(usize, usize)> = Vec::new();
+        for bi in 0..f.blocks.len() {
+            let n_insts = f.blocks[bi].insts.len();
+            for ii in 0..n_insts {
+                let inst = f.blocks[bi].insts[ii].clone();
+                match inst {
+                    Inst::VecSplat { dst, elem: VecElem::I64, src } => {
+                        let s = strip_copy_val(f, &defs, src);
+                        if let Some(&Inst::Const { val, .. }) = defs.inst(f, s) {
+                            f.blocks[bi].insts[ii] = Inst::VecConst { dst, lo: val, hi: val };
+                            round_done += 1;
+                        }
+                    }
+                    Inst::VecExtract { dst, dst_ty: Ty::I64, elem: VecElem::I64, vec, lane } => {
+                        let v = strip_copy_val(f, &defs, vec);
+                        match defs.inst(f, v).cloned() {
+                            Some(Inst::VecConst { lo, hi, .. }) => {
+                                let val = if lane == 0 { lo } else { hi };
+                                f.blocks[bi].insts[ii] = Inst::Const { dst, ty: Ty::I64, val };
+                                round_done += 1;
+                            }
+                            Some(Inst::VecSplat { elem: VecElem::I64, src, .. }) => {
+                                f.blocks[bi].insts[ii] = Inst::Copy { dst, ty: Ty::I64, src };
+                                round_done += 1;
+                            }
+                            Some(Inst::VecInsert { elem: VecElem::I64, lane: 1, val, .. }) if lane == 1 => {
+                                f.blocks[bi].insts[ii] = Inst::Copy { dst, ty: Ty::I64, src: val };
+                                round_done += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Inst::VecInsert { dst, elem: VecElem::I64, vec, lane: 1, val: hi_raw } => {
+                        let v_sp = strip_copy_val(f, &defs, vec);
+                        let hi = strip_copy_val(f, &defs, hi_raw);
+                        let lo = match defs.inst(f, v_sp).cloned() {
+                            Some(Inst::VecSplat { elem: VecElem::I64, src, .. }) => strip_copy_val(f, &defs, src),
+                            Some(Inst::VecConst { lo: c0, hi: c1, .. }) if c0 == c1 => {
+                                if let Some(&Inst::Const { val: c_hi, .. }) = defs.inst(f, hi) {
+                                    f.blocks[bi].insts[ii] = Inst::VecConst { dst, lo: c0, hi: c_hi };
+                                    round_done += 1;
+                                }
+                                continue;
+                            }
+                            _ => continue,
+                        };
+                        if let (Some(&Inst::Const { val: c0, .. }), Some(&Inst::Const { val: c1, .. })) =
+                            (defs.inst(f, lo), defs.inst(f, hi))
+                        {
+                            f.blocks[bi].insts[ii] = Inst::VecConst { dst, lo: c0, hi: c1 };
+                            round_done += 1;
+                            continue;
+                        }
+                        if lo == hi {
+                            let repl = match defs.inst(f, lo).cloned() {
+                                Some(Inst::VecExtract { elem: e0, vec: sv, lane: 0, .. })
+                                    if e0.bits() == 64
+                                        && matches!(
+                                            defs.inst(f, strip_copy_val(f, &defs, sv)),
+                                            Some(Inst::VecSplat { .. })
+                                        ) =>
+                                {
+                                    strip_copy_val(f, &defs, sv)
+                                }
+                                _ => v_sp,
+                            };
+                            f.blocks[bi].insts[ii] = Inst::Copy { dst, ty: Ty::V128, src: repl };
+                            round_done += 1;
+                            continue;
+                        }
+                        if let (
+                            Some(&Inst::VecExtract { elem: e0, vec: v0, lane: 0, .. }),
+                            Some(&Inst::VecExtract { elem: e1, vec: v1, lane: 1, .. }),
+                        ) = (defs.inst(f, lo), defs.inst(f, hi))
+                            && e0.bits() == 64
+                            && e1.bits() == 64
+                        {
+                            let (rv0, rv1) = (strip_copy_val(f, &defs, v0), strip_copy_val(f, &defs, v1));
+                            if rv0 == rv1 {
+                                f.blocks[bi].insts[ii] = Inst::Copy { dst, ty: Ty::V128, src: rv0 };
+                                round_done += 1;
+                                continue;
+                            }
+                        }
+                        if uses[lo.index()] == 1
+                            && uses[hi.index()] == 1
+                            && let Some((b0, i0)) = defs.pos(lo)
+                            && let Some((b1, i1)) = defs.pos(hi)
+                            && b0 == bi
+                            && b1 == bi
+                            && let Inst::Load { ty: Ty::I64, ptr: p0, off: off0, .. } = f.blocks[bi].insts[i0]
+                            && let Inst::Load { ty: Ty::I64, ptr: p1, off: off1, .. } = f.blocks[bi].insts[i1]
+                            && strip_copy_val(f, &defs, p0) == strip_copy_val(f, &defs, p1)
+                            && off0.checked_add(8) == Some(off1)
+                        {
+                            let earliest = i0.min(i1);
+                            let safe = (earliest + 1..ii).all(|k| {
+                                !matches!(
+                                    f.blocks[bi].insts[k],
+                                    Inst::Store { .. }
+                                        | Inst::StoreIdx { .. }
+                                        | Inst::VecStore { .. }
+                                        | Inst::MemCpy { .. }
+                                        | Inst::Call(_)
+                                        | Inst::AtomicStore { .. }
+                                        | Inst::AtomicRmw { .. }
+                                        | Inst::AtomicCas { .. }
+                                )
+                            });
+                            if safe {
+                                f.blocks[bi].insts[ii] = Inst::VecLoad { dst, ptr: p0, off: off0 };
+                                dead_loads.push((bi, i0));
+                                dead_loads.push((bi, i1));
+                                round_done += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (bi, idx) in dead_loads {
+            if let Some(d) = f.blocks[bi].insts[idx].dst() {
+                f.blocks[bi].insts[idx] = Inst::Const { dst: d, ty: Ty::I64, val: 0 };
+            }
+        }
+        total += round_done;
+        if round_done == 0 {
+            break;
+        }
+    }
+    total
+}
+
 fn runs_of_stores(f: &mut SsaFn, target: OptTarget) -> usize {
-    if !f.blocks.iter().any(|b| !b.is_cold && has_block_seed(f, b)) {
+    let has_v128 = f.val_ty.contains(&Ty::V128);
+    if !has_v128 && !f.blocks.iter().any(|b| !b.is_cold && has_block_seed(f, b)) {
         return 0;
     }
     crate::check::pass(f, "vectorize.straight", |f| {
         let said = crate::dump::wanted().is_some_and(|w| f.name.contains(w));
-        let done = straight(f, target, 1, &mut |f, b, lanes, gain| {
+        let pre = if has_v128 { fold_vec_packs(f) } else { 0 };
+        let main = straight(f, target, 1, &mut |f, b, lanes, gain| {
             if said {
                 eprintln!("straight {} bb{b}: {lanes} lanes, {gain:?}", f.name);
             }
         });
+        let post = if main > 0 && f.val_ty.contains(&Ty::V128) { fold_vec_packs(f) } else { 0 };
+        let done = pre + main + post;
         if done > 0 {
             crate::gvn::dce(f);
         }

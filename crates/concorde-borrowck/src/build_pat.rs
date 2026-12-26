@@ -311,6 +311,9 @@ impl<'a> B<'a, '_> {
                 }
             }
         };
+        if mode == 1 && lv != NONE && v != NONE && self.has_val_flag(v, crate::build::VF_DOUBLE_REF_TOP) {
+            self.set_val_flag(lv, crate::build::VF_DOUBLE_REF_TOP);
+        }
         if mode == 0 && lv != NONE && v != NONE {
             self.set_val_flag(lv, self.val_flags(v));
             if let Some(ci) = self.val_closure_idx(v) {

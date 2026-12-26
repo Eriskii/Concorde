@@ -58,7 +58,7 @@ impl Fx<'_, '_, '_> {
                 | OP_STORE_IDX
                 | OP_MEMCPY
                 | OP_FRAMEADDR => return None,
-                OP_CONST if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) == sz => {
+                OP_CONST if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) >= sz => {
                     return Some(((op.a as u64) | ((op.b as u64) << 32)) & mask);
                 }
                 OP_COPY if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) == sz => {
@@ -74,13 +74,18 @@ impl Fx<'_, '_, '_> {
                         }
                     }
                 }
-                OP_ZEXT | OP_TRUNC if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) == sz => {
+                OP_ZEXT if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) == sz => {
                     let src_ty = (op.flags & 7) as u8;
                     slot = op.a;
                     sz = 1u32 << TY_LOG2[src_ty as usize];
-                    if op.code == OP_ZEXT && sz < 8 {
+                    if sz < 8 {
                         mask &= (1u64 << (sz * 8)) - 1;
                     }
+                }
+                // `OP_TRUNC` does not encode `src_ty` in `flags`; on little-endian targets its source slot's low
+                // `sz` bytes hold the truncated value directly, matching any `OP_CONST` with `d_sz >= sz`.
+                OP_TRUNC if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) == sz => {
+                    slot = op.a;
                 }
                 _ => {
                     let d_sz = 1u32 << TY_LOG2[op.ty as usize];
@@ -180,6 +185,21 @@ impl Fx<'_, '_, '_> {
                                 {
                                     if t >= op.d && t.saturating_add(esz) <= d_hi {
                                         targets[k] = Some(op.a + (t - op.d));
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                        OP_TRUNC | OP_ZEXT => {
+                            let d_sz = 1u32 << TY_LOG2[op.ty as usize];
+                            for k in 0..n {
+                                if let Some(t) = targets[k]
+                                    && t < op.d.saturating_add(d_sz)
+                                    && t.saturating_add(esz) > op.d
+                                {
+                                    if t == op.d && d_sz == esz {
+                                        targets[k] = Some(op.a);
                                     } else {
                                         return None;
                                     }
@@ -551,6 +571,22 @@ impl Fx<'_, '_, '_> {
         let b = self.addr_deferred(bp, crate::coro_live::EV_USE);
         self.b.vld(TY_I128, 0, a, 0);
         self.b.vld(TY_I128, 1, b, 0);
+        self.b.insn(word);
+        self.b.vst(TY_I128, 0, oa, 0);
+        self.load_v(out, rtl)
+    }
+
+    /// Emits an atomic 3-input 16B ARM64 NEON bundle (`OP_VLD(0..2) -> OP_INSN(word) -> OP_VST(0)`),
+    /// lifted directly into SSA (`Inst::VecTbl` 2-table or `Inst::VecBsl`) by `concorde-opt/src/lift.rs`.
+    pub(crate) fn emit_neon_tri16(&mut self, ap: Pl, bp: Pl, cp: Pl, word: u32, rtl: &crate::ty::TL) -> V {
+        let out = self.obj(16, rtl.align.max(16));
+        let oa = self.addr_as(out, crate::coro_live::EV_DEF);
+        let a = self.addr_deferred(ap, crate::coro_live::EV_USE);
+        let b = self.addr_deferred(bp, crate::coro_live::EV_USE);
+        let c = self.addr_deferred(cp, crate::coro_live::EV_USE);
+        self.b.vld(TY_I128, 0, a, 0);
+        self.b.vld(TY_I128, 1, b, 0);
+        self.b.vld(TY_I128, 2, c, 0);
         self.b.insn(word);
         self.b.vst(TY_I128, 0, oa, 0);
         self.load_v(out, rtl)
@@ -1082,6 +1118,31 @@ impl Fx<'_, '_, '_> {
                     return Ok(Some(self.vec_ret_2x64(d_lo, d_hi, &rtl)));
                 }
             }
+            // Native 16B ARM64 NEON float comparisons (`fcmeq`/`fcmgt`/`fcmge`/`fcmeq+mvn` for `glam`!).
+            if float
+                && self.cx.target.arch == concorde_load::Arch::Aarch64
+                && vtl.size == 16
+                && rtl.size == 16
+                && rsz == esz
+                && matches!(esz, 4 | 8)
+            {
+                let fsz = if esz == 8 { 1u32 << 22 } else { 0 };
+                let ap = self.v_place(vals[0].0, &vtl);
+                let bp = self.v_place(vals[1].0, &vtl);
+                if cmp == "ne" {
+                    let eq = self.emit_neon_bin16(ap, bp, 0x4E21_E400 | fsz, &rtl); // fcmeq
+                    let eqp = self.v_place(eq, &rtl);
+                    return Ok(Some(self.emit_neon_un16(eqp, 0x6E20_5800, &rtl))); // mvn.16b
+                }
+                let (x, y, base) = match cmp {
+                    "eq" => (ap, bp, 0x4E21_E400), // fcmeq
+                    "gt" => (ap, bp, 0x6EA1_E400), // fcmgt
+                    "lt" => (bp, ap, 0x6EA1_E400), // fcmgt(b, a)
+                    "ge" => (ap, bp, 0x6E21_E400), // fcmge
+                    _ => (bp, ap, 0x6E21_E400),    // fcmge(b, a)
+                };
+                return Ok(Some(self.emit_neon_bin16(x, y, base | fsz, &rtl)));
+            }
             // Fallback: float lanes, 64-bit lanes, or mismatched mask lane widths.
             let a = self.v_place(vals[0].0, &vtl);
             let b = self.v_place(vals[1].0, &vtl);
@@ -1307,6 +1368,23 @@ impl Fx<'_, '_, '_> {
         };
         if let Some(code) = bin(op) {
             let b = self.v_place(vals[1].0, &vtl);
+            if self.cx.target.arch == concorde_load::Arch::Aarch64 && vtl.size == 16 && rtl.size == 16 {
+                if float && matches!(esz, 4 | 8) {
+                    let fsz = if esz == 8 { 1u32 << 22 } else { 0 };
+                    let base = match op {
+                        "add" => Some(0x4E21_D400), // fadd
+                        "sub" => Some(0x4EA1_D400), // fsub
+                        "mul" => Some(0x6E21_DC00), // fmul
+                        "div" => Some(0x6E21_FC00), // fdiv
+                        _ => None,
+                    };
+                    if let Some(base) = base {
+                        return Ok(Some(self.emit_neon_bin16(a, b, base | fsz, &rtl)));
+                    }
+                } else if !float && op == "mul" && let Some(sz) = Self::neon_sz_bits(esz) {
+                    return Ok(Some(self.emit_neon_bin16(a, b, 0x4E21_9C00 | sz, &rtl))); // mul
+                }
+            }
             let out = self.obj(rtl.size, rtl.align);
             for i in 0..n {
                 let (x, y) = (self.lane(a, i, esz, ety), self.lane(b, i, esz, ety));
@@ -1346,6 +1424,19 @@ impl Fx<'_, '_, '_> {
             }
             "imax" | "imin" if !float => {
                 let b = self.v_place(vals[1].0, &vtl);
+                if self.cx.target.arch == concorde_load::Arch::Aarch64
+                    && vtl.size == 16
+                    && rtl.size == 16
+                    && let Some(sz) = Self::neon_sz_bits(esz)
+                {
+                    let base = match (op == "imax", signed) {
+                        (true, true) => 0x4E21_6400,   // smax
+                        (true, false) => 0x6E21_6400,  // umax
+                        (false, true) => 0x4E21_6C00,  // smin
+                        (false, false) => 0x6E21_6C00, // umin
+                    };
+                    return Ok(Some(self.emit_neon_bin16(a, b, base | sz, &rtl)));
+                }
                 let out = self.obj(rtl.size, rtl.align);
                 if ety != TY_I128 {
                     let (cmp, swap) = match (op == "imax", signed) {
@@ -1388,6 +1479,15 @@ impl Fx<'_, '_, '_> {
                 return Ok(Some(self.load_v(out, &rtl)));
             }
             "neg" => {
+                if self.cx.target.arch == concorde_load::Arch::Aarch64 && vtl.size == 16 && rtl.size == 16 {
+                    if float && matches!(esz, 4 | 8) {
+                        let fsz = if esz == 8 { 1u32 << 22 } else { 0 };
+                        return Ok(Some(self.emit_neon_un16(a, 0x6EA0_F800 | fsz, &rtl))); // fneg
+                    }
+                    if !float && let Some(sz) = Self::neon_sz_bits(esz) {
+                        return Ok(Some(self.emit_neon_un16(a, 0x6E20_B800 | sz, &rtl))); // neg
+                    }
+                }
                 let out = self.obj(rtl.size, rtl.align);
                 for i in 0..n {
                     let x = self.lane(a, i, esz, ety);
@@ -1404,6 +1504,14 @@ impl Fx<'_, '_, '_> {
                 let (ysz, yty) = (ytl.size, ytl.sc.ok_or("simd lane of a non-scalar")?);
                 let ttl = self.tl(vals[1].1)?;
                 let (yes, no) = (self.v_place(vals[1].0, &ttl), self.v_place(vals[2].0, &ttl));
+                if self.cx.target.arch == concorde_load::Arch::Aarch64
+                    && vtl.size == 16
+                    && ttl.size == 16
+                    && rtl.size == 16
+                    && esz == ysz
+                {
+                    return Ok(Some(self.emit_neon_tri16(a, yes, no, 0x6E62_1C20, &rtl))); // bsl.16b v0, v1, v2
+                }
                 let out = self.obj(rtl.size, rtl.align);
                 if ety != TY_I128 && yty != TY_I128 {
                     let z = self.konst(ety, 0);
@@ -1448,9 +1556,9 @@ impl Fx<'_, '_, '_> {
                     && idxs.iter().all(|&ix| (ix as u64) < 2 * n)
                 {
                     let n32 = n as u32;
-                    // Native ARM64 16B NEON `uzp1`/`uzp2`/`zip1`/`zip2` fast paths (`base64-simd`, `uuid-simd`, `vsimd`!).
+                    // Native ARM64 16B NEON `uzp1`/`uzp2`/`zip1`/`zip2` fast paths (both int & float — `glam`,
+                    // `base64-simd`, `uuid-simd`, `vsimd`!).
                     if self.cx.target.arch == concorde_load::Arch::Aarch64
-                        && !float
                         && vtl.size == 16
                         && rtl.size == 16
                         && rn == n
@@ -1527,6 +1635,52 @@ impl Fx<'_, '_, '_> {
                             }
                             return Ok(Some(self.load_v(out, &rtl)));
                         }
+                    }
+                    // General 16B constant shuffle on ARM64 (`glam` `f32x4` swizzles/splats, `vextq_u8` in `simdutf8`,
+                    // arbitrary byte/lane shuffles): 1-input -> `tbl.16b`, 2-input -> `tbl2.16b` (0 scalar spills!).
+                    if self.cx.target.arch == concorde_load::Arch::Aarch64
+                        && vtl.size == 16
+                        && rtl.size == 16
+                        && rn == n
+                        && matches!(esz, 1 | 2 | 4 | 8)
+                    {
+                        if idxs.iter().enumerate().all(|(i, &ix)| ix == i as u32) {
+                            return Ok(Some(self.load_v(a, &rtl)));
+                        }
+                        if idxs.iter().enumerate().all(|(i, &ix)| ix == n32 + i as u32) {
+                            return Ok(Some(self.load_v(b, &rtl)));
+                        }
+                        let mut tbl = [0u8; 16];
+                        for (i, &ix) in idxs.iter().enumerate() {
+                            let base_byte = (ix * esz) as u8;
+                            for k in 0..(esz as usize) {
+                                tbl[i * (esz as usize) + k] = base_byte + k as u8;
+                            }
+                        }
+                        let lo = u64::from_le_bytes(tbl[0..8].try_into().unwrap());
+                        let hi = u64::from_le_bytes(tbl[8..16].try_into().unwrap());
+                        let idx_pl = self.obj(16, 16);
+                        let clo = self.konst(TY_I64, lo);
+                        let chi = self.konst(TY_I64, hi);
+                        self.st(idx_pl, TY_I64, clo);
+                        self.st(idx_pl.at(8), TY_I64, chi);
+                        if idxs.iter().all(|&ix| ix < n32) {
+                            return Ok(Some(self.emit_neon_bin16(a, idx_pl, 0x4E01_0000, &rtl))); // tbl.16b
+                        }
+                        if idxs.iter().all(|&ix| ix >= n32) {
+                            for byte in &mut tbl {
+                                *byte -= 16;
+                            }
+                            let blo = u64::from_le_bytes(tbl[0..8].try_into().unwrap());
+                            let bhi = u64::from_le_bytes(tbl[8..16].try_into().unwrap());
+                            let bidx_pl = self.obj(16, 16);
+                            let cblo = self.konst(TY_I64, blo);
+                            let cbhi = self.konst(TY_I64, bhi);
+                            self.st(bidx_pl, TY_I64, cblo);
+                            self.st(bidx_pl.at(8), TY_I64, cbhi);
+                            return Ok(Some(self.emit_neon_bin16(b, bidx_pl, 0x4E01_0000, &rtl))); // tbl.16b
+                        }
+                        return Ok(Some(self.emit_neon_tri16(a, b, idx_pl, 0x4E02_2000, &rtl))); // tbl2.16b
                     }
                     // General constant-index zero-escape copy with contiguous 8B/4B/2B run coalescing for ints,
                     // and exact typed lane copy for floats (keeps `TY_F32`/`TY_F64` clean for SROA + SLP!).

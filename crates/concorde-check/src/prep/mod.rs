@@ -43,6 +43,52 @@ fn block_value(dump: &Dump<'_>, def: u32, name: u32) -> Option<u32> {
     concorde_resolve::twin::resolve_block_value(dump.r, &concorde_resolve::twin::arena(&input, None), def, name)
 }
 
+/// Resolves a block-local type item (`type Celled = ...;`, `struct`, `enum`, `union`, `trait`) visible in an
+/// enclosing block of inner item `def`, e.g. `bitvec`'s `static mut DATA: BitArr!(for $len, in Celled, $order)`.
+fn block_type(dump: &Dump<'_>, def: u32, name: u32) -> Option<u32> {
+    use crate::ast::k;
+    let info = dump.defs.get(def as usize)?;
+    if info.parent == NONE || dump.defs[info.parent as usize].kind == dk::MOD {
+        return None;
+    }
+    let ast = &dump.c.parsed.ast;
+    let head = ast.head.as_slice();
+    let size = ast.size.as_slice();
+    let parent = ast.parent.as_slice();
+    let payload = ast.payload.as_slice();
+    let kind_of = |n: u32| (head[n as usize] & 0xFFFF) as u16;
+    let mut blocks = [NONE; 16];
+    let mut nb = 0usize;
+    let mut cur = *parent.get(info.node as usize)?;
+    while cur != NONE && (cur as usize) < head.len() && nb < blocks.len() {
+        let kd = kind_of(cur);
+        if kd == k::E_BLOCK {
+            blocks[nb] = cur;
+            nb += 1;
+        } else if matches!(kd, k::MOD | k::FILE) {
+            break;
+        }
+        cur = parent[cur as usize];
+    }
+    if nb == 0 {
+        return None;
+    }
+    for &blk in &blocks[..nb] {
+        let end = blk.saturating_add(size[blk as usize]);
+        let mut c = blk + 1;
+        while c < end && (c as usize) < head.len() {
+            if matches!(kind_of(c), k::TYPE_ALIAS | k::STRUCT | k::ENUM | k::UNION | k::TRAIT)
+                && payload[c as usize] == name
+                && let Some(d) = dump.defs.iter().position(|d| d.node == c)
+            {
+                return Some(concorde_resolve::consts::res::make(concorde_resolve::consts::res::DEF, d as u32));
+            }
+            c = c.saturating_add(size[c as usize].max(1));
+        }
+    }
+    None
+}
+
 pub struct Prepared {
     pub facts: Facts,
     pub sworld: SWorld,

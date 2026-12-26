@@ -1515,7 +1515,19 @@ pub fn estimate_branch_probs(f: &SsaFn) -> BranchProbInfo {
             } else {
                 let t_enter = reaches_loop_entry(ti, d);
                 let e_enter = reaches_loop_entry(ei, d);
-                if t_enter != e_enter {
+                let neg_sentinel_slow_loop = matches!(
+                    cmp_info,
+                    Some((ICmpOp::SLt, _, _, Some(0))) if t_enter && !e_enter
+                ) || matches!(
+                    cmp_info,
+                    Some((ICmpOp::SGe, _, _, Some(0))) if e_enter && !t_enter
+                );
+                if neg_sentinel_slow_loop {
+                    // Rule 3b (Wave 125): Signed negative sentinel entering a slow-path inner loop
+                    // (`if sym <s 0 { while sym <s 0 { ... } }`, e.g. Huffman fast-table miss / UTF-8 non-ASCII)
+                    // is a rare fallback (15%), NOT a 90% counted loop-entry guard (`n >s 0` / `i < len`)!
+                    if t_enter { 150 } else { 850 }
+                } else if t_enter != e_enter {
                     // Rule 3: 2-hop loop-entry guard (`if len == 0 { ret } else { preheader -> loop }`) -> 90% vs 10%.
                     if t_enter { 900 } else { 100 }
                 } else if let Some((op, lhs, opt_rhs, rhs_k)) = cmp_info {

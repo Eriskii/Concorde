@@ -64,11 +64,23 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
             }
         }
     }
-    let mut cold = vec![false; n];
+    // Two-tier coldness (Wave 125, `#3560 #2`):
+    // 1. `hard_cold`: structurally diverging / unwind blocks (`is_lpad | Trap | Unreachable`) plus backward-ONLY
+    //    fixpoint (`all_succs_hard_cold`). Never reaches a normal `Ret` or `TailCall`.
+    // 2. `soft_cold`: pre-marked `b.is_cold` or blocks calling `cold_fns`/cold imports. Forward-ONLY fixpoint
+    //    (`all_preds_cold`) into NON-LOOP (`loop_depth == 0`) blocks — NEVER backward-flooding `soft_cold` across
+    //    bounds checks into the hot body and NEVER poisoning hot copy loops (`TypeckResults` 896B copy!) or the
+    //    mandatory return path of a hot function!
+    let mut hard_cold = vec![false; n];
+    let mut soft_cold = vec![false; n];
     for bi in 1..n {
         let b = &f.blocks[bi];
-        if b.is_cold || is_lpad[bi] || matches!(b.term, Terminator::Trap | Terminator::Unreachable) {
-            cold[bi] = true;
+        if is_lpad[bi] || matches!(b.term, Terminator::Trap | Terminator::Unreachable) {
+            hard_cold[bi] = true;
+            continue;
+        }
+        if b.is_cold {
+            soft_cold[bi] = true;
             continue;
         }
         if !cold_fns.is_empty() || !imports.is_empty() {
@@ -90,14 +102,10 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
                 }
             );
             if calls_cold {
-                cold[bi] = true;
+                soft_cold[bi] = true;
             }
         }
     }
-    // Backward-propagate coldness to fixpoint through blocks whose ALL terminator successors are cold (e.g. multi-block
-    // panic formatting setup chains that jump straight to a `Trap` block), AND forward-propagate coldness through
-    // blocks whose ALL CFG predecessors are cold (moving entire `if unlikely` / `Err` / `Vec::grow` / `tracing`
-    // subgraphs out of the hot straight-line body into `__TEXT,__text_cold`!).
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for bi in 0..n {
         f.blocks[bi].term.for_each_succ(|s| {
@@ -114,28 +122,75 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
             }
         }
     }
+    // Tier 1: Backward-propagate `hard_cold` (multi-block panic formatting setup chains ending in `Trap`).
     loop {
         let mut changed = false;
         for bi in 1..n {
-            if cold[bi] {
+            if hard_cold[bi] {
                 continue;
             }
             let mut has_succ = false;
-            let mut all_succs_cold = true;
+            let mut all_succs_hard = true;
             f.blocks[bi].term.for_each_succ(|s| {
                 has_succ = true;
-                if s.index() >= n || !cold[s.index()] {
-                    all_succs_cold = false;
+                if s.index() >= n || !hard_cold[s.index()] {
+                    all_succs_hard = false;
                 }
             });
-            let all_preds_cold = !preds[bi].is_empty() && preds[bi].iter().all(|&p| cold[p]);
-            if (has_succ && all_succs_cold) || all_preds_cold {
+            if has_succ && all_succs_hard {
+                hard_cold[bi] = true;
+                soft_cold[bi] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Tier 2: Forward-propagate combined coldness (`hard_cold | soft_cold`) ONLY into non-loop (`loop_depth == 0`)
+    // blocks whose ALL predecessors are cold (sinks `if unlikely { err_call(); return Err(..); }` tails while never
+    // dragging hot copy/work loops or backward-dominating bounds checks into `__TEXT,__text_cold`).
+    let mut cold: Vec<bool> = (0..n).map(|bi| hard_cold[bi] || soft_cold[bi]).collect();
+    loop {
+        let mut changed = false;
+        for bi in 1..n {
+            if cold[bi] || f.blocks[bi].loop_depth > 0 {
+                continue;
+            }
+            if !preds[bi].is_empty() && preds[bi].iter().all(|&p| cold[p]) {
                 cold[bi] = true;
                 changed = true;
             }
         }
         if !changed {
             break;
+        }
+    }
+    // Mandatory-path safety check for hot functions: if `ENTRY` can normally reach a `Ret`/`TailCall`, ensure
+    // `soft_cold` did not disconnect `ENTRY` from ALL normal returns (e.g. a mandatory `drop_glue`/`cold_fn` call
+    // sitting on the main straight-line path of a hot function!).
+    if !f.is_cold && !f.blocks[0].is_cold && soft_cold.iter().any(|&c| c) {
+        let can_reach_normal_exit = |blocked: &[bool]| -> bool {
+            let mut seen = vec![false; n];
+            let mut stk = Vec::with_capacity(n.min(32));
+            seen[0] = true;
+            stk.push(0usize);
+            while let Some(u) = stk.pop() {
+                if matches!(f.blocks[u].term, Terminator::Ret(_) | Terminator::TailCall { .. }) {
+                    return true;
+                }
+                f.blocks[u].term.for_each_succ(|s| {
+                    let si = s.index();
+                    if si < n && !seen[si] && !blocked[si] {
+                        seen[si] = true;
+                        stk.push(si);
+                    }
+                });
+            }
+            false
+        };
+        if can_reach_normal_exit(&hard_cold) && !can_reach_normal_exit(&cold) {
+            cold.copy_from_slice(&hard_cold);
         }
     }
     for bi in 1..n {
@@ -250,8 +305,20 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
             for (idx, &s) in cands.iter().enumerate() {
                 let sb = &f.blocks[s.index()];
                 let sd = sb.loop_depth;
-                let loop_prio: u8 = if sd > my_depth {
+                let edge_prob = bpi.as_ref().map_or(500, |b| b.edge_prob_permille(cur, s));
+                let strong_bpi: u8 = if edge_prob >= 850 {
                     0
+                } else if edge_prob <= 150 {
+                    2
+                } else {
+                    1
+                };
+                // Wave 125: Do not let a statically unlikely (`<= 15%`, e.g. `sym <s 0` Huffman slow-tree walk or
+                // `ptr == 0` slow-path loop) inner-loop entry hijack immediate fallthrough from an 85%-likely
+                // same-loop fast path!
+                let unlikely_inner_loop = strong_bpi == 2 && (sd > my_depth || leads_to_loop[s.index()]);
+                let loop_prio: u8 = if sd > my_depth {
+                    if unlikely_inner_loop { 2 } else { 0 }
                 } else if sd == my_depth && my_depth > 0 {
                     1
                 } else if sd == my_depth {
@@ -266,18 +333,10 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
                 } else {
                     0
                 };
-                let loop_lookahead: u8 = if leads_to_loop[s.index()] { 0 } else { 1 };
+                let loop_lookahead: u8 = if leads_to_loop[s.index()] && !unlikely_inner_loop { 0 } else { 1 };
                 let has_call = matches!(sb.term, Terminator::TailCall { .. })
                     || sb.insts.iter().any(|i| matches!(i, Inst::Call(_)));
                 let call_pen: u8 = if has_call { 1 } else { 0 };
-                let edge_prob = bpi.as_ref().map_or(500, |b| b.edge_prob_permille(cur, s));
-                let strong_bpi: u8 = if edge_prob >= 850 {
-                    0
-                } else if edge_prob <= 150 {
-                    2
-                } else {
-                    1
-                };
                 scored.push((
                     loop_prio,
                     tri_pen,
@@ -2086,5 +2145,181 @@ mod tests {
             pos(3) < pos(2) && pos(4) < pos(2),
             "address-only GlobalAddr(Func(2)) must NOT merge ahead of direct callees: {order:?}"
         );
+    }
+
+    /// Wave 125: `miniz_oxide` `decompress_fast` Huffman fast-table pattern (`if sym >=s 0 { fast_hit } else { slow_tree_loop }`):
+    /// the rare negative-sentinel inner loop (`sym <s 0`, BPI `150`) MUST NOT hijack fallthrough from the 85%-likely
+    /// same-loop fast path, whereas a normal counted inner loop (`n >s 0`, BPI `900`) STILL gets immediate fallthrough!
+    #[test]
+    fn wave125_negative_sentinel_slow_inner_loop_keeps_fast_path_fallthrough() {
+        use crate::ir::{AbiReg, ICmpOp, IntBinOp, Phi, Ty};
+
+        let mut f = SsaFn::new(0, "_w125_huffman_fast_layout".into());
+        let p_sym = f.new_val(Ty::I32);
+        let p_n = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::I32, p_sym), (AbiReg::Gpr(1), Ty::I64, p_n)];
+
+        let b0 = f.new_block();
+        let b_outer = f.new_block();
+        let b_slow_loop = f.new_block();
+        let b_fast = f.new_block();
+        let b_merge = f.new_block();
+        let b_exit = f.new_block();
+
+        f.blocks[b_outer.index()].loop_depth = 1;
+        f.blocks[b_slow_loop.index()].loop_depth = 2;
+        f.blocks[b_fast.index()].loop_depth = 1;
+        f.blocks[b_merge.index()].loop_depth = 1;
+
+        let z0 = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_sym, ty: Ty::I32, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Jump(b_outer);
+
+        let iv = f.new_val(Ty::I64);
+        let iv_next = f.new_val(Ty::I64);
+        f.blocks[b_outer.index()].phis = vec![Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z0), (b_merge, iv_next)] }];
+        // Fast-table hit (`sym >=s 0` -> `b_fast`) vs rare negative-sentinel tree-walk loop (`sym <s 0` -> `b_slow_loop`).
+        f.blocks[b_outer.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I32,
+            op: ICmpOp::SGe,
+            lhs: p_sym,
+            imm: 0,
+            then_bb: b_fast,
+            else_bb: b_slow_loop,
+        };
+
+        let s_phi = f.new_val(Ty::I32);
+        let s_next = f.new_val(Ty::I32);
+        f.blocks[b_slow_loop.index()].phis =
+            vec![Phi { dst: s_phi, ty: Ty::I32, args: vec![(b_outer, p_sym), (b_slow_loop, s_next)] }];
+        f.blocks[b_slow_loop.index()].insts =
+            vec![Inst::IntBinImm { dst: s_next, ty: Ty::I32, op: IntBinOp::Add, lhs: s_phi, imm: 1 }];
+        f.blocks[b_slow_loop.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I32,
+            op: ICmpOp::SLt,
+            lhs: s_next,
+            imm: 0,
+            then_bb: b_slow_loop,
+            else_bb: b_merge,
+        };
+
+        let f_res = f.new_val(Ty::I32);
+        f.blocks[b_fast.index()].insts =
+            vec![Inst::IntBinImm { dst: f_res, ty: Ty::I32, op: IntBinOp::LShr, lhs: p_sym, imm: 9 }];
+        f.blocks[b_fast.index()].term = Terminator::Jump(b_merge);
+
+        let merged = f.new_val(Ty::I32);
+        f.blocks[b_merge.index()].phis =
+            vec![Phi { dst: merged, ty: Ty::I32, args: vec![(b_fast, f_res), (b_slow_loop, s_next)] }];
+        f.blocks[b_merge.index()].insts =
+            vec![Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+        f.blocks[b_merge.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: iv_next,
+            rhs: p_n,
+            then_bb: b_outer,
+            else_bb: b_exit,
+        };
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I32, merged)]);
+        f.verify().expect("valid SSA before layout");
+
+        let bpi = crate::prefetch::estimate_branch_probs(&f);
+        assert_eq!(bpi.edge_prob_permille(b_outer, b_fast), 850, "sym >=s 0 fast hit must be 850");
+        assert_eq!(bpi.edge_prob_permille(b_outer, b_slow_loop), 150, "sym <s 0 slow loop must be 150");
+
+        order_blocks(&mut f);
+        f.verify().expect("valid SSA after layout");
+
+        // After `order_blocks`: `bb1` (`b_outer`) MUST fall straight through to `bb2` (`b_fast`, LShr 9) -> `bb3` (`b_merge`),
+        // with `b_slow_loop` (depth 2) deferred AFTER `b_merge` (`bb4`)!
+        assert!(
+            matches!(f.blocks[1].term, Terminator::BrICmpImm { op: ICmpOp::SLt, else_bb: BlockId(2), .. }),
+            "b_outer must invert to branch-if-SLt-to-slow and fall through to fast path bb2; got {:?}",
+            f.blocks[1].term
+        );
+        assert!(
+            f.blocks[2].insts.iter().any(|i| matches!(i, Inst::IntBinImm { op: IntBinOp::LShr, imm: 9, .. })),
+            "bb2 must be the 98% fast-table hit block!"
+        );
+        assert_eq!(f.blocks[4].loop_depth, 2, "rare slow loop must be deferred out-of-line after hot chain at bb4");
+    }
+
+    /// Wave 125 (`#3560 #2`): A `cold_fns` call on a mandatory path (or preceding a hot copy loop) MUST NEVER
+    /// backward-poison bounds-check predecessors or forward-poison hot loops / mandatory `Ret` paths into
+    /// `__TEXT,__text_cold`, while genuinely diverging `Trap` blocks STILL sink to the cold tail!
+    #[test]
+    fn wave125_cold_call_never_poisons_hot_loop_or_mandatory_return_path() {
+        use crate::ir::{AbiReg, CallInfo, ICmpOp, IntBinOp, Phi, Ty};
+
+        let mut f = SsaFn::new(0, "_w125_mandatory_cold_call_and_copy_loop".into());
+        let p_n = f.new_val(Ty::I64);
+        let z0 = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, p_n));
+
+        let b0 = f.new_block();
+        let b_check = f.new_block();
+        let b_trap = f.new_block();
+        let b_call_cold = f.new_block();
+        let b_copy_loop = f.new_block();
+        let b_ret = f.new_block();
+        f.blocks[b_copy_loop.index()].loop_depth = 1;
+
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_n, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Jump(b_check);
+
+        f.blocks[b_check.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: p_n,
+            imm: 0,
+            then_bb: b_trap,
+            else_bb: b_call_cold,
+        };
+        f.blocks[b_trap.index()].term = Terminator::Trap;
+
+        // Mandatory call to a `cold_fns` helper (`fid = 1`) before the hot copy loop + `Ret`!
+        f.blocks[b_call_cold.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(1),
+            args: vec![],
+            rets: vec![],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b_call_cold.index()].term = Terminator::Jump(b_copy_loop);
+
+        let iv = f.new_val(Ty::I64);
+        let iv_next = f.new_val(Ty::I64);
+        f.blocks[b_copy_loop.index()].phis =
+            vec![Phi { dst: iv, ty: Ty::I64, args: vec![(b_call_cold, z0), (b_copy_loop, iv_next)] }];
+        f.blocks[b_copy_loop.index()].insts =
+            vec![Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+        f.blocks[b_copy_loop.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: iv_next,
+            rhs: p_n,
+            then_bb: b_copy_loop,
+            else_bb: b_ret,
+        };
+        f.blocks[b_ret.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, iv_next)]);
+        f.verify().expect("valid SSA before");
+
+        let cold_fns = vec![false, true];
+        order_blocks_with_cold(&mut f, &cold_fns, &[]);
+        f.verify().expect("valid SSA after");
+
+        // ONLY the `Trap` block may be marked `is_cold` — `b_check`, `b_call_cold`, `b_copy_loop`, and `b_ret` MUST stay hot!
+        let cold_count = f.blocks.iter().filter(|b| b.is_cold).count();
+        assert_eq!(cold_count, 1, "only Trap block should be cold; got {:?}", f.blocks.iter().map(|b| b.is_cold).collect::<Vec<_>>());
+        assert!(matches!(f.blocks.last().unwrap().term, Terminator::Trap), "Trap block must sit at the cold tail");
+        assert!(f.blocks.iter().any(|b| b.loop_depth == 1 && !b.is_cold), "hot copy loop must stay non-cold!");
     }
 }

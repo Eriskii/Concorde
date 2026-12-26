@@ -539,7 +539,7 @@ impl<'w> Chk<'w> {
                 let adj2 = self.adjusted_ty(s, m2);
                 for &(tr, item) in tcands {
                     let is_same = (tr, item) == hit;
-                    if is_same && !(m2 == 1 && same_trait_ref_spec) {
+                    if is_same && !(sj > si || (m2 == 1 && same_trait_ref_spec)) {
                         continue;
                     }
                     if self.xform_match_into(item, adj2, Some(pb))

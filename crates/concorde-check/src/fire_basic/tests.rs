@@ -2418,6 +2418,100 @@ mod m_nom7_call {
         let mut p = length_data(be_u16);
         p(b"012346")
     }
+    pub fn nom7_length_data_let_annotated() {
+        let _: Result<(&[u8], &[u8]), ()> = length_data(be_u16)(b"012346");
+    }
+}
+
+// 34. i_overlay-4.5.2: `later_trait_fits` must wait in phase 0 for same trait at later autoderef step (`Vec<?T> -> [?T]`).
+mod m_ioverlay {
+    #[derive(Clone, Copy)]
+    pub struct IntPoint(pub i32, pub i32);
+    pub type IntPath = Vec<IntPoint>;
+    pub type IntShape = Vec<IntPath>;
+    pub type IntShapes = Vec<IntShape>;
+    pub trait IntSlice {
+        fn slice_by_line(&self, line: [IntPoint; 2]) -> IntShapes;
+    }
+    impl IntSlice for IntShapes {
+        fn slice_by_line(&self, _: [IntPoint; 2]) -> IntShapes { Vec::new() }
+    }
+    impl IntSlice for IntShape {
+        fn slice_by_line(&self, _: [IntPoint; 2]) -> IntShapes { Vec::new() }
+    }
+    impl IntSlice for [IntPoint] {
+        fn slice_by_line(&self, _: [IntPoint; 2]) -> IntShapes { Vec::new() }
+    }
+    pub fn slice_vec_point() -> usize {
+        let path = vec![IntPoint(10, -10), IntPoint(10, 10)];
+        let result = path.slice_by_line([IntPoint(-15, -20), IntPoint(-15, 20)]);
+        result.len()
+    }
+}
+
+// 35. matchit-0.8.4: source-order coercion precedence (`router.insert(*r, r.to_owned())` before `router.insert(*r, r)`).
+mod m_matchit {
+    pub struct Router<T>(Option<T>);
+    impl<T> Router<T> {
+        pub fn new() -> Self { Self(None) }
+        pub fn insert(&mut self, _route: impl Into<String>, value: T) -> Result<(), ()> {
+            self.0 = Some(value);
+            Ok(())
+        }
+        pub fn remove(&mut self, _route: impl Into<String>) -> Option<T> {
+            self.0.take()
+        }
+    }
+    pub fn remove_test(routes: Vec<&'static str>, ops: Vec<(bool, &'static str, Option<&'static str>)>) {
+        let mut router = Router::new();
+        for route in routes.iter() {
+            assert_eq!(router.insert(*route, route.to_owned()), Ok(()));
+        }
+        for (ins, route, expected) in ops.iter() {
+            if *ins {
+                assert_eq!(router.insert(*route, route), Ok(()));
+            } else {
+                assert_eq!(router.remove(*route), *expected);
+            }
+        }
+    }
+}
+
+// 36. crypto-bigint-0.5.5 (`#3571` §1): `walk_bound_args` updates omitted `Rhs = Self` default when `Self` is rewritten.
+mod m_cbi_default_self {
+    pub struct Uint<const N: usize>([u64; N]);
+    pub type U64 = Uint<{ 64 / 64 }>;
+    pub trait ConcatMixed<Rhs = Self> {
+        type MixedOutput;
+    }
+    impl ConcatMixed<Uint<1>> for Uint<1> {
+        type MixedOutput = Uint<2>;
+    }
+    impl ConcatMixed<Uint<2>> for Uint<1> {
+        type MixedOutput = Uint<3>;
+    }
+    pub trait ResidueParams {}
+    pub struct TestMod;
+    impl ResidueParams for TestMod where U64: ConcatMixed<MixedOutput = Uint<{ 1 + 1 }>> {}
+    fn require_params<P: ResidueParams>() {}
+    pub fn check_default_self_bound() {
+        require_params::<TestMod>();
+    }
+}
+
+// 37. bitvec-1.1.1 (`constexpr_macros::DATA`): block-local `type Celled` inside `static mut DATA: BitArr!(..., Celled)`.
+mod m_bitvec_block_type {
+    pub const fn elts<T>(n: usize) -> usize { (n + 7) / 8 }
+    macro_rules! mk_arr {
+        ($len:expr, $t:ty) => { [$t; elts::<$t>($len)] };
+    }
+    pub fn static_data_block_type() -> usize {
+        {
+            type Celled = core::cell::Cell<u16>;
+            static mut DATA: mk_arr!(20, Celled) = [const { core::cell::Cell::new(0) }; 3];
+            unsafe { (&raw const DATA).cast::<Celled>().is_null() as usize }
+        }
+    }
 }
 "#;
     let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
@@ -2475,6 +2569,11 @@ mod m_nom7_call {
         "w122_chk::m_heapless::unsize_queue",
         "w122_chk::m_cbi::concat_u128_u64",
         "w122_chk::m_nom7_call::nom7_length_data_call",
+        "w122_chk::m_nom7_call::nom7_length_data_let_annotated",
+        "w122_chk::m_ioverlay::slice_vec_point",
+        "w122_chk::m_matchit::remove_test",
+        "w122_chk::m_cbi_default_self::check_default_self_bound",
+        "w122_chk::m_bitvec_block_type::static_data_block_type",
     ]
     .into_iter()
     .map(String::from)

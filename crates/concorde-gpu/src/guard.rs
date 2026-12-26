@@ -34,6 +34,11 @@ static LOCK_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 struct LockState {
     held: bool,
+    /// True while one thread in this process is blocked in `libc::flock(fd, LOCK_EX)` outside `LOCK_STATE`.
+    /// Serializes all `libc::flock` calls on the shared `LOCK_FILE` descriptor so two threads never call
+    /// `flock(fd, LOCK_EX)` concurrently on the same open file description (which permanently deadlocks XNU's
+    /// `lf_advlock` on macOS while leaving the process holding the exclusive lock).
+    acquiring: bool,
     release_pending: bool,
     committing: usize,
     /// When this process got the lock it holds, and the longest and the whole time it held it before.
@@ -44,12 +49,14 @@ struct LockState {
 
 static LOCK_STATE: Mutex<LockState> = Mutex::new(LockState {
     held: false,
+    acquiring: false,
     release_pending: false,
     committing: 0,
     since: None,
     longest: Duration::ZERO,
     all: Duration::ZERO,
 });
+static LOCK_ACQUIRED: Condvar = Condvar::new();
 
 fn lock_path() -> std::path::PathBuf {
     std::env::temp_dir().join("concorde-gpu.lock")
@@ -65,36 +72,100 @@ fn lock_fd() -> Option<i32> {
     file.as_ref().map(|f| f.as_raw_fd())
 }
 
-fn ensure_flock(st: &mut LockState) {
+fn mark_flock_held(st: &mut LockState) {
     st.release_pending = false;
     RELEASE_PENDING.store(false, Ordering::Release);
-    if st.held {
-        LOCK_AVAILABLE.store(true, Ordering::SeqCst);
-        return;
+    st.held = true;
+    if st.since.is_none() {
+        st.since = Some(Instant::now());
     }
-    refuse_if_tripped();
-    if let Some(fd) = lock_fd() {
-        // SAFETY: `fd` belongs to `LOCK_FILE`, which stays open for the lifetime of the process.
-        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            if !QUIET.load(Ordering::Relaxed) {
-                eprintln!("[concorde-gpu] another process holds the GPU lock ({}); waiting", lock_path().display());
-            }
-            let _span = concorde_cpu::trace::span("gpu: waiting for the GPU lock (another process holds it)");
-            let t = Instant::now();
-            // SAFETY: as above; retry on `EINTR` so a signal never leaves `st.held = true` without the flock.
-            while unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
-                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break;
+    LOCK_AVAILABLE.store(true, Ordering::SeqCst);
+}
+
+/// Acquires `LOCK_STATE` and guarantees this process owns the cross-process `flock`, NEVER holding `LOCK_STATE` across
+/// a blocking `flock(LOCK_EX)` wait (preventing AB-BA deadlocks with callers of `try_lock()` / `lock_held()` /
+/// `release_lock_when_idle()`) and ensuring AT MOST ONE thread in this process ever invokes `libc::flock` on the shared
+/// `LOCK_FILE` descriptor at a time (preventing XNU's concurrent same-`fileglob` `flock(LOCK_EX)` deadlock).
+fn acquire_flock_locked(quiet: bool) -> std::sync::MutexGuard<'static, LockState> {
+    struct AcquiringGuard {
+        fd: i32,
+        flock_owned: bool,
+        committed: bool,
+    }
+    impl Drop for AcquiringGuard {
+        fn drop(&mut self) {
+            if !self.committed {
+                let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                if self.flock_owned {
+                    // SAFETY: `self.fd` belongs to `LOCK_FILE`, open for the process lifetime, and `st.acquiring` is
+                    // still true so no other thread is inside `libc::flock`.
+                    unsafe { libc::flock(self.fd, libc::LOCK_UN) };
                 }
+                st.acquiring = false;
+                LOCK_ACQUIRED.notify_all();
             }
-            LOCK_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            // Re-check after waiting for another process in case that process tripped the watchdog.
-            refuse_if_tripped();
         }
     }
-    st.held = true;
-    st.since = Some(Instant::now());
-    LOCK_AVAILABLE.store(true, Ordering::SeqCst);
+
+    loop {
+        let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if st.held {
+            mark_flock_held(&mut st);
+            return st;
+        }
+        if st.acquiring {
+            // Another thread in this process is already waiting in `flock(fd, LOCK_EX)`. Wait on the condvar instead
+            // of issuing a concurrent `flock(fd, LOCK_EX)` on the same open file description.
+            while st.acquiring && !st.held {
+                st = LOCK_ACQUIRED.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            continue;
+        }
+        st.release_pending = false;
+        RELEASE_PENDING.store(false, Ordering::Release);
+        refuse_if_tripped();
+        let Some(fd) = lock_fd() else {
+            mark_flock_held(&mut st);
+            return st;
+        };
+        // SAFETY: `fd` belongs to `LOCK_FILE`, which stays open for the lifetime of the process, and `!st.acquiring`
+        // under `LOCK_STATE` guarantees exclusive access to `libc::flock(fd, ...)`.
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            mark_flock_held(&mut st);
+            return st;
+        }
+        // Contended: claim sole `acquiring` ownership and drop `LOCK_STATE` before sleeping in blocking `flock(LOCK_EX)`.
+        st.acquiring = true;
+        drop(st);
+        let mut guard = AcquiringGuard { fd, flock_owned: false, committed: false };
+        if !quiet && !QUIET.load(Ordering::Relaxed) {
+            eprintln!("[concorde-gpu] another process holds the GPU lock ({}); waiting", lock_path().display());
+        }
+        let _span = concorde_cpu::trace::span("gpu: waiting for the GPU lock (another process holds it)");
+        let t = Instant::now();
+        // SAFETY: as above; retry on `EINTR` so a signal never leaves `st.held = true` without the flock.
+        let mut got_flock = false;
+        loop {
+            if unsafe { libc::flock(fd, libc::LOCK_EX) } == 0 {
+                got_flock = true;
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+        guard.flock_owned = got_flock;
+        LOCK_WAIT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // Re-check after waiting for another process in case that process tripped the watchdog.
+        // If this panics, `AcquiringGuard::drop` unlocks `fd` and wakes any intra-process waiters.
+        refuse_if_tripped();
+        let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.acquiring = false;
+        guard.committed = true;
+        mark_flock_held(&mut st);
+        LOCK_ACQUIRED.notify_all();
+        return st;
+    }
 }
 
 fn unlock_held(st: &mut LockState) {
@@ -151,8 +222,7 @@ pub(crate) fn defer_process_lock() -> bool {
 /// (panics) while the watchdog tripwire is set.
 pub(crate) fn acquire_process_lock() {
     start_watchdog();
-    let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    ensure_flock(&mut st);
+    let _st = acquire_flock_locked(false);
 }
 
 /// Waits until this process has the GPU lock: to be called before a clock starts that is to count work on the GPU and not
@@ -166,13 +236,17 @@ pub fn try_lock() -> bool {
     start_watchdog();
     let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if !st.held {
+        if st.acquiring {
+            return false;
+        }
         refuse_if_tripped();
-        // SAFETY: as in `ensure_flock`, which finds the lock taken by this process and does not wait.
+        // SAFETY: `fd` belongs to `LOCK_FILE`, which stays open for the lifetime of the process, and `!st.acquiring`
+        // under `LOCK_STATE` guarantees no other thread in this process is inside `libc::flock`.
         if lock_fd().is_some_and(|fd| unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0) {
             return false;
         }
     }
-    ensure_flock(&mut st);
+    mark_flock_held(&mut st);
     true
 }
 
@@ -219,18 +293,7 @@ pub fn wait_for_lock(until: Option<Instant>) -> bool {
 
 /// Stands in the queue for the lock, and gives it back if nobody waits for it any more.
 fn queue() {
-    if let Some(fd) = lock_fd() {
-        while !try_lock() {
-            // SAFETY: as in `ensure_flock`. The lock belongs to the open file, not to the thread: another thread may take it
-            // and give it back between this call and `try_lock`, which therefore asks for it again and is the only one
-            // that says it is held.
-            while unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
-                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break;
-                }
-            }
-        }
-    }
+    drop(acquire_flock_locked(true));
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     (q.queued, q.got) = (false, true);
     if q.waiting == 0 {
@@ -244,8 +307,7 @@ pub(crate) struct CommitGuard;
 
 pub(crate) fn begin_commit() -> CommitGuard {
     start_watchdog();
-    let mut st = LOCK_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    ensure_flock(&mut st);
+    let mut st = acquire_flock_locked(false);
     st.committing += 1;
     CommitGuard
 }
@@ -453,18 +515,88 @@ fn trip(overdue: &[u64]) -> ! {
 }
 
 #[cfg(test)]
+static TEST_GPU_LOCK_CELL: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
+pub(crate) fn test_shared_lock() -> std::sync::RwLockReadGuard<'static, ()> {
+    TEST_GPU_LOCK_CELL.read().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn test_exclusive_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
+    let g = TEST_GPU_LOCK_CELL.write().unwrap_or_else(|e| e.into_inner());
+    // Wait for any Metal completion handlers from a just-finished `test_shared_lock` test to retire so
+    // `live_is_empty()` is guaranteed true before lock-release tests begin.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !crate::flight::live_is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    g
+}
+
+#[cfg(test)]
+pub(crate) struct ProbeFlock {
+    file: File,
+    locked: bool,
+}
+
+#[cfg(test)]
+impl ProbeFlock {
+    pub(crate) fn open() -> Self {
+        let file = OpenOptions::new().create(true).truncate(false).write(true).open(lock_path()).unwrap();
+        Self { file, locked: false }
+    }
+
+    pub(crate) fn try_lock(&mut self) -> bool {
+        // SAFETY: `self.file` stays open until `ProbeFlock` is dropped.
+        let rc = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            self.locked = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn lock(&mut self) {
+        // SAFETY: `self.file` stays open until `ProbeFlock` is dropped.
+        while unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                panic!("flock failed: {}", std::io::Error::last_os_error());
+            }
+        }
+        self.locked = true;
+    }
+
+    pub(crate) fn unlock(&mut self) {
+        if self.locked {
+            // SAFETY: `self.file` stays open until `ProbeFlock` is dropped.
+            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+            self.locked = false;
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProbeFlock {
+    fn drop(&mut self) {
+        self.unlock();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn release_lock_when_idle_unlocks_immediately_when_no_flights() {
+        let _excl = test_exclusive_lock();
         acquire_process_lock();
         assert!(LOCK_STATE.lock().unwrap().held);
-        let probe = OpenOptions::new().create(true).truncate(false).write(true).open(lock_path()).unwrap();
+        let mut probe = ProbeFlock::open();
         if lock_fd().is_some() {
             // While held, a second open file description cannot acquire an exclusive flock.
-            let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            assert_ne!(rc, 0, "expected flock to be held before release_lock_when_idle");
+            assert!(!probe.try_lock(), "expected flock to be held before release_lock_when_idle");
         }
         release_lock_when_idle();
         {
@@ -472,8 +604,7 @@ mod tests {
             assert!(!st.held && !st.release_pending, "must unlock immediately when zero flights are live");
         }
         if lock_fd().is_some() {
-            let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            assert_eq!(rc, 0, "expected flock to be released immediately after release_lock_when_idle");
+            assert!(probe.try_lock(), "expected flock to be released immediately after release_lock_when_idle");
             // `wait_for_lock` waits for it, and keeps nobody from asking how things are meanwhile. (Another process of the
             // machine may get the lock in between.)
             std::thread::scope(|s| {
@@ -482,19 +613,76 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(30));
                 assert!(!waiter.is_finished() && !lock_is_held() && !try_lock());
                 assert_eq!(lock_held().now, Duration::ZERO);
-                unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+                probe.unlock();
             });
             assert!(LOCK_STATE.lock().unwrap().held);
             release_lock_when_idle();
             assert!(!LOCK_STATE.lock().unwrap().held);
             // Who has stopped waiting when the lock comes does not keep it.
-            assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX) }, 0);
+            probe.lock();
             assert!(!wait_for_lock(Some(Instant::now() + Duration::from_millis(5))));
-            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+            probe.unlock();
             while QUEUE.lock().unwrap().queued {
                 std::thread::yield_now();
             }
             assert!(!LOCK_STATE.lock().unwrap().held);
+        }
+    }
+
+    #[test]
+    fn lock_state_never_held_across_blocking_flock() {
+        let _excl = test_exclusive_lock();
+        if lock_fd().is_none() {
+            return;
+        }
+        release_lock_when_idle();
+        assert!(!holds_flock(), "expected process flock to be released before probe acquires it");
+        let mut probe = ProbeFlock::open();
+        probe.lock();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(acquire_process_lock);
+            std::thread::sleep(Duration::from_millis(20));
+            // Previously, `acquire_process_lock` held `LOCK_STATE` across blocking `flock(LOCK_EX)`, deadlocking any
+            // thread calling `try_lock()` or `lock_held()` while an external flock was held.
+            assert!(!try_lock(), "try_lock must return false immediately without deadlocking on LOCK_STATE");
+            assert_eq!(lock_held().now, Duration::ZERO);
+            assert!(!waiter.is_finished());
+            probe.unlock();
+            waiter.join().unwrap();
+        });
+        assert!(holds_flock());
+        release_lock_when_idle();
+    }
+
+    #[test]
+    fn concurrent_intra_process_acquire_never_deadlocks_xnu_flock() {
+        let _excl = test_exclusive_lock();
+        if lock_fd().is_none() {
+            return;
+        }
+        for _ in 0..5 {
+            release_lock_when_idle();
+            assert!(!holds_flock());
+            let mut probe = ProbeFlock::open();
+            probe.lock();
+            std::thread::scope(|s| {
+                // Spawn 4 threads concurrently contending on the same `LOCK_FILE` fd (plus `wait_for_lock`).
+                // On macOS XNU, calling blocking `flock(fd, LOCK_EX)` from two threads on the same open file
+                // description permanently deadlocks both threads inside `lf_advlock` while holding the lock.
+                let waiters: Vec<_> = (0..4).map(|_| s.spawn(acquire_process_lock)).collect();
+                let queued = s.spawn(|| assert!(wait_for_lock(None)));
+                std::thread::sleep(Duration::from_millis(25));
+                assert!(!try_lock(), "try_lock must stay non-blocking while acquiring");
+                assert_eq!(lock_held().now, Duration::ZERO);
+                probe.unlock();
+                for w in waiters {
+                    w.join().unwrap();
+                }
+                queued.join().unwrap();
+            });
+            assert!(holds_flock());
+            release_lock_when_idle();
+            assert!(!holds_flock());
         }
     }
 

@@ -168,10 +168,39 @@ pub(crate) fn tuple_lt_split(
     elided_to: u64,
 ) -> Option<(Vec<u64>, Vec<u64>, u8)> {
     let ar = wk.ar;
-    let t = ar.strip_parens(rt);
-    if ar.kind(t) != k::TY_TUPLE {
+    let raw_t = ar.strip_parens(rt);
+    let mut other = vec![];
+    let mut raw = vec![];
+    let t = if ar.kind(raw_t) == k::TY_TUPLE {
+        raw_t
+    } else if let Some(seg) = ar.last_plain_seg(raw_t) {
+        // Also split `Result<(A, B), E>` / `Option<(A, B)>` when `E` does not mention `llt`
+        // (e.g. `wast`'s `resolve_type_use<'b, T>(&self, ty: &'b mut TypeUse<'a, T>) -> Result<(&'b Index<'a>, Option<T>), Error>`).
+        let (lts, tys) = ar.seg_lts_tys(seg);
+        if !lts.is_empty() || tys.is_empty() {
+            return None;
+        }
+        let first = ar.strip_parens(tys[0]);
+        if ar.kind(first) != k::TY_TUPLE {
+            return None;
+        }
+        for &extra in &tys[1..] {
+            raw.clear();
+            wk.atoms(extra, &mut raw);
+            for &a in &raw {
+                let a = if is_elided(a) { elided_to } else { a };
+                if a == llt || a == A_ANY || reaches(wk.sc, llt, a) {
+                    return None;
+                }
+                if a != A_STATIC {
+                    other.push(a);
+                }
+            }
+        }
+        first
+    } else {
         return None;
-    }
+    };
     let mut elems = [0u32; 8];
     let mut n = 0usize;
     for c in ar.kids(t).filter(|&c| is_ty(ar.kind(c))) {
@@ -184,7 +213,7 @@ pub(crate) fn tuple_lt_split(
     if n < 2 {
         return None;
     }
-    let (mut mask, mut saw_with, mut other, mut raw) = (0u8, false, vec![], vec![]);
+    let (mut mask, mut saw_with) = (0u8, false);
     for (k, &el) in elems[..n].iter().enumerate() {
         raw.clear();
         wk.atoms(el, &mut raw);
@@ -348,6 +377,16 @@ pub(crate) fn output_atoms(
                 return (fix(top), fix(inner), 0);
             }
         }
+    }
+    // Bare `Self` on `impl<...> Adt<'static, Rest...>` preserves the `TOP` (`'static`) vs `INNER` (`Rest...`) split
+    // (e.g. `impl<T> Parser<'static, BufferedInput<T>> { fn new(iter: T) -> Self }` keeps `T` strictly in `OUT.INNER`,
+    // without splitting non-`'static` builders like `ImplTraitInTraitCollector<'a, 'tcx>::new(&'a Ocx<'a, 'tcx>) -> Self`
+    // where `(&ocx).INNER` mixes `'a` and `'tcx`).
+    if ar.single_seg_sym(t, false) == Some(ar.sym_self)
+        && let Some((top, ref inner, _)) = sc.self_wrapper
+        && top == A_STATIC
+    {
+        return (vec![], fix(inner.clone()), 0);
     }
     // Borrowed-view / iterator outputs like `Iter<'_, T>`, `Ref<'_, T>`, `Entry<'_, K, V>`, `At<'a, 'tcx>`.
     let mut cur = t;

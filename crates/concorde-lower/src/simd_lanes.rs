@@ -146,6 +146,21 @@ impl Fx<'_, '_, '_> {
             }
             return Ok(Some(self.simd_saturating_swar(ins[0], ins[1], &rtl, retl.size, signed, op == "saturating_sub")));
         }
+        // Native 16B ARM64 NEON float `fabs`/`fsqrt`/`fmax`/`fmin` (`glam::f32::neon`!).
+        if self.cx.target.arch == concorde_load::Arch::Aarch64
+            && et == rt
+            && rtl.size == 16
+            && matches!(rty, TY_F32 | TY_F64)
+        {
+            let fsz = if rty == TY_F64 { 1u32 << 22 } else { 0 };
+            match op {
+                "fabs" => return Ok(Some(self.emit_neon_un16(ins[0], 0x4EA0_F800 | fsz, &rtl))),
+                "fsqrt" => return Ok(Some(self.emit_neon_un16(ins[0], 0x6EA1_F800 | fsz, &rtl))),
+                "fmax" => return Ok(Some(self.emit_neon_bin16(ins[0], ins[1], 0x4E21_F400 | fsz, &rtl))),
+                "fmin" => return Ok(Some(self.emit_neon_bin16(ins[0], ins[1], 0x4EA1_F400 | fsz, &rtl))),
+                _ => {}
+            }
+        }
         let out = self.obj(rtl.size, rtl.align);
         for i in 0..n {
             let lanes: Vec<(V, u32)> = ins.iter().map(|&p| self.lane_v(p, i, et)).collect::<R<_>>()?;

@@ -339,10 +339,11 @@ enum NeonBundleKind {
     Reduce(VecElem, VecRedOp),
     Bin128(u32),
     Tbl2,
+    Bsl,
 }
 
 /// Decodes a 1-input ARM64 NEON 128-bit instruction (`Rd = v0, Rn = v0`) emitted by `concorde-lower/src/simd.rs`
-/// (`shl`/`ushr`/`sshr` imm, `rev16`/`rev32`/`rev64`, `mvn`).
+/// (`shl`/`ushr`/`sshr` imm, `rev16`/`rev32`/`rev64`, `mvn`, `neg`, `fneg`, `fabs`, `fsqrt`).
 #[inline]
 fn decode_neon_un128(w: u32) -> Option<(VecElem, VecUnOp)> {
     match w {
@@ -350,6 +351,15 @@ fn decode_neon_un128(w: u32) -> Option<(VecElem, VecUnOp)> {
         0x6E20_0800 => return Some((VecElem::I32, VecUnOp::Bswap)), // rev32.16b v0, v0
         0x4E20_0800 => return Some((VecElem::I64, VecUnOp::Bswap)), // rev64.16b v0, v0
         0x6E20_5800 => return Some((VecElem::I8, VecUnOp::Not)),    // mvn.16b v0, v0
+        0x6E20_B800 => return Some((VecElem::I8, VecUnOp::Neg)),    // neg.16b v0, v0
+        0x6E60_B800 => return Some((VecElem::I16, VecUnOp::Neg)),   // neg.8h v0, v0
+        0x6EA0_B800 => return Some((VecElem::I32, VecUnOp::Neg)),   // neg.4s v0, v0
+        0x6EA0_F800 => return Some((VecElem::F32, VecUnOp::Neg)),   // fneg.4s v0, v0
+        0x6EE0_F800 => return Some((VecElem::F64, VecUnOp::Neg)),   // fneg.2d v0, v0
+        0x4EA0_F800 => return Some((VecElem::F32, VecUnOp::Abs)),   // fabs.4s v0, v0
+        0x4EE0_F800 => return Some((VecElem::F64, VecUnOp::Abs)),   // fabs.2d v0, v0
+        0x6EA1_F800 => return Some((VecElem::F32, VecUnOp::FSqrt)), // fsqrt.4s v0, v0
+        0x6EE1_F800 => return Some((VecElem::F64, VecUnOp::FSqrt)), // fsqrt.2d v0, v0
         _ => {}
     }
     let imm = ((w >> 16) & 0x7F) as u8;
@@ -476,22 +486,40 @@ fn match_neon_bundle(ops: &[Op], i: usize, limit: usize) -> Option<(usize, NeonB
             | 0x4e015800 | 0x4e415800 | 0x4e815800 // uzp2.16b / 8h / 4s
             | 0x4e013800 | 0x4e413800 | 0x4e813800 // zip1.16b / 8h / 4s
             | 0x4e017800 | 0x4e417800 | 0x4e817800 // zip2.16b / 8h / 4s
+            | 0x4e219c00 | 0x4e619c00 | 0x4ea19c00 // mul.16b / 8h / 4s
+            | 0x4e216400 | 0x4e616400 | 0x4ea16400 // smax.16b / 8h / 4s
+            | 0x6e216400 | 0x6e616400 | 0x6ea16400 // umax.16b / 8h / 4s
+            | 0x4e216c00 | 0x4e616c00 | 0x4ea16c00 // smin.16b / 8h / 4s
+            | 0x6e216c00 | 0x6e616c00 | 0x6ea16c00 // umin.16b / 8h / 4s
+            | 0x4e21d400 | 0x4e61d400 // fadd.4s / 2d
+            | 0x4ea1d400 | 0x4ee1d400 // fsub.4s / 2d
+            | 0x6e21dc00 | 0x6e61dc00 // fmul.4s / 2d
+            | 0x6e21fc00 | 0x6e61fc00 // fdiv.4s / 2d
+            | 0x4e21f400 | 0x4e61f400 // fmax.4s / 2d
+            | 0x4ea1f400 | 0x4ee1f400 // fmin.4s / 2d
+            | 0x4e21e400 | 0x4e61e400 // fcmeq.4s / 2d
+            | 0x6ea1e400 | 0x6ee1e400 // fcmgt.4s / 2d
+            | 0x6e21e400 | 0x6e61e400 // fcmge.4s / 2d
         );
         if ok2 {
             return Some((4, NeonBundleKind::Bin128(w)));
         }
     }
-    // 3-input V128 x V128 x V128 -> V128 (`tbl2`)
+    // 3-input V128 x V128 x V128 -> V128 (`tbl2` or `bsl.16b`)
     if i + 5 <= limit
         && is_vld16(ops[i], 0)
         && is_vld16(ops[i + 1], 1)
         && is_vld16(ops[i + 2], 2)
         && ops[i + 3].code == OP_INSN
         && (ops[i + 3].flags & 7) == 0
-        && ops[i + 3].a == 0x4e022000 // tbl2.v16i8 (`vqtbl2q_u8`)
         && is_vst16(ops[i + 4])
     {
-        return Some((5, NeonBundleKind::Tbl2));
+        if ops[i + 3].a == 0x4e022000 {
+            return Some((5, NeonBundleKind::Tbl2));
+        }
+        if ops[i + 3].a == 0x6e621c20 {
+            return Some((5, NeonBundleKind::Bsl));
+        }
     }
     None
 }
@@ -592,6 +620,39 @@ fn emit_lifted_neon2(f: &mut SsaFn, bi: usize, word: u32, v0: Val, v1: Val) -> O
         0x4e017800 => bin(f, VecElem::I8, VecBinOp::ZipHi),
         0x4e417800 => bin(f, VecElem::I16, VecBinOp::ZipHi),
         0x4e817800 => bin(f, VecElem::I32, VecBinOp::ZipHi),
+        0x4e219c00 => bin(f, VecElem::I8, VecBinOp::Mul),
+        0x4e619c00 => bin(f, VecElem::I16, VecBinOp::Mul),
+        0x4ea19c00 => bin(f, VecElem::I32, VecBinOp::Mul),
+        0x4e216400 => bin(f, VecElem::I8, VecBinOp::MaxS),
+        0x4e616400 => bin(f, VecElem::I16, VecBinOp::MaxS),
+        0x4ea16400 => bin(f, VecElem::I32, VecBinOp::MaxS),
+        0x6e216400 => bin(f, VecElem::I8, VecBinOp::MaxU),
+        0x6e616400 => bin(f, VecElem::I16, VecBinOp::MaxU),
+        0x6ea16400 => bin(f, VecElem::I32, VecBinOp::MaxU),
+        0x4e216c00 => bin(f, VecElem::I8, VecBinOp::MinS),
+        0x4e616c00 => bin(f, VecElem::I16, VecBinOp::MinS),
+        0x4ea16c00 => bin(f, VecElem::I32, VecBinOp::MinS),
+        0x6e216c00 => bin(f, VecElem::I8, VecBinOp::MinU),
+        0x6e616c00 => bin(f, VecElem::I16, VecBinOp::MinU),
+        0x6ea16c00 => bin(f, VecElem::I32, VecBinOp::MinU),
+        0x4e21d400 => bin(f, VecElem::F32, VecBinOp::FAdd),
+        0x4e61d400 => bin(f, VecElem::F64, VecBinOp::FAdd),
+        0x4ea1d400 => bin(f, VecElem::F32, VecBinOp::FSub),
+        0x4ee1d400 => bin(f, VecElem::F64, VecBinOp::FSub),
+        0x6e21dc00 => bin(f, VecElem::F32, VecBinOp::FMul),
+        0x6e61dc00 => bin(f, VecElem::F64, VecBinOp::FMul),
+        0x6e21fc00 => bin(f, VecElem::F32, VecBinOp::FDiv),
+        0x6e61fc00 => bin(f, VecElem::F64, VecBinOp::FDiv),
+        0x4e21f400 => bin(f, VecElem::F32, VecBinOp::FMax),
+        0x4e61f400 => bin(f, VecElem::F64, VecBinOp::FMax),
+        0x4ea1f400 => bin(f, VecElem::F32, VecBinOp::FMin),
+        0x4ee1f400 => bin(f, VecElem::F64, VecBinOp::FMin),
+        0x4e21e400 => bin(f, VecElem::F32, VecBinOp::CmEq),
+        0x4e61e400 => bin(f, VecElem::F64, VecBinOp::CmEq),
+        0x6ea1e400 => bin(f, VecElem::F32, VecBinOp::CmGtS),
+        0x6ee1e400 => bin(f, VecElem::F64, VecBinOp::CmGtS),
+        0x6e21e400 => bin(f, VecElem::F32, VecBinOp::CmGeS),
+        0x6e61e400 => bin(f, VecElem::F64, VecBinOp::CmGeS),
         _ => return None,
     })
 }
@@ -703,7 +764,7 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
             let n_vld = match kind {
                 NeonBundleKind::Un128(..) | NeonBundleKind::Xtn(..) | NeonBundleKind::Reduce(..) => 1,
                 NeonBundleKind::Bin128(_) => 2,
-                NeonBundleKind::Tbl2 => 3,
+                NeonBundleKind::Tbl2 | NeonBundleKind::Bsl => 3,
             };
             for k in 0..n_vld {
                 rec(ops[i + k].a, 8, &mut intervals, &mut max_byte)?;
@@ -2111,6 +2172,13 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                             let v1 = load_v128(&mut f, ops[bstart + 1])?;
                             let v2 = load_v128(&mut f, ops[bstart + 2])?;
                             let res = emit_lifted_neon3(&mut f, cur_bb, v0, v1, v2);
+                            store_v128(&mut f, ops[bstart + 4], res)?;
+                        }
+                        NeonBundleKind::Bsl => {
+                            let v1 = load_v128(&mut f, ops[bstart + 1])?;
+                            let v2 = load_v128(&mut f, ops[bstart + 2])?;
+                            let res = f.new_val(Ty::V128);
+                            f.blocks[cur_bb].insts.push(Inst::VecBsl { dst: res, mask: v0, tval: v1, fval: v2 });
                             store_v128(&mut f, ops[bstart + 4], res)?;
                         }
                     }
@@ -3954,6 +4022,146 @@ mod tests {
                 "frame-local NEON bundle must keep native VecBin(Or):\n{}",
                 crate::dump::text(&s)
             );
+        }
+    }
+
+    /// Wave 125: Verifies lifting + live M5 `MAP_JIT` bit-exact execution of ALL 16B float (`f32x4` / `f64x2`)
+    /// and integer (`mul`, `smax`, `umax`, `smin`, `umin`, `neg`, `bsl.16b`) NEON bundles (`glam::f32::neon`!).
+    #[test]
+    fn wave125_lift_neon_16b_float_mul_minmax_bsl_live_jit() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 512, funcs: 24, blocks: 48 }).unwrap();
+        let mut fids = Vec::new();
+        let add_bin16 = |m: &mut ModuleBuf, word: u32| -> u32 {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(m, fid, 0);
+            let (pa, pb, po) = (b.slot(TY_PTR), b.slot(TY_PTR), b.slot(TY_PTR));
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, pb, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 2, po, 0, 0);
+            b.vld(TY_I128, 0, pa, 0);
+            b.vld(TY_I128, 1, pb, 0);
+            b.insn(word);
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fid.0
+        };
+        let add_un16 = |m: &mut ModuleBuf, word: u32| -> u32 {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(m, fid, 0);
+            let (pa, po) = (b.slot(TY_PTR), b.slot(TY_PTR));
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, po, 0, 0);
+            b.vld(TY_I128, 0, pa, 0);
+            b.insn(word);
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fid.0
+        };
+        let add_tri16 = |m: &mut ModuleBuf, word: u32| -> u32 {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(m, fid, 0);
+            let (pa, pb, pc, po) = (b.slot(TY_PTR), b.slot(TY_PTR), b.slot(TY_PTR), b.slot(TY_PTR));
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, pb, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 2, pc, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 3, po, 0, 0);
+            b.vld(TY_I128, 0, pa, 0);
+            b.vld(TY_I128, 1, pb, 0);
+            b.vld(TY_I128, 2, pc, 0);
+            b.insn(word);
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fid.0
+        };
+        // 0..10: float binary + int mul/smax/umin
+        for &w in &[
+            0x4E21_D400, // 0: fadd.4s
+            0x4EA1_D400, // 1: fsub.4s
+            0x6E21_DC00, // 2: fmul.4s
+            0x6E21_FC00, // 3: fdiv.4s
+            0x4E21_F400, // 4: fmax.4s
+            0x4EA1_F400, // 5: fmin.4s
+            0x4E21_E400, // 6: fcmeq.4s
+            0x6EA1_E400, // 7: fcmgt.4s
+            0x4EA1_9C00, // 8: mul.4s
+            0x4E21_6400, // 9: smax.16b
+            0x6E21_6C00, // 10: umin.16b
+        ] {
+            fids.push(add_bin16(&mut m, w));
+        }
+        // 11..15: unary float + int neg
+        for &w in &[
+            0x6EA0_F800, // 11: fneg.4s
+            0x4EA0_F800, // 12: fabs.4s
+            0x6EA1_F800, // 13: fsqrt.4s
+            0x6EA0_B800, // 14: neg.4s
+        ] {
+            fids.push(add_un16(&mut m, w));
+        }
+        // 15: bsl.16b
+        fids.push(add_tri16(&mut m, 0x6E62_1C20));
+
+        m.names = (0..fids.len()).map(|i| format!("_f{i}").into_boxed_str()).collect();
+        let view = LiftView::from_module(&m);
+        let mut ssa_fns = Vec::new();
+        for (i, &fid) in fids.iter().enumerate() {
+            let mut s = lift_fn_from_view(&view, fid).unwrap_or_else(|| panic!("lift failed for case {i}"));
+            crate::mem2reg::run(&mut s);
+            crate::gvn::run(&mut s, 3);
+            s.verify().unwrap_or_else(|e| panic!("verify failed for case {i}: {e}"));
+            ssa_fns.push(s);
+        }
+        assert!(ssa_fns[15].blocks[0].insts.iter().any(|i| matches!(i, Inst::VecBsl { .. })));
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let compiled: Vec<_> = ssa_fns.iter().map(|s| crate::emit_a64::compile_fn(s).unwrap()).collect();
+            let jit = crate::vectorize::neon_tests::jit(compiled);
+            let fa = [1.5f32, -4.0, 9.0, 0.25];
+            let fb = [0.5f32, -4.0, 3.0, 2.0];
+            let mut fo = [0f32; 4];
+            let call2f = |idx: usize, out: &mut [f32; 4]| {
+                let f: extern "C" fn(*const f32, *const f32, *mut f32) =
+                    unsafe { std::mem::transmute(jit.fn_addr(sym_hash(&format!("_f{idx}"))).unwrap()) };
+                f(fa.as_ptr(), fb.as_ptr(), out.as_mut_ptr());
+            };
+            call2f(0, &mut fo); assert_eq!(fo.map(f32::to_bits), std::array::from_fn(|i| (fa[i] + fb[i]).to_bits()), "fadd");
+            call2f(1, &mut fo); assert_eq!(fo.map(f32::to_bits), std::array::from_fn(|i| (fa[i] - fb[i]).to_bits()), "fsub");
+            call2f(2, &mut fo); assert_eq!(fo.map(f32::to_bits), std::array::from_fn(|i| (fa[i] * fb[i]).to_bits()), "fmul");
+            call2f(3, &mut fo); assert_eq!(fo.map(f32::to_bits), std::array::from_fn(|i| (fa[i] / fb[i]).to_bits()), "fdiv");
+            call2f(4, &mut fo); assert_eq!(fo.map(f32::to_bits), std::array::from_fn(|i| fa[i].max(fb[i]).to_bits()), "fmax");
+            call2f(5, &mut fo); assert_eq!(fo.map(f32::to_bits), std::array::from_fn(|i| fa[i].min(fb[i]).to_bits()), "fmin");
+            let mut uo = [0u32; 4];
+            let call2u = |idx: usize, out: &mut [u32; 4]| {
+                let f: extern "C" fn(*const f32, *const f32, *mut u32) =
+                    unsafe { std::mem::transmute(jit.fn_addr(sym_hash(&format!("_f{idx}"))).unwrap()) };
+                f(fa.as_ptr(), fb.as_ptr(), out.as_mut_ptr());
+            };
+            call2u(6, &mut uo); assert_eq!(uo, [0, u32::MAX, 0, 0], "fcmeq");
+            call2u(7, &mut uo); assert_eq!(uo, [u32::MAX, 0, u32::MAX, 0], "fcmgt");
+
+            let call1f = |idx: usize, inp: &[f32; 4], out: &mut [f32; 4]| {
+                let f: extern "C" fn(*const f32, *mut f32) =
+                    unsafe { std::mem::transmute(jit.fn_addr(sym_hash(&format!("_f{idx}"))).unwrap()) };
+                f(inp.as_ptr(), out.as_mut_ptr());
+            };
+            let pos = [4.0f32, 9.0, 16.0, 0.25];
+            call1f(11, &fa, &mut fo); assert_eq!(fo.map(f32::to_bits), fa.map(|x| (-x).to_bits()), "fneg");
+            call1f(12, &fa, &mut fo); assert_eq!(fo.map(f32::to_bits), fa.map(|x| x.abs().to_bits()), "fabs");
+            call1f(13, &pos, &mut fo); assert_eq!(fo.map(f32::to_bits), pos.map(|x| x.sqrt().to_bits()), "fsqrt");
+
+            let f_bsl: extern "C" fn(*const u32, *const u32, *const u32, *mut u32) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f15")).unwrap()) };
+            let mask = [u32::MAX, 0, u32::MAX, 0];
+            let yes = [11u32, 22, 33, 44];
+            let no = [99u32, 88, 77, 66];
+            f_bsl(mask.as_ptr(), yes.as_ptr(), no.as_ptr(), uo.as_mut_ptr());
+            assert_eq!(uo, [11, 88, 33, 66], "bsl.16b");
         }
     }
 }

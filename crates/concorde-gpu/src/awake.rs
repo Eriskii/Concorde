@@ -338,12 +338,11 @@ fn wait_cmd(cmd: &ProtocolObject<dyn MTLCommandBuffer>, flight: u64) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::OpenOptions;
-    use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 
     #[test]
     fn awake_respects_release_lock_when_idle_and_drop_never_hangs_on_external_flock() {
+        let _excl = guard::test_exclusive_lock();
         let mut ctx = MetalContext::empty().unwrap();
         if !ctx.has_device() || !concorde_cpu::Capabilities::global().has_gpu() {
             return;
@@ -354,14 +353,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         guard::release_lock_when_idle();
 
-        let lock_path = std::env::temp_dir().join("concorde-gpu.lock");
-        let probe = OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).unwrap();
+        let mut probe = guard::ProbeFlock::open();
         // Wait briefly for any in-flight awake lease to drain via cancel flag and release the flock.
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut acquired = false;
         while Instant::now() < deadline {
-            // SAFETY: valid open file descriptor.
-            if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            if probe.try_lock() {
                 acquired = true;
                 break;
             }
@@ -376,9 +373,6 @@ mod tests {
         let t0 = Instant::now();
         let _ = awake.finish();
         assert!(t0.elapsed() < Duration::from_secs(1), "Awake::finish() must never block on another process's flock");
-        if acquired {
-            // SAFETY: valid open file descriptor we locked above.
-            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
-        }
+        probe.unlock();
     }
 }

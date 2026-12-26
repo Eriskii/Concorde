@@ -249,6 +249,7 @@ kernel void ty_step_a(
             if (nk != 2u) { set_out(s, TY_ERROR); break; }
             uint elem = out[w + wkids[kid0]];
             uint len = out[w + wkids[kid0 + 1u]];
+            if ((len & CONST_TAG) == 0u) { set_out(s, TY_ERROR); break; }
             req_type(s, TK_ARRAY, elem, len & ~CONST_TAG, kf);
             break;
         }
@@ -538,6 +539,12 @@ kernel void ty_step_a(
                 set_out(s, ao);
             } else if (dk == DK_FOREIGN_TY) {
                 req_type(s, TK_FOREIGN, pay, 0u, 0u);
+            } else if (dk == DK_CONST) {
+                // Bare const item written as a generic argument (`Alias<usize, SLOTS>`): emit `[CK_UNEVAL, def, 0, 1]`
+                // (`CONST_ITEM = 1u`) so type-alias expansion preserves the const item inside `[T; N]` instead of
+                // returning `TY_ERROR` and corrupting `TK_ARRAY`'s pool-list slot.
+                row[0] = CK_UNEVAL; row[1] = pay; row[2] = 0u; row[3] = 1u;
+                req_list(s, 4u, 4u);
             } else {
                 set_out(s, TY_ERROR);
             }

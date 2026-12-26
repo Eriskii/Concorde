@@ -1,9 +1,9 @@
 //! Function calls, method calls, call-argument borrow modes, and signature-driven loan flows.
 
 use crate::build::{
-    B, BorrowRead, Gave, Op, OpK, SharedCache, SmallU32, VF_REF_ONLY_TOP, VF_SPLIT_FUTURE, VF_SPLIT_FUTURE_ITER,
-    VF_SPLIT_ITER, VF_SPLIT_OUT, VF_SUMMARIZED, WellKnown, local_val_in, push_flow, push_flow_same, push_flow_swap,
-    set_flag,
+    B, BorrowRead, Gave, Op, OpK, SharedCache, SmallU32, VF_DOUBLE_REF_TOP, VF_REF_ONLY_TOP, VF_SPLIT_FUTURE,
+    VF_SPLIT_FUTURE_ITER, VF_SPLIT_ITER, VF_SPLIT_OUT, VF_SUMMARIZED, WellKnown, local_val_in, push_flow,
+    push_flow_same, push_flow_swap, set_flag,
 };
 use crate::ir::*;
 use crate::sig::{ALL, CB_REF, CB_VALUE, INNER, OUT, TOP};
@@ -90,6 +90,11 @@ impl B<'_, '_> {
                 let arg1_is_split_val = inputs.get(1).is_some_and(|&v| v != NONE && self.has_val_flag(v, VF_SPLIT_ITER));
                 let is_vec_push = is_method && WellKnown::eq(wk.vec_push, d);
                 let recv_is_ref_vec = is_vec_push && recv_ty != 0 && self.is_ref_elem_seq_ty(recv_ty);
+                let recv_is_ref_map_insert = is_method
+                    && inputs.len() == 3
+                    && inputs[1] == NONE
+                    && inputs[2] != NONE
+                    && kids.get(3).is_some_and(|&vn| self.is_shared_ref_or_ref_tuple(self.nty(vn)));
                 let recv_is_split_future_vec =
                     is_vec_push && inputs.len() == 2 && inputs[1] != NONE && self.has_val_flag(inputs[1], VF_SPLIT_FUTURE);
                 let is_option_map_ref = is_method && r != NONE && inputs.len() == 2 && inputs[0] == NONE
@@ -239,6 +244,21 @@ impl B<'_, '_> {
                     if recv_is_split_future_vec {
                         set_flag(&mut self.k.val_flags, lv, VF_SPLIT_FUTURE_ITER);
                     }
+                } else if recv_is_ref_map_insert
+                    && sig.known
+                    && sig.self_ref == 2
+                    && sig.flows.iter().any(|&[src, src_b, dst, _]| src == 2 && src_b != INNER && dst == 0)
+                    && sig.flows.iter().all(|&[src, _, dst, _]| {
+                        src == 1 || (src == 0 && dst == OUT) || (src == 2 && (dst == 0 || dst == OUT))
+                    })
+                    && let Some(&k0) = kids.first()
+                    && let Some(lv) = local_val(k0)
+                {
+                    push_flow_same(&mut self.ir.edges, inputs[2], lv);
+                    if r != NONE && sig.flows.iter().any(|&[src, _, dst, _]| (src == 0 || src == 2) && dst == OUT) {
+                        push_flow_same(&mut self.ir.edges, lv, r);
+                    }
+                    set_flag(&mut self.k.val_flags, lv, VF_DOUBLE_REF_TOP);
                 } else if is_method
                     && recv_is_split_future_iter
                     && r != NONE
@@ -320,21 +340,36 @@ impl B<'_, '_> {
                     if out_split_future_iter {
                         set_flag(&mut self.k.val_flags, r, VF_SPLIT_FUTURE_ITER);
                     }
-                } else if r != NONE
-                    && inputs.len() == 2
-                    && wk.is_chain_ty(cx, ty)
-                    && (recv_is_split_val
-                        || (recv_ty != 0 && wk.is_split_iter_adapter(cx, recv_ty))
-                        || arg1_is_split_val
-                        || (arg1_ty != 0 && wk.is_split_iter_adapter(cx, arg1_ty)))
-                {
+                } else if r != NONE && inputs.len() == 2 && wk.is_chain_ty(cx, ty) && {
                     let a_split = recv_is_split_val || (recv_ty != 0 && wk.is_split_iter_adapter(cx, recv_ty));
                     let b_split = arg1_is_split_val || (arg1_ty != 0 && wk.is_split_iter_adapter(cx, arg1_ty));
+                    let a_inner = !a_split
+                        && recv_ty != 0
+                        && cx.tys.kind(recv_ty) == tk::ADT
+                        && shared.iter_adt_inner_only(cx, cx.tys.ent(recv_ty)[1]);
+                    let b_inner = !b_split
+                        && arg1_ty != 0
+                        && cx.tys.kind(arg1_ty) == tk::ADT
+                        && shared.iter_adt_inner_only(cx, cx.tys.ent(arg1_ty)[1]);
+                    a_split || b_split || a_inner || b_inner
+                } {
+                    let a_split = recv_is_split_val || (recv_ty != 0 && wk.is_split_iter_adapter(cx, recv_ty));
+                    let b_split = arg1_is_split_val || (arg1_ty != 0 && wk.is_split_iter_adapter(cx, arg1_ty));
+                    let a_inner = !a_split
+                        && recv_ty != 0
+                        && cx.tys.kind(recv_ty) == tk::ADT
+                        && shared.iter_adt_inner_only(cx, cx.tys.ent(recv_ty)[1]);
+                    let b_inner = !b_split
+                        && arg1_ty != 0
+                        && cx.tys.kind(arg1_ty) == tk::ADT
+                        && shared.iter_adt_inner_only(cx, cx.tys.ent(arg1_ty)[1]);
                     let edges = &mut self.ir.edges;
-                    for (inp, is_split) in [(inputs[0], a_split), (inputs[1], b_split)] {
+                    for (inp, is_split, is_inner) in [(inputs[0], a_split, a_inner), (inputs[1], b_split, b_inner)] {
                         if inp != NONE {
                             if is_split {
                                 push_flow_same(edges, inp, r);
+                            } else if is_inner {
+                                push_flow_swap(edges, inp, r);
                             } else {
                                 push_flow(edges, inp, ALL, r, TOP);
                             }
@@ -718,9 +753,24 @@ impl B<'_, '_> {
         let Some(&(d, _)) = self.tb.callee.get(&call_node) else { return BorrowRead::All };
         let ret_carries = self.carries(self.nty(call_node));
         let is_split_val = self.has_val_flag(recv_val, VF_SPLIT_ITER);
+        let kids = self.kids(call_node);
+        let ref_map_args = mutable
+            && kids.len() == 4
+            && !self.carries(self.nty(kids[2]))
+            && self.is_shared_ref_or_ref_tuple(self.nty(kids[3]));
         let ed = self.fn_edition(d);
         let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
-        if mutable && sig.known && !sig.flows.iter().any(|&[src, _, dst, _]| src == 0 && (dst != OUT || ret_carries)) {
+        let is_split_ref_map_insert = ref_map_args
+            && sig.known
+            && sig.self_ref == 2
+            && sig.flows.iter().any(|&[src, src_b, dst, _]| src == 2 && src_b != INNER && dst == 0)
+            && sig.flows.iter().all(|&[src, _, dst, _]| {
+                src == 1 || (src == 0 && dst == OUT) || (src == 2 && (dst == 0 || dst == OUT))
+            });
+        if mutable
+            && sig.known
+            && (is_split_ref_map_insert || !sig.flows.iter().any(|&[src, _, dst, _]| src == 0 && (dst != OUT || ret_carries)))
+        {
             return BorrowRead::WriteOnly;
         }
         let (self_adt_inner, self_adt_top, ret_self_assoc_sym, self_assoc_only_in_out, self_assoc_only_everywhere) = (

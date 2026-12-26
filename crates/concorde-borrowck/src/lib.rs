@@ -1027,6 +1027,226 @@ mod m_wasmparser {
         }
     }
 }
+
+// 18. wast-254.0.0: `Result<(&'b Index<'a>, Option<T>), Error>` tuple_lt_split on `&mut` arg (+ negative soundness).
+mod m_wast {
+    pub struct Index<'a>(pub &'a str);
+    pub struct FuncType<'a>(pub &'a str);
+    pub struct TypeUse<'a, T> {
+        pub index: Option<Index<'a>>,
+        pub inline: Option<T>,
+    }
+    pub struct Func<'a> {
+        pub ty: TypeUse<'a, FuncType<'a>>,
+    }
+    pub struct Resolver<'a>(pub &'a str);
+    impl<'a> Resolver<'a> {
+        fn resolve_type_use<'b, T>(&self, ty: &'b mut TypeUse<'a, T>) -> Result<(&'b Index<'a>, Option<T>), ()> {
+            let inline = ty.inline.take();
+            let idx = ty.index.as_ref().unwrap();
+            Ok((idx, inline))
+        }
+        fn resolve_both_borrowing<'b, T>(
+            &self,
+            ty: &'b mut TypeUse<'a, T>,
+        ) -> Result<(&'b Index<'a>, Option<&'b T>), ()> {
+            Ok((ty.index.as_ref().unwrap(), ty.inline.as_ref()))
+        }
+        pub fn resolve_func(&self, f: &mut Func<'a>) -> Result<usize, ()> {
+            let (idx, inline) = self.resolve_type_use(&mut f.ty)?;
+            let n = idx.0.len();
+            f.ty.inline = inline;
+            Ok(n)
+        }
+        pub fn resolve_func_bad_must_reject(&self, f: &mut Func<'a>) -> Result<usize, ()> {
+            let (idx, inline) = self.resolve_both_borrowing(&mut f.ty)?;
+            let n = idx.0.len();
+            f.ty.inline = None;
+            let _ = inline.is_some();
+            Ok(n)
+        }
+    }
+}
+
+// 19. granit-parser-2.2.0: `Chain` over `Drain` (`scanner.rs:1665`) + `-> Self` on `Parser<'static, BufferedInput<T>>` (+ negatives).
+mod m_granit {
+    pub struct Scanner {
+        pub tokens: Vec<u32>,
+        pub state: u32,
+    }
+    impl Scanner {
+        fn reset(&mut self) { self.state = 0; }
+        pub fn recover_chain_drain(&mut self, token: Option<u32>) -> Option<u32> {
+            let boundary = token.into_iter().chain(self.tokens.drain(..)).find(|t| *t > 0);
+            self.reset();
+            boundary
+        }
+    }
+    pub fn chain_drain_local_ref_must_reject() -> Option<&'static u32> {
+        let local = 5u32;
+        let mut v: Vec<&u32> = vec![&local];
+        None.into_iter().chain(v.drain(..)).find(|_| true)
+    }
+
+    pub struct BufferedInput<T>(pub T);
+    pub struct Event<'input>(pub &'input str);
+    pub struct Parser<'input, T> {
+        pub input: T,
+        pub tag: &'input str,
+    }
+    impl<'input, T> Parser<'input, T> {
+        pub fn next_event(&mut self) -> Option<Event<'input>> {
+            Some(Event(self.tag))
+        }
+    }
+    impl<T> Parser<'static, BufferedInput<T>> {
+        pub fn new_from_iter(iter: T) -> Self {
+            Parser { input: BufferedInput(iter), tag: "" }
+        }
+    }
+    impl<'input> Parser<'input, &'input str> {
+        pub fn new_from_str(s: &'input str) -> Self {
+            Parser { input: s, tag: s }
+        }
+    }
+    pub fn parse_owned_iter(content: String) -> Vec<Event<'static>> {
+        let mut parser = Parser::new_from_iter(content.chars());
+        let mut events = Vec::new();
+        if let Some(ev) = parser.next_event() {
+            events.push(ev);
+        }
+        events
+    }
+    pub fn parse_borrowed_str_must_reject(content: String) -> Vec<Event<'static>> {
+        let mut parser = Parser::new_from_str(&content);
+        let mut events = Vec::new();
+        if let Some(ev) = parser.next_event() {
+            events.push(ev);
+        }
+        events
+    }
+}
+
+// 20. wit-parser-0.254.0: `IndexMap<Id, (&'local World<'a>, usize)>` split `VF_DOUBLE_REF_TOP` (+ 2 negative soundness tests).
+mod m_wit_map {
+    use core::ops::Index;
+    pub struct World<'a>(pub &'a str);
+    pub struct MiniMap<K, V>(Vec<(K, V)>);
+    impl<K: PartialEq, V> MiniMap<K, V> {
+        pub fn new() -> Self { Self(Vec::new()) }
+        pub fn insert(&mut self, k: K, v: V) -> Option<V> {
+            self.0.push((k, v));
+            None
+        }
+    }
+    impl<K: PartialEq, V> Index<&K> for MiniMap<K, V> {
+        type Output = V;
+        fn index(&self, k: &K) -> &V {
+            &self.0.iter().find(|(ek, _)| ek == k).unwrap().1
+        }
+    }
+    pub struct Resolver<'a> {
+        pub decl_lists: Vec<World<'a>>,
+        pub saved: Option<&'a str>,
+    }
+    impl<'a> Resolver<'a> {
+        fn resolve_world(&mut self, w: &World<'a>) {
+            self.saved = Some(w.0);
+        }
+        pub fn resolve_all(&mut self) {
+            let decl_lists = core::mem::take(&mut self.decl_lists);
+            let mut map = MiniMap::new();
+            for (i, w) in decl_lists.iter().enumerate() {
+                map.insert(i, (w, i));
+            }
+            for id in 0..decl_lists.len() {
+                let (world, _) = &map[&id];
+                self.resolve_world(world);
+            }
+            self.decl_lists = decl_lists;
+        }
+    }
+    pub fn deref_map_ref_after_drop_must_reject<'a>(s: &'a str) -> &'a World<'a> {
+        let decl_lists = vec![World(s)];
+        let mut map = MiniMap::new();
+        map.insert(0usize, (&decl_lists[0], 0usize));
+        let (world, _) = &map[&0usize];
+        let leaked: &World<'a> = *world;
+        drop(decl_lists);
+        leaked
+    }
+    pub struct BadResolver<'a, 'local> {
+        pub saved_world: Option<&'local World<'a>>,
+    }
+    impl<'a, 'local> BadResolver<'a, 'local> {
+        fn store_world(&mut self, w: &'local World<'a>) {
+            self.saved_world = Some(w);
+        }
+    }
+    pub fn store_map_ref_after_move_must_reject<'a>(s: &'a str) {
+        let decl_lists = vec![World(s)];
+        let mut map = MiniMap::new();
+        map.insert(0usize, (&decl_lists[0], 0usize));
+        let mut bad = BadResolver { saved_world: None };
+        let (world, _) = &map[&0usize];
+        bad.store_world(world);
+        let _moved = decl_lists;
+        let _ = bad.saved_world.is_some();
+    }
+    pub struct MiniSolver { pub n: u32 }
+    impl MiniSolver {
+        pub fn elaborate(&mut self, d: u32, args: &[u32]) -> Vec<u32> {
+            self.n += d;
+            args.to_vec()
+        }
+    }
+    pub fn mut_self_slice_does_not_leak(solver: &mut MiniSolver) {
+        let mut buf: Vec<u32> = Vec::new();
+        for d in 0u32..3 {
+            buf.clear();
+            buf.extend_from_slice(&[d, d + 1]);
+            let local = [d];
+            let out = solver.elaborate(d, &local);
+            let _ = solver.elaborate(d, &buf);
+            let _ = out;
+        }
+    }
+    pub struct InterpCx<'tcx> { pub s: &'tcx str }
+    pub struct MPlace<'tcx> { pub p: &'tcx str }
+    impl<'tcx> InterpCx<'tcx> {
+        pub fn write_scalar(&mut self, _val: u32, dest: &MPlace<'tcx>) -> Result<(), &'tcx str> {
+            self.s = dest.p;
+            Ok(())
+        }
+    }
+    pub fn write_scalar_local_dest_does_not_leak<'tcx>(cx: &mut InterpCx<'tcx>, s: &'tcx str) -> Result<(), &'tcx str> {
+        let dest = MPlace { p: s };
+        cx.write_scalar(1u32, &dest)?;
+        let field_dest = MPlace { p: cx.s };
+        cx.write_scalar(2u32, &field_dest)?;
+        Ok(())
+    }
+    pub struct InferCtxt<'tcx>(pub &'tcx str);
+    pub struct Ocx<'a, 'tcx> { pub infcx: &'a InferCtxt<'tcx> }
+    impl<'a, 'tcx> Ocx<'a, 'tcx> {
+        pub fn new(infcx: &'a InferCtxt<'tcx>) -> Self { Self { infcx } }
+    }
+    pub struct Collector<'a, 'tcx> {
+        pub ocx: &'a Ocx<'a, 'tcx>,
+        pub types: Vec<&'tcx str>,
+    }
+    impl<'a, 'tcx> Collector<'a, 'tcx> {
+        pub fn new(ocx: &'a Ocx<'a, 'tcx>) -> Self { Self { ocx, types: Vec::new() } }
+    }
+    pub fn collector_new_from_ref_ocx_does_not_leak<'tcx>(s: &'tcx str) -> Vec<&'tcx str> {
+        let infcx = &InferCtxt(s);
+        let ocx = Ocx::new(infcx);
+        let mut collector = Collector::new(&ocx);
+        collector.types.push(s);
+        let collected = collector.types;
+        collected
+    }
+}
 "#;
         let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -1076,6 +1296,18 @@ mod m_wasmparser {
             "w122_bck::m_wit_parser::drop_with_ref_must_reject",
             "w122_bck::m_wasmparser::{impl#4}::peek_operator",
             "w122_bck::m_wasmparser::{impl#4}::peek_leak_must_reject",
+            "w122_bck::m_wast::{impl#0}::resolve_func",
+            "w122_bck::m_wast::{impl#0}::resolve_func_bad_must_reject",
+            "w122_bck::m_granit::{impl#0}::recover_chain_drain",
+            "w122_bck::m_granit::chain_drain_local_ref_must_reject",
+            "w122_bck::m_granit::parse_owned_iter",
+            "w122_bck::m_granit::parse_borrowed_str_must_reject",
+            "w122_bck::m_wit_map::{impl#2}::resolve_all",
+            "w122_bck::m_wit_map::deref_map_ref_after_drop_must_reject",
+            "w122_bck::m_wit_map::store_map_ref_after_move_must_reject",
+            "w122_bck::m_wit_map::mut_self_slice_does_not_leak",
+            "w122_bck::m_wit_map::write_scalar_local_dest_does_not_leak",
+            "w122_bck::m_wit_map::collector_new_from_ref_ocx_does_not_leak",
         ]
         .into_iter()
         .map(String::from)
@@ -1128,6 +1360,11 @@ mod m_wasmparser {
             "w122_bck::m_combine::bad_ref_tuple_assoc_must_reject",
             "w122_bck::m_wit_parser::drop_with_ref_must_reject",
             "w122_bck::m_wasmparser::{impl#4}::peek_leak_must_reject",
+            "w122_bck::m_wast::{impl#0}::resolve_func_bad_must_reject",
+            "w122_bck::m_granit::chain_drain_local_ref_must_reject",
+            "w122_bck::m_granit::parse_borrowed_str_must_reject",
+            "w122_bck::m_wit_map::deref_map_ref_after_drop_must_reject",
+            "w122_bck::m_wit_map::store_map_ref_after_move_must_reject",
         ];
         let mut rejected = vec![];
         for be in &errs {

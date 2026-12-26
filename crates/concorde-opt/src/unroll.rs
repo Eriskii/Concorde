@@ -433,6 +433,17 @@ pub fn partial(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>) -> usize {
     let (max, mut room) = limits(opt_mode);
     let mut plans: Vec<(Plan, usize)> = Vec::new();
     let mut uses: Option<Uses> = None;
+    let fn_has_calls_and_large = {
+        let mut n_insts = 0usize;
+        let mut has_call = false;
+        for b in &f.blocks {
+            n_insts += b.insts.len();
+            if !has_call && b.insts.iter().any(|i| matches!(i, Inst::Call(_))) {
+                has_call = true;
+            }
+        }
+        has_call && n_insts >= 64
+    };
     for l in 0..a.forest.loops.len() {
         let lp = &a.forest.loops[l];
         let phis = &f.blocks[lp.header.index()].phis;
@@ -448,7 +459,7 @@ pub fn partial(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>) -> usize {
                 continue;
             }
         }
-        let (mut times, hands_on) = worth(f, &a, l, size, opt_mode, &mut uses);
+        let (mut times, hands_on) = worth(f, &a, l, size, opt_mode, fn_has_calls_and_large, &mut uses);
         if times < 2 || size * times > max.min(room) {
             continue;
         }
@@ -524,7 +535,15 @@ fn reads_mem(f: &SsaFn, blocks: &[BlockId]) -> bool {
 
 /// How many iterations of loop `l` are best put into one; 1 if it is fine as it is. And whether that is because the loop
 /// hands values on from one variable to the next.
-fn worth(f: &SsaFn, a: &Analysis, l: usize, size: usize, opt_mode: u8, uses: &mut Option<Uses>) -> (usize, bool) {
+fn worth(
+    f: &SsaFn,
+    a: &Analysis,
+    l: usize,
+    size: usize,
+    opt_mode: u8,
+    fn_has_calls_and_large: bool,
+    uses: &mut Option<Uses>,
+) -> (usize, bool) {
     let lp = &a.forest.loops[l];
     let phis = &f.blocks[lp.header.index()].phis;
     if calls(f, &lp.blocks) {
@@ -574,8 +593,11 @@ fn worth(f: &SsaFn, a: &Analysis, l: usize, size: usize, opt_mode: u8, uses: &mu
         return (4, false);
     }
     // Tight non-vectorizable hot scalar loops (hash/checksum `h = (h ^ *p) * K`, pointer-step, conditional-accumulate,
-    // bit-scan `x &= x - 1`): unrolling 2x/4x cuts branch + IV overhead and overlaps loads across iterations!
-    if opt_mode >= 2 && lp.blocks.len() <= 4 && !has_vec {
+    // bit-scan `x &= x - 1`): unrolling 2x/4x cuts branch + IV overhead and overlaps loads across iterations in
+    // leaf/compact kernels, but skip serial-latency (`w >= 2`) unrolling inside large calling functions (e.g.
+    // `rustc`'s `TyCtxt::mk_args`/`mk_type_list` short 1..3-elem slice hashers) where 4x setup + register pressure
+    // spills callee-saved `x19..x28`!
+    if opt_mode >= 2 && lp.blocks.len() <= 4 && !has_vec && !fn_has_calls_and_large {
         let mem = reads_mem(f, &lp.blocks);
         if mem && (size <= 10 || (opt_mode >= 3 && size <= 16)) && w <= 4 {
             return (4, false);

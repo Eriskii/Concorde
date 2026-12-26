@@ -4217,9 +4217,33 @@ pub fn emit_fn_with_cold_split(mf: &X64Func, allow_cold_split: bool) -> Option<X
         for (bi, blk) in mf.blocks.iter().enumerate() {
             em.cur_bb = bi;
             if is_loop_header[bi] && em.pc() > 0 {
-                let rem = em.pc() & 15;
-                if rem != 0 {
-                    em.emit_nops(16 - rem);
+                // Avoid inserting multi-byte alignment NOPs on hot in-loop fallthrough edges (e.g. an outer
+                // loop falling straight into an inner probe loop on every query): executing 1-2 NOPs per
+                // outer iteration hurts more than aligning an inner header that typically exits on iter 0.
+                let in_loop_fallthrough = bi > 0 && {
+                    let mut p = bi - 1;
+                    while p > 0 && mf.blocks[p].insts.is_empty() {
+                        p -= 1;
+                    }
+                    !mf.blocks[p].insts.is_empty()
+                        && mf.blocks[p].loop_depth >= 1
+                        && !mf.blocks[p].is_cold
+                        && !matches!(
+                            mf.blocks[p].insts.last(),
+                            Some(
+                                X64Inst::Jmp(_)
+                                    | X64Inst::Ret { .. }
+                                    | X64Inst::TailCall { .. }
+                                    | X64Inst::Trap
+                                    | X64Inst::JmpTable { .. }
+                            )
+                        )
+                };
+                if !in_loop_fallthrough {
+                    let rem = em.pc() & 15;
+                    if rem != 0 {
+                        em.emit_nops(16 - rem);
+                    }
                 }
             }
             if let Some((sb, n_cross)) = split_plan

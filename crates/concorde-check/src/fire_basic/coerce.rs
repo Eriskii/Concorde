@@ -465,7 +465,13 @@ impl Chk<'_> {
         } else {
             self.non_closure_proj_decides(p.body, to)
         };
-        if self.phase == 0 && may_coerce && target_proj {
+        if self.phase == 0
+            && may_coerce
+            && (target_proj
+                || self.has_live_pend(p.body, |s, j, q| {
+                    j != i && q.kind == pk::COERCE && q.node < p.node && s.shallow(q.b) == to
+                }))
+        {
             return Fire::Wait;
         }
         // Drain this body's queued equalities before letting the source decide an unknown target.

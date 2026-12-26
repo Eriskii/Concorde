@@ -581,7 +581,20 @@ impl B<'_, '_> {
         }
         // `*Index::index(&base, i)` / `*IndexMut::index_mut(&mut base, i)` (two-phase on `&mut base`).
         let mutable = self.mut_ctx(n);
-        let t = self.borrow_expr(Some(kids[0]), base, mutable, mutable.then_some(n), n, true);
+        let split_ref_map = !mutable
+            && matches!(&base.k, OpK::P(p) if self.has_val_flag(self.root_val(p), crate::build::VF_DOUBLE_REF_TOP))
+            && self.is_shared_ref_or_ref_tuple(ty);
+        let t = if split_ref_map {
+            let lv = match &base.k { OpK::P(p) => self.root_val(p), _ => NONE };
+            let t = self.borrow_expr_mode(Some(kids[0]), base, false, None, n, true, BorrowRead::InnerOnly);
+            if lv != NONE {
+                self.flow(lv, TOP, t, TOP);
+                self.set_val_flag(t, crate::build::VF_DOUBLE_REF_TOP);
+            }
+            t
+        } else {
+            self.borrow_expr(Some(kids[0]), base, mutable, mutable.then_some(n), n, true)
+        };
         let i = self.val_node(kids[1])?;
         self.activate(n);
         self.use_val(t, n);

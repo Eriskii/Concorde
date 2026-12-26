@@ -1492,17 +1492,21 @@ fn barriers(mut p: usize, ptr: *const u8) -> usize {
     let bs = run_fn_bodies_clean(&mut ex, &mut syn);
     assert_eq!(bs.invocations, 8, "diags: {:?}", ex.diags);
     assert!(ex.inline_asms.is_empty(), "x86_64 barriers must not record ARM64 entries");
-    let mut non_empty = 0usize;
+    let mut with_inputs = 0usize;
+    let mut empty_blocks = 0usize;
     for e in &ex.expansions {
         let text = exp_text(&ex, e);
         assert!(!text.contains("MaybeUninit"), "pure x86_64 barrier must NOT clobber inout variable: {text}");
         assert!(!text.contains("__concorde_asm_id"), "x86_64 barrier must not emit ARM64 marker: {text}");
-        if !text.trim().is_empty() {
-            non_empty += 1;
+        if text.trim() == "{ }" || text.trim() == "{}" {
+            empty_blocks += 1;
+        } else {
+            with_inputs += 1;
             assert!(text.contains("let"), "input-bearing x86_64 barrier should evaluate inputs: {text}");
         }
     }
-    assert_eq!(non_empty, 5, "5 input-bearing barriers emit `let _ = (&(...),);`, 3 zero-operand barriers emit 0 tokens");
+    assert_eq!(with_inputs, 5, "5 input-bearing barriers emit `{{ let _ = (&(...),); }}`");
+    assert_eq!(empty_blocks, 3, "3 zero-operand barriers emit valid empty `{{ }}` expr blocks");
 }
 
 /// Regression for `brotli-decompressor` / `alloc-no-stdlib` (`define_allocator_memory_pool!`): an expression-position

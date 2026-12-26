@@ -346,7 +346,7 @@ impl Expander {
     }
 
     /// `resolve_path` reusing a per-worker ancestor context memo during a read-only parallel resolution batch.
-    pub(super) fn resolve_path_memo(
+    pub(crate) fn resolve_path_memo(
         &self,
         at: u32,
         segs: &[(u32, u32)],
@@ -1249,6 +1249,44 @@ impl Expander {
                 || self.crates[own as usize].deps.iter().any(|(n, d)| *d == c && n.as_bytes() == bytes)
                 || self.with_ren(ren, |r| self.uses_of(r, own).any(|r| r.externs.contains_key(&(own, first))))
         });
+        if let Some(c) = rc
+            && !skip_first
+            && let Some(&(first, _)) = prefix.first()
+        {
+            // `use dep as cc;` or `use dep::sub as cc;` imported into a submodule via `use super::*;`:
+            // strip the crate-root alias (or substitute its submodule tail inside `c`).
+            let module = self.module_node(at);
+            let alias_use = self.with_ren(ren, |r| {
+                let mut outer = None;
+                for list in self.uses_of(r, own).filter_map(|r| r.map.get(&(own, first))) {
+                    for &t in list {
+                        let tm = self.module_node(t);
+                        if tm == module {
+                            return Some(t);
+                        } else if outer.is_none() && (tm == NONE || self.is_descendant(at, tm)) {
+                            outer = Some(t);
+                        }
+                    }
+                }
+                outer
+            });
+            if let Some(t) = alias_use {
+                let (path, _) = self.use_path(t);
+                if !path.is_empty() && self.path_crate_in(t, &path, None, false, 1, ren) == Some(c) {
+                    for &(s, tok) in &path[1..] {
+                        if s != DOLLAR_CRATE && !self.is_path_kw(s) {
+                            out.push((s, tok));
+                        }
+                    }
+                    for &(s, tok) in &prefix[1..] {
+                        if s != DOLLAR_CRATE && !self.is_path_kw(s) {
+                            out.push((s, tok));
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
         for &(s, tok) in &prefix[usize::from(skip_first)..] {
             if s != DOLLAR_CRATE && !self.is_path_kw(s) {
                 out.push((s, tok));

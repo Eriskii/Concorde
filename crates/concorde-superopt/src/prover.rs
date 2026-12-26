@@ -44,6 +44,18 @@ pub fn given_up() -> u64 {
     GIVEN_UP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Returns `true` if this thread has an active [`Until`] deadline that has already elapsed.
+#[inline]
+pub(crate) fn is_past_deadline() -> bool {
+    PROOFS_UNTIL.get().is_some_and(|t| std::time::Instant::now() >= t)
+}
+
+/// Records one proof aborted due to wall-clock deadline exhaustion.
+#[inline]
+pub(crate) fn record_given_up() {
+    GIVEN_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 static GIVEN_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Drop for Until {
@@ -106,6 +118,10 @@ pub fn prove_equiv(orig: &Program, cand: &Program, conflict_budget: u32) -> Prov
     }
 
     // Full bit-blasted AIG miter + CDCL SAT proof.
+    if is_past_deadline() {
+        record_given_up();
+        return ProveResult::Unknown;
+    }
     let bits = w.bits() as usize;
     let mut aig = Aig::new();
     let mut in_bits: Vec<Vec<u32>> = Vec::with_capacity(n_in);
@@ -144,6 +160,10 @@ pub fn prove_equiv(orig: &Program, cand: &Program, conflict_budget: u32) -> Prov
     }
 
     // Tseitin CNF encoding of the reachable AIG cone of `diff`.
+    if is_past_deadline() {
+        record_given_up();
+        return ProveResult::Unknown;
+    }
     let (mut solver, aig_to_sat) = aig.to_cnf(diff);
     match solver.solve(conflict_budget) {
         SatResult::Unsat => ProveResult::Proven,
@@ -1116,12 +1136,16 @@ impl CdclSolver {
         let mut restart_idx = 1u32;
         let mut restart_lim = luby(restart_idx) * 100;
         let until = PROOFS_UNTIL.get();
+        if until.is_some_and(|t| std::time::Instant::now() >= t) {
+            record_given_up();
+            return SatResult::Unknown;
+        }
         let mut steps = 0u32;
 
         loop {
-            steps += 1;
-            if steps % 256 == 0 && until.is_some_and(|t| std::time::Instant::now() >= t) {
-                GIVEN_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            steps = steps.wrapping_add(1);
+            if (steps & 31) == 0 && until.is_some_and(|t| std::time::Instant::now() >= t) {
+                record_given_up();
                 return SatResult::Unknown;
             }
             if let Some(confl) = self.propagate() {
@@ -1254,6 +1278,10 @@ pub fn prove_super_raw_tiered(
     cand_out: u8,
     conflict_budget: u32,
 ) -> RawSuperProveResult {
+    if is_past_deadline() {
+        record_given_up();
+        return RawSuperProveResult::Unknown;
+    }
     // Fast 8-bit disproof pre-filter for wide `I32`/`I64` width-polymorphic programs (saves massive SAT work on bugs!).
     if matches!(ty_id, 2 | 3) && is_width_polymorphic(orig_insts) && is_width_polymorphic(cand_insts) {
         if let RawSuperProveResult::Counterexample(narrow_cex) =
@@ -1291,6 +1319,10 @@ pub fn prove_super_raw(
     if (orig_out as usize) >= n_in + orig_insts.len() || (cand_out as usize) >= n_in + cand_insts.len() {
         return RawSuperProveResult::Unknown;
     }
+    if is_past_deadline() {
+        record_given_up();
+        return RawSuperProveResult::Unknown;
+    }
 
     let mut aig = Aig::new();
     let mut in_bits: Vec<Vec<u32>> = Vec::with_capacity(n_in);
@@ -1325,6 +1357,10 @@ pub fn prove_super_raw(
         return RawSuperProveResult::Counterexample([(0, 0); MAX_RAW_SUPER_INPUTS]);
     }
 
+    if is_past_deadline() {
+        record_given_up();
+        return RawSuperProveResult::Unknown;
+    }
     let (mut solver, aig_to_sat) = aig.to_cnf(diff);
     match solver.solve(conflict_budget) {
         SatResult::Unsat => RawSuperProveResult::Proven,
@@ -2007,6 +2043,10 @@ impl Aig {
     ) -> Option<Vec<u32>> {
         let mut regs: Vec<Vec<u32>> = in_bits.to_vec();
         for inst in insts {
+            if is_past_deadline() {
+                record_given_up();
+                return None;
+            }
             let bv = self.blast_super_inst(inst, &regs, bits)?;
             regs.push(bv);
         }

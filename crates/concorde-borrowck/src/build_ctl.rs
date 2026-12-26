@@ -710,18 +710,28 @@ impl B<'_, '_> {
     fn eval_for_iter(&mut self, iter: u32, pat: u32) -> Result<(u32, u8, u32), Gave> {
         let iter_ty = self.nty(iter);
         let pty = match self.pexp(pat) { 0 => self.nty(pat), t => t };
-        let ref_iter = matches!(self.cx.tys.kind(iter_ty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT)
+        let ref_mut_iter = self.cx.tys.kind(iter_ty) == concorde_ty::consts::tk::REF_MUT && {
+            let inner = self.cx.tys.ent(iter_ty)[1];
+            let ik = self.cx.tys.kind(inner);
+            ik == concorde_ty::consts::tk::PARAM
+                || (ik == concorde_ty::consts::tk::ADT
+                    && self.shared.adt_implements_iter(self.cx, self.cx.tys.ent(inner)[1]))
+        };
+        let ref_iter = !ref_mut_iter
+            && matches!(self.cx.tys.kind(iter_ty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT)
             && matches!(self.cx.tys.kind(pty), concorde_ty::consts::tk::REF | concorde_ty::consts::tk::REF_MUT);
         let it = self.val_node(iter)?;
         let is_split_fut_iter = self.has_val_flag(it, VF_SPLIT_FUTURE_ITER);
         let split_iter = !ref_iter
+            && !ref_mut_iter
             && !is_split_fut_iter
             && (self.shared.well_known(self.cx).is_split_iter_adapter(self.cx, iter_ty)
                 || self.has_val_flag(it, VF_SPLIT_ITER));
-        let inner_only_iter = !ref_iter
-            && !split_iter
-            && self.cx.tys.kind(iter_ty) == concorde_ty::consts::tk::ADT
-            && self.shared.iter_adt_inner_only(self.cx, self.cx.tys.ent(iter_ty)[1]);
+        let inner_only_iter = ref_mut_iter
+            || (!ref_iter
+                && !split_iter
+                && self.cx.tys.kind(iter_ty) == concorde_ty::consts::tk::ADT
+                && self.shared.iter_adt_inner_only(self.cx, self.cx.tys.ent(iter_ty)[1]));
         let iv = self.fold_val(&[it], iter_ty, iter, false);
         let mode = if split_iter { 1 } else if inner_only_iter { 2 } else { 0 };
         Ok((iv, mode, pty))

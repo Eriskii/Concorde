@@ -328,11 +328,18 @@ fn run(
                     let alone = if !matches!(w, Wrap::Paren) { PF_ALONE } else { 0 };
                     // Re-forward invisible groups unchanged (no nested `Delimiter::None`); elided boundary bits are
                     // idempotent and copied through so downstream `$t:tt` and proc macros still see one opaque group.
-                    if matches!(fk, FK_EXPR | FK_EXPR_2021)
-                        && matches!(w, Wrap::None)
+                    let can_mark_opaque = matches!(
+                        fk,
+                        FK_EXPR | FK_EXPR_2021 | FK_PATH | FK_TY | FK_PAT | FK_PAT_PARAM
+                    ) && matches!(w, Wrap::None)
                         && hi > lo
                         && t.flags[lo as usize] & F_INVIS == 0
-                    {
+                        && (hi - lo == 1
+                            || (t.flags[lo as usize] & F_EXPR_OPEN == 0
+                                && t.flags[hi as usize - 1] & F_EXPR_CLOSE == 0)
+                            || (t.flags[lo as usize] & F_EXPR_OPEN != 0
+                                && crate::frag::Rec { v: t.view(), end: hi as usize }.after_tt(lo as usize) == hi));
+                    if can_mark_opaque {
                         let first = p.out.ops.len();
                         ok!(p.copy_with(P_COPY_ARG, lo, hi - lo, 0, alone | PF_EXPR_CLOSE));
                         p.out.ops[first][0] |= PF_EXPR_OPEN;

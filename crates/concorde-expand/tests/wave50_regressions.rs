@@ -858,7 +858,15 @@ pub enum PrintKind {
     assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
     let mut expanded = String::new();
     for e in &ex.expansions {
-        expanded.push_str(&tokens_to_string(&ex.toks, &ex.src, &ex.syms, e.lo as usize, e.hi as usize));
+        let (lo, hi) = if e.lo < e.hi {
+            (e.lo as usize, e.hi as usize)
+        } else if e.root != concorde_expand::arena::NONE {
+            let r = e.root as usize;
+            (ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize)
+        } else {
+            continue;
+        };
+        expanded.push_str(&tokens_to_string(&ex.toks, &ex.src, &ex.syms, lo, hi));
         expanded.push('\n');
     }
     assert!(expanded.contains("PartialEq for PrintKind"), "missing PartialEq derive:\n{expanded}");
@@ -2318,6 +2326,486 @@ fn test_harness_fn_location_handles_macro_and_synth_ext_spans() {
     assert!(name_tok.is_some(), "expected macro_gen_test ident token");
     // Must not panic even when the name token has an `EXT_BASE` offset!
     ex.expand_test_harness(&mut syn, concorde_expand::driver::HarnessCfg { krate: 0, abort: false }).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+}
+
+#[test]
+fn objc2_nop_asm_in_expr_position_emits_unit_block() {
+    let src = r#"
+        #[rustc_builtin_macro]
+        macro_rules! asm { () => {} }
+
+        pub fn retain_autoreleased(x: usize) {
+            unsafe { asm!("nop", options(nomem, preserves_flags, nostack)) };
+            let (): () = unsafe { asm!("nop") };
+            unsafe { asm!("nop", in(reg) x, options(nomem, preserves_flags, nostack)) };
+        }
+    "#;
+    for is_x64 in [false, true] {
+        let (mut ex, mut syn) = expand_snippet(src, 2021, false);
+        if is_x64 {
+            ex.opts.target_x86_64 = true;
+            ex.crates[0].cfg = concorde_expand::cfg::CfgSet::from_lines(["target_arch=x86_64"]);
+        } else {
+            ex.crates[0].cfg = concorde_expand::cfg::CfgSet::from_lines(["target_arch=aarch64"]);
+        }
+        let leaves: Vec<u32> = (0..ex.arena.len())
+            .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+            .map(|i| i as u32)
+            .collect();
+        assert!(!leaves.is_empty());
+        ex.expand_bodies(&mut syn, &leaves).unwrap();
+        assert!(ex.syntax_errors.is_empty(), "is_x64={is_x64} syntax errors: {:?}", ex.syntax_errors);
+        assert!(ex.diags.is_empty(), "is_x64={is_x64} diags: {:?}", ex.diags);
+        assert!(ex.inline_asms.is_empty(), "nop-only asm! should not emit InlineAsm records");
+    }
+}
+
+#[test]
+fn derive_clone_adds_projection_bound_for_direct_field_type() {
+    let code = r#"
+pub trait T {
+    type A;
+}
+
+pub mod foo {
+    pub trait G {
+        type A;
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Direct<G: T> {
+    iter: G::A,
+}
+
+#[derive(Clone)]
+pub struct Tuple<G: T>(G::A);
+
+#[derive(Clone)]
+pub struct Qualified<G: T> {
+    _other: foo::G::A,
+    _g: G,
+}
+"#;
+    let (ex, _syn) = expand_snippet(code, 2021, false);
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let mut expanded = String::new();
+    for e in &ex.expansions {
+        let (lo, hi) = if e.lo < e.hi {
+            (e.lo as usize, e.hi as usize)
+        } else if e.root != concorde_expand::arena::NONE {
+            let r = e.root as usize;
+            (ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize)
+        } else {
+            continue;
+        };
+        expanded.push_str(&tokens_to_string(&ex.toks, &ex.src, &ex.syms, lo, hi));
+        expanded.push('\n');
+    }
+    assert!(
+        expanded.contains("for Direct < G > where G::A : $crate::clone::Clone"),
+        "expected G::A: Clone where-bound for Direct:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("for Direct < G > where G::A : $crate::fmt::Debug"),
+        "expected G::A: Debug where-bound for Direct:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("for Tuple < G > where G::A : $crate::clone::Clone"),
+        "expected G::A: Clone where-bound for Tuple:\n{expanded}"
+    );
+    // `foo::G::A` must NOT trigger a `G::A: Clone` bound on `Qualified`.
+    let qual_idx = expanded.find("for Qualified").expect("Qualified Clone impl");
+    assert!(
+        !expanded[qual_idx..].contains("G::A"),
+        "qualified path `foo::G::A` should not emit `G::A` projection bound:\n{}",
+        &expanded[qual_idx..]
+    );
+}
+
+#[test]
+fn turbofish_paren_trait_bounds_parse_like_anyhow_ensure() {
+    let code = r#"
+pub struct G<T: ?Sized>(*const T);
+pub type X = G<dyn Fn::() + Sync>;
+pub type Y = G<dyn FnMut::(usize, u8) -> bool + Send>;
+pub fn call<F: FnOnce::() -> usize>(f: F) -> usize { f() }
+"#;
+    let (ex, _syn) = expand_snippet(code, 2021, false);
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+}
+
+#[test]
+fn fn_param_pat_macro_expands_in_header_like_rayon_multizip() {
+    let code = r#"
+macro_rules! nest {
+    ($a:ident, $b:ident) => { ($a, $b) };
+    ($a:ident, $($rest:ident),+) => { ($a, nest!($($rest),+)) };
+}
+
+pub fn flatten<A, B, C>(nest!(A, B, C): nest!(A, B, C)) -> (A, B, C) {
+    (A, B, C)
+}
+"#;
+    let (mut ex, mut syn) = expand_snippet(code, 2021, false);
+    ex.expand_header_types(&mut syn, 32).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    // Both `PAT_MACRO` and `TY_MACRO` nested calls (outer + inner = 4 calls) must have expanded.
+    let pat_macros: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::PAT_MACRO && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(pat_macros.len(), 2, "expected outer + inner PAT_MACRO nodes");
+    for pm in pat_macros {
+        assert!(ex.exp_of.contains_key(&pm), "PAT_MACRO {pm} was not expanded in header");
+    }
+}
+
+#[test]
+fn renamed_and_macro_emitted_proc_macro_attrs_expand_like_enumflags2_and_tokio() {
+    use concorde_expand::procmacro::{ATTR, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, stub_text};
+    use std::sync::{Arc, Mutex};
+
+    let derive_decls = vec![
+        PmDecl { name: "bitflags_internal".into(), kind: ATTR, index: 0, attrs: vec![] },
+        PmDecl { name: "test_rt".into(), kind: ATTR, index: 1, attrs: vec![] },
+    ];
+    let derive_stub = stub_text(&derive_decls);
+
+    // Crate 1 (`reexp`): direct `as`-renamed re-export (enumflags2) + macro-emitted `as`-renamed re-export (tokio).
+    let reexp_src = r#"
+pub use pm_impl::bitflags_internal as bitflags;
+
+macro_rules! cfg_macros {
+    ($($item:item)*) => { $($item)* };
+}
+macro_rules! cfg_rt {
+    ($($item:item)*) => { $($item)* };
+}
+cfg_macros! {
+    cfg_rt! {
+        pub use pm_impl::test_rt as test;
+    }
+}
+"#;
+
+    // Crate 2 (`app`): uses bare imported `#[bitflags]`, qualified `#[reexp::bitflags]`, and `#[reexp::test]`.
+    let app_src = r#"
+use reexp::bitflags;
+
+#[bitflags]
+pub enum E1 { A = 1 }
+
+#[reexp::bitflags]
+pub enum E2 { B = 2 }
+
+#[reexp::test]
+fn my_async_test() {}
+"#;
+
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[&derive_stub, reexp_src, app_src],
+        &[
+            ("pm_impl", 2021, 0, &[]),
+            ("reexp", 2021, 1, &[("pm_impl", 0)]),
+            ("app", 2021, 2, &[("reexp", 1)]),
+        ],
+    );
+
+    let hits = Arc::new(Mutex::new(Vec::<u32>::new()));
+    struct Host(Arc<Mutex<Vec<u32>>>);
+    impl PmHost for Host {
+        fn expand(
+            &mut self,
+            index: u32,
+            globals: [PmSpan; 3],
+            _attr: Option<&[PmTok]>,
+            input: &[PmTok],
+            cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            self.0.lock().unwrap().push(index);
+            let mut out = input.to_vec();
+            if index == 0 {
+                out.extend(cx.lex("pub const FROM_BITFLAGS: u32 = 1;", globals[1])?);
+            } else {
+                out.extend(cx.lex("pub const FROM_TOKIO_TEST: u32 = 2;", globals[1])?);
+            }
+            Ok(PmOut { tokens: Ok(out), diags: vec![] })
+        }
+    }
+
+    let mut pm_crates = concorde_cpu::FxMap::default();
+    pm_crates.insert(0u16, derive_decls);
+    ex.pm_setup(Arc::new(Mutex::new(Box::new(Host(hits.clone())))), pm_crates);
+
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let mut got = hits.lock().unwrap().clone();
+    got.sort_unstable();
+    assert_eq!(got, vec![0, 0, 1], "expected 2 bitflags_internal + 1 test_rt invocations, got {got:?}");
+}
+
+#[test]
+fn forwarded_path_and_ty_fragments_stay_single_tt_like_bitvec() {
+    let code = r#"
+pub mod order {
+    pub struct Lsb0;
+}
+
+macro_rules! __make_elem {
+    ($typ:ident as $sto:ty, $ord:tt; $val:expr) => {
+        pub fn $typ() -> ($sto, $ord) {
+            ($val, $ord)
+        }
+    };
+}
+
+macro_rules! bitarr {
+    (for $len:expr, in $sto:ty, $ord:path; $val:expr) => {
+        __make_elem!(build as $sto, $ord; $val);
+    };
+}
+
+bitarr!(for 10, in u8, crate::order::Lsb0; 0u8);
+"#;
+    let (ex, _syn) = expand_snippet(code, 2021, false);
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let mut expanded = String::new();
+    for e in &ex.expansions {
+        let (lo, hi) = if e.lo < e.hi {
+            (e.lo as usize, e.hi as usize)
+        } else if e.root != concorde_expand::arena::NONE {
+            let r = e.root as usize;
+            (ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize)
+        } else {
+            continue;
+        };
+        expanded.push_str(&tokens_to_string(&ex.toks, &ex.src, &ex.syms, lo, hi));
+        expanded.push('\n');
+    }
+    assert!(
+        expanded.contains("pub fn build() -> (u8, crate::order::Lsb0)"),
+        "expected forwarded `$ord:path` to match `$ord:tt` as one token tree:\n{expanded}"
+    );
+}
+
+#[test]
+fn renamed_crate_use_alias_in_super_glob_resolves_macro_like_crossbeam_channel() {
+    let dep_src = r#"
+#[macro_export]
+macro_rules! crossbeam_channel_internal {
+    ($v:expr) => { $v + 1 };
+}
+"#;
+    let app_src = r#"
+use crossbeam_channel as cc;
+
+macro_rules! select_wrapper {
+    ($v:expr) => { cc::crossbeam_channel_internal!($v) };
+}
+
+mod channel_tests {
+    use super::*;
+    pub fn run() -> u32 {
+        select_wrapper!(41)
+    }
+}
+"#;
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[dep_src, app_src],
+        &[("crossbeam_channel", 2021, 0, &[]), ("mpsc", 2021, 1, &[("crossbeam_channel", 0)])],
+    );
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 1);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let mut expanded = String::new();
+    for e in &ex.expansions {
+        let (lo, hi) = if e.lo < e.hi {
+            (e.lo as usize, e.hi as usize)
+        } else if e.root != concorde_expand::arena::NONE {
+            let r = e.root as usize;
+            (ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize)
+        } else {
+            continue;
+        };
+        expanded.push_str(&tokens_to_string(&ex.toks, &ex.src, &ex.syms, lo, hi));
+        expanded.push('\n');
+    }
+    assert!(
+        expanded.contains("41 + 1") && !expanded.contains("crossbeam_channel_internal"),
+        "expected select_wrapper! -> cc::crossbeam_channel_internal! -> `41 + 1`, got:\n{expanded}"
+    );
+}
+
+#[test]
+fn x86_64_div_wide_asm_lowers_to_exact_division_like_num_bigint() {
+    let src = r#"
+        #[rustc_builtin_macro]
+        macro_rules! asm { () => {} }
+
+        pub fn div_wide_32(hi: u32, lo: u32, divisor: u32) -> (u32, u32) {
+            let (div, rem);
+            unsafe {
+                asm!(
+                    "div {0:e}",
+                    in(reg) divisor,
+                    inout("dx") hi => rem,
+                    inout("ax") lo => div,
+                    options(pure, nomem, nostack),
+                );
+            }
+            (div, rem)
+        }
+
+        pub fn div_wide_64(mut hi: u64, mut lo: u64, divisor: u64) -> (u64, u64) {
+            unsafe {
+                asm!(
+                    "div {0:r}",
+                    in(reg) divisor,
+                    inout("dx") hi,
+                    inout("ax") lo,
+                    options(pure, nomem, nostack),
+                );
+            }
+            (lo, hi)
+        }
+        pub fn div_wide_macro(hi: u64, lo: u64, divisor: u64) -> (u64, u64) {
+            macro_rules! cfg_digit {
+                ($a:item $b:item) => { $b };
+            }
+            let (div, rem);
+            unsafe {
+                cfg_digit!(
+                    macro_rules! div { () => { "div {0:e}" }; }
+                    macro_rules! div { () => { "div {0:r}" }; }
+                );
+                asm!(
+                    div!(),
+                    in(reg) divisor,
+                    inout("dx") hi => rem,
+                    inout("ax") lo => div,
+                    options(pure, nomem, nostack),
+                );
+            }
+            (div, rem)
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(src, 2021, false);
+    ex.opts.target_x86_64 = true;
+    ex.crates[0].cfg = concorde_expand::cfg::CfgSet::from_lines(["target_arch=x86_64"]);
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 3);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let mut expanded = String::new();
+    for e in &ex.expansions {
+        let (lo, hi) = if e.lo < e.hi {
+            (e.lo as usize, e.hi as usize)
+        } else if e.root != concorde_expand::arena::NONE {
+            let r = e.root as usize;
+            (ex.arena.tok_lo[r] as usize, ex.arena.tok_hi[r] as usize)
+        } else {
+            continue;
+        };
+        expanded.push_str(&tokens_to_string(&ex.toks, &ex.src, &ex.syms, lo, hi));
+        expanded.push('\n');
+    }
+    assert!(!expanded.contains("MaybeUninit"), "div_wide must NOT emit MaybeUninit::uninit():\n{expanded}");
+    assert!(expanded.contains("<< 32") && expanded.contains("as u64"), "missing 32-bit wide div:\n{expanded}");
+    assert!(expanded.contains("<< 64") && expanded.contains("as u128"), "missing 64-bit wide div:\n{expanded}");
+}
+
+#[test]
+fn zvariant_tuple_field_dollar_index_parses_after_trailing_dot_float() {
+    let src = r#"
+        pub struct DynamicTuple<T>(pub T);
+        pub struct TupleSeed<'a, T, S> { pub seeds: S, pub markers: (*const T, &'a ()) }
+        struct TupleVisitor<T, S> { seeds: S, marker: *const T }
+
+        macro_rules! tuple_impls {
+            ($($len:expr => ($($n:tt $name:ident)+))+) => {
+                $(
+                    impl<$($name),+> DynamicTuple<($($name,)+)> {
+                        pub fn signature(&self) {
+                            let _ = [$(self.0.$n.signature(),)+];
+                        }
+                    }
+                    impl<'de, $($name),+> TupleSeed<'de, ($($name,)+), ($($name,)+)> {
+                        pub fn deserialize(self) {
+                            let _ = ($len, TupleVisitor { seeds: self.seeds, marker: self.markers.0 });
+                        }
+                    }
+                    impl<'de, $($name),+> TupleVisitor<($($name,)+), ($($name,)+)> {
+                        pub fn visit_seq(self) -> DynamicTuple<($($name,)+)> {
+                            DynamicTuple(($({
+                                let _ = $len;
+                                self.seeds.$n
+                            },)+))
+                        }
+                    }
+                )+
+            }
+        }
+
+        tuple_impls! {
+            1 => (0 T0)
+            2 => (0 T0 1 T1)
+            3 => (0 T0 1 T1 2 T2)
+            4 => (0 T0 1 T1 2 T2 3 T3)
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(src, 2021, false);
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 12);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+}
+
+#[test]
+fn expr_fragment_accepts_leading_or_pat_in_for_and_let_like_anyhow_ensure() {
+    let src = r#"
+        macro_rules! check_expr {
+            ($lhs:expr, $op:tt, $rhs:expr) => {
+                let _ = ($lhs, $rhs);
+            };
+        }
+
+        pub fn test_loop(opt: Option<u32>) {
+            check_expr!(for | _x in [0u32] {}, ==, ());
+            check_expr!(if let | Some(_) = opt {}, ==, ());
+            check_expr!(while let | None = opt {}, ==, ());
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(src, 2021, false);
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(leaves.len(), 1);
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
     assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
     assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
 }

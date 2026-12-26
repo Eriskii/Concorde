@@ -28,6 +28,293 @@ impl Fx<'_, '_, '_> {
         self.ld(p.at(i as u32 * esz), ety)
     }
 
+    /// Scans backwards within the current straight-line basic block for an `OP_CONST` defining `slot` (tracing
+    /// through `OP_COPY`/`OP_ZEXT`/`OP_SEXT`, stopping at any control flow, call, store, `OP_FRAMEADDR`, or overlap).
+    fn const_u64_of(&self, mut slot: Slot, mut sz: u32) -> Option<u64> {
+        let ops = self.b.m.ops.as_slice();
+        let start = self.b.first_op();
+        let end = self.b.m.n_ops;
+        let lo = end.saturating_sub(64).max(start);
+        for i in (lo..end).rev() {
+            let op = ops[i];
+            match op.code {
+                OP_PROLOGUE
+                | OP_BR
+                | OP_JMPNZ
+                | OP_JMPZ
+                | OP_BR_OVF
+                | OP_JMP_EQ..=OP_JMP_SLE
+                | OP_RET
+                | OP_RETI
+                | OP_TRAP
+                | OP_CALL
+                | OP_CALLIND
+                | OP_CALLEXT
+                | OP_TAILCALL
+                | OP_TAILCALLIND
+                | OP_STORE
+                | OP_STORE_IDX
+                | OP_MEMCPY
+                | OP_FRAMEADDR => return None,
+                OP_CONST if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) == sz => {
+                    return Some((op.a as u64) | ((op.b as u64) << 32));
+                }
+                OP_COPY if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) == sz => {
+                    slot = op.a;
+                }
+                OP_COPYN => {
+                    let d_hi = op.d.saturating_add(op.b);
+                    if slot < d_hi && slot.saturating_add(sz) > op.d {
+                        if slot >= op.d && slot.saturating_add(sz) <= d_hi {
+                            slot = op.a + (slot - op.d);
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+                OP_ZEXT if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) == sz => {
+                    let src_ty = (op.flags & 7) as u8;
+                    slot = op.a;
+                    sz = 1u32 << TY_LOG2[src_ty as usize];
+                }
+                _ => {
+                    let d_sz = 1u32 << TY_LOG2[op.ty as usize];
+                    let writes_d = !matches!(op.code, OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK);
+                    if writes_d && slot < op.d.saturating_add(d_sz) && slot.saturating_add(sz) > op.d {
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Recovers a compile-time constant `[u32; len]` array from `pl` (either frame stores emitted immediately before
+    /// `simd_shuffle` by `call.rs`, or an immutable `rodata` `OP_GLOBALADDR` pointer).
+    fn const_u32_array(&self, pl: Pl, len: usize) -> Option<Vec<u32>> {
+        if len == 0 || len > 64 {
+            return None;
+        }
+        let ops = self.b.m.ops.as_slice();
+        let start = self.b.first_op();
+        let end = self.b.m.n_ops;
+        let lo = end.saturating_sub(len * 6 + 64).max(start);
+        match pl.b {
+            crate::fx::Base::Fr(fr) => {
+                let base = fr.checked_add(pl.off)?;
+                let mut found: Vec<Option<u32>> = vec![None; len];
+                let mut need = len;
+                let mut targets: Vec<Option<u32>> = (0..len).map(|k| Some(base + (k as u32) * 4)).collect();
+                for i in (lo..end).rev() {
+                    if need == 0 {
+                        break;
+                    }
+                    let op = ops[i];
+                    match op.code {
+                        OP_PROLOGUE
+                        | OP_BR
+                        | OP_JMPNZ
+                        | OP_JMPZ
+                        | OP_BR_OVF
+                        | OP_JMP_EQ..=OP_JMP_SLE
+                        | OP_RET
+                        | OP_RETI
+                        | OP_TRAP
+                        | OP_CALL
+                        | OP_CALLIND
+                        | OP_CALLEXT
+                        | OP_TAILCALL
+                        | OP_TAILCALLIND
+                        | OP_STORE
+                        | OP_STORE_IDX
+                        | OP_MEMCPY
+                        | OP_FRAMEADDR => break,
+                        OP_CONST if op.ty == TY_I32 => {
+                            for k in 0..len {
+                                if targets[k] == Some(op.d) {
+                                    found[k] = Some(op.a);
+                                    targets[k] = None;
+                                    need -= 1;
+                                }
+                            }
+                        }
+                        OP_COPY if op.ty == TY_I32 => {
+                            for k in 0..len {
+                                if targets[k] == Some(op.d) {
+                                    targets[k] = Some(op.a);
+                                }
+                            }
+                        }
+                        OP_COPYN => {
+                            let d_hi = op.d.saturating_add(op.b);
+                            for k in 0..len {
+                                if let Some(t) = targets[k]
+                                    && t < d_hi
+                                    && t.saturating_add(4) > op.d
+                                {
+                                    if t >= op.d && t.saturating_add(4) <= d_hi {
+                                        targets[k] = Some(op.a + (t - op.d));
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            let d_sz = 1u32 << TY_LOG2[op.ty as usize];
+                            let writes_d = !matches!(op.code, OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK);
+                            if writes_d {
+                                for k in 0..len {
+                                    if let Some(t) = targets[k]
+                                        && t < op.d.saturating_add(d_sz)
+                                        && t.saturating_add(4) > op.d
+                                    {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if need == 0 {
+                    Some(found.into_iter().map(Option::unwrap).collect())
+                } else {
+                    None
+                }
+            }
+            crate::fx::Base::Ptr(mut ptr_slot) => {
+                let mut add = pl.off as u64;
+                for i in (lo..end).rev() {
+                    let op = ops[i];
+                    match op.code {
+                        OP_PROLOGUE
+                        | OP_BR
+                        | OP_JMPNZ
+                        | OP_JMPZ
+                        | OP_BR_OVF
+                        | OP_JMP_EQ..=OP_JMP_SLE
+                        | OP_RET
+                        | OP_RETI
+                        | OP_TRAP
+                        | OP_CALL
+                        | OP_CALLIND
+                        | OP_CALLEXT
+                        | OP_TAILCALL
+                        | OP_TAILCALLIND
+                        | OP_STORE
+                        | OP_STORE_IDX
+                        | OP_MEMCPY
+                        | OP_FRAMEADDR => return None,
+                        OP_GLOBALADDR if op.d == ptr_slot && (op.flags & 7) == 1 => {
+                            let off = (op.a as u64).checked_add(add)? as usize;
+                            let bytes = self.b.m.rodata.get(off..off + len * 4)?;
+                            return Some(
+                                bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect(),
+                            );
+                        }
+                        OP_COPY if op.d == ptr_slot && matches!(op.ty, TY_PTR | TY_I64) => {
+                            ptr_slot = op.a;
+                        }
+                        OP_ADDI if op.d == ptr_slot && matches!(op.ty, TY_PTR | TY_I64) => {
+                            add = add.checked_add(op.b as u64)?;
+                            ptr_slot = op.a;
+                        }
+                        _ => {
+                            let d_sz = 1u32 << TY_LOG2[op.ty as usize];
+                            let writes_d = !matches!(op.code, OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK);
+                            if writes_d && ptr_slot < op.d.saturating_add(d_sz) && ptr_slot.saturating_add(8) > op.d {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Branchless `OP_SELECT (sub = 0)`: `d = (cond != 0) ? tval : fval` for any scalar integer/pointer/float type.
+    #[inline]
+    fn emit_select(&mut self, ty: u8, cond: Slot, tval: Slot, fval: Slot) -> Slot {
+        let sz = crate::place::tsize(ty);
+        let pair = self.b.slot_bytes(sz * 2, sz.max(1));
+        self.b.copy(ty, pair, tval);
+        self.b.copy(ty, pair + sz, fval);
+        let d = self.tmp(ty);
+        self.b.op(OP_SELECT, ty, 0, d, cond, pair);
+        d
+    }
+
+    /// Checks whether a 64-bit SWAR word has identical `esz`-byte lanes, returning that lane value if so.
+    #[inline]
+    fn uniform_lane(word: u64, esz: u32) -> Option<u64> {
+        let bits = esz * 8;
+        let lane = if bits == 64 { word } else { word & ((1u64 << bits) - 1) };
+        let mut rep = 0u64;
+        for i in 0..(8 / esz) {
+            rep |= lane << (i * bits);
+        }
+        (rep == word).then_some(lane)
+    }
+
+    /// Pure 64-bit register SWAR uniform constant shift (`shl`, `lshr`, `ashr`) for `esz in {1, 2, 4, 8}`.
+    fn swar_shift_const64(&mut self, w: Slot, esz: u32, sh: u32, is_shl: bool, signed: bool) -> Slot {
+        let bits = esz * 8;
+        let sh = sh & (bits - 1);
+        if sh == 0 {
+            return w;
+        }
+        if esz == 8 {
+            let d = self.tmp(TY_I64);
+            let code = if is_shl { OP_SHLI } else if signed { OP_ASHRI } else { OP_LSHRI };
+            self.b.imm(code, TY_I64, d, w, sh);
+            return d;
+        }
+        let lane_mask = if is_shl {
+            (((1u64 << bits) - 1) << sh) & ((1u64 << bits) - 1)
+        } else {
+            ((1u64 << bits) - 1) >> sh
+        };
+        let mut mask = 0u64;
+        for i in 0..(8 / esz) {
+            mask |= lane_mask << (i * bits);
+        }
+        let shifted = self.tmp(TY_I64);
+        self.b.imm(if is_shl { OP_SHLI } else { OP_LSHRI }, TY_I64, shifted, w, sh);
+        let mk = self.konst(TY_I64, mask);
+        let masked = self.b.bin_new(OP_AND, TY_I64, shifted, mk);
+        if is_shl || !signed {
+            return masked;
+        }
+        // Signed arithmetic right shift sign-extension fill: for each lane with MSB set (`sb = w & hi_m`),
+        // `sb | (sb - (sb >> (sh - 1)))` fills the top `sh` bits of that lane with zero cross-lane borrow!
+        let (hi_m, _, _) = swar_masks(esz).unwrap();
+        let hi_k = self.konst(TY_I64, hi_m);
+        let sb = self.b.bin_new(OP_AND, TY_I64, w, hi_k);
+        let fill = if sh == 1 {
+            sb
+        } else {
+            let sb_shr = self.tmp(TY_I64);
+            self.b.imm(OP_LSHRI, TY_I64, sb_shr, sb, sh - 1);
+            let sub = self.b.bin_new(OP_SUB, TY_I64, sb, sb_shr);
+            self.b.bin_new(OP_OR, TY_I64, sb, sub)
+        };
+        self.b.bin_new(OP_OR, TY_I64, masked, fill)
+    }
+
+    /// Pure 64-bit register SWAR `vrev16` (swaps adjacent bytes `[1, 0, 3, 2, 5, 4, 7, 6]`).
+    fn swar_rev16_64(&mut self, w: Slot) -> Slot {
+        let m = self.konst(TY_I64, 0x00FF_00FF_00FF_00FF);
+        let ev = self.b.bin_new(OP_AND, TY_I64, w, m);
+        let ev_sh = self.tmp(TY_I64);
+        self.b.imm(OP_SHLI, TY_I64, ev_sh, ev, 8);
+        let od_sh = self.tmp(TY_I64);
+        self.b.imm(OP_LSHRI, TY_I64, od_sh, w, 8);
+        let od = self.b.bin_new(OP_AND, TY_I64, od_sh, m);
+        self.b.bin_new(OP_OR, TY_I64, ev_sh, od)
+    }
+
     /// Loads an 8-byte vector value into a single `TY_I64` register slot without taking its address.
     #[inline]
     pub(crate) fn vec_load_u64(&mut self, v: V, tl: &crate::ty::TL) -> Slot {
@@ -81,8 +368,20 @@ impl Fx<'_, '_, '_> {
         self.b.bin_new(OP_OR, TY_I64, m, lo)
     }
 
-    /// Broadcasts a 1-, 2-, 4-, or 8-byte integer scalar into a 64-bit word (native `OP_SIMD64 sub=0` for `esz == 1`).
+    /// Broadcasts a 1-, 2-, 4-, or 8-byte integer scalar into a 64-bit word (constant-folded to 1 `OP_CONST` when
+    /// `x` is a known constant, else native `OP_SIMD64 sub=0` for `esz == 1`).
     fn swar_splat64(&mut self, x: Slot, esz: u32) -> Slot {
+        if matches!(esz, 1 | 2 | 4 | 8)
+            && let Some(k) = self.const_u64_of(x, esz)
+        {
+            let bits = esz * 8;
+            let lane = if bits == 64 { k } else { k & ((1u64 << bits) - 1) };
+            let mut rep = 0u64;
+            for i in 0..(8 / esz) {
+                rep |= lane << (i * bits);
+            }
+            return self.konst(TY_I64, rep);
+        }
         match esz {
             1 => {
                 let d = self.tmp(TY_I64);
@@ -425,19 +724,49 @@ impl Fx<'_, '_, '_> {
                 return Ok(Some(self.vec_ret_2x64(d_lo, d_hi, &rtl)));
             }
         }
-        if !float && !signed && op == "shr" && esz == 2 && vtl.size == rtl.size {
+        if !float && matches!(op, "shl" | "shr") && vtl.size == rtl.size && matches!(esz, 1 | 2 | 4 | 8) {
+            let is_shl = op == "shl";
             if vtl.size == 8 {
                 let a64 = self.vec_load_u64(vals[0].0, &vtl);
                 let b64 = self.vec_load_u64(vals[1].0, &vtl);
-                let d = self.swar_lshr_u16x4(a64, b64);
-                return Ok(Some(self.vec_ret_u64(d, &rtl)));
+                if let Some(bw) = self.const_u64_of(b64, 8)
+                    && let Some(k) = Self::uniform_lane(bw, esz)
+                {
+                    let d = self.swar_shift_const64(a64, esz, k as u32, is_shl, signed);
+                    return Ok(Some(self.vec_ret_u64(d, &rtl)));
+                }
+                if esz == 8 {
+                    let code = if is_shl { OP_SHL } else if signed { OP_ASHR } else { OP_LSHR };
+                    let d = self.b.bin_new(code, TY_I64, a64, b64);
+                    return Ok(Some(self.vec_ret_u64(d, &rtl)));
+                }
+                if !is_shl && !signed && esz == 2 {
+                    let d = self.swar_lshr_u16x4(a64, b64);
+                    return Ok(Some(self.vec_ret_u64(d, &rtl)));
+                }
             }
             if vtl.size == 16 {
                 let (a_lo, a_hi) = self.vec_load_2x64(vals[0].0, &vtl);
                 let (b_lo, b_hi) = self.vec_load_2x64(vals[1].0, &vtl);
-                let d_lo = self.swar_lshr_u16x4(a_lo, b_lo);
-                let d_hi = self.swar_lshr_u16x4(a_hi, b_hi);
-                return Ok(Some(self.vec_ret_2x64(d_lo, d_hi, &rtl)));
+                if let (Some(w0), Some(w1)) = (self.const_u64_of(b_lo, 8), self.const_u64_of(b_hi, 8))
+                    && w0 == w1
+                    && let Some(k) = Self::uniform_lane(w0, esz)
+                {
+                    let d_lo = self.swar_shift_const64(a_lo, esz, k as u32, is_shl, signed);
+                    let d_hi = self.swar_shift_const64(a_hi, esz, k as u32, is_shl, signed);
+                    return Ok(Some(self.vec_ret_2x64(d_lo, d_hi, &rtl)));
+                }
+                if esz == 8 {
+                    let code = if is_shl { OP_SHL } else if signed { OP_ASHR } else { OP_LSHR };
+                    let d_lo = self.b.bin_new(code, TY_I64, a_lo, b_lo);
+                    let d_hi = self.b.bin_new(code, TY_I64, a_hi, b_hi);
+                    return Ok(Some(self.vec_ret_2x64(d_lo, d_hi, &rtl)));
+                }
+                if !is_shl && !signed && esz == 2 {
+                    let d_lo = self.swar_lshr_u16x4(a_lo, b_lo);
+                    let d_hi = self.swar_lshr_u16x4(a_hi, b_hi);
+                    return Ok(Some(self.vec_ret_2x64(d_lo, d_hi, &rtl)));
+                }
             }
         }
 
@@ -498,9 +827,15 @@ impl Fx<'_, '_, '_> {
                 if n == 1 {
                     return Ok(Some(V::Sc(self.sc(vals[0].0, ety)?, ety)));
                 }
+                let idx = self.sc(vals[1].0, TY_I32)?;
+                if let Some(k) = self.const_u64_of(idx, 4)
+                    && k < n
+                {
+                    let a = self.v_place(vals[0].0, &vtl);
+                    return Ok(Some(V::Sc(self.lane(a, k, esz, ety), ety)));
+                }
                 if vtl.size == 8 && !float && matches!(esz, 1 | 2 | 4) {
                     let w64 = self.vec_load_u64(vals[0].0, &vtl);
-                    let idx = self.sc(vals[1].0, TY_I32)?;
                     let idx64 = self.int_conv(idx, TY_I32, TY_I64, false);
                     let bit_sh = self.tmp(TY_I64);
                     self.b.imm(OP_SHLI, TY_I64, bit_sh, idx64, (esz * 8).trailing_zeros());
@@ -508,8 +843,13 @@ impl Fx<'_, '_, '_> {
                     let d = self.int_conv(shifted, TY_I64, ety, false);
                     return Ok(Some(V::Sc(d, ety)));
                 }
+                if vtl.size == 16 && !float && esz == 8 {
+                    let (lo, hi) = self.vec_load_2x64(vals[0].0, &vtl);
+                    let z = self.konst(TY_I32, 0);
+                    let is1 = self.b.cmp_new(OP_ICMP_NE, TY_I32, idx, z);
+                    return Ok(Some(V::Sc(self.emit_select(TY_I64, is1, hi, lo), TY_I64)));
+                }
                 let a = self.v_place(vals[0].0, &vtl);
-                let idx = self.sc(vals[1].0, TY_I32)?;
                 let i64_ = self.int_conv(idx, TY_I32, TY_I64, false);
                 let base = self.addr_as(a, crate::coro_live::EV_USE);
                 let p = self.scaled_ptr(base, i64_, esz);
@@ -528,6 +868,12 @@ impl Fx<'_, '_, '_> {
                 let idx = self.sc(vals[1].0, TY_I32)?;
                 let out = self.obj(vtl.size, vtl.align);
                 self.copy(out, a, vtl.size);
+                if let Some(k) = self.const_u64_of(idx, 4)
+                    && k < n
+                {
+                    self.st(out.at(k as u32 * esz), ety, x);
+                    return Ok(Some(self.load_v(out, &vtl)));
+                }
                 let i64_ = self.int_conv(idx, TY_I32, TY_I64, false);
                 let base = self.addr_as(out, crate::coro_live::EV_PART);
                 let p = self.scaled_ptr(base, i64_, esz);
@@ -701,10 +1047,25 @@ impl Fx<'_, '_, '_> {
             "imax" | "imin" if !float => {
                 let b = self.v_place(vals[1].0, &vtl);
                 let out = self.obj(rtl.size, rtl.align);
+                if ety != TY_I128 {
+                    let (cmp, swap) = match (op == "imax", signed) {
+                        (true, true) => (OP_ICMP_SLT, true),   // x > y <=> y < x
+                        (true, false) => (OP_ICMP_ULT, true),
+                        (false, true) => (OP_ICMP_SLT, false), // x < y
+                        (false, false) => (OP_ICMP_ULT, false),
+                    };
+                    for i in 0..n {
+                        let (x, y) = (self.lane(a, i, esz, ety), self.lane(b, i, esz, ety));
+                        let cond = if swap { self.b.cmp_new(cmp, ety, y, x) } else { self.b.cmp_new(cmp, ety, x, y) };
+                        let d = self.emit_select(ety, cond, x, y);
+                        self.st(out.at(i as u32 * esz), ety, d);
+                    }
+                    return Ok(Some(self.load_v(out, &rtl)));
+                }
                 let (cmp, swap) = match (op == "imax", signed) {
-                    (true, true) => (OP_JMP_SLT, true),   // x > y  <=>  y < x
+                    (true, true) => (OP_JMP_SLT, true),
                     (true, false) => (OP_JMP_ULT, true),
-                    (false, true) => (OP_JMP_SLT, false), // x < y
+                    (false, true) => (OP_JMP_SLT, false),
                     (false, false) => (OP_JMP_ULT, false),
                 };
                 for i in 0..n {
@@ -744,6 +1105,18 @@ impl Fx<'_, '_, '_> {
                 let ttl = self.tl(vals[1].1)?;
                 let (yes, no) = (self.v_place(vals[1].0, &ttl), self.v_place(vals[2].0, &ttl));
                 let out = self.obj(rtl.size, rtl.align);
+                if ety != TY_I128 && yty != TY_I128 {
+                    let z = self.konst(ety, 0);
+                    for i in 0..n {
+                        let m = self.lane(a, i, esz, ety);
+                        let cond = self.b.cmp_new(OP_ICMP_NE, ety, m, z);
+                        let y = self.lane(yes, i, ysz, yty);
+                        let x = self.lane(no, i, ysz, yty);
+                        let d = self.emit_select(yty, cond, y, x);
+                        self.st(out.at(i as u32 * ysz), yty, d);
+                    }
+                    return Ok(Some(self.load_v(out, &rtl)));
+                }
                 for i in 0..n {
                     let m = self.lane(a, i, esz, ety);
                     let pick = self.b.new_block();
@@ -766,13 +1139,99 @@ impl Fx<'_, '_, '_> {
             "shuffle" => {
                 // `simd_shuffle(x, y, idx)`: output lane `i` is lane `idx[i]` of `x ++ y`.
                 let b = self.v_place(vals[1].0, &vtl);
-                let both = self.obj(2 * vtl.size, vtl.align);
-                self.copy(both, a, vtl.size);
-                self.copy(both.at(n as u32 * esz), b, vtl.size);
                 let itl = self.tl(vals[2].1)?;
                 let ip = self.v_place(vals[2].0, &itl);
                 let (_, rn) = self.vec_shape(ret)?;
                 let out = self.obj(rtl.size, rtl.align);
+                // Zero-escape constant-index fast path: avoids `both` stack copy + `OP_FRAMEADDR` escape!
+                if let Some(idxs) = self.const_u32_array(ip, rn as usize)
+                    && idxs.iter().all(|&ix| (ix as u64) < 2 * n)
+                {
+                    let n32 = n as u32;
+                    // Pure-register SWAR byte-reverse fast paths (`vrev64`, `vrev32`, `vrev16` — `memchr`/`vsimd`!):
+                    if !float && esz == 1 && (rn == 8 || rn == 16) && idxs.iter().all(|&ix| ix < n32) {
+                        let is_rev = |chunk: usize| -> bool {
+                            idxs.chunks_exact(chunk)
+                                .enumerate()
+                                .all(|(c, ch)| ch.iter().enumerate().all(|(j, &ix)| ix == (c * chunk + chunk - 1 - j) as u32))
+                        };
+                        if is_rev(8) {
+                            for q in 0..(rn as u32 / 8) {
+                                let w = self.ld(a.at(q * 8), TY_I64);
+                                let r = self.tmp(TY_I64);
+                                self.b.op(OP_BITOP, TY_I64, 2, r, w, 0);
+                                self.st(out.at(q * 8), TY_I64, r);
+                            }
+                            return Ok(Some(self.load_v(out, &rtl)));
+                        }
+                        if is_rev(4) {
+                            for q in 0..(rn as u32 / 4) {
+                                let w = self.ld(a.at(q * 4), TY_I32);
+                                let r = self.tmp(TY_I32);
+                                self.b.op(OP_BITOP, TY_I32, 2, r, w, 0);
+                                self.st(out.at(q * 4), TY_I32, r);
+                            }
+                            return Ok(Some(self.load_v(out, &rtl)));
+                        }
+                        if is_rev(2) {
+                            for q in 0..(rn as u32 / 8) {
+                                let w = self.ld(a.at(q * 8), TY_I64);
+                                let r = self.swar_rev16_64(w);
+                                self.st(out.at(q * 8), TY_I64, r);
+                            }
+                            return Ok(Some(self.load_v(out, &rtl)));
+                        }
+                    }
+                    // General constant-index zero-escape copy with contiguous 8B/4B/2B run coalescing for ints,
+                    // and exact typed lane copy for floats (keeps `TY_F32`/`TY_F64` clean for SROA + SLP!).
+                    let mut i = 0usize;
+                    let rlen = idxs.len();
+                    while i < rlen {
+                        let ix = idxs[i];
+                        let (src_pl, src_lane) = if ix < n32 { (a, ix) } else { (b, ix - n32) };
+                        let dst_off = i as u32 * esz;
+                        let src_off = src_lane * esz;
+                        if !float {
+                            // Find maximal contiguous lane run from the same input (`a` or `b`).
+                            let mut run = 1usize;
+                            while i + run < rlen {
+                                let nx = idxs[i + run];
+                                let same_src = (ix < n32) == (nx < n32);
+                                if same_src && nx == ix + run as u32 {
+                                    run += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let bytes = run as u32 * esz;
+                            if bytes >= 8 && dst_off % 8 == 0 && src_off % 8 == 0 {
+                                let w = self.ld(src_pl.at(src_off), TY_I64);
+                                self.st(out.at(dst_off), TY_I64, w);
+                                i += (8 / esz) as usize;
+                                continue;
+                            }
+                            if bytes >= 4 && dst_off % 4 == 0 && src_off % 4 == 0 {
+                                let w = self.ld(src_pl.at(src_off), TY_I32);
+                                self.st(out.at(dst_off), TY_I32, w);
+                                i += (4 / esz) as usize;
+                                continue;
+                            }
+                            if bytes >= 2 && dst_off % 2 == 0 && src_off % 2 == 0 {
+                                let w = self.ld(src_pl.at(src_off), TY_I16);
+                                self.st(out.at(dst_off), TY_I16, w);
+                                i += (2 / esz) as usize;
+                                continue;
+                            }
+                        }
+                        let v = self.ld(src_pl.at(src_off), ety);
+                        self.st(out.at(dst_off), ety, v);
+                        i += 1;
+                    }
+                    return Ok(Some(self.load_v(out, &rtl)));
+                }
+                let both = self.obj(2 * vtl.size, vtl.align);
+                self.copy(both, a, vtl.size);
+                self.copy(both.at(n as u32 * esz), b, vtl.size);
                 let base = self.addr(both);
                 for i in 0..rn {
                     let ix = self.lane(ip, i, 4, TY_I32);
@@ -805,6 +1264,61 @@ impl Fx<'_, '_, '_> {
             // `simd_reduce_{add,mul}_ordered(x, acc)` starts from `acc`.
             let start = if red.ends_with("_ordered") && vals.len() > 1 { Some(self.sc(vals[1].0, ety)?) } else { None };
             let red = red.trim_end_matches("_ordered").trim_end_matches("_unordered");
+            // Pure 64-bit register SWAR tree fold for bitwise `and`/`or`/`xor` reductions on 8B/16B int vectors.
+            if !float
+                && start.is_none()
+                && matches!(red, "and" | "or" | "xor")
+                && matches!(vtl.size, 8 | 16)
+                && matches!(esz, 1 | 2 | 4 | 8)
+            {
+                let code = match red {
+                    "and" => OP_AND,
+                    "or" => OP_OR,
+                    _ => OP_XOR,
+                };
+                let mut w = if vtl.size == 8 {
+                    self.vec_load_u64(vals[0].0, &vtl)
+                } else {
+                    let (lo, hi) = self.vec_load_2x64(vals[0].0, &vtl);
+                    self.b.bin_new(code, TY_I64, lo, hi)
+                };
+                let mut span = 32u32;
+                let bits = esz * 8;
+                while span >= bits {
+                    let hi = self.tmp(TY_I64);
+                    self.b.imm(OP_LSHRI, TY_I64, hi, w, span);
+                    w = self.b.bin_new(code, TY_I64, w, hi);
+                    span >>= 1;
+                }
+                let res = if esz == 8 { w } else { self.int_conv(w, TY_I64, ety, false) };
+                return Ok(Some(V::Sc(res, ety)));
+            }
+            // Branchless binary-tree `OP_SELECT` for integer `min`/`max` reductions (`vmaxvq_u8`, `vminvq_u8` in
+            // `vsimd`/`base64-simd`/`uuid-simd`!): zero basic blocks, O(log n) depth instead of `n - 1` branches!
+            if !float && start.is_none() && matches!(red, "max" | "min") && ety != TY_I128 {
+                let cmp = if signed { OP_ICMP_SLT } else { OP_ICMP_ULT };
+                let is_max = red == "max";
+                let mut cur: Vec<Slot> = (0..n).map(|i| self.lane(a, i, esz, ety)).collect();
+                while cur.len() > 1 {
+                    let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+                    let mut j = 0;
+                    while j + 1 < cur.len() {
+                        let (x, y) = (cur[j], cur[j + 1]);
+                        let cond = if is_max {
+                            self.b.cmp_new(cmp, ety, y, x) // y < x  =>  pick x
+                        } else {
+                            self.b.cmp_new(cmp, ety, x, y) // x < y  =>  pick x
+                        };
+                        next.push(self.emit_select(ety, cond, x, y));
+                        j += 2;
+                    }
+                    if j < cur.len() {
+                        next.push(cur[j]);
+                    }
+                    cur = next;
+                }
+                return Ok(Some(V::Sc(cur[0], ety)));
+            }
             let acc = self.tmp(ety);
             let first = self.lane(a, 0, esz, ety);
             self.b.copy(ety, acc, start.unwrap_or(first));
@@ -1030,5 +1544,84 @@ mod tests {
         let b32 = 0x7FFF_FFFF_8000_0000u64;
         assert_eq!(ref_swar_cmp("lt", true, a32, b32, 4), 0xFFFF_FFFF_0000_0000);
         assert_eq!(ref_swar_cmp("lt", false, a32, b32, 4), 0x0000_0000_FFFF_FFFF);
+    }
+
+    #[test]
+    fn wave122_swar_const_shifts_and_rev16_exact() {
+        let ref_shift = |w: u64, esz: u32, sh: u32, is_shl: bool, signed: bool| -> u64 {
+            let bits = esz * 8;
+            let sh = sh & (bits - 1);
+            if sh == 0 {
+                return w;
+            }
+            let lane_mask = if is_shl {
+                (((1u64 << bits) - 1) << sh) & ((1u64 << bits) - 1)
+            } else {
+                ((1u64 << bits) - 1) >> sh
+            };
+            let mut mask = 0u64;
+            for i in 0..(8 / esz) {
+                mask |= lane_mask << (i * bits);
+            }
+            let masked = (if is_shl { w << sh } else { w >> sh }) & mask;
+            if is_shl || !signed {
+                return masked;
+            }
+            let (hi_m, _, _) = swar_masks(esz).unwrap();
+            let sb = w & hi_m;
+            let fill = if sh == 1 { sb } else { sb | sb.wrapping_sub(sb >> (sh - 1)) };
+            masked | fill
+        };
+        let words = [
+            0x0000_0000_0000_0000u64,
+            0xFFFF_FFFF_FFFF_FFFF,
+            0x807F_01FE_DEAD_BEEF,
+            0x0123_4567_89AB_CDEF,
+            0x8000_7FFF_FFFF_0001,
+        ];
+        for &w in &words {
+            // u8 / i8
+            for sh in 0..8u32 {
+                let b = w.to_le_bytes();
+                assert_eq!(ref_shift(w, 1, sh, true, false).to_le_bytes(), b.map(|x| x.wrapping_shl(sh)));
+                assert_eq!(ref_shift(w, 1, sh, false, false).to_le_bytes(), b.map(|x| x.wrapping_shr(sh)));
+                assert_eq!(ref_shift(w, 1, sh, false, true).to_le_bytes(), b.map(|x| ((x as i8).wrapping_shr(sh)) as u8));
+            }
+            // u16 / i16
+            for sh in 0..16u32 {
+                let mut want_shl = 0u64;
+                let mut want_lshr = 0u64;
+                let mut want_ashr = 0u64;
+                for i in 0..4 {
+                    let x = ((w >> (i * 16)) & 0xFFFF) as u16;
+                    want_shl |= (x.wrapping_shl(sh) as u64) << (i * 16);
+                    want_lshr |= (x.wrapping_shr(sh) as u64) << (i * 16);
+                    want_ashr |= (((x as i16).wrapping_shr(sh) as u16) as u64) << (i * 16);
+                }
+                assert_eq!(ref_shift(w, 2, sh, true, false), want_shl, "u16 shl {sh}");
+                assert_eq!(ref_shift(w, 2, sh, false, false), want_lshr, "u16 lshr {sh}");
+                assert_eq!(ref_shift(w, 2, sh, false, true), want_ashr, "i16 ashr {sh}");
+            }
+            // u32 / i32
+            for sh in 0..32u32 {
+                let mut want_shl = 0u64;
+                let mut want_lshr = 0u64;
+                let mut want_ashr = 0u64;
+                for i in 0..2 {
+                    let x = ((w >> (i * 32)) & 0xFFFF_FFFF) as u32;
+                    want_shl |= (x.wrapping_shl(sh) as u64) << (i * 32);
+                    want_lshr |= (x.wrapping_shr(sh) as u64) << (i * 32);
+                    want_ashr |= (((x as i32).wrapping_shr(sh) as u32) as u64) << (i * 32);
+                }
+                assert_eq!(ref_shift(w, 4, sh, true, false), want_shl, "u32 shl {sh}");
+                assert_eq!(ref_shift(w, 4, sh, false, false), want_lshr, "u32 lshr {sh}");
+                assert_eq!(ref_shift(w, 4, sh, false, true), want_ashr, "i32 ashr {sh}");
+            }
+            // rev16
+            let m = 0x00FF_00FF_00FF_00FFu64;
+            let got_rev16 = (((w & m) << 8) | ((w >> 8) & m)).to_le_bytes();
+            let b = w.to_le_bytes();
+            assert_eq!(got_rev16, [b[1], b[0], b[3], b[2], b[5], b[4], b[7], b[6]]);
+        }
     }
 }

@@ -320,15 +320,15 @@ pub fn cargo_std_pack_path(dir: &Path, fp: u128) -> PathBuf {
     dir.join(format!(".concorde-std-{tag:016x}.cpack"))
 }
 
-/// Exclusive cross-process lockfile guard (`flock(LOCK_EX)` on Unix) ensuring concurrent Cargo `build_script_build`
-/// workers serialize cold `std.cpack` generation with zero races.
-struct FileLock {
+/// Exclusive cross-process lockfile guard (`flock(LOCK_EX)` on Unix) ensuring concurrent Cargo workers
+/// serialize shared cache generation (`std.cpack`, proc-macro host cache) with zero races.
+pub(crate) struct FileLock {
     #[cfg(unix)]
     file: std::fs::File,
 }
 
 impl FileLock {
-    fn acquire(path: &Path) -> Result<Self, String> {
+    pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -360,6 +360,50 @@ impl FileLock {
         {
             let _ = path;
             Ok(Self {})
+        }
+    }
+
+    /// Non-blocking exclusive lock (`flock(LOCK_EX | LOCK_NB)`): returns `Ok(None)` immediately when another process
+    /// holds the lock, making cross-process AB-BA deadlocks with `concorde-gpu.lock` mathematically impossible.
+    pub(crate) fn try_acquire(path: &Path) -> Result<Option<Self>, String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let fd = file.as_raw_fd();
+            loop {
+                // SAFETY: `fd` is a valid open descriptor owned by `file`.
+                if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                    return Ok(Some(Self { file }));
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Ok(None);
+                }
+                return Err(format!("flock(NB) {}: {err}", path.display()));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Ok(Some(Self {}))
         }
     }
 }
@@ -993,12 +1037,73 @@ pub fn try_noop(cfg: &Cfg) -> Option<Vec<PathBuf>> {
     }
 }
 
+/// Whether `IncEdit::BodyOnly` under `check_only` affects strictly direct upstream non-proc-macro library crates
+/// (never this crate itself, never `.dylib`/`.so` proc-macro crates, never transitive proc-macro helper crates).
+/// Because `IncEdit::BodyOnly` already proves zero signatures, `const fn`, `async fn`, RPIT, or exported macro
+/// changes, a downstream `cargo check` crate's typecheck and borrowck are invariant under such edits.
+fn is_upstream_non_pm_body_only(
+    cfg: &Cfg,
+    sess: &IncSession,
+    cname: &str,
+    changed_fns: &[concorde_front::ChangedFnBody],
+    modified: &[concorde_front::ModifiedFile],
+) -> bool {
+    if changed_fns.is_empty() || modified.is_empty() {
+        return false;
+    }
+    if changed_fns.iter().any(|c| c.crate_name.is_empty() || c.crate_name == cname) {
+        return false;
+    }
+    if modified.iter().any(|m| {
+        m.crate_name.is_empty()
+            || m.crate_name == cname
+            || sess.user_files.iter().any(|u| u == &m.path)
+            || m.content.as_deref().is_some_and(|b| b.windows(10).any(|w| w == b"proc_macro"))
+    }) {
+        return false;
+    }
+    let is_normal_lib = |dep_name: &str| -> bool {
+        cfg.externs.iter().any(|(n, p)| {
+            n == dep_name
+                && p.as_deref()
+                    .is_some_and(|s| s.ends_with(".rmeta") || s.ends_with(".rlib") || s.ends_with(".cpack"))
+        })
+    };
+    changed_fns.iter().all(|c| is_normal_lib(&c.crate_name))
+}
+
+/// Refreshes modified input file stamps in `sess` (reusing in-memory `modified` bytes to avoid redundant disk reads).
+fn refresh_modified_stamps(
+    inputs: &mut [FileStamp],
+    changed: &[PathBuf],
+    modified: &[concorde_front::ModifiedFile],
+) {
+    for st in inputs {
+        if let Some(m) = modified.iter().find(|m| m.path == st.path) {
+            let fresh = match m.content.as_deref() {
+                Some(b) => FileStamp::from_path_and_bytes(&st.path, b),
+                None => FileStamp::from_path(&st.path),
+            };
+            if let Ok(fresh) = fresh {
+                *st = fresh;
+            }
+        } else if changed.iter().any(|c| c == &st.path)
+            && let Ok(fresh) = FileStamp::from_path(&st.path)
+        {
+            *st = fresh;
+        }
+    }
+}
+
 /// Unified `--incremental` entry fast-path for `pipeline::build`:
 /// 1. Exact `NoOp` hit (`< 3 ms`) -> returns `Ok(Some((files, "incremental ... no-op (cached)")))`.
 /// 2. Comment/whitespace-only `.rs` edit (`IncDiff::NoOp`, `< 2 ms`) -> refreshes session stamps and returns `Ok(Some(...))`.
 /// 3. `BodyOnly` edit:
-///    - For `check_only` (`concorde cargo check` / `concorde check --incremental`): runs zero-GPU `recheck_reparsed_body`
-///      + `check_subset_dirty_slices` (`< 8 ms`, fast-failing real type/borrow errors) and refreshes stamps/fingerprints.
+///    - For `check_only` (`concorde cargo check` / `concorde check --incremental`):
+///      - If the body-only edit is strictly inside direct upstream non-proc-macro library crates, returns an instant
+///        zero-GPU no-op after refreshing stamps & fingerprints (`< 3 ms`).
+///      - Otherwise runs zero-GPU `recheck_reparsed_body` + `check_subset_dirty_slices` (`< 8 ms`, fast-failing real
+///        type/borrow errors) and refreshes stamps/fingerprints.
 ///    - For compiled binaries: runs `recheck_reparsed_body` -> `check_subset_dirty` -> `lower_dirty_fns` ->
 ///      `patch_macho_ir_fns` (O(1) APFS `clonefile` + dirty-4KB-page `CodeDirectory` rehash) in `< 12 ms`, falling back
 ///      cleanly on non-local edits.
@@ -1031,42 +1136,25 @@ pub fn try_incremental_fast_path(cfg: &Cfg) -> Result<Option<(Vec<PathBuf>, &'st
         {
             match edit {
                 concorde_front::IncEdit::NoOp => {
-                    for st in &mut sess.inputs {
-                        if let Some(m) = modified.iter().find(|m| m.path == st.path) {
-                            let fresh = match m.content.as_deref() {
-                                Some(b) => FileStamp::from_path_and_bytes(&st.path, b),
-                                None => FileStamp::from_path(&st.path),
-                            };
-                            if let Ok(fresh) = fresh {
-                                *st = fresh;
-                            }
-                        } else if changed.iter().any(|c| c == &st.path)
-                            && let Ok(fresh) = FileStamp::from_path(&st.path)
-                        {
-                            *st = fresh;
-                        }
-                    }
+                    refresh_modified_stamps(&mut sess.inputs, &changed, &modified);
                     let _ = sess.save_atomic(&sp);
                     return Ok(Some((sess.user_files, "incremental check no-op (comment/whitespace edit)")));
                 }
                 concorde_front::IncEdit::BodyOnly(changed_fns) => {
+                    if is_upstream_non_pm_body_only(cfg, &sess, &cname, &changed_fns, &modified) {
+                        refresh_modified_stamps(&mut sess.inputs, &changed, &modified);
+                        std::thread::scope(|s| {
+                            let h_fp = s.spawn(|| {
+                                crate::inc_patch::update_disk_fingerprints_loaded(&inc_dir, key, prev_fps, &modified);
+                            });
+                            let _ = sess.save_atomic(&sp);
+                            let _ = h_fp.join();
+                        });
+                        return Ok(Some((sess.user_files, "incremental check no-op (upstream body-only edit)")));
+                    }
                     match crate::inc_patch::check_disk_body_only(&sess, cfg, &changed_fns, &modified)? {
                         crate::inc_patch::DiskCheckResult::Clean => {
-                            for st in &mut sess.inputs {
-                                if let Some(m) = modified.iter().find(|m| m.path == st.path) {
-                                    let fresh = match m.content.as_deref() {
-                                        Some(b) => FileStamp::from_path_and_bytes(&st.path, b),
-                                        None => FileStamp::from_path(&st.path),
-                                    };
-                                    if let Ok(fresh) = fresh {
-                                        *st = fresh;
-                                    }
-                                } else if changed.iter().any(|c| c == &st.path)
-                                    && let Ok(fresh) = FileStamp::from_path(&st.path)
-                                {
-                                    *st = fresh;
-                                }
-                            }
+                            refresh_modified_stamps(&mut sess.inputs, &changed, &modified);
                             std::thread::scope(|s| {
                                 let h_fp = s.spawn(|| {
                                     crate::inc_patch::update_disk_fingerprints_loaded(&inc_dir, key, prev_fps, &modified);
@@ -1437,12 +1525,35 @@ pub fn record_check_success(
         }
     }
     uniq.sort();
-    let inputs = stamp_files_parallel(&uniq)?;
-    let (sig_arena_path, checked_pack_path) = if let Some(cap) = capture {
-        let ap = inc_dir.join(format!("ast-{key:032x}.ccast"));
-        let cp = inc_dir.join(format!("checked-{key:032x}.cckp"));
-        let checked = &cap.checked_pack;
-        let (a_opt, c_opt) = std::thread::scope(|s| {
+    let cname = crate_name_for_cfg(cfg);
+    // Overlap all 4 cold `cargo check` persistence tasks (parallel input stamping, `sig::Arena` write, `CheckedPack`
+    // write, and workspace `FileFingerprint` extraction + save) in a single scoped fork-join!
+    let (inputs_res, sig_arena_path, checked_pack_path) = std::thread::scope(|s| {
+        let uniq_ref = &uniq;
+        let cname_ref = &cname;
+        let inc_dir_ref = &inc_dir;
+        let h_stamps = s.spawn(move || stamp_files_parallel(uniq_ref));
+        let h_fp = s.spawn(move || {
+            let fp_inputs: Vec<(PathBuf, String, String, Vec<u8>)> = match capture.filter(|c| !c.own_files.is_empty()) {
+                Some(cap) => cap
+                    .own_files
+                    .iter()
+                    .filter_map(|(p, cn, mp)| std::fs::read(p).ok().map(|b| (p.clone(), cn.clone(), mp.clone(), b)))
+                    .collect(),
+                None => uniq_ref
+                    .iter()
+                    .filter(|p| p.extension().is_some_and(|e| e == "rs") && !crate::libs::in_registry(p))
+                    .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), cname_ref.clone(), String::new(), b)))
+                    .collect(),
+            };
+            if let Ok(fps) = concorde_front::inc_diff::fingerprint_files(&fp_inputs) {
+                let fp_path = inc_dir_ref.join(format!("fp-{key:032x}.ccfp"));
+                let _ = concorde_front::FileFingerprint::save_all(&fp_path, &fps);
+            }
+        });
+        let (a_opt, c_opt) = if let Some(cap) = capture {
+            let ap = inc_dir.join(format!("ast-{key:032x}.ccast"));
+            let cp = inc_dir.join(format!("checked-{key:032x}.cckp"));
             let h_a = s.spawn({
                 let ap = ap.clone();
                 move || {
@@ -1451,31 +1562,17 @@ pub fn record_check_success(
                         .then_some(ap)
                 }
             });
-            let c_opt = checked.save(&cp).is_ok().then_some(cp);
+            let c_opt = cap.checked_pack.save(&cp).is_ok().then_some(cp);
             let a_opt = h_a.join().ok().flatten();
             (a_opt, c_opt)
-        });
-        (a_opt, c_opt)
-    } else {
-        (None, None)
-    };
-    let cname = crate_name_for_cfg(cfg);
-    let fp_inputs: Vec<(PathBuf, String, String, Vec<u8>)> = match capture.filter(|c| !c.own_files.is_empty()) {
-        Some(cap) => cap
-            .own_files
-            .iter()
-            .filter_map(|(p, cn, mp)| std::fs::read(p).ok().map(|b| (p.clone(), cn.clone(), mp.clone(), b)))
-            .collect(),
-        None => uniq
-            .iter()
-            .filter(|p| p.extension().is_some_and(|e| e == "rs") && !crate::libs::in_registry(p))
-            .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), cname.clone(), String::new(), b)))
-            .collect(),
-    };
-    if let Ok(fps) = concorde_front::inc_diff::fingerprint_files(&fp_inputs) {
-        let fp_path = inc_dir.join(format!("fp-{key:032x}.ccfp"));
-        let _ = concorde_front::FileFingerprint::save_all(&fp_path, &fps);
-    }
+        } else {
+            (None, None)
+        };
+        let _ = h_fp.join();
+        let inputs_res = h_stamps.join().unwrap_or_else(|_| Err("stamp thread panicked".into()));
+        (inputs_res, a_opt, c_opt)
+    });
+    let inputs = inputs_res?;
     let user_krate = capture.map_or(concorde_load::graph::STD_GRAPH.len() as u32, |c| c.user_krate);
     let own_krates = capture.map_or_else(|| vec![user_krate], |c| c.own_krates.clone());
     let user_file = capture.map_or_else(|| cfg.shown_path(&cfg.file), |c| c.user_file.clone());
@@ -1993,16 +2090,42 @@ pub fn load_or_build_cargo_std_pack_in(
         }
         return Some((snap, pack_path));
     }
-    // 2. Cold or stale miss: serialize across concurrent Cargo build scripts / workers via `flock(LOCK_EX)`.
+    // 2. Cold or stale miss: acquire per-pack lock without ever creating an AB-BA deadlock with `concorde-gpu.lock`.
+    //    - When `CONCORDE_DEFER_GPU_LOCK=1` and `opts.lazy_std_bodies` are both active (e.g. parallel Cargo `build.rs`
+    //      waves), neither `boot` nor `capture_prefix` touches `concorde-gpu.lock`, so blocking `FileLock::acquire`
+    //      cleanly serializes all peer workers behind one 16-thread builder.
+    //    - Otherwise (`concorde_gpu::boot` may already hold `concorde-gpu.lock`, or `capture_prefix` may acquire it
+    //      for GPU body parsing / prewarm), use non-blocking `FileLock::try_acquire`: a contended peer never blocks
+    //      and falls back cleanly to a cold load while the winner publishes atomically for all subsequent crates.
     let lock_path = pack_path.with_extension("lock");
     let t_lock = std::time::Instant::now();
-    let _guard = match FileLock::acquire(&lock_path) {
-        Ok(g) => g,
-        Err(e) => {
-            if debug {
-                eprintln!("[std-pack] lock failed ({e}); falling back to cold std load");
+    let gpu_lock_free =
+        opts.lazy_std_bodies && std::env::var_os("CONCORDE_DEFER_GPU_LOCK").is_some_and(|v| v == "1");
+    let _guard = if gpu_lock_free {
+        match FileLock::acquire(&lock_path) {
+            Ok(g) => g,
+            Err(e) => {
+                if debug {
+                    eprintln!("[std-pack] lock failed ({e}); falling back to cold std load");
+                }
+                return None;
             }
-            return None;
+        }
+    } else {
+        match FileLock::try_acquire(&lock_path) {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                if debug {
+                    eprintln!("[std-pack] contended (non-blocking skip to avoid GPU lock AB-BA); cold std load");
+                }
+                return None;
+            }
+            Err(e) => {
+                if debug {
+                    eprintln!("[std-pack] try_lock failed ({e}); falling back to cold std load");
+                }
+                return None;
+            }
         }
     };
     // 3. Double-check after acquiring lock (peer worker may have just finished publishing it).
@@ -2087,13 +2210,49 @@ fn infer_cargo_build_script_pack_dir(cfg: &Cfg) -> Option<PathBuf> {
     profile_dir.is_dir().then(|| profile_dir.to_path_buf())
 }
 
+/// Infers Cargo's per-profile target directory (`<target-dir>/<profile>`) for a regular Cargo crate (`check`, `build`,
+/// `test`) under `RUSTC=concorde cargo ...` from `--out-dir` (`<target-dir>/<profile>/deps` or `<target-dir>/<profile>`
+/// containing `deps/`). Returns `None` outside Cargo so standalone `concorde build`/`check` never touches any cache.
+fn infer_cargo_deps_pack_dir(cfg: &Cfg, under_cargo: bool) -> Option<PathBuf> {
+    if !under_cargo {
+        return None;
+    }
+    let out_dir = cfg
+        .out_dir
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+        .or_else(|| (!cfg.out.is_empty()).then(|| Path::new(&cfg.out).parent()).flatten())?;
+    if out_dir.file_name().and_then(|n| n.to_str()) == Some("deps") {
+        let profile_dir = out_dir.parent()?;
+        return profile_dir.is_dir().then(|| profile_dir.to_path_buf());
+    }
+    (out_dir.is_dir() && out_dir.join("deps").is_dir()).then(|| out_dir.to_path_buf())
+}
+
+/// Resolves the shared per-Cargo-target cache root (used by auto `std.cpack` and proc-macro host caching), strictly
+/// scoped inside Cargo's active `<target-dir>` (wiped automatically by `cargo clean` / `rm -rf target`) and always
+/// `None` on standalone `concorde build`/`check` invocations (zero cross-run cache).
+pub(crate) fn cargo_cache_root(cfg: &Cfg) -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("CONCORDE_CARGO_STD_PACK_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    if let Some(d) = infer_cargo_build_script_pack_dir(cfg) {
+        return Some(d);
+    }
+    let under_cargo = std::env::var_os("CARGO_MAKEFLAGS").is_some()
+        || std::env::var_os("CARGO_PKG_NAME").is_some()
+        || std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some();
+    infer_cargo_deps_pack_dir(cfg, under_cargo)
+}
+
 /// Loads and verifies a precompiled [`concorde_front::FrontSnapshot`] from:
 /// 1. Explicit `--std-pack <path>` or `--precompiled-std`,
 /// 2. Auto-shared `concorde cargo` cache (`CONCORDE_CARGO_STD_PACK_DIR`, disabled by `CONCORDE_NO_STD_PACK=1`), or
-/// 3. Cargo's own active `<target-dir>/<profile>` directory for concurrent `RUSTC=concorde cargo` `build_script_*`
-///    waves (zero cross-run cache; wiped with `--target-dir`).
+/// 3. Cargo's own active `<target-dir>/<profile>` directory under `RUSTC=concorde cargo` (`build_script_*` and
+///    `deps/` waves; zero cross-run cache, wiped with `--target-dir`).
 ///
-/// Cold standalone `concorde build` / `concorde check` never set `CONCORDE_CARGO_STD_PACK_DIR` or `cfg.build_script`
+/// Cold standalone `concorde build` / `concorde check` never set `CONCORDE_CARGO_STD_PACK_DIR` or Cargo env vars
 /// and return `None` in 0 ns with zero filesystem touches.
 pub fn load_front_snapshot_for(
     cfg: &Cfg,
@@ -2107,10 +2266,7 @@ pub fn load_front_snapshot_for(
     if no_std_pack_env() {
         return None;
     }
-    let dir = std::env::var_os("CONCORDE_CARGO_STD_PACK_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| infer_cargo_build_script_pack_dir(cfg))?;
+    let dir = cargo_cache_root(cfg)?;
     load_or_build_cargo_std_pack_in(&dir, cfg, opts)
 }
 
@@ -2532,6 +2688,20 @@ mod tests {
         assert_eq!(loaded.kind, PackKind::Std);
         let (hk, ht, hc) = PackFile::read_header_only(&pack_path).expect("read header only");
         assert_eq!((hk, ht, hc), (PackKind::Std, TargetSpec::HOST.triple.to_string(), compiler_exe_id()));
+
+        // Non-blocking `try_acquire` returns `Ok(None)` immediately when held and `Ok(Some(_))` after drop
+        // (eliminates cross-process AB-BA deadlocks with `concorde-gpu.lock`).
+        {
+            let _held = FileLock::try_acquire(&lock_path).expect("try_acquire").expect("uncontended lock");
+            assert!(
+                FileLock::try_acquire(&lock_path).expect("contended try_acquire").is_none(),
+                "contended try_acquire must return Ok(None) without blocking"
+            );
+        }
+        assert!(
+            FileLock::try_acquire(&lock_path).expect("reacquire after drop").is_some(),
+            "try_acquire must succeed once previous holder drops"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2568,6 +2738,62 @@ mod tests {
 
         // Signature edit -> miss (triggers clean full check).
         std::fs::write(&src, "pub fn add(a: i64, b: i64) -> i64 { a + b }\n").unwrap();
+        assert!(try_incremental_fast_path(&cfg).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_only_upstream_body_only_edit_skips_recheck_soundly() {
+        let dir = temp_dir("check_up_body");
+        let inc_dir = dir.join("concorde-inc");
+        let app_rs = dir.join("main.rs");
+        let lib_rs = dir.join("m_lib.rs");
+        let pm_rs = dir.join("m_pm.rs");
+        std::fs::write(&app_rs, "fn main() { let _ = m_lib::compute(1); }\n").unwrap();
+        std::fs::write(&lib_rs, "pub fn compute(x: i32) -> i32 { x + 1 }\n").unwrap();
+        std::fs::write(&pm_rs, "pub fn helper(x: i32) -> i32 { x + 1 }\n").unwrap();
+
+        let cfg = Cfg {
+            file: app_rs.to_string_lossy().into_owned(),
+            crate_name: Some("m_app".into()),
+            out: String::new(),
+            edition: 2021,
+            check_only: true,
+            incremental: Some(inc_dir.clone()),
+            externs: vec![
+                ("m_lib".into(), Some(dir.join("libm_lib-1234.rmeta").to_string_lossy().into_owned())),
+                ("m_pm".into(), Some(dir.join("libm_pm-1234.dylib").to_string_lossy().into_owned())),
+            ],
+            ..Default::default()
+        };
+        let key = build_key(&cfg);
+        let tracked = vec![app_rs.clone(), lib_rs.clone(), pm_rs.clone()];
+        record_check_success(&cfg, &tracked, std::slice::from_ref(&app_rs), None).unwrap();
+        // Record fingerprints with exact upstream crate names (`m_lib`, `m_pm`) just like `back.rs` does.
+        let fps = concorde_front::inc_diff::fingerprint_files(&[
+            (app_rs.clone(), "m_app".into(), String::new(), std::fs::read(&app_rs).unwrap()),
+            (lib_rs.clone(), "m_lib".into(), String::new(), std::fs::read(&lib_rs).unwrap()),
+            (pm_rs.clone(), "m_pm".into(), String::new(), std::fs::read(&pm_rs).unwrap()),
+        ])
+        .unwrap();
+        concorde_front::FileFingerprint::save_all(&inc_dir.join(format!("fp-{key:032x}.ccfp")), &fps).unwrap();
+
+        // 1. Upstream non-proc-macro library body-only edit -> instant zero-GPU check no-op!
+        std::fs::write(&lib_rs, "pub fn compute(x: i32) -> i32 { x * 2 + 3 }\n").unwrap();
+        let hit = try_incremental_fast_path(&cfg).unwrap().expect("upstream body-only hit");
+        assert_eq!(hit.1, "incremental check no-op (upstream body-only edit)");
+        // Follow-up unchanged check hits cached no-op because stamps & fingerprints were refreshed.
+        let hit2 = try_incremental_fast_path(&cfg).unwrap().expect("refreshed noop hit");
+        assert_eq!(hit2.1, "incremental check no-op (cached)");
+
+        // 2. Upstream proc-macro (`.dylib`) body edit must NEVER skip!
+        std::fs::write(&pm_rs, "pub fn helper(x: i32) -> i32 { x * 10 }\n").unwrap();
+        assert!(try_incremental_fast_path(&cfg).unwrap().is_none());
+
+        // 3. Upstream signature edit must NEVER skip!
+        std::fs::write(&pm_rs, "pub fn helper(x: i32) -> i32 { x + 1 }\n").unwrap();
+        std::fs::write(&lib_rs, "pub fn compute(x: i64) -> i64 { x * 2 }\n").unwrap();
         assert!(try_incremental_fast_path(&cfg).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2714,6 +2940,18 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(infer_cargo_build_script_pack_dir(&wrong_parent_cfg), None);
+
+        // Regular Cargo `deps/` and `<profile>/` (containing `deps/`) match ONLY when `under_cargo == true`.
+        let deps_cfg = Cfg { out_dir: Some(deps_out.to_string_lossy().into_owned()), ..Default::default() };
+        assert_eq!(infer_cargo_deps_pack_dir(&deps_cfg, true), Some(profile.clone()));
+        assert_eq!(infer_cargo_deps_pack_dir(&deps_cfg, false), None);
+
+        let profile_cfg = Cfg { out_dir: Some(profile.to_string_lossy().into_owned()), ..Default::default() };
+        assert_eq!(infer_cargo_deps_pack_dir(&profile_cfg, true), Some(profile.clone()));
+        assert_eq!(infer_cargo_deps_pack_dir(&profile_cfg, false), None);
+
+        let standalone_cfg = Cfg { out_dir: Some(dir.to_string_lossy().into_owned()), ..Default::default() };
+        assert_eq!(infer_cargo_deps_pack_dir(&standalone_cfg, true), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

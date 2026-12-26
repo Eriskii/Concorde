@@ -86,6 +86,8 @@ impl B<'_, '_> {
                 let recv_ty = if is_method && !kids.is_empty() { self.nty(kids[0]) } else { 0 };
                 let recv_is_split_val = !inputs.is_empty() && self.has_val_flag(inputs[0], VF_SPLIT_ITER);
                 let recv_is_split_future_iter = !inputs.is_empty() && self.has_val_flag(inputs[0], VF_SPLIT_FUTURE_ITER);
+                let arg1_ty = if is_method { kids.get(2).map_or(0, |&a| self.nty(a)) } else { 0 };
+                let arg1_is_split_val = inputs.get(1).is_some_and(|&v| v != NONE && self.has_val_flag(v, VF_SPLIT_ITER));
                 let is_vec_push = is_method && WellKnown::eq(wk.vec_push, d);
                 let recv_is_ref_vec = is_vec_push && recv_ty != 0 && self.is_ref_elem_seq_ty(recv_ty);
                 let recv_is_split_future_vec =
@@ -307,6 +309,27 @@ impl B<'_, '_> {
                     if out_split_future_iter {
                         set_flag(&mut self.k.val_flags, r, VF_SPLIT_FUTURE_ITER);
                     }
+                } else if r != NONE
+                    && inputs.len() == 2
+                    && wk.is_chain_ty(cx, ty)
+                    && (recv_is_split_val
+                        || (recv_ty != 0 && wk.is_split_iter_adapter(cx, recv_ty))
+                        || arg1_is_split_val
+                        || (arg1_ty != 0 && wk.is_split_iter_adapter(cx, arg1_ty)))
+                {
+                    let a_split = recv_is_split_val || (recv_ty != 0 && wk.is_split_iter_adapter(cx, recv_ty));
+                    let b_split = arg1_is_split_val || (arg1_ty != 0 && wk.is_split_iter_adapter(cx, arg1_ty));
+                    let edges = &mut self.ir.edges;
+                    for (inp, is_split) in [(inputs[0], a_split), (inputs[1], b_split)] {
+                        if inp != NONE {
+                            if is_split {
+                                push_flow_same(edges, inp, r);
+                            } else {
+                                push_flow(edges, inp, ALL, r, TOP);
+                            }
+                        }
+                    }
+                    set_flag(&mut self.k.val_flags, r, VF_SPLIT_ITER);
                 } else {
                     // `slice::{Iter, IterMut}::Item = &'s [mut] T`: preserve `TOP` (`'s` slice borrow) vs `INNER`
                     // (regions inside `T`) on `Option<Item>` returns (`next`/`find`/`nth`/`next_back`/`nth_back`/`rfind`).
@@ -395,6 +418,25 @@ impl B<'_, '_> {
                         let flow_sb = if val_consumer_split && i == 0 && dst == OUT {
                             TOP
                         } else if val_consumer_inner && i == 0 && dst == OUT {
+                            INNER
+                        } else if dst != OUT
+                            && sb == ALL
+                            && !cond.is_empty()
+                            && arg_node(i).is_some_and(|an| {
+                                let sty = tb.ty.get(an as usize).copied().unwrap_or(0);
+                                matches!(cx.tys.kind(sty), tk::REF | tk::REF_MUT)
+                            })
+                            && arg_node(dst).is_some_and(|dn| {
+                                let dty = tb.ty.get(dn as usize).copied().unwrap_or(0);
+                                cx.tys.ok(dty)
+                                    && cx.tys.kind(dty) == tk::REF_MUT
+                                    && ty_only_param_regions(cx, cx.tys.ent(dty)[1], 0)
+                            })
+                        {
+                            // `find_augmenting_path(&network, ..., level_edges, visited)` (`petgraph/dinics.rs`):
+                            // `src` is `&'local G_outer` (`TOP = &'local`, `INNER = G_outer`) while the `&mut` target
+                            // pointee (`[Vec<G_outer::EdgeRef>]`, `G_outer::Map`) carries zero explicit lifetimes or
+                            // lifetime-parameterized traits/ADTs — only `G_outer` (`src.INNER`) can flow into it.
                             INNER
                         } else {
                             sb
@@ -666,8 +708,12 @@ impl B<'_, '_> {
         if mutable && sig.known && !sig.flows.iter().any(|&[src, _, dst, _]| src == 0 && (dst != OUT || ret_carries)) {
             return BorrowRead::WriteOnly;
         }
-        let (self_adt_inner, self_adt_top, ret_self_assoc_sym) =
-            (sig.self_adt_inner_only, sig.self_adt_top_only, sig.ret_self_assoc_sym);
+        let (self_adt_inner, self_adt_top, ret_self_assoc_sym, self_assoc_only_in_out) = (
+            sig.self_adt_inner_only,
+            sig.self_adt_top_only,
+            sig.ret_self_assoc_sym,
+            sig.self_assoc_only_in_out,
+        );
         let wk = self.shared.well_known(self.cx);
         if WellKnown::has(&wk.pin_as_ref, d)
             && self.adt_def(recv_ty).is_some()
@@ -696,8 +742,8 @@ impl B<'_, '_> {
         {
             return BorrowRead::InnerOnly;
         }
-        if WellKnown::has(&wk.mut_item_consumers, d) {
-            if wk.projects_slice_item(self.cx, recv_ty, d) {
+        if WellKnown::has(&wk.mut_item_consumers, d) || (self_assoc_only_in_out && is_split_val) {
+            if WellKnown::has(&wk.mut_item_consumers, d) && wk.projects_slice_item(self.cx, recv_ty, d) {
                 // Advancing `slice::{Iter, IterMut}` never stores references back into the iterator.
                 return BorrowRead::NoWriteBack;
             }
@@ -706,7 +752,10 @@ impl B<'_, '_> {
             {
                 return BorrowRead::TopOnly;
             }
-            if let Some(adt) = self.adt_def(recv_ty) && self.shared.iter_adt_inner_only(self.cx, adt) {
+            if WellKnown::has(&wk.mut_item_consumers, d)
+                && let Some(adt) = self.adt_def(recv_ty)
+                && self.shared.iter_adt_inner_only(self.cx, adt)
+            {
                 return BorrowRead::InnerOnly;
             }
         }
@@ -812,6 +861,43 @@ impl B<'_, '_> {
         let Some(x) = ar.ref_parts(ar.strip_parens(ty)).1 else { return false };
         let x = ar.strip_parens(x);
         ar.kind(x) == k::TY_DYN && !ar.kids(x).any(|b| ar.kind(b) == k::LIFETIME_BOUND)
+    }
+}
+
+/// True if type `t` has no `&`/`&mut`, no `dyn`/closure/opaque, and no ADT or projection trait with lifetime
+/// parameters — so any regions carried by `t` can only come from outer type parameters (never a local `&'a` borrow).
+fn ty_only_param_regions(cx: &crate::Cx<'_>, t: u32, depth: u32) -> bool {
+    if depth > 8 || t == 0 || t & concorde_ty::consts::CONST_TAG != 0 || !cx.tys.ok(t) {
+        return false;
+    }
+    let e = cx.tys.ent(t);
+    match e[0] {
+        tk::PARAM | tk::INT | tk::UINT | tk::FLOAT | tk::BOOL | tk::CHAR | tk::STR | tk::NEVER => true,
+        tk::SLICE | tk::ARRAY | tk::PTR_CONST | tk::PTR_MUT => ty_only_param_regions(cx, e[1], depth + 1),
+        tk::TUPLE => cx.tys.list(e[1]).iter().all(|&x| {
+            x & concorde_ty::consts::CONST_TAG != 0 || ty_only_param_regions(cx, x, depth + 1)
+        }),
+        tk::ADT => {
+            !cx.tys.lifetimes.contains_key(&e[1])
+                && cx.tys.list(e[2]).iter().all(|&x| {
+                    x & concorde_ty::consts::CONST_TAG != 0 || ty_only_param_regions(cx, x, depth + 1)
+                })
+        }
+        tk::ALIAS_PROJ => {
+            let tr = cx.w.parent(e[1]);
+            let tr_node = cx.w.defs.get(tr as usize).map_or(u32::MAX, |d| d.node);
+            let tr_no_lt = tr != concorde_check::ast::NONE
+                && !cx.tys.lifetimes.contains_key(&tr)
+                && cx.ar.kind(tr_node) == k::TRAIT
+                && !cx.ar.kids(tr_node).any(|c| {
+                    cx.ar.kind(c) == k::GENERICS && cx.ar.kids(c).any(|g| cx.ar.kind(g) == k::LIFETIME_PARAM)
+                });
+            tr_no_lt
+                && cx.tys.list(e[2]).iter().all(|&x| {
+                    x & concorde_ty::consts::CONST_TAG != 0 || ty_only_param_regions(cx, x, depth + 1)
+                })
+        }
+        _ => false,
     }
 }
 

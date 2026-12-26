@@ -80,10 +80,11 @@ pub struct Call {
 /// Expands a bang builtin of macro `m`: appends the result tokens to `ex.toks`.
 pub fn expand_builtin(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result<(), String> {
     if is_item(id) {
-        if id == BI_INCLUDE {
+        if id == BI_INCLUDE || id == BI_ASM {
             let mut call = *call;
             let scratch = ex.toks.len();
-            if let Some(args) = eager_args(ex, &call)? {
+            let eager = if id == BI_INCLUDE { eager_args(ex, &call)? } else { eager_asm_args(ex, &call)? };
+            if let Some(args) = eager {
                 call.args = args;
             }
             let out = ex.toks.len();
@@ -183,7 +184,39 @@ fn eager_args(ex: &mut Expander, call: &Call) -> Result<Option<(usize, usize)>, 
     Ok(Some((start, ex.toks.len())))
 }
 
-/// Eagerly expands the format template argument (argument 0) of `format_args!`-family calls — and, recursively, the
+/// Eagerly expands the leading template arguments of an `asm!(...)` call (e.g. `num-bigint`'s `asm!(div!(), ...)`)
+/// while leaving all operand expressions untouched.
+fn eager_asm_args(ex: &mut Expander, call: &Call) -> Result<Option<(usize, usize)>, String> {
+    let (lo, hi) = call.args;
+    let parts = split_commas(&ex.toks, lo, hi);
+    let mut ranges = Vec::with_capacity(parts.len());
+    let mut any = false;
+    let mut in_templates = true;
+    for &(a, b) in &parts {
+        if in_templates && asm::is_template_arg(ex, a, b) {
+            if let Some(r) = eager_one_arg(ex, call.node, a, b)? {
+                ranges.push(r);
+                any = true;
+                continue;
+            }
+        } else {
+            in_templates = false;
+        }
+        ranges.push((a, b));
+    }
+    ex.last = Default::default();
+    if !any {
+        return Ok(None);
+    }
+    let start = ex.toks.len();
+    for (i, &(a, b)) in ranges.iter().enumerate() {
+        if i > 0 {
+            ex.toks.copy_range(parts[i - 1].1, parts[i - 1].1 + 1);
+        }
+        ex.toks.copy_range(a, b);
+    }
+    Ok(Some((start, ex.toks.len())))
+}
 /// template of any nested `format_args!` argument that `format::flatten` will inline — while leaving normal value
 /// arguments untouched (`write!(f, csi!("{};{}H"), self.1 + 1, self.0 + 1)`).
 fn eager_format_args(ex: &mut Expander, call: &Call) -> Result<Option<(usize, usize)>, String> {

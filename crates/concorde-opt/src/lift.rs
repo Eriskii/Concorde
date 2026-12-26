@@ -332,6 +332,118 @@ fn trap_null(f: &mut SsaFn) {
     debug_assert!(behind.is_empty(), "the block behind a call comes after it");
 }
 
+/// Matches an atomic ARM64 NEON `OP_VLD* -> OP_INSN(word) -> OP_VST` 128-bit bundle emitted by
+/// `concorde-lower/src/llvm.rs` (`tbl1`, `tbl2`, `umaxp`, `smaxp`, `uminp`, `sminp`, `urhadd`) so functions using
+/// `core::arch::aarch64` NEON intrinsics (`memchr`, `bstr`, `base64-simd`, `uuid-simd`, `aho-corasick`) stay 100%
+/// inside `-O3` SSA optimization instead of falling back to `-O0` stencils.
+#[inline]
+fn match_neon_bundle(ops: &[Op], i: usize, limit: usize) -> Option<(usize, u32)> {
+    let is_vld16 = |op: Op, reg: u16| {
+        op.code == OP_VLD && op.ty == TY_I128 && (op.flags & 7) == reg && i32::try_from(op.b).is_ok()
+    };
+    let is_vst16 = |op: Op| {
+        op.code == OP_VST && op.ty == TY_I128 && (op.flags & 7) == 0 && i32::try_from(op.b).is_ok()
+    };
+    if i + 4 <= limit
+        && is_vld16(ops[i], 0)
+        && is_vld16(ops[i + 1], 1)
+        && ops[i + 2].code == OP_INSN
+        && (ops[i + 2].flags & 7) == 0
+        && is_vst16(ops[i + 3])
+    {
+        let w = ops[i + 2].a;
+        let ok2 = matches!(
+            w,
+            0x4e010000 // tbl1.v16i8 (`vqtbl1q_u8`)
+            | 0x6e21a400 | 0x6e61a400 | 0x6ea1a400 // umaxp.16b / 8h / 4s (`vpmaxq_u8/u16/u32`)
+            | 0x4e21a400 | 0x4e61a400 | 0x4ea1a400 // smaxp.16b / 8h / 4s (`vpmaxq_s8/s16/s32`)
+            | 0x6e21ac00 | 0x6e61ac00 | 0x6ea1ac00 // uminp.16b / 8h / 4s (`vpminq_u8/u16/u32`)
+            | 0x4e21ac00 | 0x4e61ac00 | 0x4ea1ac00 // sminp.16b / 8h / 4s (`vpminq_s8/s16/s32`)
+            | 0x6e211400 | 0x6e611400 | 0x6ea11400 // urhadd.16b / 8h / 4s (`vrhaddq_u8/u16/u32`)
+        );
+        if ok2 {
+            return Some((4, w));
+        }
+    }
+    if i + 5 <= limit
+        && is_vld16(ops[i], 0)
+        && is_vld16(ops[i + 1], 1)
+        && is_vld16(ops[i + 2], 2)
+        && ops[i + 3].code == OP_INSN
+        && (ops[i + 3].flags & 7) == 0
+        && ops[i + 3].a == 0x4e022000 // tbl2.v16i8 (`vqtbl2q_u8`)
+        && is_vst16(ops[i + 4])
+    {
+        return Some((5, 0x4e022000));
+    }
+    None
+}
+
+fn emit_lifted_neon2(f: &mut SsaFn, bi: usize, word: u32, v0: Val, v1: Val) -> Option<Val> {
+    if word == 0x4e010000 {
+        let dst = f.new_val(Ty::V128);
+        f.blocks[bi].insts.push(Inst::VecTbl { dst, table: v0, idx: v1 });
+        return Some(dst);
+    }
+    let pairwise = |f: &mut SsaFn, elem: VecElem, op: VecBinOp| -> Val {
+        let ev = f.new_val(Ty::V128);
+        let od = f.new_val(Ty::V128);
+        let dst = f.new_val(Ty::V128);
+        f.blocks[bi].insts.push(Inst::VecBin { dst: ev, elem, op: VecBinOp::UnzipEven, lhs: v0, rhs: v1 });
+        f.blocks[bi].insts.push(Inst::VecBin { dst: od, elem, op: VecBinOp::UnzipOdd, lhs: v0, rhs: v1 });
+        f.blocks[bi].insts.push(Inst::VecBin { dst, elem, op, lhs: ev, rhs: od });
+        dst
+    };
+    // `urhadd(a, b) = floor((a + b + 1) / 2) = (a | b) - ((a ^ b) >> 1)` — bit-exact for all unsigned ints!
+    let urhadd = |f: &mut SsaFn, elem: VecElem| -> Val {
+        let vor = f.new_val(Ty::V128);
+        let vxor = f.new_val(Ty::V128);
+        let shr = f.new_val(Ty::V128);
+        let dst = f.new_val(Ty::V128);
+        f.blocks[bi].insts.push(Inst::VecBin { dst: vor, elem, op: VecBinOp::Or, lhs: v0, rhs: v1 });
+        f.blocks[bi].insts.push(Inst::VecBin { dst: vxor, elem, op: VecBinOp::Xor, lhs: v0, rhs: v1 });
+        f.blocks[bi].insts.push(Inst::VecUn { dst: shr, elem, op: VecUnOp::UShrImm(1), src: vxor });
+        f.blocks[bi].insts.push(Inst::VecBin { dst, elem, op: VecBinOp::Sub, lhs: vor, rhs: shr });
+        dst
+    };
+    Some(match word {
+        0x6e21a400 => pairwise(f, VecElem::I8, VecBinOp::MaxU),
+        0x6e61a400 => pairwise(f, VecElem::I16, VecBinOp::MaxU),
+        0x6ea1a400 => pairwise(f, VecElem::I32, VecBinOp::MaxU),
+        0x4e21a400 => pairwise(f, VecElem::I8, VecBinOp::MaxS),
+        0x4e61a400 => pairwise(f, VecElem::I16, VecBinOp::MaxS),
+        0x4ea1a400 => pairwise(f, VecElem::I32, VecBinOp::MaxS),
+        0x6e21ac00 => pairwise(f, VecElem::I8, VecBinOp::MinU),
+        0x6e61ac00 => pairwise(f, VecElem::I16, VecBinOp::MinU),
+        0x6ea1ac00 => pairwise(f, VecElem::I32, VecBinOp::MinU),
+        0x4e21ac00 => pairwise(f, VecElem::I8, VecBinOp::MinS),
+        0x4e61ac00 => pairwise(f, VecElem::I16, VecBinOp::MinS),
+        0x4ea1ac00 => pairwise(f, VecElem::I32, VecBinOp::MinS),
+        0x6e211400 => urhadd(f, VecElem::I8),
+        0x6e611400 => urhadd(f, VecElem::I16),
+        0x6ea11400 => urhadd(f, VecElem::I32),
+        _ => return None,
+    })
+}
+
+fn emit_lifted_neon3(f: &mut SsaFn, bi: usize, word: u32, v0: Val, v1: Val, v2: Val) -> Option<Val> {
+    if word != 0x4e022000 {
+        return None;
+    }
+    // `vqtbl2q_u8({v0, v1}, v2)`: `tbl(v0, v2) | tbl(v1, v2 - 16)` (bit-exact for all 256 byte indices!).
+    let lo = f.new_val(Ty::V128);
+    let k16 = f.new_val(Ty::V128);
+    let idx_hi = f.new_val(Ty::V128);
+    let hi = f.new_val(Ty::V128);
+    let dst = f.new_val(Ty::V128);
+    f.blocks[bi].insts.push(Inst::VecTbl { dst: lo, table: v0, idx: v2 });
+    f.blocks[bi].insts.push(Inst::VecConst { dst: k16, lo: 0x1010_1010_1010_1010, hi: 0x1010_1010_1010_1010 });
+    f.blocks[bi].insts.push(Inst::VecBin { dst: idx_hi, elem: VecElem::I8, op: VecBinOp::Sub, lhs: v2, rhs: k16 });
+    f.blocks[bi].insts.push(Inst::VecTbl { dst: hi, table: v1, idx: idx_hi });
+    f.blocks[bi].insts.push(Inst::VecBin { dst, elem: VecElem::I8, op: VecBinOp::Or, lhs: lo, rhs: hi });
+    Some(dst)
+}
+
 /// Lifts `func_id` from a precomputed [`LiftView`] into typed SSA (`SsaFn`), or returns `None` to fall back
 /// seamlessly to stencil codegen.
 pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
@@ -407,12 +519,27 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
         }
     };
 
-    for i in 1..len {
+    // Pass 1: Scan ops to collect block heads and frame slot intervals.
+    let mut neon_bundles: Vec<(usize, usize)> = Vec::new();
+    let mut i = 1usize;
+    while i < len {
         let op = ops[i];
         let sub = (op.flags & 7) as u8;
         let ts = tsz(op.ty);
         if is_term_code(op.code) && i + 1 < len {
             is_head[i + 1] = true;
+        }
+        if op.code == OP_VLD {
+            let Some((blen, _)) = match_neon_bundle(ops, i, len) else {
+                return None;
+            };
+            for k in 0..blen - 2 {
+                rec(ops[i + k].a, 8, &mut intervals, &mut max_byte)?;
+            }
+            rec(ops[i + blen - 1].d, 8, &mut intervals, &mut max_byte)?;
+            neon_bundles.push((i, blen));
+            i += blen;
+            continue;
         }
         match op.code {
             OP_NOP | OP_FENCE | OP_RET | OP_TRAP => {}
@@ -745,6 +872,12 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
             }
             _ => return None,
         }
+        i += 1;
+    }
+    for &(bi, blen) in &neon_bundles {
+        if (bi + 1..bi + blen).any(|j| is_head[j]) {
+            return None;
+        }
     }
 
     // Pass 1B: When `OP_FRAMEADDR` is present, trace `OP_FRAMEADDR -> OP_COPY / OP_ADDI -> OP_MEMCPY / OP_LOAD /
@@ -783,6 +916,9 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                     | OP_TAILCALL
                     | OP_TAILCALLIND
                     | OP_ATOMIC_STORE
+                    | OP_VLD
+                    | OP_VST
+                    | OP_INSN
             );
             if writes_d {
                 let c = write_cnt.entry(op.d).or_insert(0);
@@ -897,6 +1033,20 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                         rec_req(lo, tsz(op.ty), &mut required_ranges, &mut max_byte);
                     }
                 }
+                OP_VLD => {
+                    if let Some(&base) = cur_ptr.get(&op.a).or_else(|| single_ptr.get(&op.a))
+                        && let Some(lo) = base.checked_add(op.b)
+                    {
+                        rec_req(lo, 16, &mut required_ranges, &mut max_byte);
+                    }
+                }
+                OP_VST => {
+                    if let Some(&base) = cur_ptr.get(&op.d).or_else(|| single_ptr.get(&op.d))
+                        && let Some(lo) = base.checked_add(op.b)
+                    {
+                        rec_req(lo, 16, &mut required_ranges, &mut max_byte);
+                    }
+                }
                 OP_COPYN => {
                     // Any direct overwrite of a pointer slot invalidates `cur_ptr`.
                     if !cur_ptr.is_empty() {
@@ -925,7 +1075,8 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 | OP_CALLEXT
                 | OP_TAILCALL
                 | OP_TAILCALLIND
-                | OP_ATOMIC_STORE => {}
+                | OP_ATOMIC_STORE
+                | OP_INSN => {}
                 _ => {
                     cur_ptr.remove(&op.d);
                 }
@@ -1664,6 +1815,28 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                     let dst = f.new_val(ty);
                     f.blocks[cur_bb].insts.push(Inst::MAdd { dst, ty, lhs, rhs, acc, is_sub: op.code == OP_MSUB });
                     emit_slot_store(&mut f, cur_bb, op.d, ty, dst)?;
+                }
+                OP_VLD => {
+                    let bstart = idx - 1;
+                    let (blen, word) = match_neon_bundle(ops, bstart, b_end)?;
+                    let load_v128 = |f: &mut SsaFn, vop: Op| -> Option<Val> {
+                        let ptr = emit_slot_load(f, cur_bb, vop.a, Ty::Ptr)?;
+                        let dst = f.new_val(Ty::V128);
+                        f.blocks[cur_bb].insts.push(Inst::VecLoad { dst, ptr, off: vop.b as i32 });
+                        Some(dst)
+                    };
+                    let v0 = load_v128(&mut f, ops[bstart])?;
+                    let v1 = load_v128(&mut f, ops[bstart + 1])?;
+                    let res = if blen == 5 {
+                        let v2 = load_v128(&mut f, ops[bstart + 2])?;
+                        emit_lifted_neon3(&mut f, cur_bb, word, v0, v1, v2)?
+                    } else {
+                        emit_lifted_neon2(&mut f, cur_bb, word, v0, v1)?
+                    };
+                    let vst = ops[bstart + blen - 1];
+                    let ptr_out = emit_slot_load(&mut f, cur_bb, vst.d, Ty::Ptr)?;
+                    f.blocks[cur_bb].insts.push(Inst::VecStore { ptr: ptr_out, off: vst.b as i32, val: res });
+                    idx += blen - 1;
                 }
                 OP_SIMD64 => {
                     let vec_res = if sub == 0 {
@@ -3165,5 +3338,110 @@ mod tests {
 
         let ssa_caller = lift_fn_from_view(&view, f_caller.0).expect("lift caller");
         assert!(!ssa_caller.ret_bool_vals.is_empty(), "direct call to FN_HINT_RET_BOOL callee must populate ret_bool_vals");
+    }
+
+    #[test]
+    fn wave122_lift_neon_vld_insn_vst_tbl1_tbl2_umaxp_urhadd_live_jit() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 5, blocks: 16 }).unwrap();
+        let make_bin = |m: &mut ModuleBuf, word: u32| -> concorde_codegen::ir::FuncId {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(m, fid, 0);
+            let pa = b.slot(TY_PTR);
+            let pb = b.slot(TY_PTR);
+            let po = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, pa, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, pb, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 2, po, 0, 0);
+            b.vld(TY_I128, 0, pa, 0);
+            b.vld(TY_I128, 1, pb, 0);
+            b.insn(word);
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fid
+        };
+        let f_tbl1 = make_bin(&mut m, 0x4e010000);
+        let f_umaxp = make_bin(&mut m, 0x6e21a400);
+        let f_urhadd = make_bin(&mut m, 0x6e211400);
+        let f_tbl2 = {
+            let fid = m.declare_func();
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let p0 = b.slot(TY_PTR);
+            let p1 = b.slot(TY_PTR);
+            let pidx = b.slot(TY_PTR);
+            let po = b.slot(TY_PTR);
+            b.op(OP_PARAM, TY_PTR, 0, p0, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, p1, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 2, pidx, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 3, po, 0, 0);
+            b.vld(TY_I128, 0, p0, 0);
+            b.vld(TY_I128, 1, p1, 0);
+            b.vld(TY_I128, 2, pidx, 0);
+            b.insn(0x4e022000);
+            b.vst(TY_I128, 0, po, 0);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+            fid
+        };
+        m.names = vec!["_f0".into(), "_f1".into(), "_f2".into(), "_f3".into()];
+        let view = LiftView::from_module(&m);
+        let mut s_tbl1 = lift_fn_from_view(&view, f_tbl1.0).expect("lift tbl1");
+        let mut s_umaxp = lift_fn_from_view(&view, f_umaxp.0).expect("lift umaxp");
+        let mut s_urhadd = lift_fn_from_view(&view, f_urhadd.0).expect("lift urhadd");
+        let mut s_tbl2 = lift_fn_from_view(&view, f_tbl2.0).expect("lift tbl2");
+        for s in [&mut s_tbl1, &mut s_umaxp, &mut s_urhadd, &mut s_tbl2] {
+            crate::mem2reg::run(s);
+            crate::gvn::run(s, 3);
+            s.verify().unwrap();
+        }
+        assert!(s_tbl1.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VecTbl { .. }))));
+        assert!(s_tbl2.blocks.iter().any(|b| b.insts.iter().filter(|i| matches!(i, Inst::VecTbl { .. })).count() == 2));
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let fns = vec![
+                crate::emit_a64::compile_fn(&s_tbl1).unwrap(),
+                crate::emit_a64::compile_fn(&s_umaxp).unwrap(),
+                crate::emit_a64::compile_fn(&s_urhadd).unwrap(),
+                crate::emit_a64::compile_fn(&s_tbl2).unwrap(),
+            ];
+            let jit = crate::vectorize::neon_tests::jit(fns);
+            let r_tbl1: extern "C" fn(*const u8, *const u8, *mut u8) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+            let r_umaxp: extern "C" fn(*const u8, *const u8, *mut u8) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
+            let r_urhadd: extern "C" fn(*const u8, *const u8, *mut u8) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f2")).unwrap()) };
+            let r_tbl2: extern "C" fn(*const u8, *const u8, *const u8, *mut u8) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f3")).unwrap()) };
+
+            let t0: [u8; 16] = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25];
+            let t1: [u8; 16] = [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115];
+            let idx: [u8; 16] = [0, 15, 16, 31, 32, 255, 7, 23, 1, 17, 14, 30, 128, 33, 5, 20];
+            let mut out = [0u8; 16];
+            r_tbl1(t0.as_ptr(), idx.as_ptr(), out.as_mut_ptr());
+            let want_tbl1: [u8; 16] = std::array::from_fn(|i| if idx[i] < 16 { t0[idx[i] as usize] } else { 0 });
+            assert_eq!(out, want_tbl1, "JIT tbl1 mismatch");
+
+            r_tbl2(t0.as_ptr(), t1.as_ptr(), idx.as_ptr(), out.as_mut_ptr());
+            let want_tbl2: [u8; 16] = std::array::from_fn(|i| {
+                if idx[i] < 16 { t0[idx[i] as usize] } else if idx[i] < 32 { t1[(idx[i] - 16) as usize] } else { 0 }
+            });
+            assert_eq!(out, want_tbl2, "JIT tbl2 mismatch");
+
+            let a: [u8; 16] = [0, 255, 10, 5, 128, 127, 200, 201, 1, 0, 254, 255, 42, 42, 3, 9];
+            let b: [u8; 16] = [255, 0, 1, 2, 127, 128, 250, 249, 0, 1, 255, 255, 99, 10, 8, 7];
+            r_umaxp(a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
+            let want_umaxp: [u8; 16] = std::array::from_fn(|i| {
+                if i < 8 { a[2 * i].max(a[2 * i + 1]) } else { b[2 * (i - 8)].max(b[2 * (i - 8) + 1]) }
+            });
+            assert_eq!(out, want_umaxp, "JIT umaxp mismatch");
+
+            r_urhadd(a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
+            let want_urhadd: [u8; 16] = std::array::from_fn(|i| ((a[i] as u16 + b[i] as u16 + 1) >> 1) as u8);
+            assert_eq!(out, want_urhadd, "JIT urhadd mismatch");
+        }
     }
 }

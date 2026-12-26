@@ -239,11 +239,13 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
         // 2) triangle preference (if another candidate `other` at the same depth flows directly into `s`,
         //    place `other` first so `[cur, other, s]` has zero unconditional `b`s!),
         // 3) 1-hop lookahead toward entering a loop (e.g. `sharded -> merge -> probe_loop`),
-        // 4) leaf/call-free fast path before `Call`/`TailCall` slow path (`shrink_wrap_lookup` hit fallthrough!),
-        // 5) static Wu-Larus branch probability (`prefetch::estimate_branch_probs`, permille descending),
-        // 6) original order (`else_bb` before `then_bb`).
+        // 4) strong static Wu-Larus BPI (`>= 85%`: non-cold `99%`, loop-continue/2-hop-entry `90%`, non-null/`>=s 0`
+        //    `85%`) ahead of `call_pen` so hot continuations never lose fallthrough to call-free early returns,
+        // 5) leaf/call-free fast path before `Call`/`TailCall` slow path (`shrink_wrap_lookup` hit fallthrough!),
+        // 6) fine-grained static Wu-Larus branch probability (`prefetch::estimate_branch_probs`, permille descending),
+        // 7) original order (`else_bb` before `then_bb`).
         if cands.len() > 1 {
-            let mut scored: Vec<(u8, u8, u8, u8, Reverse<u16>, Reverse<u16>, usize, BlockId)> =
+            let mut scored: Vec<(u8, u8, u8, u8, u8, Reverse<u16>, Reverse<u16>, usize, BlockId)> =
                 Vec::with_capacity(cands.len());
             for (idx, &s) in cands.iter().enumerate() {
                 let sb = &f.blocks[s.index()];
@@ -269,22 +271,39 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
                     || sb.insts.iter().any(|i| matches!(i, Inst::Call(_)));
                 let call_pen: u8 = if has_call { 1 } else { 0 };
                 let edge_prob = bpi.as_ref().map_or(500, |b| b.edge_prob_permille(cur, s));
-                scored.push((loop_prio, tri_pen, loop_lookahead, call_pen, Reverse(edge_prob), Reverse(sd), idx, s));
+                let strong_bpi: u8 = if edge_prob >= 850 {
+                    0
+                } else if edge_prob <= 150 {
+                    2
+                } else {
+                    1
+                };
+                scored.push((
+                    loop_prio,
+                    tri_pen,
+                    loop_lookahead,
+                    strong_bpi,
+                    call_pen,
+                    Reverse(edge_prob),
+                    Reverse(sd),
+                    idx,
+                    s,
+                ));
             }
             scored.sort_unstable();
             cands.clear();
             for item in scored {
-                cands.push(item.7);
+                cands.push(item.8);
             }
         }
 
-        let has_deeper_pending = my_depth > 0
-            && pending.iter().any(|&p| !visited[p.index()] && f.blocks[p.index()].loop_depth >= my_depth);
-
-        let chain_next = cands
-            .first()
-            .copied()
-            .filter(|&best| f.blocks[best.index()].loop_depth >= my_depth || !has_deeper_pending);
+        // Preserve strict multi-level nested-loop contiguity: when exiting an inner loop (e.g. depth 3 -> depth 1 hit),
+        // defer `best` if ANY unvisited pending block sits at a strictly deeper enclosing loop (`p.loop_depth > bd`)!
+        let chain_next = cands.first().copied().filter(|&best| {
+            let bd = f.blocks[best.index()].loop_depth;
+            bd >= my_depth
+                || !pending.iter().any(|&p| !visited[p.index()] && f.blocks[p.index()].loop_depth > bd)
+        });
 
         if let Some(best) = chain_next {
             // Defer remaining side branches in reverse priority order so higher-priority siblings pop first.
@@ -297,16 +316,25 @@ fn order_blocks_with_cold_pass(f: &mut SsaFn, cold_fns: &[bool], imports: &[Stri
             for &s in cands.iter().rev() {
                 pending.push(s);
             }
-            // Pick the most recent unvisited pending block at the maximum loop depth (keeps loops contiguous).
+            // Pick the most recent unvisited pending block at the maximum loop depth, deferring any merge target
+            // whose same-depth predecessor is also still pending so `[pred, merge]` chains with zero unconditional `b`!
             let mut best_pos: Option<usize> = None;
             let mut best_depth: u16 = 0;
+            let mut best_is_merge = true;
             for (idx, &p) in pending.iter().enumerate() {
                 if visited[p.index()] {
                     continue;
                 }
                 let d = f.blocks[p.index()].loop_depth;
-                if best_pos.is_none() || d >= best_depth {
+                let is_merge = pending.iter().any(|&other| {
+                    other != p
+                        && !visited[other.index()]
+                        && f.blocks[other.index()].loop_depth == d
+                        && term_has_succ(f, other.index(), p)
+                });
+                if best_pos.is_none() || d > best_depth || (d == best_depth && (!is_merge || best_is_merge)) {
                     best_depth = d;
+                    best_is_merge = is_merge;
                     best_pos = Some(idx);
                 }
             }
@@ -445,11 +473,11 @@ pub(crate) fn compute_func_order_with_ranges(
     m: &ModuleBuf,
     fn_ranges_hint: Option<&[(u32, u32)]>,
 ) -> Vec<u32> {
-    // Greedy hottest-edge C³ clusters up to 64 KiB (4 Apple Silicon 16 KiB iTLB pages) with 2-hop PageRank
-    // call-graph heat propagation so hot caller↔callee chains (`intern_ty <-> Sharded::lock`, `mk_args`,
-    // `mk_type_list`, `writeback`, `RawTable::find`) pack tightly at the front of `__TEXT.__text`!
-    const MAX_CLUSTER_BYTES: u64 = 64 * 1024;
-    const MAX_CLUSTER_FUNCS: usize = 128;
+    // Greedy hottest-edge C³ clusters up to 32 KiB (2 Apple Silicon 16 KiB iTLB pages, maximizing 192 KiB L1i
+    // pure-hot density!) with 3-hop PageRank call-graph heat propagation so hot caller↔callee chains (`intern_ty <->
+    // Sharded::lock`, `mk_args`, `mk_type_list`, `writeback`, `RawTable::find`) pack tightly at the front of `__TEXT.__text`!
+    const MAX_CLUSTER_BYTES: u64 = 32 * 1024;
+    const MAX_CLUSTER_FUNCS: usize = 64;
     const PAGE_DENSE_BYTES: u64 = 16 * 1024;
 
     let n = m.n_funcs;
@@ -525,19 +553,31 @@ pub(crate) fn compute_func_order_with_ranges(
             let mut hot_insts = 0u64;
             let mut max_loop_d = 0u16;
             for b in &f.blocks {
+                if !b.is_cold && b.loop_depth > max_loop_d {
+                    max_loop_d = b.loop_depth;
+                }
+            }
+            // Discount direct calls inside statically unlikely in-loop slow paths (`< 20%` of entry freq) so rare
+            // fallback callees don't receive loop-amplified `w = 8..32` and hijack hot-loop I-cache adjacency!
+            let bpi_opt = (max_loop_d > 0 && f.blocks.len() > 2).then(|| crate::prefetch::estimate_branch_probs(f));
+            let entry_freq = bpi_opt.as_ref().map_or(0, |bpi| bpi.block_freq(BlockId::ENTRY));
+            for (bi, b) in f.blocks.iter().enumerate() {
                 if b.is_cold {
                     continue;
                 }
                 hot_insts += (b.insts.len() as u64) + 1;
-                if b.loop_depth > max_loop_d {
-                    max_loop_d = b.loop_depth;
-                }
                 if let Terminator::Switch { cases, .. } = &b.term
                     && cases.len() >= 4
                 {
                     sw = true;
                 }
-                let w: u64 = (2u64 << (b.loop_depth.min(3) * 2)).min(32);
+                let mut w: u64 = (2u64 << (b.loop_depth.min(3) * 2)).min(32);
+                if b.loop_depth > 0
+                    && let Some(ref bpi) = bpi_opt
+                    && bpi.block_freq(BlockId(bi as u32)).saturating_mul(5) < entry_freq
+                {
+                    w = 2;
+                }
                 for inst in &b.insts {
                     match inst {
                         Inst::Call(ci) => {
@@ -626,13 +666,13 @@ pub(crate) fn compute_func_order_with_ranges(
                 in_weight[vi] = in_weight[vi].saturating_add(w);
                 if w >= 2 {
                     in_callers[vi] = in_callers[vi].saturating_add(1);
+                    all_edges.push((u as u32, v, w));
                 } else {
                     has_indirect_ref[vi] = true;
                 }
                 if w >= 16 {
                     in_loop_callers[vi] = in_loop_callers[vi].saturating_add(1);
                 }
-                all_edges.push((u as u32, v, w));
             }
         }
     }
@@ -817,9 +857,10 @@ pub(crate) fn compute_func_order_with_ranges(
         if merged_bytes > max_bytes || merged_len > MAX_CLUSTER_FUNCS {
             continue;
         }
-        // Avoid diluting a >=8 KiB hot cluster with low-affinity (`w <= 2`) or cold (`< peak/8`) members.
+        // Avoid diluting a >=8 KiB hot cluster with non-loop (`w < 16`) cold/lukewarm (`< peak/6`) members so the
+        // first 192 KiB Apple Silicon L1i working set stays 100% pure hot code!
         if (w <= 1
-            || (w <= 2 && fn_heat[vi].saturating_mul(8) < clusters[cu].peak_heat))
+            || (w < 16 && fn_heat[vi].saturating_mul(6) < clusters[cu].peak_heat))
             && clusters[cu].bytes >= PAGE_DENSE_BYTES / 2
         {
             continue;
@@ -1843,6 +1884,207 @@ mod tests {
             matches!(f.blocks[1].term, Terminator::Jump(BlockId(2))),
             "non-null hot continuation must fall through as bb1 -> bb2 ahead of early null Ret: {:?}",
             f.blocks
+        );
+    }
+
+    #[test]
+    fn wave122_nested_loop_exit_preserves_enclosing_loop_contiguity_and_strong_bpi_beats_call_pen() {
+        use crate::ir::{AbiReg, ICmpOp, Ty};
+        // 1) Real `hashbrown` 3-level nested loop (`depth 1` outer -> `depth 2` probe -> `depth 3` BitMask match):
+        // Exiting depth 3 (`b_match`) to depth 1 (`b_hit -> b_merge`) while depth 2 (`b_empty -> b_latch`) is pending
+        // MUST keep all depth-2 probe blocks contiguous AND let `b_hit` fall straight through into `b_merge`!
+        let mut f = SsaFn::new(0, "_nested_probe_layout".into());
+        let b0 = f.new_block(); // depth 0
+        let b_probe = f.new_block(); // depth 2
+        let b_mask = f.new_block(); // depth 3
+        let b_match = f.new_block(); // depth 3
+        let b_empty = f.new_block(); // depth 2
+        let b_latch = f.new_block(); // depth 2
+        let b_hit = f.new_block(); // depth 1
+        let b_merge = f.new_block(); // depth 1
+        f.blocks[b_probe.index()].loop_depth = 2;
+        f.blocks[b_mask.index()].loop_depth = 3;
+        f.blocks[b_match.index()].loop_depth = 3;
+        f.blocks[b_empty.index()].loop_depth = 2;
+        f.blocks[b_latch.index()].loop_depth = 2;
+        f.blocks[b_hit.index()].loop_depth = 1;
+        f.blocks[b_merge.index()].loop_depth = 1;
+
+        let p = f.new_val(Ty::I64);
+        let one = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, p));
+        f.blocks[b0.index()].insts.push(Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f.blocks[b0.index()].term = Terminator::Jump(b_probe);
+        f.blocks[b_probe.index()].term = Terminator::Jump(b_mask);
+        f.blocks[b_mask.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: p,
+            imm: 0,
+            then_bb: b_empty,
+            else_bb: b_match,
+        };
+        f.blocks[b_match.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: p,
+            imm: 1,
+            then_bb: b_mask,
+            else_bb: b_hit,
+        };
+        f.blocks[b_empty.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: p,
+            imm: 2,
+            then_bb: b_merge,
+            else_bb: b_latch,
+        };
+        f.blocks[b_latch.index()].term = Terminator::Jump(b_probe);
+        f.blocks[b_hit.index()].insts.push(Inst::Const { dst: one, ty: Ty::I64, val: 1 });
+        f.blocks[b_hit.index()].term = Terminator::Jump(b_merge);
+        f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, p)]);
+
+        order_blocks(&mut f);
+        f.verify().expect("valid SSA after nested-loop layout");
+        // All depth >= 2 blocks [1..=5] must be contiguous, followed by depth 1 [6: b_hit, 7: b_merge]!
+        assert!(
+            f.blocks[1..=5].iter().all(|b| b.loop_depth >= 2),
+            "depth-2/3 probe+bitmask loop blocks must stay strictly contiguous: {:?}",
+            f.blocks.iter().map(|b| b.loop_depth).collect::<Vec<_>>()
+        );
+        assert!(
+            matches!(f.blocks[6].term, Terminator::Jump(BlockId(7))) && matches!(f.blocks[7].term, Terminator::Ret(_)),
+            "b_hit (bb6) must fall straight through into b_merge (bb7) with zero unconditional jump: {:?}",
+            f.blocks
+        );
+
+        // 2) Strong BPI (`ptr != 0`, 85%) beats `call_pen` so hot non-null call continuation falls through ahead of
+        // call-free early null `Ret`!
+        let mut fc = SsaFn::new(1, "_strong_bpi_call".into());
+        let c0 = fc.new_block();
+        let c_null = fc.new_block();
+        let c_hot_call = fc.new_block();
+        let c_done = fc.new_block();
+        let ptr = fc.new_val(Ty::Ptr);
+        let z = fc.new_val(Ty::I64);
+        let r = fc.new_val(Ty::I64);
+        fc.params.push((AbiReg::Gpr(0), Ty::Ptr, ptr));
+        fc.blocks[c0.index()].insts.push(Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) });
+        fc.blocks[c0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::Ptr,
+            op: ICmpOp::Ne,
+            lhs: ptr,
+            imm: 0,
+            then_bb: c_hot_call,
+            else_bb: c_null,
+        };
+        fc.blocks[c_null.index()].insts.push(Inst::Const { dst: z, ty: Ty::I64, val: 0 });
+        fc.blocks[c_null.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]);
+        fc.blocks[c_hot_call.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(9),
+            args: vec![(AbiReg::Gpr(0), Ty::Ptr, ptr)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        fc.blocks[c_hot_call.index()].term = Terminator::Jump(c_done);
+        fc.blocks[c_done.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
+
+        order_blocks(&mut fc);
+        fc.verify().expect("valid SSA after strong-BPI layout");
+        assert!(
+            matches!(fc.blocks[1].term, Terminator::Jump(BlockId(2))),
+            "85% non-null call continuation must fall through ahead of call-free null Ret: {:?}",
+            fc.blocks
+        );
+    }
+
+    #[test]
+    fn wave122_pure_direct_call_c3_rejects_funcaddr_merge_and_discounts_unlikely_loop_call() {
+        use crate::ir::{AbiReg, ICmpOp, Ty};
+        // fn 0 (_main) takes GlobalAddr(Func(2)) (address-only, NEVER calls fn 2!) and directly calls fn 1.
+        // fn 1 has a hot loop calling fn 3 on the 85% non-null path and fn 4 on the 15% null path!
+        let m = empty_mod(5, 0);
+        let mut f0 = SsaFn::new(0, "_main".into());
+        let b0 = f0.new_block();
+        let fp = f0.new_val(Ty::Ptr);
+        f0.blocks[b0.index()].insts.push(Inst::GlobalAddr { dst: fp, kind: GlobalKind::Func(2) });
+        f0.blocks[b0.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(1),
+            args: vec![],
+            rets: vec![],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
+
+        let mut f1 = SsaFn::new(1, "_hot_loop".into());
+        let l0 = f1.new_block();
+        let l_hdr = f1.new_block();
+        let l_hot = f1.new_block();
+        let l_rare = f1.new_block();
+        let l_exit = f1.new_block();
+        f1.blocks[l_hdr.index()].loop_depth = 1;
+        f1.blocks[l_hot.index()].loop_depth = 1;
+        f1.blocks[l_rare.index()].loop_depth = 1;
+        let ptr = f1.new_val(Ty::Ptr);
+        f1.params.push((AbiReg::Gpr(0), Ty::Ptr, ptr));
+        f1.blocks[l0.index()].insts.push(Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) });
+        f1.blocks[l0.index()].term = Terminator::Jump(l_hdr);
+        f1.blocks[l_hdr.index()].term = Terminator::BrICmpImm {
+            ty: Ty::Ptr,
+            op: ICmpOp::Ne,
+            lhs: ptr,
+            imm: 0,
+            then_bb: l_hot,
+            else_bb: l_rare,
+        };
+        f1.blocks[l_hot.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(3),
+            args: vec![],
+            rets: vec![],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f1.blocks[l_hot.index()].term = Terminator::BrICmpImm {
+            ty: Ty::Ptr,
+            op: ICmpOp::Ne,
+            lhs: ptr,
+            imm: 0,
+            then_bb: l_hdr,
+            else_bb: l_exit,
+        };
+        f1.blocks[l_rare.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(4),
+            args: vec![],
+            rets: vec![],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f1.blocks[l_rare.index()].term = Terminator::Jump(l_exit);
+        f1.blocks[l_exit.index()].term = Terminator::Ret(vec![]);
+
+        let make_leaf = |fid: u32, name: &str| {
+            let mut s = SsaFn::new(fid, name.into());
+            let b = s.new_block();
+            s.blocks[b.index()].term = Terminator::Ret(vec![]);
+            s
+        };
+        let fns = vec![
+            Some(f0),
+            Some(f1),
+            Some(make_leaf(2, "_vtable_only")),
+            Some(make_leaf(3, "_hot_callee")),
+            Some(make_leaf(4, "_rare_null_callee")),
+        ];
+        let order = compute_func_order(&fns, &m);
+        let pos = |fid: u32| order.iter().position(|&x| x == fid).unwrap();
+        assert_eq!(order[0], 0);
+        assert!(pos(3) < pos(4), "hot loop callee (3) must precede BPI-discounted rare null callee (4): {order:?}");
+        assert!(
+            pos(3) < pos(2) && pos(4) < pos(2),
+            "address-only GlobalAddr(Func(2)) must NOT merge ahead of direct callees: {order:?}"
         );
     }
 }

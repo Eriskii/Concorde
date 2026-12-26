@@ -631,3 +631,57 @@ fn resolve_block_value_and_item_value_distinguish_sibling_blocks() {
     assert_eq!(resolve_item_value(&b.w.r, &arena, second, [sym_n].into_iter()), Some(r2));
     assert_eq!(resolve_item_value(&b.w.r, &arena, top, [sym_outer].into_iter()), Some(res::def(outer)));
 }
+
+#[test]
+fn nested_method_generic_shadows_outer_block_item_like_serde_json_visitor() {
+    let b = bodies(
+        "pub trait MapAccess { type Error; }
+         pub trait DeVisitor { fn visit_map<M: MapAccess>(self, m: M) -> Result<(), M::Error>; }
+         fn test_map() {
+             struct Visitor<K, V>(K, V);
+             impl<K, V> DeVisitor for Visitor<K, V> {
+                 fn visit_map<Visitor: MapAccess>(self, _v: Visitor) -> Result<(), Visitor::Error> {
+                     let _: Option<Visitor::Error> = None;
+                     Ok(())
+                 }
+             }
+         }",
+    );
+    // In `impl<K, V> DeVisitor for Visitor<K, V>`, `Visitor<K, V>` resolves to the block-local struct.
+    assert!(
+        b.get("Visitor<K,V>", 0).contains("struct"),
+        "impl self ty should be struct Visitor: {}",
+        b.get("Visitor<K,V>", 0)
+    );
+    // In `visit_map`'s signature (`_v: Visitor`, `Visitor::Error`) and body (`Option<Visitor::Error>`), the method's
+    // generic type param `Visitor` must shadow the outer block's `struct Visitor`.
+    assert!(b.get("Visitor", 0).contains("ty_param"), "param ty Visitor: {}", b.get("Visitor", 0));
+    let sig_err = b.get("Visitor::Error", 0);
+    assert!(sig_err.contains("ty_param") && sig_err.contains("+1"), "signature Visitor::Error: {sig_err}");
+    let body_err = b.get("Visitor::Error", 1);
+    assert!(body_err.contains("ty_param") && body_err.contains("+1"), "body Visitor::Error: {body_err}");
+    bodies_equal_twin(&b.w.r, &b.w.stack, &b.w.corpus, &b.w.corpus.body_nodes());
+}
+
+#[test]
+fn edition_2015_block_use_resolves_from_crate_root_like_bincode() {
+    let dir = tmp_dir("bodies_ed2015_block_use");
+    let src = "
+        pub mod error {
+            pub enum ErrorKind { InvalidUtf8Encoding }
+        }
+        pub use error::ErrorKind;
+        pub mod de {
+            pub mod read {
+                pub fn decode() -> ::ErrorKind {
+                    use ErrorKind;
+                    ErrorKind::InvalidUtf8Encoding
+                }
+            }
+        }
+    ";
+    let t = write_crate(&dir, "t", &[("lib.rs", src)], 2015, &[]);
+    let b = bodies_of(vec![t]);
+    assert_eq!(b.get("ErrorKind::InvalidUtf8Encoding", 0), "variant t::error::ErrorKind::InvalidUtf8Encoding");
+    bodies_equal_twin(&b.w.r, &b.w.stack, &b.w.corpus, &b.w.corpus.body_nodes());
+}

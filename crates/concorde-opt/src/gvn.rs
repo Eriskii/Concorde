@@ -723,7 +723,8 @@ fn fold_const_terminators_pass(f: &mut SsaFn, rpo_hint: Option<&[BlockId]>) -> b
             for &bb in rpo {
             let blk = &f.blocks[bb.index()];
             for phi in &blk.phis {
-                if let Some(&(_, first_v)) = phi.args.first()
+                if phi.ty.is_scalar_gpr()
+                    && let Some(&(_, first_v)) = phi.args.first()
                     && first_v.is_valid()
                     && let Some(cv) = const_val[first_v.index()]
                     && phi.args[1..].iter().all(|&(_, a)| a.is_valid() && const_val[a.index()] == Some(cv))
@@ -736,7 +737,7 @@ fn fold_const_terminators_pass(f: &mut SsaFn, rpo_hint: Option<&[BlockId]>) -> b
                     Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => {
                         const_val[dst.index()] = Some((ty, val & ty.mask_u64()));
                     }
-                    Inst::Copy { dst, ty, src } => {
+                    Inst::Copy { dst, ty, src } if ty.is_scalar_gpr() => {
                         if let Some((_, c)) = const_val[src.index()] {
                             const_val[dst.index()] = Some((ty, c & ty.mask_u64()));
                         }
@@ -748,17 +749,23 @@ fn fold_const_terminators_pass(f: &mut SsaFn, rpo_hint: Option<&[BlockId]>) -> b
                             const_val[dst.index()] = Some((dst_ty, c & dst_ty.mask_u64()));
                         }
                     }
-                    Inst::Trunc { dst, dst_ty, src, .. } => {
+                    Inst::Trunc { dst, dst_ty, src_ty, src }
+                        if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
+                    {
                         if let Some((_, c)) = const_val[src.index()] {
                             const_val[dst.index()] = Some((dst_ty, c & dst_ty.mask_u64()));
                         }
                     }
-                    Inst::ZExt { dst, dst_ty, src_ty, src } => {
+                    Inst::ZExt { dst, dst_ty, src_ty, src }
+                        if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
+                    {
                         if let Some((_, c)) = const_val[src.index()] {
                             const_val[dst.index()] = Some((dst_ty, c & src_ty.mask_u64()));
                         }
                     }
-                    Inst::SExt { dst, dst_ty, src_ty, src } => {
+                    Inst::SExt { dst, dst_ty, src_ty, src }
+                        if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
+                    {
                         if let Some((_, c)) = const_val[src.index()] {
                             let bits = src_ty.bytes() * 8;
                             let s = if bits < 64 {
@@ -1480,11 +1487,11 @@ fn thread_const_phi_jumps_pass(f: &mut SsaFn) -> bool {
         for inst in &b.insts {
             inst.for_each_def(|d| def_blk[d.index()] = bu);
             match *inst {
-                Inst::Const { dst, ty, val } => {
+                Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => {
                     const_val[dst.index()] = Some((ty, val & ty.mask_u64()));
                 }
-                Inst::Copy { dst, src, .. } => {
-                    if const_val[dst.index()].is_none() {
+                Inst::Copy { dst, ty, src } => {
+                    if ty.is_scalar_gpr() && const_val[dst.index()].is_none() {
                         const_val[dst.index()] = const_val[src.index()];
                     }
                     if icmp_def[dst.index()].is_none() {
@@ -1665,6 +1672,9 @@ fn thread_const_phi_jumps_pass(f: &mut SsaFn) -> bool {
         };
         let cond_phi = f.blocks[mi].phis[cond_phi_idx].dst;
         let cond_phi_ty = f.blocks[mi].phis[cond_phi_idx].ty;
+        if !cond_phi_ty.is_scalar_gpr() {
+            continue;
+        }
 
         let eval_target = |cv: u64, insts: &[Inst], term: &Terminator| -> Option<BlockId> {
             let mut vals: [(Val, Ty, u64); 6] = [(cond_phi, cond_phi_ty, cv & cond_phi_ty.mask_u64()); 6];
@@ -1679,24 +1689,32 @@ fn thread_const_phi_jumps_pass(f: &mut SsaFn) -> bool {
             };
             for inst in insts {
                 let (dst, dty, dval) = match *inst {
-                    Inst::Const { dst, ty, val } => (dst, ty, val & ty.mask_u64()),
-                    Inst::Copy { dst, ty, src } => {
+                    Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => (dst, ty, val & ty.mask_u64()),
+                    Inst::Copy { dst, ty, src } if ty.is_scalar_gpr() => {
                         let (_, sv) = lookup(src, &vals, nvals)?;
                         (dst, ty, sv & ty.mask_u64())
                     }
-                    Inst::Bitcast { dst, dst_ty, src } => {
+                    Inst::Bitcast { dst, dst_ty, src }
+                        if dst_ty.is_scalar_gpr() && f.val_ty[src.index()].bytes() == dst_ty.bytes() =>
+                    {
                         let (_, sv) = lookup(src, &vals, nvals)?;
                         (dst, dst_ty, sv & dst_ty.mask_u64())
                     }
-                    Inst::Trunc { dst, dst_ty, src, .. } => {
+                    Inst::Trunc { dst, dst_ty, src_ty, src }
+                        if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
+                    {
                         let (_, sv) = lookup(src, &vals, nvals)?;
                         (dst, dst_ty, sv & dst_ty.mask_u64())
                     }
-                    Inst::ZExt { dst, dst_ty, src_ty, src } => {
+                    Inst::ZExt { dst, dst_ty, src_ty, src }
+                        if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
+                    {
                         let (_, sv) = lookup(src, &vals, nvals)?;
                         (dst, dst_ty, sv & src_ty.mask_u64())
                     }
-                    Inst::SExt { dst, dst_ty, src_ty, src } => {
+                    Inst::SExt { dst, dst_ty, src_ty, src }
+                        if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() =>
+                    {
                         let (_, sv) = lookup(src, &vals, nvals)?;
                         let bits = src_ty.bytes() * 8;
                         let s = if bits < 64 {
@@ -1707,12 +1725,12 @@ fn thread_const_phi_jumps_pass(f: &mut SsaFn) -> bool {
                         };
                         (dst, dst_ty, s & dst_ty.mask_u64())
                     }
-                    Inst::ICmpImm { dst, ty, op, lhs, imm } => {
+                    Inst::ICmpImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
                         let (_, sv) = lookup(lhs, &vals, nvals)?;
                         let r = crate::sccp::fold_icmp(ty, op, sv & ty.mask_u64(), imm & ty.mask_u64())?;
                         (dst, Ty::I8, r)
                     }
-                    Inst::IntBinImm { dst, ty, op, lhs, imm } => {
+                    Inst::IntBinImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
                         let (_, sv) = lookup(lhs, &vals, nvals)?;
                         let r = crate::sccp::fold_int_bin(ty, op, sv & ty.mask_u64(), imm & ty.mask_u64())?;
                         (dst, ty, r & ty.mask_u64())
@@ -4791,7 +4809,7 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                             {
                                 let min_nz = match defs.get(cur_lhs.index()).copied() {
                                     Some(DefInfo::BinImm(sty, IntBinOp::Shl, _, sh))
-                                        if sty == cur_ty && sh < cur_ty.bits() as u64 =>
+                                        if sty == cur_ty && cur_ty.is_scalar_gpr() && sh < cur_ty.bits() as u64 =>
                                     {
                                         1u64 << sh
                                     }
@@ -5818,8 +5836,10 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                     }
                     changed = true;
                 } else {
-                    // 2. Reassociate `(x op c1) op c2` when same associative op.
-                    if let Some(DefInfo::BinImm(bty, bop, x, c1)) = defs.get(lhs.index()).copied()
+                    // 2. Reassociate `(x op c1) op c2` when same associative op (64-bit scalar GPR only:
+                    //    `Ty::I128` has `mask_u64() == u64::MAX`, so 64-bit mask/shift rewrites would wrap/truncate!).
+                    if ty.is_scalar_gpr()
+                        && let Some(DefInfo::BinImm(bty, bop, x, c1)) = defs.get(lhs.index()).copied()
                         && bty == ty
                     {
                         match (bop, op) {
@@ -5947,8 +5967,9 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                 {
                                     inst = Inst::IntBinImm { dst, ty, op: IntBinOp::Shl, lhs: orig, imm: sh as u64 };
                                     changed = true;
-                                } else if let Some(DefInfo::BinImm(aty, IntBinOp::And, orig, am)) =
-                                    defs.get(lhs.index()).copied()
+                                } else if ty.is_scalar_gpr()
+                                    && let Some(DefInfo::BinImm(aty, IntBinOp::And, orig, am)) =
+                                        defs.get(lhs.index()).copied()
                                     && aty == ty
                                     && ((am.wrapping_shl(sh)) & mask) == ((mask.wrapping_shl(sh)) & mask)
                                 {
@@ -5963,8 +5984,10 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                 let lo_fits_under = |v: Val, sh: u64| -> bool {
                                     match defs.get(v.index()).copied() {
                                         Some(DefInfo::ZExt(lo_t, _)) => (lo_t.bits() as u64) <= sh,
-                                        Some(DefInfo::BinImm(_, IntBinOp::And, _, m)) => sh >= 64 || (m >> sh) == 0,
-                                        Some(DefInfo::Const(k)) => sh >= 64 || (k >> sh) == 0,
+                                        Some(DefInfo::BinImm(_, IntBinOp::And, _, m)) if ty.is_scalar_gpr() => {
+                                            sh >= 64 || (m >> sh) == 0
+                                        }
+                                        Some(DefInfo::Const(k)) if ty.is_scalar_gpr() => sh >= 64 || (k >> sh) == 0,
                                         _ => false,
                                     }
                                 };
@@ -5985,7 +6008,7 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                             Some((hi_inner, Some((hi_t, hi_orig))))
                                         }
                                         Some(DefInfo::BinImm(_, IntBinOp::And, _, m))
-                                            if rem >= 64 || (m >> rem) == 0 =>
+                                            if ty.is_scalar_gpr() && (rem >= 64 || (m >> rem) == 0) =>
                                         {
                                             Some((hi_inner, None))
                                         }
@@ -6006,7 +6029,7 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                         repl[dst.index()] = hi_val;
                                         changed = true;
                                         skip = true;
-                                    } else if sh > 0 {
+                                    } else if ty.is_scalar_gpr() && sh > 0 {
                                         // Wave 111b: `(lo | (orig & top_mask)) >> sh` -> `orig >> sh` when `lo` fits
                                         // strictly under `sh` and `top_mask` preserves all bits `>= sh`!
                                         let top_keep = mask >> sh;
@@ -6039,7 +6062,7 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                 {
                                     inst = Inst::ZExt { dst, dst_ty: ty, src_ty: hi_t, src: hi_orig };
                                     changed = true;
-                                } else if sh == 3 {
+                                } else if ty.is_scalar_gpr() && sh == 3 {
                                     // SWAR `ctz(a | (a - (a >> 7))) >> 3 == ctz(a) >> 3` (`ctz(x) = Clz(Rbit(x))`),
                                     // including optional `Trunc`/`ZExt` wrappers from Rust `trailing_zeros() as usize >> 3`.
                                     let ctz_of = |v: Val| -> Option<(Ty, Val)> {
@@ -6106,7 +6129,11 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                 }
                             }
                             IntBinOp::Mul if c == 0 => {
-                                inst = Inst::Const { dst, ty, val: 0 };
+                                inst = if ty == Ty::I128 {
+                                    Inst::Const128 { dst, lo: 0, hi: 0 }
+                                } else {
+                                    Inst::Const { dst, ty, val: 0 }
+                                };
                                 changed = true;
                             }
                             IntBinOp::Mul if c == 1 => {
@@ -6114,29 +6141,33 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                 changed = true;
                                 skip = true;
                             }
-                            IntBinOp::Mul if c == mask => {
+                            IntBinOp::Mul if ty.is_scalar_gpr() && c == mask => {
                                 inst = Inst::IntUn { dst, ty, op: IntUnOp::Neg, src: lhs };
                                 changed = true;
                             }
-                            IntBinOp::Mul if c.is_power_of_two() => {
+                            IntBinOp::Mul if ty.is_scalar_gpr() && c.is_power_of_two() => {
                                 inst = Inst::IntBinImm { dst, ty, op: IntBinOp::Shl, lhs, imm: c.trailing_zeros() as u64 };
                                 changed = true;
                             }
                             IntBinOp::And if c == 0 => {
-                                inst = Inst::Const { dst, ty, val: 0 };
+                                inst = if ty == Ty::I128 {
+                                    Inst::Const128 { dst, lo: 0, hi: 0 }
+                                } else {
+                                    Inst::Const { dst, ty, val: 0 }
+                                };
                                 changed = true;
                             }
-                            IntBinOp::And if c == mask => {
+                            IntBinOp::And if ty.is_scalar_gpr() && c == mask => {
                                 repl[dst.index()] = lhs;
                                 changed = true;
                                 skip = true;
                             }
-                            IntBinOp::And if (c & 1) == 1 && is_bool01(lhs, &defs, 4) => {
+                            IntBinOp::And if ty.is_scalar_gpr() && (c & 1) == 1 && is_bool01(lhs, &defs, 4) => {
                                 repl[dst.index()] = lhs;
                                 changed = true;
                                 skip = true;
                             }
-                            IntBinOp::And => {
+                            IntBinOp::And if ty.is_scalar_gpr() => {
                                 // Wave 126: Fold `And(URem(x, k), m)` / `And(UDiv(x, k), m)` BEFORE
                                 // Granlund-Montgomery magic-div lowering obscures the tight upper-zero bound!
                                 let bound_mask = match defs.get(lhs.index()).copied() {
@@ -6211,11 +6242,11 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                     }
                                 }
                             }
-                            IntBinOp::Or if c == mask => {
+                            IntBinOp::Or if ty.is_scalar_gpr() && c == mask => {
                                 inst = Inst::Const { dst, ty, val: mask };
                                 changed = true;
                             }
-                            IntBinOp::Xor => {
+                            IntBinOp::Xor if ty.is_scalar_gpr() => {
                                 if c == 1 && ty == Ty::I8 {
                                     match defs.get(lhs.index()).copied() {
                                         Some(DefInfo::ICmp(cty, cop, a, b)) => {
@@ -6277,24 +6308,24 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                 changed = true;
                                 skip = true;
                             }
-                            IntBinOp::URem | IntBinOp::SRem if c == 1 => {
+                            IntBinOp::URem | IntBinOp::SRem if ty.is_scalar_gpr() && c == 1 => {
                                 inst = Inst::Const { dst, ty, val: 0 };
                                 changed = true;
                             }
                             // (`MIN / -1` does not get here: the program tests for it.)
-                            IntBinOp::SDiv if c == mask => {
+                            IntBinOp::SDiv if ty.is_scalar_gpr() && c == mask => {
                                 inst = Inst::IntUn { dst, ty, op: IntUnOp::Neg, src: lhs };
                                 changed = true;
                             }
-                            IntBinOp::SRem if c == mask => {
+                            IntBinOp::SRem if ty.is_scalar_gpr() && c == mask => {
                                 inst = Inst::Const { dst, ty, val: 0 };
                                 changed = true;
                             }
-                            IntBinOp::UDiv if c.is_power_of_two() => {
+                            IntBinOp::UDiv if ty.is_scalar_gpr() && c.is_power_of_two() => {
                                 inst = Inst::IntBinImm { dst, ty, op: IntBinOp::LShr, lhs, imm: c.trailing_zeros() as u64 };
                                 changed = true;
                             }
-                            IntBinOp::URem if c.is_power_of_two() => {
+                            IntBinOp::URem if ty.is_scalar_gpr() && c.is_power_of_two() => {
                                 inst = Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs, imm: c - 1 };
                                 changed = true;
                             }
@@ -6628,7 +6659,7 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                 {
                     let min_nz = match defs.get(cur_lhs.index()).copied() {
                         Some(DefInfo::BinImm(sty, IntBinOp::Shl, _, sh))
-                            if sty == cur_ty && sh < cur_ty.bits() as u64 =>
+                            if sty == cur_ty && cur_ty.is_scalar_gpr() && sh < cur_ty.bits() as u64 =>
                         {
                             1u64 << sh
                         }
@@ -11339,35 +11370,37 @@ fn compute_val_max_u64_with_rpo(f: &SsaFn, rpo_hint: Option<&[BlockId]>) -> Vec<
                 Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => {
                     max_u[dst.index()] = val & ty.mask_u64();
                 }
-                Inst::Copy { dst, src, .. } => {
+                Inst::Copy { dst, ty, src } if ty.is_scalar_gpr() => {
                     max_u[dst.index()] = max_u[src.index()];
                 }
-                Inst::Bitcast { dst, dst_ty, src } if dst_ty.bytes() == f.val_ty[src.index()].bytes() => {
+                Inst::Bitcast { dst, dst_ty, src }
+                    if dst_ty.is_scalar_gpr() && dst_ty.bytes() == f.val_ty[src.index()].bytes() =>
+                {
                     max_u[dst.index()] = max_u[src.index()];
                 }
-                Inst::ZExt { dst, src_ty, src, .. } => {
+                Inst::ZExt { dst, dst_ty, src_ty, src } if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() => {
                     max_u[dst.index()] = max_u[src.index()].min(src_ty.mask_u64());
                 }
-                Inst::Trunc { dst, dst_ty, src, .. } => {
+                Inst::Trunc { dst, dst_ty, src_ty, src } if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() => {
                     max_u[dst.index()] = max_u[src.index()].min(dst_ty.mask_u64());
                 }
-                Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs, imm } => {
+                Inst::IntBinImm { dst, ty, op: IntBinOp::And, lhs, imm } if ty.is_scalar_gpr() => {
                     max_u[dst.index()] = max_u[lhs.index()].min(imm & ty.mask_u64());
                 }
-                Inst::IntBinImm { dst, ty, op: IntBinOp::LShr, lhs, imm } => {
+                Inst::IntBinImm { dst, ty, op: IntBinOp::LShr, lhs, imm } if ty.is_scalar_gpr() => {
                     let bits = ty.bits();
                     if bits > 0 {
                         let sh = (imm as u32) & (bits - 1);
                         max_u[dst.index()] = (max_u[lhs.index()] & ty.mask_u64()) >> sh;
                     }
                 }
-                Inst::IntBinImm { dst, ty, op: IntBinOp::URem, imm, .. } => {
+                Inst::IntBinImm { dst, ty, op: IntBinOp::URem, imm, .. } if ty.is_scalar_gpr() => {
                     let k = imm & ty.mask_u64();
                     if k > 0 {
                         max_u[dst.index()] = k - 1;
                     }
                 }
-                Inst::IntBin { dst, ty, op: IntBinOp::And, lhs, rhs } => {
+                Inst::IntBin { dst, ty, op: IntBinOp::And, lhs, rhs } if ty.is_scalar_gpr() => {
                     let mask = ty.mask_u64();
                     max_u[dst.index()] = (max_u[lhs.index()] & mask).min(max_u[rhs.index()] & mask);
                 }
@@ -19715,5 +19748,175 @@ mod tests {
         f.verify().unwrap();
         run(&mut f, 3);
         f.verify().unwrap();
+    }
+
+    #[test]
+    fn i128_instcombine_guards_64bit_masks_and_sroa_u64_max_plus_one_live_jit() {
+        // Part A: `instcombine` MUST NOT corrupt `Ty::I128` via 64-bit `mask_u64()` / `u64 << 64` wraparound:
+        //   1. `Shl(LShr(x, 64), 64)` must NOT fold to `And(I128, x, u64::MAX)` -> `x`!
+        //   2. `And(I128, x, u64::MAX)` must NOT drop the mask to `x`!
+        //   3. `Mul(I128, x, u64::MAX)` must NOT fold to `Neg(x)`!
+        //   4. `Or(I128, x, u64::MAX)` must NOT emit illegal `Inst::Const { ty: Ty::I128, .. }`!
+        //   5. `And(I128, x, 0)` / `Mul(I128, x, 0)` must emit `Inst::Const128 { lo: 0, hi: 0 }`!
+        let mut f_ir = SsaFn::new(0, "_i128_instcombine_guards".into());
+        let b0 = f_ir.new_block();
+        let p = f_ir.new_val(Ty::Ptr);
+        let x = f_ir.new_val(Ty::I128);
+        let hi_shr = f_ir.new_val(Ty::I128);
+        let hi_only = f_ir.new_val(Ty::I128);
+        let lo_mask = f_ir.new_val(Ty::I128);
+        let mul_mask = f_ir.new_val(Ty::I128);
+        let or_mask = f_ir.new_val(Ty::I128);
+        let and_zero = f_ir.new_val(Ty::I128);
+        let mul_zero = f_ir.new_val(Ty::I128);
+        f_ir.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p)];
+        f_ir.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Load { dst: x, ty: Ty::I128, ptr: p, off: 0 },
+            Inst::IntBinImm { dst: hi_shr, ty: Ty::I128, op: IntBinOp::LShr, lhs: x, imm: 64 },
+            Inst::IntBinImm { dst: hi_only, ty: Ty::I128, op: IntBinOp::Shl, lhs: hi_shr, imm: 64 },
+            Inst::IntBinImm { dst: lo_mask, ty: Ty::I128, op: IntBinOp::And, lhs: x, imm: u64::MAX },
+            Inst::IntBinImm { dst: mul_mask, ty: Ty::I128, op: IntBinOp::Mul, lhs: x, imm: u64::MAX },
+            Inst::IntBinImm { dst: or_mask, ty: Ty::I128, op: IntBinOp::Or, lhs: x, imm: u64::MAX },
+            Inst::IntBinImm { dst: and_zero, ty: Ty::I128, op: IntBinOp::And, lhs: x, imm: 0 },
+            Inst::IntBinImm { dst: mul_zero, ty: Ty::I128, op: IntBinOp::Mul, lhs: x, imm: 0 },
+            Inst::Store { ty: Ty::I128, ptr: p, off: 16, val: hi_only },
+            Inst::Store { ty: Ty::I128, ptr: p, off: 32, val: lo_mask },
+            Inst::Store { ty: Ty::I128, ptr: p, off: 48, val: mul_mask },
+            Inst::Store { ty: Ty::I128, ptr: p, off: 64, val: or_mask },
+            Inst::Store { ty: Ty::I128, ptr: p, off: 80, val: and_zero },
+            Inst::Store { ty: Ty::I128, ptr: p, off: 96, val: mul_zero },
+        ];
+        f_ir.blocks[b0.index()].term = Terminator::Ret(vec![]);
+        f_ir.verify().unwrap();
+        run(&mut f_ir, 3);
+        f_ir.verify().unwrap();
+        // Verify ZERO illegal `Inst::Const { ty: Ty::I128 }` and ZERO `Neg(I128)` created, and `hi_only`/`lo_mask`
+        // were NOT folded directly to `x`!
+        let insts = &f_ir.blocks[b0.index()].insts;
+        assert!(
+            !insts.iter().any(|i| matches!(i, Inst::Const { ty: Ty::I128, .. })),
+            "must never emit illegal Inst::Const for Ty::I128:\n{}",
+            crate::dump::text(&f_ir)
+        );
+        assert!(
+            !insts.iter().any(|i| matches!(i, Inst::IntUn { ty: Ty::I128, op: IntUnOp::Neg, .. })),
+            "Mul(I128, x, u64::MAX) must NOT fold to Neg(x):\n{}",
+            crate::dump::text(&f_ir)
+        );
+        assert!(
+            !insts.iter().any(|i| matches!(i, Inst::Store { off: 16 | 32, val, .. } if *val == x)),
+            "Shl(LShr(x, 64), 64) and And(x, u64::MAX) must NOT collapse to x:\n{}",
+            crate::dump::text(&f_ir)
+        );
+        assert!(
+            insts.iter().any(|i| matches!(i, Inst::Const128 { lo: 0, hi: 0, .. })),
+            "And/Mul by 0 on Ty::I128 must fold to Inst::Const128(0, 0):\n{}",
+            crate::dump::text(&f_ir)
+        );
+
+        // Part B: End-to-end `sroa -> mem2reg -> gvn(3) -> emit_a64` live Apple Silicon `MAP_JIT` execution
+        // of the `serde_json` `test_integer128_to_value` pattern:
+        //   `val = (arg_lo as u128) + (arg_add as u128)` bounced through a 16B mixed-width stack slot
+        //   (`SlotStore(I128)` + two `SlotLoad(I64)` + `SlotStore(I64)` + `SlotLoad(I128)`), then compared
+        //   against `u64::MAX as u128` via `ULt` -> returns `1` if `val > u64::MAX` (`Err`), `0` if fits (`Ok`),
+        //   encoded with `(hi << 1) | overflow_bit`!
+        let mut f = SsaFn::new(0, "_i128_sroa_gvn_u64_max_plus_one".into());
+        let slot = f.new_slot(16, 16, 0);
+        let b_ent = f.new_block();
+        let b_err = f.new_block();
+        let b_ok = f.new_block();
+        let b_ret = f.new_block();
+        let a_lo = f.new_val(Ty::I64);
+        let a_add = f.new_val(Ty::I64);
+        let z_lo = f.new_val(Ty::I128);
+        let z_add = f.new_val(Ty::I128);
+        let sum = f.new_val(Ty::I128);
+        let ld_lo = f.new_val(Ty::I64);
+        let ld_hi = f.new_val(Ty::I64);
+        let rebuilt = f.new_val(Ty::I128);
+        let k_max64 = f.new_val(Ty::I64);
+        let z_max = f.new_val(Ty::I128);
+        let ovf = f.new_val(Ty::I8);
+        let c1 = f.new_val(Ty::I64);
+        let c0 = f.new_val(Ty::I64);
+        let phi_ovf = f.new_val(Ty::I64);
+        let hi_sh = f.new_val(Ty::I64);
+        let packed = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::I64, a_lo), (AbiReg::Gpr(1), Ty::I64, a_add)];
+        f.blocks[b_ent.index()].insts = vec![
+            Inst::Param { dst: a_lo, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: a_add, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::ZExt { dst: z_lo, dst_ty: Ty::I128, src_ty: Ty::I64, src: a_lo },
+            Inst::ZExt { dst: z_add, dst_ty: Ty::I128, src_ty: Ty::I64, src: a_add },
+            Inst::IntBin { dst: sum, ty: Ty::I128, op: IntBinOp::Add, lhs: z_lo, rhs: z_add },
+            Inst::SlotStore { ty: Ty::I128, slot, off: 0, val: sum },
+            Inst::SlotLoad { dst: ld_lo, ty: Ty::I64, slot, off: 0 },
+            Inst::SlotLoad { dst: ld_hi, ty: Ty::I64, slot, off: 8 },
+            Inst::SlotStore { ty: Ty::I64, slot, off: 0, val: ld_lo },
+            Inst::SlotStore { ty: Ty::I64, slot, off: 8, val: ld_hi },
+            Inst::SlotLoad { dst: rebuilt, ty: Ty::I128, slot, off: 0 },
+            Inst::Const { dst: k_max64, ty: Ty::I64, val: u64::MAX },
+            Inst::ZExt { dst: z_max, dst_ty: Ty::I128, src_ty: Ty::I64, src: k_max64 },
+            Inst::ICmp { dst: ovf, ty: Ty::I128, op: ICmpOp::ULt, lhs: z_max, rhs: rebuilt },
+        ];
+        f.blocks[b_ent.index()].term = Terminator::BrIf { cond: ovf, then_bb: b_err, else_bb: b_ok };
+        f.blocks[b_err.index()].insts = vec![Inst::Const { dst: c1, ty: Ty::I64, val: 1 }];
+        f.blocks[b_err.index()].term = Terminator::Jump(b_ret);
+        f.blocks[b_ok.index()].insts = vec![Inst::Const { dst: c0, ty: Ty::I64, val: 0 }];
+        f.blocks[b_ok.index()].term = Terminator::Jump(b_ret);
+        f.blocks[b_ret.index()].phis = vec![Phi { dst: phi_ovf, ty: Ty::I64, args: vec![(b_err, c1), (b_ok, c0)] }];
+        f.blocks[b_ret.index()].insts = vec![
+            Inst::IntBinImm { dst: hi_sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: ld_hi, imm: 1 },
+            Inst::IntBin { dst: packed, ty: Ty::I64, op: IntBinOp::Or, lhs: hi_sh, rhs: phi_ovf },
+        ];
+        f.blocks[b_ret.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, packed)]);
+
+        f.verify().unwrap();
+        crate::sroa::run(&mut f);
+        crate::mem2reg::run(&mut f);
+        // Run `gvn` twice so multi-pass `instcombine` (including `Shl(LShr(x, 64), 64)`) is fully exercised!
+        run(&mut f, 3);
+        run(&mut f, 3);
+        f.verify().unwrap();
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::builder::FuncBuilder;
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::opcodes::{OP_RET, TY_I64};
+            use concorde_codegen::patch::sym_hash;
+            use concorde_gpu::MetalContext;
+
+            let nf = crate::emit_a64::compile_fn(&f).expect("compile _i128_sroa_gvn_u64_max_plus_one");
+            let ctx = MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 4 }).unwrap();
+            let fid = m.declare_func();
+            let mut fb = FuncBuilder::new(&mut m, fid, 0);
+            fb.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            fb.finish();
+            m.names = vec!["_i128_sroa_gvn_u64_max_plus_one".into()];
+            m.native_fns = vec![Some(nf)];
+            let mut jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+
+            // `(u64::MAX as u128) + 1 == 1 << 64`: `hi == 1`, `overflow == 1` -> `(1 << 1) | 1 == 3`!
+            assert_eq!(
+                jit.call_i64(sym_hash("_i128_sroa_gvn_u64_max_plus_one"), u64::MAX as i64, 1).unwrap(),
+                3
+            );
+            // `(u64::MAX as u128) + 0 == u64::MAX`: `hi == 0`, `overflow == 0` -> `0`!
+            assert_eq!(
+                jit.call_i64(sym_hash("_i128_sroa_gvn_u64_max_plus_one"), u64::MAX as i64, 0).unwrap(),
+                0
+            );
+            // `(u64::MAX as u128) + 42`: `hi == 1`, `overflow == 1` -> `3`!
+            assert_eq!(
+                jit.call_i64(sym_hash("_i128_sroa_gvn_u64_max_plus_one"), u64::MAX as i64, 42).unwrap(),
+                3
+            );
+            // `0 + 0 == 0`: `hi == 0`, `overflow == 0` -> `0`!
+            assert_eq!(jit.call_i64(sym_hash("_i128_sroa_gvn_u64_max_plus_one"), 0, 0).unwrap(), 0);
+        }
     }
 }

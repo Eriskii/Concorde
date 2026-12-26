@@ -755,20 +755,20 @@ fn eval_rpo_consts_with_scratch(f: &SsaFn, rpo: &[BlockId], sc: &mut EvalConstSc
     for &bb in rpo {
         for inst in &f.blocks[bb.index()].insts {
             match *inst {
-                Inst::Const { dst, ty, val } => cval[dst.index()] = Some(val & ty.mask_u64()),
-                Inst::Copy { dst, src, .. } => cval[dst.index()] = cval[src.index()],
-                Inst::ZExt { dst, src_ty, src, .. } => {
+                Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => cval[dst.index()] = Some(val & ty.mask_u64()),
+                Inst::Copy { dst, ty, src } if ty.is_scalar_gpr() => cval[dst.index()] = cval[src.index()],
+                Inst::ZExt { dst, dst_ty, src_ty, src } if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() => {
                     cval[dst.index()] = cval[src.index()].map(|v| v & src_ty.mask_u64());
                 }
-                Inst::Trunc { dst, dst_ty, src, .. } => {
+                Inst::Trunc { dst, dst_ty, src_ty, src } if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() => {
                     cval[dst.index()] = cval[src.index()].map(|v| v & dst_ty.mask_u64());
                 }
                 Inst::Bitcast { dst, dst_ty, src }
-                    if dst_ty.is_int() && f.val_ty[src.index()].is_int() =>
+                    if dst_ty.is_scalar_gpr() && f.val_ty[src.index()].is_scalar_gpr() =>
                 {
                     cval[dst.index()] = cval[src.index()];
                 }
-                Inst::IntBin { dst, ty, op, lhs, rhs } => {
+                Inst::IntBin { dst, ty, op, lhs, rhs } if ty.is_scalar_gpr() => {
                     if let (Some(a), Some(b)) = (cval[lhs.index()], cval[rhs.index()]) {
                         let res = eval_int_bin(ty, op, a, b);
                         if let Some(r) = res {
@@ -776,7 +776,7 @@ fn eval_rpo_consts_with_scratch(f: &SsaFn, rpo: &[BlockId], sc: &mut EvalConstSc
                         }
                     }
                 }
-                Inst::IntBinImm { dst, ty, op, lhs, imm } => {
+                Inst::IntBinImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
                     if let Some(a) = cval[lhs.index()] {
                         let res = eval_int_bin(ty, op, a, imm);
                         if let Some(r) = res {
@@ -786,7 +786,7 @@ fn eval_rpo_consts_with_scratch(f: &SsaFn, rpo: &[BlockId], sc: &mut EvalConstSc
                 }
                 Inst::SlotStore { ty, slot, off, val } if any_clean_slot && slot_clean[slot.index()] => {
                     let w = ty.bytes();
-                    let kv = if ty.is_int() { cval[val.index()].map(|v| v & ty.mask_u64()) } else { None };
+                    let kv = if ty.is_scalar_gpr() { cval[val.index()].map(|v| v & ty.mask_u64()) } else { None };
                     if kv.is_some() {
                         has_const_slot_store = true;
                     }
@@ -797,7 +797,7 @@ fn eval_rpo_consts_with_scratch(f: &SsaFn, rpo: &[BlockId], sc: &mut EvalConstSc
                 {
                     slot_copies[dst_slot.index()].push((dst_off, src_slot, src_off, len));
                 }
-                Inst::SlotLoad { ty, slot, .. } if any_clean_slot && slot_clean[slot.index()] && ty.is_int() => {
+                Inst::SlotLoad { ty, slot, .. } if any_clean_slot && slot_clean[slot.index()] && ty.is_scalar_gpr() => {
                     has_slot_load = true;
                 }
                 _ => {}
@@ -897,31 +897,39 @@ fn eval_rpo_consts_with_scratch(f: &SsaFn, rpo: &[BlockId], sc: &mut EvalConstSc
     for &bb in rpo {
         for inst in &f.blocks[bb.index()].insts {
             match *inst {
-                Inst::SlotLoad { dst, ty, slot, off } if ty.is_int() && cval[dst.index()].is_none() => {
+                Inst::SlotLoad { dst, ty, slot, off } if ty.is_scalar_gpr() && cval[dst.index()].is_none() => {
                     if let Some(&k) = const_fields.get(&(slot, off, ty.bytes())) {
                         cval[dst.index()] = Some(k & ty.mask_u64());
                     }
                 }
-                Inst::Copy { dst, src, .. } if cval[dst.index()].is_none() => cval[dst.index()] = cval[src.index()],
-                Inst::ZExt { dst, src_ty, src, .. } if cval[dst.index()].is_none() => {
+                Inst::Copy { dst, ty, src } if ty.is_scalar_gpr() && cval[dst.index()].is_none() => {
+                    cval[dst.index()] = cval[src.index()];
+                }
+                Inst::ZExt { dst, dst_ty, src_ty, src }
+                    if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() && cval[dst.index()].is_none() =>
+                {
                     cval[dst.index()] = cval[src.index()].map(|v| v & src_ty.mask_u64());
                 }
-                Inst::Trunc { dst, dst_ty, src, .. } if cval[dst.index()].is_none() => {
+                Inst::Trunc { dst, dst_ty, src_ty, src }
+                    if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() && cval[dst.index()].is_none() =>
+                {
                     cval[dst.index()] = cval[src.index()].map(|v| v & dst_ty.mask_u64());
                 }
                 Inst::Bitcast { dst, dst_ty, src }
-                    if cval[dst.index()].is_none() && dst_ty.is_int() && f.val_ty[src.index()].is_int() =>
+                    if cval[dst.index()].is_none()
+                        && dst_ty.is_scalar_gpr()
+                        && f.val_ty[src.index()].is_scalar_gpr() =>
                 {
                     cval[dst.index()] = cval[src.index()];
                 }
-                Inst::IntBin { dst, ty, op, lhs, rhs } if cval[dst.index()].is_none() => {
+                Inst::IntBin { dst, ty, op, lhs, rhs } if ty.is_scalar_gpr() && cval[dst.index()].is_none() => {
                     if let (Some(a), Some(b)) = (cval[lhs.index()], cval[rhs.index()])
                         && let Some(r) = eval_int_bin(ty, op, a, b)
                     {
                         cval[dst.index()] = Some(r & ty.mask_u64());
                     }
                 }
-                Inst::IntBinImm { dst, ty, op, lhs, imm } if cval[dst.index()].is_none() => {
+                Inst::IntBinImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() && cval[dst.index()].is_none() => {
                     if let Some(a) = cval[lhs.index()]
                         && let Some(r) = eval_int_bin(ty, op, a, imm)
                     {
@@ -937,7 +945,10 @@ fn eval_rpo_consts_with_scratch(f: &SsaFn, rpo: &[BlockId], sc: &mut EvalConstSc
 
 #[inline]
 fn eval_int_bin(ty: Ty, op: IntBinOp, a: u64, b: u64) -> Option<u64> {
-    let bits = ty.bits().min(64);
+    if !ty.is_scalar_gpr() {
+        return None;
+    }
+    let bits = ty.bits();
     if bits == 0 {
         return None;
     }
@@ -1582,11 +1593,14 @@ fn prune_dead_const_slot_branches(f: &mut SsaFn, syms: &AllocSymbols) -> bool {
             }
         }
     }
-    let eval_cmp = |ty: Ty, op: ICmpOp, a: u64, b: u64| -> bool {
+    let eval_cmp = |ty: Ty, op: ICmpOp, a: u64, b: u64| -> Option<bool> {
+        if !ty.is_scalar_gpr() {
+            return None;
+        }
         let m = ty.mask_u64();
         let ua = a & m;
         let ub = b & m;
-        let bits = ty.bits().min(64);
+        let bits = ty.bits();
         let sign_ext = |x: u64| -> i64 {
             if bits == 0 || bits >= 64 {
                 x as i64
@@ -1595,7 +1609,7 @@ fn prune_dead_const_slot_branches(f: &mut SsaFn, syms: &AllocSymbols) -> bool {
                 ((x << sh) as i64) >> sh
             }
         };
-        match op {
+        Some(match op {
             ICmpOp::Eq => ua == ub,
             ICmpOp::Ne => ua != ub,
             ICmpOp::ULt => ua < ub,
@@ -1606,7 +1620,7 @@ fn prune_dead_const_slot_branches(f: &mut SsaFn, syms: &AllocSymbols) -> bool {
             ICmpOp::SLe => sign_ext(ua) <= sign_ext(ub),
             ICmpOp::SGt => sign_ext(ua) > sign_ext(ub),
             ICmpOp::SGe => sign_ext(ua) >= sign_ext(ub),
-        }
+        })
     };
 
     let mut out_states: Vec<Option<ChainState>> = vec![None; nb];
@@ -1650,9 +1664,11 @@ fn prune_dead_const_slot_branches(f: &mut SsaFn, syms: &AllocSymbols) -> bool {
             if live_cnt == 1 && !has_backedge {
                 let lp = live_pred.unwrap();
                 let s = out_states[lp.index()].as_ref().unwrap().clone();
-                // Single live non-backedge pred: propagate phi constants if any.
+                // Single live non-backedge pred: propagate scalar GPR phi constants if any.
                 for phi in &f.blocks[bi].phis {
-                    if let Some(&(_, av)) = phi.args.iter().find(|&&(p, _)| p == lp) {
+                    if phi.ty.is_scalar_gpr()
+                        && let Some(&(_, av)) = phi.args.iter().find(|&&(p, _)| p == lp)
+                    {
                         cval_global[phi.dst.index()] = cval_global[av.index()];
                     }
                 }
@@ -1664,29 +1680,34 @@ fn prune_dead_const_slot_branches(f: &mut SsaFn, syms: &AllocSymbols) -> bool {
 
         for inst in &f.blocks[bi].insts {
             match *inst {
-                Inst::Const { dst, ty, val } => cval_global[dst.index()] = Some(val & ty.mask_u64()),
-                Inst::Copy { dst, src, .. } => {
-                    cval_global[dst.index()] = cval_global[src.index()];
+                Inst::Const { dst, ty, val } if ty.is_scalar_gpr() => {
+                    cval_global[dst.index()] = Some(val & ty.mask_u64());
+                }
+                Inst::Copy { dst, ty, src } => {
+                    if ty.is_scalar_gpr() {
+                        cval_global[dst.index()] = cval_global[src.index()];
+                    }
                     if st.alloc_ptrs.contains(&src) {
                         st.alloc_ptrs.insert(dst);
                     }
                 }
                 Inst::Bitcast { dst, dst_ty, src } => {
-                    if dst_ty.is_int() && f.val_ty[src.index()].is_int() {
+                    if dst_ty.is_scalar_gpr() && f.val_ty[src.index()].is_scalar_gpr() {
                         cval_global[dst.index()] = cval_global[src.index()];
                     }
                     if matches!(dst_ty, Ty::Ptr | Ty::I64) && st.alloc_ptrs.contains(&src) {
                         st.alloc_ptrs.insert(dst);
                     }
                 }
-                Inst::ZExt { dst, src_ty, src, .. } => {
+                Inst::ZExt { dst, dst_ty, src_ty, src } if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() => {
                     cval_global[dst.index()] = cval_global[src.index()].map(|v| v & src_ty.mask_u64());
                 }
-                Inst::Trunc { dst, dst_ty, src, .. } => {
+                Inst::Trunc { dst, dst_ty, src_ty, src } if dst_ty.is_scalar_gpr() && src_ty.is_scalar_gpr() => {
                     cval_global[dst.index()] = cval_global[src.index()].map(|v| v & dst_ty.mask_u64());
                 }
                 Inst::IntBin { dst, ty, op, lhs, rhs } => {
-                    if let (Some(a), Some(b)) = (cval_global[lhs.index()], cval_global[rhs.index()])
+                    if ty.is_scalar_gpr()
+                        && let (Some(a), Some(b)) = (cval_global[lhs.index()], cval_global[rhs.index()])
                         && let Some(r) = eval_int_bin(ty, op, a, b)
                     {
                         cval_global[dst.index()] = Some(r & ty.mask_u64());
@@ -1698,7 +1719,8 @@ fn prune_dead_const_slot_branches(f: &mut SsaFn, syms: &AllocSymbols) -> bool {
                     }
                 }
                 Inst::IntBinImm { dst, ty, op, lhs, imm } => {
-                    if let Some(a) = cval_global[lhs.index()]
+                    if ty.is_scalar_gpr()
+                        && let Some(a) = cval_global[lhs.index()]
                         && let Some(r) = eval_int_bin(ty, op, a, imm)
                     {
                         cval_global[dst.index()] = Some(r & ty.mask_u64());
@@ -1716,7 +1738,7 @@ fn prune_dead_const_slot_branches(f: &mut SsaFn, syms: &AllocSymbols) -> bool {
                     let hi = off.saturating_add(ty.bytes());
                     st.slot_vals.retain(|&(s, o, w), _| s != slot || o >= hi || o.saturating_add(w) <= off);
                     st.slot_is_alloc.retain(|&(s, o), _| s != slot || o >= hi || o.saturating_add(8) <= off);
-                    if ty.is_int()
+                    if ty.is_scalar_gpr()
                         && let Some(k) = cval_global[val.index()]
                     {
                         st.slot_vals.insert((slot, off, ty.bytes()), k & ty.mask_u64());
@@ -1729,7 +1751,7 @@ fn prune_dead_const_slot_branches(f: &mut SsaFn, syms: &AllocSymbols) -> bool {
                     }
                 }
                 Inst::SlotLoad { dst, ty, slot, off } => {
-                    if ty.is_int()
+                    if ty.is_scalar_gpr()
                         && !st.escaped_slots.contains(&slot)
                         && let Some(&k) = st.slot_vals.get(&(slot, off, ty.bytes()))
                     {
@@ -1807,17 +1829,21 @@ fn prune_dead_const_slot_branches(f: &mut SsaFn, syms: &AllocSymbols) -> bool {
         }
 
         let fold_target = match f.blocks[bi].term {
-            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if then_bb != else_bb => {
-                if let (Some(a), Some(b)) = (cval_global[lhs.index()], cval_global[rhs.index()]) {
-                    let take_then = eval_cmp(ty, op, a, b);
+            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if then_bb != else_bb && ty.is_scalar_gpr() => {
+                if let (Some(a), Some(b)) = (cval_global[lhs.index()], cval_global[rhs.index()])
+                    && let Some(take_then) = eval_cmp(ty, op, a, b)
+                {
                     Some(if take_then { (then_bb, else_bb) } else { (else_bb, then_bb) })
                 } else {
                     None
                 }
             }
-            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } if then_bb != else_bb => {
-                if let Some(a) = cval_global[lhs.index()] {
-                    let take_then = eval_cmp(ty, op, a, imm);
+            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb }
+                if then_bb != else_bb && ty.is_scalar_gpr() =>
+            {
+                if let Some(a) = cval_global[lhs.index()]
+                    && let Some(take_then) = eval_cmp(ty, op, a, imm)
+                {
                     Some(if take_then { (then_bb, else_bb) } else { (else_bb, then_bb) })
                 } else {
                     None
@@ -7048,61 +7074,36 @@ fn emit_branchless_slab_class(f: &mut SsaFn, bb: BlockId, sz_m1: Val) -> (Val, V
     (c_idx, stride)
 }
 
-/// Wave 121–124: Compact 0-branch `clz` class-index helper strictly for `0 <= sz_m1 <= 255` (`1..=256 B`,
-/// classes `0..=8`: `16..=256`) used by inline `DynAlloc`! Sinks `stride` (`7` ops) out of `dyn_cls_bb` into `chk_bump_bb`!
-fn emit_branchless_slab_idx_small256(f: &mut SsaFn, bb: BlockId, sz_m1: Val) -> (Val, Val, Val, Val) {
-    let x = f.new_val(Ty::I64);
-    let lz = f.new_val(Ty::I64);
-    let c63 = f.new_val(Ty::I64);
-    let msb = f.new_val(Ty::I64);
-    let sh = f.new_val(Ty::I64);
-    let shifted = f.new_val(Ty::I64);
-    let hb = f.new_val(Ty::I64);
-    let c0 = f.new_val(Ty::I64);
-    let msb2 = f.new_val(Ty::I64);
-    let msb2_m7 = f.new_val(Ty::I64);
-    let c_mid = f.new_val(Ty::I64);
-    let lt4 = f.new_val(Ty::I8);
+/// Wave 130: O(1) L1-resident LUT class-index lookup for MT-TLS `0 <= sz_m1 <= 511` (`1..=512 B`, classes `0..=9`):
+/// `c_idx = *(u8*)(gstate + MT_GLOBAL_SZ_CLASS_LUT_OFF + (sz_m1 >> 3))`!
+/// Replaces the 16-op / 9-cycle `clz` arithmetic chain with 2 ARM64 instructions (`lsr #3; ldrb`) and 1 x86_64 `movzx`!
+fn emit_mt_lut_slab_idx(f: &mut SsaFn, bb: BlockId, gstate: Val, sz_m1: Val) -> Val {
+    let q = f.new_val(Ty::I64);
+    let lut_ptr = f.new_val(Ty::Ptr);
+    let c8 = f.new_val(Ty::I8);
     let c_idx = f.new_val(Ty::I64);
-
     f.blocks[bb.index()].insts.extend([
-        Inst::IntBinImm { dst: x, ty: Ty::I64, op: IntBinOp::Or, lhs: sz_m1, imm: 15 },
-        Inst::IntUn { dst: lz, ty: Ty::I64, op: IntUnOp::Clz, src: x },
-        Inst::Const { dst: c63, ty: Ty::I64, val: 63 },
-        Inst::IntBin { dst: msb, ty: Ty::I64, op: IntBinOp::Sub, lhs: c63, rhs: lz },
-        Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Sub, lhs: msb, imm: 1 },
-        Inst::IntBin { dst: shifted, ty: Ty::I64, op: IntBinOp::LShr, lhs: sz_m1, rhs: sh },
-        Inst::IntBinImm { dst: hb, ty: Ty::I64, op: IntBinOp::And, lhs: shifted, imm: 1 },
-        Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
-        Inst::IntBinImm { dst: msb2, ty: Ty::I64, op: IntBinOp::Shl, lhs: msb, imm: 1 },
-        Inst::IntBinImm { dst: msb2_m7, ty: Ty::I64, op: IntBinOp::Sub, lhs: msb2, imm: 7 },
-        Inst::IntBin { dst: c_mid, ty: Ty::I64, op: IntBinOp::Add, lhs: msb2_m7, rhs: hb },
-        Inst::ICmpImm { dst: lt4, ty: Ty::I64, op: ICmpOp::ULt, lhs: msb, imm: 4 },
-        Inst::Select { dst: c_idx, ty: Ty::I64, cond: lt4, tval: c0, fval: c_mid },
+        Inst::IntBinImm { dst: q, ty: Ty::I64, op: IntBinOp::LShr, lhs: sz_m1, imm: 3 },
+        Inst::PtrIdx { dst: lut_ptr, base: gstate, idx: q, scale: 0 },
+        Inst::Load { dst: c8, ty: Ty::I8, ptr: lut_ptr, off: MT_GLOBAL_SZ_CLASS_LUT_OFF },
+        Inst::ZExt { dst: c_idx, dst_ty: Ty::I64, src: c8, src_ty: Ty::I8 },
     ]);
-    (c_idx, msb, sh, hb)
+    c_idx
 }
 
-/// Wave 124: Companion `small256` stride helper sunk into `chk_bump_bb` (0 stride ops executed on freelist pop!).
-fn emit_branchless_slab_stride_small256(f: &mut SsaFn, bb: BlockId, msb: Val, sh: Val, hb: Val) -> Val {
-    let ge4 = f.new_val(Ty::I8);
-    let hb_zero = f.new_val(Ty::I8);
-    let is_three = f.new_val(Ty::I8);
-    let c3 = f.new_val(Ty::I64);
-    let c4 = f.new_val(Ty::I64);
-    let mult = f.new_val(Ty::I64);
-    let stride = f.new_val(Ty::I64);
-
+/// Wave 130: O(1) L1-resident LUT class-capacity/stride lookup for `0 <= c_idx < 15`:
+/// `bytes = *(u16*)(gstate + MT_GLOBAL_CLASS_CAP_LUT_OFF + c_idx * 2)`!
+/// Replaces both 8-op `emit_branchless_slab_stride` AND 15-op `emit_branchless_slab_cap` with 1 `ldrh` / `movzx`!
+fn emit_mt_lut_slab_cap(f: &mut SsaFn, bb: BlockId, gstate: Val, c_idx: Val) -> Val {
+    let cap_ptr = f.new_val(Ty::Ptr);
+    let cap16 = f.new_val(Ty::I16);
+    let cap = f.new_val(Ty::I64);
     f.blocks[bb.index()].insts.extend([
-        Inst::ICmpImm { dst: ge4, ty: Ty::I64, op: ICmpOp::UGe, lhs: msb, imm: 4 },
-        Inst::ICmpImm { dst: hb_zero, ty: Ty::I64, op: ICmpOp::Eq, lhs: hb, imm: 0 },
-        Inst::IntBin { dst: is_three, ty: Ty::I8, op: IntBinOp::And, lhs: ge4, rhs: hb_zero },
-        Inst::Const { dst: c3, ty: Ty::I64, val: 3 },
-        Inst::Const { dst: c4, ty: Ty::I64, val: 4 },
-        Inst::Select { dst: mult, ty: Ty::I64, cond: is_three, tval: c3, fval: c4 },
-        Inst::IntBin { dst: stride, ty: Ty::I64, op: IntBinOp::Shl, lhs: mult, rhs: sh },
+        Inst::PtrIdx { dst: cap_ptr, base: gstate, idx: c_idx, scale: 1 },
+        Inst::Load { dst: cap16, ty: Ty::I16, ptr: cap_ptr, off: MT_GLOBAL_CLASS_CAP_LUT_OFF },
+        Inst::ZExt { dst: cap, dst_ty: Ty::I64, src: cap16, src_ty: Ty::I16 },
     ]);
-    stride
+    cap
 }
 
 /// Wave 119: Emits branchless 0-load arithmetic into `bb` mapping `c_idx: Ty::I64` (`0..15`) directly to its
@@ -8180,7 +8181,7 @@ fn build_slab_rdl_realloc_fn(
         else_bb: bb_in_slab,
     };
 
-    // Wave 112 branchless 0-load capacity lookup from `c_old = rel >> 26` (0 Switch, 0 branches, 0 Phis!).
+    // Wave 112 branchless 0-load capacity lookup from `c_old = rel >> 27` (0 Switch, 0 branches, 0 Phis!).
     let c_old = f.new_val(Ty::I64);
     f.blocks[bb_in_slab.index()]
         .insts
@@ -8467,7 +8468,12 @@ pub const MT_GLOBAL_FREE_BANK_LO_OFF: i32 = 152;
 pub const MT_GLOBAL_FREE_BANK_HI_OFF: i32 = 160;
 pub const MT_GLOBAL_PTHREAD_KEY_OFF: i32 = 168;
 pub const MT_GLOBAL_CENTRAL_HEADS_OFF: i32 = 192;
-pub const MT_GLOBAL_STATE_SIZE: usize = 320;
+/// Wave 130: Immutable L1-resident LUTs on separate 64B cache lines (0 false sharing with atomics!):
+/// - `+320..384`: `[u8; 64]` mapping `((size - 1) | (align - 1)) >> 3` (`0..=63`) -> exact class `0..=9` (`16..=512 B`)!
+/// - `+384..416`: `[u16; 16]` mapping class index `c` -> exact byte stride/capacity `SLAB_CLASSES[c]`!
+pub const MT_GLOBAL_SZ_CLASS_LUT_OFF: i32 = 320;
+pub const MT_GLOBAL_CLASS_CAP_LUT_OFF: i32 = 384;
+pub const MT_GLOBAL_STATE_SIZE: usize = 448;
 pub const MT_MAX_BANKS: u64 = 128;
 pub const MT_BANK_POOL_BYTES: u64 = MT_MAX_BANKS * MT_BANK_STRIDE; // 65536 B (64 KiB)
 pub const MT_CHUNK_HDR_BYTES: u64 = 64;
@@ -8960,8 +8966,8 @@ fn build_mt_tls_rdl_alloc_fn(
         bb_store_bank
     };
 
-    // Hot path: 2-op align rounding `raw_m1 | (align - 1)` + branchless `c_idx` (stride sunk into `bb_try_bump`!)
-    // + 0-lock 0-atomic local freelist pop!
+    // Hot path: 2-op align rounding `raw_m1 | (align - 1)` + O(1) L1-resident LUT `c_idx` (`lsr #3; ldrb`,
+    // saving 12 insns vs `clz` chain!) + 0-lock 0-atomic local freelist pop!
     let my_bank = f.new_val(Ty::Ptr);
     f.blocks[bb_try_class.index()].phis.push(Phi {
         dst: my_bank,
@@ -8970,11 +8976,13 @@ fn build_mt_tls_rdl_alloc_fn(
     });
     let al_m1 = f.new_val(Ty::I64);
     let sz_m1 = f.new_val(Ty::I64);
+    let gs2 = f.new_val(Ty::Ptr);
     f.blocks[bb_try_class.index()].insts.extend([
         Inst::IntBinImm { dst: al_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: align, imm: 1 },
         Inst::IntBin { dst: sz_m1, ty: Ty::I64, op: IntBinOp::Or, lhs: raw_m1, rhs: al_m1 },
+        Inst::GlobalAddr { dst: gs2, kind: GlobalKind::Data(layout.state_off) },
     ]);
-    let (c_idx, msb, sh, hb) = emit_branchless_slab_idx(&mut f, bb_try_class, sz_m1);
+    let c_idx = emit_mt_lut_slab_idx(&mut f, bb_try_class, gs2, sz_m1);
     let slot = f.new_val(Ty::Ptr);
     let head = f.new_val(Ty::Ptr);
     f.blocks[bb_try_class.index()].insts.extend([
@@ -8997,8 +9005,8 @@ fn build_mt_tls_rdl_alloc_fn(
     ]);
     f.blocks[bb_pop.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, head)]);
 
-    // Hot path 2: 0-lock 0-atomic thread-local virgin bump (16B-aligned `(cur, end)` pair -> 1 ARM64 `ldp`!).
-    let stride = emit_branchless_slab_stride(&mut f, bb_try_bump, msb, sh, hb);
+    // Hot path 2: 0-lock 0-atomic thread-local virgin bump (1-insn LUT stride + 1 ARM64 `ldp`!).
+    let stride = emit_mt_lut_slab_cap(&mut f, bb_try_bump, gs2, c_idx);
     let bslot = f.new_val(Ty::Ptr);
     let cur = f.new_val(Ty::I64);
     let end = f.new_val(Ty::I64);
@@ -9074,12 +9082,10 @@ fn build_mt_tls_rdl_alloc_fn(
     for bb in [bb_central_steal, bb_central_hit, bb_refill_arena] {
         f.blocks[bb.index()].is_cold = true;
     }
-    let gs2 = f.new_val(Ty::Ptr);
     let cent_slot0 = f.new_val(Ty::Ptr);
     let cent_ptr = f.new_val(Ty::Ptr);
     let cent_peek = f.new_val(Ty::I64);
     f.blocks[bb_refill.index()].insts.extend([
-        Inst::GlobalAddr { dst: gs2, kind: GlobalKind::Data(layout.state_off) },
         Inst::PtrIdx { dst: cent_slot0, base: gs2, idx: c_idx, scale: 3 },
         Inst::IntBinImm {
             dst: cent_ptr,
@@ -9764,14 +9770,16 @@ fn build_mt_tls_rdl_alloc_zeroed_fn(
         else_bb: bb_try_class,
     };
 
-    // Hot path 1 (Wave 126): Pop L1/L2-warm `my_bank.heads[c]` FIRST (0 page faults, 0 VA burn, 0 `_memset`!).
+    // Hot path 1 (Wave 126+130): O(1) L1-LUT class lookup + pop L1/L2-warm `my_bank.heads[c]` FIRST!
     let al_m1 = f.new_val(Ty::I64);
     let sz_m1 = f.new_val(Ty::I64);
+    let z_gs = f.new_val(Ty::Ptr);
     f.blocks[bb_try_class.index()].insts.extend([
         Inst::IntBinImm { dst: al_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: align, imm: 1 },
         Inst::IntBin { dst: sz_m1, ty: Ty::I64, op: IntBinOp::Or, lhs: raw_m1, rhs: al_m1 },
+        Inst::GlobalAddr { dst: z_gs, kind: GlobalKind::Data(layout.state_off) },
     ]);
-    let (c_idx, msb, sh, hb) = emit_branchless_slab_idx(&mut f, bb_try_class, sz_m1);
+    let c_idx = emit_mt_lut_slab_idx(&mut f, bb_try_class, z_gs, sz_m1);
     let slot = f.new_val(Ty::Ptr);
     let head = f.new_val(Ty::Ptr);
     f.blocks[bb_try_class.index()].insts.extend([
@@ -9794,8 +9802,8 @@ fn build_mt_tls_rdl_alloc_zeroed_fn(
     ]);
     f.blocks[bb_pop.index()].term = Terminator::Jump(bb_zero_warm);
 
-    // Hot path 2: Virgin OS-zeroed thread-local bump (0 zeroing stores, 1 ARM64 `ldp`!).
-    let stride = emit_branchless_slab_stride(&mut f, bb_try_bump, msb, sh, hb);
+    // Hot path 2: Virgin OS-zeroed thread-local bump (1-insn LUT stride, 0 zeroing stores, 1 ARM64 `ldp`!).
+    let stride = emit_mt_lut_slab_cap(&mut f, bb_try_bump, z_gs, c_idx);
     let bslot = f.new_val(Ty::Ptr);
     let cur = f.new_val(Ty::I64);
     let end = f.new_val(Ty::I64);
@@ -9883,12 +9891,10 @@ fn build_mt_tls_rdl_alloc_zeroed_fn(
     for bb in [bb_zcent_steal, bb_zcent_hit, bb_zrefill_arena] {
         f.blocks[bb.index()].is_cold = true;
     }
-    let z_gs = f.new_val(Ty::Ptr);
     let z_cent0 = f.new_val(Ty::Ptr);
     let z_cent = f.new_val(Ty::Ptr);
     let z_cpeek = f.new_val(Ty::I64);
     f.blocks[bb_refill_zero.index()].insts.extend([
-        Inst::GlobalAddr { dst: z_gs, kind: GlobalKind::Data(layout.state_off) },
         Inst::PtrIdx { dst: z_cent0, base: z_gs, idx: c_idx, scale: 3 },
         Inst::IntBinImm {
             dst: z_cent,
@@ -10153,7 +10159,7 @@ fn build_mt_tls_rdl_realloc_fn(
         else_bb: bb_in_slab,
     };
 
-    let cap = emit_branchless_slab_cap(&mut f, bb_in_slab, c_old);
+    let cap = emit_mt_lut_slab_cap(&mut f, bb_in_slab, gstate, c_old);
     f.blocks[bb_in_slab.index()].term = Terminator::Jump(bb_chk_inplace);
 
     f.blocks[bb_chk_inplace.index()].term = Terminator::BrICmpImm {
@@ -10213,7 +10219,7 @@ fn build_mt_tls_rdl_realloc_fn(
         Inst::IntBinImm { dst: al_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: align, imm: 1 },
         Inst::IntBin { dst: sz_m1, ty: Ty::I64, op: IntBinOp::Or, lhs: new_m1, rhs: al_m1 },
     ]);
-    let (c_new, msb_new, sh_new, hb_new) = emit_branchless_slab_idx(&mut f, bb_cross_alloc, sz_m1);
+    let c_new = emit_mt_lut_slab_idx(&mut f, bb_cross_alloc, gstate, sz_m1);
     let new_slot = f.new_val(Ty::Ptr);
     let new_head = f.new_val(Ty::Ptr);
     f.blocks[bb_cross_alloc.index()].insts.extend([
@@ -10236,7 +10242,7 @@ fn build_mt_tls_rdl_realloc_fn(
     ]);
     f.blocks[bb_cross_pop.index()].term = Terminator::Jump(bb_cross_copy_free);
 
-    let new_stride = emit_branchless_slab_stride(&mut f, bb_cross_try_bump, msb_new, sh_new, hb_new);
+    let new_stride = emit_mt_lut_slab_cap(&mut f, bb_cross_try_bump, gstate, c_new);
     let new_bslot = f.new_val(Ty::Ptr);
     let cur = f.new_val(Ty::I64);
     let end = f.new_val(Ty::I64);
@@ -10610,6 +10616,15 @@ pub fn synthesize_slab_rdl_fns(
     let eff_state_off = if use_mt_tls {
         let mut init = [0u8; MT_GLOBAL_STATE_SIZE];
         init[0..8].copy_from_slice(&MT_UNINIT_ARENA.to_le_bytes());
+        // Wave 130: Compile-time immutable L1-resident LUTs (`size_m1_div8_to_class[64]` + `class_to_bytes[16]`):
+        for q in 0..64usize {
+            let sz = ((q + 1) * 8) as u32;
+            init[MT_GLOBAL_SZ_CLASS_LUT_OFF as usize + q] = slab_class_for_layout(sz, 1).unwrap() as u8;
+        }
+        for (c, &bytes) in SLAB_CLASSES.iter().enumerate() {
+            let off = MT_GLOBAL_CLASS_CAP_LUT_OFF as usize + c * 2;
+            init[off..off + 2].copy_from_slice(&(bytes as u16).to_le_bytes());
+        }
         m.add_data(&init, 64)
     } else {
         state_off
@@ -11633,6 +11648,48 @@ fn inline_slab_sites_batch(
                 | Inst::IntBinImm { op: IntBinOp::UDiv | IntBinOp::SDiv | IntBinOp::URem | IntBinOp::SRem, .. }
         )
     };
+    let is_pure_between_deallocs = |inst: &Inst| {
+        matches!(
+            inst,
+            Inst::Const { .. }
+                | Inst::Const128 { .. }
+                | Inst::Copy { .. }
+                | Inst::Bitcast { .. }
+                | Inst::StackAddr { .. }
+                | Inst::GlobalAddr { .. }
+                | Inst::IntUn { .. }
+                | Inst::Trunc { .. }
+                | Inst::SExt { .. }
+                | Inst::ZExt { .. }
+                | Inst::ICmp { .. }
+                | Inst::ICmpImm { .. }
+                | Inst::Select { .. }
+                | Inst::IntBin {
+                    op: IntBinOp::Add
+                        | IntBinOp::Sub
+                        | IntBinOp::Mul
+                        | IntBinOp::And
+                        | IntBinOp::Or
+                        | IntBinOp::Xor
+                        | IntBinOp::Shl
+                        | IntBinOp::LShr
+                        | IntBinOp::AShr,
+                    ..
+                }
+                | Inst::IntBinImm {
+                    op: IntBinOp::Add
+                        | IntBinOp::Sub
+                        | IntBinOp::Mul
+                        | IntBinOp::And
+                        | IntBinOp::Or
+                        | IntBinOp::Xor
+                        | IntBinOp::Shl
+                        | IntBinOp::LShr
+                        | IntBinOp::AShr,
+                    ..
+                }
+        )
+    };
     let alloc_const_layout = |f: &SsaFn, bb: BlockId, ii: usize| -> Option<(u64, u64)> {
         let Inst::Call(ci) = &f.blocks[bb.index()].insts[ii] else { return None };
         let sv = find_gpr_arg(&ci.args, 0)?;
@@ -11728,7 +11785,7 @@ fn inline_slab_sites_batch(
                     break;
                 }
                 let between = &f.blocks[bb.index()].insts[(prev_ii + 1)..nii];
-                if between.iter().any(is_fuse_barrier) {
+                if !between.iter().all(is_pure_between_deallocs) {
                     break;
                 }
                 let Some((npv, nsz, nal)) = dealloc_const_layout(f, bb, nii) else { break };
@@ -12421,6 +12478,7 @@ fn inline_one_dyn_realloc_site(
     ii: usize,
     const_old_class: Option<usize>,
     layout: SlabLayout,
+    hoisted_gstate: Option<Val>,
     hoisted_arena: Option<Val>,
     stats: &mut SlabInlineStats,
 ) {
@@ -12531,18 +12589,18 @@ fn inline_one_dyn_realloc_site(
         let max_classes = if is_mt_tls { MT_SLAB_NUM_CLASSES } else { SLAB_CLASSES.len() } as u64;
         let chk_span_bb = f.new_block();
         let chk_cap_bb = f.new_block();
-        let (arena, mut arena_insts) = if let Some(a) = hoisted_arena {
-            (a, Vec::new())
+        let (arena, gstate_opt, mut arena_insts) = if let Some(a) = hoisted_arena {
+            (a, hoisted_gstate, Vec::new())
         } else {
-            let state = f.new_val(Ty::Ptr);
+            let (state, mut v) = if let Some(gs) = hoisted_gstate {
+                (gs, Vec::new())
+            } else {
+                let s = f.new_val(Ty::Ptr);
+                (s, vec![Inst::GlobalAddr { dst: s, kind: GlobalKind::Data(layout.state_off) }])
+            };
             let a = f.new_val(Ty::I64);
-            (
-                a,
-                vec![
-                    Inst::GlobalAddr { dst: state, kind: GlobalKind::Data(layout.state_off) },
-                    Inst::Load { dst: a, ty: Ty::I64, ptr: state, off: arena_off },
-                ],
-            )
+            v.push(Inst::Load { dst: a, ty: Ty::I64, ptr: state, off: arena_off });
+            (a, Some(state), v)
         };
         if is_mt_tls {
             f.blocks[bi].term = Terminator::BrICmpImm {
@@ -12601,7 +12659,18 @@ fn inline_one_dyn_realloc_site(
             is_cold: false,
         };
         f.blocks[chk_cap_bb.index()].loop_depth = ld;
-        let cap = emit_branchless_slab_cap(f, chk_cap_bb, c_old);
+        let cap = if is_mt_tls {
+            let gs = gstate_opt.unwrap_or_else(|| {
+                let s = f.new_val(Ty::Ptr);
+                f.blocks[chk_cap_bb.index()]
+                    .insts
+                    .push(Inst::GlobalAddr { dst: s, kind: GlobalKind::Data(layout.state_off) });
+                s
+            });
+            emit_mt_lut_slab_cap(f, chk_cap_bb, gs, c_old)
+        } else {
+            emit_branchless_slab_cap(f, chk_cap_bb, c_old)
+        };
         f.blocks[chk_cap_bb.index()].term = Terminator::BrICmp {
             ty: Ty::I64,
             op: ICmpOp::UGt,
@@ -12626,11 +12695,13 @@ fn inline_one_dyn_realloc_site(
     stats.dyn_realloc_fast_paths += 1;
 }
 
-/// Wave 121: Dynamic-size MT-TLS slab callsite classification (`Alloc` guarded to `size <= 256 B` with constant
-/// power-of-two `align <= 64`, `Dealloc` covering ALL 15 classes `16..=16384 B` regardless of dynamic `size`/`align`!).
+/// Wave 121–130: Dynamic-size MT-TLS slab callsite classification:
+/// - `Alloc { align: Option<u32> }`: guarded to `size <= MT_SLAB_MAX_BYTES (512 B)` with EITHER constant
+///   power-of-two `align <= 64` OR dynamic `align: Ty::I64` (`RawVecInner::try_allocate_in` / `RawTableInner`!).
+/// - `Dealloc`: covers ALL 10 MT-TLS classes `16..=512 B` regardless of dynamic `size`/`align`!
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DynSlabFastKind {
-    Alloc { align: u32 },
+    Alloc { align: Option<u32> },
     Dealloc,
 }
 
@@ -12653,14 +12724,18 @@ fn classify_dyn_slab_fast_call(
         let (Some(sv), Some(av)) = (find_gpr_arg(&ci.args, 0), find_gpr_arg(&ci.args, 1)) else {
             return None;
         };
-        if f.val_ty(sv) != Ty::I64 || cval.get(sv.index()).copied().flatten().is_some() {
+        if f.val_ty(sv) != Ty::I64 || f.val_ty(av) != Ty::I64 || cval.get(sv.index()).copied().flatten().is_some() {
             return None;
         }
-        let al = cval.get(av.index()).copied().flatten()?;
-        if al == 0 || al > SLAB_MAX_ALIGN as u64 || !al.is_power_of_two() {
-            return None;
+        if let Some(al) = cval.get(av.index()).copied().flatten() {
+            if al == 0 || al > SLAB_MAX_ALIGN as u64 || !al.is_power_of_two() {
+                return None;
+            }
+            Some(DynSlabFastKind::Alloc { align: Some(al as u32) })
+        } else {
+            // Wave 130: Dynamic `align` (e.g. non-generic `RawVecInner::try_allocate_in`) guarded via `align - 1 < 64`!
+            Some(DynSlabFastKind::Alloc { align: None })
         }
-        Some(DynSlabFastKind::Alloc { align: al as u32 })
     } else if syms.fn_rdl_dealloc == Some(target_fid) || syms.fn_rust_dealloc == Some(target_fid) {
         let (Some(pv), Some(sv)) = (find_gpr_arg(&ci.args, 0), find_gpr_arg(&ci.args, 1)) else {
             return None;
@@ -12871,11 +12946,39 @@ fn inline_mt_tls_slab_fast_paths(
                 | Inst::Const128 { .. }
                 | Inst::Copy { .. }
                 | Inst::Bitcast { .. }
-                | Inst::IntBin { .. }
-                | Inst::IntBinImm { .. }
-                | Inst::IntUn { .. }
                 | Inst::StackAddr { .. }
                 | Inst::GlobalAddr { .. }
+                | Inst::IntUn { .. }
+                | Inst::Trunc { .. }
+                | Inst::SExt { .. }
+                | Inst::ZExt { .. }
+                | Inst::ICmp { .. }
+                | Inst::ICmpImm { .. }
+                | Inst::Select { .. }
+                | Inst::IntBin {
+                    op: IntBinOp::Add
+                        | IntBinOp::Sub
+                        | IntBinOp::Mul
+                        | IntBinOp::And
+                        | IntBinOp::Or
+                        | IntBinOp::Xor
+                        | IntBinOp::Shl
+                        | IntBinOp::LShr
+                        | IntBinOp::AShr,
+                    ..
+                }
+                | Inst::IntBinImm {
+                    op: IntBinOp::Add
+                        | IntBinOp::Sub
+                        | IntBinOp::Mul
+                        | IntBinOp::And
+                        | IntBinOp::Or
+                        | IntBinOp::Xor
+                        | IntBinOp::Shl
+                        | IntBinOp::LShr
+                        | IntBinOp::AShr,
+                    ..
+                }
         )
     };
     enum TlsOp {
@@ -12897,7 +13000,7 @@ fn inline_mt_tls_slab_fast_paths(
             class_idx: usize,
         },
         FusedSameDealloc(BlockId, usize, Vec<(usize, Val, u64, u64)>),
-        DynAlloc(BlockId, usize, u32),
+        DynAlloc(BlockId, usize, Option<u32>),
         DynDealloc(BlockId, usize),
         DynRealloc(BlockId, usize, Option<usize>),
     }
@@ -13093,27 +13196,37 @@ fn inline_mt_tls_slab_fast_paths(
         ops.push(TlsOp::DynRealloc(bb, ii, c_old_opt));
     }
 
-    // Wave 124: Share ONE entry-hoisted `arena_base = *(GlobalAddr(Data(state_off)) + MT_GLOBAL_ARENA_OFF)`
-    // alongside `my_bank` across multi-site (`>= 2`) or loop-resident dealloc/realloc functions!
+    // Wave 124+130: Share ONE entry-hoisted `gstate = GlobalAddr(Data(state_off))` (and `arena_base` when needed)
+    // alongside `my_bank` across multi-site (`>= 2`) or loop-resident alloc/dealloc/realloc functions!
     // Inserted RIGHT AFTER `my_bank` (preserving `is_slab_tls_bank_load` for `I-02 × I-07` TLS pinning!).
     let mut arena_sites = 0usize;
     let mut has_loop_arena_site = false;
+    let mut gstate_sites = 0usize;
+    let mut has_loop_gstate_site = false;
     for op in &ops {
-        let arena_bb = match *op {
+        let (needs_gstate, needs_arena, site_bb) = match *op {
             TlsOp::Single(bb, _, SlabFastKind::Dealloc | SlabFastKind::Realloc, _)
             | TlsOp::FusedSameDealloc(bb, _, _)
             | TlsOp::DynDealloc(bb, _)
-            | TlsOp::DynRealloc(bb, _, _) => Some(bb),
-            _ => None,
+            | TlsOp::DynRealloc(bb, _, _) => (true, true, Some(bb)),
+            TlsOp::DynAlloc(bb, _, _) => (true, false, Some(bb)),
+            _ => (false, false, None),
         };
-        if let Some(bb) = arena_bb {
-            arena_sites += 1;
-            if f.blocks[bb.index()].loop_depth >= 1 {
-                has_loop_arena_site = true;
+        if let Some(bb) = site_bb {
+            let in_loop = f.blocks[bb.index()].loop_depth >= 1;
+            if needs_gstate {
+                gstate_sites += 1;
+                has_loop_gstate_site |= in_loop;
+            }
+            if needs_arena {
+                arena_sites += 1;
+                has_loop_arena_site |= in_loop;
             }
         }
     }
-    let hoisted_arena = if arena_sites >= 2 || has_loop_arena_site {
+    let hoist_gstate = gstate_sites >= 2 || has_loop_gstate_site;
+    let hoist_arena = arena_sites >= 2 || has_loop_arena_site;
+    let (hoisted_gstate, hoisted_arena) = if hoist_gstate {
         let base_pos = f.blocks[BlockId::ENTRY.index()]
             .insts
             .iter()
@@ -13121,15 +13234,20 @@ fn inline_mt_tls_slab_fast_paths(
             .count();
         let arena_insert_pos = if my_bank.is_some() { base_pos + 2 } else { base_pos };
         let gstate = f.new_val(Ty::Ptr);
-        let arena_val = f.new_val(Ty::I64);
         f.blocks[BlockId::ENTRY.index()].insts.insert(
             arena_insert_pos,
             Inst::GlobalAddr { dst: gstate, kind: GlobalKind::Data(layout.state_off) },
         );
-        f.blocks[BlockId::ENTRY.index()].insts.insert(
-            arena_insert_pos + 1,
-            Inst::Load { dst: arena_val, ty: Ty::I64, ptr: gstate, off: MT_GLOBAL_ARENA_OFF },
-        );
+        let (arena_opt, shift) = if hoist_arena {
+            let arena_val = f.new_val(Ty::I64);
+            f.blocks[BlockId::ENTRY.index()].insts.insert(
+                arena_insert_pos + 1,
+                Inst::Load { dst: arena_val, ty: Ty::I64, ptr: gstate, off: MT_GLOBAL_ARENA_OFF },
+            );
+            (Some(arena_val), 2usize)
+        } else {
+            (None, 1usize)
+        };
         for op in &mut ops {
             match op {
                 TlsOp::Single(bb, ii, _, _)
@@ -13137,14 +13255,14 @@ fn inline_mt_tls_slab_fast_paths(
                 | TlsOp::DynDealloc(bb, ii)
                 | TlsOp::DynRealloc(bb, ii, _) => {
                     if *bb == BlockId::ENTRY && *ii >= arena_insert_pos {
-                        *ii += 2;
+                        *ii += shift;
                     }
                 }
                 TlsOp::FusedSameAlloc(bb, _, run) => {
                     if *bb == BlockId::ENTRY {
                         for r in run.iter_mut() {
                             if r.0 >= arena_insert_pos {
-                                r.0 += 2;
+                                r.0 += shift;
                             }
                         }
                     }
@@ -13153,30 +13271,30 @@ fn inline_mt_tls_slab_fast_paths(
                     if *bb == BlockId::ENTRY {
                         for r in run.iter_mut() {
                             if r.0 >= arena_insert_pos {
-                                r.0 += 2;
+                                r.0 += shift;
                             }
                         }
                     }
                 }
                 TlsOp::FusedCrossOomSameAlloc { bb0, ii0, .. } => {
                     if *bb0 == BlockId::ENTRY && *ii0 >= arena_insert_pos {
-                        *ii0 += 2;
+                        *ii0 += shift;
                     }
                 }
                 TlsOp::FusedSameDealloc(bb, _, run) => {
                     if *bb == BlockId::ENTRY {
                         for r in run.iter_mut() {
                             if r.0 >= arena_insert_pos {
-                                r.0 += 2;
+                                r.0 += shift;
                             }
                         }
                     }
                 }
             }
         }
-        Some(arena_val)
+        (Some(gstate), arena_opt)
     } else {
-        None
+        (None, None)
     };
 
     ops.sort_unstable_by(|a, b| {
@@ -13992,16 +14110,20 @@ fn inline_mt_tls_slab_fast_paths(
                 stats.fused_dealloc_batches += 1;
                 stats.fused_dealloc_sites += run.len();
             }
-            TlsOp::DynAlloc(bb, ii, const_align) => {
-                // Wave 121–124: Guarded dynamic-size small (`1 <= size <= 256 B`, `const_align <= 64`) inline MT-TLS
-                // slab pop/bump fast path: 0 rounding ops for `align <= 8`, 1-op `raw_m1 | (align - 1)` for `16/32/64`,
-                // and `stride` sunk into `chk_bump_bb` (saving 7 ops on every freelist `pop_bb` hit!).
+            TlsOp::DynAlloc(bb, ii, const_align_opt) => {
+                // Wave 121–130: Guarded dynamic-size (`1 <= size <= 512 B`, ALL 10 MT-TLS classes!) inline MT-TLS
+                // slab pop/bump fast path with O(1) L1-resident LUT class/stride lookup (reusing `hoisted_gstate`!)
+                // AND dynamic `align <= 64` support (unlocking non-generic `RawVecInner::try_allocate_in`!).
                 let bank = my_bank.unwrap();
                 let bi = bb.index();
                 let ld = f.blocks[bi].loop_depth;
                 let mut orig_call = f.blocks[bi].insts.remove(ii);
-                let (sz_v, ret_val) = match &orig_call {
-                    Inst::Call(ci) => (find_gpr_arg(&ci.args, 0).unwrap(), ci.rets[0].2),
+                let (sz_v, al_v, ret_val) = match &orig_call {
+                    Inst::Call(ci) => (
+                        find_gpr_arg(&ci.args, 0).unwrap(),
+                        find_gpr_arg(&ci.args, 1).unwrap(),
+                        ci.rets[0].2,
+                    ),
                     _ => unreachable!(),
                 };
                 let slow_ptr = f.new_val(Ty::Ptr);
@@ -14025,44 +14147,106 @@ fn inline_mt_tls_slab_fast_paths(
                     else_bb: chk_sz_bb,
                 };
                 let raw_m1 = f.new_val(Ty::I64);
-                f.blocks[chk_sz_bb.index()] = Block {
-                    phis: Vec::new(),
-                    insts: vec![Inst::IntBinImm {
-                        dst: raw_m1,
-                        ty: Ty::I64,
-                        op: IntBinOp::Sub,
-                        lhs: sz_v,
-                        imm: 1,
-                    }],
-                    term: Terminator::BrICmpImm {
-                        ty: Ty::I64,
-                        op: ICmpOp::UGe,
-                        lhs: raw_m1,
-                        imm: 256,
-                        then_bb: slow_bb,
-                        else_bb: dyn_cls_bb,
-                    },
-                    loop_depth: ld,
-                    is_cold: false,
-                };
-
-                f.blocks[dyn_cls_bb.index()].loop_depth = ld;
-                let sz_m1 = if const_align <= 8 {
-                    // Every slab class (`16, 24, 32, 48, 64, 96, 128, 192, 256`) is a multiple of 8: 0 rounding ops!
-                    raw_m1
+                let sz_m1 = if let Some(const_align) = const_align_opt {
+                    f.blocks[chk_sz_bb.index()] = Block {
+                        phis: Vec::new(),
+                        insts: vec![Inst::IntBinImm {
+                            dst: raw_m1,
+                            ty: Ty::I64,
+                            op: IntBinOp::Sub,
+                            lhs: sz_v,
+                            imm: 1,
+                        }],
+                        term: Terminator::BrICmpImm {
+                            ty: Ty::I64,
+                            op: ICmpOp::UGe,
+                            lhs: raw_m1,
+                            imm: MT_SLAB_MAX_BYTES as u64,
+                            then_bb: slow_bb,
+                            else_bb: dyn_cls_bb,
+                        },
+                        loop_depth: ld,
+                        is_cold: false,
+                    };
+                    f.blocks[dyn_cls_bb.index()].loop_depth = ld;
+                    if const_align <= 8 {
+                        // Every slab class (`16..=512`) is a multiple of 8: 0 rounding ops!
+                        raw_m1
+                    } else {
+                        // Exact 1-op power-of-two rounding: `round_up(sz, align) - 1 == (sz - 1) | (align - 1)`!
+                        let em1 = f.new_val(Ty::I64);
+                        f.blocks[dyn_cls_bb.index()].insts.push(Inst::IntBinImm {
+                            dst: em1,
+                            ty: Ty::I64,
+                            op: IntBinOp::Or,
+                            lhs: raw_m1,
+                            imm: (const_align as u64) - 1,
+                        });
+                        em1
+                    }
                 } else {
-                    // Exact 1-op power-of-two rounding: `round_up(sz, align) - 1 == (sz - 1) | (align - 1)`!
+                    // Dynamic `align`: `al_m1 = align - 1; if al_m1 >= 64 -> slow_bb` catches BOTH `0` & `> 64`!
+                    let chk_al_bb = f.new_block();
+                    f.blocks[chk_sz_bb.index()] = Block {
+                        phis: Vec::new(),
+                        insts: vec![Inst::IntBinImm {
+                            dst: raw_m1,
+                            ty: Ty::I64,
+                            op: IntBinOp::Sub,
+                            lhs: sz_v,
+                            imm: 1,
+                        }],
+                        term: Terminator::BrICmpImm {
+                            ty: Ty::I64,
+                            op: ICmpOp::UGe,
+                            lhs: raw_m1,
+                            imm: MT_SLAB_MAX_BYTES as u64,
+                            then_bb: slow_bb,
+                            else_bb: chk_al_bb,
+                        },
+                        loop_depth: ld,
+                        is_cold: false,
+                    };
+                    let al_m1 = f.new_val(Ty::I64);
+                    f.blocks[chk_al_bb.index()] = Block {
+                        phis: Vec::new(),
+                        insts: vec![Inst::IntBinImm {
+                            dst: al_m1,
+                            ty: Ty::I64,
+                            op: IntBinOp::Sub,
+                            lhs: al_v,
+                            imm: 1,
+                        }],
+                        term: Terminator::BrICmpImm {
+                            ty: Ty::I64,
+                            op: ICmpOp::UGe,
+                            lhs: al_m1,
+                            imm: SLAB_MAX_ALIGN as u64,
+                            then_bb: slow_bb,
+                            else_bb: dyn_cls_bb,
+                        },
+                        loop_depth: ld,
+                        is_cold: false,
+                    };
+                    f.blocks[dyn_cls_bb.index()].loop_depth = ld;
                     let em1 = f.new_val(Ty::I64);
-                    f.blocks[dyn_cls_bb.index()].insts.push(Inst::IntBinImm {
+                    f.blocks[dyn_cls_bb.index()].insts.push(Inst::IntBin {
                         dst: em1,
                         ty: Ty::I64,
                         op: IntBinOp::Or,
                         lhs: raw_m1,
-                        imm: (const_align as u64) - 1,
+                        rhs: al_m1,
                     });
                     em1
                 };
-                let (c_idx, msb, sh, hb) = emit_branchless_slab_idx_small256(f, dyn_cls_bb, sz_m1);
+                let gstate_v = hoisted_gstate.unwrap_or_else(|| {
+                    let gs = f.new_val(Ty::Ptr);
+                    f.blocks[dyn_cls_bb.index()]
+                        .insts
+                        .push(Inst::GlobalAddr { dst: gs, kind: GlobalKind::Data(layout.state_off) });
+                    gs
+                });
+                let c_idx = emit_mt_lut_slab_idx(f, dyn_cls_bb, gstate_v, sz_m1);
                 let slot = f.new_val(Ty::Ptr);
                 let head = f.new_val(Ty::Ptr);
                 f.blocks[dyn_cls_bb.index()].insts.extend([
@@ -14091,7 +14275,7 @@ fn inline_mt_tls_slab_fast_paths(
                 };
 
                 f.blocks[chk_bump_bb.index()].loop_depth = ld;
-                let stride = emit_branchless_slab_stride_small256(f, chk_bump_bb, msb, sh, hb);
+                let stride = emit_mt_lut_slab_cap(f, chk_bump_bb, gstate_v, c_idx);
                 let bslot = f.new_val(Ty::Ptr);
                 let cur = f.new_val(Ty::I64);
                 let end = f.new_val(Ty::I64);
@@ -14240,7 +14424,7 @@ fn inline_mt_tls_slab_fast_paths(
                 stats.dyn_dealloc_fast_paths += 1;
             }
             TlsOp::DynRealloc(bb, ii, c_old_opt) => {
-                inline_one_dyn_realloc_site(f, bb, ii, c_old_opt, layout, hoisted_arena, &mut stats);
+                inline_one_dyn_realloc_site(f, bb, ii, c_old_opt, layout, hoisted_gstate, hoisted_arena, &mut stats);
             }
         }
     }
@@ -25428,5 +25612,381 @@ mod tests {
             cur_sz = next_sz;
         }
         rdl_dealloc(p_g, cur_sz, 8);
+    }
+
+    #[test]
+    fn wave130_mt_tls_l1_lut_512b_dyn_align_alloc_and_realloc_live_jit() {
+        // 1. Exhaustively verify the compile-time 64-byte L1 LUT `size_m1_div8_to_class[64]` over ALL 3,584
+        //    `(1..=512 × [1, 2, 4, 8, 16, 32, 64])` MT-TLS layout pairs + `class_to_bytes[16]` over all 15 classes!
+        let mut sz_lut = [0u8; 64];
+        for (q, slot) in sz_lut.iter_mut().enumerate() {
+            *slot = slab_class_for_layout(((q + 1) * 8) as u32, 1).unwrap() as u8;
+        }
+        for &al in &[1u32, 2, 4, 8, 16, 32, 64] {
+            for sz in 1..=MT_SLAB_MAX_BYTES {
+                let sz_m1 = (sz - 1) | (al - 1);
+                let got = sz_lut[(sz_m1 >> 3) as usize] as usize;
+                let exp = slab_class_for_layout(sz, al).unwrap();
+                assert_eq!(got, exp, "L1 LUT mismatch for sz={sz} al={al} (sz_m1={sz_m1})");
+                assert!(got < MT_SLAB_NUM_CLASSES);
+            }
+        }
+
+        // 2. Synthesize MT-TLS slab + verify ZERO `Clz` instructions in `___rdl_alloc`, `___rdl_alloc_zeroed`,
+        //    `___rdl_realloc`, AND inlined dynamic-`size` + dynamic-`align` `DynAlloc` (`RawVecInner::try_allocate_in`)!
+        let mut m = mk_empty_module();
+        m.dylibs.push("/usr/lib/libz.1.dylib".into());
+        let mut fns: Vec<Option<SsaFn>> = ["___rdl_alloc", "___rdl_alloc_zeroed", "___rdl_dealloc", "___rdl_realloc"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut ff = SsaFn::new(i as u32, name.into());
+                let b = ff.new_block();
+                ff.blocks[b.index()].term = Terminator::Ret(Vec::new());
+                Some(ff)
+            })
+            .collect();
+        let layout = synthesize_slab_rdl_fns(&mut fns, &mut m, OptTarget::Arm64Macos, false).expect("MT-TLS slab");
+        let syms = AllocSymbols::from_module(&m, &fns);
+
+        // Verify ZERO `Clz` in the hot blocks of `___rdl_alloc`, `___rdl_alloc_zeroed`, `___rdl_realloc`!
+        for fid in [0usize, 1, 3] {
+            let ff = fns[fid].as_ref().unwrap();
+            let hot_clz = ff
+                .blocks
+                .iter()
+                .filter(|b| !b.is_cold)
+                .flat_map(|b| b.insts.iter())
+                .filter(|i| matches!(i, Inst::IntUn { op: IntUnOp::Clz, .. }))
+                .count();
+            assert_eq!(hot_clz, 0, "MT-TLS {} must use O(1) L1 LUT, ZERO hot Clz!", ff.name);
+        }
+
+        // Helper 4: Non-generic `RawVecInner`-style dynamic-`size` + dynamic-`align` alloc + dealloc loop!
+        // `fn run_dyn_al(sz: u64, al: u64, iters: u64, out_last: *mut *mut u8) -> u64`
+        let mut f_dyn = SsaFn::new(4, "_w130_rawvec_dyn_align_loop".into());
+        let b_ent = f_dyn.new_block();
+        let b_lp = f_dyn.new_block();
+        let b_ex = f_dyn.new_block();
+        f_dyn.blocks[b_lp.index()].loop_depth = 1;
+        let sz_p = f_dyn.new_val(Ty::I64);
+        let al_p = f_dyn.new_val(Ty::I64);
+        let n_p = f_dyn.new_val(Ty::I64);
+        let out_p = f_dyn.new_val(Ty::Ptr);
+        let c0 = f_dyn.new_val(Ty::I64);
+        let c77 = f_dyn.new_val(Ty::I64);
+        f_dyn.params.extend([
+            (AbiReg::Gpr(0), Ty::I64, sz_p),
+            (AbiReg::Gpr(1), Ty::I64, al_p),
+            (AbiReg::Gpr(2), Ty::I64, n_p),
+            (AbiReg::Gpr(3), Ty::Ptr, out_p),
+        ]);
+        f_dyn.blocks[b_ent.index()].insts.extend([
+            Inst::Param { dst: sz_p, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: al_p, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: n_p, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: out_p, ty: Ty::Ptr, reg: AbiReg::Gpr(3) },
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+            Inst::Const { dst: c77, ty: Ty::I64, val: 77 },
+        ]);
+        f_dyn.blocks[b_ent.index()].term = Terminator::Jump(b_lp);
+
+        let iv = f_dyn.new_val(Ty::I64);
+        let acc = f_dyn.new_val(Ty::I64);
+        let iv_n = f_dyn.new_val(Ty::I64);
+        let acc_n = f_dyn.new_val(Ty::I64);
+        let ptr = f_dyn.new_val(Ty::Ptr);
+        let ld = f_dyn.new_val(Ty::I8);
+        let ldz = f_dyn.new_val(Ty::I64);
+        let c77_8 = f_dyn.new_val(Ty::I8);
+        f_dyn.blocks[b_lp.index()].phis.extend([
+            Phi { dst: iv, ty: Ty::I64, args: vec![(b_ent, c0), (b_lp, iv_n)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(b_ent, c0), (b_lp, acc_n)] },
+        ]);
+        f_dyn.blocks[b_lp.index()].insts.extend([
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, sz_p), (AbiReg::Gpr(1), Ty::I64, al_p)],
+                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, ptr)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Trunc { dst: c77_8, dst_ty: Ty::I8, src: c77, src_ty: Ty::I64 },
+            Inst::Store { ty: Ty::I8, ptr, off: 0, val: c77_8 },
+            Inst::Load { dst: ld, ty: Ty::I8, ptr, off: 0 },
+            Inst::ZExt { dst: ldz, dst_ty: Ty::I64, src: ld, src_ty: Ty::I8 },
+            Inst::Store { ty: Ty::Ptr, ptr: out_p, off: 0, val: ptr },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![
+                    (AbiReg::Gpr(0), Ty::Ptr, ptr),
+                    (AbiReg::Gpr(1), Ty::I64, sz_p),
+                    (AbiReg::Gpr(2), Ty::I64, al_p),
+                ],
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::IntBin { dst: acc_n, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: ldz },
+            Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ]);
+        f_dyn.blocks[b_lp.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::ULt,
+            lhs: iv_n,
+            rhs: n_p,
+            then_bb: b_lp,
+            else_bb: b_ex,
+        };
+        f_dyn.blocks[b_ex.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc_n)]);
+
+        let st = inline_slab_fast_paths_with_enabled(&mut f_dyn, &syms, layout, true);
+        assert_eq!(st.dyn_alloc_fast_paths, 1, "dynamic-align RawVecInner::try_allocate_in MUST inline!");
+        assert_eq!(st.dyn_dealloc_fast_paths, 1);
+        let loop_gstate = f_dyn
+            .blocks
+            .iter()
+            .filter(|b| b.loop_depth >= 1)
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i, Inst::GlobalAddr { .. }))
+            .count();
+        assert_eq!(loop_gstate, 0, "hoisted gstate must leave ZERO GlobalAddr inside the loop!");
+        let any_clz = f_dyn
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i, Inst::IntUn { op: IntUnOp::Clz, .. }))
+            .count();
+        assert_eq!(any_clz, 0, "inlined DynAlloc must use O(1) L1 LUT, ZERO Clz!");
+        verify_all(&f_dyn);
+
+        // Helper 5: reads `arena_base`.
+        let mut f_ar = SsaFn::new(5, "_w130_arena".into());
+        let ba = f_ar.new_block();
+        let gs = f_ar.new_val(Ty::Ptr);
+        let ab = f_ar.new_val(Ty::I64);
+        f_ar.blocks[ba.index()].insts.extend([
+            Inst::GlobalAddr { dst: gs, kind: GlobalKind::Data(layout.state_off) },
+            Inst::Load { dst: ab, ty: Ty::I64, ptr: gs, off: MT_GLOBAL_ARENA_OFF },
+        ]);
+        f_ar.blocks[ba.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ab)]);
+
+        let mut all: Vec<SsaFn> = fns.into_iter().flatten().collect();
+        all.push(f_dyn);
+        all.push(f_ar);
+        let jit = jit_compile_module(&mut m, &all);
+        let run_dyn: extern "C" fn(u64, u64, u64, *mut *mut u8) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w130_rawvec_dyn_align_loop")).unwrap() as usize) };
+        let get_arena: extern "C" fn() -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w130_arena")).unwrap() as usize) };
+
+        // Live Apple Silicon `MAP_JIT` execution across `1..=512 B` (incl. `300 B` & `512 B`!), `align = 1..=64`
+        // (in-slab!), AND `size = 513, 1024` / `align = 128, 256` (clean xzone / posix_memalign fallback!)
+        for &al in &[1u64, 2, 4, 8, 16, 32, 64, 128, 256] {
+            for &sz in &[1u64, 16, 17, 24, 48, 64, 128, 256, 300, 512, 513, 1024] {
+                let mut lp: *mut u8 = std::ptr::null_mut();
+                let got = run_dyn(sz, al, 8, &mut lp);
+                assert_eq!(got, 77 * 8, "sz={sz} al={al}");
+                assert!(!lp.is_null() && (lp as usize) % (al as usize) == 0, "align fail sz={sz} al={al}");
+                let arena = get_arena() as usize;
+                if sz <= MT_SLAB_MAX_BYTES as u64 && al <= SLAB_MAX_ALIGN as u64 {
+                    let exp_c = slab_class_for_layout(sz as u32, al as u32).unwrap();
+                    assert_eq!(
+                        ((lp as usize).wrapping_sub(arena)) >> SLAB_CLASS_SHIFT,
+                        exp_c,
+                        "dyn-align inline DynAlloc (sz={sz}, al={al}) MUST land in exact class {exp_c}!"
+                    );
+                } else {
+                    assert!(
+                        (lp as usize).wrapping_sub(arena) >= MT_SLAB_TOTAL_SPAN as usize,
+                        "sz={sz} al={al} MUST fall back to xzone/posix_memalign!"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave130b_fused_dealloc_rejects_intervening_load_no_uaf_st_and_mt_live_jit() {
+        // Exact `#3356` (`regex-syntax-0.8.8` `analysis_static_captures_len`) UAF regression guard:
+        // `p0 = alloc(64); p1 = alloc(64); *p1 = MAGIC; dealloc(p0); v = *p1; dealloc(p1); return v`
+        // MUST NEVER hoist `dealloc(p1)` above `v = *p1` (which overwrites `[p1 + 0]` with freelist `next`)!
+        for is_mt in [false, true] {
+            let mut m = mk_empty_module();
+            if is_mt {
+                m.dylibs.push("/usr/lib/libz.1.dylib".into());
+            }
+            let mut fns: Vec<Option<SsaFn>> = ["___rdl_alloc", "___rdl_alloc_zeroed", "___rdl_dealloc", "___rdl_realloc"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let mut ff = SsaFn::new(i as u32, name.into());
+                    let b = ff.new_block();
+                    ff.blocks[b.index()].term = Terminator::Ret(Vec::new());
+                    Some(ff)
+                })
+                .collect();
+            let layout = synthesize_slab_rdl_fns(&mut fns, &mut m, OptTarget::Arm64Macos, false).expect("slab");
+            let syms = AllocSymbols::from_module(&m, &fns);
+
+            let mut f = SsaFn::new(4, "_w130b_no_uaf_dealloc".into());
+            let b = f.new_block();
+            let c64 = f.new_val(Ty::I64);
+            let c8 = f.new_val(Ty::I64);
+            let magic = f.new_val(Ty::I64);
+            let p0 = f.new_val(Ty::Ptr);
+            let p1 = f.new_val(Ty::Ptr);
+            let loaded = f.new_val(Ty::I64);
+            f.blocks[b.index()].insts.extend([
+                Inst::Const { dst: c64, ty: Ty::I64, val: 64 },
+                Inst::Const { dst: c8, ty: Ty::I64, val: 8 },
+                Inst::Const { dst: magic, ty: Ty::I64, val: 0x1234_5678_9ABC_DEF0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, c64), (AbiReg::Gpr(1), Ty::I64, c8)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p0)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(0),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, c64), (AbiReg::Gpr(1), Ty::I64, c8)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p1)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::Store { ty: Ty::I64, ptr: p1, off: 0, val: magic },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![
+                        (AbiReg::Gpr(0), Ty::Ptr, p0),
+                        (AbiReg::Gpr(1), Ty::I64, c64),
+                        (AbiReg::Gpr(2), Ty::I64, c8),
+                    ],
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                // Intervening Load from `p1` BEFORE `dealloc(p1)` MUST block `FusedDealloc`!
+                Inst::Load { dst: loaded, ty: Ty::I64, ptr: p1, off: 0 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![
+                        (AbiReg::Gpr(0), Ty::Ptr, p1),
+                        (AbiReg::Gpr(1), Ty::I64, c64),
+                        (AbiReg::Gpr(2), Ty::I64, c8),
+                    ],
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ]);
+            f.blocks[b.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, loaded)]);
+
+            let st = inline_slab_fast_paths_with_enabled(&mut f, &syms, layout, true);
+            assert_eq!(st.fused_dealloc_batches, 0, "is_mt={is_mt}: intervening Load MUST block FusedDealloc (no UAF!)");
+            verify_all(&f);
+
+            let mut all: Vec<SsaFn> = fns.into_iter().flatten().collect();
+            all.push(f);
+            let jit = jit_compile_module(&mut m, &all);
+            let run: extern "C" fn() -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w130b_no_uaf_dealloc")).unwrap() as usize) };
+            for _ in 0..8 {
+                assert_eq!(
+                    run(),
+                    0x1234_5678_9ABC_DEF0,
+                    "is_mt={is_mt}: Load between dealloc(p0) and dealloc(p1) MUST NOT see freelist next ptr!"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave130c_i128_overflow_never_folded_by_alloc_opt_const_eval_or_prune_live_jit() {
+        // Exact `#3399`/`#3402` (`serde_json-1.0.157` `test_integer128_to_value`) P0 regression guard:
+        // `u128::from(u64::MAX) + 1` wraps low 64 bits to `0`, so 64-bit `cval`/`eval_int_bin`/`eval_cmp`
+        // MUST reject `Ty::I128` (`!ty.is_scalar_gpr()`) and NEVER mis-fold `BrICmp(I128, ULt, u64::MAX, 2^64)`!
+        assert_eq!(eval_int_bin(Ty::I128, IntBinOp::Add, u64::MAX, 1), None);
+
+        let mut m = mk_empty_module();
+        let imp_malloc = m.import("_malloc").0;
+        let imp_free = m.import("_free").0;
+        let syms = AllocSymbols::from_module(&m, &[]);
+
+        let mut f = SsaFn::new(0, "_w130c_i128_no_trunc".into());
+        let b_ent = f.new_block();
+        let b_err = f.new_block();
+        let b_ok = f.new_block();
+        let slot128 = f.new_slot(16, 16, u32::MAX);
+
+        let c_max = f.new_val(Ty::I64);
+        let c_one = f.new_val(Ty::I64);
+        let z_max = f.new_val(Ty::I128);
+        let z_one = f.new_val(Ty::I128);
+        let sum128 = f.new_val(Ty::I128);
+        let ld128 = f.new_val(Ty::I128);
+        let c32 = f.new_val(Ty::I64);
+        let p = f.new_val(Ty::Ptr);
+        f.blocks[b_ent.index()].insts.extend([
+            Inst::Const { dst: c_max, ty: Ty::I64, val: u64::MAX },
+            Inst::Const { dst: c_one, ty: Ty::I64, val: 1 },
+            Inst::ZExt { dst: z_max, dst_ty: Ty::I128, src: c_max, src_ty: Ty::I64 },
+            Inst::ZExt { dst: z_one, dst_ty: Ty::I128, src: c_one, src_ty: Ty::I64 },
+            Inst::IntBin { dst: sum128, ty: Ty::I128, op: IntBinOp::Add, lhs: z_max, rhs: z_one },
+            Inst::SlotStore { ty: Ty::I128, slot: slot128, off: 0, val: sum128 },
+            Inst::SlotLoad { dst: ld128, ty: Ty::I128, slot: slot128, off: 0 },
+            // Include a dummy alloc+free so `promote_heap_to_stack` runs `prune_dead_const_slot_branches`!
+            Inst::Const { dst: c32, ty: Ty::I64, val: 32 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(imp_malloc),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, c32)],
+                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Ext(imp_free),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ]);
+        f.blocks[b_ent.index()].term = Terminator::BrICmp {
+            ty: Ty::I128,
+            op: ICmpOp::ULt,
+            lhs: z_max,
+            rhs: ld128,
+            then_bb: b_err,
+            else_bb: b_ok,
+        };
+        let r_err = f.new_val(Ty::I64);
+        let r_ok = f.new_val(Ty::I64);
+        f.blocks[b_err.index()].insts.push(Inst::Const { dst: r_err, ty: Ty::I64, val: 1 });
+        f.blocks[b_err.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_err)]);
+        f.blocks[b_ok.index()].insts.push(Inst::Const { dst: r_ok, ty: Ty::I64, val: 0 });
+        f.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_ok)]);
+
+        let rpo = f.rpo();
+        let cval = eval_rpo_consts(&f, &rpo);
+        assert_eq!(cval[z_max.index()], None, "Ty::I128 ZExt MUST NOT populate 64-bit cval!");
+        assert_eq!(cval[sum128.index()], None, "Ty::I128 IntBin MUST NOT populate 64-bit cval!");
+        assert_eq!(cval[ld128.index()], None, "Ty::I128 SlotLoad MUST NOT populate 64-bit cval!");
+
+        assert!(
+            !prune_dead_const_slot_branches(&mut f, &syms),
+            "prune_dead_const_slot_branches MUST NOT fold Ty::I128 BrICmp!"
+        );
+        assert!(matches!(f.blocks[b_ent.index()].term, Terminator::BrICmp { ty: Ty::I128, .. }));
+
+        let _ = promote_heap_to_stack(&mut f, &syms, &m.imports, None, None);
+        assert!(matches!(f.blocks[b_ent.index()].term, Terminator::BrICmp { ty: Ty::I128, .. }));
+        verify_all(&f);
+
+        let jit = jit_compile_module(&mut m, &[f]);
+        let run: extern "C" fn() -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w130c_i128_no_trunc")).unwrap() as usize) };
+        assert_eq!(run(), 1, "u64::MAX < (u128::from(u64::MAX) + 1) MUST take then_bb (1), NEVER 0!");
     }
 }

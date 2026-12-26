@@ -470,3 +470,297 @@ pub fn headline(e: &Error) -> &'static str {
         code_name(e.code)
     }
 }
+
+#[cfg(test)]
+mod w122_tests {
+    use super::*;
+    use concorde_check::cx::{Chk, Lang};
+    use concorde_check::exec::Verdict;
+    use concorde_ty::solve_cpu::Solver;
+
+    /// Wave 122 ecosystem borrowck regressions (`quick-xml`, `clap_builder`, `twox-hash`, `subtle`, `async-channel`).
+    #[test]
+    fn wave122_ecosystem_borrowck_regressions() {
+        let src = r#"
+use core::ops::Neg;
+use core::pin::Pin;
+
+// 1. quick-xml: `for a in self.attributes().with_checks(false)` (`&mut I` where `I: Iterator`).
+pub struct Attr<'a>(pub &'a str);
+pub struct Attributes<'a> { s: &'a str, done: bool }
+impl<'a> Attributes<'a> {
+    pub fn with_checks(&mut self, _v: bool) -> &mut Attributes<'a> { self }
+}
+impl<'a> Iterator for Attributes<'a> {
+    type Item = Result<Attr<'a>, ()>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done { None } else { self.done = true; Some(Ok(Attr(self.s))) }
+    }
+}
+pub struct BytesStart(pub String);
+pub mod m_qxml {
+    use super::*;
+    impl BytesStart {
+        pub fn attributes(&self) -> Attributes<'_> { Attributes { s: &self.0, done: false } }
+        pub fn try_get_attribute<'a>(&'a self) -> Result<Option<Attr<'a>>, ()> {
+            for a in self.attributes().with_checks(false) {
+                let a = a?;
+                return Ok(Some(a));
+            }
+            Ok(None)
+        }
+    }
+}
+
+// 2. clap_builder: `.chain(temp_vec.iter().flat_map(|x| x.args.iter())).find(...)`.
+pub struct Arg(pub u32);
+pub struct Cmd { pub args: Vec<Arg>, pub subs: Vec<Cmd> }
+pub mod m_clap {
+    use super::*;
+    impl Cmd {
+        fn get_subs(&self) -> Vec<&Cmd> { self.subs.iter().collect() }
+        pub fn find_global(&self, id: u32) -> Option<&Arg> {
+            self.args
+                .iter()
+                .chain(self.get_subs().iter().flat_map(|x| x.args.iter()))
+                .find(|a| a.0 == id)
+        }
+    }
+}
+
+// 3. twox-hash: `let (buffered, data) = self.buf.extend(data); ... self.buf.set(data);`.
+pub struct Buf(pub [u8; 16]);
+impl Buf {
+    pub fn extend<'d>(&mut self, data: &'d [u8]) -> (Option<&[u8; 16]>, &'d [u8]) { (Some(&self.0), data) }
+    pub fn set(&mut self, _data: &[u8]) {}
+}
+pub struct Hasher { pub buf: Buf, pub acc: u8 }
+pub mod m_twox {
+    use super::*;
+    impl Hasher {
+        pub fn write(&mut self, data: &[u8]) {
+            let (buffered, data) = self.buf.extend(data);
+            if let Some(&lanes) = buffered {
+                self.acc ^= lanes[0];
+            }
+            self.buf.set(data);
+        }
+    }
+}
+
+// 4. subtle: `x as &T` on `x: &mut T` is an implicit reborrow, not a move.
+pub fn subtle_cast_reborrow<T>(x: &mut T) -> &mut T
+where
+    for<'a> &'a T: Neg<Output = T>,
+{
+    let _ = -(x as &T);
+    x
+}
+
+// 5. async-channel (pin-project-lite): closure casting `self as *mut Self` reborrows, not moves.
+pub struct PinnedRecv(u32);
+fn use_ptr(_p: &mut *mut PinnedRecv) {}
+pub fn async_channel_pin_drop(this: &mut PinnedRecv) -> Pin<&mut PinnedRecv> {
+    let _ = || use_ptr(&mut (this as *mut PinnedRecv));
+    unsafe { Pin::new_unchecked(this) }
+}
+
+// 6. textwrap: `for l in &mut lines` (`&mut Lines<'a>`) borrows `s`, not `&mut lines`.
+pub fn textwrap_for_mut_lines(s: &str) -> (&str, &str) {
+    let mut lines = s.lines();
+    let mut first = "";
+    for l in &mut lines {
+        first = l;
+        break;
+    }
+    let mut second = "";
+    for l in &mut lines {
+        second = l;
+    }
+    (first, second)
+}
+
+// 7. ratatui-widgets: `for item in current_line` where `current_line: &mut I` (`I: tk::PARAM`).
+pub fn ratatui_for_mut_param_iter<'a, I>(current_line: &mut I) -> Vec<&'a str>
+where
+    I: Iterator<Item = &'a str>,
+{
+    let mut out = Vec::new();
+    for item in current_line {
+        out.push(item);
+    }
+    out
+}
+
+// 8. nom-8.0.0: `fill(..., &mut buf).parse(i)?` (`impl Parser<I, Output = (), Error = E> + 'a`).
+pub trait NomParser<Input> {
+    type Output;
+    type Error;
+    fn parse(&mut self, input: Input) -> Result<(Input, Self::Output), Self::Error>;
+}
+pub struct Fill<'a, F, O> { parser: F, buf: &'a mut [O] }
+impl<'a, I: Clone, F: NomParser<I, Output = O>, O> NomParser<I> for Fill<'a, F, O> {
+    type Output = ();
+    type Error = F::Error;
+    fn parse(&mut self, input: I) -> Result<(I, ()), F::Error> {
+        let _ = (&self.parser, &self.buf);
+        Ok((input, ()))
+    }
+}
+pub fn nom_fill<'a, I: Clone, E, F: NomParser<I, Error = E> + 'a>(
+    parser: F,
+    buf: &'a mut [<F as NomParser<I>>::Output],
+) -> impl NomParser<I, Output = (), Error = E> + 'a {
+    Fill { parser, buf }
+}
+pub struct ByteParser;
+impl<'a> NomParser<&'a [u8]> for ByteParser {
+    type Output = &'a [u8];
+    type Error = &'a [u8];
+    fn parse(&mut self, input: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), &'a [u8]> {
+        Ok((input, input))
+    }
+}
+pub fn nom8_fill_pair(i: &[u8]) -> Result<(&[u8], [&[u8]; 2]), &[u8]> {
+    let mut buf = [&[][..], &[][..]];
+    let (i, _) = nom_fill(ByteParser, &mut buf).parse(i)?;
+    Ok((i, buf))
+}
+
+// 9. nom-7.1.3: `impl<'a> InputIter for &'a [u8; 4]` calling `(&self[..]).iter_indices()`.
+pub trait NomInputIter {
+    type Item;
+    type Iter: Iterator<Item = (usize, Self::Item)>;
+    type IterElem: Iterator<Item = Self::Item>;
+    fn iter_indices(&self) -> Self::Iter;
+    fn iter_elements(&self) -> Self::IterElem;
+}
+pub mod m_nom7 {
+    use super::NomInputIter;
+    impl<'a> NomInputIter for &'a [u8] {
+        type Item = u8;
+        type Iter = core::iter::Enumerate<Self::IterElem>;
+        type IterElem = core::iter::Copied<core::slice::Iter<'a, u8>>;
+        fn iter_indices(&self) -> Self::Iter { self.iter_elements().enumerate() }
+        fn iter_elements(&self) -> Self::IterElem { self.iter().copied() }
+    }
+    impl<'a> NomInputIter for &'a [u8; 4] {
+        type Item = u8;
+        type Iter = core::iter::Enumerate<Self::IterElem>;
+        type IterElem = core::iter::Copied<core::slice::Iter<'a, u8>>;
+        fn iter_indices(&self) -> Self::Iter { (&self[..]).iter_indices() }
+        fn iter_elements(&self) -> Self::IterElem { (&self[..]).iter_elements() }
+    }
+}
+
+// 10. petgraph `dinics.rs:178`: `find_augmenting_path(&network, ..., level_edges, visited, &mut edge_to)`
+// where `G = &'local G_outer`, while `&mut [Vec<G_outer::EdgeRef>]` / `&mut G_outer::Map` carry only `G_outer`.
+pub trait PetGraph {
+    type EdgeRef: Copy;
+    type Map;
+}
+impl<'a, G: PetGraph> PetGraph for &'a G {
+    type EdgeRef = G::EdgeRef;
+    type Map = G::Map;
+}
+fn pet_augment<G: PetGraph>(
+    _network: G,
+    _level_edges: &mut [Vec<G::EdgeRef>],
+    _visited: &mut G::Map,
+    _edge_to: &mut [Option<G::EdgeRef>],
+) -> bool {
+    false
+}
+pub fn petgraph_dinics_blocking_flow<G: PetGraph>(
+    network: G,
+    level_edges: &mut [Vec<G::EdgeRef>],
+    visited: &mut G::Map,
+) {
+    let mut edge_to: Vec<Option<G::EdgeRef>> = Vec::new();
+    while pet_augment(&network, level_edges, visited, &mut edge_to) {}
+}
+"#;
+        let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+        let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        let library = std::path::PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
+        let path = std::env::temp_dir().join(format!("concorde_w122_bck_{}.rs", std::process::id()));
+        std::fs::write(&path, src).expect("write temp crate");
+        let mut opts = concorde_front::Options::new(library);
+        opts.lazy = true;
+        opts.bodies = true;
+        opts.lazy_std_bodies = true;
+        opts.user = Some(concorde_load::UserCrate {
+            name: "w122_bck".into(),
+            root: path.clone(),
+            edition: 2021,
+            debug: true,
+            features: vec![],
+            cfgs: vec![],
+        });
+        let mut world = concorde_front::run(&opts, std::time::Instant::now())
+            .expect("front")
+            .into_world()
+            .expect("world");
+        let want: Vec<String> = [
+            "w122_bck::m_qxml::{impl#0}::try_get_attribute",
+            "w122_bck::m_clap::{impl#0}::find_global",
+            "w122_bck::m_twox::{impl#0}::write",
+            "w122_bck::subtle_cast_reborrow",
+            "w122_bck::async_channel_pin_drop",
+            "w122_bck::textwrap_for_mut_lines",
+            "w122_bck::ratatui_for_mut_param_iter",
+            "w122_bck::nom8_fill_pair",
+            "w122_bck::m_nom7::{impl#1}::iter_indices",
+            "w122_bck::m_nom7::{impl#1}::iter_elements",
+            "w122_bck::petgraph_dinics_blocking_flow",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let prep = concorde_check::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
+        let _ = std::fs::remove_file(&path);
+
+        let lang = Lang::new(&prep.facts);
+        assert_eq!(prep.bodies.len(), want.len(), "paths={:?}", prep.body_paths);
+        let body_refs: Vec<&concorde_check::ast::Body> = prep.bodies.iter().collect();
+        let user_paths: Vec<&str> = prep.body_paths.iter().map(String::as_str).collect();
+        let mut chk = Chk::new(&prep.facts, &prep.sworld, Solver::new(&prep.sworld, prep.tcx), &lang, body_refs);
+        chk.run();
+        let (typed, verdicts) = chk.typed_with_verdicts(false);
+        for (p, v) in user_paths.iter().zip(&verdicts) {
+            assert_eq!(v, &Verdict::Clean, "typeck failed for {p}: {v:?}");
+        }
+        let snap = tyq::Snapshot::from_tcx(&chk.s.tcx);
+        let (ents, pool) = (snap.ents(), snap.pool());
+        let copy_impls = tyq::copy_impls(&prep.sworld, ents);
+        let drop_adts = tyq::drop_adts(&prep.sworld, ents, &prep.facts.lifetimes);
+        let (fn_calls, boxed) = Cx::fn_calls_and_boxed(&prep.facts);
+        let tys = tyq::Tys {
+            ents,
+            pool,
+            w: &prep.sworld,
+            lifetimes: &prep.facts.lifetimes,
+            boxed,
+            copy_trait: prep.sworld.lang_def[concorde_ty::solve_cpu::consts::lk::COPY as usize - 1],
+            copy_impls: &copy_impls,
+            drop_adts: &drop_adts,
+        };
+        let ast = &world.corpus.parsed.ast;
+        let ar = sig::Arena {
+            head: ast.head.as_slice(),
+            size: ast.size.as_slice(),
+            payload: ast.payload.as_slice(),
+            sym_static: prep.facts.sym_static,
+            sym_anon: prep.facts.sym_anon,
+            sym_self: sig::SYM_SELF,
+        };
+        let cx = Cx { tys, f: &prep.facts, w: &prep.sworld, ar, show: None, fn_calls, timing: false };
+        let typed_arcs: Vec<Arc<TypedBody>> = typed.into_iter().map(Arc::new).collect();
+        let which = vec![true; typed_arcs.len()];
+        let (errs, _) = check_all(&cx, &typed_arcs, &which, 1);
+        for be in &errs {
+            let p = user_paths[be.index];
+            assert!(be.errors.is_empty(), "borrowck failed for {p}: {:?}", be.errors);
+        }
+    }
+}

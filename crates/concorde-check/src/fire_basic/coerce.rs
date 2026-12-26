@@ -539,7 +539,10 @@ impl Chk<'_> {
             && self.arg_of_expected_call(p.node)
             && (self.is_unresolved_var(sa)
                 || self.kind(sa) == tk::ARRAY
-                || (self.deref_step(bi, sa).is_some() && !self.points_to_unsized(sa)))
+                || (self.deref_step(bi, sa).is_some()
+                    && !(self.points_to_unsized(sa)
+                        && self.kind(sa) == tk::ADT
+                        && self.adt_coerces(self.ent(sa)[1]))))
         {
             return Fire::Wait;
         }
@@ -725,7 +728,8 @@ impl Chk<'_> {
         Some((a, b, pa != pb))
     }
 
-    /// `Pin<P<X>>` to `Pin<P<dyn ..>>` with the same pointer ADT `P` (a box): the pointees `(X, dyn ..)`.
+    /// `Pin<P<X>>` to `Pin<P<dyn ..>>` with the same pointer ADT `P` (a box) or reference (`Pin<&mut F>` ->
+    /// `Pin<&mut dyn Future>`, `Pin<&F>` -> `Pin<&dyn Future>`): the pointees `(X, dyn ..)`.
     pub(super) fn pin_unsize(&mut self, from: u32, to: u32) -> Option<(u32, u32)> {
         let (ef, et) = (self.ent(from), self.ent(to));
         let pin = self.lang.pin;
@@ -735,10 +739,16 @@ impl Chk<'_> {
         let (x, y) = (*self.list_ref(ef[2]).first()?, *self.list_ref(et[2]).first()?);
         let (x, y) = (self.shallow(x), self.shallow(y));
         let (ex, ey) = (self.ent(x), self.ent(y));
-        if ex[0] != tk::ADT || ey[0] != tk::ADT || ex[1] != ey[1] {
+        let (px, py) = if ex[0] == tk::ADT && ey[0] == tk::ADT && ex[1] == ey[1] {
+            (*self.list_ref(ex[2]).first()?, *self.list_ref(ey[2]).first()?)
+        } else if matches!(ex[0], tk::REF | tk::REF_MUT)
+            && matches!(ey[0], tk::REF | tk::REF_MUT)
+            && (ex[0] == ey[0] || (ex[0] == tk::REF_MUT && ey[0] == tk::REF))
+        {
+            (ex[1], ey[1])
+        } else {
             return None;
-        }
-        let (px, py) = (*self.list_ref(ex[2]).first()?, *self.list_ref(ey[2]).first()?);
+        };
         let (px, py) = (self.shallow(px), self.shallow(py));
         let to_dyn = self.kind(py) == tk::DYN && self.kind(px) != tk::DYN;
         let upcast_dyn = self.kind(px) == tk::DYN
@@ -906,12 +916,32 @@ impl Chk<'_> {
     }
 
     /// The same ADT whose first argument's tail is still a variable on the source side and unsized (a slice, `str`,
-    /// `dyn`, a struct ending in one) on the target side: the coercion may be an unsizing (`Box<[T; N]>` to
-    /// `Box<[T]>`, `Box<S<A16>>` to `Box<S<dyn Tr>>`), so it waits for the source.
+    /// `dyn`, a struct ending in one) — or a nested `CoerceUnsized` smart pointer / reference / raw pointer to one
+    /// (`Pin<?P>` to `Pin<Box<dyn Future>>`, `Pin<&[T]>`) — on the target side: the coercion may be an unsizing
+    /// (`Box<[T; N]>` to `Box<[T]>`, `Box<S<A16>>` to `Box<S<dyn Tr>>`, `Pin<Box<F>>` to `Pin<Box<dyn Future>>`),
+    /// so it waits for the source.
     fn waits_for_unsize_source(&mut self, from: u32, to: u32) -> bool {
         let Some((x, y)) = self.coerce_adt_first_args(from, to) else { return false };
         let tail = self.struct_tail(x);
-        self.is_unresolved_var(tail) && self.unsized_tail(y)
+        if !self.is_unresolved_var(tail) {
+            return false;
+        }
+        if self.unsized_tail(y) {
+            return true;
+        }
+        // `Pin<?P>` -> `Pin<Box<dyn Future>>` / `Pin<&[T]>`: `Pin` propagates `CoerceUnsized` through its pointer.
+        // Only `Pin` does this (`Box<Box<T>>` does NOT unsize to `Box<Box<dyn Tr>>`: `ahash`'s `Box::new(Box::new(..))`).
+        if self.ent(from)[1] != self.lang.pin {
+            return false;
+        }
+        let sy = self.shallow(y);
+        match self.kind(sy) {
+            tk::ADT if self.adt_coerces(self.ent(sy)[1]) => {
+                self.list_ref(self.ent(sy)[2]).first().copied().is_some_and(|p| self.unsized_tail(p))
+            }
+            tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT => self.unsized_tail(self.ent(sy)[1]),
+            _ => false,
+        }
     }
 
     /// `Box<[T; N]>` to `Box<[T]>` (a smart pointer of an array to the same of a slice).

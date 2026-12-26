@@ -3009,6 +3009,10 @@ pub fn prove_exotic_equiv(orig: &ExoticProg, cand: &ExoticProg, conflict_budget:
     }
 
     // Full bit-blasted AIG miter + Tseitin CNF + 1-UIP CDCL SAT proof.
+    if crate::prover::is_past_deadline() {
+        crate::prover::record_given_up();
+        return ExoticProveResult::Unknown;
+    }
     let bits = w.bits();
     let mut aig = ExoticAig::new();
     let mut in_bits: Vec<Vec<u32>> = Vec::with_capacity(n_in);
@@ -3044,6 +3048,10 @@ pub fn prove_exotic_equiv(orig: &ExoticProg, cand: &ExoticProg, conflict_budget:
     }
 
     for d in diffs {
+        if crate::prover::is_past_deadline() {
+            crate::prover::record_given_up();
+            return ExoticProveResult::Unknown;
+        }
         let (mut solver, aig_to_sat) = aig.to_cnf(d);
         match solver.solve(conflict_budget) {
             SatOut::Unsat => {}
@@ -3094,6 +3102,10 @@ pub fn prove_exotic_dag_equiv(
     }
     let w = orig.width;
     let n_in = orig.n_inputs as usize;
+    if crate::prover::is_past_deadline() {
+        crate::prover::record_given_up();
+        return ExoticProveResult::Unknown;
+    }
     let bits = w.bits();
     let mut aig = ExoticAig::new();
     let mut in_bits: Vec<Vec<u32>> = Vec::with_capacity(n_in);
@@ -3129,6 +3141,10 @@ pub fn prove_exotic_dag_equiv(
         return ExoticProveResult::Proven;
     }
     for d in diffs {
+        if crate::prover::is_past_deadline() {
+            crate::prover::record_given_up();
+            return ExoticProveResult::Unknown;
+        }
         let (mut solver, aig_to_sat) = aig.to_cnf(d);
         match solver.solve(conflict_budget) {
             SatOut::Unsat => {}
@@ -5655,11 +5671,21 @@ impl CdclSat {
         if self.unsat {
             return SatOut::Unsat;
         }
+        if crate::prover::is_past_deadline() {
+            crate::prover::record_given_up();
+            return SatOut::Unknown;
+        }
         let mut total_conflicts = 0u32;
         let mut restart_conflicts = 0u32;
         let mut restart_idx = 1u32;
         let mut restart_lim = luby_seq(restart_idx) * 100;
+        let mut steps = 0u32;
         loop {
+            steps = steps.wrapping_add(1);
+            if (steps & 63) == 0 && crate::prover::is_past_deadline() {
+                crate::prover::record_given_up();
+                return SatOut::Unknown;
+            }
             if let Some(confl) = self.propagate() {
                 total_conflicts += 1;
                 restart_conflicts += 1;

@@ -215,6 +215,10 @@ impl Chk<'_> {
                     if idx_class_int && idx_ty == Self::usize_ty() {
                         self.unify(it, idx_ty);
                     }
+                    if st == Status::Ambig {
+                        let l = self.s.tcx.intern_list(&[s, idx_ty]);
+                        self.push(pk::OBLIG, bi, NONE, self.lang.index, l, 0);
+                    }
                     let out = self.fresh();
                     let idx_out = if self.lang.index_output != 0 {
                         self.lang.index_output
@@ -445,8 +449,18 @@ impl Chk<'_> {
                     }
                 }
             }
+            let sl_ = self.shallow(l);
+            let decided_upstream = self.is_unresolved_var(sl_)
+                && self.has_live_pend(p.body, |s, j, q| {
+                    j != i
+                        && ((q.kind == pk::PROJ && s.shallow(q.b) == sl_)
+                            || (matches!(q.kind, pk::BINOP | pk::UNOP | pk::INDEX | pk::CALL | pk::METHOD)
+                                && q.node != NONE
+                                && s.shallow(s.ty[q.node as usize]) == sl_))
+                });
             if self.phase < 1
                 || (self.phase < 2 && (self.is_unresolved_var(l) || (self.is_lit_var(l) && (r_ref || sr.is_none()))))
+                || decided_upstream
             {
                 return Fire::Wait;
             }
@@ -484,7 +498,9 @@ impl Chk<'_> {
         } else {
             self.fresh()
         };
+        self.register_nested = true;
         let st = self.solve_trait(bi, tr, &[hl, rv], true);
+        self.register_nested = false;
         if st != Status::Ok {
             // Several impls (`&u32: Mul<u32>` and `Mul<&u32>`): the right operand's type is the argument, and the
             // obligation stays registered, as in rustc, so `&u32 * {integer}` selects `Mul<u32>` and binds the

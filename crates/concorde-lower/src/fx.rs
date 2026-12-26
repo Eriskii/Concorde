@@ -326,9 +326,11 @@ pub struct Fx<'c, 'a, 'm> {
 
 /// Outgoing stack-argument reservation (bytes) at the bottom of each frame.
 /// AArch64 has 8 GPR arg regs (`192 B` covers 32 args); `x86_64` has 6 GPR arg regs so 32-arg SIMD constructors
-/// (e.g. `_mm256_setr_epi8` + `sret`) spill >192 B. Keeping `192 B` on AArch64 keeps host frames bit-identical.
+/// (e.g. `_mm256_setr_epi8` + `sret` = 27 stack args = `216 B`) fit cleanly inside `256 B` (32 stack args = 38
+/// total GPR args) while keeping `-O0` recursive frames lean and expanding `small_reserve` (`3584 B`) right up to
+/// ARM64's `3648 B`. Keeping `192 B` on AArch64 keeps host frames bit-identical.
 pub const OUT_ARGS: u32 = 192;
-pub const OUT_ARGS_X86: u32 = 512;
+pub const OUT_ARGS_X86: u32 = 256;
 
 #[inline]
 pub const fn out_args_for(is_x86: bool) -> u32 {
@@ -531,7 +533,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
                 }
                 Self::rollback_mod(m, saved, None);
                 // Size `small_reserve` right up to the 4 KiB byte-reach ceiling for the active target ABI
-                // (`3648 B` on ARM64 with `OUT_ARGS = 192`, `3328 B` on x86_64 with `OUT_ARGS_X86 = 512`).
+                // (`3648 B` on ARM64 with `OUT_ARGS = 192`, `3584 B` on x86_64 with `OUT_ARGS_X86 = 256`).
                 // Must not outlive the retry even on panic.
                 let out_args = out_args_for(cx.target.arch == concorde_load::Arch::X86_64);
                 cx.small_reserve = (4096 - out_args).saturating_sub(concorde_codegen::far::SCRATCH);

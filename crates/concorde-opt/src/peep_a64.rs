@@ -91,6 +91,136 @@ fn decode_low_mask_logical_imm(is64: bool, enc: u32) -> Option<u64> {
     }
 }
 
+/// Decodes any valid ARM64 logical immediate `enc` (`N:immr:imms`) to its exact 32-bit or 64-bit bitmask.
+#[inline]
+fn decode_logical_imm_a64(is64: bool, enc: u32) -> Option<u64> {
+    let n = (enc >> 12) & 1;
+    let immr = (enc >> 6) & 0x3F;
+    let imms = enc & 0x3F;
+    if !is64 && n != 0 {
+        return None;
+    }
+    let highest = (n << 6) | ((!imms) & 0x3F);
+    if highest == 0 {
+        return None;
+    }
+    let len = 31 - highest.leading_zeros();
+    if len == 0 || len > 6 {
+        return None;
+    }
+    let esize = 1u32 << len;
+    let levels = esize - 1;
+    let s = imms & levels;
+    if s == levels {
+        return None;
+    }
+    let r = immr & levels;
+    let welem = if s + 1 == 64 { u64::MAX } else { (1u64 << (s + 1)) - 1 };
+    let rot = if esize == 64 {
+        welem.rotate_right(r)
+    } else {
+        let mask_e = (1u64 << esize) - 1;
+        let rr = r & (esize - 1);
+        let elem = ((welem >> rr) | (welem << (esize - rr))) & mask_e;
+        let mut rep = elem;
+        let mut sh = esize;
+        let width = if is64 { 64 } else { 32 };
+        while sh < width {
+            rep |= rep << sh;
+            sh <<= 1;
+        }
+        rep
+    };
+    Some(if is64 { rot } else { rot & 0xFFFF_FFFF })
+}
+
+/// Exact ARM64 NZCV flags `(N, Z, C, V)` for compile-time constant `CmpImm`/`CmpReg`/`TstImm`/`TstReg` folding.
+#[derive(Clone, Copy)]
+struct ConstNzcv {
+    n: bool,
+    z: bool,
+    c: bool,
+    v: bool,
+}
+
+impl ConstNzcv {
+    /// ARM64 `ADDS` (`a + b`) / `SUBS` (`a + !b + 1`) exact NZCV computation (AddWithCarry semantics).
+    #[inline]
+    fn from_add_sub(is64: bool, is_sub: bool, a: u64, b: u64) -> Self {
+        if is64 {
+            let op2 = if is_sub { !b } else { b };
+            let full = (a as u128) + (op2 as u128) + u128::from(is_sub);
+            let res = full as u64;
+            let sa = a >> 63;
+            let sb = op2 >> 63;
+            let sr = res >> 63;
+            Self { n: sr != 0, z: res == 0, c: (full >> 64) != 0, v: (sa == sb) && (sr != sa) }
+        } else {
+            let a32 = a as u32;
+            let b32 = b as u32;
+            let op2 = if is_sub { !b32 } else { b32 };
+            let full = (a32 as u64) + (op2 as u64) + u64::from(is_sub);
+            let res = full as u32;
+            let sa = a32 >> 31;
+            let sb = op2 >> 31;
+            let sr = res >> 31;
+            Self { n: sr != 0, z: res == 0, c: (full >> 32) != 0, v: (sa == sb) && (sr != sa) }
+        }
+    }
+
+    /// ARM64 `ANDS` / `TST` exact NZCV computation (`C = 0, V = 0`).
+    #[inline]
+    fn from_and(is64: bool, res: u64) -> Self {
+        let masked = if is64 { res } else { res & 0xFFFF_FFFF };
+        let n = if is64 { (masked >> 63) != 0 } else { ((masked >> 31) & 1) != 0 };
+        Self { n, z: masked == 0, c: false, v: false }
+    }
+
+    #[inline]
+    fn eval(self, cond: Cond) -> bool {
+        match cond {
+            Cond::Eq => self.z,
+            Cond::Ne => !self.z,
+            Cond::Hs => self.c,
+            Cond::Lo => !self.c,
+            Cond::Mi => self.n,
+            Cond::Pl => !self.n,
+            Cond::Vs => self.v,
+            Cond::Vc => !self.v,
+            Cond::Hi => self.c && !self.z,
+            Cond::Ls => !self.c || self.z,
+            Cond::Ge => self.n == self.v,
+            Cond::Lt => self.n != self.v,
+            Cond::Gt => !self.z && (self.n == self.v),
+            Cond::Le => self.z || (self.n != self.v),
+        }
+    }
+}
+
+/// Removes an immediately preceding dead `CmpImm`/`CmpReg`/`TstImm`/`TstReg` from `out` when NZCV is dead
+/// after the folded consumer and no intervening instruction reads or writes NZCV.
+#[inline]
+fn remove_dead_const_cmp(out: &mut Vec<MInst>) {
+    let lo = out.len().saturating_sub(8);
+    for k in (lo..out.len()).rev() {
+        match out[k] {
+            MInst::CmpImm { .. } | MInst::CmpReg { .. } | MInst::TstImm { .. } | MInst::TstReg { .. } => {
+                out.remove(k);
+                return;
+            }
+            MInst::BCond { .. }
+            | MInst::Cset { .. }
+            | MInst::CSel { .. }
+            | MInst::FCSel { .. }
+            | MInst::AdcSbc { .. }
+            | MInst::CCmpImm { .. }
+            | MInst::CCmpReg { .. } => return,
+            ref mid if preserves_nzcv_a64(mid) => {}
+            _ => return,
+        }
+    }
+}
+
 /// True iff `inst` neither reads nor writes NZCV flags and is safe to step past when sinking a single-bit
 /// `TstImm` into `BCond(Eq|Ne)` -> `Tbz`/`Tbnz`.
 #[inline]
@@ -2056,8 +2186,15 @@ enum AddrCacheKey {
     AddImm { base_r: u8, is_sub: bool, imm12: u16, shift12: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AluCseKey {
+    ShiftImm { is64: bool, kind: u8, lhs: u8, amt: u8 },
+    AluShift { is64: bool, op: AluOp, lhs: u8, rhs: u8, shift: ShiftKind, amt: u8 },
+}
+
 /// Wave 114b + Wave 122: Cross-block forward-DAG `TlsAddr`, `GlobalAddr`, `SlotAddr`, and `AddSubImm` CSE
-/// + 8-entry intra-block `[base, #off]` GPR load CSE & same-base disjoint-offset `U64` store-to-load forwarding!
+/// + 8-entry intra-block `[base, #off]` GPR load CSE & same-base disjoint-offset `U64` store-to-load forwarding
+/// + 8-entry intra-block pure `ShiftImm`/`AluShift` CSE & `orr xD, xLo, xHi, lsl #32` pack-then-unpack forwarding!
 fn eliminate_redundant_addrs_a64(
     insts: &mut Vec<MInst>,
     slot_offs: &[u32],
@@ -2079,6 +2216,15 @@ fn eliminate_redundant_addrs_a64(
     // `StoreStackArg`; clears conservatively on all other stores/calls/atomics/fences -> 100% sound!
     let mut mem_cache: [Option<(VReg, i32, MemSize, VReg)>; 8] = [None; 8];
     let mut mem_next = 0usize;
+    // Compact 8-entry intra-block pure `ShiftImm`/`AluShift` CSE cache: `(key, dst_phys)`.
+    let mut alu_cache: [Option<(AluCseKey, u8)>; 8] = [None; 8];
+    let mut alu_next = 0usize;
+    // Intra-block `orr xD, xLo, xHi, lsl #32` pack-then-unpack forwarding:
+    // - `pack_lo[d] = Some(lo)` (unconditional: `xHi << 32` is always 0 in bits `31..0`),
+    // - `pack_hi[d] = Some(hi)` (only when `xLo` is known zero-extended to `<= 32` bits & `d != hi`).
+    let mut pack_lo: [Option<u8>; 29] = [None; 29];
+    let mut pack_hi: [Option<u8>; 29] = [None; 29];
+    let mut zext32_mask = 0u32;
     let kill_mem_reg = |mc: &mut [Option<(VReg, i32, MemSize, VReg)>; 8], r: u8| {
         for slot in mc.iter_mut() {
             if let Some((b, _, _, v)) = *slot
@@ -2087,6 +2233,48 @@ fn eliminate_redundant_addrs_a64(
                 *slot = None;
             }
         }
+    };
+    let kill_alu_pack = |ac: &mut [Option<(AluCseKey, u8)>; 8],
+                         plo: &mut [Option<u8>; 29],
+                         phi: &mut [Option<u8>; 29],
+                         z32: &mut u32,
+                         r: u8| {
+        for slot in ac.iter_mut() {
+            if let Some((k, d)) = *slot {
+                let uses_r = match k {
+                    AluCseKey::ShiftImm { lhs, .. } => lhs == r,
+                    AluCseKey::AluShift { lhs, rhs, .. } => lhs == r || rhs == r,
+                };
+                if d == r || uses_r {
+                    *slot = None;
+                }
+            }
+        }
+        if (r as usize) < 29 {
+            plo[r as usize] = None;
+            phi[r as usize] = None;
+            *z32 &= !(1u32 << r);
+        }
+        for s in plo.iter_mut() {
+            if *s == Some(r) {
+                *s = None;
+            }
+        }
+        for s in phi.iter_mut() {
+            if *s == Some(r) {
+                *s = None;
+            }
+        }
+    };
+    let push_alu = |ac: &mut [Option<(AluCseKey, u8)>; 8], next: &mut usize, key: AluCseKey, d: u8| {
+        for slot in ac.iter_mut() {
+            if slot.is_none() {
+                *slot = Some((key, d));
+                return;
+            }
+        }
+        ac[*next & 7] = Some((key, d));
+        *next = next.wrapping_add(1);
     };
     let kill_mem_on_store = |mc: &mut [Option<(VReg, i32, MemSize, VReg)>; 8], base: VReg, off: i32, store_bytes: i32| {
         let s_lo = off as i64;
@@ -2142,6 +2330,7 @@ fn eliminate_redundant_addrs_a64(
                             kill_cache_reg(&mut cache, dst.phys_num());
                             cache[dst.phys_num() as usize] = Some(key);
                             kill_mem_reg(&mut mem_cache, dst.phys_num());
+                            kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
                         }
                     }
                     continue;
@@ -2149,11 +2338,13 @@ fn eliminate_redundant_addrs_a64(
                 for r in [0u8, 1, 16, 17] {
                     kill_cache_reg(&mut cache, r);
                     kill_mem_reg(&mut mem_cache, r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
                 }
                 if dst.is_phys() && (dst.phys_num() as usize) < 29 {
                     kill_cache_reg(&mut cache, dst.phys_num());
                     cache[dst.phys_num() as usize] = Some(key);
                     kill_mem_reg(&mut mem_cache, dst.phys_num());
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
                 }
             }
             MInst::GlobalAddr { dst, kind } => {
@@ -2169,6 +2360,7 @@ fn eliminate_redundant_addrs_a64(
                             kill_cache_reg(&mut cache, dst.phys_num());
                             cache[dst.phys_num() as usize] = Some(key);
                             kill_mem_reg(&mut mem_cache, dst.phys_num());
+                            kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
                         }
                     }
                     continue;
@@ -2177,6 +2369,7 @@ fn eliminate_redundant_addrs_a64(
                     kill_cache_reg(&mut cache, dst.phys_num());
                     cache[dst.phys_num() as usize] = Some(key);
                     kill_mem_reg(&mut mem_cache, dst.phys_num());
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
                 }
             }
             MInst::SlotAddr { dst, slot, off } if dst.is_phys() && (dst.phys_num() as usize) < 29 => {
@@ -2192,11 +2385,13 @@ fn eliminate_redundant_addrs_a64(
                     kill_cache_reg(&mut cache, dst.phys_num());
                     cache[dst.phys_num() as usize] = Some(key);
                     kill_mem_reg(&mut mem_cache, dst.phys_num());
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
                     continue;
                 }
                 kill_cache_reg(&mut cache, dst.phys_num());
                 cache[dst.phys_num() as usize] = Some(key);
                 kill_mem_reg(&mut mem_cache, dst.phys_num());
+                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
             }
             MInst::AddSubImm { dst, is64: true, is_sub, lhs, imm12, shift12 }
                 if dst.is_phys() && (dst.phys_num() as usize) < 29 && lhs.is_phys() && lhs.phys_num() < 29 =>
@@ -2215,6 +2410,7 @@ fn eliminate_redundant_addrs_a64(
                         cache[dst.phys_num() as usize] = Some(key);
                     }
                     kill_mem_reg(&mut mem_cache, dst.phys_num());
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
                     continue;
                 }
                 kill_cache_reg(&mut cache, dst.phys_num());
@@ -2222,6 +2418,119 @@ fn eliminate_redundant_addrs_a64(
                     cache[dst.phys_num() as usize] = Some(key);
                 }
                 kill_mem_reg(&mut mem_cache, dst.phys_num());
+                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+            }
+            MInst::ShiftImm { dst, is64, kind, lhs, amt }
+                if dst.is_phys() && (dst.phys_num() as usize) < 29 && lhs.is_phys() && (lhs.phys_num() < 29 || lhs == PHYS_XZR) =>
+            {
+                let d_r = dst.phys_num();
+                let l_r = lhs.phys_num();
+                // Pack-then-unpack: `orr xD, xLo, xHi, lsl #32` (with `xLo` zero-extended to `<= 32` bits)
+                // followed by `lsr xT, xD, #32` -> direct `mov wT, wHi` (`AluShift(Orr, !is64, xzr, hi)`)!
+                if is64 && kind == 1 && amt == 32 && (l_r as usize) < 29 && let Some(hi_r) = pack_hi[l_r as usize] {
+                    *inst = MInst::AluShift {
+                        dst,
+                        is64: false,
+                        op: AluOp::Orr,
+                        lhs: PHYS_XZR,
+                        rhs: VReg::phys(hi_r),
+                        shift: ShiftKind::Lsl,
+                        amt: 0,
+                    };
+                    kill_cache_reg(&mut cache, d_r);
+                    kill_mem_reg(&mut mem_cache, d_r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                    zext32_mask |= 1u32 << d_r;
+                    continue;
+                }
+                let key = AluCseKey::ShiftImm { is64, kind, lhs: l_r, amt };
+                let out_zext32 = !is64 || (kind == 1 && amt >= 32);
+                if let Some(prev_r) = alu_cache.iter().flatten().find_map(|&(k, r)| (k == key).then_some(r)) {
+                    if d_r == prev_r {
+                        *inst = MInst::Nop;
+                        any_nop = true;
+                        continue;
+                    }
+                    *inst = MInst::Mov { dst, src: VReg::phys(prev_r), class: RegClass::Gpr };
+                    kill_cache_reg(&mut cache, d_r);
+                    kill_mem_reg(&mut mem_cache, d_r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                    if out_zext32 {
+                        zext32_mask |= 1u32 << d_r;
+                    }
+                    continue;
+                }
+                kill_cache_reg(&mut cache, d_r);
+                kill_mem_reg(&mut mem_cache, d_r);
+                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                if out_zext32 {
+                    zext32_mask |= 1u32 << d_r;
+                }
+                if d_r != l_r {
+                    push_alu(&mut alu_cache, &mut alu_next, key, d_r);
+                }
+            }
+            MInst::AluShift { dst, is64, op, lhs, mut rhs, shift, amt }
+                if dst.is_phys()
+                    && (dst.phys_num() as usize) < 29
+                    && lhs.is_phys()
+                    && (lhs.phys_num() < 29 || lhs == PHYS_XZR)
+                    && rhs.is_phys()
+                    && (rhs.phys_num() < 29 || rhs == PHYS_XZR) =>
+            {
+                let d_r = dst.phys_num();
+                // Pack-then-unpack low 32 bits: `orr xD, xLo, xHi, lsl #32; mov wT, wD` -> `mov wT, wLo`!
+                if !is64
+                    && op == AluOp::Orr
+                    && lhs == PHYS_XZR
+                    && amt == 0
+                    && (rhs.phys_num() as usize) < 29
+                    && let Some(lo_r) = pack_lo[rhs.phys_num() as usize]
+                {
+                    rhs = VReg::phys(lo_r);
+                    *inst = MInst::AluShift { dst, is64: false, op: AluOp::Orr, lhs: PHYS_XZR, rhs, shift, amt: 0 };
+                }
+                let l_r = lhs.phys_num();
+                let r_r = rhs.phys_num();
+                let (kl, kr) = if amt == 0 && matches!(op, AluOp::Add | AluOp::And | AluOp::Orr | AluOp::Eor) {
+                    (l_r.min(r_r), l_r.max(r_r))
+                } else {
+                    (l_r, r_r)
+                };
+                let key = AluCseKey::AluShift { is64, op, lhs: kl, rhs: kr, shift, amt };
+                if let Some(prev_r) = alu_cache.iter().flatten().find_map(|&(k, r)| (k == key).then_some(r)) {
+                    if d_r == prev_r {
+                        *inst = MInst::Nop;
+                        any_nop = true;
+                        continue;
+                    }
+                    *inst = MInst::Mov { dst, src: VReg::phys(prev_r), class: RegClass::Gpr };
+                    kill_cache_reg(&mut cache, d_r);
+                    kill_mem_reg(&mut mem_cache, d_r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                    if !is64 {
+                        zext32_mask |= 1u32 << d_r;
+                    }
+                    continue;
+                }
+                let lo_is_zext32 = lhs == PHYS_XZR || ((l_r as usize) < 29 && (zext32_mask & (1u32 << l_r)) != 0);
+                kill_cache_reg(&mut cache, d_r);
+                kill_mem_reg(&mut mem_cache, d_r);
+                kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                if !is64 {
+                    zext32_mask |= 1u32 << d_r;
+                }
+                if is64 && op == AluOp::Orr && shift == ShiftKind::Lsl && amt == 32 {
+                    if (l_r as usize) < 29 && d_r != l_r {
+                        pack_lo[d_r as usize] = Some(l_r);
+                    }
+                    if lo_is_zext32 && (r_r as usize) < 29 && d_r != r_r {
+                        pack_hi[d_r as usize] = Some(r_r);
+                    }
+                }
+                if d_r != l_r && d_r != r_r {
+                    push_alu(&mut alu_cache, &mut alu_next, key, d_r);
+                }
             }
             MInst::LdrImm { dst, size, mut base, mut off } => {
                 // Wave 123: Fold derived `AddSubImm(base_r, ±imm12)` / `SlotAddr(slot, soff)` directly into
@@ -2251,6 +2560,10 @@ fn eliminate_redundant_addrs_a64(
                                 if size.class() == RegClass::Gpr && dst.is_phys() && dst.phys_num() < 29 {
                                     kill_cache_reg(&mut cache, dst.phys_num());
                                     kill_mem_reg(&mut mem_cache, dst.phys_num());
+                                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                                    if matches!(size, MemSize::U8 | MemSize::U16 | MemSize::U32) {
+                                        zext32_mask |= 1u32 << dst.phys_num();
+                                    }
                                 }
                                 continue;
                             }
@@ -2287,14 +2600,23 @@ fn eliminate_redundant_addrs_a64(
                         }
                         kill_cache_reg(&mut cache, dst.phys_num());
                         kill_mem_reg(&mut mem_cache, dst.phys_num());
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                        if matches!(size, MemSize::U8 | MemSize::U16 | MemSize::U32) {
+                            zext32_mask |= 1u32 << dst.phys_num();
+                        }
                         continue;
                     }
                     kill_cache_reg(&mut cache, dst.phys_num());
                     kill_mem_reg(&mut mem_cache, dst.phys_num());
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                    if matches!(size, MemSize::U8 | MemSize::U16 | MemSize::U32) {
+                        zext32_mask |= 1u32 << dst.phys_num();
+                    }
                     if inst_clobbers_scratch_gpr(inst, slot_offs) {
                         for r in 15..=17u8 {
                             kill_cache_reg(&mut cache, r);
                             kill_mem_reg(&mut mem_cache, r);
+                            kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
                         }
                     }
                     if dst != base && !(inst_clobbers_scratch_gpr(inst, slot_offs) && (15..=17).contains(&base.phys_num())) {
@@ -2304,11 +2626,16 @@ fn eliminate_redundant_addrs_a64(
                     if size.class() == RegClass::Gpr && dst.is_phys() && dst.phys_num() < 29 {
                         kill_cache_reg(&mut cache, dst.phys_num());
                         kill_mem_reg(&mut mem_cache, dst.phys_num());
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, dst.phys_num());
+                        if matches!(size, MemSize::U8 | MemSize::U16 | MemSize::U32) {
+                            zext32_mask |= 1u32 << dst.phys_num();
+                        }
                     }
                     if inst_clobbers_scratch_gpr(inst, slot_offs) {
                         for r in 15..=17u8 {
                             kill_cache_reg(&mut cache, r);
                             kill_mem_reg(&mut mem_cache, r);
+                            kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
                         }
                     }
                 }
@@ -2320,6 +2647,10 @@ fn eliminate_redundant_addrs_a64(
                     if d.is_phys() && (d.phys_num() as usize) < 29 {
                         kill_cache_reg(&mut cache, d.phys_num());
                         kill_mem_reg(&mut mem_cache, d.phys_num());
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d.phys_num());
+                        if matches!(size, MemSize::U8 | MemSize::U16 | MemSize::U32) {
+                            zext32_mask |= 1u32 << d.phys_num();
+                        }
                     }
                 }
                 if dst1 != base && dst2 != base && dst1 != dst2 {
@@ -2371,6 +2702,7 @@ fn eliminate_redundant_addrs_a64(
                     for r in 15..=17u8 {
                         kill_cache_reg(&mut cache, r);
                         kill_mem_reg(&mut mem_cache, r);
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
                     }
                 }
                 // Exact `U64` store-to-load forwarding (and `PHYS_XZR` for unsigned widths!) with zero alias assumptions!
@@ -2406,13 +2738,20 @@ fn eliminate_redundant_addrs_a64(
                 } else {
                     None
                 };
+                let src_zext32 = src == PHYS_XZR
+                    || (src.is_phys() && (src.phys_num() as usize) < 29 && (zext32_mask & (1u32 << src.phys_num())) != 0);
                 if dst.is_phys() && (dst.phys_num() as usize) < 29 {
-                    kill_cache_reg(&mut cache, dst.phys_num());
+                    let d_r = dst.phys_num();
+                    kill_cache_reg(&mut cache, d_r);
                     // Don't copy a key that depended on `dst` itself (since `dst` was just overwritten!).
-                    cache[dst.phys_num() as usize] = val.filter(|k| {
-                        !matches!(*k, AddrCacheKey::AddImm { base_r, .. } if base_r == dst.phys_num())
+                    cache[d_r as usize] = val.filter(|k| {
+                        !matches!(*k, AddrCacheKey::AddImm { base_r, .. } if base_r == d_r)
                     });
-                    kill_mem_reg(&mut mem_cache, dst.phys_num());
+                    kill_mem_reg(&mut mem_cache, d_r);
+                    kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, d_r);
+                    if src_zext32 {
+                        zext32_mask |= 1u32 << d_r;
+                    }
                 }
             }
             MInst::Call { clobber_gpr, ret_gpr_mask, .. } => {
@@ -2421,12 +2760,17 @@ fn eliminate_redundant_addrs_a64(
                 for r in 0..29u8 {
                     if (clob & (1u32 << r)) != 0 {
                         kill_cache_reg(&mut cache, r);
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
                     }
                 }
             }
             MInst::ParCopy(_) => {
                 cache.fill(None);
                 mem_cache.fill(None);
+                alu_cache.fill(None);
+                pack_lo.fill(None);
+                pack_hi.fill(None);
+                zext32_mask = 0;
             }
             ref other => {
                 // Private spill slots (`StrSpill`) and outgoing stack args (`StoreStackArg`) are never address-taken,
@@ -2452,12 +2796,17 @@ fn eliminate_redundant_addrs_a64(
                     if is_gpr && (r as usize) < 29 {
                         kill_cache_reg(&mut cache, r);
                         kill_mem_reg(&mut mem_cache, r);
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
+                        if defines_zext_bits(other, VReg::phys(r), 32) {
+                            zext32_mask |= 1u32 << r;
+                        }
                     }
                 });
                 if inst_clobbers_scratch_gpr(other, slot_offs) {
                     for r in 15..=17u8 {
                         kill_cache_reg(&mut cache, r);
                         kill_mem_reg(&mut mem_cache, r);
+                        kill_alu_pack(&mut alu_cache, &mut pack_lo, &mut pack_hi, &mut zext32_mask, r);
                     }
                 }
             }
@@ -4644,10 +4993,19 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
             (0u32, [None; 31], [None; 31], Vec::with_capacity(20), Vec::with_capacity(16))
         };
         let mut fpr_spill: [Option<(i32, MemSize)>; 32] = [None; 32];
+        let mut const_nzcv: Option<ConstNzcv> = None;
 
         for idx in 0..n_old {
             let mut inst = std::mem::replace(&mut old[idx], MInst::Nop);
             fold_zero_operands(&mut inst, zero_gprs);
+            if !preserves_nzcv_a64(&inst)
+                && !matches!(
+                    inst,
+                    MInst::CmpImm { .. } | MInst::CmpReg { .. } | MInst::TstImm { .. } | MInst::TstReg { .. }
+                )
+            {
+                const_nzcv = None;
+            }
             match inst {
                 MInst::Nop => continue,
                 MInst::Mov { dst, src, .. } if dst == src => continue,
@@ -4699,6 +5057,50 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
                     let all_ones = if is64 { u64::MAX } else { 0xFFFF_FFFF };
                     let src = if const_gpr_val(rhs, &const_gprs) == Some(all_ones) { lhs } else { rhs };
                     let rep = MInst::IntUn { dst, is64, op: crate::ir::IntUnOp::Not, src, bswap_16: false };
+                    update_block_state(
+                        &rep,
+                        &slot_offs,
+                        &mut zero_gprs,
+                        &mut const_gprs,
+                        &mut gpr_spill,
+                        &mut fpr_spill,
+                        &mut sp_cache,
+                    );
+                    out.push(rep);
+                    continue;
+                }
+                // Wave 124+: Constant-fold `IntUn` (`Neg`/`Not`/`Clz`/`Rbit`/`Bswap`) on known-constant GPR into
+                // single-word `MovImm` (eliminates `mov x10, #1; neg x15, x10` -> `movn x15, #0` on every `Arc::drop`!).
+                MInst::IntUn { dst, is64, op, src, bswap_16 } => {
+                    let folded = const_gpr_val(src, &const_gprs).and_then(|cv| {
+                        let mask = if is64 { u64::MAX } else { 0xFFFF_FFFF };
+                        let v = cv & mask;
+                        let val = match op {
+                            IntUnOp::Neg => 0u64.wrapping_sub(v) & mask,
+                            IntUnOp::Not => (!v) & mask,
+                            IntUnOp::Clz => if is64 { v.leading_zeros() as u64 } else { (v as u32).leading_zeros() as u64 },
+                            IntUnOp::Rbit => if is64 { v.reverse_bits() } else { (v as u32).reverse_bits() as u64 },
+                            IntUnOp::Bswap => {
+                                if bswap_16 {
+                                    let lo16 = (v as u16).swap_bytes() as u32;
+                                    let hi16 = ((v >> 16) as u16).swap_bytes() as u32;
+                                    ((hi16 << 16) | lo16) as u64
+                                } else if is64 {
+                                    v.swap_bytes()
+                                } else {
+                                    (v as u32).swap_bytes() as u64
+                                }
+                            }
+                            IntUnOp::Popcnt => return None,
+                        };
+                        let eff_is64 = if bswap_16 { false } else { is64 };
+                        (!is_multi_word_mov_imm(val, eff_is64)).then_some((eff_is64, val))
+                    });
+                    let rep = if let Some((eff_is64, val)) = folded {
+                        MInst::MovImm { dst, is64: eff_is64, val }
+                    } else {
+                        MInst::IntUn { dst, is64, op, src, bswap_16 }
+                    };
                     update_block_state(
                         &rep,
                         &slot_offs,
@@ -5163,7 +5565,191 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
                         out.push(mv);
                     }
                 }
-                MInst::CmpReg { .. } | MInst::CmpImm { .. } if try_fuse_sub_cmp(&mut out, &inst, &slot_offs) => {
+                MInst::CmpImm { is64, is_cmn, lhs, imm12 } => {
+                    if let Some(lv) = const_gpr_val(lhs, &const_gprs) {
+                        const_nzcv = Some(ConstNzcv::from_add_sub(is64, !is_cmn, lv, imm12 as u64));
+                        out.push(MInst::CmpImm { is64, is_cmn, lhs, imm12 });
+                        continue;
+                    }
+                    const_nzcv = None;
+                    let cmp_inst = MInst::CmpImm { is64, is_cmn, lhs, imm12 };
+                    if !try_fuse_sub_cmp(&mut out, &cmp_inst, &slot_offs) {
+                        out.push(cmp_inst);
+                    }
+                    continue;
+                }
+                MInst::CmpReg { is64, lhs, rhs, shift, amt } => {
+                    if let (Some(lv), Some(rv)) = (const_gpr_val(lhs, &const_gprs), const_gpr_val(rhs, &const_gprs))
+                        && let Some(rv2) = match shift {
+                            ShiftKind::Lsl => Some(if is64 { rv.wrapping_shl(amt as u32) } else { (rv as u32).wrapping_shl(amt as u32) as u64 }),
+                            ShiftKind::Lsr => Some(if is64 { rv.wrapping_shr(amt as u32) } else { (rv as u32).wrapping_shr(amt as u32) as u64 }),
+                            ShiftKind::Asr => Some(if is64 { ((rv as i64).wrapping_shr(amt as u32)) as u64 } else { ((rv as i32).wrapping_shr(amt as u32)) as u32 as u64 }),
+                            ShiftKind::Ror => None,
+                        }
+                    {
+                        const_nzcv = Some(ConstNzcv::from_add_sub(is64, true, lv, rv2));
+                        out.push(MInst::CmpReg { is64, lhs, rhs, shift, amt });
+                        continue;
+                    }
+                    const_nzcv = None;
+                    let cmp_inst = MInst::CmpReg { is64, lhs, rhs, shift, amt };
+                    if !try_fuse_sub_cmp(&mut out, &cmp_inst, &slot_offs) {
+                        out.push(cmp_inst);
+                    }
+                    continue;
+                }
+                MInst::TstImm { is64, lhs, enc } => {
+                    const_nzcv = const_gpr_val(lhs, &const_gprs)
+                        .zip(decode_logical_imm_a64(is64, enc))
+                        .map(|(lv, mask)| ConstNzcv::from_and(is64, lv & mask));
+                    out.push(MInst::TstImm { is64, lhs, enc });
+                    continue;
+                }
+                MInst::TstReg { is64, lhs, rhs, shift, amt } => {
+                    const_nzcv = if shift == ShiftKind::Lsl && amt == 0 {
+                        const_gpr_val(lhs, &const_gprs)
+                            .zip(const_gpr_val(rhs, &const_gprs))
+                            .map(|(lv, rv)| ConstNzcv::from_and(is64, lv & rv))
+                    } else {
+                        None
+                    };
+                    out.push(MInst::TstReg { is64, lhs, rhs, shift, amt });
+                    continue;
+                }
+                // Fold `BCond` when preceding `CmpImm`/`CmpReg`/`TstImm`/`TstReg` had constant operands!
+                MInst::BCond { cond, target } if !has_jump_table && let Some(nzcv) = const_nzcv => {
+                    let taken = nzcv.eval(cond);
+                    if nzcv_dead_after(&old, idx) {
+                        remove_dead_const_cmp(&mut out);
+                        const_nzcv = None;
+                    }
+                    if !taken {
+                        continue;
+                    }
+                    out.push(MInst::Jump(target));
+                    break;
+                }
+                // Fold `Cset` when preceding `CmpImm`/`CmpReg`/`TstImm`/`TstReg` had constant operands!
+                MInst::Cset { dst, cond } if let Some(nzcv) = const_nzcv => {
+                    let bit = u64::from(nzcv.eval(cond));
+                    if nzcv_dead_after(&old, idx) {
+                        remove_dead_const_cmp(&mut out);
+                        const_nzcv = None;
+                    }
+                    let rep = MInst::MovImm { dst, is64: false, val: bit };
+                    update_block_state(
+                        &rep,
+                        &slot_offs,
+                        &mut zero_gprs,
+                        &mut const_gprs,
+                        &mut gpr_spill,
+                        &mut fpr_spill,
+                        &mut sp_cache,
+                    );
+                    out.push(rep);
+                    continue;
+                }
+                // Fold `CSel` cascade (`serde_json` `format_escaped_str_contents`!) when NZCV is known constant!
+                MInst::CSel { dst, is64, op, cond, tval, fval } if let Some(nzcv) = const_nzcv => {
+                    let take_t = nzcv.eval(cond);
+                    let mask = if is64 { u64::MAX } else { 0xFFFF_FFFF };
+                    let rep = if take_t {
+                        if let Some(cv) = const_gpr_val(tval, &const_gprs)
+                            && !is_multi_word_mov_imm(cv & mask, is64)
+                        {
+                            MInst::MovImm { dst, is64, val: cv & mask }
+                        } else if is64 {
+                            MInst::Mov { dst, src: tval, class: RegClass::Gpr }
+                        } else {
+                            MInst::AluShift {
+                                dst,
+                                is64: false,
+                                op: AluOp::Orr,
+                                lhs: PHYS_XZR,
+                                rhs: tval,
+                                shift: ShiftKind::Lsl,
+                                amt: 0,
+                            }
+                        }
+                    } else if let Some(cv) = const_gpr_val(fval, &const_gprs)
+                        && {
+                            let v = cv & mask;
+                            let res = match op {
+                                CsOp::Csel => v,
+                                CsOp::Csinc => v.wrapping_add(1) & mask,
+                                CsOp::Csinv => (!v) & mask,
+                                CsOp::Csneg => 0u64.wrapping_sub(v) & mask,
+                            };
+                            !is_multi_word_mov_imm(res, is64)
+                        }
+                    {
+                        let v = cv & mask;
+                        let res = match op {
+                            CsOp::Csel => v,
+                            CsOp::Csinc => v.wrapping_add(1) & mask,
+                            CsOp::Csinv => (!v) & mask,
+                            CsOp::Csneg => 0u64.wrapping_sub(v) & mask,
+                        };
+                        MInst::MovImm { dst, is64, val: res }
+                    } else {
+                        match op {
+                            CsOp::Csel => {
+                                if is64 {
+                                    MInst::Mov { dst, src: fval, class: RegClass::Gpr }
+                                } else {
+                                    MInst::AluShift {
+                                        dst,
+                                        is64: false,
+                                        op: AluOp::Orr,
+                                        lhs: PHYS_XZR,
+                                        rhs: fval,
+                                        shift: ShiftKind::Lsl,
+                                        amt: 0,
+                                    }
+                                }
+                            }
+                            CsOp::Csinc => {
+                                if fval == PHYS_XZR {
+                                    MInst::MovImm { dst, is64, val: 1 }
+                                } else {
+                                    MInst::AddSubImm { dst, is64, is_sub: false, lhs: fval, imm12: 1, shift12: false }
+                                }
+                            }
+                            CsOp::Csinv => {
+                                if fval == PHYS_XZR {
+                                    MInst::MovImm { dst, is64, val: mask }
+                                } else {
+                                    MInst::IntUn { dst, is64, op: IntUnOp::Not, src: fval, bswap_16: false }
+                                }
+                            }
+                            CsOp::Csneg => {
+                                if fval == PHYS_XZR {
+                                    MInst::MovImm { dst, is64, val: 0 }
+                                } else {
+                                    MInst::IntUn { dst, is64, op: IntUnOp::Neg, src: fval, bswap_16: false }
+                                }
+                            }
+                        }
+                    };
+                    if nzcv_dead_after(&old, idx) {
+                        remove_dead_const_cmp(&mut out);
+                        const_nzcv = None;
+                    }
+                    if let MInst::Mov { dst: md, src: ms, .. } = rep
+                        && md == ms
+                    {
+                        continue;
+                    }
+                    update_block_state(
+                        &rep,
+                        &slot_offs,
+                        &mut zero_gprs,
+                        &mut const_gprs,
+                        &mut gpr_spill,
+                        &mut fpr_spill,
+                        &mut sp_cache,
+                    );
+                    out.push(rep);
                     continue;
                 }
                 // Fuse single-bit `TstImm(is64, lhs, 1 << k) + [flag-preserving] + BCond(Eq/Ne, target)` -> `Tbz`/`Tbnz`
@@ -12223,8 +12809,12 @@ fn run_backward_mov_pass_a64(
             {
                 let w = if is64 { 64u8 } else { 32u8 };
                 // 1. Fuse `(hi << (W - s)) | (lo >> s)` -> single ARMv8.0 `EXTR dst, hi, lo, #s` (also `ROR` when `hi == lo`)!
+                //    `or != ol` is mandatory: if `or == ol`, the `Orr` reads `ShiftImm`'s output on BOTH operands
+                //    (e.g. `lsr x9, x0, #16; orr x0, x9, x9, lsl #48` in `glam::I16Vec4::yzwy`), so deleting `ShiftImm`
+                //    would leave `extr` reading an uninitialized/stale `x9`!
                 if amt > 0
                     && amt < w
+                    && or != ol
                     && ((live_gpr & (1u32 << ol.phys_num())) == 0 || dst == ol)
                 {
                     let want_kind = if sh == ShiftKind::Lsl { 1u8 } else { 0u8 };
@@ -12250,10 +12840,12 @@ fn run_backward_mov_pass_a64(
                 }
                 // 2. Fuse `and dst, dst, #((1<<lsb)-1); orr dst, dst, src, lsl #lsb` -> single ARMv8.0 `BFI dst, src, #lsb, #(W - lsb)`
                 //    (e.g. `(lo & 0xFFFF_FFFF) | (hi << 32)` -> 1-cycle `bfi xD, xHi, #32, #32` across `Span`/`DefId` packing!).
+                //    `or != dst` is mandatory: if `or == dst`, `orr` reads the masked `dst` rather than the original unmasked `dst`!
                 if sh == ShiftKind::Lsl
                     && amt > 0
                     && amt < w
                     && dst == ol
+                    && or != dst
                     && let MInst::LogicImm { dst: ld, is64: l64, op: AluOp::And, lhs: ll, enc } = insts[i - 1]
                     && ld == dst
                     && ll == dst
@@ -12320,6 +12912,7 @@ fn run_backward_mov_pass_a64(
                         && cd == dst
                         && cl == dst
                         && c64 == is64
+                        && (src != dst || lsb >= width)
                         && let want_clear = if is64 {
                             !((1u64 << width) - 1)
                         } else {
@@ -18560,6 +19153,191 @@ mod tests {
                 .any(|i| matches!(i, MInst::CmpImm { lhs, imm12: 0, .. } if *lhs == x9)),
             "`cmp x9, #0` before `ccmp ..., eq` MUST be preserved (not deleted leaving stale `fcmp` flags!): {:?}",
             mf.blocks[0].insts
+        );
+    }
+
+    /// Regression test for `#3304` (`glam-0.33.12::I16Vec4::yzwy` `-O3` silent miscompile) + latent self-alias guards
+    /// on `BFI` and `BFXIL` fusion rules:
+    /// 1. `lsr x9, x0, #16; orr x0, x9, x9, lsl #48` MUST NOT fuse into `extr x0, x9, x0, #16` (deleting `x9`'s def!).
+    /// 2. `and x0, x0, #0xFFFF; orr x0, x0, x0, lsl #16` MUST NOT fuse into `bfi x0, x0, #16, #48`.
+    /// 3. `and x0, x0, #~0xFFFF; ubfx x9, x0, #0, #16; orr x0, x0, x9` MUST NOT fuse into `bfxil x0, x0, #0, #16`.
+    /// 4. Positive control: `lsr x9, x0, #16; orr x0, x9, x1, lsl #48` (`or != ol`) STILL fuses into `extr x0, x1, x0, #16`!
+    #[test]
+    fn wave124_glam_yzwy_extr_bfi_bfxil_self_alias_soundness() {
+        let x0 = VReg::phys(0);
+        let x1 = VReg::phys(1);
+        let x9 = VReg::phys(9);
+
+        // 1. Exact `glam::I16Vec4::yzwy` pattern (`or == ol == x9`):
+        let mut mf_yzwy = make_mfunc(vec![
+            MInst::ShiftImm { dst: x9, is64: true, kind: 1, lhs: x0, amt: 16 },
+            MInst::AluShift { dst: x0, is64: true, op: AluOp::Orr, lhs: x9, rhs: x9, shift: ShiftKind::Lsl, amt: 48 },
+            MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+        ]);
+        run(&mut mf_yzwy);
+        assert!(
+            !mf_yzwy.blocks[0].insts.iter().any(|i| matches!(i, MInst::Extr { .. })),
+            "`lsr x9, x0, #16; orr x0, x9, x9, lsl #48` MUST NOT fuse into `extr x0, x9, x0, #16`!: {:?}",
+            mf_yzwy.blocks[0].insts
+        );
+        assert!(
+            mf_yzwy.blocks[0].insts.iter().any(|i| matches!(i, MInst::ShiftImm { dst, kind: 1, amt: 16, .. } if *dst == x9)),
+            "`lsr x9, x0, #16` MUST stay intact for `yzwy`: {:?}",
+            mf_yzwy.blocks[0].insts
+        );
+
+        // 2. Self-aliased `and x0, x0, #0xFFFF; orr x0, x0, x0, lsl #16` MUST NOT become `bfi x0, x0, #16, #48`:
+        let enc_lo16 = crate::isel::encode_logical_imm(0xFFFF, true).unwrap();
+        let mut mf_bfi = make_mfunc(vec![
+            MInst::LogicImm { dst: x0, is64: true, op: AluOp::And, lhs: x0, enc: enc_lo16 },
+            MInst::AluShift { dst: x0, is64: true, op: AluOp::Orr, lhs: x0, rhs: x0, shift: ShiftKind::Lsl, amt: 16 },
+            MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+        ]);
+        run(&mut mf_bfi);
+        assert!(
+            !mf_bfi.blocks[0].insts.iter().any(|i| matches!(i, MInst::BitfieldInsert { .. })),
+            "self-aliased `and x0, #0xFFFF; orr x0, x0, x0, lsl #16` MUST NOT fuse into `bfi`: {:?}",
+            mf_bfi.blocks[0].insts
+        );
+
+        // 3. Self-aliased `and x0, x0, #~0xFFFF; ubfx x9, x0, #0, #16; orr x0, x0, x9` MUST NOT become `bfxil x0, x0, #0, #16`:
+        let enc_clr16 = crate::isel::encode_logical_imm(!0xFFFFu64, true).unwrap();
+        let mut mf_bfxil = make_mfunc(vec![
+            MInst::LogicImm { dst: x0, is64: true, op: AluOp::And, lhs: x0, enc: enc_clr16 },
+            MInst::Bitfield { dst: x9, is64: true, signed: false, src: x0, lsb: 0, width: 16 },
+            MInst::AluShift { dst: x0, is64: true, op: AluOp::Orr, lhs: x0, rhs: x9, shift: ShiftKind::Lsl, amt: 0 },
+            MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+        ]);
+        run(&mut mf_bfxil);
+        assert!(
+            !mf_bfxil.blocks[0].insts.iter().any(|i| matches!(i, MInst::BitfieldInsert { .. })),
+            "self-aliased `and x0, #~0xFFFF; ubfx x9, x0, #0, #16; orr x0, x0, x9` MUST NOT fuse into `bfxil`: {:?}",
+            mf_bfxil.blocks[0].insts
+        );
+
+        // 4. Positive control: `lsr x9, x0, #16; orr x0, x9, x1, lsl #48` (`or != ol`) STILL fuses into `extr x0, x1, x0, #16`!
+        let mut mf_ok = make_mfunc(vec![
+            MInst::ShiftImm { dst: x9, is64: true, kind: 1, lhs: x0, amt: 16 },
+            MInst::AluShift { dst: x0, is64: true, op: AluOp::Orr, lhs: x9, rhs: x1, shift: ShiftKind::Lsl, amt: 48 },
+            MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+        ]);
+        run(&mut mf_ok);
+        assert!(
+            mf_ok.blocks[0].insts.iter().any(|i| matches!(i, MInst::Extr { dst, is64: true, hi, lo, lsb: 16 } if *dst == x0 && *hi == x1 && *lo == x0)),
+            "disjoint `lsr x9, x0, #16; orr x0, x9, x1, lsl #48` must still fuse into `extr x0, x1, x0, #16`: {:?}",
+            mf_ok.blocks[0].insts
+        );
+    }
+
+    /// Wave 124+: Verifies `decode_logical_imm_a64`, `ConstNzcv`, `IntUn` const-folding (`Arc::drop` `mov #1; neg` -> `movn #0`),
+    /// constant `TstImm`/`CmpImm`/`CSel` cascade folding (`serde_json::format_escaped_str_contents`), and intra-block
+    /// `ShiftImm`/`AluShift` CSE + `orr xD, xLo, xHi, lsl #32` pack-then-unpack (`miniz_oxide`)!
+    #[test]
+    fn wave124_intun_const_nzcv_cascade_and_alu_pack_cse() {
+        // 1. Exact round-trip of `decode_logical_imm_a64` across 32-bit & 64-bit masks:
+        for &(is64, mask) in &[
+            (false, 0xFFu64),
+            (false, 0xFFFF),
+            (false, 0x8000_0000),
+            (false, 0x5555_5555),
+            (false, 0xF000_0000),
+            (false, 0x00FF_00FF),
+            (true, 0xFF),
+            (true, 0xFFFF_FFFF),
+            (true, 1u64 << 63),
+            (true, 0x8080_8080_8080_8080),
+            (true, 0x5555_5555_5555_5555),
+            (true, !0xFFFFu64),
+        ] {
+            let enc = crate::isel::encode_logical_imm(mask, is64).expect("encodable mask");
+            assert_eq!(decode_logical_imm_a64(is64, enc), Some(mask), "is64={is64} mask={mask:#x}");
+        }
+
+        // 2. Exact `ConstNzcv::from_add_sub` edge cases (`0 - i32::MIN`, `i32::MIN - i32::MIN`, `u64::MAX + 1`):
+        let f_sub_min = ConstNzcv::from_add_sub(false, true, 0, 0x8000_0000);
+        assert!(f_sub_min.v && f_sub_min.n && !f_sub_min.z && !f_sub_min.c);
+        assert!(f_sub_min.eval(Cond::Gt) && !f_sub_min.eval(Cond::Lt));
+        let f_eq_min = ConstNzcv::from_add_sub(false, true, 0x8000_0000, 0x8000_0000);
+        assert!(f_eq_min.z && f_eq_min.c && !f_eq_min.v && !f_eq_min.n);
+        assert!(f_eq_min.eval(Cond::Eq) && f_eq_min.eval(Cond::Ge) && f_eq_min.eval(Cond::Le));
+        let f_ovf64 = ConstNzcv::from_add_sub(true, false, u64::MAX, 1);
+        assert!(f_ovf64.z && f_ovf64.c && !f_ovf64.v);
+
+        let x0 = VReg::phys(0);
+        let x1 = VReg::phys(1);
+        let x2 = VReg::phys(2);
+        let x9 = VReg::phys(9);
+        let x10 = VReg::phys(10);
+        let x11 = VReg::phys(11);
+        let x12 = VReg::phys(12);
+        let x16 = VReg::phys(16);
+        let x17 = VReg::phys(17);
+
+        // 3. `mov x10, #1; neg x0, x10` (`Arc::drop` / `fetch_sub`) -> single `MovImm(x0, u64::MAX)`!
+        let mut mf_neg = make_mfunc(vec![
+            MInst::MovImm { dst: x10, is64: true, val: 1 },
+            MInst::IntUn { dst: x0, is64: true, op: IntUnOp::Neg, src: x10, bswap_16: false },
+            MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+        ]);
+        run(&mut mf_neg);
+        assert!(
+            mf_neg.blocks[0].insts.iter().any(|i| matches!(i, MInst::MovImm { dst, is64: true, val: u64::MAX } if *dst == x0))
+                && !mf_neg.blocks[0].insts.iter().any(|i| matches!(i, MInst::IntUn { .. })),
+            "`mov x10, #1; neg x0, x10` must fold to `MovImm(x0, u64::MAX)`: {:?}",
+            mf_neg.blocks[0].insts
+        );
+
+        // 4. `serde_json::format_escaped_str_contents` constant `TstImm`/`CmpImm`/`CSel` cascade -> single `MovImm(0x5c)`!
+        let enc_ff = crate::isel::encode_logical_imm(0xFF, false).unwrap();
+        let mut mf_json = make_mfunc(vec![
+            MInst::MovImm { dst: x9, is64: false, val: 8 },
+            MInst::TstImm { is64: false, lhs: x9, enc: enc_ff },
+            MInst::MovImm { dst: x16, is64: false, val: 0x22 },
+            MInst::MovImm { dst: x17, is64: false, val: 0x5c },
+            MInst::CSel { dst: x12, is64: false, op: CsOp::Csel, cond: Cond::Eq, tval: x16, fval: x17 },
+            MInst::CmpImm { is64: false, is_cmn: false, lhs: x9, imm12: 2 },
+            MInst::CSel { dst: x0, is64: false, op: CsOp::Csel, cond: Cond::Eq, tval: x16, fval: x12 },
+            MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+        ]);
+        run(&mut mf_json);
+        assert!(
+            mf_json.blocks[0].insts.iter().any(|i| matches!(i, MInst::MovImm { dst, is64: false, val: 0x5c } if *dst == x0))
+                && !mf_json.blocks[0].insts.iter().any(|i| matches!(i, MInst::TstImm { .. } | MInst::CmpImm { .. } | MInst::CSel { .. })),
+            "constant TstImm/CmpImm/CSel cascade must collapse completely to MovImm(0x5c): {:?}",
+            mf_json.blocks[0].insts
+        );
+
+        // 5. `miniz_oxide` duplicate `ShiftImm`/`AluShift` CSE + `orr xD, xLo, xHi, lsl #32` pack-then-unpack!
+        let mut mf_cse = make_mfunc(vec![
+            // Duplicate `add x10, x0, x1; add x11, x1, x0` (commutative CSE!) + duplicate `lsr x12, x2, #32; lsr x9, x2, #32`:
+            MInst::AluShift { dst: x10, is64: true, op: AluOp::Add, lhs: x0, rhs: x1, shift: ShiftKind::Lsl, amt: 0 },
+            MInst::AluShift { dst: x11, is64: true, op: AluOp::Add, lhs: x1, rhs: x0, shift: ShiftKind::Lsl, amt: 0 },
+            MInst::ShiftImm { dst: x12, is64: true, kind: 1, lhs: x2, amt: 32 },
+            MInst::ShiftImm { dst: x9, is64: true, kind: 1, lhs: x2, amt: 32 },
+            MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x10, rhs: x11, shift: ShiftKind::Lsl, amt: 0 },
+            MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x0, rhs: x12, shift: ShiftKind::Lsl, amt: 0 },
+            MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x0, rhs: x9, shift: ShiftKind::Lsl, amt: 0 },
+            MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+        ]);
+        run(&mut mf_cse);
+        let lsr32_cnt = mf_cse.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, MInst::ShiftImm { is64: true, kind: 1, amt: 32, .. }))
+            .count();
+        assert_eq!(lsr32_cnt, 1, "duplicate `lsr #32` must CSE to 1 shift: {:?}", mf_cse.blocks[0].insts);
+
+        // 6. Pack-then-unpack: `x11` is NOT zext32 (live-in param `x0`) -> `lsr x10, x9, #32` MUST NOT drop `x0`'s upper 32 bits!
+        let mut mf_dirty = make_mfunc(vec![
+            MInst::AluShift { dst: x9, is64: true, op: AluOp::Orr, lhs: x0, rhs: x1, shift: ShiftKind::Lsl, amt: 32 },
+            MInst::ShiftImm { dst: x0, is64: true, kind: 1, lhs: x9, amt: 32 },
+            MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+        ]);
+        run(&mut mf_dirty);
+        assert!(
+            mf_dirty.blocks[0].insts.iter().any(|i| matches!(i, MInst::ShiftImm { is64: true, kind: 1, amt: 32, .. })),
+            "when xLo (`x0`) is NOT known zero-extended to 32b, `lsr #32` MUST NOT bypass `orr`: {:?}",
+            mf_dirty.blocks[0].insts
         );
     }
 }

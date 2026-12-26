@@ -189,8 +189,20 @@ fn skip_expr_in(r: &Rec, start: usize, allow_2024: bool) -> u32 {
             i += len;
             prefix = c != b'?';
         } else if r.kw(i, KW_IF) || r.kw(i, KW_WHILE) || r.kw(i, KW_MATCH) || r.kw(i, KW_FOR) {
+            let is_for = r.kw(i, KW_FOR);
             heads += 1;
             i += 1;
+            // Leading `|` of an or-pattern (`for | _x in ...`), not a closure parameter list.
+            if is_for && r.p(i, b'|') && !r.p2(i, b'|', b'|') {
+                i += 1;
+            }
+            prefix = true;
+        } else if r.kw(i, KW_LET) {
+            i += 1;
+            // Leading `|` of an or-pattern (`if let | Some(x) = ...`, `while let | A = ...`).
+            if r.p(i, b'|') && !r.p2(i, b'|', b'|') {
+                i += 1;
+            }
             prefix = true;
         } else {
             // A keyword that takes an operand (`return`, `break`, `let`, `else`, `in`, ...) leaves the expression

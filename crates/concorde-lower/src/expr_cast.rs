@@ -276,8 +276,11 @@ impl Fx<'_, '_, '_> {
 
     pub fn cast(&mut self, n: u32) -> R<V> {
         let e = self.kids(n)[0];
-        let (v, st) = self.expr_t(e)?;
         let tt = self.nty(n)?;
+        let (v, st) = match self.captured_reborrow_cast(e, tt)? {
+            Some(vs) => vs,
+            None => self.expr_t(e)?,
+        };
         // Types that differ only in their binders (`Box<for<'a> fn(&'a u8)> as Box<fn(&'static u8)>`, subtyping in
         // rustc) are the same value.
         if st == tt || self.cx.tcx().same_mod_binders(st, tt) {
@@ -328,6 +331,33 @@ impl Fx<'_, '_, '_> {
             return Ok(V::Sc(p, TY_PTR));
         }
         self.scalar_cast(v, st, tt)
+    }
+
+    /// Reborrow cast inside a closure (`m as &mut str`, `m as &T`, `m as *mut T`, `m as *const T` for `m: &mut T`):
+    /// `capture_use` captures `*m` (`[PK::Deref]`) instead of moving `m`, and `E_CAST` carries no `Adj::Deref` on `e`,
+    /// so reconstruct `m`'s pointer value directly from the captured dereferenced place (`anyhow` `test_ensure::test_as`).
+    fn captured_reborrow_cast(&mut self, e: u32, tt: u32) -> R<Option<(V, u32)>> {
+        if self.clo.is_none()
+            || !matches!(self.cx.tkind(tt), tk::PTR_MUT | tk::PTR_CONST | tk::REF | tk::REF_MUT)
+            || self.tb.adj.get(&e).is_some_and(|a| !a.is_empty())
+        {
+            return Ok(None);
+        }
+        let st = self.nty(e)?;
+        if self.cx.tkind(st) != tk::REF_MUT {
+            return Ok(None);
+        }
+        let Some((var, mut projs)) = self.chain_of_named(e) else { return Ok(None) };
+        let var = self.binding_root(var);
+        if projs.is_empty() && self.locals.contains_key(&var) {
+            return Ok(None);
+        }
+        if self.capture_prefix(var, &projs)?.is_some() {
+            return Ok(None);
+        }
+        projs.push(concorde_check::capture_place::PK::Deref);
+        let Some((pl, _)) = self.capture_place(var, &projs)? else { return Ok(None) };
+        Ok(Some((self.ptr_v(pl), st)))
     }
 
     /// `&x as &U` where the reference coerces by dereferencing its pointee (`&String as &str`, `&Box<[i32]> as &[_]`):

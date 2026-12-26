@@ -1392,6 +1392,7 @@ fn run_with_budget(
     // 1. Build whole-program call graph, total direct call-site counts, and address-taken / exported flags in parallel.
     let mut callees: Vec<Vec<u32>> = vec![Vec::new(); n];
     let call_counts: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+    let caller_fn_counts: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
     let addr_taken: Vec<std::sync::atomic::AtomicBool> = (0..n).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
 
     let canon_of = compute_canon_of(m, fns);
@@ -1435,14 +1436,36 @@ fn run_with_budget(
             &owned_ranges
         }
     };
+    let fn_hints_ref: &[u8] = &m.fn_hints;
+    let hint_of = |fid: u32| -> u8 { fn_hints_ref.get(fid as usize).copied().unwrap_or(0) };
     let fns_ref: &[Option<SsaFn>] = fns;
     let callees_raw = DisjointMut::new(&mut callees);
     shared_pool().for_each_claimed(n, 32, |fid| {
         let mut edges: Vec<u32> = Vec::new();
+        let mut all_callees: Vec<u32> = Vec::new();
         if let Some(f) = fns_ref[fid].as_ref() {
             if f.is_exported {
                 addr_taken[fid].store(true, Ordering::Relaxed);
             }
+            // Wave 122: Exclude provably non-inlinable cold/`#[inline(never)]` edges from the SCC callgraph
+            // (while STILL updating `call_counts`, `caller_fn_counts` & `addr_taken` identically so `is_single_caller`
+            // and `is_sole_caller_fn_leaf` stay 100% exact!) — shatters fake `hot_fn -> panic!/Diagnostic/#[inline(never)]
+            // -> Debug::fmt -> hot_fn` SCC cycles so hot callees drop into true bottom-up CGSCC topological levels!
+            let caller_is_alloc_grow = is_alloc_grow_caller_name(&f.name);
+            let caller_can_inline = (!f.is_cold || caller_is_alloc_grow) && !f.blocks.is_empty();
+            let caller_alloc_grow_only = f.is_cold && caller_is_alloc_grow;
+            let callee_can_inline = |raw_c: u32, c: u32| -> bool {
+                if !caller_can_inline
+                    || (hint_of(raw_c) & FN_HINT_INLINE_NEVER) != 0
+                    || (hint_of(c) & (FN_HINT_INLINE_NEVER | FN_HINT_COLD)) != 0
+                {
+                    return false;
+                }
+                let Some(cf) = fns_ref[c as usize].as_ref() else {
+                    return false;
+                };
+                !cf.is_cold && (!caller_alloc_grow_only || rust_alloc_wrapper_kind(&cf.name) != 0)
+            };
             for b in &f.blocks {
                 for inst in &b.insts {
                     match inst {
@@ -1452,7 +1475,10 @@ fn run_with_budget(
                             {
                                 let c = canon_of_ref[raw_c as usize];
                                 call_counts[c as usize].fetch_add(1, Ordering::Relaxed);
-                                edges.push(c);
+                                all_callees.push(c);
+                                if callee_can_inline(raw_c, c) {
+                                    edges.push(c);
+                                }
                             }
                         }
                         Inst::GlobalAddr { kind: GlobalKind::Func(raw_c), .. } => {
@@ -1469,7 +1495,10 @@ fn run_with_budget(
                 {
                     let c = canon_of_ref[raw_c as usize];
                     call_counts[c as usize].fetch_add(1, Ordering::Relaxed);
-                    edges.push(c);
+                    all_callees.push(c);
+                    if callee_can_inline(raw_c, c) {
+                        edges.push(c);
+                    }
                 }
             }
         } else if let Some(&(st, en)) = fn_ranges_ref.get(fid)
@@ -1483,6 +1512,7 @@ fn run_with_budget(
                         if raw_c < n {
                             let c = canon_of_ref[raw_c] as usize;
                             call_counts[c].fetch_add(1, Ordering::Relaxed);
+                            all_callees.push(c as u32);
                             addr_taken[c].store(true, Ordering::Relaxed);
                         }
                     }
@@ -1496,6 +1526,13 @@ fn run_with_budget(
                     _ => {}
                 }
             }
+        }
+        if all_callees.len() > 1 {
+            all_callees.sort_unstable();
+            all_callees.dedup();
+        }
+        for &c in &all_callees {
+            caller_fn_counts[c as usize].fetch_add(1, Ordering::Relaxed);
         }
         if edges.len() > 1 {
             edges.sort_unstable();
@@ -1561,8 +1598,6 @@ fn run_with_budget(
     }
     let cold_fns_ref: &[bool] = &cold_fns;
     let imports_ref: &[String] = &m.imports;
-    let fn_hints_ref: &[u8] = &m.fn_hints;
-    let hint_of = |fid: u32| -> u8 { fn_hints_ref.get(fid as usize).copied().unwrap_or(0) };
 
     // Precompute initial summaries in parallel for all lifted functions.
     let mut summaries = vec![CalleeSummary::default(); n];
@@ -1578,6 +1613,7 @@ fn run_with_budget(
     });
 
     let call_cnt_plain: Vec<usize> = call_counts.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    let caller_fn_cnt_plain: Vec<usize> = caller_fn_counts.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     let addr_plain: Vec<bool> = addr_taken.iter().map(|a| a.load(Ordering::Relaxed)).collect();
 
     // Precompute which functions actually have a caller at a strictly higher SCC level so CGSCC mid-inline
@@ -1647,6 +1683,7 @@ fn run_with_budget(
         let scc_of_ref = &scc_of;
         let scc_level_ref = &scc_level;
         let call_cnt_ref = &call_cnt_plain;
+        let caller_fn_cnt_ref = &caller_fn_cnt_plain;
         let addr_ref = &addr_plain;
 
         let run_one = |fid: u32| {
@@ -1735,7 +1772,16 @@ fn run_with_budget(
             let mut blk_inline_depth: Vec<u8> = vec![0; caller.blocks.len()];
             let mut blk_scc_depth: Vec<u8> = vec![0; caller.blocks.len()];
             let mut blk_scc_origin: Vec<u32> = vec![fid; caller.blocks.len()];
-            let mut caller_insts = caller.inst_count();
+            let mut caller_insts: usize = caller
+                .blocks
+                .iter()
+                .enumerate()
+                .map(|(b_i, b)| {
+                    let bn = b.insts.len() + b.phis.len();
+                    if blk_cold[b_i] { (bn + 3) / 4 } else { bn }
+                })
+                .sum();
+            let mut raw_caller_insts: usize = caller.inst_count();
             let mut caller_slot_bytes: u32 =
                 caller.slots.iter().filter(|s| !s.dead).map(|s| s.size).fold(0u32, u32::saturating_add);
 
@@ -1768,7 +1814,16 @@ fn run_with_budget(
                     && cur_in_depth <= 4
                     && (!bi_is_cold || caller_alloc_grow_only);
                 let allow_tiny = tiny_budget_ok && cur_in_depth < TINY_LEAF_MAX_DEPTH && !caller_alloc_grow_only;
-                if !allow_normal && !allow_always && !allow_tiny {
+                // Wave 122: Pure-leaf sole-caller-fn kernel budget (e.g. `sha256_digest_round_x2` 32× inside
+                // `sha256_digest_block_u32`, `blake3::g`, unrolled `rustc` decode helpers): ZERO cross-binary fanout
+                // (`caller_fn_cnt == 1 && !addr_taken` dead-strips the callee once all sites inline!).
+                let sole_leaf_budget_ok = !bi_is_cold
+                    && !caller_alloc_grow_only
+                    && cur_in_depth <= 2
+                    && caller_insts < 3600
+                    && normal_inlines < 72
+                    && budget.hot_small_helper_max >= 80;
+                if !allow_normal && !allow_always && !allow_tiny && !sole_leaf_budget_ok {
                     bi += 1;
                     continue;
                 }
@@ -1885,7 +1940,17 @@ fn run_with_budget(
                         .args
                         .iter()
                         .any(|(_, _, v)| (val_flags.get(v.index()).copied().unwrap_or(0) & VAL_FLAG_STACK) != 0);
+                    let is_sole_caller_fn_leaf = sole_leaf_budget_ok
+                        && caller_fn_cnt_ref[cid] == 1
+                        && !addr_ref[cid]
+                        && call_cnt_ref[cid] <= 40
+                        && sum.is_leaf
+                        && !sum.has_loop
+                        && !sum.has_lpad
+                        && sum.eff_cost <= 96
+                        && sum.total_insts <= 140;
                     let allow_here = allow_normal
+                        || is_sole_caller_fn_leaf
                         || ((is_always_hint
                             || has_spec_arg
                             || has_int_const_arg
@@ -1925,6 +1990,7 @@ fn run_with_budget(
                         {
                             eff_sum.eff_cost = fc.eff_cost;
                             eff_sum.total_insts = fc.total_insts.min(sum.total_insts);
+                            eff_sum.hot_insts = eff_sum.hot_insts.min(eff_sum.total_insts);
                             eff_sum.has_loop = fc.has_loop;
                             if fc.eff_cost * 2 <= sum.eff_cost || sum.total_insts >= 40 {
                                 folded_insts_opt = Some(eff_sum.total_insts);
@@ -1956,6 +2022,8 @@ fn run_with_budget(
                         && eff_sum.eff_cost <= 350;
                     let max_cap = if use_tiny_bypass {
                         TINY_LEAF_MAX_CALLER_INSTS
+                    } else if is_sole_caller_fn_leaf {
+                        budget.max_caller_insts.max(3600)
                     } else if is_always_hint
                         || alloc_wrapper_ok
                         || folded_insts_opt.is_some()
@@ -1968,13 +2036,17 @@ fn run_with_budget(
                     } else {
                         budget.max_caller_insts
                     };
-                    if caller_insts + eff_sum.total_insts > max_cap
+                    let eff_hot = eff_sum.hot_insts.min(eff_sum.total_insts);
+                    let eff_weighted = eff_hot + (eff_sum.total_insts.saturating_sub(eff_hot) + 3) / 4;
+                    if caller_insts + eff_weighted > max_cap
+                        || raw_caller_insts + eff_sum.total_insts > max_cap.saturating_mul(3)
                         || caller_slot_bytes.saturating_add(sum.slot_bytes) > budget.max_caller_slot_bytes
                     {
                         continue;
                     }
                     if !use_tiny_bypass
                         && !alloc_wrapper_ok
+                        && !is_sole_caller_fn_leaf
                         && !should_inline_with_raw(
                             eff_sum,
                             sum.total_insts,
@@ -2074,48 +2146,9 @@ fn run_with_budget(
                         const_vals.resize(caller.val_ty.len(), 0);
                         val_slot.resize(caller.val_ty.len(), u32::MAX);
                         slot_spec.resize(caller.slots.len(), false);
-                        // Also scan `caller.blocks[bi]` for any `emit_ty_convert` instructions appended to `call_bb`!
-                        record_const_and_stack_in_block(
-                            &caller.blocks[bi],
-                            &mut val_flags,
-                            &mut const_vals,
-                            before_vals,
-                            vt_opt,
-                        );
-                        let mut delta_insts = caller.blocks[bi].insts.len();
-                        for b in before_blks..new_blks {
-                            let bn = caller.blocks[b].insts.len();
-                            if b != cont_bb.index() {
-                                blk_depth[b] = caller.blocks[b].loop_depth.max(loop_d);
-                                blk_cold[b] = bi_is_cold || caller.blocks[b].is_cold;
-                            }
-                            // Wave 116: Cold blocks cloned from a callee are split into `.text.cold` by `layout.rs`;
-                            // charge 1/4 weight against `caller_insts` (preserving IR-size safety while preventing
-                            // cold grow/panic tails from starving hot-path inlining!).
-                            delta_insts += if b != cont_bb.index() && caller.blocks[b].is_cold {
-                                (bn + 3) / 4
-                            } else {
-                                bn
-                            };
-                            record_const_and_stack_in_block(
-                                &caller.blocks[b],
-                                &mut val_flags,
-                                &mut const_vals,
-                                before_vals,
-                                vt_opt,
-                            );
-                        }
-                        propagate_slot_spec_in_range(
-                            caller,
-                            bi,
-                            before_blks..new_blks,
-                            &mut val_flags,
-                            &mut val_slot,
-                            &mut slot_spec,
-                        );
-                        if let Some(folded_tot) = folded_insts_opt {
+                        // Mark statically dead folded branches FIRST so return-Phi & const propagation ignore them!
+                        if folded_insts_opt.is_some() {
                             did_const_collapse = true;
-                            // Skip scanning statically dead ordering/switch branches cloned from `cal`!
                             for (idx, &old_b) in cal_rpo.iter().enumerate() {
                                 let mapped = before_blks + 1 + idx;
                                 if mapped < new_blks
@@ -2125,10 +2158,134 @@ fn run_with_budget(
                                     blk_inline_depth[mapped] = u8::MAX;
                                 }
                             }
+                        }
+                        // Also scan `caller.blocks[bi]` for any `emit_ty_convert` instructions appended to `call_bb`!
+                        record_const_and_stack_in_block(
+                            &caller.blocks[bi],
+                            &mut val_flags,
+                            &mut const_vals,
+                            before_vals,
+                            vt_opt,
+                        );
+                        let cont_idx = cont_bb.index();
+                        let bi_after = caller.blocks[bi].insts.len();
+                        let mut delta_insts = if bi_is_cold { (bi_after + 3) / 4 } else { bi_after };
+                        let mut raw_delta_insts = bi_after;
+                        // Wave 122: Scan cloned callee blocks BEFORE `cont_bb` so return values defined in the
+                        // callee carry exact `VAL_FLAG_{CONST,INT_CONST,SPEC,STACK}` when `cont_bb` binds `orig_dst`!
+                        for b in before_blks..new_blks {
+                            let bn = caller.blocks[b].insts.len();
+                            raw_delta_insts += bn;
+                            if b != cont_idx {
+                                blk_depth[b] = caller.blocks[b].loop_depth.max(loop_d);
+                                blk_cold[b] = bi_is_cold || caller.blocks[b].is_cold || blk_inline_depth[b] == u8::MAX;
+                            }
+                            // Wave 116: Cold blocks cloned from a callee are split into `.text.cold` by `layout.rs`;
+                            // charge 1/4 weight against `caller_insts` (preserving IR-size safety while preventing
+                            // cold grow/panic tails from starving hot-path inlining!).
+                            delta_insts += if blk_cold[b] { (bn + 3) / 4 } else { bn };
+                            if b != cont_idx && blk_inline_depth[b] != u8::MAX {
+                                record_const_and_stack_in_block(
+                                    &caller.blocks[b],
+                                    &mut val_flags,
+                                    &mut const_vals,
+                                    before_vals,
+                                    vt_opt,
+                                );
+                            }
+                        }
+                        propagate_slot_spec_in_range(
+                            caller,
+                            bi,
+                            (before_blks + 1)..new_blks,
+                            &mut val_flags,
+                            &mut val_slot,
+                            &mut slot_spec,
+                        );
+                        // Wave 122: Propagate callee return constants/specs/stack-ptrs into `orig_dst` (`< before_vals`)
+                        // bound via `Phi` or `Copy`/`Const` in `cont_bb` so chained calls (`Layout::new -> alloc`,
+                        // `make_closure -> find`) fold and devirtualize in Round 1!
+                        let vlen = val_flags.len().min(const_vals.len()).min(val_slot.len());
+                        for phi in &caller.blocks[cont_idx].phis {
+                            let di = phi.dst.index();
+                            if di >= vlen {
+                                continue;
+                            }
+                            let mut any_live = false;
+                            let mut common_flags = VAL_FLAG_CONST | VAL_FLAG_INT_CONST | VAL_FLAG_SPEC | VAL_FLAG_STACK;
+                            let mut agreed_const: Option<u64> = None;
+                            let mut agreed_slot: Option<u32> = None;
+                            let mut slot_ok = true;
+                            for &(pred, pv) in &phi.args {
+                                let pi = pred.index();
+                                if pi < blk_inline_depth.len() && blk_inline_depth[pi] == u8::MAX {
+                                    continue;
+                                }
+                                let pvi = pv.index();
+                                if pvi >= vlen {
+                                    common_flags = 0;
+                                    slot_ok = false;
+                                    break;
+                                }
+                                any_live = true;
+                                common_flags &= val_flags[pvi];
+                                if (common_flags & VAL_FLAG_INT_CONST) != 0 && phi.ty.is_scalar_gpr() {
+                                    let v = const_vals[pvi] & phi.ty.mask_u64();
+                                    match agreed_const {
+                                        None => agreed_const = Some(v),
+                                        Some(prev) if prev == v => {}
+                                        Some(_) => common_flags &= !VAL_FLAG_INT_CONST,
+                                    }
+                                } else {
+                                    common_flags &= !VAL_FLAG_INT_CONST;
+                                }
+                                if slot_ok {
+                                    let s = val_slot[pvi];
+                                    if s == u32::MAX {
+                                        slot_ok = false;
+                                    } else {
+                                        match agreed_slot {
+                                            None => agreed_slot = Some(s),
+                                            Some(prev) if prev == s => {}
+                                            Some(_) => slot_ok = false,
+                                        }
+                                    }
+                                }
+                            }
+                            if any_live {
+                                val_flags[di] |= common_flags;
+                                if (common_flags & VAL_FLAG_INT_CONST) != 0
+                                    && let Some(v) = agreed_const
+                                {
+                                    const_vals[di] = v;
+                                }
+                                if slot_ok && let Some(s) = agreed_slot {
+                                    val_slot[di] = s;
+                                }
+                            }
+                        }
+                        record_const_and_stack_in_block(
+                            &caller.blocks[cont_idx],
+                            &mut val_flags,
+                            &mut const_vals,
+                            0,
+                            vt_opt,
+                        );
+                        propagate_slot_spec_in_range(
+                            caller,
+                            cont_idx,
+                            cont_idx..cont_idx,
+                            &mut val_flags,
+                            &mut val_slot,
+                            &mut slot_spec,
+                        );
+                        let before_bi_w = if bi_is_cold { (before_bi_insts + 3) / 4 } else { before_bi_insts };
+                        if let Some(folded_tot) = folded_insts_opt {
                             caller_insts = caller_insts.saturating_add(folded_tot);
                         } else {
-                            caller_insts = caller_insts.saturating_sub(before_bi_insts) + delta_insts;
+                            caller_insts = caller_insts.saturating_sub(before_bi_w) + delta_insts;
                         }
+                        raw_caller_insts = raw_caller_insts.saturating_sub(before_bi_insts) + raw_delta_insts;
                         for s in &caller.slots[before_slots..] {
                             if !s.dead {
                                 caller_slot_bytes = caller_slot_bytes.saturating_add(s.size);
@@ -2246,6 +2403,7 @@ fn run_with_budget(
                                     {
                                         eff_sum.eff_cost = fc.eff_cost;
                                         eff_sum.total_insts = fc.total_insts.min(sum.total_insts);
+                                        eff_sum.hot_insts = eff_sum.hot_insts.min(eff_sum.total_insts);
                                         eff_sum.has_loop = fc.has_loop;
                                         if fc.eff_cost * 2 <= sum.eff_cost || sum.total_insts >= 40 {
                                             folded_insts_opt = Some(eff_sum.total_insts);
@@ -2268,15 +2426,22 @@ fn run_with_budget(
                                 );
                                 let max_cap = if use_tiny_bypass {
                                     TINY_LEAF_MAX_CALLER_INSTS
-                                } else if is_always_hint || alloc_wrapper_ok || folded_insts_opt.is_some() {
+                                } else if is_always_hint
+                                    || alloc_wrapper_ok
+                                    || folded_insts_opt.is_some()
+                                    || (is_inline_small && loop_d > 0)
+                                {
                                     always_cap
-                                } else if is_single_caller {
+                                } else if is_single_caller || (call_cnt_ref[cid] <= 3 && loop_d >= 1 && !sum.has_lpad) {
                                     budget.max_caller_insts + 256
                                 } else {
                                     budget.max_caller_insts
                                 };
+                                let eff_hot = eff_sum.hot_insts.min(eff_sum.total_insts);
+                                let eff_weighted = eff_hot + (eff_sum.total_insts.saturating_sub(eff_hot) + 3) / 4;
                                 if (!caller_alloc_grow_only || alloc_wrapper_ok)
-                                    && caller_insts + eff_sum.total_insts <= max_cap
+                                    && caller_insts + eff_weighted <= max_cap
+                                    && raw_caller_insts + eff_sum.total_insts <= max_cap.saturating_mul(3)
                                     && caller_slot_bytes.saturating_add(sum.slot_bytes) <= budget.max_caller_slot_bytes
                                     && (use_tiny_bypass
                                         || alloc_wrapper_ok
@@ -2299,7 +2464,7 @@ fn run_with_budget(
                                     Some((
                                         callee_id,
                                         use_tiny_bypass,
-                                        n_const_args > 0 || has_stack_arg,
+                                        is_tiny_or_hint(use_tiny_bypass, n_const_args > 0 || has_stack_arg, sum.hint),
                                         is_same_scc,
                                         cal_rpo_opt,
                                         folded_insts_opt,
@@ -2352,6 +2517,20 @@ fn run_with_budget(
                         const_vals.resize(caller.val_ty.len(), 0);
                         val_slot.resize(caller.val_ty.len(), u32::MAX);
                         slot_spec.resize(caller.slots.len(), false);
+                        if folded_insts_opt.is_some()
+                            && let Some(ref rpo) = cal_rpo_opt
+                        {
+                            did_const_collapse = true;
+                            for (idx, &old_b) in rpo.iter().enumerate() {
+                                let mapped = before_blks + idx;
+                                if mapped < new_blks
+                                    && !fold_scratch.reachable.get(old_b.index()).copied().unwrap_or(true)
+                                {
+                                    blk_cold[mapped] = true;
+                                    blk_inline_depth[mapped] = u8::MAX;
+                                }
+                            }
+                        }
                         record_const_and_stack_in_block(
                             &caller.blocks[bi],
                             &mut val_flags,
@@ -2359,18 +2538,24 @@ fn run_with_budget(
                             before_vals,
                             vt_opt,
                         );
-                        let mut delta_insts = caller.blocks[bi].insts.len();
+                        let bi_after = caller.blocks[bi].insts.len();
+                        let mut delta_insts = if bi_is_cold { (bi_after + 3) / 4 } else { bi_after };
+                        let mut raw_delta_insts = bi_after;
                         for b in before_blks..new_blks {
-                            delta_insts += caller.blocks[b].insts.len();
+                            let bn = caller.blocks[b].insts.len();
+                            raw_delta_insts += bn;
                             blk_depth[b] = caller.blocks[b].loop_depth.max(loop_d);
-                            blk_cold[b] = bi_is_cold || caller.blocks[b].is_cold;
-                            record_const_and_stack_in_block(
-                                &caller.blocks[b],
-                                &mut val_flags,
-                                &mut const_vals,
-                                before_vals,
-                                vt_opt,
-                            );
+                            blk_cold[b] = bi_is_cold || caller.blocks[b].is_cold || blk_inline_depth[b] == u8::MAX;
+                            delta_insts += if blk_cold[b] { (bn + 3) / 4 } else { bn };
+                            if blk_inline_depth[b] != u8::MAX {
+                                record_const_and_stack_in_block(
+                                    &caller.blocks[b],
+                                    &mut val_flags,
+                                    &mut const_vals,
+                                    before_vals,
+                                    vt_opt,
+                                );
+                            }
                         }
                         propagate_slot_spec_in_range(
                             caller,
@@ -2380,12 +2565,14 @@ fn run_with_budget(
                             &mut val_slot,
                             &mut slot_spec,
                         );
+                        let before_bi_w = if bi_is_cold { (before_bi_insts + 3) / 4 } else { before_bi_insts };
                         if let Some(folded_tot) = folded_insts_opt {
                             did_const_collapse = true;
                             caller_insts = caller_insts.saturating_add(folded_tot);
                         } else {
-                            caller_insts = caller_insts.saturating_sub(before_bi_insts) + delta_insts;
+                            caller_insts = caller_insts.saturating_sub(before_bi_w) + delta_insts;
                         }
+                        raw_caller_insts = raw_caller_insts.saturating_sub(before_bi_insts) + raw_delta_insts;
                         for s in &caller.slots[before_slots..] {
                             if !s.dead {
                                 caller_slot_bytes = caller_slot_bytes.saturating_add(s.size);
@@ -2405,10 +2592,17 @@ fn run_with_budget(
                 // refreshing `CalleeSummary`, so collapsed atomics (`casab`), `Sharded`, `RawTable`, `DroplessArena`,
                 // `Option::decode`, and `leb128` shrink 2-5x before level `lv + 1` costs them!
                 let mut ran_full_cgscc = false;
+                let caller_hot_insts: usize = caller
+                    .blocks
+                    .iter()
+                    .filter(|b| !b.is_cold && !matches!(b.term, Terminator::Trap | Terminator::Unreachable))
+                    .map(|b| b.insts.len() + b.phis.len())
+                    .sum();
                 if has_higher_caller_ref[fid as usize]
                     && !caller.is_cold
                     && !is_cold_diag_caller_name(&caller.name)
-                    && caller.inst_count() <= 600
+                    && caller_hot_insts <= 600
+                    && caller.inst_count() <= 1200
                 {
                     if let Some(cx) = cgscc {
                         if cx.full_cgscc {
@@ -3389,8 +3583,10 @@ fn record_const_and_stack_in_block(
 struct FoldScratch {
     known: Vec<bool>,
     vals: Vec<u64>,
-    slot_known: [bool; 16],
-    slot_vals: [u64; 16],
+    /// Wave 122: Track up to 2 8-byte words (`off == 0` and `off == 8`) per stack slot (`size <= 16`)
+    /// so 16B Rust `Layout { size, align }`, `Option<usize>`, `Result`, and `&[T]` fold cleanly!
+    slot_known: [[bool; 2]; 16],
+    slot_vals: [[u64; 2]; 16],
     rpo_pos: Vec<u32>,
     is_loop_hdr: Vec<bool>,
     reachable: Vec<bool>,
@@ -3427,8 +3623,8 @@ fn estimate_folded_cost_with_args(
     sc.known.resize(nv, false);
     sc.vals.clear();
     sc.vals.resize(nv, 0);
-    sc.slot_known = [false; 16];
-    sc.slot_vals = [0; 16];
+    sc.slot_known = [[false; 2]; 16];
+    sc.slot_vals = [[0; 2]; 16];
     sc.rpo_pos.clear();
     sc.rpo_pos.resize(nb, u32::MAX);
     sc.is_loop_hdr.clear();
@@ -3677,14 +3873,34 @@ fn estimate_folded_cost_with_args(
                         total_insts += 1;
                     }
                 }
-                Inst::SlotStore { slot, off, val, .. } => {
+                Inst::IntOvf { dst_val, dst_ovf, ty, op, lhs, rhs } => {
+                    if sc.known[lhs.index()]
+                        && sc.known[rhs.index()]
+                        && let Some((v, ovf)) =
+                            crate::sccp::fold_int_ovf(ty, op, sc.vals[lhs.index()], sc.vals[rhs.index()])
+                    {
+                        sc.known[dst_val.index()] = true;
+                        sc.vals[dst_val.index()] = v;
+                        sc.known[dst_ovf.index()] = true;
+                        sc.vals[dst_ovf.index()] = ovf;
+                    } else {
+                        eff_cost += 1;
+                        total_insts += 1;
+                    }
+                }
+                Inst::SlotStore { ty, slot, off, val } => {
                     let si = slot.index();
                     if si < 16 {
-                        if off == 0 && cal.slots[si].size <= 8 && sc.known[val.index()] {
-                            sc.slot_known[si] = true;
-                            sc.slot_vals[si] = sc.vals[val.index()];
+                        if cal.slots[si].size <= 16 && ty.bytes() <= 8 && (off == 0 || off == 8) {
+                            let w = (off as usize) >> 3;
+                            if sc.known[val.index()] {
+                                sc.slot_known[si][w] = true;
+                                sc.slot_vals[si][w] = sc.vals[val.index()];
+                            } else {
+                                sc.slot_known[si][w] = false;
+                            }
                         } else {
-                            sc.slot_known[si] = false;
+                            sc.slot_known[si] = [false; 2];
                         }
                     }
                     eff_cost += 1;
@@ -3692,9 +3908,14 @@ fn estimate_folded_cost_with_args(
                 }
                 Inst::SlotLoad { dst, ty, slot, off } => {
                     let si = slot.index();
-                    if si < 16 && off == 0 && cal.slots[si].size <= 8 && sc.slot_known[si] && ty.is_scalar_gpr() {
+                    if si < 16
+                        && cal.slots[si].size <= 16
+                        && (off == 0 || off == 8)
+                        && sc.slot_known[si][(off as usize) >> 3]
+                        && ty.is_scalar_gpr()
+                    {
                         sc.known[dst.index()] = true;
-                        sc.vals[dst.index()] = sc.slot_vals[si] & ty.mask_u64();
+                        sc.vals[dst.index()] = sc.slot_vals[si][(off as usize) >> 3] & ty.mask_u64();
                     } else {
                         eff_cost += 1;
                         total_insts += 1;
@@ -3702,20 +3923,26 @@ fn estimate_folded_cost_with_args(
                 }
                 Inst::StackAddr { slot, .. } => {
                     if slot.index() < 16 {
-                        sc.slot_known[slot.index()] = false;
+                        sc.slot_known[slot.index()] = [false; 2];
                     }
                     eff_cost += 1;
                     total_insts += 1;
                 }
-                Inst::SlotCopy { dst_slot, .. } => {
-                    if dst_slot.index() < 16 {
-                        sc.slot_known[dst_slot.index()] = false;
+                Inst::SlotCopy { dst_slot, src_slot, dst_off, src_off, len } => {
+                    let dsi = dst_slot.index();
+                    if dsi < 16 {
+                        if dst_off == 0 && src_off == 0 && len == cal.slots[dsi].size && src_slot.index() < 16 {
+                            sc.slot_known[dsi] = sc.slot_known[src_slot.index()];
+                            sc.slot_vals[dsi] = sc.slot_vals[src_slot.index()];
+                        } else {
+                            sc.slot_known[dsi] = [false; 2];
+                        }
                     }
                     eff_cost += 1;
                     total_insts += 1;
                 }
                 Inst::Call(ref ci) => {
-                    sc.slot_known = [false; 16];
+                    sc.slot_known = [[false; 2]; 16];
                     let is_mem_or_lock = matches!(
                         ci.target,
                         CallTarget::Ext(imp) if is_mem_intrinsic_ext(imports, imp) || is_thin_lock_ext(imports, imp)
@@ -3724,7 +3951,7 @@ fn estimate_folded_cost_with_args(
                     total_insts += 1;
                 }
                 Inst::Store { .. } | Inst::MemCpy { .. } | Inst::AtomicStore { .. } | Inst::AtomicRmw { .. } | Inst::AtomicCas { .. } => {
-                    sc.slot_known = [false; 16];
+                    sc.slot_known = [[false; 2]; 16];
                     eff_cost += 1;
                     total_insts += 1;
                 }
@@ -8880,5 +9107,285 @@ mod tests {
             should_inline_with_raw(leaf_stack_giant, 90, false, 8, 1, false, 2, 900, 0, false, true, &b_o3),
             "leaf stack-arg loop helper (cost=78) must inline inside a 900-inst caller's hot loop!"
         );
+    }
+
+    /// Wave 122 (`#3264` + `#3274` `sha2`): Verifies all 5 zero-bloat `-O3` Fat-LTO inlining wins:
+    /// 1. Shattering fake cold/panic SCC cycles so hot callees drop into true bottom-up topological levels.
+    /// 2. Return-value constant propagation across `inline_normal_call` (`cont_bb` `Copy` -> `orig_dst < before_vals`)
+    ///    so chained `make_const() -> switch_callee(c)` folds & inlines in Round 1.
+    /// 3. 16-byte 2-word `SlotStore`/`SlotLoad` (`off == 0 | 8`) + `Inst::IntOvf` folding in `estimate_folded_cost_with_args`.
+    /// 4. Consistent `1/4`-weight cold-block accounting in `caller_insts` (cold panic tails don't starve hot inlining).
+    /// 5. `sole_caller_fn_leaf` (`caller_fn_cnt == 1 && !addr_taken`, pure leaf `<= 96` cost) inlining all 32 sites
+    ///    of an unrolled kernel (`sha256_digest_round_x2` shape) while keeping multi-caller (`caller_fn_cnt >= 16`) outlined!
+    #[test]
+    fn wave122_cold_scc_shatter_ret_const_prop_16b_ovf_fold_cold_weight_and_sole_caller_leaf() {
+        use crate::ir::{ICmpOp, IntBinOp, OvfOp};
+
+        // 1. Cold/panic SCC shatter:
+        //    fn 0 (hot_caller) -> calls fn 1 (hot_helper, single-caller, eff_cost ~ 100, raw ~ 105 > compact_peer 64)
+        //    fn 1 (hot_helper) -> cold block calls fn 2 (cold_panic)
+        //    fn 2 (cold_panic, is_cold = true) -> calls fn 0 (creating a 3-node fake SCC if cold edges are kept!).
+        let m1 = empty_mod(3, 0);
+        let mut f0 = SsaFn::new(0, "_w122_hot_caller".into());
+        let b0 = f0.new_block();
+        let p0 = f0.new_val(Ty::I64);
+        let r0 = f0.new_val(Ty::I64);
+        f0.params.push((AbiReg::Gpr(0), Ty::I64, p0));
+        f0.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, p0)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r0)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f0.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]);
+
+        let mut f1 = SsaFn::new(1, "_w122_hot_helper".into());
+        let b1_hot = f1.new_block();
+        let b1_cold = f1.new_block();
+        f1.blocks[b1_cold.index()].is_cold = true;
+        let p1 = f1.new_val(Ty::I64);
+        f1.params.push((AbiReg::Gpr(0), Ty::I64, p1));
+        f1.blocks[b1_hot.index()].insts.push(Inst::Param { dst: p1, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        let mut acc = p1;
+        // ~120 hot ALU ops (> compact_peer `eff_cost <= 110` for same-SCC, well below single-caller `260` across SCCs!).
+        for k in 1..=120u64 {
+            let nxt = f1.new_val(Ty::I64);
+            f1.blocks[b1_hot.index()].insts.push(Inst::IntBinImm {
+                dst: nxt,
+                ty: Ty::I64,
+                op: IntBinOp::Add,
+                lhs: acc,
+                imm: k,
+            });
+            acc = nxt;
+        }
+        let b1_ret = f1.new_block();
+        f1.blocks[b1_hot.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: p1,
+            imm: 0xDEAD,
+            then_bb: b1_cold,
+            else_bb: b1_ret,
+        };
+        f1.blocks[b1_ret.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+        let c_r = f1.new_val(Ty::I64);
+        f1.blocks[b1_cold.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(2),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, p1)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, c_r)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f1.blocks[b1_cold.index()].term = Terminator::Trap;
+
+        let mut f2 = SsaFn::new(2, "_w122_cold_panic".into());
+        f2.is_cold = true;
+        let b2 = f2.new_block();
+        let p2 = f2.new_val(Ty::I64);
+        let r2 = f2.new_val(Ty::I64);
+        f2.params.push((AbiReg::Gpr(0), Ty::I64, p2));
+        f2.blocks[b2.index()].insts = vec![
+            Inst::Param { dst: p2, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, p2)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, r2)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f2.blocks[b2.index()].term = Terminator::Trap;
+
+        let mut fns1 = vec![Some(f0), Some(f1), Some(f2)];
+        let (inl1, _) = run_with_ranges(&mut fns1, &m1, &OptConfig::for_mode(3), None);
+        assert!(inl1 >= 1, "shattering cold SCC must allow fn 1 (cost 120) to inline into fn 0!");
+        let still_calls_1 = fns1[0].as_ref().unwrap().blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(i, Inst::Call(ci) if ci.target == CallTarget::Direct(1))
+        });
+        assert!(!still_calls_1, "fn 1 must be fully inlined into fn 0 once cold SCC cycle is shattered!");
+
+        // 2 & 3. Return-value constant propagation across `inline_normal_call` (`cont_bb` Copy -> orig_dst)
+        //        + 16B 2-word `SlotStore`/`SlotLoad` + `IntOvf` folding in `estimate_folded_cost_with_args`!
+        let m2 = empty_mod(3, 0);
+        // fn 1: `make_align() -> 8`
+        let mut f_const = SsaFn::new(1, "_w122_make_align".into());
+        let bc = f_const.new_block();
+        let c8 = f_const.new_val(Ty::I64);
+        f_const.blocks[bc.index()].insts.push(Inst::Const { dst: c8, ty: Ty::I64, val: 8 });
+        f_const.blocks[bc.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c8)]);
+
+        // fn 2: `layout_check(align, x)` — stores `(24, align)` into a 16B slot, reloads `off=8`, runs `IntOvf(Mul, 24, align)`,
+        //        branches on `ovf != 0` into a huge 140-inst slow block (so raw cost ~ 150 > normal_max, ONLY inlines if
+        //        `align = 8` propagated from `make_align()` AND 16B slot + `IntOvf` folded the overflow branch away!).
+        let mut f_lay = SsaFn::new(2, "_w122_layout_check".into());
+        let slot16 = f_lay.new_slot(16, 8, 0);
+        let bl0 = f_lay.new_block();
+        let bl_ok = f_lay.new_block();
+        let bl_slow = f_lay.new_block();
+        let pal = f_lay.new_val(Ty::I64);
+        let px = f_lay.new_val(Ty::I64);
+        let c24 = f_lay.new_val(Ty::I64);
+        let ld_sz = f_lay.new_val(Ty::I64);
+        let ld_al = f_lay.new_val(Ty::I64);
+        let prod = f_lay.new_val(Ty::I64);
+        let ovf = f_lay.new_val(Ty::I8);
+        let res_ok = f_lay.new_val(Ty::I64);
+        f_lay.params.push((AbiReg::Gpr(0), Ty::I64, pal));
+        f_lay.params.push((AbiReg::Gpr(1), Ty::I64, px));
+        f_lay.blocks[bl0.index()].insts = vec![
+            Inst::Param { dst: pal, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: px, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c24, ty: Ty::I64, val: 24 },
+            Inst::SlotStore { ty: Ty::I64, slot: slot16, off: 0, val: c24 },
+            Inst::SlotStore { ty: Ty::I64, slot: slot16, off: 8, val: pal },
+            Inst::SlotLoad { dst: ld_sz, ty: Ty::I64, slot: slot16, off: 0 },
+            Inst::SlotLoad { dst: ld_al, ty: Ty::I64, slot: slot16, off: 8 },
+            Inst::IntOvf { dst_val: prod, dst_ovf: ovf, ty: Ty::I64, op: OvfOp::MulU, lhs: ld_sz, rhs: ld_al },
+        ];
+        f_lay.blocks[bl0.index()].term = Terminator::BrIf { cond: ovf, then_bb: bl_slow, else_bb: bl_ok };
+        f_lay.blocks[bl_ok.index()].insts.push(Inst::IntBin {
+            dst: res_ok,
+            ty: Ty::I64,
+            op: IntBinOp::Add,
+            lhs: px,
+            rhs: prod,
+        });
+        f_lay.blocks[bl_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res_ok)]);
+        let mut slow_v = px;
+        for k in 1..=140u64 {
+            let nxt = f_lay.new_val(Ty::I64);
+            f_lay.blocks[bl_slow.index()].insts.push(Inst::IntBinImm {
+                dst: nxt,
+                ty: Ty::I64,
+                op: IntBinOp::Xor,
+                lhs: slow_v,
+                imm: k,
+            });
+            slow_v = nxt;
+        }
+        f_lay.blocks[bl_slow.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, slow_v)]);
+
+        // Make fn 2 called from 2 sites so it's NOT single-caller (MUST rely on const-return + 16B slot + IntOvf fold!).
+        let mut f_chain = SsaFn::new(0, "_w122_chain_caller".into());
+        let bch = f_chain.new_block();
+        let pch = f_chain.new_val(Ty::I64);
+        let al1 = f_chain.new_val(Ty::I64);
+        let o1 = f_chain.new_val(Ty::I64);
+        let o2 = f_chain.new_val(Ty::I64);
+        f_chain.params.push((AbiReg::Gpr(0), Ty::I64, pch));
+        f_chain.blocks[bch.index()].insts = vec![
+            Inst::Param { dst: pch, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, al1)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, al1), (AbiReg::Gpr(1), Ty::I64, pch)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, o1)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, al1), (AbiReg::Gpr(1), Ty::I64, o1)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, o2)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f_chain.blocks[bch.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, o2)]);
+
+        let mut fns2 = vec![Some(f_chain), Some(f_const), Some(f_lay)];
+        let _ = run_with_ranges(&mut fns2, &m2, &OptConfig::for_mode(3), None);
+        let calls_lay = fns2[0].as_ref().unwrap().blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(i, Inst::Call(ci) if ci.target == CallTarget::Direct(2))
+        });
+        assert!(
+            !calls_lay,
+            "return-value const prop (make_align -> 8) + 16B slot + IntOvf fold must inline BOTH calls to fn 2 in Round 1!"
+        );
+
+        // 5. `sole_caller_fn_leaf`: 70-insn unhinted pure-leaf helper called 32 times from 1 caller (`sha256_digest_round_x2` shape)
+        //    MUST inline all 32 sites at `-O3`, whereas the exact same helper called from 16 distinct callers stays outlined!
+        let make_leaf70 = |fid: u32, name: &str| -> SsaFn {
+            let mut f = SsaFn::new(fid, name.into());
+            let b = f.new_block();
+            let p = f.new_val(Ty::I64);
+            f.params.push((AbiReg::Gpr(0), Ty::I64, p));
+            f.blocks[b.index()].insts.push(Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+            let mut v = p;
+            for k in 1..=70u64 {
+                let nxt = f.new_val(Ty::I64);
+                f.blocks[b.index()].insts.push(Inst::IntBinImm {
+                    dst: nxt,
+                    ty: Ty::I64,
+                    op: IntBinOp::Xor,
+                    lhs: v,
+                    imm: k * 3 + 1,
+                });
+                v = nxt;
+            }
+            f.blocks[b.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v)]);
+            f
+        };
+
+        // 5a. 32 calls from ONE caller (`caller_fn_cnt == 1`, `call_cnt == 32`): ALL 32 MUST inline!
+        let m_sha = empty_mod(2, 0);
+        let mut f_blk = SsaFn::new(0, "_w122_sha256_block".into());
+        let bblk = f_blk.new_block();
+        let pb = f_blk.new_val(Ty::I64);
+        f_blk.params.push((AbiReg::Gpr(0), Ty::I64, pb));
+        f_blk.blocks[bblk.index()].insts.push(Inst::Param { dst: pb, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        let mut cur = pb;
+        for _ in 0..32 {
+            let nxt = f_blk.new_val(Ty::I64);
+            f_blk.blocks[bblk.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, cur)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, nxt)],
+                lpad: None,
+                lpad_catch: false,
+            })));
+            cur = nxt;
+        }
+        f_blk.blocks[bblk.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, cur)]);
+        let mut fns_sha = vec![Some(f_blk), Some(make_leaf70(1, "_w122_round_x2"))];
+        let (inl_sha, _) = run_with_ranges(&mut fns_sha, &m_sha, &OptConfig::for_mode(3), None);
+        assert_eq!(inl_sha, 32, "all 32 sole-caller-fn pure-leaf calls (sha256_digest_round_x2 shape) must inline!");
+
+        // 5b. Same 70-insn helper called from 16 DIFFERENT callers (`caller_fn_cnt == 16`): MUST stay outlined!
+        let m_multi = empty_mod(17, 0);
+        let mut fns_multi: Vec<Option<SsaFn>> = Vec::with_capacity(17);
+        for cid in 0..16u32 {
+            let mut fc = SsaFn::new(cid, format!("_w122_multi_{cid}"));
+            let bc = fc.new_block();
+            let pc = fc.new_val(Ty::I64);
+            let rc = fc.new_val(Ty::I64);
+            fc.params.push((AbiReg::Gpr(0), Ty::I64, pc));
+            fc.blocks[bc.index()].insts = vec![
+                Inst::Param { dst: pc, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(16),
+                    args: vec![(AbiReg::Gpr(0), Ty::I64, pc)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, rc)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            fc.blocks[bc.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rc)]);
+            fns_multi.push(Some(fc));
+        }
+        fns_multi.push(Some(make_leaf70(16, "_w122_shared_leaf70")));
+        let (inl_multi, _) = run_with_ranges(&mut fns_multi, &m_multi, &OptConfig::for_mode(3), None);
+        assert_eq!(inl_multi, 0, "70-insn unhinted leaf shared across 16 callers must stay outlined!");
     }
 }

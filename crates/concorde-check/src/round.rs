@@ -6,13 +6,15 @@ use crate::facts::Facts;
 use crate::fire::Fire;
 use crate::stats::WaveStats;
 use concorde_resolve::consts::dk;
-use concorde_ty::consts::{NONE, UNSET, pk as ppk, tf, tk, ty};
+use concorde_ty::consts::{CONST_TAG, NONE, UNSET, pk as ppk, tf, tk, ty};
+use concorde_ty::solve_cpu::goal::Clause;
+use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Solver, Status, World};
 
 pub const MAX_ROUNDS: usize = 400;
 
 fn norm_sig_ty(s: &mut Solver<'_>, env: u32, t: u32) -> u32 {
-    if s.tcx.flags(t) & tf::HAS_PROJ == 0 {
+    if t == 0 || t == UNSET || t & CONST_TAG != 0 || s.tcx.flags(t) & tf::HAS_PROJ == 0 {
         return t;
     }
     let sol = s.normalize(t, env);
@@ -20,6 +22,122 @@ fn norm_sig_ty(s: &mut Solver<'_>, env: u32, t: u32) -> u32 {
         Status::Ok | Status::Rigid if sol.ans.term != UNSET && sol.ans.term != 0 => s.term(&sol),
         _ => t,
     }
+}
+
+/// Augments `env` with projection-normalized copies of any `Clause::Trait`/`Clause::Proj` whose arguments or term
+/// contain a normalizable associated type (e.g. `where P: Fn(Self::Item) -> bool` inside
+/// `impl<T: InputIter> InputTakeAtPosition for T { type Item = <T as InputIter>::Item; }`).
+/// Returns `env` unchanged when no clause has projections or none normalize further.
+fn normalize_env_clauses(s: &mut Solver<'_>, env: u32) -> u32 {
+    if env == 0 {
+        return 0;
+    }
+    let has_proj = s.env_list(env).iter().any(|c| match *c {
+        Clause::Trait { args, .. } => {
+            s.tcx.list(args).iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PROJ != 0)
+        }
+        Clause::Proj { args, term, .. } => {
+            s.tcx.arg_flags(term) & tf::HAS_PROJ != 0
+                || s.tcx.list(args).iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PROJ != 0)
+        }
+    });
+    if !has_proj {
+        return env;
+    }
+    let mut clauses: Vec<Clause> = s.env_list(env).to_vec();
+    let mut keep = vec![true; clauses.len()];
+    let mut any_changed = false;
+    for (idx, slot) in clauses.iter_mut().enumerate() {
+        match *slot {
+            Clause::Trait { trait_def, args } => {
+                let al = s.tcx.list(args);
+                if !al.iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PROJ != 0) {
+                    continue;
+                }
+                let old = al.to_vec();
+                let mut changed = false;
+                let mut new_al = Vec::with_capacity(old.len());
+                for a in old {
+                    let na = norm_sig_ty(s, env, a);
+                    changed |= na != a;
+                    new_al.push(na);
+                }
+                if changed {
+                    // Never emit a `Sized` / `MetaSized` / `PointeeSized` env clause for a structural/concrete type
+                    // (`u32: Sized`, `(K, V): Sized`, `Result<T, E>: Sized`), nor any fully concrete `Trait` clause
+                    // (`HAS_PARAM == 0`): `Builtin`/`Impl` proves those structurally, whereas putting `(K, V): Sized`
+                    // or `Result<T, E>: Sized` or `u32: Sized` in `ParamEnv` hijacks `(?B1, ?B2): Sized` /
+                    // `Result<?U, ?E>: Sized` / `{integer}: Sized` and falsely binds the inference variable!
+                    let is_sized_lang = matches!(
+                        s.w.lk(trait_def),
+                        concorde_ty::solve_cpu::consts::lk::SIZED
+                            | concorde_ty::solve_cpu::consts::lk::META_SIZED
+                            | concorde_ty::solve_cpu::consts::lk::POINTEE_SIZED
+                    );
+                    let sized_non_param = is_sized_lang
+                        && new_al
+                            .first()
+                            .is_some_and(|&a| !matches!(s.tcx.kind(a), tk::PARAM | tk::ALIAS_PROJ));
+                    if sized_non_param {
+                        keep[idx] = false;
+                        any_changed = true;
+                    } else if new_al.iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PARAM != 0) {
+                        let nl = s.tcx.intern_list(&new_al);
+                        *slot = Clause::Trait { trait_def, args: nl };
+                        any_changed = true;
+                    }
+                }
+            }
+            Clause::Proj { item, args, term } => {
+                let al = s.tcx.list(args);
+                let args_have_proj = al.iter().any(|&a| s.tcx.arg_flags(a) & tf::HAS_PROJ != 0);
+                let term_has_proj = s.tcx.arg_flags(term) & tf::HAS_PROJ != 0;
+                if !args_have_proj && !term_has_proj {
+                    continue;
+                }
+                let old = al.to_vec();
+                let mut changed = false;
+                let mut new_al = Vec::with_capacity(old.len());
+                for a in old {
+                    let na = norm_sig_ty(s, env, a);
+                    changed |= na != a;
+                    new_al.push(na);
+                }
+                let nt = norm_sig_ty(s, env, term);
+                changed |= nt != term;
+                if changed {
+                    let lhs = s.tcx.alias(item, &new_al);
+                    // Never emit a tautological or cyclic projection clause (`<U as Iterator>::Item == <U as Iterator>::Item`
+                    // from normalizing `<<I::Item as IntoIterator>::IntoIter as Iterator>::Item == <I::Item as IntoIterator>::Item`
+                    // in `core::iter::adapters::flatten`): a self-referential `Proj` clause loops `Solver::project`
+                    // into a cycle and breaks `FlattenCompat<I, U>: Iterator`!
+                    if nt == lhs {
+                        keep[idx] = false;
+                        any_changed = true;
+                    } else if nt & CONST_TAG == 0
+                        && s.tcx.any_node(nt, tf::HAS_PROJ, &|_, y| y == lhs)
+                    {
+                        // Cyclic RHS mentions LHS: leave the original clause untouched.
+                    } else {
+                        let nl = s.tcx.intern_list(&new_al);
+                        *slot = Clause::Proj { item, args: nl, term: nt };
+                        any_changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if !any_changed {
+        return env;
+    }
+    // Deduplicate after in-place normalization so no duplicate `FnOnce` / trait clauses exist.
+    let mut deduped = Vec::with_capacity(clauses.len());
+    for (c, k) in clauses.into_iter().zip(keep) {
+        if k && !deduped.contains(&c) {
+            deduped.push(c);
+        }
+    }
+    s.add_env(deduped)
 }
 
 fn is_body_item_kind(kd: u32) -> bool {
@@ -128,6 +246,7 @@ impl<'w> Chk<'w> {
         let mut last_tr: Option<TraitScope<'w>> = None;
         let mut last_has_deref_pred = true;
         let has_crate_flags = !lang.crate_flags.is_empty();
+        let mut norm_envs: FxMap<(Option<u32>, u32), u32> = FxMap::default();
         for b in &bodies {
             let def = b.def;
             let bk = f.krate.get(def as usize).copied();
@@ -138,7 +257,8 @@ impl<'w> Chk<'w> {
                 s.set_krate(bk);
                 last_kr = Some(bk);
             }
-            let env = s.env_of_def(def);
+            let raw_env = s.env_of_def(def);
+            let env = *norm_envs.entry((bk, raw_env)).or_insert_with(|| normalize_env_clauses(&mut s, raw_env));
             let (mut params, mut ret, mut unsup) = (vec![], ty::ERROR, None);
             let sig = w.ty_of[def as usize];
             if b.ret_override != 0 {
@@ -453,15 +573,60 @@ impl<'w> Chk<'w> {
         let has_orgs = orgs.len() == d.len();
         for (idx, &(a, b)) in d.iter().enumerate() {
             let o = if has_orgs { orgs[idx] } else { UNSET };
-            if o != UNSET {
-                self.set_body_krate(self.body_of(o));
-            }
+            let bi_opt = if o == UNSET {
+                None
+            } else if o & crate::infer::ORG_BODY != 0 {
+                Some((o & !crate::infer::ORG_BODY) as usize)
+            } else {
+                Some(self.body_of(o))
+            };
+            let env = if let Some(bi) = bi_opt {
+                self.set_body_krate(bi);
+                self.bi.get(bi).map_or(0, |b| b.env)
+            } else {
+                0
+            };
             let ra = self.resolve(a);
-            let sol = self.s.normalize(ra, 0);
-            if matches!(sol.ans.status, Status::Ok) && sol.ans.term != UNSET {
-                let t = self.s.term(&sol);
-                if t != ra {
-                    self.inf.push_org(t, b, o);
+            let rb = self.resolve(b);
+            let na = norm_sig_ty(&mut self.s, env, ra);
+            let nb = norm_sig_ty(&mut self.s, env, rb);
+            if na != ra || nb != rb {
+                self.inf.push_org(na, nb, o);
+            } else if na != nb
+                && na & CONST_TAG == 0
+                && nb & CONST_TAG == 0
+                && self.kind(na) == tk::ALIAS_PROJ
+                && self.kind(nb) == tk::ALIAS_PROJ
+                && (self.s.tcx.arg_flags(na) | self.s.tcx.arg_flags(nb)) & tf::HAS_INFER != 0
+            {
+                // Both sides are rigid projections of the same GAT (e.g.
+                // `<<OM as OutputMode>::Output as Mode>::Output<O>` vs `...::Output<?T>`): ONLY when all trait
+                // arguments (including `Self`) are identical, equate the GAT arguments so `?T` is inferred from `O`.
+                // Never equate `Self` across projections (e.g. `Map<I, F>::Item` vs `I::Item`).
+                let (ea, eb) = (self.ent(na), self.ent(nb));
+                if ea[1] == eb[1] {
+                    let tr = self.w.parent(ea[1]);
+                    let ntr = if tr != NONE && (tr as usize) < self.w.gen_total.len() {
+                        (self.w.gen_total[tr as usize] as usize).max(1)
+                    } else {
+                        1
+                    };
+                    let la = self.list(ea[2]);
+                    let lb = self.list(eb[2]);
+                    if la.len() == lb.len()
+                        && la.len() > ntr
+                        && la[..ntr] == lb[..ntr]
+                        && la[ntr..].iter().zip(&lb[ntr..]).all(|(&xa, &xb)| {
+                            xa == xb
+                                || (self.s.tcx.arg_flags(xa) | self.s.tcx.arg_flags(xb)) & tf::HAS_INFER != 0
+                        })
+                    {
+                        for (&xa, &xb) in la[ntr..].iter().zip(&lb[ntr..]) {
+                            if xa != xb {
+                                self.inf.push_org(xa, xb, o);
+                            }
+                        }
+                    }
                 }
             }
         }

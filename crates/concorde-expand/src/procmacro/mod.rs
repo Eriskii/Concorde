@@ -501,6 +501,7 @@ impl crate::driver::Expander {
             let ranges = self.add_synth_batch(&text_refs, &ctxs)?;
             self.pm_link_synth_roots(syn, "proc-macro stub", &roots, &ranges, &ctxs)?;
         }
+        self.attr_uses_rev = self.with_renames_read(|r| r.rev);
         self.attr_scan(scan);
         self.bump_item_epoch();
         Ok(())

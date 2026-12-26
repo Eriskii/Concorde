@@ -1312,6 +1312,56 @@ impl<'a> SelCx<'a> {
         }
     }
 
+    /// Checks whether an `I32`/`I64` `Inst::IntOvf` has a foldable constant operand:
+    /// - `AddU`/`SubU`/`AddS`/`SubS`: ARM64 `imm12` (or `imm12 << 12`) -> `AddSubImmFlags` + `Cset`
+    ///   (plus negated `imm12` for signed `AddS`/`SubS`, since `-k > iW::MIN` preserves exact signed overflow).
+    /// - `MulU`: `0`, `1`, or power-of-two `1 << k` -> `ShiftImm(Lsl, k) + TstImm(hi_mask) + Cset(Ne)`.
+    #[inline]
+    fn int_ovf_foldable_const_operand(&self, ty: Ty, op: OvfOp, lhs: Val, rhs: Val) -> Option<Val> {
+        if !matches!(ty, Ty::I32 | Ty::I64) {
+            return None;
+        }
+        let mask = ty.mask_u64();
+        let const_of = |v: Val| -> Option<u64> {
+            let (db, di) = self.def_loc[v.index()]?;
+            if let Inst::Const { ty: cty, val, .. } = self.f.blocks[db].insts[di]
+                && cty == ty
+            {
+                Some(val & mask)
+            } else {
+                None
+            }
+        };
+        let fit_imm12 = |c: u64| c <= 4095 || ((c & 0xFFF) == 0 && (c >> 12) <= 4095);
+        match op {
+            OvfOp::AddU | OvfOp::SubU | OvfOp::AddS | OvfOp::SubS => {
+                let is_sub = matches!(op, OvfOp::SubU | OvfOp::SubS);
+                let is_signed = matches!(op, OvfOp::AddS | OvfOp::SubS);
+                let fits = |c: u64| {
+                    fit_imm12(c) || (is_signed && c != 0 && fit_imm12(0u64.wrapping_sub(c) & mask))
+                };
+                if const_of(rhs).is_some_and(fits) {
+                    Some(rhs)
+                } else if !is_sub && const_of(lhs).is_some_and(fits) {
+                    Some(lhs)
+                } else {
+                    None
+                }
+            }
+            OvfOp::MulU => {
+                let fits = |c: u64| c == 0 || c.is_power_of_two();
+                if const_of(rhs).is_some_and(fits) {
+                    Some(rhs)
+                } else if const_of(lhs).is_some_and(fits) {
+                    Some(lhs)
+                } else {
+                    None
+                }
+            }
+            OvfOp::MulS => None,
+        }
+    }
+
     /// Marks fusible single-use producers in block `bi` bottom-up before forward emission.
     fn premark_fusions(&mut self, bi: usize) {
         let blk = &self.f.blocks[bi];
@@ -1593,6 +1643,13 @@ impl<'a> SelCx<'a> {
                 }
                 inst @ (Inst::VecBin { .. } | Inst::VecSplat { .. } | Inst::VecLow { .. } | Inst::VecInsert { .. }) => {
                     self.premark_vec(bi, inst)
+                }
+                Inst::IntOvf { ty, op, lhs, rhs, .. } => {
+                    if let Some(cv) = self.int_ovf_foldable_const_operand(*ty, *op, *lhs, *rhs)
+                        && let Some(ci) = self.single_use_in_block(cv, bi)
+                    {
+                        self.mark_fused(bi, ci);
+                    }
                 }
                 _ => {}
             }
@@ -2819,10 +2876,123 @@ impl<'a> SelCx<'a> {
                 if !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
                     return None;
                 }
+                let dv = self.vreg(dst_val);
+                let dovf = self.vreg(dst_ovf);
+                let const_of = |v: Val| -> Option<u64> {
+                    let (db, di) = self.def_loc[v.index()]?;
+                    if let Inst::Const { ty: cty, val, .. } = self.f.blocks[db].insts[di]
+                        && cty == ty
+                    {
+                        Some(val & ty.mask_u64())
+                    } else {
+                        None
+                    }
+                };
+                let fit_addsub_imm = |c: u64| -> Option<(u16, bool)> {
+                    if c <= 4095 {
+                        Some((c as u16, false))
+                    } else if (c & 0xFFF) == 0 && (c >> 12) <= 4095 {
+                        Some(((c >> 12) as u16, true))
+                    } else {
+                        None
+                    }
+                };
+                if matches!(ty, Ty::I32 | Ty::I64)
+                    && matches!(op, OvfOp::AddU | OvfOp::SubU | OvfOp::AddS | OvfOp::SubS)
+                {
+                    let is64 = ty == Ty::I64;
+                    let is_sub = matches!(op, OvfOp::SubU | OvfOp::SubS);
+                    let is_signed = matches!(op, OvfOp::AddS | OvfOp::SubS);
+                    let ovf_cond = match op {
+                        OvfOp::AddU => Cond::Hs,
+                        OvfOp::SubU => Cond::Lo,
+                        OvfOp::AddS | OvfOp::SubS => Cond::Vs,
+                        _ => unreachable!(),
+                    };
+                    let mut emitted_imm = false;
+                    if let Some(cv) = self.int_ovf_foldable_const_operand(ty, op, lhs, rhs)
+                        && let Some(c) = const_of(cv)
+                    {
+                        let other = self.vreg(if cv == rhs { lhs } else { rhs });
+                        if let Some((imm12, shift12)) = fit_addsub_imm(c) {
+                            out.push(MInst::AddSubImmFlags { dst: dv, is64, is_sub, lhs: other, imm12, shift12 });
+                            out.push(MInst::Cset { dst: dovf, cond: ovf_cond });
+                            emitted_imm = true;
+                        } else if is_signed && c != 0 {
+                            let neg_c = 0u64.wrapping_sub(c) & ty.mask_u64();
+                            if let Some((imm12, shift12)) = fit_addsub_imm(neg_c) {
+                                out.push(MInst::AddSubImmFlags {
+                                    dst: dv,
+                                    is64,
+                                    is_sub: !is_sub,
+                                    lhs: other,
+                                    imm12,
+                                    shift12,
+                                });
+                                out.push(MInst::Cset { dst: dovf, cond: ovf_cond });
+                                emitted_imm = true;
+                            }
+                        }
+                    }
+                    if !emitted_imm {
+                        let a = self.vreg(lhs);
+                        let b = self.vreg(rhs);
+                        out.push(MInst::AddSubFlags { dst: dv, is64, is_sub, lhs: a, rhs: b });
+                        out.push(MInst::Cset { dst: dovf, cond: ovf_cond });
+                    }
+                    return Some(());
+                }
+                if matches!(ty, Ty::I32 | Ty::I64)
+                    && op == OvfOp::MulU
+                    && let Some(cv) = self.int_ovf_foldable_const_operand(ty, op, lhs, rhs)
+                    && let Some(c) = const_of(cv)
+                {
+                    let is64 = ty == Ty::I64;
+                    let bits = ty.bits();
+                    let other = self.vreg(if cv == rhs { lhs } else { rhs });
+                    if c == 0 {
+                        out.push(MInst::MovImm { dst: dv, is64, val: 0 });
+                        out.push(MInst::MovImm { dst: dovf, is64: false, val: 0 });
+                        return Some(());
+                    } else if c == 1 {
+                        if is64 {
+                            out.push(MInst::Mov { dst: dv, src: other, class: RegClass::Gpr });
+                        } else {
+                            out.push(MInst::AluShift {
+                                dst: dv,
+                                is64: false,
+                                op: AluOp::Orr,
+                                lhs: VReg::phys(31),
+                                rhs: other,
+                                shift: ShiftKind::Lsl,
+                                amt: 0,
+                            });
+                        }
+                        out.push(MInst::MovImm { dst: dovf, is64: false, val: 0 });
+                        return Some(());
+                    } else if c.is_power_of_two() {
+                        let k = c.trailing_zeros();
+                        if k > 0 && k < bits {
+                            let hi_mask = (((1u64 << k) - 1) << (bits - k)) & ty.mask_u64();
+                            if let Some(enc) = encode_logical_imm(hi_mask, is64) {
+                                out.push(MInst::ShiftImm {
+                                    dst: dv,
+                                    is64,
+                                    kind: 0, // Lsl
+                                    lhs: other,
+                                    amt: k as u8,
+                                });
+                                out.push(MInst::TstImm { is64, lhs: other, enc });
+                                out.push(MInst::Cset { dst: dovf, cond: Cond::Ne });
+                                return Some(());
+                            }
+                        }
+                    }
+                }
                 let signed = matches!(op, OvfOp::AddS | OvfOp::SubS | OvfOp::MulS);
                 let a = self.clean_narrow(out, lhs, ty, signed);
                 let b = self.clean_narrow(out, rhs, ty, signed);
-                out.push(MInst::IntOvf { dst_val: self.vreg(dst_val), dst_ovf: self.vreg(dst_ovf), ty, op, lhs: a, rhs: b });
+                out.push(MInst::IntOvf { dst_val: dv, dst_ovf: dovf, ty, op, lhs: a, rhs: b });
             }
             Inst::PtrIdx { dst, base, idx, scale } => {
                 if scale > 4 {
@@ -3867,5 +4037,89 @@ mod tests {
             assert_eq!((shifts(op, false), shifts(op, true)), ((1, 0), (1, 0)), "{op:?}");
         }
         assert_eq!((shifts(IntBinOp::Add, false), shifts(IntBinOp::Sub, true)), ((0, 1), (0, 1)));
+    }
+
+    /// Wave 124+: `I32`/`I64` `IntOvf` lowers `AddU`/`SubU`/`AddS`/`SubS` directly to `AddSubImmFlags`/`AddSubFlags + Cset`
+    /// and `MulU` by power-of-two constants (`0`, `1`, `2^k`) to `ShiftImm(Lsl, k) + TstImm(hi_mask) + Cset(Ne)` with
+    /// ZERO opaque `MInst::IntOvf` and fused single-use constants!
+    #[test]
+    fn wave124_int_ovf_add_sub_flags_and_mulu_pow2() {
+        let lower_ovf = |ty: Ty, op: OvfOp, rhs_const: Option<u64>| -> Vec<MInst> {
+            let mut f = SsaFn::new(0, "ovf_test".into());
+            let b = f.new_block();
+            let a = f.new_val(ty);
+            let rhs = f.new_val(ty);
+            let dv = f.new_val(ty);
+            let dovf = f.new_val(Ty::I8);
+            let mut insts = vec![Inst::Param { dst: a, ty, reg: AbiReg::Gpr(0) }];
+            if let Some(c) = rhs_const {
+                insts.push(Inst::Const { dst: rhs, ty, val: c });
+            } else {
+                insts.push(Inst::Param { dst: rhs, ty, reg: AbiReg::Gpr(1) });
+            }
+            insts.push(Inst::IntOvf { dst_val: dv, dst_ovf: dovf, ty, op, lhs: a, rhs });
+            let term = Terminator::Ret(vec![(AbiReg::Gpr(0), ty, dv), (AbiReg::Gpr(1), Ty::I8, dovf)]);
+            f.blocks[b.index()] = Block { insts, term, ..Block::empty() };
+            f.verify().expect("valid");
+            let mf = select_fn(&f).expect("selected");
+            mf.blocks.into_iter().flat_map(|b| b.insts).collect()
+        };
+
+        // 1. `AddU`/`SubU`/`AddS`/`SubS` with `imm12` constant -> `AddSubImmFlags + Cset` (ZERO `IntOvf`, ZERO `MovImm`)!
+        let add_u1 = lower_ovf(Ty::I64, OvfOp::AddU, Some(1));
+        assert!(
+            add_u1.iter().any(|i| matches!(i, MInst::AddSubImmFlags { is64: true, is_sub: false, imm12: 1, shift12: false, .. }))
+                && add_u1.iter().any(|i| matches!(i, MInst::Cset { cond: Cond::Hs, .. }))
+                && !add_u1.iter().any(|i| matches!(i, MInst::IntOvf { .. } | MInst::MovImm { .. })),
+            "I64 AddU #1 must lower to AddSubImmFlags + Cset(Hs) with zero IntOvf/MovImm: {add_u1:?}"
+        );
+
+        let sub_u8 = lower_ovf(Ty::I32, OvfOp::SubU, Some(8));
+        assert!(
+            sub_u8.iter().any(|i| matches!(i, MInst::AddSubImmFlags { is64: false, is_sub: true, imm12: 8, shift12: false, .. }))
+                && sub_u8.iter().any(|i| matches!(i, MInst::Cset { cond: Cond::Lo, .. }))
+                && !sub_u8.iter().any(|i| matches!(i, MInst::IntOvf { .. } | MInst::MovImm { .. })),
+            "I32 SubU #8 must lower to AddSubImmFlags + Cset(Lo): {sub_u8:?}"
+        );
+
+        // Signed `AddS` with `-1` (`u64::MAX`) -> `AddSubImmFlags(is_sub: true, imm12: 1) + Cset(Vs)`!
+        let add_s_neg1 = lower_ovf(Ty::I64, OvfOp::AddS, Some(u64::MAX));
+        assert!(
+            add_s_neg1.iter().any(|i| matches!(i, MInst::AddSubImmFlags { is64: true, is_sub: true, imm12: 1, shift12: false, .. }))
+                && add_s_neg1.iter().any(|i| matches!(i, MInst::Cset { cond: Cond::Vs, .. }))
+                && !add_s_neg1.iter().any(|i| matches!(i, MInst::IntOvf { .. } | MInst::MovImm { .. })),
+            "I64 AddS #-1 must lower to subs #1 + Cset(Vs): {add_s_neg1:?}"
+        );
+
+        // Register-register `SubS` -> `AddSubFlags(is_sub: true) + Cset(Vs)`!
+        let sub_s_reg = lower_ovf(Ty::I64, OvfOp::SubS, None);
+        assert!(
+            sub_s_reg.iter().any(|i| matches!(i, MInst::AddSubFlags { is64: true, is_sub: true, .. }))
+                && sub_s_reg.iter().any(|i| matches!(i, MInst::Cset { cond: Cond::Vs, .. }))
+                && !sub_s_reg.iter().any(|i| matches!(i, MInst::IntOvf { .. })),
+            "I64 SubS reg must lower to AddSubFlags + Cset(Vs): {sub_s_reg:?}"
+        );
+
+        // 2. `MulU` by power-of-two `2` -> `ShiftImm(Lsl, 1) + TstImm(1<<63) + Cset(Ne)` (ZERO `IntOvf`, ZERO `MovImm`)!
+        let mul_u2 = lower_ovf(Ty::I64, OvfOp::MulU, Some(2));
+        let enc_msb64 = encode_logical_imm(1u64 << 63, true).unwrap();
+        assert!(
+            mul_u2.iter().any(|i| matches!(i, MInst::ShiftImm { is64: true, kind: 0, amt: 1, .. }))
+                && mul_u2.iter().any(|i| matches!(i, MInst::TstImm { is64: true, enc, .. } if *enc == enc_msb64))
+                && mul_u2.iter().any(|i| matches!(i, MInst::Cset { cond: Cond::Ne, .. }))
+                && !mul_u2.iter().any(|i| matches!(i, MInst::IntOvf { .. } | MInst::MovImm { .. })),
+            "I64 MulU #2 must lower to lsl #1 + tst #1<<63 + cset ne: {mul_u2:?}"
+        );
+
+        // `MulU` by `16` (`I32`) -> `ShiftImm(Lsl, 4) + TstImm(0xF000_0000) + Cset(Ne)`!
+        let mul_u16 = lower_ovf(Ty::I32, OvfOp::MulU, Some(16));
+        let enc_hi4_32 = encode_logical_imm(0xF000_0000u64, false).unwrap();
+        assert!(
+            mul_u16.iter().any(|i| matches!(i, MInst::ShiftImm { is64: false, kind: 0, amt: 4, .. }))
+                && mul_u16.iter().any(|i| matches!(i, MInst::TstImm { is64: false, enc, .. } if *enc == enc_hi4_32))
+                && mul_u16.iter().any(|i| matches!(i, MInst::Cset { cond: Cond::Ne, .. }))
+                && !mul_u16.iter().any(|i| matches!(i, MInst::IntOvf { .. } | MInst::MovImm { .. })),
+            "I32 MulU #16 must lower to lsl #4 + tst #0xF000_0000 + cset ne: {mul_u16:?}"
+        );
     }
 }

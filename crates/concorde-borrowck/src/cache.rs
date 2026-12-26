@@ -5,7 +5,7 @@ use crate::tyq::Copyness;
 use concorde_ty::consts::tk;
 use concorde_ty::solve_cpu::World;
 use concorde_ty::solve_cpu::tcx::FxMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Small inline-up-to-8 `u32` list (zero heap allocation for typical calls, blocks, match arms, patterns, generics).
@@ -66,6 +66,7 @@ pub(crate) struct WellKnown {
     pub vec_as_slice: [u32; 2],
     pub vec_adt: u32,
     pub flat_map_adt: u32,
+    pub chain_adt: u32,
     pub option_map: u32,
     pub option_and_then: u32,
     slice_iters: [u32; 2],
@@ -125,6 +126,11 @@ impl WellKnown {
     }
 
     #[inline]
+    pub fn is_chain_ty(&self, cx: &Cx<'_>, t: u32) -> bool {
+        Self::adt_of(cx, t).is_some_and(|d| Self::eq(self.chain_adt, d))
+    }
+
+    #[inline]
     pub fn is_deref_item_iter(&self, cx: &Cx<'_>, t: u32) -> bool {
         Self::adt_of(cx, t).is_some_and(|d| Self::has(&self.deref_item, d))
     }
@@ -166,6 +172,10 @@ impl WellKnown {
                 t = cx.tys.list(cx.tys.ent(t)[2]).first().copied().unwrap_or(0);
                 continue;
             }
+            if Self::eq(self.chain_adt, adt) {
+                let args = cx.tys.list(cx.tys.ent(t)[2]);
+                return args.iter().take(2).any(|&a| self.is_split_iter_adapter(cx, a));
+            }
             return false;
         }
         false
@@ -182,8 +192,9 @@ pub struct SharedCache {
     boxed: u32,
     /// Per-type atomic bit-pairs: 0..2 = `carries`, 2..4 = `copy`, 4..6 = `is_multi_region_adt`, 6..8 = `drop_uses`.
     type_bits: Box<[AtomicU8]>,
-    /// Per-def atomic bit-pairs: bits 0..2 = `self_ref`, 2..4 = `promotable`, 4..6 = `deref_inner_only`, 6..8 = `iter_inner_only`.
-    def_bits: Box<[AtomicU8]>,
+    /// Per-def atomic bit-pairs: 0..2 = `self_ref`, 2..4 = `promotable`, 4..6 = `deref_inner_only`,
+    /// 6..8 = `iter_inner_only`, 8..10 = `adt_implements_iter`.
+    def_bits: Box<[AtomicU16]>,
     sigs: [Mutex<FxMap<u32, Arc<crate::sig::Sig>>>; 64],
     all_drop_adts: OnceLock<FxMap<u32, ()>>,
     use_cloned_adts: OnceLock<FxMap<u32, ()>>,
@@ -201,6 +212,14 @@ fn zeroed_atomics(len: usize) -> Box<[AtomicU8]> {
     // SAFETY: `AtomicU8` has identical size (1), alignment (1), and bit representation (`#[repr(transparent)]`) to `u8`,
     // and `0u8` is `AtomicU8::new(0)`. Using `vec![0u8; len]` allocates via `calloc` so untouched pages never fault.
     unsafe { Box::from_raw(raw as *mut [AtomicU8]) }
+}
+
+fn zeroed_atomics_u16(len: usize) -> Box<[AtomicU16]> {
+    const { assert!(std::mem::size_of::<AtomicU16>() == 2 && std::mem::align_of::<AtomicU16>() == 2) };
+    let raw = Box::into_raw(vec![0u16; len].into_boxed_slice());
+    // SAFETY: `AtomicU16` has identical size (2), alignment (2), and bit representation (`#[repr(transparent)]`) to `u16`,
+    // and `0u16` is `AtomicU16::new(0)`. Using `vec![0u16; len]` allocates via `calloc` so untouched pages never fault.
+    unsafe { Box::from_raw(raw as *mut [AtomicU16]) }
 }
 
 #[inline]
@@ -242,7 +261,7 @@ impl SharedCache {
             ar_ptr: cx.ar.head.as_ptr() as usize,
             boxed: cx.tys.boxed,
             type_bits: zeroed_atomics(len),
-            def_bits: zeroed_atomics(defs_len),
+            def_bits: zeroed_atomics_u16(defs_len),
             sigs: std::array::from_fn(|_| Mutex::new(FxMap::default())),
             all_drop_adts: OnceLock::new(),
             use_cloned_adts: OnceLock::new(),
@@ -313,7 +332,7 @@ impl SharedCache {
             return v == 2;
         }
         let res = compute();
-        slot.fetch_or((1 + res as u8) << shift, Ordering::Relaxed);
+        slot.fetch_or((1 + res as u16) << shift, Ordering::Relaxed);
         res
     }
 
@@ -370,12 +389,12 @@ impl SharedCache {
         let Some(slot) = self.def_bits.get(d as usize) else {
             return crate::sig::self_ref_of(cx.ar, cx.w, d);
         };
-        let b = slot.load(Ordering::Relaxed) & 0b0011;
+        let b = (slot.load(Ordering::Relaxed) & 0b0011) as u8;
         if b != 0 {
             return b - 1;
         }
         let sr = crate::sig::self_ref_of(cx.ar, cx.w, d).min(2);
-        slot.fetch_or(sr + 1, Ordering::Relaxed);
+        slot.fetch_or((sr + 1) as u16, Ordering::Relaxed);
         sr
     }
 
@@ -431,7 +450,7 @@ impl SharedCache {
     #[inline]
     pub(crate) fn well_known(&self, cx: &Cx<'_>) -> &WellKnown {
         self.well_known.get_or_init(|| {
-            const PATHS: [&str; 66] = [
+            const PATHS: [&str; 67] = [
                 "alloc::vec::Vec",                                             // 0
                 "core::iter::adapters::peekable::Peekable",                    // 1
                 "core::option::Option",                                        // 2
@@ -498,6 +517,7 @@ impl SharedCache {
                 "core::iter::traits::double_ended::DoubleEndedIterator::rfold",     // 63
                 "core::slice::iter::Iter",                                     // 64
                 "core::slice::iter::IterMut",                                  // 65
+                "core::iter::adapters::chain::Chain",                          // 66
             ];
             let found = cx.f.defs_many(&PATHS);
             let get = |i: usize| found[i].unwrap_or(u32::MAX);
@@ -597,6 +617,7 @@ impl SharedCache {
                 vec_as_slice: [inh(s_vec, syms[5]), inh(s_vec, syms[6])],
                 vec_adt,
                 flat_map_adt,
+                chain_adt: get(66),
                 option_map: inh(s_opt, syms[7]),
                 option_and_then: inh(s_opt, syms[21]),
                 slice_iters: [get(64), get(65)],
@@ -808,6 +829,20 @@ impl SharedCache {
 
     pub fn iter_adt_inner_only(&self, cx: &Cx<'_>, adt: u32) -> bool {
         self.def_flag_cached(adt, 6, || Self::assoc_ty_adt_inner_only(cx, self.well_known(cx).iter_trait, adt))
+    }
+
+    /// Whether `adt` implements `core::iter::Iterator`: iterating over `&'x mut Adt<...>` uses
+    /// `impl<I: Iterator> Iterator for &mut I`, whose `Item` only carries `INNER` lifetimes (never `'x`).
+    pub fn adt_implements_iter(&self, cx: &Cx<'_>, adt: u32) -> bool {
+        self.def_flag_cached(adt, 8, || {
+            let Some((iter_tr, _)) = self.well_known(cx).iter_trait else { return false };
+            let mut hit = false;
+            for_trait_adt_impls(cx, iter_tr, adt, |_| {
+                hit = true;
+                false
+            });
+            hit
+        })
     }
 
     /// Cached per-field region bucket masks for multi-region struct `adt` (`sig::struct_field_buckets`).

@@ -429,11 +429,31 @@ impl Chk<'_> {
         if concrete && let Some(&cached) = self.deref_cache.get(&(scope, t)) {
             return (cached != NONE).then_some((cached, true));
         }
-        let res = if !check_trait || self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok {
+        let mut res = if !check_trait || self.solve_trait(bi, self.lang.deref, &[t], false) == Status::Ok {
             self.solve_proj(bi, self.lang.deref_target, &[t]).ok()
         } else {
             None
         };
+        // A conditional `impl<L: Deref, R: Deref<Target = L::Target>> Deref for Either<L, R>` projects to
+        // `<Range<{integer}> as Deref>::Target` (`ALIAS_PROJ`) even when `Range` does not implement `Deref`;
+        // drop the bogus step when `t: Deref` evaluates to `Status::No` so `deref_tail_open` does not stall
+        // method lookup past `int_fallback` (`either-1.19.0` `assert_eq!(iter.count(), 9)`).
+        if let Some(target) = res
+            && !check_trait
+            && self.lang.deref != NONE
+            && target != 0
+            && target != NONE
+            && target & concorde_ty::consts::CONST_TAG == 0
+            && self.kind(target) == tk::ALIAS_PROJ
+        {
+            let prev = self.use_eval;
+            self.use_eval = true;
+            let st = self.solve_trait(bi, self.lang.deref, &[t], false);
+            self.use_eval = prev;
+            if st == Status::No {
+                res = None;
+            }
+        }
         if concrete {
             self.deref_cache.insert((scope, t), res.unwrap_or(NONE));
         }

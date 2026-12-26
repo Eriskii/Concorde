@@ -1566,7 +1566,7 @@ impl ParallelTemperingStoke {
         // Wave 121 (`FTLC #1`): Cap individual fast `-O3` (`sat_conflict_budget <= 12k`) proofs at 25ms
         // so one pathological 64-bit nonlinear miter can never stall an entire GPU STOKE wave (`-O4` untouched!).
         let _proof_cap = (self.cfg.sat_conflict_budget <= 12_000)
-            .then(|| crate::prover::Until::new(Instant::now() + Duration::from_millis(25)));
+            .then(|| crate::prover::Until::new(Instant::now() + Duration::from_millis(12)));
         match cegis_verify_and_refine(&self.spec, &cand, bank, self.cfg.sat_conflict_budget) {
             SuperProveResult::Proven => {
                 self.stats.prover_proven += 1;

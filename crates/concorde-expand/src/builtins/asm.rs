@@ -68,7 +68,7 @@ struct ParsedOp {
     discard: bool,
 }
 
-fn is_template_arg(ex: &Expander, lo: usize, hi: usize) -> bool {
+pub(crate) fn is_template_arg(ex: &Expander, lo: usize, hi: usize) -> bool {
     let (lo, hi) = ex.strip_invis_parens(lo, hi);
     if lo >= hi {
         return false;
@@ -97,6 +97,32 @@ fn is_template_arg(ex: &Expander, lo: usize, hi: usize) -> bool {
         && t.aux[i] == b'!' as u32
         && kind::is_open(t.kind[i + 1])
         && group_end(&t.view(), i + 1, hi) == hi - 1
+}
+
+/// Whether any leading template argument of an `asm!(...)` call is a macro call (`div!()`, etc.) whose macro is
+/// not yet in scope (e.g. `num-bigint`'s `cfg_digit!(macro_rules! div { ... }); asm!(div!(), ...)`), so `calls.rs`
+/// can defer the `asm!` call to the next body round after the sibling macro defines it.
+pub(crate) fn has_unresolved_template_macro(
+    ex: &Expander,
+    call: &Call,
+    memo: &mut crate::driver::scope::ResolveCtxMemo<'_>,
+) -> bool {
+    let parts = split_commas(&ex.toks, call.args.0, call.args.1);
+    for &(a, b) in &parts {
+        if !is_template_arg(ex, a, b) {
+            break;
+        }
+        let (lo, hi) = ex.strip_invis_parens(a, b);
+        if hi == lo + 1 && matches!(ex.toks.kind[lo], kind::LIT_STR | kind::LIT_RAW_STR) {
+            continue;
+        }
+        if let Some((segs, global, _)) = super::lit::call_path(ex, lo, hi)
+            && ex.resolve_path_memo(call.node, &segs, global, memo).is_none()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_eq_punct(t: &Toks, i: usize, hi: usize) -> bool {
@@ -221,7 +247,7 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
     while idx < parts.len() && is_template_arg(ex, parts[idx].0, parts[idx].1) {
         match arg_string(ex, call, parts[idx].0, parts[idx].1) {
             Ok(s) => templates.push(s),
-            Err(e) if !is_x86_64 => return Err(e),
+            Err(e) if !is_x86_64 || e.starts_with(super::EAGER) => return Err(e),
             Err(_) => all_templates_known = false,
         }
         idx += 1;
@@ -232,6 +258,8 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
 
     let mut ops: Vec<ParsedOp> = Vec::new();
     let mut inout_same: Vec<(usize, usize)> = Vec::new();
+    let mut x86_regs: Vec<Option<String>> = Vec::new();
+    let mut x86_same_out: Vec<Option<(usize, usize)>> = Vec::new();
     let mut noreturn = false;
     let mut is_raw = false;
 
@@ -305,13 +333,32 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
         }
         let close = group_end(&t.view(), p + 1, b);
         let (class, explicit_reg) = if is_x86_64 { (AsmRegClass::Reg, None) } else { parse_reg_spec(ex, p + 2, close)? };
+        if is_x86_64 {
+            let (rlo, rhi) = ex.strip_invis_parens(p + 2, close);
+            let reg_spec = if rhi == rlo + 1 {
+                match t.kind[rlo] {
+                    kind::LIT_STR | kind::LIT_RAW_STR => {
+                        let raw = ex.src.text(t.lo[rlo], t.hi[rlo]);
+                        unquote(raw, t.kind[rlo])
+                    }
+                    kind::IDENT => Some(ex.sym_text(t.aux[rlo])),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            x86_regs.push(reg_spec);
+        }
         let (elo, ehi) = ex.strip_invis_parens(close + 1, b);
         if elo >= ehi {
             return Err(format!("missing expression for asm! `{dir_kw}` operand"));
         }
         let (in_expr, out_expr, discard, same) = parse_dir_expr(ex, dir, elo, ehi)?;
-        if is_x86_64 && same {
-            inout_same.push((elo, ehi));
+        if is_x86_64 {
+            if same {
+                inout_same.push((elo, ehi));
+            }
+            x86_same_out.push(if same { Some((elo, ehi)) } else { out_expr });
         }
         ops.push(ParsedOp {
             name, dir, class, explicit_reg, reg: 0, asm_reg: 0, const_val: None, in_expr,
@@ -320,15 +367,21 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
     }
 
     if is_x86_64 {
+        let stripped = strip_block_comments(&templates.join("\n"));
+        if all_templates_known
+            && !noreturn
+            && try_emit_x86_div(ex, call, &stripped, &ops, &x86_regs, &x86_same_out)
+        {
+            return Ok(());
+        }
         let in_exprs: Vec<_> = ops.iter().filter_map(|o| o.in_expr).collect();
         let mut out_exprs: Vec<_> = ops.iter().filter_map(|o| o.out_expr).collect();
-        let stripped = strip_block_comments(&templates.join("\n"));
         if !(all_templates_known && is_x86_barrier_only(&stripped)) {
             out_exprs.extend(inout_same);
         }
-        if !in_exprs.is_empty() || !out_exprs.is_empty() || noreturn {
-            emit_asm_block(ex, call, None, &in_exprs, &out_exprs, noreturn);
-        }
+        // Always emit a valid block expression (`{}` when empty) so `asm!` works in `ENTRY_EXPR` position
+        // (e.g., `unsafe { core::arch::asm!("nop") };`).
+        emit_asm_block(ex, call, None, &in_exprs, &out_exprs, noreturn);
         return Ok(());
     }
 
@@ -406,6 +459,10 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
             || (op.dir == Dir::InOut && (op.discard || op.in_expr == op.out_expr))
     });
     if !noreturn && is_identity_ops && is_nop_only(&stripped) {
+        // Emit a valid `{}` / input-evaluating block expression (never 0 tokens!) so expression-position
+        // `unsafe { core::arch::asm!("nop", options(nomem, preserves_flags, nostack)) };` parses as `()`.
+        let in_exprs: Vec<_> = ops.iter().filter_map(|o| o.in_expr).collect();
+        emit_asm_block(ex, call, None, &in_exprs, &[], false);
         return Ok(());
     }
 
@@ -1549,13 +1606,15 @@ fn emit_asm_block(
         ex.toks.push(kind::LIT_INT, 0, ilo, ihi, NO_SYM, 0);
         emit_s(ex, &[";"]);
     }
-    emit_s(ex, &["let", "_", "=", "("]);
-    for &(a, b) in in_exprs {
-        emit_s(ex, &["&", "("]);
-        ex.toks.copy_range(a, b);
-        emit_s(ex, &[")", ","]);
+    if asm_idx.is_some() || !in_exprs.is_empty() {
+        emit_s(ex, &["let", "_", "=", "("]);
+        for &(a, b) in in_exprs {
+            emit_s(ex, &["&", "("]);
+            ex.toks.copy_range(a, b);
+            emit_s(ex, &[")", ","]);
+        }
+        emit_s(ex, &[")", ";"]);
     }
-    emit_s(ex, &[")", ";"]);
     for &(a, b) in out_exprs {
         ex.toks.copy_range(a, b);
         emit_s(
@@ -1567,4 +1626,132 @@ fn emit_asm_block(
         emit_s(ex, &["loop", "{", "}"]);
     }
     emit_s(ex, &["}"]);
+}
+
+/// Lowers x86_64 unsigned wide division (`div {0:e}` / `div {0:r}` / `div {0:w}` / `div {0}` with `ax`/`dx`
+/// operands, e.g. `num-bigint::biguint::division::div_wide`) directly to exact wide Rust division instead of
+/// uninitialized outputs.
+fn try_emit_x86_div(
+    ex: &mut Expander,
+    call: &Call,
+    stripped: &str,
+    ops: &[ParsedOp],
+    regs: &[Option<String>],
+    outs: &[Option<(usize, usize)>],
+) -> bool {
+    if ops.len() != 3 || regs.len() != 3 || outs.len() != 3 {
+        return false;
+    }
+    let line = stripped.trim().trim_end_matches(';').trim();
+    if line.contains('\n') || line.contains(';') {
+        return false;
+    }
+    let mut parts = line.split_whitespace();
+    let Some(mnem) = parts.next() else { return false };
+    let Some(arg) = parts.next() else { return false };
+    if parts.next().is_some() || !matches!(mnem, "div" | "divw" | "divl" | "divq") {
+        return false;
+    }
+    let inner = match arg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        Some(s) => s,
+        None => return false,
+    };
+    let (op_ref, modifier) = match inner.split_once(':') {
+        Some((r, m)) => (r, Some(m)),
+        None => (inner, None),
+    };
+    let div_idx = if op_ref.is_empty() {
+        0
+    } else if let Ok(i) = op_ref.parse::<usize>() {
+        i
+    } else if let Some(i) = ops.iter().position(|o| o.name.as_deref() == Some(op_ref)) {
+        i
+    } else {
+        return false;
+    };
+    if div_idx >= ops.len() {
+        return false;
+    }
+    let Some(div_in) = ops[div_idx].in_expr else { return false };
+    let mut ax_idx = None;
+    let mut dx_idx = None;
+    for (i, r) in regs.iter().enumerate() {
+        if i == div_idx {
+            continue;
+        }
+        match r.as_deref() {
+            Some("ax" | "eax" | "rax") => ax_idx = Some(i),
+            Some("dx" | "edx" | "rdx") => dx_idx = Some(i),
+            _ => return false,
+        }
+    }
+    let (Some(ax_i), Some(dx_i)) = (ax_idx, dx_idx) else { return false };
+    let (Some(ax_in), Some(dx_in)) = (ops[ax_i].in_expr, ops[dx_i].in_expr) else { return false };
+    let (narrow, wide, shift): (&str, &str, &str) = match (modifier, mnem) {
+        (Some("w"), _) | (None, "divw") => ("u16", "u32", "16"),
+        (Some("e"), _) | (None, "divl") => ("u32", "u64", "32"),
+        (Some("r"), _) | (None, "divq") => ("u64", "u128", "64"),
+        (None, "div") => match regs[ax_i].as_deref() {
+            Some("eax") => ("u32", "u64", "32"),
+            _ => ("u64", "u128", "64"),
+        },
+        _ => return false,
+    };
+
+    let t = call.path_tok as usize;
+    let (sp0, sp1, ctx) = (ex.toks.lo[t], ex.toks.hi[t], ex.toks.ctx[t]);
+    let emit_s = |ex: &mut Expander, toks: &[&str]| {
+        for &tok in toks {
+            match tok {
+                "(" => { ex.toks.push(kind::OPEN_PAREN, 0, sp0, sp1, b'(' as u32, 0); }
+                ")" => { ex.toks.push(kind::CLOSE_PAREN, 0, sp0, sp1, b')' as u32, 0); }
+                "{" => { ex.toks.push(kind::OPEN_BRACE, 0, sp0, sp1, b'{' as u32, 0); }
+                "}" => { ex.toks.push(kind::CLOSE_BRACE, 0, sp0, sp1, b'}' as u32, 0); }
+                "<<" => {
+                    ex.toks.push(kind::PUNCT, F_JOINT, sp0, sp1, b'<' as u32, 0);
+                    ex.toks.push(kind::PUNCT, 0, sp0, sp1, b'<' as u32, 0);
+                }
+                s if s.bytes().all(|b| b.is_ascii_digit()) => {
+                    let (ilo, ihi) = ex.src.add(s.as_bytes());
+                    ex.toks.push(kind::LIT_INT, 0, ilo, ihi, NO_SYM, 0);
+                }
+                s if s.len() == 1 && !s.as_bytes()[0].is_ascii_alphanumeric() && s != "_" => {
+                    ex.toks.push(kind::PUNCT, 0, sp0, sp1, s.as_bytes()[0] as u32, 0);
+                }
+                name => {
+                    let s = ex.syms.intern(&mut ex.src, name.as_bytes());
+                    ex.toks.push(kind::IDENT, 0, sp0, sp1, s, ctx);
+                }
+            }
+        }
+    };
+
+    emit_s(ex, &["{", "let", "__concorde_div_d", ":", wide, "=", "("]);
+    ex.toks.copy_range(div_in.0, div_in.1);
+    emit_s(ex, &[")", "as", narrow, "as", wide, ";", "let", "__concorde_div_n", ":", wide, "=", "(", "(", "("]);
+    ex.toks.copy_range(dx_in.0, dx_in.1);
+    emit_s(ex, &[")", "as", narrow, "as", wide, ")", "<<", shift, ")", "|", "(", "("]);
+    ex.toks.copy_range(ax_in.0, ax_in.1);
+    emit_s(
+        ex,
+        &[
+            ")", "as", narrow, "as", wide, ")", ";",
+            "let", "__concorde_div_q", ":", narrow, "=", "(", "__concorde_div_n", "/", "__concorde_div_d", ")", "as", narrow, ";",
+            "let", "__concorde_div_r", ":", narrow, "=", "(", "__concorde_div_n", "%", "__concorde_div_d", ")", "as", narrow, ";",
+        ],
+    );
+    if let Some((a, b)) = outs[ax_i] {
+        ex.toks.copy_range(a, b);
+        emit_s(ex, &["=", "__concorde_div_q", ";"]);
+    } else {
+        emit_s(ex, &["let", "_", "=", "__concorde_div_q", ";"]);
+    }
+    if let Some((a, b)) = outs[dx_i] {
+        ex.toks.copy_range(a, b);
+        emit_s(ex, &["=", "__concorde_div_r", ";"]);
+    } else {
+        emit_s(ex, &["let", "_", "=", "__concorde_div_r", ";"]);
+    }
+    emit_s(ex, &["}"]);
+    true
 }

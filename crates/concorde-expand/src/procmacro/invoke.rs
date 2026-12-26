@@ -667,7 +667,7 @@ impl Expander {
             for (lo, hi) in self.attr_effective(c) {
                 let (segs, global, _) = self.pm_attr_path(lo, hi);
                 let Some(&(last, _)) = segs.last() else { continue };
-                if !pm.attr_names.contains(&last) {
+                if !pm.attr_names.contains(&last) && !self.is_use_alias(last) {
                     continue;
                 }
                 if let Some(m) = self.resolve_path(n as u32, &segs, global)

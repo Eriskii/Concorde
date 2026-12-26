@@ -140,6 +140,24 @@ pub fn build(
     if !used(&host_graph, true)?.is_empty() {
         return Ok(None);
     }
+    // A program whose eager check covers only its own crates (`back::eager_own_only`: std checked on demand, or
+    // `concorde check`) shares only the front with its host: both check `std` on demand, the host hands over no typed
+    // bodies or lowering, and the program lowers what it reaches itself.
+    let decoupled = crate::back::eager_own_only(cfg, false, false);
+    let o2 = needs_o2_host(graph, pms);
+    let cache_slot = if decoupled {
+        cache::cache_dir(cfg).and_then(|dir| cache::compute_key(cfg, &host_graph, o2, false).map(|key| (dir, key)))
+    } else {
+        None
+    };
+    // When a decoupled build (`concorde cargo check` / `-O0` dev build) already has a verified cached proc-macro host
+    // binary, fall back to `pm::prepare()` so we skip the shared-world host build completely AND let the target crate
+    // hit the zero-copy `mmap` `std.cpack` (`~0.4 ms` instead of cold-loading 23-crate `std + proc_macro`).
+    if let Some((ref cdir, ckey)) = cache_slot
+        && cache::lookup(cdir, ckey).is_some()
+    {
+        return Ok(None);
+    }
     let (scratch, root, mut host_cfg) = host_sources(cfg, graph, pms, None)?;
     let (dir, exe) = (scratch.0.clone(), PathBuf::from(&host_cfg.out));
     let root = std::fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -150,16 +168,12 @@ pub fn build(
     // with other overflow checks or `-C panic`, known now, the host lowers only what its `main` reaches and can
     // therefore use `OptPolicy::O1` (or `O2` for heavy proc-macro suites) without overflow checks or local symbols.
     let share_lowering = cfg.overflow_checks == host_cfg.overflow_checks && cfg.panic_abort == host_cfg.panic_abort;
-    // A program whose eager check covers only its own crates (`back::eager_own_only`: std checked on demand, or
-    // `concorde check`) shares only the front with its host: both check `std` on demand, the host hands over no typed
-    // bodies or lowering, and the program lowers what it reaches itself.
-    let decoupled = crate::back::eager_own_only(cfg, false, false);
     // A reachability-only program (`roots = []`) lowers what it reaches on top of the host's first part: the host's
     // second part (every shared root, beside the program's front) would be dead work.
     let program_main_only = crate::back::use_main_only_lower(cfg, false, crate::back::lower_all_env());
     let share_pass2 = share_lowering && !program_main_only && !decoupled;
     let hand_lowering = share_lowering && !decoupled;
-    configure_shared_host_cfg(&mut host_cfg, hand_lowering, pm_debug_enabled(), needs_o2_host(graph, pms));
+    configure_shared_host_cfg(&mut host_cfg, hand_lowering, pm_debug_enabled(), o2);
     let host_name = "concorde_pm_host".to_string();
     let root_manifest = Manifest {
         name: host_name.clone(),
@@ -278,6 +292,8 @@ pub fn build(
             let sh = shared.clone();
             let exe_p = exe.clone();
             let env_set = cfg.env_set.clone();
+            let cache_publish = cache_slot.clone().map(|(cdir, ckey)| (cdir, ckey, serial_crates.clone()));
+            let host_graph_ref = &host_graph;
             start_thread = Some(
                 std::thread::Builder::new()
                     .name("proc-macro host start".into())
@@ -290,12 +306,23 @@ pub fn build(
                             }
                             Ok(h)
                         });
+                        let to_store = match (&res, &cache_publish) {
+                            (Ok(h), Some((cdir, ckey, serial))) => {
+                                Some((cdir.clone(), *ckey, h.decls().to_vec(), serial.clone()))
+                            }
+                            _ => None,
+                        };
                         let err = res.as_ref().err().cloned();
                         *sh.state.lock().unwrap_or_else(|e| e.into_inner()) = match res {
                             Ok(h) => State::Ready(Box::new(h)),
                             Err(e) => State::Failed(e),
                         };
                         sh.ready.notify_all();
+                        // Publish off the critical path (after `State::Ready` unblocks expansion, before `start_thread`
+                        // joins and `Scratch::drop` removes `exe_p`).
+                        if let Some((cdir, ckey, decls, serial)) = to_store {
+                            cache::store_if_missing(&cdir, ckey, &exe_p, &decls, &serial, host_graph_ref);
+                        }
                         err.map_or(Ok(()), Err)
                     })
                     .map_err(|e| format!("proc-macro host: no start thread: {e}"))?,

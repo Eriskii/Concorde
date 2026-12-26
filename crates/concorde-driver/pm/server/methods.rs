@@ -292,7 +292,7 @@ impl Server<'_> {
                     }
                 };
                 match (bound(&mut r, 0, 0), bound(&mut r, 1, len)) {
-                    (Some(a), Some(b)) if a < b && b <= len => {
+                    (Some(a), Some(b)) if a <= b && b <= len => {
                         w.u8(0);
                         self.put_sp_h(w, Sp { lo: s.lo + a as u32, hi: s.lo + b as u32, ..s });
                     }

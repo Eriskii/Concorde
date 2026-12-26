@@ -73,7 +73,7 @@ pub fn define(a: &mut Asm, g: &G) {
     let plain_seg = a.label();
     a.if_((s.pathseg, s.lt, s.eq), plain_seg);
     a.if_((s.pathseg, lt_lparen), full);
-    a.if_((s.pathseg, s.cc, s.lt), full);
+    a.if_((s.pathseg, s.cc, lt_lparen), full);
     a.bind(plain_seg);
     a.leaf(k::PATH_SEG);
     a.ret();
@@ -85,6 +85,7 @@ pub fn define(a: &mut Asm, g: &G) {
     a.bind(turbo);
     a.flag(k::F_TURBOFISH);
     a.adv();
+    a.switch(&[(&[c::LPAREN], paren)], angle);
     a.bind(angle);
     a.flag(k::F_ANGLE);
     a.call(r.generic_args);

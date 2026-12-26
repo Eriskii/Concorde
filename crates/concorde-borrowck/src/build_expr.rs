@@ -493,6 +493,20 @@ impl B<'_, '_> {
                     self.fold_vals(&[v], ty, n, true)
                 }
             }
+            k::E_CAST if matches!(self.cx.tys.kind(ty), tk::REF | tk::REF_MUT) => {
+                // `x as &T` / `x as &mut T` on `x: &mut T` is an implicit reborrow (`&*x` / `&mut *x`), not a move.
+                let c = self.kids(n)[0];
+                let o = self.adj(c)?;
+                if matches!(o.k, OpK::P(_)) && self.cx.tys.kind(o.ty) == tk::REF_MUT {
+                    let mutable = self.cx.tys.kind(ty) == tk::REF_MUT;
+                    let d = self.deref_builtin(o, n);
+                    let t = self.borrow(d, mutable, None, n, false);
+                    Op::val(t, ty)
+                } else {
+                    let v = self.consume(o, c);
+                    self.fold_vals(&[v], ty, n, false)
+                }
+            }
             k::E_CAST | k::E_TRY => {
                 let v = self.val_node(self.kids(n)[0])?;
                 let out = self.fold_vals(&[v], ty, n, false);

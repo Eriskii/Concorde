@@ -161,12 +161,15 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.paypos();
     a.adv();
     a.close();
-    // `x.0.$m(..)`: before a `$` the lexer makes `0.` a float, as rustc's does (ordered-float's `self.0.$method(
-    // other.0)`): the field, then the method or field the `.` ends in.
-    let (fmethod, ffield_name) = (a.label(), a.label());
+    // `x.0.$m(..)` / `x.0.$n`: before a `$` the lexer makes `0.` a float, as rustc's does (ordered-float's
+    // `self.0.$method(other.0)` and zvariant's `self.0.$n.signature()`): the field, then the method, named field,
+    // tuple index, or `await` the `.` ends in.
+    let (fmethod, ffield_name, ftfield, fawait) = (a.label(), a.label(), a.label(), a.label());
     a.if_((s.ident, s.cc), fmethod);
     a.if_((s.ident, s.lparen), fmethod);
     a.if_(s.ident, ffield_name);
+    a.if_(int_s, ftfield);
+    a.if_(await_s, fawait);
     a.wrap(k::E_TUPLE_FIELD);
     a.flag(k::F_TF_SECOND);
     a.paypos_back(1);
@@ -174,6 +177,8 @@ pub(super) fn define_postfix(a: &mut Asm, g: &G, x: &ExprSets) -> u16 {
     a.jmp(top);
     wrap_loop(a, fmethod, k::E_METHOD, &|a| { a.call(r.path_seg_mod); a.call(r.call_args); });
     wrap_loop(a, ffield_name, k::E_FIELD, &|a| { a.paytok(); a.adv(); });
+    wrap_loop(a, ftfield, k::E_TUPLE_FIELD, &|a| { a.paypos(); a.adv(); });
+    wrap_loop(a, fawait, k::E_AWAIT, &|a| { a.adv(); });
     let _ = x;
     table
 }

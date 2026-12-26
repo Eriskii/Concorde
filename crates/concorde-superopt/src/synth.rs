@@ -1133,6 +1133,9 @@ pub fn prove_super_equiv_tiered(orig: &SuperProg, cand: &SuperProg, conflict_bud
     if let Some(res) = check_small_exhaustive(orig, cand) {
         return res;
     }
+    if crate::prover::is_past_deadline() {
+        return SuperProveResult::Unknown;
+    }
     let o_canon = canonicalize_const_div_rem(orig);
     let c_canon = canonicalize_const_div_rem(cand);
     if o_canon.is_some() || c_canon.is_some() {
@@ -1148,7 +1151,7 @@ pub fn prove_super_equiv_tiered(orig: &SuperProg, cand: &SuperProg, conflict_bud
             conflict_budget,
         );
         let res = finalize_raw_result(orig, cand, raw);
-        if res != SuperProveResult::Unknown {
+        if res != SuperProveResult::Unknown || crate::prover::is_past_deadline() {
             return res;
         }
     }
@@ -1513,6 +1516,9 @@ pub fn synthesize_algebraic(
     let mut best_cost = cost_model.cost(&spec_clean);
 
     let mut try_cand = |cand: SuperProg, bank: &mut VecBank, report: &mut SynthReport, best_cost: &mut AppleCost| {
+        if crate::prover::is_past_deadline() {
+            return;
+        }
         let cand = cand.dce();
         if !cand.is_valid() {
             return;
@@ -1527,7 +1533,7 @@ pub fn synthesize_algebraic(
         }
         report.prover_calls += 1;
         let _proof_cap = (sat_budget <= 12_000)
-            .then(|| Until::new(Instant::now() + Duration::from_millis(25)));
+            .then(|| Until::new(Instant::now() + Duration::from_millis(12)));
         match cegis_verify_and_refine(spec, &cand, bank, sat_budget) {
             SuperProveResult::Proven => {
                 report.prover_proven += 1;

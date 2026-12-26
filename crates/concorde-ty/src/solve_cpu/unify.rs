@@ -463,6 +463,11 @@ fn run_fuel(
             return false;
         }
         if p & CONST_TAG != 0 {
+            let p = tcx.resolve_const(p);
+            let t = tcx.resolve_const(t);
+            if p == t && !(mode == Mode::Pat && tcx.arg_flags(p) & tf::HAS_PARAM != 0) {
+                continue;
+            }
             // An empty list is the error const (a header the lowering could not make).
             let pc: &[u32] = match tcx.list(p & !CONST_TAG) {
                 [] => &[ck::ERROR, 0, 0, 0],

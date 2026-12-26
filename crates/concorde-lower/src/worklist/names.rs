@@ -2,7 +2,36 @@
 
 use crate::cx::Cx;
 use crate::inst::Key;
+use super::KeepMode;
 use concorde_codegen::ir::{FuncId, ModuleBuf};
+
+/// Post-reachability passes permitted for `(policy, keep_mode, has_prior)`:
+/// returns `(vfe, peephole, nounwind_lsda, icf)`.
+///
+/// - `KeepMode::None`: full policy passes (VFE, peephole, `nounwind_lsda`, ICF).
+/// - `KeepMode::IncPatch`: standalone `--incremental` / `watch --in-memory` capture where `m` is the final
+///   executable (`PatchMap` / `JitImage`) and `PriorPack` drops `m.ops`. Runs strictly intra-function `peephole`
+///   (`x19..x26` pinning, `x12..x15` BB cache, frameless leaves, `ICMP+JMP`/`PTRIDX` fusion, copy/const prop, DCE,
+///   frame compaction) so `-O0` binaries run at full speed (`~2.4×` faster), while keeping VFE, cross-fn
+///   `nounwind_lsda` pruning, and ICF off so future `BodyOnly` edits can safely add `dyn` calls, introduce unwinding,
+///   or patch any function's unique `PatchMap` slot without aliasing another function.
+/// - `KeepMode::HostShare`: shared-world proc-macro host reuse (`Env::prior`), leaving `m` untouched for the target
+///   program's `lower_all`.
+#[inline]
+pub(super) const fn post_passes_for(
+    policy: super::OptPolicy,
+    keep_mode: KeepMode,
+    has_prior: bool,
+) -> (bool, bool, bool, bool) {
+    if has_prior || matches!(keep_mode, KeepMode::HostShare) {
+        return (false, false, false, false);
+    }
+    match keep_mode {
+        KeepMode::None => (policy.vfe, policy.peephole, policy.nounwind_lsda, policy.icf),
+        KeepMode::IncPatch => (false, policy.peephole, false, false),
+        KeepMode::HostShare => (false, false, false, false),
+    }
+}
 
 /// The symbols of the functions the executable keeps (`mangle.rs`; `ModuleBuf::names`), each made by the context that
 /// lowered it (the shards' by `namer`), and what the executable keeps (`ModuleBuf::strip_plan`, worked out here for
@@ -14,11 +43,12 @@ pub(super) fn symbols(
     entry: Option<FuncId>,
     entry_sym: &str,
     prior: Option<Vec<Box<str>>>,
-    keep: bool,
+    keep_mode: KeepMode,
 ) {
     let policy = cx.opt_policy();
+    let (do_vfe, do_peephole, do_nounwind, do_icf) = post_passes_for(policy, keep_mode, cx.prior.is_some());
     let mut spec_origins: Vec<(u32, u32)> = Vec::new();
-    let mut plan = if policy.vfe && !keep && cx.prior.is_none() {
+    let mut plan = if do_vfe {
         // Finalize VFE tables and compute reachability BEFORE devirt/const_spec/arg_promo so all three
         // interprocedural passes skip unreachable functions (~88% on small/medium crates, ~30% on `rustc`)
         // and never let dead callers pollute `addr_taken` or `MAX_TOTAL_CLONES`.
@@ -78,32 +108,29 @@ pub(super) fn symbols(
     if policy.compact_eh {
         m.compact_eh = true;
     }
-    if !keep && cx.prior.is_none() {
-        let do_peephole = policy.peephole;
-        if policy.nounwind_lsda || do_peephole {
-            let _s = concorde_cpu::trace::span("lower: prune LSDAs + peephole (reachable)");
-            let skip_stencil_regalloc =
-                policy.mid_opt.any() && std::env::var_os("CONCORDE_NO_SSA_OPT").is_none();
-            crate::peephole::optimize_and_prune_reachable_ex(
-                m,
-                &mut plan,
-                policy.nounwind_lsda,
-                do_peephole,
-                policy.peephole_unlimited,
-                cx.target.arch == concorde_load::Arch::X86_64,
-                policy.mid_opt,
-                skip_stencil_regalloc,
-            );
-        }
-        if policy.icf {
-            let full_icf = policy.mid_opt.any() || policy.compact_eh;
-            let _s = concorde_cpu::trace::span("lower: fold identical functions (ICF) + compact data");
-            if full_icf {
-                concorde_codegen::strip::fold_identical_ex(m, &mut plan, 2, true);
-                concorde_codegen::strip::compact_data(m, &mut plan);
-            } else {
-                concorde_codegen::strip::fold_identical_ex(m, &mut plan, 1, false);
-            }
+    if do_nounwind || do_peephole {
+        let _s = concorde_cpu::trace::span("lower: prune LSDAs + peephole (reachable)");
+        let skip_stencil_regalloc =
+            policy.mid_opt.any() && std::env::var_os("CONCORDE_NO_SSA_OPT").is_none();
+        crate::peephole::optimize_and_prune_reachable_ex(
+            m,
+            &mut plan,
+            do_nounwind,
+            do_peephole,
+            policy.peephole_unlimited,
+            cx.target.arch == concorde_load::Arch::X86_64,
+            policy.mid_opt,
+            skip_stencil_regalloc,
+        );
+    }
+    if do_icf {
+        let full_icf = policy.mid_opt.any() || policy.compact_eh;
+        let _s = concorde_cpu::trace::span("lower: fold identical functions (ICF) + compact data");
+        if full_icf {
+            concorde_codegen::strip::fold_identical_ex(m, &mut plan, 2, true);
+            concorde_codegen::strip::compact_data(m, &mut plan);
+        } else {
+            concorde_codegen::strip::fold_identical_ex(m, &mut plan, 1, false);
         }
     }
     let mut names: Vec<Box<str>> = vec![Box::default(); m.n_funcs];

@@ -592,17 +592,23 @@ impl Solver<'_> {
         let term = self.apply_revealed_opaques(term);
         Step::Done(Answer { status: Status::Ok, term, ..Default::default() })
     }
-    /// Replaces any revealed `ALIAS_OPAQUE` inside `term` using `self.opaque_hidden`.
+    /// Replaces any revealed `ALIAS_OPAQUE` inside `term` using `self.opaque_hidden` (transitively for nested opaques).
     pub(crate) fn apply_revealed_opaques(&mut self, term: u32) -> u32 {
-        if self.opaque_hidden.is_empty()
-            || term == 0
-            || term == UNSET
-            || term & CONST_TAG != 0
-            || self.tcx.flags(term) & tf::HAS_OPAQUE == 0
-        {
+        if self.opaque_hidden.is_empty() || term == 0 || term == UNSET || term & CONST_TAG != 0 {
             return term;
         }
-        self.tcx.fold(term, &mut Replace { map: &self.opaque_hidden, mask: tf::HAS_OPAQUE })
+        let mut cur = term;
+        for _ in 0..8 {
+            if cur == 0 || cur == UNSET || cur & CONST_TAG != 0 || self.tcx.flags(cur) & tf::HAS_OPAQUE == 0 {
+                break;
+            }
+            let next = self.tcx.fold(cur, &mut Replace { map: &self.opaque_hidden, mask: tf::HAS_OPAQUE });
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+        cur
     }
     /// Whether `t` is a projection whose self type is, through projections, an inference variable.
     pub(crate) fn infer_rooted(&self, t: u32) -> bool {

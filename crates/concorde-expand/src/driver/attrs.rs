@@ -48,6 +48,18 @@ impl Expander {
         self.attr_rule_names.contains(&name) || self.pm.as_ref().is_some_and(|p| p.attr_names.contains(&name))
     }
 
+    /// Whether `name` may invoke an attribute macro directly or through a `use ... as alias;` rename.
+    pub(super) fn attr_name_or_alias(
+        &self,
+        name: u32,
+        memo: Option<&super::scope::ResolveCtxMemo<'_>>,
+    ) -> bool {
+        self.attr_name(name)
+            || memo
+                .and_then(|m| m.is_use_alias(name))
+                .unwrap_or_else(|| self.is_use_alias(name))
+    }
+
     /// Whether a derive path ending in `name` may name a custom derive.
     fn derive_name(&self, name: u32) -> bool {
         self.derive_rule_names.contains(&name) || self.pm.as_ref().is_some_and(|p| p.derive_names.contains(&name))
@@ -178,7 +190,7 @@ impl Expander {
             if a.flags(c) & 1 != 0 || self.dead[c] != 0 {
                 continue;
             }
-            if !self.attr_maybe_matches(c, |s| self.attr_name(s)) {
+            if !self.attr_maybe_matches(c, |s| self.attr_name_or_alias(s, memo.as_deref())) {
                 continue;
             }
             self.for_each_attr_effective(c, |lo, hi| {
@@ -187,7 +199,7 @@ impl Expander {
                 }
                 let (segs, global, _) = self.pm_attr_path(lo, hi);
                 let Some(&(last, _)) = segs.last() else { return };
-                if !self.attr_name(last) {
+                if !self.attr_name_or_alias(last, memo.as_deref()) {
                     return;
                 }
                 if segs.len() == 1 && !global && self.is_derive_helper_of(n, last, memo.as_deref_mut()) {
@@ -234,9 +246,15 @@ impl Expander {
             return;
         }
         let names = self.attr_rule_names.len();
+        let uses_rev = self.with_renames_read(|r| r.rev);
         let all = [(0, self.arena.len())];
-        let ranges = if names != self.attr_names_scanned { &all[..] } else { ranges };
+        let ranges = if names != self.attr_names_scanned || uses_rev != self.attr_uses_rev {
+            &all[..]
+        } else {
+            ranges
+        };
         self.attr_names_scanned = names;
+        self.attr_uses_rev = uses_rev;
         let len = self.arena.len();
         const CHUNK: usize = 8192;
         let mut chunks: Vec<(usize, usize)> = vec![];
@@ -279,7 +297,9 @@ impl Expander {
                         {
                             let n = lo + off;
                             if self.dead[n] == 0
-                                && self.attr_maybe_matches(n, |s| attr_names.contains(&s))
+                                && self.attr_maybe_matches(n, |s| {
+                                    attr_names.contains(&s) || memo.is_use_alias(s).unwrap_or(false)
+                                })
                                 && let Some(t) = self.pm_attr_target(n)
                                 && self.pm_body_attr(t as usize).is_some_and(|b| b.0 == n as u32)
                             {
@@ -337,7 +357,7 @@ impl Expander {
                 }
             }
             if let Some(attr_names) = pm_attrs
-                && self.attr_maybe_matches(ci, |s| attr_names.contains(&s))
+                && self.attr_maybe_matches(ci, |s| attr_names.contains(&s) || self.is_use_alias(s))
             {
                 body_cands.push(c);
             }
@@ -391,8 +411,11 @@ impl Expander {
             }
         }
         if let Some(pm) = self.pm.as_mut() {
-            pm.body_targets.extend(targets.iter().copied());
-            self.body_pending.extend(targets);
+            for t in targets {
+                if pm.body_targets.insert(t) {
+                    self.body_pending.push(t);
+                }
+            }
         }
     }
 

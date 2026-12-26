@@ -112,6 +112,14 @@ impl Io {
     }
 }
 
+fn is_crate_env_key(k: &str) -> bool {
+    matches!(
+        k,
+        "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH" | "CARGO_CRATE_NAME" | "CARGO_PRIMARY_PACKAGE" | "OUT_DIR"
+    ) || k.starts_with("CARGO_PKG_")
+        || k.starts_with("CARGO_FEATURE_")
+}
+
 /// Serves the compiler: says which macros there are, then expands what it asks for until it says to stop.
 pub fn serve(decls: Vec<Decl>) {
     let fd: i32 = std::env::var("CONCORDE_PM_OUT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -144,8 +152,10 @@ pub fn serve(decls: Vec<Decl>) {
     io.send_frame();
     let log = std::env::var_os("CONCORDE_PM_LOG").is_some();
     let mut env: Vec<(String, String)> = vec![];
-    // Keys of the active crate's environment (`b'K'`), tracked so switching crates unsets stale keys.
-    let mut crate_keys: Vec<String> = vec![];
+    // Seed `crate_keys` with inherited Cargo env keys so switching to a dependency crate on the very first `b'K'`
+    // unsets stale user-crate `CARGO_FEATURE_*` / `CARGO_PKG_*` / `CARGO_PRIMARY_PACKAGE` / `OUT_DIR` variables.
+    let mut crate_keys: Vec<String> =
+        std::env::vars().filter_map(|(k, _)| is_crate_env_key(&k).then_some(k)).collect();
     let mut msg: Vec<u8> = Vec::with_capacity(IO_BUF_CAP);
     while io.recv_into(&mut msg) {
         let mut r = R::new(&msg);

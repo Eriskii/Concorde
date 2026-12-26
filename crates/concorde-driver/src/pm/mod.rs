@@ -5,6 +5,7 @@
 //! Env: `CONCORDE_PROC_MACRO_TIMEOUT`, `CONCORDE_PM_HOSTS`, `CONCORDE_PM_LOG`, `CONCORDE_PM_TIMINGS`, `CONCORDE_PM_KEEP`.
 
 mod abi;
+mod cache;
 pub mod host;
 pub mod hosts;
 mod scan;
@@ -428,16 +429,67 @@ fn host_sources(
     Ok((scratch, root, host))
 }
 
+fn make_scratch_dir() -> Result<Scratch, String> {
+    let n = SCRATCH_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("concorde-pm-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(Scratch(dir))
+}
+
 /// Starts building the macro host of `graph`'s proc-macro crates `pms` (`used`) on a thread of its own (it is started
 /// when built), and turns `graph` into the build's own as soon as the macros are listed (either immediately via
-/// `static_scan_decls` for plain `#[proc_macro*]` crate roots, or from the host build's front end after its item
-/// rounds): each of them a stub crate, the libraries only they need left out. The build then runs beside the host's;
-/// its invocations wait for the host (`Pending`).
+/// the per-target proc-macro host cache, via `static_scan_decls` for plain `#[proc_macro*]` crate roots, or from the
+/// host build's front end after its item rounds): each of them a stub crate, the libraries only they need left out.
+/// The build then runs beside the host's; its invocations wait for the host (`Pending`).
 pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0: Instant) -> Result<Prepared, String> {
     let t = Instant::now();
     let host_graph = slice_host_graph(graph, pms);
     let crate_env_inputs = hosts::CrateEnvs::snapshot_graph(cfg, user_abs, graph);
     let pm_roots: Vec<PathBuf> = pms.iter().map(|&i| graph.libs[i].root.clone()).collect();
+    let o2 = needs_o2_host(graph, pms);
+    let pm_debug = pm_debug_enabled();
+    let host_ovf = if pm_debug { pm_overflow_checks(graph, pms) } else { false };
+    let cache_slot =
+        cache::cache_dir(cfg).and_then(|dir| cache::compute_key(cfg, &host_graph, o2, host_ovf).map(|key| (dir, key)));
+
+    // Fast path: verified cached proc-macro host binary in `<cargo_cache_root>/concorde-pm-cache/` — skip writing
+    // host sources and skip compiling the host completely (`~1-2 ms` `posix_spawn` beside the program's front end).
+    if let Some((ref cdir, ckey)) = cache_slot
+        && let Some(cached) = cache::lookup(cdir, ckey)
+    {
+        let scratch = make_scratch_dir()?;
+        let dir = scratch.0.clone();
+        let shared = Arc::new(Shared::new(true));
+        let listed = cached.decls;
+        let _ = shared.listed.set(decl_sigs(&listed));
+        let (sh, env) = (shared.clone(), cfg.env_set.clone());
+        let cached_exe = cached.exe;
+        let cached_serial = cached.serial_crates;
+        std::thread::Builder::new()
+            .name("proc-macro host start (cached)".into())
+            .spawn(move || {
+                let _span = trace::span("proc-macro host (start cached)");
+                let th = Instant::now();
+                let envs = hosts::CrateEnvs::from_inputs(crate_env_inputs);
+                let r = hosts::Hosts::start(&cached_exe, &env, envs, cached_serial).and_then(|h| match sh.listed.get() {
+                    Some(l) if *l != decl_sigs(h.decls()) => {
+                        let actual = decl_sigs(h.decls());
+                        Err(decl_mismatch_error(l, &actual))
+                    }
+                    _ => Ok(h),
+                });
+                *sh.host_ms.lock().unwrap_or_else(|e| e.into_inner()) = th.elapsed().as_secs_f64() * 1e3;
+                *sh.state.lock().unwrap_or_else(|e| e.into_inner()) = match r {
+                    Ok(h) => State::Ready(Box::new(h)),
+                    Err(e) => State::Failed(e),
+                };
+                sh.ready.notify_all();
+            })
+            .map_err(|e| format!("proc-macro host: no thread: {e}"))?;
+        let list_ms = t.elapsed().as_secs_f64() * 1e3;
+        return finish_prepare(cfg, graph, pms, listed, dir, scratch, shared, list_ms);
+    }
+
     let static_listed = scan::scan_decls(graph, pms);
     let (tx, rx) = if static_listed.is_some() {
         (None, None)
@@ -446,7 +498,7 @@ pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0:
         (Some(tx), Some(rx))
     };
     let (scratch, _, mut host_cfg) = host_sources(cfg, graph, pms, tx)?;
-    configure_host_opt(&mut host_cfg, pm_debug_enabled(), needs_o2_host(graph, pms));
+    configure_host_opt(&mut host_cfg, pm_debug, o2);
     let (dir, exe) = (scratch.0.clone(), PathBuf::from(&host_cfg.out));
     // The host's files as its panic locations name them: under `concorde_pm_host/` (as a shared world's host,
     // `share.rs`), not the scratch directory, whose name changes from run to run (with it the host's executable).
@@ -464,6 +516,7 @@ pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0:
             let _span = trace::span("proc-macro host (build and start)");
             let th = Instant::now();
             let mut cfg = host_cfg;
+            let cache_inputs = cache_slot.as_ref().map(|_| cache::collect_host_input_paths(&host_graph));
             // A panic of the build fails it as an error does (the program's build waits for this thread's answer).
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::pipeline::build_host(&cfg, Some(host_graph), t0)
@@ -474,10 +527,14 @@ pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0:
                     Err(format!("building the proc-macro host: the compiler panicked: {}", crate::panic_message(&p)))
                 }
             };
+            let mut built_serial: Option<Vec<bool>> = None;
             let r = r
                 .and_then(|_| {
                     let envs = hosts::CrateEnvs::from_inputs(crate_env_inputs);
                     let serial_crates = hosts::scan_serial_crates(&pm_roots);
+                    if cache_slot.is_some() {
+                        built_serial = Some(serial_crates.clone());
+                    }
                     hosts::Hosts::start(&exe, &env, envs, serial_crates)
                 })
                 .and_then(|h| match sh.listed.get() {
@@ -487,6 +544,11 @@ pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0:
                     }
                     _ => Ok(h),
                 });
+            if let (Ok(h), Some((cdir, ckey)), Some(inputs), Some(serial)) =
+                (&r, &cache_slot, cache_inputs.as_deref(), built_serial.as_deref())
+            {
+                cache::store_if_missing_paths(cdir, *ckey, &exe, h.decls(), serial, inputs);
+            }
             // Nothing more is listed (a build that failed before its list ends the program's wait for it).
             cfg.pm_decls = None;
             *sh.host_ms.lock().unwrap_or_else(|e| e.into_inner()) = th.elapsed().as_secs_f64() * 1e3;
@@ -512,6 +574,20 @@ pub fn prepare(cfg: &Cfg, user_abs: &Path, graph: &mut Graph, pms: &[usize], t0:
     };
     let list_ms = t.elapsed().as_secs_f64() * 1e3;
     let _ = shared.listed.set(decl_sigs(&listed));
+    finish_prepare(cfg, graph, pms, listed, dir, scratch, shared, list_ms)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_prepare(
+    cfg: &Cfg,
+    graph: &mut Graph,
+    pms: &[usize],
+    listed: Vec<(u32, PmDecl)>,
+    dir: PathBuf,
+    scratch: Scratch,
+    shared: Arc<Shared>,
+    list_ms: f64,
+) -> Result<Prepared, String> {
     let mut by_crate: Vec<Vec<PmDecl>> = vec![vec![]; pms.len()];
     for (k, d) in listed {
         if let Some(v) = by_crate.get_mut(k as usize) {

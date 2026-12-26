@@ -731,6 +731,98 @@ pub fn manifest_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Result<Ma
     Ok(build_manifest_with_env(cfg, ty, root, src, &extra_env, std_tier))
 }
 
+/// Builds the base [`Manifest`] from `cfg` + `src` with ZERO submodule disk walks (deferred until `Outputs::finish`
+/// receives the exact crate `files` list from the front end).
+pub fn manifest_base_of_src(cfg: &Cfg, ty: &str, root: &Path, src: &str) -> Manifest {
+    let user_cfgs = cfg.user_cfgs();
+    let features = features_of_cfgs(&user_cfgs);
+    let root_tier = concorde_load::detect_crate_std_tier(src.as_bytes(), [], &features, &user_cfgs);
+    let mut root_env = Vec::new();
+    scan_env_macros(src, &mut root_env);
+    build_manifest_with_env(cfg, ty, root, src, &root_env, root_tier)
+}
+
+/// Finalizes a base manifest built by [`manifest_base_of_src`] using the exact crate source file list `files` already
+/// collected by the compiler front end (skipping redundant pre-build `modwalk` traversal on `cargo check` / `cargo
+/// build` primary libraries).
+pub fn finalize_manifest_for_files(base: &Manifest, root: &Path, src: &str, files: &[PathBuf]) -> Manifest {
+    use concorde_load::StdTier;
+    let features = features_of_cfgs(&base.cfgs);
+    let root_tier = base.std_tier.unwrap_or_else(|| {
+        concorde_load::detect_crate_std_tier(src.as_bytes(), [], &features, &base.cfgs)
+    });
+    let root_name = root.file_name();
+    let others: Vec<&PathBuf> = files
+        .iter()
+        .filter(|p| {
+            p.as_path() != root
+                && !(p.file_name() == root_name && std::fs::canonicalize(p).ok().as_deref() == Some(root))
+        })
+        .collect();
+    if others.is_empty() {
+        return base.clone();
+    }
+    let check_sub_tier = root_tier != StdTier::FullStd;
+    let scan_one = |path: &Path| -> (Vec<String>, StdTier) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return (Vec::new(), StdTier::CoreOnly);
+        };
+        let mut v = Vec::new();
+        scan_env_macros(&text, &mut v);
+        let t = if check_sub_tier {
+            concorde_load::detect_crate_std_tier(b"#![no_std]\n", [text.as_bytes()], &features, &base.cfgs)
+        } else {
+            StdTier::CoreOnly
+        };
+        (v, t)
+    };
+    let mut extra_env: Vec<String> = Vec::new();
+    let mut std_tier = root_tier;
+    if others.len() >= 12 {
+        let slots: Vec<std::sync::OnceLock<(Vec<String>, StdTier)>> =
+            (0..others.len()).map(|_| std::sync::OnceLock::new()).collect();
+        let workers = concorde_cpu::Capabilities::global().cpu_threads.clamp(1, 8);
+        concorde_cpu::shared_pool().for_each_claimed(others.len(), workers, |i| {
+            let _ = slots[i].set(scan_one(others[i]));
+        });
+        for s in slots {
+            if let Some((v, t)) = s.into_inner() {
+                std_tier = std_tier.max(t);
+                for k in v {
+                    if !extra_env.iter().any(|x| x == &k) {
+                        extra_env.push(k);
+                    }
+                }
+            }
+        }
+    } else {
+        for p in others {
+            let (v, t) = scan_one(p);
+            std_tier = std_tier.max(t);
+            for k in v {
+                if !extra_env.iter().any(|x| x == &k) {
+                    extra_env.push(k);
+                }
+            }
+        }
+    }
+    let mut out = base.clone();
+    out.std_tier = Some(std_tier);
+    let mut added_env = false;
+    for k in extra_env {
+        if !out.env.iter().any(|(ek, _)| ek == &k)
+            && let Ok(v) = std::env::var(&k)
+        {
+            out.env.push((k, v));
+            added_env = true;
+        }
+    }
+    if added_env {
+        out.env.sort_unstable();
+    }
+    out
+}
+
 /// Single-pass manifest + dep-info file discovery: walks the crate's source tree ONCE via `modwalk::walk_crate_stream_par`
 /// (reusing `src`, parallelizing waves of `>= 12` modules on giant crates like `rustc_middle`) to collect
 /// `env!`/`option_env!` keys, `StdTier`, and `(source_files, data_files)`.
@@ -771,7 +863,7 @@ pub fn manifest_of_src_with_files(
 }
 
 /// The libraries of a build: every crate the user crate names, transitively, each once.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Graph {
     pub libs: Vec<Manifest>,
     /// Per library: `(extern name, index in libs)` of its dependencies.
@@ -1367,6 +1459,32 @@ mod tests {
         assert_eq!(g.libs.len(), 1);
         assert_eq!(g.libs[0].name, "mypack");
         assert_eq!(g.libs[0].root, std::fs::canonicalize(&lib_rs).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_manifest_for_files_matches_eager_manifest_of_src() {
+        let dir = std::env::temp_dir().join(format!("concorde-libs-defer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_rs = dir.join("lib.rs");
+        let sub_rs = dir.join("sub.rs");
+        let root_src = "#![no_std]\nmod sub;\npub fn f() -> u32 { sub::g() }\n";
+        std::fs::write(&lib_rs, root_src).unwrap();
+        std::fs::write(&sub_rs, "extern crate alloc;\npub fn g() -> u32 { let _ = option_env!(\"PATH\"); 1 }\n").unwrap();
+
+        let root = std::fs::canonicalize(&lib_rs).unwrap();
+        let cfg = Cfg {
+            file: lib_rs.to_string_lossy().into_owned(),
+            edition: 2021,
+            crate_name: Some("defer_pkg".into()),
+            ..Default::default()
+        };
+        let eager = manifest_of_src(&cfg, "lib", &root, root_src).unwrap();
+        let base = manifest_base_of_src(&cfg, "lib", &root, root_src);
+        let deferred = finalize_manifest_for_files(&base, &root, root_src, &[lib_rs.clone(), sub_rs.clone()]);
+        assert_eq!(deferred.std_tier, Some(concorde_load::StdTier::CoreAlloc));
+        assert_eq!(deferred.to_text(), eager.to_text());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

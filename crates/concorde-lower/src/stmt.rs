@@ -371,19 +371,29 @@ impl Fx<'_, '_, '_> {
             Ok(names)
         };
         match self.nk(pat) {
-            k::PAT_IDENT if self.tb.body.res[pat as usize] == 0 && self.fl(pat) & k::F_HAS_SUB == 0 => {
+            k::PAT_IDENT => {
+                if self.tb.body.res[pat as usize] != 0 {
+                    return Ok(());
+                }
                 let t = self.nty(pat)?;
-                self.declare_local(pat, t).map(|_| ())
+                let r = self.binding_root(pat);
+                self.declare_local(r, t)?;
+                match self.kids(pat).first() {
+                    Some(&sub) if self.fl(pat) & k::F_HAS_SUB != 0 => self.declare_uninit(sub),
+                    _ => Ok(()),
+                }
             }
             k::PAT_TUPLE | k::PAT_PAREN => self.kids(pat).into_iter().try_for_each(|p| self.declare_uninit(p)),
-            k::PAT_WILD => Ok(()),
+            k::PAT_WILD | k::PAT_REST | k::PAT_PATH => Ok(()),
             k::PAT_OR => {
                 let alts = self.kids(pat);
                 declare_names(self, alts[0])?;
                 self.or_link(pat);
                 Ok(())
             }
-            k::PAT_STRUCT | k::PAT_TUPLE_STRUCT | k::PAT_SLICE | k::PAT_REF => declare_names(self, pat).map(|_| ()),
+            k::PAT_STRUCT | k::PAT_TUPLE_STRUCT | k::PAT_SLICE | k::PAT_REF | k::PAT_BOX => {
+                declare_names(self, pat).map(|_| ())
+            }
             kd => Err(format!("`let` without an initializer binds a {} pattern", k::kind_name(kd))),
         }
     }

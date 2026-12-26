@@ -96,6 +96,20 @@ fn signal_name(sig: i32) -> Option<&'static str> {
     }
 }
 
+pub(super) fn format_host_stopped(what: &str, st: &str) -> String {
+    if what.is_empty() {
+        format!("the proc-macro host stopped ({st}); hint: re-run with CONCORDE_PM_LOG=1 or CONCORDE_PM_DEBUG=1")
+    } else if what.starts_with('`') {
+        format!(
+            "proc macro {what}: the proc-macro host stopped ({st}); hint: re-run with CONCORDE_PM_LOG=1 or CONCORDE_PM_DEBUG=1"
+        )
+    } else {
+        format!(
+            "proc macro `{what}`: the proc-macro host stopped ({st}); hint: re-run with CONCORDE_PM_LOG=1 or CONCORDE_PM_DEBUG=1"
+        )
+    }
+}
+
 fn format_wait_status(status: i32) -> String {
     if libc::WIFEXITED(status) {
         format!("exit status: {}", libc::WEXITSTATUS(status))
@@ -505,13 +519,7 @@ impl Host {
 
     fn died_during(&mut self, what: &str) -> String {
         let st = self.wait_pid().map(format_wait_status).unwrap_or_default();
-        if what.is_empty() {
-            format!("the proc-macro host stopped ({st}); hint: re-run with CONCORDE_PM_LOG=1 or CONCORDE_PM_DEBUG=1")
-        } else {
-            format!(
-                "proc macro `{what}`: the proc-macro host stopped ({st}); hint: re-run with CONCORDE_PM_LOG=1 or CONCORDE_PM_DEBUG=1"
-            )
-        }
+        format_host_stopped(what, &st)
     }
 
     /// Receives one length-prefixed message into `dst` (reusing its allocation across turns).

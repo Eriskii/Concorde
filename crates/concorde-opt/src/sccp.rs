@@ -1256,8 +1256,15 @@ fn run_sccp_with_scratch(
                     (Lat::Const(a), Lat::Const(b)) => {
                         fold_icmp(ty, op, a, b).map_or(Lat::Overdefined, Lat::Const)
                     }
-                    (Lat::RodataAddr(a), Lat::RodataAddr(b)) if matches!(op, ICmpOp::Eq | ICmpOp::Ne) => {
-                        Lat::Const(u64::from(if op == ICmpOp::Eq { a == b } else { a != b }))
+                    // Reflexive `a == b` ONLY for `RodataAddr`/`DataAddr`/`FuncAddr`: distinct offsets/FuncIds can
+                    // alias at runtime via raw-vs-canonicalized ICF (`sccp.rs:351` vs `lift.rs:1540`) or post-opt
+                    // `merge_rodata` / `strip::compact_data` / `native::fold_identical_native_fns` (`#3408`/`#3409`)!
+                    (Lat::RodataAddr(a), Lat::RodataAddr(b))
+                    | (Lat::DataAddr(a), Lat::DataAddr(b))
+                    | (Lat::FuncAddr(a), Lat::FuncAddr(b))
+                        if a == b && matches!(op, ICmpOp::Eq | ICmpOp::Ne) && matches!(ty, Ty::Ptr | Ty::I64) =>
+                    {
+                        Lat::Const(u64::from(op == ICmpOp::Eq))
                     }
                     (s, Lat::Const(0))
                         if (s.is_nonnull_sym() || (!matches!(s, Lat::Top | Lat::Const(_)) && f.nonnull.contains(lhs)))
@@ -1518,6 +1525,14 @@ fn run_sccp_with_scratch(
                             mark_edge(src, else_bb.0, exec_edges, cfg_wl);
                         }
                     }
+                    (Lat::RodataAddr(a), Lat::RodataAddr(b))
+                    | (Lat::DataAddr(a), Lat::DataAddr(b))
+                    | (Lat::FuncAddr(a), Lat::FuncAddr(b))
+                        if a == b && matches!(*op, ICmpOp::Eq | ICmpOp::Ne) && matches!(*ty, Ty::Ptr | Ty::I64) =>
+                    {
+                        let taken = *op == ICmpOp::Eq;
+                        mark_edge(src, if taken { then_bb.0 } else { else_bb.0 }, exec_edges, cfg_wl);
+                    }
                     _ => {
                         mark_edge(src, then_bb.0, exec_edges, cfg_wl);
                         mark_edge(src, else_bb.0, exec_edges, cfg_wl);
@@ -1699,6 +1714,18 @@ fn run_sccp_with_scratch(
                     Some(Terminator::Jump(*then_bb))
                 } else if let (Lat::Const(a), Lat::Const(b)) = (lat[lhs.index()], lat[rhs.index()]) {
                     fold_icmp(*ty, *op, a, b).map(|c| Terminator::Jump(if c != 0 { *then_bb } else { *else_bb }))
+                } else if matches!(*op, ICmpOp::Eq | ICmpOp::Ne)
+                    && matches!(*ty, Ty::Ptr | Ty::I64)
+                    && matches!(
+                        (lat[lhs.index()], lat[rhs.index()]),
+                        (Lat::RodataAddr(a), Lat::RodataAddr(b))
+                            | (Lat::DataAddr(a), Lat::DataAddr(b))
+                            | (Lat::FuncAddr(a), Lat::FuncAddr(b))
+                            if a == b
+                    )
+                {
+                    let taken = *op == ICmpOp::Eq;
+                    Some(Terminator::Jump(if taken { *then_bb } else { *else_bb }))
                 } else {
                     None
                 }
@@ -4899,5 +4926,139 @@ mod tests {
             assert_eq!(f_jit(2, 1, 100, 30), 70);
             assert_eq!(f_jit(3, 1, 100, 30), 100);
         }
+    }
+
+    /// Regression test for `#3408`: SCCP MUST fold reflexive `FuncAddr(a) == FuncAddr(a)` -> `1`/`Jump(then_bb)`
+    /// and MUST NOT fold distinct `FuncAddr(a) == FuncAddr(b)` (`a != b`) or `DataAddr(a) == DataAddr(b)` (`a != b`),
+    /// because raw-vs-canonicalized ICF aliases (`sccp.rs:351` vs `lift.rs:1540`) and post-opt `compact_data` /
+    /// `fold_identical_native_fns` can make `a != b` compare equal at runtime!
+    #[test]
+    fn wave122d_sccp_folds_reflexive_func_addr_and_preserves_distinct_icf_candidates() {
+        // 1. Distinct `FuncAddr(2965) == FuncAddr(2966)` MUST NOT fold (could be ICF-aliased!).
+        let mut f_diff = SsaFn::new(0, "func_addr_diff".into());
+        let b0 = f_diff.new_block();
+        let b_eq = f_diff.new_block();
+        let b_ne = f_diff.new_block();
+        let f1 = f_diff.new_val(Ty::Ptr);
+        let f2 = f_diff.new_val(Ty::Ptr);
+        let i1 = f_diff.new_val(Ty::I64);
+        let i2 = f_diff.new_val(Ty::I64);
+        let cmp = f_diff.new_val(Ty::I8);
+        let c10 = f_diff.new_val(Ty::I64);
+        let c42 = f_diff.new_val(Ty::I64);
+        f_diff.blocks[b0.index()].insts = vec![
+            Inst::GlobalAddr { dst: f1, kind: GlobalKind::Func(2965) },
+            Inst::GlobalAddr { dst: f2, kind: GlobalKind::Func(2966) },
+            Inst::Bitcast { dst: i1, dst_ty: Ty::I64, src: f1 },
+            Inst::Bitcast { dst: i2, dst_ty: Ty::I64, src: f2 },
+            Inst::ICmp { dst: cmp, ty: Ty::I64, op: ICmpOp::Eq, lhs: i1, rhs: i2 },
+        ];
+        f_diff.blocks[b0.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: i1,
+            rhs: i2,
+            then_bb: b_eq,
+            else_bb: b_ne,
+        };
+        f_diff.blocks[b_eq.index()].insts = vec![Inst::Const { dst: c10, ty: Ty::I64, val: 10 }];
+        f_diff.blocks[b_eq.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c10)]);
+        f_diff.blocks[b_ne.index()].insts = vec![Inst::Const { dst: c42, ty: Ty::I64, val: 42 }];
+        f_diff.blocks[b_ne.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, c42)]);
+        f_diff.verify().unwrap();
+
+        let _ = run_sccp(&mut f_diff, None, None, None);
+        assert!(
+            matches!(f_diff.blocks[b0.index()].term, Terminator::BrICmp { .. }),
+            "distinct FuncAddr BrICmp must NOT fold (ICF alias soundness `#3408`): {:?}",
+            f_diff.blocks[b0.index()].term
+        );
+        assert!(
+            f_diff.blocks[b0.index()].insts.iter().any(|i| matches!(*i, Inst::ICmp { dst, .. } if dst == cmp)),
+            "distinct FuncAddr ICmp must NOT fold (ICF alias soundness `#3408`): {:?}",
+            f_diff.blocks[b0.index()].insts
+        );
+
+        // 2. Reflexive `FuncAddr(2965) == FuncAddr(2965)` IS 100% sound and MUST fold to `Const(1)` + `Jump(b_eq)`.
+        let mut f_same = SsaFn::new(1, "func_addr_same".into());
+        let s0 = f_same.new_block();
+        let s_eq = f_same.new_block();
+        let s_ne = f_same.new_block();
+        let sf1 = f_same.new_val(Ty::Ptr);
+        let sf2 = f_same.new_val(Ty::Ptr);
+        let si1 = f_same.new_val(Ty::I64);
+        let si2 = f_same.new_val(Ty::I64);
+        let scmp = f_same.new_val(Ty::I8);
+        let sc10 = f_same.new_val(Ty::I64);
+        let sc42 = f_same.new_val(Ty::I64);
+        f_same.blocks[s0.index()].insts = vec![
+            Inst::GlobalAddr { dst: sf1, kind: GlobalKind::Func(2965) },
+            Inst::GlobalAddr { dst: sf2, kind: GlobalKind::Func(2965) },
+            Inst::Bitcast { dst: si1, dst_ty: Ty::I64, src: sf1 },
+            Inst::Bitcast { dst: si2, dst_ty: Ty::I64, src: sf2 },
+            Inst::ICmp { dst: scmp, ty: Ty::I64, op: ICmpOp::Eq, lhs: si1, rhs: si2 },
+        ];
+        f_same.blocks[s0.index()].term = Terminator::BrICmp {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: si1,
+            rhs: si2,
+            then_bb: s_eq,
+            else_bb: s_ne,
+        };
+        f_same.blocks[s_eq.index()].insts = vec![Inst::Const { dst: sc10, ty: Ty::I64, val: 10 }];
+        f_same.blocks[s_eq.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sc10)]);
+        f_same.blocks[s_ne.index()].insts = vec![Inst::Const { dst: sc42, ty: Ty::I64, val: 42 }];
+        f_same.blocks[s_ne.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sc42)]);
+        f_same.verify().unwrap();
+
+        assert!(run_sccp(&mut f_same, None, None, None));
+        assert_eq!(f_same.blocks[s0.index()].term, Terminator::Jump(s_eq));
+        assert!(
+            f_same.blocks[s0.index()].insts.iter().any(|i| matches!(*i, Inst::Const { dst, val: 1, .. } if dst == scmp)),
+            "reflexive FuncAddr Eq must fold to Const(1): {:?}",
+            f_same.blocks[s0.index()].insts
+        );
+
+        // 3. Distinct `RodataAddr(0) == RodataAddr(16)` MUST NOT fold (post-opt `merge_rodata` can merge slices!).
+        let mut f_ro = SsaFn::new(2, "rodata_addr_diff".into());
+        let r0 = f_ro.new_block();
+        let r_eq = f_ro.new_block();
+        let r_ne = f_ro.new_block();
+        let ra1 = f_ro.new_val(Ty::Ptr);
+        let ra2 = f_ro.new_val(Ty::Ptr);
+        let rcmp = f_ro.new_val(Ty::I8);
+        let rc1 = f_ro.new_val(Ty::I64);
+        let rc2 = f_ro.new_val(Ty::I64);
+        f_ro.blocks[r0.index()].insts = vec![
+            Inst::GlobalAddr { dst: ra1, kind: GlobalKind::Rodata(0) },
+            Inst::GlobalAddr { dst: ra2, kind: GlobalKind::Rodata(16) },
+            Inst::ICmp { dst: rcmp, ty: Ty::Ptr, op: ICmpOp::Eq, lhs: ra1, rhs: ra2 },
+        ];
+        f_ro.blocks[r0.index()].term = Terminator::BrICmp {
+            ty: Ty::Ptr,
+            op: ICmpOp::Eq,
+            lhs: ra1,
+            rhs: ra2,
+            then_bb: r_eq,
+            else_bb: r_ne,
+        };
+        f_ro.blocks[r_eq.index()].insts = vec![Inst::Const { dst: rc1, ty: Ty::I64, val: 1 }];
+        f_ro.blocks[r_eq.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rc1)]);
+        f_ro.blocks[r_ne.index()].insts = vec![Inst::Const { dst: rc2, ty: Ty::I64, val: 2 }];
+        f_ro.blocks[r_ne.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rc2)]);
+        f_ro.verify().unwrap();
+
+        let _ = run_sccp(&mut f_ro, None, None, None);
+        assert!(
+            matches!(f_ro.blocks[r0.index()].term, Terminator::BrICmp { .. }),
+            "distinct RodataAddr BrICmp must NOT fold (`merge_rodata` soundness `#3409`): {:?}",
+            f_ro.blocks[r0.index()].term
+        );
+        assert!(
+            f_ro.blocks[r0.index()].insts.iter().any(|i| matches!(*i, Inst::ICmp { dst, .. } if dst == rcmp)),
+            "distinct RodataAddr ICmp must NOT fold (`merge_rodata` soundness `#3409`): {:?}",
+            f_ro.blocks[r0.index()].insts
+        );
     }
 }

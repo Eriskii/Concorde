@@ -209,12 +209,12 @@ impl Cx<'_> {
         }
         let a = &ex.arena;
         let i = old as usize;
-        // An expanded type macro of a header: its output in place, except for a pattern type (see `pattern_type`).
+        // An expanded type or parameter-pattern macro of a header: its output in place, except for a pattern type.
         let mut base = None;
-        if kd == k::TY_MACRO
+        if (kd == k::TY_MACRO || kd == k::PAT_MACRO)
             && let Some(mut roots) = self.exp_roots(old)
         {
-            if !self.is_pattern_type(exp) {
+            if kd == k::PAT_MACRO || !self.is_pattern_type(exp) {
                 for r in roots {
                     self.item(r, parent, queue);
                 }

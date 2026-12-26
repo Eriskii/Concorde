@@ -1050,6 +1050,13 @@ fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
     const MAX_UNSWITCHES_PER_FN: usize = 4;
     const MAX_UNSWITCH_BLOCKS: usize = 12;
     const MAX_UNSWITCH_INSTS: usize = 56;
+    // Wave 122d: Trivial-bypass unswitching (`if map.is_empty() { continue; }` / `if !flag { continue; }` at loop
+    // header where the bypass arm jumps straight back to `hdr` or exits): the cloned bypass loop collapses to <= 2
+    // blocks (~4 insts) after `simplify_cfg` (ZERO body bloat!), while making the heavy body unconditionally executed
+    // so `run_licm_with_ctx` immediately hoists all read-only loop-invariant loads (`map.ctrl`, `bucket_mask`, `seed`)!
+    const MAX_TRIVIAL_UNSWITCH_BLOCKS: usize = 32;
+    const MAX_TRIVIAL_UNSWITCH_INSTS: usize = 240;
+    const MAX_BYPASS_BLOCK_INSTS: usize = 8;
 
     let mut unswitched = 0usize;
     for iter in 0..MAX_UNSWITCHES_PER_FN {
@@ -1087,9 +1094,10 @@ fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
         for lp in loops {
             let hdr = lp.header;
             if hdr == BlockId::ENTRY
+                || f.blocks[hdr.index()].is_cold
                 || is_lpad[hdr.index()]
                 || !dom.is_reachable(hdr)
-                || lp.body.len() > MAX_UNSWITCH_BLOCKS
+                || lp.body.len() > MAX_TRIVIAL_UNSWITCH_BLOCKS
                 || lp.body.len() < 2
             {
                 continue;
@@ -1099,7 +1107,7 @@ fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
             for &bi in &lp.body {
                 let b = &f.blocks[bi as usize];
                 total_insts += b.insts.len() + b.phis.len();
-                if total_insts > MAX_UNSWITCH_INSTS || matches!(b.term, Terminator::Switch { .. }) {
+                if total_insts > MAX_TRIVIAL_UNSWITCH_INSTS || matches!(b.term, Terminator::Switch { .. }) {
                     bad = true;
                     break;
                 }
@@ -1111,6 +1119,7 @@ fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
             if bad {
                 continue;
             }
+            let trivial_only = lp.body.len() > MAX_UNSWITCH_BLOCKS || total_insts > MAX_UNSWITCH_INSTS;
             let pre_preds: Vec<BlockId> = preds[hdr.index()]
                 .iter()
                 .copied()
@@ -1125,12 +1134,28 @@ fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
                         db != hdr && !lp.body.contains(&db.0) && dom.dominates(db, hdr)
                     })
             };
+            let is_trivial_bypass = |target: BlockId| -> bool {
+                let b = &f.blocks[target.index()];
+                if b.insts.len() > MAX_BYPASS_BLOCK_INSTS {
+                    return false;
+                }
+                let mut ok = true;
+                b.term.for_each_succ(|s| {
+                    if lp.body.contains(&s.0) && s != hdr {
+                        ok = false;
+                    }
+                });
+                ok
+            };
             let mut body_blocks: Vec<BlockId> = lp.body.iter().map(|&b| BlockId(b)).collect();
             body_blocks.sort_unstable_by_key(|b| b.0);
             if let Some(pos) = body_blocks.iter().position(|&b| b == hdr) {
                 body_blocks.swap(0, pos);
             }
             for &bb in &body_blocks {
+                if trivial_only && bb != hdr {
+                    continue;
+                }
                 let term = f.blocks[bb.index()].term.clone();
                 let found = match term {
                     Terminator::BrIf { cond, then_bb, else_bb }
@@ -1161,6 +1186,9 @@ fn unswitch_loops_pass(f: &mut SsaFn, ctx: &mut LoopCtx) -> usize {
                     _ => None,
                 };
                 if let Some((then_bb, else_bb)) = found {
+                    if trivial_only && !is_trivial_bypass(then_bb) && !is_trivial_bypass(else_bb) {
+                        continue;
+                    }
                     cand = Some((hdr, body_blocks, bb, term, then_bb, else_bb, pre_preds));
                     break;
                 }
@@ -10340,6 +10368,190 @@ mod tests {
             assert_eq!(f_jit(ctrl.as_ptr(), 4, keys.as_ptr(), 8, safe_q.as_ptr(), 2), 2);
             // Empty queries -> 0 hits even with `ctrl.len() == 0`.
             assert_eq!(f_jit(ctrl.as_ptr(), 0, keys.as_ptr(), 8, safe_q.as_ptr(), 0), 0);
+        }
+    }
+
+    #[test]
+    fn wave122d_trivial_bypass_unswitch_hoists_hashbrown_readonly_loads_live_jit() {
+        // Exact `hashbrown-0.17.2` `lookup_loop` shape (> 56 insts / > 12 blocks):
+        //   bb0: if n == 0 -> bb_exit else bb1
+        //   bb1: map_len = Load(map + 24); Jump(bb_hdr)
+        //   bb_hdr: if map_len == 0 -> bb_latch (trivial bypass!) else bb_body
+        //   bb_body: loads `map.ctrl` (+0), `map.mask` (+8), `map.seed` (+32) + > 56-inst nested probe loop!
+        //   bb_latch: i += 1; if i < n -> bb_hdr else bb_exit
+        // Trivial-bypass unswitching MUST hoist `map_len == 0` out of the loop with ZERO body bloat (the empty
+        // clone collapses to 2 blocks) AND immediately unlock `run_licm_with_ctx` hoisting ALL 3 read-only
+        // `map` loads (`+0`, `+8`, `+32`) out of the hot loop!
+        let mut f = SsaFn::new(0, "_w122d_hashbrown_trivial_unswitch".into());
+        let b0 = f.new_block();
+        let b1 = f.new_block();
+        let b_hdr = f.new_block();
+        let b_body = f.new_block();
+        let b_probe = f.new_block();
+        let b_step = f.new_block();
+        let b_hit = f.new_block();
+        let b_latch = f.new_block();
+        let b_exit = f.new_block();
+
+        let p_map = f.new_val(Ty::Ptr);
+        let p_keys = f.new_val(Ty::Ptr);
+        let p_n = f.new_val(Ty::I64);
+        let z0 = f.new_val(Ty::I64);
+        let map_len = f.new_val(Ty::I64);
+        let iv = f.new_val(Ty::I64);
+        let acc = f.new_val(Ty::I64);
+        let k_val = f.new_val(Ty::I64);
+        let ctrl_ptr = f.new_val(Ty::Ptr);
+        let mask_val = f.new_val(Ty::I64);
+        let seed_val = f.new_val(Ty::I64);
+        let mut h = f.new_val(Ty::I64);
+        let init_pos = f.new_val(Ty::I64);
+        let pos = f.new_val(Ty::I64);
+        let slot_val = f.new_val(Ty::I64);
+        let pos_p1 = f.new_val(Ty::I64);
+        let pos_next = f.new_val(Ty::I64);
+        let acc_hit = f.new_val(Ty::I64);
+        let acc_latch = f.new_val(Ty::I64);
+        let iv_next = f.new_val(Ty::I64);
+        let ret_v = f.new_val(Ty::I64);
+
+        f.params.extend([
+            (AbiReg::Gpr(0), Ty::Ptr, p_map),
+            (AbiReg::Gpr(1), Ty::Ptr, p_keys),
+            (AbiReg::Gpr(2), Ty::I64, p_n),
+        ]);
+        f.blocks[b0.index()].insts.extend([
+            Inst::Param { dst: p_map, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_keys, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p_n, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        ]);
+        f.blocks[b0.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: p_n, imm: 0, then_bb: b_exit, else_bb: b1 };
+
+        f.blocks[b1.index()].insts.push(Inst::Load { dst: map_len, ty: Ty::I64, ptr: p_map, off: 24 });
+        f.blocks[b1.index()].term = Terminator::Jump(b_hdr);
+
+        f.blocks[b_hdr.index()].phis.extend([
+            Phi { dst: iv, ty: Ty::I64, args: vec![(b1, z0), (b_latch, iv_next)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(b1, z0), (b_latch, acc_latch)] },
+        ]);
+        f.blocks[b_hdr.index()].insts.push(Inst::LoadIdx { dst: k_val, ty: Ty::I64, base: p_keys, idx: iv, scale: 3 });
+        f.blocks[b_hdr.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: map_len, imm: 0, then_bb: b_latch, else_bb: b_body };
+
+        f.blocks[b_body.index()].insts.extend([
+            Inst::Load { dst: ctrl_ptr, ty: Ty::Ptr, ptr: p_map, off: 0 },
+            Inst::Load { dst: mask_val, ty: Ty::I64, ptr: p_map, off: 8 },
+            Inst::Load { dst: seed_val, ty: Ty::I64, ptr: p_map, off: 32 },
+            Inst::IntBin { dst: h, ty: Ty::I64, op: IntBinOp::Xor, lhs: k_val, rhs: seed_val },
+        ]);
+        // Pad body past `MAX_UNSWITCH_INSTS = 56` with non-redundant mixing steps (like `foldhash`!).
+        for step in 0..56u64 {
+            let nxt = f.new_val(Ty::I64);
+            let op = if step % 2 == 0 { IntBinOp::Add } else { IntBinOp::Xor };
+            f.blocks[b_body.index()].insts.push(Inst::IntBinImm { dst: nxt, ty: Ty::I64, op, lhs: h, imm: step + 1 });
+            h = nxt;
+        }
+        f.blocks[b_body.index()].insts.push(Inst::IntBin {
+            dst: init_pos,
+            ty: Ty::I64,
+            op: IntBinOp::And,
+            lhs: h,
+            rhs: mask_val,
+        });
+        f.blocks[b_body.index()].term = Terminator::Jump(b_probe);
+
+        f.blocks[b_probe.index()].phis.push(Phi { dst: pos, ty: Ty::I64, args: vec![(b_body, init_pos), (b_step, pos_next)] });
+        f.blocks[b_probe.index()].insts.push(Inst::LoadIdx {
+            dst: slot_val,
+            ty: Ty::I64,
+            base: ctrl_ptr,
+            idx: pos,
+            scale: 3,
+        });
+        f.blocks[b_probe.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: slot_val, imm: 0, then_bb: b_step, else_bb: b_hit };
+
+        f.blocks[b_step.index()].insts.extend([
+            Inst::IntBinImm { dst: pos_p1, ty: Ty::I64, op: IntBinOp::Add, lhs: pos, imm: 1 },
+            Inst::IntBin { dst: pos_next, ty: Ty::I64, op: IntBinOp::And, lhs: pos_p1, rhs: mask_val },
+        ]);
+        f.blocks[b_step.index()].term = Terminator::Jump(b_probe);
+
+        f.blocks[b_hit.index()].insts.push(Inst::IntBin { dst: acc_hit, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: slot_val });
+        f.blocks[b_hit.index()].term = Terminator::Jump(b_latch);
+
+        f.blocks[b_latch.index()].phis.push(Phi { dst: acc_latch, ty: Ty::I64, args: vec![(b_hdr, acc), (b_hit, acc_hit)] });
+        f.blocks[b_latch.index()].insts.push(Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 });
+        f.blocks[b_latch.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_next, rhs: p_n, then_bb: b_hdr, else_bb: b_exit };
+
+        f.blocks[b_exit.index()].phis.push(Phi { dst: ret_v, ty: Ty::I64, args: vec![(b0, z0), (b_latch, acc_latch)] });
+        f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret_v)]);
+        f.verify().expect("valid SSA before trivial-bypass unswitch");
+
+        let cfg = OptConfig::for_mode(3);
+        let st = run_with_attrs_and_ro(&mut f, &cfg, None, None);
+        assert!(st.changed);
+        f.verify().expect("valid SSA after trivial-bypass unswitch + LICM");
+
+        // All 3 read-only `map` loads (`off = 0, 8, 32`) MUST now live at `loop_depth == 0` (hoisted out of loop!)!
+        let in_loop_map_loads = f
+            .blocks
+            .iter()
+            .filter(|b| b.loop_depth > 0)
+            .flat_map(|b| b.insts.iter())
+            .filter(|inst| matches!(inst, Inst::Load { ptr, off: 0 | 8 | 32, .. } if *ptr == p_map))
+            .count();
+        assert_eq!(
+            in_loop_map_loads, 0,
+            "trivial-bypass unswitch + LICM MUST hoist all 3 read-only map loads out of the loop:\n{}",
+            crate::dump::text(&f)
+        );
+        // Zero body bloat: total blocks must stay compact (bypass loop collapsed to <= 2 blocks!).
+        assert!(f.blocks.len() <= 14, "bypass loop must NOT duplicate heavy body; got {} blocks", f.blocks.len());
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::ir::{Caps, ModuleBuf};
+            use concorde_codegen::jit::{JitConfig, JitImage};
+            use concorde_codegen::patch::sym_hash;
+            let ctx = concorde_gpu::MetalContext::host_only();
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 8 }).unwrap();
+            m.n_funcs = 1;
+            m.names = vec!["_w122d_hashbrown_trivial_unswitch".into()];
+            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).expect("compile"))];
+            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
+            let f_jit: extern "C" fn(*const FakeMap, *const u64, u64) -> u64 =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w122d_hashbrown_trivial_unswitch")).unwrap() as usize) };
+            #[repr(C)]
+            struct FakeMap {
+                ctrl: *const u64,
+                mask: u64,
+                _pad: u64,
+                len: u64,
+                seed: u64,
+            }
+            let table: [u64; 8] = [0, 11, 0, 33, 55, 0, 77, 99];
+            let keys: [u64; 4] = [0, 1, 2, 3];
+            let empty_map = FakeMap { ctrl: std::ptr::null(), mask: 0, _pad: 0, len: 0, seed: 0 };
+            assert_eq!(f_jit(&empty_map, keys.as_ptr(), 4), 0, "empty map must bypass without dereferencing null ctrl!");
+            let live_map = FakeMap { ctrl: table.as_ptr(), mask: 7, _pad: 0, len: 5, seed: 0x1234 };
+            let mut expected = 0u64;
+            for &k in &keys {
+                let mut hv = k ^ live_map.seed;
+                for s in 0..56u64 {
+                    hv = if s % 2 == 0 { hv.wrapping_add(s + 1) } else { hv ^ (s + 1) };
+                }
+                let mut p = (hv & 7) as usize;
+                while table[p] == 0 {
+                    p = (p + 1) & 7;
+                }
+                expected = expected.wrapping_add(table[p]);
+            }
+            assert_eq!(f_jit(&live_map, keys.as_ptr(), 4), expected, "non-empty map must match bit-exact!");
+            assert_eq!(f_jit(&live_map, keys.as_ptr(), 0), 0, "n == 0 must return 0!");
         }
     }
 }

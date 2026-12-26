@@ -81,6 +81,9 @@ pub struct Sig {
     pub is_passthrough: bool,
     /// `async fn` whose `Output` sits strictly in `OUT.TOP` while captures sit in `OUT.INNER`.
     pub returns_split_future: bool,
+    /// `&[mut] self` trait method whose return type does not mention the `&self` lifetime and only mentions `Self`
+    /// via associated-type projections (`Self::Assoc`), e.g. `Parser::parse(&mut self, i: I) -> IResult<I, Self::Output, Self::Error>`.
+    pub self_assoc_only_in_out: bool,
 }
 
 /// The header arena (the merged tree `World::defs[..].node` indexes).
@@ -824,19 +827,25 @@ pub(crate) fn read_with_future_syms(
         (false, false, false, 0u8);
     let (mut self_adt_split_out, mut returns_split_out, mut ret_self_assoc_sym, mut is_passthrough) =
         (false, false, None, false);
+    let mut self_assoc_only_in_out = false;
     if let Some(rt) = ret {
         let self_lt = if self_ref != 0 { inputs.first().and_then(|i| i.top) } else { None };
         let lead_lt = inputs.first().and_then(|i| i.top);
-        let (otop, oinner) = if let Some(slt) = self_lt
+        let (otop, oinner) = if let Some(llt) = lead_lt
+            && let Some((ot, oi, tmask)) = tuple_lt_split(&mut wk, rt, llt, elided_to)
+        {
+            tuple_inner_only_mask = tmask;
+            if let Some(slt) = self_lt
+                && ref_only_self_lt_split(&mut wk, rt, slt, elided_to).is_some()
+            {
+                self_ref_in_ref_only = true;
+            }
+            (ot, oi)
+        } else if let Some(slt) = self_lt
             && let Some(split) = ref_only_self_lt_split(&mut wk, rt, slt, elided_to)
         {
             self_ref_in_ref_only = true;
             split
-        } else if let Some(llt) = lead_lt
-            && let Some((ot, oi, tmask)) = tuple_lt_split(&mut wk, rt, llt, elided_to)
-        {
-            tuple_inner_only_mask = tmask;
-            (ot, oi)
         } else {
             let (ot, oi, split_kind) = output_atoms(&mut wk, rt, elided_to, &sc, edition_2024, future_syms);
             returns_split_iter = split_kind == 1;
@@ -847,6 +856,13 @@ pub(crate) fn read_with_future_syms(
             returns_split_out = true;
         }
         let in_out = |x: u64| otop.iter().any(|&a| reaches(&sc, x, a)) || oinner.iter().any(|&a| reaches(&sc, x, a));
+        if self_ref != 0
+            && ar.kind(pnode) == k::TRAIT
+            && !self_lt.is_some_and(&in_out)
+            && self_only_in_assoc(ar, rt, 0)
+        {
+            self_assoc_only_in_out = true;
+        }
         if let (Some(at), Some(ai)) = (adt_top, adt_inner)
             && !otop.is_empty()
             && !oinner.is_empty()
@@ -1029,6 +1045,53 @@ pub(crate) fn read_with_future_syms(
         ret_self_assoc_sym,
         is_passthrough,
         returns_split_future: (is_async_fn && !returns_split_out) || returns_split_impl_future,
+        self_assoc_only_in_out,
+    }
+}
+
+/// True if every occurrence of `Self` inside type AST node `t` is projected through an associated type
+/// (`Self::Assoc` or `<Self as Trait>::Assoc`), never bare `Self`.
+fn self_only_in_assoc(ar: Arena<'_>, t: u32, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let t = ar.strip_parens(t);
+    match ar.kind(t) {
+        k::TY_PATH => {
+            if ar.flags(t) & k::F_QSELF != 0 {
+                let mut kids = ar.kids(t);
+                let Some(qself) = kids.next() else { return false };
+                let qself_is_bare_self = ar.single_seg_sym(qself, false) == Some(ar.sym_self);
+                if !qself_is_bare_self && !self_only_in_assoc(ar, qself, depth + 1) {
+                    return false;
+                }
+                for seg in kids.filter(|&c| ar.kind(c) == k::PATH_SEG) {
+                    let (_, tys) = ar.seg_lts_tys(seg);
+                    if !tys.as_slice().iter().all(|&a| self_only_in_assoc(ar, a, depth + 1)) {
+                        return false;
+                    }
+                }
+                true
+            } else {
+                let mut segs = ar.kids(t).filter(|&c| ar.kind(c) == k::PATH_SEG);
+                let Some(s0) = segs.next() else { return true };
+                let s1 = segs.next();
+                if ar.payload(s0) == ar.sym_self && s1.is_none() {
+                    return false;
+                }
+                for seg in std::iter::once(s0).chain(s1).chain(segs) {
+                    let (_, tys) = ar.seg_lts_tys(seg);
+                    if !tys.as_slice().iter().all(|&a| self_only_in_assoc(ar, a, depth + 1)) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+        k::TY_TUPLE | k::TY_SLICE | k::TY_ARRAY | k::TY_REF | k::TY_PTR | k::TY_FN | k::TY_PAREN => {
+            ar.kids(t).filter(|&c| is_ty(ar.kind(c))).all(|c| self_only_in_assoc(ar, c, depth + 1))
+        }
+        _ => false,
     }
 }
 

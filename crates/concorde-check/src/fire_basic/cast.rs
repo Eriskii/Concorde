@@ -163,8 +163,15 @@ impl Chk<'_> {
                 if self.kind(fp) == tk::ARRAY {
                     let fe = self.ent(fp)[1];
                     self.unify(te, fe);
-                } else if self.is_unresolved_var(te) && self.is_unresolved_var(fp) && self.phase == 0 {
+                } else if self.kind(fp) == tk::SLICE {
+                    let fe = self.ent(fp)[1];
+                    if self.is_unresolved_var(fe) || self.is_unresolved_var(te) {
+                        self.unify(te, fe);
+                    }
+                } else if self.is_unresolved_var(fp) && self.phase < 2 {
                     return Fire::Wait;
+                } else if self.is_unresolved_var(fp) && matches!(self.kind(from), tk::REF | tk::REF_MUT) {
+                    self.unify(tp, fp);
                 } else if self.is_unresolved_var(te) && matches!(self.kind(from), tk::REF | tk::REF_MUT) {
                     // `&boxed as &[_]` with `boxed: Box<[T]>` (or a `Vec<T>`): the coercion dereferences the pointee
                     // to the slice or array it reaches (`iterators/into-iter-on-boxed-slices-lint` left `Iter<_>`).

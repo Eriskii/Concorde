@@ -242,6 +242,9 @@ impl Fx<'_, '_, '_> {
         if matches!(link.as_str(), "llvm.aarch64.isb" | "llvm.aarch64.dmb" | "llvm.aarch64.dsb") {
             return Ok(None);
         }
+        if let Some(v) = self.neon_pure_ir(&link, argn, _ret)? {
+            return Ok(Some(v));
+        }
         let sig = self.cx.w.ty_of[def as usize];
         let hl = self.cx.ent(sig)[1];
         let l = self.cx.list(hl);
@@ -420,6 +423,99 @@ impl Fx<'_, '_, '_> {
         let r = self.tmp(fty);
         self.b.op(OP_RETVALF, fty, 0, r, 0, 0);
         r
+    }
+
+    /// Lowers hot ARM64 NEON memory/reduction `llvm.aarch64.neon.*` intrinsics into pure target-agnostic IR
+    /// (zero `OP_INSN` / zero `OP_FRAMEADDR`) so callers stay 100% inside the `-O3` SSA optimizer (`lift.rs`).
+    fn neon_pure_ir(&mut self, link: &str, argn: &[u32], ret: u32) -> R<Option<V>> {
+        // Multi-vector contiguous loads: `ld1x2`, `ld1x3`, `ld1x4` (`(ptr) -> struct{v0, v1, ...}`).
+        if (link.starts_with("llvm.aarch64.neon.ld1x2.")
+            || link.starts_with("llvm.aarch64.neon.ld1x3.")
+            || link.starts_with("llvm.aarch64.neon.ld1x4."))
+            && argn.len() == 1
+        {
+            let (pv, _) = self.expr_t(argn[0])?;
+            let p = self.sc(pv, TY_PTR)?;
+            let (out, rtl) = self.vec_out(ret)?;
+            self.copy(out, Pl { b: Base::Ptr(p), off: 0, meta: None }, rtl.size);
+            return Ok(Some(self.load_v(out, &rtl)));
+        }
+        // Multi-vector contiguous stores: `st1x2`, `st1x3`, `st1x4` (`(v0, ..., ptr) -> ()`).
+        if let Some(cnt) = if link.starts_with("llvm.aarch64.neon.st1x2.") {
+            Some(2usize)
+        } else if link.starts_with("llvm.aarch64.neon.st1x3.") {
+            Some(3usize)
+        } else if link.starts_with("llvm.aarch64.neon.st1x4.") {
+            Some(4usize)
+        } else {
+            None
+        } && argn.len() == cnt + 1
+        {
+            let mut vecs = Vec::with_capacity(cnt);
+            for &a in &argn[..cnt] {
+                vecs.push(self.vec_arg(a)?);
+            }
+            let (pv, _) = self.expr_t(argn[cnt])?;
+            let p = self.sc(pv, TY_PTR)?;
+            let mut off = 0u32;
+            for (vp, vtl) in vecs {
+                self.copy(Pl { b: Base::Ptr(p), off, meta: None }, vp, vtl.size);
+                off += vtl.size;
+            }
+            return Ok(Some(V::Zst));
+        }
+        // Pairwise float horizontal sum: `faddv.f32.v4f32` (`(a0+a1)+(a2+a3)`), `v2f32`, `f64.v2f64` (`glam`!).
+        match link {
+            "llvm.aarch64.neon.faddv.f32.v4f32" if argn.len() == 1 => {
+                let (ap, _) = self.vec_arg(argn[0])?;
+                let (a0, a1, a2, a3) = (
+                    self.ld(ap, TY_F32),
+                    self.ld(ap.at(4), TY_F32),
+                    self.ld(ap.at(8), TY_F32),
+                    self.ld(ap.at(12), TY_F32),
+                );
+                let p0 = self.b.bin_new(OP_FADD, TY_F32, a0, a1);
+                let p1 = self.b.bin_new(OP_FADD, TY_F32, a2, a3);
+                return Ok(Some(V::Sc(self.b.bin_new(OP_FADD, TY_F32, p0, p1), TY_F32)));
+            }
+            "llvm.aarch64.neon.faddv.f32.v2f32" if argn.len() == 1 => {
+                let (ap, _) = self.vec_arg(argn[0])?;
+                let (a0, a1) = (self.ld(ap, TY_F32), self.ld(ap.at(4), TY_F32));
+                return Ok(Some(V::Sc(self.b.bin_new(OP_FADD, TY_F32, a0, a1), TY_F32)));
+            }
+            "llvm.aarch64.neon.faddv.f64.v2f64" if argn.len() == 1 => {
+                let (ap, _) = self.vec_arg(argn[0])?;
+                let (a0, a1) = (self.ld(ap, TY_F64), self.ld(ap.at(8), TY_F64));
+                return Ok(Some(V::Sc(self.b.bin_new(OP_FADD, TY_F64, a0, a1), TY_F64)));
+            }
+            "llvm.aarch64.neon.fmaxnmv.f32.v4f32" | "llvm.aarch64.neon.fminnmv.f32.v4f32" if argn.len() == 1 => {
+                let max = link.contains("fmaxnmv");
+                let (ap, _) = self.vec_arg(argn[0])?;
+                let (a0, a1, a2, a3) = (
+                    self.ld(ap, TY_F32),
+                    self.ld(ap.at(4), TY_F32),
+                    self.ld(ap.at(8), TY_F32),
+                    self.ld(ap.at(12), TY_F32),
+                );
+                let p0 = self.lane_fmax(max, TY_F32, a0, a1);
+                let p1 = self.lane_fmax(max, TY_F32, a2, a3);
+                return Ok(Some(V::Sc(self.lane_fmax(max, TY_F32, p0, p1), TY_F32)));
+            }
+            "llvm.aarch64.neon.fmaxnmv.f32.v2f32" | "llvm.aarch64.neon.fminnmv.f32.v2f32" if argn.len() == 1 => {
+                let max = link.contains("fmaxnmv");
+                let (ap, _) = self.vec_arg(argn[0])?;
+                let (a0, a1) = (self.ld(ap, TY_F32), self.ld(ap.at(4), TY_F32));
+                return Ok(Some(V::Sc(self.lane_fmax(max, TY_F32, a0, a1), TY_F32)));
+            }
+            "llvm.aarch64.neon.fmaxnmv.f64.v2f64" | "llvm.aarch64.neon.fminnmv.f64.v2f64" if argn.len() == 1 => {
+                let max = link.contains("fmaxnmv");
+                let (ap, _) = self.vec_arg(argn[0])?;
+                let (a0, a1) = (self.ld(ap, TY_F64), self.ld(ap.at(8), TY_F64));
+                return Ok(Some(V::Sc(self.lane_fmax(max, TY_F64, a0, a1), TY_F64)));
+            }
+            _ => {}
+        }
+        Ok(None)
     }
 
     /// Lowers baseline `core::arch::x86` / `x86_64` `extern "unadjusted"` `llvm.x86.*` intrinsics into pure

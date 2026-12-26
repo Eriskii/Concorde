@@ -281,7 +281,24 @@ impl<'a, 'w> Vis<'a, 'w> {
                     self.consume(kids[0])
                 }
             }
-            k::E_CAST | k::E_TRY | k::E_AWAIT | k::E_REPEAT => self.consume(kids[0]),
+            k::E_CAST => {
+                let from_ty = self.ty(kids[0]);
+                let to_ty = self.ty(n);
+                if self.c.kind(from_ty) == tk::REF_MUT
+                    && matches!(self.c.kind(to_ty), tk::PTR_MUT | tk::PTR_CONST | tk::REF | tk::REF_MUT)
+                {
+                    let kind = if matches!(self.c.kind(to_ty), tk::PTR_MUT | tk::REF_MUT) { MUT } else { IMM };
+                    if let Some(p) = self.cat(kids[0])
+                        && let Some(dp) = self.deref_place(&p)
+                    {
+                        self.borrow(&dp, kind);
+                    }
+                    self.walk(kids[0], kind == MUT);
+                } else {
+                    self.consume(kids[0]);
+                }
+            }
+            k::E_TRY | k::E_AWAIT | k::E_REPEAT => self.consume(kids[0]),
             k::E_TUPLE | k::E_ARRAY | k::E_RANGE => {
                 for c in kids {
                     self.consume(c);

@@ -514,6 +514,9 @@ impl Fx<'_, '_, '_> {
         if target_krates.is_empty() {
             narrow(&mut cands, &|d| self.cx.f.krate.get(d as usize).copied() == krate);
             narrow(&mut cands, &|d| self.cx.f.module_of.get(d as usize).copied() == module);
+            if !leading_root && names.len() == 1 && cands.len() > 1 {
+                narrow_by_lexical_ancestors(&mut cands, body_def, |d| w.parent(d));
+            }
         }
         if cands.len() > 1
             && let Some(bk) = krate
@@ -610,6 +613,28 @@ fn path_has_mod_segs(path: &str, mod_segs: &[&str]) -> bool {
     true
 }
 
+/// Wave 122: Disambiguates local types in `offset_of!(Foo, ...)` (e.g. `fn const_offset() { struct Foo {..};
+/// const X: usize = offset_of!(Foo, a); }` when sibling functions in the same module also define a local `struct Foo`)
+/// by walking `body_def`'s enclosing `parent` chain and picking the innermost ancestor that directly owns a candidate.
+fn narrow_by_lexical_ancestors(cands: &mut Vec<u32>, body_def: u32, parent_of: impl Fn(u32) -> u32) {
+    let mut anc = body_def;
+    for _ in 0..64 {
+        if anc == concorde_ty::consts::NONE || anc == concorde_ty::consts::UNSET || cands.len() <= 1 {
+            break;
+        }
+        let direct: Vec<u32> = cands.iter().copied().filter(|&d| parent_of(d) == anc).collect();
+        if !direct.is_empty() {
+            *cands = direct;
+            break;
+        }
+        let next = parent_of(anc);
+        if next == anc {
+            break;
+        }
+        anc = next;
+    }
+}
+
 /// Whether `def` is defined directly or transitively under ancestor module `anc`.
 fn def_under_mod(w: &concorde_ty::solve_cpu::World, mut def: u32, anc: u32) -> bool {
     while def != concorde_ty::consts::NONE {
@@ -668,5 +693,28 @@ mod tests {
         // Crate 0 (`ar_archive_writer`) depends on crate 1 (`object` 0.37), NOT crate 2 (`object` 0.36).
         let specs = vec![mk("ar_archive_writer", vec![("object", 1)]), mk("object", vec![]), mk("object", vec![])];
         assert_eq!(reachable_krates(&specs, 0), vec![true, true, false]);
+    }
+
+    #[test]
+    fn offset_of_narrows_local_types_by_enclosing_lexical_ancestor() {
+        // Tree:
+        //   0 = mod tests (parent = NONE)
+        //   1 = fn test_other (parent = 0) -> 2 = local `struct Foo` (parent = 1)
+        //   3 = fn const_offset (parent = 0) -> 4 = local `struct Foo` (parent = 3), 5 = anon `const X` (parent = 3)
+        //   6 = mod-level `struct Foo` (parent = 0)
+        //   7 = fn uses_mod_foo (parent = 0) -> 8 = anon `const Y` (parent = 7)
+        let none = concorde_ty::consts::NONE;
+        let parents = [none, 0, 1, 0, 3, 3, 0, 0, 7];
+        let parent_of = |d: u32| parents[d as usize];
+
+        // Inside `const X` (5) inside `fn const_offset` (3): local `Foo` (4) beats sibling `Foo` (2) and mod `Foo` (6)!
+        let mut cands = vec![2, 4, 6];
+        narrow_by_lexical_ancestors(&mut cands, 5, parent_of);
+        assert_eq!(cands, vec![4]);
+
+        // Inside `const Y` (8) inside `fn uses_mod_foo` (7): mod-level `Foo` (6) beats sibling local `Foo`s (2, 4)!
+        let mut cands2 = vec![2, 4, 6];
+        narrow_by_lexical_ancestors(&mut cands2, 8, parent_of);
+        assert_eq!(cands2, vec![6]);
     }
 }

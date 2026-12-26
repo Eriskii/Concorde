@@ -230,9 +230,26 @@ __attribute__((noinline)) PathOutF resolve_block_use_segs_ool(
         }
         if (!found_use) break;
     }
-    PathOut p = resolve_segs(t, a, d0, n_defs, d, m, cr, cur, n, ns_last, ed, ovf);
+    PathOut p; p.res = 0u; p.rest = 0u; p.flags = PF_UNRESOLVED;
+    if (ed == 0u && n > 0u && cur[0] < SEG_SPECIAL && n < PATH_MAX_SEGS) {
+        uint rooted[PATH_MAX_SEGS];
+        rooted[0] = SEG_CRATE;
+        for (uint q = 0u; q < n; q++) rooted[q + 1u] = cur[q];
+        p = resolve_segs(t, a, d0, n_defs, d, m, cr, rooted, n + 1u, ns_last, ed, ovf);
+    }
+    if (p.res == 0u || res_class(p.res) == RC_ERR || (p.flags & PF_UNRESOLVED) != 0u) {
+        p = resolve_segs(t, a, d0, n_defs, d, m, cr, cur, n, ns_last, ed, ovf);
+    }
     if (expanded && (p.res == 0u || res_class(p.res) == RC_ERR || (p.flags & PF_UNRESOLVED) != 0u)) {
-        p = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, ns_last, ed, ovf);
+        if (ed == 0u && cnt > 0u && sw[0] < SEG_SPECIAL && cnt < PATH_MAX_SEGS) {
+            uint rooted[PATH_MAX_SEGS];
+            rooted[0] = SEG_CRATE;
+            for (uint q = 0u; q < cnt; q++) rooted[q + 1u] = sw[q];
+            p = resolve_segs(t, a, d0, n_defs, d, m, cr, rooted, cnt + 1u, ns_last, ed, ovf);
+        }
+        if (p.res == 0u || res_class(p.res) == RC_ERR || (p.flags & PF_UNRESOLVED) != 0u) {
+            p = resolve_segs(t, a, d0, n_defs, d, m, cr, sw, cnt, ns_last, ed, ovf);
+        }
     }
     return pathf(p, ovf);
 }
@@ -413,8 +430,18 @@ __attribute__((noinline)) FirstF scope_first_ool(
     uint need_item = (ns0 == NS_TYPE) ? BS_TYPE : BS_VAL;
     uint first = 0u;
     uint fl = 0u;
+    uint x = dd;
+    uint f = 0u;
     for (uint r = nb; r > 0u && first == 0u; r--) {   // at most BODY_BLOCKS
         uint blk = blocks[r - 1u].x;
+        while (first == 0u && x != NONE && d0[x].x > blk) {
+            if (!rtake(ovf, ++f > FUEL_DEFS)) { x = NONE; break; }
+            uint k = def_kind_of(d0[x]);
+            if (k == DK_MOD) { x = NONE; break; }
+            if (has_generics(k)) first = generics_lookup(a, d0, n_defs, x, ns0, w0, ovf);
+            x = d0[x].w;
+        }
+        if (first != 0u) break;
         uint bm = blocks[r - 1u].y;
         if ((bm & need_item) != 0u) first = block_item(a, d0, n_defs, blk, w0, ns0, ovf);
         if (first == 0u && ns0 == NS_TYPE && (bm & BS_EXT) != 0u) first = block_extern_crate(t, a, blk, w0, cr, ovf);
@@ -423,7 +450,7 @@ __attribute__((noinline)) FirstF scope_first_ool(
         if (first == 0u && (bm & BS_USE_GLOB) != 0u)
             first = block_use(t, a, d0, n_defs, blocks, r, w0, ns0, true, d, m, cr, ed, tok_ctx, ctx_crate, hy, ovf);
     }
-    if (first == 0u) first = first_named(t, a, d0, n_defs, dd, m, cr, w0, ns0, fl, ovf);
+    if (first == 0u) first = first_named(t, a, d0, n_defs, x, m, cr, w0, ns0, fl, ovf);
     return firstf(first, fl, ovf);
 }
 

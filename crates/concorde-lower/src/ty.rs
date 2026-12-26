@@ -395,28 +395,38 @@ impl Cx<'_> {
         }
     }
 
-    /// Seeds `Solver::reveal_opaque` on this shard for every `FN_DEF` reachable in `t` whose declared signature
-    /// (`w.ty_of`) returns an `ALIAS_OPAQUE`, making shard-local resolution/normalization/layout independent of
-    /// lowering order. Returns `true` if any opaque was revealed.
+    /// Seeds `Solver::reveal_opaque` on this shard for every `FN_DEF` and `CLOSURE` reachable in `t` whose declared
+    /// signature (`w.ty_of`) returns an `ALIAS_OPAQUE` (or references another `FN_DEF`/`CLOSURE` that does), making
+    /// shard-local resolution/normalization/layout independent of lowering order. Returns `true` if any opaque was
+    /// revealed.
     fn seed_fn_def_opaques(&mut self, t: u32, seen: &mut FxSet<u32>) -> bool {
         if t == 0 || t & CONST_TAG != 0 || !seen.insert(t) {
             return false;
         }
         let mut seeded = false;
-        if self.tkind(t) == tk::FN_DEF {
+        let kind = self.tkind(t);
+        if matches!(kind, tk::FN_DEF | tk::CLOSURE) {
             let e = self.ent(t);
             let sig = self.w.ty_of.get(e[1] as usize).copied().unwrap_or(0);
-            if sig != 0 && sig & CONST_TAG == 0 && self.tcx().arg_flags(sig) & tf::HAS_OPAQUE != 0 {
-                let fargs = self.list(e[2]);
-                let sig = self.tcx().subst(sig, &fargs);
-                let (mut ops, mut oseen) = (vec![], FxSet::default());
-                self.collect_opaques(sig, &mut ops, &mut oseen);
-                for o in ops {
-                    if let Ok(h) = self.reveal(o) {
-                        seeded = true;
-                        if h != o {
-                            self.seed_fn_def_opaques(h, seen);
+            if sig != 0 && sig & CONST_TAG == 0 {
+                let has_opaque = self.tcx().arg_flags(sig) & tf::HAS_OPAQUE != 0;
+                if has_opaque || kind == tk::CLOSURE {
+                    let fargs = self.list(e[2]);
+                    let sig = self.tcx().subst(sig, &fargs);
+                    if has_opaque || self.tcx().arg_flags(sig) & tf::HAS_OPAQUE != 0 {
+                        let (mut ops, mut oseen) = (vec![], FxSet::default());
+                        self.collect_opaques(sig, &mut ops, &mut oseen);
+                        for o in ops {
+                            if let Ok(h) = self.reveal(o) {
+                                seeded = true;
+                                if h != o {
+                                    self.seed_fn_def_opaques(h, seen);
+                                }
+                            }
                         }
+                    }
+                    if kind == tk::CLOSURE {
+                        seeded |= self.seed_fn_def_opaques(sig, seen);
                     }
                 }
             }
@@ -429,27 +439,36 @@ impl Cx<'_> {
         seeded
     }
 
-    /// Collects `(revealed_hidden, opaque)` pairs for every `FN_DEF` reachable in `t` whose declared signature
-    /// (`w.ty_of`) returns an `ALIAS_OPAQUE`, so the solver can match `w.ty_of[f]` against unrevealed `O`.
+    /// Collects `(revealed_hidden, opaque)` pairs for every `FN_DEF` and `CLOSURE` reachable in `t` whose declared
+    /// signature (`w.ty_of`) returns an `ALIAS_OPAQUE`, so the solver can match `w.ty_of[f]` against unrevealed `O`.
     fn fn_def_opaque_pairs(&mut self, t: u32, pairs: &mut Vec<(u32, u32)>, seen: &mut FxSet<u32>) {
         if t == 0 || t & CONST_TAG != 0 || !seen.insert(t) {
             return;
         }
-        if self.tkind(t) == tk::FN_DEF {
+        let kind = self.tkind(t);
+        if matches!(kind, tk::FN_DEF | tk::CLOSURE) {
             let e = self.ent(t);
             let sig = self.w.ty_of.get(e[1] as usize).copied().unwrap_or(0);
-            if sig != 0 && sig & CONST_TAG == 0 && self.tcx().arg_flags(sig) & tf::HAS_OPAQUE != 0 {
-                let fargs = self.list(e[2]);
-                let sig = self.tcx().subst(sig, &fargs);
-                let (mut ops, mut oseen) = (vec![], FxSet::default());
-                self.collect_opaques(sig, &mut ops, &mut oseen);
-                for o in ops {
-                    if let Ok(h) = self.reveal(o)
-                        && h != o
-                        && !pairs.iter().any(|&(ph, _)| ph == h)
-                    {
-                        pairs.push((h, o));
-                        self.fn_def_opaque_pairs(h, pairs, seen);
+            if sig != 0 && sig & CONST_TAG == 0 {
+                let has_opaque = self.tcx().arg_flags(sig) & tf::HAS_OPAQUE != 0;
+                if has_opaque || kind == tk::CLOSURE {
+                    let fargs = self.list(e[2]);
+                    let sig = self.tcx().subst(sig, &fargs);
+                    if has_opaque || self.tcx().arg_flags(sig) & tf::HAS_OPAQUE != 0 {
+                        let (mut ops, mut oseen) = (vec![], FxSet::default());
+                        self.collect_opaques(sig, &mut ops, &mut oseen);
+                        for o in ops {
+                            if let Ok(h) = self.reveal(o)
+                                && h != o
+                                && !pairs.iter().any(|&(ph, _)| ph == h)
+                            {
+                                pairs.push((h, o));
+                                self.fn_def_opaque_pairs(h, pairs, seen);
+                            }
+                        }
+                    }
+                    if kind == tk::CLOSURE {
+                        self.fn_def_opaque_pairs(sig, pairs, seen);
                     }
                 }
             }
@@ -557,7 +576,86 @@ impl Cx<'_> {
                 return r;
             }
         }
+        if matches!(inst, Instance::Unresolved(Status::Ambig, _))
+            && let Some(r) = self.resolve_const_ambig_impl(item, args)
+        {
+            return r;
+        }
         inst
+    }
+
+    /// Cold fallback when `Solver::resolve_instance` returns `Status::Ambig` because multiple concrete impl headers
+    /// carry unevaluated `const fn` / `const` array-length expressions (e.g. `brotli-decompressor`'s
+    /// `impl HuffmanTable for [HuffmanCode; LITERAL_TABLE_WINDOW]` vs `[HuffmanCode; INSERT_COPY_TABLE_WINDOW]`):
+    /// evaluates each monomorphic candidate impl's `tref` via `eval_consts` and selects the unique exact match.
+    fn resolve_const_ambig_impl(&mut self, item: u32, args: &[u32]) -> Option<concorde_ty::solve_cpu::Instance> {
+        use concorde_ty::consts::{NONE, UNSET};
+        use concorde_ty::index::iflag;
+        use concorde_ty::solve_cpu::{Instance, consts::dyf};
+
+        let parent = self.w.parent(item);
+        if parent == UNSET || self.w.kind(parent) != dk::TRAIT {
+            return None;
+        }
+        let ntr = self.w.gen_total.get(parent as usize).copied().unwrap_or(0) as usize;
+        if ntr == 0 || args.len() < ntr {
+            return None;
+        }
+        let seg = self.w.tseg.get(parent as usize).copied().filter(|s| s[0] != NONE)?;
+        let lo = seg[0] as usize;
+        let hi = seg[2] as usize;
+        let exact_hi = if seg[1] == NONE { hi } else { seg[1] as usize };
+        if exact_hi < hi {
+            // Blanket impls exist for this trait; do not override genuine ambiguity.
+            return None;
+        }
+        let eval_args: Vec<u32> = args[..ntr].iter().map(|&a| self.eval_consts(a, &[]).unwrap_or(a)).collect();
+        let self_kind = self.tkind(eval_args[0]);
+        let mut saw_uneval_impl = false;
+        let mut matched: Option<u32> = None;
+        for j in lo..exact_hi {
+            let rec = self.w.tent[j][2] as usize;
+            let im = self.w.impls[rec];
+            if im.reservation || im.flags & (iflag::ERROR | iflag::NEG) != 0 {
+                continue;
+            }
+            if self.w.gen_total.get(im.def as usize).copied().unwrap_or(0) != 0 {
+                if self.tkind(im.self_ty) == self_kind {
+                    return None;
+                }
+                continue;
+            }
+            if self.tkind(im.self_ty) != self_kind {
+                continue;
+            }
+            let tref = self.list(im.tref);
+            if tref.len() != ntr {
+                continue;
+            }
+            let Ok(et) = tref.iter().map(|&a| self.eval_consts(a, &[])).collect::<R<Vec<_>>>() else {
+                continue;
+            };
+            if et != tref {
+                saw_uneval_impl = true;
+            }
+            if et == eval_args {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(im.def);
+            }
+        }
+        if !saw_uneval_impl {
+            return None;
+        }
+        let imp_def = matched?;
+        if let Some(leaf) = self.w.assoc_like(imp_def, item) {
+            Some(Instance::Item { def: leaf, args: args[ntr..].to_vec() })
+        } else if self.w.flags(item) & dyf::HAS_VALUE != 0 {
+            Some(Instance::Item { def: item, args: args.to_vec() })
+        } else {
+            None
+        }
     }
 
     /// How many of the arguments `args` of `def` rustc's printers show: without the trailing ones equal to their

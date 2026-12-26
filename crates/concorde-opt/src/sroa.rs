@@ -66,6 +66,16 @@ fn run_with_attrs_pass(
     let mut progress = 0usize;
     let (p1, mut ptr_origin) = rewrite_stack_addr_derefs(f, dom_preds);
     progress += p1;
+    let p_ro = elide_readonly_rodata_slot_copies(f, attrs, dom_preds);
+    if p_ro > 0 {
+        progress += p_ro;
+        let (p1r, po_r) = rewrite_stack_addr_derefs(f, dom_preds);
+        progress += p1r;
+        if p1r == 0 {
+            dce_dead_pure_addr_ops(f, &po_r);
+        }
+        ptr_origin = po_r;
+    }
     if mem_opt::elide_copies_cached(f, attrs, dom_preds) {
         progress += 1;
         let (p1b, po2) = rewrite_stack_addr_derefs(f, dom_preds);
@@ -355,6 +365,902 @@ fn compute_slot_esc_ranges(
         }
     }
     esc
+}
+
+/// Wave 122 (`#3274`/`#3276`): Eliminates read-only `MemCpy(dst_slot[lo..hi), rodata_ptr, len)` copies where
+/// `rodata_ptr` is derived strictly from `GlobalAddr(GlobalKind::Rodata(_))` (immutable forever!) and every access to
+/// `dst_slot[lo..hi)` is a dominated read (`SlotLoad`, `SlotCopy.src`, or read-only `StackAddr` -> `Load`/`VecLoad`/
+/// `LoadIdx`/`MemCpy.src`). Rewrites all reads to read directly from `rodata_ptr` and deletes the `MemCpy`; iterates
+/// up to 4 rounds so chained copies (e.g. `blake3`'s `MSG_SCHEDULE` `896 B -> 128 B` per round) vanish completely!
+fn elide_readonly_rodata_slot_copies(
+    f: &mut SsaFn,
+    attrs: Option<&[FnAttrs]>,
+    dom_preds: &mut Option<(DomTree, Vec<Vec<BlockId>>)>,
+) -> usize {
+    let mut has_rodata = false;
+    let mut has_memcpy = false;
+    for b in &f.blocks {
+        for inst in &b.insts {
+            match *inst {
+                Inst::GlobalAddr { kind: GlobalKind::Rodata(_), .. } => has_rodata = true,
+                Inst::MemCpy { len, .. } if len > 0 => has_memcpy = true,
+                _ => {}
+            }
+            if has_rodata && has_memcpy {
+                break;
+            }
+        }
+        if has_rodata && has_memcpy {
+            break;
+        }
+    }
+    if !has_rodata || !has_memcpy {
+        return 0;
+    }
+
+    #[derive(Clone, Copy)]
+    struct CandCopy {
+        bb: BlockId,
+        ii: usize,
+        dst_slot: SlotId,
+        lo: u32,
+        hi: u32,
+        src: Val,
+        dst_val: Val,
+    }
+
+    #[inline]
+    fn strictly_dom(dom: &DomTree, def_bb: BlockId, def_ii: usize, use_bb: BlockId, use_ii: usize) -> bool {
+        (def_bb == use_bb && def_ii < use_ii) || (def_bb != use_bb && dom.dominates(def_bb, use_bb))
+    }
+
+    let mut total_elided = 0usize;
+
+    for _round in 0..4 {
+        if dom_preds.as_ref().is_none_or(|(d, _)| d.idom.len() != f.blocks.len()) {
+            *dom_preds = Some(DomTree::compute_with_preds(f));
+        }
+        let dom = &dom_preds.as_ref().unwrap().0;
+        let rpo = &dom.rpo;
+        let nv = f.val_ty.len();
+        let ns = f.slots.len();
+
+        let mut const_val: Vec<Option<i64>> = vec![None; nv];
+        // Exact constant offset from a `StackAddr`.
+        let mut ptr_origin: Vec<Option<(SlotId, i64)>> = vec![None; nv];
+        // Any value derived from a `StackAddr`: `(slot, root_sa_val, root_sa_off, has_sub_or_neg)`.
+        let mut ptr_root: Vec<Option<(SlotId, Val, i32, bool)>> = vec![None; nv];
+        let mut is_rodata_ptr: Vec<bool> = vec![false; nv];
+        let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; nv];
+        let mut cands: Vec<CandCopy> = Vec::new();
+
+        for &bb in rpo {
+            for (ii, inst) in f.blocks[bb.index()].insts.iter().enumerate() {
+                if let Some(d) = inst.dst() {
+                    def_loc[d.index()] = Some((bb, ii));
+                }
+                match *inst {
+                    Inst::Const { dst, val, .. } => {
+                        const_val[dst.index()] = Some(val as i64);
+                    }
+                    Inst::GlobalAddr { dst, kind: GlobalKind::Rodata(_) } => {
+                        is_rodata_ptr[dst.index()] = true;
+                    }
+                    Inst::StackAddr { dst, slot, off } => {
+                        ptr_origin[dst.index()] = Some((slot, off as i64));
+                        ptr_root[dst.index()] = Some((slot, dst, off, off < 0));
+                    }
+                    Inst::Copy { dst, src, .. } => {
+                        const_val[dst.index()] = const_val[src.index()];
+                        ptr_origin[dst.index()] = ptr_origin[src.index()];
+                        ptr_root[dst.index()] = ptr_root[src.index()];
+                        is_rodata_ptr[dst.index()] = is_rodata_ptr[src.index()];
+                    }
+                    Inst::Bitcast { dst, dst_ty, src }
+                        if matches!(dst_ty, Ty::Ptr | Ty::I64)
+                            && matches!(f.val_ty[src.index()], Ty::Ptr | Ty::I64) =>
+                    {
+                        const_val[dst.index()] = const_val[src.index()];
+                        ptr_origin[dst.index()] = ptr_origin[src.index()];
+                        ptr_root[dst.index()] = ptr_root[src.index()];
+                        is_rodata_ptr[dst.index()] = is_rodata_ptr[src.index()];
+                    }
+                    Inst::IntBinImm { dst, ty, op: IntBinOp::Add, lhs, imm } if matches!(ty, Ty::Ptr | Ty::I64) => {
+                        if let Some((s, off)) = ptr_origin[lhs.index()]
+                            && let Some(no) = off.checked_add(imm as i64)
+                        {
+                            ptr_origin[dst.index()] = Some((s, no));
+                        }
+                        if let Some((s, r, ro, neg)) = ptr_root[lhs.index()] {
+                            ptr_root[dst.index()] = Some((s, r, ro, neg || (imm as i64) < 0));
+                        }
+                        if is_rodata_ptr[lhs.index()] {
+                            is_rodata_ptr[dst.index()] = true;
+                        }
+                    }
+                    Inst::IntBinImm { dst, ty, op: IntBinOp::Sub, lhs, imm } if matches!(ty, Ty::Ptr | Ty::I64) => {
+                        if let Some((s, off)) = ptr_origin[lhs.index()]
+                            && let Some(no) = off.checked_sub(imm as i64)
+                        {
+                            ptr_origin[dst.index()] = Some((s, no));
+                        }
+                        if let Some((s, r, ro, _)) = ptr_root[lhs.index()] {
+                            ptr_root[dst.index()] = Some((s, r, ro, true));
+                        }
+                        if is_rodata_ptr[lhs.index()] {
+                            is_rodata_ptr[dst.index()] = true;
+                        }
+                    }
+                    Inst::IntBin { dst, ty, op: IntBinOp::Add, lhs, rhs } if matches!(ty, Ty::Ptr | Ty::I64) => {
+                        if let (Some((s, off)), Some(k)) = (ptr_origin[lhs.index()], const_val[rhs.index()])
+                            && let Some(no) = off.checked_add(k)
+                        {
+                            ptr_origin[dst.index()] = Some((s, no));
+                        } else if let (Some(k), Some((s, off))) = (const_val[lhs.index()], ptr_origin[rhs.index()])
+                            && let Some(no) = off.checked_add(k)
+                        {
+                            ptr_origin[dst.index()] = Some((s, no));
+                        }
+                        match (ptr_root[lhs.index()], ptr_root[rhs.index()]) {
+                            (Some((s, r, ro, neg)), None) => {
+                                let k_neg = const_val[rhs.index()].is_some_and(|k| k < 0);
+                                ptr_root[dst.index()] = Some((s, r, ro, neg || k_neg));
+                            }
+                            (None, Some((s, r, ro, neg))) => {
+                                let k_neg = const_val[lhs.index()].is_some_and(|k| k < 0);
+                                ptr_root[dst.index()] = Some((s, r, ro, neg || k_neg));
+                            }
+                            _ => {}
+                        }
+                        if (is_rodata_ptr[lhs.index()] && ptr_root[rhs.index()].is_none())
+                            || (is_rodata_ptr[rhs.index()] && ptr_root[lhs.index()].is_none())
+                        {
+                            is_rodata_ptr[dst.index()] = true;
+                        }
+                    }
+                    Inst::PtrIdx { dst, base, idx, scale } => {
+                        if let (Some((s, off)), Some(iv)) = (ptr_origin[base.index()], const_val[idx.index()])
+                            && scale <= 4
+                            && let Some(delta) = iv.checked_shl(scale as u32)
+                            && let Some(no) = off.checked_add(delta)
+                        {
+                            ptr_origin[dst.index()] = Some((s, no));
+                        }
+                        if let Some((s, r, ro, neg)) = ptr_root[base.index()] {
+                            ptr_root[dst.index()] = Some((s, r, ro, neg));
+                        }
+                        if is_rodata_ptr[base.index()] {
+                            is_rodata_ptr[dst.index()] = true;
+                        }
+                    }
+                    Inst::Select { dst, tval, fval, .. } => {
+                        if is_rodata_ptr[tval.index()] && is_rodata_ptr[fval.index()] {
+                            is_rodata_ptr[dst.index()] = true;
+                        }
+                    }
+                    Inst::MemCpy { dst, src, len } => {
+                        if len > 0
+                            && len <= i32::MAX as u32
+                            && is_rodata_ptr[src.index()]
+                            && f.val_ty[src.index()] == Ty::Ptr
+                            && let Some((ds, doff)) = ptr_origin[dst.index()]
+                            && !f.slots[ds.index()].dead
+                            && doff >= 0
+                            && (doff as u64).saturating_add(len as u64) <= f.slots[ds.index()].size as u64
+                        {
+                            cands.push(CandCopy {
+                                bb,
+                                ii,
+                                dst_slot: ds,
+                                lo: doff as u32,
+                                hi: (doff as u32).saturating_add(len),
+                                src,
+                                dst_val: dst,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if cands.is_empty() {
+            break;
+        }
+
+        let mut cand_ok = vec![true; cands.len()];
+        let mut slot_cands: Vec<Vec<usize>> = vec![Vec::new(); ns];
+        for (ci, c) in cands.iter().enumerate() {
+            slot_cands[c.dst_slot.index()].push(ci);
+        }
+
+        // Reject any two candidates on the same slot with overlapping destination ranges.
+        for list in &slot_cands {
+            for a in 0..list.len() {
+                let ca = cands[list[a]];
+                for b in (a + 1)..list.len() {
+                    let cb = cands[list[b]];
+                    if ca.lo < cb.hi && cb.lo < ca.hi {
+                        cand_ok[list[a]] = false;
+                        cand_ok[list[b]] = false;
+                    }
+                }
+            }
+        }
+
+        // Compute direct use counts and `dst_chain` membership for each candidate's `dst_val` so we distinguish
+        // pure `MemCpy.dst`-only address ops (which vanish when `MemCpy` is deleted!) from real read uses.
+        let mut use_locs: Vec<Vec<(BlockId, usize, bool)>> = vec![Vec::new(); nv]; // `(bb, ii, is_non_inst)`
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let bb = BlockId(bi as u32);
+            for phi in &b.phis {
+                for &(_, v) in &phi.args {
+                    if ptr_root[v.index()].is_some() {
+                        use_locs[v.index()].push((bb, usize::MAX, true));
+                    }
+                }
+            }
+            b.term.for_each_use(|v| {
+                if ptr_root[v.index()].is_some() {
+                    use_locs[v.index()].push((bb, usize::MAX, true));
+                }
+            });
+            for (ii, inst) in b.insts.iter().enumerate() {
+                inst.for_each_use(|v| {
+                    if ptr_root[v.index()].is_some() {
+                        use_locs[v.index()].push((bb, ii, false));
+                    }
+                });
+            }
+        }
+
+        // Mark values whose ONLY transitive use is a single candidate's `MemCpy.dst` (`dst_only_for[v] = Some(ci)`).
+        let mut dst_only_for: Vec<Option<usize>> = vec![None; nv];
+        for (ci, c) in cands.iter().enumerate() {
+            if !cand_ok[ci] {
+                continue;
+            }
+            let mut cur = c.dst_val;
+            for _ in 0..16 {
+                let locs = &use_locs[cur.index()];
+                let all_for_this = !locs.is_empty()
+                    && locs.iter().all(|&(ubb, uii, non_inst)| {
+                        if non_inst {
+                            return false;
+                        }
+                        if ubb == c.bb && uii == c.ii {
+                            return true;
+                        }
+                        f.blocks[ubb.index()].insts[uii]
+                            .dst()
+                            .is_some_and(|ud| dst_only_for[ud.index()] == Some(ci))
+                    });
+                if !all_for_this {
+                    break;
+                }
+                dst_only_for[cur.index()] = Some(ci);
+                let Some((dbb, dii)) = def_loc[cur.index()] else {
+                    break;
+                };
+                match f.blocks[dbb.index()].insts[dii] {
+                    Inst::Copy { src, .. }
+                    | Inst::Bitcast { src, .. }
+                    | Inst::IntBinImm { op: IntBinOp::Add | IntBinOp::Sub, lhs: src, .. } => {
+                        cur = src;
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        let reject_overlap = |cand_ok: &mut [bool], slot: SlotId, lo: u32, hi: u32| {
+            if lo >= hi {
+                return;
+            }
+            for &ci in &slot_cands[slot.index()] {
+                let c = cands[ci];
+                if lo < c.hi && c.lo < hi {
+                    cand_ok[ci] = false;
+                }
+            }
+        };
+
+        // Track which `StackAddr`s inside `[c.lo, c.hi)` actually have dominated read uses and need rewriting!
+        // `sa_rewrite[ci]` maps `sa_val -> (sa_bb, sa_ii, sa_off)`.
+        let mut sa_to_rewrite: Vec<Vec<(Val, BlockId, usize, u32)>> = vec![Vec::new(); cands.len()];
+
+        // Full function audit for writes, escapes, partial overlaps, and dominance!
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let bb = BlockId(bi as u32);
+            for phi in &b.phis {
+                for &(_, v) in &phi.args {
+                    if let Some((s, _, ro, neg)) = ptr_root[v.index()] {
+                        let lo = if neg || ro < 0 { 0 } else { ro as u32 };
+                        reject_overlap(&mut cand_ok, s, lo, u32::MAX);
+                    }
+                }
+            }
+            b.term.for_each_use(|v| {
+                if let Some((s, _, ro, neg)) = ptr_root[v.index()] {
+                    let lo = if neg || ro < 0 { 0 } else { ro as u32 };
+                    reject_overlap(&mut cand_ok, s, lo, u32::MAX);
+                }
+            });
+            for (ii, inst) in b.insts.iter().enumerate() {
+                match *inst {
+                    Inst::SlotStore { ty, slot, off, val } => {
+                        reject_overlap(&mut cand_ok, slot, off, off.saturating_add(ty.bytes()));
+                        if let Some((s, _, ro, neg)) = ptr_root[val.index()] {
+                            let lo = if neg || ro < 0 { 0 } else { ro as u32 };
+                            reject_overlap(&mut cand_ok, s, lo, u32::MAX);
+                        }
+                    }
+                    Inst::SlotLoad { ty, slot, off, .. } => {
+                        let rlo = off;
+                        let rhi = off.saturating_add(ty.bytes());
+                        for &ci in &slot_cands[slot.index()] {
+                            if !cand_ok[ci] {
+                                continue;
+                            }
+                            let c = cands[ci];
+                            if rlo < c.hi && c.lo < rhi {
+                                // Must be fully contained in `[c.lo, c.hi)` and strictly dominated by `MemCpy`.
+                                if rlo < c.lo
+                                    || rhi > c.hi
+                                    || !strictly_dom(dom, c.bb, c.ii, bb, ii)
+                                {
+                                    cand_ok[ci] = false;
+                                }
+                            }
+                        }
+                    }
+                    Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
+                        reject_overlap(&mut cand_ok, dst_slot, dst_off, dst_off.saturating_add(len));
+                        let rlo = src_off;
+                        let rhi = src_off.saturating_add(len);
+                        for &ci in &slot_cands[src_slot.index()] {
+                            if !cand_ok[ci] {
+                                continue;
+                            }
+                            let c = cands[ci];
+                            if rlo < c.hi && c.lo < rhi {
+                                if rlo < c.lo
+                                    || rhi > c.hi
+                                    || dst_off > i32::MAX as u32
+                                    || !strictly_dom(dom, c.bb, c.ii, bb, ii)
+                                {
+                                    cand_ok[ci] = false;
+                                }
+                            }
+                        }
+                    }
+                    Inst::StackAddr { .. } => {}
+                    Inst::Copy { dst, src, .. }
+                    | Inst::Bitcast { dst, src, .. }
+                    | Inst::IntBinImm { dst, op: IntBinOp::Add | IntBinOp::Sub, lhs: src, .. } => {
+                        if let Some((s, r, ro, neg)) = ptr_root[src.index()] {
+                            if ptr_root[dst.index()].is_none() {
+                                let lo = if neg || ro < 0 { 0 } else { ro as u32 };
+                                reject_overlap(&mut cand_ok, s, lo, u32::MAX);
+                            } else {
+                                // If this op is NOT a `MemCpy.dst`-only op AND its `root` is inside `[c.lo, c.hi)`,
+                                // reject `Sub` / negative offset and enforce dominance for derived ops from a
+                                // pre-`MemCpy` `StackAddr`!
+                                for &ci in &slot_cands[s.index()] {
+                                    if !cand_ok[ci] || dst_only_for[dst.index()] == Some(ci) {
+                                        continue;
+                                    }
+                                    let c = cands[ci];
+                                    if ro >= 0 && (ro as u32) >= c.lo && (ro as u32) < c.hi {
+                                        if matches!(*inst, Inst::IntBinImm { op: IntBinOp::Sub, .. })
+                                            || matches!(*inst, Inst::IntBinImm { op: IntBinOp::Add, imm, .. } if (imm as i64) < 0)
+                                        {
+                                            cand_ok[ci] = false;
+                                        } else if src == r && !strictly_dom(dom, c.bb, c.ii, bb, ii) {
+                                            cand_ok[ci] = false;
+                                        }
+                                    } else if neg && (ro < 0 || (ro as u32) >= c.hi) {
+                                        // Negative step from above could reach into `[c.lo, c.hi)`.
+                                        cand_ok[ci] = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Inst::IntBin { dst, op: IntBinOp::Add, lhs, rhs, .. } => {
+                        for p in [lhs, rhs] {
+                            if let Some((s, r, ro, neg)) = ptr_root[p.index()] {
+                                if ptr_root[dst.index()].is_none() {
+                                    reject_overlap(&mut cand_ok, s, 0, u32::MAX);
+                                } else {
+                                    for &ci in &slot_cands[s.index()] {
+                                        if !cand_ok[ci] || dst_only_for[dst.index()] == Some(ci) {
+                                            continue;
+                                        }
+                                        let c = cands[ci];
+                                        if ro >= 0 && (ro as u32) >= c.lo && (ro as u32) < c.hi {
+                                            if neg || (p == r && !strictly_dom(dom, c.bb, c.ii, bb, ii)) {
+                                                cand_ok[ci] = false;
+                                            }
+                                        } else {
+                                            // Dynamic add on another part of the same slot could cross into `[c.lo, c.hi)`.
+                                            cand_ok[ci] = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Inst::PtrIdx { dst, base, idx, .. } => {
+                        if let Some((s, _, _, _)) = ptr_root[idx.index()] {
+                            reject_overlap(&mut cand_ok, s, 0, u32::MAX);
+                        }
+                        if let Some((s, r, ro, neg)) = ptr_root[base.index()] {
+                            if ptr_root[dst.index()].is_none() {
+                                reject_overlap(&mut cand_ok, s, 0, u32::MAX);
+                            } else {
+                                for &ci in &slot_cands[s.index()] {
+                                    if !cand_ok[ci] || dst_only_for[dst.index()] == Some(ci) {
+                                        continue;
+                                    }
+                                    let c = cands[ci];
+                                    if ro >= 0 && (ro as u32) >= c.lo && (ro as u32) < c.hi {
+                                        if neg || (base == r && !strictly_dom(dom, c.bb, c.ii, bb, ii)) {
+                                            cand_ok[ci] = false;
+                                        }
+                                    } else {
+                                        cand_ok[ci] = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Inst::Load { ty, ptr, off, .. } => {
+                        if let Some((s, _, ro, neg)) = ptr_root[ptr.index()] {
+                            if let Some((_, bo)) = ptr_origin[ptr.index()] {
+                                if let Some(tot) = bo.checked_add(off as i64)
+                                    && tot >= 0
+                                    && (tot as u64).saturating_add(ty.bytes() as u64) <= u32::MAX as u64
+                                {
+                                    let rlo = tot as u32;
+                                    let rhi = rlo.saturating_add(ty.bytes());
+                                    for &ci in &slot_cands[s.index()] {
+                                        if !cand_ok[ci] {
+                                            continue;
+                                        }
+                                        let c = cands[ci];
+                                        if rlo < c.hi && c.lo < rhi {
+                                            if ro < 0
+                                                || (ro as u32) < c.lo
+                                                || (ro as u32) >= c.hi
+                                                || rlo < c.lo
+                                                || rhi > c.hi
+                                                || !strictly_dom(dom, c.bb, c.ii, bb, ii)
+                                            {
+                                                cand_ok[ci] = false;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    reject_overlap(&mut cand_ok, s, 0, u32::MAX);
+                                }
+                            } else {
+                                for &ci in &slot_cands[s.index()] {
+                                    if !cand_ok[ci] {
+                                        continue;
+                                    }
+                                    let c = cands[ci];
+                                    if ro >= 0 && (ro as u32) >= c.lo && (ro as u32) < c.hi {
+                                        if neg || off < 0 || !strictly_dom(dom, c.bb, c.ii, bb, ii) {
+                                            cand_ok[ci] = false;
+                                        }
+                                    } else {
+                                        cand_ok[ci] = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Inst::VecLoad { ptr, off, .. } => {
+                        if let Some((s, _, ro, neg)) = ptr_root[ptr.index()] {
+                            if let Some((_, bo)) = ptr_origin[ptr.index()] {
+                                if let Some(tot) = bo.checked_add(off as i64)
+                                    && tot >= 0
+                                    && (tot as u64).saturating_add(16) <= u32::MAX as u64
+                                {
+                                    let rlo = tot as u32;
+                                    let rhi = rlo.saturating_add(16);
+                                    for &ci in &slot_cands[s.index()] {
+                                        if !cand_ok[ci] {
+                                            continue;
+                                        }
+                                        let c = cands[ci];
+                                        if rlo < c.hi && c.lo < rhi {
+                                            if ro < 0
+                                                || (ro as u32) < c.lo
+                                                || (ro as u32) >= c.hi
+                                                || rlo < c.lo
+                                                || rhi > c.hi
+                                                || !strictly_dom(dom, c.bb, c.ii, bb, ii)
+                                            {
+                                                cand_ok[ci] = false;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    reject_overlap(&mut cand_ok, s, 0, u32::MAX);
+                                }
+                            } else {
+                                for &ci in &slot_cands[s.index()] {
+                                    if !cand_ok[ci] {
+                                        continue;
+                                    }
+                                    let c = cands[ci];
+                                    if ro >= 0 && (ro as u32) >= c.lo && (ro as u32) < c.hi {
+                                        if neg || off < 0 || !strictly_dom(dom, c.bb, c.ii, bb, ii) {
+                                            cand_ok[ci] = false;
+                                        }
+                                    } else {
+                                        cand_ok[ci] = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Inst::LoadIdx { base, idx, .. } => {
+                        if let Some((s, _, _, _)) = ptr_root[idx.index()] {
+                            reject_overlap(&mut cand_ok, s, 0, u32::MAX);
+                        }
+                        if let Some((s, _, ro, neg)) = ptr_root[base.index()] {
+                            for &ci in &slot_cands[s.index()] {
+                                if !cand_ok[ci] {
+                                    continue;
+                                }
+                                let c = cands[ci];
+                                if ro >= 0 && (ro as u32) >= c.lo && (ro as u32) < c.hi {
+                                    if neg || !strictly_dom(dom, c.bb, c.ii, bb, ii) {
+                                        cand_ok[ci] = false;
+                                    }
+                                } else {
+                                    cand_ok[ci] = false;
+                                }
+                            }
+                        }
+                    }
+                    Inst::Store { ty, ptr, off, val } => {
+                        if let Some((s, _, ro, neg)) = ptr_root[val.index()] {
+                            let lo = if neg || ro < 0 { 0 } else { ro as u32 };
+                            reject_overlap(&mut cand_ok, s, lo, u32::MAX);
+                        }
+                        if let Some((s, _, _, _)) = ptr_root[ptr.index()] {
+                            if let Some((_, bo)) = ptr_origin[ptr.index()]
+                                && let Some(tot) = bo.checked_add(off as i64)
+                                && tot >= 0
+                                && (tot as u64).saturating_add(ty.bytes() as u64) <= u32::MAX as u64
+                            {
+                                let wlo = tot as u32;
+                                reject_overlap(&mut cand_ok, s, wlo, wlo.saturating_add(ty.bytes()));
+                            } else {
+                                reject_overlap(&mut cand_ok, s, 0, u32::MAX);
+                            }
+                        }
+                    }
+                    Inst::VecStore { ptr, off, val } => {
+                        if let Some((s, _, ro, neg)) = ptr_root[val.index()] {
+                            let lo = if neg || ro < 0 { 0 } else { ro as u32 };
+                            reject_overlap(&mut cand_ok, s, lo, u32::MAX);
+                        }
+                        if let Some((s, _, _, _)) = ptr_root[ptr.index()] {
+                            if let Some((_, bo)) = ptr_origin[ptr.index()]
+                                && let Some(tot) = bo.checked_add(off as i64)
+                                && tot >= 0
+                                && (tot as u64).saturating_add(16) <= u32::MAX as u64
+                            {
+                                let wlo = tot as u32;
+                                reject_overlap(&mut cand_ok, s, wlo, wlo.saturating_add(16));
+                            } else {
+                                reject_overlap(&mut cand_ok, s, 0, u32::MAX);
+                            }
+                        }
+                    }
+                    Inst::MemCpy { dst, src, len } => {
+                        if let Some((s, _, _, _)) = ptr_root[dst.index()] {
+                            if let Some((_, doff)) = ptr_origin[dst.index()]
+                                && doff >= 0
+                                && (doff as u64).saturating_add(len as u64) <= u32::MAX as u64
+                            {
+                                let wlo = doff as u32;
+                                let whi = wlo.saturating_add(len);
+                                for &ci in &slot_cands[s.index()] {
+                                    let c = cands[ci];
+                                    if c.bb == bb && c.ii == ii {
+                                        continue;
+                                    }
+                                    if wlo < c.hi && c.lo < whi {
+                                        cand_ok[ci] = false;
+                                    }
+                                }
+                            } else {
+                                for &ci in &slot_cands[s.index()] {
+                                    let c = cands[ci];
+                                    if c.bb == bb && c.ii == ii {
+                                        continue;
+                                    }
+                                    cand_ok[ci] = false;
+                                }
+                            }
+                        }
+                        if let Some((s, _, ro, neg)) = ptr_root[src.index()] {
+                            if let Some((_, soff)) = ptr_origin[src.index()] {
+                                if soff >= 0 && (soff as u64).saturating_add(len as u64) <= u32::MAX as u64 {
+                                    let rlo = soff as u32;
+                                    let rhi = rlo.saturating_add(len);
+                                    for &ci in &slot_cands[s.index()] {
+                                        if !cand_ok[ci] {
+                                            continue;
+                                        }
+                                        let c = cands[ci];
+                                        if rlo < c.hi && c.lo < rhi {
+                                            if (c.bb == bb && c.ii == ii)
+                                                || ro < 0
+                                                || (ro as u32) < c.lo
+                                                || (ro as u32) >= c.hi
+                                                || rlo < c.lo
+                                                || rhi > c.hi
+                                                || !strictly_dom(dom, c.bb, c.ii, bb, ii)
+                                            {
+                                                cand_ok[ci] = false;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    reject_overlap(&mut cand_ok, s, 0, u32::MAX);
+                                }
+                            } else {
+                                for &ci in &slot_cands[s.index()] {
+                                    if !cand_ok[ci] {
+                                        continue;
+                                    }
+                                    let c = cands[ci];
+                                    if ro >= 0 && (ro as u32) >= c.lo && (ro as u32) < c.hi {
+                                        if neg
+                                            || (c.bb == bb && c.ii == ii)
+                                            || !strictly_dom(dom, c.bb, c.ii, bb, ii)
+                                        {
+                                            cand_ok[ci] = false;
+                                        }
+                                    } else {
+                                        cand_ok[ci] = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Inst::Call(ref ci) => {
+                        if let CallTarget::Indirect(fp) = ci.target
+                            && let Some((s, _, ro, neg)) = ptr_root[fp.index()]
+                        {
+                            let lo = if neg || ro < 0 { 0 } else { ro as u32 };
+                            reject_overlap(&mut cand_ok, s, lo, u32::MAX);
+                        }
+                        let callee_a = match ci.target {
+                            CallTarget::Direct(cid) => attrs.and_then(|a| a.get(cid as usize)).copied(),
+                            _ => None,
+                        };
+                        for &(reg, _, a) in &ci.args {
+                            if let Some((s, _, ro, neg)) = ptr_root[a.index()] {
+                                if let Some((_, bo)) = ptr_origin[a.index()]
+                                    && bo >= 0
+                                    && (bo as u64) < u32::MAX as u64
+                                    && let (Some(ca), AbiReg::Gpr(r)) = (callee_a, reg)
+                                    && ca.arg_no_capture(r)
+                                    && let Some(max_b) = ca.arg_access_max_bytes(r)
+                                {
+                                    if max_b > 0 {
+                                        let lo = bo as u32;
+                                        reject_overlap(&mut cand_ok, s, lo, lo.saturating_add(max_b));
+                                    }
+                                } else {
+                                    let lo = if neg || ro < 0 { 0 } else { ro as u32 };
+                                    reject_overlap(&mut cand_ok, s, lo, u32::MAX);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        inst.for_each_use(|v| {
+                            if let Some((s, _, ro, neg)) = ptr_root[v.index()] {
+                                let lo = if neg || ro < 0 { 0 } else { ro as u32 };
+                                reject_overlap(&mut cand_ok, s, lo, u32::MAX);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
+        // Collect every `StackAddr` inside `[c.lo, c.hi)` for surviving candidates and classify whether it is
+        // dominated by `MemCpy` (in-place rewrite) or precedes `MemCpy` (emit base at `MemCpy` + remap dominated uses).
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let bb = BlockId(bi as u32);
+            for (ii, inst) in b.insts.iter().enumerate() {
+                if let Inst::StackAddr { dst, slot, off } = *inst
+                    && off >= 0
+                {
+                    let uo = off as u32;
+                    for &ci in &slot_cands[slot.index()] {
+                        if !cand_ok[ci] || dst_only_for[dst.index()] == Some(ci) {
+                            continue;
+                        }
+                        let c = cands[ci];
+                        if uo >= c.lo && uo < c.hi {
+                            // Verify every non-`dst_only_for[ci]` direct use of `dst` is strictly dominated by `MemCpy`.
+                            let all_reads_dom = use_locs[dst.index()].iter().all(|&(ubb, uii, non_inst)| {
+                                if non_inst {
+                                    return false;
+                                }
+                                if ubb == c.bb && uii == c.ii {
+                                    return true;
+                                }
+                                if f.blocks[ubb.index()].insts[uii]
+                                    .dst()
+                                    .is_some_and(|ud| dst_only_for[ud.index()] == Some(ci))
+                                {
+                                    return true;
+                                }
+                                strictly_dom(dom, c.bb, c.ii, ubb, uii)
+                            });
+                            if !all_reads_dom {
+                                cand_ok[ci] = false;
+                            } else {
+                                sa_to_rewrite[ci].push((dst, bb, ii, uo));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let live_cands: Vec<usize> = (0..cands.len()).filter(|&ci| cand_ok[ci]).collect();
+        if live_cands.is_empty() {
+            break;
+        }
+
+        // Map `(bb, ii)` of deleted `MemCpy`s -> `ci` and in-place `StackAddr` rewrites `(sa_bb, sa_ii)` -> `(src, delta)`.
+        let mut del_memcpy: FxMap<(BlockId, usize), usize> = FxMap::default();
+        let mut inplace_sa: FxMap<(BlockId, usize), (Val, u32)> = FxMap::default();
+        // Pre-`MemCpy` `StackAddr`s that need a replacement value emitted at `(c.bb, c.ii)`:
+        // `pre_sa_emit[ci]` holds `(old_sa_val, new_rodata_val, delta_from_src)`.
+        let mut pre_sa_emit: Vec<Vec<(Val, Val, u32)>> = vec![Vec::new(); cands.len()];
+        // `(copy_bb, copy_ii, old_val, new_val)` for remapping strictly dominated uses of pre-`MemCpy` `StackAddr`s.
+        let mut dom_remaps: Vec<(BlockId, usize, Val, Val)> = Vec::new();
+        let mut live_slot_cands: Vec<Vec<usize>> = vec![Vec::new(); ns];
+
+        for &ci in &live_cands {
+            let c = cands[ci];
+            del_memcpy.insert((c.bb, c.ii), ci);
+            live_slot_cands[c.dst_slot.index()].push(ci);
+            for &(sa_val, sa_bb, sa_ii, sa_off) in &sa_to_rewrite[ci] {
+                let delta = sa_off - c.lo;
+                if strictly_dom(dom, c.bb, c.ii, sa_bb, sa_ii) {
+                    inplace_sa.insert((sa_bb, sa_ii), (c.src, delta));
+                } else {
+                    let new_v = if delta == 0 { c.src } else { f.new_val(Ty::Ptr) };
+                    if delta != 0 {
+                        pre_sa_emit[ci].push((sa_val, new_v, delta));
+                    }
+                    dom_remaps.push((c.bb, c.ii, sa_val, new_v));
+                }
+            }
+        }
+
+        // Rewrite blocks in one clean forward pass preserving exact original instruction indices for dominance!
+        let nb = f.blocks.len();
+        for bi in 0..nb {
+            let bb = BlockId(bi as u32);
+            let old = std::mem::take(&mut f.blocks[bi].insts);
+            let mut out = Vec::with_capacity(old.len() + 4);
+            for (orig_ii, mut inst) in old.into_iter().enumerate() {
+                if let Some(&ci) = del_memcpy.get(&(bb, orig_ii)) {
+                    let c = cands[ci];
+                    for &(_, new_v, delta) in &pre_sa_emit[ci] {
+                        out.push(Inst::IntBinImm {
+                            dst: new_v,
+                            ty: Ty::Ptr,
+                            op: IntBinOp::Add,
+                            lhs: c.src,
+                            imm: delta as u64,
+                        });
+                    }
+                    total_elided += 1;
+                    continue;
+                }
+                if let Some(&(ro_src, delta)) = inplace_sa.get(&(bb, orig_ii)) {
+                    if let Inst::StackAddr { dst, .. } = inst {
+                        if delta == 0 {
+                            out.push(Inst::Copy { dst, ty: Ty::Ptr, src: ro_src });
+                        } else {
+                            out.push(Inst::IntBinImm {
+                                dst,
+                                ty: Ty::Ptr,
+                                op: IntBinOp::Add,
+                                lhs: ro_src,
+                                imm: delta as u64,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                if !dom_remaps.is_empty() {
+                    inst.remap_uses(|v| {
+                        for &(cbb, cii, old_v, new_v) in &dom_remaps {
+                            if *v == old_v && strictly_dom(dom, cbb, cii, bb, orig_ii) {
+                                *v = new_v;
+                                break;
+                            }
+                        }
+                    });
+                }
+                match inst {
+                    Inst::SlotLoad { dst, ty, slot, off } if !live_slot_cands[slot.index()].is_empty() => {
+                        let mut replaced = false;
+                        for &ci in &live_slot_cands[slot.index()] {
+                            let c = cands[ci];
+                            if off >= c.lo && off.saturating_add(ty.bytes()) <= c.hi {
+                                let rel = (off - c.lo) as i32;
+                                if ty == Ty::V128 {
+                                    out.push(Inst::VecLoad { dst, ptr: c.src, off: rel });
+                                } else {
+                                    out.push(Inst::Load { dst, ty, ptr: c.src, off: rel });
+                                }
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if !replaced {
+                            out.push(inst);
+                        }
+                    }
+                    Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len }
+                        if !live_slot_cands[src_slot.index()].is_empty() =>
+                    {
+                        let mut replaced = false;
+                        for &ci in &live_slot_cands[src_slot.index()] {
+                            let c = cands[ci];
+                            if src_off >= c.lo && src_off.saturating_add(len) <= c.hi {
+                                let d_ptr = f.new_val(Ty::Ptr);
+                                out.push(Inst::StackAddr { dst: d_ptr, slot: dst_slot, off: dst_off as i32 });
+                                let delta = src_off - c.lo;
+                                let s_ptr = if delta == 0 {
+                                    c.src
+                                } else {
+                                    let p = f.new_val(Ty::Ptr);
+                                    out.push(Inst::IntBinImm {
+                                        dst: p,
+                                        ty: Ty::Ptr,
+                                        op: IntBinOp::Add,
+                                        lhs: c.src,
+                                        imm: delta as u64,
+                                    });
+                                    p
+                                };
+                                out.push(Inst::MemCpy { dst: d_ptr, src: s_ptr, len });
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if !replaced {
+                            out.push(inst);
+                        }
+                    }
+                    _ => out.push(inst),
+                }
+            }
+            f.blocks[bi].insts = out;
+        }
+    }
+
+    total_elided
 }
 
 /// Phase 1: Rewrites `Load`/`Store`/`MemCpy` through constant-offset `StackAddr` pointer trees (including
@@ -1686,9 +2592,9 @@ fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) ->
             for &(lo, hi, _, ty) in comp {
                 rel_cuts.push(lo - comp_lo);
                 rel_cuts.push(hi - comp_lo);
-                // Ensure `Ty::V128` (16 B) splits cleanly across its 8-byte lane midpoint (`lo + 8`) so every
-                // sub-chunk lies strictly inside `[0..8)` or `[8..16)`!
-                if ty == Ty::V128 && hi - lo == 16 {
+                // Ensure `Ty::V128` / `Ty::I128` (16 B) splits cleanly across its 8-byte lane midpoint (`lo + 8`) so
+                // every sub-chunk lies strictly inside `[0..8)` or `[8..16)`!
+                if matches!(ty, Ty::V128 | Ty::I128) && hi - lo == 16 {
                     rel_cuts.push((lo - comp_lo) + 8);
                 }
             }
@@ -1716,7 +2622,7 @@ fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) ->
                 }
                 let span = end - first;
                 if span >= 2 {
-                    let v128_ok = ty == Ty::V128
+                    let wide128_ok = matches!(ty, Ty::V128 | Ty::I128)
                         && rhi - rlo == 16
                         && span <= 8
                         && rel_chunks[first..end].iter().all(|&(c, ct)| {
@@ -1726,7 +2632,7 @@ fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) ->
                     let scalar_ok = span <= 4
                         && matches!(ty, Ty::I16 | Ty::I32 | Ty::I64 | Ty::Ptr | Ty::F32 | Ty::F64)
                         && ty.bytes() == rhi - rlo;
-                    if !scalar_ok && !v128_ok {
+                    if !scalar_ok && !wide128_ok {
                         all_ok = false;
                         break;
                     }
@@ -1830,8 +2736,8 @@ fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) ->
                         rewrites += 1;
                         continue;
                     } else if let Some(sub_chunks) = find_sub_chunks(slot, off, ty.bytes()) {
-                        if ty == Ty::V128 {
-                            // Wave 122 (#C): Reassemble `Ty::V128` from `[0..8)` and `[8..16)` scalar sub-chunks!
+                        if matches!(ty, Ty::V128 | Ty::I128) {
+                            // Reassemble `Ty::V128` or `Ty::I128` from `[0..8)` and `[8..16)` scalar sub-chunks!
                             let mut lanes = [Val::INVALID; 2];
                             for lane in 0u32..2 {
                                 let base_off = off + lane * 8;
@@ -1880,23 +2786,55 @@ fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) ->
                                 }
                                 lanes[lane as usize] = acc.unwrap();
                             }
-                            let zvec = f.new_val(Ty::V128);
-                            let v_lo = f.new_val(Ty::V128);
-                            new_insts.push(Inst::VecConst { dst: zvec, lo: 0, hi: 0 });
-                            new_insts.push(Inst::VecInsert {
-                                dst: v_lo,
-                                elem: VecElem::I64,
-                                vec: zvec,
-                                val: lanes[0],
-                                lane: 0,
-                            });
-                            new_insts.push(Inst::VecInsert {
-                                dst,
-                                elem: VecElem::I64,
-                                vec: v_lo,
-                                val: lanes[1],
-                                lane: 1,
-                            });
+                            if ty == Ty::V128 {
+                                let zvec = f.new_val(Ty::V128);
+                                let v_lo = f.new_val(Ty::V128);
+                                new_insts.push(Inst::VecConst { dst: zvec, lo: 0, hi: 0 });
+                                new_insts.push(Inst::VecInsert {
+                                    dst: v_lo,
+                                    elem: VecElem::I64,
+                                    vec: zvec,
+                                    val: lanes[0],
+                                    lane: 0,
+                                });
+                                new_insts.push(Inst::VecInsert {
+                                    dst,
+                                    elem: VecElem::I64,
+                                    vec: v_lo,
+                                    val: lanes[1],
+                                    lane: 1,
+                                });
+                            } else {
+                                let lo128 = f.new_val(Ty::I128);
+                                let hi128 = f.new_val(Ty::I128);
+                                let hi_sh = f.new_val(Ty::I128);
+                                new_insts.push(Inst::ZExt {
+                                    dst: lo128,
+                                    dst_ty: Ty::I128,
+                                    src_ty: Ty::I64,
+                                    src: lanes[0],
+                                });
+                                new_insts.push(Inst::ZExt {
+                                    dst: hi128,
+                                    dst_ty: Ty::I128,
+                                    src_ty: Ty::I64,
+                                    src: lanes[1],
+                                });
+                                new_insts.push(Inst::IntBinImm {
+                                    dst: hi_sh,
+                                    ty: Ty::I128,
+                                    op: IntBinOp::Shl,
+                                    lhs: hi128,
+                                    imm: 64,
+                                });
+                                new_insts.push(Inst::IntBin {
+                                    dst,
+                                    ty: Ty::I128,
+                                    op: IntBinOp::Or,
+                                    lhs: lo128,
+                                    rhs: hi_sh,
+                                });
+                            }
                             rewrites += 1;
                             continue;
                         }
@@ -1948,24 +2886,47 @@ fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) ->
                 }
                 Inst::SlotStore { ty, slot, off, val } => {
                     if let Some(sub_chunks) = find_sub_chunks(slot, off, ty.bytes()) {
-                        if ty == Ty::V128 {
-                            // Wave 122 (#C): Decompose `SlotStore(V128)` into `[0..8)` and `[8..16)` scalar sub-stores!
+                        if matches!(ty, Ty::V128 | Ty::I128) {
+                            // Decompose `SlotStore(V128 | I128)` into `[0..8)` and `[8..16)` scalar sub-stores!
                             let lo64 = f.new_val(Ty::I64);
                             let hi64 = f.new_val(Ty::I64);
-                            new_insts.push(Inst::VecExtract {
-                                dst: lo64,
-                                dst_ty: Ty::I64,
-                                elem: VecElem::I64,
-                                vec: val,
-                                lane: 0,
-                            });
-                            new_insts.push(Inst::VecExtract {
-                                dst: hi64,
-                                dst_ty: Ty::I64,
-                                elem: VecElem::I64,
-                                vec: val,
-                                lane: 1,
-                            });
+                            if ty == Ty::V128 {
+                                new_insts.push(Inst::VecExtract {
+                                    dst: lo64,
+                                    dst_ty: Ty::I64,
+                                    elem: VecElem::I64,
+                                    vec: val,
+                                    lane: 0,
+                                });
+                                new_insts.push(Inst::VecExtract {
+                                    dst: hi64,
+                                    dst_ty: Ty::I64,
+                                    elem: VecElem::I64,
+                                    vec: val,
+                                    lane: 1,
+                                });
+                            } else {
+                                let hi_sh = f.new_val(Ty::I128);
+                                new_insts.push(Inst::Trunc {
+                                    dst: lo64,
+                                    dst_ty: Ty::I64,
+                                    src_ty: Ty::I128,
+                                    src: val,
+                                });
+                                new_insts.push(Inst::IntBinImm {
+                                    dst: hi_sh,
+                                    ty: Ty::I128,
+                                    op: IntBinOp::LShr,
+                                    lhs: val,
+                                    imm: 64,
+                                });
+                                new_insts.push(Inst::Trunc {
+                                    dst: hi64,
+                                    dst_ty: Ty::I64,
+                                    src_ty: Ty::I128,
+                                    src: hi_sh,
+                                });
+                            }
                             for &(c_off, c_ty) in &sub_chunks {
                                 let rel = c_off - off;
                                 let (lane_v, lane_rel) = if rel < 8 { (lo64, rel) } else { (hi64, rel - 8) };
@@ -3539,5 +4500,222 @@ mod tests {
             crate::dump::text(&f)
         );
         assert!(!f.slots[s_pair.index()].dead, "escaped `s_pair` must remain live!");
+    }
+
+    /// Wave 122 (`#3278`): `hashbrown-0.17.2` / `foldhash` `u128` mixed-width SROA:
+    /// All 4 `Ty::I128` <-> `Ty::I64` slot patterns (`2×I64 -> I128`, `I128 -> 2×I64`, `I128 -> lo I64 only`,
+    /// `I128 -> hi I64 only`) must decompose into `2×I64` scalar slots and promote to pure SSA registers via
+    /// `mem2reg`, leaving ZERO live stack slots and ZERO `SlotLoad`/`SlotStore` instructions!
+    #[test]
+    fn sroa_decomposes_i128_mixed_width_foldhash_slots() {
+        let mut f = SsaFn::new(0, "foldhash_i128".into());
+        let b0 = f.new_block();
+        let s_init = f.new_slot(16, 16, 0); // 2×I64 store -> I128 load
+        let s_zext = f.new_slot(16, 16, 16); // I128 store -> 2×I64 load
+        let s_lo = f.new_slot(16, 16, 32); // I128 store -> lo I64 load only
+        let s_hi = f.new_slot(16, 16, 48); // I128 store -> hi I64 load only
+
+        let p_seed = f.new_val(Ty::I64);
+        let p_key = f.new_val(Ty::I64);
+        let c_zero = f.new_val(Ty::I64);
+        let v_init128 = f.new_val(Ty::I128);
+        let v_key128 = f.new_val(Ty::I128);
+        let v_klo = f.new_val(Ty::I64);
+        let v_khi = f.new_val(Ty::I64);
+        let v_or128 = f.new_val(Ty::I128);
+        let v_prod128 = f.new_val(Ty::I128);
+        let v_lo = f.new_val(Ty::I64);
+        let v_hi = f.new_val(Ty::I64);
+        let v_res = f.new_val(Ty::I64);
+        let v_mix = f.new_val(Ty::I64);
+
+        f.params = vec![(AbiReg::Gpr(0), Ty::I64, p_seed), (AbiReg::Gpr(1), Ty::I64, p_key)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_seed, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_key, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c_zero, ty: Ty::I64, val: 0 },
+            // Pattern 1: 2×I64 store -> I128 load
+            Inst::SlotStore { ty: Ty::I64, slot: s_init, off: 0, val: p_seed },
+            Inst::SlotStore { ty: Ty::I64, slot: s_init, off: 8, val: c_zero },
+            Inst::SlotLoad { dst: v_init128, ty: Ty::I128, slot: s_init, off: 0 },
+            // Pattern 2: I128 store -> 2×I64 load
+            Inst::ZExt { dst: v_key128, dst_ty: Ty::I128, src_ty: Ty::I64, src: p_key },
+            Inst::SlotStore { ty: Ty::I128, slot: s_zext, off: 0, val: v_key128 },
+            Inst::SlotLoad { dst: v_klo, ty: Ty::I64, slot: s_zext, off: 0 },
+            Inst::SlotLoad { dst: v_khi, ty: Ty::I64, slot: s_zext, off: 8 },
+            Inst::IntBin { dst: v_or128, ty: Ty::I128, op: IntBinOp::Or, lhs: v_init128, rhs: v_key128 },
+            Inst::IntBin { dst: v_prod128, ty: Ty::I128, op: IntBinOp::Mul, lhs: v_or128, rhs: v_key128 },
+            // Pattern 3 & 4: I128 store -> single lo/hi I64 load
+            Inst::SlotStore { ty: Ty::I128, slot: s_lo, off: 0, val: v_prod128 },
+            Inst::SlotLoad { dst: v_lo, ty: Ty::I64, slot: s_lo, off: 0 },
+            Inst::SlotStore { ty: Ty::I128, slot: s_hi, off: 0, val: v_prod128 },
+            Inst::SlotLoad { dst: v_hi, ty: Ty::I64, slot: s_hi, off: 8 },
+            Inst::IntBin { dst: v_mix, ty: Ty::I64, op: IntBinOp::Xor, lhs: v_lo, rhs: v_hi },
+            Inst::IntBin { dst: v_res, ty: Ty::I64, op: IntBinOp::Xor, lhs: v_mix, rhs: v_klo },
+            Inst::IntBin { dst: v_mix, ty: Ty::I64, op: IntBinOp::Xor, lhs: v_res, rhs: v_khi },
+        ];
+        // Fix SSA: use a fresh final dst.
+        let v_final = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts.pop();
+        f.blocks[b0.index()].insts.push(Inst::IntBin {
+            dst: v_final,
+            ty: Ty::I64,
+            op: IntBinOp::Xor,
+            lhs: v_res,
+            rhs: v_khi,
+        });
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_final)]);
+
+        f.verify().unwrap();
+        assert!(run(&mut f) > 0, "SROA must decompose all 4 Ty::I128 mixed-width slots");
+        f.verify().unwrap();
+        assert!(crate::mem2reg::run(&mut f) > 0, "mem2reg must promote decomposed I64 slots");
+        f.verify().unwrap();
+
+        let remaining_slot_ops = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, Inst::SlotLoad { .. } | Inst::SlotStore { .. } | Inst::StackAddr { .. }))
+            .count();
+        assert_eq!(
+            remaining_slot_ops,
+            0,
+            "all Ty::I128 foldhash slots must promote with 0 stack ops:\n{}",
+            crate::dump::text(&f)
+        );
+        assert!(f.slots.iter().all(|s| s.dead), "all stack slots must be dead");
+    }
+
+    /// Wave 122 (`#3274`/`#3276`): `blake3` `MSG_SCHEDULE` chained read-only `Rodata -> stack (896B) -> stack (128B)`
+    /// copy elimination for BOTH dynamic (`PtrIdx(round, 7)`) and constant (`SlotCopy`) indexing!
+    #[test]
+    fn sroa_elides_chained_blake3_rodata_memcpy_static_and_dynamic() {
+        let mut f = SsaFn::new(0, "blake3_rodata".into());
+        let b0 = f.new_block();
+        let s_table = f.new_slot(896, 8, 0);
+        let s_sched_dyn = f.new_slot(128, 8, 896);
+        let s_sched_const = f.new_slot(128, 8, 1024);
+
+        let p_round = f.new_val(Ty::Ptr);
+        let ro = f.new_val(Ty::Ptr);
+        let a_table = f.new_val(Ty::Ptr);
+        let p_row = f.new_val(Ty::Ptr);
+        let a_sdyn = f.new_val(Ty::Ptr);
+        let v_dyn0 = f.new_val(Ty::I64);
+        let v_const3 = f.new_val(Ty::I64);
+        let v_sum = f.new_val(Ty::I64);
+
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p_round)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_round, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::GlobalAddr { dst: ro, kind: GlobalKind::Rodata(7) },
+            // Shared `StackAddr` before `MemCpy`: used both as `MemCpy.dst` and by dominated `PtrIdx`!
+            Inst::StackAddr { dst: a_table, slot: s_table, off: 0 },
+            Inst::MemCpy { dst: a_table, src: ro, len: 896 },
+            // Chain 1 (dynamic): `let schedule = MSG_SCHEDULE[round]` (128 B copy) -> read `schedule[0]`
+            Inst::PtrIdx { dst: p_row, base: a_table, idx: p_round, scale: 4 },
+            Inst::StackAddr { dst: a_sdyn, slot: s_sched_dyn, off: 0 },
+            Inst::MemCpy { dst: a_sdyn, src: p_row, len: 128 },
+            Inst::SlotLoad { dst: v_dyn0, ty: Ty::I64, slot: s_sched_dyn, off: 0 },
+            // Chain 2 (constant `SlotCopy`): `let schedule = MSG_SCHEDULE[2]` (128 B) -> read `schedule[3]`
+            Inst::SlotCopy { dst_slot: s_sched_const, dst_off: 0, src_slot: s_table, src_off: 256, len: 128 },
+            Inst::SlotLoad { dst: v_const3, ty: Ty::I64, slot: s_sched_const, off: 24 },
+            Inst::IntBin { dst: v_sum, ty: Ty::I64, op: IntBinOp::Add, lhs: v_dyn0, rhs: v_const3 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_sum)]);
+
+        f.verify().unwrap();
+        assert!(run(&mut f) > 0, "SROA must elide chained Rodata MemCpy/SlotCopy");
+        f.verify().unwrap();
+
+        let memcpys = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, Inst::MemCpy { .. } | Inst::SlotCopy { .. } | Inst::SlotLoad { .. }))
+            .count();
+        assert_eq!(
+            memcpys,
+            0,
+            "all 896B + 128B + 128B rodata copies and slot loads must vanish:\n{}",
+            crate::dump::text(&f)
+        );
+        assert!(f.slots.iter().all(|s| s.dead), "all 3 temporary schedule slots must be dead");
+    }
+
+    /// Soundness guard for `elide_readonly_rodata_slot_copies`: NEVER elide when the slot is later mutated,
+    /// its address escapes to a call, or a read is NOT dominated by the `MemCpy`.
+    #[test]
+    fn sroa_rodata_memcpy_elision_preserves_written_escaping_and_undominated_slots() {
+        let mut f = SsaFn::new(0, "rodata_soundness".into());
+        let b0 = f.new_block();
+        let b_then = f.new_block();
+        let b_merge = f.new_block();
+
+        let s_mut = f.new_slot(128, 8, 0);
+        let s_esc = f.new_slot(128, 8, 128);
+        let s_cond = f.new_slot(128, 8, 256);
+
+        let p_flag = f.new_val(Ty::I8);
+        let p_v = f.new_val(Ty::I64);
+        let ro = f.new_val(Ty::Ptr);
+        let a_mut = f.new_val(Ty::Ptr);
+        let a_esc = f.new_val(Ty::Ptr);
+        let a_cond = f.new_val(Ty::Ptr);
+        let r1 = f.new_val(Ty::I64);
+        let r2 = f.new_val(Ty::I64);
+        let sum = f.new_val(Ty::I64);
+
+        f.params = vec![(AbiReg::Gpr(0), Ty::I8, p_flag), (AbiReg::Gpr(1), Ty::I64, p_v)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_flag, ty: Ty::I8, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p_v, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::GlobalAddr { dst: ro, kind: GlobalKind::Rodata(1) },
+            // 1. Written after MemCpy
+            Inst::StackAddr { dst: a_mut, slot: s_mut, off: 0 },
+            Inst::MemCpy { dst: a_mut, src: ro, len: 128 },
+            Inst::SlotStore { ty: Ty::I64, slot: s_mut, off: 16, val: p_v },
+            // 2. Address escapes to Call
+            Inst::StackAddr { dst: a_esc, slot: s_esc, off: 0 },
+            Inst::MemCpy { dst: a_esc, src: ro, len: 128 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(42),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, a_esc)],
+                rets: vec![],
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ];
+        f.blocks[b0.index()].term = Terminator::BrIf { cond: p_flag, then_bb: b_then, else_bb: b_merge };
+        // 3. Undominated MemCpy in `b_then` read in `b_merge`
+        f.blocks[b_then.index()].insts = vec![
+            Inst::StackAddr { dst: a_cond, slot: s_cond, off: 0 },
+            Inst::MemCpy { dst: a_cond, src: ro, len: 128 },
+        ];
+        f.blocks[b_then.index()].term = Terminator::Jump(b_merge);
+        f.blocks[b_merge.index()].insts = vec![
+            Inst::SlotLoad { dst: r1, ty: Ty::I64, slot: s_mut, off: 0 },
+            Inst::SlotLoad { dst: r2, ty: Ty::I64, slot: s_cond, off: 0 },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: r1, rhs: r2 },
+        ];
+        f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+
+        f.verify().unwrap();
+        let _ = run(&mut f);
+        f.verify().unwrap();
+
+        let memcpys = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, Inst::MemCpy { .. }))
+            .count();
+        assert_eq!(
+            memcpys,
+            3,
+            "all 3 non-readonly/escaping/undominated MemCpys must be preserved:\n{}",
+            crate::dump::text(&f)
+        );
     }
 }

@@ -260,6 +260,65 @@ impl<'w> Solver<'w> {
         !self.opaque_hidden.is_empty()
     }
 
+    /// Registers a revealed `ck::UNEVAL -> ck::VALUE` const mapping (`CONST_TAG | list_id`) for post-analysis
+    /// lowering/monomorphization (e.g. impls over `const fn`-computed array lengths like `brotli-decompressor`'s
+    /// `HuffmanTable`), invalidating local goal caches if a new mapping is added.
+    pub fn reveal_const(&mut self, uneval: u32, value: u32) {
+        if uneval != value
+            && (uneval & value) & crate::consts::CONST_TAG != 0
+            && self.tcx.revealed_consts.insert(uneval, value) != Some(value)
+        {
+            self.cache_clear();
+        }
+    }
+
+    pub fn has_revealed_consts(&self) -> bool {
+        !self.tcx.revealed_consts.is_empty()
+    }
+
+    /// Collects all unique ground `ck::UNEVAL` consts (`CONST_TAG | list_id`, no free params) appearing in the
+    /// trait-ref headers of impls of `trait_def`. Callers with a const evaluator (e.g. `concorde-lower`) can evaluate
+    /// these and feed them back via [`Solver::reveal_const`] to disambiguate `Ambig` impl selection.
+    pub fn trait_impl_uneval_consts(&self, trait_def: u32) -> Vec<u32> {
+        use crate::consts::{CONST_TAG, ck};
+        let mut out = Vec::new();
+        let Some(&[lo, _, hi]) = self.w.tseg.get(trait_def as usize) else {
+            return out;
+        };
+        let mut stack = Vec::new();
+        let mut kids = Vec::new();
+        let mut seen = FxMap::<u32, ()>::default();
+        for &[_, _, rec] in &self.w.tent[lo as usize..hi as usize] {
+            let tref = self.w.impls[rec as usize].tref;
+            if tref == 0 || tref == UNSET {
+                continue;
+            }
+            stack.extend_from_slice(self.tcx.list(tref));
+            while let Some(x) = stack.pop() {
+                if x == 0 || x == UNSET {
+                    continue;
+                }
+                if x & CONST_TAG != 0 {
+                    let l = self.tcx.list(x & !CONST_TAG);
+                    if l.first() == Some(&ck::UNEVAL)
+                        && self.tcx.arg_flags(x) & tf::HAS_PARAM == 0
+                        && !out.contains(&x)
+                    {
+                        out.push(x);
+                    }
+                    continue;
+                }
+                if seen.insert(x, ()).is_some() {
+                    continue;
+                }
+                kids.clear();
+                self.tcx.kids(x, &mut kids);
+                stack.extend_from_slice(&kids);
+            }
+        }
+        out
+    }
+
     /// Sets the active crate visibility filter (`Some(k)` hides impls from crates unreachable from `k` in
     /// `World::crate_deps`; `None` sees all impls). Clears the goal caches (`nodes`, `cache`, `raw`) when the active
     /// crate changes so impl selection from one crate never leaks into another.
@@ -487,10 +546,12 @@ impl<'w> Solver<'w> {
         // Multi-round non-cycle base-only `EVAL`/`PROJ` sub-goals are published to `SharedGoalCache` so other
         // check workers and lowering shards reuse expensive shared subtrees in O(1).
         for i in before..self.nodes.len() {
-            if i as u32 == root {
+            if self.nodes[i].ans.status == Status::Err {
+                let k = self.nodes[i].key;
+                self.cache.remove(&k);
+            } else if i as u32 == root {
                 continue;
-            }
-            if self.nodes[i].cyc {
+            } else if self.nodes[i].cyc {
                 let k = self.nodes[i].key;
                 self.cache.remove(&k);
             } else if self.nodes[i].st == St::Done
@@ -563,6 +624,7 @@ impl<'w> Solver<'w> {
         if self.cfg.step_budget != STEP_BUDGET
             || self.cfg.max_depth != MAX_DEPTH
             || !self.opaque_hidden.is_empty()
+            || !self.tcx.revealed_consts.is_empty()
             || canon.len() > 4
             || (env != 0 && env as usize > self.table.envs.len())
             || !canon.iter().all(|&e| self.tcx.is_base_ty(e))
@@ -636,7 +698,7 @@ impl<'w> Solver<'w> {
         if cyc
             || ans.flags & af::CYCLE != 0
             || ans.status == Status::None
-            || (ans.status == Status::Err && matches!(ans.why, Why::Overflow | Why::Depth))
+            || ans.status == Status::Err
             || (matches!(op, op::PROJ | op::NORM)
                 && matches!(ans.status, Status::Ok | Status::Rigid)
                 && (ans.term == 0 || ans.term == UNSET))
@@ -778,10 +840,12 @@ impl<'w> Solver<'w> {
                 self.shared_put(sk, n.ans, n.taint, n.cyc);
             }
         }
-        if let Some(k) = rk {
+        let n = &self.nodes[g as usize];
+        if let Some(k) = rk
+            && n.ans.status != Status::Err
+        {
             self.raw.insert(k, (g, RawVars::from_slice(&vars)));
         }
-        let n = &self.nodes[g as usize];
         if op != op::NORM {
             self.last_taint = n.taint;
         }
@@ -1397,5 +1461,128 @@ mod tests {
         // Parameterized goals still prefer the env clause over impls.
         let sel_p = s.select(1, &[p0, p0], env);
         assert_eq!((sel_p.ans.status, sel_p.ans.cand), (Status::Ok, CandKind::Env));
+    }
+
+    #[test]
+    fn err_answers_never_poison_local_or_shared_cache_and_nested_opaques_reveal_transitively() {
+        let mut tcx = tcx();
+        let u8_ty = ty::UINT0;
+        let opaque_inner = tcx.mk_list_ty(tk::ALIAS_OPAQUE, 4, &[]);
+        let opaque_outer = tcx.mk_list_ty(tk::ALIAS_OPAQUE, 5, &[]);
+        let wrap_inner = tcx.adt(6, &[opaque_inner]);
+        let wrap_u8 = tcx.adt(6, &[u8_ty]);
+        let missing_proj = tcx.alias(2, &[u8_ty]);
+        tcx.freeze();
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),    // 1: Tr
+                (dk::ASSOC_TY, 1, 2), // 2: Tr::Out (no impl for u8 -> Err(Child))
+                (dk::FN, 0, 3),       // 3: fn
+                (dk::TY_ALIAS, 3, 4), // 4: opaque_inner
+                (dk::TY_ALIAS, 3, 5), // 5: opaque_outer
+                (dk::STRUCT, 0, 6),   // 6: Wrap<T>
+            ],
+            &[0, 1, 1, 0, 0, 0, 1],
+        );
+        wb.lang(1, lk::ITERATOR);
+        let w = wb.build();
+
+        // 1. `Status::Err` (including `Why::Child`, not just `Overflow`/`Depth`) must NEVER enter `SharedGoalCache`,
+        //    `self.cache`, or `self.raw`.
+        let mut s = Solver::new(&w, tcx.clone());
+        let bad = s.normalize(missing_proj, 0);
+        assert_eq!(bad.ans.status, Status::Err);
+        assert_eq!(tcx.shared_goals.len(), 0, "Status::Err must never pollute SharedGoalCache!");
+        assert!(s.raw.is_empty(), "Status::Err root must never be cached in self.raw!");
+
+        // 2. Nested revealed opaques (`opaque_outer -> Wrap<opaque_inner>`, `opaque_inner -> u8`) must resolve
+        //    transitively to `Wrap<u8>` in a single `normalize` call.
+        s.reveal_opaque(opaque_outer, wrap_inner);
+        s.reveal_opaque(opaque_inner, u8_ty);
+        let norm = s.normalize(opaque_outer, 0);
+        assert_eq!((norm.ans.status, norm.ans.term), (Status::Ok, wrap_u8));
+    }
+
+    #[test]
+    fn reveal_const_disambiguates_multiple_uneval_array_len_impls() {
+        use crate::consts::{CONST_TAG, ck};
+        let mut tcx = tcx();
+        let hcode = tcx.adt(3, &[]);
+        let c_lit = tcx.intern_list(&[ck::UNEVAL, 10, 0, 1]);
+        let c_ic = tcx.intern_list(&[ck::UNEVAL, 11, 0, 1]);
+        let c_256 = tcx.intern_list(&[ck::VALUE, ty::UINT0 + 5, 256, 0]);
+        let c_632 = tcx.intern_list(&[ck::VALUE, ty::UINT0 + 5, 632, 0]);
+        let c_1080 = tcx.intern_list(&[ck::VALUE, ty::UINT0 + 5, 1080, 0]);
+        let c_999 = tcx.intern_list(&[ck::VALUE, ty::UINT0 + 5, 999, 0]);
+
+        let arr_lit = tcx.mk(tk::ARRAY, hcode, c_lit);
+        let arr_ic = tcx.mk(tk::ARRAY, hcode, c_ic);
+        let arr_256 = tcx.mk(tk::ARRAY, hcode, c_256);
+        let arr_632 = tcx.mk(tk::ARRAY, hcode, c_632);
+        let arr_1080 = tcx.mk(tk::ARRAY, hcode, c_1080);
+        let arr_999 = tcx.mk(tk::ARRAY, hcode, c_999);
+
+        let tr_lit = tcx.intern_list(&[arr_lit]);
+        let tr_ic = tcx.intern_list(&[arr_ic]);
+        let tr_256 = tcx.intern_list(&[arr_256]);
+        tcx.freeze();
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),    // 1: HuffmanTable
+                (dk::ASSOC_FN, 1, 2), // 2: HuffmanTable::entry
+                (dk::STRUCT, 0, 3),   // 3: HuffmanCode
+                (dk::IMPL, 0, 4),     // 4: impl for [HuffmanCode; LITERAL_TABLE_WINDOW]
+                (dk::ASSOC_FN, 4, 2), // 5: entry (lit)
+                (dk::IMPL, 0, 6),     // 6: impl for [HuffmanCode; INSERT_COPY_TABLE_WINDOW]
+                (dk::ASSOC_FN, 6, 2), // 7: entry (ic)
+                (dk::IMPL, 0, 8),     // 8: impl for [HuffmanCode; 256]
+                (dk::ASSOC_FN, 8, 2), // 9: entry (256)
+                (dk::CONST, 0, 10),   // 10: LITERAL_TABLE_WINDOW
+                (dk::CONST, 0, 11),   // 11: INSERT_COPY_TABLE_WINDOW
+            ],
+            &[0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        wb.imp(imp(&tcx, 4, 1, arr_lit, tr_lit, 0));
+        wb.imp(imp(&tcx, 6, 1, arr_ic, tr_ic, 0));
+        wb.imp(imp(&tcx, 8, 1, arr_256, tr_256, 0));
+        wb.w.assoc.insert((4, super::super::world::NS_VALUE | 2), 5);
+        wb.w.assoc.insert((6, super::super::world::NS_VALUE | 2), 7);
+        wb.w.assoc.insert((8, super::super::world::NS_VALUE | 2), 9);
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        // Before revealing consts, both UNEVAL impls match `[HuffmanCode; 632]` -> Ambig.
+        assert_eq!(
+            s.resolve_instance(2, &[arr_632], 0),
+            super::super::resolve::Instance::Unresolved(Status::Ambig, Why::None)
+        );
+        let unevals = s.trait_impl_uneval_consts(1);
+        assert_eq!(unevals.len(), 2);
+        assert!(unevals.contains(&(CONST_TAG | c_lit)));
+        assert!(unevals.contains(&(CONST_TAG | c_ic)));
+
+        // Reveal both evaluated consts -> every concrete size resolves unambiguously to its exact impl!
+        s.reveal_const(CONST_TAG | c_lit, CONST_TAG | c_632);
+        s.reveal_const(CONST_TAG | c_ic, CONST_TAG | c_1080);
+        assert_eq!(
+            s.resolve_instance(2, &[arr_632], 0),
+            super::super::resolve::Instance::Item { def: 5, args: vec![] }
+        );
+        assert_eq!(
+            s.resolve_instance(2, &[arr_1080], 0),
+            super::super::resolve::Instance::Item { def: 7, args: vec![] }
+        );
+        assert_eq!(
+            s.resolve_instance(2, &[arr_256], 0),
+            super::super::resolve::Instance::Item { def: 9, args: vec![] }
+        );
+        assert!(matches!(
+            s.resolve_instance(2, &[arr_999], 0),
+            super::super::resolve::Instance::Unresolved(Status::No, _)
+        ));
     }
 }

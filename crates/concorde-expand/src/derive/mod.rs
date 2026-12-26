@@ -189,19 +189,33 @@ fn projections(ex: &Expander, f: usize, tparams: &[String], out: &mut Vec<String
         if a.kind(c) != k::FIELD || ex.is_dead(c) {
             continue;
         }
-        let (lo, hi) = (a.tok_lo[c] as usize, a.tok_hi[c] as usize);
+        // Scan only the field's type subtree (skipping attributes, field name, and the `:` separator) and reject
+        // `::T::Name` / `foo::T::Name` by checking for two colons (`::`) before `i`, not one (`:` in `field: T::A`).
+        let Some(ty) = a.children(c).filter(|&x| a.kind(x) != k::ATTR && a.kind(x) != k::CONST_INIT).last() else {
+            continue;
+        };
+        let (lo, hi) = (a.tok_lo[ty] as usize, a.tok_hi[ty] as usize);
         for i in lo..hi.saturating_sub(3) {
             if t.kind[i] == kind::IDENT
                 && t.kind[i + 1] == kind::PUNCT
                 && t.aux[i + 1] == b':' as u32
+                && t.kind[i + 2] == kind::PUNCT
                 && t.aux[i + 2] == b':' as u32
                 && t.kind[i + 3] == kind::IDENT
             {
                 let bytes = ex.syms.text(&ex.src, t.aux[i]);
+                let preceded_by_path_sep = i >= lo + 2
+                    && t.kind[i - 1] == kind::PUNCT
+                    && t.aux[i - 1] == b':' as u32
+                    && t.kind[i - 2] == kind::PUNCT
+                    && t.aux[i - 2] == b':' as u32;
                 if let Some(tp) = tparams.iter().find(|tp| tp.as_bytes() == bytes)
-                    && (i == lo || !(t.kind[i - 1] == kind::PUNCT && t.aux[i - 1] == b':' as u32))
+                    && !preceded_by_path_sep
                 {
-                    out.push(format!("{tp}::{}", ex.sym_text(t.aux[i + 3])));
+                    let proj = format!("{tp}::{}", ex.sym_text(t.aux[i + 3]));
+                    if !out.contains(&proj) {
+                        out.push(proj);
+                    }
                 }
             }
         }

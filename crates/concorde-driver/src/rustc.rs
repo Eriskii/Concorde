@@ -360,6 +360,12 @@ pub enum Job {
     Build(Box<Cfg>, Outputs),
 }
 
+struct DeferredManifest {
+    base: libs::Manifest,
+    root: PathBuf,
+    src: String,
+}
+
 /// The outputs of a compiled build besides the executable (dep-info, artifact notices, and any deferred `.rmeta`/`.rlib`
 /// manifests).
 pub struct Outputs {
@@ -367,23 +373,29 @@ pub struct Outputs {
     dep_info: Option<PathBuf>,
     exe: PathBuf,
     emit_kind: &'static str,
-    extra_manifests: Vec<(PathBuf, &'static str, String)>,
+    deferred_manifest: Option<DeferredManifest>,
+    extra_manifests: Vec<(PathBuf, &'static str)>,
 }
 
 impl Outputs {
-    /// After a successful build: writes any deferred manifests, the dep-info naming `files` (the crate's sources), and
-    /// the artifact notices.
+    /// After a successful build: builds and writes any deferred manifests (reusing `files` from the front end without
+    /// a redundant pre-build `modwalk`), writes the dep-info naming `files`, and emits the artifact notices.
     pub fn finish(&self, files: &[PathBuf]) -> Result<(), String> {
-        for (p, kind, text) in &self.extra_manifests {
-            std::fs::write(p, text).map_err(|e| format!("{}: {e}", p.display()))?;
-            self.report.artifact(p, kind);
+        if !self.extra_manifests.is_empty()
+            && let Some(dm) = &self.deferred_manifest
+        {
+            let text = libs::finalize_manifest_for_files(&dm.base, &dm.root, &dm.src, files).to_text();
+            for (p, kind) in &self.extra_manifests {
+                std::fs::write(p, &text).map_err(|e| format!("{}: {e}", p.display()))?;
+                self.report.artifact(p, kind);
+            }
         }
         if let Some(d) = &self.dep_info {
             let mut targets: Vec<PathBuf> = Vec::with_capacity(self.extra_manifests.len() + 1);
             if self.emit_kind == "link" {
                 targets.push(self.exe.clone());
             }
-            targets.extend(self.extra_manifests.iter().map(|(p, _, _)| p.clone()));
+            targets.extend(self.extra_manifests.iter().map(|(p, _)| p.clone()));
             if targets.is_empty() {
                 targets.push(self.exe.clone());
             }
@@ -681,30 +693,31 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     cfg.output_kind = output_kind;
     cfg.check_only = check_only;
     let need_manifest = check_only || wants("metadata") || types.iter().any(|t| matches!(t.as_str(), "lib" | "rlib"));
-    let manifest_text = if need_manifest {
+    let deferred_manifest = if need_manifest {
         let root = std::fs::canonicalize(&cfg.file).map_err(|e| fail(format!("{}: {e}", cfg.file)))?;
-        Some(libs::manifest_of_src(&cfg, primary_ty, &root, &src).map_err(fail)?.to_text())
+        let base = libs::manifest_base_of_src(&cfg, primary_ty, &root, &src);
+        Some(DeferredManifest { base, root, src: src.clone() })
     } else {
         None
     };
-    let mut extra_manifests: Vec<(PathBuf, &'static str, String)> = Vec::new();
+    let mut extra_manifests: Vec<(PathBuf, &'static str)> = Vec::new();
     let (exe, emit_kind) = if check_only {
         // `cargo check` (`--emit=metadata` without `link`): runs front + typeck + NLL borrowck, skips lower + codegen.
         let meta = meta_path();
-        if let Some(text) = manifest_text {
-            extra_manifests.push((meta.clone(), "metadata", text));
+        if deferred_manifest.is_some() {
+            extra_manifests.push((meta.clone(), "metadata"));
         }
         (meta, "metadata")
     } else {
         let exe = explicit("link").unwrap_or_else(|| named(file_name(primary_ty, &name, &extra, cfg.target), ""));
-        if let Some(text) = manifest_text {
+        if deferred_manifest.is_some() {
             if wants("metadata") {
-                extra_manifests.push((meta_path(), "metadata", text.clone()));
+                extra_manifests.push((meta_path(), "metadata"));
             }
             for ty in types.iter().filter(|t| matches!(t.as_str(), "lib" | "rlib")) {
                 let p = named(file_name(ty, &name, &extra, cfg.target), "");
-                if !extra_manifests.iter().any(|(ep, _, _)| *ep == p) {
-                    extra_manifests.push((p, "link", text.clone()));
+                if !extra_manifests.iter().any(|(ep, _)| *ep == p) {
+                    extra_manifests.push((p, "link"));
                 }
             }
         }
@@ -712,7 +725,7 @@ pub fn job(args: &[String]) -> Result<Job, (Report, String)> {
     };
     cfg.out = exe.to_string_lossy().into_owned();
     cfg.user_src = Some(src);
-    Ok(Job::Build(Box::new(cfg), Outputs { report, dep_info, exe, emit_kind, extra_manifests }))
+    Ok(Job::Build(Box::new(cfg), Outputs { report, dep_info, exe, emit_kind, deferred_manifest, extra_manifests }))
 }
 
 /// rustc's E0554 on a stable toolchain: `#![feature]` (also through a `cfg_attr` that holds) in a crate root, unless

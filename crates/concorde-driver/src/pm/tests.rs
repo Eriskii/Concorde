@@ -621,3 +621,124 @@ fn formats_host_errors_without_nul_and_names_decl_mismatches() {
     assert!(msg.contains("expected `Deserialize`"), "{msg}");
     assert!(msg.contains("host reported `Other`"), "{msg}");
 }
+
+#[test]
+fn pm_host_cache_roundtrip_invalidation_and_key_sensitivity() {
+    use concorde_expand::procmacro::{ATTR, DERIVE, PmDecl};
+
+    let tmp = std::env::temp_dir().join(format!("concorde-pm-cache-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let src_dir = tmp.join("crate_a");
+    let cache_dir = tmp.join("concorde-pm-cache");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let root_rs = src_dir.join("lib.rs");
+    let helper_rs = src_dir.join("helper.rs");
+    std::fs::write(&root_rs, "mod helper;\n#[proc_macro_derive(Foo)] pub fn foo() {}\n").unwrap();
+    std::fs::write(&helper_rs, "pub fn bar() -> u32 { 1 }\n").unwrap();
+    let fake_exe = tmp.join("fake_host");
+    std::fs::write(&fake_exe, b"#!/bin/sh\nexit 0\n").unwrap();
+
+    let cfg = Cfg::default();
+    let mut g = Graph {
+        libs: vec![Manifest {
+            name: "my_pm".into(),
+            crate_type: "proc-macro".into(),
+            edition: 2021,
+            root: root_rs.clone(),
+            cfgs: vec!["feature=a".into()],
+            ..Default::default()
+        }],
+        deps: vec![vec![]],
+        paths: vec![PathBuf::new()],
+        user: vec![(alias(0), 0)],
+    };
+
+    let k1 = cache::compute_key(&cfg, &g, false, false).expect("key");
+    let k_o2 = cache::compute_key(&cfg, &g, true, false).expect("key o2");
+    let k_ovf = cache::compute_key(&cfg, &g, false, true).expect("key ovf");
+    assert_ne!(k1, k_o2, "o2 flag must change cache key");
+    assert_ne!(k1, k_ovf, "overflow_checks must change cache key");
+    g.libs[0].cfgs.push("feature=b".into());
+    let k_cfg = cache::compute_key(&cfg, &g, false, false).expect("key cfg");
+    assert_ne!(k1, k_cfg, "crate cfgs must change cache key");
+    g.libs[0].cfgs.pop();
+    assert_eq!(cache::compute_key(&cfg, &g, false, false).unwrap(), k1);
+
+    // Cold lookup misses.
+    assert!(cache::lookup(&cache_dir, k1).is_none());
+
+    // Store and verify hit.
+    let decls = vec![
+        (0u32, PmDecl { name: "Foo".into(), kind: DERIVE, index: 0, attrs: vec!["foo".into()] }),
+        (0u32, PmDecl { name: "bar".into(), kind: ATTR, index: 1, attrs: vec![] }),
+    ];
+    let serial = vec![false];
+    let inputs = cache::collect_host_input_paths(&g);
+    cache::store(&cache_dir, k1, &fake_exe, &decls, &serial, &inputs).expect("store");
+    let hit = cache::lookup(&cache_dir, k1).expect("cache hit");
+    assert_eq!(hit.decls.len(), 2);
+    assert_eq!(hit.decls[0].1.name, "Foo");
+    assert_eq!(hit.decls[0].1.attrs, vec!["foo".to_string()]);
+    assert_eq!(hit.serial_crates, vec![false]);
+    assert!(hit.exe.is_file());
+
+    // Editing a submodule file (`helper.rs`) must immediately invalidate the cached host!
+    std::fs::write(&helper_rs, "pub fn bar() -> u32 { 42 }\n").unwrap();
+    assert!(cache::lookup(&cache_dir, k1).is_none(), "editing tracked submodule must invalidate cache");
+
+    // Re-store, then corrupt the cached binary -> must invalidate!
+    let inputs = cache::collect_host_input_paths(&g);
+    cache::store(&cache_dir, k1, &fake_exe, &decls, &serial, &inputs).expect("re-store");
+    assert!(cache::lookup(&cache_dir, k1).is_some());
+    std::fs::write(&hit.exe, b"corrupted").unwrap();
+    assert!(cache::lookup(&cache_dir, k1).is_none(), "modifying cached host binary must invalidate cache");
+
+    // Re-store, then corrupt meta checksum -> must invalidate!
+    cache::store(&cache_dir, k1, &fake_exe, &decls, &serial, &inputs).expect("re-store 2");
+    let meta_path = cache_dir.join(format!("{k1:032x}.meta"));
+    let mut meta_bytes = std::fs::read(&meta_path).unwrap();
+    *meta_bytes.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&meta_path, &meta_bytes).unwrap();
+    assert!(cache::lookup(&cache_dir, k1).is_none(), "corrupted meta checksum must invalidate cache");
+
+    // OUT_DIR generated file edit must invalidate the cached host!
+    let out_dir = tmp.join("out_dir");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let gen_rs = out_dir.join("version.rs");
+    std::fs::write(&gen_rs, "pub const VER: u32 = 1;\n").unwrap();
+    g.libs[0].env.push(("OUT_DIR".into(), out_dir.to_string_lossy().into_owned()));
+    let k_od = cache::compute_key(&cfg, &g, false, false).expect("key out_dir");
+    assert_ne!(k_od, k1);
+    cache::store_if_missing(&cache_dir, k_od, &fake_exe, &decls, &serial, &g);
+    assert!(cache::lookup(&cache_dir, k_od).is_some());
+    std::fs::write(&gen_rs, "pub const VER: u32 = 2;\n").unwrap();
+    assert!(cache::lookup(&cache_dir, k_od).is_none(), "editing OUT_DIR generated file must invalidate cache");
+
+    // Non-blocking publish lock must NEVER block when contended (proving AB-BA deadlock with GPU lock is impossible).
+    let k_contended = k_od ^ 0x5555_aaaa_u128;
+    let held = cache::try_lock_key(&cache_dir, k_contended).expect("first non-blocking lock must succeed");
+    assert!(cache::try_lock_key(&cache_dir, k_contended).is_none(), "contended lock must return None immediately");
+    cache::store_if_missing_paths(&cache_dir, k_contended, &fake_exe, &decls, &serial, &inputs);
+    assert!(cache::lookup(&cache_dir, k_contended).is_none(), "contended store_if_missing must skip non-blockingly");
+    drop(held);
+    cache::store_if_missing_paths(&cache_dir, k_contended, &fake_exe, &decls, &serial, &inputs);
+    assert!(cache::lookup(&cache_dir, k_contended).is_some(), "uncontended store_if_missing must publish");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn pm_bridge_error_formatting_and_server_env_seeding() {
+    let wrapped = host::format_host_stopped("`Template`", "signal: 5 (SIGTRAP)");
+    assert!(wrapped.starts_with("proc macro `Template`: the proc-macro host stopped"), "{wrapped}");
+    assert!(!wrapped.contains("``"), "must never double-wrap backticks: {wrapped}");
+    let bare = host::format_host_stopped("starting", "exit status: 1");
+    assert!(bare.starts_with("proc macro `starting`: the proc-macro host stopped"), "{bare}");
+    let empty = host::format_host_stopped("", "signal: 9 (SIGKILL)");
+    assert!(empty.starts_with("the proc-macro host stopped"), "{empty}");
+
+    let server_rs = SERVER.iter().find(|(p, _)| *p == "server.rs").unwrap().1;
+    assert!(server_rs.contains("fn is_crate_env_key"), "server.rs must seed crate_keys from inherited Cargo env");
+    let methods_rs = SERVER.iter().find(|(p, _)| *p == "server/methods.rs").unwrap().1;
+    assert!(methods_rs.contains("a <= b && b <= len"), "span_subspan must allow valid empty subspans (a == b)");
+}

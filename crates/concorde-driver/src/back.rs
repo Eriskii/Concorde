@@ -789,11 +789,15 @@ pub(crate) fn back(
     } else {
         vec![]
     };
-    let lo = lw.opts(roots, shards, keep || capture_inc);
+    let lo = lw.opts(roots, shards, keep);
     crate::devaids::lower_repeat(&env, &sess, prov, &world.ctx, &lo);
     let pre_native = crate::generate::start_pre_native(cfg, cr, &link_frameworks);
     let span = trace::span("lower");
-    let (m, mut ls) = concorde_lower::lower_all(env, sess, prov, m, &lo)?;
+    let (m, mut ls) = if use_inc_patch_lower(capture_inc, keep) {
+        concorde_lower::worklist::lower_all_for_inc(env, sess, prov, m, &lo)?
+    } else {
+        concorde_lower::lower_all(env, sess, prov, m, &lo)?
+    };
     if let Some(b) = bck.as_ref() {
         b.promote();
     }
@@ -1409,6 +1413,14 @@ pub(crate) fn is_high_mem_world(total_body_defs: usize, over_rss_half: bool) -> 
     total_body_defs > 350_000 || over_rss_half
 }
 
+/// Whether standalone incremental capture (`capture_inc && !keep`) routes through `lower_all_for_inc` so `Prior`
+/// metadata is captured for `BodyOnly` `PatchMap` / resident JIT patching while still running strictly intra-function
+/// peephole (`x19..x26` pinning, `x12..x15` BB cache, frameless leaves, stack-slot compaction) on the executable.
+#[inline]
+pub(crate) fn use_inc_patch_lower(capture_inc: bool, keep: bool) -> bool {
+    capture_inc && !keep
+}
+
 /// Whether heavy incremental snapshot capture (`PriorPack`/`CheckedPack`/`PatchMap`) should run for this build:
 /// always honored when the user explicitly passed `--incremental`, and automatically active on workspaces up to
 /// `350_000` body defs (covering `rustc` ~210k and large workspaces) while skipping under high memory pressure
@@ -1455,7 +1467,7 @@ fn pass2_skip_crates(
 mod tests {
     use super::{
         compact_body_for_disk_inc, eager_own_only, is_high_mem_world, pass2_skip_crates, should_bg_reclaim_prep,
-        should_capture_heavy_inc, use_main_only_lower, use_on_demand,
+        should_capture_heavy_inc, use_inc_patch_lower, use_main_only_lower, use_on_demand,
     };
     use crate::pipeline::{Cfg, OutputKind};
 
@@ -1552,6 +1564,12 @@ mod tests {
         assert!(should_capture_heavy_inc(false, 350_000, false));
         assert!(!should_capture_heavy_inc(false, 350_001, false));
         assert!(!should_capture_heavy_inc(false, 60_000, true));
+        // Standalone incremental capture uses `lower_all_for_inc` (peephole ON, `Prior` captured); shared-world host
+        // reuse (`keep == true`) keeps `m` untouched for the target program's `lower_all`.
+        assert!(use_inc_patch_lower(true, false));
+        assert!(!use_inc_patch_lower(false, false));
+        assert!(!use_inc_patch_lower(true, true));
+        assert!(!use_inc_patch_lower(false, true));
     }
 
     #[test]

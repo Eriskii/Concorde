@@ -3,7 +3,7 @@
 use super::{CONST_ITEM, is_expr, is_type};
 use super::super::synth::PathRes;
 use concorde_resolve::Resolved;
-use concorde_resolve::consts::{ABSENT, NS_VALUE, dk, res, slot};
+use concorde_resolve::consts::{ABSENT, NS_TYPE, NS_VALUE, dk, res, slot};
 use concorde_syntax::ast as k;
 use concorde_ty::consts::{CONST_TAG, ck, tk};
 use concorde_ty::dump::Dump;
@@ -61,10 +61,35 @@ fn prim_layout(name: &str) -> Option<(u64, u64)> {
     Some((s, s))
 }
 
+/// Size and alignment of a primitive `Tcx` type on all 64-bit 1.0 targets.
+fn ty_prim_layout(tcx: &Tcx, t: u32) -> Option<(u64, u64)> {
+    if t == 0 || t as usize >= tcx.n_ents() {
+        return None;
+    }
+    let s = match tcx.ent(t) {
+        [tk::INT | tk::UINT, 0, ..] | [tk::BOOL, ..] => 1,
+        [tk::INT | tk::UINT, 1, ..] | [tk::FLOAT, 0, ..] => 2,
+        [tk::INT | tk::UINT, 2, ..] | [tk::FLOAT, 1, ..] | [tk::CHAR, ..] => 4,
+        [tk::INT | tk::UINT, 3 | 5, ..] | [tk::FLOAT, 2, ..] => 8,
+        [tk::INT | tk::UINT, 4, ..] | [tk::FLOAT, 3, ..] => 16,
+        _ => return None,
+    };
+    Some((s, s))
+}
+
 /// `toks` with every `size_of::<T>()` and `align_of::<T>()` of a primitive `T` (bare, `mem::`, `core::mem::`,
 /// `std::mem::`, or with a leading `::`, and `T` in a group) replaced by its value: zerovec's
 /// `impl RawBytesULE<{ size_of::<$unsigned>() }>`, a header that has no body to evaluate an anonymous const in.
 pub(super) fn fold_prim_layout(toks: &[String]) -> std::borrow::Cow<'_, [String]> {
+    fold_prim_layout_with(toks, &|_| None)
+}
+
+/// Like [`fold_prim_layout`], also consulting `lookup_ty` for in-scope primitive type aliases
+/// (e.g. `type Chunk = u32; const BITS: usize = 8 * mem::size_of::<Chunk>();` in `percent-encoding`).
+fn fold_prim_layout_with<'a>(
+    toks: &'a [String],
+    lookup_ty: &dyn Fn(&str) -> Option<(u64, u64)>,
+) -> std::borrow::Cow<'a, [String]> {
     if !toks.iter().any(|t| matches!(t.as_str(), "size_of" | "align_of")) {
         return std::borrow::Cow::Borrowed(toks);
     }
@@ -79,7 +104,8 @@ pub(super) fn fold_prim_layout(toks: &[String]) -> std::borrow::Cow<'_, [String]
                 [":", ":", "<", "(", t, ")", ">", "(", ")", ..] => (*t, 9),
                 _ => ("", 0),
             };
-            if let Some((size, align)) = prim_layout(ty) {
+            if let Some((size, align)) = prim_layout(ty).or_else(|| (!ty.is_empty()).then(|| lookup_ty(ty)).flatten())
+            {
                 // Only fold bare `size_of`/`align_of`, `mem::`, `[::]core::mem::`, or `[::]std::mem::` (never
                 // arbitrary user paths like `my_mod::size_of::<u32>()` or method calls `x.size_of::<u32>()`).
                 let is_sep = |s: &str| s == ":" || s == ".";
@@ -140,11 +166,15 @@ pub(super) fn eval_const_span(
         return const_item_value_depth(d, w, tcx, it, depth + 1).map(i128::from);
     }
     let (toks, start) = span_tokens(d, t0, t1);
-    let folded = fold_prim_layout(&toks);
     let symbol = |name: &str| {
         let i = start + toks.iter().position(|s| s == name)?;
         (lex.kind.as_slice()[i] == concorde_lex::TokenKind::Ident as u8).then(|| lex.aux.as_slice()[i])
     };
+    let folded = fold_prim_layout_with(&toks, &|name| {
+        let sym = symbol(name)?;
+        let alias = lookup_mod_def(d.r, module, NS_TYPE, sym, |def| w.kind(def) == dk::TY_ALIAS)?;
+        ty_prim_layout(tcx, w.ty_of[alias as usize])
+    });
     // Query only consumed const values (skipping `as`, cast types, and module prefixes) and memoize per def.
     let values = std::cell::RefCell::new(Vec::<(u32, u64)>::new());
     concorde_ty::const_expr::eval_with(&folded, &|name| {

@@ -1907,3 +1907,397 @@ pub fn curl_socket_ptr(m: &mut Multi) -> *const u8 {
         "`&*m.data as *const _` must resolve to `*const MultiData` (ADT)"
     );
 }
+
+/// Wave 122 ecosystem type-check regressions (`askama_derive`, `tokio-util`, `nom-7`, `nom-8`,
+/// `percent-encoding`, `num-bigint`, `ordered-float`, `tinyvec`, `sha2`/`aes`, `async-channel`).
+#[test]
+fn wave122_ecosystem_check_regressions() {
+    let src = r#"
+use core::future::Future;
+use core::marker::PhantomData;
+use core::ops::{Add, AddAssign, Div, Shl};
+use core::pin::Pin;
+
+// 1. askama_derive: `impl<R> AddAssign<R> where Self: Add<R, Output = Self>` must resolve `*h += 1` to `usize`.
+#[derive(Copy, Clone)]
+pub struct SizeHint(usize, Option<usize>);
+impl Add<usize> for SizeHint {
+    type Output = Self;
+    fn add(self, rhs: usize) -> Self { SizeHint(self.0 + rhs, self.1.map(|x| x + rhs)) }
+}
+impl Add<SizeHint> for SizeHint {
+    type Output = Self;
+    fn add(self, rhs: SizeHint) -> Self { SizeHint(self.0 + rhs.0, None) }
+}
+impl<R> AddAssign<R> for SizeHint where Self: Add<R, Output = Self> {
+    fn add_assign(&mut self, rhs: R) { *self = *self + rhs; }
+}
+pub fn askama_add_assign(h: &mut SizeHint) {
+    *h += 1;
+}
+
+// 2. tokio-util: `this.boxed = Pin::from(boxed)` must wait for `Pin<?P>: From<Box<F>>` before unsizing.
+pub struct ReusableBox<T> {
+    boxed: Pin<Box<dyn Future<Output = T> + Send>>,
+}
+pub fn tokio_util_pin_from<F: Future + Send + 'static>(this: &mut ReusableBox<F::Output>, boxed: Box<F>) {
+    this.boxed = Pin::from(boxed);
+}
+
+// 3. nom-7.1.3: `where P: Fn(Self::Item) -> bool` inside `impl<T: InputIter> InputTakeAtPosition for T`.
+pub mod m_nom7 {
+    pub trait InputIter {
+        type Item;
+        fn position<P>(&self, predicate: P) -> Option<usize> where P: Fn(Self::Item) -> bool;
+    }
+    pub trait InputTakeAtPosition: Sized {
+        type Item;
+        fn split_at_position<P>(&self, predicate: P) -> Option<usize> where P: Fn(Self::Item) -> bool;
+    }
+    impl<T: InputIter> InputTakeAtPosition for T {
+        type Item = <T as InputIter>::Item;
+        fn split_at_position<P>(&self, predicate: P) -> Option<usize> where P: Fn(Self::Item) -> bool {
+            self.position(predicate)
+        }
+    }
+}
+
+// 4. nom-8.0.0: nested GAT `OM::Output::map(o, Some)` & `OM::Output::bind(|| None)`.
+pub trait Mode {
+    type Output<T>;
+    fn bind<T, F: FnOnce() -> T>(f: F) -> Self::Output<T>;
+    fn map<T, U, F: FnOnce(T) -> U>(x: Self::Output<T>, f: F) -> Self::Output<U>;
+}
+pub trait OutputMode {
+    type Output: Mode;
+    type Error: Mode;
+}
+pub struct Check;
+impl Mode for Check {
+    type Output<T> = ();
+    fn bind<T, F: FnOnce() -> T>(_f: F) {}
+    fn map<T, U, F: FnOnce(T) -> U>(_x: (), _f: F) {}
+}
+pub struct OutputM<O, E>(PhantomData<(O, E)>);
+impl<O: Mode, E: Mode> OutputMode for OutputM<O, E> {
+    type Output = O;
+    type Error = E;
+}
+pub type PResult<OM, I, O, E> = Result<(I, <<OM as OutputMode>::Output as Mode>::Output<O>), E>;
+pub trait Parser<I> {
+    type Output;
+    type Error;
+    fn process<OM: OutputMode>(&mut self, input: I) -> PResult<OM, I, Self::Output, Self::Error>;
+}
+pub struct Opt<F>(pub F);
+pub mod m_nom8 {
+    use super::*;
+    impl<I: Clone, F: Parser<I>> Parser<I> for Opt<F> {
+        type Output = Option<<F as Parser<I>>::Output>;
+        type Error = <F as Parser<I>>::Error;
+        fn process<OM: OutputMode>(&mut self, input: I) -> PResult<OM, I, Self::Output, Self::Error> {
+            let i = input.clone();
+            match self.0.process::<OutputM<OM::Output, Check>>(input) {
+                Ok((i, o)) => Ok((i, OM::Output::map(o, Some))),
+                Err(_) => Ok((i, OM::Output::bind(|| None))),
+            }
+        }
+    }
+}
+
+// 5. percent-encoding: `type Chunk = u32; const BITS: usize = 8 * mem::size_of::<Chunk>();`.
+type Chunk = u32;
+const ASCII_RANGE_LEN: usize = 0x80;
+const BITS_PER_CHUNK: usize = 8 * core::mem::size_of::<Chunk>();
+pub struct AsciiSet {
+    pub mask: [Chunk; ASCII_RANGE_LEN / BITS_PER_CHUNK],
+}
+pub fn percent_encoding_set() -> AsciiSet {
+    AsciiSet { mask: [0; 4] }
+}
+
+// 6. num-bigint + ordered-float: chained binops whose LHS projection resolves in phase 2.
+#[derive(Copy, Clone, PartialEq)]
+pub struct BigU(u64);
+impl Shl<i32> for BigU {
+    type Output = BigU;
+    fn shl(self, rhs: i32) -> BigU { BigU(self.0 << rhs) }
+}
+impl Add<BigU> for BigU {
+    type Output = BigU;
+    fn add(self, rhs: BigU) -> BigU { BigU(self.0 + rhs.0) }
+}
+impl Div<u32> for BigU {
+    type Output = BigU;
+    fn div(self, rhs: u32) -> BigU { BigU(self.0 / rhs as u64) }
+}
+impl Div<BigU> for BigU {
+    type Output = BigU;
+    fn div(self, rhs: BigU) -> BigU { BigU(self.0 / rhs.0) }
+}
+pub fn num_bigint_chained(s: BigU, q: BigU) -> BigU {
+    let t = (s << 1) + q;
+    t / 3u32
+}
+
+#[derive(Copy, Clone)]
+pub struct OrdF<T>(pub T);
+impl Add<f64> for OrdF<f64> {
+    type Output = OrdF<f64>;
+    fn add(self, rhs: f64) -> OrdF<f64> { OrdF(self.0 + rhs) }
+}
+impl Add<OrdF<f64>> for OrdF<f64> {
+    type Output = OrdF<f64>;
+    fn add(self, rhs: OrdF<f64>) -> OrdF<f64> { OrdF(self.0 + rhs.0) }
+}
+impl PartialEq<f64> for OrdF<f64> {
+    fn eq(&self, other: &f64) -> bool { self.0 == *other }
+}
+impl PartialEq<OrdF<f64>> for OrdF<f64> {
+    fn eq(&self, other: &OrdF<f64>) -> bool { self.0 == other.0 }
+}
+pub fn ordered_float_eq() -> bool {
+    OrdF(0.0) + 0.0 == 0.0
+}
+
+// 7. tinyvec: `&[][..] as &[i32]` empty-slice cast infers element type.
+pub fn tinyvec_empty_slice_cast(s: &[i32]) -> bool {
+    s == (&[][..] as &[i32])
+}
+
+// 8. sha2 / aes (hybrid-array): GAT equality `where U: ArraySize<ArrayType<T> = [T; N]>`.
+pub trait ArraySize {
+    type ArrayType<T>;
+}
+pub struct U64;
+impl ArraySize for U64 {
+    type ArrayType<T> = [T; 64];
+}
+pub struct Array<T, U: ArraySize>(pub U::ArrayType<T>);
+impl<T, U, const N: usize> Array<T, U>
+where
+    U: ArraySize<ArrayType<T> = [T; N]>,
+{
+    pub const fn cast_slice_to_core(slice: &[Self]) -> &[[T; N]] {
+        unsafe { core::slice::from_raw_parts(slice.as_ptr().cast(), slice.len()) }
+    }
+}
+pub trait BlockSizeUser {
+    type BlockSize: ArraySize;
+}
+pub type Block<B> = Array<u8, <B as BlockSizeUser>::BlockSize>;
+pub struct Sha256VarCore;
+impl BlockSizeUser for Sha256VarCore {
+    type BlockSize = U64;
+}
+pub fn sha2_cast_slice(blocks: &[Block<Sha256VarCore>]) -> &[[u8; 64]] {
+    Array::cast_slice_to_core(blocks)
+}
+
+// 9. async-channel (pin-project-lite): closure casting `self as *mut Self` reborrows `*self`, not moving `self`.
+pub struct PinnedRecv(u32);
+fn use_ptr(_p: &mut *mut PinnedRecv) {}
+pub fn pin_project_cast_reborrow(x: &mut PinnedRecv) -> Pin<&mut PinnedRecv> {
+    let _ = || use_ptr(&mut (x as *mut PinnedRecv));
+    unsafe { Pin::new_unchecked(x) }
+}
+
+// 10. P0 `FlattenCompat` + `elf/dwarf.rs` (`Iterator::map` must NOT equate `Self` across rigid `Iterator::Item` projs).
+pub fn dwarf_map_item_distinct(
+    prologues: impl ExactSizeIterator<Item = (u64, u32)>,
+) -> usize {
+    fn consume(it: impl ExactSizeIterator<Item = (u64, &'static [u8])>) -> usize {
+        it.len()
+    }
+    consume(prologues.map(|(off, _op)| (off, &b"ok"[..])))
+}
+
+// 11. itertools `peek_nth`: `normalize_env_clauses` must replace+dedup, not duplicate `FnOnce` bounds.
+pub fn itertools_peek_nth_dedup<I, F>(iter: &mut I, pred: F) -> bool
+where
+    I: Iterator,
+    F: FnOnce(&I::Item) -> bool,
+{
+    if let Some(x) = iter.next() { pred(&x) } else { false }
+}
+
+// 12. concorde-resolve `twin/mod.rs`: `impl Fn(...) -> u32` must NOT inject concrete `u32: Sized` into ParamEnv.
+pub fn twin_run_concrete_env_no_hijack(
+    bodies: &[u32],
+    pass: impl Fn(u32) -> u32 + Sync,
+) -> usize {
+    const BLOCK: usize = 64;
+    let nb = bodies.len();
+    let n_blocks = nb.div_ceil(BLOCK);
+    let _ = pass(0);
+    let blocks: Vec<Option<usize>> = (0..n_blocks).map(|_| None).collect();
+    let bi: usize = 0;
+    if bi >= n_blocks { blocks.len() } else { 0 }
+}
+
+// 13. tokio `#[tokio::test]`: `Pin<&mut F>` coerces unsized to `Pin<&mut dyn Future<Output = ()>>`.
+pub fn tokio_pin_mut_unsize<F: Future<Output = ()>>(fut: Pin<&mut F>) -> Pin<&mut dyn Future<Output = ()>> {
+    fut
+}
+
+// 14. annotate-snippets: `&Cow<'a, str>` deref-coerces to `&str` inside `Cow::Borrowed(value)`.
+pub struct WrapCow<'a>(pub Option<std::borrow::Cow<'a, str>>);
+pub fn annotate_snippets_cow<'a>(value: &'a std::borrow::Cow<'a, str>) -> WrapCow<'a> {
+    WrapCow(Some(std::borrow::Cow::Borrowed(value)))
+}
+
+// 15. crossbeam-channel `tests/golang.rs`: `for k in 0..4 { let k = k.clone(); c[k].wrapping_add(1); }`.
+pub fn crossbeam_golang_index_clone(c: &[usize; 4]) -> usize {
+    let mut sum = 0;
+    for k in 0..4 {
+        let k = k.clone();
+        sum += c[k].wrapping_add(1);
+    }
+    sum
+}
+
+// 16. ahash `random_state.rs`: nested `Box::new(Box::new(Concrete))` does NOT stall inner `Box` unsize.
+pub trait RandSrc: Send + Sync {}
+pub struct DefRand;
+impl RandSrc for DefRand {}
+pub fn ahash_nested_box_unsize() -> Box<Box<dyn RandSrc>> {
+    Box::new(Box::new(DefRand))
+}
+
+// 17. serde_json `value/from.rs:251`: `iter.into_iter().map(|(k, v)| (k.into(), v.into())).collect()`.
+pub struct JsonVal;
+pub struct JsonMap(Vec<(String, JsonVal)>);
+impl FromIterator<(String, JsonVal)> for JsonMap {
+    fn from_iter<T: IntoIterator<Item = (String, JsonVal)>>(iter: T) -> Self {
+        JsonMap(iter.into_iter().collect())
+    }
+}
+pub fn serde_json_from_iter<K: Into<String>, V: Into<JsonVal>, I: IntoIterator<Item = (K, V)>>(iter: I) -> JsonMap {
+    iter.into_iter().map(|(k, v)| (k.into(), v.into())).collect()
+}
+
+// 18. clap_builder `arg.rs:3691`: `ifs: impl IntoIterator<Item = (impl Into<Id>, impl Into<OsStr>)>`.
+pub struct ClapId;
+pub struct ClapOs;
+pub fn clap_required_if_eq_any(
+    r_ifs: &mut Vec<(ClapId, ClapOs)>,
+    ifs: impl IntoIterator<Item = (impl Into<ClapId>, impl Into<ClapOs>)>,
+) {
+    r_ifs.extend(ifs.into_iter().map(|(id, val)| (id.into(), val.into())));
+}
+
+// 19. itertools `adaptors/mod.rs:1028`: `self.iter.filter_map(|v| transpose_result(v.map(&mut f))).fold(init, fold_f)`.
+fn transpose_res<T, E>(r: Result<Option<T>, E>) -> Option<Result<T, E>> {
+    match r {
+        Ok(Some(v)) => Some(Ok(v)),
+        Ok(None) => None,
+        Err(e) => Some(Err(e)),
+    }
+}
+pub struct FilterMapOk<I, F> { pub iter: I, pub f: F }
+pub mod m_itertools {
+    use super::*;
+    impl<I, F, T, U, E> Iterator for FilterMapOk<I, F>
+    where
+        I: Iterator<Item = Result<T, E>>,
+        F: FnMut(T) -> Option<U>,
+    {
+        type Item = Result<U, E>;
+        fn next(&mut self) -> Option<Self::Item> { None }
+        fn fold<Acc, Fold>(self, init: Acc, fold_f: Fold) -> Acc
+        where
+            Fold: FnMut(Acc, Self::Item) -> Acc,
+        {
+            let mut f = self.f;
+            self.iter
+                .filter_map(|v| transpose_res(v.map(&mut f)))
+                .fold(init, fold_f)
+        }
+    }
+}
+"#;
+    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+    let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let library = std::path::PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
+    let path = std::env::temp_dir().join(format!("concorde_w122_chk_{}.rs", std::process::id()));
+    std::fs::write(&path, src).expect("write temp crate");
+    let mut opts = concorde_front::Options::new(library);
+    opts.lazy = true;
+    opts.bodies = true;
+    opts.lazy_std_bodies = true;
+    opts.user = Some(concorde_load::UserCrate {
+        name: "w122_chk".into(),
+        root: path.clone(),
+        edition: 2021,
+        debug: true,
+        features: vec![],
+        cfgs: vec![],
+    });
+    let mut world = concorde_front::run(&opts, std::time::Instant::now())
+        .expect("front")
+        .into_world()
+        .expect("world");
+    let want: Vec<String> = [
+        "w122_chk::askama_add_assign",
+        "w122_chk::tokio_util_pin_from",
+        "w122_chk::m_nom7::{impl#0}::split_at_position",
+        "w122_chk::m_nom8::{impl#0}::process",
+        "w122_chk::percent_encoding_set",
+        "w122_chk::num_bigint_chained",
+        "w122_chk::ordered_float_eq",
+        "w122_chk::tinyvec_empty_slice_cast",
+        "w122_chk::sha2_cast_slice",
+        "w122_chk::pin_project_cast_reborrow",
+        "w122_chk::dwarf_map_item_distinct",
+        "w122_chk::itertools_peek_nth_dedup",
+        "w122_chk::twin_run_concrete_env_no_hijack",
+        "w122_chk::tokio_pin_mut_unsize",
+        "w122_chk::annotate_snippets_cow",
+        "w122_chk::crossbeam_golang_index_clone",
+        "w122_chk::ahash_nested_box_unsize",
+        "core::iter::adapters::flatten::{impl#11}::next",
+        "core::iter::adapters::flatten::{impl#11}::fold",
+        "w122_chk::serde_json_from_iter",
+        "w122_chk::clap_required_if_eq_any",
+        "w122_chk::m_itertools::{impl#0}::fold",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
+    let _ = std::fs::remove_file(&path);
+    drop(world);
+
+    let lang = Lang::new(&prep.facts);
+    let body_refs: Vec<&Body> = prep.bodies.iter().collect();
+    let user_paths: Vec<&str> = prep.body_paths.iter().map(String::as_str).collect();
+    let mut chk = Chk::new(&prep.facts, &prep.sworld, Solver::new(&prep.sworld, prep.tcx), &lang, body_refs);
+    chk.run();
+    let (typed, verdicts) = chk.typed_with_verdicts(false);
+    assert_eq!(verdicts.len(), want.len(), "paths={user_paths:?}");
+    for (p, v) in user_paths.iter().zip(&verdicts) {
+        assert_eq!(v, &Verdict::Clean, "body {p} failed: {v:?}");
+    }
+
+    // Verify `askama_add_assign`: literal `1` must infer `usize` (ty::UINT0 + 5), NOT `i32`!
+    let bi_ask = user_paths.iter().position(|p| p.ends_with("::askama_add_assign")).unwrap();
+    let lit_idx = prep.bodies[bi_ask].kind.iter().position(|&kd| kd == k::E_LIT).expect("literal 1");
+    assert_eq!(
+        typed[bi_ask].ty[lit_idx],
+        ty::UINT0 + 5,
+        "`*h += 1` must resolve literal `1` to `usize`, not `i32`"
+    );
+
+    // Verify `pin_project_cast_reborrow`: closure must NOT capture `x` by value (move).
+    let bi_pin = user_paths.iter().position(|p| p.ends_with("::pin_project_cast_reborrow")).unwrap();
+    assert!(!typed[bi_pin].closures.is_empty());
+    for cl in &typed[bi_pin].closures {
+        for cap in &cl.caps {
+            assert_ne!(
+                cap.kind,
+                crate::capture_place::VALUE,
+                "`self as *mut Self` inside closure must capture by reborrow, not move"
+            );
+        }
+    }
+}

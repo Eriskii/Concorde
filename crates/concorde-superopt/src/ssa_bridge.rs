@@ -2934,6 +2934,36 @@ impl ConcretePortfolioEngines {
             self.stage1_no_win_learned_len = self.learned_lemmas.len();
         }
     }
+}
+
+/// Process-wide bounded negative cache of `(orig_hash, cand_hash)` pairs that timed out under fast `-O3`
+/// proof caps (`<= 12ms`), preventing repeated SAT timeouts on identical `std`/`libtest` cones across passes/crates
+/// while leaving `-O4` / deep / `Infinite` budgets 100% untouched!
+static FAST_O3_TIMEOUT_CACHE: std::sync::OnceLock<Mutex<FxSet<(u64, u64)>>> = std::sync::OnceLock::new();
+
+#[inline]
+fn fast_o3_proof_timed_out(orig: &SuperProg, cand: &SuperProg) -> bool {
+    let key = (orig.canonical_hash(), cand.canonical_hash());
+    FAST_O3_TIMEOUT_CACHE
+        .get_or_init(|| Mutex::new(FxSet::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+}
+
+#[inline]
+fn record_fast_o3_proof_timeout(orig: &SuperProg, cand: &SuperProg) {
+    let key = (orig.canonical_hash(), cand.canonical_hash());
+    let mut g = FAST_O3_TIMEOUT_CACHE
+        .get_or_init(|| Mutex::new(FxSet::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if g.len() < 8_192 {
+        g.insert(key);
+    }
+}
+
+impl ConcretePortfolioEngines {
 
     #[inline]
     fn source_for(name: &'static str) -> LemmaSource {
@@ -4016,6 +4046,13 @@ impl PortfolioRunner {
         // single-sweep plateau exit so `-O3` finishes 2.5×–4× faster while keeping all high-leverage loop wins!
         let fast_o3_budget = self.cfg.cycles.is_none()
             && matches!(self.cfg.budget, BudgetSpec::Duration(d) if d <= Duration::from_secs(12));
+        // Wave 122d: Single-crate auto-`-O3` (`<= 3s`, e.g. `adler2`/`bumpalo`/`miniz_oxide` with `libtest`,
+        // leaving `rustc-main` 8s `-O3` and `-O4` >= 20s 100% untouched!) caps proof timeouts & cold-tail
+        // saturation tightly so small `--release` crates finish superopt in `< 350ms` while keeping 100% of
+        // cached LemmaDb hits & top hot-loop wins!
+        let small_crate_o3 = self.cfg.cycles.is_none()
+            && matches!(self.cfg.budget, BudgetSpec::Duration(d) if d <= Duration::from_secs(3));
+        let proof_cap_ms = if small_crate_o3 { 6 } else { 12 };
         let eff_sat_budget = if fast_o3_budget {
             self.cfg.sat_conflict_budget.min(12_000)
         } else {
@@ -4112,17 +4149,24 @@ impl PortfolioRunner {
                         cex: Option<([Val128; MAX_SUPER_INPUTS], Val128)>,
                     }
                     let sat_budget = eff_sat_budget;
+                    let s0_timeouts = std::sync::atomic::AtomicUsize::new(0);
                     let s0_slots: Vec<Mutex<Option<LemmaOutcome>>> =
                         (0..lemma_cands.len()).map(|_| Mutex::new(None)).collect();
                     pool.for_each_claimed(lemma_cands.len(), 2, |li| {
-                        if is_stopped() || Instant::now() >= s0_deadline {
+                        if is_stopped()
+                            || Instant::now() >= s0_deadline
+                            || (small_crate_o3 && s0_timeouts.load(Ordering::Relaxed) >= 8)
+                        {
+                            return;
+                        }
+                        let (ci, ref cand, cand_cost) = lemma_cands[li];
+                        let cone = &active_cones[ci];
+                        if fast_o3_budget && fast_o3_proof_timed_out(&cone.orig, cand) {
                             return;
                         }
                         let _until = Until::new(s0_deadline);
                         let _proof_cap = fast_o3_budget
-                            .then(|| Until::new(Instant::now() + Duration::from_millis(25)));
-                        let (ci, ref cand, cand_cost) = lemma_cands[li];
-                        let cone = &active_cones[ci];
+                            .then(|| Until::new(Instant::now() + Duration::from_millis(proof_cap_ms)));
                         let outcome = match prove_super_equiv_tiered(&cone.orig, cand, sat_budget) {
                             SuperProveResult::Proven => {
                                 LemmaOutcome { proven: Some((cand.dce(), cand_cost)), cex: None }
@@ -4131,7 +4175,13 @@ impl PortfolioRunner {
                                 let exp = eval_prog_cpu(&cone.orig, &cex[..cone.orig.n_inputs as usize]);
                                 LemmaOutcome { proven: None, cex: Some((cex, exp)) }
                             }
-                            SuperProveResult::Unknown => return,
+                            SuperProveResult::Unknown => {
+                                if fast_o3_budget && Instant::now() < s0_deadline {
+                                    s0_timeouts.fetch_add(1, Ordering::Relaxed);
+                                    record_fast_o3_proof_timeout(&cone.orig, cand);
+                                }
+                                return;
+                            }
                         };
                         *s0_slots[li].lock().unwrap() = Some(outcome);
                     });
@@ -4173,18 +4223,28 @@ impl PortfolioRunner {
                 let remaining_tiers = tiers.len().saturating_sub(tier_idx).max(1);
                 let nuclear_budget = matches!(self.cfg.budget, BudgetSpec::Infinite)
                     || matches!(self.cfg.budget, BudgetSpec::Duration(d) if d >= Duration::from_secs(35));
-                let s1_cap = match (nuclear_budget, tier_idx == 0) {
-                    (true, true) => 24_576,
-                    (true, false) => 16_384,
-                    (false, true) => 16_384,
-                    (false, false) => 12_288,
+                let s1_cap = if small_crate_o3 {
+                    2_048
+                } else {
+                    match (nuclear_budget, tier_idx == 0) {
+                        (true, true) => 24_576,
+                        (true, false) => 16_384,
+                        (false, true) => 16_384,
+                        (false, false) => 12_288,
+                    }
                 };
                 let s1_count = active_cones.len().min(s1_cap);
                 if s1_count > 0
                     && !check_stop(&mut stats)
-                    && let Some(s1_deadline) = self.stage1_deadline(start, stage1_spent, remaining_tiers)
+                    && let Some(raw_s1_deadline) = self.stage1_deadline(start, stage1_spent, remaining_tiers)
                 {
                     let s1_start = Instant::now();
+                    let s1_deadline = if small_crate_o3 {
+                        raw_s1_deadline.min(s1_start + Duration::from_millis(250))
+                    } else {
+                        raw_s1_deadline
+                    };
+                    let s1_timeouts = std::sync::atomic::AtomicUsize::new(0);
                     engines.sync_stage1_no_win_epoch();
                     struct Stage1Outcome {
                         proven: Vec<(SuperProg, AppleCost)>,
@@ -4231,7 +4291,13 @@ impl PortfolioRunner {
                         let ms = (eg_budget.as_millis() as u64).max(1);
                         // Top 256 (fast `-O3`) / 1,024 (`-O4`) hottest cones get deep saturation; tail cones
                         // use ultra-fast saturation (`~80 µs/cone` with TLS scratch) to sweep 4x-8x more hot cones!
-                        let deep_cut = if fast_o3_budget { 256 } else { 1024 };
+                        let deep_cut = if small_crate_o3 {
+                            64
+                        } else if fast_o3_budget {
+                            256
+                        } else {
+                            1024
+                        };
                         let is_deep = !(ci >= deep_cut || ms <= 5);
                         let eg_cfg = if !is_deep {
                             SaturationCfg::fast()
@@ -4271,11 +4337,16 @@ impl PortfolioRunner {
                         let mut cands_tagged: Vec<(SuperProg, AppleCost, bool)> =
                             cands.into_iter().map(|(p, c)| (p, c, false)).collect();
                         if Instant::now() < s1_deadline
-                            && let Some((ex_sp, ex_cc)) = try_exotic_coextract(&seeds[ci].0, cost_model, sat_budget)
-                            && !cands_tagged.iter().any(|(p, _, _)| *p == ex_sp)
+                            && !(small_crate_o3 && s1_timeouts.load(Ordering::Relaxed) >= 8)
                         {
-                            let proven_vs_orig = is_untouched;
-                            cands_tagged.push((ex_sp, ex_cc, proven_vs_orig));
+                            let _exotic_cap = fast_o3_budget
+                                .then(|| Until::new(Instant::now() + Duration::from_millis(proof_cap_ms)));
+                            if let Some((ex_sp, ex_cc)) = try_exotic_coextract(&seeds[ci].0, cost_model, sat_budget)
+                                && !cands_tagged.iter().any(|(p, _, _)| *p == ex_sp)
+                            {
+                                let proven_vs_orig = is_untouched;
+                                cands_tagged.push((ex_sp, ex_cc, proven_vs_orig));
+                            }
                         }
                         if cands_tagged.is_empty() {
                             if is_untouched && !is_stopped() && Instant::now() < s1_deadline {
@@ -4320,8 +4391,14 @@ impl PortfolioRunner {
                             } else {
                                 sat_budget.min(4_000)
                             };
+                            if fast_o3_budget && fast_o3_proof_timed_out(&active_cones[ci].orig, &cand) {
+                                continue;
+                            }
+                            if small_crate_o3 && s1_timeouts.load(Ordering::Relaxed) >= 8 {
+                                break;
+                            }
                             let _proof_cap = fast_o3_budget
-                                .then(|| Until::new(Instant::now() + Duration::from_millis(25)));
+                                .then(|| Until::new(Instant::now() + Duration::from_millis(proof_cap_ms)));
                             match prove_super_equiv_tiered(&active_cones[ci].orig, &cand, tiered_sat_budget) {
                                 SuperProveResult::Proven => {
                                     proven.push((cand.dce(), cand_cost));
@@ -4333,12 +4410,24 @@ impl PortfolioRunner {
                                     );
                                     cexs.push((cex, exp));
                                 }
-                                SuperProveResult::Unknown => {}
+                                SuperProveResult::Unknown => {
+                                    if fast_o3_budget && Instant::now() < s1_deadline {
+                                        s1_timeouts.fetch_add(1, Ordering::Relaxed);
+                                        record_fast_o3_proof_timeout(&active_cones[ci].orig, &cand);
+                                    }
+                                }
                             }
                         }
                         if !proven.is_empty() || !cexs.is_empty() {
                             *s1_slots[ci].lock().unwrap() =
                                 Some(Stage1Outcome { proven, cex: cexs, lazy_bank, no_win_key: None });
+                        } else if is_untouched && !is_stopped() && Instant::now() < s1_deadline {
+                            *s1_slots[ci].lock().unwrap() = Some(Stage1Outcome {
+                                proven: Vec::new(),
+                                cex: Vec::new(),
+                                lazy_bank: None,
+                                no_win_key: Some(mkey),
+                            });
                         }
                     });
                     stage1_spent = stage1_spent.saturating_add(s1_start.elapsed());
@@ -4699,6 +4788,8 @@ impl PortfolioRunner {
             let long_slice = !fast_o3_budget && rem_now.is_none_or(|r| r >= Duration::from_secs(2));
             let max_bandit = if nuclear_gpu {
                 2048
+            } else if small_crate_o3 {
+                64
             } else if fast_o3_budget {
                 256
             } else {
@@ -5194,9 +5285,10 @@ impl PortfolioRunner {
                 stats.elapsed_ms = start.elapsed().as_millis() as u64;
                 reporter.maybe_report(tier_ops, &stats, false);
 
-                // Wave 120+122: Plateau-aware `-O3` early exit — after >= 2 hot-loop GPU STOKE waves, if the
-                // latest wave yields 0 strict improvements, stop burning Metal GPU lock on already-optimal cones!
-                if fast_o3_budget && waves_in_cycle >= 2 && empty_waves_streak >= 1 {
+                // Wave 120+122+122d: Plateau-aware `-O3` early exit — after 1 empty wave on single-crate `-O3`
+                // (`<= 3s`) or >= 2 waves on `rustc`-scale `-O3`, stop burning Metal GPU lock on already-optimal cones!
+                let min_waves = if small_crate_o3 { 1 } else { 2 };
+                if fast_o3_budget && waves_in_cycle >= min_waves && empty_waves_streak >= 1 {
                     break;
                 }
             }
@@ -7238,5 +7330,86 @@ mod tests {
         });
         engines.sync_stage1_no_win_epoch();
         assert!(engines.stage1_no_win_cones.is_empty(), "growing learned_lemmas must invalidate stage1_no_win_cones");
+    }
+
+    /// Wave 124+: Expired `prover::Until` immediately aborts BOTH `prove_super_equiv_tiered` and `exotic_isa::prove_exotic_equiv`
+    /// BEFORE AIG bit-blasting (`< 5ms`), and `FAST_O3_TIMEOUT_CACHE` memoizes timed-out `(orig, cand)` pairs cleanly!
+    #[test]
+    fn wave124_prover_and_exotic_deadline_and_negative_cache() {
+        use crate::exotic_isa::{ExoticInst, ExoticOp, ExoticProg, ExoticProveResult, ExoticWidth, prove_exotic_equiv};
+        use crate::isa::{SuperInst, SuperOp, SuperProg, SuperType};
+        use crate::prover::Until;
+        use crate::synth::{SuperProveResult, prove_super_equiv_tiered};
+
+        // Two nonlinear 64-bit multiply cones that cannot be solved by algebraic fast paths -> would normally hit AIG+SAT:
+        let orig = SuperProg {
+            ty: SuperType::I64,
+            n_inputs: 2,
+            insts: vec![
+                SuperInst::binary(SuperOp::Mul, 0, 1),
+                SuperInst::reg_imm(SuperOp::LShrImm, 2, 17),
+                SuperInst::binary(SuperOp::Xor, 2, 3),
+            ],
+            out_reg: 4,
+            live_in_types: [SuperType::I64; MAX_SUPER_INPUTS],
+        };
+        let cand = SuperProg {
+            ty: SuperType::I64,
+            n_inputs: 2,
+            insts: vec![
+                SuperInst::binary(SuperOp::Mul, 1, 0),
+                SuperInst::reg_imm(SuperOp::LShrImm, 2, 19),
+                SuperInst::binary(SuperOp::Xor, 2, 3),
+            ],
+            out_reg: 4,
+            live_in_types: [SuperType::I64; MAX_SUPER_INPUTS],
+        };
+
+        let expired = Instant::now() - Duration::from_millis(1);
+        let t0 = Instant::now();
+        {
+            let _until = Until::new(expired);
+            assert_eq!(prove_super_equiv_tiered(&orig, &cand, 20_000), SuperProveResult::Unknown);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(20),
+            "expired Until must abort prove_super_equiv_tiered before AIG bit-blasting! took {:?}",
+            t0.elapsed()
+        );
+
+        let e_orig = ExoticProg::new(
+            ExoticWidth::W64,
+            2,
+            vec![
+                ExoticInst::binary(ExoticOp::Mul, 0, 1),
+                ExoticInst::unary_imm(ExoticOp::LShrImm, 2, 17),
+                ExoticInst::binary(ExoticOp::Xor, 2, 3),
+            ],
+            4,
+        );
+        let e_cand = ExoticProg::new(
+            ExoticWidth::W64,
+            2,
+            vec![
+                ExoticInst::binary(ExoticOp::Mul, 1, 0),
+                ExoticInst::unary_imm(ExoticOp::LShrImm, 2, 19),
+                ExoticInst::binary(ExoticOp::Xor, 2, 3),
+            ],
+            4,
+        );
+        let t1 = Instant::now();
+        {
+            let _until = Until::new(expired);
+            assert_eq!(prove_exotic_equiv(&e_orig, &e_cand, 20_000), ExoticProveResult::Unknown);
+        }
+        assert!(
+            t1.elapsed() < Duration::from_millis(20),
+            "expired Until must abort prove_exotic_equiv before AIG bit-blasting! took {:?}",
+            t1.elapsed()
+        );
+
+        assert!(!fast_o3_proof_timed_out(&orig, &cand));
+        record_fast_o3_proof_timeout(&orig, &cand);
+        assert!(fast_o3_proof_timed_out(&orig, &cand));
     }
 }

@@ -640,8 +640,11 @@ pub(super) fn optimize_ops_inner(
         return new_len;
     }
 
-    // --- Pass D1.5: Oversized (`>= 4 KiB`) clean scalar frame compaction (zero cost on `< 4 KiB` frames) ---
+    // --- Pass D1.5: Oversized clean scalar frame compaction (zero cost on small frames) ---
+    // On `x86_64` (2 MiB Rosetta/thread stacks + larger `OUT_ARGS_X86 = 256`), compact from `>= 1536 B` so deep
+    // recursive `-O0` parsers/demanglers (`rustc-demangle::v0::Printer`, `regex-syntax::ParserI`) stay 3×–4× leaner.
     // Cap O(BB × slots) bitset liveness at `<= 4096` ops on normal `-O0` builds to avoid single-fn tail stragglers.
+    let compact_min = if is_x86 { 1536 } else { 4096 };
     if let Some((far_base, far_align)) = compact_cfg
         && after_b_finish
         && (unlimited || new_len <= 4096)
@@ -649,7 +652,7 @@ pub(super) fn optimize_ops_inner(
         && ops[0].ty == TY_I64
         && matches!(ops[0].flags & 7, 0 | 1)
         && ops[0].b == 0
-        && ops[0].a >= 4096
+        && ops[0].a >= compact_min
         && ops[0].a <= MAX_SLOT_TABLE as u32
     {
         max_off = compact_clean_scalar_slots(

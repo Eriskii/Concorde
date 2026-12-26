@@ -231,6 +231,8 @@ pub struct Tcx {
     layers_have_infer: bool,
     /// Whether `own_ents` holds a `tk::INFER` entry (folded into `layers_have_infer` on `freeze`/`clone`).
     own_has_infer: bool,
+    /// Revealed `ck::UNEVAL -> ck::VALUE` const mappings (`CONST_TAG | list_id`) populated by `Solver::reveal_const`.
+    pub(crate) revealed_consts: FxMap<u32, u32>,
 }
 
 impl Clone for Tcx {
@@ -292,6 +294,7 @@ impl Clone for Tcx {
             shared_goals,
             layers_have_infer,
             own_has_infer: false,
+            revealed_consts: self.revealed_consts.clone(),
         }
     }
 }
@@ -406,7 +409,18 @@ impl Tcx {
             shared_goals: Arc::new(super::shared_cache::SharedGoalCache::new()),
             layers_have_infer,
             own_has_infer: false,
+            revealed_consts: FxMap::default(),
         }
+    }
+
+    /// Resolves a `ck::UNEVAL` const (`CONST_TAG | list_id`) to its revealed concrete value if registered via
+    /// `Solver::reveal_const`, otherwise returns `c` unchanged.
+    #[inline]
+    pub(crate) fn resolve_const(&self, c: u32) -> u32 {
+        if self.revealed_consts.is_empty() {
+            return c;
+        }
+        self.revealed_consts.get(&c).copied().unwrap_or(c)
     }
 
     pub fn view(&self) -> TcxView<'_> {

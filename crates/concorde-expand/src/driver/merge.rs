@@ -451,12 +451,19 @@ impl Expander {
             }
         }
         // Scan attribute macros after all reachable submodule files have been linked and cfg-evaluated, so
-        // `resolve_path` / `with_renames` never scans unlinked preloaded files. When no new `macro_attr` rules were
-        // compiled in this wave, inspect only the matching `k::ATTR` candidates collected during `scan_chunk`.
-        if self.attr_rule_names.len() != self.attr_names_scanned || !check_attrs {
-            self.attr_scan(&all_chunks);
-        } else {
-            self.attr_scan_cands(&attr_cands);
+        // `resolve_path` / `with_renames` never scans unlinked preloaded files. When no new `macro_attr` rules or
+        // `use`/`mod`/`extern crate` items arrived in this wave, inspect only the matching `k::ATTR` candidates
+        // collected during `scan_chunk`.
+        if self.any_attr_names() {
+            let uses_rev = self.with_renames_read(|r| r.rev);
+            if self.attr_rule_names.len() != self.attr_names_scanned
+                || uses_rev != self.attr_uses_rev
+                || !check_attrs
+            {
+                self.attr_scan(&all_chunks);
+            } else {
+                self.attr_scan_cands(&attr_cands);
+            }
         }
     }
 

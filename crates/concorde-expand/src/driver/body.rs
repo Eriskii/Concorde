@@ -566,7 +566,9 @@ impl Expander {
             // outputs (`start..`) can contain new header type macros.
             let mut pending = std::mem::take(&mut self.body_pending);
             let todo: Vec<_> = pending
-                .extract_if(start.., |&mut n| self.arena.kind(n as usize) == k::TY_MACRO && !self.under_body_leaf(n))
+                .extract_if(start.., |&mut n| {
+                    matches!(self.arena.kind(n as usize), k::TY_MACRO | k::PAT_MACRO) && !self.under_body_leaf(n)
+                })
                 .collect();
             start = pending.len();
             self.body_pending = pending;

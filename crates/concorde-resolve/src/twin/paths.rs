@@ -114,7 +114,15 @@ pub fn seg_word(a: &Arena<'_>, wkt: &[u32], own_crate: u32, seg_node: u32) -> u3
 }
 
 /// `generics_lookup`: generic parameter `name` of def `def` in namespace `ns`, as a Res, or 0.
-fn generics_lookup(a: &Arena<'_>, d0: &[[u32; 4]], def: u32, ns: u32, name: u32, o: &mut u32, m: &mut Meter) -> u32 {
+pub(super) fn generics_lookup(
+    a: &Arena<'_>,
+    d0: &[[u32; 4]],
+    def: u32,
+    ns: u32,
+    name: u32,
+    o: &mut u32,
+    m: &mut Meter,
+) -> u32 {
     let g = find_child(a, d0[def as usize][0], k::GENERICS as u32, o, m);
     if g == NONE {
         return 0;

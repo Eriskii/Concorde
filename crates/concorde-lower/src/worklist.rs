@@ -357,13 +357,58 @@ pub(crate) fn is_user(cx: &Cx, key: &Key) -> bool {
     cx.in_user_crates(def)
 }
 
+/// How `lower_all` preserves state for downstream consumers (`Prior` vs whole-module post-passes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeepMode {
+    /// Normal one-shot build: no `Prior` built; full VFE, peephole, nounwind LSDA pruning, and ICF.
+    None,
+    /// Standalone incremental `PatchMap` / resident JIT capture: builds `Prior` for `BodyOnly` delta patching while
+    /// still running strictly intra-function peephole on the final executable (keeping VFE, cross-fn `nounwind_lsda`,
+    /// and ICF disabled so future `BodyOnly` edits remain 100% sound).
+    IncPatch,
+    /// Shared-world proc-macro host reuse (`Env::prior`): builds `Prior` and leaves `m` unmutated for the target
+    /// program's `lower_all`.
+    HostShare,
+}
+
+/// Lowers `main` (and its static initializers) and every root in `opts.roots` into `m`, returning the module and its
+/// stats.
 pub fn lower_all<'a>(
+    env: Env<'a>,
+    sess: Session<'a>,
+    prov: Provider<'a>,
+    m: ModuleBuf,
+    opts: &Opts,
+) -> R<(ModuleBuf, Stats)> {
+    let keep_mode = if opts.keep { KeepMode::HostShare } else { KeepMode::None };
+    lower_all_inner(env, sess, prov, m, opts, keep_mode)
+}
+
+/// Like [`lower_all`], for standalone `--incremental` / `watch --in-memory` builds: captures `Stats::prior` for
+/// `BodyOnly` delta patching while still running strictly intra-function peephole (`x19..x26` pinning, `x12..x15` BB
+/// cache, frameless leaves, `ICMP+JMP`/`PTRIDX` fusion) on the executable instead of treating it as a shared-world
+/// proc-macro host module.
+pub fn lower_all_for_inc<'a>(
+    env: Env<'a>,
+    sess: Session<'a>,
+    prov: Provider<'a>,
+    m: ModuleBuf,
+    opts: &Opts,
+) -> R<(ModuleBuf, Stats)> {
+    let keep_mode = if opts.keep { KeepMode::HostShare } else { KeepMode::IncPatch };
+    lower_all_inner(env, sess, prov, m, opts, keep_mode)
+}
+
+fn lower_all_inner<'a>(
     env: Env<'a>,
     sess: Session<'a>,
     prov: Provider<'a>,
     mut m: ModuleBuf,
     opts: &Opts,
+    keep_mode: KeepMode,
 ) -> R<(ModuleBuf, Stats)> {
+    let build_prior = keep_mode != KeepMode::None;
+    let host_share = keep_mode == KeepMode::HostShare;
     let t_h = Instant::now();
     let span = concorde_cpu::trace::span("lower: start (layout tables, main, entry)");
     let env_prior = env.prior;
@@ -373,7 +418,7 @@ pub fn lower_all<'a>(
         None => HeaderCx::with_tcx(env.dump, env.sworld, env.tcx),
     };
     let hcx_ms = t_h.elapsed().as_secs_f64() * 1e3;
-    let is_pm_host = !opts.keep
+    let is_pm_host = !host_share
         && env.user_file.contains("concorde-pm-")
         && !std::env::var_os("CONCORDE_PM_DEBUG").is_some_and(|v| v == "1");
     let mut cx = Cx {
@@ -391,7 +436,7 @@ pub fn lower_all<'a>(
     };
     cx.init_krate_table();
     let is_lib = env.crate_kind.is_lib();
-    let use_opt_layout = !opts.keep
+    let use_opt_layout = !build_prior
         && env_prior.is_none()
         && !is_pm_host
         && matches!(
@@ -743,7 +788,7 @@ pub fn lower_all<'a>(
         // has not lowered.
         Some(ctx) if opts.shards > 1 => {
             let (roots, prior_roots) = crate::prior::own_roots(&cx, &opts.roots);
-            let o = Opts { roots, import_check: opts.import_check, ..*opts };
+            let o = Opts { roots, import_check: opts.import_check, keep: build_prior, ..*opts };
             let lw = crate::shards::run(&mut cx, &mut m, env.dump, ctx, &o, &mut st, shard_modules)?;
             if let Some(t) = taken.as_mut() {
                 crate::prior::finish(&cx, &mut m, &mut st, t, &prior_roots);
@@ -845,14 +890,14 @@ pub fn lower_all<'a>(
     st.user = user;
     drop(span);
     let entry_sym = if is_bare_start { "_start" } else { "main" };
-    symbols(&mut cx, &mut m, namer, entry, entry_sym, taken.map(|t| t.names), opts.keep);
+    symbols(&mut cx, &mut m, namer, entry, entry_sym, taken.map(|t| t.names), keep_mode);
     if m.n_funcs > st.what.len() {
         st.what.resize(m.n_funcs, What::NONE);
         st.user.resize(m.n_funcs, false);
     }
     st.stages.push(("  of which: function records, symbols", tn.elapsed().as_secs_f64() * 1e3));
     // What a later lowering of the same world takes: the kept parts, the main context's interner, the counts.
-    if let Some(k) = kept.filter(|_| opts.keep) {
+    if let Some(k) = kept.filter(|_| build_prior) {
         let settings = cx.settings();
         let spare = concorde_ty::solve_cpu::Tcx::from_view(
             concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 },
@@ -939,6 +984,7 @@ fn lower_serial(
 fn validate_user_adts_and_consts(cx: &mut Cx<'_>, user_adts: &[u32], user_consts: &[u32]) -> R<()> {
     use concorde_layout::LayoutError;
     use concorde_ty::consts::{NONE, tf, ty as tyc};
+    let mut poisoned = false;
     for &d in user_adts {
         if let Some(info) = cx.lc.tcx.table().adts.get(&d) {
             if let Err(e) = info.repr.validate() {
@@ -963,9 +1009,16 @@ fn validate_user_adts_and_consts(cx: &mut Cx<'_>, user_adts: &[u32], user_consts
                 LayoutError::ReprConflict | LayoutError::SizeOverflow | LayoutError::EmptyUnion => {
                     return Err(format!("invalid layout for `{}`: {e}", cx.path(d)));
                 }
-                _ => {}
+                _ => poisoned = true,
             }
         }
+    }
+    if poisoned {
+        // `LayoutCx::layout_of` caches `Err(Unsupported("array length ..."))` on both `adt_ty` and nested field
+        // ADTs before `prepare_compound_layout` evaluates const array lengths (e.g. `semver::Identifier`'s
+        // `tail: [u8; TAIL_BYTES]`). Evict poisoned entries before eager `user_consts` evaluation so `Cx::tl`
+        // recomputes layouts cleanly after `prepare_compound_layout` evaluates those shapes.
+        cx.lc.clear_cache();
     }
     for &d in user_consts {
         let mut cur = cx.w.parent(d);
@@ -1056,5 +1109,25 @@ mod tests {
         let pm = OptPolicy::for_mode(opt_mode::FAST, true);
         assert!(pm.peephole && pm.peephole_unlimited && pm.strip_local_syms && pm.inline_attr_tier == 3 && !pm.mid_opt.any());
         assert!(!def.mid_opt.any() && !fast.mid_opt.any(), "DEFAULT and FAST must have zero mid-end overhead");
+    }
+
+    #[test]
+    fn inc_patch_keep_mode_runs_peephole_while_disabling_vfe_nounwind_and_icf() {
+        use super::{KeepMode, names::post_passes_for};
+
+        let def = OptPolicy::for_mode(opt_mode::DEFAULT, false);
+        let fast = OptPolicy::for_mode(opt_mode::FAST, false);
+
+        // One-shot DEFAULT build runs all four post-reachability passes.
+        assert_eq!(post_passes_for(def, KeepMode::None, false), (true, true, true, true));
+        // Incremental `PatchMap` / resident JIT capture runs intra-function peephole only (keeps `PatchMap`
+        // slots unaliased, vtables unzeroed, and call LSDAs intact for future `BodyOnly` patches).
+        assert_eq!(post_passes_for(def, KeepMode::IncPatch, false), (false, true, false, false));
+        // FAST mode still skips peephole under `IncPatch`.
+        assert_eq!(post_passes_for(fast, KeepMode::IncPatch, false), (false, false, false, false));
+        // Shared-world proc-macro host reuse and prior-backed builds skip all four mutating passes.
+        assert_eq!(post_passes_for(def, KeepMode::HostShare, false), (false, false, false, false));
+        assert_eq!(post_passes_for(def, KeepMode::IncPatch, true), (false, false, false, false));
+        assert_eq!(post_passes_for(def, KeepMode::None, true), (false, false, false, false));
     }
 }

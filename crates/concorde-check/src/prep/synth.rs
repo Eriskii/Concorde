@@ -881,7 +881,7 @@ pub fn assoc_bound_sites(dump: &Dump<'_>) -> Vec<u32> {
                 continue;
             }
             let n = lo + off;
-            if k::flags_of(h) & k::F_ASSOC_BOUND == 0 && !has_impl_child(n as u32) {
+            if k::flags_of(h) & (k::F_ASSOC_BOUND | k::F_HAS_ARGS) == 0 && !has_impl_child(n as u32) {
                 continue;
             }
             // binding -> segment -> bound, and out through bindings (or `Item = impl Trait` wrappers) of enclosing bounds.
@@ -961,7 +961,8 @@ pub(super) fn assoc_bounds_with(
     let n_paths = r.n(concorde_resolve::consts::slot::PATHS);
     let paths = PathRes { nodes: &r.pnode.as_slice()[..n_paths], res: &r.pres.as_slice()[..n_paths] };
     let parent = dump.c.parsed.ast.parent.as_slice();
-    let mut add: Vec<(u32, Vec<Pred>, Vec<u32>)> = vec![];
+    let mut add: Vec<(u32, Vec<Pred>, Vec<(u32, u32)>)> = vec![];
+    let err_impl = ty::ERR0 + err::IMPL_TRAIT;
     for &b in sites {
         let p = parent[b as usize];
         let (owner, mut tags) = match dump.kind(p) {
@@ -980,7 +981,7 @@ pub(super) fn assoc_bounds_with(
         }
         let Some(seg) = dump.children(b).into_iter().rev().find(|&c| dump.kind(c) == k::PATH_SEG) else { continue };
         let mut rows = vec![];
-        let mut strip = vec![];
+        let mut strip_err = vec![];
         let tr = res::payload(rs);
         assoc_bound_rows(
             dump,
@@ -995,14 +996,60 @@ pub(super) fn assoc_bounds_with(
             0,
             true,
             &mut rows,
-            Some(&mut strip),
+            Some(&mut strip_err),
         );
+        let mut strip: Vec<(u32, u32)> = strip_err.into_iter().map(|a| (a, err_impl)).collect();
+        // Repair GAT equality bindings (`U: ArraySize<ArrayType<T> = [T; N]>`): `preds.metal` emits the projection
+        // with only the trait's args (`[U]`), dropping the GAT args (`[T]`). Replace that stale row with the full
+        // `[U, T]` projection.
+        for ab in dump.children(seg).into_iter().filter(|&c| dump.kind(c) == k::ASSOC_BINDING) {
+            if dump.flags(ab) & k::F_ASSOC_BOUND != 0
+                || !has_non_lifetime_args(dump, ab)
+                || assoc_impl_child(dump, ab).is_some()
+            {
+                continue;
+            }
+            let kids = dump.children(ab);
+            let Some(&ga) = kids.iter().find(|&&c| dump.kind(c) == k::GENERIC_ARGS) else { continue };
+            let mut gat_args = Vec::new();
+            let mut ok = true;
+            for c in dump.children(ga) {
+                if dump.kind(c) == k::LIFETIME {
+                    continue;
+                }
+                match dump.out_of(c) {
+                    Some(a) => gat_args.push(a),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok || gat_args.is_empty() {
+                continue;
+            }
+            let Some(term) = kids
+                .iter()
+                .rev()
+                .copied()
+                .find(|&c| dump.kind(c) != k::GENERIC_ARGS)
+                .and_then(|c| dump.out_of(c))
+            else {
+                continue;
+            };
+            if let Some((item, mut iargs)) = assoc_item(w, tcx, tr, &args, dump.payload(ab)) {
+                let stale = tcx.alias(item, &iargs);
+                iargs.extend(gat_args);
+                let fixed = tcx.alias(item, &iargs);
+                strip.push((stale, term));
+                rows.push(Pred { kind: ppk::PROJ, tags, neg: false, a: fixed, b: term });
+            }
+        }
         if !rows.is_empty() || !strip.is_empty() {
             add.push((def, rows, strip));
         }
     }
     add.sort_by_key(|x| x.0);
-    let err_impl = ty::ERR0 + err::IMPL_TRAIT;
     let mut i = 0;
     while i < add.len() {
         let d = add[i].0;
@@ -1020,7 +1067,7 @@ pub(super) fn assoc_bounds_with(
             let old: Vec<Pred> = w.preds[first..first + n]
                 .iter()
                 .copied()
-                .filter(|pr| !(pr.kind == ppk::PROJ && !pr.neg && pr.b == err_impl && strip.contains(&pr.a)))
+                .filter(|pr| !(pr.kind == ppk::PROJ && !pr.neg && strip.contains(&(pr.a, pr.b))))
                 .collect();
             w.pred_first[d as usize] = w.preds.len() as u32;
             w.preds.extend(old);

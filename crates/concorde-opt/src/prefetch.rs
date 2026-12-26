@@ -589,7 +589,21 @@ fn peel_const_ptr_offset(f: &SsaFn, defs: &Defs, mut ptr: Val, mut off: i32) -> 
         match defs.inst(f, ptr) {
             Some(&Inst::Copy { src, .. }) | Some(&Inst::Bitcast { src, .. }) => ptr = src,
             Some(&Inst::IntBinImm { op: IntBinOp::Add, lhs, imm, .. }) => {
-                if let Some(next_off) = off.checked_add(imm as i32) {
+                let s = imm as i64;
+                if let Ok(d) = i32::try_from(s)
+                    && let Some(next_off) = off.checked_add(d)
+                {
+                    off = next_off;
+                    ptr = lhs;
+                } else {
+                    break;
+                }
+            }
+            Some(&Inst::IntBinImm { op: IntBinOp::Sub, lhs, imm, .. }) => {
+                let s = imm as i64;
+                if let Ok(d) = i32::try_from(s)
+                    && let Some(next_off) = off.checked_sub(d)
+                {
                     off = next_off;
                     ptr = lhs;
                 } else {
@@ -1504,9 +1518,6 @@ pub fn estimate_branch_probs(f: &SsaFn) -> BranchProbInfo {
                 if t_enter != e_enter {
                     // Rule 3: 2-hop loop-entry guard (`if len == 0 { ret } else { preheader -> loop }`) -> 90% vs 10%.
                     if t_enter { 900 } else { 100 }
-                } else if has_call[ti] != has_call[ei] {
-                    // Rule 4: Call-free fast path vs Call/TailCall slow path -> 82% vs 18% (< 20%!).
-                    if has_call[ti] { 180 } else { 820 }
                 } else if let Some((op, lhs, opt_rhs, rhs_k)) = cmp_info {
                     let lhs_k = local_const(bi, lhs);
                     let cmp_zero = rhs_k == Some(0) || lhs_k == Some(0);
@@ -1523,15 +1534,19 @@ pub fn estimate_branch_probs(f: &SsaFn) -> BranchProbInfo {
                     let t_ret = is_early_ret(ti);
                     let e_ret = is_early_ret(ei);
                     if ptr_cmp && cmp_zero && matches!(op, ICmpOp::Eq | ICmpOp::Ne) {
-                        // Rule 5: Pointer non-null check (`ptr != 0` = 85%, `ptr == 0` = 15%).
+                        // Rule 4: Pointer non-null check (`ptr != 0` = 85%, `ptr == 0` = 15%) outranks CallHeuristic
+                        // so `if let Some(p) = ptr { hot_call(p) } else { return None }` keeps non-null as fallthrough!
                         if op == ICmpOp::Ne { 850 } else { 150 }
                     } else if rhs_k == Some(0) && matches!(op, ICmpOp::SLt | ICmpOp::SLe | ICmpOp::SGt | ICmpOp::SGe) {
-                        // Rule 6: Signed negative error sentinel (`x <s 0` = 15%, `x >=s 0` = 85%).
+                        // Rule 5: Signed negative error sentinel (`x <s 0` = 15%, `x >=s 0` = 85%).
                         match op {
                             ICmpOp::SLt | ICmpOp::SLe => 150,
                             ICmpOp::SGt | ICmpOp::SGe => 850,
                             _ => 500,
                         }
+                    } else if has_call[ti] != has_call[ei] {
+                        // Rule 6: Call-free fast path vs Call/TailCall slow path -> 82% vs 18% (< 20%!).
+                        if has_call[ti] { 180 } else { 820 }
                     } else if matches!(op, ICmpOp::Eq | ICmpOp::Ne) && (rhs_k.is_some() || lhs_k.is_some()) {
                         // Rule 7: `!= const` (75%) vs `== const` (25%), with `Result::Ok == 0` continuation awareness!
                         if cmp_zero && t_ret != e_ret {
@@ -1555,6 +1570,9 @@ pub fn estimate_branch_probs(f: &SsaFn) -> BranchProbInfo {
                     } else {
                         500
                     }
+                } else if has_call[ti] != has_call[ei] {
+                    // Rule 6 (non-ICmp `BrIf`): Call-free fast path vs Call/TailCall slow path -> 82% vs 18%.
+                    if has_call[ti] { 180 } else { 820 }
                 } else {
                     let is_early_ret = |start: usize| -> bool {
                         match f.blocks[start].term {
@@ -1956,8 +1974,9 @@ fn analyze_fn_with_ctx(
                         tree_phis.insert(phi.dst, (cvals, coffs, ctags, cnt as u8, any_indexed));
                     }
                 }
-            } else if !is_outer_tree_only && phi.ty == Ty::I64 {
-                // Check `hashbrown` SwissTable `ProbeSeq`:
+            } else if phi.ty == Ty::I64 && (!is_outer_tree_only || lp.latches.len() == 1) {
+                // Check `hashbrown` SwissTable `ProbeSeq` (including outer probe loops wrapping an inner BitMask
+                // match loop, as in real `hashbrown::raw::RawTableInner::find_inner`!):
                 //   - Linear: `pos_next = (pos_phi + 16) & mask`
                 //   - Post-inc triangular: `pos_next = (pos_phi + stride_phi) & mask; stride_next = stride_phi + 16`
                 //   - Real `hashbrown::raw::ProbeSeq::move_next` pre-inc triangular:
@@ -2195,17 +2214,22 @@ fn analyze_fn_with_ctx(
         }
 
         for &bb in &lp.blocks {
-            if is_outer_tree_only && chain_phis.is_empty() {
+            if is_outer_tree_only && chain_phis.is_empty() && probe_phis.is_empty() {
                 break;
             }
             let b = &f.blocks[bb.index()];
+            let bb_in_child_loop = is_outer_tree_only && b.loop_depth > f.blocks[lp.header.index()].loop_depth;
             for (ii, inst) in b.insts.iter().enumerate() {
-                // Pattern 5: `hashbrown` SwissTable `RawTableGroup` (`VecLoad` or `Load` of `ctrl_base + pos_phi`).
-                if !is_outer_tree_only && cfg.enable_raw_table_group && cfg.enable_indirect && !probe_phis.is_empty() {
+                // Pattern 5: `hashbrown` SwissTable `RawTableGroup` (`VecLoad` or `Load`/`LoadIdx` of
+                // `ctrl_base + pos_phi`, including ARM64 NEON `uint8x8_t` `Ty::F64` AND outer probe loops
+                // wrapping an inner BitMask match loop!).
+                if !bb_in_child_loop && cfg.enable_raw_table_group && cfg.enable_indirect && !probe_phis.is_empty() {
                     let ctrl_ptr_opt = match *inst {
                         Inst::VecLoad { ptr, off: 0, .. } => Some((ptr, None)),
-                        Inst::Load { ty: Ty::I64 | Ty::V128, ptr, off: 0, .. } => Some((ptr, None)),
-                        Inst::LoadIdx { ty: Ty::I64 | Ty::V128, base, idx, scale: 0, .. } => Some((base, Some(idx))),
+                        Inst::Load { ty: Ty::I64 | Ty::F64 | Ty::V128, ptr, off: 0, .. } => Some((ptr, None)),
+                        Inst::LoadIdx { ty: Ty::I64 | Ty::F64 | Ty::V128, base, idx, scale: 0, .. } => {
+                            Some((base, Some(idx)))
+                        }
                         _ => None,
                     };
                     if let Some((cptr, opt_cidx)) = ctrl_ptr_opt {
@@ -2299,6 +2323,27 @@ fn analyze_fn_with_ctx(
                                                     && peel_casts(f, &defs, a_lhs).0 == pos_cand
                                                 {
                                                     return Some(true);
+                                                }
+                                                // Real `hashbrown` BitMask bucket index: `(pos_cand + bit_idx) & mask`!
+                                                let unmasked = match defs.inst(f, r) {
+                                                    Some(&Inst::IntBin { op: IntBinOp::And, lhs, rhs, .. }) => {
+                                                        if lhs == bucket_mask || se.outside(lhs) {
+                                                            peel_casts(f, &defs, rhs).0
+                                                        } else {
+                                                            peel_casts(f, &defs, lhs).0
+                                                        }
+                                                    }
+                                                    Some(&Inst::IntBinImm { op: IntBinOp::And, lhs, .. }) => {
+                                                        peel_casts(f, &defs, lhs).0
+                                                    }
+                                                    _ => r,
+                                                };
+                                                if let Some(&Inst::IntBin { op: IntBinOp::Add, lhs, rhs, .. }) =
+                                                    defs.inst(f, unmasked)
+                                                    && (peel_casts(f, &defs, lhs).0 == pos_cand
+                                                        || peel_casts(f, &defs, rhs).0 == pos_cand)
+                                                {
+                                                    return Some(false);
                                                 }
                                                 None
                                             };
@@ -20040,6 +20085,198 @@ mod tests {
                 munmap(m_rt, s_rt);
                 munmap(m_ind2, s_ind2);
             }
+        }
+    }
+
+    #[test]
+    fn i10_wave128_real_hashbrown_nested_bitmask_loop_f64_ctrl_and_masked_bucket_jit() {
+        // Exact real ARM64 `hashbrown-0.17.2` `RawTableInner::find_inner` SSA shape:
+        //   - Outer probe loop (`b_probe -> b_mask -> b_empty -> b_latch -> b_probe`, depth 2, stride += 8)
+        //   - Inner BitMask match loop (`b_mask -> b_match -> b_mask`, depth 3)
+        //   - `LoadIdx { ty: Ty::F64 }` (`uint8x8_t` NEON ctrl load) + `(pos + bit_idx) & mask` reverse bucket
+        //     `ctrl_base - (idx << 4) - 16` (`IntBinOp::Sub` constant offset!).
+        // Must detect `RawTableGroup` with `bucket_base = Some((ctrl_base, -16))`, `bucket_off = -16`,
+        // `bucket_in_ctrl_block = false`, emit `1` header PRFM + `2` latch PRFMs, and run bit-exact on M5 `MAP_JIT`!
+        let mut f = SsaFn::new(128, "_real_hashbrown_nested_find".into());
+        let b0 = f.new_block();
+        let b_probe = f.new_block();
+        let b_mask = f.new_block();
+        let b_match = f.new_block();
+        let b_empty = f.new_block();
+        let b_latch = f.new_block();
+        let b_hit = f.new_block();
+        let b_miss = f.new_block();
+        f.blocks[b_probe.index()].loop_depth = 1;
+        f.blocks[b_mask.index()].loop_depth = 2;
+        f.blocks[b_match.index()].loop_depth = 2;
+        f.blocks[b_empty.index()].loop_depth = 1;
+        f.blocks[b_latch.index()].loop_depth = 1;
+
+        let ctrl = f.new_val(Ty::Ptr);
+        let mask = f.new_val(Ty::I64);
+        let want_k = f.new_val(Ty::I64);
+        let z0 = f.new_val(Ty::I64);
+        let ctrl_i = f.new_val(Ty::I64);
+        let pos = f.new_val(Ty::I64);
+        let stride = f.new_val(Ty::I64);
+        let ctrl_f64 = f.new_val(Ty::F64);
+        let ctrl_u64 = f.new_val(Ty::I64);
+        let init_m = f.new_val(Ty::I64);
+        let bm = f.new_val(Ty::I64);
+        let bm_m1 = f.new_val(Ty::I64);
+        let bm_next = f.new_val(Ty::I64);
+        let bit_idx = f.new_val(Ty::I64);
+        let sum_idx = f.new_val(Ty::I64);
+        let masked_idx = f.new_val(Ty::I64);
+        let off_shl = f.new_val(Ty::I64);
+        let b_sub = f.new_val(Ty::I64);
+        let b_sub16 = f.new_val(Ty::I64);
+        let b_ptr = f.new_val(Ty::Ptr);
+        let k_val = f.new_val(Ty::I64);
+        let v_val = f.new_val(Ty::I64);
+        let stride_n = f.new_val(Ty::I64);
+        let pos_sum = f.new_val(Ty::I64);
+        let pos_n = f.new_val(Ty::I64);
+        let miss_v = f.new_val(Ty::I64);
+
+        f.params.extend([
+            (AbiReg::Gpr(0), Ty::Ptr, ctrl),
+            (AbiReg::Gpr(1), Ty::I64, mask),
+            (AbiReg::Gpr(2), Ty::I64, want_k),
+        ]);
+        f.blocks[b0.index()].insts.extend([
+            Inst::Param { dst: ctrl, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: mask, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: want_k, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+            Inst::Bitcast { dst: ctrl_i, dst_ty: Ty::I64, src: ctrl },
+        ]);
+        f.blocks[b0.index()].term = Terminator::Jump(b_probe);
+
+        f.blocks[b_probe.index()].phis.extend([
+            Phi { dst: pos, ty: Ty::I64, args: vec![(b0, z0), (b_latch, pos_n)] },
+            Phi { dst: stride, ty: Ty::I64, args: vec![(b0, z0), (b_latch, stride_n)] },
+        ]);
+        f.blocks[b_probe.index()].insts.extend([
+            Inst::LoadIdx { dst: ctrl_f64, ty: Ty::F64, base: ctrl, idx: pos, scale: 0 },
+            Inst::Bitcast { dst: ctrl_u64, dst_ty: Ty::I64, src: ctrl_f64 },
+            Inst::IntBinImm { dst: init_m, ty: Ty::I64, op: IntBinOp::And, lhs: ctrl_u64, imm: 3 },
+        ]);
+        f.blocks[b_probe.index()].term = Terminator::Jump(b_mask);
+
+        f.blocks[b_mask.index()].phis.push(Phi { dst: bm, ty: Ty::I64, args: vec![(b_probe, init_m), (b_match, bm_next)] });
+        f.blocks[b_mask.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: bm, imm: 0, then_bb: b_empty, else_bb: b_match };
+
+        f.blocks[b_match.index()].insts.extend([
+            Inst::IntBinImm { dst: bm_m1, ty: Ty::I64, op: IntBinOp::Sub, lhs: bm, imm: 1 },
+            Inst::IntBin { dst: bm_next, ty: Ty::I64, op: IntBinOp::And, lhs: bm, rhs: bm_m1 },
+            Inst::IntBinImm { dst: bit_idx, ty: Ty::I64, op: IntBinOp::And, lhs: bm_m1, imm: 1 },
+            Inst::IntBin { dst: sum_idx, ty: Ty::I64, op: IntBinOp::Add, lhs: pos, rhs: bit_idx },
+            Inst::IntBin { dst: masked_idx, ty: Ty::I64, op: IntBinOp::And, lhs: sum_idx, rhs: mask },
+            Inst::IntBinImm { dst: off_shl, ty: Ty::I64, op: IntBinOp::Shl, lhs: masked_idx, imm: 4 },
+            Inst::IntBin { dst: b_sub, ty: Ty::I64, op: IntBinOp::Sub, lhs: ctrl_i, rhs: off_shl },
+            Inst::IntBinImm { dst: b_sub16, ty: Ty::I64, op: IntBinOp::Sub, lhs: b_sub, imm: 16 },
+            Inst::Bitcast { dst: b_ptr, dst_ty: Ty::Ptr, src: b_sub16 },
+            Inst::Load { dst: k_val, ty: Ty::I64, ptr: b_ptr, off: 0 },
+        ]);
+        f.blocks[b_match.index()].term =
+            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: k_val, rhs: want_k, then_bb: b_hit, else_bb: b_mask };
+
+        f.blocks[b_empty.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: ctrl_u64,
+            imm: 0,
+            then_bb: b_miss,
+            else_bb: b_latch,
+        };
+
+        f.blocks[b_latch.index()].insts.extend([
+            Inst::IntBinImm { dst: stride_n, ty: Ty::I64, op: IntBinOp::Add, lhs: stride, imm: 8 },
+            Inst::IntBin { dst: pos_sum, ty: Ty::I64, op: IntBinOp::Add, lhs: pos, rhs: stride_n },
+            Inst::IntBin { dst: pos_n, ty: Ty::I64, op: IntBinOp::And, lhs: pos_sum, rhs: mask },
+        ]);
+        f.blocks[b_latch.index()].term = Terminator::Jump(b_probe);
+
+        f.blocks[b_hit.index()].insts.push(Inst::Load { dst: v_val, ty: Ty::I64, ptr: b_ptr, off: 8 });
+        f.blocks[b_hit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_val)]);
+
+        f.blocks[b_miss.index()].insts.push(Inst::Const { dst: miss_v, ty: Ty::I64, val: u64::MAX });
+        f.blocks[b_miss.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, miss_v)]);
+        f.verify().expect("real hashbrown nested SSA valid");
+
+        let cfg = PrefetchConfig::for_target(PrefetchTarget::Arm64Apple)
+            .with_min_ring_body_insts(256)
+            .with_raw_table_group(true);
+        let rep = analyze_fn(&f, &cfg, None);
+        assert_eq!(rep.plans.len(), 1, "outer probe loop wrapping inner BitMask loop MUST produce 1 plan!");
+        assert!(
+            matches!(
+                rep.plans[0].candidates[0].kind,
+                PrefetchKind::RawTableGroup {
+                    group_width: 8,
+                    step_pre_inc: true,
+                    bucket_base: Some((_, -16)),
+                    bucket_off: -16,
+                    bucket_in_ctrl_block: false,
+                    ..
+                }
+            ),
+            "expected RawTableGroup with F64 ctrl + masked reverse bucket (-16, off=-16), got {:?}",
+            rep.plans[0].candidates[0].kind
+        );
+
+        let st = run_ssa_prefetch_pass(&mut f, &cfg, None);
+        assert_eq!(st.tier1.injected_address_chains, 1);
+        f.verify().expect("prefetched real hashbrown nested SSA valid");
+        let hdr_pfs = f.blocks[b_probe.index()].insts.iter().filter(|i| matches!(i, Inst::Prefetch { .. })).count();
+        let latch_pfs = f.blocks[b_latch.index()].insts.iter().filter(|i| matches!(i, Inst::Prefetch { .. })).count();
+        assert_eq!(hdr_pfs, 1, "probe header must hold ONLY 1st-probe parallel bucket PRFM");
+        assert_eq!(latch_pfs, 2, "probe latch must hold probe #2+ lookahead (next ctrl + next bucket) PRFMs");
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let nf = crate::emit_a64::compile_fn(&f).expect("compile real hashbrown nested");
+            unsafe extern "C" {
+                fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+                fn munmap(addr: *mut u8, len: usize) -> i32;
+                fn pthread_jit_write_protect_np(enabled: i32);
+                fn sys_icache_invalidate(start: *mut u8, len: usize);
+            }
+            let blen = nf.words.len() * 4;
+            let sz = (blen + 4095) & !4095;
+            let mem = unsafe { mmap(std::ptr::null_mut(), sz, 7, 0x1002 | 0x0800, -1, 0) };
+            assert_ne!(mem as isize, -1);
+            unsafe {
+                pthread_jit_write_protect_np(0);
+                std::ptr::copy_nonoverlapping(nf.words.as_ptr() as *const u8, mem, blen);
+                pthread_jit_write_protect_np(1);
+                sys_icache_invalidate(mem, sz);
+            }
+            let jit: extern "C" fn(*const u8, u64, u64) -> u64 = unsafe { std::mem::transmute(mem) };
+            #[repr(C)]
+            struct B16 {
+                k: u64,
+                v: u64,
+            }
+            let mut arena = vec![0u8; 64 * 16 + 80];
+            let ctrl_ptr = unsafe { arena.as_mut_ptr().add(64 * 16) };
+            // Populate pos=0 (ctrl=1 -> checks bit_idx=0 -> bucket 0), pos=8 (ctrl=3 -> checks buckets 9, 8), pos=24 (ctrl=0 -> miss).
+            for p in 0..64usize {
+                let dst = unsafe { (ctrl_ptr as *mut u8).sub((p + 1) * 16) as *mut B16 };
+                unsafe { std::ptr::write(dst, B16 { k: (p as u64) + 100, v: (p as u64) * 19 + 5 }) };
+            }
+            unsafe {
+                *(ctrl_ptr.add(0) as *mut u64) = 1;
+                *(ctrl_ptr.add(8) as *mut u64) = 3;
+                *(ctrl_ptr.add(24) as *mut u64) = 0;
+            }
+            assert_eq!(jit(ctrl_ptr, 63, 100), 5, "1-probe hit (pos=0, bucket=0)");
+            assert_eq!(jit(ctrl_ptr, 63, 109), 9 * 19 + 5, "2-probe hit (pos=8, bit_idx=1 -> bucket=9)");
+            assert_eq!(jit(ctrl_ptr, 63, 108), 8 * 19 + 5, "2-probe hit (pos=8, bit_idx=0 -> bucket=8)");
+            assert_eq!(jit(ctrl_ptr, 63, 999), u64::MAX, "3-probe miss (pos=24 -> empty)");
+            unsafe { munmap(mem, sz) };
         }
     }
 }

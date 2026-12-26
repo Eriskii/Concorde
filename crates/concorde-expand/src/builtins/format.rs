@@ -188,7 +188,7 @@ fn parse_template(
                             p.precision = count(&mut s, captures);
                         }
                     }
-                    p.trait_ = match s {
+                    p.trait_ = match s.trim_end() {
                         "" => FmtTrait::Display,
                         "?" => FmtTrait::Debug,
                         "x?" => {
@@ -635,5 +635,28 @@ mod tests {
         assert_eq!(args[2], (4 | 8, Count::Lit(10), Count::None, FmtTrait::Binary));
         assert_eq!(args[3], (0, Count::Arg(1), Count::None, FmtTrait::Display));
         assert_eq!(args[4], (0, Count::Arg(1), Count::Lit(2), FmtTrait::LowerExp));
+    }
+
+    #[test]
+    fn trailing_whitespace_in_format_spec() {
+        let mut caps = vec![];
+        let p = parse_template("{:? } {:x } {: >5} {0 :? } {: }", 4, &[], &mut caps).unwrap();
+        let args: Vec<(u32, char, u8, Count, FmtTrait)> = p
+            .iter()
+            .filter_map(|x| match x {
+                Piece::Arg(a) => Some((a.arg, a.fill, a.align, a.width, a.trait_)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                (0, ' ', 0, Count::None, FmtTrait::Debug),
+                (1, ' ', 0, Count::None, FmtTrait::LowerHex),
+                (2, ' ', 3, Count::Lit(5), FmtTrait::Display),
+                (0, ' ', 0, Count::None, FmtTrait::Debug),
+                (3, ' ', 0, Count::None, FmtTrait::Display),
+            ]
+        );
     }
 }

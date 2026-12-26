@@ -137,8 +137,20 @@ fn acquire_cargo_worker_slot_at(path: &std::path::Path) -> Option<(std::fs::File
     Some((file, active))
 }
 
-/// Acquires one crash-safe per-UID kernel byte-range lock slot (held until process exit, including `libc::_exit` and
-/// `SIGKILL`) and returns the number of concurrent Cargo `concorde` compilation processes currently active (`>= 1`).
+#[cfg(unix)]
+fn cargo_worker_lock_path(uid: u32, scope: Option<&str>) -> std::path::PathBuf {
+    match scope.filter(|s| !s.is_empty()) {
+        Some(dir) => {
+            let tag = crate::inc::hash_bytes_128(dir.as_bytes()) as u64;
+            std::env::temp_dir().join(format!("concorde-cargo-workers-{uid}-{tag:016x}.lock"))
+        }
+        None => std::env::temp_dir().join(format!("concorde-cargo-workers-{uid}.lock")),
+    }
+}
+
+/// Acquires one crash-safe per-Cargo-target (or per-UID fallback) kernel byte-range lock slot (held until process
+/// exit, including `libc::_exit` and `SIGKILL`) and returns the number of concurrent Cargo `concorde` compilation
+/// processes currently active in that build (`>= 1`).
 fn active_cargo_workers() -> usize {
     #[cfg(unix)]
     {
@@ -146,7 +158,11 @@ fn active_cargo_workers() -> usize {
         SLOT.get_or_init(|| {
             // SAFETY: `getuid` has no preconditions.
             let uid = unsafe { libc::getuid() };
-            let path = std::env::temp_dir().join(format!("concorde-cargo-workers-{uid}.lock"));
+            let scope = std::env::var("CONCORDE_CARGO_STD_PACK_DIR")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| std::env::var("CARGO_TARGET_DIR").ok().filter(|s| !s.is_empty()));
+            let path = cargo_worker_lock_path(uid, scope.as_deref());
             acquire_cargo_worker_slot_at(&path)
         })
         .as_ref()
@@ -1740,13 +1756,20 @@ mod tests {
         assert_eq!(cargo_worker_threads(14, None, 1, true, false, true), Some(7));
         assert_eq!(cargo_worker_threads(14, Some(6), 1, true, false, true), Some(2));
 
-        // Kernel byte-range slot tracker succeeds cleanly on `/tmp`.
+        // Kernel byte-range slot tracker succeeds cleanly on `/tmp` and scopes per Cargo target dir.
         #[cfg(unix)]
         {
             let lock_path = std::env::temp_dir().join(format!("concorde-slot-test-{}.lock", std::process::id()));
             let (_f, active) = acquire_cargo_worker_slot_at(&lock_path).expect("acquire worker slot");
             assert_eq!(active, 1);
             let _ = std::fs::remove_file(&lock_path);
+
+            let p_a = cargo_worker_lock_path(501, Some("/tmp/ws-a/target"));
+            let p_b = cargo_worker_lock_path(501, Some("/tmp/ws-b/target"));
+            let p_none = cargo_worker_lock_path(501, None);
+            assert_ne!(p_a, p_b);
+            assert_ne!(p_a, p_none);
+            assert_eq!(p_a, cargo_worker_lock_path(501, Some("/tmp/ws-a/target")));
         }
     }
 

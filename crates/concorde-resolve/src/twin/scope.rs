@@ -5,11 +5,11 @@
 use super::bodies::{BODY_BLOCKS, kk};
 use super::look::{LK_FOUND, Tab};
 use super::paths::{
-    Arena, ModCache, PATH_MAX_SEGS, PathOut, def_of_node0, first_named_cached, qself_finish, resolve_qself,
-    resolve_segs, resolve_tail, seg_word,
+    Arena, ModCache, PATH_MAX_SEGS, PathOut, def_kind_of, def_of_node0, first_named_cached, generics_lookup,
+    has_generics, qself_finish, resolve_qself, resolve_segs, resolve_tail, seg_word,
 };
 use super::{Meter, class};
-use crate::consts::{ABSENT, NONE, NS_TYPE, NS_VALUE, fuel, ovf, pf, res, seg};
+use crate::consts::{ABSENT, NONE, NS_TYPE, NS_VALUE, dk, fuel, ovf, pf, res, seg};
 use concorde_lex::sym;
 use concorde_syntax::ast as k;
 
@@ -421,9 +421,21 @@ fn resolve_block_use_segs(
             break;
         }
     }
-    let p = resolve_segs(t, a, d0, d, mm, cr, &cur, n as u32, ns_last, ed, o, m);
+    let resolve_use = |segs: &[u32], len: u32, o: &mut u32, m: &mut Meter| -> PathOut {
+        if ed == 0 && len > 0 && segs[0] < seg::SPECIAL && (len as usize) < PATH_MAX_SEGS {
+            let mut rooted = [0u32; PATH_MAX_SEGS];
+            rooted[0] = seg::CRATE;
+            rooted[1..=len as usize].copy_from_slice(&segs[..len as usize]);
+            let r = resolve_segs(t, a, d0, d, mm, cr, &rooted, len + 1, ns_last, ed, o, m);
+            if !unresolved(&r) {
+                return r;
+            }
+        }
+        resolve_segs(t, a, d0, d, mm, cr, segs, len, ns_last, ed, o, m)
+    };
+    let p = resolve_use(&cur, n as u32, o, m);
     if expanded && unresolved(&p) {
-        return resolve_segs(t, a, d0, d, mm, cr, sw, cnt, ns_last, ed, o, m);
+        return resolve_use(sw, cnt, o, m);
     }
     p
 }
@@ -825,10 +837,60 @@ fn scope_first<const N: usize>(
         *flags |= nc.val[slot][1];
         return nc.val[slot][0];
     }
-    let mut first = block_name(t, a, d0, blocks, d, mm, cr, ed, w0, ns0, o, m, bg);
+    let mut first = 0u32;
     let mut fl = 0u32;
+    let mut x = dd;
+    let mut f = 0u32;
+    let need_item = if ns0 == NS_TYPE { BS_TYPE } else { BS_VAL };
+    let mut r = blocks.len();
+    let mut bg = bg;
+    while r > 0 && first == 0 {
+        let (blk, bm) = blocks[r - 1];
+        if !d_no_generics {
+            while first == 0 && x != NONE && d0[x as usize][0] > blk {
+                f += 1;
+                if f > fuel::DEFS {
+                    *o |= ovf::FUEL;
+                    x = NONE;
+                    break;
+                }
+                let kd = def_kind_of(d0[x as usize]);
+                if kd == dk::MOD {
+                    x = NONE;
+                    break;
+                }
+                if has_generics(kd) {
+                    first = generics_lookup(a, d0, x, ns0, w0, o, m);
+                }
+                x = d0[x as usize][3];
+            }
+            if first != 0 {
+                break;
+            }
+        }
+        if bm & need_item != 0 {
+            first = block_item(a, d0, blk, w0, ns0, o, m);
+        }
+        if first == 0 && ns0 == NS_TYPE && bm & BS_EXT != 0 {
+            first = block_extern_crate(t, a, blk, w0, cr, o, m);
+        }
+        if first == 0 && bm & BS_USE_EXPL != 0 {
+            first = block_use(t, a, d0, &blocks[..r], w0, ns0, false, d, mm, cr, ed, o, m);
+        }
+        if first == 0 && bm & BS_USE_GLOB != 0 {
+            first = if let Some(bg) = bg.as_deref_mut() {
+                block_use_glob_cached(t, a, d0, &blocks[..r], bg, w0, ns0, d, mm, cr, ed, o, m)
+            } else {
+                block_use(t, a, d0, &blocks[..r], w0, ns0, true, d, mm, cr, ed, o, m)
+            };
+        }
+        r -= 1;
+    }
+    if f > 0 {
+        m.note(class::DEFS, f);
+    }
     if first == 0 {
-        first = first_named_cached(t, a, d0, dd, mm, cr, w0, ns0, &mut fl, o, m, d_no_generics, mc);
+        first = first_named_cached(t, a, d0, x, mm, cr, w0, ns0, &mut fl, o, m, d_no_generics, mc);
     }
     nc.slot_epoch[slot] = nc.epoch;
     nc.key[slot] = [w0, ns0, dd, top];

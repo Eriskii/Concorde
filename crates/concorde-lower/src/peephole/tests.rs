@@ -1310,3 +1310,25 @@ fn wave120_frameaddr_48b_w40_w48_pins_all_6_words_during_compaction() {
         fa.a + 64
     );
 }
+
+#[test]
+fn wave122d_x86_compacts_sub_4k_frames_above_1536b_down_to_out_args_x86() {
+    assert_eq!(crate::fx::OUT_ARGS_X86, 256);
+    let mut sc = Scratch::default();
+    let mut ops = vec![
+        pro(2048),
+        op(OP_CONST, TY_I64, 1024, 1, 0),
+        opf(OP_ARG, TY_I64, 0, 0, 1024, 0),
+        call(1),
+        op(OP_CONST, TY_I64, 1984, 2, 0),
+        opf(OP_ARG, TY_I64, 0, 0, 1984, 0),
+        call(2),
+        ret(),
+    ];
+    let _n = optimize_ops(&mut sc, &mut ops, &mut [], 0, false, true, true, Some((0, 16)));
+    assert!(
+        ops[0].a >= crate::fx::OUT_ARGS_X86 && ops[0].a <= 384,
+        "x86_64 2048 B frame with disjoint scalars must compact into [256, 384] B, got {}",
+        ops[0].a
+    );
+}

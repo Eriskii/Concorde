@@ -143,6 +143,7 @@ pub fn solve_gpu_with(
 type Reply = Result<(Vec<PRes>, f64), String>;
 enum Msg {
     Warm,
+    TrimLarge,
     Run(usize, Vec<[u32; 4]>, usize, Vec<u32>, Vec<PIn>, Sender<Reply>),
 }
 
@@ -196,6 +197,11 @@ fn gpu_svc() -> &'static Mutex<GpuSvc> {
                         Msg::Warm => {
                             let _ = gpu.get_or_insert_with(PunifyGpu::new);
                         }
+                        Msg::TrimLarge => {
+                            if gpu.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|g| g.has_large_tables())) {
+                                gpu = None;
+                            }
+                        }
                         Msg::Run(be, ents, bp, pool, drains, reply) => {
                             let g = gpu.get_or_insert_with(PunifyGpu::new);
                             let r = match g {
@@ -220,6 +226,17 @@ pub(crate) fn warm() {
     if enabled() {
         let guard = gpu_svc().lock().unwrap_or_else(|e| e.into_inner());
         let _ = guard.tx.send(Msg::Warm);
+    }
+}
+
+/// Releases oversized Metal type-table buffers (`> 4 MiB` `eb` / `> 2 MiB` `pb`) held by the `check-co-gpu` daemon
+/// after a large workspace `run_typed_shared` finishes so downstream borrowck/MIR/codegen don't carry dead GPU RSS.
+pub(crate) fn trim_large_gpu_tables() {
+    if enabled() {
+        let mut guard = gpu_svc().lock().unwrap_or_else(|e| e.into_inner());
+        guard.base_epoch = 0;
+        guard.feeder_epoch = 0;
+        let _ = guard.tx.send(Msg::TrimLarge);
     }
 }
 

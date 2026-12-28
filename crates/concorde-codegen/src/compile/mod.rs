@@ -1341,11 +1341,13 @@ impl Backend {
             + 64;
         let bound = pre + img.hash_off as u64 + 64 + 32 * (pre / 4096 + 2);
         let t = Instant::now();
-        // For executables up to 512 MiB on unified memory, write into a reusable `GpuBuffer` and flush with parallel
-        // `pwrite`s — avoiding `MAP_SHARED` vnode page wiring, `touch` write-faults, and `munmap` teardown. Larger
-        // binaries keep zero-copy `create_output_file`.
-        const BUFFERED_OUT_MAX: u64 = 512 << 20;
-        let (mapped_out, zero_words) = if bound <= BUFFERED_OUT_MAX {
+        // For small/medium executables on unified memory, write into a reusable `GpuBuffer` and flush with parallel
+        // `pwrite`s — avoiding `MAP_SHARED` vnode page wiring, `touch` write-faults, and `munmap` teardown. On `<= 16 GiB`
+        // laptops, switch larger binaries (`> 64 MiB`) to file-backed `create_output_file` so output pages don't pile
+        // hundreds of MiB onto anonymous `ri_phys_footprint`.
+        let host_ram = concorde_cpu::caps::host_memory_bytes();
+        let buffered_out_max: u64 = if host_ram > 0 && host_ram <= (16 << 30) { 64 << 20 } else { 256 << 20 };
+        let (mapped_out, zero_words) = if bound <= buffered_out_max {
             let aligned_bound = (bound as usize).next_multiple_of(4).max(64);
             let reused = sc_outbuf.as_ref().is_some_and(|b| b.capacity_bytes() >= aligned_bound);
             let out_b = ensure_cap(sc_outbuf, ctx, aligned_bound)?;

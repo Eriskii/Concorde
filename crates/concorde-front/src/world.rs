@@ -391,7 +391,14 @@ pub(crate) fn world_of<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync>(
     // Under burst-locked `CONCORDE_DEFER_GPU_LOCK=1` (concurrent Cargo `build.rs` processes), release the cross-process
     // GPU lock the instant `resolve + collect` retires (when no GPU `body_paths_pending` flight remains) instead of
     // holding it across `side.join()`, `bg_drop.join()`, `duplicate_defs()`, and `Front::into_world()`.
-    if defer_gpu_lock && body_paths_pending.as_ref().is_none_or(|b| b.ready_ref().is_some()) {
+    // Release idle `resolve`/`collect` Metal scratch buffers immediately once no GPU `body_paths_pending` flight
+    // remains so `ScratchPool` never carries hundreds of MiB of `IOAccelerator` buffers into `tables`/`check`/`lower`.
+    let gpu_body_paths_in_flight =
+        body_paths_pending.as_ref().is_some_and(|b| b.ready_ref().is_none());
+    if !gpu_body_paths_in_flight {
+        drop(ctx.take_scratch());
+    }
+    if defer_gpu_lock && !gpu_body_paths_in_flight {
         concorde_gpu::release_lock_when_idle();
     }
     let w = Instant::now();
@@ -630,6 +637,8 @@ impl World {
             self.resolved.resolve_bodies(&self.ctx, &arena, hyg, &leaves, false).map(Some)
         };
         drop((leaves, h));
+        // Body-paths GPU batch is retired; release any idle Metal scratch buffers immediately before `check`/`lower`.
+        drop(self.ctx.take_scratch());
         res
     }
 }

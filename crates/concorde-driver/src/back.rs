@@ -91,6 +91,14 @@ pub(crate) fn back(
     let t = Instant::now();
     let span = trace::span("world");
     let mut world = front.into_world()?;
+    // Release lowering-only Metal scratch buffers (`~770 MiB–1.15 GiB` on 380–450 crates) and unused boot prefaulted
+    // mappings immediately after `front` finishes (before `Dump` borrows `world.lowered` or `tables`/`check` run).
+    world.lowered.release_scratch();
+    concorde_cpu::purge_page_cache();
+    if crate::rss::over_fraction(2, 5) {
+        drop(world.ctx.take_scratch());
+        concorde_cpu::purge_alloc_caches();
+    }
     if !sched.caps.has_gpu() {
         // `--units no-gpu`: the front end's names, which have no CPU version, were the last to use the GPU.
         concorde_gpu::release_lock_when_idle();
@@ -221,6 +229,10 @@ pub(crate) fn back(
         concorde_gpu::release_lock_when_idle();
     }
     drop(span_w);
+    if crate::rss::over_fraction(2, 5) {
+        drop(world.ctx.take_scratch());
+        concorde_cpu::purge_alloc_caches();
+    }
     sc.stage("tables (solver world, facts) [cpu]", ms(t));
     drop(span);
     for (k, v) in &tables.stats.ms {
@@ -507,7 +519,7 @@ pub(crate) fn back(
         total_body_defs,
         crate::rss::over_fraction(45, 100),
     );
-    let capture_inc = allow_heavy_inc && cfg.inc_capture_out.is_some() && !keep && !cfg.pm_host && !cfg.check_only;
+    let mut capture_inc = allow_heavy_inc && cfg.inc_capture_out.is_some() && !keep && !cfg.pm_host && !cfg.check_only;
     let capture_check_inc =
         allow_heavy_inc && cfg.check_inc_out.is_some() && !keep && !cfg.pm_host && cfg.check_only;
     let inc_own_krates = (capture_inc || capture_check_inc).then(|| own.clone());
@@ -647,6 +659,9 @@ pub(crate) fn back(
     drop(span);
 
     drop(world.ctx.take_scratch());
+    if high_mem || crate::rss::over_fraction(2, 5) {
+        concorde_cpu::purge_alloc_caches();
+    }
     let t = Instant::now();
     let (m, prior) = match taken.lowered {
         Some((prior, m)) => (m, Some(prior)),
@@ -869,8 +884,13 @@ pub(crate) fn back(
     }
 
     let free_for_ssa = crate::generate::should_run_ssa_opt(cfg).is_some() && m.n_funcs >= 4_096;
+    let free_before_cg = crate::generate::should_free_before_codegen(
+        crate::rss::over_fraction(1, 2),
+        free_for_ssa,
+        m.n_funcs,
+    );
     let mut lowered = Lowered { m, ls, root_const, missing, link_frameworks, pre_native, use_patch_map: capture_inc };
-    let overlapped = !capture_inc && !free_for_ssa && bck.as_ref().is_some_and(|b| !b.is_finished());
+    let overlapped = !capture_inc && !free_before_cg && bck.as_ref().is_some_and(|b| !b.is_finished());
     let cg_res = overlapped.then(|| {
         // Borrowck is still running: overlap it across `codegen` (leaving `world`, `dump`, `p` live in place).
         crate::generate::codegen(cfg, sc, cr, &mut lowered, &p.facts.paths, &mut world.ctx, None, awake.take())
@@ -888,7 +908,20 @@ pub(crate) fn back(
     if !bck_bodies.is_empty() {
         keep_alive = bck_bodies;
     }
+    // Post-lower RSS pressure shed: if lowering pushed footprint >= 65% of the watchdog limit during automatic Cargo
+    // dev incremental, drop heavy `Prior`/`PatchMap` capture so `generate()`'s `free_before_codegen` reclaims ~3–4 GiB
+    // before `codegen` + link + DWARF (lightweight `NoOp`/`CommentOnly` stamps still persist in `pipeline::build`).
+    if capture_inc && should_shed_capture_inc(cfg.incremental_explicit, cfg.in_memory, crate::rss::over_fraction(65, 100))
+    {
+        capture_inc = false;
+        lowered.use_patch_map = false;
+        drop(lowered.ls.prior.take());
+        drop(inc_od.take());
+        drop(inc_verdicts.take());
+    }
     if capture_inc {
+        drop(world.ctx.take_scratch());
+        concorde_cpu::purge_alloc_caches();
         if !cfg.pm_host && !cfg.in_memory && !high_mem && !crate::rss::over_fraction(1, 2) {
             std::mem::forget(dump);
         } else {
@@ -1423,11 +1456,18 @@ pub(crate) fn use_inc_patch_lower(capture_inc: bool, keep: bool) -> bool {
 
 /// Whether heavy incremental snapshot capture (`PriorPack`/`CheckedPack`/`PatchMap`) should run for this build:
 /// always honored when the user explicitly passed `--incremental`, and automatically active on workspaces up to
-/// `350_000` body defs (covering `rustc` ~210k and large workspaces) while skipping under high memory pressure
+/// `260_000` body defs (covering `rustc` ~210k and large workspaces) while skipping under high memory pressure
 /// (`footprint >= 45%` of RSS watchdog limit) during automatic `concorde cargo` dev incremental so multi-hundred-crate
 /// builds stay well within RAM while still keeping lightweight `NoOp`/`CommentOnly` stamps and shared `std.cpack`.
 pub(crate) fn should_capture_heavy_inc(incremental_explicit: bool, total_body_defs: usize, over_rss_45: bool) -> bool {
-    incremental_explicit || (total_body_defs <= 350_000 && !over_rss_45)
+    incremental_explicit || (total_body_defs <= 260_000 && !over_rss_45)
+}
+
+/// Post-lower RSS pressure relief: sheds automatic (non-explicit, on-disk) heavy incremental capture (`Prior`/`PatchMap`
+/// keeping `World` live through `codegen`) when physical footprint reaches `>= 65%` of the RSS watchdog limit.
+#[inline]
+pub(crate) fn should_shed_capture_inc(incremental_explicit: bool, in_memory: bool, over_rss_65: bool) -> bool {
+    !incremental_explicit && !in_memory && over_rss_65
 }
 
 /// Per-crate skip mask for a shared-world macro host's second lowering pass: excludes the host's generated root
@@ -1467,7 +1507,7 @@ fn pass2_skip_crates(
 mod tests {
     use super::{
         compact_body_for_disk_inc, eager_own_only, is_high_mem_world, pass2_skip_crates, should_bg_reclaim_prep,
-        should_capture_heavy_inc, use_inc_patch_lower, use_main_only_lower, use_on_demand,
+        should_capture_heavy_inc, should_shed_capture_inc, use_inc_patch_lower, use_main_only_lower, use_on_demand,
     };
     use crate::pipeline::{Cfg, OutputKind};
 
@@ -1558,12 +1598,22 @@ mod tests {
         // Explicit `--incremental` always captures heavy snapshots.
         assert!(should_capture_heavy_inc(true, 400_000, true));
         assert!(should_capture_heavy_inc(true, 10_000, false));
-        // Automatic `concorde cargo` dev incremental captures through `rustc`-scale worlds (`<= 350k`), skips above or under high RSS.
+        // Automatic `concorde cargo` dev incremental captures through `rustc`-scale worlds (`<= 260k`), skips above or under high RSS.
         assert!(should_capture_heavy_inc(false, 60_000, false));
         assert!(should_capture_heavy_inc(false, 220_000, false));
-        assert!(should_capture_heavy_inc(false, 350_000, false));
-        assert!(!should_capture_heavy_inc(false, 350_001, false));
+        assert!(should_capture_heavy_inc(false, 260_000, false));
+        assert!(!should_capture_heavy_inc(false, 260_001, false));
         assert!(!should_capture_heavy_inc(false, 60_000, true));
+        // Post-lower RSS pressure shed: sheds automatic on-disk capture at >= 65% RSS while preserving explicit/in-memory.
+        assert!(should_shed_capture_inc(false, false, true));
+        assert!(!should_shed_capture_inc(false, false, false));
+        assert!(!should_shed_capture_inc(true, false, true));
+        assert!(!should_shed_capture_inc(false, true, true));
+        // Serialization of in-process `pm_host` before `front` on giant apps or <= 16 GiB laptops.
+        assert!(!crate::pipeline::should_serialize_pm_host(180, false));
+        assert!(crate::pipeline::should_serialize_pm_host(250, false));
+        assert!(crate::pipeline::should_serialize_pm_host(120, true));
+        assert!(!crate::pipeline::should_serialize_pm_host(80, true));
         // Standalone incremental capture uses `lower_all_for_inc` (peephole ON, `Prior` captured); shared-world host
         // reuse (`keep == true`) keeps `m` untouched for the target program's `lower_all`.
         assert!(use_inc_patch_lower(true, false));

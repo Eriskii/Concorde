@@ -206,6 +206,9 @@ pub(crate) fn generate(
                 scope.spawn(move || drop(facts));
                 spawn_teardown(scope, cfg.threads, teardown, Some(DropRest(rest)), sworld);
             });
+            drop(gpu.take_scratch());
+            concorde_cpu::purge_alloc_caches();
+            concorde_cpu::purge_page_cache();
             let r = codegen(cfg, sc, cr, &mut lowered, &paths, &mut gpu, None, awake);
             std::mem::forget((gpu, paths, lowered));
             r?;

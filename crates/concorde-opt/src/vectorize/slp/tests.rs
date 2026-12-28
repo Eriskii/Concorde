@@ -2972,3 +2972,190 @@ fn wave126_promote_vec_phis_uniform_shift_and_vec_store_live_jit() {
         assert_eq!(o0, o1, "live JIT wave126 promote_vec_phis + UShrImm + VecStore mismatch!");
     }
 }
+
+#[test]
+fn wave127_glam_dup32_lane_splat_and_vconst_cse_live_jit() {
+    // Models `glam` `Mat4 * Vec4` (`Vec4::xxxx()`/`yyyy()` scalar-repacked `dup.2d`) + duplicate `VecConst` CSE!
+    let mut f = SsaFn::new(0, "_f0".into());
+    let b0 = f.new_block();
+    let pin = f.new_val(Ty::Ptr);
+    let pcol = f.new_val(Ty::Ptr);
+    let pout = f.new_val(Ty::Ptr);
+    f.params = vec![
+        (AbiReg::Gpr(0), Ty::Ptr, pin),
+        (AbiReg::Gpr(1), Ty::Ptr, pcol),
+        (AbiReg::Gpr(2), Ty::Ptr, pout),
+    ];
+    let col0 = f.new_val(Ty::V128);
+    let col1 = f.new_val(Ty::V128);
+    let x0 = f.new_val(Ty::I64);
+    let tr0 = f.new_val(Ty::I32);
+    let zx0 = f.new_val(Ty::I64);
+    let sh0 = f.new_val(Ty::I64);
+    let pk0 = f.new_val(Ty::I64);
+    let sp0 = f.new_val(Ty::V128);
+    let hi_m = f.new_val(Ty::I64);
+    let hi_s = f.new_val(Ty::I64);
+    let pk1 = f.new_val(Ty::I64);
+    let sp1 = f.new_val(Ty::V128);
+    let m0 = f.new_val(Ty::V128);
+    let m1 = f.new_val(Ty::V128);
+    let sum = f.new_val(Ty::V128);
+    let vc1 = f.new_val(Ty::V128);
+    let vc2 = f.new_val(Ty::V128);
+    let t1 = f.new_val(Ty::V128);
+    let t2 = f.new_val(Ty::V128);
+    f.blocks[b0.index()].insts = vec![
+        Inst::Param { dst: pin, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
+        Inst::Param { dst: pcol, reg: AbiReg::Gpr(1), ty: Ty::Ptr },
+        Inst::Param { dst: pout, reg: AbiReg::Gpr(2), ty: Ty::Ptr },
+        Inst::VecLoad { dst: col0, ptr: pcol, off: 0 },
+        Inst::VecLoad { dst: col1, ptr: pcol, off: 16 },
+        Inst::Load { dst: x0, ty: Ty::I64, ptr: pin, off: 0 },
+        Inst::Trunc { dst: tr0, dst_ty: Ty::I32, src_ty: Ty::I64, src: x0 },
+        Inst::ZExt { dst: zx0, src_ty: Ty::I32, dst_ty: Ty::I64, src: tr0 },
+        Inst::IntBinImm { dst: sh0, ty: Ty::I64, op: IntBinOp::Shl, lhs: x0, imm: 32 },
+        Inst::IntBin { dst: pk0, ty: Ty::I64, op: IntBinOp::Or, lhs: zx0, rhs: sh0 },
+        Inst::VecSplat { dst: sp0, elem: VecElem::I64, src: pk0 },
+        Inst::IntBinImm { dst: hi_m, ty: Ty::I64, op: IntBinOp::And, lhs: x0, imm: 0xFFFF_FFFF_0000_0000 },
+        Inst::IntBinImm { dst: hi_s, ty: Ty::I64, op: IntBinOp::LShr, lhs: x0, imm: 32 },
+        Inst::IntBin { dst: pk1, ty: Ty::I64, op: IntBinOp::Or, lhs: hi_m, rhs: hi_s },
+        Inst::VecSplat { dst: sp1, elem: VecElem::I64, src: pk1 },
+        Inst::VecBin { dst: m0, elem: VecElem::F32, op: VecBinOp::FMul, lhs: col0, rhs: sp0 },
+        Inst::VecBin { dst: m1, elem: VecElem::F32, op: VecBinOp::FMul, lhs: col1, rhs: sp1 },
+        Inst::VecBin { dst: sum, elem: VecElem::F32, op: VecBinOp::FAdd, lhs: m0, rhs: m1 },
+        Inst::VecConst { dst: vc1, lo: 0x3F80_0000_3F80_0000, hi: 0x4000_0000_3F80_0000 },
+        Inst::VecConst { dst: vc2, lo: 0x3F80_0000_3F80_0000, hi: 0x4000_0000_3F80_0000 },
+        Inst::VecBin { dst: t1, elem: VecElem::F32, op: VecBinOp::FAdd, lhs: sum, rhs: vc1 },
+        Inst::VecBin { dst: t2, elem: VecElem::F32, op: VecBinOp::FAdd, lhs: t1, rhs: vc2 },
+        Inst::VecStore { ptr: pout, off: 0, val: t2 },
+    ];
+    f.blocks[b0.index()].term = Terminator::Ret(vec![]);
+    f.verify().unwrap();
+
+    let mut fv = f.clone();
+    fv.name = "_f1".into();
+    assert!(runs_of_stores(&mut fv, OptTarget::Arm64Macos) >= 3);
+    fv.verify().unwrap();
+    let insts = &fv.blocks[b0.index()].insts;
+    assert_eq!(
+        insts.iter().filter(|i| matches!(i, Inst::VecSplat { elem: VecElem::F32, .. })).count(),
+        2,
+        "both dup32 lane broadcasts must fold to VecSplat(F32):\n{}",
+        crate::dump::text(&fv)
+    );
+    assert_eq!(
+        insts.iter().filter(|i| matches!(i, Inst::VecConst { .. })).count(),
+        1,
+        "duplicate VecConst must CSE to 1:\n{}",
+        crate::dump::text(&fv)
+    );
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        use crate::vectorize::neon_tests::jit;
+        let j = jit(vec![
+            crate::emit_a64::compile_fn(&f).unwrap(),
+            crate::emit_a64::compile_fn(&fv).unwrap(),
+        ]);
+        let f_orig: extern "C" fn(*const f32, *const f32, *mut f32) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let f_opt: extern "C" fn(*const f32, *const f32, *mut f32) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        let p = [2.5f32, -1.25f32, 0.0, 0.0];
+        let cols = [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        let (mut o0, mut o1) = ([0f32; 4], [0f32; 4]);
+        f_orig(p.as_ptr(), cols.as_ptr(), o0.as_mut_ptr());
+        f_opt(p.as_ptr(), cols.as_ptr(), o1.as_mut_ptr());
+        assert_eq!(o0.map(f32::to_bits), o1.map(f32::to_bits), "live JIT glam dup32 + vconst CSE mismatch!");
+    }
+}
+
+#[test]
+fn wave127_p0_memchr2_cross_block_vecsplat_and_vecextract_load_preservation_live_jit() {
+    // Regression test for Wave 127 P0 `nucleo-matcher-0.3.1` (`memchr::Two::find_raw`) miscompile (#3651):
+    // `bb0` loads `(v_lo, v_hi)`, splats `v_sp = VecSplat(I64, v_lo)`, builds `v_ins0 = VecInsert(v_sp, 1, v_hi)`,
+    // AND ALSO extracts `ex = VecExtract(I64, v_ins0, 1)` (same-round forwarding hazard) while `bb1` ALSO reuses
+    // `v_sp` and `v_hi` in `v_ins1 = VecInsert(v_sp, 1, v_hi)`!
+    // `fold_vec_packs` MUST preserve `v_lo`, `v_hi`, and `v_sp` instead of clobbering `v_lo -> 0` / `v_sp -> [0,0]`!
+    let mut f = SsaFn::new(0, "_f0".into());
+    let b0 = f.new_block();
+    let b1 = f.new_block();
+    let b2 = f.new_block();
+    let pin = f.new_val(Ty::Ptr);
+    let flag = f.new_val(Ty::I64);
+    let pout = f.new_val(Ty::Ptr);
+    f.params = vec![
+        (AbiReg::Gpr(0), Ty::Ptr, pin),
+        (AbiReg::Gpr(1), Ty::I64, flag),
+        (AbiReg::Gpr(2), Ty::Ptr, pout),
+    ];
+    let v_lo = f.new_val(Ty::I64);
+    let v_hi = f.new_val(Ty::I64);
+    let v_sp = f.new_val(Ty::V128);
+    let v_ins0 = f.new_val(Ty::V128);
+    let ex_hi = f.new_val(Ty::I64);
+    let zero = f.new_val(Ty::I64);
+    let cond = f.new_val(Ty::I8);
+    let v_ins1 = f.new_val(Ty::V128);
+    f.blocks[b0.index()].insts = vec![
+        Inst::Param { dst: pin, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
+        Inst::Param { dst: flag, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+        Inst::Param { dst: pout, reg: AbiReg::Gpr(2), ty: Ty::Ptr },
+        Inst::Load { dst: v_lo, ty: Ty::I64, ptr: pin, off: 16 },
+        Inst::Load { dst: v_hi, ty: Ty::I64, ptr: pin, off: 24 },
+        Inst::VecSplat { dst: v_sp, elem: VecElem::I64, src: v_lo },
+        Inst::VecInsert { dst: v_ins0, elem: VecElem::I64, vec: v_sp, lane: 1, val: v_hi },
+        Inst::VecExtract { dst: ex_hi, dst_ty: Ty::I64, elem: VecElem::I64, vec: v_ins0, lane: 1 },
+        Inst::Const { dst: zero, ty: Ty::I64, val: 0 },
+        Inst::ICmp { dst: cond, ty: Ty::I64, op: ICmpOp::Ne, lhs: flag, rhs: zero },
+    ];
+    f.blocks[b0.index()].term = Terminator::BrIf { cond, then_bb: b1, else_bb: b2 };
+    f.blocks[b1.index()].insts = vec![
+        Inst::VecInsert { dst: v_ins1, elem: VecElem::I64, vec: v_sp, lane: 1, val: v_hi },
+        Inst::VecStore { ptr: pout, off: 0, val: v_ins1 },
+    ];
+    f.blocks[b1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ex_hi)]);
+    f.blocks[b2.index()].insts = vec![Inst::VecStore { ptr: pout, off: 0, val: v_ins0 }];
+    f.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ex_hi)]);
+    f.verify().unwrap();
+
+    let mut fv = f.clone();
+    fv.name = "_f1".into();
+    assert!(runs_of_stores(&mut fv, OptTarget::Arm64Macos) >= 1);
+    fv.verify().unwrap();
+    // `v_sp` in bb0 MUST NOT have been clobbered to `VecConst { lo: 0, hi: 0 }`!
+    assert!(
+        !fv.blocks[b0.index()]
+            .insts
+            .iter()
+            .any(|i| matches!(i, Inst::VecConst { lo: 0, hi: 0, .. })),
+        "P0 regression: fold_vec_packs clobbered cross-block live VecSplat to zero!\n{}",
+        crate::dump::text(&fv)
+    );
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        use crate::vectorize::neon_tests::jit;
+        let j = jit(vec![
+            crate::emit_a64::compile_fn(&f).unwrap(),
+            crate::emit_a64::compile_fn(&fv).unwrap(),
+        ]);
+        let f_orig: extern "C" fn(*const u64, u64, *mut u64) -> u64 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let f_opt: extern "C" fn(*const u64, u64, *mut u64) -> u64 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        let buf: [u64; 4] = [0x1111_1111_1111_1111, 0x2222_2222_2222_2222, 0x6464_6464_6464_6464, 0x6D6D_6D6D_6D6D_6D6D];
+        for fl in [0u64, 1u64] {
+            let (mut o0, mut o1) = ([0u64; 2], [0u64; 2]);
+            let r0 = f_orig(buf.as_ptr(), fl, o0.as_mut_ptr());
+            let r1 = f_opt(buf.as_ptr(), fl, o1.as_mut_ptr());
+            assert_eq!(o0, o1, "flag={fl}: live JIT cross-block VecSplat output corrupted!");
+            assert_eq!(r0, r1, "flag={fl}: live JIT same-round VecExtract return corrupted!");
+            assert_eq!(o1, [buf[2], buf[3]], "flag={fl}: expected exact needle pair!");
+            assert_eq!(r1, buf[3], "flag={fl}: expected exact hi lane!");
+        }
+    }
+}

@@ -465,6 +465,34 @@ pub fn lost_flags(mf: &X64Func) -> Option<(usize, usize)> {
     None
 }
 
+/// The first non-`Nop` instruction appearing after an unconditional terminator (`Jmp`, `JmpTable`, `Ret`,
+/// `TailCall`, `Trap`) in a block: `(block, index)`. Such instructions are unreachable (e.g. an emergency
+/// temp restore emitted after `JmpTable`, which permanently leaves the borrowed register clobbered!).
+pub fn dead_after_terminator(mf: &X64Func) -> Option<(usize, usize)> {
+    for (b, blk) in mf.blocks.iter().enumerate() {
+        let mut terminated = false;
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if terminated {
+                if !matches!(inst, X64Inst::Nop) {
+                    return Some((b, i));
+                }
+                continue;
+            }
+            if matches!(
+                inst,
+                X64Inst::Jmp(_)
+                    | X64Inst::JmpTable { .. }
+                    | X64Inst::Ret { .. }
+                    | X64Inst::TailCall { .. }
+                    | X64Inst::Trap
+            ) {
+                terminated = true;
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     cfg!(debug_assertions) || *ON.get_or_init(|| std::env::var_os("CONCORDE_X64_CHECK").is_some())
@@ -493,6 +521,15 @@ pub(super) fn after(stage: &str, name: &str, mf: &X64Func, allocated: bool) {
         let blk = &mf.blocks[b].insts;
         eprintln!("[x64 check] {name} after {stage}: b{b}[{i}] {:?} reads flags that are not set for it", blk[i]);
         eprintln!("    after {:?}", &blk[i.saturating_sub(4)..i]);
+    }
+    if allocated
+        && enabled()
+        && let Some((b, i)) = dead_after_terminator(mf)
+    {
+        eprintln!(
+            "[x64 check] {name} after {stage}: b{b}[{i}] {:?} appears after an unconditional terminator",
+            mf.blocks[b].insts[i]
+        );
     }
     if allocated
         && enabled()

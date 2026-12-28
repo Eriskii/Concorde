@@ -3385,3 +3385,134 @@ fn derive_default_enum_respects_cfg_attr_default_and_nested_cfg_attr() {
     assert!(!expanded.contains("Mode::Off") && !expanded.contains("Mode :: Off"), "Mode::default() must skip cfg_attr(false, default):\n{expanded}");
     assert!(expanded.contains("Nested::Second") || expanded.contains("Nested :: Second"), "Nested::default() must handle nested cfg_attr:\n{expanded}");
 }
+
+#[test]
+fn objc2_nop_asm_explicit_high_regs_x16_x17_x30() {
+    let src = r#"
+        #[rustc_builtin_macro] macro_rules! asm { () => {}; }
+
+        pub fn move_to_high_regs(mut ptr: *mut u8) -> *mut u8 {
+            unsafe {
+                asm!("nop", inout("x16") ptr);
+                asm!("nop", inout("x17") ptr);
+                asm!("nop", inout("x30") ptr);
+                asm!("nop", inout("lr") ptr);
+            }
+            ptr
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(src, 2024, false);
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::FN_BODY && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert!(ex.inline_asms.is_empty(), "nop barriers on x16/x17/x30 must lower cleanly without clobbering regs");
+    assert_eq!(ex.expansions.len(), 4);
+}
+
+#[test]
+fn indoc_eager_proc_macro_inside_format_args_concat_and_attr_values() {
+    use concorde_expand::procmacro::{BANG, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, stub_text};
+    use std::sync::{Arc, Mutex};
+
+    let pm_decls = vec![PmDecl { name: "indoc".into(), kind: BANG, index: 0, attrs: vec![] }];
+    let pm_src = stub_text(&pm_decls);
+    let app_src = r#"
+        #[rustc_builtin_macro] macro_rules! format_args { () => {}; }
+        #[rustc_builtin_macro] macro_rules! concat { () => {}; }
+        macro_rules! format {
+            ($($arg:tt)*) => { format_args!($($arg)*) };
+        }
+
+        use indoc_pm::indoc;
+
+        pub const JOINED: &str = concat!(indoc! {"hello"}, " world");
+
+        #[export_name = indoc! {"direct_sym"}]
+        #[link_section = concat!(indoc! {".sec_"}, "a")]
+        pub fn indoc_as_format_string(x: u32) {
+            let _a = format!(indoc! {"{}"}, true);
+            let _b = format_args!(concat!(indoc! {"{}"}), x);
+            let _c = format_args!(indoc! {"v={}"}, 42);
+        }
+    "#;
+
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[&pm_src, app_src],
+        &[("indoc_pm", 2021, 0, &[]), ("app", 2021, 1, &[("indoc_pm", 0)])],
+    );
+
+    let calls = Arc::new(Mutex::new(0usize));
+    struct IndocHost(Arc<Mutex<usize>>);
+    impl PmHost for IndocHost {
+        fn expand(
+            &mut self,
+            index: u32,
+            globals: [PmSpan; 3],
+            _attr: Option<&[PmTok]>,
+            input: &[PmTok],
+            cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            assert_eq!(index, 0);
+            *self.0.lock().unwrap() += 1;
+            let lit = input.first().map(|t| t.text.as_str()).unwrap_or("");
+            let toks = cx.lex(&format!("\"{lit}\""), globals[1])?;
+            Ok(PmOut { tokens: Ok(toks), diags: vec![] })
+        }
+    }
+
+    let mut pm_crates = concorde_cpu::FxMap::default();
+    pm_crates.insert(0u16, pm_decls);
+    ex.pm_setup(Arc::new(Mutex::new(Box::new(IndocHost(calls.clone())))), pm_crates);
+
+    // While `pm_hold(true)` is active, eager builtins containing proc-macro args must not fire the host.
+    ex.pm_hold(true);
+    ex.start();
+    ex.run(&mut syn, 16).unwrap();
+    assert_eq!(*calls.lock().unwrap(), 0, "eager proc macros must stay held while pm_hold(true)");
+
+    // Release hold and expand items + bodies.
+    ex.pm_hold(false);
+    ex.run(&mut syn, 16).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| {
+            matches!(ex.arena.kind(i), k::FN_BODY | concorde_syntax::ast::CONST_INIT)
+                && ex.arena.size[i] == 1
+                && !ex.is_dead(i)
+        })
+        .map(|i| i as u32)
+        .collect();
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    assert_eq!(*calls.lock().unwrap(), 6, "expected 6 indoc! invocations (2 attr values + 1 concat const + 3 format_args)");
+    assert_eq!(ex.formats.len(), 3, "expected 3 expanded format_args records");
+    use concorde_expand::builtins::format::Piece;
+    // Round 1: `format_args!(concat!(indoc! {"{}"}), x)` and `format_args!(indoc! {"v={}"}, 42)`.
+    // Round 2: `format!(indoc! {"{}"}, true)` -> `format_args!(indoc! {"{}"}, true)`.
+    assert_eq!(ex.formats[0].n_args, 1);
+    assert_eq!(ex.formats[1].pieces, vec![Piece::Lit("v=42".into())]);
+    assert_eq!(ex.formats[1].n_args, 0);
+    assert_eq!(ex.formats[2].n_args, 1);
+    assert!(matches!(ex.formats[2].pieces.as_slice(), [Piece::Arg(_)]));
+
+    let lits: Vec<String> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::E_LIT && !ex.is_dead(i))
+        .map(|i| {
+            let t = ex.arena.tok_lo[i] as usize;
+            String::from_utf8_lossy(ex.src.text(ex.toks.lo[t], ex.toks.hi[t])).into_owned()
+        })
+        .collect();
+    assert!(lits.contains(&"\"hello world\"".to_string()), "concat!(indoc!(\"hello\"), \" world\") must fold; lits={lits:?}");
+
+    let attr_texts: Vec<String> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == k::ATTR && !ex.is_dead(i))
+        .map(|i| tokens_to_string(&ex.toks, &ex.src, &ex.syms, ex.arena.tok_lo[i] as usize, ex.arena.tok_hi[i] as usize))
+        .collect();
+    assert!(attr_texts.iter().any(|s| s.contains("\"direct_sym\"")), "export_name attr must expand indoc!; attrs={attr_texts:?}");
+    assert!(attr_texts.iter().any(|s| s.contains("\".sec_a\"")), "link_section attr must expand concat!(indoc!(...)); attrs={attr_texts:?}");
+}

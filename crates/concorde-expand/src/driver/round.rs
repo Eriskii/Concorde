@@ -386,13 +386,16 @@ impl Expander {
                 continue;
             };
             let Some(mut call) = meta else { continue };
+            let builtin = self.macros[m as usize].builtin;
             if self.pm_is(m) {
                 pm_jobs.push((node, m, call));
-            } else if self.macros[m as usize].builtin == 0 {
+            } else if builtin == 0 {
                 if let Some(&a) = doc_args.get(&node) {
                     call.args = a;
                 }
                 rules.push((node, m, call));
+            } else if pm_hold && builtins::has_held_pm_arg(self, builtin, &call) {
+                still.push(node);
             } else {
                 cpu_jobs.push((node, m, call));
             }

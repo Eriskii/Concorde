@@ -6193,4 +6193,216 @@ mod tests {
         let rel = i32::from_le_bytes(with_split.bytes[disp_off..disp_off + 4].try_into().unwrap()) as isize;
         assert_eq!(disp_off as isize + 4 + rel, cold_start as isize, "hot->cold Jcc must target exact cold_start");
     }
+
+    /// Wave 127 P0 regression (`pulldown-cmark-0.13.6` `HtmlWriter::run`, `#3633`):
+    /// Force extreme GPR pressure across an 8-arm `Switch` (`JmpTable`) so `idx` is spilled and reloaded into
+    /// `SCRATCH_GPR` (`r11`) while ALL 14 allocatable GPRs (including `r10`, `r9`, `rax`, `rcx`, ...) hold live
+    /// non-rematerializable values! Execute all 8 arms live on x86_64 Rosetta and verify EVERY live value survives!
+    #[test]
+    fn wave127_spilled_jmptable_preserves_all_live_gprs_live_rosetta() {
+        use crate::ir::{CallInfo, CallTarget};
+        use concorde_codegen::ir::{Caps, ModuleBuf};
+        use concorde_codegen::x86::compile_macho_bytes;
+        use concorde_gpu::MetalContext;
+        use std::process::Command;
+
+        let build_switch_fn = || {
+            let mut f = SsaFn::new(1, "w127_spilled_jt".into());
+            let b0 = f.new_block();
+            let b_def = f.new_block();
+            let arms: Vec<_> = (0..8).map(|_| f.new_block()).collect();
+
+            let p_idx = f.new_val(Ty::I64);
+            let p_seed = f.new_val(Ty::I64);
+            f.params = vec![(AbiReg::Gpr(0), Ty::I64, p_idx), (AbiReg::Gpr(1), Ty::I64, p_seed)];
+
+            // Spill-prone switch index derived early from `p_idx` + 16 independent live values derived from `p_seed`
+            // so `free_temp_gpr == 0` AND every allocatable GPR is live across `JmpTable`!
+            let sw_idx = f.new_val(Ty::I64);
+            f.blocks[b0.index()].insts.push(Inst::Param { dst: p_idx, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+            f.blocks[b0.index()].insts.push(Inst::Param { dst: p_seed, ty: Ty::I64, reg: AbiReg::Gpr(1) });
+            f.blocks[b0.index()].insts.push(Inst::IntBinImm {
+                dst: sw_idx,
+                ty: Ty::I64,
+                op: IntBinOp::And,
+                lhs: p_idx,
+                imm: 7,
+            });
+
+            let mut live = Vec::with_capacity(16);
+            let mut prev = p_seed;
+            for k in 0..16u64 {
+                let v = f.new_val(Ty::I64);
+                f.blocks[b0.index()].insts.push(Inst::IntBinImm {
+                    dst: v,
+                    ty: Ty::I64,
+                    op: IntBinOp::Mul,
+                    lhs: prev,
+                    imm: 3 + 2 * k,
+                });
+                let v2 = f.new_val(Ty::I64);
+                f.blocks[b0.index()].insts.push(Inst::IntBinImm {
+                    dst: v2,
+                    ty: Ty::I64,
+                    op: IntBinOp::Add,
+                    lhs: v,
+                    imm: 100 + 7 * k,
+                });
+                live.push(v2);
+                prev = v2;
+            }
+            // Touch all 16 live values twice before the switch so they outrank `sw_idx` in regalloc spill weight!
+            for i in 0..16 {
+                let u = f.new_val(Ty::I64);
+                f.blocks[b0.index()].insts.push(Inst::IntBinImm {
+                    dst: u,
+                    ty: Ty::I64,
+                    op: IntBinOp::Xor,
+                    lhs: live[i],
+                    imm: (i as u64 + 1) * 13,
+                });
+                live[i] = u;
+            }
+            f.blocks[b0.index()].term = Terminator::Switch {
+                ty: Ty::I64,
+                val: sw_idx,
+                cases: (0..8u64).map(|k| (k, arms[k as usize])).collect(),
+                default: b_def,
+            };
+
+            let zero = f.new_val(Ty::I64);
+            f.blocks[b_def.index()].insts.push(Inst::Const { dst: zero, ty: Ty::I64, val: 255 });
+            f.blocks[b_def.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, zero)]);
+
+            for (arm_i, &bb) in arms.iter().enumerate() {
+                let mut acc = f.new_val(Ty::I64);
+                f.blocks[bb.index()].insts.push(Inst::Const { dst: acc, ty: Ty::I64, val: (arm_i as u64) * 11 + 1 });
+                for (k, &lv) in live.iter().enumerate() {
+                    let next = f.new_val(Ty::I64);
+                    f.blocks[bb.index()].insts.push(Inst::IntBin {
+                        dst: next,
+                        ty: Ty::I64,
+                        op: if (k + arm_i) % 2 == 0 { IntBinOp::Add } else { IntBinOp::Xor },
+                        lhs: acc,
+                        rhs: lv,
+                    });
+                    acc = next;
+                }
+                f.blocks[bb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+            }
+            f
+        };
+
+        let f_sw = build_switch_fn();
+        // Verify MIR invariants directly before and after peephole!
+        let mut mf = isel::select_fn(&f_sw, &X64Target::MACOS).expect("isel w127_spilled_jt");
+        assert!(regalloc::allocate(&mut mf), "regalloc w127_spilled_jt");
+        assert_eq!(check::dead_after_terminator(&mf), None, "no dead post_restore after JmpTable");
+        assert_eq!(check::undefined_read(&mf), None);
+        assert_eq!(check::lost_flags(&mf), None);
+        assert!(
+            mf.blocks.iter().any(|b| matches!(
+                b.insts.last(),
+                Some(mir::X64Inst::JmpTable { idx, .. }) if *idx == mir::X64Reg::phys(mir::SCRATCH_GPR)
+            )),
+            "expected spilled JmpTable.idx reloaded into SCRATCH_GPR (r11): {:?}",
+            mf.blocks[0].insts
+        );
+        peep::run(&mut mf);
+        assert_eq!(check::dead_after_terminator(&mf), None);
+        assert_eq!(check::undefined_read(&mf), None);
+        let c_sw = into_native_fn(emit::emit_fn_with_cold_split(&mf, false).expect("emit w127_spilled_jt"));
+
+        // Reference computation matching `build_switch_fn` bit-for-bit.
+        let expected_arm = |idx: u64, seed: u64| -> u64 {
+            let arm_i = (idx & 7) as usize;
+            let mut live = [0u64; 16];
+            let mut prev = seed;
+            for k in 0..16u64 {
+                let v = prev.wrapping_mul(3 + 2 * k).wrapping_add(100 + 7 * k);
+                live[k as usize] = v ^ ((k + 1) * 13);
+                prev = v;
+            }
+            let mut acc = (arm_i as u64) * 11 + 1;
+            for (k, &lv) in live.iter().enumerate() {
+                acc = if (k + arm_i) % 2 == 0 { acc.wrapping_add(lv) } else { acc ^ lv };
+            }
+            acc
+        };
+
+        let rosetta = Command::new("/usr/bin/arch").args(["-x86_64", "/usr/bin/true"]).status();
+        if !rosetta.is_ok_and(|s| s.success()) {
+            return;
+        }
+
+        // Build `_main` calling `_w127_spilled_jt(arm, 17 + arm)` for all 8 arms and checking exact equality!
+        let mut f_main = SsaFn::new(0, "_main".into());
+        let bm = f_main.new_block();
+        let mut ok_acc = f_main.new_val(Ty::I64);
+        f_main.blocks[bm.index()].insts.push(Inst::Const { dst: ok_acc, ty: Ty::I64, val: 0 });
+        for arm in 0..8u64 {
+            let a0 = f_main.new_val(Ty::I64);
+            let a1 = f_main.new_val(Ty::I64);
+            let res = f_main.new_val(Ty::I64);
+            let exp = f_main.new_val(Ty::I64);
+            let diff = f_main.new_val(Ty::I64);
+            let next = f_main.new_val(Ty::I64);
+            f_main.blocks[bm.index()].insts.push(Inst::Const { dst: a0, ty: Ty::I64, val: arm });
+            f_main.blocks[bm.index()].insts.push(Inst::Const { dst: a1, ty: Ty::I64, val: 17 + arm });
+            f_main.blocks[bm.index()].insts.push(Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, a0), (AbiReg::Gpr(1), Ty::I64, a1)],
+                rets: vec![(AbiReg::Gpr(0), Ty::I64, res)],
+                lpad: None,
+                lpad_catch: false,
+            })));
+            f_main.blocks[bm.index()].insts.push(Inst::Const { dst: exp, ty: Ty::I64, val: expected_arm(arm, 17 + arm) });
+            f_main.blocks[bm.index()].insts.push(Inst::IntBin {
+                dst: diff,
+                ty: Ty::I64,
+                op: IntBinOp::Xor,
+                lhs: res,
+                rhs: exp,
+            });
+            f_main.blocks[bm.index()].insts.push(Inst::IntBin {
+                dst: next,
+                ty: Ty::I64,
+                op: IntBinOp::Or,
+                lhs: ok_acc,
+                rhs: diff,
+            });
+            ok_acc = next;
+        }
+        // Return `42` iff `ok_acc == 0`, else `1`!
+        let cmp = f_main.new_val(Ty::I64);
+        let c42 = f_main.new_val(Ty::I64);
+        let c1 = f_main.new_val(Ty::I64);
+        let ret = f_main.new_val(Ty::I64);
+        f_main.blocks[bm.index()].insts.push(Inst::ICmpImm {
+            dst: cmp,
+            ty: Ty::I64,
+            op: ICmpOp::Eq,
+            lhs: ok_acc,
+            imm: 0,
+        });
+        f_main.blocks[bm.index()].insts.push(Inst::Const { dst: c42, ty: Ty::I64, val: 42 });
+        f_main.blocks[bm.index()].insts.push(Inst::Const { dst: c1, ty: Ty::I64, val: 1 });
+        f_main.blocks[bm.index()].insts.push(Inst::Select { dst: ret, ty: Ty::I64, cond: cmp, tval: c42, fval: c1 });
+        f_main.blocks[bm.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]);
+
+        let c_main = compile_fn(&f_main, &X64Target::MACOS).expect("compile main");
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 2, blocks: 0 }).unwrap();
+        m.n_funcs = 2;
+        m.entry_func = 0;
+        m.names = vec!["_main".into(), "_w127_spilled_jt".into()];
+        m.native_fns = vec![Some(c_main), Some(c_sw)];
+        let (bytes, _) = compile_macho_bytes(&m, "w127_spilled_jt", false, false, None).expect("Mach-O w127_spilled_jt");
+        let exe = std::env::temp_dir().join(format!("concorde_w127_spilled_jt_{}", std::process::id()));
+        std::fs::write(&exe, &bytes).unwrap();
+        let _ = Command::new("/bin/chmod").args(["+x", exe.to_str().unwrap()]).status();
+        let out = Command::new("/usr/bin/arch").args(["-x86_64", exe.to_str().unwrap()]).output().unwrap();
+        let _ = std::fs::remove_file(&exe);
+        assert_eq!(out.status.code(), Some(42), "Rosetta 2 spilled JmpTable clobbered a live GPR: {:?}", out.status);
+    }
 }

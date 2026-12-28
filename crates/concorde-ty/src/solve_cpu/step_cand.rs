@@ -2529,4 +2529,43 @@ mod tests {
         let p_idx = s.project(11, &[slice_p0, p1], env);
         assert_eq!(p_idx.ans.status, Status::Rigid);
     }
+
+    /// Wave 127 (`typenum-1.20.1` `src/uint.rs:859`, `#3636`): `step_proj`'s `Env -> Impl` fallback (`skip_env = 1`)
+    /// MUST NOT fire when the trait arguments contain an open inference variable (`<UInt<Ul, Bl> as PrivateXor<?0>>::Output`),
+    /// otherwise a narrower concrete impl (`impl<U, B> PrivateXor<UTerm> for UInt<U, B> { type Output = Self; }`)
+    /// hijacks `?0 = UTerm` away from the `Env` clause `UInt<Ul, Bl>: PrivateXor<Ur>` and falsely projects `UInt<Ul, Bl>`!
+    #[test]
+    fn env_proj_fallback_does_not_hijack_open_trait_arg_infer_var() {
+        let mut tcx = tcx();
+        let ul = tcx.mk(tk::PARAM, 0, 1);
+        let bl = tcx.mk(tk::PARAM, 1, 2);
+        let ur = tcx.mk(tk::PARAM, 2, 3);
+        let inf0 = tcx.mk(tk::INFER, 0, 0);
+        let uint_ub = tcx.adt(3, &[ul, bl]);
+        let uterm = tcx.adt(4, &[]);
+        let tr_env = tcx.intern_list(&[uint_ub, ur]);
+        let tr_imp = tcx.intern_list(&[uint_ub, uterm]);
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),    // 1: PrivateXor<Rhs>
+                (dk::ASSOC_TY, 1, 2), // 2: PrivateXor::Output
+                (dk::STRUCT, 0, 3),   // 3: UInt<U, B>
+                (dk::STRUCT, 0, 4),   // 4: UTerm
+                (dk::IMPL, 0, 5),     // 5: impl<U, B> PrivateXor<UTerm> for UInt<U, B>
+                (dk::ASSOC_TY, 5, 2), // 6: type Output = UInt<U, B>
+            ],
+            &[0, 2, 0, 2, 0, 2, 0],
+        );
+        wb.imp(imp(&tcx, 5, 1, uint_ub, tr_imp, 0));
+        wb.w.ty_of[6] = uint_ub;
+        wb.w.assoc.insert((5, super::super::world::NS_TYPE | 2), 6);
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+        let env = s.add_env(vec![Clause::Trait { trait_def: 1, args: tr_env }]);
+
+        let p = s.project(2, &[uint_ub, inf0], env);
+        assert_eq!(p.ans.status, Status::Rigid, "open infer var in trait args must keep Env projection rigid");
+        assert_ne!(p.ans.term, uint_ub, "must NOT hijack ?0 = UTerm and project Output = UInt<Ul, Bl>!");
+    }
 }

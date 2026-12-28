@@ -149,12 +149,75 @@ fn map(lanes: &[Lane], c: u32) -> u32 {
     if c & PROV != 0 { lanes[(c >> W_SHIFT & 0x7F) as usize].real[(c & LOCAL) as usize] } else { c }
 }
 
+/// Reclaims physical pages backing the strictly interior page-aligned spare capacity `[len..cap]` of `v` without
+/// reallocating or copying initialized elements (`MADV_FREE_REUSABLE` on macOS immediately deducts unused prefaulted
+/// pages from `ri_phys_footprint`; `MADV_DONTNEED` on Linux).
+#[inline]
+fn madvise_free_vec_spare<T>(v: &mut Vec<T>) {
+    let elem = std::mem::size_of::<T>();
+    if elem == 0 {
+        return;
+    }
+    let spare_bytes = v.capacity().saturating_sub(v.len()).saturating_mul(elem);
+    if spare_bytes < (64 << 10) {
+        return;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        unsafe extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        #[cfg(target_os = "macos")]
+        const ADVICE: std::ffi::c_int = 7; // MADV_FREE_REUSABLE
+        #[cfg(target_os = "linux")]
+        const ADVICE: std::ffi::c_int = 4; // MADV_DONTNEED
+        let page = concorde_cpu::page_size();
+        // SAFETY: `ptr + len..ptr + cap` is uninitialized spare capacity exclusively owned by `&mut Vec<T>`.
+        // Rounding `lo` up and `hi` down to whole page boundaries guarantees we never touch initialized `0..len`
+        // elements or any memory outside the Vec's allocation.
+        let base = v.as_mut_ptr() as usize;
+        let lo = (base + v.len() * elem).next_multiple_of(page);
+        let hi = (base + v.capacity() * elem) & !(page - 1);
+        if hi > lo {
+            unsafe {
+                let _ = madvise(lo as *mut std::ffi::c_void, hi - lo, ADVICE);
+            }
+        }
+    }
+}
+
 impl Expander {
+    /// Whether any proc-macro host or `macro_rules!` attribute macro is registered in this expander.
+    #[inline]
+    pub fn has_custom_attr_macros(&self) -> bool {
+        self.pm.is_some() || !self.attr_rule_names.is_empty()
+    }
+
+    /// Returns unused physical pages in the spare capacity of the expander's large token/arena/source/dead columns
+    /// back to the OS (`MADV_FREE_REUSABLE` on macOS) without copying or reallocating.
+    pub fn madvise_free_spare(&mut self) {
+        madvise_free_vec_spare(&mut self.toks.kind);
+        madvise_free_vec_spare(&mut self.toks.flags);
+        madvise_free_vec_spare(self.toks.lo.tail_mut());
+        madvise_free_vec_spare(self.toks.hi.tail_mut());
+        madvise_free_vec_spare(&mut self.toks.aux);
+        madvise_free_vec_spare(&mut self.toks.ctx);
+        madvise_free_vec_spare(&mut self.arena.head);
+        madvise_free_vec_spare(&mut self.arena.parent);
+        madvise_free_vec_spare(&mut self.arena.size);
+        madvise_free_vec_spare(&mut self.arena.tok_lo);
+        madvise_free_vec_spare(&mut self.arena.tok_hi);
+        madvise_free_vec_spare(&mut self.arena.payload);
+        madvise_free_vec_spare(&mut self.dead);
+        madvise_free_vec_spare(&mut self.src.ext);
+    }
+
     /// Frees per-worker DFS expansion lanes, top-level matcher/plan scratch, the 128-shard macro resolution cache,
     /// proc-macro held-item cache, and lazy auxiliary `CpuLexer` thread pools/scratch arenas (`~104+ MiB` of
     /// `PageRegion` mappings) once expansion is done (before `splice`/`resolve`/`collect`/`check` peak RSS). All are
     /// rebuilt lazily if another round runs.
     pub fn release_scratch(&mut self) {
+        self.madvise_free_spare();
         let lanes = std::mem::take(&mut self.lanes);
         self.scr = ExpandScratch::default();
         let lexer = self.lexer.take();
@@ -853,5 +916,23 @@ mod tests {
         ex_lazy.join_bg_drops();
         assert_eq!(ex_lazy.prog.code.len(), 1);
         assert_eq!(ex_lazy.defer_stack.len(), 1);
+    }
+
+    #[test]
+    fn wave127_madvise_free_spare_preserves_live_prefix_and_reclaims_spare_pages() {
+        let mut v: Vec<u32> = Vec::with_capacity(256 * 1024);
+        v.extend(0u32..5000);
+        // Dirty spare capacity just like `adapt::room` does.
+        let spare_start = unsafe { v.as_mut_ptr().add(v.len()) };
+        for i in 0..(v.capacity() - v.len()) {
+            unsafe { std::ptr::write_volatile(spare_start.add(i), 0xDEAD_BEEF) };
+        }
+        madvise_free_vec_spare(&mut v);
+        assert_eq!(v.len(), 5000);
+        assert!(v.iter().enumerate().all(|(i, &x)| x == i as u32));
+        // Subsequent writes into the reclaimed spare capacity must work cleanly.
+        v.extend(5000u32..60000);
+        assert_eq!(v.len(), 60000);
+        assert!(v.iter().enumerate().all(|(i, &x)| x == i as u32));
     }
 }

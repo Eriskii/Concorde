@@ -393,6 +393,77 @@ fn t2_overflow_pop(bucket: usize) -> *mut u8 {
     })
 }
 
+/// Unmaps a page-aligned slab-carved Tier-2 block (`16 KiB ..= 512 KiB`) directly back to the OS so idle overflow
+/// blocks never hoard dirty `ri_phys_footprint` pages on multi-hundred-crate builds (`makima`/`Bevy`). Falls back to
+/// `T2_OVERFLOW` only on hypothetical hosts with `page_size() > 16 KiB`.
+#[cold]
+fn t2_unmap_or_overflow(bucket: usize, cap: usize, ptr: *mut u8) {
+    let page = crate::page_size();
+    if cap.is_multiple_of(page) && (ptr as usize).is_multiple_of(page) {
+        // SAFETY: `[ptr, ptr + cap)` is an exclusively owned page-aligned sub-range of an anonymous `mmap` slab.
+        unsafe { libc::munmap(ptr.cast::<libc::c_void>(), cap) };
+    } else {
+        t2_overflow_push(bucket, ptr);
+    }
+}
+
+/// Drains all idle Tier-2 `POOL` stripes (unmapping `16 KiB..=512 KiB` blocks and returning `1..=2 MiB` blocks to
+/// `System`) plus the calling thread's untouched Tier-2 slab tail, returning freed physical pages to the OS between
+/// major compiler phases (`front` / `lower` / `codegen`) with zero hot-path overhead.
+pub fn purge_caches() {
+    if !fast_enabled() {
+        return;
+    }
+    for (idx, s) in POOL.iter().enumerate() {
+        while s.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            std::hint::spin_loop();
+        }
+        let mut drained: [([*mut u8; SLOTS], usize); BUCKETS] = [([std::ptr::null_mut(); SLOTS], 0); BUCKETS];
+        // SAFETY: exclusive access under `s.lock`.
+        let d = unsafe { &mut *s.data.get() };
+        for b in 0..BUCKETS {
+            let n = d.len[b];
+            if n > 0 {
+                drained[b].0[..n].copy_from_slice(&d.slots[b][..n]);
+                drained[b].1 = n;
+                d.len[b] = 0;
+                BUCKET_MASK[b].fetch_and(!(1usize << idx), Ordering::Release);
+                CACHED_BYTES.fetch_sub(n * (MIN_POOL_SIZE << b), Ordering::Relaxed);
+            }
+        }
+        s.lock.store(false, Ordering::Release);
+        for (b, (slots, n)) in drained.iter().enumerate() {
+            if *n == 0 {
+                continue;
+            }
+            let cap = MIN_POOL_SIZE << b;
+            // SAFETY: `cap` is a power of two in `16 KiB ..= 2 MiB`, aligned to `MIN_POOL_SIZE`.
+            let bl = unsafe { Layout::from_size_align_unchecked(cap, MIN_POOL_SIZE) };
+            for &ptr in &slots[..*n] {
+                if !ptr.is_null() {
+                    if b < T2_SLAB_BUCKETS {
+                        t2_unmap_or_overflow(b, cap, ptr);
+                    } else {
+                        unsafe { System.dealloc(ptr, bl) };
+                    }
+                }
+            }
+        }
+    }
+    let _ = LOCAL.try_with(|l| {
+        let t2_bump = l.t2_bump.replace(0);
+        let t2_end = l.t2_end.replace(0);
+        if t2_bump != 0 && t2_end > t2_bump {
+            let page = crate::page_size();
+            let tail = t2_bump.div_ceil(page) * page;
+            if t2_end > tail {
+                // SAFETY: `[tail, t2_end)` is an untouched page-aligned tail of our Tier-2 `mmap` chunk.
+                unsafe { libc::munmap(tail as *mut libc::c_void, t2_end - tail) };
+            }
+        }
+    });
+}
+
 #[cold]
 fn t2_mmap_raw(bytes: usize) -> *mut u8 {
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
@@ -413,17 +484,24 @@ fn t2_alloc_fresh_slab(cap: usize) -> *mut u8 {
             let mut bump = l.t2_bump.get();
             let end = l.t2_end.get();
             if bump + cap > end {
-                // Recycle any remaining 16 KiB-aligned power-of-two tail pieces into `T2_OVERFLOW` (zero waste).
+                // Return any untouched page-aligned tail directly to the OS instead of hoarding in `T2_OVERFLOW`.
                 if bump != 0 && end > bump {
-                    let mut cur = bump;
-                    let mut rem = end - bump;
-                    while rem >= MIN_POOL_SIZE {
-                        let shift = (usize::BITS - 1 - rem.leading_zeros()) as usize;
-                        let b = (shift - 14).min(T2_SLAB_BUCKETS - 1);
-                        let sz = MIN_POOL_SIZE << b;
-                        t2_overflow_push(b, cur as *mut u8);
-                        cur += sz;
-                        rem -= sz;
+                    let page = crate::page_size();
+                    let rem = end - bump;
+                    if rem.is_multiple_of(page) && bump.is_multiple_of(page) {
+                        // SAFETY: `[bump, end)` is an untouched page-aligned tail of our anonymous `mmap` slab.
+                        unsafe { libc::munmap(bump as *mut libc::c_void, rem) };
+                    } else {
+                        let mut cur = bump;
+                        let mut rem = rem;
+                        while rem >= MIN_POOL_SIZE {
+                            let shift = (usize::BITS - 1 - rem.leading_zeros()) as usize;
+                            let b = (shift - 14).min(T2_SLAB_BUCKETS - 1);
+                            let sz = MIN_POOL_SIZE << b;
+                            t2_overflow_push(b, cur as *mut u8);
+                            cur += sz;
+                            rem -= sz;
+                        }
                     }
                 }
                 let shift = l.t2_shift.get().clamp(T2_CHUNK_MIN_SHIFT, T2_CHUNK_MAX_SHIFT);
@@ -681,7 +759,7 @@ unsafe impl GlobalAlloc for FastAlloc {
             Some((b, cap, bl)) => {
                 if !push_cached(b, cap, ptr) {
                     if b < T2_SLAB_BUCKETS {
-                        t2_overflow_push(b, ptr);
+                        t2_unmap_or_overflow(b, cap, ptr);
                     } else {
                         unsafe { System.dealloc(ptr, bl) };
                     }
@@ -1025,5 +1103,16 @@ mod tests {
         })
         .join()
         .unwrap();
+        purge_caches();
+        // Subsequent allocations after `purge_caches()` must allocate cleanly and return zeroed pages.
+        let a2 = FastAlloc;
+        let l64 = Layout::from_size_align(65_536, 16).unwrap();
+        unsafe {
+            let p = a2.alloc_zeroed(l64);
+            assert!(!p.is_null() && (p as usize).is_multiple_of(MIN_POOL_SIZE));
+            assert!(std::slice::from_raw_parts(p, 65_536).iter().all(|&b| b == 0));
+            a2.dealloc(p, l64);
+        }
+        purge_caches();
     }
 }

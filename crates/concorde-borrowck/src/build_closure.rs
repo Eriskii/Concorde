@@ -17,6 +17,9 @@ pub struct ClosureSummary {
     pub ret_inner_cap_mask: Vec<u8>,
     pub param_mask: u8,
     pub item_param_mask: u8,
+    /// For capture-free closures returning a tuple `(e0, e1, ...)`: bit `k` is set iff element `k` does not
+    /// depend on any parameter's own loan or `TOP` slot (only `INNER` or region-free), while another element does.
+    pub ret_tuple_inner_only_mask: u8,
     pub ret_split_future: bool,
     pub known: bool,
 }
@@ -128,7 +131,33 @@ pub(crate) fn summarize_closure(b: &B<'_, '_>, ci: usize) -> ClosureSummary {
     } else {
         vec![]
     };
-    ClosureSummary { cap_mask, item_cap_mask, ret_inner_cap_mask, param_mask, item_param_mask, ret_split_future, known: true }
+    let mut ret_tuple_inner_only_mask = 0u8;
+    if n_caps == 0
+        && b.ret_tuple_state == 1
+        && (param_mask & (1 | 2)) != 0
+        && let Some((elems, n)) = b.ret_tuple_vals
+    {
+        for (k, &ev) in elems[..n as usize].iter().enumerate() {
+            if ev == NONE {
+                ret_tuple_inner_only_mask |= 1u8 << k;
+            } else {
+                run_bfs(&[Ir::slot(ev, TOP), Ir::slot(ev, INNER)], &mut reach, &mut local_loan_reaches, Some(&mut param_own_loan_reaches));
+                if collect_params(&reach, &param_own_loan_reaches) & (1 | 2) == 0 {
+                    ret_tuple_inner_only_mask |= 1u8 << k;
+                }
+            }
+        }
+    }
+    ClosureSummary {
+        cap_mask,
+        item_cap_mask,
+        ret_inner_cap_mask,
+        param_mask,
+        item_param_mask,
+        ret_tuple_inner_only_mask,
+        ret_split_future,
+        known: true,
+    }
 }
 
 impl B<'_, '_> {

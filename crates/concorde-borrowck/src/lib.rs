@@ -1278,6 +1278,161 @@ mod m_wit_map {
         collected
     }
 }
+
+// 21. cpp_demangle-0.5.1 (`src/ast.rs:1561,3450,3484`):
+// (a) `Option<ArgScopeStack<'prev, 'subs>>` peels `Option` before `adt_leading_lt_split` (+ negative soundness test).
+// (b) `tail.try_split_at(1).as_ref().map(|&(ref h, t)| (h.as_ref(), t))` tracks per-element `ret_tuple_inner_only_mask`
+//     through `Option<(A, B)>` so returning `t` passes while returning `h` MUST REJECT.
+mod m_cpp_demangle {
+    pub struct DemangleCtx<'subs> {
+        pub saved: Option<&'subs str>,
+    }
+    #[derive(Clone, Copy)]
+    pub struct ArgScopeStack<'prev, 'subs> {
+        pub prev: Option<&'prev ArgScopeStack<'prev, 'subs>>,
+        pub arg: &'subs str,
+    }
+    pub trait ArgScopeStackExt<'prev, 'subs>: Copy {
+        fn push(&'prev self, arg: &'subs str) -> Option<ArgScopeStack<'prev, 'subs>>;
+    }
+    impl<'prev, 'subs> ArgScopeStackExt<'prev, 'subs> for Option<ArgScopeStack<'prev, 'subs>> {
+        fn push(&'prev self, arg: &'subs str) -> Option<ArgScopeStack<'prev, 'subs>> {
+            Some(ArgScopeStack { prev: self.as_ref(), arg })
+        }
+    }
+    pub struct Node<'subs>(pub &'subs str);
+    impl<'subs> Node<'subs> {
+        fn demangle_as_inner<'prev, 'ctx>(
+            &'subs self,
+            ctx: &'ctx mut DemangleCtx<'subs>,
+            scope: Option<ArgScopeStack<'prev, 'subs>>,
+        ) {
+            ctx.saved = scope.map(|s| s.arg).or(Some(self.0));
+        }
+        pub fn demangle_scope_push<'prev, 'ctx>(
+            &'subs self,
+            ctx: &'ctx mut DemangleCtx<'subs>,
+            scope: Option<ArgScopeStack<'prev, 'subs>>,
+            cond: bool,
+        ) {
+            let scope = if cond { scope.push(self.0) } else { scope };
+            self.demangle_as_inner(ctx, scope);
+        }
+    }
+    fn leak_prev_into_ctx<'prev, 'subs>(
+        ctx: &mut DemangleCtx<'prev>,
+        _scope: Option<ArgScopeStack<'prev, 'subs>>,
+    ) {
+        let _ = ctx.saved;
+    }
+    pub fn demangle_scope_leak_must_reject<'prev, 'subs>(
+        ctx: &mut DemangleCtx<'prev>,
+        scope: Option<ArgScopeStack<'prev, 'subs>>,
+        s: &'subs str,
+    ) {
+        let local_scope = scope.push(s);
+        leak_prev_into_ctx(ctx, local_scope);
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Subs<'a>(pub &'a [u8]);
+    pub struct HeadBuf(pub Vec<u8>);
+    impl HeadBuf {
+        pub fn as_ref_bytes(&self) -> &[u8] { &self.0 }
+    }
+    impl<'a> Subs<'a> {
+        pub fn try_split_at(&self, n: usize) -> Option<(HeadBuf, Subs<'a>)> {
+            if n <= self.0.len() {
+                Some((HeadBuf(self.0[..n].to_vec()), Subs(&self.0[n..])))
+            } else {
+                None
+            }
+        }
+    }
+    pub fn try_split_as_ref_map_tuple<'a>(tail: Subs<'a>) -> Option<Subs<'a>> {
+        match tail.try_split_at(1).as_ref().map(|&(ref h, t)| (h.as_ref_bytes(), t)) {
+            Some((b"1", t)) => Some(t),
+            _ => None,
+        }
+    }
+    pub fn try_split_as_ref_map_head_must_reject<'a>(tail: Subs<'a>) -> Option<&'a [u8]> {
+        match tail.try_split_at(1).as_ref().map(|&(ref h, t)| (h.as_ref_bytes(), t)) {
+            Some((h, _t)) => Some(h),
+            _ => None,
+        }
+    }
+}
+
+// 22. ruff_python_ast-0.0.21 (`src/traversal.rs:17,20`):
+// `[body, orelse].iter().find_map(|suite| EnclosingSuite::new(suite, stmt))` preserves unmerged `Iter.INNER`
+// when closure only uses `param.INNER` (+ negative soundness test).
+mod m_ruff_ast {
+    pub struct Stmt(pub u32);
+    pub struct EnclosingSuite<'a> {
+        pub suite: &'a [Stmt],
+        pub idx: usize,
+    }
+    impl<'a> EnclosingSuite<'a> {
+        pub fn new(suite: &'a [Stmt], target: &Stmt) -> Option<Self> {
+            suite.iter().position(|s| s.0 == target.0).map(|idx| Self { suite, idx })
+        }
+    }
+    pub fn enclosing_suite_slice_find_map<'a>(
+        body: &'a Vec<Stmt>,
+        orelse: &'a Vec<Stmt>,
+        stmt: &Stmt,
+    ) -> Option<EnclosingSuite<'a>> {
+        [body, orelse].iter().find_map(|suite| EnclosingSuite::new(suite, stmt))
+    }
+    pub fn slice_find_map_leak_outer_ref_must_reject<'a>(
+        body: &'a Vec<Stmt>,
+        orelse: &'a Vec<Stmt>,
+    ) -> Option<&'a &'a Vec<Stmt>> {
+        [body, orelse].iter().find_map(|suite| Some(suite))
+    }
+}
+
+// 23. tree-sitter-0.26.12 (`binding_rust/lib.rs:3417,3461`):
+// `impl<'tree> QueryMatch<'_, 'tree> { fn new(m: &RawMatch, ...) -> Self }` must NOT conflate the impl header's
+// `'_` with `m`'s fn-level elided lifetime (+ negative soundness test when explicit `'a` actually borrows `m`).
+mod m_tree_sitter {
+    use core::marker::PhantomData;
+    use core::mem::MaybeUninit;
+    #[derive(Clone, Copy)]
+    pub struct RawMatch { pub id: u32 }
+    pub struct QueryMatch<'query, 'tree> {
+        pub id: u32,
+        pub _q: PhantomData<&'query ()>,
+        pub _t: PhantomData<&'tree ()>,
+    }
+    impl<'tree> QueryMatch<'_, 'tree> {
+        fn new(m: &RawMatch) -> Self {
+            Self { id: m.id, _q: PhantomData, _t: PhantomData }
+        }
+        fn borrowing<'a>(m: &'a RawMatch) -> QueryMatch<'a, 'tree> {
+            QueryMatch { id: m.id, _q: PhantomData, _t: PhantomData }
+        }
+    }
+    pub struct Matches<'query, 'tree> {
+        pub cur: Option<QueryMatch<'query, 'tree>>,
+    }
+    impl<'query, 'tree: 'query> Matches<'query, 'tree> {
+        pub fn advance(&mut self) {
+            self.cur = unsafe {
+                let m = MaybeUninit::<RawMatch>::zeroed();
+                let res = QueryMatch::new(&m.assume_init());
+                Some(res)
+            };
+        }
+        pub fn advance_borrowing_must_reject(&mut self) {
+            self.cur = unsafe {
+                let m = MaybeUninit::<RawMatch>::zeroed();
+                let res = QueryMatch::borrowing(&m.assume_init());
+                Some(res)
+            };
+        }
+    }
+}
 "#;
         let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -1341,6 +1496,14 @@ mod m_wit_map {
             "w122_bck::m_wit_map::mut_self_slice_does_not_leak",
             "w122_bck::m_wit_map::write_scalar_local_dest_does_not_leak",
             "w122_bck::m_wit_map::collector_new_from_ref_ocx_does_not_leak",
+            "w122_bck::m_cpp_demangle::{impl#1}::demangle_scope_push",
+            "w122_bck::m_cpp_demangle::demangle_scope_leak_must_reject",
+            "w122_bck::m_cpp_demangle::try_split_as_ref_map_tuple",
+            "w122_bck::m_cpp_demangle::try_split_as_ref_map_head_must_reject",
+            "w122_bck::m_ruff_ast::enclosing_suite_slice_find_map",
+            "w122_bck::m_ruff_ast::slice_find_map_leak_outer_ref_must_reject",
+            "w122_bck::m_tree_sitter::{impl#1}::advance",
+            "w122_bck::m_tree_sitter::{impl#1}::advance_borrowing_must_reject",
         ]
         .into_iter()
         .map(String::from)
@@ -1399,6 +1562,10 @@ mod m_wit_map {
             "w122_bck::m_granit::peek_borrowing_err_must_reject",
             "w122_bck::m_wit_map::deref_map_ref_after_drop_must_reject",
             "w122_bck::m_wit_map::store_map_ref_after_move_must_reject",
+            "w122_bck::m_cpp_demangle::demangle_scope_leak_must_reject",
+            "w122_bck::m_cpp_demangle::try_split_as_ref_map_head_must_reject",
+            "w122_bck::m_ruff_ast::slice_find_map_leak_outer_ref_must_reject",
+            "w122_bck::m_tree_sitter::{impl#1}::advance_borrowing_must_reject",
         ];
         let mut rejected = vec![];
         for be in &errs {

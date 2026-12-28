@@ -19,8 +19,8 @@ pub use crate::sig_adt::{
 };
 pub(crate) use crate::sig_out::adt_leading_lt_split;
 use crate::sig_out::{
-    is_impl_future_ret, output_atoms, ref_only_self_lt_split, ref_wrapper_arg_with_extras, single_ref_in_wrapper,
-    tuple_lt_split,
+    is_impl_future_ret, output_atoms, ref_only_self_lt_split, ref_wrapper_arg_with_extras, single_arg_wrapper_ty,
+    single_ref_in_wrapper, tuple_lt_split,
 };
 
 pub const TOP: u8 = 0;
@@ -608,7 +608,16 @@ pub(crate) fn read_with_future_syms(
                 } else {
                     adt_leading_lt_split(&mut wk, st).map(|(top, inner)| (top, inner, false))
                 };
-                if let Some((top, inner, mutable)) = split {
+                // Anonymous lifetimes (`'_`) in an `impl` header (`impl<'tree> QueryMatch<'_, 'tree>`) desugar to
+                // distinct impl-level named lifetime parameters, never fn-level elided output lifetimes.
+                let promote_impl_lt = |a: u64| {
+                    if is_elided(a) { A_NAMED | (1 << 31) | (a & 0xFFFF_FFFF) } else { a }
+                };
+                if let Some((top, mut inner, mutable)) = split {
+                    let top = promote_impl_lt(top);
+                    for a in &mut inner {
+                        *a = promote_impl_lt(*a);
+                    }
                     let mut all = Vec::with_capacity(1 + inner.len());
                     all.push(top);
                     all.extend_from_slice(&inner);
@@ -617,6 +626,9 @@ pub(crate) fn read_with_future_syms(
                 } else {
                     let mut v = vec![];
                     wk.atoms(st, &mut v);
+                    for a in &mut v {
+                        *a = promote_impl_lt(*a);
+                    }
                     sc.self_atoms = v;
                 }
             }
@@ -1292,7 +1304,9 @@ fn input_of(wk: &mut W<'_, '_>, t: u32) -> Input {
         let (top, inner, mutable) = wk.ref_atoms(ft);
         return Input { top: Some(top), inner, mutable, ..Input::default() };
     }
-    if let Some((top, inner)) = adt_leading_lt_split(wk, t) {
+    if let Some((top, inner)) = adt_leading_lt_split(wk, t)
+        .or_else(|| single_arg_wrapper_ty(ar, t).and_then(|u| adt_leading_lt_split(wk, ar.strip_parens(u))))
+    {
         return Input { top: Some(top), inner, ..Input::default() };
     }
     if ar.kind(t) == k::TY_IMPL {

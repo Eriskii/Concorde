@@ -24,8 +24,9 @@ pub(super) struct Out {
     counts: [usize; 3],
     /// The shard's const evaluator scratch, reused for the entry wrapper or freed on a background thread.
     ceval: crate::ceval::Scratch,
-    /// Heavy owned shard `Cx` maps/tables freed asynchronously with `Dead` instead of stalling `Shard::finish`.
-    garbage: crate::cx::CxGarbage,
+    /// Heavy owned shard `Cx` maps/tables freed asynchronously with `Dead` instead of stalling `Shard::finish`
+    /// (`None` on large worlds where `Shard::finish` drops them immediately on its own thread before merge).
+    garbage: Option<crate::cx::CxGarbage>,
 }
 
 /// What the merge reads of a finished shard (`Out`) beside its module.
@@ -48,8 +49,8 @@ struct Dead(
     Vec<Refs>,
     Vec<Stats>,
     Vec<crate::cx::CxGarbage>,
-    Pool,
-    ClaimOrder,
+    Option<Pool>,
+    Option<ClaimOrder>,
     Option<ModuleBuf>,
 );
 
@@ -129,9 +130,20 @@ impl Shard<'_> {
         let ceval = cx.ceval.reuse();
         let spare = Tcx::from_view(concorde_ty::interner::TyView { ents: &[[0; 4]], pool: &[0], n_types: 1 }, 1);
         let tcx = std::mem::replace(&mut cx.lc.tcx.solver.tcx, spare);
-        let mangle = std::mem::take(&mut cx.mangle);
+        let eager_drop = cx.w.defs.len() > SYNC_DROP_MIN_DEFS;
+        // On large worlds (`> 220k` defs), `Namer::name` creates per-worker fresh `mangle::Cache`s for chunked
+        // parallel naming (`total_keys >= 8192`), so keeping per-shard `mangle::Cache`s through `merge` is pure waste.
+        let mangle = if eager_drop && n_low >= 512 { crate::mangle::Cache::default() } else { std::mem::take(&mut cx.mangle) };
         let garbage = cx.take_garbage();
         drop(cx);
+        let garbage = if eager_drop {
+            // Reclaim this shard's `Cx` maps, layout cache, `const_vals`, and `inst_cache` immediately on this
+            // worker thread BEFORE `merge::merge_for_arch` allocates the merged `ModuleBuf`!
+            drop(garbage);
+            None
+        } else {
+            Some(garbage)
+        };
         let prep = crate::merge_data::prepare(&m, &base, &items)?;
         let app = Appendix { m, funcs, decl, items, prep };
         Ok(Out { app, st, names, tcx, mangle, keys, refs, inits, vals, base_roots, ms, counts, ceval, garbage })
@@ -182,7 +194,9 @@ pub(super) fn merged(
         apps.push(o.app);
         cevals.push(o.ceval);
         named.push((o.tcx, o.mangle, o.keys));
-        garbages.push(o.garbage);
+        if let Some(g) = o.garbage {
+            garbages.push(g);
+        }
         rest.push(Finished {
             st: o.st,
             names: o.names,
@@ -193,6 +207,22 @@ pub(super) fn merged(
             vals: o.vals,
         });
     }
+    // The entry wrapper is built after merge on this context, whose const evaluator has not run yet: take one shard's
+    // scratch now so the remaining `N - 1` shards' const-eval Metal buffers + stacks can be reclaimed BEFORE merge!
+    if let Some(c) = cevals.iter_mut().find(|c| !c.is_empty()) {
+        cx.ceval = c.reuse();
+    }
+    let shard_buf_bytes: usize = apps
+        .iter()
+        .map(|a| {
+            caps_bytes(Caps {
+                ops: a.m.ops.len(),
+                funcs: a.m.func_first_op.len(),
+                blocks: a.m.block_first_op.len(),
+            })
+        })
+        .sum();
+    let sync_drop = need_sync_drop(cx.opt_policy().mid_opt.any(), cx.w.defs.len(), shard_buf_bytes);
     // The claims in order on one thread, the rodata strings merged on this one.
     let (claim_res, ro_res) = std::thread::scope(|sc| {
         let h = sc.spawn(|| -> R<Vec<u32>> {
@@ -215,6 +245,42 @@ pub(super) fn merged(
     });
     let claim_pos = claim_res?;
     let ro = ro_res?;
+    // Reclaim dead pre-merge allocations (`bm`, `pool`, `N - 1` `ceval` Metal buffers, any remaining `garbages`, and
+    // non-kept `claim_order`) BEFORE `merge_for_arch` allocates the merged `ModuleBuf`!
+    let (mut pool_opt, mut claim_order_opt, mut bm_opt) = (Some(pool), Some(claim_order), Some(bm));
+    if sync_drop {
+        let _s = trace::span("lower: free pre-merge scratch (sync)");
+        struct SendDrop<T>(T);
+        // SAFETY: exclusive owned values with no remaining references before `merge_for_arch`.
+        unsafe impl<T> Send for SendDrop<T> {}
+        let mut tasks: Vec<Mutex<Option<SendDrop<Box<dyn FnOnce()>>>>> =
+            Vec::with_capacity(cevals.len() + garbages.len() + 3);
+        for c in std::mem::take(&mut cevals) {
+            if !c.is_empty() {
+                tasks.push(Mutex::new(Some(SendDrop(Box::new(move || drop(c))))));
+            }
+        }
+        for g in std::mem::take(&mut garbages) {
+            tasks.push(Mutex::new(Some(SendDrop(Box::new(move || drop(g))))));
+        }
+        let bm_drop = bm_opt.take();
+        let pool_drop = pool_opt.take();
+        let co_drop = if keep_start.is_none() { claim_order_opt.take() } else { None };
+        tasks.push(Mutex::new(Some(SendDrop(Box::new(move || drop((bm_drop, pool_drop, co_drop)))))));
+        if tasks.len() >= 2 {
+            concorde_cpu::shared_pool().for_each_claimed(tasks.len(), 1, |i| {
+                if let Some(SendDrop(f)) = tasks[i].lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    f();
+                }
+            });
+        } else {
+            for t in tasks {
+                if let Some(SendDrop(f)) = t.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    f();
+                }
+            }
+        }
+    }
     drop(span);
     let span = trace::span("lower: merge write");
     let order = Order { roots: &root_pos, n_roots: n_roots as usize, claims: &claim_pos };
@@ -255,17 +321,6 @@ pub(super) fn merged(
             crate::refs::replay(n_funcs, start, base_statics, &lowered, &logs, |d| init_of.get(&d).copied());
         (reached, statics, init_of, lowered)
     };
-    let shard_buf_bytes: usize = apps
-        .iter()
-        .map(|a| {
-            caps_bytes(Caps {
-                ops: a.m.ops.len(),
-                funcs: a.m.func_first_op.len(),
-                blocks: a.m.block_first_op.len(),
-            })
-        })
-        .sum();
-    let sync_drop = need_sync_drop(cx.opt_policy().mid_opt.any(), cx.w.defs.len(), shard_buf_bytes);
     let is_x86 = cx.target.arch == concorde_load::Arch::X86_64;
     let (merged, (reached, statics, init_of, lowered)) =
         merge::merge_for_arch(m, Some(ctx), is_x86, base, &apps, &order, ro, opts.import_check, replay)?;
@@ -278,10 +333,9 @@ pub(super) fn merged(
     let keep_ext = keep_start.as_ref().map(|_| ext_calls.clone());
     st.missing_imports = merged.missing.map(|h| (h, ext_calls, m.n_ops));
     drop(span);
-    // On large graphs (`> 120k` defs or `>= 256 MiB` of shard Metal buffers), release all shard `ModuleBuf`s, `bm`,
-    // and per-shard `CxGarbage` synchronously in parallel across `shared_pool()` right after merge so `1–4.5 GiB` of
-    // GPU/heap memory is reclaimed BEFORE symbol mangling, `concorde-opt`, and `concorde-codegen` allocate their buffers
-    // without paying 16× serial teardown latency on one thread.
+    // On large graphs (`> 220k` defs or `>= 256 MiB` of shard Metal buffers), release all shard `ModuleBuf`s
+    // synchronously in parallel across `shared_pool()` right after merge so `1–3 GiB` of GPU/heap memory is
+    // reclaimed BEFORE symbol mangling, `concorde-opt`, and `concorde-codegen` allocate their buffers.
     let bm = if sync_drop {
         let _s = trace::span("lower: free shard modules (sync)");
         struct SendDrop<T>(T);
@@ -300,7 +354,9 @@ pub(super) fn merged(
             }
             pairs.push(Mutex::new(Some(SendDrop((a, g, None)))));
         }
-        pairs.push(Mutex::new(Some(SendDrop((None, None, Some(bm))))));
+        if let Some(bm) = bm_opt.take() {
+            pairs.push(Mutex::new(Some(SendDrop((None, None, Some(bm))))));
+        }
         if pairs.len() >= 2 {
             concorde_cpu::shared_pool().for_each_claimed(pairs.len(), 1, |i| {
                 let _ = pairs[i].lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -310,7 +366,7 @@ pub(super) fn merged(
         }
         None
     } else {
-        Some(bm)
+        bm_opt.take()
     };
     let t_merge = t0.elapsed().as_secs_f64() * 1e3;
     // A static whose value is data has no initializer to run: the merge kept one shard's room, so every shard that gave
@@ -391,15 +447,11 @@ pub(super) fn merged(
         ("  of which: merge", t_merge - t_work),
         ("  of which: what main reaches (replayed)", t_reach - t_merge),
     ];
-    // The entry wrapper is built next on this context, whose const evaluator has not run yet: it takes a shard's
-    // scratch (modules and stacks already faulted in) instead of making its own (about 0.5 ms of page faults).
-    if let Some(c) = cevals.iter_mut().find(|c| !c.is_empty()) {
-        cx.ceval = c.reuse();
-    }
     // What a later lowering of the same world takes (`Opts::keep`): the claims' forms, the logs, the statics.
     let kept = match keep_start {
         Some((prefix, start_keys)) => {
-            let forms: Vec<Vec<u32>> = claim_order.forms.iter().map(|f| f.to_vec()).collect();
+            let forms: Vec<Vec<u32>> =
+                claim_order_opt.as_ref().map_or_else(Vec::new, |co| co.forms.iter().map(|f| f.to_vec()).collect());
             let mut by_hash: FxMap<u64, Vec<u32>> = FxMap::default();
             for (g, f) in forms.iter().enumerate() {
                 by_hash.entry(form_hash(f)).or_default().push(g as u32);
@@ -427,7 +479,7 @@ pub(super) fn merged(
         None => None,
     };
     let namer = Namer::new(named, shifts);
-    let dead = Dead(cevals, apps, logs, spans, garbages, pool, claim_order, bm);
+    let dead = Dead(cevals, apps, logs, spans, garbages, pool_opt, claim_order_opt, bm);
     if sync_drop {
         let _s = trace::span("lower: free the shards' scratch and logs (sync)");
         let Dead(cevals, apps, logs, spans, garbages, pool, claim_order, bm) = dead;

@@ -162,16 +162,16 @@ impl Lowered {
             cp: al.buf(1)?,
             co: al.buf(1)?,
             ck: al.buf(1)?,
-            slist: al.buf(n.max(1))?,
+            slist: al.buf(lim.ns.max(1))?,
             cs: al.buf(1)?,
             crows: al.buf(1)?,
             prow0: al.buf(lim.nr.max(1))?,
-            prow1: al.buf(lim.nr.max(1))?,
+            prow1: al.buf(1)?,
             lang: al.buf(4)?,
             index: crate::index::ImplIndex::alloc(al, n, ndefs)?,
             wk: al.buf(crate::consts::attr::N_SYMS)?,
             status: al.buf(8)?,
-            wlist: al.buf(n.max(1))?,
+            wlist: al.buf(lim.nw.max(1))?,
             wpos: al.buf(n.max(1))?,
             wrec: al.buf(lim.nwt())?,
             winfo: al.buf(lim.nwt())?,
@@ -183,8 +183,8 @@ impl Lowered {
             kcount: al.buf(lim.nw.max(1))?,
             koff: al.buf(lim.nw.max(1))?,
             wleaf: al.buf(lim.nwt())?,
-            plist: al.buf(n.max(1))?,
-            olist: al.buf(n.max(1))?,
+            plist: al.buf(lim.np.max(1))?,
+            olist: al.buf(lim.no.max(1))?,
             ppos: al.buf(n.max(1))?,
             ginfo: al.buf(n.max(1))?,
             pidx: al.buf(n.max(1))?,
@@ -198,6 +198,61 @@ impl Lowered {
             cact: al.buf(1)?,
             stats: LowerStats::default(),
         })
+    }
+
+    /// Releases pipeline-only GPU scratch buffers that no caller or test ever reads once `finish_run` returns
+    /// (interner hash tables `ty_tab`/`ty_min`/`l_tab`/`l_min`, `active`/`cact`, `slist`/`plist`/`olist`/`pidx`, and
+    /// `index.{ilist, tlist, hlist, tseg, hseg}`), immediately returning ~18–30 B/node of Metal shared memory to the
+    /// OS at the end of `lower_headers`.
+    pub(crate) fn release_pipeline_scratch(&mut self) {
+        self.interner.release_hash_tables();
+        let d32 = || self.inst_st.reinterpret::<u32>();
+        self.active = d32();
+        self.cact = d32();
+        self.slist = d32();
+        self.plist = d32();
+        self.olist = d32();
+        self.pidx = d32();
+        self.index.release_pipeline_scratch(&self.inst_st);
+    }
+
+    /// Releases all lowering-only Metal scratch buffers never read by `Dump`, `World::build`, `digest`, or `sched`
+    /// (`wlist`, `wrec`, `winfo`, `wkids`, `wkaux`, `wenv`, `winst`, `kcount`, `koff`, `wleaf`, `ppos`, `pout`,
+    /// `gident`, and `index.{hkeys, hvals, trait_special}`), returning ~38.5 B/node (~770 MiB–1.15 GiB on 380–450
+    /// crates) to the OS before `prep`/`check`/`lower`. Keeps `interner.{ents, pool}`, `wpos`, `out`, `ginfo`, `dof`,
+    /// `abits`, `lang_tok`, `prow0`, and `World::build`'s `index` buffers intact.
+    pub fn release_scratch(&mut self) {
+        self.release_pipeline_scratch();
+        let d32 = || self.inst_st.reinterpret::<u32>();
+        let d64 = || self.inst_st.reinterpret::<[u32; 2]>();
+        let d128 = || self.inst_st.reinterpret::<[u32; 4]>();
+        self.wlist = d32();
+        self.wrec = d128();
+        self.winfo = d128();
+        self.wkids = d32();
+        self.wkaux = d32();
+        self.wenv = d32();
+        self.winst = d64();
+        self.kcount = d32();
+        self.koff = d32();
+        self.wleaf = d128();
+        self.ppos = d32();
+        self.pout = d32();
+        self.gident = d32();
+        self.index.release_scratch(&self.inst_st);
+    }
+
+    /// Releases `World::build`-only input buffers (`prow0`, `dof`, `lang_tok`, and `index`'s impl/trait tables) once
+    /// `World::build` has copied them into CPU vectors, while preserving `interner.{ents, pool}`, `wpos`, `out`,
+    /// `ginfo`, and `abits` for `Dump`, `digest`, and `sched`.
+    pub fn release_post_world(&mut self) {
+        self.release_scratch();
+        let d32 = || self.inst_st.reinterpret::<u32>();
+        let d128 = || self.inst_st.reinterpret::<[u32; 4]>();
+        self.prow0 = d128();
+        self.dof = d32();
+        self.lang_tok = d32();
+        self.index.release_world_inputs(&self.inst_st);
     }
 
     pub fn nw(&self) -> usize {

@@ -219,7 +219,9 @@ impl Solver<'_> {
             // `[T; N]: ArrayExt`) that does NOT constrain this associated item (`TransferFn`, `Item`), do not let
             // the unconstrained `Env` clause shadow a concrete `Impl` (`palette` `rgb.rs:381`,
             // `cast/as_components_traits.rs:222`). Re-select with `skip_env = 1` (still evaluating impl where-clauses
-            // in `env`); fall back to rigid if no unique `Impl` applies.
+            // in `env`); fall back to rigid if no unique `Impl` applies. Never run `skip_env = 1` when the trait
+            // args contain an open inference variable (`UInt<Ul, Bl>: PrivateXor<?0>` in `typenum`), or a narrower
+            // concrete impl (`impl PrivateXor<UTerm> for UInt<U, B>`) would hijack `?0` away from the `Env` clause!
             if env_term.is_none()
                 && env != 0
                 && args[0] != 0
@@ -229,6 +231,7 @@ impl Solver<'_> {
                     self.tcx.kind(args[0]),
                     tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_FREE | tk::INFER | tk::ERROR
                 )
+                && !args[..ntr].iter().any(|&a| self.tcx.arg_flags(a) & crate::consts::tf::HAS_INFER != 0)
             {
                 let l = if args.len() == ntr { key.0[1] } else { self.tcx.intern_args_list(&args[..ntr]) };
                 // Must use `op::EVAL` (not `op::TRAIT`) so a lone impl's where-clauses are actually proved in `env`

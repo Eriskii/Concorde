@@ -125,11 +125,9 @@ impl PatchMap {
         l
     }
 
-    /// Serialize this `PatchMap` into a compact flat binary buffer.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let cap = 8 + 11 * 8 + 4 * 4 + self.fns.len() * 40 + self.func_word_offs.len() * 4;
-        let mut b = Vec::with_capacity(cap);
-        b.extend_from_slice(&PATCH_MAP_MAGIC);
+    /// Stream this `PatchMap` into `w` in the compact flat binary format.
+    fn write_to(&self, w: &mut impl Write) -> std::io::Result<()> {
+        w.write_all(&PATCH_MAP_MAGIC)?;
         for v in [
             self.text_file_off,
             self.text_vaddr,
@@ -143,24 +141,32 @@ impl PatchMap {
             self.codesig_off,
             self.cd_hash_off,
         ] {
-            b.extend_from_slice(&v.to_le_bytes());
+            w.write_all(&v.to_le_bytes())?;
         }
-        b.extend_from_slice(&self.page_size.to_le_bytes());
-        b.extend_from_slice(&self.nslots.to_le_bytes());
-        b.extend_from_slice(&(self.fns.len() as u32).to_le_bytes());
-        b.extend_from_slice(&(self.func_word_offs.len() as u32).to_le_bytes());
+        w.write_all(&self.page_size.to_le_bytes())?;
+        w.write_all(&self.nslots.to_le_bytes())?;
+        w.write_all(&(self.fns.len() as u32).to_le_bytes())?;
+        w.write_all(&(self.func_word_offs.len() as u32).to_le_bytes())?;
         for f in &self.fns {
-            b.extend_from_slice(&f.sym_hash.to_le_bytes());
-            b.extend_from_slice(&f.func_id.to_le_bytes());
-            b.extend_from_slice(&f.file_off.to_le_bytes());
-            b.extend_from_slice(&f.vaddr.to_le_bytes());
-            b.extend_from_slice(&f.code_len.to_le_bytes());
-            b.extend_from_slice(&f.slot_cap.to_le_bytes());
-            b.extend_from_slice(&f.unwind_idx.to_le_bytes());
+            w.write_all(&f.sym_hash.to_le_bytes())?;
+            w.write_all(&f.func_id.to_le_bytes())?;
+            w.write_all(&f.file_off.to_le_bytes())?;
+            w.write_all(&f.vaddr.to_le_bytes())?;
+            w.write_all(&f.code_len.to_le_bytes())?;
+            w.write_all(&f.slot_cap.to_le_bytes())?;
+            w.write_all(&f.unwind_idx.to_le_bytes())?;
         }
-        for &w in &self.func_word_offs {
-            b.extend_from_slice(&w.to_le_bytes());
+        for &word in &self.func_word_offs {
+            w.write_all(&word.to_le_bytes())?;
         }
+        Ok(())
+    }
+
+    /// Serialize this `PatchMap` into a compact flat binary buffer.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let cap = 8 + 11 * 8 + 4 * 4 + self.fns.len() * 40 + self.func_word_offs.len() * 4;
+        let mut b = Vec::with_capacity(cap);
+        let _ = self.write_to(&mut b);
         b
     }
 
@@ -235,13 +241,16 @@ impl PatchMap {
         })
     }
 
-    /// Save this `PatchMap` atomically to `path`.
+    /// Save this `PatchMap` atomically to `path` via streaming buffered I/O (64 KiB heap buffer).
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let bytes = self.to_bytes();
         let tmp = path.with_extension(format!("pm.tmp.{}", std::process::id()));
         {
-            let mut f = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-            f.write_all(&bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+            let f = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+            let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+            if let Err(e) = self.write_to(&mut w).and_then(|()| w.flush()) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("write {}: {e}", tmp.display()));
+            }
         }
         std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);

@@ -7911,10 +7911,10 @@ pub(crate) fn eradicate_static_table_loads_in_fn(
                     }
                     Inst::Select { dst, tval, fval, .. } => {
                         let ub_a = upper_bound[tval.index()].or_else(|| {
-                            const_u64[tval.index()].and_then(|c| (c < MAX_LUT_DOMAIN as u64).then_some((c + 1) as usize))
+                            const_u64[tval.index()].and_then(|c| (c < MAX_LUT_DOMAIN as u64).then(|| (c + 1) as usize))
                         });
                         let ub_b = upper_bound[fval.index()].or_else(|| {
-                            const_u64[fval.index()].and_then(|c| (c < MAX_LUT_DOMAIN as u64).then_some((c + 1) as usize))
+                            const_u64[fval.index()].and_then(|c| (c < MAX_LUT_DOMAIN as u64).then(|| (c + 1) as usize))
                         });
                         if let (Some(a), Some(b)) = (ub_a, ub_b) {
                             tighten_ub(&mut upper_bound[dst.index()], a.max(b));
@@ -30156,5 +30156,37 @@ mod tests {
                 assert_eq!(got, want, "mismatch at x0={x0}");
             }
         }
+    }
+
+    /// Wave 127 (`#3635` / `#3657`): `Select` with `Const(u64::MAX)` (`-1i64 as u64`) must NEVER panic with
+    /// `attempt to add with overflow` in debug builds inside `eradicate_static_table_loads_in_fn`.
+    #[test]
+    fn wave127_select_u64_max_no_debug_overflow() {
+        let mut f = SsaFn::new(0, "_w127_select_u64_max".into());
+        let p_c = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, p_c));
+        let b0 = f.new_block();
+        let c_max = f.new_val(Ty::I64);
+        let c_one = f.new_val(Ty::I64);
+        let cond = f.new_val(Ty::I8);
+        let sel = f.new_val(Ty::I64);
+        let tbl = f.new_val(Ty::Ptr);
+        let ld = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p_c, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: c_max, ty: Ty::I64, val: u64::MAX },
+            Inst::Const { dst: c_one, ty: Ty::I64, val: 1 },
+            Inst::ICmpImm { dst: cond, ty: Ty::I64, op: ICmpOp::Ne, lhs: p_c, imm: 0 },
+            Inst::Select { dst: sel, ty: Ty::I64, cond, tval: c_max, fval: c_one },
+            Inst::GlobalAddr { dst: tbl, kind: GlobalKind::Rodata(0) },
+            Inst::LoadIdx { dst: ld, ty: Ty::I64, base: tbl, idx: sel, scale: 3 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ld)]);
+        f.verify().expect("valid SSA before");
+
+        let ro = vec![0u8; 64];
+        let mut fns = vec![Some(f)];
+        let _ = run_pre_stage3_for_target(&mut fns, None, Some(&ro), None, false, OptTarget::Arm64Macos);
+        fns[0].as_ref().unwrap().verify().expect("valid SSA after");
     }
 }

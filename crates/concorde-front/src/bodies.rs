@@ -460,9 +460,13 @@ pub(crate) fn expand_all_with_hook(
 /// demand if reachable.
 pub(crate) struct LazyFilter<'a> {
     lazy_crates: &'a [bool],
+    has_custom_attrs: bool,
     eager_bloom: u64,
     eager_syms: [u32; 20],
     eager_len: usize,
+    safe_attr_bloom: u64,
+    safe_attr_syms: [u32; 32],
+    safe_attr_len: usize,
     /// Lock-free memo of `DeferKind::Rules` template eagerness indexed by `pc` in `ex.prog.code`:
     /// `0` = uncomputed, `1` = lazy (atomic-only vars), `2` = check `e.args`, `3` = eager.
     tmpl_state: Vec<std::sync::atomic::AtomicU8>,
@@ -538,6 +542,53 @@ impl<'a> LazyFilter<'a> {
                 }
             }
         }
+        let has_custom_attrs = ex.has_custom_attr_macros();
+        let mut safe_attr_syms = [0u32; 32];
+        let mut safe_attr_len = 0usize;
+        let mut safe_attr_bloom = 0u64;
+        if has_custom_attrs {
+            for name in [
+                b"allow".as_slice(),
+                b"warn",
+                b"deny",
+                b"forbid",
+                b"expect",
+                b"doc",
+                b"inline",
+                b"cold",
+                b"must_use",
+                b"deprecated",
+                b"automatically_derived",
+                b"clippy",
+                b"rustfmt",
+                b"repr",
+                b"target_feature",
+                b"optimize",
+                b"coverage",
+                b"miri",
+                b"kani",
+                b"diagnostic",
+                b"unsafe",
+                b"default",
+                b"non_exhaustive",
+                b"should_panic",
+                b"ignore",
+                b"test",
+                b"bench",
+                b"allow_internal_unstable",
+                b"allow_internal_unsafe",
+                b"unstable",
+                b"stable",
+            ] {
+                if let Some(id) = ex.syms.find(&ex.src, name) {
+                    safe_attr_bloom |= 1u64 << (id & 63);
+                    if safe_attr_len < safe_attr_syms.len() && !safe_attr_syms[..safe_attr_len].contains(&id) {
+                        safe_attr_syms[safe_attr_len] = id;
+                        safe_attr_len += 1;
+                    }
+                }
+            }
+        }
         let (tmpl_state, exp_args_state) = if ex.deferred.is_empty() {
             (Vec::new(), Vec::new())
         } else {
@@ -548,9 +599,13 @@ impl<'a> LazyFilter<'a> {
         };
         Self {
             lazy_crates,
+            has_custom_attrs,
             eager_bloom,
             eager_syms,
             eager_len,
+            safe_attr_bloom,
+            safe_attr_syms,
+            safe_attr_len,
             tmpl_state,
             exp_args_state,
             trace: concorde_cpu::trace::front(""),
@@ -608,8 +663,10 @@ impl<'a> LazyFilter<'a> {
         let auxs = &t.aux;
         let flags = &t.flags;
         let eager_syms = &self.eager_syms[..self.eager_len];
+        let safe_attr_syms = &self.safe_attr_syms[..self.safe_attr_len];
         let mut attr_depth = 0usize;
         let mut attr_open_at = usize::MAX;
+        let mut attr_head = false;
         for j in lo..hi {
             let kd = kinds[j];
             if scoped_attrs {
@@ -629,17 +686,33 @@ impl<'a> LazyFilter<'a> {
                         attr_depth += 1;
                     } else if j == attr_open_at {
                         attr_depth = 1;
+                        attr_head = true;
                     }
                     continue;
                 } else if kd == kind::CLOSE_BRACKET {
                     attr_depth = attr_depth.saturating_sub(1);
+                    if attr_depth == 0 {
+                        attr_head = false;
+                    }
                     continue;
                 }
             }
             if kd != kind::IDENT {
+                if attr_head && !(kd == kind::PUNCT && auxs[j] == b':' as u32) {
+                    attr_head = false;
+                }
                 continue;
             }
             let s = auxs[j];
+            if attr_head {
+                attr_head = false;
+                if self.has_custom_attrs
+                    && !((self.safe_attr_bloom & (1u64 << (s & 63))) != 0 && safe_attr_syms.contains(&s))
+                    && !ex.syms.text(&ex.src, s).starts_with(b"rustc_")
+                {
+                    return true;
+                }
+            }
             let is_raw = (flags[j] & F_RAW) != 0;
             if !is_raw {
                 if s < 192 && (EAGER_KW[(s >> 6) as usize] & (1u64 << (s & 63))) != 0 {
@@ -1075,5 +1148,62 @@ gen_eager_tmpl!(eager_tmpl_1, lazy_sibling_1);
                 }
             }
         }
+    }
+
+    #[test]
+    fn wave127_lazy_filter_marks_custom_attr_macros_eager_while_keeping_inert_attrs_lazy() {
+        use concorde_expand::driver::{CrateInfo, ExpandInput, Expander};
+        use concorde_expand::syntax_glue::Syn;
+        use concorde_expand::tok::{Source, Symbols, Toks};
+        use concorde_lex::cpu::CpuLexer;
+        let src = r#"
+            macro my_attr {
+                attr() ($($t:tt)*) => { $($t)* };
+            }
+            fn lazy_inert(x: i32) -> i32 {
+                #[allow(unused_variables)]
+                let y = x + 1;
+                y
+            }
+            fn eager_custom(x: i32) -> i32 {
+                #[my_attr]
+                let y = x + 1;
+                y
+            }
+        "#;
+        let bytes = src.as_bytes().to_vec();
+        let out = CpuLexer::new(1).lex_blocking(&bytes, &[0, bytes.len() as u32]).unwrap();
+        let toks = Toks::from_slices(out.kind(), out.flags(), out.lo(), out.hi(), out.aux());
+        let syms = Symbols::new(out.sym_lo().to_vec(), out.sym_hi().to_vec());
+        let mut syn = Syn::new(2).unwrap();
+        let parsed = syn.parse(&toks, 0, toks.len(), &[0]).unwrap();
+        assert!(parsed.errors.is_empty(), "parse errors: {:?}", parsed.errors);
+        let mut ex = Expander::new(ExpandInput {
+            toks,
+            src: Source::new(bytes),
+            syms,
+            arena: parsed.arena.into_arena(),
+            crates: vec![CrateInfo {
+                name: "demo".into(),
+                edition: 2024,
+                root: 0,
+                cfg: Default::default(),
+                env: vec![],
+                deps: vec![],
+            }],
+        });
+        ex.start();
+        assert!(ex.has_custom_attr_macros(), "macro_rules! attr() must enable custom attr guard");
+        let lazy = LazyFilter::new(&mut ex, &[true]);
+        let eager_leaves = unparsed_leaves_but(&ex, 0, &[], None, Some(&lazy));
+        let eager_names: Vec<String> = eager_leaves
+            .iter()
+            .map(|&leaf| {
+                let owner = ex.arena.parent[leaf as usize] as usize;
+                let sym = ex.arena.payload[owner];
+                String::from_utf8_lossy(ex.syms.text(&ex.src, sym)).into_owned()
+            })
+            .collect();
+        assert_eq!(eager_names, vec!["eager_custom"]);
     }
 }

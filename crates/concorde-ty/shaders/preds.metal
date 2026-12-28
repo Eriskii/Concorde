@@ -18,7 +18,6 @@
 
 struct Rows {
     device uint4* r0;
-    device uint4* r1;
     device uint2* lreq;
     device uint* lsc;
     device uint4* treq;
@@ -50,10 +49,10 @@ struct PCtx {
 };
 
 TY_INLINE void put_row(thread Rows& r, uint owner, uint kind, uint tags, uint flags, uint a, uint b, uint src) {
+    (void)src;
     uint i = r.at + r.n;
     if (r.emit && i < r.cap) {
         r.r0[i] = uint4(owner, kind | (tags << 8) | (flags << 16), a, b);
-        r.r1[i] = uint4(src, 0u, 0u, 0u);
         r.lreq[i] = uint2(0u, NO_REQ);
         r.treq[i] = uint4(0u, 0u, 0u, 0u);
     }
@@ -356,7 +355,7 @@ kernel void ty_pred_count(
     thread TyFuel* fu = &tf;
     PCtx c = {head, parent, size, payload, wpos, ppos, pres, pflags, {ekey, eval, seg, d1, d0, sbc.x, fu}, out, pool, ents, wk,
               lang, pout, gident, dof};
-    Rows r = {nullptr, nullptr, nullptr, nullptr, nullptr, 0u, 0u, false, 0u, status};
+    Rows r = {nullptr, nullptr, nullptr, nullptr, 0u, 0u, false, 0u, status};
     pred_rows(c, slist[q], r);
     pcount[q] = r.n;
 }
@@ -365,11 +364,10 @@ kernel void ty_pred_emit(
     PRED_BINDINGS,
     device const uint* poff [[buffer(23)]],
     device uint4* r0        [[buffer(24)]],
-    device uint4* r1        [[buffer(25)]],
-    device uint2* lreq      [[buffer(26)]],
-    device uint* lsc        [[buffer(27)]],
-    device uint4* treq      [[buffer(28)]],
-    constant uint& n        [[buffer(29)]],
+    device uint2* lreq      [[buffer(25)]],
+    device uint* lsc        [[buffer(26)]],
+    device uint4* treq      [[buffer(27)]],
+    constant uint& n        [[buffer(28)]],
     uint q [[thread_position_in_grid]]
 ) {
     if (q >= n) return;
@@ -377,7 +375,7 @@ kernel void ty_pred_emit(
     thread TyFuel* fu = &tf;
     PCtx c = {head, parent, size, payload, wpos, ppos, pres, pflags, {ekey, eval, seg, d1, d0, sbc.x, fu}, out, pool, ents, wk,
               lang, pout, gident, dof};
-    Rows r = {r0, r1, lreq, lsc, treq, poff[q], 0u, true, sbc.y, nullptr};
+    Rows r = {r0, lreq, lsc, treq, poff[q], 0u, true, sbc.y, nullptr};
     pred_rows(c, slist[q], r);
 }
 

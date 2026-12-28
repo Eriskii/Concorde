@@ -188,7 +188,7 @@ impl FrontSnapshot {
         syntax_errors(&ex)?;
 
         if opts.bodies {
-            let lazy = lazy_std_crates(opts, &map, ex.crates.len());
+            let lazy = lazy_std_crates(opts, &ld, &map, ex.crates.len());
             // Use CPU body parser in `capture_prefix` when no GPU is available or `lazy_std_bodies` is on; when a
             // Metal device is ready and full bodies are requested, reuse the GPU body parser for maximum speed.
             let gpu_pair = if !opts.lazy_std_bodies
@@ -563,7 +563,7 @@ impl FrontSnapshot {
         };
         syntax_errors(&ex)?;
         if user_opts.bodies {
-            let lazy = lazy_std_crates(user_opts, &map, ex.crates.len());
+            let lazy = lazy_std_crates(user_opts, &ld, &map, ex.crates.len());
             let prefix_done_vec: Vec<bool> = (0..ex.crates.len()).map(|c| c < prefix_ex_crates).collect();
             let prefix_bodies_ready =
                 self.header.bodies && (!self.header.lazy_std_bodies || user_opts.lazy_std_bodies);
@@ -719,8 +719,9 @@ pub fn run_from_snapshot_with<R: Send>(
     // extra_toks < 131_072`, incl. `rustc_llvm` + `cc`) where expand+bodies finishes faster than 2 `Qos::Utility`
     // prefault threads can touch oversized buffers: `Tail::fresh(&ctx, &ex)` allocates tight exact-sized buffers
     // faulted across P-cores during `upload::overlapped`.
-    let defer_tail_alloc =
-        defer_gpu_lock && ((caps.pinned && caps.cpu_threads <= 2) || (prefix_bodies_ready && extra_toks < 131_072));
+    let large_defer_tail = ex.arena.len() + extra_nodes > 1_000_000 || ex.toks.len() + extra_toks > 5_000_000;
+    let defer_tail_alloc = large_defer_tail
+        || (defer_gpu_lock && ((caps.pinned && caps.cpu_threads <= 2) || (prefix_bodies_ready && extra_toks < 131_072)));
     let (mut pending_tail, mut reserve, mut tail) = if has_expand_work && !defer_tail_alloc {
         let cur_nodes = ex.arena.len();
         let cur_toks = ex.toks.len();
@@ -758,7 +759,7 @@ pub fn run_from_snapshot_with<R: Send>(
     // background page-zeroing thread churn per process.
     let recycling = (!prefix_bodies_ready || extra_toks >= 65_536).then(Recycling::start);
     let mut rounds = snapshot.header.rounds as usize;
-    let lazy = if user_opts.bodies { lazy_std_crates(user_opts, &map, ex.crates.len()) } else { Vec::new() };
+    let lazy = if user_opts.bodies { lazy_std_crates(user_opts, &ld, &map, ex.crates.len()) } else { Vec::new() };
     let prefix_done_vec: Vec<bool> = (0..ex.crates.len()).map(|c| c < prefix_ex_crates).collect();
     let done_before = prefix_bodies_ready.then_some((prefix_arena_len, prefix_done_vec.as_slice()));
     let want_gpu_parser = user_opts.bodies
@@ -843,10 +844,12 @@ pub fn run_from_snapshot_with<R: Send>(
     if let Some(krate) = harness_crate {
         ex.clean_entry_points(krate);
     }
-    // Drain background body-parse drop threads (`early`/`deferred`/`late_gpu` Metal & `PageBuf` buffers) before
-    // tearing down `PageBuf` recycling and allocating `Tail::fresh` / `resolve` / `collect` Metal tables.
+    // Release expansion scratch + spare pages (`MADV_FREE_REUSABLE`), drain background drop threads, stop `PageBuf`
+    // recycling, and release idle `gpu_parser` Metal scratch buffers BEFORE `Tail::fresh` allocates `Cols`/`TokBufs`.
+    ex.release_scratch();
     ex.join_bg_drops();
     drop(recycling);
+    drop(ctx.take_scratch());
     finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)?;
     let tail = match tail.take() {
         Some(t) => t,

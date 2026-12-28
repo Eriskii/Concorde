@@ -308,8 +308,23 @@ fn merge_inner<T: Send>(
         let Some(ctx) = ctx else { return Err("merged module capacity exceeded".into()) };
         fn grow<T: Copy>(ctx: &concorde_gpu::MetalContext, buf: &mut concorde_gpu::GpuBuffer<T>, used: usize, need: usize, pad: usize) -> Result<(), String> {
             if need > buf.len() {
-                let mut next = ctx.alloc_buffer::<T>((need + pad).next_power_of_two())?;
-                next.as_mut_slice()[..used].copy_from_slice(&buf.as_slice()[..used]);
+                // Exact post-merge sizing (aligned to 4096 elements) instead of `next_power_of_two()`:
+                // avoids up to 512 MiB of dead trailing Metal buffer capacity on 18M–34M-op modules!
+                let target = (need + pad).next_multiple_of(4096);
+                let mut saved = Vec::new();
+                if used <= 4096 {
+                    if used > 0 {
+                        saved.extend_from_slice(&buf.as_slice()[..used]);
+                    }
+                    // Release the old buffer BEFORE allocating the replacement so peak RAM doesn't double.
+                    *buf = ctx.alloc_buffer::<T>(1)?;
+                }
+                let mut next = ctx.alloc_buffer::<T>(target)?;
+                if !saved.is_empty() {
+                    next.as_mut_slice()[..used].copy_from_slice(&saved);
+                } else if used > 0 {
+                    next.as_mut_slice()[..used].copy_from_slice(&buf.as_slice()[..used]);
+                }
                 *buf = next;
             }
             Ok(())

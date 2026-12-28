@@ -226,6 +226,8 @@ impl<'a> Walker<'a> {
                     let sym = s.b.payload[c as usize];
                     if let Some(l) = s.lookup(sym) {
                         s.b.res[c as usize] = res::make(res::LOCAL, l);
+                    } else if sym != NONE {
+                        s.queries.push(PathQ { node: c, segs: vec![sym], ns: NS_VALUE });
                     }
                 }
                 k::E_FIELD_INIT => s.kids_all(c),
@@ -401,5 +403,41 @@ mod tests {
         assert_eq!(w.b.res[else_x as usize], res::make(res::LOCAL, pat_x));
         assert_eq!(w.b.res[iter_i as usize], 0, "for-loop iter must not see loop variable");
         assert_eq!(w.b.res[for_use_i as usize], res::make(res::LOCAL, pat_i));
+    }
+
+    #[test]
+    fn wave127_shorthand_field_init_nonlocal_emits_value_query() {
+        const SYM_LOCAL: u32 = 20;
+        const SYM_FN_ITEM: u32 = 21;
+        const SYM_STRUCT: u32 = 22;
+
+        let mut b = Body::default();
+        let blk = b.push(k::E_BLOCK, 0, NONE, NONE, [0, 0]);
+        let st_let = b.push(k::STMT_LET, 0, NONE, blk, [0, 0]);
+        let pat_l = b.push(k::PAT_IDENT, 0, SYM_LOCAL, st_let, [0, 0]);
+        b.size[pat_l as usize] = 1;
+        b.size[st_let as usize] = b.len() as u32 - st_let;
+
+        // `S { local_var, module_fn_item }`
+        let e_struct = b.push(k::E_STRUCT, 0, NONE, blk, [0, 0]);
+        let _p_struct = add_path(&mut b, e_struct, SYM_STRUCT);
+        let fi_local = b.push(k::E_FIELD_INIT, k::F_FI_SHORTHAND, SYM_LOCAL, e_struct, [0, 0]);
+        b.size[fi_local as usize] = 1;
+        let fi_item = b.push(k::E_FIELD_INIT, k::F_FI_SHORTHAND, SYM_FN_ITEM, e_struct, [0, 0]);
+        b.size[fi_item as usize] = 1;
+        b.size[e_struct as usize] = b.len() as u32 - e_struct;
+        b.size[blk as usize] = b.len() as u32 - blk;
+
+        let no_consts = |_: u32| false;
+        let mut w = Walker::new(&mut b, &no_consts);
+        w.run();
+
+        assert_eq!(w.b.res[fi_local as usize], res::make(res::LOCAL, pat_l));
+        assert_eq!(w.b.res[fi_item as usize], 0);
+        assert!(
+            w.queries.iter().any(|q| q.node == fi_item && q.segs == [SYM_FN_ITEM] && q.ns == NS_VALUE),
+            "non-local shorthand E_FIELD_INIT must emit NS_VALUE query, got {:?}",
+            w.queries
+        );
     }
 }

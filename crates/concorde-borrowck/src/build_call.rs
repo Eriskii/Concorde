@@ -125,6 +125,13 @@ impl B<'_, '_> {
                     && self.has_val_flag(inputs[0], VF_SPLIT_OUT)
                     && (self.is_single_ref_wrapper_ty(recv_ty) || self.is_option_of_ref_wrapper_region_free_rest(recv_ty))
                     && kids.get(2).is_some_and(|&a| self.fn_item_reads_inner(a));
+                let is_split_option_map_ref = is_method
+                    && r != NONE
+                    && inputs.len() == 2
+                    && inputs[0] != NONE
+                    && WellKnown::eq(wk.option_map, d)
+                    && self.has_val_flag(inputs[0], VF_SPLIT_OUT)
+                    && self.is_single_ref_wrapper_ty(recv_ty);
                 let ed = self.fn_edition(d);
                 let sig = self.sigs.get_shared_ref(self.shared, self.cx, d, ed);
                 let ret_is_output_only_future = r != NONE
@@ -235,6 +242,15 @@ impl B<'_, '_> {
                             }
                         }
                     }
+                } else if is_split_option_map_ref
+                    && let Some(&cb_arg) = kids.get(2)
+                    && let Some((_, sum)) = summary_of(cb_arg)
+                    && sum.cap_mask.is_empty()
+                    && sum.ret_tuple_inner_only_mask != 0
+                {
+                    let tmask = sum.ret_tuple_inner_only_mask;
+                    push_flow_same(&mut self.ir.edges, inputs[0], r);
+                    self.k.tuple_inner_only_vals.push((r, tmask));
                 } else if (recv_is_ref_vec || recv_is_split_future_vec)
                     && inputs.len() == 2
                     && inputs[1] != NONE
@@ -379,22 +395,8 @@ impl B<'_, '_> {
                     set_flag(&mut self.k.val_flags, r, VF_SPLIT_ITER);
                 } else {
                     // `slice::{Iter, IterMut}::Item = &'s [mut] T`: preserve `TOP` (`'s` slice borrow) vs `INNER`
-                    // (regions inside `T`) on `Option<Item>` returns (`next`/`find`/`nth`/`next_back`/`nth_back`/`rfind`).
-                    let slice_item = r != NONE && is_method && wk.projects_slice_item(cx, recv_ty, d);
-                    let orig_self_split_val = if is_method && r != NONE && !inputs.is_empty() && (sig.self_adt_split_out || slice_item) {
-                        self.k
-                            .temp_ref_vals
-                            .iter()
-                            .find(|&&(x, _)| x == inputs[0])
-                            .map(|&(_, tv)| tv)
-                            .or_else(|| {
-                                (recv_ty != 0 && shared.is_multi_region_adt_cached(cx, recv_ty, self.carry_memo))
-                                    .then(|| kids.first().copied().and_then(local_val).filter(|&lv| lv != NONE))
-                                    .flatten()
-                            })
-                    } else {
-                        None
-                    };
+                    // (regions inside `T`) on `Option<Item>` returns (`next`/`find`/`nth`/`next_back`/`nth_back`/`rfind`),
+                    // and on callback consumers (`find_map`/`try_for_each`) whose closure reads only `Item.INNER` (`T`).
                     let cb_param_mask: Option<u8> = if item_inner_only {
                         Some(4)
                     } else if sig.cb_arg_flows != 0 && sig.cb_out_inputs != 0 {
@@ -410,6 +412,30 @@ impl B<'_, '_> {
                             }
                         }
                         (any_cb && ok).then_some(mask)
+                    } else {
+                        None
+                    };
+                    let slice_item = r != NONE && is_method && wk.projects_slice_item(cx, recv_ty, d);
+                    let slice_cb_inner = r != NONE
+                        && is_method
+                        && !inputs.is_empty()
+                        && cb_param_mask.is_some_and(|pm| pm != 0 && pm & (1 | 2) == 0)
+                        && wk.is_slice_iter_ty(cx, recv_ty);
+                    let orig_self_split_val = if is_method
+                        && r != NONE
+                        && !inputs.is_empty()
+                        && (sig.self_adt_split_out || slice_item || slice_cb_inner)
+                    {
+                        self.k
+                            .temp_ref_vals
+                            .iter()
+                            .find(|&&(x, _)| x == inputs[0])
+                            .map(|&(_, tv)| tv)
+                            .or_else(|| {
+                                (recv_ty != 0 && shared.is_multi_region_adt_cached(cx, recv_ty, self.carry_memo))
+                                    .then(|| kids.first().copied().and_then(local_val).filter(|&lv| lv != NONE))
+                                    .flatten()
+                            })
                     } else {
                         None
                     };
@@ -493,7 +519,9 @@ impl B<'_, '_> {
                             sb
                         };
                         if i == 0 && sb == INNER && dst == OUT && let Some(ov) = orig_self_split_val {
-                            if slice_item {
+                            if slice_cb_inner {
+                                push_flow(&mut self.ir.edges, ov, INNER, r, db);
+                            } else if slice_item {
                                 push_flow_same(&mut self.ir.edges, ov, r);
                                 set_flag(&mut self.k.val_flags, r, VF_SPLIT_OUT);
                             } else if db == TOP || db == INNER {

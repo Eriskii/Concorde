@@ -43,6 +43,16 @@ impl B<'_, '_> {
             if self.has_val_flag(v, VF_SPLIT_FUTURE_ITER) {
                 self.ret_has_split_future_iter = true;
             }
+            if let Some((tv, elems, n)) = self.last_tuple_vals
+                && tv == v
+                && self.ret_tuple_state == 0
+            {
+                self.ret_tuple_state = 1;
+                self.ret_tuple_vals = Some((elems, n));
+            } else {
+                self.ret_tuple_state = 2;
+                self.ret_tuple_vals = None;
+            }
         }
         self.def_val(r, node);
         self.use_val(v, node);

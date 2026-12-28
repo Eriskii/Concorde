@@ -224,6 +224,7 @@ kernel void ty_pack4_scatter(
     device uint* olist              [[buffer(4)]],
     device uint* slist              [[buffer(5)]],
     constant uint& n                [[buffer(6)]],
+    constant uint4& lims            [[buffer(7)]],
     uint lid [[thread_index_in_threadgroup]],
     uint tg_id [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
@@ -242,10 +243,10 @@ kernel void ty_pack4_scatter(
         uchar m = ms[k];
         if (m == 0u) continue;
         uint idx = base + k;
-        if (m & 1u) wlist[off.x++] = idx;
-        if (m & 2u) plist[off.y++] = idx;
-        if (m & 4u) olist[off.z++] = idx;
-        if (m & 8u) slist[off.w++] = idx;
+        if (m & 1u) { if (off.x < lims.x) wlist[off.x] = idx; off.x++; }
+        if (m & 2u) { if (off.y < lims.y) plist[off.y] = idx; off.y++; }
+        if (m & 4u) { if (off.z < lims.z) olist[off.z] = idx; off.z++; }
+        if (m & 8u) { if (off.w < lims.w) slist[off.w] = idx; off.w++; }
     }
 }
 

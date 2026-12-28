@@ -402,7 +402,13 @@ impl Measured {
 #[cold]
 fn grow_ir<T: Copy>(buffer: &mut GpuBuffer<T>) {
     let len = buffer.len();
-    let next = len.saturating_mul(2).clamp(64, u32::MAX as usize);
+    // Above 1M elements (16 MiB for `Op`), grow by 1.5x instead of 2x to halve per-shard slack on huge worlds
+    // while keeping amortized O(1) push cost.
+    let next = if len >= (1 << 20) {
+        len.saturating_add(len / 2).next_multiple_of(4096).min(u32::MAX as usize)
+    } else {
+        len.saturating_mul(2).clamp(64, u32::MAX as usize)
+    };
     assert!(next > len, "IR exceeds the 32-bit index space");
     buffer.grow_preserving(next).expect("expanding IR storage");
 }

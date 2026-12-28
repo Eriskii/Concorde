@@ -73,15 +73,14 @@ pub(crate) fn encode_preds(ctx: &MetalContext, b: &CommandBatch, input: &TyInput
     let lsc = ctx.scratch::<u32>(b, nr * crate::LK)?;
     let lreq = ctx.scratch::<[u32; 2]>(b, nr)?;
     let treq = ctx.scratch::<[u32; 4]>(b, nr)?;
-    sl.run(ctx, b, "ty_pred_emit", 29, |bb| {
+    sl.run(ctx, b, "ty_pred_emit", 28, |bb| {
         bind_common(bb);
         l.interner.bind_fuel(bb, "ty_pred_emit");
         bb.set_buffer(23, &poff);
         bb.set_buffer(24, &l.prow0);
-        bb.set_buffer(25, &l.prow1);
-        bb.set_buffer(26, &lreq);
-        bb.set_buffer(27, &lsc);
-        bb.set_buffer(28, &treq);
+        bb.set_buffer(25, &lreq);
+        bb.set_buffer(26, &lsc);
+        bb.set_buffer(27, &treq);
     });
     drop((poff, sl));
     let rl = Launch::plan(ctx, b, rows)?;

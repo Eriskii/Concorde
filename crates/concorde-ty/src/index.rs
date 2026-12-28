@@ -80,6 +80,43 @@ impl ImplIndex {
             cap,
         })
     }
+
+    /// Releases index-construction scratch buffers (`ilist`, `tlist`, `hlist`, `tseg`, `hseg`) that are never read
+    /// once `encode_index` completes, replacing them with zero-alloc aliases of the 16-byte `dummy` sentinel.
+    pub(crate) fn release_pipeline_scratch(&mut self, dummy: &GpuBuffer<[u32; 4]>) {
+        let d32 = || dummy.reinterpret::<u32>();
+        self.ilist = d32();
+        self.tlist = d32();
+        self.hlist = d32();
+        self.tseg = d32();
+        self.hseg = d32();
+    }
+
+    /// Releases test-only index buffers (`hkeys`, `hvals`, `trait_special`) that `World::build` never reads.
+    pub(crate) fn release_scratch(&mut self, dummy: &GpuBuffer<[u32; 4]>) {
+        self.release_pipeline_scratch(dummy);
+        let d32 = || dummy.reinterpret::<u32>();
+        self.hkeys = d32();
+        self.hvals = d32();
+        self.trait_special = d32();
+    }
+
+    /// Releases the remaining `World::build`-only impl index buffers (`irec0`, `irec1`, `tkeys`, `tvals`, `trait_lo`,
+    /// `trait_bl`, `trait_hi`, `spec_parent`) once `World::build` has copied them to CPU vectors.
+    pub(crate) fn release_world_inputs(&mut self, dummy: &GpuBuffer<[u32; 4]>) {
+        self.release_scratch(dummy);
+        let d32 = || dummy.reinterpret::<u32>();
+        let d64 = || dummy.reinterpret::<u64>();
+        let d128 = || dummy.reinterpret::<[u32; 4]>();
+        self.irec0 = d128();
+        self.irec1 = d128();
+        self.tkeys = d64();
+        self.tvals = d32();
+        self.trait_lo = d32();
+        self.trait_bl = d32();
+        self.trait_hi = d32();
+        self.spec_parent = d32();
+    }
 }
 
 /// The impl index (`fuel::INDEX`): filters `K_IMPL` out of `l.olist` (~40x smaller than all arena nodes),

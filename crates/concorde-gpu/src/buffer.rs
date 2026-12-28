@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBuffer, MTLDevice, MTLResource, MTLResourceOptions};
+use objc2_metal::{MTLBuffer, MTLDevice, MTLPurgeableState, MTLResource, MTLResourceOptions};
 
 enum HostBacking {
     /// Owned page-aligned anonymous `mmap` (zero-filled and demand-paged like `MTLBuffer`).
@@ -113,6 +113,15 @@ impl RawBuffer {
         match self {
             Self::Metal(b) => Some(b),
             Self::Host(_) => None,
+        }
+    }
+
+    /// Marks an exclusively-owned, completed Metal buffer's pages as immediately reclaimable
+    /// (`MTLPurgeableState::Empty`), dropping its XNU `ri_phys_footprint` immediately before release/async drop.
+    #[inline]
+    pub(crate) fn mark_purgeable_empty(&self) {
+        if let Self::Metal(b) = self {
+            let _ = b.setPurgeableState(MTLPurgeableState::Empty);
         }
     }
 }

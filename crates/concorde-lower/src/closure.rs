@@ -505,7 +505,10 @@ impl Fx<'_, '_, '_> {
         let async_cl = fx.fl(node) & (k::F_ASYNC | k::F_GEN) != 0;
         for ((pn, &t), &a) in params.iter().zip(&pts).zip(&pabis) {
             let pl = match a {
-                ArgAbi::Zst => fx.obj(0, 1),
+                ArgAbi::Zst => {
+                    let align = fx.tl(t)?.align;
+                    fx.obj(0, align)
+                }
                 ArgAbi::Ind => Pl { b: Base::Ptr(slots[si]), off: 0, meta: None },
                 _ => Pl { b: Base::Fr(slots[si]), off: 0, meta: None },
             };

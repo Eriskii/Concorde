@@ -124,17 +124,25 @@ pub fn expand_builtin(ex: &mut Expander, m: u32, id: u32, call: &Call) -> Result
 /// place (`expand_builtin`), which expands such calls first (`eager_args`), instead of using the plan.
 pub const EAGER: &str = "eager: ";
 
-/// Eagerly expands a single argument range `a..b` (a user macro call, repeatedly up to 128 rounds, and any user
-/// macro nested inside an eager builtin call like `concat!(mac!(), ...)`). Returns `None` when nothing expanded.
+/// Eagerly expands a single argument range `a..b` (a user macro or function-like proc macro call, repeatedly up to
+/// 128 rounds, and any such macro nested inside an eager builtin call like `concat!(mac!(), ...)`). Returns `None`
+/// when nothing expanded.
 fn eager_one_arg(ex: &mut Expander, node: u32, a: usize, b: usize) -> Result<Option<(usize, usize)>, String> {
     let (mut x, mut y) = (a, b);
     let mut any = false;
     // A macro whose output is a call of itself expands at most this often here.
     for _ in 0..128 {
         let Some((m, inner)) = user_call(ex, node, x, y) else { break };
-        let start = ex.toks.len();
-        ex.expand_call(m, &inner, None, false)?;
-        (x, y) = (start, ex.toks.len());
+        if ex.pm_is(m) {
+            if ex.pm.as_ref().is_some_and(|p| p.hold) {
+                return Err("proc macro held".into());
+            }
+            (x, y) = ex.pm_bang(node, m, &inner)?;
+        } else {
+            let start = ex.toks.len();
+            ex.expand_call(m, &inner, None, false)?;
+            (x, y) = (start, ex.toks.len());
+        }
         any = true;
     }
     // Also eagerly expand user-macro arguments nested inside `concat!(include_str!(mac!()), ...)`.
@@ -323,6 +331,45 @@ fn user_call(ex: &Expander, node: u32, mut lo: usize, mut hi: usize) -> Option<(
         return None;
     }
     Some((m, Call { node, args: (open + 1, hi - 1), path_tok: segs[0].1 }))
+}
+
+/// Whether an eager builtin call (`include!`, `asm!`, `concat!`, `format_args!`, ...) has an argument that resolves
+/// to a function-like proc macro (directly or nested inside an eager builtin). Called only while `pm_hold(true)` is
+/// active so such calls wait alongside direct proc-macro invocations instead of firing the host early.
+pub(crate) fn has_held_pm_arg(ex: &Expander, id: u32, call: &Call) -> bool {
+    fn arg_has_pm(ex: &Expander, node: u32, a: usize, b: usize, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        if let Some((m, _)) = user_call(ex, node, a, b) {
+            return ex.pm_is(m);
+        }
+        if let Some((_, inner)) = eager_builtin_call(ex, node, a, b) {
+            return split_commas(&ex.toks, inner.args.0, inner.args.1)
+                .into_iter()
+                .any(|(ia, ib)| arg_has_pm(ex, node, ia, ib, depth - 1));
+        }
+        false
+    }
+    match id {
+        BI_INCLUDE
+        | BI_ASM
+        | BI_CONCAT
+        | BI_CONCAT_BYTES
+        | BI_ENV
+        | BI_OPTION_ENV
+        | BI_INCLUDE_STR
+        | BI_INCLUDE_BYTES
+        | BI_COMPILE_ERROR => split_commas(&ex.toks, call.args.0, call.args.1)
+            .into_iter()
+            .any(|(a, b)| arg_has_pm(ex, call.node, a, b, 8)),
+        BI_FORMAT_ARGS | BI_FORMAT_ARGS_NL | BI_CONST_FORMAT_ARGS => {
+            let parts = split_commas(&ex.toks, call.args.0, call.args.1);
+            let Some(&(f0, f1)) = parts.first() else { return false };
+            arg_has_pm(ex, call.node, f0, f1, 8)
+        }
+        _ => false,
+    }
 }
 
 /// The item-position builtins (`items.rs`) that mutate `Expander` in place and are never planned.

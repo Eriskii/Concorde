@@ -6052,6 +6052,59 @@ fn wave124_strided_single_load_bundle_search_and_non_pow2_page_safety_live_jit()
 }
 
 #[test]
+fn wave127_p0_bottom_tested_5_elem_contains_never_skips_last_elem_live_jit() {
+    // Regression test for Wave 127 P0 `rustc_attr_parsing/src/validate_attr.rs:42` (`lint_attrs.contains(name)`):
+    // `[u32; 5]` (`vf = 4`) rotated into a bottom-tested loop has `scev::Count::konst == Some(4)` (backedge count,
+    // NOT iteration count `5`!). Vectorization MUST NEVER skip element 4 (`sym::expect`)!
+    let mut f = SsaFn::new(0, "_f0".into());
+    let (b0, hdr, latch, ret_true, ret_false) =
+        (f.new_block(), f.new_block(), f.new_block(), f.new_block(), f.new_block());
+    let p = f.new_val(Ty::Ptr);
+    let needle = f.new_val(Ty::I32);
+    let z = f.new_val(Ty::I64);
+    let iv = f.new_val(Ty::I64);
+    let v = f.new_val(Ty::I32);
+    let iv_n = f.new_val(Ty::I64);
+    let t1 = f.new_val(Ty::I8);
+    let t0 = f.new_val(Ty::I8);
+    f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I32, needle)];
+    f.blocks[b0.index()].insts = vec![
+        Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+        Inst::Param { dst: needle, ty: Ty::I32, reg: AbiReg::Gpr(1) },
+        Inst::Const { dst: z, ty: Ty::I64, val: 0 },
+    ];
+    f.blocks[b0.index()].term = Terminator::Jump(hdr);
+    f.blocks[hdr.index()].phis = vec![Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z), (latch, iv_n)] }];
+    f.blocks[hdr.index()].insts = vec![Inst::LoadIdx { dst: v, ty: Ty::I32, base: p, idx: iv, scale: 2 }];
+    f.blocks[hdr.index()].term =
+        Terminator::BrICmp { ty: Ty::I32, op: ICmpOp::Eq, lhs: v, rhs: needle, then_bb: ret_true, else_bb: latch };
+    f.blocks[latch.index()].insts = vec![Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+    f.blocks[latch.index()].term =
+        Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_n, imm: 5, then_bb: hdr, else_bb: ret_false };
+    f.blocks[ret_true.index()].insts = vec![Inst::Const { dst: t1, ty: Ty::I8, val: 1 }];
+    f.blocks[ret_true.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, t1)]);
+    f.blocks[ret_false.index()].insts = vec![Inst::Const { dst: t0, ty: Ty::I8, val: 0 }];
+    f.blocks[ret_false.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, t0)]);
+    f.verify().unwrap();
+
+    let mut fv = f.clone();
+    let _ = vectorize_loops(&mut fv, OptTarget::Arm64Macos, None, &mut |_, _, _| ());
+    fv.verify().unwrap();
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        let jit = crate::vectorize::neon_tests::jit(vec![crate::emit_a64::compile_fn(&fv).unwrap()]);
+        let j: extern "C" fn(*const u32, u32) -> u8 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+        let arr: [u32; 5] = [101, 202, 303, 404, 505];
+        for k in [101u32, 202, 303, 404, 505, 0, 999] {
+            let expected = u8::from(arr.contains(&k));
+            assert_eq!(j(arr.as_ptr(), k), expected, "bottom-tested [u32; 5] contains mismatch for needle={k}");
+        }
+    }
+}
+
+#[test]
 fn show_case() {
     let k: usize = std::env::var("CASE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     let mut r = Rng(5 ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));

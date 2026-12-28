@@ -1269,14 +1269,34 @@ impl Fx<'_, '_, '_> {
                 }
                 let a = self.v_place(vals[0].0, &vtl);
                 let idx = self.sc(vals[1].0, TY_I32)?;
-                let out = self.obj(vtl.size, vtl.align);
-                self.copy(out, a, vtl.size);
                 if let Some(k) = self.const_u64_of(idx, 4)
                     && k < n
                 {
+                    if self.cx.target.arch == concorde_load::Arch::Aarch64
+                        && vtl.size == 16
+                        && !float
+                        && matches!(esz, 1 | 2 | 4 | 8)
+                    {
+                        let xp = self.obj(esz, etl.align);
+                        self.st(xp, ety, x);
+                        let out = self.obj(16, vtl.align.max(16));
+                        let oa = self.addr_as(out, crate::coro_live::EV_DEF);
+                        let aa = self.addr_deferred(a, crate::coro_live::EV_USE);
+                        let xa = self.addr_deferred(xp, crate::coro_live::EV_USE);
+                        let imm5 = (((k as u32) << 1) | 1) << esz.trailing_zeros();
+                        self.b.vld(TY_I128, 0, aa, 0);
+                        self.b.vld(ety, 1, xa, 0);
+                        self.b.insn(0x6E00_0420 | (imm5 << 16)); // ins v0.{b,h,s,d}[k], v1.{b,h,s,d}[0]
+                        self.b.vst(TY_I128, 0, oa, 0);
+                        return Ok(Some(self.load_v(out, &vtl)));
+                    }
+                    let out = self.obj(vtl.size, vtl.align);
+                    self.copy(out, a, vtl.size);
                     self.st(out.at(k as u32 * esz), ety, x);
                     return Ok(Some(self.load_v(out, &vtl)));
                 }
+                let out = self.obj(vtl.size, vtl.align);
+                self.copy(out, a, vtl.size);
                 let i64_ = self.int_conv(idx, TY_I32, TY_I64, false);
                 let base = self.addr_as(out, crate::coro_live::EV_PART);
                 let p = self.scaled_ptr(base, i64_, esz);

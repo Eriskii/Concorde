@@ -674,8 +674,16 @@ fn find_const_in_scope(d: &Dump<'_>, w: &World, owner: u32, module: u32, name: u
 /// has no `Res` for the leaf's tokens): checks enclosing blocks before `module`'s own entries, explicit `use`s, and globs.
 pub(super) fn len_item_in_scope(d: &Dump<'_>, w: &World, owner: u32, module: u32, n: u32) -> Option<u32> {
     let p = &d.c.parsed;
-    let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
-    if t1 != t0 + 1 || p.lex.kind.as_slice()[t0] != concorde_lex::TokenKind::Ident as u8 {
+    let (mut t0, mut t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
+    let kinds = p.lex.kind.as_slice();
+    if t1 >= t0 + 3
+        && kinds[t0] == concorde_lex::TokenKind::OpenBrace as u8
+        && kinds[t1 - 1] == concorde_lex::TokenKind::CloseBrace as u8
+    {
+        t0 += 1;
+        t1 -= 1;
+    }
+    if t1 != t0 + 1 || kinds[t0] != concorde_lex::TokenKind::Ident as u8 {
         return None;
     }
     find_const_in_scope(d, w, owner, module, p.lex.aux.as_slice()[t0])

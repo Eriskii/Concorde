@@ -188,15 +188,20 @@ fn run_with_attrs_pass(
         return stats;
     }
 
+    // Wave 127: `opt_mode` encodes `0=O0, 1=O1, 2=O2, 3=O3, 4=O4, 5=Os, 6=Oz`!
+    // Never let `opt_mode >= 2` / `>= 3` trigger code-duplicating / loop-cloning / unrolling passes at `-Os=5`/`-Oz=6`!
+    let speed_o2 = matches!(cfg.opt_mode, 2 | 3 | 4);
+    let speed_o3 = matches!(cfg.opt_mode, 3 | 4);
+
     // 2. One copy of the loop per state, where that leaves ordinary loops: above all, the first iteration on its own.
-    if cfg.opt_mode >= 2 {
+    if speed_o2 {
         let split = check::pass(f, "loop_opt.states", |f| crate::states::run(f, cfg.opt_mode, true));
         stats.changed |= split > 0;
     }
 
     //    Rotation: the test of a loop at its bottom. A bottom test knows what the body does, and what the body does is
     //    known to happen, so more of it can move out.
-    let rotated = cfg.opt_mode >= 2 && check::pass(f, "loop_opt.rotate", crate::rotate::run) > 0;
+    let rotated = speed_o2 && check::pass(f, "loop_opt.rotate", crate::rotate::run) > 0;
     if rotated {
         stats.changed = true;
         crate::sccp::run(f);
@@ -236,7 +241,7 @@ fn run_with_attrs_pass(
 
     // 3b. Wave 106 (`#2453` §2): Loop Unswitching — hoists loop-invariant conditional branches out of hot loops
     //     into a single preheader guard (`if inv { L_true } else { L_false }`), unlocking LICM, BCE, & vectorization!
-    if unswitch_loops_with_ctx(f, &mut ctx) > 0 {
+    if speed_o2 && unswitch_loops_with_ctx(f, &mut ctx) > 0 {
         stats.changed = true;
         crate::sccp::run(f);
         ctx.refresh(f);
@@ -256,10 +261,10 @@ fn run_with_attrs_pass(
         }
     }
 
-    // 3c. Wave 106/107: First-Iteration Loop Peeling (`-O3`/`-O4`) — peels iteration 0 when a header Phi transitions
-    //     from a first-iter constant (`first = true`, `prev = None`) to a steady-state constant (`false`) or
-    //     `NonNull` value tested in the loop body, eliminating `if first` branches & unlocking LICM/vectorization!
-    if cfg.opt_mode >= 3 && peel_loops_with_ctx(f, &mut ctx) > 0 {
+    // 3c. Wave 106/107: First-Iteration Loop Peeling (`-O3`/`-O4` only — NEVER `-Os=5`/`-Oz=6`!) — peels iteration 0
+    //     when a header Phi transitions from a first-iter constant (`first = true`, `prev = None`) to a steady-state
+    //     constant (`false`) or `NonNull` value tested in the loop body, unlocking LICM/vectorization!
+    if speed_o3 && peel_loops_with_ctx(f, &mut ctx) > 0 {
         stats.changed = true;
         crate::sccp::run(f);
         ctx.refresh(f);
@@ -304,7 +309,7 @@ fn run_with_attrs_pass(
         crate::sccp::run(f);
         ctx.refresh(f);
     }
-    if cfg.opt_mode >= 2 && hoist_cond_strided_elem_loads_with_ctx(f, &mut ctx) > 0 {
+    if speed_o2 && hoist_cond_strided_elem_loads_with_ctx(f, &mut ctx) > 0 {
         stats.changed = true;
         crate::sccp::run(f);
         decide(f, &mut stats);
@@ -336,7 +341,7 @@ fn run_with_attrs_pass(
     //     Hoists loop-invariant `mask < slice_len` guards out of compact hot loops (outermost-first when invariant
     //     across nested loops, e.g. `swisstable_probe` `ctrl[pos]` where `mask = keys.len() - 1` and `ctrl.len()`
     //     is an independent slice param), eliminating inner-loop `panic_bounds_check` on BOTH ARM64 & x86_64!
-    if cfg.opt_mode >= 2 && !ctx.loops.is_empty() {
+    if speed_o2 && !ctx.loops.is_empty() {
         let masked_bce = version_masked_loop_bce_with_ctx(f, &mut ctx);
         if masked_bce > 0 {
             stats.bce_removed += masked_bce;
@@ -369,17 +374,19 @@ fn run_with_attrs_pass(
         }
     }
 
-    // 6. Loops with a small, known number of iterations, from the inside out.
-    for _ in 0..3 {
-        let feats = crate::FnFeatures::scan(f);
-        let n = check::pass(f, "loop_opt.unroll", |f| crate::unroll::full_with_features(f, cfg.opt_mode, feats));
-        if n == 0 {
-            break;
+    // 6. Loops with a small, known number of iterations, from the inside out (`-O2`/`-O3`/`-O4` only).
+    if speed_o2 {
+        for _ in 0..3 {
+            let feats = crate::FnFeatures::scan(f);
+            let n = check::pass(f, "loop_opt.unroll", |f| crate::unroll::full_with_features(f, cfg.opt_mode, feats));
+            if n == 0 {
+                break;
+            }
+            stats.unrolled += n;
+            stats.changed = true;
+            cfg_dirty_after_loops = true;
+            crate::sccp::run(f);
         }
-        stats.unrolled += n;
-        stats.changed = true;
-        cfg_dirty_after_loops = true;
-        crate::sccp::run(f);
     }
 
     // Recompute final `Block::loop_depth` for `regalloc` only if passes 5–6 altered the CFG.
@@ -415,22 +422,25 @@ pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
         }
     }
 
-    // 8. A few iterations in one.
+    // 8. A few iterations in one (`-O2`/`-O3`/`-O4` only — never bloat `-Os=5`/`-Oz=6`!).
     //    Wave 125 (`#3560 #9` `TyCtxt::mk_args` / `mk_type_list`): Do NOT 4x partially unroll read-only non-vector
     //    serial hash-mix loops (`h = (ror(h, k) ^ elem) * K` / `(h ^ elem) * K` where a loop-carried Phi has a
     //    strictly serial `Mul` + `Xor`/`Ror`/`Shift` recurrence!). On Apple Silicon the 4-5 cycle serial `Mul` chain
     //    already hides the single branch for free, while 4x `group()` unrolling adds +15 setup/remainder insns +
     //    callee-saved register spills on short `len = 1..3` slice hashes!
+    let speed_o2 = matches!(cfg.opt_mode, 2 | 3 | 4);
     let mut cfg_dirty = false;
-    let mut done = std::mem::take(&mut f.vec_done);
-    mark_serial_hash_loops_done(f, &loops, &mut done);
-    let feats = crate::FnFeatures::scan(f);
-    if check::pass(f, "loop_opt.unroll", |f| crate::unroll::partial_with_features(f, cfg.opt_mode, &mut done, feats)) > 0 {
-        stats.changed = true;
-        cfg_dirty = true;
-        crate::sccp::run(f);
+    if speed_o2 {
+        let mut done = std::mem::take(&mut f.vec_done);
+        mark_serial_hash_loops_done(f, &loops, &mut done);
+        let feats = crate::FnFeatures::scan(f);
+        if check::pass(f, "loop_opt.unroll", |f| crate::unroll::partial_with_features(f, cfg.opt_mode, &mut done, feats)) > 0 {
+            stats.changed = true;
+            cfg_dirty = true;
+            crate::sccp::run(f);
+        }
+        f.vec_done = done;
     }
-    f.vec_done = done;
     stats.changed |= check::pass(f, "loop_opt.sums", crate::sums::run) > 0;
     if cfg_dirty {
         if decide(f, &mut stats) {
@@ -464,8 +474,12 @@ pub fn finish(f: &mut SsaFn, cfg: &OptConfig) -> bool {
     //    (Neither `run_ptr_ivsr` nor `lsr::countdown` mutates CFG blocks/edges, so `loop_depth` stays exact!)
     stats.changed |= check::pass(f, "loop_opt.countdown", crate::lsr::countdown) > 0;
 
-    // 10. One copy of the loop per state, whatever the copies look like together (`loop_depth` stays what it was).
-    let split = check::pass(f, "loop_opt.machines", |f| crate::states::run(f, cfg.opt_mode, false));
+    // 10. One copy of the loop per state, whatever the copies look like together (`-O2`/`-O3`/`-O4` only).
+    let split = if speed_o2 {
+        check::pass(f, "loop_opt.machines", |f| crate::states::run(f, cfg.opt_mode, false))
+    } else {
+        0
+    };
     stats.changed || split > 0
 }
 
@@ -11668,5 +11682,114 @@ mod tests {
             0,
             "capturing call reaching tail-call block MUST soundly reject TailCall promotion!"
         );
+    }
+
+    /// Wave 127: Verify `-Os` (`opt_mode = 5`) and `-Oz` (`opt_mode = 6`) are NOT treated as `-O2`/`-O3`+ for
+    /// code-duplicating passes (`unswitch`, `peel`, `rotate`, `unroll::full`, `unroll::partial`), while still
+    /// running size-neutral/shrinking `LICM` + `BCE` cleanly!
+    #[test]
+    fn wave127_size_modes_os_oz_skip_loop_duplication_and_peeling() {
+        // Loop with a first-iter constant Phi (`first = phi(1, 0)`) and an invariant branch (`cond != 0`)
+        // that `-O3` peels/unswitches, while `-Os=5` and `-Oz=6` must keep compact (zero loop cloning!).
+        let make_fn = || {
+            let mut f = SsaFn::new(0, "_os_oz_loop".into());
+            let p_n = f.new_val(Ty::I64);
+            let p_flag = f.new_val(Ty::I64);
+            f.params.push((AbiReg::Gpr(0), Ty::I64, p_n));
+            f.params.push((AbiReg::Gpr(1), Ty::I64, p_flag));
+            let z0 = f.new_val(Ty::I64);
+            let c1 = f.new_val(Ty::I64);
+
+            let b0 = f.new_block();
+            let b_hdr = f.new_block();
+            let b_body = f.new_block();
+            let b_t = f.new_block();
+            let b_e = f.new_block();
+            let b_latch = f.new_block();
+            let b_exit = f.new_block();
+
+            f.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: p_n, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: p_flag, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+                Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+                Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+            ];
+            f.blocks[b0.index()].term = Terminator::Jump(b_hdr);
+
+            let iv = f.new_val(Ty::I64);
+            let acc = f.new_val(Ty::I64);
+            let first = f.new_val(Ty::I64);
+            let iv_next = f.new_val(Ty::I64);
+            let acc_m = f.new_val(Ty::I64);
+            let acc_t = f.new_val(Ty::I64);
+            let acc_e = f.new_val(Ty::I64);
+            f.blocks[b_hdr.index()].phis = vec![
+                Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z0), (b_latch, iv_next)] },
+                Phi { dst: acc, ty: Ty::I64, args: vec![(b0, z0), (b_latch, acc_m)] },
+                Phi { dst: first, ty: Ty::I64, args: vec![(b0, c1), (b_latch, z0)] },
+            ];
+            f.blocks[b_hdr.index()].term = Terminator::BrICmp {
+                ty: Ty::I64,
+                op: ICmpOp::ULt,
+                lhs: iv,
+                rhs: p_n,
+                then_bb: b_body,
+                else_bb: b_exit,
+            };
+            let inv_val = f.new_val(Ty::I64);
+            f.blocks[b_body.index()].insts =
+                vec![Inst::IntBinImm { dst: inv_val, ty: Ty::I64, op: IntBinOp::Add, lhs: p_flag, imm: 7 }];
+            f.blocks[b_body.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Ne,
+                lhs: p_flag,
+                imm: 0,
+                then_bb: b_t,
+                else_bb: b_e,
+            };
+            f.blocks[b_t.index()].insts =
+                vec![Inst::IntBin { dst: acc_t, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: inv_val }];
+            f.blocks[b_t.index()].term = Terminator::Jump(b_latch);
+            f.blocks[b_e.index()].insts =
+                vec![Inst::IntBin { dst: acc_e, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: first }];
+            f.blocks[b_e.index()].term = Terminator::Jump(b_latch);
+
+            f.blocks[b_latch.index()].phis =
+                vec![Phi { dst: acc_m, ty: Ty::I64, args: vec![(b_t, acc_t), (b_e, acc_e)] }];
+            f.blocks[b_latch.index()].insts =
+                vec![Inst::IntBinImm { dst: iv_next, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+            f.blocks[b_latch.index()].term = Terminator::Jump(b_hdr);
+            f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
+            f.verify().expect("valid SSA before");
+            f
+        };
+
+        let mut f_o3 = make_fn();
+        let cfg_o3 = OptConfig::for_mode(3);
+        let _ = run(&mut f_o3, &cfg_o3);
+        let _ = finish(&mut f_o3, &cfg_o3);
+        f_o3.verify().expect("valid SSA -O3");
+
+        for mode in [5u8, 6u8] {
+            let mut f_sz = make_fn();
+            let orig_blocks = f_sz.blocks.len();
+            let cfg_sz = OptConfig::for_mode(mode);
+            let _ = run(&mut f_sz, &cfg_sz);
+            let _ = finish(&mut f_sz, &cfg_sz);
+            f_sz.verify().expect("valid SSA -Os/-Oz");
+            // At -Os=5/-Oz=6: LICM still hoists `p_flag + 7` out of the loop, while unswitch/peel/rotate/unroll
+            // do NOT duplicate loop bodies!
+            assert!(
+                f_sz.blocks.len() <= orig_blocks + 1,
+                "opt_mode={mode} must not duplicate/unswitch/peel/unroll loops (orig={orig_blocks}, got={})",
+                f_sz.blocks.len()
+            );
+            assert!(
+                f_sz.blocks.len() < f_o3.blocks.len(),
+                "opt_mode={mode} ({} blocks) should stay strictly smaller than -O3 ({} blocks)",
+                f_sz.blocks.len(),
+                f_o3.blocks.len()
+            );
+        }
     }
 }

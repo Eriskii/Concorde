@@ -330,6 +330,7 @@ impl Prep<'_> {
                 b.set_buffer(4, &l.olist);
                 b.set_buffer(5, &l.slist);
                 b.set_bytes(6, &(n as u32));
+                b.set_bytes(7, &[lim.nw as u32, lim.np as u32, lim.no as u32, lim.ns as u32]);
                 b.dispatch_threadgroups(n_blocks, crate::gpu::TG);
             }
             thr(ctx, b, "ty_clamp", 1, |b| {
@@ -752,5 +753,6 @@ fn finish_run(ctx: &MetalContext, input: &TyInput, mut l: Lowered, mut run: Run)
     (st.alloc_ms, st.encode_ms, st.rounds, st.rounds_encode_ms) =
         (alloc_ms, encode_ms, ROUNDS * batches, rounds_encode_ms);
     (st.gpu_ms, st.wall_ms, st.bound_ms) = (gpu_ms, wall_ms, bound_ms);
+    l.release_pipeline_scratch();
     Ok(l)
 }

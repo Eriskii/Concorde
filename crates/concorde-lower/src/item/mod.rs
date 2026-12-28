@@ -259,6 +259,10 @@ impl<'a> Cx<'a> {
 
         self.ceval.modules.extend(env.mods.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().map(|s| s.0));
         self.ceval.stacks.extend(env.stacks.into_inner().unwrap_or_else(|e| e.into_inner()));
+        // Keep only `START_LEVELS` (4) scratch modules/stacks on the main `Cx`: parallel TLS evaluation can return
+        // `n_shards * 3..4` Metal scratch modules (~200 MiB) that would otherwise stay alive across all of sharded lowering!
+        self.ceval.modules.truncate(4);
+        self.ceval.stacks.truncate(4);
         let garbages = env.garbages.into_inner().unwrap_or_else(|e| e.into_inner());
         if !garbages.is_empty() {
             if crate::shards::need_sync_drop(self.opt_policy().mid_opt.any(), self.w.defs.len(), 0) {

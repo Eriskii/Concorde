@@ -501,6 +501,20 @@ fn stages(
     } else {
         None
     };
+    // On giant multi-hundred-crate apps (`>= 250` libs, e.g. `makima` / Bevy) or `<= 16 GiB` laptops (`>= 120` libs),
+    // finish the in-process proc-macro host build and reclaim its freed pages BEFORE running the main `front` pass so
+    // the two multi-GiB builds never stack peak RSS / Metal scratch on top of each other.
+    let serialized_pm = if !cfg.pm_host
+        && should_serialize_pm_host(graph.libs.len(), concorde_cpu::is_low_memory())
+        && let Some(p) = pm.as_ref()
+    {
+        let waited = p.wait()?;
+        concorde_cpu::purge_alloc_caches();
+        concorde_cpu::purge_page_cache();
+        Some(waited)
+    } else {
+        None
+    };
     let libs: Vec<(&crate::libs::Manifest, Vec<(String, usize)>)> =
         graph.libs.iter().zip(&graph.deps).map(|(m, d)| (m, d.clone())).collect();
     let cr = Crates { abs, shown, name, strip, libs: graph.libs.iter().enumerate().collect(), host_only_libs: vec![] };
@@ -542,7 +556,10 @@ fn stages(
     // Proc-macro expansion is complete once `front` finishes: check the host build's status, drop the expander's
     // `PmSetup` handle, and reap all host child processes + remove `/tmp/concorde-pm-*` concurrently beside `back()`.
     let pm_cleanup = if let Some(p) = pm.take() {
-        let (host_ms, waited) = p.wait()?;
+        let (host_ms, waited) = match serialized_pm {
+            Some(pair) => pair,
+            None => p.wait()?,
+        };
         sc.stage("proc-macro host: build (std graph, proc_macro, the macro crates) and start, beside", host_ms);
         sc.stage_sub("of which the front's invocations waited for it", p.front_wait_ms());
         sc.stage_sub("of which this build waited for it after its front", waited);
@@ -610,10 +627,19 @@ pub(crate) fn lower_caps_for_build(n_roots: usize, n_defs: usize, build_script: 
     lower_caps_for(n_roots, n_defs)
 }
 
+/// Whether to wait for the in-process proc-macro host build to finish and reclaim its memory BEFORE starting the
+/// target crate's `front` pass: prevents `2.5–3.3 GiB` of concurrent `pm_host` + `front` RSS overlap on giant apps
+/// (`>= 250` libs, e.g. `makima` / Bevy) and `<= 16 GiB` laptops (`>= 120` libs), while keeping normal & `rustc-main`
+/// builds on `>= 32 GiB` hosts 100% overlapped.
+#[inline]
+pub(crate) fn should_serialize_pm_host(n_libs: usize, low_mem: bool) -> bool {
+    n_libs >= 250 || (low_mem && n_libs >= 120)
+}
+
 /// Right-sized merged `ModuleBuf` capacities for a build with `n_roots` non-generic roots and `n_defs` total body defs:
 /// keeps reachability-only (`n_roots == 0`) builds lean (`34 MiB` on `std`/`hello`, `68 MiB` on
-/// `regex`/`tokio`/`rkyv`/`serde_derive`) while sizing `selfhost` and multi-hundred-crate graphs (e.g. 380-crate Bevy)
-/// up front so `merge` never reallocates.
+/// `regex`/`tokio`/`rkyv`/`serde_derive`, capped at `LOWER_CAPS` (`1 << 25` ops) since `grow_ir` expands smoothly by
+/// `1.5×` on demand instead of pre-allocating a `2.15 GiB` `1 << 27` Metal buffer on 300+ crate apps!).
 pub(crate) fn lower_caps_for(n_roots: usize, n_defs: usize) -> Caps {
     if n_roots == 0 {
         if n_defs <= 58_000 {
@@ -622,10 +648,8 @@ pub(crate) fn lower_caps_for(n_roots: usize, n_defs: usize) -> Caps {
             Caps { ops: 1 << 22, funcs: 1 << 17, blocks: 1 << 20 }
         } else if n_defs <= 180_000 {
             Caps { ops: 1 << 24, funcs: 1 << 19, blocks: 1 << 22 }
-        } else if n_defs <= 280_000 {
-            LOWER_CAPS
         } else {
-            Caps { ops: 1 << 27, funcs: 1 << 21, blocks: 1 << 24 }
+            LOWER_CAPS
         }
     } else if n_defs <= 70_000 && n_roots <= 48_000 {
         Caps { ops: 1 << 23, funcs: 1 << 18, blocks: 1 << 21 }
@@ -634,7 +658,7 @@ pub(crate) fn lower_caps_for(n_roots: usize, n_defs: usize) -> Caps {
     } else if n_defs <= 260_000 && n_roots <= 200_000 {
         LOWER_CAPS
     } else {
-        Caps { ops: 1 << 27, funcs: 1 << 21, blocks: 1 << 24 }
+        Caps { ops: 1 << 26, funcs: 1 << 20, blocks: 1 << 23 }
     }
 }
 

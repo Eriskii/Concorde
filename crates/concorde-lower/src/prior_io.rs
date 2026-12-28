@@ -60,22 +60,23 @@ impl PriorPack {
             + m.tdata.len()
             + prior.tcx.n_ents() * 16
             + prior.tcx.pool_len() * 4;
-        let mut w = Writer { buf: Vec::with_capacity(est) };
+        let mut w = Writer::vec(est);
         w.bytes(&MAGIC);
         w.u64(0); // placeholder for `dirty_mod_off` at [8..16]
         w.u64(0); // placeholder for `full_tail_off` at [16..24]
         write_settings(&mut w, &prior.settings);
         write_prior_dirty(&mut w, prior);
-        let dirty_mod_off = w.buf.len() as u64;
+        let dirty_mod_off = w.pos();
         write_module_dirty(&mut w, m);
-        let full_tail_off = w.buf.len() as u64;
+        let full_tail_off = w.pos();
         write_prior_tail(&mut w, prior);
         write_module_tail(&mut w, m);
-        w.buf[8..16].copy_from_slice(&dirty_mod_off.to_le_bytes());
-        w.buf[16..24].copy_from_slice(&full_tail_off.to_le_bytes());
-        let csum = fnv1a64(&w.buf);
-        w.u64(csum);
-        w.buf
+        let mut buf = w.into_vec();
+        buf[8..16].copy_from_slice(&dirty_mod_off.to_le_bytes());
+        buf[16..24].copy_from_slice(&full_tail_off.to_le_bytes());
+        let csum = fnv1a64(&buf);
+        buf.extend_from_slice(&csum.to_le_bytes());
+        buf
     }
 
     /// Deserializes `(Prior, ModuleBuf)` from `bytes`, allocating `ModuleBuf` buffers on `ctx` (or CPU host-only).
@@ -182,16 +183,51 @@ impl PriorPack {
         Ok((prior, m))
     }
 
-    /// Atomically saves `(prior, m)` to `path` (writes sibling temp file then renames).
+    /// Atomically saves `(prior, m)` to `path` by streaming directly into a buffered sibling temp file (64 KiB heap
+    /// buffer instead of materializing a second multi-hundred-MiB `Vec<u8>` in RAM), then atomically renaming.
     pub fn save(path: &Path, prior: &Prior, m: &ModuleBuf) -> R<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(|e| format!("PriorPack::save mkdir {}: {e}", parent.display()))?;
         }
-        let bytes = Self::to_bytes(prior, m);
         let tmp = path.with_extension(format!("cpack.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("PriorPack::save write {}: {e}", tmp.display()))?;
+        let res = (|| -> std::io::Result<()> {
+            let f = std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&tmp)?;
+            let mut w = Writer::file(f);
+            w.bytes(&MAGIC);
+            w.u64(0); // placeholder for `dirty_mod_off` at [8..16]
+            w.u64(0); // placeholder for `full_tail_off` at [16..24]
+            write_settings(&mut w, &prior.settings);
+            write_prior_dirty(&mut w, prior);
+            let dirty_mod_off = w.pos();
+            write_module_dirty(&mut w, m);
+            let full_tail_off = w.pos();
+            write_prior_tail(&mut w, prior);
+            write_module_tail(&mut w, m);
+            let mut file = w.into_file()?;
+            file.seek(SeekFrom::Start(8))?;
+            file.write_all(&dirty_mod_off.to_le_bytes())?;
+            file.write_all(&full_tail_off.to_le_bytes())?;
+            file.seek(SeekFrom::Start(0))?;
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mut chunk = [0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                h = fnv1a64_update(h, &chunk[..n]);
+            }
+            file.write_all(&h.to_le_bytes())?;
+            file.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("PriorPack::save write {}: {e}", tmp.display()));
+        }
         std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("PriorPack::save rename {} -> {}: {e}", tmp.display(), path.display())
@@ -227,8 +263,7 @@ impl PriorPack {
 }
 
 #[inline]
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
+fn fnv1a64_update(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         h ^= b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -236,35 +271,94 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
+#[inline]
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_update(0xcbf2_9ce4_8422_2325u64, bytes)
+}
+
+enum WriterSink {
+    Vec(Vec<u8>),
+    File { w: std::io::BufWriter<std::fs::File>, pos: u64, err: Option<std::io::Error> },
+}
+
 struct Writer {
-    buf: Vec<u8>,
+    sink: WriterSink,
 }
 
 impl Writer {
+    fn vec(cap: usize) -> Self {
+        Self { sink: WriterSink::Vec(Vec::with_capacity(cap)) }
+    }
+    fn file(f: std::fs::File) -> Self {
+        Self { sink: WriterSink::File { w: std::io::BufWriter::with_capacity(64 * 1024, f), pos: 0, err: None } }
+    }
+    #[inline]
+    fn pos(&self) -> u64 {
+        match &self.sink {
+            WriterSink::Vec(v) => v.len() as u64,
+            WriterSink::File { pos, .. } => *pos,
+        }
+    }
+    #[inline]
+    fn reserve(&mut self, extra: usize) {
+        if let WriterSink::Vec(v) = &mut self.sink {
+            v.reserve(extra);
+        }
+    }
+    fn into_vec(self) -> Vec<u8> {
+        match self.sink {
+            WriterSink::Vec(v) => v,
+            WriterSink::File { .. } => unreachable!(),
+        }
+    }
+    fn into_file(self) -> std::io::Result<std::fs::File> {
+        use std::io::Write;
+        match self.sink {
+            WriterSink::File { mut w, err, .. } => {
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                w.flush()?;
+                w.into_inner().map_err(|e| e.into_error())
+            }
+            WriterSink::Vec(_) => unreachable!(),
+        }
+    }
     #[inline]
     fn bytes(&mut self, b: &[u8]) {
-        self.buf.extend_from_slice(b);
+        use std::io::Write;
+        match &mut self.sink {
+            WriterSink::Vec(v) => v.extend_from_slice(b),
+            WriterSink::File { w, pos, err } => {
+                *pos += b.len() as u64;
+                if err.is_none()
+                    && let Err(e) = w.write_all(b)
+                {
+                    *err = Some(e);
+                }
+            }
+        }
     }
     #[inline]
     fn u8(&mut self, v: u8) {
-        self.buf.push(v);
+        self.bytes(&[v]);
     }
     #[inline]
     fn bool(&mut self, v: bool) {
-        self.buf.push(u8::from(v));
+        self.u8(u8::from(v));
     }
     #[cfg(not(target_endian = "little"))]
     #[inline]
     fn u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.bytes(&v.to_le_bytes());
     }
     #[inline]
     fn u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.bytes(&v.to_le_bytes());
     }
     #[inline]
     fn u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.bytes(&v.to_le_bytes());
     }
     fn opt_u32(&mut self, v: Option<u32>) {
         match v {
@@ -288,7 +382,7 @@ impl Writer {
         {
             // SAFETY: `u32` has no padding or invalid bit patterns; little-endian matches wire order.
             let raw = unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), std::mem::size_of_val(xs)) };
-            self.buf.extend_from_slice(raw);
+            self.bytes(raw);
         }
         #[cfg(not(target_endian = "little"))]
         {
@@ -303,7 +397,7 @@ impl Writer {
         {
             // SAFETY: `[u32; 4]` is 16 contiguous bytes with no padding; little-endian matches wire order.
             let raw = unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), std::mem::size_of_val(xs)) };
-            self.buf.extend_from_slice(raw);
+            self.bytes(raw);
         }
         #[cfg(not(target_endian = "little"))]
         {
@@ -321,7 +415,7 @@ impl Writer {
             // SAFETY: `Op` is `#[repr(C)]` `{ u8, u8, u16, u32, u32, u32 }` (16 bytes, 0 padding bytes).
             const { assert!(std::mem::size_of::<Op>() == 16) };
             let raw = unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), std::mem::size_of_val(xs)) };
-            self.buf.extend_from_slice(raw);
+            self.bytes(raw);
         }
         #[cfg(not(target_endian = "little"))]
         {
@@ -504,13 +598,13 @@ fn write_prior_dirty(w: &mut Writer, p: &Prior) {
     }
     w.u32_slice(&form_lens);
     w.u32(total_words as u32);
-    w.buf.reserve(total_words * 4);
+    w.reserve(total_words * 4);
     for f in &p.forms {
         #[cfg(target_endian = "little")]
         {
             // SAFETY: `u32` has no padding or invalid bit patterns; little-endian matches wire order.
             let raw = unsafe { std::slice::from_raw_parts(f.as_ptr().cast::<u8>(), std::mem::size_of_val(f.as_slice())) };
-            w.buf.extend_from_slice(raw);
+            w.bytes(raw);
         }
         #[cfg(not(target_endian = "little"))]
         {
@@ -523,7 +617,7 @@ fn write_prior_dirty(w: &mut Writer, p: &Prior) {
 
     // 3. Monomorphic items `(def, fid)`.
     w.u32(p.items.len() as u32);
-    w.buf.reserve(p.items.len() * 8);
+    w.reserve(p.items.len() * 8);
     for &(d, f) in &p.items {
         w.u32(d);
         w.u32(f);
@@ -535,7 +629,7 @@ fn write_prior_dirty(w: &mut Writer, p: &Prior) {
     let mut vals: Vec<(u32, bool)> = p.val_of.iter().map(|(&k, &v)| (k, v)).collect();
     vals.sort_unstable_by_key(|x| x.0);
     w.u32(vals.len() as u32);
-    w.buf.reserve(vals.len() * 5);
+    w.reserve(vals.len() * 5);
     for (k, v) in vals {
         w.u32(k);
         w.bool(v);
@@ -827,7 +921,7 @@ fn write_map_u32_u32(w: &mut Writer, map: &FxMap<u32, u32>) {
     let mut pairs: Vec<(u32, u32)> = map.iter().map(|(&k, &v)| (k, v)).collect();
     pairs.sort_unstable_by_key(|x| x.0);
     w.u32(pairs.len() as u32);
-    w.buf.reserve(pairs.len() * 8);
+    w.reserve(pairs.len() * 8);
     for (k, v) in pairs {
         w.u32(k);
         w.u32(v);
@@ -850,7 +944,7 @@ fn read_map_u32_u32(r: &mut Reader<'_>) -> R<FxMap<u32, u32>> {
 
 fn write_relocs(w: &mut Writer, relocs: &[Reloc]) {
     w.u32(relocs.len() as u32);
-    w.buf.reserve(relocs.len() * 13);
+    w.reserve(relocs.len() * 13);
     for rel in relocs {
         w.u32(rel.at);
         match rel.target {
@@ -961,7 +1055,7 @@ fn write_module_dirty(w: &mut Writer, m: &ModuleBuf) {
 
     write_relocs(w, &m.relocs);
     w.u32(m.tlvs.len() as u32);
-    w.buf.reserve(m.tlvs.len() * 5);
+    w.reserve(m.tlvs.len() * 5);
     for t in &m.tlvs {
         w.bool(t.zero);
         w.u32(t.off);
@@ -978,13 +1072,13 @@ fn write_module_dirty(w: &mut Writer, m: &ModuleBuf) {
         }
     }
     w.u32(m.data_items.len() as u32);
-    w.buf.reserve(m.data_items.len() * 8);
+    w.reserve(m.data_items.len() * 8);
     for &(o, l) in &m.data_items {
         w.u32(o);
         w.u32(l);
     }
     w.u32(m.rodata_items.len() as u32);
-    w.buf.reserve(m.rodata_items.len() * 9);
+    w.reserve(m.rodata_items.len() * 9);
     for &(o, l, a) in &m.rodata_items {
         w.u32(o);
         w.u32(l);
@@ -1000,7 +1094,7 @@ fn write_module_dirty(w: &mut Writer, m: &ModuleBuf) {
     }
     w.u32_slice(&name_lens);
     w.u32(total_bytes as u32);
-    w.buf.reserve(total_bytes);
+    w.reserve(total_bytes);
     for s in &m.names {
         w.bytes(s.as_bytes());
     }
@@ -1996,6 +2090,16 @@ mod tests {
         assert_eq!(m_pt.rodata, m.rodata);
         assert_eq!(m_pt.n_ops, 0);
         assert!(PriorPack::from_bytes(&poison_tail, None).is_err());
+
+        // Verify streaming `PriorPack::save` produces bit-for-bit identical bytes to `PriorPack::to_bytes`.
+        let save_path = std::env::temp_dir().join(format!("concorde_prior_stream_test_{}.cpack", std::process::id()));
+        PriorPack::save(&save_path, &prior, &m).unwrap();
+        let disk_bytes = std::fs::read(&save_path).unwrap();
+        assert_eq!(disk_bytes, bytes);
+        let (p_disk, m_disk) = PriorPack::load(&save_path, None).unwrap();
+        assert_eq!(p_disk.forms, prior.forms);
+        assert_eq!(m_disk.n_ops, m.n_ops);
+        let _ = std::fs::remove_file(&save_path);
 
         // Tamper detection.
         let mut bad = bytes.clone();

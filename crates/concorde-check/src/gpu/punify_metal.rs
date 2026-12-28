@@ -188,6 +188,11 @@ impl PunifyGpu {
         self.append_types(0, ents, 0, pool)
     }
 
+    /// Whether the uploaded type/list Metal buffers grew past baseline size (`> 4 MiB` / `> 2 MiB`).
+    pub fn has_large_tables(&self) -> bool {
+        self.eb.len() > (1 << 18) || self.pb.len() > (1 << 19)
+    }
+
     /// Uploads types/lists starting at `(base_ents, base_pool)`, preserving the already-uploaded prefix.
     pub fn append_types(
         &mut self,

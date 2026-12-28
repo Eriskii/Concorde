@@ -877,6 +877,7 @@ fn lower_all_inner<'a>(
                 unsafe { sp.set(sh.func(f) as usize, w, u) };
             }
         });
+        drop(shard_names);
     } else {
         for (ns, sh) in shard_names {
             for (f, w, u) in ns {

@@ -155,6 +155,9 @@ fn find_fat_arrow(t: &Toks, lo: usize, hi: usize) -> Option<usize> {
 
 fn parse_explicit_reg(s: &str) -> Result<(AsmRegClass, u8), String> {
     let err = || format!("unsupported asm! explicit register `\"{s}\"`");
+    if s.eq_ignore_ascii_case("lr") {
+        return Ok((AsmRegClass::Reg, 30));
+    }
     let b = s.as_bytes();
     if b.len() < 2 {
         return Err(err());
@@ -165,12 +168,12 @@ fn parse_explicit_reg(s: &str) -> Result<(AsmRegClass, u8), String> {
         _ => return Err(err()),
     };
     let n: u8 = s[1..].parse().map_err(|_| err())?;
-    let limit = match class {
-        AsmRegClass::Reg => 12, // `x0..x7` direct + `x8..x11` bridged (Linux ARM64 `svc #0` syscall number in `x8`)
-        AsmRegClass::Vreg => 8,
+    let max_arch = match class {
+        AsmRegClass::Reg => 31, // `x0..=x30` / `w0..=w30`
+        AsmRegClass::Vreg => 32, // `v0..=v31`
     };
-    if n >= limit {
-        return Err(format!("unsupported asm! explicit register `\"{s}\"` (only registers 0..{limit} supported)"));
+    if n >= max_arch {
+        return Err(err());
     }
     Ok((class, n))
 }
@@ -400,12 +403,12 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
             && o.in_expr.is_none()
             && o.explicit_reg.is_none()
     };
-    let (mut used_reg, mut used_vreg) = (0u16, 0u8);
+    let (mut used_reg, mut used_vreg) = (0u32, 0u8);
     for op in ops.iter_mut().filter(|o| o.dir != Dir::Const) {
         if let Some(r) = op.explicit_reg {
             match op.class {
                 AsmRegClass::Reg => {
-                    used_reg |= 1u16 << r;
+                    used_reg |= 1u32 << r;
                     if r < 8 {
                         (op.reg, op.asm_reg) = (r, r);
                     }
@@ -425,7 +428,7 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
                 if f >= 8 {
                     return Err("too many asm! live register operands (max 8 per class)".into());
                 }
-                used_reg |= 1u16 << f;
+                used_reg |= 1u32 << f;
                 f
             }
             AsmRegClass::Vreg => {
@@ -447,7 +450,7 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
             if free >= 16 {
                 return Err("too many asm! register operands (max 16 GP registers)".into());
             }
-            used_reg |= 1u16 << free;
+            used_reg |= 1u32 << free;
             (op.reg, op.asm_reg) = (free, free);
         }
     }
@@ -465,6 +468,20 @@ pub fn expand(ex: &mut Expander, _m: u32, call: &Call) -> Result<(), String> {
         let in_exprs: Vec<_> = ops.iter().filter_map(|o| o.in_expr).collect();
         emit_asm_block(ex, call, None, &in_exprs, &[], false);
         return Ok(());
+    }
+    for op in &ops {
+        if let Some(r) = op.explicit_reg {
+            let limit = match op.class {
+                AsmRegClass::Reg => 16, // `x0..x7` direct + `x8..x15` caller-saved bridged
+                AsmRegClass::Vreg => 8,
+            };
+            if r >= limit {
+                let prefix = if op.class == AsmRegClass::Reg { 'x' } else { 'v' };
+                return Err(format!(
+                    "unsupported asm! explicit register `\"{prefix}{r}\"` (only registers 0..{limit} supported)"
+                ));
+            }
+        }
     }
 
     let mut insns = Vec::new();

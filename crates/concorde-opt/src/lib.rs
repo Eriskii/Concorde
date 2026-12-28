@@ -755,7 +755,7 @@ where
                     vt_opt,
                     rodata_opt,
                     ro_mid_opt,
-                    if cfg.opt_mode >= 3 { 3 } else { 2 },
+                    if alloc_opt::is_speed_o3_mode(cfg.opt_mode) { 3 } else { 2 },
                 )
             } else {
                 0
@@ -936,7 +936,7 @@ where
     // Stage 2.75 (`I-17` + `I-07`/`I-08`/`I-09`): Futamura Partial Evaluation + Compiler-Allocator Co-Design
     // (heap-to-stack promotion, dynamic SBO fast-path, & thread-escape atomic elision BEFORE Stage 3 SROA/Mem2Reg!).
     let (_pe_stats, pe_pending_ro) = if cfg.opt_mode >= 2 {
-        partial_eval::run_pre_stage3_for_target(&mut fns, fn_attrs_opt, rodata_opt, ro_post_opt, cfg.opt_mode >= 3, cfg.target)
+        partial_eval::run_pre_stage3_for_target(&mut fns, fn_attrs_opt, rodata_opt, ro_post_opt, alloc_opt::is_speed_o3_mode(cfg.opt_mode), cfg.target)
     } else {
         (Default::default(), Vec::new())
     };
@@ -1050,9 +1050,9 @@ where
                 prom_cnt.fetch_add(p_tot, Ordering::Relaxed);
             }
         }
-        let rounds = if cfg.opt_mode >= 3 && !f.is_cold {
+        let rounds = if alloc_opt::is_speed_o3_mode(cfg.opt_mode) && !f.is_cold {
             3
-        } else if cfg.opt_mode == 2 && !f.is_cold {
+        } else if cfg.opt_mode >= 2 && !f.is_cold {
             2
         } else {
             1
@@ -1330,7 +1330,7 @@ where
             false
         }
         Some(_) => cfg.opt_mode >= 2,
-        None => cfg.opt_mode >= 3,
+        None => alloc_opt::is_speed_o3_mode(cfg.opt_mode),
     };
     let mut ctx_pin_state = canon_opt.as_deref().filter(|_| enable_ctx_pin).map(|canon| {
         use concorde_codegen::ir::RelocTarget;
@@ -2933,6 +2933,8 @@ mod tests {
             assert!(!slab_alloc_enabled_for_opt_mode(2));
             assert!(slab_alloc_enabled_for_opt_mode(3));
             assert!(slab_alloc_enabled_for_opt_mode(4));
+            assert!(!slab_alloc_enabled_for_opt_mode(5));
+            assert!(!slab_alloc_enabled_for_opt_mode(6));
         }
         if std::env::var_os("CONCORDE_PREFETCH").is_none() && std::env::var_os("CONCORDE_NO_PREFETCH").is_none() {
             assert!(!prefetch_enabled_for_opt_mode(0));
@@ -2940,6 +2942,8 @@ mod tests {
             assert!(!prefetch_enabled_for_opt_mode(2));
             assert!(prefetch_enabled_for_opt_mode(3));
             assert!(prefetch_enabled_for_opt_mode(4));
+            assert!(!prefetch_enabled_for_opt_mode(5));
+            assert!(!prefetch_enabled_for_opt_mode(6));
         }
     }
 

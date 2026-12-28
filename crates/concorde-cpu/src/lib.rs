@@ -33,11 +33,11 @@ mod raw;
 mod recycle;
 pub mod trace;
 
-pub use alloc::FastAlloc;
+pub use alloc::{FastAlloc, purge_caches as purge_alloc_caches};
 pub use barrier::{Barrier, idle_spin, spin_or_yield};
 pub use caps::{Capabilities, LOW_MEMORY_BYTES, Units, host_memory_bytes, is_low_memory};
 pub use fx::{Fx, FxMap, FxSet};
-pub use pages::{PageBuf, page_size, prefault, round_up_page};
+pub use pages::{PageBuf, page_size, prefault, purge_page_cache, round_up_page};
 pub use pool::{Pool, PoolConfig, shared_pool};
 pub use qos::{Qos, after_boot, boot_done, is_beside, lower_current_thread_priority, note_boot_done, set_beside};
 pub use queue::{Row, UnitQueue};

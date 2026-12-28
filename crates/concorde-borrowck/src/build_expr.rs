@@ -897,6 +897,15 @@ impl B<'_, '_> {
         }
         let merge = self.is_multi_region_adt(ty);
         let out = self.fold_vals(vs.as_slice(), ty, n, merge);
+        if kd == k::E_TUPLE
+            && let OpK::V(rv) = out.k
+            && rv != NONE
+            && (2..=8).contains(&vs.len())
+        {
+            let mut arr = [NONE; 8];
+            arr[..vs.len()].copy_from_slice(vs.as_slice());
+            self.last_tuple_vals = Some((rv, arr, vs.len() as u8));
+        }
         if kd == k::E_ARRAY
             && !merge
             && let OpK::V(rv) = out.k

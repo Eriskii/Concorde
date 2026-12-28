@@ -1092,7 +1092,13 @@ impl Emitter {
         let (used, declared) = (self.scratch.get(), inst.scratch_use());
         let mut sound = used.0 <= declared.0 && used.1 <= declared.1;
         if used != (false, false) && !matches!(inst, X64Inst::TailCall { .. }) {
-            let (gpr, xmm) = super::check::operands(inst);
+            let (mut gpr, xmm) = super::check::operands(inst);
+            if let X64Inst::JmpTable { idx, tmp, .. } = inst
+                && *idx == X64Reg::phys(SCRATCH_GPR)
+                && *tmp != X64Reg::phys(SCRATCH_GPR)
+            {
+                gpr &= !(1 << SCRATCH_GPR);
+            }
             sound &= !(used.0 && gpr & (1 << SCRATCH_GPR) != 0) && !(used.1 && xmm & (1 << SCRATCH_XMM) != 0);
         }
         debug_assert!(sound, "scratch register overwritten unannounced by {inst:?}");
@@ -2537,15 +2543,25 @@ impl Emitter {
                 if tmp.is_phys() {
                     // Zero-`push`/zero-`pop` 4-insn PIE jump table (`lea + movsxd + add + jmp`, 17B total)!
                     let t = r(tmp)?;
+                    if t == SCRATCH_GPR {
+                        return None;
+                    }
+                    // If `idx` was reloaded into `SCRATCH_GPR` (`r11`), copy it into `t` BEFORE `lea r11, [rip + table]`!
+                    let idx_reg = if ix == SCRATCH_GPR {
+                        self.emit_mov_rr(false, t, ix);
+                        t
+                    } else {
+                        ix
+                    };
                     // `lea r11, [rip + table_disp32]`
                     self.rex(true, self.sg(), 0, 0, false);
                     self.slice(&[0x8D, ((self.sg() & 7) << 3) | 5]);
                     let lea_disp_off = self.pc();
                     self.i32(0);
-                    // `movsxd t, dword ptr [r11 + ix*4]` (`ix` is provably in `0..targets.len()`, 64-bit zext!)
-                    self.rex(true, t, ix, self.sg(), false);
+                    // `movsxd t, dword ptr [r11 + idx_reg*4]` (`idx_reg` is provably in `0..targets.len()`, 64-bit zext!)
+                    self.rex(true, t, idx_reg, self.sg(), false);
                     self.b(0x63);
-                    self.emit_modrm_mem(t, self.sg(), Some((ix, 2)), 0);
+                    self.emit_modrm_mem(t, self.sg(), Some((idx_reg, 2)), 0);
                     // `add r11, t; jmp r11`
                     self.emit_alu_rr(true, X64AluOp::Add, self.sg(), t);
                     self.rex(false, 0, 0, self.sg(), false);

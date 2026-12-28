@@ -144,9 +144,13 @@ impl WellKnown {
     }
 
     #[inline]
+    pub fn is_slice_iter_ty(&self, cx: &Cx<'_>, t: u32) -> bool {
+        Self::adt_of(cx, t).is_some_and(|d| Self::has(&self.slice_iters, d))
+    }
+
+    #[inline]
     pub fn projects_slice_item(&self, cx: &Cx<'_>, recv_ty: u32, method: u32) -> bool {
-        Self::has(&self.item_projections, method)
-            && Self::adt_of(cx, recv_ty).is_some_and(|d| Self::has(&self.slice_iters, d))
+        Self::has(&self.item_projections, method) && self.is_slice_iter_ty(cx, recv_ty)
     }
 
     /// `Some((I, false))` for predicate/observer adapters, `Some((I, true))` for mapping adapters.

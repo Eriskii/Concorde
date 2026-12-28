@@ -3708,6 +3708,36 @@ fn promote_uncaptured_escaped_fields(
         }
     }
 
+    // Wave 127 (`#3636`): Also mark `slot_used_in_lpad[s]` whenever an unwind landing-pad block uses a
+    // `ptr_origin`-tracked pointer hoisted into a dominating normal block by GVN (e.g. `v95 = StackAddr(s, 0)`
+    // defined in a normal block and passed to `drop_in_place(v95)` inside an `lpad` block with no local `StackAddr`!).
+    for &bb in rpo {
+        let bi = bb.index();
+        if !lpad_reach[bi] {
+            continue;
+        }
+        let blk = &f.blocks[bi];
+        for phi in &blk.phis {
+            for &(_, v) in &phi.args {
+                if let Some((s, _, _)) = ptr_origin[v.index()] {
+                    slot_used_in_lpad[s.index()] = true;
+                }
+            }
+        }
+        for inst in &blk.insts {
+            inst.for_each_use(|v| {
+                if let Some((s, _, _)) = ptr_origin[v.index()] {
+                    slot_used_in_lpad[s.index()] = true;
+                }
+            });
+        }
+        blk.term.for_each_use(|v| {
+            if let Some((s, _, _)) = ptr_origin[v.index()] {
+                slot_used_in_lpad[s.index()] = true;
+            }
+        });
+    }
+
     // Verify capture bounds on `reach_normal_exit` paths (strictly diverging panic blocks `!reach_normal_exit`
     // can never return to normal paths and receive full pre-call writebacks in Step 5!).
     for &bb in rpo {
@@ -3832,6 +3862,7 @@ fn promote_uncaptured_escaped_fields(
         hot_sync_rl: u32,
         total_sync: u32,
         in_loop_non_sync: bool,
+        bad_lpad_reload: bool,
         shadow: SlotId,
     }
 
@@ -4027,6 +4058,7 @@ fn promote_uncaptured_escaped_fields(
                 hot_sync_rl: 0,
                 total_sync: 0,
                 in_loop_non_sync: false,
+                bad_lpad_reload: false,
                 shadow: SlotId(u32::MAX),
             });
         }
@@ -4046,6 +4078,14 @@ fn promote_uncaptured_escaped_fields(
         let insts = &f.blocks[bi].insts;
         let is_entry = bb == BlockId::ENTRY;
         let blk_loop = in_loop[bi];
+        let lpad_cont_ok = matches!(
+            f.blocks[bi].term,
+            Terminator::Jump(cont)
+                if cont.index() < nb
+                    && pred_cnt[cont.index()] == 1
+                    && !lpad_reach[cont.index()]
+                    && cont != bb
+        );
         for c in &mut cands {
             let sz = c.ty.bytes();
             for (ii, inst) in insts.iter().enumerate() {
@@ -4104,6 +4144,13 @@ fn promote_uncaptured_escaped_fields(
                             }
                         }
                         if rl {
+                            // Wave 127 (`#3636`): An unwinding `Call` (`lpad.is_some()`) that requires a post-call
+                            // reload can ONLY defer that reload into `cont` when `pred_cnt[cont] == 1`! Prepending a
+                            // reload into a multi-pred merge block would clobber the shadow slot with stale/uninit
+                            // stack memory along any predecessor edge that did NOT write back before the call!
+                            if matches!(inst, Inst::Call(ci) if ci.lpad.is_some()) && !lpad_cont_ok {
+                                c.bad_lpad_reload = true;
+                            }
                             c.total_sync += 1;
                             if is_hot {
                                 c.hot_sync_rl += 1;
@@ -4116,7 +4163,8 @@ fn promote_uncaptured_escaped_fields(
     }
 
     cands.retain(|c| {
-        c.non_sync >= 2
+        !c.bad_lpad_reload
+            && c.non_sync >= 2
             && c.loads >= 1
             && c.stores >= 1
             && c.total_sync <= MAX_TOTAL_SYNC_OPS
@@ -4220,6 +4268,10 @@ fn promote_uncaptured_escaped_fields(
                         if is_lpad_call
                             && let Some(cbi) = cont_bb_opt
                         {
+                            debug_assert_eq!(
+                                pred_cnt[cbi], 1,
+                                "deferred reload after lpad call must target single-pred continuation block"
+                            );
                             for (ci, &r) in reloads.iter().enumerate().take(cands.len()) {
                                 if r {
                                     deferred_reloads[cbi].push(ci);
@@ -6300,5 +6352,196 @@ mod tests {
         // 4. Round 2 MUST terminate with 0!
         let p2 = run_with_attrs(&mut f, Some(&attrs));
         assert_eq!(p2, 0, "Round 2 must terminate cleanly with 0:\n{}", crate::dump::text(&f));
+    }
+
+    /// Wave 127 (`#3636` `crossbeam-channel` `ready::timeout` P0 SIGABRT):
+    /// 1. When an unwinding `Call` (`lpad.is_some()`) on an upper subrange (`StackAddr(s, 40)`) needs a post-call
+    ///    reload for a lower field `[s + 0]` (because callee has unknown `arg_write_max_bytes`), AND its normal
+    ///    continuation `b_merge` has `pred_cnt > 1` (e.g. `b_entry -> b_merge` bypasses the cold `b_grow -> b_merge`
+    ///    call!), Phase 5 MUST reject `[s + 0]` instead of prepending a deferred reload into `b_merge` (which would
+    ///    clobber the shadow slot with uninitialized stack memory along the `b_entry -> b_merge` edge!).
+    /// 2. When `v_p = StackAddr(s, 0)` is hoisted into a dominating normal block and used inside an `lpad` block
+    ///    (with NO local `StackAddr` inside the `lpad`), `slot_used_in_lpad[s]` MUST still be `true` so every
+    ///    unwinding call writes back the shadow slot before calling!
+    #[test]
+    fn wave127_shadow_promote_rejects_multipred_lpad_reload_and_tracks_hoisted_lpad_use() {
+        // Callee 1: no_capture(0) mutating with unknown write_max_bytes (0) -> triggers `rl = true` on `[s + 0]`.
+        let mut nc_unknown = FnAttrs::default();
+        nc_unknown.no_capture = 1;
+        // Callee 2: capturing/opaque (lpad drop_glue).
+        let opaque = FnAttrs::default();
+        // Callee 3: no_capture(0), arg_readonly(0), NO_UNWIND? No — may unwind (lpad), read-only on `s[0..8)`.
+        let mut nc_ro = FnAttrs::default();
+        nc_ro.no_capture = 1;
+        nc_ro.arg_readonly = 1;
+        let attrs = vec![FnAttrs::default(), nc_unknown, opaque, nc_ro];
+
+        // --- Sub-test 1: Multi-pred continuation block after unwinding call -> MUST NOT emit deferred reload! ---
+        {
+            let mut f = SsaFn::new(0, "cb_multipred_lpad_reload".into());
+            let s = f.new_slot(80, 16, 0);
+            f.slots[s.index()].escaped = true;
+
+            let b_entry = f.new_block();
+            let b_grow = f.new_block();
+            let b_merge = f.new_block();
+            let b_lpad = f.new_block();
+
+            let cond = f.new_val(Ty::I64);
+            let c4 = f.new_val(Ty::I64);
+            let c1 = f.new_val(Ty::I64);
+            let p0 = f.new_val(Ty::Ptr);
+            let p40 = f.new_val(Ty::Ptr);
+            let v1 = f.new_val(Ty::I64);
+            let v2 = f.new_val(Ty::I64);
+            let v3 = f.new_val(Ty::I64);
+            let v4 = f.new_val(Ty::I64);
+            let v_ret = f.new_val(Ty::I64);
+            let exn = f.new_val(Ty::Ptr);
+
+            f.params.push((AbiReg::Gpr(0), Ty::I64, cond));
+            f.blocks[b_entry.index()].insts = vec![
+                Inst::Param { dst: cond, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Const { dst: c4, ty: Ty::I64, val: 4 },
+                Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+                Inst::StackAddr { dst: p0, slot: s, off: 0 },
+                Inst::StackAddr { dst: p40, slot: s, off: 40 },
+                Inst::SlotStore { ty: Ty::I64, slot: s, off: 0, val: c4 },
+                Inst::SlotLoad { dst: v1, ty: Ty::I64, slot: s, off: 0 },
+                Inst::IntBin { dst: v2, ty: Ty::I64, op: IntBinOp::Add, lhs: v1, rhs: c1 },
+                Inst::SlotStore { ty: Ty::I64, slot: s, off: 0, val: v2 },
+                Inst::SlotLoad { dst: v3, ty: Ty::I64, slot: s, off: 0 },
+                Inst::IntBin { dst: v4, ty: Ty::I64, op: IntBinOp::Add, lhs: v3, rhs: c1 },
+                Inst::SlotStore { ty: Ty::I64, slot: s, off: 0, val: v4 },
+            ];
+            f.blocks[b_entry.index()].term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Ne,
+                lhs: cond,
+                imm: 0,
+                then_bb: b_merge,
+                else_bb: b_grow,
+            };
+
+            // Cold grow block calls `nc_unknown(&s[40])` with `lpad = b_lpad` and jumps to multi-pred `b_merge`!
+            f.blocks[b_grow.index()].is_cold = true;
+            f.blocks[b_grow.index()].insts = vec![Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p40)],
+                rets: vec![],
+                lpad: Some(b_lpad),
+                lpad_catch: false,
+            }))];
+            f.blocks[b_grow.index()].term = Terminator::Jump(b_merge);
+
+            f.blocks[b_merge.index()].insts = vec![Inst::SlotLoad { dst: v_ret, ty: Ty::I64, slot: s, off: 0 }];
+            f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_ret)]);
+
+            f.blocks[b_lpad.index()].is_cold = true;
+            f.blocks[b_lpad.index()].insts = vec![
+                Inst::Param { dst: exn, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, p0)],
+                    rets: vec![],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f.blocks[b_lpad.index()].term = Terminator::Trap;
+
+            f.verify().unwrap();
+            let p1 = run_with_attrs(&mut f, Some(&attrs));
+            f.verify().unwrap();
+            // `[s + 0]` MUST NOT be shadow-promoted (otherwise a deferred reload would be prepended to multi-pred `b_merge`!).
+            assert_eq!(
+                p1, 0,
+                "multi-pred lpad continuation block must reject shadow promotion of [s + 0]:\n{}",
+                crate::dump::text(&f)
+            );
+            assert!(
+                f.blocks[b_entry.index()]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i, Inst::SlotStore { slot, off: 0, .. } if *slot == s)),
+                "b_entry must keep direct SlotStore(s, 0):\n{}",
+                crate::dump::text(&f)
+            );
+        }
+
+        // --- Sub-test 2: Hoisted `StackAddr(s, 0)` used ONLY in `lpad` MUST force pre-call writeback! ---
+        {
+            let mut f = SsaFn::new(0, "hoisted_lpad_ptr_writeback".into());
+            let s = f.new_slot(32, 16, 0);
+            f.slots[s.index()].escaped = true;
+
+            let b_entry = f.new_block();
+            let b_cont = f.new_block();
+            let b_lpad = f.new_block();
+
+            let x = f.new_val(Ty::I64);
+            let c1 = f.new_val(Ty::I64);
+            let p0 = f.new_val(Ty::Ptr);
+            let v1 = f.new_val(Ty::I64);
+            let v2 = f.new_val(Ty::I64);
+            let v3 = f.new_val(Ty::I64);
+            let v4 = f.new_val(Ty::I64);
+            let v_end = f.new_val(Ty::I64);
+            let exn = f.new_val(Ty::Ptr);
+
+            f.params.push((AbiReg::Gpr(0), Ty::I64, x));
+            f.blocks[b_entry.index()].insts = vec![
+                Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
+                Inst::StackAddr { dst: p0, slot: s, off: 0 }, // hoisted out of `b_lpad`!
+                Inst::SlotStore { ty: Ty::I64, slot: s, off: 0, val: x },
+                Inst::SlotLoad { dst: v1, ty: Ty::I64, slot: s, off: 0 },
+                Inst::IntBin { dst: v2, ty: Ty::I64, op: IntBinOp::Add, lhs: v1, rhs: c1 },
+                Inst::SlotStore { ty: Ty::I64, slot: s, off: 0, val: v2 },
+                Inst::SlotLoad { dst: v3, ty: Ty::I64, slot: s, off: 0 },
+                Inst::IntBin { dst: v4, ty: Ty::I64, op: IntBinOp::Add, lhs: v3, rhs: c1 },
+                Inst::SlotStore { ty: Ty::I64, slot: s, off: 0, val: v4 },
+                // Unwinding call that does NOT take `p0` as an arg, but unwinds to `b_lpad` which drops `p0`!
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(3),
+                    args: vec![],
+                    rets: vec![],
+                    lpad: Some(b_lpad),
+                    lpad_catch: false,
+                })),
+            ];
+            f.blocks[b_entry.index()].term = Terminator::Jump(b_cont);
+
+            f.blocks[b_cont.index()].insts = vec![Inst::SlotLoad { dst: v_end, ty: Ty::I64, slot: s, off: 0 }];
+            f.blocks[b_cont.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_end)]);
+
+            f.blocks[b_lpad.index()].is_cold = true;
+            f.blocks[b_lpad.index()].insts = vec![
+                Inst::Param { dst: exn, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+                // NO local `StackAddr` here — uses hoisted `p0` from `b_entry`!
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, p0)],
+                    rets: vec![],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f.blocks[b_lpad.index()].term = Terminator::Trap;
+
+            f.verify().unwrap();
+            let p1 = run_with_attrs(&mut f, Some(&attrs));
+            assert!(p1 > 0, "single-pred unwinding call with hoisted lpad use should still promote");
+            let _ = crate::mem2reg::run(&mut f);
+            f.verify().unwrap();
+            // MUST write back `[s + 0]` immediately BEFORE the unwinding `Call` in `b_entry`!
+            let ent = &f.blocks[b_entry.index()].insts;
+            let call_pos = ent.iter().position(|i| matches!(i, Inst::Call(_))).unwrap();
+            assert!(
+                ent[..call_pos].iter().any(|i| matches!(i, Inst::SlotStore { slot, off: 0, .. } if *slot == s)),
+                "b_entry must write back [s + 0] before unwinding call when lpad uses hoisted StackAddr:\n{}",
+                crate::dump::text(&f)
+            );
+        }
     }
 }

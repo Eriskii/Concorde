@@ -195,23 +195,17 @@ pub(crate) const SYNC_DROP_MIN_DEFS: usize = 220_000;
 /// Total simultaneous shard Metal-buffer byte threshold above which shard buffers are dropped synchronously on
 /// `-O1+` or `<= 24 GiB` hosts.
 pub(crate) const SYNC_DROP_MIN_SHARD_BYTES: usize = 256 << 20;
-/// Host RAM threshold below which `-O0` still reclaims large lowering teardown synchronously (`<= 24 GiB` laptops).
-const SYNC_DROP_LOW_RAM_BYTES: u64 = 24 << 30;
+/// Host RAM threshold below which shard Metal-buffer budgets stay extra tight (`<= 16 GiB` laptops).
+const TIGHT_RAM_BYTES: u64 = 16 << 30;
 
-/// Whether large lowering teardown (`apps`, `garbages`, `Namer`, `CxGarbage`) must run synchronously instead of on a
-/// `Qos::Utility` background thread: always synchronous on large `-O1+` (`mid_opt`) builds (reclaiming RAM before
-/// `concorde-opt`) and on `<= 24 GiB` hosts, while `-O0` on `> 24 GiB` hosts offloads teardown off the critical path
-/// (only fast GPU codegen remains before process exit).
+/// Whether large lowering teardown (`apps`, `garbages`, `Namer`, `CxGarbage`, `ceval` scratch) must run synchronously
+/// in parallel on `shared_pool()` instead of on a `Qos::Utility` background thread: always synchronous on large worlds
+/// (`> 220k` defs or `>= 256 MiB` of shard Metal buffers, e.g. `selfhost`, `rustc-main`, `makima`, `bevy`) so `1–3 GiB`
+/// of shard memory is reclaimed BEFORE `merge`/`symbols`/`codegen`/`PriorPack` hit peak RSS, while small/medium crates
+/// (`std`, `hello`, `regex`, `tokio`, `build.rs`) keep teardown off the critical path.
 #[inline]
-pub(crate) fn need_sync_drop(mid_opt: bool, n_defs: usize, shard_buf_bytes: usize) -> bool {
-    if n_defs <= SYNC_DROP_MIN_DEFS && shard_buf_bytes < SYNC_DROP_MIN_SHARD_BYTES {
-        return false;
-    }
-    if mid_opt {
-        return true;
-    }
-    let ram = concorde_cpu::caps::host_memory_bytes();
-    ram > 0 && ram <= SYNC_DROP_LOW_RAM_BYTES
+pub(crate) fn need_sync_drop(_mid_opt: bool, n_defs: usize, shard_buf_bytes: usize) -> bool {
+    n_defs > SYNC_DROP_MIN_DEFS || shard_buf_bytes >= SYNC_DROP_MIN_SHARD_BYTES
 }
 
 /// Exact Metal-buffer byte footprint of a single shard `ModuleBuf::new(ctx, c)` allocation.
@@ -223,27 +217,32 @@ pub(crate) fn caps_bytes(c: Caps) -> usize {
         .saturating_add(c.blocks.saturating_mul(std::mem::size_of::<u32>()))
 }
 
-/// Simultaneous Metal-buffer byte budget across all lowering shards (`10%` of host RAM, clamped to
-/// `[512 MiB, 2.5 GiB]`; `2.5 GiB` fallback if host RAM is unavailable).
+/// Simultaneous Metal-buffer byte budget across all lowering shards: `5%` of host RAM on `<= 16 GiB` laptops
+/// (`~819 MiB` on 16 GiB, clamped `[256 MiB, 1.5 GiB]`, `1.5 GiB` fallback if host RAM is unavailable). Individual
+/// hot shards still grow seamlessly on demand via `ModuleBuf`'s `grow_ir`.
 pub(crate) fn shard_ram_budget_bytes(host_ram_bytes: u64) -> usize {
-    const MIN_BUDGET: u64 = 512 << 20;
-    const MAX_BUDGET: u64 = 2560 << 20;
+    const MIN_BUDGET: u64 = 256 << 20;
+    const MAX_BUDGET: u64 = 1536 << 20;
     if host_ram_bytes == 0 {
         return MAX_BUDGET as usize;
     }
-    (host_ram_bytes / 10).clamp(MIN_BUDGET, MAX_BUDGET) as usize
+    let frac = if host_ram_bytes <= TIGHT_RAM_BYTES { host_ram_bytes / 20 } else { host_ram_bytes / 16 };
+    frac.clamp(MIN_BUDGET, MAX_BUDGET) as usize
 }
 
 /// Bounds per-shard `ops`/`blocks` capacities so `n` simultaneous shard `ModuleBuf` Metal buffers stay within
-/// `shard_ram_budget_bytes(host_ram_bytes)` on `<= 16 GiB` machines while never shrinking `std`/`MAIN_ONLY` or
-/// dropping large-world shards below `SHARD_OPS`/`SHARD_BLOCKS` (`2M` ops = `32 MiB/shard`).
+/// `shard_ram_budget_bytes(host_ram_bytes)` on `<= 16 GiB` machines while never shrinking `MAIN_ONLY` or
+/// `std` when it already fits within the budget (and scaling down to `MAIN_ONLY_OPS` if needed on low-RAM hosts).
 pub(crate) fn bound_shard_caps_for_ram(mut c: Caps, n: usize, host_ram_bytes: u64) -> Caps {
     let n_sh = n.max(1);
     let budget = shard_ram_budget_bytes(host_ram_bytes);
-    while n_sh.saturating_mul(caps_bytes(c)) > budget && c.ops > SHARD_OPS {
-        c.ops = (c.ops / 2).max(SHARD_OPS);
-        if c.blocks > SHARD_BLOCKS {
-            c.blocks = (c.blocks / 2).max(SHARD_BLOCKS);
+    let min_ops = if host_ram_bytes > 0 && host_ram_bytes <= TIGHT_RAM_BYTES { MAIN_ONLY_OPS } else { SHARD_OPS };
+    let min_blocks =
+        if host_ram_bytes > 0 && host_ram_bytes <= TIGHT_RAM_BYTES { MAIN_ONLY_BLOCKS } else { SHARD_BLOCKS };
+    while n_sh.saturating_mul(caps_bytes(c)) > budget && c.ops > min_ops {
+        c.ops = (c.ops / 2).max(min_ops);
+        if c.blocks > min_blocks {
+            c.blocks = (c.blocks / 2).max(min_blocks);
         }
     }
     c
@@ -902,31 +901,37 @@ mod tests {
     #[test]
     fn bound_shard_caps_for_ram_keeps_large_worlds_within_budget_without_shrinking_std() {
         const GIB: u64 = 1 << 30;
-        // `std` and `MAIN_ONLY` stay 100% untouched on 8 GiB, 16 GiB, and 64 GiB hosts.
+        // `std` and `MAIN_ONLY` stay 100% untouched on 16 GiB and 64 GiB hosts; 8 GiB bounds 16-shard `std` cleanly.
         let std_caps = shard_caps_for_world(1024, 16, 15_000, 120_000);
-        for ram in [8 * GIB, 16 * GIB, 64 * GIB] {
+        for ram in [16 * GIB, 64 * GIB] {
             let b = bound_shard_caps_for_ram(std_caps, 16, ram);
             assert_eq!(b.ops, std_caps.ops);
             assert_eq!(b.blocks, std_caps.blocks);
         }
+        assert!(16 * caps_bytes(bound_shard_caps_for_ram(std_caps, 16, 8 * GIB)) <= shard_ram_budget_bytes(8 * GIB));
         let main_only = shard_caps_for_world(1024, 16, 0, 180_000);
         assert_eq!(bound_shard_caps_for_ram(main_only, 16, 8 * GIB).ops, MAIN_ONLY_OPS);
 
-        // Large worlds (`makima` 300k defs / `bevy` 400k roots) on 16 GiB hosts stay strictly <= 1.6 GiB total
-        // simultaneous Metal buffers while retaining >= SHARD_OPS per shard.
+        // Large worlds (`makima` 300k defs / `bevy` 400k roots) on 16 GiB hosts stay strictly <= 819 MiB total
+        // simultaneous Metal buffers (`<= 5%` of host RAM) while retaining >= SHARD_OPS per shard.
         let makima_raw = shard_caps_for_world(4096, 16, 0, 300_000);
         let makima_16g = bound_shard_caps_for_ram(makima_raw, 16, 16 * GIB);
         assert!(16 * caps_bytes(makima_16g) <= shard_ram_budget_bytes(16 * GIB));
-        assert!(makima_16g.ops >= SHARD_OPS * 2);
+        assert!(makima_16g.ops >= SHARD_OPS);
 
         let bevy_raw = shard_caps_for_world(4096, 16, 400_000, 750_000);
         let bevy_16g = bound_shard_caps_for_ram(bevy_raw, 16, 16 * GIB);
         assert!(16 * caps_bytes(bevy_16g) <= shard_ram_budget_bytes(16 * GIB));
-        assert!(bevy_16g.ops >= SHARD_OPS * 2);
+        assert!(bevy_16g.ops >= SHARD_OPS);
 
-        // High-RAM hosts (64 GiB) still cap 4.4 GiB down to <= 2.5 GiB (8M ops/shard = 128M total ops).
+        // High-RAM hosts (64 GiB) cap 4.4 GiB down to <= 1.5 GiB.
         let bevy_64g = bound_shard_caps_for_ram(bevy_raw, 16, 64 * GIB);
         assert!(16 * caps_bytes(bevy_64g) <= shard_ram_budget_bytes(64 * GIB));
-        assert_eq!(bevy_64g.ops, SHARD_OPS * 4);
+        assert_eq!(bevy_64g.ops, SHARD_OPS * 2);
+
+        // `need_sync_drop` reclaims large worlds synchronously even at `-O0` while keeping small crates async.
+        assert!(!need_sync_drop(false, 180_000, 128 << 20));
+        assert!(need_sync_drop(false, 260_000, 0));
+        assert!(need_sync_drop(false, 120_000, 300 << 20));
     }
 }

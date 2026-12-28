@@ -3345,6 +3345,21 @@ impl<'a> RewriteCx<'a> {
     }
 
     fn flush(self, rewritten: X64Inst, out: &mut Vec<X64Inst>) {
+        debug_assert!(
+            !matches!(
+                rewritten,
+                X64Inst::Jmp(_)
+                    | X64Inst::Jcc { .. }
+                    | X64Inst::JmpFcc { .. }
+                    | X64Inst::JmpTable { .. }
+                    | X64Inst::Ret { .. }
+                    | X64Inst::TailCall { .. }
+                    | X64Inst::Trap
+            ) || (self.post_store.is_empty() && self.post_restore.is_empty()),
+            "unreachable post-terminator spill/restore emitted after {rewritten:?}: store={:?} restore={:?}",
+            self.post_store,
+            self.post_restore,
+        );
         out.extend(self.pre);
         out.push(rewritten);
         out.extend(self.post_store);
@@ -4068,26 +4083,39 @@ fn rewrite_inst(
         X64Inst::Call { .. } => inst,
         X64Inst::TailCall { target, arg_gpr_mask, arg_xmm_mask } => {
             // Epilogue restores callee-saved GPRs (`RBX, R12..R15, RBP`) BEFORE `jmp target`!
-            // If `target` is indirect in a callee-saved reg, spilled, or in `arg_gpr_mask`, move into `SCRATCH_GPR` (`R11`)!
+            // Reload spilled/remat targets (and move callee-saved/arg targets) directly into `SCRATCH_GPR` (`R11`)
+            // so `TailCall` never allocates an emergency temp or emits unreachable post-terminator restores!
             let target = match target {
-                X64CallTarget::Indirect(v) => {
-                    let p = cx.r(v);
-                    let pn = p.phys_num();
-                    let unsafe_for_tail = callee_saved_bit(pn).is_some()
-                        || pn == RBP
-                        || pn == RSP
-                        || (arg_gpr_mask & (1u16 << pn)) != 0;
-                    if unsafe_for_tail && pn != SCRATCH_GPR {
-                        cx.pre.push(X64Inst::Mov {
+                X64CallTarget::Indirect(v) => match loc_of(v, alloc) {
+                    Loc::Reg(pn) => {
+                        let unsafe_for_tail = callee_saved_bit(pn).is_some()
+                            || pn == RBP
+                            || pn == RSP
+                            || (arg_gpr_mask & (1u16 << pn)) != 0;
+                        if unsafe_for_tail && pn != SCRATCH_GPR {
+                            cx.pre.push(X64Inst::Mov {
+                                dst: X64Reg::phys(SCRATCH_GPR),
+                                src: X64Reg::phys(pn),
+                                class: X64RegClass::Gpr,
+                            });
+                            X64CallTarget::Indirect(X64Reg::phys(SCRATCH_GPR))
+                        } else {
+                            X64CallTarget::Indirect(X64Reg::phys(pn))
+                        }
+                    }
+                    Loc::Spill(off) => {
+                        cx.pre.push(X64Inst::Load {
                             dst: X64Reg::phys(SCRATCH_GPR),
-                            src: p,
-                            class: X64RegClass::Gpr,
+                            size: X64MemSize::U64,
+                            mem: X64Mem::Spill { off },
                         });
                         X64CallTarget::Indirect(X64Reg::phys(SCRATCH_GPR))
-                    } else {
-                        X64CallTarget::Indirect(p)
                     }
-                }
+                    Loc::Remat(rd) => {
+                        emit_remat(SCRATCH_GPR, rd, &mut cx.pre);
+                        X64CallTarget::Indirect(X64Reg::phys(SCRATCH_GPR))
+                    }
+                },
                 other => other,
             };
             X64Inst::TailCall { target, arg_gpr_mask, arg_xmm_mask }
@@ -4095,7 +4123,28 @@ fn rewrite_inst(
         X64Inst::Jmp(t) => X64Inst::Jmp(t),
         X64Inst::Jcc { cc, target } => X64Inst::Jcc { cc, target },
         X64Inst::JmpFcc { op, target } => X64Inst::JmpFcc { op, target },
-        X64Inst::JmpTable { idx, tmp, targets } => X64Inst::JmpTable { idx: cx.r(idx), tmp, targets },
+        X64Inst::JmpTable { idx, tmp, targets } => {
+            // Reload spilled/remat `idx` directly into `SCRATCH_GPR` (`R11`) instead of calling `cx.r(idx)`:
+            // `JmpTable` is an unconditional terminator so any emergency temp `post_restore` emitted after it
+            // would be 100% unreachable, leaving the borrowed live GPR permanently clobbered in every target!
+            // `emit::expand` explicitly reads `idx` into `tmp` (or pushed `t`) BEFORE loading the jump table into `R11`.
+            let idx_phys = match loc_of(idx, alloc) {
+                Loc::Reg(r) => X64Reg::phys(r),
+                Loc::Spill(off) => {
+                    cx.pre.push(X64Inst::Load {
+                        dst: X64Reg::phys(SCRATCH_GPR),
+                        size: X64MemSize::U64,
+                        mem: X64Mem::Spill { off },
+                    });
+                    X64Reg::phys(SCRATCH_GPR)
+                }
+                Loc::Remat(rd) => {
+                    emit_remat(SCRATCH_GPR, rd, &mut cx.pre);
+                    X64Reg::phys(SCRATCH_GPR)
+                }
+            };
+            X64Inst::JmpTable { idx: idx_phys, tmp, targets }
+        }
         X64Inst::Ret { ret_gpr_mask, ret_xmm_mask } => X64Inst::Ret { ret_gpr_mask, ret_xmm_mask },
         X64Inst::Trap => X64Inst::Trap,
     };
@@ -4689,5 +4738,106 @@ mod tests {
             "take_temp must borrow free XMM instead of spilling to stack: {:?}",
             mf.blocks[0].insts
         );
+    }
+
+    #[test]
+    fn wave127_spilled_jmptable_and_tailcall_never_emit_post_terminator_restore() {
+        // Regression for pulldown-cmark-0.13.6 `HtmlWriter::run` (`#3633`):
+        // When `JmpTable.idx` (or `TailCall` indirect target) is spilled AND all 14 allocatable GPRs are
+        // live across the terminator (`free_temp_gpr == 0`), `rewrite_inst` MUST reload directly into
+        // `SCRATCH_GPR` (`r11`) instead of borrowing a live GPR via `cx.r(idx)` and emitting an unreachable
+        // `post_restore` after the terminator!
+        let mut mf = empty_fn();
+        let ptr = mf.new_vreg(X64RegClass::Gpr);
+        let idx = mf.new_vreg(X64RegClass::Gpr);
+        let mut live = Vec::new();
+        for _ in 0..16 {
+            live.push(mf.new_vreg(X64RegClass::Gpr));
+        }
+        let mut b0 = vec![
+            X64Inst::Mov { dst: ptr, src: X64Reg::phys(RDI), class: X64RegClass::Gpr },
+            // Define `idx` BEFORE the 16 live loads so its long-lived interval spills!
+            X64Inst::Load { dst: idx, size: X64MemSize::U64, mem: X64Mem::BaseDisp { base: ptr, disp: 0 } },
+        ];
+        for (k, &v) in live.iter().enumerate() {
+            b0.push(X64Inst::Load {
+                dst: v,
+                size: X64MemSize::U64,
+                mem: X64Mem::BaseDisp { base: ptr, disp: ((k + 1) * 8) as i32 },
+            });
+        }
+        // Keep all 16 `live` values hot before AND after `JmpTable`, leaving `idx` as the lowest-weight spill candidate!
+        for &v in &live {
+            b0.push(X64Inst::AluImm { dst: v, is64: true, op: X64AluOp::Add, lhs: v, imm: 1 });
+        }
+        b0.push(X64Inst::JmpTable { idx, tmp: X64Reg::INVALID, targets: vec![1, 2, 3, 4] });
+        mf.blocks.push(X64Block { insts: b0, succs: vec![1, 2, 3, 4], loop_depth: 0, is_cold: false });
+
+        for arm in 0..4u64 {
+            let acc = mf.new_vreg(X64RegClass::Gpr);
+            let mut bi = vec![X64Inst::MovImm { dst: acc, is64: true, val: arm }];
+            for &v in &live {
+                bi.push(X64Inst::Alu { dst: acc, is64: true, op: X64AluOp::Add, lhs: acc, rhs: v });
+            }
+            bi.push(X64Inst::Mov { dst: X64Reg::phys(RAX), src: acc, class: X64RegClass::Gpr });
+            bi.push(X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 });
+            mf.blocks.push(X64Block { insts: bi, succs: vec![], loop_depth: 0, is_cold: false });
+        }
+
+        assert!(allocate(&mut mf));
+        assert_all_phys_and_tied(&mf);
+        assert_eq!(
+            super::super::check::dead_after_terminator(&mf),
+            None,
+            "JmpTable must never leave unreachable post_restore instructions behind: {:?}",
+            mf.blocks[0].insts
+        );
+        assert_eq!(super::super::check::undefined_read(&mf), None);
+        assert_eq!(super::super::check::lost_flags(&mf), None);
+        assert!(
+            matches!(mf.blocks[0].insts.last(), Some(X64Inst::JmpTable { .. })),
+            "JmpTable must be the final instruction of b0: {:?}",
+            mf.blocks[0].insts
+        );
+        super::super::peep::run(&mut mf);
+        assert_eq!(super::super::check::dead_after_terminator(&mf), None);
+        assert_eq!(super::super::check::undefined_read(&mf), None);
+        assert!(super::super::emit::emit_fn(&mf).is_some(), "emit_fn must accept JmpTable with idx=SCRATCH_GPR");
+
+        // Also test spilled indirect `TailCall` under full GPR pressure!
+        let mut mf_tc = empty_fn();
+        let p2 = mf_tc.new_vreg(X64RegClass::Gpr);
+        let callee = mf_tc.new_vreg(X64RegClass::Gpr);
+        let mut live2 = Vec::new();
+        for _ in 0..16 {
+            live2.push(mf_tc.new_vreg(X64RegClass::Gpr));
+        }
+        let mut t0 = vec![
+            X64Inst::Mov { dst: p2, src: X64Reg::phys(RDI), class: X64RegClass::Gpr },
+            X64Inst::Load { dst: callee, size: X64MemSize::U64, mem: X64Mem::BaseDisp { base: p2, disp: 0 } },
+        ];
+        for (k, &v) in live2.iter().enumerate() {
+            t0.push(X64Inst::Load {
+                dst: v,
+                size: X64MemSize::U64,
+                mem: X64Mem::BaseDisp { base: p2, disp: ((k + 1) * 8) as i32 },
+            });
+        }
+        let sum = mf_tc.new_vreg(X64RegClass::Gpr);
+        t0.push(X64Inst::MovImm { dst: sum, is64: true, val: 0 });
+        for &v in &live2 {
+            t0.push(X64Inst::Alu { dst: sum, is64: true, op: X64AluOp::Add, lhs: sum, rhs: v });
+        }
+        t0.push(X64Inst::Mov { dst: X64Reg::phys(RDI), src: sum, class: X64RegClass::Gpr });
+        t0.push(X64Inst::TailCall {
+            target: X64CallTarget::Indirect(callee),
+            arg_gpr_mask: 1 << RDI,
+            arg_xmm_mask: 0,
+        });
+        mf_tc.blocks.push(X64Block { insts: t0, succs: vec![], loop_depth: 0, is_cold: false });
+        assert!(allocate(&mut mf_tc));
+        assert_all_phys_and_tied(&mf_tc);
+        assert_eq!(super::super::check::dead_after_terminator(&mf_tc), None);
+        assert!(super::super::emit::emit_fn(&mf_tc).is_some(), "emit_fn must accept spilled indirect TailCall");
     }
 }

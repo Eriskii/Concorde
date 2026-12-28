@@ -314,6 +314,11 @@ impl Drop for Room {
     }
 }
 
+/// Maximum total bytes prefaulted speculatively by [`room`] across all 12 expander columns (`64 MiB`): keeps small
+/// and medium crates 100% prefaulted while preventing 200–450 crate workspaces (`rustc-main`, `makima`) from
+/// speculatively dirtying `700–1,400 MiB` of zero pages in `ri_phys_footprint` before expansion even runs.
+const ROOM_PREFAULT_MAX_BYTES: usize = 64 << 20;
+
 /// Faults in, on a thread of its own, the pages of the next `toks` tokens and `nodes` nodes of the expander's columns
 /// (reserving them first), which round 0 would otherwise fault in on every core at once while it writes its output
 /// (first-touch faults on one mapping serialize). Nothing may append to the columns until `Room::join`.
@@ -326,21 +331,32 @@ pub fn room(ex: &mut Expander, toks: usize, nodes: usize) -> Room {
     }
     let t = &mut ex.toks;
     let a = &mut ex.arena;
+    // Cap speculative reserve/prefault on giant workspaces so `room()` never forces multi-hundred-MiB `Vec`
+    // reallocations or dirties > `ROOM_PREFAULT_MAX_BYTES` of unused zero pages (`Vec` grows cleanly on demand).
+    let raw_bytes = toks.saturating_mul(18).saturating_add(nodes.saturating_mul(24));
+    let (toks_pf, nodes_pf) = if raw_bytes > ROOM_PREFAULT_MAX_BYTES && raw_bytes > 0 {
+        (
+            ((toks as u128 * ROOM_PREFAULT_MAX_BYTES as u128) / raw_bytes as u128) as usize,
+            ((nodes as u128 * ROOM_PREFAULT_MAX_BYTES as u128) / raw_bytes as u128) as usize,
+        )
+    } else {
+        (toks, nodes)
+    };
     let regions = [
-        spare(&mut t.kind, toks),
-        spare(&mut t.flags, toks),
-        spare(t.lo.tail_mut(), toks),
-        spare(t.hi.tail_mut(), toks),
-        spare(&mut t.aux, toks),
-        spare(&mut t.ctx, toks),
-        spare(&mut a.head, nodes),
-        spare(&mut a.parent, nodes),
-        spare(&mut a.size, nodes),
-        spare(&mut a.tok_lo, nodes),
-        spare(&mut a.tok_hi, nodes),
-        spare(&mut a.payload, nodes),
+        spare(&mut t.kind, toks_pf),
+        spare(&mut t.flags, toks_pf),
+        spare(t.lo.tail_mut(), toks_pf),
+        spare(t.hi.tail_mut(), toks_pf),
+        spare(&mut t.aux, toks_pf),
+        spare(&mut t.ctx, toks_pf),
+        spare(&mut a.head, nodes_pf),
+        spare(&mut a.parent, nodes_pf),
+        spare(&mut a.size, nodes_pf),
+        spare(&mut a.tok_lo, nodes_pf),
+        spare(&mut a.tok_hi, nodes_pf),
+        spare(&mut a.payload, nodes_pf),
     ];
-    if toks == 0 && nodes == 0 {
+    if toks_pf == 0 && nodes_pf == 0 {
         return Room(None);
     }
     let caps = concorde_cpu::Capabilities::global();

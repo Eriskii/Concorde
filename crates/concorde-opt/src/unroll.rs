@@ -30,7 +30,7 @@ const MAX_STEPS: usize = 8192;
 
 /// How large the copies of one loop may become together, and those of one call.
 fn limits(opt_mode: u8) -> (usize, usize) {
-    if opt_mode >= 3 { (180, 1200) } else { (150, 1000) }
+    if matches!(opt_mode, 3 | 4) { (180, 1200) } else { (150, 1000) }
 }
 
 /// What an instruction adds to the size of a function, roughly.
@@ -388,13 +388,18 @@ pub fn partial_with_features(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>, f
 
 /// Unrolls loops completely. Returns how many; run `sccp` then.
 pub fn full(f: &mut SsaFn, opt_mode: u8) -> usize {
+    if opt_mode >= 5 {
+        return 0;
+    }
     let Some(a) = Analysis::of(f, None) else { return 0 };
     let (max, mut room) = limits(opt_mode);
     let mut plans: Vec<(Plan, usize)> = Vec::new();
     let mut t: Option<Trial> = None;
     for l in 0..a.forest.loops.len() {
+        let phis = &f.blocks[a.forest.loops[l].header.index()].phis;
         if plans.len() == MAX_LOOPS
-            || f.blocks[a.forest.loops[l].header.index()].phis.is_empty()
+            || phis.is_empty()
+            || phis.iter().any(|p| f.vec_done.contains(&p.dst))
             || a.size(f, l).is_none()
         {
             continue;
@@ -429,6 +434,9 @@ pub fn full(f: &mut SsaFn, opt_mode: u8) -> usize {
 /// Puts several iterations into one where that pays. `done` are header phis of loops to leave alone, and gets those of
 /// the loops made here. Returns how many; run `sccp` then.
 pub fn partial(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>) -> usize {
+    if opt_mode >= 5 {
+        return 0;
+    }
     let Some(a) = Analysis::of(f, Some(done)) else { return 0 };
     let (max, mut room) = limits(opt_mode);
     let mut plans: Vec<(Plan, usize)> = Vec::new();
@@ -454,7 +462,7 @@ pub fn partial(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>) -> usize {
             continue;
         }
         let Some(size) = a.size(f, l) else { continue };
-        if opt_mode >= 2 && size * 2 <= max.min(room) && peelable(f, &a, l, size) {
+        if matches!(opt_mode, 2..=4) && size * 2 <= max.min(room) && peelable(f, &a, l, size) {
             let p = a.plan(l, a.count(f, l));
             if p.count.as_ref().and_then(|c| c.konst).is_none_or(|n| n >= 2) {
                 room -= size;
@@ -472,7 +480,7 @@ pub fn partial(f: &mut SsaFn, opt_mode: u8, done: &mut Vec<Val>) -> usize {
             // At `-O3`+, also unroll tiny non-counted scalar loops (bit-scan `x &= x - 1`, linked-list walk, LEB128)
             // 2x via `repeat` (keeping every exit test intact) to halve taken back-edge branches!
             p.count = None;
-            let tiny_scalar = opt_mode >= 3
+            let tiny_scalar = matches!(opt_mode, 3 | 4)
                 && size <= 10
                 && lp.blocks.len() <= 2
                 && lp.latches.len() == 1
@@ -576,16 +584,18 @@ fn worth(
     }
     // Fast size/block-count pre-check before computing `waits` (which builds per-fn `Uses` and walks phi chains):
     // skips `waits` completely on oversized loops in large functions (e.g. `rustc-main`).
+    let is_o2_plus = matches!(opt_mode, 2..=4);
+    let is_o3_plus = matches!(opt_mode, 3 | 4);
     let has_vec = has_vec_insts(f, &lp.blocks);
-    let slp_eff = if opt_mode >= 3 && size > 24 && size * 4 <= limits(opt_mode).0 {
+    let slp_eff = if is_o3_plus && size > 24 && size * 4 <= limits(opt_mode).0 {
         Some(size.saturating_sub(slp_shrink(f, lp)))
     } else {
         None
     };
     let can_unroll = size <= 14
-        || (opt_mode >= 2 && lp.blocks.len() <= 4 && !has_vec && size <= 16)
-        || (opt_mode >= 2 && lp.blocks.len() <= 2 && has_vec && size <= 28)
-        || (opt_mode >= 3 && (size <= 24 || slp_eff.is_some_and(|eff| eff <= 14)));
+        || (is_o2_plus && lp.blocks.len() <= 4 && !has_vec && size <= 16)
+        || (is_o2_plus && lp.blocks.len() <= 2 && has_vec && size <= 28)
+        || (is_o3_plus && (size <= 24 || slp_eff.is_some_and(|eff| eff <= 14)));
     if !can_unroll {
         return (1, false);
     }
@@ -600,9 +610,9 @@ fn worth(
     // leaf/compact kernels, but skip serial-latency (`w >= 2`) unrolling inside large calling functions (e.g.
     // `rustc`'s `TyCtxt::mk_args`/`mk_type_list` short 1..3-elem slice hashers) where 4x setup + register pressure
     // spills callee-saved `x19..x28`!
-    if opt_mode >= 2 && lp.blocks.len() <= 4 && !has_vec && !fn_has_calls_and_large {
+    if is_o2_plus && lp.blocks.len() <= 4 && !has_vec && !fn_has_calls_and_large {
         let mem = reads_mem(f, &lp.blocks);
-        if mem && (size <= 10 || (opt_mode >= 3 && size <= 16)) && w <= 4 {
+        if mem && (size <= 10 || (is_o3_plus && size <= 16)) && w <= 4 {
             return (4, false);
         }
         if mem && size <= 16 && w <= 6 {
@@ -615,7 +625,7 @@ fn worth(
     // Compact single-struct/element SIMD loops not already unrolled by `vectorize::run_loops` (skipped via
     // `f.vec_done`, e.g. `gvn::vectorize_eq_xor_or_to_v128_pass`'s 2x V128 `struct32_eq_scan`): unrolling 4x
     // (4 structs = 128B/iter) hides `VecAnyTrue` (`fmov` SIMD->GPR) latency across 4 independent streams!
-    if opt_mode >= 2 && lp.blocks.len() <= 2 && has_vec {
+    if is_o2_plus && lp.blocks.len() <= 2 && has_vec {
         if size <= 18 && w <= 4 {
             return (4, false);
         }
@@ -626,7 +636,7 @@ fn worth(
     // At `-O3`+, loops with SLP-packable 16B+ store runs (e.g. `Vec4<f32>` struct stores) shrink dramatically once
     // `vectorize::run_straight` packs their lanes into `V128`, so unrolling `4x` cuts branch overhead 4x and saturates
     // 4-wide NEON/SSE pipelines.
-    if opt_mode >= 3 && w <= 1 {
+    if is_o3_plus && w <= 1 {
         let eff = slp_eff.unwrap_or_else(|| size.saturating_sub(slp_shrink(f, lp)));
         if eff <= 14 && size * 4 <= limits(opt_mode).0 {
             return (4, false);
@@ -2343,5 +2353,47 @@ mod tests {
                 assert_eq!(f0(buf.as_ptr(), n), f1(buf.as_ptr(), n), "JIT nu_value_diamond_phi n={n}");
             }
         }
+    }
+
+    #[test]
+    fn wave127_os_and_oz_never_unroll() {
+        use crate::ir::AbiReg;
+        let mut f = SsaFn::new(0, "sum16".into());
+        let (b0, b1, b2) = (f.new_block(), f.new_block(), f.new_block());
+        let p = f.new_val(Ty::Ptr);
+        let z = f.new_val(Ty::I64);
+        let iv = f.new_val(Ty::I64);
+        let acc = f.new_val(Ty::I64);
+        let elem = f.new_val(Ty::I64);
+        let acc_n = f.new_val(Ty::I64);
+        let iv_n = f.new_val(Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: z, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Jump(b1);
+        f.blocks[b1.index()].phis = vec![
+            Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z), (b1, iv_n)] },
+            Phi { dst: acc, ty: Ty::I64, args: vec![(b0, z), (b1, acc_n)] },
+        ];
+        f.blocks[b1.index()].insts = vec![
+            Inst::LoadIdx { dst: elem, ty: Ty::I64, base: p, idx: iv, scale: 3 },
+            Inst::IntBin { dst: acc_n, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: elem },
+            Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+        ];
+        f.blocks[b1.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_n, imm: 8, then_bb: b1, else_bb: b2 };
+        f.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc_n)]);
+        f.verify().unwrap();
+
+        for mode in [5u8, 6u8] {
+            let mut fc = f.clone();
+            assert_eq!(full(&mut fc, mode), 0, "opt_mode={mode} (-Os/-Oz) must not full-unroll");
+            let mut done = Vec::new();
+            assert_eq!(partial(&mut fc, mode, &mut done), 0, "opt_mode={mode} (-Os/-Oz) must not partial-unroll");
+        }
+        let mut f3 = f.clone();
+        assert_eq!(full(&mut f3, 3), 1, "-O3 must still full-unroll 8-iter loop");
     }
 }

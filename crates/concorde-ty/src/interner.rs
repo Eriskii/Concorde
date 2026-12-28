@@ -30,9 +30,10 @@ pub struct Caps {
 }
 
 impl Caps {
-    /// From the arena size: std's header types and lists are about 12% and 70% of the node count (with margin).
+    /// From the arena size: std's header types and lists are about 12% and 70% of the node count (with ~1.7× margin;
+    /// overflows retry with doubled capacities).
     pub fn for_nodes(n: usize) -> Self {
-        Caps { types: (n / 4).max(1 << 14), pool_words: (n * 2).max(1 << 16) }
+        Caps { types: (n / 5).max(1 << 14), pool_words: (n + n / 4).max(1 << 16) }
     }
 
     pub fn doubled(self) -> Self {
@@ -53,10 +54,12 @@ pub struct Interner {
     pub fuel: GpuBuffer<u32>,
     /// The command buffers begun so far, and the caps of the looping dispatches of the current one.
     meter: Mutex<Meter>,
-    ty_tab: GpuBuffer<u32>,
-    ty_min: GpuBuffer<u32>,
-    l_tab: GpuBuffer<u32>,
-    l_min: GpuBuffer<u32>,
+    /// GPU open-addressing hash tables (`Some` while encoding rounds, dropped by [`Interner::release_hash_tables`]
+    /// once lowering finishes so 128–512+ MiB of unified memory returns to the OS immediately).
+    ty_tab: Option<GpuBuffer<u32>>,
+    ty_min: Option<GpuBuffer<u32>>,
+    l_tab: Option<GpuBuffer<u32>>,
+    l_min: Option<GpuBuffer<u32>>,
 }
 
 /// The command buffers of a run as they are encoded (`Interner::begin_buffer`).
@@ -105,11 +108,37 @@ impl Interner {
             ctl,
             fuel,
             meter: Mutex::default(),
-            ty_tab: al.buf(ts)?,
-            ty_min: al.buf(ts)?,
-            l_tab: al.buf(ls)?,
-            l_min: al.buf(ls)?,
+            ty_tab: Some(al.buf(ts)?),
+            ty_min: Some(al.buf(ts)?),
+            l_tab: Some(al.buf(ls)?),
+            l_min: Some(al.buf(ls)?),
         })
+    }
+
+    /// Drops the four GPU open-addressing hash tables (`ty_tab`, `ty_min`, `l_tab`, `l_min`) once all GPU interning
+    /// rounds have completed, immediately returning their unified-memory Metal buffers to the OS while keeping `ents`
+    /// and `pool` readable via [`Self::view`].
+    pub fn release_hash_tables(&mut self) {
+        self.ty_tab = None;
+        self.ty_min = None;
+        self.l_tab = None;
+        self.l_min = None;
+    }
+
+    fn ty_tab(&self) -> &GpuBuffer<u32> {
+        self.ty_tab.as_ref().expect("Interner::ty_tab used after release_hash_tables")
+    }
+
+    fn ty_min(&self) -> &GpuBuffer<u32> {
+        self.ty_min.as_ref().expect("Interner::ty_min used after release_hash_tables")
+    }
+
+    fn l_tab(&self) -> &GpuBuffer<u32> {
+        self.l_tab.as_ref().expect("Interner::l_tab used after release_hash_tables")
+    }
+
+    fn l_min(&self) -> &GpuBuffer<u32> {
+        self.l_min.as_ref().expect("Interner::l_min used after release_hash_tables")
     }
 
     /// Sets the run's mode: the wide caps and pools (`fuel.rs`) or not, and the arena size the shares scale with.
@@ -203,20 +232,21 @@ impl Interner {
 
     /// Encodes the table initialisation and the interning of the preseeded types (ids `1..ty::N_PRESEEDED`).
     pub fn encode_init(&self, ctx: &MetalContext, batch: &CommandBatch) -> Result<(), String> {
+        let (ty_tab, ty_min, l_tab, l_min) = (self.ty_tab(), self.ty_min(), self.l_tab(), self.l_min());
         batch.bind_pipeline(ctx.pipeline("ty_tab_init"));
-        batch.set_buffer(0, &self.ty_tab);
-        batch.set_buffer(1, &self.ty_min);
-        batch.set_buffer(2, &self.l_tab);
-        batch.set_buffer(3, &self.l_min);
+        batch.set_buffer(0, ty_tab);
+        batch.set_buffer(1, ty_min);
+        batch.set_buffer(2, l_tab);
+        batch.set_buffer(3, l_min);
         batch.set_bytes(4, &self.params);
-        batch.dispatch_threads(self.ty_tab.len().max(self.l_tab.len()), 256);
+        batch.dispatch_threads(ty_tab.len().max(l_tab.len()), 256);
         let seeds = crate::header::preseeded();
         assert!(seeds.len() <= 64);
         let mut seed_arr = [[0u32; 4]; 64];
         seed_arr[..seeds.len()].copy_from_slice(&seeds);
         batch.bind_pipeline(ctx.pipeline("ty_seed"));
         batch.set_bytes(0, &seed_arr);
-        batch.set_buffer(1, &self.ty_tab);
+        batch.set_buffer(1, ty_tab);
         batch.set_buffer(2, &self.ents);
         batch.set_buffer(3, &self.ctl);
         batch.set_bytes(4, &self.params);
@@ -252,10 +282,11 @@ impl Interner {
         res: &GpuBuffer<u32>,
         launch: &Launch<'_, '_>,
     ) -> Result<(), String> {
+        let ty_tab = self.ty_tab();
         self.encode_types_core(ctx, batch, req, launch, |rslot, total| {
             launch.run(ctx, batch, "ty_resolve", 3, |b| {
                 b.set_buffer(0, rslot);
-                b.set_buffer(1, &self.ty_tab);
+                b.set_buffer(1, ty_tab);
                 b.set_buffer(2, res);
                 b.set_buffer(4, &self.ctl);
                 b.set_buffer(5, total);
@@ -278,10 +309,11 @@ impl Interner {
         still: &GpuBuffer<u32>,
         launch: &Launch<'_, '_>,
     ) -> Result<(), String> {
+        let ty_tab = self.ty_tab();
         self.encode_types_core(ctx, batch, req, launch, |rslot, total| {
             launch.run(ctx, batch, "ty_resolve_finish", 11, |b| {
                 b.set_buffer(0, rslot);
-                b.set_buffer(1, &self.ty_tab);
+                b.set_buffer(1, ty_tab);
                 b.set_buffer(2, tmode);
                 b.set_buffer(3, lres);
                 b.set_buffer(4, out);
@@ -341,6 +373,7 @@ impl Interner {
         if cap == 0 {
             return Ok(());
         }
+        let (ty_tab, ty_min) = (self.ty_tab(), self.ty_min());
         let (rslot, flags, offs, total) = (
             ctx.scratch::<u32>(batch, cap)?,
             ctx.scratch::<u32>(batch, cap)?,
@@ -350,8 +383,8 @@ impl Interner {
         launch.run(ctx, batch, "ty_insert", 7, |b| {
             b.set_buffer(0, req);
             b.set_buffer(1, &rslot);
-            b.set_buffer(2, &self.ty_tab);
-            b.set_buffer(3, &self.ty_min);
+            b.set_buffer(2, ty_tab);
+            b.set_buffer(3, ty_min);
             b.set_buffer(4, &self.ents);
             b.set_bytes(5, &self.params);
             b.set_buffer(6, &self.ctl);
@@ -359,8 +392,8 @@ impl Interner {
         });
         Self::encode_flag_scan(ctx, batch, launch, &flags, &offs, &total, "ty_flag_scan", 7, "ty_flag", 4, |b| {
             b.set_buffer(0, &rslot);
-            b.set_buffer(1, &self.ty_tab);
-            b.set_buffer(2, &self.ty_min);
+            b.set_buffer(1, ty_tab);
+            b.set_buffer(2, ty_min);
             3
         })?;
         launch.run(ctx, batch, "ty_assign", 8, |b| {
@@ -368,7 +401,7 @@ impl Interner {
             b.set_buffer(1, &rslot);
             b.set_buffer(2, &flags);
             b.set_buffer(3, &offs);
-            b.set_buffer(4, &self.ty_tab);
+            b.set_buffer(4, ty_tab);
             b.set_buffer(5, &self.ents);
             b.set_buffer(6, &self.ctl);
             b.set_bytes(7, &self.params);
@@ -407,11 +440,12 @@ impl Interner {
         res: &GpuBuffer<u32>,
         launch: &Launch<'_, '_>,
     ) -> Result<(), String> {
+        let l_tab = self.l_tab();
         self.encode_lists_core(ctx, batch, lsc, lreq, launch, |rslot, total| {
             launch.run(ctx, batch, "ls_resolve", 4, |b| {
                 b.set_buffer(0, lreq);
                 b.set_buffer(1, rslot);
-                b.set_buffer(2, &self.l_tab);
+                b.set_buffer(2, l_tab);
                 b.set_buffer(3, res);
                 b.set_buffer(5, &self.ctl);
                 b.set_buffer(6, total);
@@ -433,11 +467,12 @@ impl Interner {
         treq: &GpuBuffer<[u32; 4]>,
         launch: &Launch<'_, '_>,
     ) -> Result<(), String> {
+        let l_tab = self.l_tab();
         self.encode_lists_core(ctx, batch, lsc, lreq, launch, |rslot, total| {
             launch.run(ctx, batch, "ls_resolve_step_b", 9, |b| {
                 b.set_buffer(0, lreq);
                 b.set_buffer(1, rslot);
-                b.set_buffer(2, &self.l_tab);
+                b.set_buffer(2, l_tab);
                 b.set_buffer(3, res);
                 b.set_buffer(4, tmode);
                 b.set_buffer(5, treq);
@@ -461,6 +496,7 @@ impl Interner {
         if cap == 0 {
             return Ok(());
         }
+        let (l_tab, l_min) = (self.l_tab(), self.l_min());
         let (rslot, size, offs, total) = (
             ctx.scratch::<u32>(batch, cap)?,
             ctx.scratch::<u32>(batch, cap)?,
@@ -471,8 +507,8 @@ impl Interner {
             b.set_buffer(0, lsc);
             b.set_buffer(1, lreq);
             b.set_buffer(2, &rslot);
-            b.set_buffer(3, &self.l_tab);
-            b.set_buffer(4, &self.l_min);
+            b.set_buffer(3, l_tab);
+            b.set_buffer(4, l_min);
             b.set_buffer(5, &self.pool);
             b.set_bytes(6, &self.params);
             b.set_buffer(7, &self.ctl);
@@ -481,8 +517,8 @@ impl Interner {
         Self::encode_flag_scan(ctx, batch, launch, &size, &offs, &total, "ls_flag_scan", 8, "ls_flag", 5, |b| {
             b.set_buffer(0, lreq);
             b.set_buffer(1, &rslot);
-            b.set_buffer(2, &self.l_tab);
-            b.set_buffer(3, &self.l_min);
+            b.set_buffer(2, l_tab);
+            b.set_buffer(3, l_min);
             4
         })?;
         launch.run(ctx, batch, "ls_assign", 9, |b| {
@@ -491,7 +527,7 @@ impl Interner {
             b.set_buffer(2, &rslot);
             b.set_buffer(3, &size);
             b.set_buffer(4, &offs);
-            b.set_buffer(5, &self.l_tab);
+            b.set_buffer(5, l_tab);
             b.set_buffer(6, &self.pool);
             b.set_buffer(7, &self.ctl);
             b.set_bytes(8, &self.params);

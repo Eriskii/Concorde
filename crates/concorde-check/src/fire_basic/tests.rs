@@ -2527,6 +2527,101 @@ mod m_bitvec_block_type {
         }
     }
 }
+
+// 38. zerocopy-0.8.66 (`src/impls.rs:1199` + `src/pointer/mod.rs:293`):
+// braced negative `i128` const paths (`{ crate::STRUCT_VARIANT_ID }`, `{ crate::REPR_C_UNION_VARIANT_ID }`)
+// in impl headers + `where` bounds, and shorthand `T::Type` (`F_QSELF == 0`) rewritten in impl `tref`s.
+pub const ZC_STRUCT_VARIANT_ID: i128 = -1;
+pub const ZC_REPR_C_UNION_VARIANT_ID: i128 = -3;
+mod m_zerocopy_const_proj {
+    use core::marker::PhantomData;
+    pub trait HasField<K, const VARIANT_ID: i128, const FIELD_ID: i128> {
+        type Type: ?Sized;
+    }
+    pub trait Cast<Src: ?Sized, Dst: ?Sized> {}
+    pub struct Projection<K, const VARIANT_ID: i128, const FIELD_ID: i128>(PhantomData<K>);
+    impl<T, K, const FIELD_ID: i128> Cast<T, T::Type>
+        for Projection<K, { crate::ZC_REPR_C_UNION_VARIANT_ID }, FIELD_ID>
+    where
+        T: ?Sized + HasField<K, { crate::ZC_REPR_C_UNION_VARIANT_ID }, FIELD_ID>,
+    {
+    }
+    impl<T> HasField<(), { crate::ZC_STRUCT_VARIANT_ID }, { 0 }> for (T,) {
+        type Type = T;
+    }
+    impl HasField<(), { crate::ZC_REPR_C_UNION_VARIANT_ID }, { 0 }> for u64 {
+        type Type = u32;
+    }
+    fn project_field<Src, K, const V: i128, const F: i128>(_: Src) -> PhantomData<Src::Type>
+    where
+        Src: HasField<K, V, F>,
+    {
+        PhantomData
+    }
+    fn require_cast<P: Cast<Src, Dst>, Src: ?Sized, Dst: ?Sized>() {}
+    pub fn zerocopy_tuple_and_union_proj(t: (u16,)) -> PhantomData<u16> {
+        require_cast::<Projection<(), { crate::ZC_REPR_C_UNION_VARIANT_ID }, { 0 }>, u64, u32>();
+        project_field::<(u16,), _, { crate::ZC_STRUCT_VARIANT_ID }, { 0 }>(t)
+    }
+}
+
+// 39. wesl-0.6.0 (`src/resolver.rs:423,462`):
+// `coerce_unknown_source` waits in phase 1 for `local_pending` (`&&Mod -> &Mod`) and live `UNOP` (`&Pkg -> *const Pkg`).
+mod m_wesl_try_fold {
+    pub struct Pkg {
+        pub name: &'static str,
+        pub deps: &'static [&'static Pkg],
+        pub root: Mod,
+    }
+    pub struct Mod {
+        pub name: &'static str,
+        pub submodules: &'static [&'static Mod],
+    }
+    pub fn resolve_pkg_and_mod<'a>(
+        root_pkg: &'a Pkg,
+        segs: &[&str],
+    ) -> Result<&'a Mod, ()> {
+        let mut cur_pkg = root_pkg;
+        let pkg = segs.iter().try_fold(&mut cur_pkg, |p, seg| {
+            if let Some(found) = p.deps.iter().find(|d| d.name == *seg) {
+                *p = found;
+                Ok(p)
+            } else {
+                Err(())
+            }
+        })?;
+        let mut cur_mod = &pkg.root;
+        for seg in segs {
+            if let Some(submod) = cur_mod.submodules.iter().find(|m| m.name == *seg) {
+                cur_mod = submod;
+            }
+        }
+        let _same = core::ptr::eq(root_pkg, *pkg);
+        Ok(cur_mod)
+    }
+    pub fn test_wesl_exact(packages: &[&'static Pkg], pkg_parts: &[&str], comp: &str) -> bool {
+        let Some(root_pkg) = pkg_parts
+            .first()
+            .and_then(|name| packages.iter().find(|p| p.root.name == *name))
+        else { return false };
+        let Ok(pkg) = pkg_parts.iter().skip(1).try_fold(root_pkg, |dep, name| {
+            dep.deps.iter().find(|p| p.root.name == *name).ok_or(())
+        }) else { return false };
+        let mut cur_mod = &pkg.root;
+        if let Some(submod) = cur_mod.submodules.iter().find(|m| m.name == comp) {
+            cur_mod = submod;
+        }
+        let _ = cur_mod.name;
+        let mut queue = std::collections::VecDeque::new();
+        queue.extend(packages.iter().map(|p| (p.root.name.to_string(), *p)));
+        while let Some((_name, candidate)) = queue.pop_front() {
+            if core::ptr::eq(candidate, *pkg) {
+                return true;
+            }
+        }
+        false
+    }
+}
 "#;
     let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
     let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -2588,6 +2683,9 @@ mod m_bitvec_block_type {
         "w122_chk::m_matchit::remove_test",
         "w122_chk::m_cbi_default_self::check_default_self_bound",
         "w122_chk::m_bitvec_block_type::static_data_block_type",
+        "w122_chk::m_zerocopy_const_proj::zerocopy_tuple_and_union_proj",
+        "w122_chk::m_wesl_try_fold::resolve_pkg_and_mod",
+        "w122_chk::m_wesl_try_fold::test_wesl_exact",
     ]
     .into_iter()
     .map(String::from)
@@ -2636,6 +2734,7 @@ mod m_bitvec_block_type {
         "::m_ring_aes::encrypt_block",
         "::m_bitvec_macro::bitvec_ty_macro_const",
         "::m_cbi::concat_u128_u64",
+        "::m_zerocopy_const_proj::zerocopy_tuple_and_union_proj",
     ] {
         let bi = user_paths.iter().position(|p| p.ends_with(suffix)).unwrap();
         for (ni, &t) in typed[bi].ty.iter().enumerate() {

@@ -831,7 +831,16 @@ impl Expander {
                     };
                     let call = Call { node: attr, args: (open + 1, y - 1), path_tok: segs[0].1 };
                     let out_lo = self.toks.len();
-                    if self.expand_call(m, &call, None, false).is_ok() {
+                    let expanded = if self.pm_is(m) {
+                        if self.pm.as_ref().is_some_and(|p| p.hold) {
+                            Err(String::new())
+                        } else {
+                            self.pm_bang(attr, m, &call).map(|_| ())
+                        }
+                    } else {
+                        self.expand_call(m, &call, None, false).map(|_| ())
+                    };
+                    if expanded.is_ok() {
                         cur_lo = out_lo;
                         cur_hi = self.toks.len();
                         any = true;

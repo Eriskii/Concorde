@@ -125,6 +125,11 @@ pub(crate) struct B<'a, 'c> {
     pub ret_split_future_state: u8,
     /// True if any value merged into `ir.ret_val` had `VF_SPLIT_FUTURE_ITER`.
     pub ret_has_split_future_iter: bool,
+    /// Element SSA values of the most recently constructed tuple value `(tuple_val, elems, len)` for closure summaries.
+    pub last_tuple_vals: Option<(u32, [u32; 8], u8)>,
+    /// Tracks whether every return value merged into `ir.ret_val` was a single tuple (`0` none, `1` single tuple, `2` other).
+    pub ret_tuple_state: u8,
+    pub ret_tuple_vals: Option<([u32; 8], u8)>,
 }
 
 /// Why the walk gave up.
@@ -230,6 +235,9 @@ fn build_with(
         dbm: 0,
         ret_split_future_state: 0,
         ret_has_split_future_iter: false,
+        last_tuple_vals: None,
+        ret_tuple_state: 0,
+        ret_tuple_vals: None,
     };
     let r = match closure {
         Some(ci) => {
@@ -795,6 +803,19 @@ impl B<'_, '_> {
         Some(Slots::both(t, i))
     }
 
+    /// Whether `t` is an ADT wrapper (e.g. `Option<(A, B)>`, `Result<(A, B), E>`) whose first type argument is a tuple.
+    fn is_tuple_wrapper_ty(&self, t: u32) -> bool {
+        if !self.cx.tys.ok(t) {
+            return false;
+        }
+        let e = self.cx.tys.ent(t);
+        if e[0] != tk::ADT {
+            return false;
+        }
+        let args = self.cx.tys.list(e[2]);
+        args.first().is_some_and(|&a| a & concorde_ty::consts::CONST_TAG == 0 && self.cx.tys.kind(a) == tk::TUPLE)
+    }
+
     /// Reads place `p` of type `ty` into a new value (moving it out when `ty` is not `Copy` and `may_move`).
     pub fn read_place(&mut self, p: &Place, ty: u32, root_ty: u32, node: u32, may_move: bool) -> u32 {
         let moves = may_move && ty != 0 && !self.is_copy(ty);
@@ -814,7 +835,17 @@ impl B<'_, '_> {
         self.use_root(p, node);
         if v != NONE {
             let rv = self.root_val(p);
-            let tuple_inner = matches!(p.projs.first(), Some(&Proj::Field(k)) if k < 8 && (self.tuple_inner_only_mask(rv) & (1u8 << k)) != 0);
+            let tmask = self.tuple_inner_only_mask(rv);
+            let tuple_inner = tmask != 0
+                && match &p.projs[..] {
+                    [Proj::Field(k), ..] if *k < 8 && (root_ty == 0 || self.cx.tys.kind(root_ty) == tk::TUPLE) => {
+                        (tmask & (1u8 << k)) != 0
+                    }
+                    [Proj::Field(0), Proj::Field(k), ..] if *k < 8 && self.is_tuple_wrapper_ty(root_ty) => {
+                        (tmask & (1u8 << k)) != 0
+                    }
+                    _ => false,
+                };
             if tuple_inner
                 || (!p.projs.is_empty() && ty != 0 && self.has_val_flag(rv, VF_REF_ONLY_TOP) && !ty_has_ref(self.cx, ty, 0))
             {

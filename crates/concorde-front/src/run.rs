@@ -437,7 +437,10 @@ pub(crate) fn release_loaded_bulk(ld: &mut Loaded, library: &std::path::Path, ex
     let mut slim = Loaded::from_meta(meta)?;
     slim.stats = stats;
     let old = std::mem::replace(ld, slim);
-    if !concorde_cpu::is_beside() && (ld.n_tokens >= (1 << 18) || ld.n_nodes >= (1 << 17)) {
+    // On large multi-hundred-crate graphs (`>= 2M` tokens or `>= 500K` nodes), unmap `old` (`Loaded`, 500–1,500+ MiB)
+    // synchronously BEFORE `adapt::room` / expansion / Metal allocation so it never overlaps in peak `phys_footprint`.
+    let huge_load = ld.n_tokens >= 2_000_000 || ld.n_nodes >= 500_000;
+    if !huge_load && !concorde_cpu::is_beside() && (ld.n_tokens >= (1 << 18) || ld.n_nodes >= (1 << 17)) {
         ex.push_bg_drop(std::thread::spawn(move || {
             concorde_cpu::Qos::Utility.set_current();
             drop(old);
@@ -602,10 +605,15 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let has_pm = opts.pm.is_some();
     let tiny_lazy_build =
         opts.bodies && opts.lazy_std_bodies && !has_pm && non_std_toks * 8 < ld.n_tokens && ld.n_nodes > 100_000;
-    // Size CPU `Expander` virtual capacities for non-std-heavy graphs (`lazy_std_bodies` still parses every non-std
-    // body eagerly) while keeping tiny-non-std `build.rs` / single-file crates lean (all buffers grow on overflow).
+    let lazy_libs_on = lazy_lib_bodies_enabled(opts);
+    // Size CPU `Expander` virtual capacities for non-std-heavy graphs while keeping tiny-non-std `build.rs` and
+    // lazy-lib multi-hundred-crate builds lean (all buffers grow cleanly on overflow).
     let (ex_tok_cap, ex_node_cap) = if tiny_lazy_build {
         (ld.n_tokens * 18 / 10 + (1 << 16), ld.n_nodes * 22 / 10 + (1 << 16))
+    } else if lazy_libs_on && non_std_toks * 2 >= ld.n_tokens {
+        // Most pure-expression dependency bodies stay unparsed until lowering reaches them: avoid reserving 3–4.7 GiB
+        // of speculative `Vec` capacity up front on 180–450 crate graphs.
+        (ld.n_tokens * 16 / 10 + (1 << 16), ld.n_nodes * 24 / 10 + (1 << 16))
     } else if opts.bodies && opts.lazy_std_bodies && non_std_toks * 2 >= ld.n_tokens {
         (
             (ld.n_tokens * g.toks.0 / 10).max(ld.n_tokens + non_std_toks * 2) + (1 << 16),
@@ -686,8 +694,14 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         };
         Ok((Some(reserve), Some((prefault, prefault_toks, warm_tables))))
     };
+    // On giant multi-hundred-crate graphs (`> 1M` loaded nodes or `> 5M` tokens) without a shared-world host split,
+    // defer `Cols`/`TokBufs`/`ty::Reserve` allocation until `Tail::fresh(&ctx, &ex)` right before `splice` (after
+    // expansion/body scratch & parsers are freed) so we allocate exact `1.0×` final sizes instead of holding
+    // `2.5+ GiB` of oversized speculative Metal buffers across `expand` and `bodies`.
+    let large_defer_tail = (n_loaded_nodes > 1_000_000 || nt > 5_000_000) && opts.share.is_none();
     let defer_tail_alloc = (defer_gpu_lock && caps.pinned && caps.cpu_threads <= 2 && opts.share.is_none())
-        || (defer_pass1_gpu && opts.share.is_none());
+        || (defer_pass1_gpu && opts.share.is_none())
+        || large_defer_tail;
     let (mut reserve, mut pending_tail) = if defer_tail_alloc {
         (None, None)
     } else {
@@ -725,7 +739,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     } else {
         match &gpu_parser {
             Some(p) => {
-                let mut skip = lazy_std_crates(opts, &map, ex.crates.len());
+                let mut skip = lazy_std_crates(opts, &ld, &map, ex.crates.len());
                 if opts.pm.is_some() {
                     let pm_dep = ex.pm_dependent_crates();
                     if skip.is_empty() {
@@ -827,7 +841,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             let gpu = if defer_pass1_gpu { None } else { gpu_parser.as_ref().map(|p| (&ctx, p)) };
             let room = Some(body_room(opts, &ld));
             let skip = ex.pm_dependent_crates();
-            let lazy = lazy_std_crates(opts, &map, ex.crates.len());
+            let lazy = lazy_std_crates(opts, &ld, &map, ex.crates.len());
             crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early.take(), room, 0, &skip, None, &lazy, &mut || {
                 if defer_pass1_gpu { Ok(()) } else { finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail) }
             })?;
@@ -893,7 +907,10 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
                 let q = concorde_cpu::after_boot();
                 syn.set_qos(q);
                 ex.pool.set_qos_others(q);
-                if pending_tail.is_none() && reserve.is_none() && !(defer_gpu_lock && caps.pinned && caps.cpu_threads <= 2)
+                if pending_tail.is_none()
+                    && reserve.is_none()
+                    && !large_defer_tail
+                    && !(defer_gpu_lock && caps.pinned && caps.cpu_threads <= 2)
                 {
                     let (r, p) = alloc_pending_tail(ctx, caps.has_gpu() && !defer_gpu_lock)?;
                     *reserve = r;
@@ -927,7 +944,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
                 && early.is_none()
                 && let Some(p) = &gpu_parser
             {
-                let mut skip2 = lazy_std_crates(opts, &map, ex.crates.len());
+                let mut skip2 = lazy_std_crates(opts, &ld, &map, ex.crates.len());
                 if let Some((_, done)) = pre_pm_done.as_ref() {
                     if skip2.is_empty() {
                         skip2 = done.clone();
@@ -990,7 +1007,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         } else {
             None
         };
-        let lazy = lazy_std_crates(opts, &map, ex.crates.len());
+        let lazy = lazy_std_crates(opts, &ld, &map, ex.crates.len());
         let done_before = pre_pm_done.as_ref().map(|(n, d)| (*n, d.as_slice()));
         crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, early, room, 0, &[], done_before, &lazy, &mut || {
             finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)
@@ -1013,11 +1030,13 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     }
     {
         let _span = trace::span("front: stop recycling");
-        // Drain background body-parse drop threads (`early`/`deferred`/`late_gpu` Metal & `PageBuf` buffers, already
-        // finished during `expand_in_bodies`/`unknown_names`) before stopping `PageBuf` recycling and allocating
-        // `Tail::fresh` / `resolve` / `collect` Metal tables, eliminating 150–400+ MiB of overlapping peak RSS.
+        // Release expansion scratch + unused spare capacity (`MADV_FREE_REUSABLE`), drain background drop threads,
+        // stop `PageBuf` recycling, and release idle `gpu_parser` Metal scratch buffers BEFORE `Tail::fresh` allocates
+        // `Cols` / `TokBufs` / `ty::Reserve` so peak `phys_footprint` drops dramatically on large workspaces.
+        ex.release_scratch();
         ex.join_bg_drops();
         drop(recycling);
+        drop(ctx.take_scratch());
     }
     finish_tail(&ctx, &mut pending_tail, &mut reserve, &mut tail)?;
     let tail = match tail.take() {
@@ -1029,15 +1048,64 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     world_of(opts, t0, ctx, ld, map, ex, tm, tail, rounds, (None, own), awake.take(), None, side)
 }
 
-/// Mask of expander crates eligible for selective lazy body skipping (`Options::lazy_std_bodies`): only std-graph
-/// crates (`0..STD_GRAPH.len()` in the loader), never user or library crates.
-pub(crate) fn lazy_std_crates(opts: &Options, map: &CrateMap, n_crates: usize) -> Vec<bool> {
+/// Whether non-user dependency library crates also use selective lazy body skipping (`Options::lazy_std_bodies` on
+/// decoupled builds with a user crate; opt-out via `CONCORDE_LAZY_LIB_BODIES=0`).
+pub(crate) fn lazy_lib_bodies_enabled(opts: &Options) -> bool {
+    opts.bodies
+        && opts.lazy_std_bodies
+        && opts.share.is_none()
+        && opts.user.is_some()
+        && std::env::var_os("CONCORDE_LAZY_LIB_BODIES").is_none_or(|v| v != "0")
+}
+
+/// Whether `root` lives inside Cargo's crate registry (`/registry/src/`), matching `concorde-driver::libs::in_registry`.
+pub(crate) fn in_registry(root: &std::path::Path) -> bool {
+    let mut prev_registry = false;
+    for c in root.components() {
+        if let std::path::Component::Normal(s) = c {
+            if prev_registry && s == "src" {
+                return true;
+            }
+            prev_registry = s == "registry";
+        } else {
+            prev_registry = false;
+        }
+    }
+    false
+}
+
+/// Mask of expander crates eligible for selective lazy body skipping (`Options::lazy_std_bodies`): always includes
+/// std-graph crates (`0..STD_GRAPH.len()`), and on decoupled builds with a user crate also includes non-user,
+/// non-proc-macro-host Cargo registry dependencies (`in_registry`) so 100–450-crate workspaces skip eagerly parsing,
+/// expanding, and splicing unreachable pure-expression registry bodies (materialized lock-free on demand by
+/// `Expander::parse_lazy_body_ro`). Local workspace libraries (`own_libs` such as `rustc_*` or workspace member
+/// crates) stay eager because the driver checks them directly alongside the user crate.
+pub(crate) fn lazy_std_crates(opts: &Options, ld: &Loaded, map: &CrateMap, n_crates: usize) -> Vec<bool> {
     if !opts.lazy_std_bodies {
         return vec![];
     }
     let std_n = concorde_load::graph::STD_GRAPH.len();
+    let lazy_libs = lazy_lib_bodies_enabled(opts);
+    // The crate under compilation is always the last `user == true` crate in `ld.crates` (`test_harness` invariant).
+    let user_ld = if lazy_libs { ld.crates.iter().rposition(|c| c.user) } else { None };
     (0..n_crates)
-        .map(|c| map.to_load.get(c).is_some_and(|&ld_c| (ld_c as usize) < std_n))
+        .map(|c| {
+            let Some(&ld_c) = map.to_load.get(c) else { return false };
+            let ld_u = ld_c as usize;
+            if ld_u < std_n {
+                return true;
+            }
+            if !lazy_libs || user_ld == Some(ld_u) {
+                return false;
+            }
+            if opts.pm_host_crates.iter().any(|&lib| ld_u == std_n + lib) {
+                return false;
+            }
+            ld.crates
+                .get(ld_u)
+                .and_then(|cr| ld.files.get(cr.root_file as usize))
+                .is_some_and(|f| in_registry(&f.path))
+        })
         .collect()
 }
 
@@ -1308,5 +1376,92 @@ mod tests {
         assert_eq!(ld.missing_mods, vec![(7, "missing".to_string())]);
         assert_eq!(ld.stats.total_ms, 42.5);
         assert_eq!(ld.target(), concorde_load::TargetSpec::HOST);
+    }
+
+    #[test]
+    fn wave127_lazy_std_crates_only_marks_std_and_registry_deps_lazy() {
+        use concorde_load::output::{CrateRow, FileKind, FileRow, LoadedMeta};
+        assert!(in_registry(std::path::Path::new(
+            "/Users/me/.cargo/registry/src/index.crates.io-1/serde-1.0.0/src/lib.rs"
+        )));
+        assert!(!in_registry(std::path::Path::new("/Users/me/rust/compiler/rustc_ty_utils/src/lib.rs")));
+        assert!(!in_registry(std::path::Path::new("/Users/me/workspace/registry/not_src/lib.rs")));
+
+        let std_n = concorde_load::graph::STD_GRAPH.len();
+        let mut files = Vec::new();
+        let mut crates = Vec::new();
+        let mut push_crate = |name: &str, user: bool, path: &str| {
+            let fidx = files.len() as u32;
+            files.push(FileRow {
+                crate_id: crates.len() as u16,
+                kind: FileKind::Root,
+                module: 0,
+                includer: u32::MAX,
+                level: 0,
+                path: PathBuf::from(path),
+            });
+            crates.push(CrateRow {
+                name: name.into(),
+                edition: 2021,
+                user,
+                root_file: fidx,
+                root_module: 0,
+                deps: vec![],
+                env: vec![],
+                cfgs: vec![],
+            });
+        };
+        for i in 0..std_n {
+            push_crate(&format!("std_{i}"), false, "/sysroot/lib/rustlib/src/rust/library/core/src/lib.rs");
+        }
+        // lib 0: Cargo registry dep -> LAZY
+        push_crate("serde", true, "/Users/me/.cargo/registry/src/index.crates.io-1/serde-1.0.0/src/lib.rs");
+        // lib 1: Cargo registry pm-host dep -> EAGER
+        push_crate("syn", true, "/Users/me/.cargo/registry/src/index.crates.io-1/syn-2.0.0/src/lib.rs");
+        // lib 2: Local workspace own_lib (`rustc_ty_utils`) -> EAGER
+        push_crate("rustc_ty_utils", true, "/Users/me/rust/compiler/rustc_ty_utils/src/lib.rs");
+        // user crate (last `user == true`) -> EAGER (even if under registry/src)
+        push_crate("app", true, "/Users/me/.cargo/registry/src/index.crates.io-1/app-0.1.0/src/main.rs");
+
+        let meta = LoadedMeta {
+            library: PathBuf::from("/sysroot"),
+            target: concorde_load::TargetSpec::HOST,
+            src_len: 0,
+            n_tokens: 0,
+            n_nodes: 0,
+            files,
+            file_start: vec![0],
+            file_tok: vec![0],
+            file_node: vec![],
+            file_err: vec![],
+            crates,
+            modules: vec![],
+            branches: vec![],
+            data: vec![],
+            diags: vec![],
+            missing_mods: vec![],
+        };
+        let ld = Loaded::from_meta(meta).unwrap();
+        let n = ld.crates.len();
+        let map = CrateMap { to_load: (0..n as u32).collect(), to_ex: (0..n as u32).collect() };
+        let mut opts = Options::new("/sysroot");
+        opts.bodies = true;
+        opts.lazy_std_bodies = true;
+        opts.user = Some(concorde_load::UserCrate {
+            name: "app".into(),
+            root: PathBuf::from("/Users/me/.cargo/registry/src/index.crates.io-1/app-0.1.0/src/main.rs"),
+            edition: 2021,
+            debug: false,
+            features: vec![],
+            cfgs: vec![],
+        });
+        opts.pm_host_crates = vec![1];
+
+        let mask = lazy_std_crates(&opts, &ld, &map, n);
+        assert!(mask[..std_n].iter().all(|&b| b), "all std crates must be lazy");
+        assert!(mask[std_n], "registry library dep must be lazy");
+        assert!(!mask[std_n + 1], "pm-host registry dep must stay eager");
+        assert!(!mask[std_n + 2], "local workspace own_lib must stay eager");
+        assert!(!mask[std_n + 3], "user crate under compilation must stay eager");
     }
 }

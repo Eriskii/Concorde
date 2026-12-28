@@ -251,9 +251,6 @@ impl Rw<'_, '_> {
                 return None;
             }
             (t1 - 2, Some(target))
-        } else if braced {
-            // Other braced anonymous consts are not unqualified paths and must not fall through to root-mod search.
-            return None;
         } else {
             (t1, None)
         };
@@ -334,7 +331,7 @@ impl Rw<'_, '_> {
         }
         for idx in start..segs.len() - 1 {
             let mut found = lookup_mod_def(r, cur_cidx, concorde_resolve::consts::NS_TYPE, segs[idx], |_| true);
-            if found.is_none() && idx == 0 && !global && (cast.is_none() || segs.len() > 2) {
+            if found.is_none() && idx == 0 && !global && !braced && (cast.is_none() || segs.len() > 2) {
                 found = find_root_mod(segs[0]).map(|d| d.id);
             }
             let d = found?;
@@ -520,9 +517,7 @@ impl Rw<'_, '_> {
                 {
                     return Some(usize_value(tcx, v));
                 }
-                if (self.values_only || self.d.kind(n) == k::ARRAY_LEN)
-                    && let Some(v) = self.impl_len_const(tcx, n)
-                {
+                if let Some(v) = self.impl_len_const(tcx, n) {
                     return Some(v);
                 }
                 if self.values_only {
@@ -1248,9 +1243,87 @@ pub(super) fn anon_consts(
         rewrite_one(def, w, tcx, &mut impl_self, &mut sites, &mut trefs);
     }
     pred_bound_consts(dump, &paths, facts, w, tcx, &impl_self, memo, &pred_cands, &mut sites);
+    rewrite_shorthand_proj_trefs(w, tcx, memo, &tref_recs);
     opaque_bound_consts(dump, &paths, facts, w, tcx, memo, &mut sites);
     drop(sp);
     sites.extend_from_slice(discr_sites);
     sites
+}
+
+/// Rewrites `tk::ALIAS_PROJ` shorthand projections (`T::Type`) in impl trait refs whose trait arguments came from a
+/// `where` clause rewritten by `pred_bound_consts` (e.g. `impl<T> Cast<T, T::Type> for Proj<{ crate::C }> where T: HasField<{ crate::C }>`),
+/// clearing `iflag::ERROR` once no unevaluated `CK_UNEVAL(EXPR)` arguments remain.
+fn rewrite_shorthand_proj_trefs(
+    w: &mut World,
+    tcx: &mut Tcx,
+    memo: &[u8],
+    tref_recs: &concorde_cpu::FxMap<u32, Vec<usize>>,
+) {
+    fn subst_proj(w: &World, def: u32, tcx: &mut Tcx, memo: &[u8], t: u32, depth: u8) -> u32 {
+        if depth > 8 || t == 0 || t & CONST_TAG != 0 || !has_candidate_with_memo(tcx, t, memo) {
+            return t;
+        }
+        if tcx.kind(t) == tk::ALIAS_PROJ {
+            let assoc = tcx.ent(t)[1];
+            let tr = w.parent(assoc);
+            let mut kids = vec![];
+            tcx.kids(t, &mut kids);
+            for k in &mut kids {
+                *k = subst_proj(w, def, tcx, memo, *k, depth + 1);
+            }
+            if kids.iter().any(|&k| is_cand_arg_memo(tcx, k, memo))
+                && let Some(matched) = w.preds_of(def).iter().find_map(|p| {
+                    if p.kind != concorde_ty::consts::pk::TRAIT || p.b != tr || !valid_list(tcx, p.a) {
+                        return None;
+                    }
+                    let pa = tcx.list(p.a);
+                    if pa.len() != kids.len() || pa.iter().any(|&x| is_cand_arg_memo(tcx, x, memo)) {
+                        return None;
+                    }
+                    kids.iter()
+                        .zip(pa)
+                        .all(|(&k, &a)| is_cand_arg_memo(tcx, k, memo) || k == a)
+                        .then(|| pa.to_vec())
+                })
+            {
+                return tcx.rebuild(t, &matched);
+            }
+            return tcx.rebuild(t, &kids);
+        }
+        let mut kids = vec![];
+        tcx.kids(t, &mut kids);
+        if kids.is_empty() {
+            return t;
+        }
+        let mut changed = false;
+        for k in &mut kids {
+            let nk = subst_proj(w, def, tcx, memo, *k, depth + 1);
+            if nk != *k {
+                *k = nk;
+                changed = true;
+            }
+        }
+        if changed { tcx.rebuild(t, &kids) } else { t }
+    }
+    for (&def, ris) in tref_recs {
+        for &ri in ris {
+            let tref = w.impls[ri].tref;
+            if tref == 0 || tref == u32::MAX || !valid_list(tcx, tref) {
+                continue;
+            }
+            let l = tcx.list(tref).to_vec();
+            if !l.iter().any(|&x| is_cand_arg_memo(tcx, x, memo)) {
+                continue;
+            }
+            let nl: Vec<u32> = l.iter().map(|&x| subst_proj(w, def, tcx, memo, x, 0)).collect();
+            if nl != l {
+                let rec = &mut w.impls[ri];
+                rec.tref = tcx.intern_list(&nl);
+                if nl.iter().all(|&x| !is_cand_arg_memo(tcx, x, memo)) {
+                    rec.flags &= !concorde_ty::index::iflag::ERROR;
+                }
+            }
+        }
+    }
 }
 

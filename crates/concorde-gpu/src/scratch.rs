@@ -21,6 +21,40 @@ use std::sync::{Mutex, OnceLock, mpsc};
 pub(crate) use crate::buffer::RawBuffer;
 use crate::context::{CommandBatch, GpuBuffer, MetalContext};
 
+/// Default maximum idle bytes retained in a `MetalContext`'s `ScratchPool` across completed batches (`256 MiB`).
+/// Normal crates stay well under this cap (100% reuse, zero throughput loss), while 200–450 crate whole-program
+/// builds (`rustc-main`, `makima`) never hoard multi-GiB of stale `IOAccelerator` `MTLBuffer`s between stages.
+/// Override via `CONCORDE_GPU_SCRATCH_MAX_MB` (in MiB; `0` disables cross-batch pooling).
+const DEFAULT_MAX_IDLE_BYTES: usize = 256 << 20;
+
+fn max_idle_bytes() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("CONCORDE_GPU_SCRATCH_MAX_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(DEFAULT_MAX_IDLE_BYTES, |mb| mb.saturating_mul(1 << 20))
+    })
+}
+
+/// Immediately marks exclusively-owned, completed buffers purgeable-empty (reclaiming XNU `ri_phys_footprint` on the
+/// spot) and drops them (asynchronously on `concorde-gpu-reaper` when `>= 4 MiB` to stay off the critical path).
+fn release_dead_buffers(bufs: Vec<RawBuffer>) {
+    if bufs.is_empty() {
+        return;
+    }
+    let mut total = 0usize;
+    for b in &bufs {
+        b.mark_purgeable_empty();
+        total = total.saturating_add(b.length());
+    }
+    if total >= (4 << 20) {
+        drop_scratch_async(bufs);
+    } else {
+        drop(bufs);
+    }
+}
+
 /// Counters for the context-wide scratch pool.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScratchStats {
@@ -36,21 +70,58 @@ pub struct ScratchStats {
 #[derive(Default)]
 pub(crate) struct ScratchPool {
     free: Vec<RawBuffer>,
+    idle_bytes: usize,
     stats: ScratchStats,
 }
 
 impl ScratchPool {
     pub(crate) fn release(&mut self, buffers: Vec<RawBuffer>) {
-        self.free.extend(buffers);
+        self.release_with_cap(buffers, max_idle_bytes());
+    }
+
+    fn release_with_cap(&mut self, buffers: Vec<RawBuffer>, cap: usize) {
+        let mut evicted = Vec::new();
+        for b in buffers {
+            let len = b.length();
+            if len > cap {
+                evicted.push(b);
+            } else {
+                self.idle_bytes = self.idle_bytes.saturating_add(len);
+                self.free.push(b);
+            }
+        }
+        // Evict oldest idle buffers first (FIFO) until `idle_bytes <= cap` so consecutive batches in the same stage
+        // keep their hot working set while stale multi-100 MiB buffers from earlier stages are freed immediately.
+        let mut drop_prefix = 0usize;
+        while self.idle_bytes > cap && drop_prefix < self.free.len() {
+            self.idle_bytes = self.idle_bytes.saturating_sub(self.free[drop_prefix].length());
+            drop_prefix += 1;
+        }
+        if drop_prefix > 0 {
+            evicted.extend(self.free.drain(..drop_prefix));
+        }
+        release_dead_buffers(evicted);
+    }
+
+    fn take_from_free(&mut self, class: usize, max_mult: usize) -> Option<RawBuffer> {
+        let raw = take_best_fit(&mut self.free, class, max_mult)?;
+        self.idle_bytes = self.idle_bytes.saturating_sub(raw.length());
+        Some(raw)
     }
 
     pub(crate) fn stats(&self) -> ScratchStats {
         ScratchStats { pooled_buffers: self.free.len(), ..self.stats }
     }
 
+    pub(crate) fn idle_bytes(&self) -> usize {
+        self.idle_bytes
+    }
+
     pub(crate) fn trim(&mut self) {
-        self.free.clear();
+        let free = std::mem::take(&mut self.free);
+        self.idle_bytes = 0;
         self.stats = ScratchStats::default();
+        release_dead_buffers(free);
     }
 }
 
@@ -119,14 +190,14 @@ impl MetalContext {
         let raw = if let Some(raw) = take_best_fit(&mut leases.idle, class, 2) {
             pool.stats.reused += 1;
             raw
-        } else if let Some(raw) = take_best_fit(&mut pool.free, class, 2) {
+        } else if let Some(raw) = pool.take_from_free(class, 2) {
             pool.stats.reused += 1;
             leases.all.push(raw.clone());
             raw
         } else if let Some(raw) = (class >= (64 << 10)).then(|| take_best_fit(&mut leases.idle, class, 4)).flatten() {
             pool.stats.reused += 1;
             raw
-        } else if let Some(raw) = (class >= (64 << 10)).then(|| take_best_fit(&mut pool.free, class, 4)).flatten() {
+        } else if let Some(raw) = (class >= (64 << 10)).then(|| pool.take_from_free(class, 4)).flatten() {
             pool.stats.reused += 1;
             leases.all.push(raw.clone());
             raw
@@ -146,9 +217,21 @@ impl MetalContext {
         self.pool.borrow().stats()
     }
 
-    /// Frees every idle pooled buffer. Buffers leased to a batch that has not completed are unaffected.
+    /// Total idle bytes currently retained in the context-wide scratch pool.
+    pub fn idle_scratch_bytes(&self) -> usize {
+        self.pool.borrow().idle_bytes()
+    }
+
+    /// Frees every idle pooled buffer, immediately marking Metal buffers `MTLPurgeableState::Empty` (reclaiming XNU
+    /// `ri_phys_footprint` on the spot) and dropping `>= 4 MiB` batches off the critical path. Buffers leased to a
+    /// batch that has not completed are unaffected.
     pub fn trim_scratch(&self) {
         self.pool.borrow_mut().trim();
+    }
+
+    /// Alias for [`Self::trim_scratch`]: immediately reclaims all idle scratch buffers between pipeline sub-stages.
+    pub fn clear_scratch(&self) {
+        self.trim_scratch();
     }
 
     /// Takes every idle pooled buffer out of the pool, as `trim_scratch` does, but for the caller to free (drop) on
@@ -157,6 +240,7 @@ impl MetalContext {
     pub fn take_scratch(&self) -> IdleScratch {
         let mut pool = self.pool.borrow_mut();
         let free = std::mem::take(&mut pool.free);
+        pool.idle_bytes = 0;
         pool.stats = ScratchStats::default();
         IdleScratch(free)
     }
@@ -205,11 +289,46 @@ impl IdleScratch {
 
 impl Drop for IdleScratch {
     fn drop(&mut self) {
-        if self.bytes() >= (4 << 20) {
-            let bufs = std::mem::take(&mut self.0);
-            drop_scratch_async(bufs);
-        }
+        release_dead_buffers(std::mem::take(&mut self.0));
     }
 }
 
 pub(crate) type SharedPool = Rc<RefCell<ScratchPool>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_pool_caps_idle_bytes_and_evicts_oldest() {
+        let mut pool = ScratchPool::default();
+        let cap = 256 << 10; // 256 KiB cap for fast unit test
+        let b1 = RawBuffer::alloc_host(128 << 10).unwrap();
+        let b2 = RawBuffer::alloc_host(128 << 10).unwrap();
+        let b3 = RawBuffer::alloc_host(128 << 10).unwrap();
+        let huge = RawBuffer::alloc_host(512 << 10).unwrap();
+
+        pool.release_with_cap(vec![b1, b2], cap);
+        assert_eq!(pool.stats().pooled_buffers, 2);
+        assert_eq!(pool.idle_bytes(), 256 << 10);
+
+        // Adding a 3rd 128 KiB buffer evicts the oldest so total stays <= 256 KiB.
+        pool.release_with_cap(vec![b3], cap);
+        assert_eq!(pool.stats().pooled_buffers, 2);
+        assert_eq!(pool.idle_bytes(), 256 << 10);
+
+        // A single buffer larger than `cap` is evicted immediately without displacing warm buffers.
+        pool.release_with_cap(vec![huge], cap);
+        assert_eq!(pool.stats().pooled_buffers, 2);
+        assert_eq!(pool.idle_bytes(), 256 << 10);
+
+        // Taking a buffer decrements `idle_bytes` accurately.
+        let taken = pool.take_from_free(128 << 10, 2).expect("must reuse pooled buffer");
+        assert_eq!(taken.length(), 128 << 10);
+        assert_eq!(pool.idle_bytes(), 128 << 10);
+
+        pool.trim();
+        assert_eq!(pool.stats().pooled_buffers, 0);
+        assert_eq!(pool.idle_bytes(), 0);
+    }
+}

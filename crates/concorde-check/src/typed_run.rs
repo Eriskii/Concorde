@@ -1058,6 +1058,9 @@ pub fn run_typed_shared<'w>(
         drop(graves);
     });
     crate::gpu2::co_check::report_stats(n);
+    if gpu_on && dst.n_ents() > (1 << 18) {
+        crate::gpu2::co_check::trim_large_gpu_tables();
+    }
     let setup_ms = *setup.lock().unwrap();
     let run = TypedRun {
         typed: vec![],

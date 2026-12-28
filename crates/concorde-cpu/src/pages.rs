@@ -115,6 +115,25 @@ pub(crate) fn cache_take_recycled(session: u32) -> Vec<(usize, usize)> {
     out.into_iter().map(|(a, l, _)| (a, l)).collect()
 }
 
+/// Unmaps any unclaimed prefaulted (`session == 0`) regions still sitting in `CACHE` so unused boot-window mappings
+/// return their physical pages to the OS after `front` finishes.
+pub fn purge_page_cache() {
+    if CACHE_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let unused: Vec<(usize, usize)> = {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let (out, keep): (Vec<_>, Vec<_>) = cache.drain(..).partition(|e| e.2 == 0);
+        *cache = keep;
+        CACHE_LEN.store(cache.len(), Ordering::Release);
+        out.into_iter().map(|(a, l, _)| (a, l)).collect()
+    };
+    for (addr, len) in unused {
+        // SAFETY: unclaimed prefaulted anonymous mapping owned solely by `CACHE`.
+        unsafe { libc::munmap(addr as *mut libc::c_void, len) };
+    }
+}
+
 /// Number of prefaulted regions nobody has taken yet.
 #[cfg(test)]
 pub(crate) fn prefaulted_regions() -> usize {

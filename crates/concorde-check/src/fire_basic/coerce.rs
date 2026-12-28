@@ -263,6 +263,21 @@ impl Chk<'_> {
             {
                 return Fire::Wait;
             }
+            // Local whose `for`/`match`/`if let` pattern binding, iterator-item projection, or deref/field/index
+            // expr (`*pkg` -> `*const Pkg`, `cur_mod = submod`, `*p = found` in `wesl`) is still live: wait before
+            // unifying (even when `expected`) so `&Cow<str>` / `&&T` / `&T` coerces to `&str` / `&T` / `*const T`.
+            if matches!(self.kind(to0), tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT)
+                && self.phase < 2
+                && (self.local_pat_live(bi, p.node)
+                    || self.local_pending(bi, p.node)
+                    || self.proj_decides(p.body, from)
+                    || (matches!(self.node_kind(g), k::E_UNARY | k::E_FIELD | k::E_INDEX)
+                        && self.has_live_pend(p.body, |_, _, q| {
+                            q.node == g && matches!(q.kind, pk::DEREF | pk::UNOP | pk::FIELD | pk::INDEX)
+                        })))
+            {
+                return Fire::Wait;
+            }
             if expected {
                 if is_call_node {
                     self.inf.drain_own(&mut self.s.tcx);
@@ -303,19 +318,24 @@ impl Chk<'_> {
                 {
                     return Fire::Wait;
                 }
+                // Assignment `*p = found` where both LHS (`pk::DEREF`/`FIELD`/`INDEX`) and RHS (`local_pending`)
+                // are still infer vars in phase 1: wait so `&&T -> &T` deref coercion isn't destroyed by `?rhs = ?lhs`.
+                if self.is_infer(to0)
+                    && p.c == cm::ASSIGN
+                    && (self.pat_hold
+                        || self.local_pending(bi, p.node)
+                        || self.has_live_pend(p.body, |s, _, q| {
+                            matches!(q.kind, pk::DEREF | pk::FIELD | pk::INDEX)
+                                && s.shallow(s.ty[q.node as usize]) == to0
+                        }))
+                {
+                    return Fire::Wait;
+                }
                 // Untyped closure param passed to a `&T` parameter (`expr.rs:3370`: `.filter(|field| f(field))`):
                 // wait through `pat_hold` so `.filter` binds `field: &&T` before deref-coercing to `&T`.
                 if self.pat_hold
                     && matches!(self.kind(to0), tk::REF | tk::REF_MUT)
                     && self.is_untyped_closure_param(bi, p.node)
-                {
-                    return Fire::Wait;
-                }
-                // Local whose `for`/`match` pattern binding or iterator-item projection is still live
-                // (`link.rs:2362`: `for obj in ...`): wait so `&Cow<str>` deref-coerces to `&str`.
-                if !self.is_infer(to0)
-                    && matches!(self.kind(to0), tk::REF | tk::REF_MUT)
-                    && (self.local_pat_live(bi, p.node) || self.proj_decides(p.body, from))
                 {
                     return Fire::Wait;
                 }
@@ -446,6 +466,15 @@ impl Chk<'_> {
         if matches!(p.c, cm::EXPECT | cm::DECIDED_EARLIER | cm::ASSIGN)
             && (self.phase == 0 || (matches!(p.c, cm::DECIDED_EARLIER | cm::ASSIGN) && self.pat_hold))
             && may_coerce
+        {
+            return Fire::Wait;
+        }
+        if self.phase < 2
+            && p.c == cm::ASSIGN
+            && may_coerce
+            && self.has_live_pend(p.body, |s, _, q| {
+                matches!(q.kind, pk::DEREF | pk::FIELD | pk::INDEX) && s.shallow(s.ty[q.node as usize]) == to
+            })
         {
             return Fire::Wait;
         }

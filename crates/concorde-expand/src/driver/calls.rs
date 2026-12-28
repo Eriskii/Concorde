@@ -237,9 +237,11 @@ impl Expander {
                 }
             }
         };
-        if self.macros[m as usize].builtin == builtins::BI_ASM
-            && builtins::asm::has_unresolved_template_macro(self, &call, memo)
-        {
+        let builtin = self.macros[m as usize].builtin;
+        if held && builtin != 0 && builtins::has_held_pm_arg(self, builtin, &call) {
+            return Found::Later;
+        }
+        if builtin == builtins::BI_ASM && builtins::asm::has_unresolved_template_macro(self, &call, memo) {
             return Found::Later;
         }
         let has_docs = self.macros[m as usize].builtin == 0

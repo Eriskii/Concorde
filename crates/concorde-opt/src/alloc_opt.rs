@@ -14899,8 +14899,15 @@ fn is_env_falsy(val: &str) -> bool {
         || val.eq_ignore_ascii_case("no")
 }
 
-/// Evaluates an `-O3`+ default-ON feature gate with explicit opt-out (`<KEY>=0|off|false|no` or
-/// `<NO_KEY>` set to any non-falsy value) and `-O2` explicit opt-in (`<KEY>=1|on|true|yes|...`).
+/// Returns `true` strictly for speed-oriented `-O3` (`3`) and `-O4` (`4`) modes, EXCLUDING size modes
+/// `-Os` (`5`) and `-Oz` (`6`) so size-optimized builds never run code-expanding `-O3`+ passes by default!
+#[inline]
+pub const fn is_speed_o3_mode(opt_mode: u8) -> bool {
+    matches!(opt_mode, 3 | 4)
+}
+
+/// Evaluates an `-O3`/`-O4` default-ON feature gate with explicit opt-out (`<KEY>=0|off|false|no` or
+/// `<NO_KEY>` set to any non-falsy value) and `-O2`/`-Os`/`-Oz` explicit opt-in (`<KEY>=1|on|true|yes|...`).
 pub(crate) fn env_default_on_at_o3(opt_mode: u8, val: Option<&str>, no_val: Option<&str>) -> bool {
     if opt_mode < 2 {
         return false;
@@ -14911,7 +14918,7 @@ pub(crate) fn env_default_on_at_o3(opt_mode: u8, val: Option<&str>, no_val: Opti
     match val {
         Some(s) if is_env_falsy(s) => false,
         Some(_) => true,
-        None => opt_mode >= 3,
+        None => is_speed_o3_mode(opt_mode),
     }
 }
 
@@ -14991,7 +14998,7 @@ pub fn run_pre_rodata(
     {
         ctx.slab_layout = Some(layout);
         if let MtGuardKind::LocalLatch { mt_flag_off } = layout.mt_guard {
-            if explicit_atomics || (opt_mode >= 3 && !disable_atomics && is_safe_default_on_local_latch(fns, m, elf_lib))
+            if explicit_atomics || (is_speed_o3_mode(opt_mode) && !disable_atomics && is_safe_default_on_local_latch(fns, m, elf_lib))
             {
                 ctx.mt_guard = Some(layout.mt_guard);
                 ctx.mt_flag_off = Some(mt_flag_off);
@@ -15001,7 +15008,7 @@ pub fn run_pre_rodata(
         }
         return ctx;
     }
-    if opt_mode < 3 {
+    if !is_speed_o3_mode(opt_mode) {
         return ctx;
     }
     let default_on_local_latch = !disable_atomics && is_safe_default_on_local_latch(fns, m, elf_lib);
@@ -15060,8 +15067,8 @@ pub fn run_pre_stage3(
     let masks = scan_module_alloc_masks(fns, &syms);
     let masks_ref: &[u8] = &masks;
 
-    // 1. I-08a + I-08b: Fixed-size heap-to-stack promotion & dynamic SBO (at `-O3`+).
-    out.heap = promote_heap_to_stack_module_with_masks(fns, m, fn_attrs, opt_mode >= 3, &syms, masks_ref);
+    // 1. I-08a + I-08b: Fixed-size heap-to-stack promotion & dynamic SBO (strictly `-O3`/`-O4`, not `-Os`/`-Oz`!).
+    out.heap = promote_heap_to_stack_module_with_masks(fns, m, fn_attrs, is_speed_o3_mode(opt_mode), &syms, masks_ref);
 
     // 2. I-09a: Per-object non-escaping local atomic elision (100% sound in all modes!).
     let imports_ref: &[String] = &m.imports;
@@ -15343,8 +15350,8 @@ pub fn run_post_inline(
         return out;
     }
 
-    // 1. I-08a + I-08b: Heap-to-stack promotion & dynamic SBO (at `-O3`+ enable SBO too).
-    out.heap = promote_heap_to_stack_module(fns, m, fn_attrs, opt_mode >= 3);
+    // 1. I-08a + I-08b: Heap-to-stack promotion & dynamic SBO (strictly `-O3`/`-O4`, not `-Os`/`-Oz`!).
+    out.heap = promote_heap_to_stack_module(fns, m, fn_attrs, is_speed_o3_mode(opt_mode));
 
     // 2. I-09a: Per-object non-escaping local atomic elision (always 100% sound!).
     let imports_ref: &[String] = &m.imports;
@@ -15380,7 +15387,7 @@ pub fn run_post_inline(
         ThreadingMode::StaticSingleThreaded => {
             out.atomics.add(elide_st_atomics_static(fns));
         }
-        ThreadingMode::GuardedDynamic if opt_mode >= 3 => {
+        ThreadingMode::GuardedDynamic if is_speed_o3_mode(opt_mode) => {
             let existing_flag = slab_layout.map(|l| l.mt_flag_off);
             let (_, g_stats) = instrument_and_elide_guarded_atomics(fns, m, elf_lib, existing_flag);
             out.atomics.add(g_stats);
@@ -27098,5 +27105,32 @@ mod tests {
                 rdl_dealloc(addr as *mut u8, sz, al);
             }
         }
+    }
+
+    #[test]
+    fn wave134b_size_modes_os_oz_disable_o3_default_slab_and_prefetch() {
+        // `-O0` (0), `-O1` (1), `-O2` (2), `-Os` (5), `-Oz` (6) MUST NOT enable `-O3`/`-O4` default-ON gates!
+        assert!(!is_speed_o3_mode(0));
+        assert!(!is_speed_o3_mode(1));
+        assert!(!is_speed_o3_mode(2));
+        assert!(is_speed_o3_mode(3));
+        assert!(is_speed_o3_mode(4));
+        assert!(!is_speed_o3_mode(5)); // -Os
+        assert!(!is_speed_o3_mode(6)); // -Oz
+
+        for &m in &[0u8, 1, 2, 5, 6] {
+            assert!(!env_default_on_at_o3(m, None, None), "mode {m} must default OFF");
+        }
+        for &m in &[3u8, 4] {
+            assert!(env_default_on_at_o3(m, None, None), "mode {m} must default ON");
+            assert!(!env_default_on_at_o3(m, Some("0"), None), "mode {m} explicit opt-out");
+            assert!(!env_default_on_at_o3(m, None, Some("1")), "mode {m} NO_* opt-out");
+        }
+        // Explicit opt-in still works for `-O2`, `-Os`, `-Oz` (`opt_mode >= 2`), never `-O0`/`-O1`:
+        for &m in &[2u8, 5, 6] {
+            assert!(env_default_on_at_o3(m, Some("1"), None), "mode {m} explicit opt-in");
+        }
+        assert!(!env_default_on_at_o3(0, Some("1"), None));
+        assert!(!env_default_on_at_o3(1, Some("1"), None));
     }
 }

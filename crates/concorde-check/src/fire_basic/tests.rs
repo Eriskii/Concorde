@@ -2622,6 +2622,101 @@ mod m_wesl_try_fold {
         false
     }
 }
+
+// 40. zerocopy-0.8.66 (`src/impls.rs:1199:9`): macro call `{ crate::zc_ident_id!($CurrI) }` inside `CONST_ARG`
+// of `impl HasField` inside `const _: () = unsafe { ... };` must fold expanded `E_LIT` child tokens (`0` vs `1`).
+#[macro_export]
+macro_rules! zc_ident_id {
+    ($field:ident) => { 99i128 };
+    ($field:literal) => { $field };
+}
+mod m_zerocopy_macro_const_arg {
+    pub trait Foo { fn is_safe(_: &Self) -> bool { true } }
+    pub trait HasField<Client, Vis, const VARIANT_ID: i128, const FIELD_ID: i128> {
+        type Type: ?Sized;
+    }
+    pub struct Ptr<'a, T: ?Sized>(&'a T);
+    impl<'a, T: ?Sized> Ptr<'a, T> {
+        pub fn project<Client, Vis, const V: i128, const F: i128>(self) -> &'a T::Type
+        where T: HasField<Client, Vis, V, F> { unreachable!() }
+    }
+    macro_rules! impl_tuple {
+        ($($T:ident $I:tt),+ $(,)?) => { impl_tuple!(@all [] [$($T $I)+]); };
+        (@all [$($head_T:ident $head_I:tt)*] [$next_T:ident $next_I:tt $($tail:tt)*]) => {
+            impl<$($head_T: Foo,)* $next_T: Foo> Foo for ($($head_T,)* $next_T,) {
+                fn is_safe(_: &Self) -> bool {
+                    let p: Ptr<'_, Self> = unreachable!();
+                    $(Foo::is_safe(p.project::<(), _, { crate::ZC_STRUCT_VARIANT_ID }, { crate::zc_ident_id!($head_I) }>()) &&)*
+                        Foo::is_safe(p.project::<(), _, { crate::ZC_STRUCT_VARIANT_ID }, { crate::zc_ident_id!($next_I) }>())
+                }
+            }
+            impl_tuple!(@variants [$($head_T $head_I)* $next_T $next_I] [] [$($head_T $head_I)* $next_T $next_I]);
+            impl_tuple!(@all [$($head_T $head_I)* $next_T $next_I] [$($tail)*]);
+        };
+        (@all [$($head_T:ident $head_I:tt)*] []) => {};
+        (@variants [$($AllT:ident $AllI:tt)+] [$($BeforeT:ident)*] [$CurrT:ident $CurrI:tt $($AfterT:ident $AfterI:tt)*]) => {
+            unsafe impl<Client, $($AllT),+> HasField<Client, (), { crate::ZC_STRUCT_VARIANT_ID }, { crate::zc_ident_id!($CurrI) }> for ($($AllT,)+) {
+                type Type = $CurrT;
+            }
+            impl_tuple!(@variants [$($AllT $AllI)+] [$($BeforeT)* $CurrT] [$($AfterT $AfterI)*]);
+        };
+        (@variants [$($AllT:ident $AllI:tt)+] [$($BeforeT:ident)*] []) => {};
+    }
+    const _: () = unsafe {
+        impl_tuple! { A 0, B 1 };
+    };
+    impl Foo for u8 {}
+    impl Foo for u16 {}
+    pub fn check_tuple2_is_safe<A: Foo, B: Foo>(x: &(A, B)) -> bool {
+        let p = Ptr(x);
+        Foo::is_safe(p.project::<(), _, { crate::ZC_STRUCT_VARIANT_ID }, { crate::zc_ident_id!(0) }>())
+            && Foo::is_safe(p.project::<(), _, { crate::ZC_STRUCT_VARIANT_ID }, { crate::zc_ident_id!(1) }>())
+    }
+}
+
+// 41. unsynn-0.3.0 (`src/combinator.rs:400`): explicit turbofish `Either::<A, B>::First(...)` fills omitted trailing defaults.
+mod m_unsynn_enum_defaults {
+    pub struct Inv;
+    pub enum Either<A, B, C = Inv, D = Inv> {
+        First(A),
+        Second(B),
+        Third(C),
+        Fourth(D),
+    }
+    impl<A, B, C, D> Either<A, B, C, D> {
+        pub fn into2<T>(self) -> T where A: Into<T>, B: Into<T> {
+            match self {
+                Either::First(a) => a.into(),
+                Either::Second(b) => b.into(),
+                _ => unreachable!(),
+            }
+        }
+    }
+    pub fn unsynn_either_into2() -> u64 {
+        let either = Either::<u32, u64>::First(42u32);
+        either.into2()
+    }
+}
+
+// 42. referencing-0.33.0 (`src/meta.rs:84,153`): `Lazy::new(|| [("...", &*DRAFT4)])` array-of-tuples closure body
+// propagates expected type into tuple elements so `&Arc<Value>` deref-coerces to `&Value`.
+mod m_referencing_lazy_array {
+    use core::ops::Deref;
+    use std::sync::Arc;
+    pub struct Value(pub u32);
+    pub struct MyLazy<T, F = fn() -> T>(core::marker::PhantomData<(T, F)>);
+    impl<T, F> MyLazy<T, F> {
+        pub const fn new(_f: F) -> MyLazy<T, F> { Self(core::marker::PhantomData) }
+    }
+    impl<T, F: FnOnce() -> T> Deref for MyLazy<T, F> {
+        type Target = T;
+        fn deref(&self) -> &T { unreachable!() }
+    }
+    pub static DRAFT4: MyLazy<Arc<Value>> = MyLazy::new(|| Arc::new(Value(4)));
+    pub fn referencing_lazy_meta() -> MyLazy<[(&'static str, &'static Value); 1]> {
+        MyLazy::new(|| [("draft4", &*DRAFT4)])
+    }
+}
 "#;
     let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
     let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -2686,6 +2781,9 @@ mod m_wesl_try_fold {
         "w122_chk::m_zerocopy_const_proj::zerocopy_tuple_and_union_proj",
         "w122_chk::m_wesl_try_fold::resolve_pkg_and_mod",
         "w122_chk::m_wesl_try_fold::test_wesl_exact",
+        "w122_chk::m_zerocopy_macro_const_arg::check_tuple2_is_safe",
+        "w122_chk::m_unsynn_enum_defaults::unsynn_either_into2",
+        "w122_chk::m_referencing_lazy_array::referencing_lazy_meta",
     ]
     .into_iter()
     .map(String::from)
@@ -2735,6 +2833,7 @@ mod m_wesl_try_fold {
         "::m_bitvec_macro::bitvec_ty_macro_const",
         "::m_cbi::concat_u128_u64",
         "::m_zerocopy_const_proj::zerocopy_tuple_and_union_proj",
+        "::m_zerocopy_macro_const_arg::check_tuple2_is_safe",
     ] {
         let bi = user_paths.iter().position(|p| p.ends_with(suffix)).unwrap();
         for (ni, &t) in typed[bi].ty.iter().enumerate() {

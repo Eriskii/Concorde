@@ -12856,9 +12856,9 @@ fn mt_safe_insert_pos(f: &SsaFn, bb: BlockId, earliest_site: Option<usize>) -> u
     earliest_site.unwrap_or(insts.len()).min(first_lpad)
 }
 
-/// Wave 133: Returns `true` iff `start` can reach a normal `Terminator::Ret` without entering any block in `sites`.
-/// Used on macOS (where `_tlv_get_addr` is an indirect `blr x16` call that kills shrink-wrapping!) to avoid
-/// hoisting `_tlv_get_addr` into `BlockId::ENTRY` for `<= 2` conditional non-loop sites (e.g. `Drop` of 2 empty `Vec`s).
+/// Wave 133+135: Returns `true` iff `start` can reach a normal `Terminator::Ret` without entering any block in `sites`.
+/// Used on macOS (where `_tlv_get_addr` is an indirect `blr x16` call that kills shrink-wrapping!) to guarantee
+/// ZERO speculative `_tlv_get_addr` hoisting onto non-allocating fast paths (cache hits, empty Drops, early returns).
 fn can_reach_ret_avoiding_blocks(f: &SsaFn, start: BlockId, sites: &FxSet<BlockId>) -> bool {
     if sites.contains(&start) {
         return false;
@@ -12878,6 +12878,89 @@ fn can_reach_ret_avoiding_blocks(f: &SsaFn, start: BlockId, sites: &FxSet<BlockI
                 stack.push(s);
             }
         });
+    }
+    false
+}
+
+/// Wave 135 (`#3690` `rustc_middle` forensic A/B): Returns `true` iff at least one loop-resident slab block in
+/// `sites` (`loop_depth >= 1`) executes UNCONDITIONALLY on every iteration of its natural loop (i.e. NO cycle
+/// staying at `loop_depth >= ld` from that loop's header back to a backedge predecessor can avoid `sites`).
+///
+/// Distinguishes:
+/// - **Unconditional allocator loops** (`for i in 0..n { alloc(); dealloc(); }`) -> returns `true` (hoisting
+///   `_tlv_get_addr` outside the loop saves `n - 1` indirect calls!).
+/// - **Cold conditional grow/drop inside a loop** (`for x in iter { if len == cap { grow(); } push(x); }`) ->
+///   returns `false` (the hot loop body cycles without touching `sites`, so hoisting `_tlv_get_addr` before the
+///   loop would penalize 100% of calls!).
+fn has_unconditional_loop_site(f: &SsaFn, dom: &DomTree, preds: &[Vec<BlockId>], sites: &FxSet<BlockId>) -> bool {
+    let n = f.blocks.len();
+    let mut checked_hdrs: FxSet<BlockId> = FxSet::default();
+    for &s in sites {
+        let ld = f.blocks[s.index()].loop_depth;
+        if ld == 0 {
+            continue;
+        }
+        // Walk up dominators within `loop_depth >= ld` to find the enclosing natural loop header `h`
+        // (the first dominator that has a backedge predecessor `p` dominated by `h`).
+        let mut cur = s;
+        let mut hdr_opt: Option<BlockId> = None;
+        loop {
+            if preds[cur.index()].iter().any(|&p| dom.dominates(cur, p)) {
+                hdr_opt = Some(cur);
+                break;
+            }
+            let p = dom.idom[cur.index()];
+            if p == u32::MAX || p == cur.0 {
+                break;
+            }
+            let pb = BlockId(p);
+            if f.blocks[pb.index()].loop_depth < ld {
+                break;
+            }
+            cur = pb;
+        }
+        let Some(hdr) = hdr_opt else { continue };
+        if !checked_hdrs.insert(hdr) {
+            continue;
+        }
+        if sites.contains(&hdr) {
+            return true;
+        }
+        // Collect all backedge predecessors of `hdr`.
+        let mut backedge_preds = vec![false; n];
+        let mut any_be = false;
+        for &p in &preds[hdr.index()] {
+            if dom.dominates(hdr, p) {
+                backedge_preds[p.index()] = true;
+                any_be = true;
+            }
+        }
+        if !any_be {
+            continue;
+        }
+        // BFS from `hdr` staying inside `loop_depth >= hdr_ld` while avoiding `sites`:
+        // if we CANNOT reach any backedge predecessor `p`, every full loop iteration MUST pass through `sites`!
+        let hdr_ld = f.blocks[hdr.index()].loop_depth;
+        let mut visited = vec![false; n];
+        let mut stack = vec![hdr];
+        visited[hdr.index()] = true;
+        let mut can_bypass = false;
+        while let Some(bb) = stack.pop() {
+            if backedge_preds[bb.index()] {
+                can_bypass = true;
+                break;
+            }
+            f.blocks[bb.index()].term.for_each_succ(|succ| {
+                let si = succ.index();
+                if !visited[si] && !sites.contains(&succ) && f.blocks[si].loop_depth >= hdr_ld {
+                    visited[si] = true;
+                    stack.push(succ);
+                }
+            });
+        }
+        if !can_bypass {
+            return true;
+        }
     }
     false
 }
@@ -12932,7 +13015,12 @@ fn inline_mt_tls_slab_fast_paths(
                     bank_sites.push((bb, ii, fk, c, ld));
                 }
             } else if let Some(c_old_opt) = classify_dyn_realloc_call(f, inst, syms, &cval, true) {
-                if ld >= 1 || c_old_opt.is_some() || is_dyn_inline_fn {
+                // Wave 135 (`#3690` `ThinVec<PathSegment>::push` disassembly): Doubling `ThinVec`/`Vec`/`RawVec`
+                // (`ld == 0` with dynamic `old_size`, `c_old_opt == None`) crosses a slab class ~99% of the time,
+                // so inlining the 12-insn same-class check bloats hot push/grow paths by +48..64 B and double-checks
+                // before falling through to L1-hot `___rdl_realloc`! Only inline `DynRealloc` when `old_size` is
+                // compile-time constant (6-insn zero-LUT check) OR inside a loop (`ld >= 1`).
+                if ld >= 1 || c_old_opt.is_some() {
                     dyn_realloc_sites.push((bb, ii, c_old_opt, ld));
                 }
             } else if let Some(dfk) = classify_dyn_slab_fast_call(f, inst, syms, &cval) {
@@ -12943,9 +13031,10 @@ fn inline_mt_tls_slab_fast_paths(
         }
     }
 
-    // Step 1: Decide whether to hoist `my_bank = *GlobalAddr(Tls(tlv_idx))` at `ENTRY`.
+    // Step 1: Decide whether to hoist `my_bank = *GlobalAddr(Tls(tlv_idx))` at `bank_lca`.
     // Hoist on macOS whenever `>= 1` loop site OR `>= 2` alloc/dealloc sites (saves >= 1 call net of Darwin
-    // TLV lookup AND unlocks `I-02` `x26`/`x27` TLS bank pinning across callers; 1-site non-loop stays out-of-line!).
+    // TLV lookup; 1-site non-loop stays out-of-line!). Further filtered below by Wave 135's zero-speculation
+    // post-dominance + unconditional-loop-site check!
     let has_loop_site = bank_sites.iter().any(|s| s.4 >= 1) || dyn_sites.iter().any(|s| s.3 >= 1);
     let total_bank_cands = bank_sites.len() + dyn_sites.len();
     let do_bank_inline = if layout.macos {
@@ -13001,20 +13090,21 @@ fn inline_mt_tls_slab_fast_paths(
             site_bbs.push(s.0);
         }
         let bank_lca = mt_hoist_lca(&dom, f, &site_bbs);
-        let any_site_in_entry = site_bbs.contains(&BlockId::ENTRY);
-        let skip_entry_tlv_on_fast_ret = layout.macos
-            && !has_loop_site
-            && bank_lca == BlockId::ENTRY
-            && !any_site_in_entry
-            && site_bbs.len() <= 2
-            && {
-                let mut set = FxSet::default();
-                for &b in &site_bbs {
-                    set.insert(b);
-                }
-                can_reach_ret_avoiding_blocks(f, BlockId::ENTRY, &set)
-            };
-        if skip_entry_tlv_on_fast_ret {
+        // Wave 135 (`#3690` `rustc_middle` forensic A/B): On macOS (`_tlv_get_addr` = indirect `blr x16` call!),
+        // NEVER speculatively hoist `_tlv_get_addr` into `bank_lca` whenever a path from `bank_lca` can reach `Ret`
+        // without hitting any slab site AND no loop site executes unconditionally on every loop iteration!
+        // Eliminates speculative `_tlv_get_addr` + callee-saved spills + hot `__text` bloat on `UnordMap` hits,
+        // `indexmap::Entry`, `MacroExpander`, `EffectiveVisibilities`, `>= 2`-field empty `Drop`s, and cold
+        // `if len == cap { grow() }` inside loops — while keeping 100% of guaranteed multi-alloc / fused / loop wins!
+        let skip_speculative_tlv = layout.macos && {
+            let mut set = FxSet::default();
+            for &b in &site_bbs {
+                set.insert(b);
+            }
+            can_reach_ret_avoiding_blocks(f, bank_lca, &set)
+                && !has_unconditional_loop_site(f, &dom, &preds, &set)
+        };
+        if skip_speculative_tlv {
             (None, None)
         } else {
             let earliest_in_lca = bank_sites
@@ -22341,7 +22431,9 @@ mod tests {
             .count();
         assert_eq!(rdl0_atomics_before, rdl0_atomics_after, "I-09c MUST NOT rewrite atomics inside __rdl_alloc!");
         assert_eq!(st_all.slab.realloc_fast_paths, 1, "const same-class realloc MUST inline!");
-        assert_eq!(st_all.slab.dyn_realloc_fast_paths, 2, "both dynamic same-class reallocs (Case A & B) MUST inline!");
+        // Wave 135: Case A (`const_old_class.is_some()`) inlines at `ld == 0`; Case B (`ld == 0`, dynamic `old_size`,
+        // e.g. doubling `ThinVec::push`/`RawVec::finish_grow`) stays a clean 1-insn `bl ___rdl_realloc` (zero bloat!).
+        assert_eq!(st_all.slab.dyn_realloc_fast_paths, 1, "Case A const-old dyn realloc MUST inline; Case B ld==0 skips bloat!");
 
         // Verify ZERO `GlobalKind::Tls` inside fns 4, 5, 6 (inline realloc is 100% TLS-free & race-free!).
         for fid in [4usize, 5, 6] {
@@ -25917,8 +26009,14 @@ mod tests {
             })),
         ]);
         f_dyn_al_realloc.blocks[br.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, rret)]);
+        let st_dr_ld0 = inline_slab_fast_paths_with_enabled(&mut f_dyn_al_realloc, &syms2, layout2, true);
+        assert_eq!(
+            st_dr_ld0.dyn_realloc_fast_paths, 0,
+            "Wave 135: non-loop (ld==0) dynamic-old_size realloc (ThinVec::push/RawVec::finish_grow) stays 1-insn call!"
+        );
+        f_dyn_al_realloc.blocks[br.index()].loop_depth = 1;
         let st_dr = inline_slab_fast_paths_with_enabled(&mut f_dyn_al_realloc, &syms2, layout2, true);
-        assert_eq!(st_dr.dyn_realloc_fast_paths, 1, "dynamic-align RawVecInner::finish_grow realloc MUST inline!");
+        assert_eq!(st_dr.dyn_realloc_fast_paths, 1, "loop-resident (ld>=1) dynamic-align realloc MUST still inline!");
         verify_all(&f_dyn_al_realloc);
 
         // Helper 6: reads `arena_base`.
@@ -27132,5 +27230,225 @@ mod tests {
         }
         assert!(!env_default_on_at_o3(0, Some("1"), None));
         assert!(!env_default_on_at_o3(1, Some("1"), None));
+    }
+
+    #[test]
+    fn wave135_zero_speculative_tlv_and_no_thinvec_dyn_realloc_bloat_live_jit() {
+        // Wave 135 (`#3690` `rustc_middle` forensic A/B):
+        // 1. 3-field empty-Drop (`if c1 { dealloc } if c2 { dealloc } if c3 { dealloc }`) -> ZERO speculative
+        //    `_tlv_get_addr` hoisting on macOS (fixes Wave 133's `site_bbs.len() <= 2` cliff!).
+        // 2. Loop with cold conditional grow (`for i in 0..n { if i == k { alloc+dealloc }; acc += i }`) ->
+        //    loop backedge bypasses `site_set`, so `has_unconditional_loop_site == false` -> ZERO speculative
+        //    `_tlv_get_addr` hoisting!
+        // 3. Unconditional loop (`for i in 0..n { alloc+dealloc }`) -> backedge MUST pass through `site_set`,
+        //    so `has_unconditional_loop_site == true` -> STILL hoists `_tlv_get_addr` and inlines!
+        // 4. Live Apple Silicon MAP_JIT execution of all 3 functions!
+        let mut m = mk_empty_module();
+        m.dylibs.push("/usr/lib/libz.1.dylib".into());
+        let mut fns: Vec<Option<SsaFn>> = ["___rdl_alloc", "___rdl_alloc_zeroed", "___rdl_dealloc", "___rdl_realloc"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut ff = SsaFn::new(i as u32, name.into());
+                let b = ff.new_block();
+                ff.blocks[b.index()].term = Terminator::Ret(Vec::new());
+                Some(ff)
+            })
+            .collect();
+        let layout = synthesize_slab_rdl_fns(&mut fns, &mut m, OptTarget::Arm64Macos, false).expect("mt slab");
+        let tlv_idx = layout.tls_bank_tlv.expect("mt tls");
+        let syms = AllocSymbols::from_module(&m, &fns);
+
+        // 1. 3-field conditional Drop (`site_bbs.len() == 3`, ENTRY can reach Ret avoiding all 3 deallocs):
+        let mut f_drop3 = SsaFn::new(4, "_w135_drop3_frameless".into());
+        let b_ent = f_drop3.new_block();
+        let b_f1 = f_drop3.new_block();
+        let b_c2 = f_drop3.new_block();
+        let b_f2 = f_drop3.new_block();
+        let b_c3 = f_drop3.new_block();
+        let b_f3 = f_drop3.new_block();
+        let b_ret = f_drop3.new_block();
+        let (p1, p2, p3) = (f_drop3.new_val(Ty::Ptr), f_drop3.new_val(Ty::Ptr), f_drop3.new_val(Ty::Ptr));
+        f_drop3.params.extend([(AbiReg::Gpr(0), Ty::Ptr, p1), (AbiReg::Gpr(1), Ty::Ptr, p2), (AbiReg::Gpr(2), Ty::Ptr, p3)]);
+        f_drop3.blocks[b_ent.index()].insts.extend([
+            Inst::Param { dst: p1, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p2, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p3, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+        ]);
+        f_drop3.blocks[b_ent.index()].term = Terminator::BrICmpImm {
+            ty: Ty::Ptr, op: ICmpOp::Ne, lhs: p1, imm: 0, then_bb: b_f1, else_bb: b_c2,
+        };
+        for (fb, next_b, pv) in [(b_f1, b_c2, p1), (b_f2, b_c3, p2), (b_f3, b_ret, p3)] {
+            let sz = f_drop3.new_val(Ty::I64);
+            let al = f_drop3.new_val(Ty::I64);
+            f_drop3.blocks[fb.index()].insts.extend([
+                Inst::Const { dst: sz, ty: Ty::I64, val: 64 },
+                Inst::Const { dst: al, ty: Ty::I64, val: 8 },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(2),
+                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, pv), (AbiReg::Gpr(1), Ty::I64, sz), (AbiReg::Gpr(2), Ty::I64, al)],
+                    rets: Vec::new(),
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ]);
+            f_drop3.blocks[fb.index()].term = Terminator::Jump(next_b);
+        }
+        f_drop3.blocks[b_c2.index()].term = Terminator::BrICmpImm {
+            ty: Ty::Ptr, op: ICmpOp::Ne, lhs: p2, imm: 0, then_bb: b_f2, else_bb: b_c3,
+        };
+        f_drop3.blocks[b_c3.index()].term = Terminator::BrICmpImm {
+            ty: Ty::Ptr, op: ICmpOp::Ne, lhs: p3, imm: 0, then_bb: b_f3, else_bb: b_ret,
+        };
+        f_drop3.blocks[b_ret.index()].term = Terminator::Ret(Vec::new());
+
+        let st_d3 = inline_slab_fast_paths(&mut f_drop3, &syms, layout);
+        assert_eq!(st_d3.dealloc_fast_paths, 0, "Wave 135: 3-field empty Drop MUST NOT hoist _tlv_get_addr!");
+        assert!(!fn_uses_slab_tls_bank(&f_drop3, tlv_idx));
+        verify_all(&f_drop3);
+
+        // 2. Loop with cold conditional grow (`if i == k { alloc+dealloc }` inside loop -> backedge avoids site!):
+        let mut f_cold_loop = SsaFn::new(5, "_w135_cold_grow_loop".into());
+        let cl_ent = f_cold_loop.new_block();
+        let cl_hdr = f_cold_loop.new_block();
+        let cl_grow = f_cold_loop.new_block();
+        let cl_latch = f_cold_loop.new_block();
+        let cl_exit = f_cold_loop.new_block();
+        for b in [cl_hdr, cl_grow, cl_latch] {
+            f_cold_loop.blocks[b.index()].loop_depth = 1;
+        }
+        let n_p = f_cold_loop.new_val(Ty::I64);
+        let k_p = f_cold_loop.new_val(Ty::I64);
+        let c0 = f_cold_loop.new_val(Ty::I64);
+        f_cold_loop.params.extend([(AbiReg::Gpr(0), Ty::I64, n_p), (AbiReg::Gpr(1), Ty::I64, k_p)]);
+        f_cold_loop.blocks[cl_ent.index()].insts.extend([
+            Inst::Param { dst: n_p, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: k_p, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
+        ]);
+        f_cold_loop.blocks[cl_ent.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64, op: ICmpOp::Eq, lhs: n_p, imm: 0, then_bb: cl_exit, else_bb: cl_hdr,
+        };
+        let iv = f_cold_loop.new_val(Ty::I64);
+        let iv_nxt = f_cold_loop.new_val(Ty::I64);
+        f_cold_loop.blocks[cl_hdr.index()].phis.push(Phi { dst: iv, ty: Ty::I64, args: vec![(cl_ent, c0), (cl_latch, iv_nxt)] });
+        f_cold_loop.blocks[cl_hdr.index()].term = Terminator::BrICmp {
+            ty: Ty::I64, op: ICmpOp::Eq, lhs: iv, rhs: k_p, then_bb: cl_grow, else_bb: cl_latch,
+        };
+        let gsz = f_cold_loop.new_val(Ty::I64);
+        let gal = f_cold_loop.new_val(Ty::I64);
+        let gp = f_cold_loop.new_val(Ty::Ptr);
+        f_cold_loop.blocks[cl_grow.index()].insts.extend([
+            Inst::Const { dst: gsz, ty: Ty::I64, val: 64 },
+            Inst::Const { dst: gal, ty: Ty::I64, val: 8 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, gsz), (AbiReg::Gpr(1), Ty::I64, gal)],
+                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, gp)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, gp), (AbiReg::Gpr(1), Ty::I64, gsz), (AbiReg::Gpr(2), Ty::I64, gal)],
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+        ]);
+        f_cold_loop.blocks[cl_grow.index()].term = Terminator::Jump(cl_latch);
+        f_cold_loop.blocks[cl_latch.index()].insts.push(Inst::IntBinImm {
+            dst: iv_nxt, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1,
+        });
+        f_cold_loop.blocks[cl_latch.index()].term = Terminator::BrICmp {
+            ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_nxt, rhs: n_p, then_bb: cl_hdr, else_bb: cl_exit,
+        };
+        let ret_cl = f_cold_loop.new_val(Ty::I64);
+        f_cold_loop.blocks[cl_exit.index()].phis.push(Phi { dst: ret_cl, ty: Ty::I64, args: vec![(cl_ent, c0), (cl_latch, iv_nxt)] });
+        f_cold_loop.blocks[cl_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret_cl)]);
+
+        let st_cl = inline_slab_fast_paths(&mut f_cold_loop, &syms, layout);
+        assert_eq!(st_cl.alloc_fast_paths, 0, "Wave 135: cold conditional grow inside loop MUST NOT hoist _tlv_get_addr!");
+        assert!(!fn_uses_slab_tls_bank(&f_cold_loop, tlv_idx));
+        verify_all(&f_cold_loop);
+
+        // 3. Unconditional loop body (`hdr -> body(alloc+dealloc) -> latch -> hdr`): backedge MUST hit body -> STILL inlines!
+        let mut f_hot_loop = SsaFn::new(6, "_w135_uncond_body_loop".into());
+        let hl_ent = f_hot_loop.new_block();
+        let hl_hdr = f_hot_loop.new_block();
+        let hl_body = f_hot_loop.new_block();
+        let hl_exit = f_hot_loop.new_block();
+        f_hot_loop.blocks[hl_hdr.index()].loop_depth = 1;
+        f_hot_loop.blocks[hl_body.index()].loop_depth = 1;
+        let hn = f_hot_loop.new_val(Ty::I64);
+        let hc0 = f_hot_loop.new_val(Ty::I64);
+        f_hot_loop.params.push((AbiReg::Gpr(0), Ty::I64, hn));
+        f_hot_loop.blocks[hl_ent.index()].insts.extend([
+            Inst::Param { dst: hn, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: hc0, ty: Ty::I64, val: 0 },
+        ]);
+        f_hot_loop.blocks[hl_ent.index()].term = Terminator::Jump(hl_hdr);
+        let hiv = f_hot_loop.new_val(Ty::I64);
+        let hiv_nxt = f_hot_loop.new_val(Ty::I64);
+        f_hot_loop.blocks[hl_hdr.index()].phis.push(Phi { dst: hiv, ty: Ty::I64, args: vec![(hl_ent, hc0), (hl_body, hiv_nxt)] });
+        f_hot_loop.blocks[hl_hdr.index()].term = Terminator::BrICmp {
+            ty: Ty::I64, op: ICmpOp::ULt, lhs: hiv, rhs: hn, then_bb: hl_body, else_bb: hl_exit,
+        };
+        let hsz = f_hot_loop.new_val(Ty::I64);
+        let hal = f_hot_loop.new_val(Ty::I64);
+        let hp = f_hot_loop.new_val(Ty::Ptr);
+        f_hot_loop.blocks[hl_body.index()].insts.extend([
+            Inst::Const { dst: hsz, ty: Ty::I64, val: 64 },
+            Inst::Const { dst: hal, ty: Ty::I64, val: 8 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(0),
+                args: vec![(AbiReg::Gpr(0), Ty::I64, hsz), (AbiReg::Gpr(1), Ty::I64, hal)],
+                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, hp)],
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(2),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, hp), (AbiReg::Gpr(1), Ty::I64, hsz), (AbiReg::Gpr(2), Ty::I64, hal)],
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::IntBinImm { dst: hiv_nxt, ty: Ty::I64, op: IntBinOp::Add, lhs: hiv, imm: 1 },
+        ]);
+        f_hot_loop.blocks[hl_body.index()].term = Terminator::Jump(hl_hdr);
+        f_hot_loop.blocks[hl_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, hiv)]);
+
+        let st_hl = inline_slab_fast_paths(&mut f_hot_loop, &syms, layout);
+        assert_eq!(st_hl.alloc_fast_paths, 1, "Wave 135: unconditional loop body MUST still inline!");
+        assert_eq!(st_hl.dealloc_fast_paths, 1);
+        assert!(fn_uses_slab_tls_bank(&f_hot_loop, tlv_idx));
+        verify_all(&f_hot_loop);
+
+        // 4. Live Apple Silicon MAP_JIT execution!
+        let mut all: Vec<SsaFn> = fns.into_iter().flatten().collect();
+        all.push(f_drop3);
+        all.push(f_cold_loop);
+        all.push(f_hot_loop);
+        let jit = jit_compile_module(&mut m, &all);
+        let run_drop3: extern "C" fn(*mut u8, *mut u8, *mut u8) =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w135_drop3_frameless")).unwrap() as usize) };
+        let run_cl: extern "C" fn(u64, u64) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w135_cold_grow_loop")).unwrap() as usize) };
+        let run_hl: extern "C" fn(u64) -> u64 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w135_uncond_body_loop")).unwrap() as usize) };
+        let rdl_alloc: extern "C" fn(usize, usize) -> *mut u8 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("___rdl_alloc")).unwrap() as usize) };
+
+        run_drop3(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        let a = rdl_alloc(64, 8);
+        let b = rdl_alloc(64, 8);
+        let c = rdl_alloc(64, 8);
+        run_drop3(a, b, c);
+        assert_eq!(run_cl(0, 5), 0);
+        assert_eq!(run_cl(16, 99), 16);
+        assert_eq!(run_cl(16, 7), 16);
+        assert_eq!(run_hl(0), 0);
+        assert_eq!(run_hl(64), 64);
     }
 }

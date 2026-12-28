@@ -360,14 +360,66 @@ const T2_CHUNK_MIN_SHIFT: u8 = 21; // 2 MiB
 const T2_CHUNK_MAX_SHIFT: u8 = 23; // 8 MiB
 const STRIPES: usize = 16;
 const SLOTS: usize = 32;
-const MAX_CACHED_BYTES: usize = 64 << 20;
+const T2_POOL_TIGHT_BYTES: usize = 64 << 20;
+const T2_POOL_WIDE_BYTES: usize = 192 << 20;
+const T2_OVERFLOW_TIGHT_BYTES: usize = 32 << 20;
+const T2_OVERFLOW_WIDE_BYTES: usize = 64 << 20;
 
-/// Per-bucket overflow intrusive freelist for slab-carved Tier-2 blocks (`16 KiB ..= 512 KiB`) when striped `POOL`
-/// is full (word 0 of each freed 16 KiB-aligned block links the stack: zero leaks, zero `munmap`, O(1) reuse).
-static T2_OVERFLOW: [DepotBucket; T2_SLAB_BUCKETS] = [const { DepotBucket::new() }; T2_SLAB_BUCKETS];
+/// `0` = uninitialized, `1` = tight RSS (`CONCORDE_MAX_RSS_MB` set or `<= 16 GiB` host), `2` = wide RAM (`> 16 GiB`).
+static T2_BUDGET_MODE: AtomicU8 = AtomicU8::new(0);
+
+#[inline(always)]
+const fn t2_budget_for(mem_bytes: u64, rss_env_set: bool) -> (usize, usize) {
+    if rss_env_set || (mem_bytes > 0 && mem_bytes <= (16u64 << 30)) {
+        (T2_POOL_TIGHT_BYTES, T2_OVERFLOW_TIGHT_BYTES)
+    } else {
+        (T2_POOL_WIDE_BYTES, T2_OVERFLOW_WIDE_BYTES)
+    }
+}
 
 #[cold]
-fn t2_overflow_push(bucket: usize, ptr: *mut u8) {
+fn init_t2_budget_wide() -> bool {
+    // SAFETY: `getenv` with a NUL-terminated name is safe before `main` and inside `GlobalAlloc` (zero heap alloc).
+    let v = unsafe { libc::getenv(c"CONCORDE_MAX_RSS_MB".as_ptr()) };
+    let rss_env_set = !v.is_null() && unsafe { *v } != 0;
+    let mem = crate::host_memory_bytes();
+    let (pool_max, _) = t2_budget_for(mem, rss_env_set);
+    let want = if pool_max == T2_POOL_WIDE_BYTES { 2 } else { 1 };
+    let actual = match T2_BUDGET_MODE.compare_exchange(0, want, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => want,
+        Err(prev) => prev,
+    };
+    actual == 2
+}
+
+#[inline(always)]
+fn t2_budget_wide() -> bool {
+    match T2_BUDGET_MODE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_t2_budget_wide(),
+    }
+}
+
+#[inline(always)]
+fn t2_pool_max_bytes() -> usize {
+    if t2_budget_wide() { T2_POOL_WIDE_BYTES } else { T2_POOL_TIGHT_BYTES }
+}
+
+#[inline(always)]
+fn t2_overflow_max_bytes() -> usize {
+    if t2_budget_wide() { T2_OVERFLOW_WIDE_BYTES } else { T2_OVERFLOW_TIGHT_BYTES }
+}
+
+/// Per-bucket bounded overflow intrusive freelist for slab-carved Tier-2 blocks (`16 KiB ..= 512 KiB`) when striped
+/// `POOL` is full or briefly contended: absorbs transient spikes with O(1) warm reuse (zero `munmap` / XNU
+/// `vm_map_lock` contention / `vm_map_entry` slab fragmentation), unmaps once `T2_OVERFLOW_BYTES` reaches its ceiling,
+/// and is drained completely to `0 B` by [`purge_caches`] between compiler phases.
+static T2_OVERFLOW: [DepotBucket; T2_SLAB_BUCKETS] = [const { DepotBucket::new() }; T2_SLAB_BUCKETS];
+static T2_OVERFLOW_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[cold]
+fn t2_overflow_push_raw(bucket: usize, ptr: *mut u8) {
     let b = &T2_OVERFLOW[bucket];
     b.with_locked(|slot| {
         let prev = *slot;
@@ -379,37 +431,59 @@ fn t2_overflow_push(bucket: usize, ptr: *mut u8) {
 }
 
 #[cold]
-fn t2_overflow_pop(bucket: usize) -> *mut u8 {
+fn t2_overflow_push(bucket: usize, cap: usize, ptr: *mut u8) {
+    T2_OVERFLOW_BYTES.fetch_add(cap, Ordering::Relaxed);
+    t2_overflow_push_raw(bucket, ptr);
+}
+
+#[cold]
+fn t2_overflow_pop(bucket: usize, cap: usize) -> *mut u8 {
     let b = &T2_OVERFLOW[bucket];
     b.with_locked(|slot| {
         let head = *slot;
         if head != 0 {
-            // SAFETY: `head` was pushed by `t2_overflow_push`; word 0 holds the next block pointer.
+            // SAFETY: `head` was pushed by `t2_overflow_push_raw`; word 0 holds the next block pointer.
             let next = unsafe { *(head as *const usize) };
             *slot = next;
             b.waiting.fetch_sub(1, Ordering::Relaxed);
+            T2_OVERFLOW_BYTES.fetch_sub(cap, Ordering::Relaxed);
         }
         head as *mut u8
     })
 }
 
-/// Unmaps a page-aligned slab-carved Tier-2 block (`16 KiB ..= 512 KiB`) directly back to the OS so idle overflow
-/// blocks never hoard dirty `ri_phys_footprint` pages on multi-hundred-crate builds (`makima`/`Bevy`). Falls back to
+/// Immediately unmaps a page-aligned slab-carved Tier-2 block (`16 KiB ..= 512 KiB`) back to the OS, falling back to
 /// `T2_OVERFLOW` only on hypothetical hosts with `page_size() > 16 KiB`.
 #[cold]
-fn t2_unmap_or_overflow(bucket: usize, cap: usize, ptr: *mut u8) {
+fn t2_unmap_direct(bucket: usize, cap: usize, ptr: *mut u8) {
     let page = crate::page_size();
     if cap.is_multiple_of(page) && (ptr as usize).is_multiple_of(page) {
         // SAFETY: `[ptr, ptr + cap)` is an exclusively owned page-aligned sub-range of an anonymous `mmap` slab.
         unsafe { libc::munmap(ptr.cast::<libc::c_void>(), cap) };
     } else {
-        t2_overflow_push(bucket, ptr);
+        t2_overflow_push(bucket, cap, ptr);
     }
 }
 
-/// Drains all idle Tier-2 `POOL` stripes (unmapping `16 KiB..=512 KiB` blocks and returning `1..=2 MiB` blocks to
-/// `System`) plus the calling thread's untouched Tier-2 slab tail, returning freed physical pages to the OS between
-/// major compiler phases (`front` / `lower` / `codegen`) with zero hot-path overhead.
+/// Absorbs a slab-carved Tier-2 overflow block (`16 KiB ..= 512 KiB`) into the bounded `T2_OVERFLOW` freelist when
+/// under `t2_overflow_max_bytes()` (avoiding XNU `vm_map_lock` + `vm_map_entry` fragmentation on hot 16-thread phases),
+/// and unmaps directly back to the OS once the overflow ceiling is reached so multi-hundred-crate builds never hoard.
+#[cold]
+fn t2_unmap_or_overflow(bucket: usize, cap: usize, ptr: *mut u8) {
+    let max = t2_overflow_max_bytes();
+    if T2_OVERFLOW_BYTES.load(Ordering::Relaxed) + cap <= max {
+        if T2_OVERFLOW_BYTES.fetch_add(cap, Ordering::Relaxed) + cap <= max {
+            t2_overflow_push_raw(bucket, ptr);
+            return;
+        }
+        T2_OVERFLOW_BYTES.fetch_sub(cap, Ordering::Relaxed);
+    }
+    t2_unmap_direct(bucket, cap, ptr);
+}
+
+/// Drains all idle Tier-2 `POOL` stripes and `T2_OVERFLOW` buckets (unmapping `16 KiB..=512 KiB` blocks and returning
+/// `1..=2 MiB` blocks to `System`) plus the calling thread's untouched Tier-2 slab tail, returning freed physical pages
+/// to the OS between major compiler phases (`front` / `lower` / `codegen`) with zero hot-path overhead.
 pub fn purge_caches() {
     if !fast_enabled() {
         return;
@@ -442,12 +516,22 @@ pub fn purge_caches() {
             for &ptr in &slots[..*n] {
                 if !ptr.is_null() {
                     if b < T2_SLAB_BUCKETS {
-                        t2_unmap_or_overflow(b, cap, ptr);
+                        t2_unmap_direct(b, cap, ptr);
                     } else {
                         unsafe { System.dealloc(ptr, bl) };
                     }
                 }
             }
+        }
+    }
+    for b in 0..T2_SLAB_BUCKETS {
+        let cap = MIN_POOL_SIZE << b;
+        while T2_OVERFLOW[b].waiting.load(Ordering::Relaxed) != 0 {
+            let ptr = t2_overflow_pop(b, cap);
+            if ptr.is_null() {
+                break;
+            }
+            t2_unmap_direct(b, cap, ptr);
         }
     }
     let _ = LOCAL.try_with(|l| {
@@ -498,7 +582,7 @@ fn t2_alloc_fresh_slab(cap: usize) -> *mut u8 {
                             let shift = (usize::BITS - 1 - rem.leading_zeros()) as usize;
                             let b = (shift - 14).min(T2_SLAB_BUCKETS - 1);
                             let sz = MIN_POOL_SIZE << b;
-                            t2_overflow_push(b, cur as *mut u8);
+                            t2_overflow_push(b, sz, cur as *mut u8);
                             cur += sz;
                             rem -= sz;
                         }
@@ -530,7 +614,7 @@ fn tier2_alloc(b: usize, cap: usize, bl: Layout) -> (*mut u8, bool) {
     }
     if b < T2_SLAB_BUCKETS {
         if T2_OVERFLOW[b].waiting.load(Ordering::Relaxed) != 0 {
-            let p = t2_overflow_pop(b);
+            let p = t2_overflow_pop(b, cap);
             if !p.is_null() {
                 return (p, false);
             }
@@ -654,7 +738,8 @@ fn pop_cached(bucket: usize, cap: usize) -> *mut u8 {
 
 #[inline]
 fn push_cached(bucket: usize, cap: usize, ptr: *mut u8) -> bool {
-    if CACHED_BYTES.load(Ordering::Relaxed) + cap > MAX_CACHED_BYTES {
+    let max_bytes = t2_pool_max_bytes();
+    if CACHED_BYTES.load(Ordering::Relaxed) + cap > max_bytes {
         return false;
     }
     let limit = bucket_max_slots(bucket);
@@ -666,7 +751,7 @@ fn push_cached(bucket: usize, cap: usize, ptr: *mut u8) -> bool {
             // SAFETY: exclusive access under `s.lock`.
             let d = unsafe { &mut *s.data.get() };
             let stored = if d.len[bucket] < limit {
-                if CACHED_BYTES.fetch_add(cap, Ordering::Relaxed) + cap <= MAX_CACHED_BYTES {
+                if CACHED_BYTES.fetch_add(cap, Ordering::Relaxed) + cap <= max_bytes {
                     let was_empty = d.len[bucket] == 0;
                     d.slots[bucket][d.len[bucket]] = ptr;
                     d.len[bucket] += 1;
@@ -1114,5 +1199,16 @@ mod tests {
             a2.dealloc(p, l64);
         }
         purge_caches();
+        assert_eq!(T2_OVERFLOW_BYTES.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn t2_budget_scales_with_ram_and_rss_env() {
+        assert_eq!(t2_budget_for(8u64 << 30, false), (T2_POOL_TIGHT_BYTES, T2_OVERFLOW_TIGHT_BYTES));
+        assert_eq!(t2_budget_for(16u64 << 30, false), (T2_POOL_TIGHT_BYTES, T2_OVERFLOW_TIGHT_BYTES));
+        assert_eq!(t2_budget_for(48u64 << 30, true), (T2_POOL_TIGHT_BYTES, T2_OVERFLOW_TIGHT_BYTES));
+        assert_eq!(t2_budget_for(32u64 << 30, false), (T2_POOL_WIDE_BYTES, T2_OVERFLOW_WIDE_BYTES));
+        assert_eq!(t2_budget_for(48u64 << 30, false), (T2_POOL_WIDE_BYTES, T2_OVERFLOW_WIDE_BYTES));
+        assert_eq!(t2_budget_for(0, false), (T2_POOL_WIDE_BYTES, T2_OVERFLOW_WIDE_BYTES));
     }
 }

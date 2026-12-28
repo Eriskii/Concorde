@@ -3577,15 +3577,28 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
         });
     }
 
-    #[derive(Clone, PartialEq, Eq, Hash)]
+    let norm_ty = |ty: Ty| -> Ty {
+        if ty == Ty::Ptr { Ty::I64 } else { ty }
+    };
+
+    let mut const_map: Vec<Option<(u8, u64)>> = vec![None; nv];
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let Inst::Const { dst, ty, val } = *inst {
+                const_map[dst.index()] = Some((norm_ty(ty) as u8, val));
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     enum NormVal {
         Local(u16),
+        Const(u8, u64),
         Ext(u32),
     }
 
     #[derive(Clone, PartialEq, Eq, Hash)]
     enum NormInst {
-        Const(Ty, u64),
         Load(Ty, NormVal, i32),
         LoadIdx(Ty, NormVal, NormVal, u8),
         ICmp(Ty, ICmpOp, NormVal, NormVal),
@@ -3597,7 +3610,6 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
         SExt(Ty, Ty, NormVal),
         Trunc(Ty, Ty, NormVal),
         Bitcast(Ty, NormVal),
-        Copy(Ty, NormVal),
         Select(Ty, NormVal, NormVal, NormVal),
     }
 
@@ -3617,6 +3629,7 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
     enum EdgeTargetSig {
         Leaf(LeafBlockSig),
         ToPhiBlock(u32, Vec<NormVal>),
+        SubArm(Box<ArmSig>),
     }
 
     #[derive(Clone, PartialEq, Eq, Hash)]
@@ -3648,9 +3661,11 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
         },
     }
 
-    let norm_val = |v: Val, locals: &FxMap<Val, u16>| -> NormVal {
-        if let Some(&idx) = locals.get(&v) {
-            NormVal::Local(idx)
+    let norm_val = |v: Val, locals: &FxMap<Val, NormVal>| -> NormVal {
+        if let Some(&nv) = locals.get(&v) {
+            nv
+        } else if let Some((cty, cval)) = const_map[v.index()] {
+            NormVal::Const(cty, cval)
         } else {
             NormVal::Ext(v.0)
         }
@@ -3658,7 +3673,7 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
 
     // Collect normalized phi arguments passed along edge `from_bb -> succ_bb`, returning `None` if any phi
     // lacks an entry for `from_bb` (should never happen in valid SSA).
-    let encode_succ_phis = |from_bb: BlockId, succ_bb: BlockId, f: &SsaFn, locals: &FxMap<Val, u16>| -> Option<Vec<NormVal>> {
+    let encode_succ_phis = |from_bb: BlockId, succ_bb: BlockId, f: &SsaFn, locals: &FxMap<Val, NormVal>| -> Option<Vec<NormVal>> {
         let sb = &f.blocks[succ_bb.index()];
         let mut out = Vec::with_capacity(sb.phis.len());
         for phi in &sb.phis {
@@ -3672,7 +3687,8 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
                         bb: BlockId,
                         phi_succ: Option<BlockId>,
                         f: &SsaFn,
-                        locals: &mut FxMap<Val, u16>,
+                        locals: &mut FxMap<Val, NormVal>,
+                        next_local: &mut u16,
                         check_ext: bool|
      -> Option<Vec<NormInst>> {
         if b.insts.len() > 16 {
@@ -3680,38 +3696,66 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
         }
         let mut out = Vec::with_capacity(b.insts.len());
         for inst in &b.insts {
-            let (dst, ni) = match *inst {
-                Inst::Const { dst, ty, val } => (dst, NormInst::Const(ty, val)),
-                Inst::Load { dst, ty, ptr, off } => (dst, NormInst::Load(ty, norm_val(ptr, locals), off)),
-                Inst::LoadIdx { dst, ty, base, idx, scale } => {
-                    (dst, NormInst::LoadIdx(ty, norm_val(base, locals), norm_val(idx, locals), scale))
+            let (dst, alias_opt, ni_opt) = match *inst {
+                Inst::Const { dst, ty, val } => (dst, Some(NormVal::Const(norm_ty(ty) as u8, val)), None),
+                Inst::Copy { dst, src, .. } => (dst, Some(norm_val(src, locals)), None),
+                Inst::Bitcast { dst, dst_ty, src }
+                    if norm_ty(dst_ty) == norm_ty(f.val_ty[src.index()]) =>
+                {
+                    (dst, Some(norm_val(src, locals)), None)
                 }
+                Inst::Bitcast { dst, dst_ty, src } => {
+                    (dst, None, Some(NormInst::Bitcast(norm_ty(dst_ty), norm_val(src, locals))))
+                }
+                Inst::Load { dst, ty, ptr, off } => {
+                    (dst, None, Some(NormInst::Load(norm_ty(ty), norm_val(ptr, locals), off)))
+                }
+                Inst::LoadIdx { dst, ty, base, idx, scale } => (
+                    dst,
+                    None,
+                    Some(NormInst::LoadIdx(norm_ty(ty), norm_val(base, locals), norm_val(idx, locals), scale)),
+                ),
                 Inst::ICmp { dst, ty, op, lhs, rhs } => {
-                    (dst, NormInst::ICmp(ty, op, norm_val(lhs, locals), norm_val(rhs, locals)))
+                    let (mut nl, mut nr) = (norm_val(lhs, locals), norm_val(rhs, locals));
+                    if matches!(op, ICmpOp::Eq | ICmpOp::Ne) && nl > nr {
+                        std::mem::swap(&mut nl, &mut nr);
+                    }
+                    (dst, None, Some(NormInst::ICmp(norm_ty(ty), op, nl, nr)))
                 }
-                Inst::ICmpImm { dst, ty, op, lhs, imm } => (dst, NormInst::ICmpImm(ty, op, norm_val(lhs, locals), imm)),
-                Inst::IntBin { dst, ty, op, lhs, rhs } => {
-                    (dst, NormInst::IntBin(ty, op, norm_val(lhs, locals), norm_val(rhs, locals)))
+                Inst::ICmpImm { dst, ty, op, lhs, imm } => {
+                    (dst, None, Some(NormInst::ICmpImm(norm_ty(ty), op, norm_val(lhs, locals), imm)))
                 }
-                Inst::IntBinImm { dst, ty, op, lhs, imm } => {
-                    (dst, NormInst::IntBinImm(ty, op, norm_val(lhs, locals), imm))
+                Inst::IntBin { dst, ty, op, lhs, rhs } => (
+                    dst,
+                    None,
+                    Some(NormInst::IntBin(norm_ty(ty), op, norm_val(lhs, locals), norm_val(rhs, locals))),
+                ),
+                Inst::IntBinImm { dst, ty, op, lhs, imm } => (
+                    dst,
+                    None,
+                    Some(NormInst::IntBinImm(norm_ty(ty), op, norm_val(lhs, locals), imm)),
+                ),
+                Inst::IntUn { dst, ty, op, src } => {
+                    (dst, None, Some(NormInst::IntUn(norm_ty(ty), op, norm_val(src, locals))))
                 }
-                Inst::IntUn { dst, ty, op, src } => (dst, NormInst::IntUn(ty, op, norm_val(src, locals))),
-                Inst::ZExt { dst, dst_ty, src_ty, src } => (dst, NormInst::ZExt(dst_ty, src_ty, norm_val(src, locals))),
-                Inst::SExt { dst, dst_ty, src_ty, src } => (dst, NormInst::SExt(dst_ty, src_ty, norm_val(src, locals))),
+                Inst::ZExt { dst, dst_ty, src_ty, src } => {
+                    (dst, None, Some(NormInst::ZExt(norm_ty(dst_ty), norm_ty(src_ty), norm_val(src, locals))))
+                }
+                Inst::SExt { dst, dst_ty, src_ty, src } => {
+                    (dst, None, Some(NormInst::SExt(norm_ty(dst_ty), norm_ty(src_ty), norm_val(src, locals))))
+                }
                 Inst::Trunc { dst, dst_ty, src_ty, src } => {
-                    (dst, NormInst::Trunc(dst_ty, src_ty, norm_val(src, locals)))
+                    (dst, None, Some(NormInst::Trunc(norm_ty(dst_ty), norm_ty(src_ty), norm_val(src, locals))))
                 }
-                Inst::Bitcast { dst, dst_ty, src } => (dst, NormInst::Bitcast(dst_ty, norm_val(src, locals))),
-                Inst::Copy { dst, ty, src } => (dst, NormInst::Copy(ty, norm_val(src, locals))),
                 Inst::Select { dst, ty, cond, tval, fval } => (
                     dst,
-                    NormInst::Select(
-                        ty,
+                    None,
+                    Some(NormInst::Select(
+                        norm_ty(ty),
                         norm_val(cond, locals),
                         norm_val(tval, locals),
                         norm_val(fval, locals),
-                    ),
+                    )),
                 ),
                 _ => return None,
             };
@@ -3729,14 +3773,19 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
                     return None;
                 }
             }
-            let id = locals.len() as u16;
-            locals.insert(dst, id);
-            out.push(ni);
+            if let Some(alias) = alias_opt {
+                locals.insert(dst, alias);
+            } else if let Some(ni) = ni_opt {
+                let id = *next_local;
+                *next_local += 1;
+                locals.insert(dst, NormVal::Local(id));
+                out.push(ni);
+            }
         }
         Some(out)
     };
 
-    let encode_leaf = |bb: BlockId, f: &SsaFn, base_locals: &FxMap<Val, u16>| -> Option<LeafBlockSig> {
+    let encode_leaf = |bb: BlockId, f: &SsaFn, base_locals: &FxMap<Val, NormVal>, base_next: u16| -> Option<LeafBlockSig> {
         let bi = bb.index();
         if bi == 0 || is_lpad[bi] || !f.blocks[bi].phis.is_empty() {
             return None;
@@ -3747,12 +3796,13 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
             _ => None,
         };
         let mut locals = base_locals.clone();
-        let insts = encode_insts(b, bb, phi_succ, f, &mut locals, true)?;
+        let mut next_local = base_next;
+        let insts = encode_insts(b, bb, phi_succ, f, &mut locals, &mut next_local, true)?;
         let term = match &b.term {
             Terminator::Ret(rets) => {
                 let mut nr = Vec::with_capacity(rets.len());
                 for &(reg, ty, v) in rets {
-                    nr.push((reg, ty, norm_val(v, &locals)));
+                    nr.push((reg, norm_ty(ty), norm_val(v, &locals)));
                 }
                 LeafTermSig::Ret(nr)
             }
@@ -3763,15 +3813,6 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
             _ => return None,
         };
         Some(LeafBlockSig { insts, term })
-    };
-
-    let encode_edge_target = |from_bb: BlockId, target_bb: BlockId, f: &SsaFn, locals: &FxMap<Val, u16>| -> Option<EdgeTargetSig> {
-        if !f.blocks[target_bb.index()].phis.is_empty() {
-            let phi_args = encode_succ_phis(from_bb, target_bb, f, locals)?;
-            Some(EdgeTargetSig::ToPhiBlock(target_bb.0, phi_args))
-        } else {
-            encode_leaf(target_bb, f, locals).map(EdgeTargetSig::Leaf)
-        }
     };
 
     let head_defs_contained = |b: &Block, bb: BlockId, then_bb: BlockId, else_bb: BlockId, f: &SsaFn| -> bool {
@@ -3802,7 +3843,39 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
         true
     };
 
-    let encode_arm = |bb: BlockId, f: &SsaFn| -> Option<ArmSig> {
+    #[allow(clippy::too_many_arguments)]
+    fn encode_edge_target_rec(
+        from_bb: BlockId,
+        target_bb: BlockId,
+        f: &SsaFn,
+        locals: &FxMap<Val, NormVal>,
+        next_local: u16,
+        depth: u8,
+        encode_leaf: &dyn Fn(BlockId, &SsaFn, &FxMap<Val, NormVal>, u16) -> Option<LeafBlockSig>,
+        encode_succ_phis: &dyn Fn(BlockId, BlockId, &SsaFn, &FxMap<Val, NormVal>) -> Option<Vec<NormVal>>,
+        encode_arm_fn: &dyn Fn(BlockId, &SsaFn, u8) -> Option<ArmSig>,
+    ) -> Option<EdgeTargetSig> {
+        if !f.blocks[target_bb.index()].phis.is_empty() {
+            let phi_args = encode_succ_phis(from_bb, target_bb, f, locals)?;
+            return Some(EdgeTargetSig::ToPhiBlock(target_bb.0, phi_args));
+        }
+        if let Some(leaf) = encode_leaf(target_bb, f, locals, next_local) {
+            // Normalize pure trampoline blocks (`[Const/Copy/Bitcast*], Jump(succ)`) to `ToPhiBlock(succ, phi_args)`
+            // so `else_bb -> bb_false_trampoline -> bb_ret` matches a direct edge `else_bb -> bb_ret`!
+            if leaf.insts.is_empty()
+                && let LeafTermSig::Jump(succ_id, phi_args) = leaf.term
+            {
+                return Some(EdgeTargetSig::ToPhiBlock(succ_id, phi_args));
+            }
+            return Some(EdgeTargetSig::Leaf(leaf));
+        }
+        if depth > 0 && target_bb != from_bb {
+            return encode_arm_fn(target_bb, f, depth - 1).map(|sub| EdgeTargetSig::SubArm(Box::new(sub)));
+        }
+        None
+    }
+
+    let encode_arm_ref = |bb: BlockId, f: &SsaFn, depth: u8, self_rec: &dyn Fn(BlockId, &SsaFn, u8) -> Option<ArmSig>| -> Option<ArmSig> {
         let bi = bb.index();
         if bi == 0 || is_lpad[bi] || !f.blocks[bi].phis.is_empty() {
             return None;
@@ -3811,48 +3884,65 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
         match b.term {
             Terminator::Ret(_) | Terminator::Jump(_) => {
                 let empty = FxMap::default();
-                encode_leaf(bb, f, &empty).map(ArmSig::Leaf)
+                encode_leaf(bb, f, &empty, 0).map(ArmSig::Leaf)
             }
             Terminator::BrIf { cond, then_bb, else_bb } if then_bb != bb && else_bb != bb => {
                 let mut locals = FxMap::default();
-                let head_insts = encode_insts(b, bb, None, f, &mut locals, false)?;
+                let mut next_local = 0u16;
+                let head_insts = encode_insts(b, bb, None, f, &mut locals, &mut next_local, false)?;
                 if !head_defs_contained(b, bb, then_bb, else_bb, f) {
                     return None;
                 }
-                let then_sig = encode_edge_target(bb, then_bb, f, &locals)?;
-                let else_sig = encode_edge_target(bb, else_bb, f, &locals)?;
+                let then_sig = encode_edge_target_rec(bb, then_bb, f, &locals, next_local, depth, &encode_leaf, &encode_succ_phis, self_rec)?;
+                let else_sig = encode_edge_target_rec(bb, else_bb, f, &locals, next_local, depth, &encode_leaf, &encode_succ_phis, self_rec)?;
                 Some(ArmSig::BrIf { head_insts, cond: norm_val(cond, &locals), then_sig, else_sig })
             }
             Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } if then_bb != bb && else_bb != bb => {
                 let mut locals = FxMap::default();
-                let head_insts = encode_insts(b, bb, None, f, &mut locals, false)?;
+                let mut next_local = 0u16;
+                let head_insts = encode_insts(b, bb, None, f, &mut locals, &mut next_local, false)?;
                 if !head_defs_contained(b, bb, then_bb, else_bb, f) {
                     return None;
                 }
-                let then_sig = encode_edge_target(bb, then_bb, f, &locals)?;
-                let else_sig = encode_edge_target(bb, else_bb, f, &locals)?;
+                let mut then_sig = encode_edge_target_rec(bb, then_bb, f, &locals, next_local, depth, &encode_leaf, &encode_succ_phis, self_rec)?;
+                let mut else_sig = encode_edge_target_rec(bb, else_bb, f, &locals, next_local, depth, &encode_leaf, &encode_succ_phis, self_rec)?;
+                let mut norm_op = op;
+                if norm_op == ICmpOp::Ne {
+                    norm_op = ICmpOp::Eq;
+                    std::mem::swap(&mut then_sig, &mut else_sig);
+                }
+                let (mut nl, mut nr) = (norm_val(lhs, &locals), norm_val(rhs, &locals));
+                if norm_op == ICmpOp::Eq && nl > nr {
+                    std::mem::swap(&mut nl, &mut nr);
+                }
                 Some(ArmSig::BrICmp {
                     head_insts,
-                    ty,
-                    op,
-                    lhs: norm_val(lhs, &locals),
-                    rhs: norm_val(rhs, &locals),
+                    ty: norm_ty(ty),
+                    op: norm_op,
+                    lhs: nl,
+                    rhs: nr,
                     then_sig,
                     else_sig,
                 })
             }
             Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } if then_bb != bb && else_bb != bb => {
                 let mut locals = FxMap::default();
-                let head_insts = encode_insts(b, bb, None, f, &mut locals, false)?;
+                let mut next_local = 0u16;
+                let head_insts = encode_insts(b, bb, None, f, &mut locals, &mut next_local, false)?;
                 if !head_defs_contained(b, bb, then_bb, else_bb, f) {
                     return None;
                 }
-                let then_sig = encode_edge_target(bb, then_bb, f, &locals)?;
-                let else_sig = encode_edge_target(bb, else_bb, f, &locals)?;
+                let mut then_sig = encode_edge_target_rec(bb, then_bb, f, &locals, next_local, depth, &encode_leaf, &encode_succ_phis, self_rec)?;
+                let mut else_sig = encode_edge_target_rec(bb, else_bb, f, &locals, next_local, depth, &encode_leaf, &encode_succ_phis, self_rec)?;
+                let mut norm_op = op;
+                if norm_op == ICmpOp::Ne {
+                    norm_op = ICmpOp::Eq;
+                    std::mem::swap(&mut then_sig, &mut else_sig);
+                }
                 Some(ArmSig::BrICmpImm {
                     head_insts,
-                    ty,
-                    op,
+                    ty: norm_ty(ty),
+                    op: norm_op,
                     lhs: norm_val(lhs, &locals),
                     imm,
                     then_sig,
@@ -3861,6 +3951,12 @@ fn dedup_switch_arms(f: &mut SsaFn) -> bool {
             }
             _ => None,
         }
+    };
+    let encode_arm_d0 = |bb: BlockId, f: &SsaFn, _d: u8| -> Option<ArmSig> {
+        encode_arm_ref(bb, f, 0, &|_, _, _| None)
+    };
+    let encode_arm = |bb: BlockId, f: &SsaFn| -> Option<ArmSig> {
+        encode_arm_ref(bb, f, 1, &encode_arm_d0)
     };
 
     let mut changed = false;
@@ -7830,6 +7926,162 @@ mod tests {
         assert!(
             after <= 6,
             "7 duplicate shared-Phi PartialEq arms ({before} blocks) must deduplicate to <= 6 blocks (got {after}): {:?}",
+            f.blocks
+        );
+    }
+
+    #[test]
+    fn wave128_dedup_switch_arms_normalizes_ptr_i64_const_and_trampoline() {
+        // Verifies Wave 128 `dedup_switch_arms` upgrades (`TyKind::eq` 2-field arms):
+        // - Arm 0: `Load(Ptr)` + `Bitcast(I64)` + `BrICmp(Eq)` with direct `else_bb = b_ret` (phi arg = entry `c0`)
+        // - Arm 1: `Load(I64)` + `BrICmp(Ne)` (swapped polarity & operands!) with `else_bb = b_tramp` (`Const(I8, 0) -> Jump(b_ret)`)
+        // - Arm 2..4: duplicate `Load(Ptr)` arms using distinct `Const(I8, 0)` SSA defs
+        // All 4 must collapse into a SINGLE canonical 2-block arm!
+        let mut f = SsaFn::new(0, "_w128_tykind_eq_norm".into());
+        let b0 = f.new_block();
+        let b_ret = f.new_block();
+        let b_def = f.new_block();
+        let tag = f.new_val(Ty::I64);
+        let pa = f.new_val(Ty::Ptr);
+        let pb = f.new_val(Ty::Ptr);
+        let c0_entry = f.new_val(Ty::I8);
+        let c1_entry = f.new_val(Ty::I8);
+        let ret_phi_v = f.new_val(Ty::I8);
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::I64, tag),
+            (AbiReg::Gpr(1), Ty::Ptr, pa),
+            (AbiReg::Gpr(2), Ty::Ptr, pb),
+        ];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: pb, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: c0_entry, ty: Ty::I8, val: 0 },
+            Inst::Const { dst: c1_entry, ty: Ty::I8, val: 1 },
+        ];
+        let mut cases = Vec::new();
+        let mut phi_args = Vec::new();
+
+        // Arm 0: Load(Ptr) + Bitcast(I64) + BrICmp(Eq) -> direct b_ret on else
+        {
+            let h = f.new_block();
+            let t = f.new_block();
+            let p1 = f.new_val(Ty::Ptr);
+            let p2 = f.new_val(Ty::Ptr);
+            let i1 = f.new_val(Ty::I64);
+            let i2 = f.new_val(Ty::I64);
+            f.blocks[h.index()].insts = vec![
+                Inst::Load { dst: p1, ty: Ty::Ptr, ptr: pa, off: 16 },
+                Inst::Bitcast { dst: i1, dst_ty: Ty::I64, src: p1 },
+                Inst::Load { dst: p2, ty: Ty::Ptr, ptr: pb, off: 16 },
+                Inst::Bitcast { dst: i2, dst_ty: Ty::I64, src: p2 },
+            ];
+            f.blocks[h.index()].term = Terminator::BrICmp {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: i1,
+                rhs: i2,
+                then_bb: t,
+                else_bb: b_ret,
+            };
+            phi_args.push((h, c0_entry));
+            let a2 = f.new_val(Ty::Ptr);
+            let b2 = f.new_val(Ty::Ptr);
+            let eq2 = f.new_val(Ty::I8);
+            f.blocks[t.index()].insts = vec![
+                Inst::Load { dst: a2, ty: Ty::Ptr, ptr: pa, off: 24 },
+                Inst::Load { dst: b2, ty: Ty::Ptr, ptr: pb, off: 24 },
+                Inst::ICmp { dst: eq2, ty: Ty::Ptr, op: ICmpOp::Eq, lhs: a2, rhs: b2 },
+            ];
+            f.blocks[t.index()].term = Terminator::Jump(b_ret);
+            phi_args.push((t, eq2));
+            cases.push((0, h));
+        }
+
+        // Arm 1: Load(I64) + BrICmp(Ne, swapped rhs/lhs!) -> trampoline block defining fresh Const(I8, 0) -> Jump(b_ret)
+        {
+            let h = f.new_block();
+            let t = f.new_block();
+            let tramp = f.new_block();
+            let a1 = f.new_val(Ty::I64);
+            let b1 = f.new_val(Ty::I64);
+            f.blocks[h.index()].insts = vec![
+                Inst::Load { dst: a1, ty: Ty::I64, ptr: pa, off: 16 },
+                Inst::Load { dst: b1, ty: Ty::I64, ptr: pb, off: 16 },
+            ];
+            f.blocks[h.index()].term = Terminator::BrICmp {
+                ty: Ty::I64,
+                op: ICmpOp::Ne,
+                lhs: b1,
+                rhs: a1,
+                then_bb: tramp,
+                else_bb: t,
+            };
+            let c0_local = f.new_val(Ty::I8);
+            f.blocks[tramp.index()].insts = vec![Inst::Const { dst: c0_local, ty: Ty::I8, val: 0 }];
+            f.blocks[tramp.index()].term = Terminator::Jump(b_ret);
+            phi_args.push((tramp, c0_local));
+            let a2 = f.new_val(Ty::I64);
+            let b2 = f.new_val(Ty::I64);
+            let eq2 = f.new_val(Ty::I8);
+            f.blocks[t.index()].insts = vec![
+                Inst::Load { dst: a2, ty: Ty::I64, ptr: pa, off: 24 },
+                Inst::Load { dst: b2, ty: Ty::I64, ptr: pb, off: 24 },
+                Inst::ICmp { dst: eq2, ty: Ty::I64, op: ICmpOp::Eq, lhs: b2, rhs: a2 },
+            ];
+            f.blocks[t.index()].term = Terminator::Jump(b_ret);
+            phi_args.push((t, eq2));
+            cases.push((1, h));
+        }
+
+        // Arms 2..4: two more Load(I64) arms with distinct local Const(I8, 0)
+        for k in 2u64..4 {
+            let h = f.new_block();
+            let t = f.new_block();
+            let a1 = f.new_val(Ty::I64);
+            let b1 = f.new_val(Ty::I64);
+            let c0_k = f.new_val(Ty::I8);
+            f.blocks[h.index()].insts = vec![
+                Inst::Load { dst: a1, ty: Ty::I64, ptr: pa, off: 16 },
+                Inst::Load { dst: b1, ty: Ty::I64, ptr: pb, off: 16 },
+                Inst::Const { dst: c0_k, ty: Ty::I8, val: 0 },
+            ];
+            f.blocks[h.index()].term = Terminator::BrICmp {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: a1,
+                rhs: b1,
+                then_bb: t,
+                else_bb: b_ret,
+            };
+            phi_args.push((h, c0_k));
+            let a2 = f.new_val(Ty::I64);
+            let b2 = f.new_val(Ty::I64);
+            let eq2 = f.new_val(Ty::I8);
+            f.blocks[t.index()].insts = vec![
+                Inst::Load { dst: a2, ty: Ty::I64, ptr: pa, off: 24 },
+                Inst::Load { dst: b2, ty: Ty::I64, ptr: pb, off: 24 },
+                Inst::ICmp { dst: eq2, ty: Ty::I64, op: ICmpOp::Eq, lhs: a2, rhs: b2 },
+            ];
+            f.blocks[t.index()].term = Terminator::Jump(b_ret);
+            phi_args.push((t, eq2));
+            cases.push((k, h));
+        }
+
+        f.blocks[b_def.index()].term = Terminator::Jump(b_ret);
+        phi_args.push((b_def, c1_entry));
+        f.blocks[b_ret.index()].phis = vec![Phi { dst: ret_phi_v, ty: Ty::I8, args: phi_args }];
+        f.blocks[b_ret.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, ret_phi_v)]);
+        f.blocks[b0.index()].term = Terminator::Switch { val: tag, ty: Ty::I64, default: b_def, cases };
+        f.verify().unwrap();
+
+        let before = f.blocks.len();
+        assert!(run(&mut f));
+        f.verify().unwrap();
+        let after = f.blocks.len();
+        assert!(
+            after <= 5,
+            "4 normalized Ptr/I64/Const/trampoline arms ({before} blocks) must collapse to <= 5 blocks (got {after}): {:?}",
             f.blocks
         );
     }

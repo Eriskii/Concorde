@@ -2669,17 +2669,21 @@ fn is_bool01(v: Val, defs: &[DefInfo], depth: u8) -> bool {
     }
 }
 
-/// Wave 103: Recognizes `ICmpImm`/`BrICmpImm` (`Eq | Ne`) comparing a range-guarded `Select` against `imm`:
-/// `Select(ULe(orig, max_k), orig, Const(k_else)) == imm` -> `orig == imm` whenever `k_else != imm && imm <= max_k`!
-/// Collapses `DefKind` switch-folded `cmp x, #29; csel x, x, #14, ls; cmp x, #8; b.eq` straight to `cmp x, #8; b.eq`!
-fn unwrap_range_guarded_select_eq(
+/// Wave 103 / Wave 128: Simplifies `ICmpImm`/`BrICmpImm` comparing a range-guarded `Select` against `imm`:
+/// 1. `Select(ULe(orig, max_k), orig, Const(k_else)) == imm` -> `orig == imm` when `k_else != imm && imm <= max_k`
+///    (and symmetrically for `ULt`, `UGe`, `UGt` / swapped arms).
+/// 2. `Select(ULe(orig, max_k), orig, Const(k_else)) != k_else` -> `orig <=u max_k` (and `== k_else` -> `orig >u max_k`)
+///    whenever `k_else` lies outside the `orig` range (e.g. `tracing::LevelFilter`: `Select(x <= 4, x, -1) != -1` -> `x <= 4`!).
+/// 3. `Select(ULe(orig, max_k), orig, Const(k_else)) <=u imm` -> `orig <=u min(max_k, imm)` when `!(k_else <=u imm)`
+///    (and `>u` when `k_else >u imm`, `<u`/`>=u` symmetrically — collapsing `tracing::debug!` 8-insn chain to `cmp x, #1; b.ls`!).
+fn simplify_range_guarded_select_cmp(
     op: ICmpOp,
     lhs: Val,
     imm: u64,
     ty: Ty,
     defs: &[DefInfo],
-) -> Option<Val> {
-    if !matches!(op, ICmpOp::Eq | ICmpOp::Ne) || !ty.is_scalar_gpr() {
+) -> Option<(ICmpOp, Val, u64)> {
+    if !ty.is_scalar_gpr() {
         return None;
     }
     let mask = ty.mask_u64();
@@ -2687,41 +2691,79 @@ fn unwrap_range_guarded_select_eq(
     let DefInfo::Select(cond, tval, fval) = defs.get(lhs.index()).copied()? else {
         return None;
     };
-    if let Some(DefInfo::Const(k_else)) = defs.get(fval.index()).copied()
-        && (k_else & mask) != im
-    {
-        match defs.get(cond.index()).copied() {
-            Some(DefInfo::ICmpImm(cty, ICmpOp::ULe, orig, max_k))
-                if cty == ty && tval == orig && im <= (max_k & mask) =>
-            {
-                return Some(orig);
-            }
-            Some(DefInfo::ICmpImm(cty, ICmpOp::ULt, orig, max_k))
-                if cty == ty && tval == orig && im < (max_k & mask) =>
-            {
-                return Some(orig);
-            }
-            _ => {}
-        }
+    let Some(DefInfo::ICmpImm(cty, cop, orig, max_k)) = defs.get(cond.index()).copied() else {
+        return None;
+    };
+    if cty != ty {
+        return None;
     }
-    if let Some(DefInfo::Const(k_then)) = defs.get(tval.index()).copied()
-        && (k_then & mask) != im
+    let mk = max_k & mask;
+    let (eff_op, k_other) = if tval == orig
+        && let Some(DefInfo::Const(ke)) = defs.get(fval.index()).copied()
     {
-        match defs.get(cond.index()).copied() {
-            Some(DefInfo::ICmpImm(cty, ICmpOp::UGt, orig, max_k))
-                if cty == ty && fval == orig && im <= (max_k & mask) =>
-            {
-                return Some(orig);
+        (cop, ke & mask)
+    } else if fval == orig
+        && let Some(DefInfo::Const(kt)) = defs.get(tval.index()).copied()
+    {
+        (cop.invert(), kt & mask)
+    } else {
+        return None;
+    };
+
+    if matches!(op, ICmpOp::Eq | ICmpOp::Ne) {
+        let im_in_range = fold_icmp(ty, eff_op, im, mk)? != 0;
+        if k_other != im && im_in_range {
+            return Some((op, orig, im));
+        }
+        if k_other == im && !im_in_range {
+            let res_op = if op == ICmpOp::Eq { eff_op.invert() } else { eff_op };
+            return Some((res_op, orig, mk));
+        }
+        return None;
+    }
+
+    if matches!(eff_op, ICmpOp::ULe | ICmpOp::ULt)
+        && matches!(op, ICmpOp::ULe | ICmpOp::ULt | ICmpOp::UGe | ICmpOp::UGt)
+    {
+        let upper = if eff_op == ICmpOp::ULe { mk } else { mk.checked_sub(1)? };
+        let const_hit = fold_icmp(ty, op, k_other, im)? != 0;
+        match op {
+            ICmpOp::ULe if !const_hit => return Some((ICmpOp::ULe, orig, upper.min(im))),
+            ICmpOp::UGt if const_hit => return Some((ICmpOp::UGt, orig, upper.min(im))),
+            ICmpOp::ULt if !const_hit && im > 0 => {
+                return if im - 1 <= upper {
+                    Some((ICmpOp::ULt, orig, im))
+                } else {
+                    Some((ICmpOp::ULe, orig, upper))
+                };
             }
-            Some(DefInfo::ICmpImm(cty, ICmpOp::UGe, orig, max_k))
-                if cty == ty && fval == orig && im < (max_k & mask) =>
-            {
-                return Some(orig);
+            ICmpOp::UGe if const_hit && im > 0 => {
+                return if im - 1 <= upper {
+                    Some((ICmpOp::UGe, orig, im))
+                } else {
+                    Some((ICmpOp::UGt, orig, upper))
+                };
             }
             _ => {}
         }
     }
     None
+}
+
+/// Wave 128: True if `a` and `b` are structurally identical `ICmp`/`ICmpImm` conditions (before `dom_gvn` CSE).
+fn same_icmp_cond(a: Val, b: Val, defs: &[DefInfo]) -> bool {
+    if a == b {
+        return true;
+    }
+    match (defs.get(a.index()).copied(), defs.get(b.index()).copied()) {
+        (Some(DefInfo::ICmp(t1, op1, x1, y1)), Some(DefInfo::ICmp(t2, op2, x2, y2))) => {
+            t1 == t2 && op1 == op2 && x1 == x2 && y1 == y2
+        }
+        (Some(DefInfo::ICmpImm(t1, op1, x1, k1)), Some(DefInfo::ICmpImm(t2, op2, x2, k2))) => {
+            t1 == t2 && op1 == op2 && x1 == x2 && (k1 & t1.mask_u64()) == (k2 & t2.mask_u64())
+        }
+        _ => false,
+    }
 }
 
 /// Wave 103: True if `a` and `b` are provably exact logical complements (`0/1` booleans with `a == !b`).
@@ -4192,7 +4234,7 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                         None
                                     }
                                     Some(DefInfo::ZExt(Ty::I8, c))
-                                        if opt_mode >= 3
+                                        if crate::alloc_opt::is_speed_o3_mode(opt_mode)
                                             && f.blocks[bi].loop_depth == 0
                                             && matches!(
                                                 defs.get(c.index()).copied(),
@@ -4898,9 +4940,12 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                                     continue;
                                 }
                             }
-                            if let Some(orig) = unwrap_range_guarded_select_eq(cur_op, cur_lhs, cur_imm, cur_ty, &defs)
+                            if let Some((nop, orig, nimm)) =
+                                simplify_range_guarded_select_cmp(cur_op, cur_lhs, cur_imm, cur_ty, &defs)
                             {
+                                cur_op = nop;
                                 cur_lhs = orig;
+                                cur_imm = nimm;
                                 simplified = true;
                                 continue;
                             }
@@ -5130,10 +5175,10 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                             sel_changed = true;
                             continue;
                         }
-                        // Wave 103: Collapse nested same-condition / inverted-condition `Select`
-                        // (`Select(c, Select(c, a, _), d)` -> `Select(c, a, d)`, killing `intern_ty` double-`csel`!).
+                        // Wave 103 / Wave 128: Collapse nested same-condition / inverted-condition `Select`
+                        // (`Select(c, Select(c, a, _), d)` -> `Select(c, a, d)`, killing `intern_ty` & `tracing` double-`csel`!).
                         if let Some(DefInfo::Select(c2, a, b)) = defs.get(cur_tval.index()).copied() {
-                            if c2 == cur_cond {
+                            if same_icmp_cond(c2, cur_cond, &defs) {
                                 cur_tval = a;
                                 sel_changed = true;
                                 continue;
@@ -5144,7 +5189,7 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                             }
                         }
                         if let Some(DefInfo::Select(c2, a, b)) = defs.get(cur_fval.index()).copied() {
-                            if c2 == cur_cond {
+                            if same_icmp_cond(c2, cur_cond, &defs) {
                                 cur_fval = b;
                                 sel_changed = true;
                                 continue;
@@ -6628,8 +6673,12 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                     term_changed = true;
                     continue;
                 }
-                if let Some(orig) = unwrap_range_guarded_select_eq(cur_op, cur_lhs, cur_imm, cur_ty, &defs) {
+                if let Some((nop, orig, nimm)) =
+                    simplify_range_guarded_select_cmp(cur_op, cur_lhs, cur_imm, cur_ty, &defs)
+                {
+                    cur_op = nop;
                     cur_lhs = orig;
+                    cur_imm = nimm;
                     term_changed = true;
                     continue;
                 }
@@ -19918,5 +19967,107 @@ mod tests {
             // `0 + 0 == 0`: `hi == 0`, `overflow == 0` -> `0`!
             assert_eq!(jit.call_i64(sym_hash("_i128_sroa_gvn_u64_max_plus_one"), 0, 0).unwrap(), 0);
         }
+    }
+
+    /// Wave 128: `tracing::LevelFilter::current()` double-`Select` chain
+    /// (`t1 = Select(x <= 4, x, -1); t2 = Select(t1 != -1, t1, 5); t2 <= 1` / `t2 > 1`)
+    /// must collapse directly to a single `ICmpImm(ULe, x, 1)` / `BrICmpImm(ULe, x, 1)` with ZERO `Select`s!
+    #[test]
+    fn wave128_tracing_level_filter_select_chain_collapses_to_single_cmp() {
+        let mut f = SsaFn::new(0, "w128_tracing".into());
+        let b0 = f.new_block();
+        let b_slow = f.new_block();
+        let b_fast = f.new_block();
+        let x = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::I64, x));
+        let k_neg1 = f.new_val(Ty::I64);
+        let k_5 = f.new_val(Ty::I64);
+        let c1 = f.new_val(Ty::I8);
+        let t1 = f.new_val(Ty::I64);
+        let c2 = f.new_val(Ty::I8);
+        let t2 = f.new_val(Ty::I64);
+        let c3 = f.new_val(Ty::I8);
+        let r_slow = f.new_val(Ty::I64);
+        let r_fast = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: k_neg1, ty: Ty::I64, val: u64::MAX },
+            Inst::Const { dst: k_5, ty: Ty::I64, val: 5 },
+            Inst::ICmpImm { dst: c1, ty: Ty::I64, op: ICmpOp::ULe, lhs: x, imm: 4 },
+            Inst::Select { dst: t1, ty: Ty::I64, cond: c1, tval: x, fval: k_neg1 },
+            Inst::ICmpImm { dst: c2, ty: Ty::I64, op: ICmpOp::Ne, lhs: t1, imm: u64::MAX },
+            Inst::Select { dst: t2, ty: Ty::I64, cond: c2, tval: t1, fval: k_5 },
+            Inst::ICmpImm { dst: c3, ty: Ty::I64, op: ICmpOp::ULe, lhs: t2, imm: 1 },
+        ];
+        f.blocks[b0.index()].term = Terminator::BrIf { cond: c3, then_bb: b_slow, else_bb: b_fast };
+        f.blocks[b_slow.index()].insts = vec![Inst::Const { dst: r_slow, ty: Ty::I64, val: 1 }];
+        f.blocks[b_slow.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_slow)]);
+        f.blocks[b_fast.index()].insts = vec![Inst::Const { dst: r_fast, ty: Ty::I64, val: 0 }];
+        f.blocks[b_fast.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_fast)]);
+
+        assert!(run(&mut f, 3));
+        f.verify().unwrap();
+        let all_insts: Vec<&Inst> = f.blocks.iter().flat_map(|b| &b.insts).collect();
+        assert!(
+            !all_insts.iter().any(|i| matches!(i, Inst::Select { .. })),
+            "tracing double-Select chain must have ZERO Selects left:\n{}",
+            crate::dump::text(&f)
+        );
+        assert!(
+            matches!(
+                f.blocks[0].term,
+                Terminator::BrICmpImm { op: ICmpOp::ULe, lhs, imm: 1, .. } if lhs == x
+            ) || all_insts.iter().any(|i| matches!(
+                i,
+                Inst::ICmpImm { op: ICmpOp::ULe, lhs, imm: 1, .. } if *lhs == x
+            )),
+            "must collapse directly to `x <=u 1`:\n{}",
+            crate::dump::text(&f)
+        );
+
+        // Also test `BrICmpImm(UGt, t2, 1)` directly (the inverted fast-path polarity in `SerializedDepGraph::decode`)!
+        let mut f2 = SsaFn::new(1, "w128_tracing_ugt".into());
+        let b0 = f2.new_block();
+        let b_fast = f2.new_block();
+        let b_slow = f2.new_block();
+        let x = f2.new_val(Ty::I64);
+        f2.params.push((AbiReg::Gpr(0), Ty::I64, x));
+        let k_neg1 = f2.new_val(Ty::I64);
+        let k_5 = f2.new_val(Ty::I64);
+        let c1 = f2.new_val(Ty::I8);
+        let t1 = f2.new_val(Ty::I64);
+        let c2 = f2.new_val(Ty::I8);
+        let t2 = f2.new_val(Ty::I64);
+        let r0 = f2.new_val(Ty::I64);
+        let r1 = f2.new_val(Ty::I64);
+        f2.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: k_neg1, ty: Ty::I64, val: u64::MAX },
+            Inst::Const { dst: k_5, ty: Ty::I64, val: 5 },
+            Inst::ICmpImm { dst: c1, ty: Ty::I64, op: ICmpOp::ULe, lhs: x, imm: 4 },
+            Inst::Select { dst: t1, ty: Ty::I64, cond: c1, tval: x, fval: k_neg1 },
+            Inst::ICmpImm { dst: c2, ty: Ty::I64, op: ICmpOp::Ne, lhs: t1, imm: u64::MAX },
+            Inst::Select { dst: t2, ty: Ty::I64, cond: c2, tval: t1, fval: k_5 },
+        ];
+        f2.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::UGt,
+            lhs: t2,
+            imm: 1,
+            then_bb: b_fast,
+            else_bb: b_slow,
+        };
+        f2.blocks[b_fast.index()].insts = vec![Inst::Const { dst: r0, ty: Ty::I64, val: 0 }];
+        f2.blocks[b_fast.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]);
+        f2.blocks[b_slow.index()].insts = vec![Inst::Const { dst: r1, ty: Ty::I64, val: 1 }];
+        f2.blocks[b_slow.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r1)]);
+
+        assert!(run(&mut f2, 3));
+        f2.verify().unwrap();
+        assert!(
+            !f2.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::Select { .. })),
+            "BrICmpImm UGt tracing chain must have ZERO Selects:\n{}",
+            crate::dump::text(&f2)
+        );
     }
 }

@@ -3146,8 +3146,11 @@ fn should_inline_with_raw(
         && (b.is_round2 || b.hot_small_helper_max >= 80)
         && (caller_insts <= 380
             || (!sum.has_vec_or_fp
-                && ((call_cnt <= 8 && caller_insts <= 750)
-                    || (loop_depth >= 1 && call_cnt <= 12 && caller_insts <= 900))));
+                && sum.has_loop
+                && raw_total_insts <= 260
+                && sum.eff_cost <= 185
+                && ((call_cnt <= 8 && caller_insts <= 680)
+                    || (loop_depth >= 1 && call_cnt <= 8 && caller_insts <= 850))));
     let loop_exempt_non_fp = sole_loop_closure_r2
         || compact_leaf_probe_helper
         || (!sum.has_vec_or_fp
@@ -10087,6 +10090,13 @@ mod tests {
         assert!(
             !should_inline_with_raw(sum, 230, false, 6, 0, false, 3, 520, 0, false, false, &b_o2),
             "monotone: -O2 must stay conservative on 230-inst multi-caller loop helper"
+        );
+        // Wave 128 (`#3689`): large (220-eff / 320-raw) or non-loop leaf helpers must NOT clone into 600-inst
+        // multi-caller hot `__text` callers.
+        let non_loop_big = CalleeSummary { has_loop: false, eff_cost: 220, hot_insts: 220, total_insts: 320, ..sum };
+        assert!(
+            !should_inline_with_raw(non_loop_big, 320, false, 6, 0, false, 3, 600, 0, false, false, &b_o3),
+            "320-inst non-loop leaf must NOT bloat 600-inst hot caller"
         );
     }
 

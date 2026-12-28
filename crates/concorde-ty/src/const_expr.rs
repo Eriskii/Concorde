@@ -119,15 +119,83 @@ impl P<'_> {
                 self.i += 1;
                 self.unary().map(|v| !v)
             }
-            Some("(") => {
-                self.i += 1;
-                self.expr(0).and_then(|v| {
+            _ => self.postfix(),
+        };
+        self.depth -= 1;
+        res
+    }
+
+    /// Postfix integer `const fn` methods (`.pow(e)`, `.div_ceil(e)`, `.min(e)`, `.max(e)`, `.ilog2()`,
+    /// `.next_power_of_two()`, `.abs()`, `.div_euclid(e)`, `.rem_euclid(e)`), binding tighter than unary `-`/`!`
+    /// and `as` casts just as in Rust.
+    fn postfix(&mut self) -> Option<i128> {
+        let mut v = self.primary()?;
+        while self.peek() == Some(".") {
+            let method = self.t.get(self.i + 1)?.as_str();
+            if self.t.get(self.i + 2).map(String::as_str) != Some("(") {
+                return None;
+            }
+            self.i += 3;
+            v = match method {
+                "ilog2" => {
+                    if self.peek() != Some(")") || v <= 0 {
+                        return None;
+                    }
+                    self.i += 1;
+                    v.ilog2() as i128
+                }
+                "next_power_of_two" => {
+                    if self.peek() != Some(")") || v < 0 {
+                        return None;
+                    }
+                    self.i += 1;
+                    i128::try_from((v as u128).checked_next_power_of_two()?).ok()?
+                }
+                "abs" => {
                     if self.peek() != Some(")") {
                         return None;
                     }
                     self.i += 1;
-                    Some(v)
-                })
+                    if self.wrapping { v.wrapping_abs() } else { v.checked_abs()? }
+                }
+                "pow" | "div_ceil" | "min" | "max" | "div_euclid" | "rem_euclid" => {
+                    let arg = self.expr(0)?;
+                    if self.peek() != Some(")") {
+                        return None;
+                    }
+                    self.i += 1;
+                    match method {
+                        "pow" => {
+                            let exp = u32::try_from(arg).ok()?;
+                            if self.wrapping { v.wrapping_pow(exp) } else { v.checked_pow(exp)? }
+                        }
+                        "div_ceil" => {
+                            let q = v.checked_div(arg)?;
+                            let r = v.checked_rem(arg)?;
+                            if r != 0 && (v ^ arg) >= 0 { q.checked_add(1)? } else { q }
+                        }
+                        "min" => v.min(arg),
+                        "max" => v.max(arg),
+                        "div_euclid" => v.checked_div_euclid(arg)?,
+                        _ => v.checked_rem_euclid(arg)?,
+                    }
+                }
+                _ => return None,
+            };
+        }
+        Some(v)
+    }
+
+    fn primary(&mut self) -> Option<i128> {
+        match self.peek() {
+            Some("(") => {
+                self.i += 1;
+                let v = self.expr(0)?;
+                if self.peek() != Some(")") {
+                    return None;
+                }
+                self.i += 1;
+                Some(v)
             }
             Some(s) => {
                 if let Some(v) = literal(s) {
@@ -159,9 +227,7 @@ impl P<'_> {
                 }
             }
             None => None,
-        };
-        self.depth -= 1;
-        res
+        }
     }
 }
 
@@ -337,5 +403,28 @@ mod tests {
         assert_eq!(ev_wrap("- 170141183460469231731687303715884105728"), Some(i128::MIN));
         assert_eq!(ev_wrap("i128 :: MIN - 1"), Some(i128::MAX));
         assert_eq!(ev_wrap("i128 :: MAX + 1"), Some(i128::MIN));
+    }
+
+    #[test]
+    fn postfix_integer_methods() {
+        let ev_env = |s: &str| {
+            let toks: Vec<String> = s.split_whitespace().map(str::to_string).collect();
+            eval_with(&toks, &|n| match n {
+                "HASH_SHIFT" => Some(5),
+                "HASH_WIDTH" => Some(32),
+                _ => None,
+            })
+        };
+        assert_eq!(ev_env("2_usize . pow ( HASH_SHIFT as u32 )"), Some(32));
+        assert_eq!(ev_env("HASH_WIDTH . div_ceil ( HASH_SHIFT ) + 1"), Some(8));
+        assert_eq!(ev_env("- 2_i32 . pow ( 3 )"), Some(-8));
+        assert_eq!(ev_env("( - 2_i32 ) . pow ( 3 )"), Some(-8));
+        assert_eq!(ev_env("( - 2_i32 ) . abs ( ) . pow ( 4 )"), Some(16));
+        assert_eq!(ev_env("19_usize . next_power_of_two ( ) . ilog2 ( )"), Some(5));
+        assert_eq!(ev_env("32 . min ( 10 ) + 4 . max ( 9 )"), Some(19));
+        assert_eq!(ev_env("2 . pow ( 128 )"), None);
+        assert_eq!(ev_env("32 . div_ceil ( 0 )"), None);
+        assert_eq!(ev_env("0 . ilog2 ( )"), None);
+        assert_eq!(ev_env("2 . unknown ( 3 )"), None);
     }
 }

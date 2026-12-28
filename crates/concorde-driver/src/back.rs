@@ -229,6 +229,15 @@ pub(crate) fn back(
         concorde_gpu::release_lock_when_idle();
     }
     drop(span_w);
+    // Once `World::build` inside `tables_and_sources` has copied `prow0`, `dof`, `lang_tok`, and `index`'s impl/trait
+    // tables into CPU vectors, release those `~200–300 MiB` of Metal buffers on giant graphs or tight RSS budgets.
+    let dump = if should_release_post_world(crate::rss::over_fraction(1, 3), world.corpus.specs.len()) {
+        drop(dump);
+        world.lowered.release_post_world();
+        dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[])
+    } else {
+        dump
+    };
     if crate::rss::over_fraction(2, 5) {
         drop(world.ctx.take_scratch());
         concorde_cpu::purge_alloc_caches();
@@ -920,8 +929,10 @@ pub(crate) fn back(
         drop(inc_verdicts.take());
     }
     if capture_inc {
-        drop(world.ctx.take_scratch());
-        concorde_cpu::purge_alloc_caches();
+        if high_mem || crate::rss::over_fraction(2, 5) {
+            drop(world.ctx.take_scratch());
+            concorde_cpu::purge_alloc_caches();
+        }
         if !cfg.pm_host && !cfg.in_memory && !high_mem && !crate::rss::over_fraction(1, 2) {
             std::mem::forget(dump);
         } else {
@@ -1503,11 +1514,21 @@ fn pass2_skip_crates(
     skip
 }
 
+/// Whether to release `World::build`-only `Lowered` Metal buffers (`prow0`, `dof`, `lang_tok`, and `index`'s
+/// impl/trait tables, `~200–300 MiB` on 380–450 crates) right after `tables_and_sources`: active on giant graphs
+/// (`>= 250` crates, e.g. `makima`/Bevy) or when live footprint reaches `1/3` of the watchdog limit, while skipping
+/// the `Dump` rebuild on normal crates and `rustc-main` on `>= 32 GiB` hosts.
+#[inline]
+pub(crate) fn should_release_post_world(over_rss_third: bool, n_crates: usize) -> bool {
+    over_rss_third || n_crates >= 250
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         compact_body_for_disk_inc, eager_own_only, is_high_mem_world, pass2_skip_crates, should_bg_reclaim_prep,
-        should_capture_heavy_inc, should_shed_capture_inc, use_inc_patch_lower, use_main_only_lower, use_on_demand,
+        should_capture_heavy_inc, should_release_post_world, should_shed_capture_inc, use_inc_patch_lower,
+        use_main_only_lower, use_on_demand,
     };
     use crate::pipeline::{Cfg, OutputKind};
 
@@ -1709,5 +1730,15 @@ mod tests {
             pass2_skip_crates(&names_shadow, 4, &[Some(3)], &[false], false),
             vec![false, false, true, false, true]
         );
+    }
+
+    #[test]
+    fn release_post_world_triggers_on_giant_graphs_or_rss_pressure() {
+        assert!(!should_release_post_world(false, 20));
+        assert!(!should_release_post_world(false, 180));
+        assert!(!should_release_post_world(false, 249));
+        assert!(should_release_post_world(false, 250));
+        assert!(should_release_post_world(false, 449));
+        assert!(should_release_post_world(true, 10));
     }
 }

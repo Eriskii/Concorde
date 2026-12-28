@@ -173,6 +173,7 @@ fn recycle(mut m: ModuleBuf) -> ModuleBuf {
     m.personality = None;
     m.data_items.clear();
     m.immut_data_items.clear();
+    m.pinned_data_items.clear();
     m.measured = None;
     m.names.clear();
     m.exports.clear();

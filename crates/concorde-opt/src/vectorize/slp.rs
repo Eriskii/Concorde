@@ -269,7 +269,8 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
     }
     let mut total = 0usize;
     let mut replaced_loads: std::collections::HashSet<Val> = std::collections::HashSet::new();
-    for _round in 0..3 {
+    for round in 0..4 {
+        let allow_dup32 = round >= 1;
         let mut round_done = promote_vec_phis(f);
         let defs = Defs::new(f);
         let mut dead_stores: Vec<(usize, usize)> = Vec::new();
@@ -285,6 +286,36 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                 }
                 let inst = f.blocks[bi].insts[ii].clone();
                 match inst {
+                    Inst::Bitcast { dst, dst_ty: Ty::F32, src } => {
+                        let s = strip_copy_val(f, &defs, src);
+                        if let Some(&Inst::Trunc { dst_ty: Ty::I32, src: tsrc, .. }) = defs.inst(f, s) {
+                            let ts = strip_copy_val(f, &defs, tsrc);
+                            let hit = match defs.inst(f, ts) {
+                                Some(&Inst::VecExtract { elem: e0, vec: v0, lane: half, .. })
+                                    if e0.bits() == 64 && half < 2 =>
+                                {
+                                    Some((strip_copy_val(f, &defs, v0), half * 2))
+                                }
+                                Some(&Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, lhs, imm: 32, .. }) => {
+                                    let l = strip_copy_val(f, &defs, lhs);
+                                    match defs.inst(f, l) {
+                                        Some(&Inst::VecExtract { elem: e0, vec: v0, lane: half, .. })
+                                            if e0.bits() == 64 && half < 2 =>
+                                        {
+                                            Some((strip_copy_val(f, &defs, v0), half * 2 + 1))
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some((rv, lane)) = hit {
+                                f.blocks[bi].insts[ii] =
+                                    Inst::VecExtract { dst, dst_ty: Ty::F32, elem: VecElem::F32, vec: rv, lane };
+                                round_done += 1;
+                            }
+                        }
+                    }
                     Inst::VecConst { dst, lo, hi } => {
                         if let Some(&prev) = seen_vconst.get(&(lo, hi)) {
                             f.blocks[bi].insts[ii] = Inst::Copy { dst, ty: Ty::V128, src: prev };
@@ -303,7 +334,9 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                                 seen_vconst.insert((val, val), dst);
                             }
                             round_done += 1;
-                        } else if let Some((base, hi_half)) = match_i64_dup32(f, &defs, s) {
+                        } else if allow_dup32
+                            && let Some((base, hi_half)) = match_i64_dup32(f, &defs, s)
+                        {
                             if let Some(&Inst::VecExtract { elem: e0, vec: v0, lane: half, .. }) = defs.inst(f, base)
                                 && e0.bits() == 64
                                 && half < 2
@@ -573,7 +606,7 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
             }
         }
         total += round_done;
-        if round_done == 0 {
+        if round_done == 0 && round >= 1 {
             break;
         }
     }
@@ -1910,6 +1943,11 @@ fn before_loops(f: &SsaFn, forest: &LoopForest, preds: &[Vec<BlockId>], b: usize
     loop {
         let Some(p) = forest.preheader(f, preds, l) else { return found };
         debug_assert!(matches!(f.blocks[p.index()].term, Terminator::Jump(_)));
+        // Never hoist into a preheader whose trailing instruction is an unwinding `Call`: appending after it violates
+        // `SsaFn::verify` (call-with-lpad must be last), and inserting before it could precede a call return value.
+        if matches!(f.blocks[p.index()].insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some()) {
+            return found;
+        }
         found = Some(p);
         match forest.loops[l].parent {
             Some(up) => l = up as usize,

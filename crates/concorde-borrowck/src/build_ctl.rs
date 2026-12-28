@@ -54,6 +54,35 @@ impl B<'_, '_> {
                 self.ret_tuple_vals = None;
             }
         }
+        if r != NONE && v != NONE && r != self.ir.ret_val && !self.k.tuple_elem_vals.is_empty() {
+            if let Some((src_elems, n)) = self.tuple_elems(v) {
+                if !self.k.tuple_elem_poison.contains(&r) {
+                    if let Some((dst_elems, dn)) = self.tuple_elems(r) {
+                        if dn == n {
+                            for j in 0..n as usize {
+                                if src_elems[j] != NONE && dst_elems[j] != NONE {
+                                    self.flow_same(src_elems[j], dst_elems[j]);
+                                }
+                            }
+                        } else {
+                            self.poison_tuple_elems(r);
+                        }
+                    } else {
+                        let mut dst_elems = [NONE; 8];
+                        for j in 0..n as usize {
+                            let mv = self.new_val();
+                            dst_elems[j] = mv;
+                            if src_elems[j] != NONE {
+                                self.flow_same(src_elems[j], mv);
+                            }
+                        }
+                        self.set_tuple_elems(r, dst_elems, n);
+                    }
+                }
+            } else {
+                self.poison_tuple_elems(r);
+            }
+        }
         self.def_val(r, node);
         self.use_val(v, node);
         self.flow_same(v, r);

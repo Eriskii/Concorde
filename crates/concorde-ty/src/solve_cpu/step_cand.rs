@@ -2568,4 +2568,57 @@ mod tests {
         assert_eq!(p.ans.status, Status::Rigid, "open infer var in trait args must keep Env projection rigid");
         assert_ne!(p.ans.term, uint_ub, "must NOT hijack ?0 = UTerm and project Output = UInt<Ul, Bl>!");
     }
+
+    /// Wave 128 (`elliptic-curve-0.13.8` `src/scalar/nonzero.rs:277`, `#3705`):
+    /// `impl<C, I> Reduce<I> for NonZeroScalar<C> { type Bytes = <C::Scalar as Reduce<I>>::Bytes; }` alongside
+    /// `where Self: Reduce<I>, C::Scalar: Reduce<I, Bytes = Self::Bytes>`: `step_proj`'s `Env -> Impl` fallback
+    /// must NOT invert `Env`'s projection `C::Scalar::Bytes = Self::Bytes` into a cycle `Self::Bytes -> C::Scalar::Bytes
+    /// -> Self::Bytes`; both aliases must normalize to the same canonical rigid `<NonZeroScalar<C> as Reduce<I>>::Bytes`!
+    #[test]
+    fn env_proj_fallback_keeps_rigid_when_env_projects_into_self_alias() {
+        let mut tcx = tcx();
+        let c_param = tcx.mk(tk::PARAM, 0, 1);
+        let i_param = tcx.mk(tk::PARAM, 1, 2);
+        let c_scalar = tcx.alias(4, &[c_param]);
+        let nzs = tcx.adt(5, &[c_param]);
+        let nzs_bytes = tcx.alias(2, &[nzs, i_param]);
+        let scalar_bytes = tcx.alias(2, &[c_scalar, i_param]);
+        let tr_curve = tcx.intern_list(&[c_param]);
+        let tr_nzs = tcx.intern_list(&[nzs, i_param]);
+        let tr_scalar = tcx.intern_list(&[c_scalar, i_param]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),    // 1: Reduce<I>
+                (dk::ASSOC_TY, 1, 2), // 2: Reduce::Bytes
+                (dk::TRAIT, 0, 3),    // 3: Curve
+                (dk::ASSOC_TY, 3, 4), // 4: Curve::Scalar
+                (dk::STRUCT, 0, 5),   // 5: NonZeroScalar<C>
+                (dk::IMPL, 0, 6),     // 6: impl<C, I> Reduce<I> for NonZeroScalar<C>
+                (dk::ASSOC_TY, 6, 2), // 7: type Bytes = <C::Scalar as Reduce<I>>::Bytes
+            ],
+            &[0, 2, 0, 1, 0, 1, 2, 0],
+        );
+        wb.imp(imp(&tcx, 6, 1, nzs, tr_nzs, 0));
+        wb.w.ty_of[7] = scalar_bytes;
+        wb.w.assoc.insert((6, super::super::world::NS_TYPE | 2), 7);
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        let env = s.add_env(vec![
+            Clause::Trait { trait_def: 3, args: tr_curve },
+            Clause::Trait { trait_def: 1, args: tr_nzs },
+            Clause::Trait { trait_def: 1, args: tr_scalar },
+            Clause::Proj { item: 2, args: tr_scalar, term: nzs_bytes },
+        ]);
+
+        let n1 = s.normalize(nzs_bytes, env);
+        assert_eq!(n1.ans.status, Status::Ok, "Self::Bytes must normalize without cycle error");
+        assert_eq!(n1.ans.term, nzs_bytes);
+
+        let n2 = s.normalize(scalar_bytes, env);
+        assert_eq!(n2.ans.status, Status::Ok, "C::Scalar::Bytes must normalize cleanly");
+        assert_eq!(n2.ans.term, nzs_bytes, "both aliases must normalize to the same canonical term");
+    }
 }

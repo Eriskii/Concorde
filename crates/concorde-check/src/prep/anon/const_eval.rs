@@ -31,10 +31,25 @@ fn span_tokens(d: &Dump<'_>, t0: usize, t1: usize) -> (Vec<String>, usize) {
     (toks, t0)
 }
 
-/// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1` from
-/// `array_impl_default!`, `{ 4 * 3 }`) and of the sizes and alignments of primitive types (`{ size_of::<u16>() }`,
-/// `mem::align_of::<u64>()`), from its tokens.
-pub(super) fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
+/// Peels `CONST_ARG`/`ARRAY_LEN` -> single-expr `E_BLOCK` -> `STMT_EXPR` -> `E_PAREN`/`E_MACRO` so macro expansions
+/// spliced inside `{ macro!() }` expose the expanded expression's token slice instead of the unexpanded call.
+pub(super) fn unwrap_const_expr_node(d: &Dump<'_>, mut n: u32) -> u32 {
+    for _ in 0..8 {
+        let kids = d.children(n);
+        match d.kind(n) {
+            k::CONST_ARG | k::ARRAY_LEN | k::E_PAREN | k::STMT_EXPR | k::E_MACRO if kids.len() == 1 => {
+                n = kids[0];
+            }
+            k::E_BLOCK if d.flags(n) == 0 && kids.len() == 1 && d.kind(kids[0]) == k::STMT_EXPR => {
+                n = kids[0];
+            }
+            _ => break,
+        }
+    }
+    n
+}
+
+fn literal_len_node(d: &Dump<'_>, n: u32) -> Option<u64> {
     let p = &d.c.parsed;
     let (t0, t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
     if t1 <= t0 || t1 - t0 > 512 {
@@ -46,6 +61,16 @@ pub(super) fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
     let (toks, _) = span_tokens(d, t0, t1);
     let v = concorde_ty::const_expr::eval(&fold_prim_layout(&toks))?;
     u64::try_from(v).ok()
+}
+
+/// The value of an array length or const argument written as an integer expression of literals (`(32 - 1) - 1` from
+/// `array_impl_default!`, `{ 4 * 3 }`) and of the sizes and alignments of primitive types (`{ size_of::<u16>() }`,
+/// `mem::align_of::<u64>()`), from its tokens (descending into spliced macro children when needed).
+pub(super) fn literal_len(d: &Dump<'_>, n: u32) -> Option<u64> {
+    literal_len_node(d, n).or_else(|| {
+        let inner = unwrap_const_expr_node(d, n);
+        (inner != n).then(|| literal_len_node(d, inner)).flatten()
+    })
 }
 
 /// Size and alignment of a primitive type on all 64-bit 1.0 targets (`aarch64` and `x86_64`; `u128` is 16-aligned).
@@ -670,9 +695,7 @@ fn find_const_in_scope(d: &Dump<'_>, w: &World, owner: u32, module: u32, name: u
     None
 }
 
-/// The const item a single-identifier `ARRAY_LEN` / `CONST_ARG` leaf names in `owner`'s scope (the header resolver
-/// has no `Res` for the leaf's tokens): checks enclosing blocks before `module`'s own entries, explicit `use`s, and globs.
-pub(super) fn len_item_in_scope(d: &Dump<'_>, w: &World, owner: u32, module: u32, n: u32) -> Option<u32> {
+fn len_item_in_scope_node(d: &Dump<'_>, w: &World, owner: u32, module: u32, n: u32) -> Option<u32> {
     let p = &d.c.parsed;
     let (mut t0, mut t1) = (p.ast.tok_lo.as_slice()[n as usize] as usize, p.ast.tok_hi.as_slice()[n as usize] as usize);
     let kinds = p.lex.kind.as_slice();
@@ -687,6 +710,15 @@ pub(super) fn len_item_in_scope(d: &Dump<'_>, w: &World, owner: u32, module: u32
         return None;
     }
     find_const_in_scope(d, w, owner, module, p.lex.aux.as_slice()[t0])
+}
+
+/// The const item a single-identifier `ARRAY_LEN` / `CONST_ARG` leaf names in `owner`'s scope (the header resolver
+/// has no `Res` for the leaf's tokens): checks enclosing blocks before `module`'s own entries, explicit `use`s, and globs.
+pub(super) fn len_item_in_scope(d: &Dump<'_>, w: &World, owner: u32, module: u32, n: u32) -> Option<u32> {
+    len_item_in_scope_node(d, w, owner, module, n).or_else(|| {
+        let inner = unwrap_const_expr_node(d, n);
+        (inner != n).then(|| len_item_in_scope_node(d, w, owner, module, inner)).flatten()
+    })
 }
 
 /// Rewrites `ERROR(const-expr)` const-parameter defaults in `facts.param_default` (e.g.

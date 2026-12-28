@@ -1564,6 +1564,7 @@ pub fn compact_data(m: &mut ModuleBuf, plan: &mut Funcs) -> DataCompactStats {
         live: bool,
         listed: bool,
         immut: bool,
+        static_pinned: bool,
         pinned: bool,
         is_init_array: bool,
     }
@@ -1579,6 +1580,14 @@ pub fn compact_data(m: &mut ModuleBuf, plan: &mut Funcs) -> DataCompactStats {
             m.immut_data_items.contains(&(o, l))
         }
     };
+    let pinned_sorted = m.pinned_data_items.is_sorted_by_key(|x| x.0);
+    let is_static_pinned = |o: u32, l: u32| -> bool {
+        if pinned_sorted {
+            m.pinned_data_items.binary_search_by_key(&o, |x| x.0).is_ok_and(|i| m.pinned_data_items[i].1 == l)
+        } else {
+            m.pinned_data_items.contains(&(o, l))
+        }
+    };
     for (idx, &(o, l)) in m.data_items.iter().enumerate() {
         if o > cursor {
             let align = 1u32 << cursor.trailing_zeros().min(6);
@@ -1589,6 +1598,7 @@ pub fn compact_data(m: &mut ModuleBuf, plan: &mut Funcs) -> DataCompactStats {
                 live: true,
                 listed: false,
                 immut: false,
+                static_pinned: false,
                 pinned: true,
                 is_init_array: false,
             });
@@ -1597,6 +1607,7 @@ pub fn compact_data(m: &mut ModuleBuf, plan: &mut Funcs) -> DataCompactStats {
         // `(o | l).trailing_zeros().min(6)` preserves up to 64B alignment without spurious padding on small items.
         let align = if l > 0 { 1u32 << (o | l).trailing_zeros().min(6) } else { 1u32 << o.trailing_zeros().min(6) };
         let immut = l > 0 && is_immut(o, l);
+        let static_pinned = is_static_pinned(o, l);
         spans.push(Span {
             off: o,
             len: l,
@@ -1604,7 +1615,8 @@ pub fn compact_data(m: &mut ModuleBuf, plan: &mut Funcs) -> DataCompactStats {
             live: plan.item_live[idx],
             listed: true,
             immut,
-            pinned: !immut,
+            static_pinned,
+            pinned: !immut || static_pinned,
             is_init_array: false,
         });
         cursor = o + l;
@@ -1618,6 +1630,7 @@ pub fn compact_data(m: &mut ModuleBuf, plan: &mut Funcs) -> DataCompactStats {
             live: true,
             listed: false,
             immut: false,
+            static_pinned: false,
             pinned: true,
             is_init_array: false,
         });
@@ -1750,6 +1763,7 @@ pub fn compact_data(m: &mut ModuleBuf, plan: &mut Funcs) -> DataCompactStats {
     let mut span_new_off: Vec<u32> = vec![u32::MAX; n_spans];
     let mut new_data_items: Vec<(u32, u32)> = Vec::with_capacity(m.data_items.len());
     let mut new_immut_items: Vec<(u32, u32)> = Vec::with_capacity(m.immut_data_items.len());
+    let mut new_pinned_items: Vec<(u32, u32)> = Vec::with_capacity(m.pinned_data_items.len());
 
     let mut emit_span = |si: usize| {
         let sp = spans[si];
@@ -1772,6 +1786,9 @@ pub fn compact_data(m: &mut ModuleBuf, plan: &mut Funcs) -> DataCompactStats {
             new_data_items.push((noff, sp.len));
             if sp.immut {
                 new_immut_items.push((noff, sp.len));
+            }
+            if sp.static_pinned {
+                new_pinned_items.push((noff, sp.len));
             }
         }
     };
@@ -1911,6 +1928,7 @@ pub fn compact_data(m: &mut ModuleBuf, plan: &mut Funcs) -> DataCompactStats {
     m.data = new_data;
     m.data_items = new_data_items;
     m.immut_data_items = new_immut_items;
+    m.pinned_data_items = new_pinned_items;
     plan.item_live = vec![true; m.data_items.len()];
     plan.vfe_dead.clear();
     DataCompactStats { before_bytes: old_len, after_bytes, dead_items_dropped, immut_deduped }
@@ -2169,6 +2187,61 @@ mod wave120_tests {
         // `init_array` MUST sit at the tail (`16..24 == m.data.len()`).
         assert_eq!(m.init_array, Some(16));
         assert_eq!(m.data.len(), 24);
+    }
+
+    #[test]
+    fn wave128_compact_data_never_merges_distinct_immutable_named_statics() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 4, blocks: 8 }).unwrap();
+        let f_entry = m.declare_func();
+        m.entry_func = f_entry.0;
+
+        // Two byte-identical immutable named statics (e.g. `tracing-core` `TEST_CALLSITE_1` & `TEST_CALLSITE_2`):
+        // both are in `immut_data_items` (for SCCP/devirt) AND in `pinned_data_items` (must keep distinct addresses!).
+        let st_a = m.add_data(&[0x42u8; 8], 8);
+        m.data_items.push((st_a, 8));
+        m.immut_data_items.push((st_a, 8));
+        m.pinned_data_items.push((st_a, 8));
+
+        let st_b = m.add_data(&[0x42u8; 8], 8);
+        m.data_items.push((st_b, 8));
+        m.immut_data_items.push((st_b, 8));
+        m.pinned_data_items.push((st_b, 8));
+
+        // Plus two byte-identical anonymous immutable blobs (NOT in `pinned_data_items`): MUST still dedup!
+        let anon_a = m.add_data(&[0x42u8; 8], 8);
+        m.data_items.push((anon_a, 8));
+        m.immut_data_items.push((anon_a, 8));
+
+        let anon_b = m.add_data(&[0x42u8; 8], 8);
+        m.data_items.push((anon_b, 8));
+        m.immut_data_items.push((anon_b, 8));
+
+        {
+            let mut b = FuncBuilder::new(&mut m, f_entry, 0);
+            for off in [st_a, st_b, anon_a, anon_b] {
+                let d = b.slot(TY_PTR);
+                b.op(OP_GLOBALADDR, TY_PTR, 0, d, off, 0);
+            }
+            b.ret();
+            b.finish();
+        }
+
+        let mut plan = Funcs::reachable(&m);
+        let st = compact_data(&mut m, &mut plan);
+        assert_eq!(st.immut_deduped, 1, "only anonymous immutable items may deduplicate: {st:?}");
+        let addrs: Vec<u32> = m.ops.as_slice()[..m.n_ops]
+            .iter()
+            .filter(|op| op.code == OP_GLOBALADDR && (op.flags & 7) == 0)
+            .map(|op| op.a)
+            .collect();
+        assert_eq!(addrs.len(), 4);
+        assert_ne!(addrs[0], addrs[1], "distinct named statics MUST keep distinct addresses!");
+        assert_ne!(addrs[0], addrs[2], "named static must not merge with anonymous blob!");
+        assert_ne!(addrs[1], addrs[2], "named static must not merge with anonymous blob!");
+        assert_eq!(addrs[2], addrs[3], "anonymous immutable blobs MUST still deduplicate!");
+        assert_eq!(m.pinned_data_items.len(), 2);
+        assert_eq!(m.immut_data_items.len(), 3);
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

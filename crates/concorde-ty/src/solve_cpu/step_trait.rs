@@ -293,7 +293,11 @@ impl Solver<'_> {
         n_alive: &mut usize,
     ) {
         let len = *n_alive;
+        let self_is_infer = goal
+            .first()
+            .is_some_and(|&me| me != 0 && me & crate::consts::CONST_TAG == 0 && self.tcx.kind(me) == tk::INFER);
         if len <= 1
+            || self_is_infer
             || !alive[..len].iter().any(|(c, e)| c.kind == CandKind::Env && e.is_none_or(|a| a.status == Status::Ok))
         {
             return;

@@ -172,7 +172,7 @@ impl FrontSnapshot {
         let node_cap = ld.n_nodes * 3 + (1 << 16);
         let mut ex = adapt::expander_with_cap(&ld, &map, tok_cap, node_cap);
         adapt::link_empty_roots(&mut ld, &map, &ex);
-        crate::run::release_loaded_bulk(&mut ld, &opts.library, &mut ex)?;
+        crate::run::release_loaded_bulk(&mut ld, &opts.library, &mut ex, crate::run::tight_rss_budget())?;
         configure(opts, &map, &mut ex, false);
         ex.start();
 
@@ -719,7 +719,13 @@ pub fn run_from_snapshot_with<R: Send>(
     // extra_toks < 131_072`, incl. `rustc_llvm` + `cc`) where expand+bodies finishes faster than 2 `Qos::Utility`
     // prefault threads can touch oversized buffers: `Tail::fresh(&ctx, &ex)` allocates tight exact-sized buffers
     // faulted across P-cores during `upload::overlapped`.
-    let large_defer_tail = ex.arena.len() + extra_nodes > 1_000_000 || ex.toks.len() + extra_toks > 5_000_000;
+    let lazy = if user_opts.bodies { lazy_std_crates(user_opts, &ld, &map, ex.crates.len()) } else { Vec::new() };
+    let extra_crate_count = ex.crates.len().saturating_sub(prefix_ex_crates);
+    let extra_lazy_count = lazy.get(prefix_ex_crates..).map_or(0, |s| s.iter().filter(|&&b| b).count());
+    let lazy_majority = extra_crate_count > 0 && extra_lazy_count * 2 > extra_crate_count;
+    let conserve_rss = lazy_majority || crate::run::tight_rss_budget();
+    let large_defer_tail =
+        conserve_rss && (ex.arena.len() + extra_nodes > 1_000_000 || ex.toks.len() + extra_toks > 5_000_000);
     let defer_tail_alloc = large_defer_tail
         || (defer_gpu_lock && ((caps.pinned && caps.cpu_threads <= 2) || (prefix_bodies_ready && extra_toks < 131_072)));
     let (mut pending_tail, mut reserve, mut tail) = if has_expand_work && !defer_tail_alloc {
@@ -759,7 +765,6 @@ pub fn run_from_snapshot_with<R: Send>(
     // background page-zeroing thread churn per process.
     let recycling = (!prefix_bodies_ready || extra_toks >= 65_536).then(Recycling::start);
     let mut rounds = snapshot.header.rounds as usize;
-    let lazy = if user_opts.bodies { lazy_std_crates(user_opts, &ld, &map, ex.crates.len()) } else { Vec::new() };
     let prefix_done_vec: Vec<bool> = (0..ex.crates.len()).map(|c| c < prefix_ex_crates).collect();
     let done_before = prefix_bodies_ready.then_some((prefix_arena_len, prefix_done_vec.as_slice()));
     let want_gpu_parser = user_opts.bodies

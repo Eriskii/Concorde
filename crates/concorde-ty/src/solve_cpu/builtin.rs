@@ -368,13 +368,11 @@ impl Solver<'_> {
             | tk::STR
             | tk::FN_DEF
             | tk::FN_PTR
-            | tk::PTR_CONST
-            | tk::PTR_MUT
             | tk::FOREIGN
             | tk::ERROR
             | tk::ALIAS_OPAQUE => Some(false),
             tk::INFER if matches!(e[2], 1 | 2) => Some(false),
-            tk::REF | tk::REF_MUT | tk::ARRAY | tk::SLICE => Some(needs_obl(self, e[1])),
+            tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::ARRAY | tk::SLICE => Some(needs_obl(self, e[1])),
             tk::TUPLE => Some(self.tcx.list(e[1]).iter().any(|&ft| needs_obl(self, ft))),
             tk::CLOSURE => {
                 let up = *self.tcx.list(e[2]).last()?;
@@ -501,8 +499,6 @@ impl Solver<'_> {
             | tk::STR
             | tk::FN_DEF
             | tk::FN_PTR
-            | tk::PTR_CONST
-            | tk::PTR_MUT
             | tk::FOREIGN
             | tk::ERROR
             // Opaque `impl Trait` / `async fn` futures leak auto traits from their hidden type in rustc; during
@@ -510,7 +506,7 @@ impl Solver<'_> {
             | tk::ALIAS_OPAQUE => yes,
             // Integer / float class inference vars (`{integer}`, `{float}`) can only resolve to scalar primitives.
             tk::INFER if matches!(e[2], 1 | 2) => yes,
-            tk::REF | tk::REF_MUT | tk::ARRAY | tk::SLICE => {
+            tk::REF | tk::REF_MUT | tk::PTR_CONST | tk::PTR_MUT | tk::ARRAY | tk::SLICE => {
                 push_ty(self, e[1]);
                 Some(obls)
             }
@@ -1535,5 +1531,49 @@ mod tests {
         assert_eq!(s.eval(2, &[dyn_sub, dyn_send], 0).ans.status, Status::No);
         assert_eq!(s.eval(2, &[dyn_send, dyn_super], 0).ans.status, Status::No);
         assert_eq!(s.eval(2, &[not_send_ty, dyn_super_send], 0).ans.status, Status::No);
+    }
+
+    /// Wave 128 (`#3701` / `objc2-0.6.5` `tests/define_class.rs`): auto traits without an explicit impl for
+    /// `*const T` / `*mut T` (e.g. `RefUnwindSafe`) must recurse structurally into the pointee `T` rather than
+    /// unconditionally succeeding, so `PhantomData<*mut UnsafeCell<usize>>` is `!RefUnwindSafe`.
+    #[test]
+    fn raw_ptr_auto_trait_recurses_into_pointee() {
+        use super::super::consts::dyf;
+        use super::super::test_util::imp;
+        use crate::index::iflag;
+
+        let mut tcx = tcx();
+        let t_param = tcx.mk(tk::PARAM, 0, 100);
+        let usize_ty = ty::UINT0 + 5;
+        let uc_t = tcx.adt(2, &[t_param]);
+        let tref_uc_t = tcx.intern_list(&[uc_t]);
+        let uc_usize = tcx.adt(2, &[usize_ty]);
+        let ptr_mut_uc = tcx.mk(tk::PTR_MUT, uc_usize, 0);
+        let ptr_const_uc = tcx.mk(tk::PTR_CONST, uc_usize, 0);
+        let ptr_mut_usize = tcx.mk(tk::PTR_MUT, usize_ty, 0);
+        let phantom_ptr_uc = tcx.adt(3, &[ptr_mut_uc]);
+        let phantom_ptr_usize = tcx.adt(3, &[ptr_mut_usize]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),  // 1: auto trait RefUnwindSafe
+                (dk::STRUCT, 0, 2), // 2: UnsafeCell<T>
+                (dk::STRUCT, 0, 3), // 3: PhantomData<T>
+                (dk::IMPL, 0, 4),   // 4: impl<T> !RefUnwindSafe for UnsafeCell<T>
+            ],
+            &[0, 1, 1, 1, 1],
+        );
+        wb.w.dflags[1] |= dyf::AUTO;
+        wb.lang(3, lk::PHANTOM_DATA);
+        wb.imp(imp(&tcx, 4, 1, uc_t, tref_uc_t, iflag::NEG));
+        let w = wb.build();
+        let mut s = Solver::new(&w, tcx);
+
+        assert_eq!(s.eval(1, &[ptr_mut_uc], 0).ans.status, Status::No);
+        assert_eq!(s.eval(1, &[ptr_const_uc], 0).ans.status, Status::No);
+        assert_eq!(s.eval(1, &[phantom_ptr_uc], 0).ans.status, Status::No);
+        assert_eq!(s.eval(1, &[ptr_mut_usize], 0).ans.status, Status::Ok);
+        assert_eq!(s.eval(1, &[phantom_ptr_usize], 0).ans.status, Status::Ok);
     }
 }

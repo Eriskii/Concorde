@@ -270,6 +270,7 @@ pub fn layout(
     relocs: &mut Vec<Reloc>,
     items: &mut Vec<(u32, u32)>,
     immut_items: &mut Vec<(u32, u32)>,
+    pinned_items: &mut Vec<(u32, u32)>,
     vtable_method_relocs: &mut Vec<(u32, u32)>,
     vtable_method_sigs: &mut Vec<(u32, u32, u64)>,
     base: &Base,
@@ -467,6 +468,7 @@ pub fn layout(
         }
         if x.kind == 0 {
             statics.insert(x.key.0 as u32, o);
+            pinned_items.push((o, it.len));
         }
         off[u as usize] = o;
     }
@@ -744,6 +746,7 @@ mod tests {
             &mut out.relocs,
             &mut out.data_items,
             &mut out.immut_data_items,
+            &mut out.pinned_data_items,
             &mut out.vtable_method_relocs,
             &mut out.vtable_method_sigs,
             &base,
@@ -758,11 +761,15 @@ mod tests {
         let lk_off = statics[&10];
         let disp_off = statics[&11];
         assert!(out.immut_data_items.contains(&(lk_off, 8)), "Freeze LocalKey static must be in immut_data_items");
+        assert!(out.pinned_data_items.contains(&(lk_off, 8)), "named static must be pinned against content-dedup");
+        assert!(out.pinned_data_items.contains(&(disp_off, 8)), "disputed named static must also be pinned");
         assert!(
             !out.immut_data_items.iter().any(|&(o, _)| o == disp_off),
             "disputed static across shards must NOT be in immut_data_items"
         );
         assert!(out.immut_data_items.iter().any(|&(_, len)| len == 24), "immutable vtable content must be included");
+        assert!(!out.pinned_data_items.iter().any(|&(_, len)| len == 24), "vtable content must remain dedupable");
         assert_eq!(out.immut_data_items.len(), 2, "only LocalKey static + vtable must be immutable");
+        assert_eq!(out.pinned_data_items.len(), 2, "only the 2 named statics must be pinned");
     }
 }

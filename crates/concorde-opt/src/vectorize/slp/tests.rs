@@ -3159,3 +3159,164 @@ fn wave127_p0_memchr2_cross_block_vecsplat_and_vecextract_load_preservation_live
         }
     }
 }
+
+#[test]
+fn wave128_slp_never_hoists_past_unwinding_call_in_preheader() {
+    // Regression test for #3677 / #3691: preheader `b0` ends with an unwinding `Call(lpad: Some(lpad_bb))`,
+    // followed by a loop `b1` containing a 4xI32 constant-store SLP run (`b1` wants to hoist `VecConst` into `pre`).
+    // `before_loops` MUST reject `b0` so `SsaFn::verify` never sees an instruction after an unwinding call!
+    use crate::ir::{CallInfo, CallTarget};
+    let mut f = SsaFn::new(0, "unwind_preheader_slp".into());
+    let (b0, b1, b2, lpad) = (f.new_block(), f.new_block(), f.new_block(), f.new_block());
+    let p = f.new_val(Ty::Ptr);
+    let n = f.new_val(Ty::I64);
+    let iv = f.new_val(Ty::I64);
+    let iv_n = f.new_val(Ty::I64);
+    let z = f.new_val(Ty::I64);
+    let c0 = f.new_val(Ty::I32);
+    let c1 = f.new_val(Ty::I32);
+    let c2 = f.new_val(Ty::I32);
+    let c3 = f.new_val(Ty::I32);
+    let call_ret = f.new_val(Ty::I64);
+    f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, n)];
+    f.blocks[b0.index()].insts = vec![
+        Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+        Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+        Inst::Const { dst: z, ty: Ty::I64, val: 0 },
+        Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(99),
+            args: vec![],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, call_ret)],
+            lpad: Some(lpad),
+            lpad_catch: false,
+        })),
+    ];
+    f.blocks[b0.index()].term = Terminator::Jump(b1);
+    f.blocks[b1.index()].phis = vec![Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z), (b1, iv_n)] }];
+    let bp = f.new_val(Ty::Ptr);
+    f.blocks[b1.index()].insts = vec![
+        Inst::PtrIdx { dst: bp, base: p, idx: iv, scale: 4 },
+        Inst::Const { dst: c0, ty: Ty::I32, val: 1 },
+        Inst::Const { dst: c1, ty: Ty::I32, val: 2 },
+        Inst::Const { dst: c2, ty: Ty::I32, val: 3 },
+        Inst::Const { dst: c3, ty: Ty::I32, val: 4 },
+        Inst::Store { ty: Ty::I32, ptr: bp, off: 0, val: c0 },
+        Inst::Store { ty: Ty::I32, ptr: bp, off: 4, val: c1 },
+        Inst::Store { ty: Ty::I32, ptr: bp, off: 8, val: c2 },
+        Inst::Store { ty: Ty::I32, ptr: bp, off: 12, val: c3 },
+        Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
+    ];
+    f.blocks[b1.index()].term =
+        Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_n, rhs: n, then_bb: b1, else_bb: b2 };
+    f.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, call_ret)]);
+    f.blocks[lpad.index()].is_cold = true;
+    f.blocks[lpad.index()].term = Terminator::Trap;
+    f.verify().unwrap();
+
+    let _ = runs_of_stores(&mut f, OptTarget::Arm64Macos);
+    f.verify().unwrap();
+    assert!(
+        matches!(f.blocks[b0.index()].insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some()),
+        "unwinding Call must remain the last instruction in b0!"
+    );
+}
+
+#[test]
+fn wave128_glam_vecinsert_dup32_and_bitcast_f32_extract_live_jit() {
+    // Models `glam`'s exact `Vec4::xxxx()`/`yyyy()` IR (`VecInsert(VecSplat(I64, pk), 1, pk)`) +
+    // `t.x`/`t.y` scalar extraction (`Bitcast(F32, Trunc(I32, VecExtract(I64, v, 0) | LShr(..., 32)))`):
+    // Round 0 must fold `VecInsert -> Copy(v_sp)` BEFORE Round 1 folds `VecSplat(I64, dup32) -> VecSplat(F32)`,
+    // leaving ZERO `VecInsert` and ZERO `Bitcast(F32)`!
+    let mut f = SsaFn::new(0, "_f0".into());
+    let b0 = f.new_block();
+    let pin = f.new_val(Ty::Ptr);
+    let pcol = f.new_val(Ty::Ptr);
+    let pout = f.new_val(Ty::Ptr);
+    f.params = vec![
+        (AbiReg::Gpr(0), Ty::Ptr, pin),
+        (AbiReg::Gpr(1), Ty::Ptr, pcol),
+        (AbiReg::Gpr(2), Ty::Ptr, pout),
+    ];
+    let col0 = f.new_val(Ty::V128);
+    let x0 = f.new_val(Ty::I64);
+    let tr0 = f.new_val(Ty::I32);
+    let zx0 = f.new_val(Ty::I64);
+    let sh0 = f.new_val(Ty::I64);
+    let pk0 = f.new_val(Ty::I64);
+    let sp0 = f.new_val(Ty::V128);
+    let ins0 = f.new_val(Ty::V128);
+    let prod = f.new_val(Ty::V128);
+    let ex0 = f.new_val(Ty::I64);
+    let lo_t = f.new_val(Ty::I32);
+    let lo_f = f.new_val(Ty::F32);
+    let hi_s = f.new_val(Ty::I64);
+    let hi_t = f.new_val(Ty::I32);
+    let hi_f = f.new_val(Ty::F32);
+    let sum_f = f.new_val(Ty::F32);
+    f.blocks[b0.index()].insts = vec![
+        Inst::Param { dst: pin, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
+        Inst::Param { dst: pcol, reg: AbiReg::Gpr(1), ty: Ty::Ptr },
+        Inst::Param { dst: pout, reg: AbiReg::Gpr(2), ty: Ty::Ptr },
+        Inst::VecLoad { dst: col0, ptr: pcol, off: 0 },
+        Inst::Load { dst: x0, ty: Ty::I64, ptr: pin, off: 0 },
+        Inst::Trunc { dst: tr0, dst_ty: Ty::I32, src_ty: Ty::I64, src: x0 },
+        Inst::ZExt { dst: zx0, src_ty: Ty::I32, dst_ty: Ty::I64, src: tr0 },
+        Inst::IntBinImm { dst: sh0, ty: Ty::I64, op: IntBinOp::Shl, lhs: x0, imm: 32 },
+        Inst::IntBin { dst: pk0, ty: Ty::I64, op: IntBinOp::Or, lhs: zx0, rhs: sh0 },
+        Inst::VecSplat { dst: sp0, elem: VecElem::I64, src: pk0 },
+        Inst::VecInsert { dst: ins0, elem: VecElem::I64, vec: sp0, lane: 1, val: pk0 },
+        Inst::VecBin { dst: prod, elem: VecElem::F32, op: VecBinOp::FMul, lhs: col0, rhs: ins0 },
+        Inst::VecStore { ptr: pout, off: 0, val: prod },
+        Inst::VecExtract { dst: ex0, dst_ty: Ty::I64, elem: VecElem::I64, vec: prod, lane: 0 },
+        Inst::Trunc { dst: lo_t, dst_ty: Ty::I32, src_ty: Ty::I64, src: ex0 },
+        Inst::Bitcast { dst: lo_f, dst_ty: Ty::F32, src: lo_t },
+        Inst::IntBinImm { dst: hi_s, ty: Ty::I64, op: IntBinOp::LShr, lhs: ex0, imm: 32 },
+        Inst::Trunc { dst: hi_t, dst_ty: Ty::I32, src_ty: Ty::I64, src: hi_s },
+        Inst::Bitcast { dst: hi_f, dst_ty: Ty::F32, src: hi_t },
+        Inst::FltBin { dst: sum_f, ty: Ty::F32, op: FltBinOp::FAdd, lhs: lo_f, rhs: hi_f },
+    ];
+    f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Fpr(0), Ty::F32, sum_f)]);
+    f.verify().unwrap();
+
+    let mut fv = f.clone();
+    fv.name = "_f1".into();
+    assert!(runs_of_stores(&mut fv, OptTarget::Arm64Macos) >= 3);
+    fv.verify().unwrap();
+    let insts = &fv.blocks[b0.index()].insts;
+    assert!(
+        !insts.iter().any(|i| matches!(i, Inst::VecInsert { .. })),
+        "redundant VecInsert on dup32 must be eliminated:\n{}",
+        crate::dump::text(&fv)
+    );
+    assert!(
+        !insts.iter().any(|i| matches!(i, Inst::Bitcast { dst_ty: Ty::F32, .. })),
+        "Bitcast(F32, Trunc(VecExtract)) must fold to VecExtract(F32):\n{}",
+        crate::dump::text(&fv)
+    );
+    assert!(
+        insts.iter().any(|i| matches!(i, Inst::VecSplat { elem: VecElem::F32, .. })),
+        "dup32 must fold to VecSplat(F32):\n{}",
+        crate::dump::text(&fv)
+    );
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        use crate::vectorize::neon_tests::jit;
+        let j = jit(vec![
+            crate::emit_a64::compile_fn(&f).unwrap(),
+            crate::emit_a64::compile_fn(&fv).unwrap(),
+        ]);
+        let f0: extern "C" fn(*const f32, *const f32, *mut f32) -> f32 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let f1: extern "C" fn(*const f32, *const f32, *mut f32) -> f32 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        let inp = [3.5f32, -2.0, 0.0, 0.0];
+        let col = [1.5f32, 2.25, -4.0, 8.0];
+        let (mut o0, mut o1) = ([0f32; 4], [0f32; 4]);
+        let r0 = f0(inp.as_ptr(), col.as_ptr(), o0.as_mut_ptr());
+        let r1 = f1(inp.as_ptr(), col.as_ptr(), o1.as_mut_ptr());
+        assert_eq!(o0.map(f32::to_bits), o1.map(f32::to_bits));
+        assert_eq!(r0.to_bits(), r1.to_bits());
+    }
+}

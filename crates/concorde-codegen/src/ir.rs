@@ -263,6 +263,11 @@ pub struct ModuleBuf {
     /// plus immutable vtables / `Location` / const blobs). Used by `concorde-opt` (`ReadOnlyData`) to devirtualize
     /// function pointers even when `&S` is passed to non-readonly helpers like `LocalKey::with`.
     pub immut_data_items: Vec<(u32, u32)>,
+    /// Subset of `data_items` (`(offset, length)`, sorted non-overlapping) representing named Rust `static` items
+    /// (`ik::STATIC`). Named non-ZST `static`s MUST keep distinct runtime addresses (e.g. `tracing` callsite identity)
+    /// even when immutable (`immut_data_items`) and byte-identical, so `strip::compact_data` pins them against
+    /// content-deduplication while still allowing SCCP/devirt to fold loads from `immut_data_items`.
+    pub pinned_data_items: Vec<(u32, u32)>,
     /// What a frontend measured of the functions while it wrote their ops (lowering's merge does), so the back end
     /// need not read those ops before it emits them (`Measured`).
     pub measured: Option<Box<Measured>>,
@@ -438,6 +443,7 @@ impl ModuleBuf {
             personality: None,
             data_items: Vec::new(),
             immut_data_items: Vec::new(),
+            pinned_data_items: Vec::new(),
             measured: None,
             names: Vec::new(),
             exports: Vec::new(),

@@ -550,6 +550,9 @@ impl Expander {
                 msg: format!("recursion limit reached while expanding macro in body ({MAX_BODY_ROUNDS} rounds)"),
             });
         }
+        // Rewrite macro calls inside header `ARRAY_LEN` / `CONST_ARG` nodes of items emitted inside bodies
+        // (e.g. `zerocopy`'s `const _: () = unsafe { impl_tuple! { ... } };` emitting `HasField<..., { ident_id!(0) }>`).
+        self.expand_header_const_macros_from(first_seg);
         Ok(st)
     }
 
@@ -582,22 +585,23 @@ impl Expander {
             }
             st.rounds += 1;
         }
-        self.expand_header_const_macros();
+        self.expand_header_const_macros_from(0);
         Ok(st)
     }
 
-    /// Expands macro calls inside header `ARRAY_LEN` (`92`) and `CONST_ARG` (`94`) leaves (e.g. `crypto-bigint`'s
-    /// `pub type U256 = Uint<{ nlimbs!(256) }>;`), rewriting each leaf's token slice in place and lowering any
-    /// transcribed `$crate` to `crate` or `::<dep>` so `concorde-check`'s `anon/const_eval` folds it directly.
-    fn expand_header_const_macros(&mut self) {
+    /// Expands macro calls inside header `ARRAY_LEN` (`92`) and `CONST_ARG` (`94`) nodes from `from..` (both
+    /// top-level opaque leaves like `crypto-bigint`'s `pub type U256 = Uint<{ nlimbs!(256) }>;` and inline-parsed
+    /// const args on items emitted inside bodies like `zerocopy`'s `const _: () = unsafe { impl_tuple! { ... } };`),
+    /// rewriting each node's token slice in place and lowering transcribed `$crate` to `crate` or `::<dep>`.
+    fn expand_header_const_macros_from(&mut self, from: usize) {
         const ARRAY_LEN: u16 = 92;
         const CONST_ARG: u16 = 94;
         let mut nodes: Vec<u32> = Vec::new();
         let n_arena = self.arena.len();
         let n_toks = self.toks.len();
-        for i in 0..n_arena {
+        for i in from.min(n_arena)..n_arena {
             let kd = self.arena.kind(i);
-            if !matches!(kd, ARRAY_LEN | CONST_ARG) || self.dead[i] != 0 || self.arena.size[i] != 1 {
+            if !matches!(kd, ARRAY_LEN | CONST_ARG) || self.dead[i] != 0 {
                 continue;
             }
             let (tlo, thi) = (self.arena.tok_lo[i] as usize, (self.arena.tok_hi[i] as usize).min(n_toks));
@@ -608,7 +612,7 @@ impl Expander {
                     && k + 1 < thi
                     && kind::is_open(self.toks.kind[k + 1])
             });
-            if has_bang && !self.under_body_leaf(i as u32) {
+            if has_bang && self.in_item_header(i as u32) {
                 nodes.push(i as u32);
             }
         }
@@ -628,7 +632,12 @@ impl Expander {
                 while i < cur_hi {
                     if let Some((end, m, call)) = self.const_macro_call_at(node, i, cur_hi) {
                         let out_lo = self.toks.len();
-                        if self.expand_call(m, &call, None, false).is_ok() {
+                        let ok = if self.pm_is(m) {
+                            !self.pm.as_ref().is_some_and(|p| p.hold) && self.pm_bang(node, m, &call).is_ok()
+                        } else {
+                            self.expand_call(m, &call, None, false).is_ok()
+                        };
+                        if ok {
                             reps.push((i, end, out_lo, self.toks.len()));
                             i = end;
                             continue;
@@ -745,6 +754,31 @@ impl Expander {
                 self.toks.copy_range(j, j + 1);
             }
         }
+    }
+
+    /// Whether `n`'s nearest enclosing item/body ancestor is an item header (`IMPL`, `FN`, `STRUCT`, `ENUM`, `UNION`,
+    /// `TYPE_ALIAS`, `TRAIT`, `CONST`, `STATIC`) rather than an expression body (`FN_BODY..=94`, `E_BLOCK`). Allows
+    /// header const args on items nested inside a `const _: () = { ... };` or function block while excluding body
+    /// expressions like `foo::<{ m!() }>()`.
+    fn in_item_header(&self, n: u32) -> bool {
+        let mut p = self.arena.parent[n as usize];
+        for _ in 0..self.arena.len() {
+            if p == NONE {
+                break;
+            }
+            let pk = self.arena.kind(p as usize);
+            if matches!(
+                pk,
+                k::IMPL | k::FN | k::STRUCT | k::ENUM | k::UNION | k::TYPE_ALIAS | k::TRAIT | k::CONST | k::STATIC
+            ) {
+                return true;
+            }
+            if (k::FN_BODY..=94).contains(&pk) || pk == k::E_BLOCK {
+                return false;
+            }
+            p = self.arena.parent[p as usize];
+        }
+        false
     }
 
     /// Whether `n` lies inside an opaque leaf of a header (`FN_BODY`, `CONST_INIT`, `ARRAY_LEN`, `DISCR`,

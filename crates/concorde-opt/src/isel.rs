@@ -265,7 +265,7 @@ impl MemSize {
 }
 
 /// Machine call target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MCallTarget {
     Direct(u32),
     Ext(u32),
@@ -273,7 +273,7 @@ pub enum MCallTarget {
 }
 
 /// One parallel copy `(dst, src, class)` emitted for Phi destruction, entry params, calls, or returns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CopyMove {
     pub dst: VReg,
     pub src: VReg,
@@ -307,7 +307,7 @@ pub enum VecTernaryOp {
 }
 
 /// Apple Silicon ARM64 Machine Instruction.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MInst {
     /// No-op placeholder (deleted by `peep_a64`).
     Nop,

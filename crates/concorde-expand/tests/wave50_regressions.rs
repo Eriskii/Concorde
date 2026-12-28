@@ -3516,3 +3516,73 @@ fn indoc_eager_proc_macro_inside_format_args_concat_and_attr_values() {
     assert!(attr_texts.iter().any(|s| s.contains("\"direct_sym\"")), "export_name attr must expand indoc!; attrs={attr_texts:?}");
     assert!(attr_texts.iter().any(|s| s.contains("\".sec_a\"")), "link_section attr must expand concat!(indoc!(...)); attrs={attr_texts:?}");
 }
+
+#[test]
+fn zerocopy_impl_inside_const_block_expands_const_arg_macro() {
+    let src = r#"
+        #[macro_export]
+        macro_rules! ident_id {
+            ($field:ident) => { 999u128 };
+            ($field:literal) => { $field };
+        }
+        pub const STRUCT_VARIANT_ID: u128 = 0;
+        pub trait HasField<const V: u128, const F: u128> { type Type; }
+
+        mod tuples {
+            macro_rules! impl_tuple {
+                ($($T:ident $I:tt),+ $(,)?) => {
+                    impl_tuple!(@all [] [$($T $I)+]);
+                };
+                (@all [$($head_T:ident $head_I:tt)*] [$next_T:ident $next_I:tt $($tail:tt)*]) => {
+                    impl_tuple!(@variants [$($head_T $head_I)* $next_T $next_I] [$($head_T $head_I)* $next_T $next_I]);
+                    impl_tuple!(@all [$($head_T $head_I)* $next_T $next_I] [$($tail)*]);
+                };
+                (@all [$($head_T:ident $head_I:tt)*] []) => {};
+                (@variants [$($AllT:ident $AllI:tt)+] [$CurrT:ident $CurrI:tt $($AfterT:ident $AfterI:tt)*]) => {
+                    impl<$($AllT),+> crate::HasField<{ crate::STRUCT_VARIANT_ID }, { crate::ident_id!($CurrI) }> for ($($AllT,)+) {
+                        type Type = $CurrT;
+                    }
+                    impl_tuple!(@variants [$($AllT $AllI)+] [$($AfterT $AfterI)*]);
+                };
+                (@variants [$($AllT:ident $AllI:tt)+] []) => {};
+            }
+
+            const _: () = unsafe {
+                impl_tuple! { A 0, B 1 };
+            };
+        }
+    "#;
+    let (mut ex, mut syn) = expand_snippet(src, 2021, false);
+    ex.expand_header_types(&mut syn, 32).unwrap();
+    let leaves: Vec<u32> = (0..ex.arena.len())
+        .filter(|&i| matches!(ex.arena.kind(i), k::FN_BODY | concorde_syntax::ast::CONST_INIT) && ex.arena.size[i] == 1 && !ex.is_dead(i))
+        .map(|i| i as u32)
+        .collect();
+    ex.expand_bodies(&mut syn, &leaves).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+    let const_args: Vec<(usize, u32, String)> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::CONST_ARG && !ex.is_dead(i))
+        .map(|i| {
+            (
+                i,
+                ex.arena.size[i],
+                tokens_to_string(&ex.toks, &ex.src, &ex.syms, ex.arena.tok_lo[i] as usize, ex.arena.tok_hi[i] as usize),
+            )
+        })
+        .collect();
+    let e_macros: Vec<(usize, bool, String)> = (0..ex.arena.len())
+        .filter(|&i| ex.arena.kind(i) == concorde_syntax::ast::E_MACRO && !ex.is_dead(i))
+        .map(|i| {
+            (
+                i,
+                ex.exp_of.contains_key(&(i as u32)),
+                tokens_to_string(&ex.toks, &ex.src, &ex.syms, ex.arena.tok_lo[i] as usize, ex.arena.tok_hi[i] as usize),
+            )
+        })
+        .collect();
+    assert!(
+        const_args.iter().all(|(_, _, s)| !s.contains("ident_id")),
+        "const_args still contain unexpanded ident_id!: const_args={const_args:?} e_macros={e_macros:?}"
+    );
+}

@@ -143,6 +143,10 @@ pub fn write(f: &mut SsaFn, w: (&Defs, &[Vec<BlockId>]), seg: &Segment, p: &Plan
     let (out, early, sunk) = (g.out, g.early, g.sunk);
     f.blocks[seg.block].insts.splice(seg.start..seg.end, out);
     if let Some(b) = pre {
+        debug_assert!(
+            !matches!(f.blocks[b.index()].insts.last(), Some(Inst::Call(ci)) if ci.lpad.is_some()),
+            "before_loops must not select a preheader ending in an unwinding call"
+        );
         f.blocks[b.index()].insts.extend(early);
     }
     let mut sunk_blocks: Vec<(BlockId, usize)> = Vec::with_capacity(sunk.len());

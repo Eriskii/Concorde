@@ -231,6 +231,15 @@ struct RaScratch {
     fpr_ivs: Vec<Interval>,
     spill_bytes: Vec<(u32, u32)>,
     cold_call_vregs: Vec<u32>,
+    // Wave 128: Reusable `coalesce_parcopies` buffers (eliminates `n_vregs` per-vreg `Vec<u32>` allocs/function!).
+    coal_cands: Vec<(u16, u32, u32)>,
+    coal_uf: Vec<u32>,
+    coal_use_cnt: Vec<u32>,
+    coal_is_zero_def: Vec<bool>,
+    coal_live_tmp: Vec<u64>,
+    coal_merged_blks: Vec<u32>,
+    coal_vb_pool: Vec<Vec<u32>>,
+    coal_vb_touched: Vec<u32>,
 }
 
 impl RaScratch {
@@ -252,7 +261,12 @@ impl RaScratch {
             all_ranges, range_slice, def_count, remat_cand, add_imm_cand, def_block, def_pos,
             cur_end, active_in_blk, blk_segs, remat_def, buddy, alloc, gpr_ivs, fpr_ivs,
             spill_bytes, cold_call_vregs,
+            coal_cands, coal_uf, coal_use_cnt, coal_is_zero_def, coal_live_tmp, coal_merged_blks, coal_vb_touched,
         );
+        if self.coal_vb_pool.capacity() > 4096 {
+            self.coal_vb_pool.clear();
+            self.coal_vb_pool.shrink_to(0);
+        }
     }
 }
 
@@ -1182,7 +1196,7 @@ fn inst_phys_def_masks(inst: &MInst) -> (u32, u32) {
 
 /// Pre-regalloc exact SSA `ParCopy` Phi coalescing: eliminates loop-carried `Phi` back-edge copies (both GPRs and
 /// NEON `V128` accumulators) even when linear-scan `[start, end]` intervals would falsely overlap across trampoline blocks!
-fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, live_in: &mut [u64], live_out: &mut [u64]) -> bool {
+fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, sc: &mut RaScratch) -> bool {
     let n_blocks = mf.blocks.len();
     if n_vregs > 32_768 || n_blocks > 4096 {
         return false;
@@ -1199,13 +1213,31 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, live_in: &
     }
 
     // Collect `(priority, dst, src)` from BOTH `ParCopy` groups AND `MInst::Mov` (prioritizing loop latches / higher `loop_depth`!)
-    // and pre-index `vreg_blocks[v]` (sorted unique block list mentioning `v`) in a single linear pass!
-    let mut cands: Vec<(u16, u32, u32)> = Vec::new();
-    let mut vreg_blocks: Vec<Vec<u32>> = vec![Vec::new(); n_vregs];
-    let mut call_clob = vec![0u32; n_vregs];
-    let mut def_cnt = vec![0u32; n_vregs];
-    let mut use_cnt = vec![0u32; n_vregs];
-    let mut is_zero_def = vec![false; n_vregs];
+    // and pre-index `vreg_blocks[v]` (sorted unique block list mentioning `v`) in a single linear pass using reusable `RaScratch`!
+    let RaScratch {
+        live_in,
+        live_out,
+        call_clob,
+        def_count: def_cnt,
+        coal_cands: cands,
+        coal_uf: uf,
+        coal_use_cnt: use_cnt,
+        coal_is_zero_def: is_zero_def,
+        coal_live_tmp: live_tmp,
+        coal_merged_blks: merged_blks,
+        coal_vb_pool: vreg_blocks,
+        coal_vb_touched: vb_touched,
+        ..
+    } = sc;
+    cands.clear();
+    if vreg_blocks.len() < n_vregs {
+        vreg_blocks.resize_with(n_vregs, Vec::new);
+    }
+    vb_touched.clear();
+    reset_fill(call_clob, n_vregs, 0u32);
+    reset_fill(def_cnt, n_vregs, 0u32);
+    reset_fill(use_cnt, n_vregs, 0u32);
+    reset_fill(is_zero_def, n_vregs, false);
     let entry_is_cold = mf.blocks.first().is_some_and(|b| b.is_cold);
 
     for (bi, blk) in mf.blocks.iter().enumerate() {
@@ -1234,8 +1266,12 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, live_in: &
                 let vi = v.index();
                 if vi < n_vregs {
                     def_cnt[vi] = def_cnt[vi].saturating_add(1);
-                    if vreg_blocks[vi].last().copied() != Some(bi_u32) {
-                        vreg_blocks[vi].push(bi_u32);
+                    let vb = &mut vreg_blocks[vi];
+                    if vb.is_empty() {
+                        vb_touched.push(vi as u32);
+                        vb.push(bi_u32);
+                    } else if vb[vb.len() - 1] != bi_u32 {
+                        vb.push(bi_u32);
                     }
                 }
             });
@@ -1243,8 +1279,12 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, live_in: &
                 let vi = v.index();
                 if vi < n_vregs {
                     use_cnt[vi] = use_cnt[vi].saturating_add(1);
-                    if vreg_blocks[vi].last().copied() != Some(bi_u32) {
-                        vreg_blocks[vi].push(bi_u32);
+                    let vb = &mut vreg_blocks[vi];
+                    if vb.is_empty() {
+                        vb_touched.push(vi as u32);
+                        vb.push(bi_u32);
+                    } else if vb[vb.len() - 1] != bi_u32 {
+                        vb.push(bi_u32);
                     }
                 }
             });
@@ -1270,7 +1310,9 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, live_in: &
         }
         if has_call_or_phys_def {
             let base = bi * n_words;
-            let mut live = live_out[base..base + n_words].to_vec();
+            live_tmp.clear();
+            live_tmp.extend_from_slice(&live_out[base..base + n_words]);
+            let live = live_tmp.as_mut_slice();
             for inst in blk.insts.iter().rev() {
                 if let MInst::Call { lpad: Some(lp), .. } = *inst {
                     let lpi = lp as usize;
@@ -1389,11 +1431,16 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, live_in: &
         }
     }
     if cands.is_empty() {
+        for &vi in vb_touched.iter() {
+            vreg_blocks[vi as usize].clear();
+        }
+        vb_touched.clear();
         return false;
     }
     cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
-    let mut uf: Vec<u32> = (0..n_vregs as u32).collect();
+    uf.clear();
+    uf.extend(0..n_vregs as u32);
     let find = |uf: &mut [u32], mut x: u32| -> u32 {
         while uf[x as usize] != x {
             uf[x as usize] = uf[uf[x as usize] as usize];
@@ -1403,10 +1450,10 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, live_in: &
     };
 
     let mut any = false;
-    let mut merged_blks: Vec<u32> = Vec::with_capacity(16);
-    for (depth, raw_d, raw_s) in cands {
-        let a = find(&mut uf, raw_d);
-        let b = find(&mut uf, raw_s);
+    for ci in 0..cands.len() {
+        let (depth, raw_d, raw_s) = cands[ci];
+        let a = find(uf, raw_d);
+        let b = find(uf, raw_s);
         if a == b {
             continue;
         }
@@ -1512,6 +1559,10 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, live_in: &
         }
         any = true;
     }
+    for &vi in vb_touched.iter() {
+        vreg_blocks[vi as usize].clear();
+    }
+    vb_touched.clear();
     any
 }
 
@@ -1675,17 +1726,9 @@ fn allocate_with_reserved_inner(
         &mut sc.live_out,
     );
     sink_backedge_phi_defs(mf, n_vregs, n_words, &sc.live_out);
-    if coalesce_parcopies(mf, n_vregs, n_words, &mut sc.live_in, &mut sc.live_out) {
-        compute_liveness_into(
-            mf,
-            n_vregs,
-            n_words,
-            &mut sc.use_sets,
-            &mut sc.def_sets,
-            &mut sc.live_in,
-            &mut sc.live_out,
-        );
-    }
+    // Wave 128: `coalesce_parcopies` already merges `sc.live_in` / `sc.live_out` soundly in-place on every
+    // coalesced pair (`O(n_blocks)` bit transfer), avoiding 146k+ redundant full `compute_liveness_into` re-runs!
+    let _ = coalesce_parcopies(mf, n_vregs, n_words, sc);
     let live_in = &sc.live_in;
     let live_out = &sc.live_out;
 

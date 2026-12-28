@@ -562,12 +562,14 @@ impl Chk<'_> {
         false
     }
 
-    /// Whether expression `n` (local) is a tuple literal, through parentheses, plain blocks, and `if/else` arms.
+    /// Whether expression `n` (local) is a tuple literal (or array of tuple literals), through parentheses,
+    /// plain blocks, and `if/else` arms.
     fn ends_in_tuple(b: &crate::ast::Body, n: u32) -> bool {
         let mut n = b.unparen(n);
         for _ in 0..64 {
             match b.kind[n as usize] {
                 k::E_TUPLE => return true,
+                k::E_ARRAY => return b.first_kid(n).is_some_and(|e| Self::ends_in_tuple(b, e)),
                 k::E_BLOCK if b.fl(n) & k::F_TRY == 0 && Self::coro_block_flavor(b, n).is_none() => {
                     match b.last_kid(n) {
                         Some(s) if b.kind[s as usize] == k::STMT_EXPR => n = b.unparen(b.first_kid(s).unwrap()),

@@ -726,25 +726,41 @@ impl Solver<'_> {
             }
             const ABSTRACT_PROJ: u32 =
                 tf::HAS_PARAM | tf::HAS_INFER | tf::HAS_OPAQUE | tf::HAS_FREE_ALIAS | tf::HAS_ERROR;
-            let concrete_proj = |x: u32| {
+            let is_proj = |x: u32| x != 0 && x != UNSET && x & crate::consts::CONST_TAG == 0 && self.tcx.kind(x) == tk::ALIAS_PROJ;
+            let concrete_proj = |x: u32| is_proj(x) && self.tcx.flags(x) & ABSTRACT_PROJ == 0;
+            // A param-rooted projection (`<F as Float>::Unsigned`) deferred against a rigid concrete type (`i64`,
+            // `Other`) also requires `CANDEVAL` so an unsatisfied `Env` clause is rejected (`No`) instead of
+            // matching concrete goals unconditionally.
+            let rigid_non_proj = |x: u32| {
                 x != 0
                     && x != UNSET
                     && x & crate::consts::CONST_TAG == 0
-                    && self.tcx.kind(x) == tk::ALIAS_PROJ
-                    && self.tcx.flags(x) & ABSTRACT_PROJ == 0
+                    && self.tcx.kind(x) != tk::ALIAS_PROJ
+                    && self.tcx.flags(x) & (ABSTRACT_PROJ | tf::HAS_PROJ) == 0
             };
-            st.deferred.iter().any(|&(p, t, _)| concrete_proj(p) || concrete_proj(t))
+            st.deferred.iter().any(|&(p, t, _)| {
+                concrete_proj(p)
+                    || concrete_proj(t)
+                    || (is_proj(p) && rigid_non_proj(t))
+                    || (is_proj(t) && rigid_non_proj(p))
+            })
         })
     }
 
     /// Static candidate winnowing: exact env > trivial builtin > object > impl > non-trivial builtin.
-    /// An `Env` candidate with an unverified concrete deferred projection does not statically drop other candidates.
+    /// An `Env` candidate with an unverified deferred projection, or competing while `goal[0]` (`Self`) is an
+    /// inference variable (where `Env` would prematurely hijack `?0 (int): PartialOrd<?1>` away from matching
+    /// `Impl`s as in `lexical-parse-float`'s `compute_float<F: Float>`), does not statically drop other candidates.
     fn winnow_static(&self, c: &mut CandList, goal: &[u32], env: u32) {
         if c.len() < 2 {
             return;
         }
         let has = |k: CandKind| c.iter().any(|x| x.kind == k);
-        let exact_env = c.iter().any(|x| x.kind == CandKind::Env && !self.env_cand_needs_eval(x.id, goal, env));
+        let self_is_infer = goal
+            .first()
+            .is_some_and(|&me| me != 0 && me & crate::consts::CONST_TAG == 0 && self.tcx.kind(me) == tk::INFER);
+        let exact_env =
+            !self_is_infer && c.iter().any(|x| x.kind == CandKind::Env && !self.env_cand_needs_eval(x.id, goal, env));
         let obj = has(CandKind::Object);
         let triv = c.iter().any(|x| x.kind == CandKind::Builtin && x.id == 0);
         let imp = has(CandKind::Impl);
@@ -1121,5 +1137,57 @@ mod tests {
         assert_eq!(c.len(), 6);
         c.retain(|x| x.id % 2 == 0);
         assert_eq!(c.into_vec().iter().map(|x| x.id).collect::<Vec<_>>(), vec![10, 12, 14]);
+    }
+
+    /// Wave 128 (`#3699` / `wesl + wgsl-parse` `lexical-parse-float` `compute_float<F: Float>`):
+    /// An `Env` clause (`<F as Float>::Unsigned: PartialOrd<<F as Float>::Unsigned>`) must NOT winnow away matching
+    /// `Impl` candidates (`i32`, `i64`) when `goal` contains inference vars (`?0 (int): PartialOrd<?1>`), otherwise
+    /// the solver prematurely binds `?0 := <F as Float>::Unsigned` (`u32`/`u64`) instead of returning `Ambig` until
+    /// `&q: &i64` constrains `?1 = i64`.
+    #[test]
+    fn env_cand_does_not_winnow_impls_when_goal_has_infer_vars() {
+        let mut tcx = tcx();
+        let f_param = tcx.mk(tk::PARAM, 0, 100);
+        let f_unsigned = tcx.alias(3, &[f_param]);
+        let i32_ty = ty::INT0 + 2;
+        let i64_ty = ty::INT0 + 3;
+        let tref_i32 = tcx.intern_list(&[i32_ty, i32_ty]);
+        let tref_i64 = tcx.intern_list(&[i64_ty, i64_ty]);
+        let env_clause_args = tcx.intern_list(&[f_unsigned, f_unsigned]);
+
+        let mut wb = WorldB::new(
+            &[
+                (dk::MOD, NONE, 0),
+                (dk::TRAIT, 0, 1),    // 1: PartialOrd<Rhs>
+                (dk::TRAIT, 0, 2),    // 2: Float
+                (dk::ASSOC_TY, 2, 3), // 3: Float::Unsigned
+                (dk::IMPL, 0, 4),     // 4: impl PartialOrd<i32> for i32
+                (dk::IMPL, 0, 5),     // 5: impl PartialOrd<i64> for i64
+            ],
+            &[0, 2, 1, 1, 0, 0],
+        );
+        wb.imp(imp(&tcx, 4, 1, i32_ty, tref_i32, 0));
+        wb.imp(imp(&tcx, 5, 1, i64_ty, tref_i64, 0));
+        let w = wb.build();
+
+        let mut s = Solver::new(&w, tcx);
+        let env = s.add_env(vec![Clause::Trait { trait_def: 1, args: env_clause_args }]);
+        let q_int = s.tcx.infer(0, 1);
+        let q_gen = s.tcx.infer(1, 0);
+
+        // Open goal `?0 (int): PartialOrd<?1>` matches both `Env` and `i32`/`i64` impls -> must stay `Ambig`.
+        let sol_open = s.select(1, &[q_int, q_gen], env);
+        assert_eq!(sol_open.ans.status, Status::Ambig, "open infer goal must stay Ambig, not hijack to Env");
+
+        // Once `?1` is constrained to `i64`, only `impl PartialOrd<i64> for i64` matches -> binds `?0 = i64`.
+        let sol_i64 = s.select(1, &[q_int, i64_ty], env);
+        assert_eq!(sol_i64.ans.status, Status::Ok);
+        assert_eq!(sol_i64.ans.cand, CandKind::Impl);
+        assert_eq!(s.tcx.list(sol_i64.ans.binds), &[i64_ty]);
+
+        // Closed/param goal with no infer vars still prefers `Env`.
+        let sol_closed = s.select(1, &[f_unsigned, f_unsigned], env);
+        assert_eq!(sol_closed.ans.status, Status::Ok);
+        assert_eq!(sol_closed.ans.cand, CandKind::Env);
     }
 }

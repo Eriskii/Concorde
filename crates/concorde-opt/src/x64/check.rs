@@ -58,7 +58,8 @@ pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
         X64Inst::FltBin { dst, lhs, rhs, .. }
         | X64Inst::FltMinMax { dst, lhs, rhs, .. }
         | X64Inst::VecBin { dst, lhs, rhs, .. }
-        | X64Inst::VecTbl { dst, table: lhs, idx: rhs, .. } => (x(*lhs) | x(*rhs), x(*dst)),
+        | X64Inst::VecTbl { dst, table: lhs, idx: rhs, .. }
+        | X64Inst::VecUnpackLo64 { dst, lo: lhs, hi: rhs } => (x(*lhs) | x(*rhs), x(*dst)),
         X64Inst::FltBinMem { dst, lhs, mem: m, .. }
         | X64Inst::FltMinMaxMem { dst, lhs, mem: m, .. }
         | X64Inst::VecBinMem { dst, lhs, mem: m, .. } => {
@@ -361,7 +362,8 @@ fn flags_after(inst: &X64Inst, before: Flags) -> Flags {
         | X64Inst::VecBlendv { .. }
         | X64Inst::VecExtract { .. }
         | X64Inst::VecInsert { .. }
-        | X64Inst::VecTbl { .. } => before,
+        | X64Inst::VecTbl { .. }
+        | X64Inst::VecUnpackLo64 { .. } => before,
         _ => Flags::Lost,
     }
 }
@@ -435,7 +437,14 @@ pub fn lost_flags(mf: &X64Func) -> Option<(usize, usize)> {
                     _ => true,
                 },
                 X64Inst::Jcc { cc, .. } => match flags {
-                    Flags::Lost | Flags::Float => false,
+                    Flags::Lost => false,
+                    Flags::Float => matches!(
+                        cc,
+                        super::mir::X64Cc::A
+                            | super::mir::X64Cc::Ae
+                            | super::mir::X64Cc::B
+                            | super::mir::X64Cc::Be
+                    ),
                     Flags::BitCarry => matches!(cc, super::mir::X64Cc::B | super::mir::X64Cc::Ae),
                     Flags::ZeroOnly => matches!(cc, super::mir::X64Cc::E | super::mir::X64Cc::Ne),
                     Flags::UnsignedOnly => matches!(

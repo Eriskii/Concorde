@@ -6105,6 +6105,91 @@ fn wave127_p0_bottom_tested_5_elem_contains_never_skips_last_elem_live_jit() {
 }
 
 #[test]
+fn wave128_bottom_tested_is_ascii_16b_and_basic_latin_32b_direct_hit_live_jit() {
+    // Models `encoding_rs::ascii::is_ascii(&[u8; 16])` and `is_basic_latin(&[u16; 16])` as rotated bottom-tested
+    // pointer-pair loops (`c.konst == 15`, `bottom == true` -> `total_iters == 16`)!
+    // Must vectorize with direct hit exit (zero scalar fallback on either hit or miss except at 4 KiB page edge!)
+    // AND keep `unroll::full == 0` on the fallback scalar loop.
+    let build = |name: &str, ty: Ty, scale: u8| -> SsaFn {
+        let mut f = SsaFn::new(0, name.into());
+        let (b0, hdr, latch, ret_true, ret_false) =
+            (f.new_block(), f.new_block(), f.new_block(), f.new_block(), f.new_block());
+        let p = f.new_val(Ty::Ptr);
+        let z = f.new_val(Ty::I64);
+        let iv = f.new_val(Ty::I64);
+        let v = f.new_val(ty);
+        let iv_n = f.new_val(Ty::I64);
+        let t1 = f.new_val(Ty::I8);
+        let t0 = f.new_val(Ty::I8);
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p)];
+        f.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Const { dst: z, ty: Ty::I64, val: 0 },
+        ];
+        f.blocks[b0.index()].term = Terminator::Jump(hdr);
+        f.blocks[hdr.index()].phis = vec![Phi { dst: iv, ty: Ty::I64, args: vec![(b0, z), (latch, iv_n)] }];
+        f.blocks[hdr.index()].insts = vec![Inst::LoadIdx { dst: v, ty, base: p, idx: iv, scale }];
+        f.blocks[hdr.index()].term =
+            Terminator::BrICmpImm { ty, op: ICmpOp::ULt, lhs: v, imm: 0x80, then_bb: latch, else_bb: ret_false };
+        f.blocks[latch.index()].insts =
+            vec![Inst::IntBinImm { dst: iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 }];
+        f.blocks[latch.index()].term =
+            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv_n, imm: 16, then_bb: hdr, else_bb: ret_true };
+        f.blocks[ret_true.index()].insts = vec![Inst::Const { dst: t1, ty: Ty::I8, val: 1 }];
+        f.blocks[ret_true.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, t1)]);
+        f.blocks[ret_false.index()].insts = vec![Inst::Const { dst: t0, ty: Ty::I8, val: 0 }];
+        f.blocks[ret_false.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, t0)]);
+        f.verify().unwrap();
+        f
+    };
+
+    let f8 = build("is_ascii_bottom_16", Ty::I8, 0);
+    let f16 = build("is_basic_latin_bottom_16", Ty::I16, 1);
+    let mut v8 = f8.clone();
+    let mut v16 = f16.clone();
+    assert_eq!(vectorize_loops(&mut v8, OptTarget::Arm64Macos, None, &mut |_, _, _| ()), 1);
+    assert_eq!(vectorize_loops(&mut v16, OptTarget::Arm64Macos, None, &mut |_, _, _| ()), 1);
+    v8.verify().unwrap();
+    v16.verify().unwrap();
+    assert!(v8.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VecLoad { .. }))));
+    assert!(v16.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VecLoad { .. }))));
+    assert_eq!(crate::unroll::full(&mut v8, 3), 0, "vec_done must keep fallback scalar loop un-unrolled");
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        let jit = crate::vectorize::neon_tests::jit(vec![
+            crate::emit_a64::compile_fn(&f8).unwrap(),
+            crate::emit_a64::compile_fn(&v8).unwrap(),
+            crate::emit_a64::compile_fn(&f16).unwrap(),
+            crate::emit_a64::compile_fn(&v16).unwrap(),
+        ]);
+        let s8: extern "C" fn(*const u8) -> u8 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+        let j8: extern "C" fn(*const u8) -> u8 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f1")).unwrap()) };
+        let s16: extern "C" fn(*const u16) -> u8 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f2")).unwrap()) };
+        let j16: extern "C" fn(*const u16) -> u8 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f3")).unwrap()) };
+        let mut b8 = [b'a'; 16];
+        assert_eq!(s8(b8.as_ptr()), 1);
+        assert_eq!(j8(b8.as_ptr()), 1);
+        for pos in 0..16 {
+            b8.fill(b'z');
+            b8[pos] = 0x80;
+            assert_eq!(s8(b8.as_ptr()), 0);
+            assert_eq!(j8(b8.as_ptr()), 0, "bottom is_ascii fail at pos={pos}");
+        }
+        let mut b16 = [65u16; 16];
+        assert_eq!(s16(b16.as_ptr()), 1);
+        assert_eq!(j16(b16.as_ptr()), 1);
+        for pos in 0..16 {
+            b16.fill(0x7F);
+            b16[pos] = 0x0080 + pos as u16;
+            assert_eq!(s16(b16.as_ptr()), 0);
+            assert_eq!(j16(b16.as_ptr()), 0, "bottom is_basic_latin fail at pos={pos}");
+        }
+    }
+}
+
+#[test]
 fn show_case() {
     let k: usize = std::env::var("CASE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     let mut r = Rng(5 ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));

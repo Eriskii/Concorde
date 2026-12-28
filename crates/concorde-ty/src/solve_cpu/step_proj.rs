@@ -232,6 +232,17 @@ impl Solver<'_> {
                     tk::PARAM | tk::ALIAS_PROJ | tk::ALIAS_OPAQUE | tk::ALIAS_FREE | tk::INFER | tk::ERROR
                 )
                 && !args[..ntr].iter().any(|&a| self.tcx.arg_flags(a) & crate::consts::tf::HAS_INFER != 0)
+                // Do not invert an existing `Env` projection equality whose RHS already names this alias
+                // (`where C::Scalar: Reduce<I, Bytes = <NonZeroScalar<C> as Reduce<I>>::Bytes>` alongside
+                // `impl Reduce<I> for NonZeroScalar<C> { type Bytes = <C::Scalar as Reduce<I>>::Bytes; }` in
+                // `elliptic-curve`): keep this alias rigid so both sides normalize to the same canonical term!
+                && !cls.iter().any(|&c| {
+                    matches!(c, Clause::Proj { term, .. }
+                        if term != 0
+                            && term & CONST_TAG == 0
+                            && self.tcx.flags(term) & tf::HAS_PROJ != 0
+                            && self.term_mentions_alias(term, item, args))
+                })
             {
                 let l = if args.len() == ntr { key.0[1] } else { self.tcx.intern_args_list(&args[..ntr]) };
                 // Must use `op::EVAL` (not `op::TRAIT`) so a lone impl's where-clauses are actually proved in `env`
@@ -415,10 +426,32 @@ impl Solver<'_> {
                 Some((_, a)) if a.status == Status::Err && a.why == Why::Unbound => {
                     return Step::Done(Answer::err(Why::Unbound));
                 }
+                // Multi-hop cycle (`A -> B -> ... -> A`) introduced by `Env -> Impl` (`skip_env = 1`) fallback:
+                // `CandKind::Env` already proved this projection valid, so keep it rigid rather than failing.
+                Some(_) if last[0].is_some_and(|k| k.0[3] != 0) && self.nodes[g as usize].cyc => {
+                    return Step::Done(rigid_ans(&mut self.tcx));
+                }
                 Some(_) => return Step::Done(Answer::err(Why::Child)),
             }
         }
         Step::Done(ok(term))
+    }
+
+    /// Whether `t` contains the exact alias projection `(item, args)`.
+    fn term_mentions_alias(&self, t: u32, item: u32, args: &[u32]) -> bool {
+        fn walk(tcx: &super::tcx::Tcx, t: u32, item: u32, args: &[u32], depth: u8) -> bool {
+            if depth > 16 || t == 0 || t == UNSET || t & CONST_TAG != 0 || tcx.flags(t) & tf::HAS_PROJ == 0 {
+                return false;
+            }
+            let e = tcx.ent(t);
+            if e[0] == tk::ALIAS_PROJ && e[1] == item && e[2] != 0 && e[2] != UNSET && tcx.list(e[2]) == args {
+                return true;
+            }
+            let mut kids = Vec::new();
+            tcx.kids(t, &mut kids);
+            kids.into_iter().any(|k| walk(tcx, k, item, args, depth + 1))
+        }
+        walk(&self.tcx, t, item, args, 0)
     }
 
     /// Binding of `item` declared by the object's principal trait or one of its elaborated supertraits.

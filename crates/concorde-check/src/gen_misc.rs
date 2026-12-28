@@ -37,7 +37,7 @@ impl Chk<'_> {
         match path_angle_seg(self.bodies[bi], n, prefer_before_last) {
             Some(seg) => {
                 let given = self.seg_args(bi, seg).unwrap_or_default();
-                self.complete_args_infer(adt, &given)
+                self.complete_args(adt, &given, true)
             }
             None => self.fresh_args(adt),
         }

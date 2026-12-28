@@ -181,6 +181,8 @@ fn build_with(
     keep.val_flags.clear();
     keep.val_closures.clear();
     keep.tuple_inner_only_vals.clear();
+    keep.tuple_elem_vals.clear();
+    keep.tuple_elem_poison.clear();
     keep.temp_ref_vals.clear();
     keep.summary_edges.clear();
     keep.split_fut_refs.clear();
@@ -300,6 +302,11 @@ pub struct Keep {
     /// Maps summarized closure SSA values (`VF_SUMMARIZED`) to their `tb.closures` index for exact summary lookup.
     pub val_closures: Vec<(u32, usize)>,
     pub tuple_inner_only_vals: Vec<(u32, u8)>,
+    /// Per-element SSA values `(tuple_val, elem_vals, len)` for locally constructed/merged tuples (`2..=8` elems)
+    /// so destructuring `(a, b) = if ... { (a1, b1) } else { (a2, b2) }` never leaks element `i`'s loans into `j`.
+    pub tuple_elem_vals: Vec<(u32, [u32; 8], u8)>,
+    /// Tuple values invalidated by a non-tracked merge branch, mutation (`write_place`), or `&mut` borrow.
+    pub tuple_elem_poison: Vec<u32>,
     pub temp_ref_vals: Vec<(u32, u32)>,
     pub split_fut_refs: Vec<(u32, u32)>,
     /// Pre-extracted self-types from `Clause::Trait { trait_def: Copy, args: [t] }` in the current body's param env.
@@ -618,6 +625,24 @@ impl B<'_, '_> {
         }
         let (t, i) = (Ir::slot(v, TOP), Ir::slot(v, INNER));
         let rty = match p.root { Root::Local(l) => self.ir.locals[l as usize].ty, _ => root_ty };
+        if let Some(&Proj::Field(k)) = p.projs.first()
+            && k < 8
+            && (rty == 0 || self.cx.tys.kind(rty) == tk::TUPLE)
+            && let Some(ev) = self.tuple_elem_val(v, k as usize)
+        {
+            if ev == NONE {
+                return Slots::empty();
+            }
+            let (et, ei) = (Ir::slot(ev, TOP), Ir::slot(ev, INNER));
+            return match p.projs[1..]
+                .iter()
+                .position(|x| matches!(x, Proj::Deref(Ptr::Shared | Ptr::Mut | Ptr::Raw { .. })))
+            {
+                None => Slots::one(et, ei),
+                Some(0) => Slots::one(ei, ei),
+                Some(_) => Slots::both(et, ei),
+            };
+        }
         if let Some((mask, consumed)) = self.field_bucket_mask_at(&p.projs, rty)
             && let Some(s) = field_mask_slots(mask, t, i, &p.projs[consumed..])
         {
@@ -693,6 +718,42 @@ impl B<'_, '_> {
     #[inline]
     pub(crate) fn tuple_inner_only_mask(&self, v: u32) -> u8 {
         assoc_find(&self.k.tuple_inner_only_vals, v).unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn tuple_elems(&self, v: u32) -> Option<([u32; 8], u8)> {
+        if v == NONE || self.k.tuple_elem_vals.is_empty() || self.k.tuple_elem_poison.contains(&v) {
+            return None;
+        }
+        self.k.tuple_elem_vals.iter().rev().find(|&&(k, _, _)| k == v).map(|&(_, e, n)| (e, n))
+    }
+
+    #[inline]
+    pub(crate) fn tuple_elem_val(&self, v: u32, idx: usize) -> Option<u32> {
+        let (elems, n) = self.tuple_elems(v)?;
+        (idx < n as usize).then(|| elems[idx])
+    }
+
+    #[inline]
+    pub(crate) fn set_tuple_elems(&mut self, v: u32, elems: [u32; 8], len: u8) {
+        if v != NONE && (2..=8).contains(&len) && !self.k.tuple_elem_poison.contains(&v) {
+            if let Some(entry) = self.k.tuple_elem_vals.iter_mut().rev().find(|(k, _, _)| *k == v) {
+                entry.1 = elems;
+                entry.2 = len;
+            } else {
+                self.k.tuple_elem_vals.push((v, elems, len));
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn poison_tuple_elems(&mut self, v: u32) {
+        if v == NONE || self.k.tuple_elem_vals.is_empty() {
+            return;
+        }
+        if !self.k.tuple_elem_poison.contains(&v) {
+            self.k.tuple_elem_poison.push(v);
+        }
     }
 
     #[inline]
@@ -876,6 +937,9 @@ impl B<'_, '_> {
                     {
                         self.k.val_closures.push((v, ci));
                     }
+                    if let Some((elems, len)) = self.tuple_elems(rv) {
+                        self.set_tuple_elems(v, elems, len);
+                    }
                 }
             }
         }
@@ -1029,6 +1093,9 @@ impl B<'_, '_> {
                 }
             }
             OpK::P(p) => {
+                if mutable {
+                    self.poison_tuple_elems(self.root_val(&p));
+                }
                 // A borrow of data behind a shared reference or a raw pointer takes no loan (rustc's
                 // `ignore_borrow`: the reference is `Copy`, the data frozen or untracked); its access is still checked.
                 let untracked = p.projs.iter().any(|x| matches!(x, Proj::Deref(Ptr::Shared | Ptr::Raw { .. })));

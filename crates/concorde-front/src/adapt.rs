@@ -314,15 +314,26 @@ impl Drop for Room {
     }
 }
 
-/// Maximum total bytes prefaulted speculatively by [`room`] across all 12 expander columns (`64 MiB`): keeps small
-/// and medium crates 100% prefaulted while preventing 200–450 crate workspaces (`rustc-main`, `makima`) from
-/// speculatively dirtying `700–1,400 MiB` of zero pages in `ri_phys_footprint` before expansion even runs.
-const ROOM_PREFAULT_MAX_BYTES: usize = 64 << 20;
+/// Maximum total bytes prefaulted speculatively by [`room`] across all 12 expander columns on RSS-constrained builds
+/// (`64 MiB`): keeps small/medium crates and lazy-majority workspaces (`makima`) lean while preventing speculative
+/// zero-page dirtying before expansion even runs.
+pub(crate) const ROOM_PREFAULT_TIGHT_BYTES: usize = 64 << 20;
+
+/// Maximum total bytes prefaulted speculatively by [`room`] on `> 16 GiB` hosts without tight RSS constraints
+/// (`512 MiB`): eliminates round-0 XNU `vm_map` zero-page contention on eager-majority workspaces like `rustc-main`,
+/// while `Expander::madvise_free_spare()` still reclaims any unused tail before `splice`.
+pub(crate) const ROOM_PREFAULT_WIDE_BYTES: usize = 512 << 20;
 
 /// Faults in, on a thread of its own, the pages of the next `toks` tokens and `nodes` nodes of the expander's columns
 /// (reserving them first), which round 0 would otherwise fault in on every core at once while it writes its output
 /// (first-touch faults on one mapping serialize). Nothing may append to the columns until `Room::join`.
 pub fn room(ex: &mut Expander, toks: usize, nodes: usize) -> Room {
+    let cap = if crate::run::tight_rss_budget() { ROOM_PREFAULT_TIGHT_BYTES } else { ROOM_PREFAULT_WIDE_BYTES };
+    room_with_cap(ex, toks, nodes, cap)
+}
+
+/// Like [`room`], capping speculative reserve/prefault across all 12 expander columns to `max_bytes`.
+pub(crate) fn room_with_cap(ex: &mut Expander, toks: usize, nodes: usize, max_bytes: usize) -> Room {
     fn spare<T>(v: &mut Vec<T>, extra: usize) -> (usize, usize) {
         v.reserve(extra);
         let len = v.len();
@@ -331,13 +342,11 @@ pub fn room(ex: &mut Expander, toks: usize, nodes: usize) -> Room {
     }
     let t = &mut ex.toks;
     let a = &mut ex.arena;
-    // Cap speculative reserve/prefault on giant workspaces so `room()` never forces multi-hundred-MiB `Vec`
-    // reallocations or dirties > `ROOM_PREFAULT_MAX_BYTES` of unused zero pages (`Vec` grows cleanly on demand).
     let raw_bytes = toks.saturating_mul(18).saturating_add(nodes.saturating_mul(24));
-    let (toks_pf, nodes_pf) = if raw_bytes > ROOM_PREFAULT_MAX_BYTES && raw_bytes > 0 {
+    let (toks_pf, nodes_pf) = if raw_bytes > max_bytes && raw_bytes > 0 {
         (
-            ((toks as u128 * ROOM_PREFAULT_MAX_BYTES as u128) / raw_bytes as u128) as usize,
-            ((nodes as u128 * ROOM_PREFAULT_MAX_BYTES as u128) / raw_bytes as u128) as usize,
+            ((toks as u128 * max_bytes as u128) / raw_bytes as u128) as usize,
+            ((nodes as u128 * max_bytes as u128) / raw_bytes as u128) as usize,
         )
     } else {
         (toks, nodes)

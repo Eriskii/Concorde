@@ -21,19 +21,66 @@ use std::sync::{Mutex, OnceLock, mpsc};
 pub(crate) use crate::buffer::RawBuffer;
 use crate::context::{CommandBatch, GpuBuffer, MetalContext};
 
-/// Default maximum idle bytes retained in a `MetalContext`'s `ScratchPool` across completed batches (`256 MiB`).
-/// Normal crates stay well under this cap (100% reuse, zero throughput loss), while 200–450 crate whole-program
-/// builds (`rustc-main`, `makima`) never hoard multi-GiB of stale `IOAccelerator` `MTLBuffer`s between stages.
-/// Override via `CONCORDE_GPU_SCRATCH_MAX_MB` (in MiB; `0` disables cross-batch pooling).
-const DEFAULT_MAX_IDLE_BYTES: usize = 256 << 20;
+/// Tight-memory cap (`256 MiB`) used on `<= 16 GiB` hosts or whenever `CONCORDE_MAX_RSS_MB` is set (keeping
+/// 450-crate builds like `makima` safely under `10 GiB` with zero multi-GiB `IOAccelerator` hoarding).
+const TIGHT_MAX_IDLE_BYTES: usize = 256 << 20;
 
+/// Ceiling (`1024 MiB`) for RAM-scaled wide-memory defaults (`1/64` of physical RAM: `256 MiB` on `<= 16 GiB`,
+/// `512 MiB` on `32 GiB`, `768 MiB` on `48 GiB`, `1024 MiB` on `>= 64 GiB`). Still `7×–9×` below unbounded
+/// hoarding while avoiding mid-stage scratch eviction during `rustc-main` `collect` (`-150–230 ms` on 48 GiB).
+const WIDE_MAX_IDLE_BYTES: usize = 1024 << 20;
+
+/// Physical system RAM in bytes (`hw.memsize` on Apple targets), or `None` if unavailable.
+#[cfg(target_vendor = "apple")]
+fn physical_ram_bytes() -> Option<u64> {
+    let mut bytes: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `sysctlbyname` writes at most `len` bytes into `bytes` for `hw.memsize`.
+    let r = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (r == 0 && bytes > 0).then_some(bytes)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn physical_ram_bytes() -> Option<u64> {
+    None
+}
+
+/// Computes the default idle scratch cap in bytes for a given physical RAM size and `CONCORDE_MAX_RSS_MB` presence:
+/// `256 MiB` under tight RSS (`CONCORDE_MAX_RSS_MB` set or `<= 16 GiB`), otherwise `physical_ram / 64` clamped to
+/// `256..=1024 MiB` (`512 MiB` on `32 GiB`, `768 MiB` on `48 GiB`, `1024 MiB` on `>= 64 GiB`).
+fn default_max_idle_bytes_for(mem_bytes: Option<u64>, rss_env_set: bool) -> usize {
+    if rss_env_set {
+        return TIGHT_MAX_IDLE_BYTES;
+    }
+    match mem_bytes {
+        Some(bytes) => {
+            let scaled = usize::try_from(bytes / 64).unwrap_or(WIDE_MAX_IDLE_BYTES);
+            scaled.clamp(TIGHT_MAX_IDLE_BYTES, WIDE_MAX_IDLE_BYTES)
+        }
+        None => TIGHT_MAX_IDLE_BYTES,
+    }
+}
+
+/// Default maximum idle bytes retained in a `MetalContext`'s `ScratchPool` across completed batches.
+/// Override via `CONCORDE_GPU_SCRATCH_MAX_MB` (in MiB; `0` disables cross-batch pooling).
 fn max_idle_bytes() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("CONCORDE_GPU_SCRATCH_MAX_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .map_or(DEFAULT_MAX_IDLE_BYTES, |mb| mb.saturating_mul(1 << 20))
+            .map_or_else(
+                || default_max_idle_bytes_for(physical_ram_bytes(), std::env::var_os("CONCORDE_MAX_RSS_MB").is_some()),
+                |mb| mb.saturating_mul(1 << 20),
+            )
     })
 }
 
@@ -330,5 +377,23 @@ mod tests {
         pool.trim();
         assert_eq!(pool.stats().pooled_buffers, 0);
         assert_eq!(pool.idle_bytes(), 0);
+    }
+
+    #[test]
+    fn default_max_idle_bytes_scales_with_ram_and_rss_env() {
+        const GIB: u64 = 1 << 30;
+        const MIB: usize = 1 << 20;
+        // Tight-memory hosts and any explicit CONCORDE_MAX_RSS_MB stay strictly at 256 MiB.
+        assert_eq!(default_max_idle_bytes_for(None, false), 256 * MIB);
+        assert_eq!(default_max_idle_bytes_for(Some(8 * GIB), false), 256 * MIB);
+        assert_eq!(default_max_idle_bytes_for(Some(16 * GIB), false), 256 * MIB);
+        assert_eq!(default_max_idle_bytes_for(Some(48 * GIB), true), 256 * MIB);
+        assert_eq!(default_max_idle_bytes_for(Some(128 * GIB), true), 256 * MIB);
+        // Wide-RAM hosts scale cleanly at 1/64 RAM clamped to 256..=1024 MiB.
+        assert_eq!(default_max_idle_bytes_for(Some(24 * GIB), false), 384 * MIB);
+        assert_eq!(default_max_idle_bytes_for(Some(32 * GIB), false), 512 * MIB);
+        assert_eq!(default_max_idle_bytes_for(Some(48 * GIB), false), 768 * MIB);
+        assert_eq!(default_max_idle_bytes_for(Some(64 * GIB), false), 1024 * MIB);
+        assert_eq!(default_max_idle_bytes_for(Some(128 * GIB), false), 1024 * MIB);
     }
 }

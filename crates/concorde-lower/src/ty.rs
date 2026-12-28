@@ -346,6 +346,13 @@ impl Cx<'_> {
                 Ok(t)
             }
             st => {
+                // Cold path: if `s` contains an unevaluated const generic arg (e.g. `<BitsImpl<HASH_WIDTH> as Bits>::Store`
+                // where `HASH_WIDTH` is a `const` / `const fn` item), evaluate its const args first and retry normalization.
+                if let Ok(s2) = self.eval_consts(s, &[])
+                    && s2 != s
+                {
+                    return self.norm(s2);
+                }
                 // Cold path: if `s` contains a `FN_DEF` whose signature returns an `ALIAS_OPAQUE`, another shard may
                 // have revealed that opaque into `s` before this shard's `Solver` ever saw it. Seed `reveal_opaque`
                 // on this shard's `Solver` deterministically and retry on `s`.

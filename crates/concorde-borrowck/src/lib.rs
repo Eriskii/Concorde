@@ -1315,9 +1315,28 @@ mod m_cpp_demangle {
             scope: Option<ArgScopeStack<'prev, 'subs>>,
             cond: bool,
         ) {
-            let scope = if cond { scope.push(self.0) } else { scope };
-            self.demangle_as_inner(ctx, scope);
+            let (scope, node_ref) = if cond {
+                let scope = scope.push(self.0);
+                (scope, self)
+            } else {
+                (scope, self)
+            };
+            node_ref.demangle_as_inner(ctx, scope);
         }
+    }
+    pub fn demangle_tuple_swap_leak_must_reject<'prev, 'subs>(
+        node: &'subs Node<'subs>,
+        ctx: &mut DemangleCtx<'prev>,
+        scope: Option<ArgScopeStack<'prev, 'subs>>,
+        cond: bool,
+    ) {
+        let (scope, _node_ref) = if cond {
+            let scope = scope.push(node.0);
+            (scope, node)
+        } else {
+            (scope, node)
+        };
+        leak_prev_into_ctx(ctx, scope);
     }
     fn leak_prev_into_ctx<'prev, 'subs>(
         ctx: &mut DemangleCtx<'prev>,
@@ -1433,6 +1452,50 @@ mod m_tree_sitter {
         }
     }
 }
+
+// 24. jiff-static-0.2.16 (`src/shared/posix.rs:196,226`):
+// `let (offset, abbrev, dst) = if cond { (dst_info.offset(), dst_info.dst.abbrev.as_str(), true) } else { ... };`
+// per-element tuple tracking keeps `&dst_info` strictly on element 0 while returning element 1 (`&self`) (+ negative test).
+mod m_jiff_posix {
+    pub struct PosixDst {
+        pub abbrev: String,
+    }
+    pub struct DstInfo<'a> {
+        pub dst: &'a PosixDst,
+        pub offset: i32,
+    }
+    impl<'a> DstInfo<'a> {
+        pub fn offset(&self) -> &i32 { &self.offset }
+    }
+    pub struct Tz {
+        pub std_offset: i32,
+        pub std_abbrev: String,
+        pub dst: Option<PosixDst>,
+    }
+    impl Tz {
+        fn dst_info(&self) -> Option<DstInfo<'_>> {
+            Some(DstInfo { dst: self.dst.as_ref()?, offset: 3600 })
+        }
+        pub fn previous_transition(&self, in_dst: bool) -> Option<(i32, &str, bool)> {
+            let dst_info = self.dst_info()?;
+            let (offset, abbrev, dst) = if in_dst {
+                (dst_info.offset(), dst_info.dst.abbrev.as_str(), true)
+            } else {
+                (&self.std_offset, self.std_abbrev.as_str(), false)
+            };
+            Some((*offset, abbrev, dst))
+        }
+        pub fn previous_transition_leak_offset_must_reject(&self, in_dst: bool) -> Option<&i32> {
+            let dst_info = self.dst_info()?;
+            let (offset, _abbrev, _dst) = if in_dst {
+                (dst_info.offset(), dst_info.dst.abbrev.as_str(), true)
+            } else {
+                (&self.std_offset, self.std_abbrev.as_str(), false)
+            };
+            Some(offset)
+        }
+    }
+}
 "#;
         let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -1497,6 +1560,7 @@ mod m_tree_sitter {
             "w122_bck::m_wit_map::write_scalar_local_dest_does_not_leak",
             "w122_bck::m_wit_map::collector_new_from_ref_ocx_does_not_leak",
             "w122_bck::m_cpp_demangle::{impl#1}::demangle_scope_push",
+            "w122_bck::m_cpp_demangle::demangle_tuple_swap_leak_must_reject",
             "w122_bck::m_cpp_demangle::demangle_scope_leak_must_reject",
             "w122_bck::m_cpp_demangle::try_split_as_ref_map_tuple",
             "w122_bck::m_cpp_demangle::try_split_as_ref_map_head_must_reject",
@@ -1504,6 +1568,8 @@ mod m_tree_sitter {
             "w122_bck::m_ruff_ast::slice_find_map_leak_outer_ref_must_reject",
             "w122_bck::m_tree_sitter::{impl#1}::advance",
             "w122_bck::m_tree_sitter::{impl#1}::advance_borrowing_must_reject",
+            "w122_bck::m_jiff_posix::{impl#1}::previous_transition",
+            "w122_bck::m_jiff_posix::{impl#1}::previous_transition_leak_offset_must_reject",
         ]
         .into_iter()
         .map(String::from)
@@ -1562,10 +1628,12 @@ mod m_tree_sitter {
             "w122_bck::m_granit::peek_borrowing_err_must_reject",
             "w122_bck::m_wit_map::deref_map_ref_after_drop_must_reject",
             "w122_bck::m_wit_map::store_map_ref_after_move_must_reject",
+            "w122_bck::m_cpp_demangle::demangle_tuple_swap_leak_must_reject",
             "w122_bck::m_cpp_demangle::demangle_scope_leak_must_reject",
             "w122_bck::m_cpp_demangle::try_split_as_ref_map_head_must_reject",
             "w122_bck::m_ruff_ast::slice_find_map_leak_outer_ref_must_reject",
             "w122_bck::m_tree_sitter::{impl#1}::advance_borrowing_must_reject",
+            "w122_bck::m_jiff_posix::{impl#1}::previous_transition_leak_offset_must_reject",
         ];
         let mut rejected = vec![];
         for be in &errs {

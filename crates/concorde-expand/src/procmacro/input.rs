@@ -132,7 +132,7 @@ impl Expander {
             kind::DOC => {
                 let bytes = self.src.text(tlo, thi);
                 let block = fl & concorde_lex::TokenFlags::DOC_BLOCK != 0;
-                let text = match std::str::from_utf8(bytes) {
+                let mut text = match std::str::from_utf8(bytes) {
                     Ok(s) => {
                         let body = if block { s.get(3..s.len().saturating_sub(2)) } else { s.get(3..) };
                         body.unwrap_or("").to_owned()
@@ -143,6 +143,13 @@ impl Expander {
                         body.unwrap_or("").to_owned()
                     }
                 };
+                if text.as_bytes().contains(&b'\r') {
+                    if block {
+                        text = text.replace("\r\n", "\n");
+                    } else if text.ends_with('\r') {
+                        text.pop();
+                    }
+                }
                 PmTok {
                     tag: tag::DOC,
                     text,
@@ -356,13 +363,19 @@ pub(super) fn spacing_after_src(src: &Source, lo: u32, hi: u32) -> u8 {
 }
 
 /// `(kind, hashes, symbol)` of a literal's text (`suffix_len`: the length of its suffix): the symbol is what is between
-/// the quotes (and `#`s), or the number without its suffix.
+/// the quotes (and `#`s), or the number without its suffix. Normalizes `\r\n` line endings inside string/byte/c-string
+/// literals to `\n` (matching rustc's source-file normalization before proc-macro tokenization).
 pub fn literal_parts(kind: u8, text: &str, suffix_len: usize) -> (u8, u8, String) {
     let body = &text[..text.len().saturating_sub(suffix_len)];
     let quoted = |b: &str, q: char| -> String {
         let s = b.find(q).map_or(0, |i| i + 1);
         let e = b.rfind(q).unwrap_or(b.len()).max(s);
-        b[s..e].to_string()
+        let inner = &b[s..e];
+        if inner.as_bytes().contains(&b'\r') {
+            inner.replace("\r\n", "\n")
+        } else {
+            inner.to_string()
+        }
     };
     match kind {
         0 | 1 => (kind, 0, quoted(body, '\'')),
@@ -407,5 +420,31 @@ mod tests {
         assert_eq!(out[5].tag, tag::CLOSE);
         assert_eq!(out[6].tag, tag::DOC);
         assert_eq!(out.len(), 7, "DOC_BLOCK on DOC token must not emit a stray Delimiter::None CLOSE");
+    }
+
+    #[test]
+    fn pm_tokens_normalizes_crlf_in_string_literals_and_doc_comments() {
+        // String literal with CRLF line endings (matching `indoc` `test_formatdoc::carriage_return`) + escaped `\r`.
+        let (lk, h, s) = literal_parts(4, "\"\r\n        {}\r\n\r\n            \\\\{}\r\n        {}\\r\"", 0);
+        assert_eq!((lk, h), (4, 0));
+        assert_eq!(s, "\n        {}\n\n            \\\\{}\n        {}\\r");
+
+        // Raw string and raw byte string literals also normalize CRLF -> LF.
+        let (lk, h, rs) = literal_parts(5, "r#\"a\r\nb\r\n\"#", 0);
+        assert_eq!((lk, h, rs.as_str()), (5, 1, "a\nb\n"));
+        let (lk, h, bs) = literal_parts(6, "b\"x\r\ny\"", 0);
+        assert_eq!((lk, h, bs.as_str()), (6, 0, "x\ny"));
+
+        // Line and block doc comments strip CRLF.
+        let bytes = b"/// line doc\r\n/** a\r\nb */".to_vec();
+        let src = Source::new(bytes);
+        let syms = Symbols::new(vec![], vec![]);
+        let mut toks = Toks::default();
+        toks.push(kind::DOC, 0, 0, 13, 0, 0); // `/// line doc\r`
+        toks.push(kind::DOC, concorde_lex::TokenFlags::DOC_BLOCK, 14, 25, 0, 0); // `/** a\r\nb */`
+        let ex = Expander::new(ExpandInput { toks, src, syms, arena: Arena::default(), crates: vec![] });
+        let out = ex.pm_tokens(&[Piece::Run(0, 2)]);
+        assert_eq!(out[0].text, " line doc");
+        assert_eq!(out[1].text, " a\nb ");
     }
 }

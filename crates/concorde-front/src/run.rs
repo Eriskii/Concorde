@@ -410,10 +410,23 @@ pub(crate) fn test_harness(ld: &Loaded, map: &CrateMap, ex: &mut Expander, syn: 
     Ok(krate)
 }
 
+/// Whether this process is operating under a tight memory budget (`CONCORDE_MAX_RSS_MB` set or `<= 16 GiB` host).
+#[inline]
+pub(crate) fn tight_rss_budget() -> bool {
+    std::env::var_os("CONCORDE_MAX_RSS_MB").is_some() || concorde_cpu::host_memory_bytes() <= (16u64 << 30)
+}
+
 /// Replaces `ld` with a lightweight metadata-only [`Loaded`] (`Loaded::from_meta`) once `adapt` has copied all
-/// token, source, symbol, and AST columns into `ex`, releasing hundreds of MB of loader virtual/physical pages on
-/// a tracked `Qos::Utility` background drop thread BEFORE expansion, body parsing, and Metal buffer allocation.
-pub(crate) fn release_loaded_bulk(ld: &mut Loaded, library: &std::path::Path, ex: &mut Expander) -> Result<(), String> {
+/// token, source, symbol, and AST columns into `ex`. On large builds without `sync_drop`, drops `old` on a tracked
+/// `Qos::Utility` background thread overlapped with `configure` + `ex.start()` (always joined by `ex.join_bg_drops()`
+/// before `splice`); when `sync_drop` is true (lazy-majority multi-hundred-crate graphs or tight RSS budgets),
+/// unmaps `old` synchronously before `adapt::room` / Metal allocation.
+pub(crate) fn release_loaded_bulk(
+    ld: &mut Loaded,
+    library: &std::path::Path,
+    ex: &mut Expander,
+    sync_drop: bool,
+) -> Result<(), String> {
     let target = ld.target();
     let stats = std::mem::take(&mut ld.stats);
     let meta = concorde_load::output::LoadedMeta {
@@ -437,10 +450,8 @@ pub(crate) fn release_loaded_bulk(ld: &mut Loaded, library: &std::path::Path, ex
     let mut slim = Loaded::from_meta(meta)?;
     slim.stats = stats;
     let old = std::mem::replace(ld, slim);
-    // On large multi-hundred-crate graphs (`>= 2M` tokens or `>= 500K` nodes), unmap `old` (`Loaded`, 500–1,500+ MiB)
-    // synchronously BEFORE `adapt::room` / expansion / Metal allocation so it never overlaps in peak `phys_footprint`.
-    let huge_load = ld.n_tokens >= 2_000_000 || ld.n_nodes >= 500_000;
-    if !huge_load && !concorde_cpu::is_beside() && (ld.n_tokens >= (1 << 18) || ld.n_nodes >= (1 << 17)) {
+    let huge_sync = sync_drop && (ld.n_tokens >= 2_000_000 || ld.n_nodes >= 500_000);
+    if !huge_sync && !concorde_cpu::is_beside() && (ld.n_tokens >= (1 << 18) || ld.n_nodes >= (1 << 17)) {
         ex.push_bg_drop(std::thread::spawn(move || {
             concorde_cpu::Qos::Utility.set_current();
             drop(old);
@@ -576,21 +587,51 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
             PoolRole::ProgramBeside => {}
         }
     }
-    // Compute non-std token/node counts once so `ex` virtual capacities, GPU early-body parsing, and Pass-2 body
-    // prefaulting scale cleanly on large non-std graphs (e.g. `rustc-main`) without growing small/build.rs crates.
-    let (non_std_toks, non_std_nodes): (usize, usize) = if opts.lazy_std_bodies {
-        let std_n = concorde_load::graph::STD_GRAPH.len() as u16;
-        let sizes = ld.size();
-        ld.files.iter().enumerate().filter(|(_, f)| f.crate_id >= std_n).fold((0, 0), |(t, n), (fi, _)| {
-            let ft = (ld.file_tok[fi + 1] - ld.file_tok[fi]) as usize;
-            let root = ld.file_node[fi];
-            let fnodes =
-                if root != u32::MAX && (root as usize) < sizes.len() { sizes[root as usize] as usize } else { 0 };
-            (t + ft, n + fnodes)
-        })
-    } else {
-        (ld.n_tokens, ld.n_nodes)
-    };
+    // Compute non-std and eager-non-std token/node counts once so `ex` virtual capacities, GPU early-body parsing,
+    // `adapt::room`, and `large_defer_tail` distinguish lazy-majority registry graphs (`makima`, ~436 registry deps)
+    // from eager-majority local workspaces (`rustc-main`, ~180 local `own_libs` that are NOT lazy).
+    let lazy_libs_on = lazy_lib_bodies_enabled(opts);
+    let (non_std_toks, non_std_nodes, eager_non_std_toks, eager_non_std_nodes): (usize, usize, usize, usize) =
+        if opts.lazy_std_bodies {
+            let std_n = concorde_load::graph::STD_GRAPH.len();
+            let user_ld = if lazy_libs_on { ld.crates.iter().rposition(|c| c.user) } else { None };
+            let is_lazy_ld: Vec<bool> = (0..ld.crates.len())
+                .map(|ld_u| {
+                    if ld_u < std_n {
+                        return true;
+                    }
+                    if !lazy_libs_on || user_ld == Some(ld_u) {
+                        return false;
+                    }
+                    if opts.pm_host_crates.iter().any(|&lib| ld_u == std_n + lib) {
+                        return false;
+                    }
+                    ld.files.get(ld.crates[ld_u].root_file as usize).is_some_and(|f| in_registry(&f.path))
+                })
+                .collect();
+            let sizes = ld.size();
+            ld.files.iter().enumerate().filter(|(_, f)| (f.crate_id as usize) >= std_n).fold(
+                (0, 0, 0, 0),
+                |(t, n, et, en), (fi, f)| {
+                    let ft = (ld.file_tok[fi + 1] - ld.file_tok[fi]) as usize;
+                    let root = ld.file_node[fi];
+                    let fnodes = if root != u32::MAX && (root as usize) < sizes.len() {
+                        sizes[root as usize] as usize
+                    } else {
+                        0
+                    };
+                    if is_lazy_ld[f.crate_id as usize] {
+                        (t + ft, n + fnodes, et, en)
+                    } else {
+                        (t + ft, n + fnodes, et + ft, en + fnodes)
+                    }
+                },
+            )
+        } else {
+            (ld.n_tokens, ld.n_nodes, ld.n_tokens, ld.n_nodes)
+        };
+    let lazy_majority = lazy_libs_on && non_std_toks > 0 && eager_non_std_toks * 2 < non_std_toks;
+    let conserve_rss = lazy_majority || tight_rss_budget();
     // Room in tenths of the loaded nodes and tokens, and how much of it is faulted in: expansion adds about 0.55x
     // the loaded nodes and 0.4x the tokens; plain bodies stay zero-copy in place (`write_stage_deferred_only`), so
     // only deferred bodies and body macros append tokens while full eager bodies add ~2.1x nodes.
@@ -605,19 +646,18 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let has_pm = opts.pm.is_some();
     let tiny_lazy_build =
         opts.bodies && opts.lazy_std_bodies && !has_pm && non_std_toks * 8 < ld.n_tokens && ld.n_nodes > 100_000;
-    let lazy_libs_on = lazy_lib_bodies_enabled(opts);
-    // Size CPU `Expander` virtual capacities for non-std-heavy graphs while keeping tiny-non-std `build.rs` and
-    // lazy-lib multi-hundred-crate builds lean (all buffers grow cleanly on overflow).
+    // Size CPU `Expander` virtual capacities for eager-non-std-heavy graphs (`rustc-main`: zero mid-expansion
+    // `Vec` reallocs!) while keeping tiny-non-std `build.rs` and lazy-majority registry graphs (`makima`) lean.
     let (ex_tok_cap, ex_node_cap) = if tiny_lazy_build {
         (ld.n_tokens * 18 / 10 + (1 << 16), ld.n_nodes * 22 / 10 + (1 << 16))
-    } else if lazy_libs_on && non_std_toks * 2 >= ld.n_tokens {
+    } else if lazy_majority && non_std_toks * 2 >= ld.n_tokens {
         // Most pure-expression dependency bodies stay unparsed until lowering reaches them: avoid reserving 3–4.7 GiB
-        // of speculative `Vec` capacity up front on 180–450 crate graphs.
+        // of speculative `Vec` capacity up front on 180–450 crate registry-heavy graphs.
         (ld.n_tokens * 16 / 10 + (1 << 16), ld.n_nodes * 24 / 10 + (1 << 16))
-    } else if opts.bodies && opts.lazy_std_bodies && non_std_toks * 2 >= ld.n_tokens {
+    } else if opts.bodies && opts.lazy_std_bodies && eager_non_std_toks * 2 >= ld.n_tokens {
         (
-            (ld.n_tokens * g.toks.0 / 10).max(ld.n_tokens + non_std_toks * 2) + (1 << 16),
-            est.max(ld.n_nodes + non_std_nodes * 5 + (1 << 16)),
+            (ld.n_tokens * g.toks.0 / 10).max(ld.n_tokens + eager_non_std_toks * 2) + (1 << 16),
+            est.max(ld.n_nodes + eager_non_std_nodes * 5 + (1 << 16)),
         )
     } else {
         (ld.n_tokens * g.toks.0 / 10 + (1 << 16), est)
@@ -633,7 +673,7 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     };
     let mut ex = adapt::expander_with_cap_on_pool(&ld, &map, ex_tok_cap, ex_node_cap, adapt_pool);
     adapt::link_empty_roots(&mut ld, &map, &ex);
-    release_loaded_bulk(&mut ld, &opts.library, &mut ex)?;
+    release_loaded_bulk(&mut ld, &opts.library, &mut ex, conserve_rss)?;
     configure_with_pool(opts, &map, &mut ex, (role != PoolRole::Shared).then_some(adapt_pool));
     // A world shared with the host: the program's crates start after the host's root (expander ids).
     let program_lo: Option<u16> = match &opts.share {
@@ -646,7 +686,9 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     // The item rounds add about 0.45x the loaded tokens and 0.7x the nodes: their pages are faulted in on a thread
     // of their own until round 0 (round 0 on the CPU 19.0 -> 17.1 ms, `examples/expand_timing`; nothing appends to
     // the columns before it).
-    let room = adapt::room(&mut ex, ld.n_tokens / 2, ld.n_nodes * 7 / 10);
+    let room_cap =
+        if conserve_rss { adapt::ROOM_PREFAULT_TIGHT_BYTES } else { adapt::ROOM_PREFAULT_WIDE_BYTES };
+    let room = adapt::room_with_cap(&mut ex, ld.n_tokens / 2, ld.n_nodes * 7 / 10, room_cap);
     tm.adapt = ms(t);
     drop(span);
 
@@ -694,11 +736,12 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         };
         Ok((Some(reserve), Some((prefault, prefault_toks, warm_tables))))
     };
-    // On giant multi-hundred-crate graphs (`> 1M` loaded nodes or `> 5M` tokens) without a shared-world host split,
-    // defer `Cols`/`TokBufs`/`ty::Reserve` allocation until `Tail::fresh(&ctx, &ex)` right before `splice` (after
-    // expansion/body scratch & parsers are freed) so we allocate exact `1.0×` final sizes instead of holding
-    // `2.5+ GiB` of oversized speculative Metal buffers across `expand` and `bodies`.
-    let large_defer_tail = (n_loaded_nodes > 1_000_000 || nt > 5_000_000) && opts.share.is_none();
+    // On giant RSS-constrained or lazy-majority multi-hundred-crate graphs (`makima`, `> 1M` loaded nodes or `> 5M`
+    // tokens) without a shared-world host split, defer `Cols`/`TokBufs`/`ty::Reserve` allocation until
+    // `Tail::fresh(&ctx, &ex)` right before `splice` so we allocate exact `1.0×` final sizes instead of holding
+    // oversized speculative Metal buffers across `expand` and `bodies`. On eager-majority workspaces on `> 16 GiB`
+    // hosts (`rustc-main`), keep overlapping Metal allocation/prefault/residency with `expand` + `bodies`.
+    let large_defer_tail = conserve_rss && (n_loaded_nodes > 1_000_000 || nt > 5_000_000) && opts.share.is_none();
     let defer_tail_alloc = (defer_gpu_lock && caps.pinned && caps.cpu_threads <= 2 && opts.share.is_none())
         || (defer_pass1_gpu && opts.share.is_none())
         || large_defer_tail;
@@ -818,10 +861,15 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
         if tiny_lazy_build {
             (ld.n_tokens / 32, ld.n_nodes / 16)
         } else if opts.lazy_std_bodies {
-            if !pm_split && non_std_toks * 2 >= ld.n_tokens {
+            if lazy_majority {
                 (
-                    (non_std_toks / 2).clamp(ld.n_tokens / 6, ld.n_tokens / 2),
-                    (non_std_nodes * 2).clamp(ld.n_nodes / 2, ld.n_nodes * 2),
+                    (eager_non_std_toks / 2).min(ld.n_tokens / 8),
+                    (eager_non_std_nodes * 2).min(ld.n_nodes / 2),
+                )
+            } else if !pm_split && eager_non_std_toks * 2 >= ld.n_tokens {
+                (
+                    (eager_non_std_toks / 2).clamp(ld.n_tokens / 6, ld.n_tokens / 2),
+                    (eager_non_std_nodes * 2).clamp(ld.n_nodes / 2, ld.n_nodes * 2),
                 )
             } else {
                 (ld.n_tokens / 6, ld.n_nodes / 2)
@@ -1366,7 +1414,7 @@ mod tests {
             arena: Default::default(),
             crates: vec![],
         });
-        release_loaded_bulk(&mut ld, std::path::Path::new("/tmp/lib"), &mut ex).unwrap();
+        release_loaded_bulk(&mut ld, std::path::Path::new("/tmp/lib"), &mut ex, false).unwrap();
         ex.join_bg_drops();
         assert_eq!(ld.src_len, 1234);
         assert_eq!(ld.n_tokens, 567);

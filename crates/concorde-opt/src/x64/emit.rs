@@ -2460,6 +2460,26 @@ impl Emitter {
                     self.emit_sse_rr(Some(0x66), Some(0x38), 0x00, d, self.sx()); // pshufb d, xmm15
                 }
             }
+            X64Inst::VecUnpackLo64 { dst, lo, hi } => {
+                let (d, l, h) = (r(dst)?, r(lo)?, r(hi)?);
+                if mf.features.has(super::X64Features::AVX) {
+                    self.emit_vex_rr(Some(0x66), None, 0x6C, d, l, h);
+                } else {
+                    let eff_h = if d != l {
+                        if d == h {
+                            self.emit_movaps_rr(self.sx(), h);
+                            self.emit_movaps_rr(d, l);
+                            self.sx()
+                        } else {
+                            self.emit_movaps_rr(d, l);
+                            h
+                        }
+                    } else {
+                        h
+                    };
+                    self.emit_sse_rr(Some(0x66), None, 0x6C, d, eff_h);
+                }
+            }
 
             // ---- Calls & Control Flow ----
             X64Inst::Call { target, lpad, lpad_catch, .. } => {
@@ -3502,33 +3522,100 @@ impl Emitter {
                     self.emit_sse_rr(Some(0x66), None, 0x54, d, self.sx()); // andpd
                 }
             },
-            VecUnOp::ShlImm(amt) => {
-                let opc = match elem {
-                    VecElem::I16 => 0x71,
-                    VecElem::I32 => 0x72,
-                    VecElem::I64 => 0x73,
-                    _ => return None,
-                };
-                self.b(0x66);
-                self.rex(false, 0, 0, d, false);
-                self.slice(&[0x0F, opc]);
-                self.modrm_rr(6, d);
-                self.b(amt);
-            }
-            VecUnOp::UShrImm(amt) => {
-                let opc = match elem {
-                    VecElem::I16 => 0x71,
-                    VecElem::I32 => 0x72,
-                    VecElem::I64 => 0x73,
-                    _ => return None,
-                };
-                self.b(0x66);
-                self.rex(false, 0, 0, d, false);
-                self.slice(&[0x0F, opc]);
-                self.modrm_rr(2, d);
-                self.b(amt);
-            }
+            VecUnOp::ShlImm(amt) => match elem {
+                VecElem::I8 => {
+                    if amt >= 8 {
+                        self.emit_sse_rr(Some(0x66), None, 0xEF, d, d); // pxor d, d
+                    } else if amt > 0 {
+                        // Pure baseline SSE2 byte shift left: `psllw d, amt` + clear low `amt` bleed bits per byte.
+                        self.b(0x66);
+                        self.rex(false, 0, 0, d, false);
+                        self.slice(&[0x0F, 0x71]); // psllw d, amt
+                        self.modrm_rr(6, d);
+                        self.b(amt);
+                        let mask32 = ((0xFFu8 << amt) as u32) * 0x0101_0101;
+                        self.emit_mov_imm(false, self.sg(), mask32 as u64);
+                        self.emit_mov_gpr_xmm(false, self.sx(), self.sg(), true);
+                        self.emit_sse_rr(Some(0x66), None, 0x70, self.sx(), self.sx()); // pshufd xmm15, xmm15, 0
+                        self.b(0);
+                        self.emit_sse_rr(Some(0x66), None, 0xDB, d, self.sx()); // pand d, xmm15
+                    }
+                }
+                VecElem::I16 | VecElem::I32 | VecElem::I64 => {
+                    let opc = match elem {
+                        VecElem::I16 => 0x71,
+                        VecElem::I32 => 0x72,
+                        VecElem::I64 => 0x73,
+                        _ => unreachable!(),
+                    };
+                    self.b(0x66);
+                    self.rex(false, 0, 0, d, false);
+                    self.slice(&[0x0F, opc]);
+                    self.modrm_rr(6, d);
+                    self.b(amt);
+                }
+                _ => return None,
+            },
+            VecUnOp::UShrImm(amt) => match elem {
+                VecElem::I8 => {
+                    if amt >= 8 {
+                        self.emit_sse_rr(Some(0x66), None, 0xEF, d, d); // pxor d, d
+                    } else if amt > 0 {
+                        // Pure baseline SSE2 logical byte shift right: `psrlw d, amt` + clear high `amt` bleed bits per byte.
+                        self.b(0x66);
+                        self.rex(false, 0, 0, d, false);
+                        self.slice(&[0x0F, 0x71]); // psrlw d, amt
+                        self.modrm_rr(2, d);
+                        self.b(amt);
+                        let mask32 = ((0xFFu8 >> amt) as u32) * 0x0101_0101;
+                        self.emit_mov_imm(false, self.sg(), mask32 as u64);
+                        self.emit_mov_gpr_xmm(false, self.sx(), self.sg(), true);
+                        self.emit_sse_rr(Some(0x66), None, 0x70, self.sx(), self.sx()); // pshufd xmm15, xmm15, 0
+                        self.b(0);
+                        self.emit_sse_rr(Some(0x66), None, 0xDB, d, self.sx()); // pand d, xmm15
+                    }
+                }
+                VecElem::I16 | VecElem::I32 | VecElem::I64 => {
+                    let opc = match elem {
+                        VecElem::I16 => 0x71,
+                        VecElem::I32 => 0x72,
+                        VecElem::I64 => 0x73,
+                        _ => unreachable!(),
+                    };
+                    self.b(0x66);
+                    self.rex(false, 0, 0, d, false);
+                    self.slice(&[0x0F, opc]);
+                    self.modrm_rr(2, d);
+                    self.b(amt);
+                }
+                _ => return None,
+            },
             VecUnOp::SShrImm(amt) => match elem {
+                VecElem::I8 => {
+                    if amt > 0 {
+                        // Pure baseline SSE2 arithmetic byte shift right: unsigned byte shift by `a = amt.min(7)`,
+                        // then sign-extend from bit `7 - a` via `(u ^ sb) - sb` where `sb = 0x80 >> a`.
+                        let a = amt.min(7);
+                        self.b(0x66);
+                        self.rex(false, 0, 0, d, false);
+                        self.slice(&[0x0F, 0x71]); // psrlw d, a
+                        self.modrm_rr(2, d);
+                        self.b(a);
+                        let mask32 = ((0xFFu8 >> a) as u32) * 0x0101_0101;
+                        self.emit_mov_imm(false, self.sg(), mask32 as u64);
+                        self.emit_mov_gpr_xmm(false, self.sx(), self.sg(), true);
+                        self.emit_sse_rr(Some(0x66), None, 0x70, self.sx(), self.sx()); // pshufd xmm15, xmm15, 0
+                        self.b(0);
+                        self.emit_sse_rr(Some(0x66), None, 0xDB, d, self.sx()); // pand d, xmm15
+                        let sign32 = ((0x80u8 >> a) as u32) * 0x0101_0101;
+                        self.emit_mov_imm(false, self.sg(), sign32 as u64);
+                        self.emit_mov_gpr_xmm(false, self.sx(), self.sg(), true);
+                        self.emit_sse_rr(Some(0x66), None, 0x70, self.sx(), self.sx()); // pshufd xmm15, xmm15, 0
+                        self.b(0);
+                        self.emit_sse_rr(Some(0x66), None, 0xEF, d, self.sx()); // pxor d, xmm15
+                        self.emit_sse_rr(Some(0x66), None, 0xF8, d, self.sx()); // psubb d, xmm15
+                    }
+                }
                 VecElem::I16 | VecElem::I32 => {
                     let opc = if elem == VecElem::I16 { 0x71 } else { 0x72 };
                     self.b(0x66);
@@ -3853,6 +3940,7 @@ fn inst_is_prologue_free_x64(inst: &X64Inst, pinned_read_mask: u16) -> bool {
         | X64Inst::VecBsl { .. }
         | X64Inst::VecBlendv { .. }
         | X64Inst::VecTbl { .. }
+        | X64Inst::VecUnpackLo64 { .. }
         | X64Inst::PTest { .. } => true,
         X64Inst::FltBinMem { mem, .. }
         | X64Inst::FltMinMaxMem { mem, .. }

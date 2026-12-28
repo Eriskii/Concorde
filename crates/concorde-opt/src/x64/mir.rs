@@ -575,6 +575,9 @@ pub enum X64Inst {
     VecFirstTrue { dst: X64Reg, elem: VecElem, mask: X64Reg },
     /// SSSE3 16-byte hardware table lookup (`pshufb`, tied `dst == table`; exact ARM64 `tbl` 0-on-OOB when `!idx_lt16`).
     VecTbl { dst: X64Reg, table: X64Reg, idx: X64Reg, idx_lt16: bool },
+    /// Baseline SSE2 `punpcklqdq dst, hi` (tied `dst == lo`, or 3-op `vpunpcklqdq` under `+avx`): packs low 64 bits
+    /// of `lo` and low 64 bits of `hi` into `dst[0..64]` and `dst[64..128]`.
+    VecUnpackLo64 { dst: X64Reg, lo: X64Reg, hi: X64Reg },
 
     // ---- Calls & Control Flow ----
     /// Function call. Live ABI arg regs are placed right before via `ParCopy`; returns copied out right after.
@@ -663,6 +666,7 @@ impl X64Inst {
             X64Inst::VecUn { dst, src, .. } => Some((dst, src)),
             X64Inst::VecInsert { dst, vec, .. } => Some((dst, vec)),
             X64Inst::VecTbl { dst, table, .. } => Some((dst, table)),
+            X64Inst::VecUnpackLo64 { dst, lo, .. } => Some((dst, lo)),
             _ => None,
         }
     }
@@ -823,6 +827,7 @@ impl X64Inst {
                     (true, true)
                 }
             }
+            X64Inst::VecUnpackLo64 { dst, lo, hi } => (false, dst != lo && dst == hi),
             _ => (false, false),
         }
     }
@@ -938,7 +943,8 @@ impl X64Inst {
             | X64Inst::FltMinMax { lhs, rhs, .. }
             | X64Inst::UComi { lhs, rhs, .. }
             | X64Inst::VecBin { lhs, rhs, .. }
-            | X64Inst::VecTbl { table: lhs, idx: rhs, .. } => {
+            | X64Inst::VecTbl { table: lhs, idx: rhs, .. }
+            | X64Inst::VecUnpackLo64 { lo: lhs, hi: rhs, .. } => {
                 f(*lhs);
                 f(*rhs);
             }
@@ -1112,7 +1118,8 @@ impl X64Inst {
             | X64Inst::FltMinMax { lhs, rhs, .. }
             | X64Inst::UComi { lhs, rhs, .. }
             | X64Inst::VecBin { lhs, rhs, .. }
-            | X64Inst::VecTbl { table: lhs, idx: rhs, .. } => {
+            | X64Inst::VecTbl { table: lhs, idx: rhs, .. }
+            | X64Inst::VecUnpackLo64 { lo: lhs, hi: rhs, .. } => {
                 f(lhs);
                 f(rhs);
             }
@@ -1243,7 +1250,8 @@ impl X64Inst {
             | X64Inst::VecReduceAdd { dst, .. }
             | X64Inst::VecAnyTrue { dst, .. }
             | X64Inst::VecFirstTrue { dst, .. }
-            | X64Inst::VecTbl { dst, .. } => f(*dst),
+            | X64Inst::VecTbl { dst, .. }
+            | X64Inst::VecUnpackLo64 { dst, .. } => f(*dst),
             X64Inst::ParCopy(moves) => {
                 for m in moves {
                     f(m.dst);
@@ -1371,7 +1379,8 @@ impl X64Inst {
             | X64Inst::VecReduceAdd { dst, .. }
             | X64Inst::VecAnyTrue { dst, .. }
             | X64Inst::VecFirstTrue { dst, .. }
-            | X64Inst::VecTbl { dst, .. } => f(dst),
+            | X64Inst::VecTbl { dst, .. }
+            | X64Inst::VecUnpackLo64 { dst, .. } => f(dst),
             X64Inst::ParCopy(moves) => {
                 for m in moves {
                     f(&mut m.dst);

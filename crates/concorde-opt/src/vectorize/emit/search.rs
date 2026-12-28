@@ -77,7 +77,30 @@ pub(super) fn generate(
     let first_iters = (FIRST / size as u64).max(4);
     let worth = (WORTH / size as u64).max(vf as u64 * 2);
     let known = p.counts.iter().try_fold(u64::MAX, |m, c| Some(m.min(c.konst?)));
-    if known.is_some_and(|n| n <= first_iters + worth) {
+    if let Some(c_konst) = known
+        && c_konst <= first_iters + worth
+    {
+        if p.counts.len() == 1
+            && p.checks.is_empty()
+            && p.keep == 0
+            && p.direct.is_none()
+            && p.counts[0].guard.is_none()
+            && p.counts[0].block == s.limit.count.block
+            && p.counts[0].exit == s.limit.count.exit
+            && p.counts[0].stay == s.limit.count.stay
+        {
+            let bottom = s.limit.count.stay == p.header;
+            // For search loops (`Plan::direct == None`), bottom-tested `Count::konst` is the backedge count
+            // (`total_iters - 1`), whereas top-tested `Count::konst` is `total_iters`!
+            if let Some(total_iters) = c_konst.checked_add(u64::from(bottom))
+                && total_iters >= vf as u64
+                && total_iters % vf as u64 == 0
+                && total_iters * size as u64 <= 64
+                && generate_short_fixed(f, p, s, preds, target, total_iters, bottom, size, vf, &seen, is_lut).is_ok()
+            {
+                return Ok(());
+            }
+        }
         return Err("too few iterations");
     }
 
@@ -245,6 +268,216 @@ pub(super) fn generate(
     enter(f, p, pre, &outside, entry);
     repair(f, &definitions(&[copy]));
     Ok(())
+}
+
+/// Page-safe straight-line vectorization for short exact fixed-count early-exit searches
+/// (`encoding_rs::ascii::is_ascii(&[u8; 16])`, `is_basic_latin(&[u16; 16])`, `is_utf16_latin1(&[u16; 16])`,
+/// 1..=4 vectors = 16..=64 bytes): checks `(start_ptr & (PAGE - 1)) <= PAGE - bytes`, runs `total_iters / vf`
+/// `VecLoad`s + `VecAnyTrue`, and jumps directly to `test.exit` on miss (and directly to the unique early-exit block
+/// on hit when it has no loop-defined live-outs — zero scalar fallback on either hit or miss except at page edges!).
+#[allow(clippy::too_many_arguments)]
+fn generate_short_fixed(
+    f: &mut SsaFn,
+    p: &Plan,
+    s: &Search,
+    preds: &[Vec<BlockId>],
+    target: OptTarget,
+    total_iters: u64,
+    bottom: bool,
+    size: u32,
+    vf: u32,
+    seen: &[bool],
+    is_lut: bool,
+) -> Result<(), &'static str> {
+    let (pre, outside) = preheader(f, p, preds)?;
+    let load = &p.accesses[s.loads[0]];
+    let test = &s.limit.count;
+    let mut loop_defs = vec![false; f.val_ty.len()];
+    for &b in &p.blocks {
+        for phi in &f.blocks[b.index()].phis {
+            loop_defs[phi.dst.index()] = true;
+        }
+        for inst in &f.blocks[b.index()].insts {
+            inst.for_each_def(|v| loop_defs[v.index()] = true);
+        }
+    }
+    let in_loop = |bb: BlockId| p.blocks.contains(&bb);
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        let bb = BlockId(bi as u32);
+        if in_loop(bb) {
+            continue;
+        }
+        let mut bad = false;
+        for phi in &blk.phis {
+            if bb == test.exit {
+                for &(pr, v) in &phi.args {
+                    if pr != test.block && loop_defs[v.index()] {
+                        bad = true;
+                    }
+                }
+            } else {
+                for &(_, v) in &phi.args {
+                    if loop_defs[v.index()] {
+                        bad = true;
+                    }
+                }
+            }
+        }
+        for inst in &blk.insts {
+            inst.for_each_use(|v| {
+                if loop_defs[v.index()] {
+                    bad = true;
+                }
+            });
+        }
+        blk.term.for_each_use(|v| {
+            if loop_defs[v.index()] {
+                bad = true;
+            }
+        });
+        if bad {
+            return Err("loop-defined live-out in short search");
+        }
+    }
+    let rec = |v: Val| p.header_ivs.iter().find(|i| i.phi == v).map(|i| i.rec);
+    let exit_phis = f.blocks[test.exit.index()].phis.clone();
+    for phi in &exit_phis {
+        let Some(&(_, v)) = phi.args.iter().find(|&&(pr, _)| pr == test.block) else {
+            return Err("exit phi missing test.block arg");
+        };
+        if loop_defs[v.index()] && (bottom || rec(v).is_none()) {
+            return Err("exit phi uses non-IV or bottom-tested loop value");
+        }
+    }
+
+    // Check if ALL early exits jump to a single block with loop-invariant phis (e.g. `is_ascii` returning `false`):
+    // if so, jump directly to `hit_exit` on hit without running the scalar loop!
+    let mut early_exits: Vec<(BlockId, BlockId)> = Vec::new();
+    for &b in &p.blocks {
+        f.blocks[b.index()].term.for_each_succ(|succ| {
+            if !in_loop(succ) && !(b == test.block && succ == test.exit) {
+                early_exits.push((b, succ));
+            }
+        });
+    }
+    let direct_hit: Option<(BlockId, Vec<Val>)> = if !early_exits.is_empty()
+        && early_exits.iter().all(|&(_, dst)| dst == early_exits[0].1)
+    {
+        let hit_exit = early_exits[0].1;
+        let mut hvals = Vec::with_capacity(f.blocks[hit_exit.index()].phis.len());
+        let mut ok = true;
+        for phi in &f.blocks[hit_exit.index()].phis {
+            let mut chosen: Option<Val> = None;
+            for &(src, _) in &early_exits {
+                let Some(&(_, v)) = phi.args.iter().find(|&&(pr, _)| pr == src) else {
+                    ok = false;
+                    break;
+                };
+                if loop_defs[v.index()] || chosen.is_some_and(|c| c != v) {
+                    ok = false;
+                    break;
+                }
+                chosen = Some(v);
+            }
+            if !ok {
+                break;
+            }
+            hvals.push(chosen.unwrap());
+        }
+        ok.then_some((hit_exit, hvals))
+    } else {
+        None
+    };
+
+    let orig_blocks = f.blocks.len();
+    let orig_vals = f.val_ty.len();
+    let res = (|| -> Result<(), &'static str> {
+        let entry = new_block(f);
+        let vec_bb = new_block(f);
+        let to_scalar = new_block(f);
+        let miss_bb = new_block(f);
+        let hit_bb = direct_hit.as_ref().map(|_| new_block(f));
+        let mut g = Gen::new(f, p, target, vf, entry);
+        g.init_entry_vals(&outside);
+        let start_ptr = g.lin(&load.start, Ty::I64);
+        let bytes = total_iters * size as u64;
+        let page_off = g.int_imm(IntBinOp::And, start_ptr, PAGE - 1);
+        g.f.blocks[entry.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::ULe,
+            lhs: page_off,
+            imm: PAGE - bytes,
+            then_bb: vec_bb,
+            else_bb: to_scalar,
+        };
+
+        g.cur = vec_bb;
+        g.first = vec_bb;
+        g.find_fixed(seen);
+        if !g.ivs.is_empty() {
+            return Err("a search for something that depends on the counter");
+        }
+        let base_i = if load.off == 0 {
+            start_ptr
+        } else {
+            g.int_imm(IntBinOp::Sub, start_ptr, load.off as u64)
+        };
+        let ptr = g.push(Ty::Ptr, |dst| Inst::Bitcast { dst, dst_ty: Ty::Ptr, src: base_i });
+        let e = if is_lut {
+            VecElem::I8
+        } else {
+            p.graph.elem(s.stop).ok_or("a search that always ends")?.to_int()
+        };
+        let hits = g.hits(s.stop, e, total_iters as u32, load.group, ptr);
+        g.any(&hits, hit_bb.unwrap_or(to_scalar), miss_bb);
+
+        g.cur = miss_bb;
+        let mut miss_phi_vals: Vec<Val> = Vec::with_capacity(exit_phis.len());
+        let n_val = (!exit_phis.is_empty() && !bottom)
+            .then(|| g.push(Ty::I64, |dst| Inst::Const { dst, ty: Ty::I64, val: total_iters }));
+        for phi in &exit_phis {
+            let v = phi.args.iter().find(|&&(pr, _)| pr == test.block).unwrap().1;
+            if loop_defs[v.index()] {
+                let r = rec(v).unwrap();
+                let init = g.entry_value(v);
+                miss_phi_vals.push(g.advance(init, &r, n_val.unwrap()));
+            } else {
+                miss_phi_vals.push(v);
+            }
+        }
+        let header_inits: Vec<Val> = g.f.blocks[p.header.index()].phis.iter().map(|h| g.entry_value(h.dst)).collect();
+        if g.bad {
+            return Err("an operation the target does not have");
+        }
+
+        // Commit CFG rewiring (infallible from here).
+        let f = g.f;
+        f.blocks[to_scalar.index()].term = Terminator::Jump(p.header);
+        f.blocks[miss_bb.index()].term = Terminator::Jump(test.exit);
+        for (i, init) in header_inits.into_iter().enumerate() {
+            let h = &mut f.blocks[p.header.index()].phis[i];
+            h.args.retain(|a| !outside.contains(&a.0));
+            h.args.push((to_scalar, init));
+        }
+        for (i, mv) in miss_phi_vals.into_iter().enumerate() {
+            f.blocks[test.exit.index()].phis[i].args.push((miss_bb, mv));
+        }
+        if let (Some(hbb), Some((hit_exit, hvals))) = (hit_bb, direct_hit) {
+            f.blocks[hbb.index()].term = Terminator::Jump(hit_exit);
+            for (i, hv) in hvals.into_iter().enumerate() {
+                f.blocks[hit_exit.index()].phis[i].args.push((hbb, hv));
+            }
+        }
+        let phis = f.blocks[p.header.index()].phis.iter().map(|p| p.dst);
+        f.vec_done.extend(phis);
+        enter(f, p, pre, &outside, entry);
+        Ok(())
+    })();
+    if res.is_err() {
+        f.blocks.truncate(orig_blocks);
+        f.val_ty.truncate(orig_vals);
+    }
+    res
 }
 
 /// Multi-array early-exit search (`memcmp`, `slice::eq`, `str::eq`, `zip().position()`): reads strictly within the

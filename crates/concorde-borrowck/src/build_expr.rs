@@ -713,6 +713,7 @@ impl B<'_, '_> {
     /// An assignment of value `v` to place `p`.
     pub fn write_place(&mut self, p: &Place, v: u32, n: u32) {
         let root = self.root_val(p);
+        self.poison_tuple_elems(root);
         if p.projs.is_empty() {
             // The local is overwritten whole: its old value is dead before this point, the new one live after.
             self.def_val(root, n);
@@ -905,6 +906,7 @@ impl B<'_, '_> {
             let mut arr = [NONE; 8];
             arr[..vs.len()].copy_from_slice(vs.as_slice());
             self.last_tuple_vals = Some((rv, arr, vs.len() as u8));
+            self.set_tuple_elems(rv, arr, vs.len() as u8);
         }
         if kd == k::E_ARRAY
             && !merge

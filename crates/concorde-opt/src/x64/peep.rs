@@ -199,6 +199,7 @@ fn invalidate_state(
             | X64Inst::VecBsl { .. }
             | X64Inst::VecBlendv { .. }
             | X64Inst::VecTbl { .. }
+            | X64Inst::VecUnpackLo64 { .. }
             | X64Inst::VecExtract { elem: crate::ir::VecElem::F32 | crate::ir::VecElem::F64, .. }
             | X64Inst::VecInsert { .. }
             | X64Inst::VecReduceAdd { elem: crate::ir::VecElem::F32 | crate::ir::VecElem::F64, .. }
@@ -608,6 +609,7 @@ fn x64_is_xmm_def(inst: &X64Inst) -> bool {
             | X64Inst::VecBsl { .. }
             | X64Inst::VecBlendv { .. }
             | X64Inst::VecTbl { .. }
+            | X64Inst::VecUnpackLo64 { .. }
             | X64Inst::VecExtract { elem: crate::ir::VecElem::F32 | crate::ir::VecElem::F64, .. }
             | X64Inst::VecInsert { .. }
             | X64Inst::VecReduceAdd { elem: crate::ir::VecElem::F32 | crate::ir::VecElem::F64, .. }
@@ -653,6 +655,7 @@ fn x64_gpr_use_mask(inst: &X64Inst) -> u16 {
             | X64Inst::VecAnyTrue { .. }
             | X64Inst::VecFirstTrue { .. }
             | X64Inst::VecTbl { .. }
+            | X64Inst::VecUnpackLo64 { .. }
             | X64Inst::PTest { .. }
     );
     match inst {
@@ -2987,7 +2990,32 @@ pub fn run(mf: &mut X64Func) {
                         inst = X64Inst::CmpImm { is64, lhs, imm };
                     }
                 }
+                X64Inst::Imul { dst, is64, lhs, rhs } if !flags_live_after[idx] => {
+                    let lz = fit_const_imm32(lhs, is64) == Some(0);
+                    let rz = fit_const_imm32(rhs, is64) == Some(0);
+                    if lz || rz {
+                        inst = X64Inst::MovImm { dst, is64: false, val: 0 };
+                    }
+                }
+                X64Inst::ImulMem { dst, is64, lhs, mem: X64Mem::Spill { .. } | X64Mem::Slot { .. } }
+                    if !flags_live_after[idx] && fit_const_imm32(lhs, is64) == Some(0) =>
+                {
+                    inst = X64Inst::MovImm { dst, is64: false, val: 0 };
+                }
                 _ => {}
+            }
+            if let X64Inst::AluImm {
+                dst,
+                is64,
+                op: X64AluOp::Add | X64AluOp::Sub | X64AluOp::Or | X64AluOp::Xor,
+                lhs,
+                imm: 0,
+            } = inst
+                && dst == lhs
+                && !flags_live_after[idx]
+                && (is64 || (dst.is_phys() && (dst.phys_num() as usize) < 16 && zext_bits[dst.phys_num() as usize] <= 32))
+            {
+                continue;
             }
 
             // 4. Canonicalize `CmpImm(lhs, 0)` & `Cmp(lhs, known_zero_reg)` -> `Test(lhs, lhs)` (identical flags,
@@ -3985,6 +4013,18 @@ pub fn run(mf: &mut X64Func) {
             mf.blocks[bi].insts[len - 2] = X64Inst::Jcc { cc: cc.invert(), target: other };
             mf.blocks[bi].insts.pop();
         } else if len >= 2
+            && let Some(nbb) = next_bb
+            && let X64Inst::JmpFcc { op, target } = mf.blocks[bi].insts[len - 2]
+            && let X64Inst::Jmp(other) = mf.blocks[bi].insts[len - 1]
+            && target == nbb
+            && other != nbb
+            && matches!(op, crate::ir::FCmpOp::Gt | crate::ir::FCmpOp::Ge)
+        {
+            // NaN-exact inversion of `ucomiss/ucomisd`: `ja` (!CF && !ZF) -> `jbe` (CF || ZF); `jae` (!CF) -> `jb` (CF).
+            let inv_cc = if op == crate::ir::FCmpOp::Gt { X64Cc::Be } else { X64Cc::B };
+            mf.blocks[bi].insts[len - 2] = X64Inst::Jcc { cc: inv_cc, target: other };
+            mf.blocks[bi].insts.pop();
+        } else if len >= 2
             && let X64Inst::Jcc { cc, target } = mf.blocks[bi].insts[len - 2]
             && let X64Inst::Jmp(other) = mf.blocks[bi].insts[len - 1]
             && next_bb != Some(other)
@@ -4811,6 +4851,22 @@ fn eliminate_redundant_xmm_moves_x64(mf: &mut X64Func) {
         while i > 0 {
             i -= 1;
             if matches!(insts[i], X64Inst::Nop) {
+                continue;
+            }
+            // (0) Delete pure side-effect-free XMM definitions whose destination register is dead!
+            if let X64Inst::VecConst { dst, .. }
+            | X64Inst::VecSplat { dst, .. }
+            | X64Inst::VecBin { dst, .. }
+            | X64Inst::VecUn { dst, .. }
+            | X64Inst::VecInsert { dst, .. }
+            | X64Inst::VecUnpackLo64 { dst, .. }
+            | X64Inst::MovGprXmm { dst, to_xmm: true, .. } = insts[i]
+                && dst.is_phys()
+                && dst.phys_num() < 16
+                && (live & (1u16 << dst.phys_num())) == 0
+            {
+                insts[i] = X64Inst::Nop;
+                *any_nop = true;
                 continue;
             }
             // (a) Delete dead `Mov { class: Xmm }` or retarget adjacent untied XMM producer!

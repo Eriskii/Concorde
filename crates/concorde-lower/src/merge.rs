@@ -390,6 +390,7 @@ fn merge_inner<T: Send>(
                         &mut out.relocs,
                         &mut out.data_items,
                         &mut out.immut_data_items,
+                        &mut out.pinned_data_items,
                         &mut out.vtable_method_relocs,
                         &mut out.vtable_method_sigs,
                         &base,
@@ -423,11 +424,12 @@ fn merge_inner<T: Send>(
         // CPU twin: copy ops on warm workers while laying out data, then point data addresses.
         let _span = concorde_cpu::trace::span("merge: data and ops");
         let maps: OnceLock<Option<Vec<Maps>>> = OnceLock::new();
-        let (data, relocs, items, immut_items, vtable_method_relocs, vtable_method_sigs) = (
+        let (data, relocs, items, immut_items, pinned_items, vtable_method_relocs, vtable_method_sigs) = (
             &mut out.data,
             &mut out.relocs,
             &mut out.data_items,
             &mut out.immut_data_items,
+            &mut out.pinned_data_items,
             &mut out.vtable_method_relocs,
             &mut out.vtable_method_sigs,
         );
@@ -455,6 +457,7 @@ fn merge_inner<T: Send>(
                             relocs,
                             items,
                             immut_items,
+                            pinned_items,
                             vtable_method_relocs,
                             vtable_method_sigs,
                             &base,

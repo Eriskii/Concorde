@@ -2490,6 +2490,48 @@ fn plan_copy_chunks(len: u32, cuts: &[u32], max_chunks: usize) -> Option<Vec<(u3
     Some(chunks)
 }
 
+/// Unaligned greedy scalar chunk partition for non-escaping mixed-width `SlotLoad`/`SlotStore`
+/// decomposition (`decompose_mixed_width_slots`). Because every resulting sub-chunk is immediately
+/// split by `split_aggregate_slots` into its own offset-0 scalar slot and promoted to SSA registers
+/// by `mem2reg`, relative alignment inside the dead aggregate slot is irrelevant — avoiding
+/// odd-offset fragmentation on `Result<[u8; N], TryFromSliceError>` (`+0` tag + `+1` payload)!
+fn plan_sroa_chunks(len: u32, cuts: &[u32], max_chunks: usize) -> Option<Vec<(u32, Ty)>> {
+    let mut bounds: Vec<u32> = Vec::with_capacity(cuts.len() + 2);
+    bounds.push(0);
+    for &c in cuts {
+        if c > 0 && c < len {
+            bounds.push(c);
+        }
+    }
+    bounds.push(len);
+    bounds.sort_unstable();
+    bounds.dedup();
+
+    let mut chunks: Vec<(u32, Ty)> = Vec::new();
+    for w in bounds.windows(2) {
+        let mut cur = w[0];
+        let end = w[1];
+        while cur < end {
+            let rem = end - cur;
+            let (sz, ty) = if rem >= 8 {
+                (8, Ty::I64)
+            } else if rem >= 4 {
+                (4, Ty::I32)
+            } else if rem >= 2 {
+                (2, Ty::I16)
+            } else {
+                (1, Ty::I8)
+            };
+            chunks.push((cur, ty));
+            if chunks.len() > max_chunks {
+                return None;
+            }
+            cur += sz;
+        }
+    }
+    Some(chunks)
+}
+
 /// Phase 2: Scalarizes small `SlotCopy` instructions (non-overlapping `<= 128 B` and overlapping `<= 64 B`) AND
 /// small one-sided `MemCpy` instructions (`slot <-> ptr`, `<= 64 B`) using load-all-then-store-all field-aligned
 /// scalar pairs so `Option<T>` / `Result<T, E>` / `SpanData` / sret struct temps dissolve straight into registers.
@@ -2930,7 +2972,7 @@ fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) ->
                 }
             }
             let max_chunks = if sz <= 16 { 8 } else { 12 };
-            let Some(rel_chunks) = plan_copy_chunks(sz, &rel_cuts, max_chunks) else {
+            let Some(rel_chunks) = plan_sroa_chunks(sz, &rel_cuts, max_chunks) else {
                 continue;
             };
 
@@ -2960,7 +3002,7 @@ fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) ->
                             let rel = c - rlo;
                             rel + ct.bytes() <= 8 || rel >= 8
                         });
-                    let scalar_ok = span <= 4
+                    let scalar_ok = span <= 8
                         && matches!(ty, Ty::I16 | Ty::I32 | Ty::I64 | Ty::Ptr | Ty::F32 | Ty::F64)
                         && ty.bytes() == rhi - rlo;
                     if !scalar_ok && !wide128_ok {
@@ -2978,8 +3020,14 @@ fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) ->
                 }
             }
             // Guard against 10-20x instruction blowup in huge match functions (`lift_fn_from_view`, `emit_a64::emit_inst`)
-            // where a heavily reused frame-slot word gets shredded into 3-4 sub-byte chunks across dozens of arms.
-            if !has_wide || !all_ok || (max_span >= 3 && wide_accesses > 12) {
+            // where a heavily reused frame-slot word gets shredded into 3-4 sub-byte chunks across dozens of arms,
+            // while allowing small `Result<[u8; 4..=16], TryFromSliceError>` slots (1-4 wide accesses, span <= 8) to
+            // dissolve completely to registers and fold their constant `Ok` tag checks!
+            if !has_wide
+                || !all_ok
+                || (max_span >= 5 && wide_accesses > 4)
+                || (max_span >= 3 && wide_accesses > 12)
+            {
                 continue;
             }
 
@@ -4168,6 +4216,7 @@ fn promote_uncaptured_escaped_fields(
             && c.loads >= 1
             && c.stores >= 1
             && c.total_sync <= MAX_TOTAL_SYNC_OPS
+            && (c.in_loop_non_sync || c.total_sync <= (c.loads + c.stores).saturating_mul(2))
             && (c.loads + c.stores >= c.hot_sync_wb + c.hot_sync_rl + 3
                 || (c.in_loop_non_sync && c.hot_sync_wb + c.hot_sync_rl <= 4))
     });
@@ -6540,6 +6589,113 @@ mod tests {
             assert!(
                 ent[..call_pos].iter().any(|i| matches!(i, Inst::SlotStore { slot, off: 0, .. } if *slot == s)),
                 "b_entry must write back [s + 0] before unwinding call when lpad uses hoisted StackAddr:\n{}",
+                crate::dump::text(&f)
+            );
+        }
+    }
+
+    /// Wave 128: Unaligned non-escaping `Result<[u8; N], TryFromSliceError>` slots (from `SerializedDepGraph::decode`,
+    /// `NodeInfo::encode`, and `DepGraphData::try_mark_previous_green`) must decompose via unaligned `plan_sroa_chunks`
+    /// without alignment fragmentation, promote to 0 stack slots, and constant-fold their `Ok` (`0`) tag check!
+    #[test]
+    fn wave128_unaligned_result_try_into_slots_promote_to_zero_stack_bytes() {
+        // Case A: `Result<[u8; 7], E>` — `I8@0=0`, `I32@1=a`, `I16@5=b`, `I8@7=c` -> `SlotLoad(I64, 0)`!
+        {
+            let mut f = SsaFn::new(0, "w128_res7".into());
+            let b0 = f.new_block();
+            let s = f.new_slot(8, 8, u32::MAX);
+            let a = f.new_val(Ty::I32);
+            let b = f.new_val(Ty::I16);
+            let c = f.new_val(Ty::I8);
+            f.params.push((AbiReg::Gpr(0), Ty::I32, a));
+            f.params.push((AbiReg::Gpr(1), Ty::I16, b));
+            f.params.push((AbiReg::Gpr(2), Ty::I8, c));
+            let z0 = f.new_val(Ty::I8);
+            let w = f.new_val(Ty::I64);
+            let tag = f.new_val(Ty::I64);
+            let pay = f.new_val(Ty::I64);
+            let out = f.new_val(Ty::I64);
+            f.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: a, ty: Ty::I32, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: b, ty: Ty::I16, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: c, ty: Ty::I8, reg: AbiReg::Gpr(2) },
+                Inst::Const { dst: z0, ty: Ty::I8, val: 0 },
+                Inst::SlotStore { ty: Ty::I32, slot: s, off: 1, val: a },
+                Inst::SlotStore { ty: Ty::I16, slot: s, off: 5, val: b },
+                Inst::SlotStore { ty: Ty::I8, slot: s, off: 7, val: c },
+                Inst::SlotStore { ty: Ty::I8, slot: s, off: 0, val: z0 },
+                Inst::SlotLoad { dst: w, ty: Ty::I64, slot: s, off: 0 },
+                Inst::IntBinImm { dst: tag, ty: Ty::I64, op: IntBinOp::And, lhs: w, imm: 0xFF },
+                Inst::IntBinImm { dst: pay, ty: Ty::I64, op: IntBinOp::LShr, lhs: w, imm: 8 },
+                Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: tag, rhs: pay },
+            ];
+            f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+
+            assert!(run(&mut f) > 0, "Case A must decompose odd-offset Result<[u8; 7]> slot");
+            crate::mem2reg::run(&mut f);
+            crate::gvn::run(&mut f, 3);
+            f.verify().unwrap();
+            assert!(
+                !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotLoad { .. } | Inst::SlotStore { .. })),
+                "Case A must promote to 0 stack ops:\n{}",
+                crate::dump::text(&f)
+            );
+            assert!(f.slots.iter().all(|sl| sl.dead), "Case A must leave 0 live stack slots");
+        }
+
+        // Case B: `DepGraphData::try_mark_previous_green` — `I64@0=0`, `I8@1`, `I16@2`, `I8@4` -> `SlotLoad(I64, 0)`!
+        {
+            let mut f = SsaFn::new(1, "w128_res4".into());
+            let b0 = f.new_block();
+            let b_ok = f.new_block();
+            let b_panic = f.new_block();
+            let s = f.new_slot(8, 8, u32::MAX);
+            let b_0 = f.new_val(Ty::I8);
+            let w_1 = f.new_val(Ty::I16);
+            let b_3 = f.new_val(Ty::I8);
+            f.params.push((AbiReg::Gpr(0), Ty::I8, b_0));
+            f.params.push((AbiReg::Gpr(1), Ty::I16, w_1));
+            f.params.push((AbiReg::Gpr(2), Ty::I8, b_3));
+            let z64 = f.new_val(Ty::I64);
+            let w = f.new_val(Ty::I64);
+            let tag = f.new_val(Ty::I64);
+            let is_err = f.new_val(Ty::I8);
+            let pay = f.new_val(Ty::I64);
+            f.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: b_0, ty: Ty::I8, reg: AbiReg::Gpr(0) },
+                Inst::Param { dst: w_1, ty: Ty::I16, reg: AbiReg::Gpr(1) },
+                Inst::Param { dst: b_3, ty: Ty::I8, reg: AbiReg::Gpr(2) },
+                Inst::Const { dst: z64, ty: Ty::I64, val: 0 },
+                Inst::SlotStore { ty: Ty::I64, slot: s, off: 0, val: z64 },
+                Inst::SlotStore { ty: Ty::I8, slot: s, off: 1, val: b_0 },
+                Inst::SlotStore { ty: Ty::I16, slot: s, off: 2, val: w_1 },
+                Inst::SlotStore { ty: Ty::I8, slot: s, off: 4, val: b_3 },
+                Inst::SlotLoad { dst: w, ty: Ty::I64, slot: s, off: 0 },
+                Inst::IntBinImm { dst: tag, ty: Ty::I64, op: IntBinOp::And, lhs: w, imm: 0xFF },
+                Inst::ICmpImm { dst: is_err, ty: Ty::I64, op: ICmpOp::Ne, lhs: tag, imm: 0 },
+            ];
+            f.blocks[b0.index()].term = Terminator::BrIf { cond: is_err, then_bb: b_panic, else_bb: b_ok };
+            f.blocks[b_panic.index()].term = Terminator::Trap;
+            f.blocks[b_ok.index()].insts =
+                vec![Inst::IntBinImm { dst: pay, ty: Ty::I64, op: IntBinOp::LShr, lhs: w, imm: 8 }];
+            f.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, pay)]);
+
+            assert!(run(&mut f) > 0, "Case B must decompose span-6 Result<[u8; 4]> slot");
+            crate::mem2reg::run(&mut f);
+            crate::sccp::run(&mut f);
+            crate::gvn::run(&mut f, 3);
+            f.verify().unwrap();
+            assert!(
+                !f.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .any(|i| matches!(i, Inst::SlotLoad { .. } | Inst::SlotStore { .. })),
+                "Case B must promote to 0 stack ops:\n{}",
+                crate::dump::text(&f)
+            );
+            assert!(
+                !matches!(f.blocks[0].term, Terminator::BrIf { .. } | Terminator::BrICmpImm { .. }),
+                "Case B must constant-fold the Ok (0) tag check and eliminate the panic branch:\n{}",
                 crate::dump::text(&f)
             );
         }

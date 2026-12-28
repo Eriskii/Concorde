@@ -114,7 +114,8 @@ fn inst_preserves_flags_x64(inst: &X64Inst) -> bool {
         | X64Inst::VecBlendv { .. }
         | X64Inst::VecExtract { .. }
         | X64Inst::VecInsert { .. }
-        | X64Inst::VecTbl { .. } => true,
+        | X64Inst::VecTbl { .. }
+        | X64Inst::VecUnpackLo64 { .. } => true,
         _ => false,
     }
 }
@@ -293,7 +294,8 @@ fn for_each_phys_use(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
         | X64Inst::FltMinMax { lhs, rhs, .. }
         | X64Inst::UComi { lhs, rhs, .. }
         | X64Inst::VecBin { lhs, rhs, .. }
-        | X64Inst::VecTbl { table: lhs, idx: rhs, .. } => {
+        | X64Inst::VecTbl { table: lhs, idx: rhs, .. }
+        | X64Inst::VecUnpackLo64 { lo: lhs, hi: rhs, .. } => {
             if lhs.is_phys() {
                 f(false, lhs.phys_num());
             }
@@ -439,7 +441,8 @@ fn for_each_phys_def(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
         | X64Inst::VecBsl { dst, .. }
         | X64Inst::VecBlendv { dst, .. }
         | X64Inst::VecInsert { dst, .. }
-        | X64Inst::VecTbl { dst, .. } => {
+        | X64Inst::VecTbl { dst, .. }
+        | X64Inst::VecUnpackLo64 { dst, .. } => {
             if dst.is_phys() {
                 f(false, dst.phys_num());
             }
@@ -4070,6 +4073,17 @@ fn rewrite_inst(
                 let i_phys = cx.r(idx);
                 let d = cx.prepare_tied(dst, table, X64RegClass::Xmm, 1u16 << i_phys.phys_num());
                 X64Inst::VecTbl { dst: d, table: d, idx: i_phys, idx_lt16 }
+            }
+        }
+        X64Inst::VecUnpackLo64 { dst, lo, hi } => {
+            if features.has(super::X64Features::AVX) {
+                let l_phys = cx.r(lo);
+                let h_phys = cx.r(hi);
+                X64Inst::VecUnpackLo64 { dst: cx.w(dst), lo: l_phys, hi: h_phys }
+            } else {
+                let h_phys = cx.r(hi);
+                let d = cx.prepare_tied(dst, lo, X64RegClass::Xmm, 1u16 << h_phys.phys_num());
+                X64Inst::VecUnpackLo64 { dst: d, lo: d, hi: h_phys }
             }
         }
 

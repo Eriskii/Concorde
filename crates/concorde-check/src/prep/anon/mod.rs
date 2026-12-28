@@ -228,6 +228,13 @@ impl Rw<'_, '_> {
     /// Resolves a path-shaped `ARRAY_LEN` / `CONST_ARG` in an impl header (`OUT_LEN`, `foo::LEN`,
     /// `sizes::U4::USIZE`, `{ Lang::A as u8 }`).
     fn impl_len_const(&self, tcx: &mut Tcx, n: u32) -> Option<u32> {
+        self.impl_len_const_node(tcx, n).or_else(|| {
+            let inner = const_eval::unwrap_const_expr_node(self.d, n);
+            (inner != n).then(|| self.impl_len_const_node(tcx, inner)).flatten()
+        })
+    }
+
+    fn impl_len_const_node(&self, tcx: &mut Tcx, n: u32) -> Option<u32> {
         if let Some(it) = self.len_item(n) {
             return Some(eval_const_item(self.d, self.w, self.facts, tcx, it, true));
         }

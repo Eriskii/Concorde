@@ -1690,8 +1690,8 @@ fn elide_call_sret_bounce_pass(
         };
 
         // Returns true iff the ENTIRE slot `tmp_s` has ZERO uses anywhere in `f` outside `(call_bi, call_ii)`
-        // at `arg_idx` and `(copy_bi, copy_ii)` as copy `src` (no partial-slot escape or trailing-field reads!).
-        let tmp_slot_exclusive = |tmp_s: SlotId, call_bi: usize, call_ii: usize, arg_idx: usize, copy_bi: usize, copy_ii: usize| -> bool {
+        // at `arg_idx` and `(copy_bi, copy_ii)` as copy `src` (when `!copy_is_dst`) or `dst` (when `copy_is_dst`).
+        let tmp_slot_exclusive = |tmp_s: SlotId, call_bi: usize, call_ii: usize, arg_idx: usize, copy_bi: usize, copy_ii: usize, copy_is_dst: bool| -> bool {
             let is_addr_chain = |inst: &Inst| -> bool {
                 match *inst {
                     Inst::StackAddr { .. }
@@ -1745,13 +1745,15 @@ fn elide_call_sret_bounce_pass(
                     }
                     if bi == copy_bi && ii == copy_ii {
                         match *inst {
-                            Inst::MemCpy { dst, .. } => {
-                                if ptrs.loc_of_ptr(dst, 0, 1).base == MemBase::Slot(tmp_s) {
+                            Inst::MemCpy { dst, src, .. } => {
+                                let other = if copy_is_dst { src } else { dst };
+                                if ptrs.loc_of_ptr(other, 0, 1).base == MemBase::Slot(tmp_s) {
                                     return false;
                                 }
                             }
-                            Inst::SlotCopy { dst_slot, .. } => {
-                                if dst_slot == tmp_s {
+                            Inst::SlotCopy { dst_slot, src_slot, .. } => {
+                                let other = if copy_is_dst { src_slot } else { dst_slot };
+                                if other == tmp_s {
                                     return false;
                                 }
                             }
@@ -1879,9 +1881,100 @@ fn elide_call_sret_bounce_pass(
             true
         };
 
+        // Wave 128: Returns true iff `src_s` is NEVER address-taken anywhere in `f` AND is never read or written
+        // after `(copy_bi, copy_ii)` on any normal or unwind path (proving pre-call `SlotCopy(tmp_s <- src_s)`
+        // can pass `&src_s[src_off]` directly to `Call` with zero aliasing or use-after-mutation!).
+        let src_only_used_before_copy = |src_s: SlotId, copy_bi: usize, copy_ii: usize| -> bool {
+            let nb = f.blocks.len();
+            let mut used_in_other = vec![false; nb];
+            let mut any_other = false;
+            let mut read_in_copy_bi = false;
+            for (ubi, ub) in f.blocks.iter().enumerate() {
+                for phi in &ub.phis {
+                    for &(_, v) in &phi.args {
+                        if v.is_valid() && ptrs.loc_of_ptr(v, 0, 1).base == MemBase::Slot(src_s) {
+                            return false;
+                        }
+                    }
+                }
+                let mut term_bad = false;
+                ub.term.for_each_use(|v| {
+                    if v.is_valid() && ptrs.loc_of_ptr(v, 0, 1).base == MemBase::Slot(src_s) {
+                        term_bad = true;
+                    }
+                });
+                if term_bad {
+                    return false;
+                }
+                for (uii, inst) in ub.insts.iter().enumerate() {
+                    if ubi == copy_bi && uii == copy_ii {
+                        continue;
+                    }
+                    if matches!(*inst, Inst::StackAddr { slot, .. } if slot == src_s) {
+                        return false;
+                    }
+                    let mut ptr_bad = false;
+                    inst.for_each_use(|v| {
+                        if v.is_valid() && ptrs.loc_of_ptr(v, 0, 1).base == MemBase::Slot(src_s) {
+                            ptr_bad = true;
+                        }
+                    });
+                    if ptr_bad {
+                        return false;
+                    }
+                    let (touches, is_read) = match *inst {
+                        Inst::SlotLoad { slot, .. } => (slot == src_s, slot == src_s),
+                        Inst::SlotStore { slot, .. } => (slot == src_s, false),
+                        Inst::SlotCopy { dst_slot, src_slot, .. } => {
+                            (dst_slot == src_s || src_slot == src_s, src_slot == src_s)
+                        }
+                        _ => (false, false),
+                    };
+                    if touches {
+                        if ubi == copy_bi {
+                            if uii > copy_ii {
+                                return false;
+                            }
+                            if is_read {
+                                read_in_copy_bi = true;
+                            }
+                        } else {
+                            used_in_other[ubi] = true;
+                            any_other = true;
+                        }
+                    }
+                }
+            }
+            if any_other || read_in_copy_bi {
+                let mut seen = vec![false; nb];
+                let mut stack: Vec<usize> = Vec::with_capacity(8);
+                f.blocks[copy_bi].for_each_succ(|s| {
+                    let si = s.index();
+                    if si < nb && !seen[si] {
+                        seen[si] = true;
+                        stack.push(si);
+                    }
+                });
+                while let Some(u) = stack.pop() {
+                    if u == copy_bi || used_in_other[u] {
+                        return false;
+                    }
+                    f.blocks[u].for_each_succ(|s| {
+                        let si = s.index();
+                        if si < nb && !seen[si] {
+                            seen[si] = true;
+                            stack.push(si);
+                        }
+                    });
+                }
+            }
+            true
+        };
+
         enum BounceAction {
             MemCpyDst { call_bi: usize, call_ii: usize, arg_idx: usize, copy_bi: usize, copy_ii: usize, new_dst: Val, dst_slot_opt: Option<SlotId>, tmp_s: SlotId },
             SlotCopyDst { call_bi: usize, call_ii: usize, arg_idx: usize, copy_bi: usize, copy_ii: usize, dst_slot: SlotId, dst_off: u32, tmp_s: SlotId },
+            PreCallArgSlotCopy { call_bi: usize, call_ii: usize, arg_idx: usize, copy_ii: usize, src_slot: SlotId, src_off: u32, tmp_s: SlotId },
         }
 
         let mut action: Option<BounceAction> = None;
@@ -1889,6 +1982,53 @@ fn elide_call_sret_bounce_pass(
             let insts = &f.blocks[bi].insts;
             for call_ii in 0..insts.len() {
                 let Inst::Call(ref ci) = insts[call_ii] else { continue };
+                // Wave 128: Pre-call by-value indirect-arg bounce elision (`SlotCopy(tmp_s, 0, src_s, src_off, len)` ->
+                // `Call(..., &tmp_s)` on any `AbiReg::Gpr`/`AbiReg::Stack` pointer arg, e.g. 88B closure env in
+                // `Resolver::resolve_ident_in_scope_set_inner` -> `visit_scopes`!). Runs before post-call `sret` scan
+                // so calls at the end of `Ret`/`BrIf`/multi-pred blocks are also eligible!
+                for (arg_idx, &(_, ty, p_tmp)) in ci.args.iter().enumerate() {
+                    if !matches!(ty, Ty::Ptr | Ty::I64) {
+                        continue;
+                    }
+                    let (MemBase::Slot(tmp_s), off_s) = ptrs.base_and_off(p_tmp) else {
+                        continue;
+                    };
+                    if off_s != 0 {
+                        continue;
+                    }
+                    let tmp_sz = f.slots[tmp_s.index()].size;
+                    if tmp_sz < 16 {
+                        continue;
+                    }
+                    for copy_ii in (0..call_ii).rev() {
+                        if let Inst::SlotCopy { dst_slot, dst_off: 0, src_slot, src_off, len } = insts[copy_ii]
+                            && dst_slot == tmp_s
+                            && len == tmp_sz
+                            && src_slot != tmp_s
+                            && (src_off as u64).saturating_add(len as u64) <= f.slots[src_slot.index()].size as u64
+                        {
+                            let req_align = f.slots[tmp_s.index()].align.max(1);
+                            let align_ok = src_off == 0
+                                || (src_off % req_align == 0 && f.slots[src_slot.index()].align >= req_align);
+                            if align_ok
+                                && tmp_slot_exclusive(tmp_s, bi, call_ii, arg_idx, bi, copy_ii, true)
+                                && src_only_used_before_copy(src_slot, bi, copy_ii)
+                            {
+                                action = Some(BounceAction::PreCallArgSlotCopy {
+                                    call_bi: bi,
+                                    call_ii,
+                                    arg_idx,
+                                    copy_ii,
+                                    src_slot,
+                                    src_off,
+                                    tmp_s,
+                                });
+                                break 'search;
+                            }
+                            break;
+                        }
+                    }
+                }
                 // Scan forward in the same block, OR in the unique single-pred `Jump(cont)` continuation block
                 // when `Call` is the final instruction of `bi` (the standard SSA shape for unwinding `lpad` calls!).
                 let (copy_bi, scan_start) = if call_ii + 1 < insts.len() {
@@ -2049,7 +2189,7 @@ fn elide_call_sret_bounce_pass(
                         if intervening_touches_dst {
                             break;
                         }
-                        if !tmp_slot_exclusive(tmp_s, bi, call_ii, arg_idx, copy_bi, copy_ii) {
+                        if !tmp_slot_exclusive(tmp_s, bi, call_ii, arg_idx, copy_bi, copy_ii, false) {
                             break;
                         }
                         let dst_slot_opt = match dst_loc.base {
@@ -2109,6 +2249,32 @@ fn elide_call_sret_bounce_pass(
                 }
                 f.blocks[copy_bi].insts.remove(copy_ii);
                 f.blocks[call_bi].insts.insert(call_ii, Inst::StackAddr { dst: new_ptr, slot: dst_slot, off: dst_off as i32 });
+                tmp_s
+            }
+            BounceAction::PreCallArgSlotCopy { call_bi, call_ii, arg_idx, copy_ii, src_slot, src_off, tmp_s } => {
+                let arg_ty = match &f.blocks[call_bi].insts[call_ii] {
+                    Inst::Call(ci) => ci.args[arg_idx].1,
+                    _ => Ty::Ptr,
+                };
+                let new_ptr = f.new_val(Ty::Ptr);
+                f.slots[src_slot.index()].escaped = true;
+                if src_off == 0 {
+                    f.slots[src_slot.index()].align = f.slots[src_slot.index()].align.max(f.slots[tmp_s.index()].align);
+                }
+                if arg_ty == Ty::Ptr {
+                    f.blocks[call_bi].insts.insert(call_ii, Inst::StackAddr { dst: new_ptr, slot: src_slot, off: src_off as i32 });
+                    if let Inst::Call(ref mut ci) = f.blocks[call_bi].insts[call_ii + 1] {
+                        ci.args[arg_idx].2 = new_ptr;
+                    }
+                } else {
+                    let new_i64 = f.new_val(arg_ty);
+                    f.blocks[call_bi].insts.insert(call_ii, Inst::StackAddr { dst: new_ptr, slot: src_slot, off: src_off as i32 });
+                    f.blocks[call_bi].insts.insert(call_ii + 1, Inst::Bitcast { dst: new_i64, dst_ty: arg_ty, src: new_ptr });
+                    if let Inst::Call(ref mut ci) = f.blocks[call_bi].insts[call_ii + 2] {
+                        ci.args[arg_idx].2 = new_i64;
+                    }
+                }
+                f.blocks[call_bi].insts.remove(copy_ii);
                 tmp_s
             }
         };
@@ -16118,5 +16284,93 @@ mod tests {
             "both [p+0] (-> x) and untouched [p+8] (-> 0) on RET_ZEROED fresh alloc must vanish:\n{}",
             crate::dump::text(caller)
         );
+    }
+
+    /// Wave 128: Pre-call by-value indirect-arg `SlotCopy(tmp_s, 0, src_s, 0, 88) -> Call(&tmp_s)` (e.g.
+    /// `Resolver::resolve_ident_in_scope_set_inner` -> `visit_scopes`) must elide the 88B copy when `src_s` is
+    /// unescaped and dead after the copy, and MUST preserve the copy when `src_s` is read after the call!
+    #[test]
+    fn wave128_pre_call_indirect_arg_slotcopy_elides_closure_env_bounce_and_guards_reuse() {
+        // Positive: `src_s` (88B) written, copied to `tmp_s` (88B), `&tmp_s` passed on `AbiReg::Stack` to `Call`.
+        {
+            let mut f = SsaFn::new(0, "w128_precall_elide".into());
+            f.out_args = 8;
+            let b0 = f.new_block();
+            let src_s = f.new_slot(88, 8, u32::MAX);
+            let tmp_s = f.new_slot(88, 8, u32::MAX);
+            f.slots[tmp_s.index()].escaped = true;
+            let a = f.new_val(Ty::I64);
+            f.params.push((AbiReg::Gpr(0), Ty::I64, a));
+            let p_tmp = f.new_val(Ty::Ptr);
+            let p_tmp_i64 = f.new_val(Ty::I64);
+            let rv = f.new_val(Ty::I64);
+            f.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::SlotStore { ty: Ty::I64, slot: src_s, off: 0, val: a },
+                Inst::SlotStore { ty: Ty::I64, slot: src_s, off: 80, val: a },
+                Inst::SlotCopy { dst_slot: tmp_s, dst_off: 0, src_slot: src_s, src_off: 0, len: 88 },
+                Inst::StackAddr { dst: p_tmp, slot: tmp_s, off: 0 },
+                Inst::Bitcast { dst: p_tmp_i64, dst_ty: Ty::I64, src: p_tmp },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![(AbiReg::Stack { off: 0, packed: false }, Ty::I64, p_tmp_i64)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, rv)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+            ];
+            f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rv)]);
+
+            assert!(elide_call_sret_bounce(&mut f, None));
+            f.verify().unwrap();
+            assert!(
+                !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotCopy { .. })),
+                "88B pre-call SlotCopy must be elided:\n{}",
+                crate::dump::text(&f)
+            );
+            assert!(f.slots[tmp_s.index()].dead, "tmp_s must be marked dead after pre-call elision");
+            assert!(f.slots[src_s.index()].escaped, "src_s must now be marked escaped");
+        }
+
+        // Negative: `src_s` is read AFTER the `Call` -> MUST preserve the 88B `SlotCopy`!
+        {
+            let mut f = SsaFn::new(1, "w128_precall_keep".into());
+            f.out_args = 8;
+            let b0 = f.new_block();
+            let src_s = f.new_slot(88, 8, u32::MAX);
+            let tmp_s = f.new_slot(88, 8, u32::MAX);
+            f.slots[tmp_s.index()].escaped = true;
+            let a = f.new_val(Ty::I64);
+            f.params.push((AbiReg::Gpr(0), Ty::I64, a));
+            let p_tmp = f.new_val(Ty::Ptr);
+            let p_tmp_i64 = f.new_val(Ty::I64);
+            let rv = f.new_val(Ty::I64);
+            let after = f.new_val(Ty::I64);
+            let sum = f.new_val(Ty::I64);
+            f.blocks[b0.index()].insts = vec![
+                Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+                Inst::SlotStore { ty: Ty::I64, slot: src_s, off: 0, val: a },
+                Inst::SlotCopy { dst_slot: tmp_s, dst_off: 0, src_slot: src_s, src_off: 0, len: 88 },
+                Inst::StackAddr { dst: p_tmp, slot: tmp_s, off: 0 },
+                Inst::Bitcast { dst: p_tmp_i64, dst_ty: Ty::I64, src: p_tmp },
+                Inst::Call(Box::new(CallInfo {
+                    target: CallTarget::Direct(1),
+                    args: vec![(AbiReg::Stack { off: 0, packed: false }, Ty::I64, p_tmp_i64)],
+                    rets: vec![(AbiReg::Gpr(0), Ty::I64, rv)],
+                    lpad: None,
+                    lpad_catch: false,
+                })),
+                Inst::SlotLoad { dst: after, ty: Ty::I64, slot: src_s, off: 0 },
+                Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: rv, rhs: after },
+            ];
+            f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+
+            assert!(!elide_call_sret_bounce(&mut f, None));
+            f.verify().unwrap();
+            assert!(
+                f.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotCopy { .. })),
+                "SlotCopy MUST be preserved when src_s is read after Call"
+            );
+        }
     }
 }

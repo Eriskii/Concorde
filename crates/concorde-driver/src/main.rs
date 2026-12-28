@@ -201,8 +201,10 @@ fn boot_shader_flags_with(
     let target = parse_target(args).unwrap_or(concorde_load::TargetSpec::HOST);
     let ssa_target = matches!(
         (target.arch, target.os),
-        (concorde_load::Arch::Aarch64, concorde_load::Os::MacOs | concorde_load::Os::Linux | concorde_load::Os::None)
-            | (concorde_load::Arch::X86_64, concorde_load::Os::Linux | concorde_load::Os::MacOs)
+        (
+            concorde_load::Arch::Aarch64,
+            concorde_load::Os::MacOs | concorde_load::Os::Linux | concorde_load::Os::Android | concorde_load::Os::None
+        ) | (concorde_load::Arch::X86_64, concorde_load::Os::Linux | concorde_load::Os::MacOs)
     );
     let run_ssa_opt = !no_ssa_env && ssa_target && generate::ssa_opt_mode(opt_mode) > 0;
     let (superopt, superopt_explicit, _) = cli::resolve_superopt_flags(args, opt_mode, no_o3_superopt_env);

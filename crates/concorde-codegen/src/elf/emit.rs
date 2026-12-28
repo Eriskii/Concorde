@@ -1166,12 +1166,18 @@ pub(super) fn compile_inner(
                     needed.push(lib);
                 }
             }
-            let system = match is_shared {
-                false => cfg.kind.default_needed(),
-                true if !imp_sym_names.is_empty() => ElfKind::LinuxGnu.default_needed(),
-                true => &[],
+            let system = match cfg.kind {
+                ElfKind::SharedLib if !imp_sym_names.is_empty() => ElfKind::LinuxGnu.default_needed(),
+                ElfKind::SharedLib => &[],
+                ElfKind::AndroidSharedLib if !imp_sym_names.is_empty() => ElfKind::Android.default_needed(),
+                ElfKind::AndroidSharedLib => &[],
+                _ => cfg.kind.default_needed(),
             };
-            needed.extend(system.iter().filter(|s| !shared_libs.iter().any(|l| used(l) && l.soname == **s)));
+            for &s in system {
+                if !needed.contains(&s) && !shared_libs.iter().any(|l| used(l) && l.soname == s) {
+                    needed.push(s);
+                }
+            }
             needed_offs.extend(needed.into_iter().map(|lib| dynstr.add(lib)));
         }
         // Ensure `__libc_start_main` has a GOT slot for our built-in `_start` CRT stub on dynamic executables.

@@ -2480,6 +2480,14 @@ impl Emitter {
                     self.emit_sse_rr(Some(0x66), None, 0x6C, d, eff_h);
                 }
             }
+            X64Inst::VecRot32Imm16 { dst, src } => {
+                let (d, s) = (r(dst)?, r(src)?);
+                // Baseline SSE2 32-bit lane rotate-by-16 (`pshuflw d, s, 0xB1; pshufhw d, d, 0xB1`).
+                self.emit_sse_rr(Some(0xF2), None, 0x70, d, s);
+                self.b(0xB1);
+                self.emit_sse_rr(Some(0xF3), None, 0x70, d, d);
+                self.b(0xB1);
+            }
 
             // ---- Calls & Control Flow ----
             X64Inst::Call { target, lpad, lpad_catch, .. } => {
@@ -3225,21 +3233,7 @@ impl Emitter {
             return Some(());
         }
 
-        let comm = matches!(
-            op,
-            VecBinOp::Add
-                | VecBinOp::Mul
-                | VecBinOp::And
-                | VecBinOp::Or
-                | VecBinOp::Xor
-                | VecBinOp::MinS
-                | VecBinOp::MaxS
-                | VecBinOp::MinU
-                | VecBinOp::MaxU
-                | VecBinOp::CmEq
-                | VecBinOp::FAdd
-                | VecBinOp::FMul
-        );
+        let comm = X64Inst::vec_bin_is_comm(op);
         let eff_r = self.prepare_2addr_xmm(d, l, rh, comm);
         match op {
             VecBinOp::Add => {
@@ -3941,6 +3935,7 @@ fn inst_is_prologue_free_x64(inst: &X64Inst, pinned_read_mask: u16) -> bool {
         | X64Inst::VecBlendv { .. }
         | X64Inst::VecTbl { .. }
         | X64Inst::VecUnpackLo64 { .. }
+        | X64Inst::VecRot32Imm16 { .. }
         | X64Inst::PTest { .. } => true,
         X64Inst::FltBinMem { mem, .. }
         | X64Inst::FltMinMaxMem { mem, .. }
@@ -4577,28 +4572,11 @@ mod tests {
     use crate::x64::mir::{R12, RDI, RSI, X64Block};
 
     fn make_func(blocks: Vec<X64Block>) -> X64Func {
-        X64Func {
-            func_id: 0,
-            blocks,
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            has_fp: false,
-            frameless: true,
-            pinned_entry_gpr_mask: 0,
-            features: super::super::X64Features::LINUX,
-        }
+        X64Func::test_new(0, blocks, super::super::X64Features::LINUX)
     }
 
     fn one_block(insts: Vec<X64Inst>) -> X64Func {
-        make_func(vec![X64Block { insts, succs: vec![], loop_depth: 0, is_cold: false }])
+        make_func(vec![X64Block::test_new(insts)])
     }
 
     #[test]
@@ -4691,19 +4669,14 @@ mod tests {
     #[test]
     fn emit_zero_idiom_lea_sib_loop_align_and_relocs() {
         // 1. Frameless leaf: `xor eax, eax; lea rax, [rdi + rsi*8 + 16]; ret`
-        let mf = make_func(vec![X64Block {
-            insts: vec![
+        let mf = make_func(vec![X64Block::test_new(vec![
                 X64Inst::MovImm { dst: X64Reg::phys(RAX), is64: true, val: 0 },
                 X64Inst::Lea {
                     dst: X64Reg::phys(RAX),
                     mem: X64Mem::Sib { base: X64Reg::phys(RDI), idx: X64Reg::phys(RSI), scale: 8, disp: 16 },
                 },
                 X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        }]);
+            ])]);
         let out = emit_fn(&mf).expect("emit frameless leaf");
         // `xor eax, eax` = [31, c0]; `lea rax, [rdi + rsi*8 + 16]` = [48, 8d, 44, f7, 10]; `ret` = [c3]
         assert_eq!(out.bytes, vec![0x31, 0xC0, 0x48, 0x8D, 0x44, 0xF7, 0x10, 0xC3]);
@@ -4791,12 +4764,7 @@ mod tests {
                 loop_depth: 0,
                 is_cold: false,
             },
-            X64Block {
-                insts: vec![X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 }],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+            X64Block::test_new(vec![X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 }]),
             X64Block {
                 insts: vec![X64Inst::Trap],
                 succs: vec![],

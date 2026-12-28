@@ -151,6 +151,52 @@ impl<'m> Fx<'_, '_, 'm> {
         blk.0 + 1
     }
 
+    /// Creates a dedicated unwind landing pad for in-place `DropAndReplace` (`*ptr = new_val`): drops the old value
+    /// in place at `dst` (preserving `Pin` address invariants), and if that drop panics, copies `src` (`new_val`) into
+    /// `dst` (plus drop-flag updates) before outer cleanups and `_Unwind_Resume` run.
+    pub fn unwind_replace_pad(
+        &mut self,
+        dst: Pl,
+        src: Pl,
+        size: u32,
+        set_flag: Option<Slot>,
+        clear_flags: Vec<Slot>,
+    ) -> u32 {
+        if !self.unwinds {
+            return 0;
+        }
+        if let Some(u) = self.unwind_override {
+            return u;
+        }
+        self.pad_live_buf.clear();
+        for &e in &self.temps {
+            if self.dropping.is_empty() || !self.dropping.contains(&e.seq) {
+                self.pad_live_buf.push((e.depth * 2, e));
+            }
+        }
+        for &e in &self.arg_ents {
+            if self.dropping.is_empty() || !self.dropping.contains(&e.seq) {
+                self.pad_live_buf.push((e.depth * 2 + 1, e));
+            }
+        }
+        for (i, s) in self.scopes.iter().enumerate() {
+            let d = i as u32 * 2;
+            for &e in s {
+                if self.dropping.is_empty() || !self.dropping.contains(&e.seq) {
+                    self.pad_live_buf.push((d, e));
+                }
+            }
+        }
+        if self.pad_live_buf.len() > 1 {
+            self.pad_live_buf.sort_unstable_by_key(|(d, e)| std::cmp::Reverse((*d, e.seq)));
+        }
+        let blk = self.b.new_block();
+        let live: Vec<DropEnt> = self.pad_live_buf.iter().map(|&(_, e)| e).collect();
+        self.pending_pads.push((blk, live));
+        self.replace_pads.insert(blk.0, crate::fx::ReplaceCleanup { dst, src, size, set_flag, clear_flags });
+        blk.0 + 1
+    }
+
     /// Evaluates call arguments in order. When the program unwinds, each one but the last that is a value with drop
     /// glue is a drop entry while the later ones are evaluated (rustc drops evaluated operands when a later one panics:
     /// `take(D(1), fail())` drops `D(1)`, `x.with(fail())` the moved `x`); the call takes them, so they are gone again
@@ -329,6 +375,15 @@ impl<'m> Fx<'_, '_, 'm> {
             }
             self.b.place(blk);
             self.b.op(OP_RETVAL, TY_PTR, 0, exc, 0, 0);
+            if let Some(rc) = self.replace_pads.remove(&blk.0) {
+                self.copy(rc.dst, rc.src, rc.size);
+                if let Some(f) = rc.set_flag {
+                    self.set_flag(f, 1);
+                }
+                for f in rc.clear_flags {
+                    self.set_flag(f, 0);
+                }
+            }
             if self.in_coro() {
                 self.coro_set_state(crate::coro::POISONED);
             }

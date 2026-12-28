@@ -10,6 +10,10 @@ pub const NONE: u32 = u32::MAX;
 /// name symbol (`prep::flatten`, `lower_ty`).
 pub const FIELD_INDEX: u32 = 1 << 31;
 
+/// Flag on `PAT_IDENT` / `PAT_FIELD` / `PAT_REF` nodes (`Body::flags`) indicating the pattern came from a macro,
+/// proc-macro, or `#[derive]` expansion (so Edition 2024 RFC 3627 skips cross-edition macro expansions like `derive_where`).
+pub const F_PAT_MACRO: u32 = 1 << 30;
+
 /// `Body::fmt_reqs` trait code for a dynamic width/precision argument (must be `usize`).
 pub const FMT_USIZE: u8 = u8::MAX;
 

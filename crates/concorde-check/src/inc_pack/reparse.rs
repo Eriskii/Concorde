@@ -17,7 +17,7 @@ use crate::errors::{TypeErr, ek};
 use crate::exec::Verdict;
 use crate::facts::Facts;
 use crate::merge::{Base, Export, Import};
-use crate::prep::flatten::{label_hygiene, mark_async_closures, parse_float_lit, parse_int_lit, unescape_one};
+use crate::prep::flatten::{classify_lit, label_hygiene, mark_async_closures, parse_lit_value};
 use crate::prep::locals::{self, Walker};
 use crate::typed::{ClosT, TypedBody};
 use concorde_expand::arena::k as xk;
@@ -280,86 +280,16 @@ impl<'a> BodyFlattener<'a> {
         let aux = t.aux[tok as usize];
         let raw_suffix = if matches!(kd, 2..=7) && aux != NONE { aux } else { NONE };
         let suffix = self.syms.map(raw_suffix);
-        let c = match kd {
-            0 => lit::BOOL,
-            2 if suffix != NONE
-                && self.syms.text(self.facts, suffix).is_some_and(|s| matches!(s, "f16" | "f32" | "f64" | "f128")) =>
-            {
-                lit::FLOAT
-            }
-            2 => lit::INT,
-            3 => lit::FLOAT,
-            4 => lit::CHAR,
-            5 => lit::BYTE,
-            6 | 9 => lit::STR,
-            7 | 10 => lit::BYTESTR,
-            8 | 11 => lit::CSTR,
-            _ => 0,
-        };
-        (c, suffix)
+        let float_suffix = kd == 2
+            && suffix != NONE
+            && self.syms.text(self.facts, suffix).is_some_and(|s| matches!(s, "f16" | "f32" | "f64" | "f128"));
+        (classify_lit(kd, float_suffix), suffix)
     }
 
     fn lit_value(&mut self, tok: u32, c: u8) -> u64 {
         let t = &self.rep.toks;
         let text = self.src_text(t.lo[tok as usize], t.hi[tok as usize]);
-        match c {
-            lit::INT => parse_int_lit(text),
-            lit::BOOL => u64::from(t.aux[tok as usize] == concorde_lex::sym::KW_TRUE || text == b"true"),
-            lit::FLOAT => parse_float_lit(text),
-            lit::CHAR | lit::BYTE => {
-                let inner = text.get(if c == lit::BYTE { 2 } else { 1 }..).unwrap_or_default();
-                let (v, _) = unescape_one(inner);
-                v as u64
-            }
-            lit::STR | lit::BYTESTR | lit::CSTR => {
-                let raw = text.first() == Some(&b'r') || text.starts_with(b"br") || text.starts_with(b"cr");
-                let q = text.iter().position(|&b| b == b'"').unwrap_or(0);
-                let hashes = if raw { q.saturating_sub(text.iter().position(|&b| b == b'r').unwrap_or(0) + 1) } else { 0 };
-                let end = text.len().saturating_sub(1 + hashes).max(q + 1).min(text.len());
-                let inner = text.get(q + 1..end).unwrap_or_default();
-                let off = self.b.lits.len() as u64;
-                let crlf = |i: usize| inner[i] == b'\r' && inner.get(i + 1) == Some(&b'\n');
-                if raw {
-                    if !inner.contains(&b'\r') {
-                        self.b.lits.extend_from_slice(inner);
-                    } else {
-                        let lits = &mut self.b.lits;
-                        lits.extend((0..inner.len()).filter(|&i| !crlf(i)).map(|i| inner[i]));
-                    }
-                } else if inner.iter().all(|&b| b < 0x80 && b != b'\\' && b != b'\r') {
-                    self.b.lits.extend_from_slice(inner);
-                } else {
-                    let mut p = 0;
-                    while p < inner.len() {
-                        if crlf(p) {
-                            p += 1;
-                            continue;
-                        }
-                        if inner[p] == b'\\' && p + 1 < inner.len() && matches!(inner[p + 1], b'\n' | b'\r') {
-                            p += 1;
-                            while p < inner.len() && matches!(inner[p], b' ' | b'\t' | b'\n' | b'\r') {
-                                p += 1;
-                            }
-                            continue;
-                        }
-                        let (ch, n) = unescape_one(&inner[p..]);
-                        if c == lit::BYTESTR {
-                            self.b.lits.push(ch as u8);
-                        } else if let Some(ch) = char::from_u32(ch) {
-                            let mut buf = [0u8; 4];
-                            self.b.lits.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                        }
-                        p += n.max(1);
-                    }
-                }
-                if c == lit::CSTR {
-                    self.b.lits.push(0);
-                }
-                let len = self.b.lits.len() as u64 - off;
-                off << 32 | len
-            }
-            _ => 0,
-        }
+        parse_lit_value(text, t.aux[tok as usize], c, &mut self.b.lits, true)
     }
 
     fn emit(&mut self, i: usize, parent: u32) -> Result<(), String> {

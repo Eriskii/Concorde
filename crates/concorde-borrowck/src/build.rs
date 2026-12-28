@@ -925,7 +925,7 @@ impl B<'_, '_> {
                     let rv_flags = self.val_flags(rv);
                     self.set_val_flag(
                         v,
-                        rv_flags & (VF_SPLIT_FUTURE | VF_SPLIT_FUTURE_ITER | VF_SPLIT_ITER | VF_SUMMARIZED),
+                        rv_flags & (VF_SPLIT_FUTURE | VF_SPLIT_FUTURE_ITER | VF_SPLIT_ITER | VF_SUMMARIZED | VF_DOUBLE_REF_TOP),
                     );
                     if !self.k.split_fut_refs.is_empty()
                         && let Some(fv) = self.split_fut_ref_val(rv)
@@ -1551,6 +1551,10 @@ impl B<'_, '_> {
 
     /// Parameter `p` (a `PARAM` or `SELF_PARAM` node): its pattern binds the incoming value.
     pub(crate) fn param(&mut self, p: u32, fallback_ty: u32) -> Result<(), Gave> {
+        self.param_with(p, fallback_ty, false)
+    }
+
+    pub(crate) fn param_with(&mut self, p: u32, fallback_ty: u32, double_ref_top: bool) -> Result<(), Gave> {
         let kd = self.tb.body.kind[p as usize];
         let pat = match kd {
             k::PARAM => self.tb.body.kid_list(p).into_iter().find(|&c| is_pat(self.tb.body.kind[c as usize])),
@@ -1568,6 +1572,12 @@ impl B<'_, '_> {
         let v = self.val_for(ty);
         if v != NONE {
             self.ir.param_vals.push(v);
+            if double_ref_top && ty != 0 && self.cx.tys.ok(ty) && self.cx.tys.kind(ty) == tk::REF {
+                let inner = self.cx.tys.ent(ty)[1];
+                if inner != 0 && self.cx.tys.ok(inner) && self.cx.tys.kind(inner) == tk::REF {
+                    self.set_val_flag(v, VF_DOUBLE_REF_TOP);
+                }
+            }
         }
         let tmp = self.add_local(NONE, ty, true, true);
         self.ir.locals[tmp as usize].val = v;

@@ -150,6 +150,17 @@ impl InlineScratch {
     }
 }
 
+/// Unwind action for an in-place `DropAndReplace` assignment (`*ptr = new_val`): if dropping the old value in-place
+/// at `dst` panics, writes `src` (`new_val`) into `dst` before outer cleanups run (preserving `Pin` address invariants
+/// and avoiding double-drops).
+pub struct ReplaceCleanup {
+    pub dst: Pl,
+    pub src: Pl,
+    pub size: u32,
+    pub set_flag: Option<Slot>,
+    pub clear_flags: Vec<Slot>,
+}
+
 /// Reusable per-shard heap collections pooled on [`Cx::fx_scratch`] across lowered functions.
 #[derive(Default)]
 pub struct FxScratch {
@@ -179,6 +190,7 @@ pub struct FxScratch {
     pub part_flags: FxMap<Slot, Vec<(Vec<u32>, Slot)>>,
     pub pads: FxMap<Vec<u32>, Block>,
     pub pending_pads: Vec<(Block, Vec<DropEnt>)>,
+    pub replace_pads: FxMap<u32, ReplaceCleanup>,
     pub pad_live_buf: Vec<(u32, DropEnt)>,
     pub pad_key_buf: Vec<u32>,
     pub arg_ents: Vec<DropEnt>,
@@ -193,7 +205,7 @@ macro_rules! for_scratch_fields {
         $m!(
             locals, lflag, temps, or_sel, or_force, guard_ptrs, guard_aliased, guard_refs, cap_ents,
             loops, flags, panics, far_ops, far_objs, huge_ops, tmemo, temp_moved, box_temps, fields_only,
-            open_temps, dropping, part_flags, pads, pending_pads, pad_live_buf, pad_key_buf, arg_ents, or_alias, level_stack,
+            open_temps, dropping, part_flags, pads, pending_pads, replace_pads, pad_live_buf, pad_key_buf, arg_ents, or_alias, level_stack,
             built_args
         )
     };
@@ -284,6 +296,7 @@ pub struct Fx<'c, 'a, 'm> {
     pub ent_seq: u32,
     pub pads: FxMap<Vec<u32>, Block>,
     pub pending_pads: Vec<(Block, Vec<DropEnt>)>,
+    pub replace_pads: FxMap<u32, ReplaceCleanup>,
     pub pad_live_buf: Vec<(u32, DropEnt)>,
     pub pad_key_buf: Vec<u32>,
     pub unwind_override: Option<u32>,
@@ -428,6 +441,7 @@ impl<'c, 'a, 'm> Fx<'c, 'a, 'm> {
             ent_seq: 0,
             pads: sc.pads,
             pending_pads: sc.pending_pads,
+            replace_pads: sc.replace_pads,
             pad_live_buf: sc.pad_live_buf,
             pad_key_buf: sc.pad_key_buf,
             unwind_override: None,

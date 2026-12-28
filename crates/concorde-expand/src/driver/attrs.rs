@@ -92,35 +92,79 @@ impl Expander {
         }
     }
 
+    /// Bitmask bit for built-in derive helper attribute names (`#[default]`, `#[pointee]`, `#[coerce_shared]`).
+    #[inline]
+    fn builtin_helper_bit(name: &[u8]) -> u8 {
+        match name {
+            b"default" => 1 << 0,
+            b"pointee" => 1 << 1,
+            b"coerce_shared" => 1 << 2,
+            _ => 0,
+        }
+    }
+
+    /// Bitmask bit for built-in derives that register helper attributes (`Default`, `CoercePointee`, `CoerceShared`).
+    #[inline]
+    fn builtin_derive_helper_bit(derive: &str) -> u8 {
+        match derive {
+            "Default" => 1 << 0,
+            "CoercePointee" => 1 << 1,
+            "CoerceShared" => 1 << 2,
+            _ => 0,
+        }
+    }
+
+    /// Walks up `n`'s enclosing expansion chain (`FILE`, `ITEM_LIST`, `MACRO_CALL`, and expanded items), returning
+    /// `true` if `pred` holds on any ancestor item.
+    fn any_expanded_ancestor(&self, n: usize, pred: impl Fn(u32) -> bool) -> bool {
+        let mut cur = self.arena.parent[n];
+        for _ in 0..64 {
+            if cur == NONE {
+                break;
+            }
+            if pred(cur) {
+                return true;
+            }
+            match self.arena.kind(cur as usize) {
+                k::FILE | k::ITEM_LIST | k::MACRO_CALL => {}
+                kd if is_item_kind(kd) && self.exp_of.contains_key(&cur) => {}
+                _ => break,
+            }
+            cur = self.arena.parent[cur as usize];
+        }
+        false
+    }
+
     /// Whether bare attribute name `sym` is an inert derive-helper attribute in scope on item `n`
-    /// (registered by a `#[derive(...)]` on `n`, or inherited from an ancestor item whose derives
-    /// already expanded before an attribute macro on that ancestor).
+    /// (registered by a built-in or custom `#[derive(...)]` on `n`, or inherited from an ancestor item whose derives
+    /// already expanded before an attribute macro on that ancestor — e.g. `#[derive(Default)] #[pin_project] enum`).
     pub(crate) fn is_derive_helper_of(
         &self,
         n: usize,
         sym: u32,
         mut memo: Option<&mut super::scope::ResolveCtxMemo<'_>>,
     ) -> bool {
+        let builtin_bit = Self::builtin_helper_bit(self.syms.text(&self.src, sym));
+        if builtin_bit != 0
+            && ((!self.builtin_item_helpers.is_empty()
+                && self.any_expanded_ancestor(n, |cur| {
+                    self.builtin_item_helpers.get(&cur).is_some_and(|&bits| bits & builtin_bit != 0)
+                }))
+                || crate::derive::derive_list(self, n)
+                    .iter()
+                    .any(|(d, _)| Self::builtin_derive_helper_bit(d.as_str()) & builtin_bit != 0))
+        {
+            return true;
+        }
         let Some(pm) = self.pm.as_ref() else { return false };
         if !pm.helper_names.contains(&sym) {
             return false;
         }
         // 1. Helpers inherited from an ancestor item whose `derives_before` already expanded before an attribute macro.
-        if !pm.item_helpers.is_empty() {
-            let mut cur = self.arena.parent[n];
-            let mut steps = 0usize;
-            while cur != NONE && steps < 64 {
-                if pm.item_helpers.get(&cur).is_some_and(|hs| hs.contains(&sym)) {
-                    return true;
-                }
-                match self.arena.kind(cur as usize) {
-                    k::FILE | k::ITEM_LIST | k::MACRO_CALL => {}
-                    kd if is_item_kind(kd) && self.exp_of.contains_key(&cur) => {}
-                    _ => break,
-                }
-                cur = self.arena.parent[cur as usize];
-                steps += 1;
-            }
+        if !pm.item_helpers.is_empty()
+            && self.any_expanded_ancestor(n, |cur| pm.item_helpers.get(&cur).is_some_and(|hs| hs.contains(&sym)))
+        {
+            return true;
         }
         // 2. Helpers declared by any custom derive on item `n` itself.
         for (_, custom, _) in self.custom_derives_of_with(n, memo.as_deref_mut()) {
@@ -134,10 +178,18 @@ impl Expander {
         false
     }
 
-    /// Saves all derive-helper attribute symbols registered by `item`'s custom derives before `derives_before`
-    /// strips those `#[derive(...)]` attributes ahead of a following attribute macro, so items emitted by that
-    /// attribute macro still treat them as inert derive helpers rather than re-invoking an attribute macro.
+    /// Saves all derive-helper attributes registered by `item`'s built-in (`Default` -> `default`, `CoercePointee` ->
+    /// `pointee`, `CoerceShared` -> `coerce_shared`) and custom derives before `derives_before` strips those
+    /// `#[derive(...)]` attributes ahead of a following attribute macro, so items emitted by that attribute macro
+    /// still treat them as inert derive helpers rather than unknown attributes or attribute macro calls.
     pub(crate) fn record_derive_helpers(&mut self, item: u32) {
+        let mut builtin_bits = 0u8;
+        for (d, _) in crate::derive::derive_list(self, item as usize) {
+            builtin_bits |= Self::builtin_derive_helper_bit(d.as_str());
+        }
+        if builtin_bits != 0 {
+            *self.builtin_item_helpers.entry(item).or_default() |= builtin_bits;
+        }
         if !self.pm.as_ref().is_some_and(|p| !p.helper_names.is_empty()) {
             return;
         }

@@ -27,16 +27,6 @@ impl Stack {
         Ok(Stack { ctx, lexer, parser })
     }
 
-    /// Reads, lexes and header-parses `paths` (each its own file of one shared buffer).
-    pub fn parse_files(&self, paths: &[PathBuf]) -> Result<Parsed, String> {
-        self.parse_files_editions(paths, &[], false)
-    }
-
-    /// `bodies`: also parse every function body, constant initialiser, ... (and those of items inside them).
-    pub fn parse_files_opts(&self, paths: &[PathBuf], bodies: bool) -> Result<Parsed, String> {
-        self.parse_files_editions(paths, &[], bodies)
-    }
-
     /// Reads, lexes (marking per-file edition keywords via [`concorde_lex::mark_edition`]) and parses `paths`.
     pub fn parse_files_editions(&self, paths: &[PathBuf], editions: &[u16], bodies: bool) -> Result<Parsed, String> {
         let ctx = &self.ctx;

@@ -178,32 +178,7 @@ fn invalidate_state(
     let mut gpr_mask = inst.clobber_gpr_mask() | (scratch.0 as u16) << SCRATCH_GPR;
     let mut xmm_mask = inst.clobber_xmm_mask() | (scratch.1 as u16) << SCRATCH_XMM;
 
-    let is_xmm_def = matches!(
-        inst,
-        X64Inst::Mov { class: X64RegClass::Xmm, .. }
-            | X64Inst::FltBin { .. }
-            | X64Inst::FltBinMem { .. }
-            | X64Inst::Fma { .. }
-            | X64Inst::FltMinMax { .. }
-            | X64Inst::FltMinMaxMem { .. }
-            | X64Inst::FltUn { .. }
-            | X64Inst::IntToFlt { .. }
-            | X64Inst::FpCvt { .. }
-            | X64Inst::MovGprXmm { to_xmm: true, .. }
-            | X64Inst::Load { size: X64MemSize::F32 | X64MemSize::F64 | X64MemSize::V128, .. }
-            | X64Inst::VecConst { .. }
-            | X64Inst::VecSplat { .. }
-            | X64Inst::VecBin { .. }
-            | X64Inst::VecBinMem { .. }
-            | X64Inst::VecUn { .. }
-            | X64Inst::VecBsl { .. }
-            | X64Inst::VecBlendv { .. }
-            | X64Inst::VecTbl { .. }
-            | X64Inst::VecUnpackLo64 { .. }
-            | X64Inst::VecExtract { elem: crate::ir::VecElem::F32 | crate::ir::VecElem::F64, .. }
-            | X64Inst::VecInsert { .. }
-            | X64Inst::VecReduceAdd { elem: crate::ir::VecElem::F32 | crate::ir::VecElem::F64, .. }
-    );
+    let is_xmm_def = x64_is_xmm_def(inst);
 
     if let X64Inst::Call { ret_gpr_mask, ret_xmm_mask, .. } = *inst {
         gpr_mask |= ret_gpr_mask;
@@ -610,6 +585,7 @@ fn x64_is_xmm_def(inst: &X64Inst) -> bool {
             | X64Inst::VecBlendv { .. }
             | X64Inst::VecTbl { .. }
             | X64Inst::VecUnpackLo64 { .. }
+            | X64Inst::VecRot32Imm16 { .. }
             | X64Inst::VecExtract { elem: crate::ir::VecElem::F32 | crate::ir::VecElem::F64, .. }
             | X64Inst::VecInsert { .. }
             | X64Inst::VecReduceAdd { elem: crate::ir::VecElem::F32 | crate::ir::VecElem::F64, .. }
@@ -656,6 +632,7 @@ fn x64_gpr_use_mask(inst: &X64Inst) -> u16 {
             | X64Inst::VecFirstTrue { .. }
             | X64Inst::VecTbl { .. }
             | X64Inst::VecUnpackLo64 { .. }
+            | X64Inst::VecRot32Imm16 { .. }
             | X64Inst::PTest { .. }
     );
     match inst {
@@ -4860,6 +4837,7 @@ fn eliminate_redundant_xmm_moves_x64(mf: &mut X64Func) {
             | X64Inst::VecUn { dst, .. }
             | X64Inst::VecInsert { dst, .. }
             | X64Inst::VecUnpackLo64 { dst, .. }
+            | X64Inst::VecRot32Imm16 { dst, .. }
             | X64Inst::MovGprXmm { dst, to_xmm: true, .. } = insts[i]
                 && dst.is_phys()
                 && dst.phys_num() < 16
@@ -5683,24 +5661,7 @@ mod tests {
     use crate::x64::mir::{RAX, RCX, RDX, X64Block};
 
     fn make_func(blocks: Vec<X64Block>) -> X64Func {
-        X64Func {
-            func_id: 0,
-            blocks,
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            has_fp: false,
-            frameless: true,
-            pinned_entry_gpr_mask: 0,
-            features: super::super::X64Features::LINUX,
-        }
+        X64Func::test_new(0, blocks, super::super::X64Features::LINUX)
     }
 
     #[test]
@@ -5712,12 +5673,7 @@ mod tests {
             mem: X64Mem::BaseDisp { base: X64Reg::phys(RDX), disp: off },
         };
         let run_with = |middle: X64Inst| {
-            let mut mf = make_func(vec![X64Block {
-                insts: vec![five.clone(), store(0), middle, five.clone(), store(8), X64Inst::Ret { ret_gpr_mask: 0, ret_xmm_mask: 0 }],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }]);
+            let mut mf = make_func(vec![X64Block::test_new(vec![five.clone(), store(0), middle, five.clone(), store(8), X64Inst::Ret { ret_gpr_mask: 0, ret_xmm_mask: 0 }])]);
             run(&mut mf);
             mf.blocks[0].insts.iter().filter(|i| matches!(i, X64Inst::MovImm { val: 5, .. })).count()
         };
@@ -5879,8 +5835,7 @@ mod tests {
         use super::super::mir::{RAX, RBX, RDI, RSI, R10};
 
         // 1. Untied `Load` + `Mov` into `RAX` before `Ret` retargets directly into `RAX` (ZERO `Mov`s!).
-        let mut mf1 = make_func(vec![X64Block {
-            insts: vec![
+        let mut mf1 = make_func(vec![X64Block::test_new(vec![
                 X64Inst::Load {
                     dst: X64Reg::phys(R10),
                     size: X64MemSize::U64,
@@ -5888,11 +5843,7 @@ mod tests {
                 },
                 X64Inst::Mov { dst: X64Reg::phys(RAX), src: X64Reg::phys(R10), class: X64RegClass::Gpr },
                 X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        }]);
+            ])]);
         run(&mut mf1);
         assert!(
             !mf1.blocks[0].insts.iter().any(|i| matches!(i, X64Inst::Mov { .. })),
@@ -5906,19 +5857,14 @@ mod tests {
         );
 
         // 2. Safety: `Mov(R10, RBX); TailCall(Indirect(R10))` MUST NOT substitute callee-saved `RBX`!
-        let mut mf2 = make_func(vec![X64Block {
-            insts: vec![
+        let mut mf2 = make_func(vec![X64Block::test_new(vec![
                 X64Inst::Mov { dst: X64Reg::phys(R10), src: X64Reg::phys(RBX), class: X64RegClass::Gpr },
                 X64Inst::TailCall {
                     target: X64CallTarget::Indirect(X64Reg::phys(R10)),
                     arg_gpr_mask: (1 << RDI) | (1 << RSI),
                     arg_xmm_mask: 0,
                 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        }]);
+            ])]);
         run(&mut mf2);
         assert!(
             mf2.blocks[0]
@@ -5948,8 +5894,7 @@ mod tests {
                 loop_depth: 0,
                 is_cold: false,
             },
-            X64Block {
-                insts: vec![
+            X64Block::test_new(vec![
                     X64Inst::Mov { dst: X64Reg::phys(RDI), src: X64Reg::phys(RBX), class: X64RegClass::Gpr },
                     X64Inst::Call {
                         target: X64CallTarget::Direct(1),
@@ -5963,20 +5908,11 @@ mod tests {
                         lpad_catch: false,
                     },
                     X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
-            X64Block {
-                insts: vec![
+                ]),
+            X64Block::test_new(vec![
                     X64Inst::MovImm { dst: X64Reg::phys(RAX), is64: true, val: 0 },
                     X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ]),
         ]);
         run(&mut mf1);
         assert!(
@@ -6004,8 +5940,7 @@ mod tests {
                 loop_depth: 0,
                 is_cold: false,
             },
-            X64Block {
-                insts: vec![
+            X64Block::test_new(vec![
                     X64Inst::MovImm { dst: X64Reg::phys(R10), is64: true, val: k },
                     X64Inst::Alu {
                         dst: X64Reg::phys(RAX),
@@ -6015,17 +5950,8 @@ mod tests {
                         rhs: X64Reg::phys(R10),
                     },
                     X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
-            X64Block {
-                insts: vec![X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 }],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ]),
+            X64Block::test_new(vec![X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 }]),
         ]);
         run(&mut mf2);
         assert!(
@@ -6136,12 +6062,7 @@ mod tests {
                 loop_depth: 0,
                 is_cold: false,
             },
-            X64Block {
-                insts: vec![X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 }],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+            X64Block::test_new(vec![X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 }]),
         ]);
         run(&mut mf);
         let ins = &mf.blocks[0].insts;
@@ -6201,8 +6122,7 @@ mod tests {
         let r10 = X64Reg::phys(R10);
 
         // 1. Dead-reg `Load(U16) + Extend(S16)` -> `Load(S16)`, `Load(U64) + Alu` -> `AluMem`, `Load(U64) + Cmp` -> `CmpMem`!
-        let mut mf = make_func(vec![X64Block {
-            insts: vec![
+        let mut mf = make_func(vec![X64Block::test_new(vec![
                 X64Inst::Load { dst: r10, size: X64MemSize::U16, mem: X64Mem::BaseDisp { base: rbx, disp: 0 } },
                 X64Inst::Extend { dst: rax, dst_64: true, src_bits: 16, signed: true, src: r10 },
                 X64Inst::Load { dst: r10, size: X64MemSize::U64, mem: X64Mem::BaseDisp { base: rbx, disp: 8 } },
@@ -6211,11 +6131,7 @@ mod tests {
                 X64Inst::Cmp { is64: true, lhs: rax, rhs: r10 },
                 X64Inst::SetCc { dst: rax, cc: X64Cc::E },
                 X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        }]);
+            ])]);
         run(&mut mf);
         let ins = &mf.blocks[0].insts;
         assert!(
@@ -6233,8 +6149,7 @@ mod tests {
 
         // 2. Sink-and-retarget across `RDI`-reader before Call:
         //    `lea r10, [rdi + 8]; mov rsi, [rdi]; mov rdi, r10; call` -> ZERO `Mov`s!
-        let mut mf2 = make_func(vec![X64Block {
-            insts: vec![
+        let mut mf2 = make_func(vec![X64Block::test_new(vec![
                 X64Inst::Lea { dst: r10, mem: X64Mem::BaseDisp { base: rdi, disp: 8 } },
                 X64Inst::Load { dst: rsi, size: X64MemSize::U64, mem: X64Mem::BaseDisp { base: rdi, disp: 0 } },
                 X64Inst::Mov { dst: rdi, src: r10, class: X64RegClass::Gpr },
@@ -6250,11 +6165,7 @@ mod tests {
                     lpad_catch: false,
                 },
                 X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        }]);
+            ])]);
         run(&mut mf2);
         let ins2 = &mf2.blocks[0].insts;
         assert!(
@@ -6307,17 +6218,12 @@ mod tests {
                 loop_depth: 0,
                 is_cold: false,
             },
-            X64Block {
-                insts: vec![
+            X64Block::test_new(vec![
                     X64Inst::Load { dst: rax, size: X64MemSize::U64, mem: X64Mem::Spill { off: 0 } },
                     X64Inst::Load { dst: r10, size: X64MemSize::U64, mem: X64Mem::Slot { slot: crate::ir::SlotId(0), disp: 0 } },
                     X64Inst::Alu { dst: rax, is64: true, op: X64AluOp::Add, lhs: rax, rhs: rsi },
                     X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ]),
         ]);
         run(&mut mf);
         let merge = &mf.blocks[3].insts;
@@ -6336,16 +6242,11 @@ mod tests {
         let rsi = X64Reg::phys(RSI);
 
         // 1. Direct `and ecx, 0x1f; shl eax, cl; ret` -> `and` deleted (`rcx` & flags dead after `shl`).
-        let mut mf1 = make_func(vec![X64Block {
-            insts: vec![
+        let mut mf1 = make_func(vec![X64Block::test_new(vec![
                 X64Inst::AluImm { dst: rcx, is64: false, op: X64AluOp::And, lhs: rcx, imm: 0x1f },
                 X64Inst::ShiftCl { dst: rax, is64: false, op: X64ShiftOp::Shl, lhs: rax },
                 X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        }]);
+            ])]);
         run(&mut mf1);
         assert!(
             !mf1.blocks[0].insts.iter().any(|i| matches!(i, X64Inst::AluImm { op: X64AluOp::And, .. })),
@@ -6354,18 +6255,13 @@ mod tests {
         );
 
         // 2. 64-bit `and rsi, 0x3f; mov rcx, rsi; shl rdi, cl; mov rax, rdi; ret` -> `and` deleted!
-        let mut mf2 = make_func(vec![X64Block {
-            insts: vec![
+        let mut mf2 = make_func(vec![X64Block::test_new(vec![
                 X64Inst::AluImm { dst: rsi, is64: true, op: X64AluOp::And, lhs: rsi, imm: 0x3f },
                 X64Inst::Mov { dst: rcx, src: rsi, class: X64RegClass::Gpr },
                 X64Inst::ShiftCl { dst: rdi, is64: true, op: X64ShiftOp::Shl, lhs: rdi },
                 X64Inst::Mov { dst: rax, src: rdi, class: X64RegClass::Gpr },
                 X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        }]);
+            ])]);
         run(&mut mf2);
         assert!(
             !mf2.blocks[0].insts.iter().any(|i| matches!(i, X64Inst::AluImm { op: X64AluOp::And, .. })),
@@ -6374,16 +6270,11 @@ mod tests {
         );
 
         // 3. Safety: 32-bit mask `0x1f` before 64-bit `ShiftCl` MUST be preserved!
-        let mut mf3 = make_func(vec![X64Block {
-            insts: vec![
+        let mut mf3 = make_func(vec![X64Block::test_new(vec![
                 X64Inst::AluImm { dst: rcx, is64: true, op: X64AluOp::And, lhs: rcx, imm: 0x1f },
                 X64Inst::ShiftCl { dst: rax, is64: true, op: X64ShiftOp::Shl, lhs: rax },
                 X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        }]);
+            ])]);
         run(&mut mf3);
         assert!(
             mf3.blocks[0].insts.iter().any(|i| matches!(i, X64Inst::AluImm { op: X64AluOp::And, imm: 0x1f, .. })),
@@ -6437,15 +6328,10 @@ mod tests {
                 loop_depth: 0,
                 is_cold: false,
             },
-            X64Block {
-                insts: vec![
+            X64Block::test_new(vec![
                     X64Inst::Mov { dst: rax, src: r12, class: X64RegClass::Gpr },
                     X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ]),
         ]);
         mf.frameless = false;
         mf.has_fp = true;
@@ -6486,15 +6372,10 @@ mod tests {
                 loop_depth: 0,
                 is_cold: true,
             },
-            X64Block {
-                insts: vec![
+            X64Block::test_new(vec![
                     X64Inst::Mov { dst: rax, src: rdi, class: X64RegClass::Gpr },
                     X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ]),
         ]);
         run(&mut mf2);
         assert!(
@@ -6556,12 +6437,7 @@ mod tests {
                 loop_depth: 1,
                 is_cold: false,
             },
-            X64Block {
-                insts: vec![X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 }],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+            X64Block::test_new(vec![X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 }]),
         ]);
         run(&mut mf);
         // Pass 2.6 must tail-duplicate latch b3 into BOTH arms b1 & b2 and clear dead b3!
@@ -6664,15 +6540,10 @@ mod tests {
                 is_cold: false,
             },
             // b5: exit (depth 0)
-            X64Block {
-                insts: vec![
+            X64Block::test_new(vec![
                     X64Inst::Mov { dst: rax, src: rcx, class: X64RegClass::Gpr },
                     X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ]),
         ]);
         mf.has_fp = true;
         mf.saved_gpr_mask = 0b00001; // bit 0 = RBX (written in b1/b2)

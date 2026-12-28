@@ -2,7 +2,7 @@
 
 use crate::R;
 use crate::expr::V;
-use crate::fx::{DropEnt, Fx, Pl};
+use crate::fx::{Fx, Pl};
 use crate::place::tsize;
 use concorde_check::ast::k;
 use concorde_codegen::ir::Slot;
@@ -635,25 +635,29 @@ impl Fx<'_, '_, '_> {
         let local =
             self.nk(kids[0]) == k::E_PATH && self.root_local(kids[0]).is_some_and(|r| self.lflag.contains_key(&r));
         if self.cx.needs_drop(pt) && self.unwinds && !local {
-            // rustc's drop-and-replace: when the old value's drop panics, the new value is in the place all the same
-            // (the unwinding drops it with what holds the place). A field or a place behind a pointer: the old value
-            // moves to a temporary, the new one is stored, then the old one is dropped.
-            let ptl = self.tl(pt)?;
-            let old = self.obj(ptl.size, ptl.align);
-            self.copy(old, pl, ptl.size);
-            // (A `FnOnce` closure's by-value capture: its flag says whether the old value is there, before the store
-            // sets it.)
-            let was = self.cap_ent_flag(kids[0]).map(|f| {
-                let s = self.flag_slot();
-                self.b.copy(TY_I8, s, f);
-                s
-            });
-            self.store_v(pl, v, &tl);
-            self.set_flag_for(kids[0]);
-            match was {
-                Some(flag) => self.drop_ent(DropEnt { pl: old, ty: pt, flag, seq: 0, depth: 0 })?,
-                None => self.drop_assigned(kids[0], old, pt)?,
+            // rustc's in-place `DropAndReplace`: evaluate `rhs` into `np`, drop `pl` IN PLACE at its original address
+            // (never moving `*ptr` to a stack temporary, preserving `Pin` / Tokio intrusive-list address invariants),
+            // then store `np` into `pl` on BOTH normal return and the unwind landing pad (so a panicking drop still
+            // leaves `new_val` in `pl` with zero double-drop).
+            let np = self.obj(tl.size, tl.align);
+            self.store_v(np, v, &tl);
+            let set_flag = self.cap_ent_flag(kids[0]);
+            let mut clear_flags = Vec::new();
+            if !self.part_flags.is_empty()
+                && let Some((var, path)) = self.move_path(kids[0])
+                && !path.is_empty()
+                && let Some(&whole) = self.lflag.get(&var)
+                && let Some(parts) = self.part_flags.get(&whole)
+            {
+                clear_flags.extend(parts.iter().filter(|(p, _)| p.starts_with(&path)).map(|&(_, f)| f));
             }
+            let rpad = self.unwind_replace_pad(pl, np, tl.size, set_flag, clear_flags);
+            let saved_override = self.unwind_override.replace(rpad);
+            let dr = self.drop_assigned(kids[0], pl, pt);
+            self.unwind_override = saved_override;
+            dr?;
+            self.copy(pl, np, tl.size);
+            self.set_flag_for(kids[0]);
             return Ok(V::Zst);
         }
         if self.cx.needs_drop(pt) {

@@ -215,6 +215,35 @@ impl Fx<'_, '_, '_> {
         Ok(self.install_promoted(&cv, size, 1, true)?.map(|pl| (pl, t)))
     }
 
+    /// Promotes a constant item or promotable constant rvalue borrowed by an immutable autoref adjustment (e.g.
+    /// `[SpaceId::Initial, SpaceId::Handshake, SpaceId::Data].iter()` returning a `&'static` slice iterator) directly
+    /// into rodata/data so the borrowed temporary never dangles on the caller's stack frame.
+    pub(crate) fn promoted_borrowed_rvalue(&mut self, n: u32, adjs: &[Adj]) -> R<Option<(Pl, u32)>> {
+        if let Some(hit) = self.promoted_borrowed_const(n)? {
+            return Ok(Some(hit));
+        }
+        if self.promote || self.cx.ceval.mode {
+            return Ok(None);
+        }
+        let t = self.nty(n)?;
+        let derefs = adjs.iter().any(|x| matches!(x, Adj::Deref { .. }));
+        if derefs && self.cx.tkind(t) != tk::ARRAY {
+            return Ok(None);
+        }
+        if !self.promotable_autoref(n)? {
+            return Ok(None);
+        }
+        let tl = self.tl(t)?;
+        if tl.size == 0 {
+            return Ok(None);
+        }
+        let args = self.args.clone();
+        let Ok(cv) = self.cx.eval_promoted_raw(self.tb.def, n, &args, t) else { return Ok(None) };
+        let min_align = self.promoted_proj_align(n)?;
+        let freeze = self.cx.freeze(t);
+        Ok(self.install_promoted(&cv, tl.size, min_align, freeze)?.map(|pl| (pl, t)))
+    }
+
     /// `x.use` (ergonomic_clones, rustc's `ExprKind::ByUse`): a copy of a `Copy` operand, `Clone::clone(&x)` of a
     /// `UseCloned` one, else the operand moved.
     pub fn use_expr(&mut self, n: u32) -> R<V> {

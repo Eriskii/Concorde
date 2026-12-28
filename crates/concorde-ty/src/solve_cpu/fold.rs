@@ -835,17 +835,6 @@ impl Tcx {
         (out, vars.into_vec())
     }
 
-    /// Zero-allocation canonical form of an argument slice when no element contains inference variables.
-    #[inline]
-    pub fn canonicalize_cow<'a>(&mut self, elems: &'a [u32]) -> (std::borrow::Cow<'a, [u32]>, Vec<u32>) {
-        if elems.iter().all(|&e| self.arg_flags(e) & tf::HAS_INFER == 0) {
-            return (std::borrow::Cow::Borrowed(elems), Vec::new());
-        }
-        let mut c = SmallCanon { vars: CanonVars::new() };
-        let out = elems.iter().map(|&e| self.canon_elem(e, &mut c)).collect();
-        (std::borrow::Cow::Owned(out), c.vars.into_vec())
-    }
-
     /// Maps canonical variable `k` back to `vars[k]` in `t`.
     #[inline]
     pub fn uncanon(&mut self, t: u32, vars: &[u32]) -> u32 {

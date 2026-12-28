@@ -338,26 +338,6 @@ impl ParallelTemperingStoke {
         eng
     }
 
-    /// Injects an externally discovered candidate (e.g. from E-Graph, Obs-Equiv, MCTS, or Constant Synth)
-    /// into the island pool so Parallel Tempering can refine and recombine it further.
-    pub fn inject_seed(&mut self, prog: &SuperProg, bank: &VecBank) {
-        if prog.ty != self.ty || prog.n_inputs != self.spec.n_inputs || !prog.is_valid() || self.islands.is_empty() {
-            return;
-        }
-        let (dist, cost, energy) = self.evaluate_energy(prog, bank);
-        // Replace the highest-energy island (keeping at least one hot explorer if possible).
-        let worst_idx = self
-            .islands
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.energy.total_cmp(&b.energy))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        self.islands[worst_idx].prog = prog.clone();
-        self.islands[worst_idx].dist = dist;
-        self.islands[worst_idx].cost = cost;
-        self.islands[worst_idx].energy = energy;
-    }
 
     /// Widens the maximum program length dynamically (`4 -> 8 -> 12 -> 16 -> 24`) without resetting state.
     pub fn widen(&mut self, new_max_ops: usize) {

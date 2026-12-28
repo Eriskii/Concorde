@@ -208,8 +208,8 @@ impl Fx<'_, '_, '_> {
         // (`|f| value.fmt(f)` captures `*value`): start from that place.
         let (mut st, skip) = match self.captured_deref_base(n, adjs)? {
             Some((pl, t, k)) => (St::P(pl, t), k),
-            // A const borrowed by an autoref (`Borrow`, after an array's steps to its slice): promoted.
-            None if self.borrows_place(adjs) => match self.promoted_borrowed_const(n)? {
+            // A const or promotable rvalue borrowed by an autoref (`Borrow`, after an array's steps to its slice): promoted.
+            None if self.borrows_place(adjs) => match self.promoted_borrowed_rvalue(n, adjs)? {
                 Some((pl, t)) => (St::P(pl, t), 0),
                 None => (self.raw_state(n)?, 0),
             },
@@ -373,7 +373,7 @@ impl Fx<'_, '_, '_> {
                     St::Vl(v, t)
                         if !mutable
                             && !self.expr_needs_drop(n)?
-                            && (self.promote || (self.cx.ceval.mode && self.promotable(n)?)) =>
+                            && (self.promote || self.promotable_autoref(n)?) =>
                     {
                         let min_align = self.promoted_proj_align(n)?;
                         (self.promoted_place_aligned(v, t, min_align)?, t)

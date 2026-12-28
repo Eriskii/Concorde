@@ -20,9 +20,6 @@
 use super::*;
 use crate::parse::FragParser;
 
-/// Nodes per unit of work of `roots_from`.
-const ROOTS_RANGE: usize = 1 << 13;
-
 /// The piece a root belongs to: the last one starting at or before its first token. Roots come in token order, so
 /// a cursor finds it; a root before the cursor (none in a valid parse) is looked up.
 #[derive(Default)]
@@ -352,14 +349,6 @@ impl Expander {
         self.link_bodies_with_roots(st, base, &errors, roots);
     }
 
-    /// The rest of `attach_bodies` for nodes appended to the arena from `base` on (global token indices, roots without
-    /// a parent) by some other means: `errors` (relative to `st.lo`) become diagnostics, the roots go under their
-    /// leaves, and the new nodes are scanned.
-    pub fn link_bodies(&mut self, st: &StagedBodies, base: usize, errors: &[crate::parse::SynError]) {
-        let roots = self.roots_from(base);
-        self.link_bodies_with_roots(st, base, errors, roots);
-    }
-
     fn record_body_errors(&mut self, st: &StagedBodies, errors: &[crate::parse::SynError]) {
         let lo = st.lo as u32;
         for e in errors {
@@ -413,69 +402,6 @@ impl Expander {
         drop(span);
         let _span = concorde_cpu::trace::span("link: kill and scan");
         self.kill_scan(vec![(base, self.arena.len())]);
-    }
-
-    /// The nodes from `base` on that have no parent (the roots of a parse appended there), in order: found on the pool
-    /// (a scan of millions of nodes after a body round), or directly on the calling thread for small segments.
-    pub(super) fn roots_from(&self, base: usize) -> Vec<u32> {
-        const _: () = assert!(NONE == u32::MAX);
-        #[inline]
-        fn has_none_16(slice: &[u32], idx: usize) -> bool {
-            #[cfg(target_arch = "aarch64")]
-            if concorde_cpu::Capabilities::global().has_neon() {
-                use std::arch::aarch64::*;
-                // SAFETY: caller ensures `idx + 16 <= slice.len()`; NEON is standard on aarch64.
-                unsafe {
-                    let p = slice.as_ptr().add(idx);
-                    let m0 = vmaxq_u32(vld1q_u32(p), vld1q_u32(p.add(4)));
-                    let m1 = vmaxq_u32(vld1q_u32(p.add(8)), vld1q_u32(p.add(12)));
-                    return vmaxvq_u32(vmaxq_u32(m0, m1)) == NONE;
-                }
-            }
-            let mut any = false;
-            for &x in &slice[idx..idx + 16] {
-                any |= x == NONE;
-            }
-            any
-        }
-        let parent = &self.arena.parent;
-        let n = parent.len().saturating_sub(base);
-        if n <= 2 * ROOTS_RANGE {
-            return (base..parent.len()).filter(|&i| parent[i] == NONE).map(|i| i as u32).collect();
-        }
-        let ranges = n.div_ceil(ROOTS_RANGE);
-        let mut found: Vec<Vec<u32>> = vec![vec![]; ranges];
-        let slot_ptr = super::jobs::SyncSlotPtr::new(found.as_mut_ptr());
-        self.pool.for_each_claimed(ranges, 2, |r| {
-            let (lo, hi) = (base + r * ROOTS_RANGE, (base + (r + 1) * ROOTS_RANGE).min(parent.len()));
-            let slice = &parent[lo..hi];
-            let mut out = vec![];
-            let mut idx = 0;
-            while idx + 16 <= slice.len() {
-                if has_none_16(slice, idx) {
-                    for k in idx..idx + 16 {
-                        if slice[k] == NONE {
-                            out.push((lo + k) as u32);
-                        }
-                    }
-                }
-                idx += 16;
-            }
-            while idx < slice.len() {
-                if slice[idx] == NONE {
-                    out.push((lo + idx) as u32);
-                }
-                idx += 1;
-            }
-            // SAFETY: range `r` is claimed once and exclusively owns `found[r]`.
-            unsafe { slot_ptr.write(r, out) };
-        });
-        let total: usize = found.iter().map(Vec::len).sum();
-        let mut out = Vec::with_capacity(total);
-        for v in found {
-            out.extend(v);
-        }
-        out
     }
 
     /// Parses the given body leaves and expands every macro invocation in them, transitively.

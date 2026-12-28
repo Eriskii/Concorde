@@ -19,7 +19,7 @@ use crate::cpu::{
     measure_op_at, par_chunks, reloc, sha256, write_file,
 };
 use crate::ir::{
-    FAR_CALL_WORDS, FN_HINT_COLD, LPAD_CATCH, ModuleBuf, NativeCallSite, NativeFn, NativeReloc, NativeUnwind, Op,
+    FN_HINT_COLD, LPAD_CATCH, ModuleBuf, NativeCallSite, NativeFn, NativeReloc, NativeUnwind, Op,
     RelocTarget, is_near_call, safe_far_reach, with_far_call, with_short_branch,
 };
 use crate::macho_fixups::TLV_DESC;
@@ -3044,9 +3044,6 @@ pub(crate) fn compile_native_macho(
     tm.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
     Ok((img_out, tm))
 }
-
-#[allow(dead_code)]
-const _FAR_CHECK: u32 = FAR_CALL_WORDS;
 
 // ============================================================================
 // x86_64 Native Byte-Code Linker (`NativeFn::bytes` + x86_64 stencil fallback)

@@ -757,6 +757,53 @@ fn elide_readonly_rodata_slot_copies(
                 }
             }
         };
+        let check_load = |ptr: Val, off: i32, bytes: u32, cand_ok: &mut [bool], bb: BlockId, ii: usize| {
+            let Some((s, _, ro, neg)) = ptr_root[ptr.index()] else { return };
+            if let Some((_, bo)) = ptr_origin[ptr.index()] {
+                if let Some(tot) = bo.checked_add(off as i64)
+                    && tot >= 0
+                    && (tot as u64).saturating_add(bytes as u64) <= u32::MAX as u64
+                {
+                    let (rlo, rhi) = (tot as u32, (tot as u32).saturating_add(bytes));
+                    for &ci in &slot_cands[s.index()] {
+                        if !cand_ok[ci] { continue; }
+                        let c = cands[ci];
+                        if rlo < c.hi && c.lo < rhi
+                            && (ro < 0 || (ro as u32) < c.lo || (ro as u32) >= c.hi || rlo < c.lo || rhi > c.hi || !strictly_dom(dom, c.bb, c.ii, bb, ii))
+                        {
+                            cand_ok[ci] = false;
+                        }
+                    }
+                } else {
+                    reject_overlap(cand_ok, s, 0, u32::MAX);
+                }
+            } else {
+                for &ci in &slot_cands[s.index()] {
+                    if !cand_ok[ci] { continue; }
+                    let c = cands[ci];
+                    if ro < 0 || (ro as u32) < c.lo || (ro as u32) >= c.hi || neg || off < 0 || !strictly_dom(dom, c.bb, c.ii, bb, ii) {
+                        cand_ok[ci] = false;
+                    }
+                }
+            }
+        };
+        let check_store = |ptr: Val, off: i32, bytes: u32, val: Val, cand_ok: &mut [bool]| {
+            if let Some((s, _, ro, neg)) = ptr_root[val.index()] {
+                reject_overlap(cand_ok, s, if neg || ro < 0 { 0 } else { ro as u32 }, u32::MAX);
+            }
+            if let Some((s, _, _, _)) = ptr_root[ptr.index()] {
+                if let Some((_, bo)) = ptr_origin[ptr.index()]
+                    && let Some(tot) = bo.checked_add(off as i64)
+                    && tot >= 0
+                    && (tot as u64).saturating_add(bytes as u64) <= u32::MAX as u64
+                {
+                    let wlo = tot as u32;
+                    reject_overlap(cand_ok, s, wlo, wlo.saturating_add(bytes));
+                } else {
+                    reject_overlap(cand_ok, s, 0, u32::MAX);
+                }
+            }
+        };
 
         // Track which `StackAddr`s inside `[c.lo, c.hi)` actually have dominated read uses and need rewriting!
         // `sa_rewrite[ci]` maps `sa_val -> (sa_bb, sa_ii, sa_off)`.
@@ -909,96 +956,10 @@ fn elide_readonly_rodata_slot_copies(
                         }
                     }
                     Inst::Load { ty, ptr, off, .. } => {
-                        if let Some((s, _, ro, neg)) = ptr_root[ptr.index()] {
-                            if let Some((_, bo)) = ptr_origin[ptr.index()] {
-                                if let Some(tot) = bo.checked_add(off as i64)
-                                    && tot >= 0
-                                    && (tot as u64).saturating_add(ty.bytes() as u64) <= u32::MAX as u64
-                                {
-                                    let rlo = tot as u32;
-                                    let rhi = rlo.saturating_add(ty.bytes());
-                                    for &ci in &slot_cands[s.index()] {
-                                        if !cand_ok[ci] {
-                                            continue;
-                                        }
-                                        let c = cands[ci];
-                                        if rlo < c.hi && c.lo < rhi {
-                                            if ro < 0
-                                                || (ro as u32) < c.lo
-                                                || (ro as u32) >= c.hi
-                                                || rlo < c.lo
-                                                || rhi > c.hi
-                                                || !strictly_dom(dom, c.bb, c.ii, bb, ii)
-                                            {
-                                                cand_ok[ci] = false;
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    reject_overlap(&mut cand_ok, s, 0, u32::MAX);
-                                }
-                            } else {
-                                for &ci in &slot_cands[s.index()] {
-                                    if !cand_ok[ci] {
-                                        continue;
-                                    }
-                                    let c = cands[ci];
-                                    if ro >= 0 && (ro as u32) >= c.lo && (ro as u32) < c.hi {
-                                        if neg || off < 0 || !strictly_dom(dom, c.bb, c.ii, bb, ii) {
-                                            cand_ok[ci] = false;
-                                        }
-                                    } else {
-                                        cand_ok[ci] = false;
-                                    }
-                                }
-                            }
-                        }
+                        check_load(ptr, off, ty.bytes(), &mut cand_ok, bb, ii);
                     }
                     Inst::VecLoad { ptr, off, .. } => {
-                        if let Some((s, _, ro, neg)) = ptr_root[ptr.index()] {
-                            if let Some((_, bo)) = ptr_origin[ptr.index()] {
-                                if let Some(tot) = bo.checked_add(off as i64)
-                                    && tot >= 0
-                                    && (tot as u64).saturating_add(16) <= u32::MAX as u64
-                                {
-                                    let rlo = tot as u32;
-                                    let rhi = rlo.saturating_add(16);
-                                    for &ci in &slot_cands[s.index()] {
-                                        if !cand_ok[ci] {
-                                            continue;
-                                        }
-                                        let c = cands[ci];
-                                        if rlo < c.hi && c.lo < rhi {
-                                            if ro < 0
-                                                || (ro as u32) < c.lo
-                                                || (ro as u32) >= c.hi
-                                                || rlo < c.lo
-                                                || rhi > c.hi
-                                                || !strictly_dom(dom, c.bb, c.ii, bb, ii)
-                                            {
-                                                cand_ok[ci] = false;
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    reject_overlap(&mut cand_ok, s, 0, u32::MAX);
-                                }
-                            } else {
-                                for &ci in &slot_cands[s.index()] {
-                                    if !cand_ok[ci] {
-                                        continue;
-                                    }
-                                    let c = cands[ci];
-                                    if ro >= 0 && (ro as u32) >= c.lo && (ro as u32) < c.hi {
-                                        if neg || off < 0 || !strictly_dom(dom, c.bb, c.ii, bb, ii) {
-                                            cand_ok[ci] = false;
-                                        }
-                                    } else {
-                                        cand_ok[ci] = false;
-                                    }
-                                }
-                            }
-                        }
+                        check_load(ptr, off, 16, &mut cand_ok, bb, ii);
                     }
                     Inst::LoadIdx { base, idx, .. } => {
                         if let Some((s, _, _, _)) = ptr_root[idx.index()] {
@@ -1006,55 +967,19 @@ fn elide_readonly_rodata_slot_copies(
                         }
                         if let Some((s, _, ro, neg)) = ptr_root[base.index()] {
                             for &ci in &slot_cands[s.index()] {
-                                if !cand_ok[ci] {
-                                    continue;
-                                }
+                                if !cand_ok[ci] { continue; }
                                 let c = cands[ci];
-                                if ro >= 0 && (ro as u32) >= c.lo && (ro as u32) < c.hi {
-                                    if neg || !strictly_dom(dom, c.bb, c.ii, bb, ii) {
-                                        cand_ok[ci] = false;
-                                    }
-                                } else {
+                                if ro < 0 || (ro as u32) < c.lo || (ro as u32) >= c.hi || neg || !strictly_dom(dom, c.bb, c.ii, bb, ii) {
                                     cand_ok[ci] = false;
                                 }
                             }
                         }
                     }
                     Inst::Store { ty, ptr, off, val } => {
-                        if let Some((s, _, ro, neg)) = ptr_root[val.index()] {
-                            let lo = if neg || ro < 0 { 0 } else { ro as u32 };
-                            reject_overlap(&mut cand_ok, s, lo, u32::MAX);
-                        }
-                        if let Some((s, _, _, _)) = ptr_root[ptr.index()] {
-                            if let Some((_, bo)) = ptr_origin[ptr.index()]
-                                && let Some(tot) = bo.checked_add(off as i64)
-                                && tot >= 0
-                                && (tot as u64).saturating_add(ty.bytes() as u64) <= u32::MAX as u64
-                            {
-                                let wlo = tot as u32;
-                                reject_overlap(&mut cand_ok, s, wlo, wlo.saturating_add(ty.bytes()));
-                            } else {
-                                reject_overlap(&mut cand_ok, s, 0, u32::MAX);
-                            }
-                        }
+                        check_store(ptr, off, ty.bytes(), val, &mut cand_ok);
                     }
                     Inst::VecStore { ptr, off, val } => {
-                        if let Some((s, _, ro, neg)) = ptr_root[val.index()] {
-                            let lo = if neg || ro < 0 { 0 } else { ro as u32 };
-                            reject_overlap(&mut cand_ok, s, lo, u32::MAX);
-                        }
-                        if let Some((s, _, _, _)) = ptr_root[ptr.index()] {
-                            if let Some((_, bo)) = ptr_origin[ptr.index()]
-                                && let Some(tot) = bo.checked_add(off as i64)
-                                && tot >= 0
-                                && (tot as u64).saturating_add(16) <= u32::MAX as u64
-                            {
-                                let wlo = tot as u32;
-                                reject_overlap(&mut cand_ok, s, wlo, wlo.saturating_add(16));
-                            } else {
-                                reject_overlap(&mut cand_ok, s, 0, u32::MAX);
-                            }
-                        }
+                        check_store(ptr, off, 16, val, &mut cand_ok);
                     }
                     Inst::MemCpy { dst, src, len } => {
                         if let Some((s, _, _, _)) = ptr_root[dst.index()] {
@@ -2453,7 +2378,10 @@ fn dce_dead_pure_addr_ops(f: &mut SsaFn, ptr_origin: &[Option<(SlotId, i64)>], r
 }
 
 /// Computes a boundary-respecting scalar chunk plan `Vec<(rel_off, Ty)>` covering `[0..len)` capped at `max_chunks`.
-fn plan_copy_chunks(len: u32, cuts: &[u32], max_chunks: usize) -> Option<Vec<(u32, Ty)>> {
+/// When `aligned` is true (memory copies), enforces natural alignment `(cur & (sz-1)) == 0`; when `aligned` is false
+/// (non-escaping mixed-width SROA where each sub-chunk splits to an offset-0 register-promoted scalar slot), packs
+/// greedily without odd-offset fragmentation (e.g. `Result<[u8; N], TryFromSliceError>` `+0` tag + `+1` payload).
+fn plan_chunks(len: u32, cuts: &[u32], max_chunks: usize, aligned: bool) -> Option<Vec<(u32, Ty)>> {
     let mut bounds: Vec<u32> = Vec::with_capacity(cuts.len() + 2);
     bounds.push(0);
     for &c in cuts {
@@ -2471,11 +2399,11 @@ fn plan_copy_chunks(len: u32, cuts: &[u32], max_chunks: usize) -> Option<Vec<(u3
         let end = w[1];
         while cur < end {
             let rem = end - cur;
-            let (sz, ty) = if rem >= 8 && (cur & 7) == 0 {
+            let (sz, ty) = if rem >= 8 && (!aligned || (cur & 7) == 0) {
                 (8, Ty::I64)
-            } else if rem >= 4 && (cur & 3) == 0 {
+            } else if rem >= 4 && (!aligned || (cur & 3) == 0) {
                 (4, Ty::I32)
-            } else if rem >= 2 && (cur & 1) == 0 {
+            } else if rem >= 2 && (!aligned || (cur & 1) == 0) {
                 (2, Ty::I16)
             } else {
                 (1, Ty::I8)
@@ -2490,46 +2418,9 @@ fn plan_copy_chunks(len: u32, cuts: &[u32], max_chunks: usize) -> Option<Vec<(u3
     Some(chunks)
 }
 
-/// Unaligned greedy scalar chunk partition for non-escaping mixed-width `SlotLoad`/`SlotStore`
-/// decomposition (`decompose_mixed_width_slots`). Because every resulting sub-chunk is immediately
-/// split by `split_aggregate_slots` into its own offset-0 scalar slot and promoted to SSA registers
-/// by `mem2reg`, relative alignment inside the dead aggregate slot is irrelevant — avoiding
-/// odd-offset fragmentation on `Result<[u8; N], TryFromSliceError>` (`+0` tag + `+1` payload)!
-fn plan_sroa_chunks(len: u32, cuts: &[u32], max_chunks: usize) -> Option<Vec<(u32, Ty)>> {
-    let mut bounds: Vec<u32> = Vec::with_capacity(cuts.len() + 2);
-    bounds.push(0);
-    for &c in cuts {
-        if c > 0 && c < len {
-            bounds.push(c);
-        }
-    }
-    bounds.push(len);
-    bounds.sort_unstable();
-    bounds.dedup();
-
-    let mut chunks: Vec<(u32, Ty)> = Vec::new();
-    for w in bounds.windows(2) {
-        let mut cur = w[0];
-        let end = w[1];
-        while cur < end {
-            let rem = end - cur;
-            let (sz, ty) = if rem >= 8 {
-                (8, Ty::I64)
-            } else if rem >= 4 {
-                (4, Ty::I32)
-            } else if rem >= 2 {
-                (2, Ty::I16)
-            } else {
-                (1, Ty::I8)
-            };
-            chunks.push((cur, ty));
-            if chunks.len() > max_chunks {
-                return None;
-            }
-            cur += sz;
-        }
-    }
-    Some(chunks)
+#[inline]
+fn plan_copy_chunks(len: u32, cuts: &[u32], max_chunks: usize) -> Option<Vec<(u32, Ty)>> {
+    plan_chunks(len, cuts, max_chunks, true)
 }
 
 /// Phase 2: Scalarizes small `SlotCopy` instructions (non-overlapping `<= 128 B` and overlapping `<= 64 B`) AND
@@ -2851,6 +2742,18 @@ fn scalarize_slot_copies(
 /// `2×I32` for `Span`/`DefId`/`Option<u32>`, `I32` over `2×I16`/`I8`s, `I16` over `2×I8`) into shifted/OR'd sub-loads
 /// and truncated sub-stores on a fine-grained non-overlapping sub-chunk partition so `split_aggregate_slots` +
 /// `mem2reg` promote every sub-field directly into registers!
+fn interval_component<T>(ivs: &[T], start: usize, lo_hi: impl Fn(&T) -> (u32, u32)) -> (u32, u32, usize) {
+    let (comp_lo, mut comp_hi) = lo_hi(&ivs[start]);
+    let mut j = start + 1;
+    while j < ivs.len() {
+        let (lo, hi) = lo_hi(&ivs[j]);
+        if lo >= comp_hi { break; }
+        comp_hi = comp_hi.max(hi);
+        j += 1;
+    }
+    (comp_lo, comp_hi, j)
+}
+
 fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) -> usize {
     let ns = f.slots.len();
     // `(lo, hi, kind, ty)`: `0 = load`, `1 = store`, `2 = copy`.
@@ -2892,15 +2795,7 @@ fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) ->
 
         let mut i = 0usize;
         while i < ivs.len() {
-            let comp_lo = ivs[i].0;
-            let mut comp_hi = ivs[i].1;
-            let mut j = i + 1;
-            while j < ivs.len() && ivs[j].0 < comp_hi {
-                if ivs[j].1 > comp_hi {
-                    comp_hi = ivs[j].1;
-                }
-                j += 1;
-            }
+            let (comp_lo, comp_hi, j) = interval_component(&ivs, i, |&(lo, hi, _, _)| (lo, hi));
             let comp = &ivs[i..j];
             i = j;
 
@@ -2972,7 +2867,7 @@ fn decompose_mixed_width_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) ->
                 }
             }
             let max_chunks = if sz <= 16 { 8 } else { 12 };
-            let Some(rel_chunks) = plan_sroa_chunks(sz, &rel_cuts, max_chunks) else {
+            let Some(rel_chunks) = plan_chunks(sz, &rel_cuts, max_chunks, false) else {
                 continue;
             };
 
@@ -3443,15 +3338,7 @@ fn split_aggregate_slots(f: &mut SsaFn, esc_ranges: &[Vec<(u32, u32)>]) -> usize
 
         let mut i = 0usize;
         while i < ivs.len() {
-            let comp_lo = ivs[i].0;
-            let mut comp_hi = ivs[i].1;
-            let mut j = i + 1;
-            while j < ivs.len() && ivs[j].0 < comp_hi {
-                if ivs[j].1 > comp_hi {
-                    comp_hi = ivs[j].1;
-                }
-                j += 1;
-            }
+            let (comp_lo, comp_hi, j) = interval_component(&ivs, i, |&(lo, hi, _)| (lo, hi));
             let comp = &ivs[i..j];
             i = j;
 
@@ -4048,15 +3935,7 @@ fn promote_uncaptured_escaped_fields(
         ivs.sort_unstable_by_key(|&(lo, hi, _, _)| (lo, hi));
         let mut i = 0usize;
         while i < ivs.len() {
-            let comp_lo = ivs[i].0;
-            let mut comp_hi = ivs[i].1;
-            let mut j = i + 1;
-            while j < ivs.len() && ivs[j].0 < comp_hi {
-                if ivs[j].1 > comp_hi {
-                    comp_hi = ivs[j].1;
-                }
-                j += 1;
-            }
+            let (comp_lo, comp_hi, j) = interval_component(ivs, i, |&(lo, hi, _, _)| (lo, hi));
             let comp = &ivs[i..j];
             i = j;
 
@@ -4358,10 +4237,32 @@ fn promote_uncaptured_escaped_fields(
 
     cands.len()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "aarch64")]
+    fn jit_load_natives(fns: Vec<(&str, concorde_codegen::ir::NativeFn)>) -> concorde_codegen::jit::JitImage {
+        use concorde_codegen::{ir::{Caps, ModuleBuf}, jit::{JitConfig, JitImage}};
+        let ctx = concorde_gpu::MetalContext::host_only();
+        let n = fns.len();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: n.max(1), blocks: n.max(1) }).unwrap();
+        m.n_funcs = n;
+        for (i, (name, nf)) in fns.into_iter().enumerate() {
+            m.names.push(name.into());
+            m.exports.push((name.into(), i as u32));
+            m.native_fns.push(Some(nf));
+        }
+        JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).expect("JIT load")
+    }
+    use crate::ir::CallInfo;
+    fn new_blocks<const N: usize>(f: &mut SsaFn) -> [BlockId; N] { core::array::from_fn(|_| f.new_block()) }
+    fn new_vals<const N: usize>(f: &mut SsaFn, ty: Ty) -> [Val; N] { core::array::from_fn(|_| f.new_val(ty)) }
+    fn mk_call(target: CallTarget, args: Vec<(AbiReg, Ty, Val)>, rets: Vec<(AbiReg, Ty, Val)>) -> Inst {
+        Inst::Call(Box::new(CallInfo { target, args, rets, lpad: None, lpad_catch: false }))
+    }
+    fn mk_call_lp(target: CallTarget, args: Vec<(AbiReg, Ty, Val)>, rets: Vec<(AbiReg, Ty, Val)>, lpad: BlockId, lpad_catch: bool) -> Inst {
+        Inst::Call(Box::new(CallInfo { target, args, rets, lpad: Some(lpad), lpad_catch }))
+    }
 
     /// Exact `#1844` `try_gate_cfg` regression: a 3-hop pointer-to-pointer-to-pointer chain
     /// (`slot_name <- x0; p_name = &slot_name; slot_pred <- p_name; p_pred = &slot_pred; slot_env <- p_pred;
@@ -4373,54 +4274,30 @@ mod tests {
         let b0 = f.new_block();
         let x0 = f.new_val(Ty::I64);
         f.params.push((AbiReg::Gpr(0), Ty::I64, x0));
-
-        let slot_tmp = f.new_slot(8, 8, 0);
-        let slot_name = f.new_slot(8, 8, 16);
-        let slot_pred = f.new_slot(8, 8, 32);
+        let (slot_tmp, slot_name, slot_pred) = (f.new_slot(8, 8, 0), f.new_slot(8, 8, 16), f.new_slot(8, 8, 32));
         let slot_env = f.new_slot(8, 8, 48);
-
-        let p_tmp = f.new_val(Ty::Ptr);
-        let v_tmp = f.new_val(Ty::I64);
-        let p_name = f.new_val(Ty::Ptr);
-        let p_pred = f.new_val(Ty::Ptr);
-        let p_env = f.new_val(Ty::Ptr);
-        let call_ret = f.new_val(Ty::I64);
-        let out = f.new_val(Ty::I64);
-
+        let (p_tmp, v_tmp) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64));
+        let [p_name, p_pred, p_env] = new_vals(&mut f, Ty::Ptr);
+        let [call_ret, out] = new_vals(&mut f, Ty::I64);
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: x0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-            // Non-escaping local load via `StackAddr` to force `rewrites > 0` and exercise `dce_dead_pure_addr_ops`.
             Inst::SlotStore { ty: Ty::I64, slot: slot_tmp, off: 0, val: x0 },
             Inst::StackAddr { dst: p_tmp, slot: slot_tmp, off: 0 },
             Inst::Load { dst: v_tmp, ty: Ty::I64, ptr: p_tmp, off: 0 },
-            // 3-hop transitive escape chain into `Call(p_env)`:
             Inst::SlotStore { ty: Ty::I64, slot: slot_name, off: 0, val: x0 },
             Inst::StackAddr { dst: p_name, slot: slot_name, off: 0 },
             Inst::SlotStore { ty: Ty::Ptr, slot: slot_pred, off: 0, val: p_name },
             Inst::StackAddr { dst: p_pred, slot: slot_pred, off: 0 },
             Inst::SlotStore { ty: Ty::Ptr, slot: slot_env, off: 0, val: p_pred },
             Inst::StackAddr { dst: p_env, slot: slot_env, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(1),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_env)],
-                rets: vec![(AbiReg::Gpr(0), Ty::I64, call_ret)],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(1), vec![(AbiReg::Gpr(0), Ty::Ptr, p_env)], vec![(AbiReg::Gpr(0), Ty::I64, call_ret)]),
             Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: call_ret, rhs: v_tmp },
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
-
         let rewrites = run(&mut f);
         assert!(rewrites > 0, "expected slot_tmp StackAddr load to be rewritten");
         f.verify().expect("SSA valid after SROA");
-
-        let has_store_to = |sid: SlotId| {
-            f.blocks[b0.index()]
-                .insts
-                .iter()
-                .any(|inst| matches!(*inst, Inst::SlotStore { slot, off: 0, .. } if slot == sid))
-        };
+        let has_store_to = |sid: SlotId| { f.blocks[b0.index()] .insts .iter() .any(|inst| matches!(*inst, Inst::SlotStore { slot, off: 0, .. } if slot == sid)) };
         assert!(has_store_to(slot_name), "slot_name store must survive (reachable via 3-hop escape)");
         assert!(has_store_to(slot_pred), "slot_pred store must survive (reachable via 2-hop escape)");
         assert!(has_store_to(slot_env), "slot_env store must survive (reachable via 1-hop escape)");
@@ -4429,15 +4306,9 @@ mod tests {
     #[test]
     fn sroa_propagates_uniform_phi_stack_addr_into_slot_load() {
         let mut f = SsaFn::new(0, "phi_sroa".into());
-        let b0 = f.new_block();
-        let b1 = f.new_block();
-        let b2 = f.new_block();
-        let b3 = f.new_block();
-        let cond = f.new_val(Ty::I8);
-        let x = f.new_val(Ty::I64);
-        let p1 = f.new_val(Ty::Ptr);
-        let p2 = f.new_val(Ty::Ptr);
-        let pm = f.new_val(Ty::Ptr);
+        let [b0, b1, b2, b3] = new_blocks(&mut f);
+        let (cond, x) = (f.new_val(Ty::I8), f.new_val(Ty::I64));
+        let [p1, p2, pm] = new_vals(&mut f, Ty::Ptr);
         let ld = f.new_val(Ty::I64);
         let sl = f.new_slot(16, 8, 0);
         f.params = vec![(AbiReg::Gpr(0), Ty::I8, cond), (AbiReg::Gpr(1), Ty::I64, x)];
@@ -4454,7 +4325,6 @@ mod tests {
         f.blocks[b3.index()].phis = vec![Phi { dst: pm, ty: Ty::Ptr, args: vec![(b1, p1), (b2, p2)] }];
         f.blocks[b3.index()].insts = vec![Inst::Load { dst: ld, ty: Ty::I64, ptr: pm, off: 0 }];
         f.blocks[b3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ld)]);
-
         assert!(run(&mut f) > 0);
         f.verify().expect("valid SSA after Phi StackAddr SROA");
         assert!(f.blocks[b3.index()].insts.iter().any(|i| matches!(i, Inst::SlotLoad { dst, .. } if *dst == ld)));
@@ -4462,25 +4332,13 @@ mod tests {
 
     #[test]
     fn sroa_scalarizes_24b_32b_slotcopy_and_sret_memcpy_to_zero_stack_bytes_and_executes_jit() {
-        // Part A: `SsaFn` 32B struct temp copied via `SlotCopy` (`s0 -> s1`), overlapping self-`SlotCopy`
-        // (`s1[8..24] <- s1[0..16]`), and one-sided sret `MemCpy(out_ptr, &s1, 32)` dissolves to 0 stack bytes!
         let mut f = SsaFn::new(0, "sret_32b_elision".into());
         let b0 = f.new_block();
         let out_ptr = f.new_val(Ty::Ptr);
-        let a = f.new_val(Ty::I64);
-        let b = f.new_val(Ty::I64);
-        let c = f.new_val(Ty::I64);
-        let d = f.new_val(Ty::I64);
+        let [a, b, c, d] = new_vals(&mut f, Ty::I64);
         let p_s1 = f.new_val(Ty::Ptr);
-        let s0 = f.new_slot(32, 8, 0);
-        let s1 = f.new_slot(32, 8, 32);
-        f.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, out_ptr),
-            (AbiReg::Gpr(1), Ty::I64, a),
-            (AbiReg::Gpr(2), Ty::I64, b),
-            (AbiReg::Gpr(3), Ty::I64, c),
-            (AbiReg::Gpr(4), Ty::I64, d),
-        ];
+        let (s0, s1) = (f.new_slot(32, 8, 0), f.new_slot(32, 8, 32));
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, out_ptr), (AbiReg::Gpr(1), Ty::I64, a), (AbiReg::Gpr(2), Ty::I64, b), (AbiReg::Gpr(3), Ty::I64, c), (AbiReg::Gpr(4), Ty::I64, d)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: out_ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(1) },
@@ -4492,38 +4350,23 @@ mod tests {
             Inst::SlotStore { ty: Ty::I64, slot: s0, off: 16, val: c },
             Inst::SlotStore { ty: Ty::I64, slot: s0, off: 24, val: d },
             Inst::SlotCopy { dst_slot: s1, dst_off: 0, src_slot: s0, src_off: 0, len: 32 },
-            // Overlapping self-copy: `[8..24] <- [0..16]`, leaving `[a, a, b, d]`!
             Inst::SlotCopy { dst_slot: s1, dst_off: 8, src_slot: s1, src_off: 0, len: 16 },
             Inst::StackAddr { dst: p_s1, slot: s1, off: 0 },
             Inst::MemCpy { dst: out_ptr, src: p_s1, len: 32 },
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![]);
-
         assert!(run(&mut f) > 0);
         crate::mem2reg::run(&mut f);
         crate::mem_opt::run(&mut f);
         f.verify().expect("valid SSA after 32B SlotCopy + sret MemCpy SROA");
         assert!(
-            !f.blocks[0].insts.iter().any(|i| matches!(
-                i,
-                Inst::SlotCopy { .. } | Inst::MemCpy { .. } | Inst::SlotLoad { .. } | Inst::SlotStore { .. } | Inst::StackAddr { .. }
-            )),
+            !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotCopy { .. } | Inst::MemCpy { .. } | Inst::SlotLoad { .. } | Inst::SlotStore { .. } | Inst::StackAddr { .. })),
             "all temp stack ops must dissolve to direct Stores: {:?}",
             f.blocks[0].insts
         );
         assert!(f.slots.iter().all(|s| s.dead), "all stack slots must be dead (0 stack bytes!)");
-        let stores: Vec<(i32, Val)> = f.blocks[0]
-            .insts
-            .iter()
-            .filter_map(|i| match *i {
-                Inst::Store { ty: Ty::I64, ptr, off, val } if ptr == out_ptr => Some((off, val)),
-                _ => None,
-            })
-            .collect();
+        let stores: Vec<(i32, Val)> = f.blocks[0].insts.iter().filter_map(|i| match *i { Inst::Store { ty: Ty::I64, ptr, off, val } if ptr == out_ptr => Some((off, val)), _ => None, }).collect();
         assert_eq!(stores, vec![(0, a), (8, a), (16, b), (24, d)]);
-
-        // Part B: End-to-end live Apple Silicon `MAP_JIT` execution of a 24B struct copied through a temp slot
-        // and returned via sret `OP_COPYN` -> 0-byte stack frame & bit-exact output!
         #[cfg(target_arch = "aarch64")]
         {
             use concorde_codegen::builder::FuncBuilder;
@@ -4532,7 +4375,6 @@ mod tests {
             use concorde_codegen::opcodes::*;
             use concorde_codegen::patch::sym_hash;
             use concorde_gpu::MetalContext;
-
             let ctx = MetalContext::host_only();
             let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 2, blocks: 8 }).unwrap();
             let fid = m.declare_func();
@@ -4559,17 +4401,10 @@ mod tests {
                 b.ret();
                 b.finish();
             }
-
             let stats = crate::optimize_module(&mut m, crate::OptConfig::for_mode(3));
             assert_eq!(stats.native_fns, 1);
             let nf = m.native_fns[0].as_ref().expect("native fn");
-            // Frameless leaf: 0 stack bytes allocated!
-            assert!(
-                nf.unwind.frameless && !nf.words.iter().any(|&w| (w & 0xFF00_03FF) == 0xD100_03FF),
-                "24B temp SlotCopy + sret MemCpy must dissolve to 0 stack bytes! words={:08x?}",
-                nf.words
-            );
-
+            assert!(nf.unwind.frameless && !nf.words.iter().any(|&w| (w & 0xFF00_03FF) == 0xD100_03FF), "24B temp SlotCopy + sret MemCpy must dissolve to 0 stack bytes! words={:08x?}", nf.words);
             let jit = JitImage::load(&m, JitConfig::default()).expect("JIT load");
             let addr = jit.fn_addr(sym_hash("_w67_sret24")).expect("sym");
             let fptr: extern "C" fn(*mut [u64; 3], u64, u64, u64) = unsafe { std::mem::transmute(addr as *const ()) };
@@ -4581,25 +4416,13 @@ mod tests {
 
     #[test]
     fn wave71_mixed_width_span_option_sroa_promotes_to_zero_stack_bytes_live_jit() {
-        // Part A: `SsaFn` mixed-width `4B + 4B -> 8B` (`Span` pack) and `8B -> 4B + 2B + 2B` (unpack) dissolves
-        // completely to 0 stack slots via `decompose_mixed_width_slots` + `split_aggregate_slots` + `mem2reg`!
         let mut f = SsaFn::new(0, "w71_mixed_width_span".into());
         let b0 = f.new_block();
-        let lo = f.new_val(Ty::I32);
-        let hi = f.new_val(Ty::I32);
-        let packed = f.new_val(Ty::I64);
-        let out_lo = f.new_val(Ty::I32);
-        let out_hi_lo16 = f.new_val(Ty::I16);
-        let out_hi_hi16 = f.new_val(Ty::I16);
-        let z0 = f.new_val(Ty::I64);
-        let z1 = f.new_val(Ty::I64);
-        let z2 = f.new_val(Ty::I64);
-        let sh1 = f.new_val(Ty::I64);
-        let sh2 = f.new_val(Ty::I64);
-        let t1 = f.new_val(Ty::I64);
-        let res = f.new_val(Ty::I64);
-        let s_pack = f.new_slot(8, 8, 0);
-        let s_unpack = f.new_slot(8, 8, 8);
+        let [lo, hi] = new_vals(&mut f, Ty::I32);
+        let (packed, out_lo) = (f.new_val(Ty::I64), f.new_val(Ty::I32));
+        let [out_hi_lo16, out_hi_hi16] = new_vals(&mut f, Ty::I16);
+        let [z0, z1, z2, sh1, sh2, t1, res] = new_vals(&mut f, Ty::I64);
+        let (s_pack, s_unpack) = (f.new_slot(8, 8, 0), f.new_slot(8, 8, 8));
         f.params = vec![(AbiReg::Gpr(0), Ty::I32, lo), (AbiReg::Gpr(1), Ty::I32, hi)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: lo, ty: Ty::I32, reg: AbiReg::Gpr(0) },
@@ -4620,24 +4443,13 @@ mod tests {
             Inst::IntBin { dst: res, ty: Ty::I64, op: IntBinOp::Or, lhs: t1, rhs: sh2 },
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
-
         assert!(run(&mut f) > 0);
         crate::mem2reg::run(&mut f);
         crate::gvn::run(&mut f, 3);
         crate::mem_opt::run(&mut f);
         f.verify().expect("valid SSA after mixed-width SROA + mem2reg + gvn");
-        assert!(
-            !f.blocks[0]
-                .insts
-                .iter()
-                .any(|i| matches!(i, Inst::SlotLoad { .. } | Inst::SlotStore { .. } | Inst::StackAddr { .. })),
-            "mixed-width Span/Option slots must promote completely to registers: {:?}",
-            f.blocks[0].insts
-        );
+        assert!(!f.blocks[0] .insts .iter() .any(|i| matches!(i, Inst::SlotLoad { .. } | Inst::SlotStore { .. } | Inst::StackAddr { .. })), "mixed-width Span/Option slots must promote completely to registers: {:?}", f.blocks[0].insts);
         assert!(f.slots.iter().all(|s| s.dead), "all mixed-width stack slots must be dead (0 stack bytes!)");
-
-        // Part B: End-to-end live Apple Silicon `MAP_JIT` execution of a mixed-width `4B + 4B + 8B` `Span`/`Option<u32>`
-        // function -> 0 stack bytes (`frameless`, 0 `sub sp`) & bit-exact output!
         #[cfg(target_arch = "aarch64")]
         {
             use concorde_codegen::builder::FuncBuilder;
@@ -4646,7 +4458,6 @@ mod tests {
             use concorde_codegen::opcodes::*;
             use concorde_codegen::patch::sym_hash;
             use concorde_gpu::MetalContext;
-
             let ctx = MetalContext::host_only();
             let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 2, blocks: 8 }).unwrap();
             let fid = m.declare_func();
@@ -4659,7 +4470,6 @@ mod tests {
                 let hi = b.param(TY_I32, 1);
                 let mask = b.param(TY_I32, 2);
                 let tag8 = b.param(TY_I8, 3);
-                // Slot 0 (`Span`): store `lo: u32` @+0, `hi: u32` @+4, load packed `u64` @+0.
                 let s_span = b.slot_bytes(8, 8);
                 let p_span = b.slot(TY_PTR);
                 b.frame_addr(p_span, s_span);
@@ -4667,8 +4477,6 @@ mod tests {
                 b.store(TY_I32, p_span, hi, 4);
                 let packed = b.slot(TY_I64);
                 b.load(TY_I64, packed, p_span, 0);
-                // Slot 1 (`Option<u32>` / unpacked `Span`): store packed `u64` @+0, overwrite low byte with `tag8`,
-                // read back `u32` @+0 and `u32` @+4, transform, and repack as `u64`!
                 let s_opt = b.slot_bytes(8, 8);
                 let p_opt = b.slot(TY_PTR);
                 b.frame_addr(p_opt, s_opt);
@@ -4690,20 +4498,13 @@ mod tests {
                 b.ret_val(TY_I64, out64);
                 b.finish();
             }
-
             let stats = crate::optimize_module(&mut m, crate::OptConfig::for_mode(3));
             assert_eq!(stats.native_fns, 1);
             let nf = m.native_fns[0].as_ref().expect("native fn");
-            assert!(
-                nf.unwind.frameless && !nf.words.iter().any(|&w| (w & 0xFF00_03FF) == 0xD100_03FF),
-                "mixed-width 4B+4B+8B Span/Option function must promote to 0 stack bytes! words={:08x?}",
-                nf.words
-            );
-
+            assert!(nf.unwind.frameless && !nf.words.iter().any(|&w| (w & 0xFF00_03FF) == 0xD100_03FF), "mixed-width 4B+4B+8B Span/Option function must promote to 0 stack bytes! words={:08x?}", nf.words);
             let jit = JitImage::load(&m, JitConfig::default()).expect("JIT load");
             let addr = jit.fn_addr(sym_hash("_w71_mixed_width_span")).expect("sym");
-            let fptr: extern "C" fn(u32, u32, u32, u8) -> u64 =
-                unsafe { std::mem::transmute(addr as *const ()) };
+            let fptr: extern "C" fn(u32, u32, u32, u8) -> u64 = unsafe { std::mem::transmute(addr as *const ()) };
             for &(lo_v, hi_v, mask_v, tag_v) in &[
                 (0x1234_5678u32, 0x9ABC_DEF0u32, 0x0F0F_F0F0u32, 0xAAu8),
                 (0xFFFF_FFFFu32, 0x8000_0001u32, 0xDEAD_BEEFu32, 0x00u8),
@@ -4713,11 +4514,7 @@ mod tests {
                 patched_lo ^= mask_v;
                 let expected_hi = hi_v.wrapping_add(mask_v);
                 let expected = (patched_lo as u64) | ((expected_hi as u64) << 32);
-                assert_eq!(
-                    fptr(lo_v, hi_v, mask_v, tag_v),
-                    expected,
-                    "bit-exact mismatch for ({lo_v:#x}, {hi_v:#x}, {mask_v:#x}, {tag_v:#x})"
-                );
+                assert_eq!(fptr(lo_v, hi_v, mask_v, tag_v), expected, "bit-exact mismatch for ({lo_v:#x}, {hi_v:#x}, {mask_v:#x}, {tag_v:#x})");
             }
         }
     }
@@ -4730,72 +4527,40 @@ mod tests {
         let mut f = SsaFn::new(0, "_w75_arena_56b".into());
         let b0 = f.new_block();
         let dst_ptr = f.new_val(Ty::Ptr);
-        let x0 = f.new_val(Ty::I64);
-        let x1 = f.new_val(Ty::I64);
-        f.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, dst_ptr),
-            (AbiReg::Gpr(1), Ty::I64, x0),
-            (AbiReg::Gpr(2), Ty::I64, x1),
-        ];
-        let slot_a = f.new_slot(56, 8, 0);
-        let slot_b = f.new_slot(56, 8, 56);
-        let p_a = f.new_val(Ty::Ptr);
-        let p_b = f.new_val(Ty::Ptr);
-
+        let [x0, x1] = new_vals(&mut f, Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, dst_ptr), (AbiReg::Gpr(1), Ty::I64, x0), (AbiReg::Gpr(2), Ty::I64, x1)];
+        let (slot_a, slot_b) = (f.new_slot(56, 8, 0), f.new_slot(56, 8, 56));
+        let [p_a, p_b] = new_vals(&mut f, Ty::Ptr);
         let mut insts = vec![
             Inst::Param { dst: dst_ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: x0, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::Param { dst: x1, ty: Ty::I64, reg: AbiReg::Gpr(2) },
         ];
-        // Write 7 I64 fields into `slot_a` (like `intern_predicate` constructing a 56B `Predicate`).
         for k in 0..7u32 {
             let v = f.new_val(Ty::I64);
             let base = if (k & 1) == 0 { x0 } else { x1 };
             insts.push(Inst::IntBinImm { dst: v, ty: Ty::I64, op: IntBinOp::Add, lhs: base, imm: (k as u64) * 10 });
             insts.push(Inst::SlotStore { ty: Ty::I64, slot: slot_a, off: k * 8, val: v });
         }
-        // Bounce `slot_a -> slot_b` (56B) then `slot_b -> dst_ptr` (56B) like inlined `middle::Arena::alloc`!
         insts.push(Inst::StackAddr { dst: p_a, slot: slot_a, off: 0 });
         insts.push(Inst::StackAddr { dst: p_b, slot: slot_b, off: 0 });
         insts.push(Inst::MemCpy { dst: p_b, src: p_a, len: 56 });
         insts.push(Inst::MemCpy { dst: dst_ptr, src: p_b, len: 56 });
         f.blocks[b0.index()].insts = insts;
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, dst_ptr)]);
-
         assert!(run_with_attrs(&mut f, None) > 0);
         crate::mem2reg::run(&mut f);
         crate::gvn::run(&mut f, 3);
         f.verify().expect("valid SSA after Wave 75 56B copy-elision + SROA");
-
         assert!(f.slots[slot_b.index()].dead, "bounce slot_b (56B) must be completely eliminated!");
-        assert!(
-            !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::MemCpy { .. } | Inst::SlotCopy { .. })),
-            "both 56B copies must collapse straight into direct dst stores: {:?}",
-            f.blocks[0].insts
-        );
-
+        assert!(!f.blocks[0].insts.iter().any(|i| matches!(i, Inst::MemCpy { .. } | Inst::SlotCopy { .. })), "both 56B copies must collapse straight into direct dst stores: {:?}", f.blocks[0].insts);
         #[cfg(target_arch = "aarch64")]
         {
-            use concorde_codegen::ir::{Caps, ModuleBuf};
-            use concorde_codegen::jit::{JitConfig, JitImage};
             use concorde_codegen::patch::sym_hash;
-            use concorde_gpu::MetalContext;
-
             let nf = crate::emit_a64::compile_fn(&f).expect("compile _w75_arena_56b");
-            assert!(
-                nf.unwind.frameless && nf.unwind.frame_bytes == 0,
-                "56B Arena::alloc copy-elision must produce 0-byte frameless leaf! frame={}",
-                nf.unwind.frame_bytes
-            );
-            let ctx = MetalContext::host_only();
-            let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 1, blocks: 1 }).unwrap();
-            m.n_funcs = 1;
-            m.names = vec!["_w75_arena_56b".into()];
-            m.exports = vec![("_w75_arena_56b".into(), 0)];
-            m.native_fns = vec![Some(nf)];
-            let jit = JitImage::load(&m, JitConfig::default()).expect("JIT load");
-            let fun: extern "C" fn(*mut u64, u64, u64) -> *mut u64 =
-                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w75_arena_56b")).unwrap() as usize) };
+            assert!(nf.unwind.frameless && nf.unwind.frame_bytes == 0, "56B Arena::alloc copy-elision must produce 0-byte frameless leaf! frame={}", nf.unwind.frame_bytes);
+            let jit = jit_load_natives(vec![("_w75_arena_56b", nf)]);
+            let fun: extern "C" fn(*mut u64, u64, u64) -> *mut u64 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w75_arena_56b")).unwrap() as usize) };
             let mut out = [0u64; 7];
             let ret = fun(out.as_mut_ptr(), 100, 1000);
             assert_eq!(ret, out.as_mut_ptr());
@@ -4805,70 +4570,35 @@ mod tests {
 
     #[test]
     fn wave76_preserves_opaque_64b_slotcopy_without_gpr_explosion() {
-        // Opaque 64B `SlotCopy(s1, 0, s0, 0, 64)` with zero scalar field accesses MUST stay a compact NEON
-        // `SlotCopy` instead of exploding into 8 scalar `I64` loads+stores that spill callee-saved `x20..x27`!
         let mut f = SsaFn::new(0, "_w76_opaque_64b".into());
         let b0 = f.new_block();
-        let src_p = f.new_val(Ty::Ptr);
-        let dst_p = f.new_val(Ty::Ptr);
-        let s0 = f.new_slot(64, 8, 0);
-        let s1 = f.new_slot(64, 8, 64);
-        let p0 = f.new_val(Ty::Ptr);
-        let p1 = f.new_val(Ty::Ptr);
+        let [src_p, dst_p] = new_vals(&mut f, Ty::Ptr);
+        let (s0, s1) = (f.new_slot(64, 8, 0), f.new_slot(64, 8, 64));
+        let [p0, p1] = new_vals(&mut f, Ty::Ptr);
         f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, src_p), (AbiReg::Gpr(1), Ty::Ptr, dst_p)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: src_p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: dst_p, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
             Inst::StackAddr { dst: p0, slot: s0, off: 0 },
             Inst::StackAddr { dst: p1, slot: s1, off: 0 },
-            // Escaping call keeps s0/s1 opaque across call so copy-elision cannot eliminate s1.
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(1),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p0)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(1), vec![(AbiReg::Gpr(0), Ty::Ptr, p0)], vec![]),
             Inst::SlotCopy { dst_slot: s1, dst_off: 0, src_slot: s0, src_off: 0, len: 64 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(2),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p1), (AbiReg::Gpr(1), Ty::Ptr, p0), (AbiReg::Gpr(2), Ty::Ptr, dst_p)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(2), vec![(AbiReg::Gpr(0), Ty::Ptr, p1), (AbiReg::Gpr(1), Ty::Ptr, p0), (AbiReg::Gpr(2), Ty::Ptr, dst_p)], vec![]),
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![]);
-
         let _ = run(&mut f);
         f.verify().expect("valid SSA");
-        assert!(
-            f.blocks[0].insts.iter().any(|i| matches!(*i, Inst::SlotCopy { len: 64, .. })),
-            "opaque 64B SlotCopy must NOT be shredded into 8 scalar GPRs: {:?}",
-            f.blocks[0].insts
-        );
+        assert!(f.blocks[0].insts.iter().any(|i| matches!(*i, Inst::SlotCopy { len: 64, .. })), "opaque 64B SlotCopy must NOT be shredded into 8 scalar GPRs: {:?}", f.blocks[0].insts);
     }
 
     #[test]
     fn wave83_cross_block_ptr_temp_and_const_loadidx_storeidx_dissolve_slots() {
-        // 1. Cross-block `slot_ptr` forwarding across single-pred branch (`Option`/`&self` temp pattern) +
-        // 2. Constant-index `StoreIdx`/`LoadIdx` on a local `[u64; 2]` stack array slot.
         let mut f = SsaFn::new(0, "_w83_sroa_xblock_loadidx".into());
-        let b0 = f.new_block();
-        let b1 = f.new_block();
-        let b2 = f.new_block();
-        let cond = f.new_val(Ty::I64);
-        let x = f.new_val(Ty::I64);
-        let c1 = f.new_val(Ty::I64);
-        let s_opt = f.new_slot(16, 8, 0);
-        let s_ptr_tmp = f.new_slot(8, 8, 16);
-        let s_arr = f.new_slot(16, 8, 24);
-        let p_opt = f.new_val(Ty::Ptr);
-        let p_arr = f.new_val(Ty::Ptr);
-        let p_loaded = f.new_val(Ty::Ptr);
-        let v_opt = f.new_val(Ty::I64);
-        let v_arr = f.new_val(Ty::I64);
-        let sum = f.new_val(Ty::I64);
+        let [b0, b1, b2] = new_blocks(&mut f);
+        let [cond, x, c1] = new_vals(&mut f, Ty::I64);
+        let (s_opt, s_ptr_tmp, s_arr) = (f.new_slot(16, 8, 0), f.new_slot(8, 8, 16), f.new_slot(16, 8, 24));
+        let [p_opt, p_arr, p_loaded] = new_vals(&mut f, Ty::Ptr);
+        let [v_opt, v_arr, sum] = new_vals(&mut f, Ty::I64);
         f.params = vec![(AbiReg::Gpr(0), Ty::I64, cond), (AbiReg::Gpr(1), Ty::I64, x)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: cond, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -4880,8 +4610,7 @@ mod tests {
             Inst::StackAddr { dst: p_arr, slot: s_arr, off: 0 },
             Inst::StoreIdx { ty: Ty::I64, base: p_arr, idx: c1, scale: 3, val: x },
         ];
-        f.blocks[b0.index()].term =
-            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: cond, imm: 0, then_bb: b1, else_bb: b2 };
+        f.blocks[b0.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: cond, imm: 0, then_bb: b1, else_bb: b2 };
         f.blocks[b1.index()].insts = vec![
             Inst::SlotLoad { dst: p_loaded, ty: Ty::Ptr, slot: s_ptr_tmp, off: 0 },
             Inst::Load { dst: v_opt, ty: Ty::I64, ptr: p_loaded, off: 8 },
@@ -4890,14 +4619,9 @@ mod tests {
         ];
         f.blocks[b1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
         f.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, x)]);
-
         assert!(run(&mut f) > 0);
         f.verify().expect("valid SSA after SROA");
-        assert!(
-            !f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::StackAddr { .. })),
-            "both s_opt (via cross-block ptr temp) and s_arr (via const LoadIdx/StoreIdx) must dissolve with 0 StackAddr: {:?}",
-            f.blocks
-        );
+        assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::StackAddr { .. })), "both s_opt (via cross-block ptr temp) and s_arr (via const LoadIdx/StoreIdx) must dissolve with 0 StackAddr: {:?}", f.blocks);
         let promoted = crate::mem2reg::run(&mut f);
         assert!(promoted >= 2, "expected both s_opt[8] and s_arr[8] to promote in mem2reg, got {promoted}");
         f.verify().expect("valid SSA after mem2reg");
@@ -4905,28 +4629,13 @@ mod tests {
 
     #[test]
     fn wave84_single_write_ptr_temp_dissolves_across_loop_and_diamond() {
-        // Single-write pointer temp (`LockGuard`/`RawTable::find` pattern): `s_ptr_tmp = StackAddr(s_data)` in `b0`,
-        // loaded inside a 2-pred loop `b_hdr` AND after a multi-pred diamond `b_exit` -> dissolves completely!
         let mut f = SsaFn::new(0, "_w84_sole_ptr_temp_loop".into());
-        let b0 = f.new_block();
-        let b_hdr = f.new_block();
-        let b_body = f.new_block();
-        let b_exit = f.new_block();
-        let n = f.new_val(Ty::I64);
-        let init_x = f.new_val(Ty::I64);
-        let c0 = f.new_val(Ty::I64);
-        let iv = f.new_val(Ty::I64);
-        let acc = f.new_val(Ty::I64);
-        let next_iv = f.new_val(Ty::I64);
-        let next_acc = f.new_val(Ty::I64);
-        let s_data = f.new_slot(16, 8, 0);
-        let s_ptr_tmp = f.new_slot(8, 8, 16);
-        let p_data = f.new_val(Ty::Ptr);
-        let p_in_loop = f.new_val(Ty::Ptr);
-        let v_in_loop = f.new_val(Ty::I64);
-        let p_at_exit = f.new_val(Ty::Ptr);
-        let v_at_exit = f.new_val(Ty::I64);
-        let ret_v = f.new_val(Ty::I64);
+        let [b0, b_hdr, b_body, b_exit] = new_blocks(&mut f);
+        let [n, init_x, c0, iv, acc, next_iv, next_acc] = new_vals(&mut f, Ty::I64);
+        let (s_data, s_ptr_tmp) = (f.new_slot(16, 8, 0), f.new_slot(8, 8, 16));
+        let [p_data, p_in_loop] = new_vals(&mut f, Ty::Ptr);
+        let (v_in_loop, p_at_exit) = (f.new_val(Ty::I64), f.new_val(Ty::Ptr));
+        let [v_at_exit, ret_v] = new_vals(&mut f, Ty::I64);
         f.params = vec![(AbiReg::Gpr(0), Ty::I64, n), (AbiReg::Gpr(1), Ty::I64, init_x)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -4937,12 +4646,8 @@ mod tests {
             Inst::SlotStore { ty: Ty::Ptr, slot: s_ptr_tmp, off: 0, val: p_data },
         ];
         f.blocks[b0.index()].term = Terminator::Jump(b_hdr);
-        f.blocks[b_hdr.index()].phis = vec![
-            Phi { dst: iv, ty: Ty::I64, args: vec![(b0, c0), (b_body, next_iv)] },
-            Phi { dst: acc, ty: Ty::I64, args: vec![(b0, c0), (b_body, next_acc)] },
-        ];
-        f.blocks[b_hdr.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n, then_bb: b_body, else_bb: b_exit };
+        f.blocks[b_hdr.index()].phis = vec![Phi { dst: iv, ty: Ty::I64, args: vec![(b0, c0), (b_body, next_iv)] }, Phi { dst: acc, ty: Ty::I64, args: vec![(b0, c0), (b_body, next_acc)] }];
+        f.blocks[b_hdr.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n, then_bb: b_body, else_bb: b_exit };
         f.blocks[b_body.index()].insts = vec![
             Inst::SlotLoad { dst: p_in_loop, ty: Ty::Ptr, slot: s_ptr_tmp, off: 0 },
             Inst::Load { dst: v_in_loop, ty: Ty::I64, ptr: p_in_loop, off: 8 },
@@ -4956,14 +4661,9 @@ mod tests {
             Inst::IntBin { dst: ret_v, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: v_at_exit },
         ];
         f.blocks[b_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret_v)]);
-
         assert!(run(&mut f) > 0);
         f.verify().expect("valid SSA after SROA");
-        assert!(
-            !f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::StackAddr { .. })),
-            "single-write pointer temp across loop header must dissolve all StackAddrs: {:?}",
-            f.blocks
-        );
+        assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::StackAddr { .. })), "single-write pointer temp across loop header must dissolve all StackAddrs: {:?}", f.blocks);
         let promoted = crate::mem2reg::run(&mut f);
         assert!(promoted >= 1, "s_data[8] must promote in mem2reg after loop ptr-temp dissolves");
         f.verify().expect("valid SSA after mem2reg");
@@ -4971,20 +4671,12 @@ mod tests {
 
     #[test]
     fn wave91_sroa_propagates_ptr_origin_across_slotcopy_and_promotes_target() {
-        // Struct holding `(&local_data, tag)` copied via `SlotCopy(s_dst, 0, s_src, 0, 16)`:
-        // `sroa` must propagate `slot_ptr` across `SlotCopy` so `SlotLoad(s_dst, 0); Load(p, 0)` dissolves into
-        // `SlotLoad(s_data, 0)` and promotes cleanly to zero StackAddrs!
         let mut f = SsaFn::new(0, "_w91_slotcopy_ptr_prop".into());
         let b0 = f.new_block();
-        let s_data = f.new_slot(8, 8, 0);
-        let s_src = f.new_slot(16, 8, 8);
-        let s_dst = f.new_slot(16, 8, 24);
-        let x = f.new_val(Ty::I64);
-        let tag = f.new_val(Ty::I64);
-        let p_data = f.new_val(Ty::Ptr);
-        let p_loaded = f.new_val(Ty::Ptr);
-        let val = f.new_val(Ty::I64);
-        let out = f.new_val(Ty::I64);
+        let (s_data, s_src, s_dst) = (f.new_slot(8, 8, 0), f.new_slot(16, 8, 8), f.new_slot(16, 8, 24));
+        let [x, tag] = new_vals(&mut f, Ty::I64);
+        let [p_data, p_loaded] = new_vals(&mut f, Ty::Ptr);
+        let [val, out] = new_vals(&mut f, Ty::I64);
         f.params = vec![(AbiReg::Gpr(0), Ty::I64, x), (AbiReg::Gpr(1), Ty::I64, tag)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -4999,40 +4691,24 @@ mod tests {
             Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: val, rhs: tag },
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
-
         assert!(run(&mut f) > 0);
         f.verify().expect("valid SSA after SROA");
-        assert!(
-            !f.blocks[b0.index()].insts.iter().any(|i| matches!(i, Inst::StackAddr { .. } | Inst::Load { .. })),
-            "SlotCopy must propagate ptr_origin so Load dissolves to SlotLoad and StackAddr vanishes: {:?}",
-            f.blocks[b0.index()].insts
-        );
+        assert!(!f.blocks[b0.index()].insts.iter().any(|i| matches!(i, Inst::StackAddr { .. } | Inst::Load { .. })), "SlotCopy must propagate ptr_origin so Load dissolves to SlotLoad and StackAddr vanishes: {:?}", f.blocks[b0.index()].insts);
     }
 
     #[test]
     fn wave98_triple_56b_option_erased_copy_in_monolithic_slot_collapses_to_single_load() {
-        // Exact `#9 closure_captures` (`Option<ErasedData<[u8; 56]>>`) pattern inside a monolithic `lift.rs`
-        // frame slot: `[src] -> [s0+0x78] (56B) -> [s0+0x39] (56B) -> [s0+0] (56B)`, read ONLY `SlotLoad(s0, 8)`,
-        // while an unrelated local at `s0+0xC0` escapes to a call!
         let mut f = SsaFn::new(0, "_w98_triple_56b_erased".into());
         let b0 = f.new_block();
         let s0 = f.new_slot(0x100, 8, 0);
         f.slots[s0.index()].escaped = true;
-        let src = f.new_val(Ty::Ptr);
-        let p_hi = f.new_val(Ty::Ptr);
-        let p_78 = f.new_val(Ty::Ptr);
+        let [src, p_hi, p_78] = new_vals(&mut f, Ty::Ptr);
         let res = f.new_val(Ty::I64);
         f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, src)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: src, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::StackAddr { dst: p_hi, slot: s0, off: 0xC0 },
-            Inst::Call(Box::new(crate::ir::CallInfo {
-                target: crate::ir::CallTarget::Ext(0),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_hi)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            Inst::Call(Box::new(crate::ir::CallInfo { target: crate::ir::CallTarget::Ext(0), args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_hi)], rets: vec![], lpad: None, lpad_catch: false })),
             Inst::StackAddr { dst: p_78, slot: s0, off: 0x78 },
             Inst::MemCpy { dst: p_78, src, len: 56 },
             Inst::SlotCopy { dst_slot: s0, dst_off: 0x39, src_slot: s0, src_off: 0x78, len: 56 },
@@ -5041,53 +4717,30 @@ mod tests {
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
         f.verify().unwrap();
-
         assert!(run(&mut f) > 0, "SROA must scalarize same-slot 56B Option<ErasedData> chain");
         crate::mem_opt::run(&mut f);
         crate::gvn::run(&mut f, 2);
         f.verify().unwrap();
-
-        let n_bulk = f.blocks[b0.index()]
-            .insts
-            .iter()
-            .filter(|i| matches!(i, Inst::MemCpy { .. } | Inst::SlotCopy { .. }))
-            .count();
-        let n_loads = f.blocks[b0.index()]
-            .insts
-            .iter()
-            .filter(|i| matches!(i, Inst::Load { .. } | Inst::SlotLoad { .. }))
-            .count();
+        let n_bulk = f.blocks[b0.index()].insts.iter().filter(|i| matches!(i, Inst::MemCpy { .. } | Inst::SlotCopy { .. })).count();
+        let n_loads = f.blocks[b0.index()].insts.iter().filter(|i| matches!(i, Inst::Load { .. } | Inst::SlotLoad { .. })).count();
         assert_eq!(n_bulk, 0, "all 3 56B copies must dissolve completely: {:?}", f.blocks[b0.index()].insts);
         assert_eq!(n_loads, 1, "only the single Load(src, 8) should remain: {:?}", f.blocks[b0.index()].insts);
     }
 
     #[test]
     fn wave98_monolithic_slot_100_chained_slotcopies_completes_fast() {
-        // `#2320` regression: 1 giant monolithic `lift.rs` frame slot with 1,000 scalar accesses + 100 chained
-        // non-overlapping same-slot `SlotCopy`s MUST finish in well under 50ms (O(log N + k), zero quadratic blowup)!
         let mut f = SsaFn::new(0, "_w98_fast_chain".into());
         let b0 = f.new_block();
         let s0 = f.new_slot(16_384, 8, 0);
         let c1 = f.new_val(Ty::I64);
         let mut insts = vec![Inst::Const { dst: c1, ty: Ty::I64, val: 7 }];
-        for i in 0..1000u32 {
-            insts.push(Inst::SlotStore { ty: Ty::I64, slot: s0, off: (i % 64) * 8, val: c1 });
-        }
-        for i in 0..100u32 {
-            insts.push(Inst::SlotCopy {
-                dst_slot: s0,
-                dst_off: 4096 + (i + 1) * 56,
-                src_slot: s0,
-                src_off: 4096 + i * 56,
-                len: 56,
-            });
-        }
+        for i in 0..1000u32 { insts.push(Inst::SlotStore { ty: Ty::I64, slot: s0, off: (i % 64) * 8, val: c1 }); }
+        for i in 0..100u32 { insts.push(Inst::SlotCopy { dst_slot: s0, dst_off: 4096 + (i + 1) * 56, src_slot: s0, src_off: 4096 + i * 56, len: 56 }); }
         let out = f.new_val(Ty::I64);
         insts.push(Inst::SlotLoad { dst: out, ty: Ty::I64, slot: s0, off: 4096 + 100 * 56 + 8 });
         f.blocks[b0.index()].insts = insts;
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
         f.verify().unwrap();
-
         let t0 = std::time::Instant::now();
         run(&mut f);
         let elapsed = t0.elapsed();
@@ -5097,28 +4750,17 @@ mod tests {
 
     #[test]
     fn wave100_preserves_escaped_88b_slotcopy_without_scalar_shredding() {
-        // Exact `make_canonicalized_query_response` regression: an 88B `SlotCopy(s2, s1, 88)` between TWO escaped
-        // slots (even when `s1[0]` has a scalar discriminant read!) MUST stay a compact NEON `SlotCopy` rather than
-        // exploding into 11 scalar `SlotLoad + SlotStore` pairs that `mem2reg` cannot promote!
         let mut f = SsaFn::new(0, "_w100_escaped_88b_copy".into());
         let b0 = f.new_block();
-        let s1 = f.new_slot(88, 8, 0);
-        let s2 = f.new_slot(88, 8, 88);
+        let (s1, s2) = (f.new_slot(88, 8, 0), f.new_slot(88, 8, 88));
         f.slots[s1.index()].escaped = true;
         f.slots[s2.index()].escaped = true;
-        let p1 = f.new_val(Ty::Ptr);
-        let p2 = f.new_val(Ty::Ptr);
+        let [p1, p2] = new_vals(&mut f, Ty::Ptr);
         let tag = f.new_val(Ty::I64);
         f.blocks[b0.index()].insts = vec![
             Inst::StackAddr { dst: p1, slot: s1, off: 0 },
             Inst::StackAddr { dst: p2, slot: s2, off: 0 },
-            Inst::Call(Box::new(crate::ir::CallInfo {
-                target: crate::ir::CallTarget::Direct(1),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p1)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            Inst::Call(Box::new(crate::ir::CallInfo { target: crate::ir::CallTarget::Direct(1), args: vec![(AbiReg::Gpr(0), Ty::Ptr, p1)], rets: vec![], lpad: None, lpad_catch: false })),
             Inst::SlotLoad { dst: tag, ty: Ty::I64, slot: s1, off: 0 },
             Inst::SlotCopy { dst_slot: s2, dst_off: 0, src_slot: s1, src_off: 0, len: 88 },
             Inst::Call(Box::new(crate::ir::CallInfo {
@@ -5131,33 +4773,20 @@ mod tests {
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, tag)]);
         f.verify().unwrap();
-
         let _ = run(&mut f);
         f.verify().unwrap();
-        assert!(
-            f.blocks[0].insts.iter().any(|i| matches!(*i, Inst::SlotCopy { len: 88, .. })),
-            "escaped 88B SlotCopy must NOT be shredded into 11 scalar loads+stores: {:?}",
-            f.blocks[0].insts
-        );
+        assert!(f.blocks[0].insts.iter().any(|i| matches!(*i, Inst::SlotCopy { len: 88, .. })), "escaped 88B SlotCopy must NOT be shredded into 11 scalar loads+stores: {:?}", f.blocks[0].insts);
     }
 
     #[test]
     fn wave102_whole_word_span_read_extract_avoids_shredding_and_repack() {
-        // `Span` (8B `I64` slot) stored whole at entry, conditionally overwritten whole by a call, read narrowly
-        // at `+4` (`I16`) & `+6` (`I16`) in one branch, and returned whole (`I64`) at merge:
-        // SROA + mem2reg MUST keep ONE `I64` Phi (ZERO sub-slot shredding, ZERO `Or`/`Shl` reassembly!).
         let mut f = SsaFn::new(0, "_w102_span_read_extract".into());
-        let b0 = f.new_block();
-        let b1 = f.new_block();
-        let b2 = f.new_block();
+        let [b0, b1, b2] = new_blocks(&mut f);
         let s0 = f.new_slot(8, 8, 0);
         let cond = f.new_val(Ty::I8);
-        let sp_in = f.new_val(Ty::I64);
-        let sp_call = f.new_val(Ty::I64);
+        let [sp_in, sp_call] = new_vals(&mut f, Ty::I64);
         let ctxt = f.new_val(Ty::I16);
-        let sp_out = f.new_val(Ty::I64);
-        let ctxt64 = f.new_val(Ty::I64);
-        let sum = f.new_val(Ty::I64);
+        let [sp_out, ctxt64, sum] = new_vals(&mut f, Ty::I64);
         f.params = vec![(AbiReg::Gpr(0), Ty::I8, cond), (AbiReg::Gpr(1), Ty::I64, sp_in)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: cond, ty: Ty::I8, reg: AbiReg::Gpr(0) },
@@ -5184,52 +4813,30 @@ mod tests {
         ];
         f.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
         f.verify().unwrap();
-
         assert!(run(&mut f) > 0);
         crate::mem2reg::run(&mut f);
         crate::gvn::run(&mut f, 3);
         f.verify().unwrap();
         assert_eq!(f.blocks[b2.index()].phis.len(), 1, "Span must stay 1 I64 Phi (not 2+ shredded Phis!): {}", crate::dump::text(&f));
         assert_eq!(f.blocks[b2.index()].phis[0].ty, Ty::I64);
-        assert!(
-            !f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IntBin { op: IntBinOp::Or, .. })),
-            "whole-word Span must NEVER be re-packed with Or: {}",
-            crate::dump::text(&f)
-        );
-        assert!(
-            f.blocks[b2.index()].insts.iter().any(|i| matches!(i, Inst::IntBinImm { op: IntBinOp::LShr, imm: 48, .. })),
-            "narrow +6 I16 read must extract via LShr #48 right at the read site: {}",
-            crate::dump::text(&f)
-        );
+        assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::IntBin { op: IntBinOp::Or, .. })), "whole-word Span must NEVER be re-packed with Or: {}", crate::dump::text(&f));
+        assert!(f.blocks[b2.index()].insts.iter().any(|i| matches!(i, Inst::IntBinImm { op: IntBinOp::LShr, imm: 48, .. })), "narrow +6 I16 read must extract via LShr #48 right at the read site: {}", crate::dump::text(&f));
     }
 
     #[test]
     fn wave105_exact_esc_ranges_promotes_locals_above_bounded_sret_and_memcpy_and_guards_unbounded() {
-        // Shared `lift.rs` frame slot `s0` (64B):
-        // - `[0..16)` passed as `StackAddr(s0, 0)` in `Gpr(8)` to `no_capture` callee with `arg_access_max_bytes(8) == 16`
-        // - `[16..24)` non-escaping local `I64` -> MUST split out and promote to register via `mem2reg`!
-        // - `[24..48)` passed as `StackAddr(s0, 24)` to `MemCpy(out_p, p24, 24)` (exact 24B, non-scalarized by adding dynamic copy size? No, 80B or call!)
-        //   Use `Gpr(0)` `arg_access_max_bytes(0) == 16` at offset `+32` (`[32..48)`) and non-escaping local at `[48..56)`!
         let mut bounded_a = FnAttrs::from_bits(FnAttrs::NO_UNWIND);
         bounded_a.no_capture = FnAttrs::ALL_NC_MASK;
-        // code 3 -> (3-1)*8 = 16B access bound on BOTH Gpr(0) (low nibble) and Gpr(8) (high nibble)!
         bounded_a.arg_access_bounds = 3 | (3 << 4);
         let unbounded_a = FnAttrs::from_bits(FnAttrs::NO_UNWIND);
         let attrs = vec![bounded_a, unbounded_a];
-
         let build = |callee_id: u32| -> SsaFn {
             let mut f = SsaFn::new(2, format!("_w105_esc_{callee_id}"));
             let b0 = f.new_block();
             let s0 = f.new_slot(64, 8, 0);
-            let x = f.new_val(Ty::I64);
-            let y = f.new_val(Ty::I64);
-            let p0 = f.new_val(Ty::Ptr);
-            let p32 = f.new_val(Ty::Ptr);
-            let r0 = f.new_val(Ty::I64);
-            let r16 = f.new_val(Ty::I64);
-            let r48 = f.new_val(Ty::I64);
-            let t1 = f.new_val(Ty::I64);
-            let t2 = f.new_val(Ty::I64);
+            let [x, y] = new_vals(&mut f, Ty::I64);
+            let [p0, p32] = new_vals(&mut f, Ty::Ptr);
+            let [r0, r16, r48, t1, t2] = new_vals(&mut f, Ty::I64);
             f.params = vec![(AbiReg::Gpr(0), Ty::I64, x), (AbiReg::Gpr(1), Ty::I64, y)];
             f.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -5239,13 +4846,7 @@ mod tests {
                 Inst::SlotStore { ty: Ty::I64, slot: s0, off: 48, val: y },
                 Inst::StackAddr { dst: p0, slot: s0, off: 0 },
                 Inst::StackAddr { dst: p32, slot: s0, off: 32 },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Direct(callee_id),
-                    args: vec![(AbiReg::Gpr(8), Ty::Ptr, p0), (AbiReg::Gpr(0), Ty::Ptr, p32)],
-                    rets: vec![],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
+                mk_call(CallTarget::Direct(callee_id), vec![(AbiReg::Gpr(8), Ty::Ptr, p0), (AbiReg::Gpr(0), Ty::Ptr, p32)], vec![]),
                 Inst::SlotLoad { dst: r0, ty: Ty::I64, slot: s0, off: 0 },
                 Inst::SlotLoad { dst: r16, ty: Ty::I64, slot: s0, off: 16 },
                 Inst::SlotLoad { dst: r48, ty: Ty::I64, slot: s0, off: 48 },
@@ -5256,61 +4857,28 @@ mod tests {
             f.verify().unwrap();
             f
         };
-
-        // Positive: bounded callee `[0..16)` & `[32..48)` splits & promotes BOTH `[16..24)` AND `[48..56)` while
-        // keeping `[0..8)` on the stack!
         let mut f_pos = build(0);
         assert!(run_with_attrs(&mut f_pos, Some(&attrs)) > 0);
         crate::mem2reg::run(&mut f_pos);
         f_pos.verify().unwrap();
-        let rem_loads: Vec<(SlotId, u32)> = f_pos.blocks[0]
-            .insts
-            .iter()
-            .filter_map(|i| match *i {
-                Inst::SlotLoad { slot, off, .. } => Some((slot, off)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            rem_loads,
-            vec![(SlotId(0), 0)],
-            "locals at +16 and +48 must split & promote to registers while +0 stays on stack: {}",
-            crate::dump::text(&f_pos)
-        );
-
-        // Negative soundness: unbounded callee at offset 0 MUST keep ALL offsets >= 0 on the stack!
+        let rem_loads: Vec<(SlotId, u32)> = f_pos.blocks[0].insts.iter().filter_map(|i| match *i { Inst::SlotLoad { slot, off, .. } => Some((slot, off)), _ => None, }).collect();
+        assert_eq!(rem_loads, vec![(SlotId(0), 0)], "locals at +16 and +48 must split & promote to registers while +0 stays on stack: {}", crate::dump::text(&f_pos));
         let mut f_neg = build(1);
         run_with_attrs(&mut f_neg, Some(&attrs));
         crate::mem2reg::run(&mut f_neg);
         f_neg.verify().unwrap();
-        let neg_loads = f_neg.blocks[0]
-            .insts
-            .iter()
-            .filter(|i| matches!(i, Inst::SlotLoad { .. }))
-            .count();
+        let neg_loads = f_neg.blocks[0].insts.iter().filter(|i| matches!(i, Inst::SlotLoad { .. })).count();
         assert_eq!(neg_loads, 3, "unbounded call at offset 0 must NOT split +16 or +48: {}", crate::dump::text(&f_neg));
     }
 
     #[test]
     fn wave113_sroa_dissolves_vecstore_memset_and_memmove_on_unescaped_slots_to_zero_stack_live_jit() {
         use crate::ir::VecElem;
-
-        // 1. 32B zero-initialized local struct (`memset(&mut s, 0, 32)` lowered to `VecSplat(I8, 0) + 2×VecStore`),
-        //    then `s.b = x`, return `s.a + s.b + s.c + s.d` -> MUST dissolve to 0 stack bytes & fold straight to `x`!
         let mut f_zero = SsaFn::new(0, "_w113_memset32_sroa".into());
         let b0 = f_zero.new_block();
         let s = f_zero.new_slot(32, 8, 0);
-        let x = f_zero.new_val(Ty::I64);
-        let p = f_zero.new_val(Ty::Ptr);
-        let z8 = f_zero.new_val(Ty::I8);
-        let zv = f_zero.new_val(Ty::V128);
-        let a = f_zero.new_val(Ty::I64);
-        let b = f_zero.new_val(Ty::I64);
-        let c = f_zero.new_val(Ty::I64);
-        let d = f_zero.new_val(Ty::I64);
-        let s1 = f_zero.new_val(Ty::I64);
-        let s2 = f_zero.new_val(Ty::I64);
-        let s3 = f_zero.new_val(Ty::I64);
+        let (x, p, z8, zv) = (f_zero.new_val(Ty::I64), f_zero.new_val(Ty::Ptr), f_zero.new_val(Ty::I8), f_zero.new_val(Ty::V128));
+        let [a, b, c, d, s1, s2, s3] = new_vals(&mut f_zero, Ty::I64);
         f_zero.params = vec![(AbiReg::Gpr(0), Ty::I64, x)];
         f_zero.blocks[b0.index()].insts = vec![
             Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -5330,33 +4898,19 @@ mod tests {
         ];
         f_zero.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s3)]);
         f_zero.verify().unwrap();
-
         assert!(run(&mut f_zero) > 0, "SROA must dissolve VecStore(0) on unescaped 32B slot!");
         crate::mem2reg::run(&mut f_zero);
         crate::sccp::run(&mut f_zero);
         crate::gvn::run(&mut f_zero, 3);
         f_zero.verify().unwrap();
-        assert!(
-            f_zero.slots.iter().all(|sl| sl.dead),
-            "all 32B stack slots must become dead after SROA + mem2reg:\n{}",
-            crate::dump::text(&f_zero)
-        );
-        assert!(
-            !f_zero.blocks[0].insts.iter().any(|i| matches!(i, Inst::VecStore { .. } | Inst::Load { .. } | Inst::Store { .. })),
-            "zero memory ops must remain:\n{}",
-            crate::dump::text(&f_zero)
-        );
-
-        // 2. 16B `memmove`-style `VecLoad(src) + VecStore(&mut s)` -> scalar field sum `s.0 + s.1` (0 stack bytes!).
+        assert!(f_zero.slots.iter().all(|sl| sl.dead), "all 32B stack slots must become dead after SROA + mem2reg:\n{}", crate::dump::text(&f_zero));
+        assert!(!f_zero.blocks[0].insts.iter().any(|i| matches!(i, Inst::VecStore { .. } | Inst::Load { .. } | Inst::Store { .. })), "zero memory ops must remain:\n{}", crate::dump::text(&f_zero));
         let mut f_mv = SsaFn::new(1, "_w113_memmove16_sroa".into());
         let mb = f_mv.new_block();
         let ms = f_mv.new_slot(16, 8, 0);
-        let src = f_mv.new_val(Ty::Ptr);
-        let mp = f_mv.new_val(Ty::Ptr);
+        let [src, mp] = new_vals(&mut f_mv, Ty::Ptr);
         let mv = f_mv.new_val(Ty::V128);
-        let w0 = f_mv.new_val(Ty::I64);
-        let w1 = f_mv.new_val(Ty::I64);
-        let sum = f_mv.new_val(Ty::I64);
+        let [w0, w1, sum] = new_vals(&mut f_mv, Ty::I64);
         f_mv.params = vec![(AbiReg::Gpr(0), Ty::Ptr, src)];
         f_mv.blocks[mb.index()].insts = vec![
             Inst::Param { dst: src, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
@@ -5369,60 +4923,32 @@ mod tests {
         ];
         f_mv.blocks[mb.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
         f_mv.verify().unwrap();
-
         assert!(run(&mut f_mv) > 0, "SROA must dissolve dynamic VecStore on unescaped 16B slot!");
         crate::mem2reg::run(&mut f_mv);
         f_mv.verify().unwrap();
         assert!(f_mv.slots.iter().all(|sl| sl.dead), "16B memmove temp slot must be 100% dead!");
-
-        // 3. Negative profitability test: ESCAPED 32B slot passed to Call MUST keep fast NEON `VecStore` untouched!
         let mut f_esc = SsaFn::new(2, "_w113_escaped_vec".into());
         let eb = f_esc.new_block();
         let es = f_esc.new_slot(32, 8, 0);
-        let ep = f_esc.new_val(Ty::Ptr);
-        let ez8 = f_esc.new_val(Ty::I8);
-        let ezv = f_esc.new_val(Ty::V128);
+        let (ep, ez8, ezv) = (f_esc.new_val(Ty::Ptr), f_esc.new_val(Ty::I8), f_esc.new_val(Ty::V128));
         f_esc.blocks[eb.index()].insts = vec![
             Inst::StackAddr { dst: ep, slot: es, off: 0 },
             Inst::Const { dst: ez8, ty: Ty::I8, val: 0 },
             Inst::VecSplat { dst: ezv, elem: VecElem::I8, src: ez8 },
             Inst::VecStore { ptr: ep, off: 0, val: ezv },
             Inst::VecStore { ptr: ep, off: 16, val: ezv },
-            Inst::Call(Box::new(crate::ir::CallInfo {
-                target: CallTarget::Ext(0),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, ep)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            Inst::Call(Box::new(crate::ir::CallInfo { target: CallTarget::Ext(0), args: vec![(AbiReg::Gpr(0), Ty::Ptr, ep)], rets: vec![], lpad: None, lpad_catch: false })),
         ];
         f_esc.blocks[eb.index()].term = Terminator::Ret(vec![]);
         f_esc.verify().unwrap();
         let _ = run(&mut f_esc);
-        assert_eq!(
-            f_esc.blocks[0].insts.iter().filter(|i| matches!(i, Inst::VecStore { .. })).count(),
-            2,
-            "escaped 32B slot MUST keep fast NEON VecStores untouched!"
-        );
-
+        assert_eq!(f_esc.blocks[0].insts.iter().filter(|i| matches!(i, Inst::VecStore { .. })).count(), 2, "escaped 32B slot MUST keep fast NEON VecStores untouched!");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            use concorde_codegen::ir::{Caps, ModuleBuf};
-            use concorde_codegen::jit::{JitConfig, JitImage};
             use concorde_codegen::patch::sym_hash;
-            let ctx = concorde_gpu::MetalContext::host_only();
-            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 2, blocks: 4 }).unwrap();
-            m.n_funcs = 2;
-            m.names = vec!["_w113_memset32_sroa".into(), "_w113_memmove16_sroa".into()];
-            m.native_fns = vec![
-                Some(crate::emit_a64::compile_fn(&f_zero).expect("compile f_zero")),
-                Some(crate::emit_a64::compile_fn(&f_mv).expect("compile f_mv")),
-            ];
-            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
-            let fn_zero: extern "C" fn(u64) -> u64 =
-                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w113_memset32_sroa")).unwrap() as usize) };
-            let fn_mv: extern "C" fn(*const [u64; 2]) -> u64 =
-                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w113_memmove16_sroa")).unwrap() as usize) };
+            let jit = jit_load_natives(vec![("_w113_memset32_sroa", crate::emit_a64::compile_fn(&f_zero).expect("compile f_zero")), ("_w113_memmove16_sroa", crate::emit_a64::compile_fn(&f_mv).expect("compile f_mv"))]);
+            let fn_zero: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w113_memset32_sroa")).unwrap() as usize) };
+            let fn_mv: extern "C" fn(*const [u64; 2]) -> u64 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w113_memmove16_sroa")).unwrap() as usize) };
             assert_eq!(fn_zero(0xDEAD_BEEF_1234_5678), 0xDEAD_BEEF_1234_5678);
             let pair = [100u64, 234u64];
             assert_eq!(fn_mv(&pair), 334);
@@ -5431,18 +4957,12 @@ mod tests {
 
     #[test]
     fn wave116_sroa_esc_ranges_tracks_negative_off_vecstore_and_derived_ptr_origin_live_jit() {
-        // Exact `#2667` §1 / `#2681` regression:
-        // `[u64; 16]` slot initialized to `0`, then written via `VecStore { ptr: Add(StackAddr(s, 0), 56), off: -56 }`
-        // (writing `[0..16)`!), then read via `SlotLoad(s, 0)`. SROA MUST NOT split `[0..8)` into a private scalar slot!
         let mut f = SsaFn::new(0, "_w116_neg_vecstore_sroa".into());
         let b0 = f.new_block();
         let s = f.new_slot(128, 8, 0);
-        let x = f.new_val(Ty::I64);
-        let z0 = f.new_val(Ty::I64);
-        let base = f.new_val(Ty::Ptr);
-        let p56 = f.new_val(Ty::Ptr);
-        let vx = f.new_val(Ty::V128);
-        let res = f.new_val(Ty::I64);
+        let [x, z0] = new_vals(&mut f, Ty::I64);
+        let [base, p56] = new_vals(&mut f, Ty::Ptr);
+        let (vx, res) = (f.new_val(Ty::V128), f.new_val(Ty::I64));
         f.params = vec![(AbiReg::Gpr(0), Ty::I64, x)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -5456,29 +4976,15 @@ mod tests {
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]);
         f.verify().unwrap();
-
         let _ = run(&mut f);
         crate::mem2reg::run(&mut f);
         f.verify().unwrap();
-        assert!(
-            f.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotLoad { slot, off: 0, .. } if *slot == s)),
-            "SlotLoad(s, 0) must stay on slot s (not split away from VecStore(p+56, -56)):\n{}",
-            crate::dump::text(&f)
-        );
-
+        assert!(f.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotLoad { slot, off: 0, .. } if *slot == s)), "SlotLoad(s, 0) must stay on slot s (not split away from VecStore(p+56, -56)):\n{}", crate::dump::text(&f));
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            use concorde_codegen::ir::{Caps, ModuleBuf};
-            use concorde_codegen::jit::{JitConfig, JitImage};
             use concorde_codegen::patch::sym_hash;
-            let ctx = concorde_gpu::MetalContext::host_only();
-            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 4 }).unwrap();
-            m.n_funcs = 1;
-            m.names = vec!["_w116_neg_vecstore".into()];
-            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).expect("compile f"))];
-            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
-            let fn_neg: extern "C" fn(u64) -> u64 =
-                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w116_neg_vecstore")).unwrap() as usize) };
+            let jit = jit_load_natives(vec![("_w116_neg_vecstore", crate::emit_a64::compile_fn(&f).expect("compile f"))]);
+            let fn_neg: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w116_neg_vecstore")).unwrap() as usize) };
             assert_eq!(fn_neg(0xCAFE_BABE_1234_5678), 0xCAFE_BABE_1234_5678);
         }
     }
@@ -5490,27 +4996,11 @@ mod tests {
     #[test]
     fn wave122_sroa_splits_24b_32b_option_result_with_v128_and_overlapping_fields_live_jit() {
         let mut f = SsaFn::new(0, "_w122_opt32_sroa".into());
-        let b0 = f.new_block();
-        let b_some = f.new_block();
-        let b_merge = f.new_block();
-        let b_hit = f.new_block();
-        let b_ret = f.new_block();
-
-        let flag = f.new_val(Ty::I64);
-        let a = f.new_val(Ty::I64);
-        let b = f.new_val(Ty::I64);
-        let c = f.new_val(Ty::I64);
-        f.params = vec![
-            (AbiReg::Gpr(0), Ty::I64, flag),
-            (AbiReg::Gpr(1), Ty::I64, a),
-            (AbiReg::Gpr(2), Ty::I64, b),
-            (AbiReg::Gpr(3), Ty::I64, c),
-        ];
+        let [b0, b_some, b_merge, b_hit, b_ret] = new_blocks(&mut f);
+        let [flag, a, b, c] = new_vals(&mut f, Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::I64, flag), (AbiReg::Gpr(1), Ty::I64, a), (AbiReg::Gpr(2), Ty::I64, b), (AbiReg::Gpr(3), Ty::I64, c)];
         let s = f.new_slot(32, 8, 0);
-        let zv = f.new_val(Ty::V128);
-        let k1 = f.new_val(Ty::I8);
-        let k0 = f.new_val(Ty::I64);
-        // Zero-init 32-byte `Option<(u64, u64, u64)>` with 2× `SlotStore(V128)`!
+        let (zv, k1, k0) = (f.new_val(Ty::V128), f.new_val(Ty::I8), f.new_val(Ty::I64));
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: flag, ty: Ty::I64, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(1) },
@@ -5521,9 +5011,7 @@ mod tests {
             Inst::SlotStore { ty: Ty::V128, slot: s, off: 0, val: zv },
             Inst::SlotStore { ty: Ty::V128, slot: s, off: 16, val: zv },
         ];
-        f.blocks[b0.index()].term =
-            Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: flag, imm: 0, then_bb: b_some, else_bb: b_merge };
-
+        f.blocks[b0.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: flag, imm: 0, then_bb: b_some, else_bb: b_merge };
         f.blocks[b_some.index()].insts = vec![
             Inst::Const { dst: k1, ty: Ty::I8, val: 1 },
             Inst::SlotStore { ty: Ty::I8, slot: s, off: 0, val: k1 },
@@ -5532,17 +5020,10 @@ mod tests {
             Inst::SlotStore { ty: Ty::I64, slot: s, off: 24, val: c },
         ];
         f.blocks[b_some.index()].term = Terminator::Jump(b_merge);
-
         let tag = f.new_val(Ty::I8);
         f.blocks[b_merge.index()].insts = vec![Inst::SlotLoad { dst: tag, ty: Ty::I8, slot: s, off: 0 }];
-        f.blocks[b_merge.index()].term =
-            Terminator::BrICmpImm { ty: Ty::I8, op: ICmpOp::Ne, lhs: tag, imm: 0, then_bb: b_hit, else_bb: b_ret };
-
-        let la = f.new_val(Ty::I64);
-        let lb = f.new_val(Ty::I64);
-        let lc = f.new_val(Ty::I64);
-        let s1 = f.new_val(Ty::I64);
-        let s2 = f.new_val(Ty::I64);
+        f.blocks[b_merge.index()].term = Terminator::BrICmpImm { ty: Ty::I8, op: ICmpOp::Ne, lhs: tag, imm: 0, then_bb: b_hit, else_bb: b_ret };
+        let [la, lb, lc, s1, s2] = new_vals(&mut f, Ty::I64);
         f.blocks[b_hit.index()].insts = vec![
             Inst::SlotLoad { dst: la, ty: Ty::I64, slot: s, off: 8 },
             Inst::SlotLoad { dst: lb, ty: Ty::I64, slot: s, off: 16 },
@@ -5551,37 +5032,21 @@ mod tests {
             Inst::IntBin { dst: s2, ty: Ty::I64, op: IntBinOp::Add, lhs: s1, rhs: lc },
         ];
         f.blocks[b_hit.index()].term = Terminator::Jump(b_ret);
-
         let rv = f.new_val(Ty::I64);
         f.blocks[b_ret.index()].phis = vec![Phi { dst: rv, ty: Ty::I64, args: vec![(b_merge, k0), (b_hit, s2)] }];
         f.blocks[b_ret.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rv)]);
-
         f.verify().unwrap();
         assert!(run(&mut f) > 0, "SROA must split 32-byte V128+Option slot!");
         crate::mem2reg::run(&mut f);
         crate::gvn::run(&mut f, 3);
         f.verify().unwrap();
-
         let live_stack_bytes: u32 = f.slots.iter().filter(|sl| !sl.dead).map(|sl| sl.size).sum();
-        assert_eq!(
-            live_stack_bytes, 0,
-            "32-byte Option<(u64, u64, u64)> with V128 zero-init must dissolve to 0 stack bytes:\n{}",
-            crate::dump::text(&f)
-        );
-
+        assert_eq!(live_stack_bytes, 0, "32-byte Option<(u64, u64, u64)> with V128 zero-init must dissolve to 0 stack bytes:\n{}", crate::dump::text(&f));
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            use concorde_codegen::ir::{Caps, ModuleBuf};
-            use concorde_codegen::jit::{JitConfig, JitImage};
             use concorde_codegen::patch::sym_hash;
-            let ctx = concorde_gpu::MetalContext::host_only();
-            let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 1, blocks: 8 }).unwrap();
-            m.n_funcs = 1;
-            m.names = vec!["_w122_opt32_sroa".into()];
-            m.native_fns = vec![Some(crate::emit_a64::compile_fn(&f).expect("compile _w122_opt32_sroa"))];
-            let jit = JitImage::load(&m, JitConfig { dead_strip: false, ..JitConfig::default() }).unwrap();
-            let f_jit: extern "C" fn(u64, u64, u64, u64) -> u64 =
-                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w122_opt32_sroa")).unwrap() as usize) };
+            let jit = jit_load_natives(vec![("_w122_opt32_sroa", crate::emit_a64::compile_fn(&f).expect("compile _w122_opt32_sroa"))]);
+            let f_jit: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_w122_opt32_sroa")).unwrap() as usize) };
             assert_eq!(f_jit(0, 10, 20, 30), 0);
             assert_eq!(f_jit(1, 10, 20, 30), 60);
             assert_eq!(f_jit(99, 100, 200, 300), 600);
@@ -5595,40 +5060,16 @@ mod tests {
     #[test]
     fn wave127_sroa_invalidates_dom_preds_after_sink_hot_copy_preserving_new_block_escapes() {
         let mut f = SsaFn::new(0, "_w127_sroa_sink_copy_esc".into());
-        let b0 = f.new_block();
-        let b_slow = f.new_block();
-        let b_lpad = f.new_block();
-        let b_merge = f.new_block();
+        let [b0, b_slow, b_lpad, b_merge] = new_blocks(&mut f);
         f.blocks[b_slow.index()].is_cold = true;
-
-        let s_arg = f.new_slot(896, 8, 0);
-        let s_pair = f.new_slot(16, 8, 896);
+        let (s_arg, s_pair) = (f.new_slot(896, 8, 0), f.new_slot(16, 8, 896));
         f.slots[s_arg.index()].escaped = true;
         f.slots[s_pair.index()].escaped = true;
-
-        let arena_hdr = f.new_val(Ty::Ptr);
-        let param_val = f.new_val(Ty::Ptr);
-        let a_in = f.new_val(Ty::I64);
-        let b_in = f.new_val(Ty::I64);
-        let p_arg_w = f.new_val(Ty::Ptr);
-        let p_fast = f.new_val(Ty::Ptr);
-        let p_end = f.new_val(Ty::Ptr);
-        let p_next = f.new_val(Ty::Ptr);
-        let p_slow = f.new_val(Ty::Ptr);
-        let p_drop = f.new_val(Ty::Ptr);
-        let ptr = f.new_val(Ty::Ptr);
-        let p_arg_r = f.new_val(Ty::Ptr);
-        let p_pair = f.new_val(Ty::Ptr);
-        let pair_f0 = f.new_val(Ty::I64);
-        let pair_f1 = f.new_val(Ty::I64);
-        let pair_sum = f.new_val(Ty::I64);
-
-        f.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, arena_hdr),
-            (AbiReg::Gpr(1), Ty::Ptr, param_val),
-            (AbiReg::Gpr(2), Ty::I64, a_in),
-            (AbiReg::Gpr(3), Ty::I64, b_in),
-        ];
+        let [arena_hdr, param_val] = new_vals(&mut f, Ty::Ptr);
+        let [a_in, b_in] = new_vals(&mut f, Ty::I64);
+        let [p_arg_w, p_fast, p_end, p_next, p_slow, p_drop, ptr, p_arg_r, p_pair] = new_vals(&mut f, Ty::Ptr);
+        let [pair_f0, pair_f1, pair_sum] = new_vals(&mut f, Ty::I64);
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, arena_hdr), (AbiReg::Gpr(1), Ty::Ptr, param_val), (AbiReg::Gpr(2), Ty::I64, a_in), (AbiReg::Gpr(3), Ty::I64, b_in)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: arena_hdr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: param_val, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
@@ -5642,41 +5083,12 @@ mod tests {
             Inst::Load { dst: p_end, ty: Ty::Ptr, ptr: arena_hdr, off: 8 },
             Inst::IntBinImm { dst: p_next, ty: Ty::Ptr, op: IntBinOp::Add, lhs: p_fast, imm: 896 },
         ];
-        f.blocks[b0.index()].term = Terminator::BrICmp {
-            ty: Ty::Ptr,
-            op: ICmpOp::UGt,
-            lhs: p_next,
-            rhs: p_end,
-            then_bb: b_slow,
-            else_bb: b_merge,
-        };
-        f.blocks[b_slow.index()].insts = vec![Inst::Call(Box::new(CallInfo {
-            target: CallTarget::Direct(10),
-            args: vec![(AbiReg::Gpr(0), Ty::Ptr, arena_hdr)],
-            rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p_slow)],
-            lpad: Some(b_lpad),
-            lpad_catch: false,
-        }))];
+        f.blocks[b0.index()].term = Terminator::BrICmp { ty: Ty::Ptr, op: ICmpOp::UGt, lhs: p_next, rhs: p_end, then_bb: b_slow, else_bb: b_merge };
+        f.blocks[b_slow.index()].insts = vec![mk_call_lp(CallTarget::Direct(10), vec![(AbiReg::Gpr(0), Ty::Ptr, arena_hdr)], vec![(AbiReg::Gpr(0), Ty::Ptr, p_slow)], b_lpad, false)];
         f.blocks[b_slow.index()].term = Terminator::Jump(b_merge);
-        f.blocks[b_lpad.index()].insts = vec![
-            Inst::StackAddr { dst: p_drop, slot: s_arg, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(11),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_drop)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-        ];
+        f.blocks[b_lpad.index()].insts = vec![Inst::StackAddr { dst: p_drop, slot: s_arg, off: 0 }, mk_call(CallTarget::Direct(11), vec![(AbiReg::Gpr(0), Ty::Ptr, p_drop)], vec![])];
         f.blocks[b_lpad.index()].term = Terminator::Unreachable;
-
-        // `b_merge`: indirect-param `MemCpy` triggers `sink_hot_copy_to_cold_branch` (`Diamond { split_cont: true }`),
-        // moving everything after `MemCpy` (the ONLY `StackAddr(s_pair)` escape!) into brand-new `cont_bb`!
-        f.blocks[b_merge.index()].phis = vec![Phi {
-            dst: ptr,
-            ty: Ty::Ptr,
-            args: vec![(b0, p_fast), (b_slow, p_slow)],
-        }];
+        f.blocks[b_merge.index()].phis = vec![Phi { dst: ptr, ty: Ty::Ptr, args: vec![(b0, p_fast), (b_slow, p_slow)] }];
         f.blocks[b_merge.index()].insts = vec![
             Inst::StackAddr { dst: p_arg_r, slot: s_arg, off: 0 },
             Inst::MemCpy { dst: ptr, src: p_arg_r, len: 896 },
@@ -5687,28 +5099,13 @@ mod tests {
             Inst::IntBin { dst: pair_sum, ty: Ty::I64, op: IntBinOp::Add, lhs: pair_f0, rhs: pair_f1 },
         ];
         f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, pair_sum)]);
-
         let blocks_before = f.blocks.len();
         f.verify().unwrap();
         assert!(run(&mut f) > 0, "SROA + elide_copies must fire on 896B Diamond split_cont copy");
         f.verify().unwrap();
-        assert!(
-            f.blocks.len() > blocks_before,
-            "sink_hot_copy_to_cold_branch must have created new split block(s) during sroa::run:\n{}",
-            crate::dump::text(&f)
-        );
-        // `s_pair`'s ONLY `StackAddr(s_pair)` was moved into newly-created `cont_bb` -> MUST NOT be shredded!
-        let stores_to_s_pair = f
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| matches!(i, Inst::SlotStore { slot, .. } if *slot == s_pair))
-            .count();
-        assert_eq!(
-            stores_to_s_pair, 2,
-            "escaped `s_pair` MUST keep BOTH SlotStores intact and never be shredded due to stale RPO:\n{}",
-            crate::dump::text(&f)
-        );
+        assert!(f.blocks.len() > blocks_before, "sink_hot_copy_to_cold_branch must have created new split block(s) during sroa::run:\n{}", crate::dump::text(&f));
+        let stores_to_s_pair = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::SlotStore { slot, .. } if *slot == s_pair)).count();
+        assert_eq!(stores_to_s_pair, 2, "escaped `s_pair` MUST keep BOTH SlotStores intact and never be shredded due to stale RPO:\n{}", crate::dump::text(&f));
         assert!(!f.slots[s_pair.index()].dead, "escaped `s_pair` must remain live!");
     }
 
@@ -5724,38 +5121,25 @@ mod tests {
         let s_zext = f.new_slot(16, 16, 16); // I128 store -> 2×I64 load
         let s_lo = f.new_slot(16, 16, 32); // I128 store -> lo I64 load only
         let s_hi = f.new_slot(16, 16, 48); // I128 store -> hi I64 load only
-
-        let p_seed = f.new_val(Ty::I64);
-        let p_key = f.new_val(Ty::I64);
-        let c_zero = f.new_val(Ty::I64);
-        let v_init128 = f.new_val(Ty::I128);
-        let v_key128 = f.new_val(Ty::I128);
-        let v_klo = f.new_val(Ty::I64);
-        let v_khi = f.new_val(Ty::I64);
-        let v_or128 = f.new_val(Ty::I128);
-        let v_prod128 = f.new_val(Ty::I128);
-        let v_lo = f.new_val(Ty::I64);
-        let v_hi = f.new_val(Ty::I64);
-        let v_res = f.new_val(Ty::I64);
-        let v_mix = f.new_val(Ty::I64);
-
+        let [p_seed, p_key, c_zero] = new_vals(&mut f, Ty::I64);
+        let [v_init128, v_key128] = new_vals(&mut f, Ty::I128);
+        let [v_klo, v_khi] = new_vals(&mut f, Ty::I64);
+        let [v_or128, v_prod128] = new_vals(&mut f, Ty::I128);
+        let [v_lo, v_hi, v_res, v_mix] = new_vals(&mut f, Ty::I64);
         f.params = vec![(AbiReg::Gpr(0), Ty::I64, p_seed), (AbiReg::Gpr(1), Ty::I64, p_key)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: p_seed, ty: Ty::I64, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: p_key, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::Const { dst: c_zero, ty: Ty::I64, val: 0 },
-            // Pattern 1: 2×I64 store -> I128 load
             Inst::SlotStore { ty: Ty::I64, slot: s_init, off: 0, val: p_seed },
             Inst::SlotStore { ty: Ty::I64, slot: s_init, off: 8, val: c_zero },
             Inst::SlotLoad { dst: v_init128, ty: Ty::I128, slot: s_init, off: 0 },
-            // Pattern 2: I128 store -> 2×I64 load
             Inst::ZExt { dst: v_key128, dst_ty: Ty::I128, src_ty: Ty::I64, src: p_key },
             Inst::SlotStore { ty: Ty::I128, slot: s_zext, off: 0, val: v_key128 },
             Inst::SlotLoad { dst: v_klo, ty: Ty::I64, slot: s_zext, off: 0 },
             Inst::SlotLoad { dst: v_khi, ty: Ty::I64, slot: s_zext, off: 8 },
             Inst::IntBin { dst: v_or128, ty: Ty::I128, op: IntBinOp::Or, lhs: v_init128, rhs: v_key128 },
             Inst::IntBin { dst: v_prod128, ty: Ty::I128, op: IntBinOp::Mul, lhs: v_or128, rhs: v_key128 },
-            // Pattern 3 & 4: I128 store -> single lo/hi I64 load
             Inst::SlotStore { ty: Ty::I128, slot: s_lo, off: 0, val: v_prod128 },
             Inst::SlotLoad { dst: v_lo, ty: Ty::I64, slot: s_lo, off: 0 },
             Inst::SlotStore { ty: Ty::I128, slot: s_hi, off: 0, val: v_prod128 },
@@ -5764,36 +5148,17 @@ mod tests {
             Inst::IntBin { dst: v_res, ty: Ty::I64, op: IntBinOp::Xor, lhs: v_mix, rhs: v_klo },
             Inst::IntBin { dst: v_mix, ty: Ty::I64, op: IntBinOp::Xor, lhs: v_res, rhs: v_khi },
         ];
-        // Fix SSA: use a fresh final dst.
         let v_final = f.new_val(Ty::I64);
         f.blocks[b0.index()].insts.pop();
-        f.blocks[b0.index()].insts.push(Inst::IntBin {
-            dst: v_final,
-            ty: Ty::I64,
-            op: IntBinOp::Xor,
-            lhs: v_res,
-            rhs: v_khi,
-        });
+        f.blocks[b0.index()].insts.push(Inst::IntBin { dst: v_final, ty: Ty::I64, op: IntBinOp::Xor, lhs: v_res, rhs: v_khi });
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_final)]);
-
         f.verify().unwrap();
         assert!(run(&mut f) > 0, "SROA must decompose all 4 Ty::I128 mixed-width slots");
         f.verify().unwrap();
         assert!(crate::mem2reg::run(&mut f) > 0, "mem2reg must promote decomposed I64 slots");
         f.verify().unwrap();
-
-        let remaining_slot_ops = f
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| matches!(i, Inst::SlotLoad { .. } | Inst::SlotStore { .. } | Inst::StackAddr { .. }))
-            .count();
-        assert_eq!(
-            remaining_slot_ops,
-            0,
-            "all Ty::I128 foldhash slots must promote with 0 stack ops:\n{}",
-            crate::dump::text(&f)
-        );
+        let remaining_slot_ops = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::SlotLoad { .. } | Inst::SlotStore { .. } | Inst::StackAddr { .. })).count();
+        assert_eq!(remaining_slot_ops, 0, "all Ty::I128 foldhash slots must promote with 0 stack ops:\n{}", crate::dump::text(&f) );
         assert!(f.slots.iter().all(|s| s.dead), "all stack slots must be dead");
     }
 
@@ -5803,54 +5168,29 @@ mod tests {
     fn sroa_elides_chained_blake3_rodata_memcpy_static_and_dynamic() {
         let mut f = SsaFn::new(0, "blake3_rodata".into());
         let b0 = f.new_block();
-        let s_table = f.new_slot(896, 8, 0);
-        let s_sched_dyn = f.new_slot(128, 8, 896);
-        let s_sched_const = f.new_slot(128, 8, 1024);
-
-        let p_round = f.new_val(Ty::Ptr);
-        let ro = f.new_val(Ty::Ptr);
-        let a_table = f.new_val(Ty::Ptr);
-        let p_row = f.new_val(Ty::Ptr);
-        let a_sdyn = f.new_val(Ty::Ptr);
-        let v_dyn0 = f.new_val(Ty::I64);
-        let v_const3 = f.new_val(Ty::I64);
-        let v_sum = f.new_val(Ty::I64);
-
+        let (s_table, s_sched_dyn, s_sched_const) = (f.new_slot(896, 8, 0), f.new_slot(128, 8, 896), f.new_slot(128, 8, 1024));
+        let [p_round, ro, a_table, p_row, a_sdyn] = new_vals(&mut f, Ty::Ptr);
+        let [v_dyn0, v_const3, v_sum] = new_vals(&mut f, Ty::I64);
         f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p_round)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: p_round, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::GlobalAddr { dst: ro, kind: GlobalKind::Rodata(7) },
-            // Shared `StackAddr` before `MemCpy`: used both as `MemCpy.dst` and by dominated `PtrIdx`!
             Inst::StackAddr { dst: a_table, slot: s_table, off: 0 },
             Inst::MemCpy { dst: a_table, src: ro, len: 896 },
-            // Chain 1 (dynamic): `let schedule = MSG_SCHEDULE[round]` (128 B copy) -> read `schedule[0]`
             Inst::PtrIdx { dst: p_row, base: a_table, idx: p_round, scale: 4 },
             Inst::StackAddr { dst: a_sdyn, slot: s_sched_dyn, off: 0 },
             Inst::MemCpy { dst: a_sdyn, src: p_row, len: 128 },
             Inst::SlotLoad { dst: v_dyn0, ty: Ty::I64, slot: s_sched_dyn, off: 0 },
-            // Chain 2 (constant `SlotCopy`): `let schedule = MSG_SCHEDULE[2]` (128 B) -> read `schedule[3]`
             Inst::SlotCopy { dst_slot: s_sched_const, dst_off: 0, src_slot: s_table, src_off: 256, len: 128 },
             Inst::SlotLoad { dst: v_const3, ty: Ty::I64, slot: s_sched_const, off: 24 },
             Inst::IntBin { dst: v_sum, ty: Ty::I64, op: IntBinOp::Add, lhs: v_dyn0, rhs: v_const3 },
         ];
         f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_sum)]);
-
         f.verify().unwrap();
         assert!(run(&mut f) > 0, "SROA must elide chained Rodata MemCpy/SlotCopy");
         f.verify().unwrap();
-
-        let memcpys = f
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| matches!(i, Inst::MemCpy { .. } | Inst::SlotCopy { .. } | Inst::SlotLoad { .. }))
-            .count();
-        assert_eq!(
-            memcpys,
-            0,
-            "all 896B + 128B + 128B rodata copies and slot loads must vanish:\n{}",
-            crate::dump::text(&f)
-        );
+        let memcpys = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::MemCpy { .. } | Inst::SlotCopy { .. } | Inst::SlotLoad { .. })).count();
+        assert_eq!(memcpys, 0, "all 896B + 128B + 128B rodata copies and slot loads must vanish:\n{}", crate::dump::text(&f) );
         assert!(f.slots.iter().all(|s| s.dead), "all 3 temporary schedule slots must be dead");
     }
 
@@ -5859,50 +5199,25 @@ mod tests {
     #[test]
     fn sroa_rodata_memcpy_elision_preserves_written_escaping_and_undominated_slots() {
         let mut f = SsaFn::new(0, "rodata_soundness".into());
-        let b0 = f.new_block();
-        let b_then = f.new_block();
-        let b_merge = f.new_block();
-
-        let s_mut = f.new_slot(128, 8, 0);
-        let s_esc = f.new_slot(128, 8, 128);
-        let s_cond = f.new_slot(128, 8, 256);
-
-        let p_flag = f.new_val(Ty::I8);
-        let p_v = f.new_val(Ty::I64);
-        let ro = f.new_val(Ty::Ptr);
-        let a_mut = f.new_val(Ty::Ptr);
-        let a_esc = f.new_val(Ty::Ptr);
-        let a_cond = f.new_val(Ty::Ptr);
-        let r1 = f.new_val(Ty::I64);
-        let r2 = f.new_val(Ty::I64);
-        let sum = f.new_val(Ty::I64);
-
+        let [b0, b_then, b_merge] = new_blocks(&mut f);
+        let (s_mut, s_esc, s_cond) = (f.new_slot(128, 8, 0), f.new_slot(128, 8, 128), f.new_slot(128, 8, 256));
+        let (p_flag, p_v) = (f.new_val(Ty::I8), f.new_val(Ty::I64));
+        let [ro, a_mut, a_esc, a_cond] = new_vals(&mut f, Ty::Ptr);
+        let [r1, r2, sum] = new_vals(&mut f, Ty::I64);
         f.params = vec![(AbiReg::Gpr(0), Ty::I8, p_flag), (AbiReg::Gpr(1), Ty::I64, p_v)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: p_flag, ty: Ty::I8, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: p_v, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::GlobalAddr { dst: ro, kind: GlobalKind::Rodata(1) },
-            // 1. Written after MemCpy
             Inst::StackAddr { dst: a_mut, slot: s_mut, off: 0 },
             Inst::MemCpy { dst: a_mut, src: ro, len: 128 },
             Inst::SlotStore { ty: Ty::I64, slot: s_mut, off: 16, val: p_v },
-            // 2. Address escapes to Call
             Inst::StackAddr { dst: a_esc, slot: s_esc, off: 0 },
             Inst::MemCpy { dst: a_esc, src: ro, len: 128 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(42),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, a_esc)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(42), vec![(AbiReg::Gpr(0), Ty::Ptr, a_esc)], vec![]),
         ];
         f.blocks[b0.index()].term = Terminator::BrIf { cond: p_flag, then_bb: b_then, else_bb: b_merge };
-        // 3. Undominated MemCpy in `b_then` read in `b_merge`
-        f.blocks[b_then.index()].insts = vec![
-            Inst::StackAddr { dst: a_cond, slot: s_cond, off: 0 },
-            Inst::MemCpy { dst: a_cond, src: ro, len: 128 },
-        ];
+        f.blocks[b_then.index()].insts = vec![Inst::StackAddr { dst: a_cond, slot: s_cond, off: 0 }, Inst::MemCpy { dst: a_cond, src: ro, len: 128 }];
         f.blocks[b_then.index()].term = Terminator::Jump(b_merge);
         f.blocks[b_merge.index()].insts = vec![
             Inst::SlotLoad { dst: r1, ty: Ty::I64, slot: s_mut, off: 0 },
@@ -5910,53 +5225,21 @@ mod tests {
             Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: r1, rhs: r2 },
         ];
         f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
-
         f.verify().unwrap();
         let _ = run(&mut f);
         f.verify().unwrap();
-
-        let memcpys = f
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| matches!(i, Inst::MemCpy { .. }))
-            .count();
-        assert_eq!(
-            memcpys,
-            3,
-            "all 3 non-readonly/escaping/undominated MemCpys must be preserved:\n{}",
-            crate::dump::text(&f)
-        );
+        let memcpys = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::MemCpy { .. })).count();
+        assert_eq!(memcpys, 3, "all 3 non-readonly/escaping/undominated MemCpys must be preserved:\n{}", crate::dump::text(&f) );
     }
 
     #[test]
     fn sroa_dissolves_vsimd_dead_tc_stack_frame_and_preserves_escaping_ptridx() {
-        // Part A: Exact `vsimd::unified::and<NEON, V128>` pre-inline pattern (`#3385`):
-        // A 3,776 B monolithic `s0` where `lift.rs` ALREADY lowered every deref of `tc(&a)` to `SlotLoad`/`SlotStore`
-        // (`rewrites == 0`), leaving ONLY dead `SlotStore(s0, ptr_tmp, StackAddr(s0, 0))` + dead `SlotLoad -> PtrIdx ->
-        // unread SlotStore` chains! `sroa -> mem2reg -> sccp -> gvn` MUST dissolve `s0` to `0` live stack bytes and
-        // fold the dead `is_pod_type!(V, V256) == 0` branch BEFORE inlining!
         let mut f = SsaFn::new(0, "_vsimd_unified_and_v128".into());
         let s0 = f.new_slot(3776, 16, 0);
-        let b0 = f.new_block();
-        let b_v256 = f.new_block();
-        let b_v128 = f.new_block();
-        let (p0, p1, p2, p3) = (
-            f.new_val(Ty::I64),
-            f.new_val(Ty::I64),
-            f.new_val(Ty::I64),
-            f.new_val(Ty::I64),
-        );
-        let c_false = f.new_val(Ty::I8);
-        let f1 = f.new_val(Ty::I8);
-        let f2 = f.new_val(Ty::I8);
-        let cond = f.new_val(Ty::I8);
-        f.params = vec![
-            (AbiReg::Gpr(0), Ty::I64, p0),
-            (AbiReg::Gpr(1), Ty::I64, p1),
-            (AbiReg::Gpr(2), Ty::I64, p2),
-            (AbiReg::Gpr(3), Ty::I64, p3),
-        ];
+        let [b0, b_v256, b_v128] = new_blocks(&mut f);
+        let (p0, p1, p2, p3) = (f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64));
+        let [c_false, f1, f2, cond] = new_vals(&mut f, Ty::I8);
+        f.params = vec![(AbiReg::Gpr(0), Ty::I64, p0), (AbiReg::Gpr(1), Ty::I64, p1), (AbiReg::Gpr(2), Ty::I64, p2), (AbiReg::Gpr(3), Ty::I64, p3)];
         f.blocks[b0.index()].insts = vec![
             Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: p1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
@@ -5975,13 +5258,8 @@ mod tests {
             Inst::SlotLoad { dst: cond, ty: Ty::I8, slot: s0, off: 66 },
         ];
         f.blocks[b0.index()].term = Terminator::BrIf { cond, then_bb: b_v256, else_bb: b_v128 };
-
-        // Dead `V256` arm with dead `StackAddr -> SlotStore -> SlotLoad -> PtrIdx -> unread SlotStore`!
-        let sa_dead = f.new_val(Ty::Ptr);
-        let ld_ptr = f.new_val(Ty::Ptr);
-        let idx_k = f.new_val(Ty::I64);
-        let stepped = f.new_val(Ty::Ptr);
-        let r_dead = f.new_val(Ty::I64);
+        let [sa_dead, ld_ptr] = new_vals(&mut f, Ty::Ptr);
+        let (idx_k, stepped, r_dead) = (f.new_val(Ty::I64), f.new_val(Ty::Ptr), f.new_val(Ty::I64));
         f.blocks[b_v256.index()].insts = vec![
             Inst::StackAddr { dst: sa_dead, slot: s0, off: 0 },
             Inst::SlotStore { ty: Ty::Ptr, slot: s0, off: 272, val: sa_dead },
@@ -5991,20 +5269,9 @@ mod tests {
             Inst::SlotStore { ty: Ty::Ptr, slot: s0, off: 280, val: stepped },
             Inst::SlotLoad { dst: r_dead, ty: Ty::I64, slot: s0, off: 0 },
         ];
-        f.blocks[b_v256.index()].term =
-            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_dead), (AbiReg::Gpr(1), Ty::I64, r_dead)]);
-
-        // Live `V128` arm with dead `tc(&a)` / `tc(&b)` `StackAddr` stores + direct `SlotLoad` `And`!
-        let sa_a = f.new_val(Ty::Ptr);
-        let sa_b = f.new_val(Ty::Ptr);
-        let (a0, a1, b0v, b1v, o0, o1) = (
-            f.new_val(Ty::I64),
-            f.new_val(Ty::I64),
-            f.new_val(Ty::I64),
-            f.new_val(Ty::I64),
-            f.new_val(Ty::I64),
-            f.new_val(Ty::I64),
-        );
+        f.blocks[b_v256.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_dead), (AbiReg::Gpr(1), Ty::I64, r_dead)]);
+        let [sa_a, sa_b] = new_vals(&mut f, Ty::Ptr);
+        let (a0, a1, b0v, b1v, o0, o1) = (f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64));
         f.blocks[b_v128.index()].insts = vec![
             Inst::StackAddr { dst: sa_a, slot: s0, off: 0 },
             Inst::SlotStore { ty: Ty::Ptr, slot: s0, off: 2688, val: sa_a },
@@ -6017,9 +5284,7 @@ mod tests {
             Inst::IntBin { dst: o0, ty: Ty::I64, op: IntBinOp::And, lhs: a0, rhs: b0v },
             Inst::IntBin { dst: o1, ty: Ty::I64, op: IntBinOp::And, lhs: a1, rhs: b1v },
         ];
-        f.blocks[b_v128.index()].term =
-            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, o0), (AbiReg::Gpr(1), Ty::I64, o1)]);
-
+        f.blocks[b_v128.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, o0), (AbiReg::Gpr(1), Ty::I64, o1)]);
         f.verify().unwrap();
         let p = run(&mut f);
         assert!(p > 0, "SROA must dissolve dead tc(&a) StackAddrs and split s0");
@@ -6027,32 +5292,18 @@ mod tests {
         crate::sccp::run(&mut f);
         crate::gvn::run(&mut f, 3);
         f.verify().unwrap();
-
         let live_slots = f.slots.iter().filter(|s| !s.dead).count();
-        let stack_addrs = f
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter(|i| matches!(i, Inst::StackAddr { .. }))
-            .count();
+        let stack_addrs = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, Inst::StackAddr { .. })).count();
         let total_insts: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
         assert_eq!(live_slots, 0, "3776B vsimd frame must vanish to 0 live slots:\n{}", crate::dump::text(&f));
         assert_eq!(stack_addrs, 0, "all dead tc(&a) StackAddrs must vanish:\n{}", crate::dump::text(&f));
         assert_eq!(f.blocks.len(), 1, "dead V256 branch must fold pre-inline:\n{}", crate::dump::text(&f));
         assert!(total_insts <= 6, "must collapse to 4 Params + 2 Ands (got {total_insts}):\n{}", crate::dump::text(&f));
-
-        // Part B (Soundness negative guard): an ESCAPING multi-hop `SlotStore -> SlotLoad -> PtrIdx(neg_idx) -> Load`
-        // MUST still clamp `min_real_esc[s] = 0` so a `SlotStore` at offset 0 (below `StackAddr(s, 16)`) is NOT deleted!
         let mut g = SsaFn::new(1, "_escaping_neg_ptridx_guard".into());
         let sg = g.new_slot(32, 8, 0);
         let gb = g.new_block();
         let (val_in, neg_idx) = (g.new_val(Ty::I64), g.new_val(Ty::I64));
-        let (sa16, p_ld, p_neg, out_v) = (
-            g.new_val(Ty::Ptr),
-            g.new_val(Ty::Ptr),
-            g.new_val(Ty::Ptr),
-            g.new_val(Ty::I64),
-        );
+        let (sa16, p_ld, p_neg, out_v) = (g.new_val(Ty::Ptr), g.new_val(Ty::Ptr), g.new_val(Ty::Ptr), g.new_val(Ty::I64));
         g.params = vec![(AbiReg::Gpr(0), Ty::I64, val_in), (AbiReg::Gpr(1), Ty::I64, neg_idx)];
         g.blocks[gb.index()].insts = vec![
             Inst::Param { dst: val_in, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -6068,58 +5319,26 @@ mod tests {
         g.verify().unwrap();
         let _ = run(&mut g);
         g.verify().unwrap();
-        assert!(
-            g.blocks[gb.index()]
-                .insts
-                .iter()
-                .any(|i| matches!(i, Inst::SlotStore { slot, off: 0, .. } if *slot == sg)),
-            "SlotStore at off=0 reachable via escaping negative PtrIdx must NOT be deleted:\n{}",
-            crate::dump::text(&g)
-        );
+        assert!(g.blocks[gb.index()] .insts .iter() .any(|i| matches!(i, Inst::SlotStore { slot, off: 0, .. } if *slot == sg)), "SlotStore at off=0 reachable via escaping negative PtrIdx must NOT be deleted:\n{}", crate::dump::text(&g));
     }
 
     /// Wave 125 (`#3560` #6/#8, `#3564` #2): Exact `provide_extern::generics_of` / `Ty::decode` decoder-cursor
     /// shadow-register promotion test + `lpad` writeback soundness + capture rejection + 1-round termination!
     #[test]
     fn wave125_promote_uncaptured_escaped_decoder_cursor_and_lpad_soundness() {
-        // Callee 1: `no_capture(0)` mutating `decode(&mut ctx)`
         let mut ca_nc = FnAttrs::default();
         ca_nc.no_capture = 1 << 0;
-        // Callee 2: capturing `escape(&mut ctx)` (`no_capture == 0`)
         let ca_cap = FnAttrs::default();
         let attrs = vec![FnAttrs::default(), ca_nc, ca_cap];
-
-        // Build `generics_of`-shaped function:
-        // - `s_ctx` (`64 B` escaped struct, `cursor` at `off = 8`!)
-        // - 2 consecutive LEB128-style diamond blocks reading & advancing `[s_ctx + 8]` with ZERO intervening calls
-        // - Followed by 1 `no_capture` `Call(Direct(1), [StackAddr(s_ctx, 0)])` (with an unwind-only `lpad` touching `s_ctx`!)
-        // - Followed by a final read of `[s_ctx + 8]`!
         let build_decoder = |callee_id: u32, with_lpad: bool| -> (SsaFn, SlotId, BlockId, BlockId, BlockId) {
             let mut f = SsaFn::new(0, "_w125_generics_of_cursor".into());
-            let b_entry = f.new_block();
-            let b_slow1 = f.new_block();
-            let b_join1 = f.new_block();
-            let b_slow2 = f.new_block();
-            let b_join2 = f.new_block();
-            let b_after_call = f.new_block();
-            let b_lpad = f.new_block();
-
+            let [b_entry, b_slow1, b_join1, b_slow2, b_join2, b_after_call, b_lpad] = new_blocks(&mut f);
             let s_ctx = f.new_slot(64, 8, 0);
             let p0 = f.new_val(Ty::Ptr);
-            let cond = f.new_val(Ty::I64);
-            let c1 = f.new_val(Ty::I64);
-            let c0 = f.new_val(Ty::I64);
+            let [cond, c1, c0] = new_vals(&mut f, Ty::I64);
             let ctx_addr = f.new_val(Ty::Ptr);
-            let cur0 = f.new_val(Ty::I64);
-            let cur1 = f.new_val(Ty::I64);
-            let cur2 = f.new_val(Ty::I64);
-            let cur3 = f.new_val(Ty::I64);
-            let cur4 = f.new_val(Ty::I64);
-            let cur5 = f.new_val(Ty::I64);
-            let cur6 = f.new_val(Ty::I64);
-            let cur_end = f.new_val(Ty::I64);
+            let [cur0, cur1, cur2, cur3, cur4, cur5, cur6, cur_end] = new_vals(&mut f, Ty::I64);
             let lp_addr = f.new_val(Ty::Ptr);
-
             f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p0), (AbiReg::Gpr(1), Ty::I64, cond)];
             f.blocks[b_entry.index()].insts = vec![
                 Inst::Param { dst: p0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
@@ -6132,40 +5351,21 @@ mod tests {
                 Inst::IntBin { dst: cur1, ty: Ty::I64, op: IntBinOp::Add, lhs: cur0, rhs: c1 },
                 Inst::SlotStore { ty: Ty::I64, slot: s_ctx, off: 8, val: cur1 },
             ];
-            f.blocks[b_entry.index()].term = Terminator::BrICmpImm {
-                ty: Ty::I64,
-                op: ICmpOp::Ne,
-                lhs: cond,
-                imm: 0,
-                then_bb: b_slow1,
-                else_bb: b_join1,
-            };
+            f.blocks[b_entry.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: cond, imm: 0, then_bb: b_slow1, else_bb: b_join1 };
             f.blocks[b_slow1.index()].insts = vec![
                 Inst::SlotLoad { dst: cur2, ty: Ty::I64, slot: s_ctx, off: 8 },
                 Inst::IntBin { dst: cur3, ty: Ty::I64, op: IntBinOp::Add, lhs: cur2, rhs: c1 },
                 Inst::SlotStore { ty: Ty::I64, slot: s_ctx, off: 8, val: cur3 },
             ];
             f.blocks[b_slow1.index()].term = Terminator::Jump(b_join1);
-
             f.blocks[b_join1.index()].insts = vec![
                 Inst::SlotLoad { dst: cur4, ty: Ty::I64, slot: s_ctx, off: 8 },
                 Inst::IntBin { dst: cur5, ty: Ty::I64, op: IntBinOp::Add, lhs: cur4, rhs: c1 },
                 Inst::SlotStore { ty: Ty::I64, slot: s_ctx, off: 8, val: cur5 },
             ];
-            f.blocks[b_join1.index()].term = Terminator::BrICmpImm {
-                ty: Ty::I64,
-                op: ICmpOp::Ne,
-                lhs: cond,
-                imm: 1,
-                then_bb: b_slow2,
-                else_bb: b_join2,
-            };
-            f.blocks[b_slow2.index()].insts = vec![
-                Inst::SlotLoad { dst: cur6, ty: Ty::I64, slot: s_ctx, off: 8 },
-                Inst::SlotStore { ty: Ty::I64, slot: s_ctx, off: 8, val: cur6 },
-            ];
+            f.blocks[b_join1.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: cond, imm: 1, then_bb: b_slow2, else_bb: b_join2 };
+            f.blocks[b_slow2.index()].insts = vec![Inst::SlotLoad { dst: cur6, ty: Ty::I64, slot: s_ctx, off: 8 }, Inst::SlotStore { ty: Ty::I64, slot: s_ctx, off: 8, val: cur6 }];
             f.blocks[b_slow2.index()].term = Terminator::Jump(b_join2);
-
             f.blocks[b_join2.index()].insts = vec![Inst::Call(Box::new(CallInfo {
                 target: CallTarget::Direct(callee_id),
                 args: vec![(AbiReg::Gpr(0), Ty::Ptr, ctx_addr)],
@@ -6174,37 +5374,18 @@ mod tests {
                 lpad_catch: false,
             }))];
             f.blocks[b_join2.index()].term = Terminator::Jump(b_after_call);
-
-            f.blocks[b_after_call.index()].insts = vec![
-                Inst::SlotLoad { dst: cur_end, ty: Ty::I64, slot: s_ctx, off: 8 },
-            ];
+            f.blocks[b_after_call.index()].insts = vec![Inst::SlotLoad { dst: cur_end, ty: Ty::I64, slot: s_ctx, off: 8 }];
             f.blocks[b_after_call.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, cur_end)]);
-
-            f.blocks[b_lpad.index()].insts = vec![
-                Inst::StackAddr { dst: lp_addr, slot: s_ctx, off: 0 },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Direct(2),
-                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, lp_addr)],
-                    rets: vec![],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
-            ];
+            f.blocks[b_lpad.index()].insts = vec![Inst::StackAddr { dst: lp_addr, slot: s_ctx, off: 0 }, mk_call(CallTarget::Direct(2), vec![(AbiReg::Gpr(0), Ty::Ptr, lp_addr)], vec![])];
             f.blocks[b_lpad.index()].term = Terminator::Trap;
-
             (f, s_ctx, b_join1, b_join2, b_lpad)
         };
-
-        // 1. Uncaptured `no_capture` callee + unwind-only `lpad`: MUST promote `[s_ctx + 8]` to pure SSA Phis across
-        //    both diamonds, keeping ONLY 1 writeback before `Call` + 1 reload after `Call`, and terminate on round 2!
         let (mut f, s_ctx, b_join1, b_join2, b_lpad) = build_decoder(1, true);
         f.verify().unwrap();
         let p1 = run_with_attrs(&mut f, Some(&attrs));
         assert!(p1 > 0, "must shadow-promote hot cursor field on uncaptured escaped struct");
         let _ = crate::mem2reg::run(&mut f);
         f.verify().unwrap();
-
-        // Zero `[s_ctx + 8]` loads or stores left in `b_join1` (all promoted to Phi registers)!
         assert!(
             !f.blocks[b_join1.index()]
                 .insts
@@ -6213,37 +5394,18 @@ mod tests {
             "b_join1 must have ZERO [s_ctx + 8] stack loads/stores after shadow promotion + mem2reg:\n{}",
             crate::dump::text(&f)
         );
-        // `b_join2` MUST have a writeback `SlotStore(s_ctx, 8)` BEFORE the `Call` (so both callee & lpad see live value)!
         let j2 = &f.blocks[b_join2.index()].insts;
         let call_pos = j2.iter().position(|i| matches!(i, Inst::Call(_))).unwrap();
-        assert!(
-            j2[..call_pos].iter().any(|i| matches!(i, Inst::SlotStore { slot, off: 8, .. } if *slot == s_ctx)),
-            "must write back cursor to [s_ctx + 8] BEFORE Call(decode, &s_ctx):\n{}",
-            crate::dump::text(&f)
-        );
-        assert!(
-            f.blocks[b_lpad.index()].phis.is_empty(),
-            "unwind-only lpad must never receive shadow Phi nodes:\n{}",
-            crate::dump::text(&f)
-        );
-        // Round 2 MUST terminate immediately with 0 (no infinite sroa+mem2reg re-promotion loop)!
+        assert!(j2[..call_pos].iter().any(|i| matches!(i, Inst::SlotStore { slot, off: 8, .. } if *slot == s_ctx)), "must write back cursor to [s_ctx + 8] BEFORE Call(decode, &s_ctx):\n{}", crate::dump::text(&f));
+        assert!(f.blocks[b_lpad.index()].phis.is_empty(), "unwind-only lpad must never receive shadow Phi nodes:\n{}", crate::dump::text(&f) );
         let p2 = run_with_attrs(&mut f, Some(&attrs));
         assert_eq!(p2, 0, "Round 2 of sroa::run_with_attrs must terminate cleanly with 0:\n{}", crate::dump::text(&f));
-
-        // 2. Capturing callee (`!arg_no_capture(0)`): MUST NOT shadow-promote!
         let (mut f_cap, s_cap, b_join1_cap, _, _) = build_decoder(2, false);
         f_cap.verify().unwrap();
         let _ = run_with_attrs(&mut f_cap, Some(&attrs));
         let _ = crate::mem2reg::run(&mut f_cap);
         f_cap.verify().unwrap();
-        assert!(
-            f_cap.blocks[b_join1_cap.index()]
-                .insts
-                .iter()
-                .any(|i| matches!(i, Inst::SlotLoad { slot, off: 8, .. } if *slot == s_cap)),
-            "capturing callee MUST block shadow-promotion of [s_cap + 8]:\n{}",
-            crate::dump::text(&f_cap)
-        );
+        assert!(f_cap.blocks[b_join1_cap.index()] .insts .iter() .any(|i| matches!(i, Inst::SlotLoad { slot, off: 8, .. } if *slot == s_cap)), "capturing callee MUST block shadow-promotion of [s_cap + 8]:\n{}", crate::dump::text(&f_cap));
     }
 
     /// Wave 126 (`#3611`): Verifies monolithic `SlotId(0)` shadow promotion with:
@@ -6258,38 +5420,19 @@ mod tests {
         ca_nc.no_capture = 1 << 0;
         let ca_cap = FnAttrs::default();
         let attrs = vec![FnAttrs::default(), ca_nc, ca_cap];
-
         let mut f = SsaFn::new(0, "_w126_monolithic_decoder_cursor".into());
-        let b_entry = f.new_block();
-        let b_panic = f.new_block();
-        let b_slow = f.new_block();
-        let b_join = f.new_block();
-        let b_after = f.new_block();
+        let [b_entry, b_panic, b_slow, b_join, b_after] = new_blocks(&mut f);
         f.blocks[b_panic.index()].is_cold = true;
-
-        // Monolithic 64B frame slot:
-        // - `[0..32)` = uncaptured decoder (`[8..16)` = mixed Ptr/I64 cursor!)
-        // - `[32..64)` = captured object passed to `ca_cap` (`slot_min_cap == 32`) with `[40..48)` field
         let s = f.new_slot(64, 8, 0);
-        let p_in = f.new_val(Ty::Ptr);
-        let cond = f.new_val(Ty::I64);
-        let p_dec = f.new_val(Ty::Ptr);
-        let p_hi = f.new_val(Ty::Ptr);
-        let p_pan = f.new_val(Ty::Ptr);
-        let c1 = f.new_val(Ty::I64);
-        let cur0 = f.new_val(Ty::Ptr);
-        let cur0_i = f.new_val(Ty::I64);
-        let cur1 = f.new_val(Ty::I64);
+        let (p_in, cond) = (f.new_val(Ty::Ptr), f.new_val(Ty::I64));
+        let [p_dec, p_hi, p_pan] = new_vals(&mut f, Ty::Ptr);
+        let (c1, cur0) = (f.new_val(Ty::I64), f.new_val(Ty::Ptr));
+        let [cur0_i, cur1] = new_vals(&mut f, Ty::I64);
         let cur2 = f.new_val(Ty::Ptr);
-        let cur2_i = f.new_val(Ty::I64);
-        let cur3 = f.new_val(Ty::I64);
+        let [cur2_i, cur3] = new_vals(&mut f, Ty::I64);
         let cur4 = f.new_val(Ty::Ptr);
-        let hi0 = f.new_val(Ty::I64);
-        let hi1 = f.new_val(Ty::I64);
-        let hi2 = f.new_val(Ty::I64);
-        let hi3 = f.new_val(Ty::I64);
+        let [hi0, hi1, hi2, hi3] = new_vals(&mut f, Ty::I64);
         let cur_end = f.new_val(Ty::Ptr);
-
         f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p_in), (AbiReg::Gpr(1), Ty::I64, cond)];
         f.blocks[b_entry.index()].insts = vec![
             Inst::Param { dst: p_in, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
@@ -6297,41 +5440,23 @@ mod tests {
             Inst::Const { dst: c1, ty: Ty::I64, val: 1 },
             Inst::StackAddr { dst: p_dec, slot: s, off: 0 },
             Inst::StackAddr { dst: p_hi, slot: s, off: 32 },
-            // Mixed Ptr/I64 cursor writes/reads at off=8:
             Inst::SlotStore { ty: Ty::Ptr, slot: s, off: 8, val: p_in },
             Inst::SlotLoad { dst: cur0, ty: Ty::Ptr, slot: s, off: 8 },
             Inst::Bitcast { dst: cur0_i, dst_ty: Ty::I64, src: cur0 },
             Inst::IntBin { dst: cur1, ty: Ty::I64, op: IntBinOp::Add, lhs: cur0_i, rhs: c1 },
             Inst::SlotStore { ty: Ty::I64, slot: s, off: 8, val: cur1 },
-            // Captured upper field at off=40 (MUST NOT promote because p_hi at off=32 is captured!):
             Inst::SlotStore { ty: Ty::I64, slot: s, off: 40, val: cond },
             Inst::SlotLoad { dst: hi0, ty: Ty::I64, slot: s, off: 40 },
             Inst::IntBin { dst: hi1, ty: Ty::I64, op: IntBinOp::Add, lhs: hi0, rhs: c1 },
             Inst::SlotStore { ty: Ty::I64, slot: s, off: 40, val: hi1 },
         ];
-        f.blocks[b_entry.index()].term = Terminator::BrICmpImm {
-            ty: Ty::I64,
-            op: ICmpOp::Eq,
-            lhs: cond,
-            imm: 99,
-            then_bb: b_panic,
-            else_bb: b_slow,
-        };
-
-        // Cold diverging panic block capturing `&s[0]` into `panic_fmt` (must NOT poison normal paths!).
+        f.blocks[b_entry.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: cond, imm: 99, then_bb: b_panic, else_bb: b_slow };
         f.blocks[b_panic.index()].insts = vec![
             Inst::StackAddr { dst: p_pan, slot: s, off: 0 },
             Inst::SlotStore { ty: Ty::Ptr, slot: s, off: 16, val: p_pan },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(2),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_pan)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(2), vec![(AbiReg::Gpr(0), Ty::Ptr, p_pan)], vec![]),
         ];
         f.blocks[b_panic.index()].term = Terminator::Trap;
-
         f.blocks[b_slow.index()].insts = vec![
             Inst::SlotLoad { dst: cur2, ty: Ty::Ptr, slot: s, off: 8 },
             Inst::Bitcast { dst: cur2_i, dst_ty: Ty::I64, src: cur2 },
@@ -6342,7 +5467,6 @@ mod tests {
             Inst::SlotStore { ty: Ty::I64, slot: s, off: 40, val: hi3 },
         ];
         f.blocks[b_slow.index()].term = Terminator::Jump(b_join);
-
         f.blocks[b_join.index()].insts = vec![
             Inst::SlotLoad { dst: cur4, ty: Ty::Ptr, slot: s, off: 8 },
             Inst::SlotStore { ty: Ty::Ptr, slot: s, off: 8, val: cur4 },
@@ -6362,17 +5486,13 @@ mod tests {
             })),
         ];
         f.blocks[b_join.index()].term = Terminator::Jump(b_after);
-
         f.blocks[b_after.index()].insts = vec![Inst::SlotLoad { dst: cur_end, ty: Ty::Ptr, slot: s, off: 8 }];
         f.blocks[b_after.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, cur_end)]);
-
         f.verify().unwrap();
         let p1 = run_with_attrs(&mut f, Some(&attrs));
         assert!(p1 > 0, "mixed Ptr/I64 cursor at [s+8] below min_cap=32 with cold panic_fmt MUST promote");
         let _ = crate::mem2reg::run(&mut f);
         f.verify().unwrap();
-
-        // 1. Hot `[s + 8]` cursor loads/stores in `b_slow` MUST vanish completely into GPRs!
         assert!(
             !f.blocks[b_slow.index()]
                 .insts
@@ -6381,24 +5501,10 @@ mod tests {
             "b_slow must have ZERO [s + 8] stack ops after mixed Ptr/I64 shadow promotion:\n{}",
             crate::dump::text(&f)
         );
-        // 2. Cold diverging `b_panic` MUST write back `[s + 8]` BEFORE calling `panic_fmt`!
         let pan_insts = &f.blocks[b_panic.index()].insts;
         let pan_call = pan_insts.iter().position(|i| matches!(i, Inst::Call(_))).unwrap();
-        assert!(
-            pan_insts[..pan_call].iter().any(|i| matches!(i, Inst::SlotStore { slot, off: 8, .. } if *slot == s)),
-            "b_panic must write back [s + 8] BEFORE panic_fmt:\n{}",
-            crate::dump::text(&f)
-        );
-        // 3. Captured upper field `[s + 40]` (`48 > min_cap=32`) MUST remain untouched in `b_slow`!
-        assert!(
-            f.blocks[b_slow.index()]
-                .insts
-                .iter()
-                .any(|i| matches!(i, Inst::SlotLoad { slot, off: 40, .. } if *slot == s)),
-            "captured upper field [s + 40] above min_cap=32 MUST NOT be shadow-promoted:\n{}",
-            crate::dump::text(&f)
-        );
-        // 4. Round 2 MUST terminate with 0!
+        assert!(pan_insts[..pan_call].iter().any(|i| matches!(i, Inst::SlotStore { slot, off: 8, .. } if *slot == s)), "b_panic must write back [s + 8] BEFORE panic_fmt:\n{}", crate::dump::text(&f));
+        assert!(f.blocks[b_slow.index()] .insts .iter() .any(|i| matches!(i, Inst::SlotLoad { slot, off: 40, .. } if *slot == s)), "captured upper field [s + 40] above min_cap=32 MUST NOT be shadow-promoted:\n{}", crate::dump::text(&f));
         let p2 = run_with_attrs(&mut f, Some(&attrs));
         assert_eq!(p2, 0, "Round 2 must terminate cleanly with 0:\n{}", crate::dump::text(&f));
     }
@@ -6414,40 +5520,22 @@ mod tests {
     ///    unwinding call writes back the shadow slot before calling!
     #[test]
     fn wave127_shadow_promote_rejects_multipred_lpad_reload_and_tracks_hoisted_lpad_use() {
-        // Callee 1: no_capture(0) mutating with unknown write_max_bytes (0) -> triggers `rl = true` on `[s + 0]`.
         let mut nc_unknown = FnAttrs::default();
         nc_unknown.no_capture = 1;
-        // Callee 2: capturing/opaque (lpad drop_glue).
         let opaque = FnAttrs::default();
-        // Callee 3: no_capture(0), arg_readonly(0), NO_UNWIND? No — may unwind (lpad), read-only on `s[0..8)`.
         let mut nc_ro = FnAttrs::default();
         nc_ro.no_capture = 1;
         nc_ro.arg_readonly = 1;
         let attrs = vec![FnAttrs::default(), nc_unknown, opaque, nc_ro];
-
-        // --- Sub-test 1: Multi-pred continuation block after unwinding call -> MUST NOT emit deferred reload! ---
         {
             let mut f = SsaFn::new(0, "cb_multipred_lpad_reload".into());
             let s = f.new_slot(80, 16, 0);
             f.slots[s.index()].escaped = true;
-
-            let b_entry = f.new_block();
-            let b_grow = f.new_block();
-            let b_merge = f.new_block();
-            let b_lpad = f.new_block();
-
-            let cond = f.new_val(Ty::I64);
-            let c4 = f.new_val(Ty::I64);
-            let c1 = f.new_val(Ty::I64);
-            let p0 = f.new_val(Ty::Ptr);
-            let p40 = f.new_val(Ty::Ptr);
-            let v1 = f.new_val(Ty::I64);
-            let v2 = f.new_val(Ty::I64);
-            let v3 = f.new_val(Ty::I64);
-            let v4 = f.new_val(Ty::I64);
-            let v_ret = f.new_val(Ty::I64);
+            let [b_entry, b_grow, b_merge, b_lpad] = new_blocks(&mut f);
+            let [cond, c4, c1] = new_vals(&mut f, Ty::I64);
+            let [p0, p40] = new_vals(&mut f, Ty::Ptr);
+            let [v1, v2, v3, v4, v_ret] = new_vals(&mut f, Ty::I64);
             let exn = f.new_val(Ty::Ptr);
-
             f.params.push((AbiReg::Gpr(0), Ty::I64, cond));
             f.blocks[b_entry.index()].insts = vec![
                 Inst::Param { dst: cond, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -6463,81 +5551,30 @@ mod tests {
                 Inst::IntBin { dst: v4, ty: Ty::I64, op: IntBinOp::Add, lhs: v3, rhs: c1 },
                 Inst::SlotStore { ty: Ty::I64, slot: s, off: 0, val: v4 },
             ];
-            f.blocks[b_entry.index()].term = Terminator::BrICmpImm {
-                ty: Ty::I64,
-                op: ICmpOp::Ne,
-                lhs: cond,
-                imm: 0,
-                then_bb: b_merge,
-                else_bb: b_grow,
-            };
-
-            // Cold grow block calls `nc_unknown(&s[40])` with `lpad = b_lpad` and jumps to multi-pred `b_merge`!
+            f.blocks[b_entry.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: cond, imm: 0, then_bb: b_merge, else_bb: b_grow };
             f.blocks[b_grow.index()].is_cold = true;
-            f.blocks[b_grow.index()].insts = vec![Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(1),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p40)],
-                rets: vec![],
-                lpad: Some(b_lpad),
-                lpad_catch: false,
-            }))];
+            f.blocks[b_grow.index()].insts = vec![mk_call_lp(CallTarget::Direct(1), vec![(AbiReg::Gpr(0), Ty::Ptr, p40)], vec![], b_lpad, false)];
             f.blocks[b_grow.index()].term = Terminator::Jump(b_merge);
-
             f.blocks[b_merge.index()].insts = vec![Inst::SlotLoad { dst: v_ret, ty: Ty::I64, slot: s, off: 0 }];
             f.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_ret)]);
-
             f.blocks[b_lpad.index()].is_cold = true;
-            f.blocks[b_lpad.index()].insts = vec![
-                Inst::Param { dst: exn, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Direct(2),
-                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, p0)],
-                    rets: vec![],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
-            ];
+            f.blocks[b_lpad.index()].insts = vec![Inst::Param { dst: exn, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }, mk_call(CallTarget::Direct(2), vec![(AbiReg::Gpr(0), Ty::Ptr, p0)], vec![])];
             f.blocks[b_lpad.index()].term = Terminator::Trap;
-
             f.verify().unwrap();
             let p1 = run_with_attrs(&mut f, Some(&attrs));
             f.verify().unwrap();
-            // `[s + 0]` MUST NOT be shadow-promoted (otherwise a deferred reload would be prepended to multi-pred `b_merge`!).
-            assert_eq!(
-                p1, 0,
-                "multi-pred lpad continuation block must reject shadow promotion of [s + 0]:\n{}",
-                crate::dump::text(&f)
-            );
-            assert!(
-                f.blocks[b_entry.index()]
-                    .insts
-                    .iter()
-                    .any(|i| matches!(i, Inst::SlotStore { slot, off: 0, .. } if *slot == s)),
-                "b_entry must keep direct SlotStore(s, 0):\n{}",
-                crate::dump::text(&f)
-            );
+            assert_eq!(p1, 0, "multi-pred lpad continuation block must reject shadow promotion of [s + 0]:\n{}", crate::dump::text(&f) );
+            assert!(f.blocks[b_entry.index()] .insts .iter() .any(|i| matches!(i, Inst::SlotStore { slot, off: 0, .. } if *slot == s)), "b_entry must keep direct SlotStore(s, 0):\n{}", crate::dump::text(&f));
         }
-
-        // --- Sub-test 2: Hoisted `StackAddr(s, 0)` used ONLY in `lpad` MUST force pre-call writeback! ---
         {
             let mut f = SsaFn::new(0, "hoisted_lpad_ptr_writeback".into());
             let s = f.new_slot(32, 16, 0);
             f.slots[s.index()].escaped = true;
-
-            let b_entry = f.new_block();
-            let b_cont = f.new_block();
-            let b_lpad = f.new_block();
-
-            let x = f.new_val(Ty::I64);
-            let c1 = f.new_val(Ty::I64);
+            let [b_entry, b_cont, b_lpad] = new_blocks(&mut f);
+            let [x, c1] = new_vals(&mut f, Ty::I64);
             let p0 = f.new_val(Ty::Ptr);
-            let v1 = f.new_val(Ty::I64);
-            let v2 = f.new_val(Ty::I64);
-            let v3 = f.new_val(Ty::I64);
-            let v4 = f.new_val(Ty::I64);
-            let v_end = f.new_val(Ty::I64);
+            let [v1, v2, v3, v4, v_end] = new_vals(&mut f, Ty::I64);
             let exn = f.new_val(Ty::Ptr);
-
             f.params.push((AbiReg::Gpr(0), Ty::I64, x));
             f.blocks[b_entry.index()].insts = vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -6550,47 +5587,22 @@ mod tests {
                 Inst::SlotLoad { dst: v3, ty: Ty::I64, slot: s, off: 0 },
                 Inst::IntBin { dst: v4, ty: Ty::I64, op: IntBinOp::Add, lhs: v3, rhs: c1 },
                 Inst::SlotStore { ty: Ty::I64, slot: s, off: 0, val: v4 },
-                // Unwinding call that does NOT take `p0` as an arg, but unwinds to `b_lpad` which drops `p0`!
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Direct(3),
-                    args: vec![],
-                    rets: vec![],
-                    lpad: Some(b_lpad),
-                    lpad_catch: false,
-                })),
+                mk_call_lp(CallTarget::Direct(3), vec![], vec![], b_lpad, false),
             ];
             f.blocks[b_entry.index()].term = Terminator::Jump(b_cont);
-
             f.blocks[b_cont.index()].insts = vec![Inst::SlotLoad { dst: v_end, ty: Ty::I64, slot: s, off: 0 }];
             f.blocks[b_cont.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_end)]);
-
             f.blocks[b_lpad.index()].is_cold = true;
-            f.blocks[b_lpad.index()].insts = vec![
-                Inst::Param { dst: exn, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-                // NO local `StackAddr` here — uses hoisted `p0` from `b_entry`!
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Direct(2),
-                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, p0)],
-                    rets: vec![],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
-            ];
+            f.blocks[b_lpad.index()].insts = vec![Inst::Param { dst: exn, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }, mk_call(CallTarget::Direct(2), vec![(AbiReg::Gpr(0), Ty::Ptr, p0)], vec![])];
             f.blocks[b_lpad.index()].term = Terminator::Trap;
-
             f.verify().unwrap();
             let p1 = run_with_attrs(&mut f, Some(&attrs));
             assert!(p1 > 0, "single-pred unwinding call with hoisted lpad use should still promote");
             let _ = crate::mem2reg::run(&mut f);
             f.verify().unwrap();
-            // MUST write back `[s + 0]` immediately BEFORE the unwinding `Call` in `b_entry`!
             let ent = &f.blocks[b_entry.index()].insts;
             let call_pos = ent.iter().position(|i| matches!(i, Inst::Call(_))).unwrap();
-            assert!(
-                ent[..call_pos].iter().any(|i| matches!(i, Inst::SlotStore { slot, off: 0, .. } if *slot == s)),
-                "b_entry must write back [s + 0] before unwinding call when lpad uses hoisted StackAddr:\n{}",
-                crate::dump::text(&f)
-            );
+            assert!(ent[..call_pos].iter().any(|i| matches!(i, Inst::SlotStore { slot, off: 0, .. } if *slot == s)), "b_entry must write back [s + 0] before unwinding call when lpad uses hoisted StackAddr:\n{}", crate::dump::text(&f));
         }
     }
 
@@ -6599,22 +5611,14 @@ mod tests {
     /// without alignment fragmentation, promote to 0 stack slots, and constant-fold their `Ok` (`0`) tag check!
     #[test]
     fn wave128_unaligned_result_try_into_slots_promote_to_zero_stack_bytes() {
-        // Case A: `Result<[u8; 7], E>` — `I8@0=0`, `I32@1=a`, `I16@5=b`, `I8@7=c` -> `SlotLoad(I64, 0)`!
         {
             let mut f = SsaFn::new(0, "w128_res7".into());
             let b0 = f.new_block();
             let s = f.new_slot(8, 8, u32::MAX);
-            let a = f.new_val(Ty::I32);
-            let b = f.new_val(Ty::I16);
-            let c = f.new_val(Ty::I8);
-            f.params.push((AbiReg::Gpr(0), Ty::I32, a));
-            f.params.push((AbiReg::Gpr(1), Ty::I16, b));
-            f.params.push((AbiReg::Gpr(2), Ty::I8, c));
+            let (a, b, c) = (f.new_val(Ty::I32), f.new_val(Ty::I16), f.new_val(Ty::I8));
+            f.params.extend([(AbiReg::Gpr(0), Ty::I32, a), (AbiReg::Gpr(1), Ty::I16, b), (AbiReg::Gpr(2), Ty::I8, c)]);
             let z0 = f.new_val(Ty::I8);
-            let w = f.new_val(Ty::I64);
-            let tag = f.new_val(Ty::I64);
-            let pay = f.new_val(Ty::I64);
-            let out = f.new_val(Ty::I64);
+            let [w, tag, pay, out] = new_vals(&mut f, Ty::I64);
             f.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: a, ty: Ty::I32, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: b, ty: Ty::I16, reg: AbiReg::Gpr(1) },
@@ -6630,37 +5634,21 @@ mod tests {
                 Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: tag, rhs: pay },
             ];
             f.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
-
             assert!(run(&mut f) > 0, "Case A must decompose odd-offset Result<[u8; 7]> slot");
             crate::mem2reg::run(&mut f);
             crate::gvn::run(&mut f, 3);
             f.verify().unwrap();
-            assert!(
-                !f.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotLoad { .. } | Inst::SlotStore { .. })),
-                "Case A must promote to 0 stack ops:\n{}",
-                crate::dump::text(&f)
-            );
+            assert!(!f.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotLoad { .. } | Inst::SlotStore { .. })), "Case A must promote to 0 stack ops:\n{}", crate::dump::text(&f));
             assert!(f.slots.iter().all(|sl| sl.dead), "Case A must leave 0 live stack slots");
         }
-
-        // Case B: `DepGraphData::try_mark_previous_green` — `I64@0=0`, `I8@1`, `I16@2`, `I8@4` -> `SlotLoad(I64, 0)`!
         {
             let mut f = SsaFn::new(1, "w128_res4".into());
-            let b0 = f.new_block();
-            let b_ok = f.new_block();
-            let b_panic = f.new_block();
+            let [b0, b_ok, b_panic] = new_blocks(&mut f);
             let s = f.new_slot(8, 8, u32::MAX);
-            let b_0 = f.new_val(Ty::I8);
-            let w_1 = f.new_val(Ty::I16);
-            let b_3 = f.new_val(Ty::I8);
-            f.params.push((AbiReg::Gpr(0), Ty::I8, b_0));
-            f.params.push((AbiReg::Gpr(1), Ty::I16, w_1));
-            f.params.push((AbiReg::Gpr(2), Ty::I8, b_3));
-            let z64 = f.new_val(Ty::I64);
-            let w = f.new_val(Ty::I64);
-            let tag = f.new_val(Ty::I64);
-            let is_err = f.new_val(Ty::I8);
-            let pay = f.new_val(Ty::I64);
+            let (b_0, w_1, b_3) = (f.new_val(Ty::I8), f.new_val(Ty::I16), f.new_val(Ty::I8));
+            f.params.extend([(AbiReg::Gpr(0), Ty::I8, b_0), (AbiReg::Gpr(1), Ty::I16, w_1), (AbiReg::Gpr(2), Ty::I8, b_3)]);
+            let [z64, w, tag] = new_vals(&mut f, Ty::I64);
+            let (is_err, pay) = (f.new_val(Ty::I8), f.new_val(Ty::I64));
             f.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: b_0, ty: Ty::I8, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: w_1, ty: Ty::I16, reg: AbiReg::Gpr(1) },
@@ -6676,28 +5664,15 @@ mod tests {
             ];
             f.blocks[b0.index()].term = Terminator::BrIf { cond: is_err, then_bb: b_panic, else_bb: b_ok };
             f.blocks[b_panic.index()].term = Terminator::Trap;
-            f.blocks[b_ok.index()].insts =
-                vec![Inst::IntBinImm { dst: pay, ty: Ty::I64, op: IntBinOp::LShr, lhs: w, imm: 8 }];
+            f.blocks[b_ok.index()].insts = vec![Inst::IntBinImm { dst: pay, ty: Ty::I64, op: IntBinOp::LShr, lhs: w, imm: 8 }];
             f.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, pay)]);
-
             assert!(run(&mut f) > 0, "Case B must decompose span-6 Result<[u8; 4]> slot");
             crate::mem2reg::run(&mut f);
             crate::sccp::run(&mut f);
             crate::gvn::run(&mut f, 3);
             f.verify().unwrap();
-            assert!(
-                !f.blocks
-                    .iter()
-                    .flat_map(|b| &b.insts)
-                    .any(|i| matches!(i, Inst::SlotLoad { .. } | Inst::SlotStore { .. })),
-                "Case B must promote to 0 stack ops:\n{}",
-                crate::dump::text(&f)
-            );
-            assert!(
-                !matches!(f.blocks[0].term, Terminator::BrIf { .. } | Terminator::BrICmpImm { .. }),
-                "Case B must constant-fold the Ok (0) tag check and eliminate the panic branch:\n{}",
-                crate::dump::text(&f)
-            );
+            assert!(!f.blocks .iter() .flat_map(|b| &b.insts) .any(|i| matches!(i, Inst::SlotLoad { .. } | Inst::SlotStore { .. })), "Case B must promote to 0 stack ops:\n{}", crate::dump::text(&f));
+            assert!(!matches!(f.blocks[0].term, Terminator::BrIf { .. } | Terminator::BrICmpImm { .. }), "Case B must constant-fold the Ok (0) tag check and eliminate the panic branch:\n{}", crate::dump::text(&f));
         }
     }
 }

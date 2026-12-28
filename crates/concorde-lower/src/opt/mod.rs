@@ -213,6 +213,7 @@ fn compact_nops(ops: &mut [Op], len: usize, fn_block_ops: &mut [u32], fn_start: 
 ///
 /// Returns `(new_len, loop_depths)` where `loop_depths` is non-empty when `cfg.enable_loop_weight` is set and
 /// contains per-op loop nesting depth (`0..=4`) for `peephole::regalloc::pin_callee_saved_slots`.
+#[cfg(test)]
 pub fn optimize_fn_ir(
     fops: &mut [Op],
     fn_blocks: &[u32],

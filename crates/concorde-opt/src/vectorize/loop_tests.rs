@@ -5072,11 +5072,21 @@ fn wave121_slice_eq_memcmp_64b_uf4_and_16b_tail_page_safe_live_jit() {
             });
             assert!(has_wide, "slice_eq_{name} {target:?} must emit {}B/iter (uf={want_xors}) Xor loop", want_xors * 16);
             assert!(has_tail16, "slice_eq_{name} {target:?} must emit 16B/iter (vf) Xor tail loop");
-            // Entry must enter SIMD directly at `n >= vf` (no `first_iters` barrier blocking `len = 64`!).
+            // Entry enters SIMD directly at `n >= vf` (`16B`) for `u8`/`u16`/`u32`, and `n >= 8` (`64B`) for
+            // 8B `u64` slices (skipping 4 KiB page-math on short `len < 8` `GenericArgs` comparisons!).
+            let want_entry = if vf <= 2 { (vf * 4) as u64 } else { vf as u64 };
             let has_direct_vf = v.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                matches!(i, Inst::ICmpImm { op: ICmpOp::UGe, imm, .. } if *imm == vf as u64)
+                matches!(i, Inst::ICmpImm { op: ICmpOp::UGe, imm, .. } if *imm == want_entry)
             });
-            assert!(has_direct_vf, "slice_eq_{name} {target:?} must enter SIMD at n >= {vf}");
+            assert!(has_direct_vf, "slice_eq_{name} {target:?} must enter SIMD at n >= {want_entry}");
+            // Same-shift 4 KiB page-boundary checks must coalesce to a single `4096 - max(within_a, within_b)`!
+            let n_page_subs = v
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| matches!(i, Inst::IntBin { op: IntBinOp::Sub, .. }))
+                .count();
+            assert!(n_page_subs <= 2, "slice_eq_{name} {target:?} should coalesce same-shift page-math (got {n_page_subs} Subs)");
 
             for n in [0usize, 1, 2, 7, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 72, 100, 128, 129] {
                 for diff_at in [None, Some(0), Some(1), Some(vf.saturating_sub(1)), Some(vf), Some(n / 2), n.checked_sub(1)] {

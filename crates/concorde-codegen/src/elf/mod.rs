@@ -157,6 +157,10 @@ pub enum ElfKind {
     BareMetal,
     /// Shared library (`ET_DYN` `.so`), `e_entry = 0`, no `PT_INTERP`, `DT_SONAME`, `.dynsym` + `.gnu.hash` exports.
     SharedLib,
+    /// Android Bionic dynamic PIE (`ET_DYN`), `/system/bin/linker64`, `DT_NEEDED: libc.so, libm.so, libdl.so`.
+    Android,
+    /// Android Bionic shared library (`ET_DYN` `.so`), `e_entry = 0`, no `PT_INTERP`, `DT_SONAME`, `DT_NEEDED: libc.so, libm.so, libdl.so`.
+    AndroidSharedLib,
 }
 
 impl ElfKind {
@@ -165,7 +169,7 @@ impl ElfKind {
     }
 
     pub(super) const fn is_shared(self) -> bool {
-        matches!(self, ElfKind::SharedLib)
+        matches!(self, ElfKind::SharedLib | ElfKind::AndroidSharedLib)
     }
 
     pub(super) const fn interp(self, arch: ElfArch) -> Option<&'static [u8]> {
@@ -174,7 +178,8 @@ impl ElfKind {
             (ElfKind::LinuxMusl, ElfArch::Aarch64) => Some(b"/lib/ld-musl-aarch64.so.1\0"),
             (ElfKind::LinuxGnu, ElfArch::X86_64) => Some(b"/lib64/ld-linux-x86-64.so.2\0"),
             (ElfKind::LinuxMusl, ElfArch::X86_64) => Some(b"/lib/ld-musl-x86_64.so.1\0"),
-            (ElfKind::BareMetal | ElfKind::SharedLib, _) => None,
+            (ElfKind::Android, _) => Some(b"/system/bin/linker64\0"),
+            (ElfKind::BareMetal | ElfKind::SharedLib | ElfKind::AndroidSharedLib, _) => None,
         }
     }
 
@@ -182,6 +187,7 @@ impl ElfKind {
         match self {
             ElfKind::LinuxGnu => &["libc.so.6", "libm.so.6", "libgcc_s.so.1"],
             ElfKind::LinuxMusl => &["libc.so"],
+            ElfKind::Android | ElfKind::AndroidSharedLib => &["libc.so", "libm.so", "libdl.so"],
             ElfKind::BareMetal | ElfKind::SharedLib => &[],
         }
     }
@@ -216,10 +222,12 @@ impl ElfConfig {
 
     pub const AARCH64_LINUX_GNU: Self = Self::new(ElfArch::Aarch64, ElfKind::LinuxGnu, 0);
     pub const AARCH64_LINUX_MUSL: Self = Self::new(ElfArch::Aarch64, ElfKind::LinuxMusl, 0);
+    pub const AARCH64_LINUX_ANDROID: Self = Self::new(ElfArch::Aarch64, ElfKind::Android, 0);
     pub const AARCH64_NONE: Self = Self::new(ElfArch::Aarch64, ElfKind::BareMetal, 0x4000_0000);
     pub const X86_64_LINUX_GNU: Self = Self::new(ElfArch::X86_64, ElfKind::LinuxGnu, 0);
     pub const X86_64_LINUX_MUSL: Self = Self::new(ElfArch::X86_64, ElfKind::LinuxMusl, 0);
     pub const AARCH64_LINUX_CDYLIB: Self = Self::new(ElfArch::Aarch64, ElfKind::SharedLib, 0);
+    pub const AARCH64_LINUX_ANDROID_CDYLIB: Self = Self::new(ElfArch::Aarch64, ElfKind::AndroidSharedLib, 0);
     pub const X86_64_LINUX_CDYLIB: Self = Self::new(ElfArch::X86_64, ElfKind::SharedLib, 0);
 }
 
@@ -1819,5 +1827,107 @@ mod tests {
         }
         assert!(fde_pcs.windows(2).all(|w| w[0] < w[1]), ".eh_frame_hdr FDE PCs must be strictly ascending: {fde_pcs:#x?}");
         assert!(fde_pcs.contains(&main_va) && fde_pcs.contains(&main_cold_va));
+    }
+
+    #[test]
+    fn wave129_android_bionic_elf_exe_and_cdylib_headers_and_needed() {
+        use crate::ir::{Caps, NativeFn, NativeReloc, NativeUnwind};
+
+        assert!(!ElfConfig::AARCH64_LINUX_ANDROID.glibc);
+        assert!(!ElfConfig::AARCH64_LINUX_ANDROID_CDYLIB.glibc);
+        assert_eq!(ElfKind::Android.interp(ElfArch::Aarch64), Some(&b"/system/bin/linker64\0"[..]));
+        assert_eq!(ElfKind::AndroidSharedLib.interp(ElfArch::Aarch64), None);
+        assert!(ElfKind::AndroidSharedLib.is_shared());
+        assert!(!ElfKind::Android.is_shared());
+
+        let extract_needed_and_interp = |elf: &[u8]| -> (Option<String>, Vec<String>) {
+            let e_phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+            let e_phentsize = u16::from_le_bytes(elf[54..56].try_into().unwrap()) as usize;
+            let e_phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+            let mut interp = None;
+            for i in 0..e_phnum {
+                let p = e_phoff + i * e_phentsize;
+                let p_type = u32::from_le_bytes(elf[p..p + 4].try_into().unwrap());
+                if p_type == PT_INTERP {
+                    let off = u64::from_le_bytes(elf[p + 8..p + 16].try_into().unwrap()) as usize;
+                    let sz = u64::from_le_bytes(elf[p + 32..p + 40].try_into().unwrap()) as usize;
+                    let s = elf[off..off + sz].strip_suffix(&[0]).unwrap_or(&elf[off..off + sz]);
+                    interp = Some(std::str::from_utf8(s).unwrap().to_string());
+                }
+            }
+            let e_shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+            let e_shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+            let e_shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+            let e_shstrndx = u16::from_le_bytes(elf[62..64].try_into().unwrap()) as usize;
+            let str_sh = e_shoff + e_shstrndx * e_shentsize;
+            let str_off = u64::from_le_bytes(elf[str_sh + 24..str_sh + 32].try_into().unwrap()) as usize;
+            let str_sz = u64::from_le_bytes(elf[str_sh + 32..str_sh + 40].try_into().unwrap()) as usize;
+            let shstr = &elf[str_off..str_off + str_sz];
+            let mut dyn_off = 0usize;
+            let mut dyn_sz = 0usize;
+            let mut dstr_off = 0usize;
+            let mut dstr_sz = 0usize;
+            for i in 0..e_shnum {
+                let sh = e_shoff + i * e_shentsize;
+                let noff = u32::from_le_bytes(elf[sh..sh + 4].try_into().unwrap()) as usize;
+                let end = shstr[noff..].iter().position(|&b| b == 0).unwrap_or(0);
+                let nm = std::str::from_utf8(&shstr[noff..noff + end]).unwrap();
+                let off = u64::from_le_bytes(elf[sh + 24..sh + 32].try_into().unwrap()) as usize;
+                let sz = u64::from_le_bytes(elf[sh + 32..sh + 40].try_into().unwrap()) as usize;
+                if nm == ".dynamic" {
+                    (dyn_off, dyn_sz) = (off, sz);
+                } else if nm == ".dynstr" {
+                    (dstr_off, dstr_sz) = (off, sz);
+                }
+            }
+            let dynstr = &elf[dstr_off..dstr_off + dstr_sz];
+            let mut needed = Vec::new();
+            for off in (dyn_off..dyn_off + dyn_sz).step_by(16) {
+                let tag = u64::from_le_bytes(elf[off..off + 8].try_into().unwrap());
+                let val = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap()) as usize;
+                if tag == DT_NEEDED {
+                    let end = dynstr[val..].iter().position(|&b| b == 0).unwrap();
+                    needed.push(std::str::from_utf8(&dynstr[val..val + end]).unwrap().to_string());
+                }
+            }
+            (interp, needed)
+        };
+
+        let ctx = MetalContext::host_only();
+        let make_mod = |is_cdylib: bool| {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 0, funcs: 1, blocks: 0 }).unwrap();
+            m.n_funcs = 1;
+            m.entry_func = 0;
+            m.names = vec![if is_cdylib { "Java_com_example_init".into() } else { "main".into() }];
+            m.imports = vec!["__android_log_write".into()];
+            m.dylibs = vec!["liblog.so".into(), "libc.so".into()];
+            if is_cdylib {
+                m.exports.push(("Java_com_example_init".into(), 0));
+            }
+            // `adrp x16, __android_log_write@GOT; ldr x16, [x16, #lo]; blr x16; ret`
+            m.native_fns = vec![Some(NativeFn {
+                words: vec![0x9000_0010, 0xF940_0210, 0xD63F_0200, 0xD65F_03C0],
+                bytes: Vec::new(),
+                relocs: vec![NativeReloc::CallExt { word: 0, import: 0, is_tail: false }],
+                unwind: NativeUnwind { frame_bytes: 0, saved_gpr_mask: 0, saved_fpr_mask: 0, has_fp_lr: false, frameless: true },
+                call_sites: vec![],
+            })];
+            m
+        };
+
+        // 1. Android executable (`ET_DYN` + `/system/bin/linker64` + Bionic DT_NEEDED, zero glibc sonames).
+        let mut m_exe = make_mod(false);
+        let (exe, _) = compile_bytes_gpu(&mut m_exe, ElfConfig::AARCH64_LINUX_ANDROID, None).expect("android exe");
+        let (interp, needed) = extract_needed_and_interp(&exe);
+        assert_eq!(interp.as_deref(), Some("/system/bin/linker64"));
+        assert_eq!(needed, vec!["liblog.so", "libc.so", "libm.so", "libdl.so"]);
+
+        // 2. Android cdylib (`ET_DYN` + NO PT_INTERP + Bionic DT_NEEDED deduplicated, zero glibc sonames).
+        let mut m_so = make_mod(true);
+        let (so, _) = crate::libout::compile_elf_cdylib_bytes(&mut m_so, ElfConfig::AARCH64_LINUX_ANDROID, None)
+            .expect("android cdylib");
+        let (interp_so, needed_so) = extract_needed_and_interp(&so);
+        assert_eq!(interp_so, None);
+        assert_eq!(needed_so, vec!["liblog.so", "libc.so", "libm.so", "libdl.so"]);
     }
 }

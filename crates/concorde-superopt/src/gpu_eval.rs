@@ -1136,16 +1136,6 @@ impl Evaluator {
         r.ok_or_else(|| self.why_not())
     }
 
-    /// The programs of `cands` that are right on every vector, and whether the GPU said so.
-    pub fn eval_super_batch(&mut self, cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> (Vec<u32>, bool) {
-        if self.use_gpu
-            && cands.len() >= GPU_MIN_BATCH
-            && let Some(m) = self.matches(Kernel::Super, cands, vecs, |c| bound::super_steps(c, vecs).1)
-        {
-            return (m, true);
-        }
-        (eval_super_batch_cpu(cands, vecs), false)
-    }
 
     /// The same on the GPU, however few they are (tests).
     pub fn eval_super_batch_force_gpu(
@@ -1184,12 +1174,6 @@ impl Evaluator {
         })
     }
 
-    /// The fingerprints, and whether the GPU computed them.
-    pub fn fingerprint_super_batch(&mut self, cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> (Vec<u128>, bool) {
-        let mut out = Vec::with_capacity(cands.len());
-        let used_gpu = self.fingerprint_super_batch_into(cands, vecs, &mut out);
-        (out, used_gpu)
-    }
 
     /// The same on the GPU, however few they are (tests).
     pub fn fingerprint_super_batch_force_gpu(
@@ -1224,12 +1208,6 @@ impl Evaluator {
         })
     }
 
-    /// The scores, and whether the GPU computed them.
-    pub fn score_super_batch(&mut self, cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> (Vec<GpuScore>, bool) {
-        let mut out = Vec::with_capacity(cands.len());
-        let used_gpu = self.score_super_batch_into(cands, vecs, &mut out);
-        (out, used_gpu)
-    }
 
     /// The same on the GPU, however few they are (tests).
     pub fn score_super_batch_force_gpu(
@@ -1258,9 +1236,6 @@ impl Evaluator {
         self.try_submit(Kernel::Score, cands, vecs)
     }
 
-    pub fn try_submit_fingerprint_super(&mut self, cands: &[GpuSuperCand], vecs: &GpuSuperVecs) -> Option<FpTicket> {
-        self.try_submit(Kernel::Print, cands, vecs)
-    }
 
     /// Whether a batch is done (or its GPU gone).
     pub fn is_ready(&mut self, ticket: Ticket) -> bool {
@@ -1279,10 +1254,6 @@ impl Evaluator {
         self.collect(ticket, |s| out.extend_from_slice(view(&s.out, ticket.n_cands)))
     }
 
-    pub fn collect_fingerprint_super_into(&mut self, ticket: FpTicket, out: &mut Vec<u128>) -> Result<(), String> {
-        out.clear();
-        self.collect(ticket, |s| read_prints(s, ticket.n_cands, out))
-    }
 
     /// Mutates a seed `params.n_trials` times for each of up to `params.n_cands` numbers and scores what comes out;
     /// `n_cands` of the ticket says how many programs that is. They take as many command buffers as they need, one after

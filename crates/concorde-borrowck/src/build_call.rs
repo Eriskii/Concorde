@@ -212,6 +212,33 @@ impl B<'_, '_> {
                     && let Some(&(_, orig_fut)) = self.k.split_fut_refs.iter().find(|&&(x, _)| x == inputs[0])
                 {
                     push_flow(&mut self.ir.edges, orig_fut, TOP, r, ALL);
+                } else if is_method
+                    && r != NONE
+                    && inputs.len() == 1
+                    && inputs[0] != NONE
+                    && WellKnown::eq(wk.option_as_ref, d)
+                    && recv_ty != 0
+                    && cx.tys.ok(recv_ty)
+                    && cx.tys.kind(recv_ty) == tk::ADT
+                    && cx.tys
+                        .list(cx.tys.ent(recv_ty)[2])
+                        .first()
+                        .is_some_and(|&a| a & concorde_ty::consts::CONST_TAG == 0 && cx.tys.ok(a) && cx.tys.kind(a) == tk::REF)
+                    && let Some(ov) = self
+                        .k
+                        .temp_ref_vals
+                        .iter()
+                        .find(|&&(x, _)| x == inputs[0])
+                        .map(|&(_, tv)| tv)
+                        .or_else(|| kids.first().copied().and_then(local_val).filter(|&lv| lv != NONE))
+                {
+                    // `Option<&'local T>::as_ref(&'tmp self) -> Option<&'tmp &'local T>`: keep both outer
+                    // shared-ref borrows (`'tmp`, `'local`) in `r.TOP` and `T`'s interior regions in `r.INNER`,
+                    // flagged `VF_DOUBLE_REF_TOP` so `|f: &&T| *f` still sees `TOP` while `|f| (*f).clone()` drops it.
+                    push_flow(&mut self.ir.edges, inputs[0], TOP, r, TOP);
+                    push_flow(&mut self.ir.edges, ov, TOP, r, TOP);
+                    push_flow(&mut self.ir.edges, ov, INNER, r, INNER);
+                    set_flag(&mut self.k.val_flags, r, VF_SPLIT_OUT | VF_DOUBLE_REF_TOP);
                 } else if is_option_map_ref
                     && let Some(&cb_arg) = kids.get(2)
                     && let Some((ci, sum)) = summary_of(cb_arg)
@@ -357,31 +384,24 @@ impl B<'_, '_> {
                     if out_split_future_iter {
                         set_flag(&mut self.k.val_flags, r, VF_SPLIT_FUTURE_ITER);
                     }
-                } else if r != NONE && inputs.len() == 2 && wk.is_chain_ty(cx, ty) && {
-                    let a_split = recv_is_split_val || (recv_ty != 0 && wk.is_split_iter_adapter(cx, recv_ty));
-                    let b_split = arg1_is_split_val || (arg1_ty != 0 && wk.is_split_iter_adapter(cx, arg1_ty));
-                    let a_inner = !a_split
-                        && recv_ty != 0
-                        && cx.tys.kind(recv_ty) == tk::ADT
-                        && shared.iter_adt_inner_only(cx, cx.tys.ent(recv_ty)[1]);
-                    let b_inner = !b_split
-                        && arg1_ty != 0
-                        && cx.tys.kind(arg1_ty) == tk::ADT
-                        && shared.iter_adt_inner_only(cx, cx.tys.ent(arg1_ty)[1]);
-                    a_split || b_split || a_inner || b_inner
-                } {
-                    let a_split = recv_is_split_val || (recv_ty != 0 && wk.is_split_iter_adapter(cx, recv_ty));
-                    let b_split = arg1_is_split_val || (arg1_ty != 0 && wk.is_split_iter_adapter(cx, arg1_ty));
-                    let a_inner = !a_split
-                        && recv_ty != 0
-                        && cx.tys.kind(recv_ty) == tk::ADT
-                        && shared.iter_adt_inner_only(cx, cx.tys.ent(recv_ty)[1]);
-                    let b_inner = !b_split
-                        && arg1_ty != 0
-                        && cx.tys.kind(arg1_ty) == tk::ADT
-                        && shared.iter_adt_inner_only(cx, cx.tys.ent(arg1_ty)[1]);
+                } else if r != NONE
+                    && inputs.len() == 2
+                    && wk.is_chain_ty(cx, ty)
+                    && let Some(chain_pair) = {
+                        let classify = |is_sv: bool, sty: u32| -> (bool, bool) {
+                            let sp = is_sv || (sty != 0 && wk.is_split_iter_adapter(cx, sty));
+                            let inn = !sp
+                                && sty != 0
+                                && cx.tys.kind(sty) == tk::ADT
+                                && shared.iter_adt_inner_only(cx, cx.tys.ent(sty)[1]);
+                            (sp, inn)
+                        };
+                        let (a, b) = (classify(recv_is_split_val, recv_ty), classify(arg1_is_split_val, arg1_ty));
+                        (a.0 || b.0 || a.1 || b.1).then_some([(inputs[0], a.0, a.1), (inputs[1], b.0, b.1)])
+                    }
+                {
                     let edges = &mut self.ir.edges;
-                    for (inp, is_split, is_inner) in [(inputs[0], a_split, a_inner), (inputs[1], b_split, b_inner)] {
+                    for (inp, is_split, is_inner) in chain_pair {
                         if inp != NONE {
                             if is_split {
                                 push_flow_same(edges, inp, r);

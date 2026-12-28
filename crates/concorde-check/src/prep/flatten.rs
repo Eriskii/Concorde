@@ -79,94 +79,18 @@ impl<'a> Flattener<'a> {
         let t = self.toks();
         let (kd, aux) = (t.kind[tok as usize], t.aux[tok as usize]);
         let suffix = if matches!(kd, 2..=7) && aux != NONE { aux } else { NONE };
-        let c = match kd {
-            0 => lit::BOOL,
-            // Integer-form float literals (`366577337071337140000000000000000f64`) are lexed as INT with a float
-            // suffix; classify as FLOAT so `parse_float_lit` preserves exact IEEE-754 bits instead of saturating u64.
-            2 if suffix != NONE
-                && (suffix as usize) < self.ex.syms.len()
-                && matches!(self.ex.syms.text(&self.ex.src, suffix), b"f16" | b"f32" | b"f64" | b"f128") =>
-            {
-                lit::FLOAT
-            }
-            2 => lit::INT,
-            3 => lit::FLOAT,
-            4 => lit::CHAR,
-            5 => lit::BYTE,
-            6 | 9 => lit::STR,
-            7 | 10 => lit::BYTESTR,
-            8 | 11 => lit::CSTR,
-            _ => 0,
-        };
-        (c, suffix)
+        let float_suffix = kd == 2
+            && suffix != NONE
+            && (suffix as usize) < self.ex.syms.len()
+            && matches!(self.ex.syms.text(&self.ex.src, suffix), b"f16" | b"f32" | b"f64" | b"f128");
+        (classify_lit(kd, float_suffix), suffix)
     }
 
     /// The value of literal token `tok` of class `c` (see `Body::lits`).
     fn lit_value(&mut self, tok: u32, c: u8) -> u64 {
         let t = self.toks();
         let text = self.src_text(t.lo[tok as usize], t.hi[tok as usize]);
-        match c {
-            lit::INT => parse_int_lit(text),
-            // A macro-made `true` (`cfg!(..)`) carries the call's span: its symbol says which it is.
-            lit::BOOL => (t.aux[tok as usize] == concorde_lex::sym::KW_TRUE || text == b"true") as u64,
-            lit::FLOAT => parse_float_lit(text),
-            lit::CHAR | lit::BYTE => {
-                let inner = text.get(if c == lit::BYTE { 2 } else { 1 }..).unwrap_or_default();
-                let (v, _) = unescape_one(inner);
-                v as u64
-            }
-            lit::STR | lit::BYTESTR | lit::CSTR => {
-                let raw = text.first() == Some(&b'r') || text.starts_with(b"br") || text.starts_with(b"cr");
-                let q = text.iter().position(|&b| b == b'"').unwrap_or(0);
-                let hashes = if raw { q.saturating_sub(text.iter().position(|&b| b == b'r').unwrap_or(0) + 1) } else { 0 };
-                let end = text.len().saturating_sub(1 + hashes).max(q + 1).min(text.len());
-                let inner = text.get(q + 1..end).unwrap_or_default();
-                let off = self.b.lits.len() as u64;
-                // rustc reads source files with `\r\n` line endings normalized to `\n`: a literal spanning lines has
-                // `\n` there, raw or not.
-                let crlf = |i: usize| inner[i] == b'\r' && inner.get(i + 1) == Some(&b'\n');
-                if raw {
-                    if !inner.contains(&b'\r') {
-                        self.b.lits.extend_from_slice(inner);
-                    } else {
-                        let lits = &mut self.b.lits;
-                        lits.extend((0..inner.len()).filter(|&i| !crlf(i)).map(|i| inner[i]));
-                    }
-                } else if inner.iter().all(|&b| b < 0x80 && b != b'\\' && b != b'\r') {
-                    self.b.lits.extend_from_slice(inner);
-                } else {
-                    self.b.lits.reserve(inner.len());
-                    let mut i = 0;
-                    while i < inner.len() {
-                        if crlf(i) {
-                            i += 1;
-                            continue;
-                        }
-                        if inner[i] == b'\\' && matches!(inner.get(i + 1), Some(b'\n' | b'\r')) {
-                            i += 1;
-                            while i < inner.len() && inner[i].is_ascii_whitespace() {
-                                i += 1;
-                            }
-                            continue;
-                        }
-                        let (v, n) = unescape_one(&inner[i..]);
-                        if inner[i] == b'\\' && inner.get(i + 1) == Some(&b'x') && c != lit::STR {
-                            self.b.lits.push(v as u8);
-                        } else if v < 0x80 {
-                            self.b.lits.push(v as u8);
-                        } else {
-                            let ch = char::from_u32(v).unwrap_or('?');
-                            let mut buf = [0u8; 4];
-                            self.b.lits.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                        }
-                        i += n;
-                    }
-                }
-                let len = self.b.lits.len() as u64 - off;
-                off << 32 | len
-            }
-            _ => 0,
-        }
+        parse_lit_value(text, t.aux[tok as usize], c, &mut self.b.lits, false)
     }
 
     /// Zero-allocation helper: emits all sibling expansion roots starting at `root` whose parent is `i`.
@@ -390,6 +314,15 @@ impl<'a> Flattener<'a> {
             }
         }
         let sp = Self::span_with(a, toks, i);
+        let mut fl = fl;
+        if matches!(kd, k::PAT_IDENT | k::PAT_FIELD | k::PAT_REF)
+            && (self.lazy.and_then(|l| l.2).is_some()
+                || toks.ctx.get(a.tok_lo[i] as usize).copied().unwrap_or(0) != 0
+                || sp[0] == NONE
+                || (sp[0] as usize) >= ex.src.base.len())
+        {
+            fl |= crate::ast::F_PAT_MACRO;
+        }
         let mut pl = a.payload[i];
         if kd == k::PATH_SEG && pl == concorde_expand::tok::DOLLAR_CRATE {
             let ctx = toks.ctx[a.tok_lo[i] as usize];
@@ -785,6 +718,91 @@ pub fn mark_async_closures(b: &mut Body) {
                 b.flags[body as usize] |= k::F_ASYNC;
             }
         }
+    }
+}
+
+/// Maps lexer token kind `kd` (with `float_suffix` for integer-form float literals like `366...f64`) to a `Body::lit` class.
+pub(crate) fn classify_lit(kd: u8, float_suffix: bool) -> u8 {
+    match kd {
+        0 => lit::BOOL,
+        2 if float_suffix => lit::FLOAT,
+        2 => lit::INT,
+        3 => lit::FLOAT,
+        4 => lit::CHAR,
+        5 => lit::BYTE,
+        6 | 9 => lit::STR,
+        7 | 10 => lit::BYTESTR,
+        8 | 11 => lit::CSTR,
+        _ => 0,
+    }
+}
+
+/// Parses literal token bytes `text` (with lexer `aux` and class `c`), appending string/byte-string payload bytes
+/// into `lits` and returning the packed `Body::litval` word.
+pub(crate) fn parse_lit_value(text: &[u8], aux: u32, c: u8, lits: &mut Vec<u8>, nul_cstr: bool) -> u64 {
+    match c {
+        lit::INT => parse_int_lit(text),
+        // A macro-made `true` (`cfg!(..)`) carries the call's span: its symbol says which it is.
+        lit::BOOL => u64::from(aux == concorde_lex::sym::KW_TRUE || text == b"true"),
+        lit::FLOAT => parse_float_lit(text),
+        lit::CHAR | lit::BYTE => {
+            let inner = text.get(if c == lit::BYTE { 2 } else { 1 }..).unwrap_or_default();
+            let (v, _) = unescape_one(inner);
+            v as u64
+        }
+        lit::STR | lit::BYTESTR | lit::CSTR => {
+            let raw = text.first() == Some(&b'r') || text.starts_with(b"br") || text.starts_with(b"cr");
+            let q = text.iter().position(|&b| b == b'"').unwrap_or(0);
+            let hashes = if raw { q.saturating_sub(text.iter().position(|&b| b == b'r').unwrap_or(0) + 1) } else { 0 };
+            let end = text.len().saturating_sub(1 + hashes).max(q + 1).min(text.len());
+            let inner = text.get(q + 1..end).unwrap_or_default();
+            let off = lits.len() as u64;
+            // rustc reads source files with `\r\n` line endings normalized to `\n`: a literal spanning lines has
+            // `\n` there, raw or not.
+            let crlf = |i: usize| inner[i] == b'\r' && inner.get(i + 1) == Some(&b'\n');
+            if raw {
+                if !inner.contains(&b'\r') {
+                    lits.extend_from_slice(inner);
+                } else {
+                    lits.extend((0..inner.len()).filter(|&i| !crlf(i)).map(|i| inner[i]));
+                }
+            } else if inner.iter().all(|&b| b < 0x80 && b != b'\\' && b != b'\r') {
+                lits.extend_from_slice(inner);
+            } else {
+                lits.reserve(inner.len());
+                let mut i = 0;
+                while i < inner.len() {
+                    if crlf(i) {
+                        i += 1;
+                        continue;
+                    }
+                    if inner[i] == b'\\' && matches!(inner.get(i + 1), Some(b'\n' | b'\r')) {
+                        i += 1;
+                        while i < inner.len() && inner[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    let (v, n) = unescape_one(&inner[i..]);
+                    if inner[i] == b'\\' && inner.get(i + 1) == Some(&b'x') && c != lit::STR {
+                        lits.push(v as u8);
+                    } else if v < 0x80 {
+                        lits.push(v as u8);
+                    } else {
+                        let ch = char::from_u32(v).unwrap_or('?');
+                        let mut buf = [0u8; 4];
+                        lits.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    i += n.max(1);
+                }
+            }
+            if nul_cstr && c == lit::CSTR {
+                lits.push(0);
+            }
+            let len = lits.len() as u64 - off;
+            off << 32 | len
+        }
+        _ => 0,
     }
 }
 

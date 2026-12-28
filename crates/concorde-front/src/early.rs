@@ -91,23 +91,12 @@ impl Early {
         skip_crates: &[bool],
         done_before: Option<(usize, &[bool])>,
     ) -> Result<Option<Early>, String> {
-        Self::start_filtered_with_cpu_share(ex, gpu, skip_crates, done_before, EARLY_CPU_SHARE)
+        Self::start_filtered_with_budget(ex, gpu, skip_crates, done_before, EARLY_CPU_SHARE, EARLY_CPU_MAX_TOKENS)
     }
 
     /// Like [`start_filtered`](Self::start_filtered), letting callers choose the percentage of tokens routed to
-    /// `EarlyCpu` (e.g. a higher share when overlapping against a long proc-macro host turn).
-    pub fn start_filtered_with_cpu_share(
-        ex: &Expander,
-        gpu: Gpu,
-        skip_crates: &[bool],
-        done_before: Option<(usize, &[bool])>,
-        cpu_share_pct: usize,
-    ) -> Result<Option<Early>, String> {
-        Self::start_filtered_with_budget(ex, gpu, skip_crates, done_before, cpu_share_pct, EARLY_CPU_MAX_TOKENS)
-    }
-
-    /// Like [`start_filtered_with_cpu_share`](Self::start_filtered_with_cpu_share), with an explicit `cpu_max_tokens`
-    /// cap for `EarlyCpu` (keeping Metal GPU strictly bounded by `EARLY_GPU_MAX_TOKENS`, Rule-0 safe).
+    /// `EarlyCpu` and an explicit `cpu_max_tokens` cap (keeping Metal GPU strictly bounded by `EARLY_GPU_MAX_TOKENS`,
+    /// Rule-0 safe).
     pub fn start_filtered_with_budget(
         ex: &Expander,
         gpu: Gpu,

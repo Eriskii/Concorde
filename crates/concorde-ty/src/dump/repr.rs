@@ -71,12 +71,6 @@ pub fn repr_lists(d: &Dump, n: u32, mut other: impl FnMut(&str, &[String])) -> V
     out
 }
 
-/// The integer type a `repr(..)` list names (`u8`, `i32`, `isize`, ..): `(signed, index)` with the index in
-/// `consts::ty::INT0` / `UINT0` order (8, 16, 32, 64, 128 bits, then the pointer-sized type).
-pub fn repr_int_name(t: &str) -> Option<(bool, u32)> {
-    repr_int_name_bytes(t.as_bytes())
-}
-
 #[inline]
 fn repr_int_name_bytes(b: &[u8]) -> Option<(bool, u32)> {
     let signed = match b.first()? {

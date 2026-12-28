@@ -333,6 +333,14 @@ fn trap_null(f: &mut SsaFn) {
 }
 
 #[derive(Clone, Copy)]
+enum NeonBin128 {
+    Tbl1,
+    Bin(VecElem, VecBinOp),
+    Pairwise(VecElem, VecBinOp),
+    URhAdd(VecElem),
+}
+
+#[derive(Clone, Copy)]
 enum NeonBundleKind {
     Un128(VecElem, VecUnOp),
     DupLane(VecElem, u8),
@@ -341,7 +349,7 @@ enum NeonBundleKind {
     Xtn(VecElem),
     Xtl(VecElem, bool),
     Reduce(VecElem, VecRedOp),
-    Bin128(u32),
+    Bin128(NeonBin128),
     Shr128(VecElem, bool),
     Tbl2,
     Bsl,
@@ -554,51 +562,9 @@ fn match_neon_bundle(ops: &[Op], i: usize, limit: usize) -> Option<(usize, NeonB
         && ops[i + 2].code == OP_INSN
         && (ops[i + 2].flags & 7) == 0
         && is_vst16(ops[i + 3])
+        && let Some(op2) = decode_neon_bin128(ops[i + 2].a)
     {
-        let w = ops[i + 2].a;
-        let ok2 = matches!(
-            w,
-            0x4e010000 // tbl1.v16i8 (`vqtbl1q_u8`)
-            | 0x6e21a400 | 0x6e61a400 | 0x6ea1a400 // umaxp.16b / 8h / 4s (`vpmaxq_u8/u16/u32`)
-            | 0x4e21a400 | 0x4e61a400 | 0x4ea1a400 // smaxp.16b / 8h / 4s (`vpmaxq_s8/s16/s32`)
-            | 0x6e21ac00 | 0x6e61ac00 | 0x6ea1ac00 // uminp.16b / 8h / 4s (`vpminq_u8/u16/u32`)
-            | 0x4e21ac00 | 0x4e61ac00 | 0x4ea1ac00 // sminp.16b / 8h / 4s (`vpminq_s8/s16/s32`)
-            | 0x6e211400 | 0x6e611400 | 0x6ea11400 // urhadd.16b / 8h / 4s (`vrhaddq_u8/u16/u32`)
-            | 0x4e211c00 | 0x4ea11c00 | 0x6e211c00 // and / orr / eor .16b
-            | 0x4e218400 | 0x4e618400 | 0x4ea18400 // add.16b / 8h / 4s
-            | 0x6e218400 | 0x6e618400 | 0x6ea18400 // sub.16b / 8h / 4s
-            | 0x4e210c00 | 0x4e610c00 | 0x4ea10c00 // sqadd.16b / 8h / 4s
-            | 0x6e210c00 | 0x6e610c00 | 0x6ea10c00 // uqadd.16b / 8h / 4s
-            | 0x4e212c00 | 0x4e612c00 | 0x4ea12c00 // sqsub.16b / 8h / 4s
-            | 0x6e212c00 | 0x6e612c00 | 0x6ea12c00 // uqsub.16b / 8h / 4s
-            | 0x6e218c00 | 0x6e618c00 | 0x6ea18c00 // cmeq.16b / 8h / 4s
-            | 0x4e213400 | 0x4e613400 | 0x4ea13400 // cmgt.16b / 8h / 4s
-            | 0x4e213c00 | 0x4e613c00 | 0x4ea13c00 // cmge.16b / 8h / 4s
-            | 0x6e213400 | 0x6e613400 | 0x6ea13400 // cmhi.16b / 8h / 4s
-            | 0x6e213c00 | 0x6e613c00 | 0x6ea13c00 // cmhs.16b / 8h / 4s
-            | 0x4e011800 | 0x4e411800 | 0x4e811800 // uzp1.16b / 8h / 4s
-            | 0x4e015800 | 0x4e415800 | 0x4e815800 // uzp2.16b / 8h / 4s
-            | 0x4e013800 | 0x4e413800 | 0x4e813800 // zip1.16b / 8h / 4s
-            | 0x4e017800 | 0x4e417800 | 0x4e817800 // zip2.16b / 8h / 4s
-            | 0x4e219c00 | 0x4e619c00 | 0x4ea19c00 // mul.16b / 8h / 4s
-            | 0x4e216400 | 0x4e616400 | 0x4ea16400 // smax.16b / 8h / 4s
-            | 0x6e216400 | 0x6e616400 | 0x6ea16400 // umax.16b / 8h / 4s
-            | 0x4e216c00 | 0x4e616c00 | 0x4ea16c00 // smin.16b / 8h / 4s
-            | 0x6e216c00 | 0x6e616c00 | 0x6ea16c00 // umin.16b / 8h / 4s
-            | 0x4e21d400 | 0x4e61d400 // fadd.4s / 2d
-            | 0x4ea1d400 | 0x4ee1d400 // fsub.4s / 2d
-            | 0x6e21dc00 | 0x6e61dc00 // fmul.4s / 2d
-            | 0x6e21fc00 | 0x6e61fc00 // fdiv.4s / 2d
-            | 0x4e21f400 | 0x4e61f400 // fmax.4s / 2d
-            | 0x4ea1f400 | 0x4ee1f400 // fmin.4s / 2d
-            | 0x4e21e400 | 0x4e61e400 // fcmeq.4s / 2d
-            | 0x6ea1e400 | 0x6ee1e400 // fcmgt.4s / 2d
-            | 0x6e21e400 | 0x6e61e400 // fcmge.4s / 2d
-            | 0x6e214400 | 0x6e614400 | 0x6ea14400 // ushl.16b / 8h / 4s
-        );
-        if ok2 {
-            return Some((4, NeonBundleKind::Bin128(w)));
-        }
+        return Some((4, NeonBundleKind::Bin128(op2)));
     }
     // 2-input variable right-shift V128 x V128 -> V128 (`neg v1, v1` + `ushl`/`sshl v0, v0, v1`)
     if i + 5 <= limit
@@ -643,140 +609,96 @@ fn match_neon_bundle(ops: &[Op], i: usize, limit: usize) -> Option<(usize, NeonB
     None
 }
 
-fn emit_lifted_neon2(f: &mut SsaFn, bi: usize, word: u32, v0: Val, v1: Val) -> Option<Val> {
-    if word == 0x4e010000 {
-        let dst = f.new_val(Ty::V128);
-        f.blocks[bi].insts.push(Inst::VecTbl { dst, table: v0, idx: v1 });
-        return Some(dst);
+/// Decodes a 2-input ARM64 NEON 128-bit instruction (`Rd = v0, Rn = v0, Rm = v1`) into its lifted SSA kind.
+#[inline]
+fn decode_neon_bin128(w: u32) -> Option<NeonBin128> {
+    match w {
+        0x4e01_0000 => return Some(NeonBin128::Tbl1),
+        0x4e21_1c00 => return Some(NeonBin128::Bin(VecElem::I64, VecBinOp::And)),
+        0x4ea1_1c00 => return Some(NeonBin128::Bin(VecElem::I64, VecBinOp::Or)),
+        0x6e21_1c00 => return Some(NeonBin128::Bin(VecElem::I64, VecBinOp::Xor)),
+        _ => {}
     }
-    let bin = |f: &mut SsaFn, elem: VecElem, op: VecBinOp| -> Val {
-        let dst = f.new_val(Ty::V128);
-        f.blocks[bi].insts.push(Inst::VecBin { dst, elem, op, lhs: v0, rhs: v1 });
-        dst
+    let f_elem = if (w & 0x0040_0000) == 0 { VecElem::F32 } else { VecElem::F64 };
+    match w & !0x0040_0000 {
+        0x4e21_d400 => return Some(NeonBin128::Bin(f_elem, VecBinOp::FAdd)),
+        0x4ea1_d400 => return Some(NeonBin128::Bin(f_elem, VecBinOp::FSub)),
+        0x6e21_dc00 => return Some(NeonBin128::Bin(f_elem, VecBinOp::FMul)),
+        0x6e21_fc00 => return Some(NeonBin128::Bin(f_elem, VecBinOp::FDiv)),
+        0x4e21_f400 => return Some(NeonBin128::Bin(f_elem, VecBinOp::FMax)),
+        0x4ea1_f400 => return Some(NeonBin128::Bin(f_elem, VecBinOp::FMin)),
+        0x4e21_e400 => return Some(NeonBin128::Bin(f_elem, VecBinOp::CmEq)),
+        0x6ea1_e400 => return Some(NeonBin128::Bin(f_elem, VecBinOp::CmGtS)),
+        0x6e21_e400 => return Some(NeonBin128::Bin(f_elem, VecBinOp::CmGeS)),
+        _ => {}
+    }
+    let i_elem = match (w >> 22) & 3 {
+        0 => VecElem::I8,
+        1 => VecElem::I16,
+        2 => VecElem::I32,
+        _ => return None,
     };
-    let pairwise = |f: &mut SsaFn, elem: VecElem, op: VecBinOp| -> Val {
-        let ev = f.new_val(Ty::V128);
-        let od = f.new_val(Ty::V128);
-        let dst = f.new_val(Ty::V128);
-        f.blocks[bi].insts.push(Inst::VecBin { dst: ev, elem, op: VecBinOp::UnzipEven, lhs: v0, rhs: v1 });
-        f.blocks[bi].insts.push(Inst::VecBin { dst: od, elem, op: VecBinOp::UnzipOdd, lhs: v0, rhs: v1 });
-        f.blocks[bi].insts.push(Inst::VecBin { dst, elem, op, lhs: ev, rhs: od });
-        dst
-    };
-    // `urhadd(a, b) = floor((a + b + 1) / 2) = (a | b) - ((a ^ b) >> 1)` — bit-exact for all unsigned ints!
-    let urhadd = |f: &mut SsaFn, elem: VecElem| -> Val {
-        let vor = f.new_val(Ty::V128);
-        let vxor = f.new_val(Ty::V128);
-        let shr = f.new_val(Ty::V128);
-        let dst = f.new_val(Ty::V128);
-        f.blocks[bi].insts.push(Inst::VecBin { dst: vor, elem, op: VecBinOp::Or, lhs: v0, rhs: v1 });
-        f.blocks[bi].insts.push(Inst::VecBin { dst: vxor, elem, op: VecBinOp::Xor, lhs: v0, rhs: v1 });
-        f.blocks[bi].insts.push(Inst::VecUn { dst: shr, elem, op: VecUnOp::UShrImm(1), src: vxor });
-        f.blocks[bi].insts.push(Inst::VecBin { dst, elem, op: VecBinOp::Sub, lhs: vor, rhs: shr });
-        dst
-    };
-    Some(match word {
-        0x6e21a400 => pairwise(f, VecElem::I8, VecBinOp::MaxU),
-        0x6e61a400 => pairwise(f, VecElem::I16, VecBinOp::MaxU),
-        0x6ea1a400 => pairwise(f, VecElem::I32, VecBinOp::MaxU),
-        0x4e21a400 => pairwise(f, VecElem::I8, VecBinOp::MaxS),
-        0x4e61a400 => pairwise(f, VecElem::I16, VecBinOp::MaxS),
-        0x4ea1a400 => pairwise(f, VecElem::I32, VecBinOp::MaxS),
-        0x6e21ac00 => pairwise(f, VecElem::I8, VecBinOp::MinU),
-        0x6e61ac00 => pairwise(f, VecElem::I16, VecBinOp::MinU),
-        0x6ea1ac00 => pairwise(f, VecElem::I32, VecBinOp::MinU),
-        0x4e21ac00 => pairwise(f, VecElem::I8, VecBinOp::MinS),
-        0x4e61ac00 => pairwise(f, VecElem::I16, VecBinOp::MinS),
-        0x4ea1ac00 => pairwise(f, VecElem::I32, VecBinOp::MinS),
-        0x6e211400 => urhadd(f, VecElem::I8),
-        0x6e611400 => urhadd(f, VecElem::I16),
-        0x6ea11400 => urhadd(f, VecElem::I32),
-        0x4e211c00 => bin(f, VecElem::I64, VecBinOp::And),
-        0x4ea11c00 => bin(f, VecElem::I64, VecBinOp::Or),
-        0x6e211c00 => bin(f, VecElem::I64, VecBinOp::Xor),
-        0x4e218400 => bin(f, VecElem::I8, VecBinOp::Add),
-        0x4e618400 => bin(f, VecElem::I16, VecBinOp::Add),
-        0x4ea18400 => bin(f, VecElem::I32, VecBinOp::Add),
-        0x6e218400 => bin(f, VecElem::I8, VecBinOp::Sub),
-        0x6e618400 => bin(f, VecElem::I16, VecBinOp::Sub),
-        0x6ea18400 => bin(f, VecElem::I32, VecBinOp::Sub),
-        0x4e210c00 => bin(f, VecElem::I8, VecBinOp::AddSatS),
-        0x4e610c00 => bin(f, VecElem::I16, VecBinOp::AddSatS),
-        0x4ea10c00 => bin(f, VecElem::I32, VecBinOp::AddSatS),
-        0x6e210c00 => bin(f, VecElem::I8, VecBinOp::AddSatU),
-        0x6e610c00 => bin(f, VecElem::I16, VecBinOp::AddSatU),
-        0x6ea10c00 => bin(f, VecElem::I32, VecBinOp::AddSatU),
-        0x4e212c00 => bin(f, VecElem::I8, VecBinOp::SubSatS),
-        0x4e612c00 => bin(f, VecElem::I16, VecBinOp::SubSatS),
-        0x4ea12c00 => bin(f, VecElem::I32, VecBinOp::SubSatS),
-        0x6e212c00 => bin(f, VecElem::I8, VecBinOp::SubSatU),
-        0x6e612c00 => bin(f, VecElem::I16, VecBinOp::SubSatU),
-        0x6ea12c00 => bin(f, VecElem::I32, VecBinOp::SubSatU),
-        0x6e218c00 => bin(f, VecElem::I8, VecBinOp::CmEq),
-        0x6e618c00 => bin(f, VecElem::I16, VecBinOp::CmEq),
-        0x6ea18c00 => bin(f, VecElem::I32, VecBinOp::CmEq),
-        0x4e213400 => bin(f, VecElem::I8, VecBinOp::CmGtS),
-        0x4e613400 => bin(f, VecElem::I16, VecBinOp::CmGtS),
-        0x4ea13400 => bin(f, VecElem::I32, VecBinOp::CmGtS),
-        0x4e213c00 => bin(f, VecElem::I8, VecBinOp::CmGeS),
-        0x4e613c00 => bin(f, VecElem::I16, VecBinOp::CmGeS),
-        0x4ea13c00 => bin(f, VecElem::I32, VecBinOp::CmGeS),
-        0x6e213400 => bin(f, VecElem::I8, VecBinOp::CmGtU),
-        0x6e613400 => bin(f, VecElem::I16, VecBinOp::CmGtU),
-        0x6ea13400 => bin(f, VecElem::I32, VecBinOp::CmGtU),
-        0x6e213c00 => bin(f, VecElem::I8, VecBinOp::CmGeU),
-        0x6e613c00 => bin(f, VecElem::I16, VecBinOp::CmGeU),
-        0x6ea13c00 => bin(f, VecElem::I32, VecBinOp::CmGeU),
-        0x4e011800 => bin(f, VecElem::I8, VecBinOp::UnzipEven),
-        0x4e411800 => bin(f, VecElem::I16, VecBinOp::UnzipEven),
-        0x4e811800 => bin(f, VecElem::I32, VecBinOp::UnzipEven),
-        0x4e015800 => bin(f, VecElem::I8, VecBinOp::UnzipOdd),
-        0x4e415800 => bin(f, VecElem::I16, VecBinOp::UnzipOdd),
-        0x4e815800 => bin(f, VecElem::I32, VecBinOp::UnzipOdd),
-        0x4e013800 => bin(f, VecElem::I8, VecBinOp::ZipLo),
-        0x4e413800 => bin(f, VecElem::I16, VecBinOp::ZipLo),
-        0x4e813800 => bin(f, VecElem::I32, VecBinOp::ZipLo),
-        0x4e017800 => bin(f, VecElem::I8, VecBinOp::ZipHi),
-        0x4e417800 => bin(f, VecElem::I16, VecBinOp::ZipHi),
-        0x4e817800 => bin(f, VecElem::I32, VecBinOp::ZipHi),
-        0x4e219c00 => bin(f, VecElem::I8, VecBinOp::Mul),
-        0x4e619c00 => bin(f, VecElem::I16, VecBinOp::Mul),
-        0x4ea19c00 => bin(f, VecElem::I32, VecBinOp::Mul),
-        0x4e216400 => bin(f, VecElem::I8, VecBinOp::MaxS),
-        0x4e616400 => bin(f, VecElem::I16, VecBinOp::MaxS),
-        0x4ea16400 => bin(f, VecElem::I32, VecBinOp::MaxS),
-        0x6e216400 => bin(f, VecElem::I8, VecBinOp::MaxU),
-        0x6e616400 => bin(f, VecElem::I16, VecBinOp::MaxU),
-        0x6ea16400 => bin(f, VecElem::I32, VecBinOp::MaxU),
-        0x4e216c00 => bin(f, VecElem::I8, VecBinOp::MinS),
-        0x4e616c00 => bin(f, VecElem::I16, VecBinOp::MinS),
-        0x4ea16c00 => bin(f, VecElem::I32, VecBinOp::MinS),
-        0x6e216c00 => bin(f, VecElem::I8, VecBinOp::MinU),
-        0x6e616c00 => bin(f, VecElem::I16, VecBinOp::MinU),
-        0x6ea16c00 => bin(f, VecElem::I32, VecBinOp::MinU),
-        0x4e21d400 => bin(f, VecElem::F32, VecBinOp::FAdd),
-        0x4e61d400 => bin(f, VecElem::F64, VecBinOp::FAdd),
-        0x4ea1d400 => bin(f, VecElem::F32, VecBinOp::FSub),
-        0x4ee1d400 => bin(f, VecElem::F64, VecBinOp::FSub),
-        0x6e21dc00 => bin(f, VecElem::F32, VecBinOp::FMul),
-        0x6e61dc00 => bin(f, VecElem::F64, VecBinOp::FMul),
-        0x6e21fc00 => bin(f, VecElem::F32, VecBinOp::FDiv),
-        0x6e61fc00 => bin(f, VecElem::F64, VecBinOp::FDiv),
-        0x4e21f400 => bin(f, VecElem::F32, VecBinOp::FMax),
-        0x4e61f400 => bin(f, VecElem::F64, VecBinOp::FMax),
-        0x4ea1f400 => bin(f, VecElem::F32, VecBinOp::FMin),
-        0x4ee1f400 => bin(f, VecElem::F64, VecBinOp::FMin),
-        0x4e21e400 => bin(f, VecElem::F32, VecBinOp::CmEq),
-        0x4e61e400 => bin(f, VecElem::F64, VecBinOp::CmEq),
-        0x6ea1e400 => bin(f, VecElem::F32, VecBinOp::CmGtS),
-        0x6ee1e400 => bin(f, VecElem::F64, VecBinOp::CmGtS),
-        0x6e21e400 => bin(f, VecElem::F32, VecBinOp::CmGeS),
-        0x6e61e400 => bin(f, VecElem::F64, VecBinOp::CmGeS),
-        0x6e214400 => bin(f, VecElem::I8, VecBinOp::Shl),
-        0x6e614400 => bin(f, VecElem::I16, VecBinOp::Shl),
-        0x6ea14400 => bin(f, VecElem::I32, VecBinOp::Shl),
+    Some(match w & !0x00C0_0000 {
+        0x6e21_a400 => NeonBin128::Pairwise(i_elem, VecBinOp::MaxU),
+        0x4e21_a400 => NeonBin128::Pairwise(i_elem, VecBinOp::MaxS),
+        0x6e21_ac00 => NeonBin128::Pairwise(i_elem, VecBinOp::MinU),
+        0x4e21_ac00 => NeonBin128::Pairwise(i_elem, VecBinOp::MinS),
+        0x6e21_1400 => NeonBin128::URhAdd(i_elem),
+        0x4e21_8400 => NeonBin128::Bin(i_elem, VecBinOp::Add),
+        0x6e21_8400 => NeonBin128::Bin(i_elem, VecBinOp::Sub),
+        0x4e21_0c00 => NeonBin128::Bin(i_elem, VecBinOp::AddSatS),
+        0x6e21_0c00 => NeonBin128::Bin(i_elem, VecBinOp::AddSatU),
+        0x4e21_2c00 => NeonBin128::Bin(i_elem, VecBinOp::SubSatS),
+        0x6e21_2c00 => NeonBin128::Bin(i_elem, VecBinOp::SubSatU),
+        0x6e21_8c00 => NeonBin128::Bin(i_elem, VecBinOp::CmEq),
+        0x4e21_3400 => NeonBin128::Bin(i_elem, VecBinOp::CmGtS),
+        0x4e21_3c00 => NeonBin128::Bin(i_elem, VecBinOp::CmGeS),
+        0x6e21_3400 => NeonBin128::Bin(i_elem, VecBinOp::CmGtU),
+        0x6e21_3c00 => NeonBin128::Bin(i_elem, VecBinOp::CmGeU),
+        0x4e01_1800 => NeonBin128::Bin(i_elem, VecBinOp::UnzipEven),
+        0x4e01_5800 => NeonBin128::Bin(i_elem, VecBinOp::UnzipOdd),
+        0x4e01_3800 => NeonBin128::Bin(i_elem, VecBinOp::ZipLo),
+        0x4e01_7800 => NeonBin128::Bin(i_elem, VecBinOp::ZipHi),
+        0x4e21_9c00 => NeonBin128::Bin(i_elem, VecBinOp::Mul),
+        0x4e21_6400 => NeonBin128::Bin(i_elem, VecBinOp::MaxS),
+        0x6e21_6400 => NeonBin128::Bin(i_elem, VecBinOp::MaxU),
+        0x4e21_6c00 => NeonBin128::Bin(i_elem, VecBinOp::MinS),
+        0x6e21_6c00 => NeonBin128::Bin(i_elem, VecBinOp::MinU),
+        0x6e21_4400 => NeonBin128::Bin(i_elem, VecBinOp::Shl),
         _ => return None,
     })
+}
+
+fn emit_lifted_neon2(f: &mut SsaFn, bi: usize, kind: NeonBin128, v0: Val, v1: Val) -> Val {
+    match kind {
+        NeonBin128::Tbl1 => {
+            let dst = f.new_val(Ty::V128);
+            f.blocks[bi].insts.push(Inst::VecTbl { dst, table: v0, idx: v1 });
+            dst
+        }
+        NeonBin128::Bin(elem, op) => {
+            let dst = f.new_val(Ty::V128);
+            f.blocks[bi].insts.push(Inst::VecBin { dst, elem, op, lhs: v0, rhs: v1 });
+            dst
+        }
+        NeonBin128::Pairwise(elem, op) => {
+            let (ev, od, dst) = (f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128));
+            f.blocks[bi].insts.push(Inst::VecBin { dst: ev, elem, op: VecBinOp::UnzipEven, lhs: v0, rhs: v1 });
+            f.blocks[bi].insts.push(Inst::VecBin { dst: od, elem, op: VecBinOp::UnzipOdd, lhs: v0, rhs: v1 });
+            f.blocks[bi].insts.push(Inst::VecBin { dst, elem, op, lhs: ev, rhs: od });
+            dst
+        }
+        // `urhadd(a, b) = floor((a + b + 1) / 2) = (a | b) - ((a ^ b) >> 1)` — bit-exact for all unsigned ints!
+        NeonBin128::URhAdd(elem) => {
+            let (vor, vxor, shr, dst) =
+                (f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128));
+            f.blocks[bi].insts.push(Inst::VecBin { dst: vor, elem, op: VecBinOp::Or, lhs: v0, rhs: v1 });
+            f.blocks[bi].insts.push(Inst::VecBin { dst: vxor, elem, op: VecBinOp::Xor, lhs: v0, rhs: v1 });
+            f.blocks[bi].insts.push(Inst::VecUn { dst: shr, elem, op: VecUnOp::UShrImm(1), src: vxor });
+            f.blocks[bi].insts.push(Inst::VecBin { dst, elem, op: VecBinOp::Sub, lhs: vor, rhs: shr });
+            dst
+        }
+    }
 }
 
 fn emit_lifted_neon3(f: &mut SsaFn, bi: usize, v0: Val, v1: Val, v2: Val) -> Val {
@@ -995,7 +917,7 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 rec(op.a, 8, &mut intervals, &mut max_byte)?;
                 rec(op.b, 8, &mut intervals, &mut max_byte)?;
             }
-            OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR => {
+            OP_ADD | OP_SUB | OP_MUL | OP_AND | OP_OR | OP_XOR | OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
                 rec(op.d, ts, &mut intervals, &mut max_byte)?;
                 rec(op.a, ts, &mut intervals, &mut max_byte)?;
                 rec(op.b, ts, &mut intervals, &mut max_byte)?;
@@ -1023,7 +945,8 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 rec(op.d, ts, &mut intervals, &mut max_byte)?;
                 rec(op.a, ts, &mut intervals, &mut max_byte)?;
             }
-            OP_NEG | OP_NOT => {
+            OP_NEG | OP_NOT | OP_TRUNC | OP_FNEG | OP_FSQRT => {
+                // `OP_TRUNC` reads the low `tsz(op.ty)` bytes of `op.a` (little-endian); `sub` does NOT encode `src_ty`.
                 rec(op.d, ts, &mut intervals, &mut max_byte)?;
                 rec(op.a, ts, &mut intervals, &mut max_byte)?;
             }
@@ -1037,15 +960,9 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                     rec(op.b, ts, &mut intervals, &mut max_byte)?;
                 }
             }
-            OP_ZEXT | OP_SEXT => {
-                let src_sz = tsz(sub);
+            OP_ZEXT | OP_SEXT | OP_SITOFP | OP_UITOFP => {
                 rec(op.d, ts, &mut intervals, &mut max_byte)?;
-                rec(op.a, src_sz, &mut intervals, &mut max_byte)?;
-            }
-            OP_TRUNC => {
-                // `OP_TRUNC` reads the low `tsz(op.ty)` bytes of `op.a` (little-endian); `sub` does NOT encode `src_ty`.
-                rec(op.d, ts, &mut intervals, &mut max_byte)?;
-                rec(op.a, ts, &mut intervals, &mut max_byte)?;
+                rec(op.a, tsz(sub), &mut intervals, &mut max_byte)?;
             }
             OP_ADDOVF_U..=OP_MULOVF_S => {
                 if op.ty == TY_I128 {
@@ -1066,44 +983,21 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                     return None;
                 }
             }
-            OP_ICMP_EQ..=OP_ICMP_SLE => {
+            OP_ICMP_EQ..=OP_ICMP_SLE | OP_FCMP_EQ..=OP_FCMP_GE => {
                 rec(op.d, 1, &mut intervals, &mut max_byte)?;
                 rec(op.a, ts, &mut intervals, &mut max_byte)?;
-                if (sub & 1) == 0 {
+                if op.code >= OP_FCMP_EQ || (sub & 1) == 0 {
                     rec(op.b, ts, &mut intervals, &mut max_byte)?;
                 }
             }
-            OP_FCMP_EQ..=OP_FCMP_GE => {
-                rec(op.d, 1, &mut intervals, &mut max_byte)?;
-                rec(op.a, ts, &mut intervals, &mut max_byte)?;
-                rec(op.b, ts, &mut intervals, &mut max_byte)?;
-            }
-            OP_FADD | OP_FSUB | OP_FMUL | OP_FDIV => {
-                rec(op.d, ts, &mut intervals, &mut max_byte)?;
-                rec(op.a, ts, &mut intervals, &mut max_byte)?;
-                rec(op.b, ts, &mut intervals, &mut max_byte)?;
-            }
-            OP_FNEG | OP_FSQRT => {
-                rec(op.d, ts, &mut intervals, &mut max_byte)?;
-                rec(op.a, ts, &mut intervals, &mut max_byte)?;
-            }
-            OP_SITOFP | OP_UITOFP => {
-                let src_sz = tsz(sub);
-                rec(op.d, ts, &mut intervals, &mut max_byte)?;
-                rec(op.a, src_sz, &mut intervals, &mut max_byte)?;
-            }
             OP_FPTOSI | OP_FPTOUI => {
-                let src_sz = if sub == 0 { 4 } else { 8 };
                 rec(op.d, ts, &mut intervals, &mut max_byte)?;
-                rec(op.a, src_sz, &mut intervals, &mut max_byte)?;
+                rec(op.a, if sub == 0 { 4 } else { 8 }, &mut intervals, &mut max_byte)?;
             }
-            OP_FPEXT => {
-                rec(op.d, 8, &mut intervals, &mut max_byte)?;
-                rec(op.a, 4, &mut intervals, &mut max_byte)?;
-            }
-            OP_FPTRUNC => {
-                rec(op.d, 4, &mut intervals, &mut max_byte)?;
-                rec(op.a, 8, &mut intervals, &mut max_byte)?;
+            OP_FPEXT | OP_FPTRUNC => {
+                let (ds, as_) = if op.code == OP_FPEXT { (8, 4) } else { (4, 8) };
+                rec(op.d, ds, &mut intervals, &mut max_byte)?;
+                rec(op.a, as_, &mut intervals, &mut max_byte)?;
             }
             OP_SELECT => {
                 if op.ty == TY_I128 || sub > 1 {
@@ -1143,7 +1037,7 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 }
                 mark_block(op.d, &mut is_head, &mut has_end_block)?;
             }
-            OP_RETI => {
+            OP_RETI | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK => {
                 if op.ty == TY_I128 {
                     rec(op.a, 8, &mut intervals, &mut max_byte)?;
                     rec(op.a.checked_add(8)?, 8, &mut intervals, &mut max_byte)?;
@@ -1159,24 +1053,10 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                     rec(op.d, ts, &mut intervals, &mut max_byte)?;
                 }
             }
-            OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK => {
-                if op.ty == TY_I128 {
+            OP_CALL | OP_CALLEXT | OP_CALLIND => {
+                if op.code == OP_CALLIND {
                     rec(op.a, 8, &mut intervals, &mut max_byte)?;
-                    rec(op.a.checked_add(8)?, 8, &mut intervals, &mut max_byte)?;
-                } else {
-                    rec(op.a, ts, &mut intervals, &mut max_byte)?;
                 }
-            }
-            OP_CALL | OP_CALLEXT => {
-                let raw_lp = op.b & !LPAD_CATCH;
-                if raw_lp != 0
-                    && let Some(rel) = mark_block(raw_lp - 1, &mut is_head, &mut has_end_block)?
-                {
-                    is_lpad_head[rel] = true;
-                }
-            }
-            OP_CALLIND => {
-                rec(op.a, 8, &mut intervals, &mut max_byte)?;
                 let raw_lp = op.b & !LPAD_CATCH;
                 if raw_lp != 0
                     && let Some(rel) = mark_block(raw_lp - 1, &mut is_head, &mut has_end_block)?
@@ -1221,15 +1101,23 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                 rec(op.b.checked_add(ts)?, ts, &mut intervals, &mut max_byte)?;
             }
             OP_SIMD64 => {
-                if op.ty != TY_I64 || sub > 3 {
-                    return None;
-                }
-                rec(op.d, 8, &mut intervals, &mut max_byte)?;
-                if sub == 0 {
-                    rec(op.a, 1, &mut intervals, &mut max_byte)?;
-                } else {
+                if op.ty == TY_I128 && sub == 0 {
+                    rec(op.d, 8, &mut intervals, &mut max_byte)?;
+                    rec(op.d.checked_add(8)?, 8, &mut intervals, &mut max_byte)?;
                     rec(op.a, 8, &mut intervals, &mut max_byte)?;
+                    rec(op.a.checked_add(8)?, 8, &mut intervals, &mut max_byte)?;
                     rec(op.b, 8, &mut intervals, &mut max_byte)?;
+                    rec(op.b.checked_add(8)?, 8, &mut intervals, &mut max_byte)?;
+                } else if op.ty == TY_I64 && sub <= 3 {
+                    rec(op.d, 8, &mut intervals, &mut max_byte)?;
+                    if sub == 0 {
+                        rec(op.a, 1, &mut intervals, &mut max_byte)?;
+                    } else {
+                        rec(op.a, 8, &mut intervals, &mut max_byte)?;
+                        rec(op.b, 8, &mut intervals, &mut max_byte)?;
+                    }
+                } else {
+                    return None;
                 }
             }
             _ => return None,
@@ -2342,10 +2230,10 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                             let ret_op = ops[bstart + 3];
                             emit_slot_store(&mut f, cur_bb, ret_op.d, rty, dst)?;
                         }
-                        NeonBundleKind::Bin128(word) => {
+                        NeonBundleKind::Bin128(op2) => {
                             let v0 = load_v128(&mut f, ops[bstart])?;
                             let v1 = load_v128(&mut f, ops[bstart + 1])?;
-                            let res = emit_lifted_neon2(&mut f, cur_bb, word, v0, v1)?;
+                            let res = emit_lifted_neon2(&mut f, cur_bb, op2, v0, v1);
                             store_v128(&mut f, ops[bstart + 3], res)?;
                         }
                         NeonBundleKind::Shr128(elem, signed) => {
@@ -2373,6 +2261,36 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
                         }
                     }
                     idx += blen - 1;
+                }
+                OP_SIMD64 if op.ty == TY_I128 && sub == 0 => {
+                    // 16-byte SSSE3/AVX2 `pshufb(a, b)`: `b[i] & 0x80 != 0 ? 0 : a[b[i] & 15]`.
+                    // Masking `idx = b & 0x8F` preserves exact `pshufb` semantics under `Inst::VecTbl`
+                    // (`0..=127 -> b & 15`, `128..=255 -> 0x80..=0x8F >= 16 -> 0`) on BOTH ARM64 & x86_64!
+                    let a_lo = emit_slot_load(&mut f, cur_bb, op.a, Ty::I64)?;
+                    let a_hi = emit_slot_load(&mut f, cur_bb, op.a + 8, Ty::I64)?;
+                    let b_lo = emit_slot_load(&mut f, cur_bb, op.b, Ty::I64)?;
+                    let b_hi = emit_slot_load(&mut f, cur_bb, op.b + 8, Ty::I64)?;
+                    let va0 = f.new_val(Ty::V128);
+                    let va = f.new_val(Ty::V128);
+                    let vb0 = f.new_val(Ty::V128);
+                    let vb = f.new_val(Ty::V128);
+                    let mask = f.new_val(Ty::V128);
+                    let idx_v = f.new_val(Ty::V128);
+                    let res = f.new_val(Ty::V128);
+                    let r_lo = f.new_val(Ty::I64);
+                    let r_hi = f.new_val(Ty::I64);
+                    let insts = &mut f.blocks[cur_bb].insts;
+                    insts.push(Inst::VecSplat { dst: va0, elem: VecElem::I64, src: a_lo });
+                    insts.push(Inst::VecInsert { dst: va, elem: VecElem::I64, vec: va0, lane: 1, val: a_hi });
+                    insts.push(Inst::VecSplat { dst: vb0, elem: VecElem::I64, src: b_lo });
+                    insts.push(Inst::VecInsert { dst: vb, elem: VecElem::I64, vec: vb0, lane: 1, val: b_hi });
+                    insts.push(Inst::VecConst { dst: mask, lo: 0x8F8F_8F8F_8F8F_8F8F, hi: 0x8F8F_8F8F_8F8F_8F8F });
+                    insts.push(Inst::VecBin { dst: idx_v, elem: VecElem::I8, op: VecBinOp::And, lhs: vb, rhs: mask });
+                    insts.push(Inst::VecTbl { dst: res, table: va, idx: idx_v });
+                    insts.push(Inst::VecExtract { dst: r_lo, dst_ty: Ty::I64, elem: VecElem::I64, vec: res, lane: 0 });
+                    insts.push(Inst::VecExtract { dst: r_hi, dst_ty: Ty::I64, elem: VecElem::I64, vec: res, lane: 1 });
+                    emit_slot_store(&mut f, cur_bb, op.d, Ty::I64, r_lo)?;
+                    emit_slot_store(&mut f, cur_bb, op.d + 8, Ty::I64, r_hi)?;
                 }
                 OP_SIMD64 => {
                     let vec_res = if sub == 0 {
@@ -4596,6 +4514,74 @@ mod tests {
             let mut out32 = [0u32; 4];
             f32_(inp32.as_ptr(), &x32, out32.as_mut_ptr());
             assert_eq!(out32, [10, 20, 30, 0xDEAD_BEEF], "ins v0.s[3]");
+        }
+    }
+
+    #[test]
+    fn wave129_lift_simd64_i128_pshufb_exact_all_256_ctrl_bytes() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 128, funcs: 2, blocks: 8 }).unwrap();
+        let fid = m.declare_func();
+        {
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let (pt, pc, po) = (b.slot(TY_PTR), b.slot(TY_PTR), b.slot(TY_PTR));
+            let (st, sc, so) = (b.slot_bytes(16, 16), b.slot_bytes(16, 16), b.slot_bytes(16, 16));
+            let (t0, t1, c0, c1) = (b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64), b.slot(TY_I64));
+            b.op(OP_PARAM, TY_PTR, 0, pt, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 1, pc, 0, 0);
+            b.op(OP_PARAM, TY_PTR, 2, po, 0, 0);
+            b.load(TY_I64, t0, pt, 0);
+            b.load(TY_I64, t1, pt, 8);
+            b.copy(TY_I64, st, t0);
+            b.copy(TY_I64, st + 8, t1);
+            b.load(TY_I64, c0, pc, 0);
+            b.load(TY_I64, c1, pc, 8);
+            b.copy(TY_I64, sc, c0);
+            b.copy(TY_I64, sc + 8, c1);
+            b.op(OP_SIMD64, TY_I128, 0, so, st, sc);
+            let (o0, o1) = (b.slot(TY_I64), b.slot(TY_I64));
+            b.copy(TY_I64, o0, so);
+            b.copy(TY_I64, o1, so + 8);
+            b.store(TY_I64, po, o0, 0);
+            b.store(TY_I64, po, o1, 8);
+            b.op(OP_RET, TY_I64, 0, 0, 0, 0);
+            b.finish();
+        }
+        m.names = vec!["_w129_pshufb".into()];
+        let view = LiftView::from_module(&m);
+        let mut ssa = lift_fn_from_view(&view, fid.0).expect("lift OP_SIMD64(TY_I128, 0)");
+        crate::mem2reg::run(&mut ssa);
+        crate::gvn::run(&mut ssa, 3);
+        crate::vectorize::run_straight(&mut ssa, crate::OptTarget::X86_64Macos);
+        ssa.verify().unwrap();
+        assert!(
+            ssa.blocks[0].insts.iter().any(|i| matches!(i, Inst::VecTbl { .. })),
+            "must lower to VecTbl:\n{}",
+            crate::dump::text(&ssa)
+        );
+        // Must also compile cleanly to x86_64 SSSE3 `pshufb`!
+        let x64_nf = crate::x64::compile_fn(&ssa, &crate::x64::X64Target::MACOS).expect("compile x64 pshufb");
+        assert!(x64_nf.bytes.windows(3).any(|w| w == [0x0F, 0x38, 0x00]), "must emit SSSE3 pshufb");
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf = crate::emit_a64::compile_fn(&ssa).expect("compile ARM64 pshufb");
+            let jit = crate::vectorize::neon_tests::jit(vec![nf]);
+            let f_fn: extern "C" fn(*const u8, *const u8, *mut u8) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+            let tbl: [u8; 16] = std::array::from_fn(|i| 0xA0u8.wrapping_add(i as u8 * 7));
+            // Verify EVERY single control byte 0x00..=0xFF (including 0x10..=0x7F low-nibble wrap & 0x80..=0xFF zero)!
+            for blk in 0..16u8 {
+                let ctrl: [u8; 16] = std::array::from_fn(|i| blk * 16 + i as u8);
+                let mut got = [0xFFu8; 16];
+                f_fn(tbl.as_ptr(), ctrl.as_ptr(), got.as_mut_ptr());
+                let want: [u8; 16] = std::array::from_fn(|i| {
+                    let c = ctrl[i];
+                    if (c & 0x80) != 0 { 0 } else { tbl[(c & 0x0F) as usize] }
+                });
+                assert_eq!(got, want, "pshufb mismatch on ctrl block {blk:#x}");
+            }
         }
     }
 }

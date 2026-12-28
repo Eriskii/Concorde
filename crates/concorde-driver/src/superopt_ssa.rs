@@ -310,8 +310,23 @@ impl DualHasher {
     }
 
     #[inline]
+    fn mix2(&mut self, hi: u32, lo: u32) {
+        self.mix(((hi as u64) << 32) | (lo as u64));
+    }
+
+    #[inline]
     fn feed<T: Hash>(&mut self, x: T) {
         x.hash(self);
+    }
+
+    #[inline]
+    fn feed_abi_list(&mut self, list: &[(concorde_opt::ir::AbiReg, Ty, Val)]) {
+        self.mix(list.len() as u64);
+        for &(reg, ty, val) in list {
+            self.feed(reg);
+            self.feed(ty);
+            self.mix(val.0 as u64);
+        }
     }
 }
 
@@ -396,15 +411,10 @@ fn fn_struct_sig(f: &SsaFn) -> FnStructSig {
     h.mix((u64::from(f.is_cold) << 1) | u64::from(f.has_sret));
     h.mix(f.slots.len() as u64);
     for s in &f.slots {
-        h.mix(((s.size as u64) << 32) | (s.align as u64));
+        h.mix2(s.size, s.align);
         h.mix((u64::from(s.escaped) << 1) | u64::from(s.dead));
     }
-    h.mix(f.params.len() as u64);
-    for &(reg, ty, val) in &f.params {
-        h.feed(reg);
-        h.feed(ty);
-        h.mix(val.0 as u64);
-    }
+    h.feed_abi_list(&f.params);
     h.mix(f.val_ty.len() as u64);
     for &ty in &f.val_ty {
         h.mix(ty as u64);
@@ -420,320 +430,99 @@ fn fn_struct_sig(f: &SsaFn) -> FnStructSig {
             h.mix(phi.ty as u64);
             h.mix(phi.args.len() as u64);
             for &(pred, val) in &phi.args {
-                h.mix(((pred.0 as u64) << 32) | (val.0 as u64));
+                h.mix2(pred.0, val.0);
             }
         }
         h.mix(blk.insts.len() as u64);
         for inst in &blk.insts {
             h.feed(std::mem::discriminant(inst));
             match inst {
-                Inst::Const { dst, ty, val } => {
-                    h.mix(((dst.0 as u64) << 8) | (*ty as u64));
-                    h.mix(*val);
-                }
-                Inst::Const128 { dst, lo, hi } | Inst::VecConst { dst, lo, hi } => {
-                    h.mix(dst.0 as u64);
-                    h.mix(*lo);
-                    h.mix(*hi);
-                }
-                Inst::Copy { dst, ty, src } => {
-                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
-                    h.mix(*ty as u64);
-                }
-                Inst::Param { dst, ty, reg } => {
-                    h.mix(((dst.0 as u64) << 8) | (*ty as u64));
-                    h.feed(*reg);
-                }
-                Inst::StackAddr { dst, slot, off } => {
-                    h.mix(((dst.0 as u64) << 32) | (slot.0 as u64));
-                    h.mix(*off as i64 as u64);
-                }
+                Inst::Const { dst, ty, val } => { h.mix(((dst.0 as u64) << 8) | (*ty as u64)); h.mix(*val); }
+                Inst::Const128 { dst, lo, hi } | Inst::VecConst { dst, lo, hi } => { h.mix(dst.0 as u64); h.mix(*lo); h.mix(*hi); }
+                Inst::Copy { dst, ty, src } => { h.mix2(dst.0, src.0); h.mix(*ty as u64); }
+                Inst::Param { dst, ty, reg } => { h.mix(((dst.0 as u64) << 8) | (*ty as u64)); h.feed(*reg); }
+                Inst::StackAddr { dst, slot, off } => { h.mix2(dst.0, slot.0); h.mix(*off as i64 as u64); }
                 Inst::GlobalAddr { dst, kind } => {
                     h.mix(dst.0 as u64);
-                    let ktag = match kind {
-                        GlobalKind::Data(_) => 1u64,
-                        GlobalKind::Rodata(_) => 2,
-                        GlobalKind::Func(_) => 3,
-                        GlobalKind::ExtDataGot(_) => 4,
-                        GlobalKind::Tls(_) => 5,
-                    };
-                    h.mix(ktag);
+                    h.mix(match kind { GlobalKind::Data(_) => 1, GlobalKind::Rodata(_) => 2, GlobalKind::Func(_) => 3, GlobalKind::ExtDataGot(_) => 4, GlobalKind::Tls(_) => 5 });
                 }
-                Inst::ParamAddr { dst, off } => h.mix(((dst.0 as u64) << 32) | (*off as u64)),
-                Inst::IntBin { dst, ty, op, lhs, rhs } => {
-                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
-                    h.mix(((rhs.0 as u64) << 8) | (*ty as u64));
-                    h.feed(*op);
+                Inst::ParamAddr { dst, off } => h.mix2(dst.0, *off),
+                Inst::IntBin { dst, ty, op, lhs, rhs } => { h.mix2(dst.0, lhs.0); h.mix(((rhs.0 as u64) << 8) | (*ty as u64)); h.feed(*op); }
+                Inst::IntBinImm { dst, ty, op, lhs, imm } => { h.mix2(dst.0, lhs.0); h.mix(*ty as u64); h.feed(*op); h.mix(*imm); }
+                Inst::IntUn { dst, ty, op, src } => { h.mix2(dst.0, src.0); h.mix(*ty as u64); h.feed(*op); }
+                Inst::FltBin { dst, ty, op, lhs, rhs } => { h.mix2(dst.0, lhs.0); h.mix(((rhs.0 as u64) << 8) | (*ty as u64)); h.feed(*op); }
+                Inst::FltUn { dst, ty, op, src } => { h.mix2(dst.0, src.0); h.mix(*ty as u64); h.feed(*op); }
+                Inst::MAdd { dst, ty, lhs, rhs, acc, is_sub } => { h.mix2(dst.0, lhs.0); h.mix2(rhs.0, acc.0); h.mix(((*ty as u64) << 1) | u64::from(*is_sub)); }
+                Inst::ICmp { dst, ty, op, lhs, rhs } => { h.mix2(dst.0, lhs.0); h.mix(((rhs.0 as u64) << 8) | (*ty as u64)); h.feed(*op); }
+                Inst::ICmpImm { dst, ty, op, lhs, imm } => { h.mix2(dst.0, lhs.0); h.mix(*ty as u64); h.feed(*op); h.mix(*imm); }
+                Inst::FCmp { dst, ty, op, lhs, rhs } => { h.mix2(dst.0, lhs.0); h.mix(((rhs.0 as u64) << 8) | (*ty as u64)); h.feed(*op); }
+                Inst::Select { dst, ty, cond, tval, fval } => { h.mix2(dst.0, cond.0); h.mix2(tval.0, fval.0); h.mix(*ty as u64); }
+                Inst::ZExt { dst, dst_ty, src_ty, src } | Inst::SExt { dst, dst_ty, src_ty, src } | Inst::Trunc { dst, dst_ty, src_ty, src } => {
+                    h.mix2(dst.0, src.0); h.mix(((*dst_ty as u64) << 8) | (*src_ty as u64));
                 }
-                Inst::IntBinImm { dst, ty, op, lhs, imm } => {
-                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
-                    h.mix(*ty as u64);
-                    h.feed(*op);
-                    h.mix(*imm);
+                Inst::IntToFlt { dst, dst_ty, src_ty, signed, src } | Inst::FltToInt { dst, dst_ty, src_ty, signed, src } => {
+                    h.mix2(dst.0, src.0); h.mix(((*dst_ty as u64) << 9) | ((*src_ty as u64) << 1) | u64::from(*signed));
                 }
-                Inst::IntUn { dst, ty, op, src } => {
-                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
-                    h.mix(*ty as u64);
-                    h.feed(*op);
-                }
-                Inst::FltBin { dst, ty, op, lhs, rhs } => {
-                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
-                    h.mix(((rhs.0 as u64) << 8) | (*ty as u64));
-                    h.feed(*op);
-                }
-                Inst::FltUn { dst, ty, op, src } => {
-                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
-                    h.mix(*ty as u64);
-                    h.feed(*op);
-                }
-                Inst::MAdd { dst, ty, lhs, rhs, acc, is_sub } => {
-                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
-                    h.mix(((rhs.0 as u64) << 32) | (acc.0 as u64));
-                    h.mix(((*ty as u64) << 1) | u64::from(*is_sub));
-                }
-                Inst::ICmp { dst, ty, op, lhs, rhs } => {
-                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
-                    h.mix(((rhs.0 as u64) << 8) | (*ty as u64));
-                    h.feed(*op);
-                }
-                Inst::ICmpImm { dst, ty, op, lhs, imm } => {
-                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
-                    h.mix(*ty as u64);
-                    h.feed(*op);
-                    h.mix(*imm);
-                }
-                Inst::FCmp { dst, ty, op, lhs, rhs } => {
-                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
-                    h.mix(((rhs.0 as u64) << 8) | (*ty as u64));
-                    h.feed(*op);
-                }
-                Inst::Select { dst, ty, cond, tval, fval } => {
-                    h.mix(((dst.0 as u64) << 32) | (cond.0 as u64));
-                    h.mix(((tval.0 as u64) << 32) | (fval.0 as u64));
-                    h.mix(*ty as u64);
-                }
-                Inst::ZExt { dst, dst_ty, src_ty, src }
-                | Inst::SExt { dst, dst_ty, src_ty, src }
-                | Inst::Trunc { dst, dst_ty, src_ty, src } => {
-                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
-                    h.mix(((*dst_ty as u64) << 8) | (*src_ty as u64));
-                }
-                Inst::IntToFlt { dst, dst_ty, src_ty, signed, src }
-                | Inst::FltToInt { dst, dst_ty, src_ty, signed, src } => {
-                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
-                    h.mix(((*dst_ty as u64) << 9) | ((*src_ty as u64) << 1) | u64::from(*signed));
-                }
-                Inst::FpExt { dst, src } | Inst::FpTrunc { dst, src } => {
-                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
-                }
-                Inst::Bitcast { dst, dst_ty, src } => {
-                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
-                    h.mix(*dst_ty as u64);
-                }
-                Inst::IntOvf { dst_val, dst_ovf, ty, op, lhs, rhs } => {
-                    h.mix(((dst_val.0 as u64) << 32) | (dst_ovf.0 as u64));
-                    h.mix(((lhs.0 as u64) << 32) | (rhs.0 as u64));
-                    h.mix(*ty as u64);
-                    h.feed(*op);
-                }
-                Inst::PtrIdx { dst, base, idx, scale } => {
-                    h.mix(((dst.0 as u64) << 32) | (base.0 as u64));
-                    h.mix(((idx.0 as u64) << 8) | (*scale as u64));
-                }
-                Inst::Load { dst, ty, ptr, off } => {
-                    h.mix(((dst.0 as u64) << 32) | (ptr.0 as u64));
-                    h.mix(((*ty as u64) << 32) | (*off as u32 as u64));
-                }
-                Inst::LoadIdx { dst, ty, base, idx, scale } => {
-                    h.mix(((dst.0 as u64) << 32) | (base.0 as u64));
-                    h.mix(((idx.0 as u64) << 16) | ((*ty as u64) << 8) | (*scale as u64));
-                }
-                Inst::Store { ty, ptr, off, val } => {
-                    h.mix(((ptr.0 as u64) << 32) | (val.0 as u64));
-                    h.mix(((*ty as u64) << 32) | (*off as u32 as u64));
-                }
-                Inst::StoreIdx { ty, base, idx, scale, val } => {
-                    h.mix(((base.0 as u64) << 32) | (idx.0 as u64));
-                    h.mix(((val.0 as u64) << 16) | ((*ty as u64) << 8) | (*scale as u64));
-                }
-                Inst::SlotLoad { dst, ty, slot, off } => {
-                    h.mix(((dst.0 as u64) << 32) | (slot.0 as u64));
-                    h.mix(((*ty as u64) << 32) | (*off as u64));
-                }
-                Inst::SlotStore { ty, slot, off, val } => {
-                    h.mix(((slot.0 as u64) << 32) | (val.0 as u64));
-                    h.mix(((*ty as u64) << 32) | (*off as u64));
-                }
-                Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => {
-                    h.mix(((dst_slot.0 as u64) << 32) | (src_slot.0 as u64));
-                    h.mix(((*dst_off as u64) << 32) | (*src_off as u64));
-                    h.mix(*len as u64);
-                }
-                Inst::MemCpy { dst, src, len } => {
-                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
-                    h.mix(*len as u64);
-                }
+                Inst::FpExt { dst, src } | Inst::FpTrunc { dst, src } | Inst::VecAnyTrue { dst, vec: src } => h.mix2(dst.0, src.0),
+                Inst::Bitcast { dst, dst_ty, src } => { h.mix2(dst.0, src.0); h.mix(*dst_ty as u64); }
+                Inst::IntOvf { dst_val, dst_ovf, ty, op, lhs, rhs } => { h.mix2(dst_val.0, dst_ovf.0); h.mix2(lhs.0, rhs.0); h.mix(*ty as u64); h.feed(*op); }
+                Inst::PtrIdx { dst, base, idx, scale } => { h.mix2(dst.0, base.0); h.mix(((idx.0 as u64) << 8) | (*scale as u64)); }
+                Inst::Load { dst, ty, ptr, off } => { h.mix2(dst.0, ptr.0); h.mix2(*ty as u32, *off as u32); }
+                Inst::LoadIdx { dst, ty, base, idx, scale } => { h.mix2(dst.0, base.0); h.mix(((idx.0 as u64) << 16) | ((*ty as u64) << 8) | (*scale as u64)); }
+                Inst::Store { ty, ptr, off, val } => { h.mix2(ptr.0, val.0); h.mix2(*ty as u32, *off as u32); }
+                Inst::StoreIdx { ty, base, idx, scale, val } => { h.mix2(base.0, idx.0); h.mix(((val.0 as u64) << 16) | ((*ty as u64) << 8) | (*scale as u64)); }
+                Inst::SlotLoad { dst, ty, slot, off } => { h.mix2(dst.0, slot.0); h.mix2(*ty as u32, *off); }
+                Inst::SlotStore { ty, slot, off, val } => { h.mix2(slot.0, val.0); h.mix2(*ty as u32, *off); }
+                Inst::SlotCopy { dst_slot, dst_off, src_slot, src_off, len } => { h.mix2(dst_slot.0, src_slot.0); h.mix2(*dst_off, *src_off); h.mix(*len as u64); }
+                Inst::MemCpy { dst, src, len } => { h.mix2(dst.0, src.0); h.mix(*len as u64); }
                 Inst::Call(ci) => {
                     hash_call_target(&mut h, ci.target);
-                    h.mix(ci.args.len() as u64);
-                    for &(reg, ty, val) in &ci.args {
-                        h.feed(reg);
-                        h.feed(ty);
-                        h.mix(val.0 as u64);
-                    }
-                    h.mix(ci.rets.len() as u64);
-                    for &(reg, ty, val) in &ci.rets {
-                        h.feed(reg);
-                        h.feed(ty);
-                        h.mix(val.0 as u64);
-                    }
+                    h.feed_abi_list(&ci.args);
+                    h.feed_abi_list(&ci.rets);
                     h.mix(ci.lpad.map_or(u64::MAX, |b| b.0 as u64));
                     h.mix(u64::from(ci.lpad_catch));
                 }
-                Inst::AtomicLoad { dst, ty, ord, ptr } => {
-                    h.mix(((dst.0 as u64) << 32) | (ptr.0 as u64));
-                    h.mix(*ty as u64);
-                    h.feed(*ord);
-                }
-                Inst::AtomicStore { ty, ord, ptr, val } => {
-                    h.mix(((ptr.0 as u64) << 32) | (val.0 as u64));
-                    h.mix(*ty as u64);
-                    h.feed(*ord);
-                }
-                Inst::AtomicRmw { dst, ty, op, ord, ptr, val } => {
-                    h.mix(((dst.0 as u64) << 32) | (ptr.0 as u64));
-                    h.mix(((val.0 as u64) << 8) | (*ty as u64));
-                    h.feed(*op);
-                    h.feed(*ord);
-                }
+                Inst::AtomicLoad { dst, ty, ord, ptr } => { h.mix2(dst.0, ptr.0); h.mix(*ty as u64); h.feed(*ord); }
+                Inst::AtomicStore { ty, ord, ptr, val } => { h.mix2(ptr.0, val.0); h.mix(*ty as u64); h.feed(*ord); }
+                Inst::AtomicRmw { dst, ty, op, ord, ptr, val } => { h.mix2(dst.0, ptr.0); h.mix(((val.0 as u64) << 8) | (*ty as u64)); h.feed(*op); h.feed(*ord); }
                 Inst::AtomicCas { dst_old, dst_ok, ty, ord, ptr, expected, desired } => {
-                    h.mix(((dst_old.0 as u64) << 32) | (dst_ok.0 as u64));
-                    h.mix(((ptr.0 as u64) << 32) | (expected.0 as u64));
-                    h.mix(((desired.0 as u64) << 8) | (*ty as u64));
-                    h.feed(*ord);
+                    h.mix2(dst_old.0, dst_ok.0); h.mix2(ptr.0, expected.0); h.mix(((desired.0 as u64) << 8) | (*ty as u64)); h.feed(*ord);
                 }
                 Inst::Fence { ord } => h.feed(*ord),
-                Inst::Prefetch { ptr, off, write, locality } => {
-                    h.mix(((ptr.0 as u64) << 32) | (*off as u32 as u64));
-                    h.mix((u64::from(*write) << 8) | (*locality as u64));
+                Inst::Prefetch { ptr, off, write, locality } => { h.mix2(ptr.0, *off as u32); h.mix((u64::from(*write) << 8) | (*locality as u64)); }
+                Inst::VecSplat { dst, elem, src } | Inst::VecLow { dst, elem, val: src } | Inst::VecFirstTrue { dst, elem, mask: src } => {
+                    h.mix2(dst.0, src.0); h.feed(*elem);
                 }
-                Inst::VecSplat { dst, elem, src } | Inst::VecLow { dst, elem, val: src } => {
-                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
-                    h.feed(*elem);
-                }
-                Inst::VecLoad { dst, ptr, off } => {
-                    h.mix(((dst.0 as u64) << 32) | (ptr.0 as u64));
-                    h.mix(*off as u32 as u64);
-                }
-                Inst::VecStore { ptr, off, val } => {
-                    h.mix(((ptr.0 as u64) << 32) | (val.0 as u64));
-                    h.mix(*off as u32 as u64);
-                }
-                Inst::VecBin { dst, elem, op, lhs, rhs } => {
-                    h.mix(((dst.0 as u64) << 32) | (lhs.0 as u64));
-                    h.mix(rhs.0 as u64);
-                    h.feed(*elem);
-                    h.feed(*op);
-                }
-                Inst::VecUn { dst, elem, op, src } => {
-                    h.mix(((dst.0 as u64) << 32) | (src.0 as u64));
-                    h.feed(*elem);
-                    h.feed(*op);
-                }
-                Inst::VecBsl { dst, mask, tval, fval } => {
-                    h.mix(((dst.0 as u64) << 32) | (mask.0 as u64));
-                    h.mix(((tval.0 as u64) << 32) | (fval.0 as u64));
-                }
-                Inst::VecExtract { dst, dst_ty, elem, vec, lane } => {
-                    h.mix(((dst.0 as u64) << 32) | (vec.0 as u64));
-                    h.mix(((*dst_ty as u64) << 8) | (*lane as u64));
-                    h.feed(*elem);
-                }
-                Inst::VecInsert { dst, elem, vec, lane, val } => {
-                    h.mix(((dst.0 as u64) << 32) | (vec.0 as u64));
-                    h.mix(((val.0 as u64) << 8) | (*lane as u64));
-                    h.feed(*elem);
-                }
-                Inst::VecReduceAdd { dst, dst_ty, elem, vec } => {
-                    h.mix(((dst.0 as u64) << 32) | (vec.0 as u64));
-                    h.mix(*dst_ty as u64);
-                    h.feed(*elem);
-                }
-                Inst::VecReduce { dst, elem, op, vec } => {
-                    h.mix(((dst.0 as u64) << 32) | (vec.0 as u64));
-                    h.feed(*elem);
-                    h.feed(*op);
-                }
-                Inst::VecAnyTrue { dst, vec } => h.mix(((dst.0 as u64) << 32) | (vec.0 as u64)),
-                Inst::VecFirstTrue { dst, elem, mask } => {
-                    h.mix(((dst.0 as u64) << 32) | (mask.0 as u64));
-                    h.feed(*elem);
-                }
-                Inst::VecExt { dst, lo, hi, amt } => {
-                    h.mix(((dst.0 as u64) << 32) | (lo.0 as u64));
-                    h.mix(((hi.0 as u64) << 8) | (*amt as u64));
-                }
-                Inst::VecTbl { dst, table, idx } => {
-                    h.mix(((dst.0 as u64) << 32) | (table.0 as u64));
-                    h.mix(idx.0 as u64);
-                }
+                Inst::VecLoad { dst, ptr, off } => { h.mix2(dst.0, ptr.0); h.mix(*off as u32 as u64); }
+                Inst::VecStore { ptr, off, val } => { h.mix2(ptr.0, val.0); h.mix(*off as u32 as u64); }
+                Inst::VecBin { dst, elem, op, lhs, rhs } => { h.mix2(dst.0, lhs.0); h.mix(rhs.0 as u64); h.feed(*elem); h.feed(*op); }
+                Inst::VecUn { dst, elem, op, src } => { h.mix2(dst.0, src.0); h.feed(*elem); h.feed(*op); }
+                Inst::VecBsl { dst, mask, tval, fval } => { h.mix2(dst.0, mask.0); h.mix2(tval.0, fval.0); }
+                Inst::VecExtract { dst, dst_ty, elem, vec, lane } => { h.mix2(dst.0, vec.0); h.mix(((*dst_ty as u64) << 8) | (*lane as u64)); h.feed(*elem); }
+                Inst::VecInsert { dst, elem, vec, lane, val } => { h.mix2(dst.0, vec.0); h.mix(((val.0 as u64) << 8) | (*lane as u64)); h.feed(*elem); }
+                Inst::VecReduceAdd { dst, dst_ty, elem, vec } => { h.mix2(dst.0, vec.0); h.mix(*dst_ty as u64); h.feed(*elem); }
+                Inst::VecReduce { dst, elem, op, vec } => { h.mix2(dst.0, vec.0); h.feed(*elem); h.feed(*op); }
+                Inst::VecExt { dst, lo, hi, amt } => { h.mix2(dst.0, lo.0); h.mix(((hi.0 as u64) << 8) | (*amt as u64)); }
+                Inst::VecTbl { dst, table, idx } => { h.mix2(dst.0, table.0); h.mix(idx.0 as u64); }
             }
         }
         h.feed(std::mem::discriminant(&blk.term));
         match &blk.term {
             Terminator::Jump(b) => h.mix(b.0 as u64),
-            Terminator::BrIf { cond, then_bb, else_bb } => {
-                h.mix(((cond.0 as u64) << 32) | (then_bb.0 as u64));
-                h.mix(else_bb.0 as u64);
-            }
-            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => {
-                h.mix(((lhs.0 as u64) << 32) | (rhs.0 as u64));
-                h.mix(((then_bb.0 as u64) << 32) | (else_bb.0 as u64));
-                h.mix(*ty as u64);
-                h.feed(*op);
-            }
-            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => {
-                h.mix(((lhs.0 as u64) << 32) | (then_bb.0 as u64));
-                h.mix(((else_bb.0 as u64) << 8) | (*ty as u64));
-                h.feed(*op);
-                h.mix(*imm);
-            }
+            Terminator::BrIf { cond, then_bb, else_bb } => { h.mix2(cond.0, then_bb.0); h.mix(else_bb.0 as u64); }
+            Terminator::BrICmp { ty, op, lhs, rhs, then_bb, else_bb } => { h.mix2(lhs.0, rhs.0); h.mix2(then_bb.0, else_bb.0); h.mix(*ty as u64); h.feed(*op); }
+            Terminator::BrICmpImm { ty, op, lhs, imm, then_bb, else_bb } => { h.mix2(lhs.0, then_bb.0); h.mix(((else_bb.0 as u64) << 8) | (*ty as u64)); h.feed(*op); h.mix(*imm); }
             Terminator::Switch { val, ty, default, cases } => {
-                h.mix(((val.0 as u64) << 32) | (default.0 as u64));
-                h.mix(((*ty as u64) << 32) | (cases.len() as u64));
-                for &(cval, bb) in cases {
-                    h.mix(cval);
-                    h.mix(bb.0 as u64);
-                }
+                h.mix2(val.0, default.0);
+                h.mix2(*ty as u32, cases.len() as u32);
+                for &(cval, bb) in cases { h.mix(cval); h.mix(bb.0 as u64); }
             }
-            Terminator::Ret(vals) => {
-                h.mix(vals.len() as u64);
-                for &(reg, ty, val) in vals {
-                    h.feed(reg);
-                    h.feed(ty);
-                    h.mix(val.0 as u64);
-                }
-            }
-            Terminator::TailCall { target, args } => {
-                hash_call_target(&mut h, *target);
-                h.mix(args.len() as u64);
-                for &(reg, ty, val) in args {
-                    h.feed(reg);
-                    h.feed(ty);
-                    h.mix(val.0 as u64);
-                }
-            }
+            Terminator::Ret(vals) => h.feed_abi_list(vals),
+            Terminator::TailCall { target, args } => { hash_call_target(&mut h, *target); h.feed_abi_list(args); }
             Terminator::Trap | Terminator::Unreachable => {}
         }
     }
-    FnStructSig {
-        h1: h.h1,
-        h2: h.h2,
-        n_blocks: f.blocks.len() as u32,
-        n_insts: total_insts,
-        n_vals: f.val_ty.len() as u32,
-        n_slots: f.slots.len().min(u16::MAX as usize) as u16,
-    }
+    FnStructSig { h1: h.h1, h2: h.h2, n_blocks: f.blocks.len() as u32, n_insts: total_insts, n_vals: f.val_ty.len() as u32, n_slots: f.slots.len().min(u16::MAX as usize) as u16 }
 }
 
 /// Deterministic order-independent structural signature of a function's patch set for monomorph grouping.
@@ -918,193 +707,47 @@ fn is_cfg_transform_profitable_with_heat(
     new.branches < orig.branches || new.sp_mem < orig.sp_mem
 }
 
-#[inline]
-fn to_ssa_bin(op: IntBinOp) -> SsaBinOp {
-    match op {
-        IntBinOp::Add => SsaBinOp::Add,
-        IntBinOp::Sub => SsaBinOp::Sub,
-        IntBinOp::Mul => SsaBinOp::Mul,
-        IntBinOp::UDiv => SsaBinOp::UDiv,
-        IntBinOp::SDiv => SsaBinOp::SDiv,
-        IntBinOp::URem => SsaBinOp::URem,
-        IntBinOp::SRem => SsaBinOp::SRem,
-        IntBinOp::And => SsaBinOp::And,
-        IntBinOp::Or => SsaBinOp::Or,
-        IntBinOp::Xor => SsaBinOp::Xor,
-        IntBinOp::Shl => SsaBinOp::Shl,
-        IntBinOp::LShr => SsaBinOp::LShr,
-        IntBinOp::AShr => SsaBinOp::AShr,
-        IntBinOp::MulHU => SsaBinOp::MulHU,
-        IntBinOp::MulHS => SsaBinOp::MulHS,
-        IntBinOp::Ror => SsaBinOp::Ror,
-    }
+macro_rules! bi_enum {
+    ($to:ident, $from:ident, $a:ident <=> $b:ident { $($v:ident),+ $(,)? }) => {
+        #[inline]
+        fn $to(op: $a) -> $b { match op { $($a::$v => $b::$v,)+ } }
+        #[inline]
+        fn $from(op: $b) -> $a { match op { $($b::$v => $a::$v,)+ } }
+    };
+    ($to:ident, $from:ident, $a:ident <=> $b:ident with Other { $($v:ident),+ $(,)? }) => {
+        #[inline]
+        fn $to(op: $a) -> $b { match op { $($a::$v => $b::$v,)+ _ => $b::Other } }
+        #[inline]
+        fn $from(op: $b) -> Option<$a> { match op { $($b::$v => Some($a::$v),)+ $b::Other => None } }
+    };
 }
 
-#[inline]
-fn from_ssa_bin(op: SsaBinOp) -> IntBinOp {
-    match op {
-        SsaBinOp::Add => IntBinOp::Add,
-        SsaBinOp::Sub => IntBinOp::Sub,
-        SsaBinOp::Mul => IntBinOp::Mul,
-        SsaBinOp::UDiv => IntBinOp::UDiv,
-        SsaBinOp::SDiv => IntBinOp::SDiv,
-        SsaBinOp::URem => IntBinOp::URem,
-        SsaBinOp::SRem => IntBinOp::SRem,
-        SsaBinOp::And => IntBinOp::And,
-        SsaBinOp::Or => IntBinOp::Or,
-        SsaBinOp::Xor => IntBinOp::Xor,
-        SsaBinOp::Shl => IntBinOp::Shl,
-        SsaBinOp::LShr => IntBinOp::LShr,
-        SsaBinOp::AShr => IntBinOp::AShr,
-        SsaBinOp::MulHU => IntBinOp::MulHU,
-        SsaBinOp::MulHS => IntBinOp::MulHS,
-        SsaBinOp::Ror => IntBinOp::Ror,
-    }
-}
-
-#[inline]
-fn to_ssa_un(op: IntUnOp) -> SsaUnOp {
-    match op {
-        IntUnOp::Neg => SsaUnOp::Neg,
-        IntUnOp::Not => SsaUnOp::Not,
-        IntUnOp::Clz => SsaUnOp::Clz,
-        IntUnOp::Rbit => SsaUnOp::Rbit,
-        IntUnOp::Bswap => SsaUnOp::Bswap,
-        IntUnOp::Popcnt => SsaUnOp::Popcnt,
-    }
-}
-
-#[inline]
-fn from_ssa_un(op: SsaUnOp) -> IntUnOp {
-    match op {
-        SsaUnOp::Neg => IntUnOp::Neg,
-        SsaUnOp::Not => IntUnOp::Not,
-        SsaUnOp::Clz => IntUnOp::Clz,
-        SsaUnOp::Rbit => IntUnOp::Rbit,
-        SsaUnOp::Bswap => IntUnOp::Bswap,
-        SsaUnOp::Popcnt => IntUnOp::Popcnt,
-    }
-}
-
-#[inline]
-fn to_ssa_icmp(op: ICmpOp) -> SsaICmpOp {
-    match op {
-        ICmpOp::Eq => SsaICmpOp::Eq,
-        ICmpOp::Ne => SsaICmpOp::Ne,
-        ICmpOp::ULt => SsaICmpOp::ULt,
-        ICmpOp::ULe => SsaICmpOp::ULe,
-        ICmpOp::UGt => SsaICmpOp::UGt,
-        ICmpOp::UGe => SsaICmpOp::UGe,
-        ICmpOp::SLt => SsaICmpOp::SLt,
-        ICmpOp::SLe => SsaICmpOp::SLe,
-        ICmpOp::SGt => SsaICmpOp::SGt,
-        ICmpOp::SGe => SsaICmpOp::SGe,
-    }
-}
-
-#[inline]
-fn from_ssa_icmp(op: SsaICmpOp) -> ICmpOp {
-    match op {
-        SsaICmpOp::Eq => ICmpOp::Eq,
-        SsaICmpOp::Ne => ICmpOp::Ne,
-        SsaICmpOp::ULt => ICmpOp::ULt,
-        SsaICmpOp::ULe => ICmpOp::ULe,
-        SsaICmpOp::UGt => ICmpOp::UGt,
-        SsaICmpOp::UGe => ICmpOp::UGe,
-        SsaICmpOp::SLt => ICmpOp::SLt,
-        SsaICmpOp::SLe => ICmpOp::SLe,
-        SsaICmpOp::SGt => ICmpOp::SGt,
-        SsaICmpOp::SGe => ICmpOp::SGe,
-    }
-}
-
-#[inline]
-fn to_ssa_velem(e: VecElem) -> SsaVecElem {
-    match e {
-        VecElem::I8 => SsaVecElem::I8,
-        VecElem::I16 => SsaVecElem::I16,
-        VecElem::I32 => SsaVecElem::I32,
-        VecElem::I64 => SsaVecElem::I64,
-        VecElem::F32 | VecElem::F64 => SsaVecElem::Other,
-    }
-}
-
-#[inline]
-fn from_ssa_velem(e: SsaVecElem) -> Option<VecElem> {
-    match e {
-        SsaVecElem::I8 => Some(VecElem::I8),
-        SsaVecElem::I16 => Some(VecElem::I16),
-        SsaVecElem::I32 => Some(VecElem::I32),
-        SsaVecElem::I64 => Some(VecElem::I64),
-        SsaVecElem::Other => None,
-    }
-}
-
-#[inline]
-fn to_ssa_vbin(op: VecBinOp) -> SsaVecBinOp {
-    match op {
-        VecBinOp::Add => SsaVecBinOp::Add,
-        VecBinOp::Sub => SsaVecBinOp::Sub,
-        VecBinOp::Mul => SsaVecBinOp::Mul,
-        VecBinOp::And => SsaVecBinOp::And,
-        VecBinOp::Or => SsaVecBinOp::Or,
-        VecBinOp::Xor => SsaVecBinOp::Xor,
-        VecBinOp::MinS => SsaVecBinOp::MinS,
-        VecBinOp::MaxS => SsaVecBinOp::MaxS,
-        VecBinOp::MinU => SsaVecBinOp::MinU,
-        VecBinOp::MaxU => SsaVecBinOp::MaxU,
-        VecBinOp::CmEq => SsaVecBinOp::CmEq,
-        VecBinOp::CmGtS => SsaVecBinOp::CmGtS,
-        VecBinOp::CmLtS => SsaVecBinOp::CmLtS,
-        VecBinOp::CmGtU => SsaVecBinOp::CmGtU,
-        _ => SsaVecBinOp::Other,
-    }
-}
-
-#[inline]
-fn from_ssa_vbin(op: SsaVecBinOp) -> Option<VecBinOp> {
-    match op {
-        SsaVecBinOp::Add => Some(VecBinOp::Add),
-        SsaVecBinOp::Sub => Some(VecBinOp::Sub),
-        SsaVecBinOp::Mul => Some(VecBinOp::Mul),
-        SsaVecBinOp::And => Some(VecBinOp::And),
-        SsaVecBinOp::Or => Some(VecBinOp::Or),
-        SsaVecBinOp::Xor => Some(VecBinOp::Xor),
-        SsaVecBinOp::MinS => Some(VecBinOp::MinS),
-        SsaVecBinOp::MaxS => Some(VecBinOp::MaxS),
-        SsaVecBinOp::MinU => Some(VecBinOp::MinU),
-        SsaVecBinOp::MaxU => Some(VecBinOp::MaxU),
-        SsaVecBinOp::CmEq => Some(VecBinOp::CmEq),
-        SsaVecBinOp::CmGtS => Some(VecBinOp::CmGtS),
-        SsaVecBinOp::CmLtS => Some(VecBinOp::CmLtS),
-        SsaVecBinOp::CmGtU => Some(VecBinOp::CmGtU),
-        SsaVecBinOp::Other => None,
-    }
-}
+bi_enum!(to_ssa_bin, from_ssa_bin, IntBinOp <=> SsaBinOp {
+    Add, Sub, Mul, UDiv, SDiv, URem, SRem, And, Or, Xor, Shl, LShr, AShr, MulHU, MulHS, Ror
+});
+bi_enum!(to_ssa_un, from_ssa_un, IntUnOp <=> SsaUnOp { Neg, Not, Clz, Rbit, Bswap, Popcnt });
+bi_enum!(to_ssa_icmp, from_ssa_icmp, ICmpOp <=> SsaICmpOp { Eq, Ne, ULt, ULe, UGt, UGe, SLt, SLe, SGt, SGe });
+bi_enum!(to_ssa_velem, from_ssa_velem, VecElem <=> SsaVecElem with Other { I8, I16, I32, I64 });
+bi_enum!(to_ssa_vbin, from_ssa_vbin, VecBinOp <=> SsaVecBinOp with Other {
+    Add, Sub, Mul, And, Or, Xor, MinS, MaxS, MinU, MaxU, CmEq, CmGtS, CmLtS, CmGtU
+});
 
 #[inline]
 fn to_ssa_vun(op: VecUnOp) -> Option<SsaVecUnOp> {
     Some(match op {
-        VecUnOp::Abs => SsaVecUnOp::Abs,
-        VecUnOp::Neg => SsaVecUnOp::Neg,
-        VecUnOp::Not => SsaVecUnOp::Not,
-        VecUnOp::Popcnt => SsaVecUnOp::Popcnt,
-        VecUnOp::ShlImm(s) => SsaVecUnOp::ShlImm(s),
-        VecUnOp::SShrImm(s) => SsaVecUnOp::SShrImm(s),
-        VecUnOp::UShrImm(s) => SsaVecUnOp::UShrImm(s),
-        _ => return None,
+        VecUnOp::Abs => SsaVecUnOp::Abs, VecUnOp::Neg => SsaVecUnOp::Neg,
+        VecUnOp::Not => SsaVecUnOp::Not, VecUnOp::Popcnt => SsaVecUnOp::Popcnt,
+        VecUnOp::ShlImm(s) => SsaVecUnOp::ShlImm(s), VecUnOp::SShrImm(s) => SsaVecUnOp::SShrImm(s),
+        VecUnOp::UShrImm(s) => SsaVecUnOp::UShrImm(s), _ => return None,
     })
 }
 
 #[inline]
 fn from_ssa_vun(op: SsaVecUnOp) -> VecUnOp {
     match op {
-        SsaVecUnOp::Abs => VecUnOp::Abs,
-        SsaVecUnOp::Neg => VecUnOp::Neg,
-        SsaVecUnOp::Not => VecUnOp::Not,
-        SsaVecUnOp::Popcnt => VecUnOp::Popcnt,
-        SsaVecUnOp::ShlImm(s) => VecUnOp::ShlImm(s),
-        SsaVecUnOp::SShrImm(s) => VecUnOp::SShrImm(s),
+        SsaVecUnOp::Abs => VecUnOp::Abs, SsaVecUnOp::Neg => VecUnOp::Neg,
+        SsaVecUnOp::Not => VecUnOp::Not, SsaVecUnOp::Popcnt => VecUnOp::Popcnt,
+        SsaVecUnOp::ShlImm(s) => VecUnOp::ShlImm(s), SsaVecUnOp::SShrImm(s) => VecUnOp::SShrImm(s),
         SsaVecUnOp::UShrImm(s) => VecUnOp::UShrImm(s),
     }
 }
@@ -1492,6 +1135,27 @@ fn apply_diamond_candidate(f: &mut SsaFn, cand: DiamondCandidate) {
 
 /// Converts small pure non-trapping scalar branch diamonds/triangles in `f` into straight-line `Select`s so
 /// `concorde-superopt` can synthesize branchless `CSel`/`CSInc`/`CSInv`/`CSNeg`/`Min`/`Max`/`Abs` cones.
+fn apply_iterated<C>(
+    f: &mut SsaFn,
+    preds: &mut Vec<Vec<usize>>,
+    first: Option<C>,
+    find: fn(&SsaFn, &[Vec<usize>]) -> Option<C>,
+    apply: fn(&mut SsaFn, C),
+) -> usize {
+    let mut count = 0usize;
+    let mut next = first;
+    while let Some(cand) = next {
+        apply(f, cand);
+        count += 1;
+        if count >= 16 {
+            break;
+        }
+        *preds = build_preds(f);
+        next = find(f, preds);
+    }
+    count
+}
+
 /// Strictly guarded by SSA verification + Stage 5 `native_code_metric` profitability so it NEVER causes a
 /// native fallback or code-size regression.
 fn try_if_convert_fn(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool) -> usize {
@@ -1503,17 +1167,7 @@ fn try_if_convert_fn(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size: bool) -> u
         return 0;
     };
     let orig = f.clone();
-    let mut converted = 0usize;
-    let mut next_cand = Some(first);
-    while let Some(cand) = next_cand {
-        apply_diamond_candidate(f, cand);
-        converted += 1;
-        if converted >= 16 {
-            break;
-        }
-        preds = build_preds(f);
-        next_cand = find_small_diamond(f, &preds);
-    }
+    let converted = apply_iterated(f, &mut preds, Some(first), find_small_diamond, apply_diamond_candidate);
     layout::order_blocks(f);
     if f.verify().is_ok()
         && let Some(orig_m) = native_fn_metric(&orig, opt_cfg.target)
@@ -2117,31 +1771,9 @@ fn try_fold_branch_range_checks(f: &mut SsaFn, opt_cfg: &OptConfig, prefer_size:
         return 0;
     }
     let orig = f.clone();
-    let mut folded = 0usize;
-    let mut next_tag = first_tag;
-    while let Some(cand) = next_tag {
-        apply_branch_tag_bitmask_chain(f, cand);
-        folded += 1;
-        if folded >= 16 {
-            break;
-        }
-        preds = build_preds(f);
-        next_tag = find_branch_tag_bitmask_chain(f, &preds);
-    }
-    let mut next_cand = if folded > 0 {
-        find_branch_range_check(f, &preds)
-    } else {
-        first_range
-    };
-    while let Some(cand) = next_cand {
-        apply_branch_range_check(f, cand);
-        folded += 1;
-        if folded >= 16 {
-            break;
-        }
-        preds = build_preds(f);
-        next_cand = find_branch_range_check(f, &preds);
-    }
+    let tag_folded = apply_iterated(f, &mut preds, first_tag, find_branch_tag_bitmask_chain, apply_branch_tag_bitmask_chain);
+    let range_first = if tag_folded > 0 { find_branch_range_check(f, &preds) } else { first_range };
+    let folded = tag_folded + apply_iterated(f, &mut preds, range_first, find_branch_range_check, apply_branch_range_check);
     layout::order_blocks(f);
     if f.verify().is_ok()
         && let Some(orig_m) = native_fn_metric(&orig, opt_cfg.target)
@@ -2204,6 +1836,23 @@ fn icmp_ord_kind(op: ICmpOp) -> Option<(bool, bool)> {
         ICmpOp::SGt | ICmpOp::SGe => Some((true, false)),
         ICmpOp::Eq | ICmpOp::Ne => None,
     }
+}
+
+#[inline]
+fn decouple_checked_add_imm(dst: Val, ty: Ty, x: Val, k: u64, is_ovf_true: bool) -> Option<Inst> {
+    let mask = ty.mask_u64();
+    let thresh = mask - k;
+    if !(k == 1 || k == mask || thresh <= 4095) {
+        return None;
+    }
+    let (op, imm) = if k == 1 {
+        (if is_ovf_true { ICmpOp::Eq } else { ICmpOp::Ne }, mask)
+    } else if k == mask {
+        (if is_ovf_true { ICmpOp::Ne } else { ICmpOp::Eq }, 0)
+    } else {
+        (if is_ovf_true { ICmpOp::UGt } else { ICmpOp::ULe }, thresh)
+    };
+    Some(Inst::ICmpImm { dst, ty, op, lhs: x, imm })
 }
 
 fn apply_multiroot_and_switch_in_fn(f: &mut SsaFn) -> usize {
@@ -2321,52 +1970,25 @@ fn apply_multiroot_and_switch_in_fn(f: &mut SsaFn) -> usize {
                 }
                 Inst::ICmp { dst, ty, op, lhs, rhs } => {
                     cmp_bools.insert(dst);
-                    // Wave 117: Zero-bloat `checked_add(x, k)` overflow-check decoupling!
-                    // Rewrites `(AddImm(x, k) <u x)` / `(x >u AddImm(x, k))` (and `>=u` complement) to
-                    // `ICmpImm(x, mask - k)` whenever `thresh = mask - k` fits in a 1-insn immediate
-                    // (`k == 1` -> `Eq(x, mask)`, `k == mask` -> `Ne(x, 0)`, or `thresh <= 4095`), breaking
-                    // the serial `add -> cmp` critical path with ZERO extra materialization instructions!
-                    let mut decoupled = false;
-                    if let Some(&(aty, x, k)) = add_imm_def.get(&lhs)
+                    let ovf_cand = if let Some(&(aty, x, k)) = add_imm_def.get(&lhs)
                         && aty == ty
                         && rhs == x
                         && matches!(op, ICmpOp::ULt | ICmpOp::UGe)
                     {
-                        let mask = ty.mask_u64();
-                        let thresh = mask - k;
-                        if k == 1 || k == mask || thresh <= 4095 {
-                            let (new_op, new_imm) = if k == 1 {
-                                (if op == ICmpOp::ULt { ICmpOp::Eq } else { ICmpOp::Ne }, mask)
-                            } else if k == mask {
-                                (if op == ICmpOp::ULt { ICmpOp::Ne } else { ICmpOp::Eq }, 0)
-                            } else {
-                                (if op == ICmpOp::ULt { ICmpOp::UGt } else { ICmpOp::ULe }, thresh)
-                            };
-                            *inst = Inst::ICmpImm { dst, ty, op: new_op, lhs: x, imm: new_imm };
-                            changed += 1;
-                            decoupled = true;
-                        }
+                        decouple_checked_add_imm(dst, ty, x, k, op == ICmpOp::ULt)
                     } else if let Some(&(aty, x, k)) = add_imm_def.get(&rhs)
                         && aty == ty
                         && lhs == x
                         && matches!(op, ICmpOp::UGt | ICmpOp::ULe)
                     {
-                        let mask = ty.mask_u64();
-                        let thresh = mask - k;
-                        if k == 1 || k == mask || thresh <= 4095 {
-                            let (new_op, new_imm) = if k == 1 {
-                                (if op == ICmpOp::UGt { ICmpOp::Eq } else { ICmpOp::Ne }, mask)
-                            } else if k == mask {
-                                (if op == ICmpOp::UGt { ICmpOp::Ne } else { ICmpOp::Eq }, 0)
-                            } else {
-                                (if op == ICmpOp::UGt { ICmpOp::UGt } else { ICmpOp::ULe }, thresh)
-                            };
-                            *inst = Inst::ICmpImm { dst, ty, op: new_op, lhs: x, imm: new_imm };
-                            changed += 1;
-                            decoupled = true;
-                        }
-                    }
-                    if !decoupled {
+                        decouple_checked_add_imm(dst, ty, x, k, op == ICmpOp::UGt)
+                    } else {
+                        None
+                    };
+                    if let Some(new_inst) = ovf_cand {
+                        *inst = new_inst;
+                        changed += 1;
+                    } else {
                         cmp_def.insert(dst, (ty, op, lhs, rhs));
                         let lo_v = Val(lhs.0.min(rhs.0));
                         let hi_v = Val(lhs.0.max(rhs.0));
@@ -2384,20 +2006,10 @@ fn apply_multiroot_and_switch_in_fn(f: &mut SsaFn) -> usize {
                         && aty == ty
                         && (imm & ty.mask_u64()) == k
                         && matches!(op, ICmpOp::ULt | ICmpOp::UGe)
+                        && let Some(new_inst) = decouple_checked_add_imm(dst, ty, x, k, op == ICmpOp::ULt)
                     {
-                        let mask = ty.mask_u64();
-                        let thresh = mask - k;
-                        if k == 1 || k == mask || thresh <= 4095 {
-                            let (new_op, new_imm) = if k == 1 {
-                                (if op == ICmpOp::ULt { ICmpOp::Eq } else { ICmpOp::Ne }, mask)
-                            } else if k == mask {
-                                (if op == ICmpOp::ULt { ICmpOp::Ne } else { ICmpOp::Eq }, 0)
-                            } else {
-                                (if op == ICmpOp::ULt { ICmpOp::UGt } else { ICmpOp::ULe }, thresh)
-                            };
-                            *inst = Inst::ICmpImm { dst, ty, op: new_op, lhs: x, imm: new_imm };
-                            changed += 1;
-                        }
+                        *inst = new_inst;
+                        changed += 1;
                     }
                 }
                 Inst::IntBinImm { dst, ty: Ty::I8, op: IntBinOp::Xor, lhs, imm: 1 } if cmp_bools.contains(&lhs) => {
@@ -2696,58 +2308,28 @@ fn try_pre_extract_cfg_fn(
     if mr_cnt == 0 && first_tag.is_none() && first_range.is_none() && first_diamond.is_none() {
         return 0;
     }
-    let mut changed = mr_cnt;
-    let mut tag_cnt = 0usize;
-    let mut next_tag = if mr_cnt > 0 && f.blocks.len() >= 5 {
+    let next_tag = if mr_cnt > 0 && f.blocks.len() >= 5 {
         preds = build_preds(f);
         find_branch_tag_bitmask_chain(f, &preds)
     } else {
         first_tag
     };
-    while let Some(cand) = next_tag {
-        apply_branch_tag_bitmask_chain(f, cand);
-        tag_cnt += 1;
-        changed += 1;
-        if tag_cnt >= 16 {
-            break;
-        }
-        preds = build_preds(f);
-        next_tag = find_branch_tag_bitmask_chain(f, &preds);
-    }
-    let mut range_cnt = 0usize;
-    let mut next_range = if (mr_cnt > 0 || tag_cnt > 0) && f.blocks.len() >= 3 {
+    let tag_cnt = apply_iterated(f, &mut preds, next_tag, find_branch_tag_bitmask_chain, apply_branch_tag_bitmask_chain);
+    let next_range = if (mr_cnt > 0 || tag_cnt > 0) && f.blocks.len() >= 3 {
         preds = build_preds(f);
         find_branch_range_check(f, &preds)
     } else {
         first_range
     };
-    while let Some(cand) = next_range {
-        apply_branch_range_check(f, cand);
-        range_cnt += 1;
-        changed += 1;
-        if range_cnt >= 16 {
-            break;
-        }
-        preds = build_preds(f);
-        next_range = find_branch_range_check(f, &preds);
-    }
-    let mut dia_cnt = 0usize;
-    let mut next_dia = if (range_cnt > 0 || mr_cnt > 0 || tag_cnt > 0) && f.blocks.len() >= 3 {
+    let range_cnt = apply_iterated(f, &mut preds, next_range, find_branch_range_check, apply_branch_range_check);
+    let next_dia = if (range_cnt > 0 || mr_cnt > 0 || tag_cnt > 0) && f.blocks.len() >= 3 {
         preds = build_preds(f);
         find_small_diamond(f, &preds)
     } else {
         first_diamond
     };
-    while let Some(cand) = next_dia {
-        apply_diamond_candidate(f, cand);
-        dia_cnt += 1;
-        changed += 1;
-        if dia_cnt >= 16 {
-            break;
-        }
-        preds = build_preds(f);
-        next_dia = find_small_diamond(f, &preds);
-    }
+    let dia_cnt = apply_iterated(f, &mut preds, next_dia, find_small_diamond, apply_diamond_candidate);
+    let changed = mr_cnt + tag_cnt + range_cnt + dia_cnt;
     if mr_cnt > 0 {
         let all_blocks: Vec<usize> = (0..f.blocks.len()).collect();
         fast_copy_prop_and_dce(f, &all_blocks, &[]);
@@ -5072,6 +4654,10 @@ mod tests {
     use super::*;
     use concorde_opt::ir::{AbiReg, Block, Terminator};
 
+    fn t_blk(insts: Vec<Inst>, term: Terminator, loop_depth: u16) -> Block {
+        Block { phis: vec![], insts, term, loop_depth, is_cold: false }
+    }
+
     #[test]
     fn splices_sat_proven_wave65_rewrite_directly_into_concorde_opt_ssafn_and_emits_native_arm64() {
         let mut f = SsaFn::new(0, "hot_cone".into());
@@ -5084,9 +4670,8 @@ mod tests {
         let xr = f.new_val(Ty::I64);
         let sh = f.new_val(Ty::I64);
         let res = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::Param { dst: z, ty: Ty::I64, reg: AbiReg::Gpr(2) },
@@ -5097,10 +4682,9 @@ mod tests {
                 Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: z, imm: 2 },
                 Inst::IntBin { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: xr, rhs: sh },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]),
+            1,
+        ));
         f.verify().expect("initial SsaFn valid");
 
         let mut fns = vec![Some(f)];
@@ -5132,18 +4716,16 @@ mod tests {
         let z0 = f.new_val(Ty::I64);
         let o1 = f.new_val(Ty::I64);
         let sel = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: cond, ty: Ty::I8, reg: AbiReg::Gpr(1) },
                 Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
                 Inst::Const { dst: o1, ty: Ty::I64, val: 1 },
                 Inst::Select { dst: sel, ty: Ty::I64, cond, tval: z0, fval: o1 },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sel)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sel)]),
+            1,
+        ));
         f.verify().expect("valid initial SsaFn");
         let mut fns = vec![Some(f)];
         let pcfg = PortfolioCfg {
@@ -5197,198 +4779,51 @@ mod tests {
     #[test]
     fn rejects_backend_unsupported_narrow_and_v128_superopt_ops() {
         let mut f = SsaFn::new(0, "legality".into());
-        let a8 = f.new_val(Ty::I8);
-        let b8 = f.new_val(Ty::I8);
-        let a16 = f.new_val(Ty::I16);
-        let b16 = f.new_val(Ty::I16);
-        let a32 = f.new_val(Ty::I32);
-        let b32 = f.new_val(Ty::I32);
-        let a64 = f.new_val(Ty::I64);
-        let b64 = f.new_val(Ty::I64);
-        let va = f.new_val(Ty::V128);
-        let vb = f.new_val(Ty::V128);
-
-        let mut base_map = FxMap::default();
-        for v in [a8, b8, a16, b16, a32, b32, a64, b64, va, vb] {
-            base_map.insert(SsaVal(v.0), v);
-        }
+        let [a8, b8] = [f.new_val(Ty::I8), f.new_val(Ty::I8)];
+        let [a16, b16] = [f.new_val(Ty::I16), f.new_val(Ty::I16)];
+        let [a32, b32] = [f.new_val(Ty::I32), f.new_val(Ty::I32)];
+        let [a64, b64] = [f.new_val(Ty::I64), f.new_val(Ty::I64)];
+        let [va, vb] = [f.new_val(Ty::V128), f.new_val(Ty::V128)];
+        let base_map: FxMap<SsaVal, Val> =
+            [a8, b8, a16, b16, a32, b32, a64, b64, va, vb].into_iter().map(|v| (SsaVal(v.0), v)).collect();
         let dst = SsaVal(1000);
+        let mut accepts = |n: SsaNode, t: OptTarget| ssa_node_to_inst(&n, &mut f, &mut base_map.clone(), t).is_some();
 
-        // 1. Narrow I8/I16 Ror, MulHU, MulHS, Clz, Rbit must be rejected on all targets.
         for target in [OptTarget::Arm64Macos, OptTarget::Arm64Linux, OptTarget::X86_64Linux, OptTarget::X86_64Macos] {
             for &(ty, l, r) in &[(SsaTy::I8, a8, b8), (SsaTy::I16, a16, b16)] {
                 for op in [SsaBinOp::Ror, SsaBinOp::MulHU, SsaBinOp::MulHS] {
-                    let n_reg = SsaNode::IntBin { dst, ty, op, lhs: SsaVal(l.0), rhs: SsaVal(r.0) };
-                    assert!(ssa_node_to_inst(&n_reg, &mut f, &mut base_map.clone(), target).is_none());
-                    let n_imm = SsaNode::IntBinImm { dst, ty, op, lhs: SsaVal(l.0), imm: 3 };
-                    assert!(ssa_node_to_inst(&n_imm, &mut f, &mut base_map.clone(), target).is_none());
+                    assert!(!accepts(SsaNode::IntBin { dst, ty, op, lhs: SsaVal(l.0), rhs: SsaVal(r.0) }, target));
+                    assert!(!accepts(SsaNode::IntBinImm { dst, ty, op, lhs: SsaVal(l.0), imm: 3 }, target));
                 }
                 for op in [SsaUnOp::Clz, SsaUnOp::Rbit] {
-                    let n_un = SsaNode::IntUn { dst, ty, op, src: SsaVal(l.0) };
-                    assert!(ssa_node_to_inst(&n_un, &mut f, &mut base_map.clone(), target).is_none());
+                    assert!(!accepts(SsaNode::IntUn { dst, ty, op, src: SsaVal(l.0) }, target));
                 }
             }
-
-            // 2. Legal I32/I64 Ror, MulHU, MulHS, Clz, Rbit and legal I8 Add/Bswap must be accepted.
             for &(ty, l, r) in &[(SsaTy::I32, a32, b32), (SsaTy::I64, a64, b64)] {
                 for op in [SsaBinOp::Ror, SsaBinOp::MulHU, SsaBinOp::MulHS] {
-                    let n = SsaNode::IntBin { dst, ty, op, lhs: SsaVal(l.0), rhs: SsaVal(r.0) };
-                    assert!(ssa_node_to_inst(&n, &mut f, &mut base_map.clone(), target).is_some());
+                    assert!(accepts(SsaNode::IntBin { dst, ty, op, lhs: SsaVal(l.0), rhs: SsaVal(r.0) }, target));
                 }
                 for op in [SsaUnOp::Clz, SsaUnOp::Rbit] {
-                    let n = SsaNode::IntUn { dst, ty, op, src: SsaVal(l.0) };
-                    assert!(ssa_node_to_inst(&n, &mut f, &mut base_map.clone(), target).is_some());
+                    assert!(accepts(SsaNode::IntUn { dst, ty, op, src: SsaVal(l.0) }, target));
                 }
             }
-            assert!(
-                ssa_node_to_inst(
-                    &SsaNode::IntBin { dst, ty: SsaTy::I8, op: SsaBinOp::Add, lhs: SsaVal(a8.0), rhs: SsaVal(b8.0) },
-                    &mut f,
-                    &mut base_map.clone(),
-                    target,
-                )
-                .is_some()
-            );
-            assert!(
-                ssa_node_to_inst(
-                    &SsaNode::IntUn { dst, ty: SsaTy::I8, op: SsaUnOp::Bswap, src: SsaVal(a8.0) },
-                    &mut f,
-                    &mut base_map.clone(),
-                    target,
-                )
-                .is_some()
-            );
-
-            // 3. V128 passed to scalar ops or mismatched Copy must be rejected.
-            assert!(
-                ssa_node_to_inst(
-                    &SsaNode::Select {
-                        dst,
-                        ty: SsaTy::V128,
-                        cond: SsaVal(a8.0),
-                        tval: SsaVal(va.0),
-                        fval: SsaVal(vb.0),
-                    },
-                    &mut f,
-                    &mut base_map.clone(),
-                    target,
-                )
-                .is_none()
-            );
-            assert!(
-                ssa_node_to_inst(
-                    &SsaNode::MAdd {
-                        dst,
-                        ty: SsaTy::V128,
-                        lhs: SsaVal(va.0),
-                        rhs: SsaVal(vb.0),
-                        acc: SsaVal(va.0),
-                        is_sub: false,
-                    },
-                    &mut f,
-                    &mut base_map.clone(),
-                    target,
-                )
-                .is_none()
-            );
-            assert!(
-                ssa_node_to_inst(
-                    &SsaNode::IntBin {
-                        dst,
-                        ty: SsaTy::I64,
-                        op: SsaBinOp::Add,
-                        lhs: SsaVal(va.0),
-                        rhs: SsaVal(b64.0),
-                    },
-                    &mut f,
-                    &mut base_map.clone(),
-                    target,
-                )
-                .is_none()
-            );
-            assert!(
-                ssa_node_to_inst(
-                    &SsaNode::Copy { dst, ty: SsaTy::I64, src: SsaVal(va.0) },
-                    &mut f,
-                    &mut base_map.clone(),
-                    target,
-                )
-                .is_none()
-            );
-
-            // 4. Unsupported VecElem::I64 Mul/MinS/MaxS/MinU/MaxU and zero-shift VecUn must be rejected.
-            for op in [
-                SsaVecBinOp::Mul,
-                SsaVecBinOp::MinS,
-                SsaVecBinOp::MaxS,
-                SsaVecBinOp::MinU,
-                SsaVecBinOp::MaxU,
-            ] {
-                let n = SsaNode::VecBin { dst, elem: SsaVecElem::I64, op, lhs: SsaVal(va.0), rhs: SsaVal(vb.0) };
-                assert!(ssa_node_to_inst(&n, &mut f, &mut base_map.clone(), target).is_none());
+            assert!(accepts(SsaNode::IntBin { dst, ty: SsaTy::I8, op: SsaBinOp::Add, lhs: SsaVal(a8.0), rhs: SsaVal(b8.0) }, target));
+            assert!(accepts(SsaNode::IntUn { dst, ty: SsaTy::I8, op: SsaUnOp::Bswap, src: SsaVal(a8.0) }, target));
+            assert!(!accepts(SsaNode::Select { dst, ty: SsaTy::V128, cond: SsaVal(a8.0), tval: SsaVal(va.0), fval: SsaVal(vb.0) }, target));
+            assert!(!accepts(SsaNode::MAdd { dst, ty: SsaTy::V128, lhs: SsaVal(va.0), rhs: SsaVal(vb.0), acc: SsaVal(va.0), is_sub: false }, target));
+            assert!(!accepts(SsaNode::IntBin { dst, ty: SsaTy::I64, op: SsaBinOp::Add, lhs: SsaVal(va.0), rhs: SsaVal(b64.0) }, target));
+            assert!(!accepts(SsaNode::Copy { dst, ty: SsaTy::I64, src: SsaVal(va.0) }, target));
+            for op in [SsaVecBinOp::Mul, SsaVecBinOp::MinS, SsaVecBinOp::MaxS, SsaVecBinOp::MinU, SsaVecBinOp::MaxU] {
+                assert!(!accepts(SsaNode::VecBin { dst, elem: SsaVecElem::I64, op, lhs: SsaVal(va.0), rhs: SsaVal(vb.0) }, target));
             }
             for op in [SsaVecUnOp::SShrImm(0), SsaVecUnOp::UShrImm(0)] {
-                let n = SsaNode::VecUn { dst, elem: SsaVecElem::I32, op, src: SsaVal(va.0) };
-                assert!(ssa_node_to_inst(&n, &mut f, &mut base_map.clone(), target).is_none());
+                assert!(!accepts(SsaNode::VecUn { dst, elem: SsaVecElem::I32, op, src: SsaVal(va.0) }, target));
             }
-            // Legal VecElem::I32 Mul must be accepted.
-            assert!(
-                ssa_node_to_inst(
-                    &SsaNode::VecBin {
-                        dst,
-                        elem: SsaVecElem::I32,
-                        op: SsaVecBinOp::Mul,
-                        lhs: SsaVal(va.0),
-                        rhs: SsaVal(vb.0),
-                    },
-                    &mut f,
-                    &mut base_map.clone(),
-                    target,
-                )
-                .is_some()
-            );
+            assert!(accepts(SsaNode::VecBin { dst, elem: SsaVecElem::I32, op: SsaVecBinOp::Mul, lhs: SsaVal(va.0), rhs: SsaVal(vb.0) }, target));
         }
-
-        // 5. x86_64-specific SSE4 unsupported vector ops rejected on X86_64Linux.
-        assert!(
-            ssa_node_to_inst(
-                &SsaNode::VecBin {
-                    dst,
-                    elem: SsaVecElem::I8,
-                    op: SsaVecBinOp::Mul,
-                    lhs: SsaVal(va.0),
-                    rhs: SsaVal(vb.0),
-                },
-                &mut f,
-                &mut base_map.clone(),
-                OptTarget::X86_64Linux,
-            )
-            .is_none()
-        );
-        assert!(
-            ssa_node_to_inst(
-                &SsaNode::VecBin {
-                    dst,
-                    elem: SsaVecElem::I64,
-                    op: SsaVecBinOp::CmGtU,
-                    lhs: SsaVal(va.0),
-                    rhs: SsaVal(vb.0),
-                },
-                &mut f,
-                &mut base_map.clone(),
-                OptTarget::X86_64Linux,
-            )
-            .is_none()
-        );
-        assert!(
-            ssa_node_to_inst(
-                &SsaNode::VecUn { dst, elem: SsaVecElem::I8, op: SsaVecUnOp::ShlImm(1), src: SsaVal(va.0) },
-                &mut f,
-                &mut base_map.clone(),
-                OptTarget::X86_64Linux,
-            )
-            .is_none()
-        );
+        assert!(!accepts(SsaNode::VecBin { dst, elem: SsaVecElem::I8, op: SsaVecBinOp::Mul, lhs: SsaVal(va.0), rhs: SsaVal(vb.0) }, OptTarget::X86_64Linux));
+        assert!(!accepts(SsaNode::VecBin { dst, elem: SsaVecElem::I64, op: SsaVecBinOp::CmGtU, lhs: SsaVal(va.0), rhs: SsaVal(vb.0) }, OptTarget::X86_64Linux));
+        assert!(!accepts(SsaNode::VecUn { dst, elem: SsaVecElem::I8, op: SsaVecUnOp::ShlImm(1), src: SsaVal(va.0) }, OptTarget::X86_64Linux));
     }
 
     #[test]
@@ -5400,19 +4835,17 @@ mod tests {
             let r1 = f.new_val(Ty::I8);
             let r2 = f.new_val(Ty::I8);
             let res = f.new_val(Ty::I8);
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![
+            f.blocks.push(t_blk(
+                vec![
                     Inst::Param { dst: x, ty: Ty::I8, reg: AbiReg::Gpr(0) },
                     Inst::Param { dst: y, ty: Ty::I8, reg: AbiReg::Gpr(1) },
                     Inst::IntBin { dst: r1, ty: Ty::I8, op: IntBinOp::Add, lhs: x, rhs: y },
                     Inst::IntBin { dst: r2, ty: Ty::I8, op: IntBinOp::Xor, lhs: x, rhs: y },
                     Inst::IntBin { dst: res, ty: Ty::I8, op: IntBinOp::Or, lhs: r1, rhs: r2 },
                 ],
-                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, res)]),
-                loop_depth: 1,
-                is_cold: false,
-            });
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, res)]),
+                1,
+            ));
             assert!(native_code_metric(&f, target).is_some());
 
             let bad_ror = make_dummy_patch(
@@ -5478,9 +4911,8 @@ mod tests {
         let wide_s = f.new_val(Ty::I128);
         let lo = f.new_val(Ty::I64);
         let out = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: x, rhs: y },
@@ -5490,10 +4922,9 @@ mod tests {
                 Inst::Trunc { dst: lo, dst_ty: Ty::I64, src_ty: Ty::I128, src: wide_s },
                 Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Xor, lhs: lo, rhs: sum },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+            1,
+        ));
         f.verify().expect("valid initial SsaFn");
         assert!(native_code_metric(&f, OptTarget::Arm64Macos).is_none());
 
@@ -5541,9 +4972,8 @@ mod tests {
             let t2 = f.new_val(Ty::I64);
             let comb = f.new_val(Ty::I64);
             let res = f.new_val(Ty::I64);
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![
+            f.blocks.push(t_blk(
+                vec![
                     Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                     Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                     Inst::IntBin { dst: mul, ty: Ty::I64, op: IntBinOp::Mul, lhs: x, rhs: y },
@@ -5552,10 +4982,9 @@ mod tests {
                     Inst::IntBin { dst: comb, ty: Ty::I64, op: IntBinOp::Or, lhs: t1, rhs: t2 },
                     Inst::IntBin { dst: res, ty: Ty::I64, op: IntBinOp::Xor, lhs: mul, rhs: comb },
                 ],
-                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]),
-                loop_depth: 1,
-                is_cold: false,
-            });
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]),
+                1,
+            ));
             (f, x, y, mul, comb)
         };
 
@@ -5695,9 +5124,8 @@ mod tests {
             let t2 = f.new_val(Ty::I64);
             let comb = f.new_val(Ty::I64);
             let res = f.new_val(Ty::I64);
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![
+            f.blocks.push(t_blk(
+                vec![
                     Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                     Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                     Inst::IntBin { dst: mul, ty: Ty::I64, op: IntBinOp::Mul, lhs: x, rhs: y },
@@ -5706,10 +5134,9 @@ mod tests {
                     Inst::IntBin { dst: comb, ty: Ty::I64, op: IntBinOp::Or, lhs: t1, rhs: t2 },
                     Inst::IntBin { dst: res, ty: Ty::I64, op: IntBinOp::Xor, lhs: mul, rhs: comb },
                 ],
-                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]),
-                loop_depth: 1,
-                is_cold: false,
-            });
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]),
+                1,
+            ));
             fns_par.push(Some(f));
 
             // Mix of shrinking, code-inflating (must reject), and latency-win patches across 20+ functions.
@@ -5897,16 +5324,14 @@ mod tests {
         let acc_next = f.new_val(Ty::I64);
 
         // bb0: entry -> bb1 (stale `loop_depth: 0` on every block!)
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Const { dst: zero, ty: Ty::I64, val: 0 },
             ],
-            term: Terminator::Jump(BlockId(1)),
-            loop_depth: 0,
-            is_cold: false,
-        });
+            Terminator::Jump(BlockId(1)),
+            0,
+        ));
         // bb1: natural loop body (backedge bb1 -> bb1) with stale `loop_depth: 0`
         f.blocks.push(Block {
             phis: vec![
@@ -5977,14 +5402,13 @@ mod tests {
         let e_xor = f2.new_val(Ty::I64);
         let e_res = f2.new_val(Ty::I64);
         let merged = f2.new_val(Ty::I64);
-        f2.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f2.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(2) },
             ],
-            term: Terminator::BrICmp {
+            Terminator::BrICmp {
                 ty: Ty::I64,
                 op: ICmpOp::SLt,
                 lhs: x,
@@ -5992,29 +5416,24 @@ mod tests {
                 then_bb: BlockId(1),
                 else_bb: BlockId(2),
             },
-            loop_depth: 0,
-            is_cold: false,
-        });
-        f2.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+            0,
+        ));
+        f2.blocks.push(t_blk(
+            vec![
                 Inst::IntBinImm { dst: t_xor, ty: Ty::I64, op: IntBinOp::Xor, lhs: a, imm: 7 },
                 Inst::IntBinImm { dst: t_res, ty: Ty::I64, op: IntBinOp::Add, lhs: t_xor, imm: 1 },
             ],
-            term: Terminator::Jump(BlockId(3)),
-            loop_depth: 0,
-            is_cold: false,
-        });
-        f2.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+            Terminator::Jump(BlockId(3)),
+            0,
+        ));
+        f2.blocks.push(t_blk(
+            vec![
                 Inst::IntBinImm { dst: e_xor, ty: Ty::I64, op: IntBinOp::Xor, lhs: a, imm: 15 },
                 Inst::IntBinImm { dst: e_res, ty: Ty::I64, op: IntBinOp::Add, lhs: e_xor, imm: 3 },
             ],
-            term: Terminator::Jump(BlockId(3)),
-            loop_depth: 0,
-            is_cold: false,
-        });
+            Terminator::Jump(BlockId(3)),
+            0,
+        ));
         f2.blocks.push(Block {
             phis: vec![Phi {
                 dst: merged,
@@ -6038,13 +5457,12 @@ mod tests {
         let arm_xor2 = f1.new_val(Ty::I64);
         let arm_res = f1.new_val(Ty::I64);
         let m1 = f1.new_val(Ty::I64);
-        f1.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f1.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x1, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: a1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             ],
-            term: Terminator::BrICmpImm {
+            Terminator::BrICmpImm {
                 ty: Ty::I64,
                 op: ICmpOp::Eq,
                 lhs: x1,
@@ -6052,21 +5470,18 @@ mod tests {
                 then_bb: BlockId(1),
                 else_bb: BlockId(2),
             },
-            loop_depth: 0,
-            is_cold: false,
-        });
-        f1.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+            0,
+        ));
+        f1.blocks.push(t_blk(
+            vec![
                 Inst::IntBinImm { dst: arm_xor, ty: Ty::I64, op: IntBinOp::Xor, lhs: a1, imm: 7 },
                 Inst::IntBinImm { dst: arm_add, ty: Ty::I64, op: IntBinOp::Add, lhs: arm_xor, imm: 3 },
                 Inst::IntBinImm { dst: arm_xor2, ty: Ty::I64, op: IntBinOp::Xor, lhs: arm_add, imm: 15 },
                 Inst::IntBinImm { dst: arm_res, ty: Ty::I64, op: IntBinOp::Add, lhs: arm_xor2, imm: 1 },
             ],
-            term: Terminator::Jump(BlockId(2)),
-            loop_depth: 0,
-            is_cold: false,
-        });
+            Terminator::Jump(BlockId(2)),
+            0,
+        ));
         f1.blocks.push(Block {
             phis: vec![Phi {
                 dst: m1,
@@ -6087,13 +5502,12 @@ mod tests {
         let ac = f_cbnz.new_val(Ty::I64);
         let rc = f_cbnz.new_val(Ty::I64);
         let mc = f_cbnz.new_val(Ty::I64);
-        f_cbnz.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f_cbnz.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: xc, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: ac, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             ],
-            term: Terminator::BrICmpImm {
+            Terminator::BrICmpImm {
                 ty: Ty::I64,
                 op: ICmpOp::Eq,
                 lhs: xc,
@@ -6101,16 +5515,13 @@ mod tests {
                 then_bb: BlockId(1),
                 else_bb: BlockId(2),
             },
-            loop_depth: 0,
-            is_cold: false,
-        });
-        f_cbnz.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::IntBinImm { dst: rc, ty: Ty::I64, op: IntBinOp::Xor, lhs: ac, imm: 7 }],
-            term: Terminator::Jump(BlockId(2)),
-            loop_depth: 0,
-            is_cold: false,
-        });
+            0,
+        ));
+        f_cbnz.blocks.push(t_blk(
+            vec![Inst::IntBinImm { dst: rc, ty: Ty::I64, op: IntBinOp::Xor, lhs: ac, imm: 7 }],
+            Terminator::Jump(BlockId(2)),
+            0,
+        ));
         f_cbnz.blocks.push(Block {
             phis: vec![Phi {
                 dst: mc,
@@ -6177,9 +5588,8 @@ mod tests {
         let off = f.new_val(Ty::I64);
         let ptr = f.new_val(Ty::Ptr);
         let loaded = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: base, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: idx, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::IntBinImm { dst: c1, ty: Ty::I64, op: IntBinOp::Mul, lhs: idx, imm: 8 },
@@ -6188,10 +5598,9 @@ mod tests {
                 Inst::PtrIdx { dst: ptr, base, idx: off, scale: 0 },
                 Inst::Load { dst: loaded, ty: Ty::I64, ptr, off: 0 },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, loaded)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, loaded)]),
+            1,
+        ));
         f.verify().expect("initial ptr_stride fn valid");
 
         let views = build_fn_views(&[Some(f.clone())], true);
@@ -6280,10 +5689,9 @@ mod tests {
         let x = f.new_val(Ty::I64);
         let inc = f.new_val(Ty::I64);
         let z = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) }],
-            term: Terminator::BrICmpImm {
+        f.blocks.push(t_blk(
+            vec![Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) }],
+            Terminator::BrICmpImm {
                 ty: Ty::I64,
                 op: ICmpOp::UGe,
                 lhs: x,
@@ -6291,13 +5699,11 @@ mod tests {
                 then_bb: BlockId(1),
                 else_bb: BlockId(3),
             },
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![],
-            term: Terminator::BrICmpImm {
+            1,
+        ));
+        f.blocks.push(t_blk(
+            vec![],
+            Terminator::BrICmpImm {
                 ty: Ty::I64,
                 op: ICmpOp::ULe,
                 lhs: x,
@@ -6305,23 +5711,18 @@ mod tests {
                 then_bb: BlockId(2),
                 else_bb: BlockId(3),
             },
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::IntBinImm { dst: inc, ty: Ty::I64, op: IntBinOp::Add, lhs: x, imm: 1 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, inc)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: z, ty: Ty::I64, val: 0 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            1,
+        ));
+        f.blocks.push(t_blk(
+            vec![Inst::IntBinImm { dst: inc, ty: Ty::I64, op: IntBinOp::Add, lhs: x, imm: 1 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, inc)]),
+            1,
+        ));
+        f.blocks.push(t_blk(
+            vec![Inst::Const { dst: z, ty: Ty::I64, val: 0 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, z)]),
+            1,
+        ));
         f.verify().expect("valid 2-branch range check");
 
         let cfg = OptConfig::for_mode(4);
@@ -6350,9 +5751,8 @@ mod tests {
         let ok = f.new_val(Ty::I8);
         let ok_sel = f.new_val(Ty::I8);
         let both = f.new_val(Ty::I8);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I32, reg: AbiReg::Gpr(0) },
                 Inst::ICmpImm { dst: c1, ty: Ty::I32, op: ICmpOp::UGe, lhs: x, imm: 48 },
                 Inst::ICmpImm { dst: c2, ty: Ty::I32, op: ICmpOp::ULe, lhs: x, imm: 57 },
@@ -6361,10 +5761,9 @@ mod tests {
                 Inst::Select { dst: ok_sel, ty: Ty::I8, cond: c1, tval: c2, fval: z0 },
                 Inst::IntBin { dst: both, ty: Ty::I8, op: IntBinOp::Or, lhs: ok, rhs: ok_sel },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, both)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, both)]),
+            1,
+        ));
         f.verify().expect("valid i32 bool range check");
 
         let views = build_fn_views(&[Some(f.clone())], true);
@@ -6423,18 +5822,16 @@ mod tests {
         let shl = f1.new_val(Ty::I64);
         let shr = f1.new_val(Ty::I64);
         let res = f1.new_val(Ty::I64);
-        f1.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f1.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::IntBinImm { dst: shl, ty: Ty::I64, op: IntBinOp::Shl, lhs: x, imm: 13 },
                 Inst::IntBinImm { dst: shr, ty: Ty::I64, op: IntBinOp::LShr, lhs: x, imm: 51 },
                 Inst::IntBin { dst: res, ty: Ty::I64, op: IntBinOp::Add, lhs: shl, rhs: shr },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]),
+            1,
+        ));
         f1.verify().expect("valid rot_13 fn");
 
         let views = build_fn_views(&[Some(f1.clone())], true);
@@ -6496,19 +5893,17 @@ mod tests {
         let sh = f.new_val(Ty::I64);
         let addr = f.new_val(Ty::Ptr);
         let loaded = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: base, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: idx, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: idx, imm: 1 },
                 Inst::PtrIdx { dst: addr, base, idx: sh, scale: 2 },
                 Inst::Load { dst: loaded, ty: Ty::I64, ptr: addr, off: 0 },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, loaded)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, loaded)]),
+            1,
+        ));
         f.verify().expect("valid ptridx_stride fn");
         let cfg = OptConfig::for_mode(4);
         let orig_words = native_code_metric(&f, cfg.target).unwrap();
@@ -6544,14 +5939,13 @@ mod tests {
         let alt0 = f2.new_val(Ty::Ptr);
         let alt = f2.new_val(Ty::Ptr);
         let merged = f2.new_val(Ty::Ptr);
-        f2.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f2.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: fb, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
                 Inst::Param { dst: i, ty: Ty::I64, reg: AbiReg::Gpr(2) },
             ],
-            term: Terminator::BrICmp {
+            Terminator::BrICmp {
                 ty: Ty::Ptr,
                 op: ICmpOp::Ne,
                 lhs: p,
@@ -6559,29 +5953,24 @@ mod tests {
                 then_bb: BlockId(1),
                 else_bb: BlockId(2),
             },
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f2.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+            1,
+        ));
+        f2.blocks.push(t_blk(
+            vec![
                 Inst::PtrIdx { dst: stepped0, base: p, idx: i, scale: 3 },
                 Inst::IntBinImm { dst: stepped, ty: Ty::Ptr, op: IntBinOp::Add, lhs: stepped0, imm: 16 },
             ],
-            term: Terminator::Jump(BlockId(3)),
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f2.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+            Terminator::Jump(BlockId(3)),
+            1,
+        ));
+        f2.blocks.push(t_blk(
+            vec![
                 Inst::IntBinImm { dst: alt0, ty: Ty::Ptr, op: IntBinOp::Add, lhs: fb, imm: 8 },
                 Inst::IntBinImm { dst: alt, ty: Ty::Ptr, op: IntBinOp::Add, lhs: alt0, imm: 24 },
             ],
-            term: Terminator::Jump(BlockId(3)),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Jump(BlockId(3)),
+            1,
+        ));
         f2.blocks.push(Block {
             phis: vec![Phi { dst: merged, ty: Ty::Ptr, args: vec![(BlockId(1), stepped), (BlockId(2), alt)] }],
             insts: vec![],
@@ -6615,9 +6004,8 @@ mod tests {
         let cmp = f.new_val(Ty::I8);
         let k1 = f.new_val(Ty::I64);
         let k2 = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::IntBinImm { dst: u, ty: Ty::I64, op: IntBinOp::And, lhs: x, imm: 0x8080_8080_8080_8080 },
                 Inst::IntBinImm { dst: sh, ty: Ty::I64, op: IntBinOp::LShr, lhs: u, imm: 7 },
@@ -6625,24 +6013,19 @@ mod tests {
                 Inst::IntBin { dst: orv, ty: Ty::I64, op: IntBinOp::Or, lhs: u, rhs: sub },
                 Inst::ICmpImm { dst: cmp, ty: Ty::I64, op: ICmpOp::Eq, lhs: orv, imm: 0 },
             ],
-            term: Terminator::BrIf { cond: cmp, then_bb: BlockId(1), else_bb: BlockId(2) },
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: k1, ty: Ty::I64, val: 1 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, k1)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: k2, ty: Ty::I64, val: 2 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, k2)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::BrIf { cond: cmp, then_bb: BlockId(1), else_bb: BlockId(2) },
+            1,
+        ));
+        f.blocks.push(t_blk(
+            vec![Inst::Const { dst: k1, ty: Ty::I64, val: 1 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, k1)]),
+            1,
+        ));
+        f.blocks.push(t_blk(
+            vec![Inst::Const { dst: k2, ty: Ty::I64, val: 2 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, k2)]),
+            1,
+        ));
         f.verify().expect("valid swar_brif_icmp_root fn");
         let cfg = OptConfig::for_mode(4);
         let orig_words = native_code_metric(&f, cfg.target).unwrap();
@@ -6685,18 +6068,16 @@ mod tests {
             let y = f.new_val(Ty::I64);
             let ny = f.new_val(Ty::I64);
             let out = f.new_val(Ty::I64);
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![
+            f.blocks.push(t_blk(
+                vec![
                     Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                     Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                     Inst::IntUn { dst: ny, ty: Ty::I64, op: IntUnOp::Not, src: y },
                     Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::And, lhs: x, rhs: ny },
                 ],
-                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
-                loop_depth: 1,
-                is_cold: false,
-            });
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+                1,
+            ));
             fns.push(Some(f));
         }
         let cfg = OptConfig::for_mode(4);
@@ -6733,13 +6114,12 @@ mod tests {
         let res = f.new_val(Ty::Ptr);
         let out_z = f.new_val(Ty::I64);
         let out_nz = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: end, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
             ],
-            term: Terminator::BrICmp {
+            Terminator::BrICmp {
                 ty: Ty::Ptr,
                 op: ICmpOp::Eq,
                 lhs: ptr,
@@ -6747,16 +6127,9 @@ mod tests {
                 then_bb: BlockId(1),
                 else_bb: BlockId(2),
             },
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: zero, ty: Ty::Ptr, val: 0 }],
-            term: Terminator::Jump(BlockId(2)),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            1,
+        ));
+        f.blocks.push(t_blk(vec![Inst::Const { dst: zero, ty: Ty::Ptr, val: 0 }], Terminator::Jump(BlockId(2)), 1));
         f.blocks.push(Block {
             phis: vec![concorde_opt::ir::Phi {
                 dst: res,
@@ -6775,20 +6148,16 @@ mod tests {
             loop_depth: 1,
             is_cold: false,
         });
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: out_z, ty: Ty::I64, val: 0 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out_z)]),
-            loop_depth: 0,
-            is_cold: false,
-        });
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: out_nz, ty: Ty::I64, val: 1 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out_nz)]),
-            loop_depth: 0,
-            is_cold: false,
-        });
+        f.blocks.push(t_blk(
+            vec![Inst::Const { dst: out_z, ty: Ty::I64, val: 0 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out_z)]),
+            0,
+        ));
+        f.blocks.push(t_blk(
+            vec![Inst::Const { dst: out_nz, ty: Ty::I64, val: 1 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out_nz)]),
+            0,
+        ));
 
         let mut fns = vec![Some(f)];
         let converted = if_convert_small_diamonds(&mut fns, &OptConfig::for_mode(4), false);
@@ -6815,9 +6184,8 @@ mod tests {
         let lp_y = caller.new_val(Ty::I64);
         let trap_x = caller.new_val(Ty::I64);
         let trap_y = caller.new_val(Ty::I64);
-        caller.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        caller.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Call(Box::new(CallInfo {
                     target: CallTarget::Direct(1),
@@ -6827,7 +6195,7 @@ mod tests {
                     lpad_catch: false,
                 })),
             ],
-            term: Terminator::BrICmpImm {
+            Terminator::BrICmpImm {
                 ty: Ty::I64,
                 op: ICmpOp::Ne,
                 lhs: r,
@@ -6835,48 +6203,41 @@ mod tests {
                 then_bb: BlockId(0),
                 else_bb: BlockId(2),
             },
-            loop_depth: 1,
-            is_cold: false,
-        });
+            1,
+        ));
         // bb1: landing pad (NOT marked `is_cold`, must STILL be skipped by `fn_lpad_flags`!).
-        caller.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        caller.blocks.push(t_blk(
+            vec![
                 Inst::IntBinImm { dst: lp_x, ty: Ty::I64, op: IntBinOp::Add, lhs: p, imm: 1 },
                 Inst::IntBinImm { dst: lp_y, ty: Ty::I64, op: IntBinOp::Xor, lhs: lp_x, imm: 2 },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, lp_y)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, lp_y)]),
+            1,
+        ));
         // bb2: trap tail (NOT marked `is_cold`, must STILL be skipped by `Terminator::Trap` filter!).
-        caller.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        caller.blocks.push(t_blk(
+            vec![
                 Inst::IntBinImm { dst: trap_x, ty: Ty::I64, op: IntBinOp::Add, lhs: p, imm: 3 },
                 Inst::IntBinImm { dst: trap_y, ty: Ty::I64, op: IntBinOp::Xor, lhs: trap_x, imm: 4 },
             ],
-            term: Terminator::Trap,
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Trap,
+            1,
+        ));
 
         // fid 1: loop_depth == 0 helper called from fid 0's depth-1 loop (`call_heat == 4 >= 4`!).
         let mut helper = SsaFn::new(1, "hot_called_helper".into());
         let hx = helper.new_val(Ty::I64);
         let ht = helper.new_val(Ty::I64);
         let ho = helper.new_val(Ty::I64);
-        helper.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        helper.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: hx, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::IntBinImm { dst: ht, ty: Ty::I64, op: IntBinOp::Xor, lhs: hx, imm: 0 },
                 Inst::IntBinImm { dst: ho, ty: Ty::I64, op: IntBinOp::Add, lhs: ht, imm: 0 },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ho)]),
-            loop_depth: 0,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ho)]),
+            0,
+        ));
 
         let fns = vec![Some(caller), Some(helper)];
         let views = build_fn_views(&fns, true);
@@ -6907,9 +6268,8 @@ mod tests {
         let c2 = f.new_val(Ty::I8);
         let cand = f.new_val(Ty::I8);
         let out = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(2) },
@@ -6920,10 +6280,9 @@ mod tests {
                 Inst::IntBin { dst: cand, ty: Ty::I8, op: IntBinOp::And, lhs: c1, rhs: c2 },
                 Inst::Select { dst: out, ty: Ty::I64, cond: cand, tval: a, fval: b },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+            1,
+        ));
         f.verify().expect("valid select cone fn");
         let cfg = OptConfig::for_mode(4);
         let orig_words = native_code_metric(&f, cfg.target).unwrap();
@@ -7021,14 +6380,13 @@ mod tests {
         let p2 = f.new_val(Ty::I64);
         let s0 = f.new_val(Ty::I64);
         let s1 = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: cond, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(2) },
             ],
-            term: Terminator::BrICmpImm {
+            Terminator::BrICmpImm {
                 ty: Ty::I64,
                 op: ICmpOp::Eq,
                 lhs: cond,
@@ -7036,29 +6394,24 @@ mod tests {
                 then_bb: BlockId(1),
                 else_bb: BlockId(2),
             },
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+            1,
+        ));
+        f.blocks.push(t_blk(
+            vec![
                 Inst::IntBinImm { dst: t0, ty: Ty::I64, op: IntBinOp::Add, lhs: a, imm: 1 },
                 Inst::IntBinImm { dst: t1, ty: Ty::I64, op: IntBinOp::Add, lhs: b, imm: 2 },
             ],
-            term: Terminator::Jump(BlockId(3)),
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+            Terminator::Jump(BlockId(3)),
+            1,
+        ));
+        f.blocks.push(t_blk(
+            vec![
                 Inst::IntBinImm { dst: e0, ty: Ty::I64, op: IntBinOp::Sub, lhs: a, imm: 1 },
                 Inst::IntBinImm { dst: e1, ty: Ty::I64, op: IntBinOp::Sub, lhs: b, imm: 2 },
             ],
-            term: Terminator::Jump(BlockId(3)),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Jump(BlockId(3)),
+            1,
+        ));
         f.blocks.push(Block {
             phis: vec![
                 Phi { dst: p0, ty: Ty::I64, args: vec![(BlockId(1), t0), (BlockId(2), e0)] },
@@ -7095,18 +6448,16 @@ mod tests {
         let d = f_qr.new_val(Ty::I64);
         let q = f_qr.new_val(Ty::I64);
         let r = f_qr.new_val(Ty::I64);
-        f_qr.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f_qr.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: d, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::IntBin { dst: q, ty: Ty::I64, op: IntBinOp::UDiv, lhs: x, rhs: d },
                 Inst::IntBin { dst: r, ty: Ty::I64, op: IntBinOp::URem, lhs: x, rhs: d },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, q), (AbiReg::Gpr(1), Ty::I64, r)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, q), (AbiReg::Gpr(1), Ty::I64, r)]),
+            1,
+        ));
         f_qr.verify().expect("valid div_rem fn");
         let orig_qr = native_fn_metric(&f_qr, cfg.target).unwrap();
 
@@ -7115,32 +6466,26 @@ mod tests {
         let tag = f_sw.new_val(Ty::I64);
         let k1 = f_sw.new_val(Ty::I64);
         let k0 = f_sw.new_val(Ty::I64);
-        f_sw.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(0) }],
-            term: Terminator::Switch {
+        f_sw.blocks.push(t_blk(
+            vec![Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(0) }],
+            Terminator::Switch {
                 val: tag,
                 ty: Ty::I64,
                 default: BlockId(2),
                 cases: vec![(3, BlockId(1)), (4, BlockId(1)), (5, BlockId(1)), (6, BlockId(1))],
             },
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f_sw.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: k1, ty: Ty::I64, val: 1 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, k1)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f_sw.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: k0, ty: Ty::I64, val: 0 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, k0)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            1,
+        ));
+        f_sw.blocks.push(t_blk(
+            vec![Inst::Const { dst: k1, ty: Ty::I64, val: 1 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, k1)]),
+            1,
+        ));
+        f_sw.blocks.push(t_blk(
+            vec![Inst::Const { dst: k0, ty: Ty::I64, val: 0 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, k0)]),
+            1,
+        ));
         f_sw.verify().expect("valid switch_range fn");
         let orig_sw = native_fn_metric(&f_sw, cfg.target).unwrap();
 
@@ -7152,9 +6497,8 @@ mod tests {
         let cn = f_sp.new_val(Ty::I8);
         let s1 = f_sp.new_val(Ty::I64);
         let s2 = f_sp.new_val(Ty::I64);
-        f_sp.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f_sp.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::ICmp { dst: c, ty: Ty::I64, op: ICmpOp::ULt, lhs: a, rhs: b },
@@ -7162,10 +6506,9 @@ mod tests {
                 Inst::IntBinImm { dst: cn, ty: Ty::I8, op: IntBinOp::Xor, lhs: c, imm: 1 },
                 Inst::Select { dst: s2, ty: Ty::I64, cond: cn, tval: a, fval: b },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s1), (AbiReg::Gpr(1), Ty::I64, s2)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s1), (AbiReg::Gpr(1), Ty::I64, s2)]),
+            1,
+        ));
         f_sp.verify().expect("valid select_pair fn");
         let orig_sp = native_fn_metric(&f_sp, cfg.target).unwrap();
 
@@ -7193,19 +6536,17 @@ mod tests {
         let c = f.new_val(Ty::I8);
         let z = f.new_val(Ty::I64);
         let out = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: cnt, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::ICmpImm { dst: c, ty: Ty::I64, op: ICmpOp::Eq, lhs: p, imm: 0 },
                 Inst::ZExt { dst: z, dst_ty: Ty::I64, src_ty: Ty::I8, src: c },
                 Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Add, lhs: cnt, rhs: z },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+            1,
+        ));
         f.verify().expect("valid add_bool_zext fn");
         let cfg = OptConfig::for_mode(4);
         let orig_words = native_code_metric(&f, cfg.target).unwrap();
@@ -7237,10 +6578,9 @@ mod tests {
             let x = f.new_val(Ty::I64);
             let r1 = f.new_val(Ty::I64);
             let r0 = f.new_val(Ty::I64);
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) }],
-                term: Terminator::BrICmpImm {
+            f.blocks.push(t_blk(
+                vec![Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) }],
+                Terminator::BrICmpImm {
                     ty: Ty::I64,
                     op: ICmpOp::Eq,
                     lhs: x,
@@ -7248,13 +6588,11 @@ mod tests {
                     then_bb: BlockId(2),
                     else_bb: BlockId(1),
                 },
-                loop_depth: 1,
-                is_cold: false,
-            });
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![],
-                term: Terminator::BrICmpImm {
+                1,
+            ));
+            f.blocks.push(t_blk(
+                vec![],
+                Terminator::BrICmpImm {
                     ty: Ty::I64,
                     op: ICmpOp::Eq,
                     lhs: x,
@@ -7262,23 +6600,18 @@ mod tests {
                     then_bb: BlockId(2),
                     else_bb: BlockId(3),
                 },
-                loop_depth: 1,
-                is_cold: false,
-            });
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![Inst::Const { dst: r1, ty: Ty::I64, val: 1 }],
-                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r1)]),
-                loop_depth: 1,
-                is_cold: false,
-            });
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![Inst::Const { dst: r0, ty: Ty::I64, val: 0 }],
-                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]),
-                loop_depth: 1,
-                is_cold: false,
-            });
+                1,
+            ));
+            f.blocks.push(t_blk(
+                vec![Inst::Const { dst: r1, ty: Ty::I64, val: 1 }],
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r1)]),
+                1,
+            ));
+            f.blocks.push(t_blk(
+                vec![Inst::Const { dst: r0, ty: Ty::I64, val: 0 }],
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]),
+                1,
+            ));
             f.verify().expect("valid 2-branch tag fn");
             f
         };
@@ -7367,20 +6700,16 @@ mod tests {
                 is_cold: false,
             });
         }
-        f_chain.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: r1, ty: Ty::I64, val: 1 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r1)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f_chain.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: r0, ty: Ty::I64, val: 0 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+        f_chain.blocks.push(t_blk(
+            vec![Inst::Const { dst: r1, ty: Ty::I64, val: 1 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r1)]),
+            1,
+        ));
+        f_chain.blocks.push(t_blk(
+            vec![Inst::Const { dst: r0, ty: Ty::I64, val: 0 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]),
+            1,
+        ));
         f_chain.verify().expect("valid 5-branch tag chain");
         let orig_chain = native_fn_metric(&f_chain, cfg.target).unwrap();
 
@@ -7389,10 +6718,9 @@ mod tests {
         let tag = f_sw.new_val(Ty::I64);
         let s1 = f_sw.new_val(Ty::I64);
         let s0 = f_sw.new_val(Ty::I64);
-        f_sw.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(0) }],
-            term: Terminator::Switch {
+        f_sw.blocks.push(t_blk(
+            vec![Inst::Param { dst: tag, ty: Ty::I64, reg: AbiReg::Gpr(0) }],
+            Terminator::Switch {
                 val: tag,
                 ty: Ty::I64,
                 default: BlockId(2),
@@ -7405,23 +6733,18 @@ mod tests {
                     (28, BlockId(1)),
                 ],
             },
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f_sw.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: s1, ty: Ty::I64, val: 1 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s1)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
-        f_sw.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: s0, ty: Ty::I64, val: 0 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s0)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            1,
+        ));
+        f_sw.blocks.push(t_blk(
+            vec![Inst::Const { dst: s1, ty: Ty::I64, val: 1 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s1)]),
+            1,
+        ));
+        f_sw.blocks.push(t_blk(
+            vec![Inst::Const { dst: s0, ty: Ty::I64, val: 0 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, s0)]),
+            1,
+        ));
         f_sw.verify().expect("valid 6-case sparse switch");
         let orig_sw = native_fn_metric(&f_sw, cfg.target).unwrap();
 
@@ -7448,9 +6771,8 @@ mod tests {
         let hi = f_span.new_val(Ty::I64);
         let hi_sh = f_span.new_val(Ty::I64);
         let out = f_span.new_val(Ty::I64);
-        f_span.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f_span.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: sp, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Trunc { dst: lo32, dst_ty: Ty::I32, src_ty: Ty::I64, src: sp },
                 Inst::ZExt { dst: lo64, dst_ty: Ty::I64, src_ty: Ty::I32, src: lo32 },
@@ -7458,10 +6780,9 @@ mod tests {
                 Inst::IntBinImm { dst: hi_sh, ty: Ty::I64, op: IntBinOp::Shl, lhs: hi, imm: 32 },
                 Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Or, lhs: lo64, rhs: hi_sh },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+            1,
+        ));
         f_span.verify().expect("valid span repack fn");
         let orig_sp = native_fn_metric(&f_span, cfg.target).unwrap();
         let mut sp_fns = vec![Some(f_span)];
@@ -7502,9 +6823,8 @@ mod tests {
             let cand = f.new_val(Ty::I8);
             let out = f.new_val(Ty::I64);
             let (lhs, rhs) = if swap_and { (c2, c1) } else { (c1, c2) };
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![
+            f.blocks.push(t_blk(
+                vec![
                     Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                     Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                     Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(2) },
@@ -7515,10 +6835,9 @@ mod tests {
                     Inst::IntBin { dst: cand, ty: Ty::I8, op: IntBinOp::And, lhs, rhs },
                     Inst::Select { dst: out, ty: Ty::I64, cond: cand, tval: a, fval: b },
                 ],
-                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
-                loop_depth: 1,
-                is_cold: false,
-            });
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+                1,
+            ));
             f.verify().expect("valid cross-fn dedup test fn");
             f
         };
@@ -7610,51 +6929,43 @@ mod tests {
         let o = f_xor.new_val(Ty::I64);
         let a = f_xor.new_val(Ty::I64);
         let r = f_xor.new_val(Ty::I64);
-        f_xor.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f_xor.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::IntBin { dst: o, ty: Ty::I64, op: IntBinOp::Or, lhs: x, rhs: y },
                 Inst::IntBin { dst: a, ty: Ty::I64, op: IntBinOp::And, lhs: x, rhs: y },
                 Inst::IntBin { dst: r, ty: Ty::I64, op: IntBinOp::Sub, lhs: o, rhs: a },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]),
-            is_cold: false,
-            loop_depth: 1,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]),
+            1,
+        ));
         f_xor.verify().expect("valid x64_or_sub_and");
 
         let mut f_cyc = SsaFn::new(1, "cyclic_u8_switch".into());
         let tag = f_cyc.new_val(Ty::I8);
         let v_hit = f_cyc.new_val(Ty::I64);
         let v_miss = f_cyc.new_val(Ty::I64);
-        f_cyc.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Param { dst: tag, ty: Ty::I8, reg: AbiReg::Gpr(0) }],
-            term: Terminator::Switch {
+        f_cyc.blocks.push(t_blk(
+            vec![Inst::Param { dst: tag, ty: Ty::I8, reg: AbiReg::Gpr(0) }],
+            Terminator::Switch {
                 val: tag,
                 ty: Ty::I8,
                 default: BlockId(2),
                 cases: vec![(0, BlockId(1)), (254, BlockId(1)), (255, BlockId(1))],
             },
-            is_cold: false,
-            loop_depth: 1,
-        });
-        f_cyc.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: v_hit, ty: Ty::I64, val: 1 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_hit)]),
-            is_cold: false,
-            loop_depth: 1,
-        });
-        f_cyc.blocks.push(Block {
-            phis: vec![],
-            insts: vec![Inst::Const { dst: v_miss, ty: Ty::I64, val: 0 }],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_miss)]),
-            is_cold: false,
-            loop_depth: 1,
-        });
+            1,
+        ));
+        f_cyc.blocks.push(t_blk(
+            vec![Inst::Const { dst: v_hit, ty: Ty::I64, val: 1 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_hit)]),
+            1,
+        ));
+        f_cyc.blocks.push(t_blk(
+            vec![Inst::Const { dst: v_miss, ty: Ty::I64, val: 0 }],
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_miss)]),
+            1,
+        ));
         f_cyc.verify().expect("valid cyclic_u8_switch");
 
         for target in [OptTarget::X86_64Linux, OptTarget::Arm64Macos] {
@@ -7708,9 +7019,8 @@ mod tests {
         let c_z = f_pow2.new_val(Ty::I8);
         let res8 = f_pow2.new_val(Ty::I8);
         let res64 = f_pow2.new_val(Ty::I64);
-        f_pow2.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f_pow2.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::IntBinImm { dst: xm1, ty: Ty::I64, op: IntBinOp::Sub, lhs: x, imm: 1 },
                 Inst::IntBin { dst: masked, ty: Ty::I64, op: IntBinOp::And, lhs: x, rhs: xm1 },
@@ -7719,10 +7029,9 @@ mod tests {
                 Inst::IntBin { dst: res8, ty: Ty::I8, op: IntBinOp::And, lhs: c_nz, rhs: c_z },
                 Inst::ZExt { dst: res64, dst_ty: Ty::I64, src_ty: Ty::I8, src: res8 },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res64)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res64)]),
+            1,
+        ));
         f_pow2.verify().expect("valid is_pow2 fn");
 
         // Verify `Popcnt`, `Bswap`, and `VecCnt` `SsaNode` -> `Inst` translation & native compilation:
@@ -7731,17 +7040,15 @@ mod tests {
             let a = f.new_val(Ty::I64);
             let p = f.new_val(Ty::I64);
             let b = f.new_val(Ty::I64);
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![
+            f.blocks.push(t_blk(
+                vec![
                     Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                     Inst::IntUn { dst: p, ty: Ty::I64, op: IntUnOp::Popcnt, src: a },
                     Inst::IntUn { dst: b, ty: Ty::I64, op: IntUnOp::Bswap, src: p },
                 ],
-                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, b)]),
-                loop_depth: 1,
-                is_cold: false,
-            });
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, b)]),
+                1,
+            ));
             f.verify().expect("valid popcnt_bswap");
             assert!(
                 native_fn_metric(&f, target).is_some(),
@@ -7836,18 +7143,16 @@ mod tests {
         let y = f.new_val(Ty::I64);
         let c = f.new_val(Ty::I8);
         let se = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::ICmp { dst: c, ty: Ty::I64, op: ICmpOp::Eq, lhs: x, rhs: y },
                 Inst::SExt { dst: se, dst_ty: Ty::I64, src_ty: Ty::I8, src: c },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, se)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, se)]),
+            1,
+        ));
         let nodes = build_block_ssa_nodes(&f.blocks[0], &f.val_ty);
         assert!(
             matches!(nodes[3], SsaNode::Copy { dst, ty: SsaTy::I64, src } if dst == SsaVal(se.0) && src == SsaVal(c.0)),
@@ -7869,9 +7174,8 @@ mod tests {
         let c2 = f_mm.new_val(Ty::I8);
         let s2 = f_mm.new_val(Ty::I64);
         let out = f_mm.new_val(Ty::I64);
-        f_mm.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f_mm.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: b, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::ICmp { dst: c1, ty: Ty::I64, op: ICmpOp::ULt, lhs: a, rhs: b },
@@ -7880,10 +7184,9 @@ mod tests {
                 Inst::Select { dst: s2, ty: Ty::I64, cond: c2, tval: a, fval: b },
                 Inst::IntBin { dst: out, ty: Ty::I64, op: IntBinOp::Sub, lhs: s2, rhs: s1 },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]),
+            1,
+        ));
         let n_mm = apply_multiroot_and_switch_in_fn(&mut f_mm);
         assert_eq!(n_mm, 1, "minmax must rewrite 2nd Select to share 1st ICmp");
         assert!(
@@ -7904,9 +7207,8 @@ mod tests {
         let t = f_rd.new_val(Ty::I64);
         let q = f_rd.new_val(Ty::I64);
         let sum = f_rd.new_val(Ty::I64);
-        f_rd.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f_rd.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::IntBin { dst: r, ty: Ty::I64, op: IntBinOp::URem, lhs: x, rhs: y },
@@ -7914,10 +7216,9 @@ mod tests {
                 Inst::IntBin { dst: q, ty: Ty::I64, op: IntBinOp::UDiv, lhs: x, rhs: y },
                 Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: t, rhs: q },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]),
+            1,
+        ));
         let n_rd = apply_multiroot_and_switch_in_fn(&mut f_rd);
         assert_eq!(n_rd, 1, "reversed (rem, div) must fuse cleanly");
         assert!(matches!(
@@ -7941,19 +7242,17 @@ mod tests {
         let lo = f_wm.new_val(Ty::I64);
         let hi = f_wm.new_val(Ty::I64);
         let mix = f_wm.new_val(Ty::I64);
-        f_wm.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f_wm.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: wa, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: wb, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::IntBin { dst: lo, ty: Ty::I64, op: IntBinOp::Mul, lhs: wa, rhs: wb },
                 Inst::IntBin { dst: hi, ty: Ty::I64, op: IntBinOp::MulHU, lhs: wb, rhs: wa },
                 Inst::IntBin { dst: mix, ty: Ty::I64, op: IntBinOp::Xor, lhs: lo, rhs: hi },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, mix)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, mix)]),
+            1,
+        ));
         let n_wm = apply_multiroot_and_switch_in_fn(&mut f_wm);
         assert_eq!(n_wm, 1, "widening_mul swapped operands must canonicalize");
         assert!(matches!(
@@ -7980,19 +7279,17 @@ mod tests {
         let ovf = f.new_val(Ty::I8);
         let res = f.new_val(Ty::I64);
         let zero = f.new_val(Ty::I64);
-        f.blocks.push(Block {
-            phis: vec![],
-            insts: vec![
+        f.blocks.push(t_blk(
+            vec![
                 Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                 Inst::Const { dst: zero, ty: Ty::I64, val: 0 },
                 Inst::IntBinImm { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: x, imm: 1 },
                 Inst::ICmp { dst: ovf, ty: Ty::I64, op: ICmpOp::ULt, lhs: sum, rhs: x },
                 Inst::Select { dst: res, ty: Ty::I64, cond: ovf, tval: zero, fval: sum },
             ],
-            term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]),
-            loop_depth: 1,
-            is_cold: false,
-        });
+            Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res)]),
+            1,
+        ));
         let n = apply_multiroot_and_switch_in_fn(&mut f);
         assert_eq!(n, 1, "checked_add(1) overflow check must decouple");
         assert!(
@@ -8021,9 +7318,8 @@ mod tests {
             let bic = f.new_val(Ty::I64);
             let xr = f.new_val(Ty::I64);
             let ret = f.new_val(Ty::I64);
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![
+            f.blocks.push(t_blk(
+                vec![
                     Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                     Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                     Inst::IntUn { dst: ny, ty: Ty::I64, op: IntUnOp::Not, src: y },
@@ -8037,10 +7333,9 @@ mod tests {
                         lpad_catch: false,
                     })),
                 ],
-                term: Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]),
-                loop_depth: 1,
-                is_cold: false,
-            });
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]),
+                1,
+            ));
             f.verify().expect("valid monomorph SsaFn");
             f
         };
@@ -8109,14 +7404,13 @@ mod tests {
             let e_xor = f.new_val(Ty::I64);
             let e_res = f.new_val(Ty::I64);
             let res = f.new_val(Ty::I64);
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![
+            f.blocks.push(t_blk(
+                vec![
                     Inst::Param { dst: x, ty: Ty::I64, reg: AbiReg::Gpr(0) },
                     Inst::Param { dst: y, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                     Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(2) },
                 ],
-                term: Terminator::BrICmp {
+                Terminator::BrICmp {
                     ty: Ty::I64,
                     op: ICmpOp::SLt,
                     lhs: x,
@@ -8124,29 +7418,24 @@ mod tests {
                     then_bb: BlockId(1),
                     else_bb: BlockId(2),
                 },
-                loop_depth: 1,
-                is_cold: false,
-            });
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![
+                1,
+            ));
+            f.blocks.push(t_blk(
+                vec![
                     Inst::IntBinImm { dst: t_xor, ty: Ty::I64, op: IntBinOp::Xor, lhs: a, imm: 7 },
                     Inst::IntBinImm { dst: t_res, ty: Ty::I64, op: IntBinOp::Add, lhs: t_xor, imm: 1 },
                 ],
-                term: Terminator::Jump(BlockId(3)),
-                loop_depth: 1,
-                is_cold: false,
-            });
-            f.blocks.push(Block {
-                phis: vec![],
-                insts: vec![
+                Terminator::Jump(BlockId(3)),
+                1,
+            ));
+            f.blocks.push(t_blk(
+                vec![
                     Inst::IntBinImm { dst: e_xor, ty: Ty::I64, op: IntBinOp::Xor, lhs: a, imm: 15 },
                     Inst::IntBinImm { dst: e_res, ty: Ty::I64, op: IntBinOp::Add, lhs: e_xor, imm: 3 },
                 ],
-                term: Terminator::Jump(BlockId(3)),
-                loop_depth: 1,
-                is_cold: false,
-            });
+                Terminator::Jump(BlockId(3)),
+                1,
+            ));
             f.blocks.push(Block {
                 phis: vec![concorde_opt::ir::Phi {
                     dst: res,

@@ -46,8 +46,8 @@ impl PtrTagCertTable {
         *self.poisons.entry(enum_def).or_insert(0) |= reason;
     }
 
+    #[cfg(test)]
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn poison_bits(&self, enum_def: u32) -> u8 {
         self.poisons.get(&enum_def).copied().unwrap_or(0)
     }
@@ -150,7 +150,6 @@ impl PtrTagCertTable {
 
 /// Peels `&T` / `&mut T` / `*const T` / `*mut T` wrappers and returns `Some(enum_def)` if the inner type is an enum
 /// `tk::ADT`.
-#[allow(dead_code)]
 fn peel_to_enum_def(tcx: &Tcx, cx: &Cx<'_>, mut ty: u32) -> Option<u32> {
     for _ in 0..8 {
         if ty == 0 || ty == UNSET || (ty & CONST_TAG) != 0 {
@@ -171,7 +170,6 @@ fn peel_to_enum_def(tcx: &Tcx, cx: &Cx<'_>, mut ty: u32) -> Option<u32> {
 }
 
 /// Walks all nested types reachable from `root_ty` and poisons every `dk::ENUM` ADT found.
-#[allow(dead_code)]
 fn poison_all_enums_in_ty(
     tcx: &Tcx,
     cx: &Cx<'_>,
@@ -223,7 +221,6 @@ fn is_unsafe_bit_op_name(name: &str) -> bool {
 
 /// Scans one [`TypedBody`] for ref-borrowed enum payloads, `&e.field` / `&raw` borrows, and unsafe bit-reinterpretation
 /// calls touching an enum.
-#[allow(dead_code)]
 fn scan_typed_body(
     cx: &Cx<'_>,
     tcx: &Tcx,

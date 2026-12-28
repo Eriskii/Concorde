@@ -310,11 +310,6 @@ impl FrontSnapshot {
         Self::from_backing(Backing::Owned(std::sync::Arc::new(bytes.to_vec())), false)
     }
 
-    /// Zero-copy decode from an owned `Vec<u8>` with full parallel checksum verification.
-    pub fn from_owned_bytes(bytes: Vec<u8>) -> Result<FrontSnapshot, String> {
-        Self::from_backing(Backing::Owned(std::sync::Arc::new(bytes)), true)
-    }
-
     /// Zero-copy decode from a trusted owned `Vec<u8>` (skips bulk payload re-hashing).
     pub fn from_owned_bytes_trusted(bytes: Vec<u8>) -> Result<FrontSnapshot, String> {
         Self::from_backing(Backing::Owned(std::sync::Arc::new(bytes)), false)
@@ -488,13 +483,7 @@ impl FrontSnapshot {
         Ok((ld, map, ex))
     }
 
-    /// Unpacks this snapshot, merges `extra_libs` + `user_opts.user`, and runs CPU item + body expansion on ONLY the
-    /// newly added crates (everything up to splice/resolve/collect). Works in both GPU and CPU-only environments.
-    pub fn extend_and_expand(
-        &self,
-        extra_libs: &[LibCrate],
-        user_opts: &Options,
-    ) -> Result<(Loaded, CrateMap, Expander, usize), String> {
+    fn validate_for_user(&self, extra_libs: &[LibCrate], user_opts: &Options) -> Result<(bool, ExtraHeadroom), String> {
         if self.header.target != user_opts.target {
             return Err(format!(
                 "FrontSnapshot target mismatch: snapshot is {}, requested {}",
@@ -515,6 +504,17 @@ impl FrontSnapshot {
         } else {
             ExtraHeadroom::None
         };
+        Ok((has_extra, headroom))
+    }
+
+    /// Unpacks this snapshot, merges `extra_libs` + `user_opts.user`, and runs CPU item + body expansion on ONLY the
+    /// newly added crates (everything up to splice/resolve/collect). Works in both GPU and CPU-only environments.
+    pub fn extend_and_expand(
+        &self,
+        extra_libs: &[LibCrate],
+        user_opts: &Options,
+    ) -> Result<(Loaded, CrateMap, Expander, usize), String> {
+        let (has_extra, headroom) = self.validate_for_user(extra_libs, user_opts)?;
         let threads = user_opts.threads;
         let (unpacked, extra_ld, syn_res) = std::thread::scope(|s| {
             let h_syn = s.spawn(|| if threads == 0 { Syn::shared() } else { Syn::new(threads) });
@@ -616,27 +616,8 @@ pub fn run_from_snapshot_with<R: Send>(
     t0: Instant,
     side: impl Fn(&Expander) -> R + Sync,
 ) -> Result<(Front, R), String> {
-    if snapshot.header.target != user_opts.target {
-        return Err(format!(
-            "FrontSnapshot target mismatch: snapshot is {}, requested {}",
-            snapshot.header.target.triple, user_opts.target.triple
-        ));
-    }
-    if snapshot.header.std_tier < user_opts.std_tier {
-        return Err(format!(
-            "FrontSnapshot std_tier mismatch: snapshot is {:?}, requested {:?}",
-            snapshot.header.std_tier, user_opts.std_tier
-        ));
-    }
+    let (has_extra, headroom) = snapshot.validate_for_user(extra_libs, user_opts)?;
     let mut tm = Timings::default();
-    let has_extra = !extra_libs.is_empty() || user_opts.user.is_some();
-    let headroom = if !extra_libs.is_empty() {
-        ExtraHeadroom::Large
-    } else if user_opts.user.is_some() {
-        ExtraHeadroom::Small
-    } else {
-        ExtraHeadroom::None
-    };
     let threads = user_opts.threads;
 
     // Promote `shared_pool()` onto P-cores BEFORE `decode_payload` & `load_extra_crates` (which otherwise start on

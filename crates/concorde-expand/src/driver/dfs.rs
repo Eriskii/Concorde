@@ -319,6 +319,7 @@ impl Expander {
         let pending = std::mem::take(&mut self.pending);
         let derive_pending = std::mem::take(&mut self.derive_pending);
         let attr_pending = std::mem::take(&mut self.attr_pending);
+        let builtin_item_helpers = std::mem::take(&mut self.builtin_item_helpers);
         let body_pending = std::mem::take(&mut self.body_pending);
         let env_sealed = std::mem::take(&mut self.env_sealed);
         let generic_assert = std::mem::take(&mut self.generic_assert);
@@ -371,6 +372,7 @@ impl Expander {
             pending,
             derive_pending,
             attr_pending,
+            builtin_item_helpers,
             body_pending,
             env_sealed,
             generic_assert,

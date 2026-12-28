@@ -836,6 +836,7 @@ pub fn crate_files_any(root: &Path, include_tests: bool, mut pred: impl FnMut(&s
 }
 
 #[cfg(test)]
+#[cfg(test)]
 pub fn scan_sysroot_externs(
     root: &Path,
     root_src: &str,

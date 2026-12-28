@@ -226,6 +226,29 @@ impl B<'_, '_> {
                 (self.consume(o, node), node)
             }
             k::E_CLOSURE => {
+                let double_ref_top = {
+                    let p = self.tb.body.parent[node as usize];
+                    let wk = self.shared.well_known(self.cx);
+                    p != concorde_check::ast::NONE
+                        && self.kind(p) == k::E_METHOD
+                        && self
+                            .tb
+                            .callee
+                            .get(&p)
+                            .is_some_and(|&(d, _)| {
+                                crate::build::WellKnown::eq(wk.option_map, d)
+                                    || crate::build::WellKnown::eq(wk.option_and_then, d)
+                            })
+                        && self.kids(p).get(2) == Some(&node)
+                        && self.kids(p).first().is_some_and(|&recv| {
+                            self.kind(recv) == k::E_METHOD
+                                && self
+                                    .tb
+                                    .callee
+                                    .get(&recv)
+                                    .is_some_and(|&(d, _)| crate::build::WellKnown::eq(wk.option_as_ref, d))
+                        })
+                };
                 let kids = self.kids(node);
                 let mut pi = 0usize;
                 let mut body_expr = None;
@@ -233,7 +256,7 @@ impl B<'_, '_> {
                     match self.kind(c) {
                         k::PARAM => {
                             let fallback = self.tb.closures[ci].params.get(pi).copied().unwrap_or(0);
-                            self.param(c, fallback)?;
+                            self.param_with(c, fallback, double_ref_top && pi == 0)?;
                             pi += 1;
                         }
                         kd if (k::TY_PATH..=k::TY_TYPEOF).contains(&kd) => {}

@@ -281,3 +281,37 @@ pub type Arr = [u8; BASE + 1];
     assert_eq!(len_list[0], ck::VALUE, "Arr len must evaluate via gseg to VALUE, got {len_list:?}");
     assert_eq!(len_list[2], 9, "BASE + 1 must evaluate to 9");
 }
+
+/// Regression for `gpui-0.3.0/src/gestures.rs:256,272` (`CONCORDE_REPORT.md` Bug #2):
+/// `static SPLINE_POSITION: LazyLock<[f32; NB_SAMPLES + 1]>` omits defaulted type parameter `F = fn() -> T`;
+/// `Rw::walk` must re-substitute omitted defaulted type parameters after rewriting `T`'s const-expr array length
+/// so `F` becomes `fn() -> [f32; 101]` rather than retaining `{unsupported:const-expr}`.
+#[test]
+fn gpui_defaulted_type_param_const_expr_array_len() {
+    let src = r#"#![no_std]
+pub struct LazyLock<T, F = fn() -> T>(core::marker::PhantomData<(T, F)>);
+impl<T, F> LazyLock<T, F> {
+    pub const fn new(_: F) -> Self { Self(core::marker::PhantomData) }
+}
+const NB_SAMPLES: usize = 100;
+pub static SPLINE_POSITION: LazyLock<[f32; NB_SAMPLES + 1]> =
+    LazyLock::new(|| [0.0f32; NB_SAMPLES + 1]);
+"#;
+    let world = run_temp_front("anon_gpui_lazylock", src, false);
+    let dump = crate::prep::dump_with_items(&world.corpus, &world.resolved, &world.lowered, &[]);
+    let prep = crate::prep::prepare_world(&world, &dump, &[], 1);
+    let st = prep.facts.def("anon_gpui_lazylock::SPLINE_POSITION").expect("SPLINE_POSITION def");
+    let ty = prep.sworld.ty_of[st as usize];
+    assert_eq!(prep.tcx.kind(ty), tk::ADT);
+    assert!(!has_candidate(&prep.tcx, ty), "LazyLock type must have no unresolved const-expr candidates");
+    let args = prep.tcx.list(prep.tcx.ent(ty)[2]);
+    assert_eq!(args.len(), 2);
+    // Arg 0: `[f32; 101]`
+    assert_eq!(prep.tcx.kind(args[0]), tk::ARRAY);
+    let len0 = prep.tcx.list(prep.tcx.ent(args[0])[2]);
+    assert_eq!((len0[0], len0[2]), (ck::VALUE, 101));
+    // Arg 1: defaulted `fn() -> [f32; 101]` (must NOT still hold `{unsupported:const-expr}`)
+    assert_eq!(prep.tcx.kind(args[1]), tk::FN_PTR);
+    let ret1 = *prep.tcx.list(prep.tcx.ent(args[1])[1]).last().unwrap();
+    assert_eq!(ret1, args[0], "defaulted `F = fn() -> T` must match rewritten `T = [f32; 101]`");
+}

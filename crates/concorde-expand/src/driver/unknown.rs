@@ -221,7 +221,7 @@ impl Expander {
                 }
                 return Some((lo as u32, "unsafe".to_string()));
             }
-            if is_builtin(first) || self.is_helper(attr, first_sym, first) {
+            if is_builtin(first) || self.is_helper(attr, first_sym) {
                 return None;
             }
             let (_, reg_attrs) = reg_cache.entry(krate).or_insert_with(|| self.registered_in_crate(krate, cx));
@@ -247,24 +247,13 @@ impl Expander {
         Some((lo as u32, (lo..end).map(|i| self.tok_text(i)).collect()))
     }
 
-    /// Whether `name` is an attribute that a derive on the item around `attr` takes.
-    fn is_helper(&self, attr: u32, name: u32, text: &str) -> bool {
+    /// Whether `name` is a built-in or custom derive helper attribute in scope on the item around `attr`.
+    fn is_helper(&self, attr: u32, name: u32) -> bool {
         let mut n = self.arena.parent[attr as usize];
         while n != NONE && !is_item_kind(self.arena.kind(n as usize)) {
             n = self.arena.parent[n as usize];
         }
-        if n == NONE {
-            return false;
-        }
-        let of: &[&str] = match text {
-            "default" => &["Default"],
-            "pointee" => &["CoercePointee"],
-            "coerce_shared" => &["CoerceShared"],
-            _ => &[],
-        };
-        self.is_derive_helper_of(n as usize, name, None)
-            || (!of.is_empty()
-                && crate::derive::derive_list(self, n as usize).iter().any(|(d, _)| of.contains(&d.as_str())))
+        n != NONE && self.is_derive_helper_of(n as usize, name, None)
     }
 
     /// Collects all `#[eii]` / `#[unsafe_eii]` implementation-attribute names across live arena attributes once.

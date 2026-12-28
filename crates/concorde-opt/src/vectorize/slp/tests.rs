@@ -3320,3 +3320,168 @@ fn wave128_glam_vecinsert_dup32_and_bitcast_f32_extract_live_jit() {
         assert_eq!(r0.to_bits(), r1.to_bits());
     }
 }
+
+/// Wave 129: `glam` `Vec3A::from(t.truncate())` (`[t.0, t.1, t.2, t.2]` dup32 half-pack), per-block pure `V128` CSE
+/// (`uuid-simd` duplicate `VecBin`/`VecTbl` + `glam` duplicate `VecExtract`), and loop-exit paired `(Phi<I64>, Phi<I64>)`
+/// promotion to `Phi<V128>` (eliminating in-loop `mov.d` GPR bounces!).
+#[test]
+fn wave129_vec3a_truncate_pack_pure_vec_cse_and_exit_phi_live_jit() {
+    use crate::ir::AbiReg;
+
+    // 1. `Vec3A::from(t.truncate())` + duplicate `VecBin(And)` + `VecTbl` CSE!
+    let mut f = SsaFn::new(0, "_f0".into());
+    let b0 = f.new_block();
+    let (pt, pl, po) = (f.new_val(Ty::Ptr), f.new_val(Ty::Ptr), f.new_val(Ty::Ptr));
+    f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, pt), (AbiReg::Gpr(1), Ty::Ptr, pl), (AbiReg::Gpr(2), Ty::Ptr, po)];
+    let (vt, vlut, ex0, ex1, tr1, zx1, sh1, dupz, sp, trunc_v) = (
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::I32),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+    );
+    let (k0f_a, k0f_b, m_a, m_b, t_a, t_b, sum) = (
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+        f.new_val(Ty::V128),
+    );
+    f.blocks[b0.index()].insts = vec![
+        Inst::Param { dst: pt, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
+        Inst::Param { dst: pl, reg: AbiReg::Gpr(1), ty: Ty::Ptr },
+        Inst::Param { dst: po, reg: AbiReg::Gpr(2), ty: Ty::Ptr },
+        Inst::VecLoad { dst: vt, ptr: pt, off: 0 },
+        Inst::VecLoad { dst: vlut, ptr: pl, off: 0 },
+        Inst::VecExtract { dst: ex0, dst_ty: Ty::I64, elem: VecElem::I64, vec: vt, lane: 0 },
+        Inst::VecExtract { dst: ex1, dst_ty: Ty::I64, elem: VecElem::I64, vec: vt, lane: 1 },
+        Inst::Trunc { dst: tr1, dst_ty: Ty::I32, src_ty: Ty::I64, src: ex1 },
+        Inst::ZExt { dst: zx1, src_ty: Ty::I32, dst_ty: Ty::I64, src: tr1 },
+        Inst::IntBinImm { dst: sh1, ty: Ty::I64, op: IntBinOp::Shl, lhs: ex1, imm: 32 },
+        Inst::IntBin { dst: dupz, ty: Ty::I64, op: IntBinOp::Or, lhs: zx1, rhs: sh1 },
+        Inst::VecSplat { dst: sp, elem: VecElem::I64, src: ex0 },
+        Inst::VecInsert { dst: trunc_v, elem: VecElem::I64, vec: sp, lane: 1, val: dupz },
+        Inst::VecStore { ptr: po, off: 0, val: trunc_v },
+        // Duplicate `And` + `VecTbl` chain (identical after `VecConst` CSE):
+        Inst::VecConst { dst: k0f_a, lo: 0x0F0F_0F0F_0F0F_0F0F, hi: 0x0F0F_0F0F_0F0F_0F0F },
+        Inst::VecBin { dst: m_a, elem: VecElem::I8, op: VecBinOp::And, lhs: trunc_v, rhs: k0f_a },
+        Inst::VecTbl { dst: t_a, table: vlut, idx: m_a },
+        Inst::VecConst { dst: k0f_b, lo: 0x0F0F_0F0F_0F0F_0F0F, hi: 0x0F0F_0F0F_0F0F_0F0F },
+        Inst::VecBin { dst: m_b, elem: VecElem::I8, op: VecBinOp::And, lhs: k0f_b, rhs: trunc_v },
+        Inst::VecTbl { dst: t_b, table: vlut, idx: m_b },
+        Inst::VecBin { dst: sum, elem: VecElem::I8, op: VecBinOp::Add, lhs: t_a, rhs: t_b },
+        Inst::VecStore { ptr: po, off: 16, val: sum },
+    ];
+    f.blocks[b0.index()].term = Terminator::Ret(vec![]);
+    f.verify().unwrap();
+
+    let mut fv = f.clone();
+    fv.name = "_f1".into();
+    assert!(runs_of_stores(&mut fv, OptTarget::Arm64Macos) >= 4);
+    fv.verify().unwrap();
+    let insts = &fv.blocks[b0.index()].insts;
+    assert!(
+        !insts.iter().any(|i| matches!(i, Inst::VecExtract { elem: VecElem::I64, .. })),
+        "Vec3A::from(t.truncate()) must eliminate I64 GPR bounces:\n{}",
+        crate::dump::text(&fv)
+    );
+    assert!(
+        insts.iter().any(|i| matches!(i, Inst::VecInsert { elem: VecElem::F32, lane: 3, .. })),
+        "Vec3A::from(t.truncate()) must emit VecInsert(F32, lane=3):\n{}",
+        crate::dump::text(&fv)
+    );
+    assert_eq!(
+        insts.iter().filter(|i| matches!(i, Inst::VecTbl { .. })).count(),
+        1,
+        "pure V128 CSE must deduplicate identical VecTbl chain:\n{}",
+        crate::dump::text(&fv)
+    );
+
+    // 2. Exit-block paired `(Phi<I64>, Phi<I64>)` promoted to `Phi<V128>` (zero in-loop `VecExtract`!).
+    let mut g = SsaFn::new(0, "_g0".into());
+    let (ge, gb, gx) = (g.new_block(), g.new_block(), g.new_block());
+    let (gp, gc) = (g.new_val(Ty::Ptr), g.new_val(Ty::I64));
+    g.params = vec![(AbiReg::Gpr(0), Ty::Ptr, gp), (AbiReg::Gpr(1), Ty::I64, gc)];
+    let (z0, z1, v, e0, e1, plo, phi, ret_x) = (
+        g.new_val(Ty::I64),
+        g.new_val(Ty::I64),
+        g.new_val(Ty::V128),
+        g.new_val(Ty::I64),
+        g.new_val(Ty::I64),
+        g.new_val(Ty::I64),
+        g.new_val(Ty::I64),
+        g.new_val(Ty::I64),
+    );
+    g.blocks[ge.index()].insts = vec![
+        Inst::Param { dst: gp, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
+        Inst::Param { dst: gc, reg: AbiReg::Gpr(1), ty: Ty::I64 },
+        Inst::Const { dst: z0, ty: Ty::I64, val: 0 },
+        Inst::Const { dst: z1, ty: Ty::I64, val: 0 },
+    ];
+    g.blocks[ge.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: gc, imm: 0, then_bb: gx, else_bb: gb };
+    g.blocks[gb.index()].insts = vec![
+        Inst::VecLoad { dst: v, ptr: gp, off: 0 },
+        Inst::VecExtract { dst: e0, dst_ty: Ty::I64, elem: VecElem::I64, vec: v, lane: 0 },
+        Inst::VecExtract { dst: e1, dst_ty: Ty::I64, elem: VecElem::I64, vec: v, lane: 1 },
+    ];
+    g.blocks[gb.index()].term = Terminator::Jump(gx);
+    g.blocks[gx.index()].phis = vec![
+        crate::ir::Phi { dst: plo, ty: Ty::I64, args: vec![(ge, z0), (gb, e0)] },
+        crate::ir::Phi { dst: phi, ty: Ty::I64, args: vec![(ge, z1), (gb, e1)] },
+    ];
+    g.blocks[gx.index()].insts = vec![Inst::IntBin { dst: ret_x, ty: Ty::I64, op: IntBinOp::Xor, lhs: plo, rhs: phi }];
+    g.blocks[gx.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret_x)]);
+    g.verify().unwrap();
+
+    let mut gv = g.clone();
+    gv.name = "_g1".into();
+    assert!(runs_of_stores(&mut gv, OptTarget::Arm64Macos) >= 1);
+    gv.verify().unwrap();
+    assert!(
+        gv.blocks[gx.index()].phis.iter().any(|p| p.ty == Ty::V128),
+        "exit-block paired I64 phis must promote to Phi<V128>:\n{}",
+        crate::dump::text(&gv)
+    );
+    assert!(
+        !gv.blocks[gb.index()].insts.iter().any(|i| matches!(i, Inst::VecExtract { .. })),
+        "predecessor block must have zero VecExtract after exit phi promotion:\n{}",
+        crate::dump::text(&gv)
+    );
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        use crate::vectorize::neon_tests::jit;
+        let j = jit(vec![
+            crate::emit_a64::compile_fn(&f).unwrap(),
+            crate::emit_a64::compile_fn(&fv).unwrap(),
+            crate::emit_a64::compile_fn(&g).unwrap(),
+            crate::emit_a64::compile_fn(&gv).unwrap(),
+        ]);
+        let f0: extern "C" fn(*const f32, *const u8, *mut u8) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f0")).unwrap()) };
+        let f1: extern "C" fn(*const f32, *const u8, *mut u8) =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f1")).unwrap()) };
+        let t = [1.25f32, -2.5, 3.75, 99.0];
+        let lut: [u8; 16] = std::array::from_fn(|i| (i as u8 * 13).wrapping_add(5));
+        let (mut o0, mut o1) = ([0u8; 32], [0u8; 32]);
+        f0(t.as_ptr(), lut.as_ptr(), o0.as_mut_ptr());
+        f1(t.as_ptr(), lut.as_ptr(), o1.as_mut_ptr());
+        assert_eq!(o0, o1);
+
+        let g0: extern "C" fn(*const u64, u64) -> u64 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f2")).unwrap()) };
+        let g1: extern "C" fn(*const u64, u64) -> u64 =
+            unsafe { std::mem::transmute(j.fn_addr(sym_hash("_f3")).unwrap()) };
+        let buf = [0x1122_3344_5566_7788u64, 0xCAFE_BABE_DEAD_BEEFu64];
+        assert_eq!(g0(buf.as_ptr(), 0), g1(buf.as_ptr(), 0));
+        assert_eq!(g0(buf.as_ptr(), 1), g1(buf.as_ptr(), 1));
+    }
+}

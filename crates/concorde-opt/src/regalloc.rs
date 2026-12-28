@@ -1571,7 +1571,14 @@ fn coalesce_parcopies(mf: &mut MFunc, n_vregs: usize, n_words: usize, sc: &mut R
 fn compute_mfunc_loop_depths(mf: &MFunc) -> Vec<u16> {
     let n = mf.blocks.len();
     let mut depths: Vec<u16> = mf.blocks.iter().map(|b| b.loop_depth).collect();
-    if n == 0 || n > 4096 {
+    if n <= 1
+        || n > 4096
+        || !mf
+            .blocks
+            .iter()
+            .enumerate()
+            .any(|(bi, blk)| blk.succs.iter().any(|&s| (s as usize) <= bi))
+    {
         return depths;
     }
     // Build predecessor lists + iterative DFS post-order to get RPO indices.
@@ -1802,17 +1809,20 @@ fn allocate_with_reserved_inner(
     let mut cold_call_sites: Vec<ColdCallSite> = Vec::new();
     let cold_call_vregs = &mut sc.cold_call_vregs;
     let entry_is_cold = mf.blocks.first().is_some_and(|b| b.is_cold);
-    // Pre-compute `used_in_hot` across all hot blocks so cold-call caller-save splitting only wraps hot-path values!
-    for blk in &mf.blocks {
-        let is_cold_blk = blk.is_cold || matches!(blk.insts.last(), Some(MInst::Trap));
-        if !is_cold_blk {
-            for inst in &blk.insts {
-                for_each_vreg_use(inst, |v| {
-                    let i = v.index();
-                    if i < n_vregs {
-                        used_in_hot[i] = true;
-                    }
-                });
+    // Pre-compute `used_in_hot` across all hot blocks ONLY when a cold-call wrap site can actually exist!
+    // (When no `is_cold` block exists after `bb0`, the main forward loop below already sets `used_in_hot` for all uses.)
+    if !entry_is_cold && mf.blocks.len() > 1 && mf.blocks[1..].iter().any(|b| b.is_cold) {
+        for blk in &mf.blocks {
+            let is_cold_blk = blk.is_cold || matches!(blk.insts.last(), Some(MInst::Trap));
+            if !is_cold_blk {
+                for inst in &blk.insts {
+                    for_each_vreg_use(inst, |v| {
+                        let i = v.index();
+                        if i < n_vregs {
+                            used_in_hot[i] = true;
+                        }
+                    });
+                }
             }
         }
     }
@@ -2358,32 +2368,36 @@ fn allocate_with_reserved_inner(
     let mut used_callee_gpr = pinned_save_gpr_mask;
     let mut used_callee_fpr = 0u8;
 
-    linear_scan_bank(
-        gpr_ivs,
-        &all_ranges,
-        CALLER_GPRS,
-        CALLEE_GPRS,
-        &buddy,
-        alloc,
-        spill_bytes,
-        &mut used_callee_gpr,
-        &mut used_callee_fpr,
-        true,
-        reserved_gpr_mask,
-    );
-    linear_scan_bank(
-        fpr_ivs,
-        &all_ranges,
-        CALLER_FPRS,
-        CALLEE_FPRS,
-        &buddy,
-        alloc,
-        spill_bytes,
-        &mut used_callee_gpr,
-        &mut used_callee_fpr,
-        false,
-        0,
-    );
+    if !gpr_ivs.is_empty() {
+        linear_scan_bank(
+            gpr_ivs,
+            &all_ranges,
+            CALLER_GPRS,
+            CALLEE_GPRS,
+            &buddy,
+            alloc,
+            spill_bytes,
+            &mut used_callee_gpr,
+            &mut used_callee_fpr,
+            true,
+            reserved_gpr_mask,
+        );
+    }
+    if !fpr_ivs.is_empty() {
+        linear_scan_bank(
+            fpr_ivs,
+            &all_ranges,
+            CALLER_FPRS,
+            CALLEE_FPRS,
+            &buddy,
+            alloc,
+            spill_bytes,
+            &mut used_callee_gpr,
+            &mut used_callee_fpr,
+            false,
+            0,
+        );
+    }
 
     // 6. Compute exact Apple Darwin stack frame layout!
     //    `[sp + 0 .. out_args)`: outgoing stack args
@@ -3661,25 +3675,14 @@ mod tests {
         // whose mutable accumulator `h` ALSO crosses a post-loop call (`b2`).
         // `h` MUST stay in a physical register (ZERO spill loads/stores inside `b1`), evicting a cold outer value!
         let mut mf = MFunc {
-            func_id: 0,
-            blocks: vec![
-                MBlock { insts: Vec::new(), succs: vec![1], loop_depth: 0, is_cold: false },
-                MBlock { insts: Vec::new(), succs: vec![1, 2], loop_depth: 0, is_cold: false }, // intentionally 0 to also test `compute_mfunc_loop_depths`!
-                MBlock { insts: Vec::new(), succs: Vec::new(), loop_depth: 0, is_cold: false },
-            ],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            local_bytes: 0,
-            frame_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_calls: true,
-            uses_fp: false,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![
+                MBlock::test_new(Vec::new(), vec![1]),
+                MBlock::test_new(Vec::new(), vec![1, 2]), // intentionally 0 to also test `compute_mfunc_loop_depths`!
+                MBlock::test_new(Vec::new(), Vec::new()),
+            ])
         };
         let zero = mf.new_vreg(RegClass::Gpr);
         mf.blocks[0].insts.push(MInst::MovImm { dst: zero, is64: true, val: 0 });
@@ -4324,21 +4327,11 @@ mod tests {
     #[test]
     fn w70_global_param_addr_remat_and_hole_aware_spill_reuse() {
         let mut mf = MFunc {
-            func_id: 0,
-            blocks: vec![MBlock { insts: Vec::new(), succs: Vec::new(), loop_depth: 0, is_cold: false }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
             has_calls: true,
             uses_fp: true,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![MBlock::test_new(Vec::new(), Vec::new())])
         };
         let mut addrs = Vec::new();
         for k in 0..14u32 {
@@ -4395,23 +4388,7 @@ mod tests {
         // Unhinted temp `v_tmp` starts BEFORE hinted return value `v_ret` (`hint = x0`).
         // With scratch-first `CALLER_GPRS`, `v_tmp` takes `x9` instead of stealing `x0`, and `MInst::Mov`
         // coalesces `v_copy <- v_ret` directly into `x0` -> ZERO Movs emitted!
-        let mut mf = MFunc {
-            func_id: 0,
-            blocks: vec![MBlock { insts: Vec::new(), succs: Vec::new(), loop_depth: 0, is_cold: false }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
-        };
+        let mut mf = MFunc::test_new(vec![MBlock::test_new(Vec::new(), Vec::new())]);
         let v_arg0 = mf.new_vreg(RegClass::Gpr);
         let v_tmp = mf.new_vreg(RegClass::Gpr);
         let v_ret = mf.new_vreg(RegClass::Gpr);
@@ -4442,21 +4419,10 @@ mod tests {
         // Two call-crossing vregs with conflicting dead caller-saved hints (`x0` from Param vs `x1` from Call2 arg)
         // MUST ignore their unusable caller-saved hints and coalesce into ONE callee-saved register (`x19`)!
         let mut mf = MFunc {
-            func_id: 0,
-            blocks: vec![MBlock { insts: Vec::new(), succs: Vec::new(), loop_depth: 0, is_cold: false }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
             has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![MBlock::test_new(Vec::new(), Vec::new())])
         };
         let v_a = mf.new_vreg(RegClass::Gpr);
         let v_b = mf.new_vreg(RegClass::Gpr);
@@ -4522,24 +4488,13 @@ mod tests {
         // across a call MUST stay uncoalesced so linear-scan rematerializes it to `xzr` instead of trapping `0`
         // in a callee-saved register like `x23`!
         let mut mf = MFunc {
-            func_id: 0,
-            blocks: vec![
-                MBlock { insts: Vec::new(), succs: vec![1], loop_depth: 0, is_cold: false },
-                MBlock { insts: Vec::new(), succs: Vec::new(), loop_depth: 0, is_cold: false },
-            ],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
             has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![
+                MBlock::test_new(Vec::new(), vec![1]),
+                MBlock::test_new(Vec::new(), Vec::new()),
+            ])
         };
         let v_zero = mf.new_vreg(RegClass::Gpr);
         let v_phi = mf.new_vreg(RegClass::Gpr);
@@ -4608,21 +4563,10 @@ mod tests {
         // where 10 are 1-use outer values and 1 (`v_table`) is read 12x across the function -> `v_table` MUST stay
         // in a callee-saved register (0 spills of `v_table`, spilling only a 1-use value)!
         let mut mf = MFunc {
-            func_id: 0,
-            blocks: vec![MBlock { insts: Vec::new(), succs: Vec::new(), loop_depth: 0, is_cold: false }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
             has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![MBlock::test_new(Vec::new(), Vec::new())])
         };
         let mut outers = Vec::new();
         for i in 0..10u32 {
@@ -4711,21 +4655,10 @@ mod tests {
         //    must beat 10 depth-0 outer call-crossing values and STAY in a callee-saved register instead of
         //    rematerializing `movz+movk` on every loop iteration!
         let new_mf = || MFunc {
-            func_id: 0,
-            blocks: vec![MBlock { insts: Vec::new(), succs: Vec::new(), loop_depth: 0, is_cold: false }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
             has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![MBlock::test_new(Vec::new(), Vec::new())])
         };
         // 1a. A 2-word `MovImm` (`0x1234_5678`, requires `movz+movk`) defined at depth 0 and used inside a loop
         //     keeps a free callee-saved register when 9 real call-crossing values (`8 outers + v_cnt`) leave 1 reg
@@ -4804,7 +4737,7 @@ mod tests {
             }
             exit_insts.push(MInst::Mov { dst: VReg::phys(0), src: acc, class: RegClass::Gpr });
             exit_insts.push(MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 });
-            mf.blocks.push(MBlock { insts: exit_insts, succs: vec![], loop_depth: 0, is_cold: false });
+            mf.blocks.push(MBlock::test_new(exit_insts, vec![]));
             mf
         };
 
@@ -4887,25 +4820,14 @@ mod tests {
         // Wave 92: a 1-word `MovImm(42)` used across a loop `Call` MUST remat instead of dirtying
         // a brand-new callee-saved register pair (`stp`/`ldp` `sp_mem` in prologue/epilogue)!
         let mut mf = MFunc {
-            func_id: 0,
-            blocks: vec![
-                MBlock { insts: Vec::new(), succs: vec![1], loop_depth: 0, is_cold: false },
-                MBlock { insts: Vec::new(), succs: vec![1, 2], loop_depth: 1, is_cold: false },
-                MBlock { insts: Vec::new(), succs: vec![], loop_depth: 0, is_cold: false },
-            ],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            local_bytes: 0,
-            frame_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_calls: true,
-            uses_fp: false,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![
+                MBlock::test_new(Vec::new(), vec![1]),
+                MBlock { insts: Vec::new(), succs: vec![1, 2], loop_depth: 1, is_cold: false },
+                MBlock::test_new(Vec::new(), vec![]),
+            ])
         };
         let c1 = mf.new_vreg(RegClass::Gpr);
         mf.blocks[0].insts.push(MInst::MovImm { dst: c1, is64: true, val: 42 });
@@ -4942,25 +4864,17 @@ mod tests {
         // Wave 94: a `SlotAddr`/`GlobalAddr` defined in entry block `b0` (`!is_cold`) but ONLY read in a cold
         // slow-path / landing-pad block `b1` (`is_cold = true`) across a call MUST rematerialize (`saved_gpr_mask == 0`)!
         let mut mf = MFunc {
-            func_id: 0,
-            blocks: vec![
-                MBlock { insts: Vec::new(), succs: vec![1, 2], loop_depth: 0, is_cold: false },
-                MBlock { insts: Vec::new(), succs: vec![], loop_depth: 0, is_cold: true },
-                MBlock { insts: Vec::new(), succs: vec![], loop_depth: 0, is_cold: false },
-            ],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
             slots: vec![(16, 8, false)],
             slot_offs: vec![0],
-            out_args: 0,
             local_bytes: 16,
-            frame_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_calls: true,
-            uses_fp: false,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![
+                MBlock::test_new(Vec::new(), vec![1, 2]),
+                MBlock { insts: Vec::new(), succs: vec![], loop_depth: 0, is_cold: true },
+                MBlock::test_new(Vec::new(), vec![]),
+            ])
         };
         let p_slot = mf.new_vreg(RegClass::Gpr);
         let p_glob = mf.new_vreg(RegClass::Gpr);
@@ -5012,21 +4926,13 @@ mod tests {
         // forcing `Loc::Remat(RematDef::SlotAddr)`, then 4× `LdrImm(V128, p_slot, 0..48)` + 4× `StrImm(V128, dst, 0..48)`.
         // Must fold directly into `LdrSlot(V128)` (ZERO `SlotAddr`/`mov x16, sp`!) and pair into 2× `LdpImm(V128, [sp])`!
         let mut mf = MFunc {
-            func_id: 0,
-            blocks: vec![crate::isel::MBlock { insts: vec![], succs: vec![], loop_depth: 0, is_cold: false }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
             slots: vec![(64, 16, false)],
             slot_offs: vec![0],
-            out_args: 0,
             has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
             local_bytes: 64,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![crate::isel::MBlock::test_new(vec![], vec![])])
         };
         let p_slot = mf.new_vreg(RegClass::Gpr);
         let dst_ptr = mf.new_vreg(RegClass::Gpr);
@@ -5078,21 +4984,10 @@ mod tests {
     fn a_definition_does_not_sink_below_a_call_whose_landing_pad_reads_it() {
         for lpad in [None, Some(2)] {
             let mut mf = MFunc {
-                func_id: 0,
-                blocks: Vec::new(),
-                vreg_class: Vec::new(),
-                vreg_hint: Vec::new(),
-                slots: Vec::new(),
-                slot_offs: Vec::new(),
-                out_args: 0,
                 has_calls: true,
-                uses_fp: false,
-                frame_bytes: 0,
-                local_bytes: 0,
-                saved_gpr_mask: 0,
-                saved_fpr_mask: 0,
                 has_fp_lr: true,
                 frameless: false,
+                ..MFunc::test_new(Vec::new())
             };
             let [callee, next] = [0; 2].map(|_| mf.new_vreg(RegClass::Gpr));
             let copy = |dst, src| MInst::ParCopy(vec![CopyMove { dst, src, class: RegClass::Gpr }]);
@@ -5141,21 +5036,10 @@ mod tests {
         //    if a == 0 { bb_cold: _ = _strlen(ptr_str); a = 7; b bb_hot }
         //    bb_hot: return a + b + (ptr_str as usize & 0xFF)
         let mut mf = MFunc {
-            func_id: 0,
-            blocks: Vec::new(),
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
             has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(Vec::new())
         };
         let v_ptr = mf.new_vreg(RegClass::Gpr);
         let v_a = mf.new_vreg(RegClass::Gpr);
@@ -5165,20 +5049,14 @@ mod tests {
         let v_res = mf.new_vreg(RegClass::Gpr);
         mf.blocks = vec![
             // bb0: copy params; cbz v_a, bb2 (cold)
-            MBlock {
-                insts: vec![
+            MBlock::test_new(vec![
                     MInst::Mov { dst: v_ptr, src: VReg::phys(0), class: RegClass::Gpr },
                     MInst::Mov { dst: v_a, src: VReg::phys(1), class: RegClass::Gpr },
                     MInst::Mov { dst: v_b, src: VReg::phys(2), class: RegClass::Gpr },
                     MInst::Cbz { reg: v_a, is64: true, nonzero: false, target: 2 },
-                ],
-                succs: vec![1, 2],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ], vec![1, 2]),
             // bb1 (hot fast return): return v_a + v_b + *(u8*)v_ptr
-            MBlock {
-                insts: vec![
+            MBlock::test_new(vec![
                     MInst::LdrImm { dst: v_len, size: MemSize::U8, base: v_ptr, off: 0 },
                     MInst::AluShift {
                         dst: v_sum,
@@ -5200,11 +5078,7 @@ mod tests {
                     },
                     MInst::Mov { dst: VReg::phys(0), src: v_res, class: RegClass::Gpr },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ], vec![]),
             // bb2 (cold grow slow path): call _strlen(v_ptr); v_a = ret; b bb1
             MBlock {
                 insts: vec![
@@ -5263,34 +5137,19 @@ mod tests {
         // 2. Landing-pad soundness: `v_lp` live in `live_in[lpad]` MUST be callee-saved (`saved_gpr_mask != 0`)!
         let mut mf_lp = MFunc {
             func_id: 1,
-            blocks: Vec::new(),
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
             has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(Vec::new())
         };
         let v_lp = mf_lp.new_vreg(RegClass::Gpr);
         mf_lp.blocks = vec![
-            MBlock {
-                insts: vec![
+            MBlock::test_new(vec![
                     MInst::Mov { dst: v_lp, src: VReg::phys(1), class: RegClass::Gpr },
                     MInst::Cbz { reg: VReg::phys(0), is64: true, nonzero: false, target: 2 },
                     MInst::AddSubImm { dst: VReg::phys(0), is64: true, is_sub: false, lhs: v_lp, imm12: 1, shift12: false },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![2],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ], vec![2]),
             MBlock {
                 insts: vec![
                     MInst::Mov { dst: VReg::phys(0), src: v_lp, class: RegClass::Gpr },
@@ -5335,21 +5194,10 @@ mod tests {
     #[test]
     fn wave105_spilled_dst_preserves_t0_cached_spill_base() {
         let mut mf = MFunc {
-            func_id: 0,
-            blocks: vec![MBlock { insts: Vec::new(), succs: Vec::new(), loop_depth: 0, is_cold: false }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
             has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![MBlock::test_new(Vec::new(), Vec::new())])
         };
         // Occupy all 10 callee-saved GPRs across a call so extra values spill cleanly.
         let mut pinned = Vec::new();
@@ -5469,21 +5317,10 @@ mod tests {
     #[test]
     fn wave106_addimm_remat_folds_into_ldr_imm_with_zero_spills() {
         let mut mf = MFunc {
-            func_id: 0,
-            blocks: vec![MBlock { insts: Vec::new(), succs: Vec::new(), loop_depth: 0, is_cold: false }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
             has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![MBlock::test_new(Vec::new(), Vec::new())])
         };
         let v_base = mf.new_vreg(RegClass::Gpr);
         mf.blocks[0].insts.push(MInst::Mov { dst: v_base, src: VReg::phys(0), class: RegClass::Gpr });
@@ -5569,20 +5406,10 @@ mod tests {
     fn wave114_tls_addr_preserves_caller_gprs_and_v128_zero_callee_saves() {
         let mut mf = MFunc {
             func_id: 114,
-            blocks: Vec::new(),
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            local_bytes: 0,
-            frame_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_calls: true,
-            uses_fp: false,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(Vec::new())
         };
         let v_a = mf.new_vreg(RegClass::Gpr);
         let v_b = mf.new_vreg(RegClass::Gpr);
@@ -5591,8 +5418,7 @@ mod tests {
         mf.set_hint(v_tls, 0);
         let v_sum = mf.new_vreg(RegClass::Gpr);
         let v_out = mf.new_vreg(RegClass::Gpr);
-        mf.blocks.push(MBlock {
-            insts: vec![
+        mf.blocks.push(MBlock::test_new(vec![
                 MInst::Mov { dst: v_a, src: VReg::phys(2), class: RegClass::Gpr },
                 MInst::Mov { dst: v_b, src: VReg::phys(3), class: RegClass::Gpr },
                 MInst::VecMovi { dst: v_vec, word: 7 },
@@ -5602,11 +5428,7 @@ mod tests {
                 MInst::Mov { dst: VReg::phys(0), src: v_out, class: RegClass::Gpr },
                 MInst::Mov { dst: VReg::phys(0), src: v_vec, class: RegClass::Vec },
                 MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 1 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        });
+            ], vec![]));
         allocate(&mut mf).expect("allocate tls");
         assert_eq!(
             mf.saved_gpr_mask, 0,

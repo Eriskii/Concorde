@@ -845,7 +845,12 @@ pub fn compile_elf_cdylib_collect(
     path: &str,
     gpu: Option<&mut MetalContext>,
 ) -> Result<CpuTimes, CompileError> {
-    cfg.kind = ElfKind::SharedLib;
+    cfg.kind = if matches!(cfg.kind, ElfKind::Android | ElfKind::AndroidSharedLib) {
+        ElfKind::AndroidSharedLib
+    } else {
+        ElfKind::SharedLib
+    };
+    cfg.glibc = cfg.kind == ElfKind::SharedLib;
     compile_collect_gpu(m, cfg, path, gpu)
 }
 
@@ -855,7 +860,12 @@ pub fn compile_elf_cdylib_bytes(
     mut cfg: ElfConfig,
     gpu: Option<&mut MetalContext>,
 ) -> Result<(Vec<u8>, CpuTimes), String> {
-    cfg.kind = ElfKind::SharedLib;
+    cfg.kind = if matches!(cfg.kind, ElfKind::Android | ElfKind::AndroidSharedLib) {
+        ElfKind::AndroidSharedLib
+    } else {
+        ElfKind::SharedLib
+    };
+    cfg.glibc = cfg.kind == ElfKind::SharedLib;
     compile_bytes_gpu(m, cfg, gpu)
 }
 

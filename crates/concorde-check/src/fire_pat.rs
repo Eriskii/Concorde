@@ -30,12 +30,29 @@ impl Chk<'_> {
         self.unify(t, bt);
     }
 
-    fn pat_binding_mode(&self, bi: usize, f: u32, m: u8) -> u8 {
+    fn check_pat_binding_mode(&mut self, bi: usize, g: u32, f: u32, m: u8) -> u8 {
+        if self.edition(bi) >= 2024 && m != 0 && f & crate::ast::F_PAT_MACRO == 0 {
+            if f & k::F_PAT_REF != 0 {
+                self.user_err(
+                    bi,
+                    ek::PAT_BIND_MODE,
+                    g,
+                    "cannot explicitly borrow within an implicitly-borrowing pattern".into(),
+                );
+            } else if f & k::F_PAT_MUT != 0 {
+                self.user_err(
+                    bi,
+                    ek::PAT_BIND_MODE,
+                    g,
+                    "cannot mutably bind by value within an implicitly-borrowing pattern".into(),
+                );
+            }
+        }
         if f & k::F_PAT_REF != 0 {
             if f & k::F_PAT_MUT != 0 { 2 } else { 1 }
         } else if f & k::F_PAT_MUT != 0 && self.edition(bi) < 2024 {
             // `mut a` resets the default binding mode to by-value before edition 2024 (`let Foo(mut a) =
-            // &Foo(0)` binds a `u8`; 2024 rejects it).
+            // &Foo(0)` binds a `u8`; 2024 rejects it above).
             0
         } else {
             m
@@ -105,9 +122,10 @@ impl Chk<'_> {
         // A `!` scrutinee (`match return () { () => .. }`, `let () = panic!()`): rustc coerces it to a fresh variable
         // (never-to-any, a diverging one) that the patterns decide (rule 660). A binding keeps the `!`.
         let rr = b.res[n as usize];
-        let binding = kd == k::PAT_IDENT && (rr == 0 || res::class(rr) != res::DEF);
+        let binding = kd == k::PAT_IDENT
+            && (rr == 0 || !matches!(res::class(rr), res::DEF | res::SELF_TY_ALIAS | res::SELF_CTOR));
         if binding {
-            let mode = self.pat_binding_mode(bi, b.fl(n), m);
+            let mode = self.check_pat_binding_mode(bi, g, b.fl(n), m);
             self.bind_node(g, x, mode);
             if b.size[n as usize] > 1 {
                 for c in b.children(n) {
@@ -147,6 +165,18 @@ impl Chk<'_> {
                     self.type_err(bi, ek::PAT, g, xs, 0);
                     self.unify(t, x);
                     return Fire::Done;
+                }
+                if self.edition(bi) >= 2024
+                    && m != 0
+                    && b.fl(n) & crate::ast::F_PAT_MACRO == 0
+                    && !self.ref_pat_2024(bi)
+                {
+                    self.user_err(
+                        bi,
+                        ek::PAT_BIND_MODE,
+                        g,
+                        "cannot explicitly dereference within an implicitly-borrowing pattern".into(),
+                    );
                 }
                 let inner = self.ent(xs)[1];
                 self.set_child(bi, kids[0], inner, 0);
@@ -320,16 +350,21 @@ impl Chk<'_> {
                             }
                         }
                     }
-                    // `Self { iter, predicate }` / `Self(a, b)` in an impl of a struct.
-                    None if matches!(kd, k::PAT_TUPLE_STRUCT | k::PAT_STRUCT)
-                        && kids.first().is_some_and(|&c| {
-                            b.kind[c as usize] == k::PAT_PATH
-                                && b.rest[c as usize] & 0xFF == 0
-                                && matches!(res::class(b.res[c as usize]), res::SELF_TY_ALIAS | res::SELF_CTOR)
-                        }) =>
+                    // `Self` (unit struct, e.g. `let Self = self;` in `iroh-relay`), `Self { .. }`, `Self(..)`.
+                    None if let Some(pn) = if matches!(kd, k::PAT_PATH | k::PAT_IDENT) {
+                        Some(n)
+                    } else if matches!(kd, k::PAT_TUPLE_STRUCT | k::PAT_STRUCT) {
+                        kids.first().copied().filter(|&c| b.kind[c as usize] == k::PAT_PATH)
+                    } else {
+                        None
+                    }
+                    .filter(|&c| {
+                        b.rest[c as usize] & 0xFF == 0
+                            && matches!(res::class(b.res[c as usize]), res::SELF_TY_ALIAS | res::SELF_CTOR)
+                    }) =>
                     {
-                        let gc = self.g(bi, kids[0]);
-                        match self.self_struct(bi, res::payload(b.res[kids[0] as usize])) {
+                        let gc = self.g(bi, pn);
+                        match self.self_struct(bi, res::payload(b.res[pn as usize])) {
                             Some((d, args)) => {
                                 let at = self.adt(d, &args);
                                 self.unify(pt, at);
@@ -447,7 +482,7 @@ impl Chk<'_> {
                         };
                         let gc = self.g(bi, c);
                         if b.fl(c) & k::F_SHORTHAND != 0 {
-                            let fm = self.pat_binding_mode(bi, b.fl(c), mode);
+                            let fm = self.check_pat_binding_mode(bi, gc, b.fl(c), mode);
                             self.bind_node(gc, ftys[fi], fm);
                         } else if let Some(&sub) = b.kid_list(c).first() {
                             self.set_child(bi, sub, ftys[fi], mode);
@@ -1006,6 +1041,106 @@ pub fn in_filter_map(ids: &[u32]) -> Vec<(u32, Vec<f64>)> {{
                     prep.body_paths[bi],
                     chk.s.tcx.kind(mty)
                 );
+            }
+        }
+    }
+
+    /// Regression for `CONCORDE_REPORT.md` Parity Note #4 (Rust 2024 RFC 3627 Match Ergonomics):
+    /// Edition 2024 rejects explicit `ref`, `ref mut`, `mut`, and `&`/`&mut` patterns inside an
+    /// implicitly-borrowing pattern, while accepting valid Edition 2024 patterns and keeping
+    /// Edition 2021 100% green.
+    #[test]
+    fn rfc3627_edition_2024_match_ergonomics() {
+        let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
+        let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        let library = std::path::PathBuf::from(format!("{sysroot}/lib/rustlib/src/rust/library"));
+
+        let src = r#"#![no_std]
+pub struct S { pub a: i32, pub b: i32 }
+pub fn err_ref_tuple(x: &(i32, i32)) { let (_a, ref _b) = x; }
+pub fn err_mut_tuple(x: &(i32, i32)) { let (_a, mut _b) = x; }
+pub fn err_ref_mut_tuple(x: &mut (i32, i32)) { let (_a, ref mut _b) = x; }
+pub fn err_shorthand_ref(x: &S) { let S { a: _, ref b } = x; let _ = b; }
+pub fn err_shorthand_mut(x: &S) { let S { a: _, mut b } = x; let _ = b; }
+pub fn err_pat_ref(x: &(i32, &i32)) { let (_a, &_b) = x; }
+pub fn ok_explicit_outer_ref(x: &(i32, i32)) { let &(_a, ref _b) = x; }
+pub fn ok_explicit_outer_mut(x: &(i32, i32)) { let &(_a, mut _b) = x; }
+pub fn ok_non_borrowing_pat_ref(x: Option<&i32>) { if let Some(&v) = x { let _: i32 = v; } }
+pub fn ok_implicit_borrow(x: &(i32, i32)) { let (a, b) = x; let _: (&i32, &i32) = (a, b); }
+macro_rules! gen_ref_pat {
+    ($x:expr) => { let (_a, ref _b) = $x; };
+}
+pub fn ok_macro_expanded_ref(x: &(i32, i32)) { gen_ref_pat!(x); }
+"#;
+        let fns = [
+            "err_ref_tuple",
+            "err_mut_tuple",
+            "err_ref_mut_tuple",
+            "err_shorthand_ref",
+            "err_shorthand_mut",
+            "err_pat_ref",
+            "ok_explicit_outer_ref",
+            "ok_explicit_outer_mut",
+            "ok_non_borrowing_pat_ref",
+            "ok_implicit_borrow",
+            "ok_macro_expanded_ref",
+        ];
+        for (edition, tag) in [(2024u16, "ed2024"), (2021u16, "ed2021")] {
+            let path = std::env::temp_dir().join(format!("concorde_rfc3627_{tag}_{}.rs", std::process::id()));
+            std::fs::write(&path, src).expect("write temp crate");
+            let mut opts = concorde_front::Options::new(&library);
+            opts.lazy = true;
+            opts.bodies = true;
+            opts.lazy_std_bodies = true;
+            opts.user = Some(concorde_load::UserCrate {
+                name: format!("rfc3627_{tag}"),
+                root: path.clone(),
+                edition,
+                debug: true,
+                features: vec![],
+                cfgs: vec![],
+            });
+            let mut world = concorde_front::run(&opts, std::time::Instant::now())
+                .expect("front")
+                .into_world()
+                .expect("world");
+            let want: Vec<String> = fns.iter().map(|f| format!("rfc3627_{tag}::{f}")).collect();
+            let prep = crate::prep::prepare(&mut world, &[], &[], &want).expect("prepare");
+            let _ = std::fs::remove_file(&path);
+            drop(world);
+
+            let lang = Lang::new(&prep.facts);
+            let mut chk = Chk::new(
+                &prep.facts,
+                &prep.sworld,
+                Solver::new(&prep.sworld, prep.tcx),
+                &lang,
+                prep.bodies.iter().collect(),
+            );
+            chk.run();
+            let (typed, verdicts) = chk.typed_with_verdicts(false);
+            for (bi, (tb, v)) in typed.iter().zip(verdicts.iter()).enumerate() {
+                let p = &prep.body_paths[bi];
+                let fname = p.rsplit("::").next().unwrap();
+                if edition == 2021 || fname.starts_with("ok_") {
+                    assert_eq!(v, &Verdict::Clean, "{tag} {fname} must be Clean, got {v:?} ({:?})", tb.errors);
+                } else {
+                    let want_msg = match fname {
+                        "err_ref_tuple" | "err_ref_mut_tuple" | "err_shorthand_ref" => {
+                            "cannot explicitly borrow within an implicitly-borrowing pattern"
+                        }
+                        "err_mut_tuple" | "err_shorthand_mut" => {
+                            "cannot mutably bind by value within an implicitly-borrowing pattern"
+                        }
+                        "err_pat_ref" => "cannot explicitly dereference within an implicitly-borrowing pattern",
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        tb.errors.iter().any(|e| e.kind == crate::errors::ek::PAT_BIND_MODE && e.msg == want_msg),
+                        "{tag} {fname} must report `{want_msg}`, got {v:?} ({:?})",
+                        tb.errors
+                    );
+                }
             }
         }
     }

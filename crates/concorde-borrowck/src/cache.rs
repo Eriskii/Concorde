@@ -72,6 +72,7 @@ pub(crate) struct WellKnown {
     pub chain_adt: u32,
     pub option_map: u32,
     pub option_and_then: u32,
+    pub option_as_ref: u32,
     slice_iters: [u32; 2],
     /// Borrowing iterator methods returning `Option<Self::Item>` directly (never a callback's return value).
     item_projections: [u32; 6],
@@ -675,6 +676,7 @@ impl SharedCache {
                 chain_adt: get(66),
                 option_map: inh(s_opt, syms[7]),
                 option_and_then: inh(s_opt, syms[21]),
+                option_as_ref: inh(s_opt, syms[10]),
                 slice_iters: [get(64), get(65)],
                 item_projections: [get(26), get(28), get(31), get(59), get(60), get(61)],
                 slice_concat: [inh(s_slice, syms[8]), inh(s_slice, syms[9])],

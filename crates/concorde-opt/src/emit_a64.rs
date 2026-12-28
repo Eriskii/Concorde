@@ -4128,16 +4128,11 @@ pub(crate) mod tests {
     fn wave64_b14_tbz_branch_relaxation_over_36kib_executes_natively() {
         use crate::isel::MBlock;
 
-        let b0 = MBlock {
-            insts: vec![
+        let b0 = MBlock::test_new(vec![
                 MInst::Tbz { reg: VReg::phys(0), bit: 0, nonzero: true, target: 2 },
                 MInst::MovImm { dst: VReg::phys(0), is64: true, val: 11 },
                 MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-            ],
-            succs: vec![2],
-            loop_depth: 0,
-            is_cold: false,
-        };
+            ], vec![2]);
         // Block 1: 9,000 instructions (> 36 KiB!) pushing Block 2 past ±8,192-word `B14` reach!
         let mut b1_insts = vec![
             MInst::AddSubImm { dst: VReg::phys(9), is64: true, is_sub: false, lhs: VReg::phys(9), imm12: 1, shift12: false };
@@ -4145,32 +4140,11 @@ pub(crate) mod tests {
         ];
         b1_insts.push(MInst::Trap);
         let b1 = MBlock { insts: b1_insts, succs: Vec::new(), loop_depth: 0, is_cold: true };
-        let b2 = MBlock {
-            insts: vec![
+        let b2 = MBlock::test_new(vec![
                 MInst::MovImm { dst: VReg::phys(0), is64: true, val: 42 },
                 MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-            ],
-            succs: Vec::new(),
-            loop_depth: 0,
-            is_cold: false,
-        };
-        let mf = MFunc {
-            func_id: 0,
-            blocks: vec![b0, b1, b2],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
-        };
+            ], Vec::new());
+        let mf = MFunc::test_new(vec![b0, b1, b2]);
 
         let nf = emit_mfunc(&mf).expect("B14 out-of-range Tbz must relax cleanly instead of returning None!");
         // Word 0 must be inverted `tbz x0, #0, +2` (`0x3600_0040`), Word 1 must be `b bb2` (`0x1400_xxxx`)!
@@ -4508,36 +4482,15 @@ pub(crate) mod tests {
             fns.push((name, nf));
         }
 
-        let empty_mfunc = |blocks: Vec<crate::isel::MBlock>| MFunc {
-            func_id: 0,
-            blocks,
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
-        };
+        let empty_mfunc = |blocks: Vec<crate::isel::MBlock>| MFunc::test_new(blocks);
 
         // 2. `MInst::VecSplat` with integer `ZR` -> `movi v0.16b, #0` (`0x4F00_E400`).
         {
-            let mf = empty_mfunc(vec![crate::isel::MBlock {
-                insts: vec![
+            let mf = empty_mfunc(vec![crate::isel::MBlock::test_new(vec![
                     MInst::VecSplat { dst: VReg::phys(0), elem: VecElem::I64, src: VReg::phys(ZR as u8) },
                     MInst::VecExtract { dst: VReg::phys(0), elem: VecElem::I64, vec: VReg::phys(0), lane: 1 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }]);
+                ], vec![])]);
             let nf = emit_mfunc(&mf).expect("emit movi zero");
             assert!(
                 nf.words.contains(&0x4F00_E400),
@@ -4556,12 +4509,7 @@ pub(crate) mod tests {
         {
             let mf = empty_mfunc(vec![
                 // b0: `mov x1, #0` (1 word -> leaves PC=1 mod 4 before b1 so alignment MUST insert 3 NOPs!).
-                crate::isel::MBlock {
-                    insts: vec![MInst::MovImm { dst: VReg::phys(1), is64: true, val: 0 }],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                crate::isel::MBlock::test_new(vec![MInst::MovImm { dst: VReg::phys(1), is64: true, val: 0 }], vec![1]),
                 // b1 (loop header, `loop_depth = 1`, intentionally EMPTY stale `succs`!): `add x1, x1, #1; cmp x1, x0; b.lo b1`.
                 crate::isel::MBlock {
                     insts: vec![
@@ -4581,15 +4529,10 @@ pub(crate) mod tests {
                     is_cold: false,
                 },
                 // b2: `mov x0, x1; ret`.
-                crate::isel::MBlock {
-                    insts: vec![
+                crate::isel::MBlock::test_new(vec![
                         MInst::Mov { dst: VReg::phys(0), src: VReg::phys(1), class: RegClass::Gpr },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![]),
             ]);
             let nf = emit_mfunc(&mf).expect("emit threaded align loop");
             let (br_idx, br_word) = nf
@@ -4789,16 +4732,11 @@ pub(crate) mod tests {
         let v4 = VReg::phys(4);
         let mut mf_ldp = MFunc {
             func_id: 2,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         MInst::VecSplat { dst: v0, elem: VecElem::I64, src: VReg::phys(31) },
                         MInst::Jump(1),
-                    ],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1]),
                 MBlock {
                     insts: vec![
                         MInst::LdpImm { dst1: v1, dst2: v2, size: MemSize::V128, base: x0, off: 0 },
@@ -4817,29 +4755,11 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::VecReduceAdd { dst: x0, elem: VecElem::I64, vec: v0 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![]),
+            ])
         };
         crate::peep_a64::run(&mut mf_ldp);
         let nf_ldp = emit_mfunc(&mf_ldp).expect("emit ldp post");
@@ -4930,15 +4850,8 @@ pub(crate) mod tests {
         let x2 = VReg::phys(2);
         let x3 = VReg::phys(3);
         let x4 = VReg::phys(4);
-        let mut mf_sub = MFunc {
-            func_id: 0,
-            blocks: vec![
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x2, is64: true, val: 0 }, MInst::Jump(1)],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+        let mut mf_sub = MFunc::test_new(vec![
+                MBlock::test_new(vec![MInst::MovImm { dst: x2, is64: true, val: 0 }, MInst::Jump(1)], vec![1]),
                 MBlock {
                     insts: vec![
                         // Counter decrement separated at TOP of loop body (as `sched_a64`/`isel` emits):
@@ -4957,30 +4870,11 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x0, src: x2, class: RegClass::Gpr },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
-        };
+                    ], vec![]),
+            ]);
         crate::peep_a64::run(&mut mf_sub);
         let nf_sub = emit_mfunc(&mf_sub).expect("emit sunk subs+bne");
         let has_fused_subs_bne = nf_sub
@@ -4997,20 +4891,8 @@ pub(crate) mod tests {
         let swar_consts: [u64; 3] = [0x7f7f_7f7f_7f7f_7f7f, 0x0101_0101_0101_0101, 0x8080_8080_8080_8080];
         let mut mf_remat = MFunc {
             func_id: 1,
-            blocks: vec![MBlock { insts: Vec::new(), succs: Vec::new(), loop_depth: 0, is_cold: false }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
             frameless: false,
+            ..MFunc::test_new(vec![MBlock::test_new(Vec::new(), Vec::new())])
         };
         let v_in = mf_remat.new_vreg(RegClass::Gpr);
         mf_remat.blocks[0].insts.push(MInst::Mov { dst: v_in, src: VReg::phys(0), class: RegClass::Gpr });
@@ -5115,29 +4997,17 @@ pub(crate) mod tests {
         use crate::isel::MBlock;
 
         let mf = MFunc {
-            func_id: 0,
-            blocks: vec![MBlock {
-                insts: vec![
-                    MInst::TlsAddr { dst: VReg::phys(0), tlv: 3 },
-                    MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
             slots: vec![(8192, 16, false)],
             slot_offs: vec![0],
-            out_args: 0,
             has_calls: true,
-            uses_fp: false,
             frame_bytes: 8208,
             local_bytes: 8192,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
+                    MInst::TlsAddr { dst: VReg::phys(0), tlv: 3 },
+                    MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                ], vec![])])
         };
 
         let nf_mac = emit_mfunc_for_target(&mf, A64Target::Macos).expect("emit macos");
@@ -5756,45 +5626,36 @@ pub(crate) mod tests {
         //    Fast path (`x1 <= 16 && x1 <= 8`): tail-calls `_strlen(x0)` directly with ZERO frame!
         //    Slow path (`x1 > 16 || x1 > 8`): stores `x1` into stack slot, adds 100, returns `x1 + 100`.
         let mut mf = MFunc {
-            func_id: 0,
-            blocks: vec![
+            slots: vec![(8, 8, false)],
+            slot_offs: vec![0],
+            has_calls: true,
+            frame_bytes: 48,
+            local_bytes: 16,
+            saved_gpr_mask: 0b11, // x19, x20
+            has_fp_lr: true,
+            frameless: false,
+            ..MFunc::test_new(vec![
                 // bb0: mov x19, x0; cmp x1, #16; b.hi bb2 (slow)
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x19, src: x0, class: RegClass::Gpr },
                         MInst::CmpImm { is64: true, is_cmn: false, lhs: x1, imm12: 16 },
                         MInst::BCond { cond: Cond::Hi, target: 2 },
-                    ],
-                    succs: vec![1, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1, 2]),
                 // bb1 (guard2): cmp x1, #8; b.ls bb3 (fast_bb)
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::CmpImm { is64: true, is_cmn: false, lhs: x1, imm12: 8 },
                         MInst::BCond { cond: Cond::Ls, target: 3 },
-                    ],
-                    succs: vec![2, 3],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![2, 3]),
                 // bb2 (main_bb / slow path): takes SlotAddr + uses x19, jumps to bb4 (ret_bb)
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::SlotAddr { dst: VReg::phys(9), slot: SlotId(0), off: 0 },
                         MInst::StrImm { src: x1, size: MemSize::U64, base: VReg::phys(9), off: 0 },
                         MInst::LdrImm { dst: x20, size: MemSize::U64, base: VReg::phys(9), off: 0 },
                         MInst::AddSubImm { dst: x20, is64: true, is_sub: false, lhs: x20, imm12: 100, shift12: false },
                         MInst::Jump(4),
-                    ],
-                    succs: vec![4],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![4]),
                 // bb3 (fast_bb): call Ext(_strlen); mov x20, x0; (falls through to bb4)
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Call {
                             target: MCallTarget::Ext(0),
                             arg_gpr_mask: 1,
@@ -5807,35 +5668,13 @@ pub(crate) mod tests {
                             clobber_fpr: 0xFFFF_00FF,
                         },
                         MInst::Mov { dst: x20, src: x0, class: RegClass::Gpr },
-                    ],
-                    succs: vec![4],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![4]),
                 // bb4 (shared ret_bb): mov x0, x20; ret
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x0, src: x20, class: RegClass::Gpr },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![(8, 8, false)],
-            slot_offs: vec![0],
-            out_args: 0,
-            has_calls: true,
-            uses_fp: false,
-            frame_bytes: 48,
-            local_bytes: 16,
-            saved_gpr_mask: 0b11, // x19, x20
-            saved_fpr_mask: 0,
-            has_fp_lr: true,
-            frameless: false,
+                    ], vec![]),
+            ])
         };
 
         crate::peep_a64::run(&mut mf);
@@ -5873,14 +5712,9 @@ pub(crate) mod tests {
         // 2. Loop-body fallthrough merge block (`into_generic_args`) must emit ZERO `nop`s!
         let mf_loop = MFunc {
             func_id: 1,
-            blocks: vec![
+            ..MFunc::test_new(vec![
                 // bb0 (preheader, loop_depth=0, 1 word so bb1 needs alignment NOPs)
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 0 }],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 0 }], vec![1]),
                 // bb1 (true loop header, loop_depth=1, 1 word so bb2 is NOT 16B aligned)
                 MBlock {
                     insts: vec![MInst::Cbz { reg: x1, is64: true, nonzero: false, target: 3 }],
@@ -5909,20 +5743,7 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            ])
         };
         let nf_loop = emit_mfunc_for_target(&mf_loop, A64Target::Macos).expect("emit loop");
         // bb0 is at word 0, padded with 3 NOPs so true header bb1 starts at word 4 (16B aligned).
@@ -5986,29 +5807,19 @@ pub(crate) mod tests {
         let (x0, x1) = (VReg::phys(0), VReg::phys(1));
         let mf_split = MFunc {
             func_id: 3,
-            blocks: vec![
+            ..MFunc::test_new(vec![
                 // bb0 (hot): if x0 == 0 goto bb2 (cold) else fall into bb1
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::AddSubImm { dst: x1, is64: true, is_sub: false, lhs: x0, imm12: 1, shift12: false },
                         MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 2 },
                         MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x1, imm12: 9, shift12: false },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![1, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1, 2]),
                 // bb1 (hot merge returned to from cold tail): return x0 + 5
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x0, imm12: 5, shift12: false },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![]),
                 // bb2 (cold tail, >= 8 insts): compute 40 + 2 = 42, jump back to bb1 -> 47!
                 MBlock {
                     insts: vec![
@@ -6035,20 +5846,7 @@ pub(crate) mod tests {
                     loop_depth: 0,
                     is_cold: true,
                 },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            ])
         };
         let nf_split = emit_mfunc_for_target(&mf_split, A64Target::Macos).expect("emit split");
         assert!(
@@ -6090,14 +5888,9 @@ pub(crate) mod tests {
 
         // 1. Call-bearing function (`has_calls = true`) where bb0 falls through into loop header bb1 at pc=1 mod 4:
         let mf_call = MFunc {
-            func_id: 0,
-            blocks: vec![
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x1, is64: true, val: 0 }],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+            has_calls: true,
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![MInst::MovImm { dst: x1, is64: true, val: 0 }], vec![1]),
                 MBlock {
                     insts: vec![
                         MInst::AddSubImm { dst: x1, is64: true, is_sub: false, lhs: x1, imm12: 1, shift12: false },
@@ -6110,20 +5903,7 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            ])
         };
         let nf_call = emit_mfunc_for_target(&mf_call, A64Target::Macos).expect("emit call loop");
         assert!(
@@ -6135,16 +5915,12 @@ pub(crate) mod tests {
         // 2. Non-fallthrough loop header (preceded by `ret`, so padding NOPs are unreachable / 0 dynamic cost):
         let mf_nonfall = MFunc {
             func_id: 1,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            has_calls: true,
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         MInst::Cbz { reg: x0, is64: true, nonzero: true, target: 1 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1]),
                 MBlock {
                     insts: vec![
                         MInst::AddSubImm { dst: x0, is64: true, is_sub: true, lhs: x0, imm12: 1, shift12: false },
@@ -6155,20 +5931,7 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            ])
         };
         let nf_nonfall = emit_mfunc_for_target(&mf_nonfall, A64Target::Macos).expect("emit non-fallthrough loop");
         assert_eq!(nf_nonfall.words[2], 0xD503_201F, "unreachable padding after ret should align loop header");
@@ -6189,83 +5952,45 @@ pub(crate) mod tests {
 
         // 1. 3-guard early-return chain (`x0 == 0 -> 10`, `x0 == 1 -> 20`, `x0 == 2 -> 30`, else `main_bb` using x19 & stack):
         let mf_sw = MFunc {
-            func_id: 0,
-            blocks: vec![
-                // bb0: if x0 == 0 -> fast0 (bb3)
-                MBlock {
-                    insts: vec![MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 3 }],
-                    succs: vec![1, 3],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                // bb1: if x0 == 1 -> fast1 (bb4)
-                MBlock {
-                    insts: vec![
-                        MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 1 },
-                        MInst::BCond { cond: Cond::Eq, target: 4 },
-                    ],
-                    succs: vec![2, 4],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                // bb2: if x0 == 2 -> fast2 (bb5), else fall through to main_bb (bb6)!
-                MBlock {
-                    insts: vec![
-                        MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 2 },
-                        MInst::BCond { cond: Cond::Eq, target: 5 },
-                        MInst::Jump(6),
-                    ],
-                    succs: vec![5, 6],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                // bb3 (fast0): return 10 (bare!)
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 10 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                // bb4 (fast1): return 20 (bare!)
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 20 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                // bb5 (fast2): return 30 (bare!)
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 30 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                // bb6 (main_bb): uses callee-saved x19 + stack slot -> prologue MUST be deferred here!
-                MBlock {
-                    insts: vec![
-                        MInst::AddSubImm { dst: x19, is64: true, is_sub: false, lhs: x0, imm12: 100, shift12: false },
-                        MInst::StrSlot { src: x19, size: MemSize::U64, slot: SlotId(0), off: 0 },
-                        MInst::LdrSlot { dst: x0, size: MemSize::U64, slot: SlotId(0), off: 0 },
-                        MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
             slots: vec![(16, 8, false)],
             slot_offs: vec![0],
-            out_args: 0,
             has_calls: true,
             uses_fp: true,
             frame_bytes: 32,
             local_bytes: 16,
-            saved_gpr_mask: 1, // x19 (bit 0 of x19..=x28 mask)
+            saved_gpr_mask: 1,
+            // x19 (bit 0 of x19..=x28 mask)
             saved_fpr_mask: 0,
             has_fp_lr: true,
             frameless: false,
+            ..MFunc::test_new(vec![
+                // bb0: if x0 == 0 -> fast0 (bb3)
+                MBlock::test_new(vec![MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 3 }], vec![1, 3]),
+                // bb1: if x0 == 1 -> fast1 (bb4)
+                MBlock::test_new(vec![
+                        MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 1 },
+                        MInst::BCond { cond: Cond::Eq, target: 4 },
+                    ], vec![2, 4]),
+                // bb2: if x0 == 2 -> fast2 (bb5), else fall through to main_bb (bb6)!
+                MBlock::test_new(vec![
+                        MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 2 },
+                        MInst::BCond { cond: Cond::Eq, target: 5 },
+                        MInst::Jump(6),
+                    ], vec![5, 6]),
+                // bb3 (fast0): return 10 (bare!)
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 10 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                // bb4 (fast1): return 20 (bare!)
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 20 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                // bb5 (fast2): return 30 (bare!)
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 30 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                // bb6 (main_bb): uses callee-saved x19 + stack slot -> prologue MUST be deferred here!
+                MBlock::test_new(vec![
+                        MInst::AddSubImm { dst: x19, is64: true, is_sub: false, lhs: x0, imm12: 100, shift12: false },
+                        MInst::StrSlot { src: x19, size: MemSize::U64, slot: SlotId(0), off: 0 },
+                        MInst::LdrSlot { dst: x0, size: MemSize::U64, slot: SlotId(0), off: 0 },
+                        MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
+                    ], vec![]),
+            ])
         };
         let nf_sw = emit_mfunc_for_target(&mf_sw, A64Target::Macos).expect("emit 3-guard shrink-wrap");
         assert_ne!(
@@ -6331,66 +6056,36 @@ pub(crate) mod tests {
         // 6 callee-saved GPRs (`x19..=x24`, bits `0..=5` of `saved_gpr_mask`, 3 saved pairs!) + 3 hot `Ret` blocks:
         let saved_mask: u16 = 0b0011_1111;
         let mf = MFunc {
-            func_id: 0,
-            blocks: vec![
+            has_calls: true,
+            saved_gpr_mask: saved_mask,
+            has_fp_lr: true,
+            frameless: false,
+            ..MFunc::test_new(vec![
                 // bb0: touch x19/x24 so shrink-wrap doesn't skip prologue; dispatch x0 == 0 -> bb1, == 1 -> bb2, else bb3
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x19, src: x1, class: RegClass::Gpr },
                         MInst::AddSubImm { dst: x24, is64: true, is_sub: false, lhs: x19, imm12: 7, shift12: false },
                         MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 1 },
                         MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 1 },
                         MInst::BCond { cond: Cond::Eq, target: 2 },
                         MInst::Jump(3),
-                    ],
-                    succs: vec![1, 2, 3],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1, 2, 3]),
                 // bb1 (primary hot Ret — gets full inline epilogue): return x24 + 10
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x24, imm12: 10, shift12: false },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![]),
                 // bb2 (secondary hot Ret — must branch via 1-word `b` to bb1's epilogue!): return x24 + 20
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x24, imm12: 20, shift12: false },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![]),
                 // bb3 (tertiary hot Ret — must ALSO branch via 1-word `b` to bb1's epilogue!): return x24 + 30
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x24, imm12: 30, shift12: false },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: saved_mask,
-            saved_fpr_mask: 0,
-            has_fp_lr: true,
-            frameless: false,
+                    ], vec![]),
+            ])
         };
         let nf = emit_mfunc_for_target(&mf, A64Target::Macos).expect("emit shared epilogue");
         // Only ONE `ret` instruction (`0xD65F_03C0`) should exist across all 3 hot return blocks!
@@ -6423,66 +6118,25 @@ pub(crate) mod tests {
         let x8 = VReg::phys(8);
         let x9 = VReg::phys(9);
 
-        let mk_mf = |blocks: Vec<MBlock>| MFunc {
-            func_id: 0,
-            blocks,
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
-        };
+        let mk_mf = |blocks: Vec<MBlock>| MFunc::test_new(blocks);
 
         // 1. 3-branch `&&`: `x0 != 0 && x1 < 10 && x0 == x1 + 3` -> `100`, else `0`.
         let mut mf_and3 = mk_mf(vec![
-            MBlock {
-                insts: vec![
+            MBlock::test_new(vec![
                     MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 0 },
                     MInst::BCond { cond: Cond::Eq, target: 4 },
-                ],
-                succs: vec![1, 4],
-                loop_depth: 0,
-                is_cold: false,
-            },
-            MBlock {
-                insts: vec![
+                ], vec![1, 4]),
+            MBlock::test_new(vec![
                     MInst::CmpImm { is64: true, is_cmn: false, lhs: x1, imm12: 10 },
                     MInst::BCond { cond: Cond::Hs, target: 4 },
-                ],
-                succs: vec![2, 4],
-                loop_depth: 0,
-                is_cold: false,
-            },
-            MBlock {
-                insts: vec![
+                ], vec![2, 4]),
+            MBlock::test_new(vec![
                     MInst::AddSubImm { dst: x8, is64: true, is_sub: false, lhs: x1, imm12: 3, shift12: false },
                     MInst::CmpReg { is64: true, lhs: x0, rhs: x8, shift: ShiftKind::Lsl, amt: 0 },
                     MInst::BCond { cond: Cond::Ne, target: 4 },
-                ],
-                succs: vec![3, 4],
-                loop_depth: 0,
-                is_cold: false,
-            },
-            MBlock {
-                insts: vec![MInst::MovImm { dst: x0, is64: true, val: 100 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
-            MBlock {
-                insts: vec![MInst::MovImm { dst: x0, is64: true, val: 0 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ], vec![3, 4]),
+            MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 100 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+            MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 0 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
         ]);
         crate::peep_a64::run(&mut mf_and3);
         let br_cnt_and3 = mf_and3
@@ -6502,36 +6156,16 @@ pub(crate) mod tests {
 
         // 2. 2-branch `||`: `x0 == 7 || x1 >= 20` -> `1`, else `0`.
         let mut mf_or2 = mk_mf(vec![
-            MBlock {
-                insts: vec![
+            MBlock::test_new(vec![
                     MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 7 },
                     MInst::BCond { cond: Cond::Eq, target: 3 },
-                ],
-                succs: vec![1, 3],
-                loop_depth: 0,
-                is_cold: false,
-            },
-            MBlock {
-                insts: vec![
+                ], vec![1, 3]),
+            MBlock::test_new(vec![
                     MInst::CmpImm { is64: true, is_cmn: false, lhs: x1, imm12: 20 },
                     MInst::BCond { cond: Cond::Hs, target: 3 },
-                ],
-                succs: vec![2, 3],
-                loop_depth: 0,
-                is_cold: false,
-            },
-            MBlock {
-                insts: vec![MInst::MovImm { dst: x0, is64: true, val: 0 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
-            MBlock {
-                insts: vec![MInst::MovImm { dst: x0, is64: true, val: 1 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ], vec![2, 3]),
+            MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 0 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+            MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 1 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
         ]);
         crate::peep_a64::run(&mut mf_or2);
         assert!(
@@ -6543,34 +6177,14 @@ pub(crate) mod tests {
 
         // 3. Null-pointer load guard MUST NOT speculate `LdrImm [x0]`!
         let mut mf_null = mk_mf(vec![
-            MBlock {
-                insts: vec![MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 3 }],
-                succs: vec![1, 3],
-                loop_depth: 0,
-                is_cold: false,
-            },
-            MBlock {
-                insts: vec![
+            MBlock::test_new(vec![MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 3 }], vec![1, 3]),
+            MBlock::test_new(vec![
                     MInst::LdrImm { dst: x8, size: MemSize::U64, base: x0, off: 0 },
                     MInst::CmpImm { is64: true, is_cmn: false, lhs: x8, imm12: 42 },
                     MInst::BCond { cond: Cond::Ne, target: 3 },
-                ],
-                succs: vec![2, 3],
-                loop_depth: 0,
-                is_cold: false,
-            },
-            MBlock {
-                insts: vec![MInst::MovImm { dst: x0, is64: true, val: 1 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
-            MBlock {
-                insts: vec![MInst::MovImm { dst: x0, is64: true, val: 0 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ], vec![2, 3]),
+            MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 1 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+            MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 0 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
         ]);
         crate::peep_a64::run(&mut mf_null);
         assert!(
@@ -6581,19 +6195,14 @@ pub(crate) mod tests {
         let nf_null = emit_mfunc_for_target(&mf_null, A64Target::Macos).expect("emit null guard");
 
         // 4. Engine 2: `cmp1; cset x8, eq; cmp2; cset x9, lo; and x0, x8, x9` -> `cmp1; ccmp2; cset x0, lo`!
-        let mut mf_cset = mk_mf(vec![MBlock {
-            insts: vec![
+        let mut mf_cset = mk_mf(vec![MBlock::test_new(vec![
                 MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 5 },
                 MInst::Cset { dst: x8, cond: Cond::Eq },
                 MInst::CmpImm { is64: true, is_cmn: false, lhs: x1, imm12: 10 },
                 MInst::Cset { dst: x9, cond: Cond::Lo },
                 MInst::AluShift { dst: x0, is64: false, op: AluOp::And, lhs: x8, rhs: x9, shift: ShiftKind::Lsl, amt: 0 },
                 MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        }]);
+            ], vec![])]);
         crate::peep_a64::run(&mut mf_cset);
         assert!(
             mf_cset.blocks[0].insts.iter().any(|i| matches!(i, MInst::CCmpImm { .. }))
@@ -6639,7 +6248,7 @@ pub(crate) mod tests {
         }
         verify_insts.push(MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 });
         let nf_all14 = emit_mfunc_for_target(
-            &mk_mf(vec![MBlock { insts: verify_insts, succs: vec![], loop_depth: 0, is_cold: false }]),
+            &mk_mf(vec![MBlock::test_new(verify_insts, vec![])]),
             A64Target::Macos,
         )
         .expect("emit all 14 conds");
@@ -6693,21 +6302,17 @@ pub(crate) mod tests {
 
         // 1. Leaf function with 2 cold panic frontier blocks (`bb2`, `bb3`) + 2 hot bare exits (`bb1` Ret, `bb0` -> `bb1`):
         let mf_mf = MFunc {
-            func_id: 0,
-            blocks: vec![
+            has_calls: true,
+            has_fp_lr: true,
+            frameless: false,
+            ..MFunc::test_new(vec![
                 // bb0: if x0 == 0 -> bb2 (cold panic 1); if x1 == 0 -> bb3 (cold panic 2); fallthrough -> bb1 (hot leaf ret!)
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 2 },
                         MInst::Cbz { reg: x1, is64: true, nonzero: false, target: 3 },
-                    ],
-                    succs: vec![1, 2, 3],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1, 2, 3]),
                 // bb1: hot leaf return `x0 + x1`
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::AluShift {
                             dst: x0,
                             is64: true,
@@ -6718,11 +6323,7 @@ pub(crate) mod tests {
                             amt: 0,
                         },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![]),
                 // bb2: cold miss/panic 1 (calls helper fn 5 and returns!)
                 MBlock {
                     insts: vec![
@@ -6765,20 +6366,7 @@ pub(crate) mod tests {
                     loop_depth: 0,
                     is_cold: true,
                 },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: true,
-            frameless: false,
+            ])
         };
         let nf_mf = emit_mfunc_for_target(&mf_mf, A64Target::Macos).expect("emit multi-frontier shrink-wrap");
         // Entry word 0 MUST be `cbz x0, ...` (0xB4xxxxxx), NOT `stp x29, x30, [sp, #-16]!` (0xA9BF7BFD)!
@@ -6792,31 +6380,13 @@ pub(crate) mod tests {
         // 2. Engine 2b (`cmp; cset; cmp; csel r1, xzr` & `csinc r1, xzr` -> `cmp; ccmp; cset`):
         let mut mf_e2b = MFunc {
             func_id: 1,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 4 },
                     MInst::Cset { dst: x8, cond: Cond::Eq },
                     MInst::CmpImm { is64: true, is_cmn: false, lhs: x1, imm12: 7 },
                     MInst::CSel { dst: x0, is64: false, op: CsOp::Csel, cond: Cond::Lo, tval: x8, fval: xzr },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run(&mut mf_e2b);
         assert!(
@@ -6830,8 +6400,7 @@ pub(crate) mod tests {
         // 3. ARMv8.0 `EXTR` funnel-shift fusion: `(x1 << 56) | (x0 >> 8)` -> single `extr x0, x1, x0, #8`!
         let mut mf_extr = MFunc {
             func_id: 2,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::ShiftImm { dst: x8, is64: true, kind: 1, lhs: x0, amt: 8 },
                     MInst::AluShift {
                         dst: x0,
@@ -6843,24 +6412,7 @@ pub(crate) mod tests {
                         amt: 56,
                     },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run(&mut mf_extr);
         assert!(
@@ -6880,8 +6432,7 @@ pub(crate) mod tests {
         let enc_clr8 = crate::isel::encode_logical_imm(!0xFFu64, true).unwrap();
         let mut mf_bfi = MFunc {
             func_id: 3,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::LogicImm { dst: x0, is64: true, op: crate::isel::AluOp::And, lhs: x0, enc: enc_lo32 },
                     MInst::AluShift {
                         dst: x0,
@@ -6893,24 +6444,7 @@ pub(crate) mod tests {
                         amt: 32,
                     },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run(&mut mf_bfi);
         assert!(
@@ -6926,8 +6460,7 @@ pub(crate) mod tests {
 
         let mut mf_bfxil = MFunc {
             func_id: 4,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::LogicImm { dst: x0, is64: true, op: crate::isel::AluOp::And, lhs: x0, enc: enc_clr8 },
                     MInst::Bitfield { dst: x8, is64: true, signed: false, src: x1, lsb: 16, width: 8 },
                     MInst::AluShift {
@@ -6940,24 +6473,7 @@ pub(crate) mod tests {
                         amt: 0,
                     },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run(&mut mf_bfxil);
         assert!(
@@ -6973,28 +6489,10 @@ pub(crate) mod tests {
 
         let mf_stub = MFunc {
             func_id: 5,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x0, imm12: 7, shift12: false },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         let nf_stub = emit_mfunc_for_target(&mf_stub, A64Target::Macos).expect("emit stub");
 
@@ -7172,41 +6670,19 @@ pub(crate) mod tests {
 
         // 1. `MInst::Prefetch` across aligned `prfm` (off=64), unscaled `prfum` (off=-16), and large offset (off=65536):
         //    MUST execute non-faulting on BOTH valid pointer AND NULL (0x0)!
-        let mf_pf = MFunc {
-            func_id: 0,
-            blocks: vec![MBlock {
-                insts: vec![
+        let mf_pf = MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::Prefetch { base: x0, off: 64, write: false, locality: 1 },
                     MInst::Prefetch { base: x0, off: -16, write: true, locality: 0 },
                     MInst::Prefetch { base: x0, off: 65536, write: false, locality: 2 },
                     MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x1, imm12: 5, shift12: false },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
-        };
+                ], vec![])]);
         let nf_pf = emit_mfunc_for_target(&mf_pf, A64Target::Macos).expect("emit prefetch");
 
         // 2. Apple Silicon M1+ `EOR3` (2-to-1) & `BCAX` (3-to-1) fusion — AND verify Linux baseline does NOT emit SHA3!
         let make_eor3 = || MFunc {
             func_id: 1,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::FMovGpr { dst: v0, src: x0, is64: true, to_fpr: true },
                     MInst::FMovGpr { dst: v1, src: x1, is64: true, to_fpr: true },
                     MInst::MovImm { dst: VReg::phys(8), is64: true, val: 0x0123_4567_89AB_CDEF },
@@ -7215,24 +6691,7 @@ pub(crate) mod tests {
                     MInst::VecBin { dst: v0, elem: VecElem::I64, op: VecBinOp::Xor, lhs: v0, rhs: v2 },
                     MInst::FMovGpr { dst: x0, src: v0, is64: true, to_fpr: false },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         let mut mf_eor3_mac = make_eor3();
         crate::peep_a64::run_with_opts_for_target(&mut mf_eor3_mac, false, true);
@@ -7252,8 +6711,7 @@ pub(crate) mod tests {
 
         let mut mf_bcax = MFunc {
             func_id: 2,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::FMovGpr { dst: v0, src: x0, is64: true, to_fpr: true },
                     MInst::FMovGpr { dst: v1, src: x1, is64: true, to_fpr: true },
                     MInst::MovImm { dst: VReg::phys(8), is64: true, val: 0xF0F0_0F0F_AAAA_5555 },
@@ -7264,24 +6722,7 @@ pub(crate) mod tests {
                     MInst::VecBin { dst: v0, elem: VecElem::I64, op: VecBinOp::Xor, lhs: v0, rhs: v2 },
                     MInst::FMovGpr { dst: x0, src: v0, is64: true, to_fpr: false },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_bcax, false, true);
         assert!(
@@ -7294,31 +6735,13 @@ pub(crate) mod tests {
         // 3. `MInst::VecPmull`: 64-bit carryless multiply (`pmull(x, x)` = exact Morton bit-interleave!).
         let mf_pmull = MFunc {
             func_id: 3,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::FMovGpr { dst: v0, src: x0, is64: true, to_fpr: true },
                     MInst::FMovGpr { dst: v1, src: x1, is64: true, to_fpr: true },
                     MInst::VecPmull { dst: v0, lhs: v0, rhs: v1 },
                     MInst::FMovGpr { dst: x0, src: v0, is64: true, to_fpr: false },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         let nf_pmull = emit_mfunc_for_target(&mf_pmull, A64Target::Macos).expect("emit pmull");
 
@@ -7365,10 +6788,7 @@ pub(crate) mod tests {
 
         // 1. ARMv8.2-SHA3 4-to-1 `XAR` fusion (`(x0 ^ x1).rotate_right(17)` -> single `xar v0.2d, v0.2d, v1.2d, #17`)
         //    AND Linux baseline guard (NEVER emit `VecXar` when `is_macos == false`)!
-        let make_xar = || MFunc {
-            func_id: 0,
-            blocks: vec![MBlock {
-                insts: vec![
+        let make_xar = || MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::FMovGpr { dst: v0, src: x0, is64: true, to_fpr: true },
                     MInst::FMovGpr { dst: v1, src: x1, is64: true, to_fpr: true },
                     MInst::VecBin { dst: v2, elem: VecElem::I64, op: VecBinOp::Xor, lhs: v0, rhs: v1 },
@@ -7377,25 +6797,7 @@ pub(crate) mod tests {
                     MInst::VecBin { dst: v0, elem: VecElem::I64, op: VecBinOp::Or, lhs: v3, rhs: v0 },
                     MInst::FMovGpr { dst: x0, src: v0, is64: true, to_fpr: false },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
-        };
+                ], vec![])]);
         let mut mf_xar_mac = make_xar();
         crate::peep_a64::run_with_opts_for_target(&mut mf_xar_mac, false, true);
         assert!(
@@ -7474,20 +6876,14 @@ pub(crate) mod tests {
         // 3. 2-prefix `CCMP` chain synthesis: `x0 != 0 && ((x0 ^ x1) - 10) <= 20` (2 pure reg-only prefix ops in bb1!)
         let mut mf_ccmp2 = MFunc {
             func_id: 3,
-            blocks: vec![
+            ..MFunc::test_new(vec![
                 // bb0: `if x0 == 0 goto bb2_zero`
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 0 },
                         MInst::BCond { cond: Cond::Eq, target: 2 },
-                    ],
-                    succs: vec![1, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1, 2]),
                 // bb1: 2 pure prefix ops (`eor x8, x0, x1; sub x9, x8, #10`) + `cmp x9, #20; b.hi bb2_zero`
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::AluShift {
                             dst: x8,
                             is64: true,
@@ -7501,45 +6897,18 @@ pub(crate) mod tests {
                         MInst::CmpImm { is64: true, is_cmn: false, lhs: x9, imm12: 20 },
                         MInst::BCond { cond: Cond::Hi, target: 2 },
                         MInst::Jump(3),
-                    ],
-                    succs: vec![2, 3],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![2, 3]),
                 // bb2: return 0
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::MovImm { dst: x0, is64: true, val: 0 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![]),
                 // bb3: return 1
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::MovImm { dst: x0, is64: true, val: 1 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_ccmp2, false, true);
         assert!(
@@ -7554,8 +6923,11 @@ pub(crate) mod tests {
         //    AND folds straight into `LdpImm [x28, #80]`!
         let mut mf_pin_remat = MFunc {
             func_id: 4,
-            blocks: vec![MBlock {
-                insts: vec![
+            vreg_class: vec![RegClass::Gpr, RegClass::Gpr, RegClass::Gpr],
+            vreg_hint: vec![u8::MAX; 3],
+            has_calls: true,
+            frameless: false,
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::AddSubImm { dst: VReg(0), is64: true, is_sub: false, lhs: VReg::phys(28), imm12: 64, shift12: false },
                     MInst::Call {
                         target: MCallTarget::Direct(9),
@@ -7579,24 +6951,7 @@ pub(crate) mod tests {
                         amt: 0,
                     },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![RegClass::Gpr, RegClass::Gpr, RegClass::Gpr],
-            vreg_hint: vec![u8::MAX; 3],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: false,
+                ], vec![])])
         };
         let _ = x2;
         crate::regalloc::allocate_with_reserved(&mut mf_pin_remat, 1u32 << 28, 0).expect("regalloc pinned remat");
@@ -7636,72 +6991,32 @@ pub(crate) mod tests {
         let (v0, v1, v2) = (VReg::phys(0), VReg::phys(1), VReg::phys(2));
 
         // 1. IEEE CRC-32 (`crc32x` + `crc32b`) on "123456789" -> exact `0xCBF4_3926`!
-        let mf_crc_ieee = MFunc {
-            func_id: 0,
-            blocks: vec![MBlock {
-                insts: vec![
+        let mf_crc_ieee = MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::MovImm { dst: x2, is64: false, val: 0xFFFF_FFFF },
                     MInst::Crc32 { dst: x2, acc: x2, val: x0, size: 8, castagnoli: false },
                     MInst::Crc32 { dst: x2, acc: x2, val: x1, size: 1, castagnoli: false },
                     MInst::IntUn { dst: x0, is64: false, op: IntUnOp::Not, src: x2, bswap_16: false },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
-        };
+                ], vec![])]);
         let nf_crc_ieee = emit_mfunc_for_target(&mf_crc_ieee, A64Target::Macos).expect("emit crc32 ieee");
 
         // 2. Castagnoli CRC-32C (`crc32cx` + `crc32cb`) on "123456789" -> exact `0xE306_9283`!
         let mf_crc_c = MFunc {
             func_id: 1,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::MovImm { dst: x2, is64: false, val: 0xFFFF_FFFF },
                     MInst::Crc32 { dst: x2, acc: x2, val: x0, size: 8, castagnoli: true },
                     MInst::Crc32 { dst: x2, acc: x2, val: x1, size: 1, castagnoli: true },
                     MInst::IntUn { dst: x0, is64: false, op: IntUnOp::Not, src: x2, bswap_16: false },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         let nf_crc_c = emit_mfunc_for_target(&mf_crc_c, A64Target::Macos).expect("emit crc32c");
 
         // 3. ARMv8.2-DotProd `sdot.4s` & `udot.4s` (including aliasing `dst == lhs` != `acc` -> VT0 scratch path!):
         let make_dot = |fid: u32, signed: bool| MFunc {
             func_id: fid,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::LdrImm { dst: v0, size: MemSize::V128, base: x0, off: 0 },
                     MInst::LdrImm { dst: v1, size: MemSize::V128, base: x1, off: 0 },
                     MInst::VecMovi { dst: v2, word: 0x4F00_0400 }, // movi v2.4s, #0
@@ -7718,24 +7033,7 @@ pub(crate) mod tests {
                         amt: 32,
                     },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         let nf_sdot = emit_mfunc_for_target(&make_dot(2, true), A64Target::Macos).expect("emit sdot");
         let nf_udot = emit_mfunc_for_target(&make_dot(3, false), A64Target::Macos).expect("emit udot");
@@ -7776,10 +7074,7 @@ pub(crate) mod tests {
         let (x0, x1, x2, x3, x4) = (VReg::phys(0), VReg::phys(1), VReg::phys(2), VReg::phys(3), VReg::phys(4));
 
         // 1. `StpImm(0) + StpImm(16) + AddSubImm(+32)` -> slides `StpImm(0)` AFTER `StpImm(16)` and emits `StpPost(+32)`!
-        let mut mf_stp = MFunc {
-            func_id: 0,
-            blocks: vec![MBlock {
-                insts: vec![
+        let mut mf_stp = MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::MovImm { dst: x2, is64: true, val: 22 },
                     MInst::MovImm { dst: x3, is64: true, val: 33 },
                     MInst::MovImm { dst: x4, is64: true, val: 44 },
@@ -7787,25 +7082,7 @@ pub(crate) mod tests {
                     MInst::StpImm { src1: x3, src2: x4, size: MemSize::U64, base: x0, off: 16 },
                     MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x0, imm12: 32, shift12: false },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
-        };
+                ], vec![])]);
         crate::peep_a64::run_with_opts_for_target(&mut mf_stp, false, true);
         let stp_tail = &mf_stp.blocks[0].insts[mf_stp.blocks[0].insts.len() - 3..];
         assert!(
@@ -7825,8 +7102,7 @@ pub(crate) mod tests {
         // 2. Negative `inc = -16` on `LdpPost`: `LdpImm(x1, x2, [x0, #0]); sub x0, x0, #16; add x1, x1, x2`!
         let mut mf_ldp_neg = MFunc {
             func_id: 1,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::LdpImm { dst1: x2, dst2: x3, size: MemSize::U64, base: x0, off: 0 },
                     MInst::AddSubImm { dst: x0, is64: true, is_sub: true, lhs: x0, imm12: 16, shift12: false },
                     MInst::AluShift {
@@ -7840,24 +7116,7 @@ pub(crate) mod tests {
                     },
                     MInst::StrImm { src: x2, size: MemSize::U64, base: x1, off: 0 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_ldp_neg, false, true);
         assert!(
@@ -7871,84 +7130,41 @@ pub(crate) mod tests {
         let enc_10 = encode_logical_imm(0x10, false).unwrap();
         let mut mf_ccmp = MFunc {
             func_id: 2,
-            blocks: vec![
+            ..MFunc::test_new(vec![
                 // bb0: x0 >= 10 (else bb5=fail)
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::CmpImm { is64: false, is_cmn: false, lhs: x0, imm12: 10 },
                         MInst::BCond { cond: Cond::Lo, target: 5 },
                         MInst::Jump(1),
-                    ],
-                    succs: vec![5, 1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![5, 1]),
                 // bb1: x0 <= 200 (`imm12 = 200 > 31` -> MovImm(x16, 200) + CCmpReg!)
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::CmpImm { is64: false, is_cmn: false, lhs: x0, imm12: 200 },
                         MInst::BCond { cond: Cond::Hi, target: 5 },
                         MInst::Jump(2),
-                    ],
-                    succs: vec![5, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![5, 2]),
                 // bb2: (x1 & 4) != 0 (`Tbz` bit 2 -> LogicImm + CCmpImm!)
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Tbz { reg: x1, bit: 2, nonzero: false, target: 5 },
                         MInst::Jump(3),
-                    ],
-                    succs: vec![5, 3],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![5, 3]),
                 // bb3: (x1 & 0x10) == 0 (`TstImm` -> LogicImm + CCmpImm!)
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::TstImm { is64: false, lhs: x1, enc: enc_10 },
                         MInst::BCond { cond: Cond::Ne, target: 5 },
                         MInst::Jump(4),
-                    ],
-                    succs: vec![5, 4],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![5, 4]),
                 // bb4: pass -> return 1
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::MovImm { dst: x0, is64: true, val: 1 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![]),
                 // bb5: fail -> return 0
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::MovImm { dst: x0, is64: true, val: 0 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_ccmp, false, true);
         let b0_ins = &mf_ccmp.blocks[0].insts;
@@ -8086,9 +7302,7 @@ pub(crate) mod tests {
         // 1. `multi_cond_filter` core: `if x0 >= 10 && x0 <= 200 && x1 != 0 { count += 1; sum += x0 * x1; }`
         //    -> `synthesize_ccmp_chains_a64` + `if_convert_a64` + sole-pred `join` merge MUST collapse ALL 5 blocks
         //    into ONE SINGLE 0-BRANCH BASIC BLOCK `bb0`!
-        let mut mf_filt = MFunc {
-            func_id: 0,
-            blocks: vec![
+        let mut mf_filt = MFunc::test_new(vec![
                 // bb0: init count=x2=10, sum=x3=5; check x0 >= 10
                 MBlock {
                     insts: vec![
@@ -8149,21 +7363,7 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
-        };
+            ]);
         crate::peep_a64::run_with_opts_for_target(&mut mf_filt, true, true);
         let non_empty_filt = mf_filt.blocks.iter().filter(|b| !b.insts.is_empty()).count();
         assert_eq!(non_empty_filt, 1, "multi_cond_filter must collapse into 1 branchless block: {:?}", mf_filt.blocks);
@@ -8182,7 +7382,7 @@ pub(crate) mod tests {
         // 2. Dual sequential half-diamond (`if x0 < mn { mn = x0 }; if x0 > mx { mx = x0 }`, with mn=100, mx=20):
         let mut mf_mm = MFunc {
             func_id: 1,
-            blocks: vec![
+            ..MFunc::test_new(vec![
                 MBlock {
                     insts: vec![
                         MInst::MovImm { dst: x1, is64: true, val: 100 },
@@ -8234,20 +7434,7 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_mm, true, true);
         assert_eq!(
@@ -8261,49 +7448,16 @@ pub(crate) mod tests {
         // 3. Full diamond (`if x0 == 7 { x2 = 42 } else { x2 = 99 }`):
         let mut mf_dia = MFunc {
             func_id: 2,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 7 },
                         MInst::BCond { cond: Cond::Eq, target: 1 },
                         MInst::Jump(2),
-                    ],
-                    succs: vec![1, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 42 }, MInst::Jump(3)],
-                    succs: vec![3],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 99 }, MInst::Jump(3)],
-                    succs: vec![3],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![1, 2]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 42 }, MInst::Jump(3)], vec![3]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 99 }, MInst::Jump(3)], vec![3]),
+                MBlock::test_new(vec![MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_dia, false, true);
         assert_eq!(
@@ -8317,18 +7471,13 @@ pub(crate) mod tests {
         // 4. ARM64 Linux ELF `COLD_SPLIT_MARKER` `.text.cold` BB tail splitting:
         let mf_lin_cold = MFunc {
             func_id: 3,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 1 },
                         MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x0, imm12: 1, shift12: false },
                         MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x0, imm12: 2, shift12: false },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1]),
                 MBlock {
                     insts: vec![
                         MInst::MovImm { dst: x1, is64: true, val: 1 },
@@ -8376,20 +7525,7 @@ pub(crate) mod tests {
                     loop_depth: 0,
                     is_cold: true,
                 },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            ])
         };
         let nf_lin = emit_mfunc_for_target(&mf_lin_cold, A64Target::Linux).expect("emit Linux cold split");
         assert!(
@@ -8400,31 +7536,13 @@ pub(crate) mod tests {
         // 5. Post-RA `AddSubImm(+1)` + `CSel` -> `Csinc` (deleting dead `AddSubImm`) & `AddSubImm + CmpImm(#0) + Cset(Eq)` -> `AddSubImmFlags + Cset`:
         let mut mf_cs_fold = MFunc {
             func_id: 4,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::AddSubImm { dst: x2, is64: true, is_sub: false, lhs: x1, imm12: 1, shift12: false },
                     MInst::AddSubImm { dst: x3, is64: true, is_sub: true, lhs: x0, imm12: 5, shift12: false },
                     MInst::CmpImm { is64: true, is_cmn: false, lhs: x3, imm12: 0 },
                     MInst::CSel { dst: x0, is64: true, op: CsOp::Csel, cond: Cond::Eq, tval: x2, fval: x1 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_cs_fold, false, true);
         assert!(
@@ -8473,14 +7591,9 @@ pub(crate) mod tests {
         //    into every arm, eliminating 1 taken `b bb_latch` per iteration and deleting dead latch block!):
         let mut mf_latch = MFunc {
             func_id: 6,
-            blocks: vec![
+            ..MFunc::test_new(vec![
                 // bb0 (entry): acc = x2 = 0, i = x1 (arg1 = n), jump to hdr (bb1)
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x2, is64: true, val: 0 }, MInst::Jump(1)],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                MBlock::test_new(vec![MInst::MovImm { dst: x2, is64: true, val: 0 }, MInst::Jump(1)], vec![1]),
                 // bb1 (loop hdr): tag = x1 & 3 -> arm0(bb2) / arm1(bb3) / arm2(bb4)
                 MBlock {
                     insts: vec![
@@ -8551,29 +7664,11 @@ pub(crate) mod tests {
                     is_cold: false,
                 },
                 // bb6 (exit): return acc
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x0, src: x2, class: RegClass::Gpr },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_latch, true, true);
         // `bb2` and `bb3` either tail-duplicate `bb5` (no `Jump(5)`!) or are completely eliminated by Wave 118
@@ -8597,13 +7692,8 @@ pub(crate) mod tests {
         // 8. Wave 112 Hot Loop-Backedge Polarity Inversion (`[BCond(Le, exit), Jump(hdr)] -> [BCond(Gt, hdr), Jump(exit)]`)!
         let mut mf_back = MFunc {
             func_id: 7,
-            blocks: vec![
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x2, is64: true, val: 0 }, MInst::Jump(1)],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![MInst::MovImm { dst: x2, is64: true, val: 0 }, MInst::Jump(1)], vec![1]),
                 MBlock {
                     insts: vec![
                         MInst::AluShift { dst: x2, is64: true, op: AluOp::Add, lhs: x2, rhs: x0, shift: ShiftKind::Lsl, amt: 0 },
@@ -8616,29 +7706,11 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x0, src: x2, class: RegClass::Gpr },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_back, true, true);
         assert!(
@@ -8653,14 +7725,9 @@ pub(crate) mod tests {
         //    ONCE to function entry and shrinks hot loop dispatch to 3 insns (`ldrsw + add + br`)!
         let mf_hjt = MFunc {
             func_id: 8,
-            blocks: vec![
+            ..MFunc::test_new(vec![
                 // bb0 (entry): acc = x2 = 0, jump to hdr(bb1)
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x2, is64: true, val: 0 }, MInst::Jump(1)],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                MBlock::test_new(vec![MInst::MovImm { dst: x2, is64: true, val: 0 }, MInst::Jump(1)], vec![1]),
                 // bb1 (loop hdr): tag = x1 & 3; canonical 5-entry jump table -> bb2/bb3/bb4/bb5/bb2
                 MBlock {
                     insts: vec![
@@ -8729,29 +7796,11 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x0, src: x2, class: RegClass::Gpr },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![]),
+            ])
         };
         let nf_hjt = emit_mfunc_for_target(&mf_hjt, A64Target::Macos).expect("emit hoisted jt adr");
         let w0_hjt = nf_hjt.words[0];
@@ -8848,8 +7897,7 @@ pub(crate) mod tests {
         // 2. Post-RA `Mul + Add/Sub -> MAdd/MSub` (with intervening inst) and `Mul + Neg -> MNeg`!
         let mut mf_madd = MFunc {
             func_id: 11,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     // x2 = x0 + x1; x9 = x0 * x1; x10 = x2 + 7; x3 = x10 - x9 -> msub x3, x0, x1, x10
                     MInst::AluShift { dst: x2, is64: true, op: AluOp::Add, lhs: x0, rhs: x1, shift: ShiftKind::Lsl, amt: 0 },
                     MInst::Mul { dst: x9, is64: true, lhs: x0, rhs: x1 },
@@ -8860,24 +7908,7 @@ pub(crate) mod tests {
                     MInst::IntUn { dst: x4, is64: true, op: IntUnOp::Neg, src: x9, bswap_16: false },
                     MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x3, rhs: x4, shift: ShiftKind::Lsl, amt: 0 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_madd, false, true);
         assert!(
@@ -8891,9 +7922,8 @@ pub(crate) mod tests {
         // 3. Post-RA `Cbz`/`Tbz` fusion: `And(1<<5)+Cbz`, `ShiftImm(Lsr, 4)+Tbz(3)`, `ShiftImm(Lsr, 63)+Cbz`!
         let mut mf_tbz = MFunc {
             func_id: 12,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         MInst::LogicImm {
                             dst: x9,
                             is64: true,
@@ -8908,44 +7938,12 @@ pub(crate) mod tests {
                         MInst::Cbz { reg: x9, is64: true, nonzero: true, target: 4 },
                         MInst::MovImm { dst: x0, is64: true, val: 1 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![2, 3, 4],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock { insts: vec![], succs: vec![], loop_depth: 0, is_cold: false },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 10 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 20 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 30 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![2, 3, 4]),
+                MBlock::test_new(vec![], vec![]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 10 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 20 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 30 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_tbz, false, true);
         let tbz_bits: Vec<u8> = mf_tbz.blocks[0]
@@ -8967,8 +7965,7 @@ pub(crate) mod tests {
         // 4. Gap-1..=3 interleaved two-struct `Ldr` hoisting (`2x ldp`) + out-of-order `Str` sinking (`stp`)!
         let mut mf_pair = MFunc {
             func_id: 13,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::LdrImm { dst: x2, size: MemSize::U64, base: x0, off: 0 },
                     MInst::LdrImm { dst: x4, size: MemSize::U64, base: x1, off: 0 },
                     MInst::LdrImm { dst: x3, size: MemSize::U64, base: x0, off: 8 },
@@ -8979,24 +7976,7 @@ pub(crate) mod tests {
                     MInst::StrImm { src: x5, size: MemSize::U64, base: x0, off: 8 },
                     MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x3, rhs: x5, shift: ShiftKind::Lsl, amt: 0 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_pair, false, true);
         let n_ldp = mf_pair.blocks[0].insts.iter().filter(|i| matches!(i, MInst::LdpImm { .. })).count();
@@ -9044,9 +8024,13 @@ pub(crate) mod tests {
         // 1. Cross-block `TlsAddr` CSE across `Call` (callee-saved `x19` survives `Call`!) + same-block `GlobalAddr` CSE:
         let mut mf_cse = MFunc {
             func_id: 14,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            has_calls: true,
+            frame_bytes: 32,
+            saved_gpr_mask: 1 << 0,
+            has_fp_lr: true,
+            frameless: false,
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         MInst::TlsAddr { dst: x19, tlv: 7 },
                         MInst::GlobalAddr { dst: x9, kind: GlobalKind::Data(3) },
                         MInst::GlobalAddr { dst: x1, kind: GlobalKind::Data(3) },
@@ -9063,35 +8047,13 @@ pub(crate) mod tests {
                             lpad_catch: false,
                         },
                         MInst::Jump(1),
-                    ],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![
+                    ], vec![1]),
+                MBlock::test_new(vec![
                         MInst::TlsAddr { dst: x1, tlv: 7 },
                         MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x0, rhs: x1, shift: ShiftKind::Lsl, amt: 0 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: true,
-            uses_fp: false,
-            frame_bytes: 32,
-            local_bytes: 0,
-            saved_gpr_mask: 1 << 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: true,
-            frameless: false,
+                    ], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_cse, false, true);
         let n_tls: usize = mf_cse
@@ -9114,42 +8076,23 @@ pub(crate) mod tests {
         let (x10, x11) = (VReg::phys(10), VReg::phys(11));
         let mut mf_tls_live = MFunc {
             func_id: 140,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            has_calls: true,
+            frame_bytes: 16,
+            has_fp_lr: true,
+            frameless: false,
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x9, src: x0, class: RegClass::Gpr },
                         MInst::ShiftImm { dst: x11, is64: true, kind: 1, lhs: x10, amt: 26 },
                         MInst::TlsAddr { dst: x0, tlv: 0 },
                         MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x0, rhs: x9, shift: ShiftKind::Lsl, amt: 0 },
                         MInst::Jump(1),
-                    ],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![
+                    ], vec![1]),
+                MBlock::test_new(vec![
                         MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x0, rhs: x11, shift: ShiftKind::Lsl, amt: 0 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: true,
-            uses_fp: false,
-            frame_bytes: 16,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: true,
-            frameless: false,
+                    ], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_tls_live, false, true);
         let all_tls_insts: Vec<&MInst> = mf_tls_live.blocks.iter().flat_map(|b| b.insts.iter()).collect();
@@ -9162,31 +8105,13 @@ pub(crate) mod tests {
         // 2. Post-RA `Extend(uxtw/sxtw) + AluShift(Add/Sub, lsl #3) -> AddExt` executed live on Apple Silicon MAP_JIT!
         let mut mf_ext = MFunc {
             func_id: 15,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::Extend { dst: x9, dst_64: true, src_bits: 32, signed: false, src: x1 },
                     MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x0, rhs: x9, shift: ShiftKind::Lsl, amt: 3 },
                     MInst::Extend { dst: x9, dst_64: true, src_bits: 32, signed: true, src: x1 },
                     MInst::AluShift { dst: x0, is64: true, op: AluOp::Sub, lhs: x0, rhs: x9, shift: ShiftKind::Lsl, amt: 2 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_ext, false, true);
         assert!(
@@ -9202,8 +8127,7 @@ pub(crate) mod tests {
         let (x2, x3) = (VReg::phys(2), VReg::phys(3));
         let mut mf_mem = MFunc {
             func_id: 16,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::LdrImm { dst: x2, size: MemSize::U64, base: x0, off: 0 },
                     MInst::LdrImm { dst: x3, size: MemSize::U64, base: x0, off: 0 }, // redundant -> Mov x3, x2!
                     MInst::AluShift { dst: x2, is64: true, op: AluOp::Add, lhs: x2, rhs: x3, shift: ShiftKind::Lsl, amt: 0 },
@@ -9211,24 +8135,7 @@ pub(crate) mod tests {
                     MInst::LdrImm { dst: x9, size: MemSize::U64, base: x0, off: 8 }, // forwarded from StrImm x1!
                     MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x2, rhs: x9, shift: ShiftKind::Lsl, amt: 0 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_mem, false, true);
         let n_ldr = mf_mem.blocks[0].insts.iter().filter(|i| matches!(i, MInst::LdrImm { .. })).count();
@@ -9240,8 +8147,7 @@ pub(crate) mod tests {
         let (v0, v1) = (VReg::phys(0), VReg::phys(1));
         let mut mf_simd = MFunc {
             func_id: 17,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     // `ldr x9, [x0, x1]; dup.2d v0, x9` -> `ldr d0, [x0, x1]; dup.2d v0, v0.d[0]`!
                     MInst::LdrReg { dst: x9, size: MemSize::U64, base: x0, idx: x1, scaled: false, ext: crate::isel::MemIdxExt::Lsl },
                     MInst::VecSplat { dst: v0, elem: crate::ir::VecElem::I64, src: x9 },
@@ -9253,24 +8159,7 @@ pub(crate) mod tests {
                     MInst::VecExtract { dst: x2, elem: crate::ir::VecElem::I64, vec: v0, lane: 1 },
                     MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x0, rhs: x2, shift: ShiftKind::Lsl, amt: 0 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_simd, false, true);
         assert!(
@@ -9356,37 +8245,28 @@ pub(crate) mod tests {
 
         let mf_sw2 = MFunc {
             func_id: 152,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            has_calls: true,
+            frame_bytes: 32,
+            saved_gpr_mask: 1 << 0,
+            // x19
+            saved_fpr_mask: 0,
+            has_fp_lr: true,
+            frameless: false,
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 1 },
                         MInst::Jump(2),
-                    ],
-                    succs: vec![1, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![
+                    ], vec![1, 2]),
+                MBlock::test_new(vec![
                         MInst::MovImm { dst: x0, is64: true, val: 42 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![
+                    ], vec![]),
+                MBlock::test_new(vec![
                         MInst::CmpImm { is64: true, lhs: x0, imm12: 1, is_cmn: false },
                         MInst::BCond { cond: Cond::Eq, target: 3 },
                         MInst::Jump(4),
-                    ],
-                    succs: vec![3, 4],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![
+                    ], vec![3, 4]),
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x19, src: x0, class: RegClass::Gpr },
                         MInst::Call {
                             target: MCallTarget::Direct(0),
@@ -9401,13 +8281,8 @@ pub(crate) mod tests {
                         },
                         MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x0, rhs: x19, shift: ShiftKind::Lsl, amt: 0 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![
+                    ], vec![]),
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x19, src: x0, class: RegClass::Gpr },
                         MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x0, imm12: 100, shift12: false },
                         MInst::Call {
@@ -9423,25 +8298,8 @@ pub(crate) mod tests {
                         },
                         MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x0, rhs: x19, shift: ShiftKind::Lsl, amt: 0 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: true,
-            uses_fp: false,
-            frame_bytes: 32,
-            local_bytes: 0,
-            saved_gpr_mask: 1 << 0, // x19
-            saved_fpr_mask: 0,
-            has_fp_lr: true,
-            frameless: false,
+                    ], vec![]),
+            ])
         };
         let (pro_sw2, bare_sw2) =
             detect_entry_shrink_wrap_a64(&mf_sw2, A64Target::Macos).expect("2-guard non-cold shrink-wrap must fire");
@@ -9458,9 +8316,8 @@ pub(crate) mod tests {
         let enc_bit2 = crate::isel::encode_logical_imm(4, true).unwrap();
         let mut mf_bf = MFunc {
             func_id: 153,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         // 3a. `and x9, x0, #8; cmp x9, #0; b.ne bb1` -> `tbnz x0, #3, bb1` (3i -> 1i!)
                         MInst::LogicImm { dst: x9, is64: true, op: AluOp::And, lhs: x0, enc: enc_bit3 },
                         MInst::CmpImm { is64: true, lhs: x9, imm12: 0, is_cmn: false },
@@ -9481,49 +8338,12 @@ pub(crate) mod tests {
                         MInst::CmpImm { is64: true, lhs: x9, imm12: 0, is_cmn: false },
                         MInst::CSel { dst: x0, is64: true, op: CsOp::Csel, cond: Cond::Ne, tval: x2, fval: x1 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![1, 2, 3, 4],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 11 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 22 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 33 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 44 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![1, 2, 3, 4]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 11 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 22 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 33 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 44 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_bf, false, true);
         let b0 = &mf_bf.blocks[0].insts;
@@ -9558,20 +8378,7 @@ pub(crate) mod tests {
         z_insts.push(MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 });
         let mut mf_z = MFunc {
             func_id: 154,
-            blocks: vec![MBlock { insts: z_insts, succs: vec![], loop_depth: 0, is_cold: false }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            ..MFunc::test_new(vec![MBlock::test_new(z_insts, vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_z, false, true);
         let zi = &mf_z.blocks[0].insts;
@@ -9793,8 +8600,7 @@ pub(crate) mod tests {
         // 1. Non-adjacent `ldp q, q` / `stp q, q` across NEON ALU + redundant `orr v.16b` copy-prop & def-retarget!
         let mut mf_vec = MFunc {
             func_id: 170,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::LdrImm { dst: v0, size: MemSize::V128, base: x0, off: 0 },
                     MInst::Mov { dst: v4, src: v0, class: RegClass::Vec },
                     MInst::VecBin { dst: v5, elem: VecElem::F32, op: VecBinOp::FAdd, lhs: v4, rhs: v4 },
@@ -9807,24 +8613,7 @@ pub(crate) mod tests {
                     MInst::StrImm { src: v8, size: MemSize::V128, base: x1, off: 32 },
                     MInst::MovImm { dst: x0, is64: true, val: 1 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_vec, false, true);
         let vi = &mf_vec.blocks[0].insts;
@@ -9845,8 +8634,7 @@ pub(crate) mod tests {
         // 2. Scalar `F64` non-adjacent `ldp d, d` + `stp d, d` + redundant `fmov d, d` elimination!
         let mut mf_fp = MFunc {
             func_id: 171,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::LdrImm { dst: v0, size: MemSize::F64, base: x0, off: 0 },
                     MInst::Mov { dst: v4, src: v0, class: RegClass::Fpr },
                     MInst::FltBin { dst: v5, is64: true, op: FltBinOp::FAdd, lhs: v4, rhs: v4 },
@@ -9859,24 +8647,7 @@ pub(crate) mod tests {
                     MInst::StrImm { src: v7, size: MemSize::F64, base: x1, off: 16 },
                     MInst::MovImm { dst: x0, is64: true, val: 2 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_fp, false, true);
         let fi = &mf_fp.blocks[0].insts;
@@ -9891,7 +8662,7 @@ pub(crate) mod tests {
         // 3. 16-byte hot loop-header alignment on a call-free > 6-insn loop with `loop_depth == 0` fallthrough preheader!
         let mf_align = MFunc {
             func_id: 172,
-            blocks: vec![
+            ..MFunc::test_new(vec![
                 MBlock {
                     insts: vec![MInst::MovImm { dst: x9, is64: true, val: 0 }], // pc=1 mod 4 -> needs 3 NOPs!
                     succs: vec![1],
@@ -9915,20 +8686,7 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            ])
         };
         let nf_align = emit_mfunc_for_target(&mf_align, A64Target::Macos).expect("emit w117 align");
         assert_eq!(
@@ -9944,9 +8702,8 @@ pub(crate) mod tests {
         let enc_ff = crate::isel::encode_logical_imm(0xFF, false).unwrap();
         let mut mf_cbz = MFunc {
             func_id: 173,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         // Path A: `ldrb w9, [x0]; and w9, w9, #0xF0; tst w9, #0xFF; b.eq bb1` -> `cbz w9, bb1`!
                         MInst::LdrImm { dst: x9, size: MemSize::U8, base: x0, off: 0 },
                         MInst::LogicImm { dst: x9, is64: false, op: AluOp::And, lhs: x9, enc: enc_f0 },
@@ -9957,37 +8714,10 @@ pub(crate) mod tests {
                         MInst::Cbz { reg: x9, is64: false, nonzero: false, target: 2 },
                         MInst::MovImm { dst: x0, is64: true, val: 30 },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![1, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 10 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 20 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![1, 2]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 10 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 20 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_cbz, false, true);
         let ci = &mf_cbz.blocks[0].insts;
@@ -10044,8 +8774,7 @@ pub(crate) mod tests {
         // 1. Post-RA shifted-register ALU/Cmp/Tst + scaled-register `LdrReg`/`StrReg` folding (`2i -> 1i`!):
         let mut mf_sh = MFunc {
             func_id: 180,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     // `lsl x9, x1, #3; ldr x2, [x0, x9]` -> `ldr x2, [x0, x1, lsl #3]`
                     MInst::ShiftImm { dst: x9, is64: true, kind: 0, lhs: x1, amt: 3 },
                     MInst::LdrReg { dst: x2, size: MemSize::U64, base: x0, idx: x9, scaled: false, ext: crate::isel::MemIdxExt::Lsl },
@@ -10068,24 +8797,7 @@ pub(crate) mod tests {
                     MInst::StrReg { src: x3, size: MemSize::U64, base: x0, idx: x9, scaled: false, ext: crate::isel::MemIdxExt::Lsl },
                     MInst::Mov { dst: x0, src: x3, class: RegClass::Gpr },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_sh, false, true);
         let shi = &mf_sh.blocks[0].insts;
@@ -10104,55 +8816,22 @@ pub(crate) mod tests {
         //    (b) 2-op pure GPR full diamond: `if x0 < 10 { x0 = x1 + 5 } else { x0 = x1 * x1 }`
         let mut mf_d1 = MFunc {
             func_id: 181,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 10 },
                         MInst::BCond { cond: Cond::Lo, target: 1 },
                         MInst::Jump(2),
-                    ],
-                    succs: vec![1, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![
+                    ], vec![1, 2]),
+                MBlock::test_new(vec![
                         MInst::AddSubImm { dst: x0, is64: true, is_sub: false, lhs: x1, imm12: 5, shift12: false },
                         MInst::Jump(3),
-                    ],
-                    succs: vec![3],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![
+                    ], vec![3]),
+                MBlock::test_new(vec![
                         MInst::Mul { dst: x0, is64: true, lhs: x1, rhs: x1 },
                         MInst::Jump(3),
-                    ],
-                    succs: vec![3],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![3]),
+                MBlock::test_new(vec![MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_d1, false, true);
         assert!(
@@ -10166,32 +8845,14 @@ pub(crate) mod tests {
         // 3. Engine 2 `imm12 > 31` `ccmp` chain (`x == 97 || x == 101`, ASCII `'a' | 'e'` -> `cmp + mov + ccmp + cset`!):
         let mut mf_cc = MFunc {
             func_id: 182,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 97 },
                     MInst::Cset { dst: x9, cond: Cond::Eq },
                     MInst::CmpImm { is64: true, is_cmn: false, lhs: x0, imm12: 101 },
                     MInst::Cset { dst: x10, cond: Cond::Eq },
                     MInst::AluShift { dst: x0, is64: true, op: AluOp::Orr, lhs: x9, rhs: x10, shift: ShiftKind::Lsl, amt: 0 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_cc, false, true);
         assert!(
@@ -10223,37 +8884,21 @@ pub(crate) mod tests {
 
         let mut mf_lp = MFunc {
             func_id: 183,
-            blocks: Vec::new(),
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
             has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
             frameless: false,
+            ..MFunc::test_new(Vec::new())
         };
         let v_n = mf_lp.new_vreg(RegClass::Gpr);
         let v_acc = mf_lp.new_vreg(RegClass::Gpr);
         let v_vec = mf_lp.new_vreg(RegClass::Vec);
         let v_tmp = mf_lp.new_vreg(RegClass::Gpr);
         mf_lp.blocks = vec![
-            MBlock {
-                insts: vec![
+            MBlock::test_new(vec![
                     MInst::Mov { dst: v_n, src: x0, class: RegClass::Gpr },
                     MInst::Mov { dst: v_acc, src: x1, class: RegClass::Gpr },
                     MInst::VecSplat { dst: v_vec, elem: crate::ir::VecElem::I64, src: v_acc },
                     MInst::Jump(1),
-                ],
-                succs: vec![1],
-                loop_depth: 0,
-                is_cold: false,
-            },
+                ], vec![1]),
             MBlock {
                 // Hot loop body (`loop_depth = 1`, `is_cold = false`): triggers cold call ONLY when `v_n == 2`!
                 insts: vec![
@@ -10357,7 +9002,7 @@ pub(crate) mod tests {
         // 1. Exact `#2937` `struct32_eq_scan` hot loop pattern: returns `1` iff `[x0..x0+32] == [x1..x1+32]` and advances `x0 += 32`.
         let mut mf_scan = MFunc {
             func_id: 184,
-            blocks: vec![MBlock {
+            ..MFunc::test_new(vec![MBlock {
                 insts: vec![
                     // Load needle halves into v19 (lo) and v18 (hi).
                     MInst::LdrImm { dst: v19, size: MemSize::V128, base: x1, off: 0 },
@@ -10385,20 +9030,7 @@ pub(crate) mod tests {
                 succs: vec![],
                 loop_depth: 1,
                 is_cold: false,
-            }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            }])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_scan, true, true);
         assert!(
@@ -10413,7 +9045,7 @@ pub(crate) mod tests {
         // 2. Same-reg non-post `LdrImm(q16, [x0, #32]) ... LdrImm(q16, [x0, #48])` -> `LdpImm(V128, #32)` + ZERO `mov`!
         let mut mf_unroll = MFunc {
             func_id: 185,
-            blocks: vec![MBlock {
+            ..MFunc::test_new(vec![MBlock {
                 insts: vec![
                     MInst::LdrImm { dst: v19, size: MemSize::V128, base: x1, off: 0 },
                     MInst::LdrImm { dst: v18, size: MemSize::V128, base: x1, off: 16 },
@@ -10430,20 +9062,7 @@ pub(crate) mod tests {
                 succs: vec![],
                 loop_depth: 1,
                 is_cold: false,
-            }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            }])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_unroll, true, true);
         assert!(
@@ -10458,7 +9077,7 @@ pub(crate) mod tests {
         // 3. `StrPost + StrImm -> StpPost`: copies 32 bytes from `[x1]` into `[x0]` and returns `x0 + 32`.
         let mut mf_stp = MFunc {
             func_id: 186,
-            blocks: vec![MBlock {
+            ..MFunc::test_new(vec![MBlock {
                 insts: vec![
                     MInst::LdpImm { dst1: v0, dst2: v1, size: MemSize::V128, base: x1, off: 0 },
                     MInst::StrImm { src: v0, size: MemSize::V128, base: x0, off: 0 },
@@ -10471,20 +9090,7 @@ pub(crate) mod tests {
                 succs: vec![],
                 loop_depth: 1,
                 is_cold: false,
-            }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            }])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_stp, false, true);
         assert!(
@@ -10589,8 +9195,7 @@ pub(crate) mod tests {
         //      stores result at `(arr + 24)[-1i32]` via `Extend(SExt32)+StrReg -> StrReg(Sxtw,#3)`, returns result.
         let mut mf_peep = MFunc {
             func_id: 188,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     // `add x9, x0, w1, uxtw #3; ldr x2, [x9]` -> `ldr x2, [x0, w1, uxtw #3]`!
                     MInst::AddExt { dst: x9, is_sub: false, lhs: x0, rhs: x1, ext: ExtKind::Uxtw, shift: 3 },
                     MInst::LdrImm { dst: x2, size: MemSize::U64, base: x9, off: 0 },
@@ -10620,24 +9225,7 @@ pub(crate) mod tests {
                     MInst::StrReg { src: x3, size: MemSize::U64, base: x0, idx: x10, scaled: true, ext: MemIdxExt::Lsl },
                     MInst::Mov { dst: x0, src: x3, class: RegClass::Gpr },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_peep, true, true);
         let pi = &mf_peep.blocks[0].insts;
@@ -10690,9 +9278,8 @@ pub(crate) mod tests {
         let enc_ff = crate::isel::encode_logical_imm(0xFF, true).unwrap();
         let mut mf_ands = MFunc {
             func_id: 189,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         // `and x2, x0, #0xFF; cmp x2, #0; csel x2, x1, x2, eq` -> `ands x2, x0, #0xFF; csel ...` (x2 LIVE!)
                         MInst::LogicImm { dst: x2, is64: true, op: AluOp::And, lhs: x0, enc: enc_ff },
                         MInst::CmpImm { is64: true, is_cmn: false, lhs: x2, imm12: 0 },
@@ -10705,11 +9292,7 @@ pub(crate) mod tests {
                         MInst::AluShift { dst: x2, is64: true, op: AluOp::Add, lhs: x2, rhs: x9, shift: ShiftKind::Lsl, amt: 0 },
                         MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 2 },
                         MInst::Jump(1),
-                    ],
-                    succs: vec![1, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1, 2]),
                 MBlock {
                     // Popcnt bit-clear loop: `x10 = x0 - 1; x0 = x0 & x10; x2 += 1; if x0 != 0 goto bb1`
                     insts: vec![
@@ -10723,29 +9306,11 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x0, src: x2, class: RegClass::Gpr },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_ands, true, true);
         assert!(
@@ -10768,13 +9333,8 @@ pub(crate) mod tests {
         const FX_K: u64 = 0x517c_c1b7_2722_0a95;
         let mut mf_hoist = MFunc {
             func_id: 190,
-            blocks: vec![
-                MBlock {
-                    insts: vec![MInst::Jump(1)],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![MInst::Jump(1)], vec![1]),
                 MBlock {
                     insts: vec![
                         MInst::MovImm { dst: x9, is64: true, val: FX_K },
@@ -10788,26 +9348,8 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-                MBlock {
-                    insts: vec![MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                MBlock::test_new(vec![MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_hoist, true, true);
         assert!(
@@ -10825,25 +9367,15 @@ pub(crate) mod tests {
         const MASK_K: u64 = 0x0001_00FF;
         let mut mf_sib = MFunc {
             func_id: 193,
-            blocks: vec![
+            ..MFunc::test_new(vec![
                 // bb0: if n < 4 goto bb1 (small preheader -> tail) else goto bb2 (4x main loop)
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::CmpImm { is64: true, is_cmn: false, lhs: x1, imm12: 4 },
                         MInst::BCond { cond: Cond::Lo, target: 1 },
                         MInst::Jump(2),
-                    ],
-                    succs: vec![1, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1, 2]),
                 // bb1 (`loop_depth = 0`, sole outside pred of `bb3`!): jumps directly to `bb3`.
-                MBlock {
-                    insts: vec![MInst::Jump(3)],
-                    succs: vec![3],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                MBlock::test_new(vec![MInst::Jump(3)], vec![3]),
                 // bb2 (`loop_depth = 1`, sibling main loop!): clobbers x11, does n -= 4, exits into `bb3` when n < 4!
                 MBlock {
                     insts: vec![
@@ -10872,26 +9404,8 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-                MBlock {
-                    insts: vec![MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                MBlock::test_new(vec![MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_sib, true, true);
         assert!(
@@ -10949,8 +9463,7 @@ pub(crate) mod tests {
         // 1. `ld1r` fused load+broadcast for I8, I16, I32, and F64 (`fn(p8, p16, p32, p64) -> u64`)!
         let mut mf_ld1r = MFunc {
             func_id: 191,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     // `ldrb w9, [x0]; dup v0.16b, w9` -> `ld1r {v0.16b}, [x0]`
                     MInst::LdrImm { dst: x9, size: MemSize::U8, base: x0, off: 0 },
                     MInst::VecSplat { dst: v0, elem: VecElem::I8, src: x9 },
@@ -10971,24 +9484,7 @@ pub(crate) mod tests {
                     MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x0, rhs: x10, shift: ShiftKind::Lsl, amt: 0 },
                     MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x0, rhs: x11, shift: ShiftKind::Lsl, amt: 0 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_ld1r, true, true);
         let li = &mf_ld1r.blocks[0].insts;
@@ -11004,8 +9500,7 @@ pub(crate) mod tests {
         let enc_7f = crate::isel::encode_logical_imm(0x7F, true).unwrap();
         let mut mf_zext = MFunc {
             func_id: 192,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     // `lsr x9, x0, #5; and x9, x9, #0x3F` -> 1-insn `ubfx x9, x0, #5, #6`
                     MInst::ShiftImm { dst: x9, is64: true, kind: 1, lhs: x0, amt: 5 },
                     MInst::LogicImm { dst: x9, is64: true, op: AluOp::And, lhs: x9, enc: enc_3f },
@@ -11020,24 +9515,7 @@ pub(crate) mod tests {
                     MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x9, rhs: x10, shift: ShiftKind::Lsl, amt: 0 },
                     MInst::AluShift { dst: x0, is64: true, op: AluOp::Add, lhs: x0, rhs: x11, shift: ShiftKind::Lsl, amt: 0 },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_zext, true, true);
         let zi = &mf_zext.blocks[0].insts;
@@ -11094,17 +9572,12 @@ pub(crate) mod tests {
         // 1. In-loop `is_cold` (`loop_depth = 1`) `I-07` slow_bb MUST split into `COLD_SPLIT_MARKER`!
         let mf_loop_cold = MFunc {
             func_id: 201,
-            blocks: vec![
+            ..MFunc::test_new(vec![
                 // bb0: entry -> bb1
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::MovImm { dst: x9, is64: true, val: 0 },
                         MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 2 },
-                    ],
-                    succs: vec![1, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1, 2]),
                 // bb1: hot loop body (`loop_depth = 1`), branches to cold `slow_bb` (bb3, `loop_depth = 1, is_cold = true`)
                 // when `(x0 & 1) != 0`!
                 MBlock {
@@ -11119,15 +9592,10 @@ pub(crate) mod tests {
                     is_cold: false,
                 },
                 // bb2: hot exit
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x0, src: x9, class: RegClass::Gpr },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![]),
                 // bb3: cold in-loop slow path (`loop_depth = 1, is_cold = true`) -> updates x9 += 100 and rejoins bb1!
                 MBlock {
                     insts: vec![
@@ -11141,20 +9609,7 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: true,
                 },
-            ],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            ])
         };
         let nf_loop_cold = emit_mfunc_for_target(&mf_loop_cold, A64Target::Macos).expect("emit w122 loop_cold");
         assert!(
@@ -11165,10 +9620,9 @@ pub(crate) mod tests {
         // 2. Dense jump table (6 arms) WITH a cold target arm (`bb6: is_cold = true`) MUST STILL split cleanly!
         let mf_jt_cold = MFunc {
             func_id: 202,
-            blocks: vec![
+            ..MFunc::test_new(vec![
                 // bb0: bounds check `x0 >= 5 -> bb6 (cold)`, else jump table `[1,2,3,4,5,6]`!
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::CmpImm { is64: true, lhs: x0, imm12: 6, is_cmn: false },
                         MInst::BCond { cond: Cond::Hs, target: 6 },
                         // Jump-table pseudo-sequence recognized by `detect_jump_table`:
@@ -11179,41 +9633,12 @@ pub(crate) mod tests {
                         MInst::Jump(5),
                         MInst::Jump(6),
                         MInst::Trap,
-                    ],
-                    succs: vec![1, 2, 3, 4, 5, 6],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 10 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 20 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 30 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 40 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-                MBlock {
-                    insts: vec![MInst::MovImm { dst: x0, is64: true, val: 50 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1, 2, 3, 4, 5, 6]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 10 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 20 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 30 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 40 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
+                MBlock::test_new(vec![MInst::MovImm { dst: x0, is64: true, val: 50 }, MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 }], vec![]),
                 // bb6: cold arm targeted BOTH by `b.hs 6` AND jump-table arm #5!
                 MBlock {
                     insts: vec![
@@ -11226,20 +9651,7 @@ pub(crate) mod tests {
                     loop_depth: 0,
                     is_cold: true,
                 },
-            ],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            ])
         };
         let nf_jt_cold = emit_mfunc_for_target(&mf_jt_cold, A64Target::Macos).expect("emit w122 jt_cold");
         assert!(
@@ -11252,20 +9664,19 @@ pub(crate) mod tests {
         //    while `v_lp` (in `live_in[lp]`) is placed in callee-saved `x19..x28`!
         let mut mf_lpad_wrap = MFunc {
             func_id: 203,
-            blocks: vec![
+            vreg_class: vec![RegClass::Gpr; 3],
+            vreg_hint: vec![0, 1, 2],
+            has_calls: true,
+            frameless: false,
+            ..MFunc::test_new(vec![
                 // bb0 (hot): v0 = x0, v1 = x1; if v0 == 0 -> bb1 (cold call w/ lpad bb3) else -> bb2 (hot merge)
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Mov { dst: VReg(0), src: x0, class: RegClass::Gpr },
                         MInst::Mov { dst: VReg(1), src: x1, class: RegClass::Gpr },
                         MInst::Mov { dst: VReg(2), src: x2, class: RegClass::Gpr },
                         MInst::Cbz { reg: VReg(0), is64: true, nonzero: false, target: 1 },
                         MInst::Jump(2),
-                    ],
-                    succs: vec![1, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1, 2]),
                 // bb1 (cold): Call with `lpad: Some(3)` (never taken in normal exec) -> Jump(2)
                 MBlock {
                     insts: vec![
@@ -11287,8 +9698,7 @@ pub(crate) mod tests {
                     is_cold: true,
                 },
                 // bb2 (hot merge): returns v1 + v2 (both live across bb1 on normal path)
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::AluShift {
                             dst: x0,
                             is64: true,
@@ -11299,11 +9709,7 @@ pub(crate) mod tests {
                             amt: 0,
                         },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![]),
                 // bb3 (cold landing pad): ONLY reads `v1` (`v2` is NOT in `live_in[3]`)!
                 MBlock {
                     insts: vec![
@@ -11314,20 +9720,7 @@ pub(crate) mod tests {
                     loop_depth: 0,
                     is_cold: true,
                 },
-            ],
-            vreg_class: vec![RegClass::Gpr; 3],
-            vreg_hint: vec![0, 1, 2],
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: true,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: false,
+            ])
         };
         crate::regalloc::allocate(&mut mf_lpad_wrap).expect("regalloc lpad wrap");
         // Verify bb1 wrapped a caller-saved GPR (`v2`) via `StrSpill`/`LdrSpill` around the `lpad: Some(3)` call,
@@ -11347,17 +9740,12 @@ pub(crate) mod tests {
         // 4. Single-word `MovImm(#100)` hoisted out of a 2-succ guard preheader hot loop (`nu_value_filter_sum`!)
         let mut mf_hoist1 = MFunc {
             func_id: 204,
-            blocks: vec![
+            ..MFunc::test_new(vec![
                 // bb0 (2-succ guard preheader!): `cbz x0, bb2; // fallthrough to bb1`
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::MovImm { dst: x9, is64: true, val: 0 },
                         MInst::Cbz { reg: x0, is64: true, nonzero: false, target: 2 },
-                    ],
-                    succs: vec![1, 2],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1, 2]),
                 // bb1 (hot loop): loads `mov x10, #100` every iter -> MUST hoist into bb0!
                 MBlock {
                     insts: vec![
@@ -11378,29 +9766,11 @@ pub(crate) mod tests {
                     loop_depth: 1,
                     is_cold: false,
                 },
-                MBlock {
-                    insts: vec![
+                MBlock::test_new(vec![
                         MInst::Mov { dst: x0, src: x9, class: RegClass::Gpr },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
-            ],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                    ], vec![]),
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_hoist1, true, true);
         assert!(
@@ -11415,9 +9785,8 @@ pub(crate) mod tests {
         // 5. Same-base disjoint-offset `StrImm` -> `LdrImm` forwarding + `ShiftImm(Lsr, #26) + Cbnz` -> `TstImm + BCond(Ne)`!
         let mut mf_mem_tst = MFunc {
             func_id: 205,
-            blocks: vec![
-                MBlock {
-                    insts: vec![
+            ..MFunc::test_new(vec![
+                MBlock::test_new(vec![
                         // Store `[x0, #0] = x1`, then disjoint `[x0, #8] = x2`, then reload `[x0, #0]` (forwarded -> 0 loads!)
                         MInst::StrImm { src: x1, size: MemSize::U64, base: x0, off: 0 },
                         MInst::StrImm { src: x2, size: MemSize::U64, base: x0, off: 8 },
@@ -11437,11 +9806,7 @@ pub(crate) mod tests {
                         MInst::Cbz { reg: x12, is64: true, nonzero: true, target: 1 },
                         MInst::Mov { dst: x0, src: x11, class: RegClass::Gpr },
                         MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                    ],
-                    succs: vec![1],
-                    loop_depth: 0,
-                    is_cold: false,
-                },
+                    ], vec![1]),
                 MBlock {
                     insts: vec![
                         MInst::MovImm { dst: x0, is64: true, val: 777 },
@@ -11451,20 +9816,7 @@ pub(crate) mod tests {
                     loop_depth: 0,
                     is_cold: true,
                 },
-            ],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+            ])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_mem_tst, true, true);
         let b0i = &mf_mem_tst.blocks[0].insts;
@@ -11593,8 +9945,7 @@ pub(crate) mod tests {
         // 2. `peep_a64` `AddSubImm + LdrImm` base-offset folding -> `LdpImm` (0 `AddSubImm`, 1 single `LdpImm`!)
         let mut mf_fold = MFunc {
             func_id: 210,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::AddSubImm { dst: x9, is64: true, is_sub: false, lhs: x0, imm12: 8, shift12: false },
                     MInst::LdrImm { dst: x10, size: MemSize::U64, base: x0, off: 0 },
                     MInst::LdrImm { dst: x11, size: MemSize::U64, base: x9, off: 0 },
@@ -11610,24 +9961,7 @@ pub(crate) mod tests {
                     MInst::StrImm { src: VReg::phys(12), size: MemSize::U64, base: x9, off: 8 },
                     MInst::Mov { dst: x0, src: VReg::phys(12), class: RegClass::Gpr },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_fold, true, true);
         let fi = &mf_fold.blocks[0].insts;
@@ -11759,8 +10093,7 @@ pub(crate) mod tests {
         // 2. Swapped-operand `cmp x0, x1; cset w10, lo; cmp x1, x0; cset w9, lo; sub w0, w10, w9`:
         let mut mf_ord = MFunc {
             func_id: 1,
-            blocks: vec![MBlock {
-                insts: vec![
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::CmpReg { is64: false, lhs: x0, rhs: x1, shift: ShiftKind::Lsl, amt: 0 },
                     MInst::Cset { dst: x10, cond: Cond::Lo },
                     MInst::CmpReg { is64: false, lhs: x1, rhs: x0, shift: ShiftKind::Lsl, amt: 0 },
@@ -11775,24 +10108,7 @@ pub(crate) mod tests {
                         amt: 0,
                     },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            saved_fpr_mask: 0,
-            has_fp_lr: false,
-            frameless: true,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_ord, true, true);
         let cmp_cnt = mf_ord.blocks[0]
@@ -11809,8 +10125,14 @@ pub(crate) mod tests {
         let x3 = VReg::phys(3);
         let mut mf_combo = MFunc {
             func_id: 2,
-            blocks: vec![MBlock {
-                insts: vec![
+            has_calls: true,
+            uses_fp: true,
+            frame_bytes: 64,
+            local_bytes: 32,
+            saved_gpr_mask: 0b00_0000_1111, // x19..=x22 (2 pairs = 32B)
+            has_fp_lr: true,
+            frameless: false,
+            ..MFunc::test_new(vec![MBlock::test_new(vec![
                     MInst::Mov { dst: x19, src: x0, class: RegClass::Gpr },
                     MInst::Mov { dst: x21, src: x0, class: RegClass::Gpr },
                     MInst::LoadStackParam { dst: x9, size: MemSize::U64, off: 0 },
@@ -11865,24 +10187,7 @@ pub(crate) mod tests {
                         amt: 0,
                     },
                     MInst::Ret { ret_gpr_mask: 1, ret_fpr_mask: 0 },
-                ],
-                succs: vec![],
-                loop_depth: 0,
-                is_cold: false,
-            }],
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: true,
-            uses_fp: true,
-            frame_bytes: 64,
-            local_bytes: 32,
-            saved_gpr_mask: 0b00_0000_1111, // x19, x20, x21, x22 (2 pairs = 32B)
-            saved_fpr_mask: 0,
-            has_fp_lr: true,
-            frameless: false,
+                ], vec![])])
         };
         crate::peep_a64::run_with_opts_for_target(&mut mf_combo, true, true);
         let ci = &mf_combo.blocks[0].insts;

@@ -3586,3 +3586,78 @@ fn zerocopy_impl_inside_const_block_expands_const_arg_macro() {
         "const_args still contain unexpanded ident_id!: const_args={const_args:?} e_macros={e_macros:?}"
     );
 }
+
+#[test]
+fn n0_future_derive_default_helper_preserved_across_pin_project_attr() {
+    use concorde_expand::procmacro::{ATTR, PmDecl, PmHost, PmOut, PmServices, PmSpan, PmTok, stub_text};
+    use std::sync::{Arc, Mutex};
+
+    let pm_decls = vec![
+        PmDecl { name: "pin_project".into(), kind: ATTR, index: 0, attrs: vec![] },
+        PmDecl { name: "pin_project_inner".into(), kind: ATTR, index: 1, attrs: vec![] },
+    ];
+    let pm_src = stub_text(&pm_decls);
+    let app_src = r#"
+        use pm_pin::{pin_project, pin_project_inner};
+
+        #[derive(Default, Debug)]
+        #[pin_project]
+        pub enum MaybeFuture<T> {
+            Some(T),
+            #[default]
+            None,
+        }
+
+        // Negative case: `#[default]` without `#[derive(Default)]` must still be rejected.
+        pub enum MissingDefaultDerive {
+            #[default]
+            A,
+        }
+    "#;
+
+    let (mut ex, mut syn) = multi_crate_pm(
+        &[&pm_src, app_src],
+        &[("pm_pin", 2021, 0, &[]), ("app", 2021, 1, &[("pm_pin", 0)])],
+    );
+
+    struct PinHost;
+    impl PmHost for PinHost {
+        fn expand(
+            &mut self,
+            index: u32,
+            globals: [PmSpan; 3],
+            _attr: Option<&[PmTok]>,
+            input: &[PmTok],
+            cx: &mut dyn PmServices,
+        ) -> Result<PmOut, String> {
+            match index {
+                // First attr macro chains through a second attr macro (matching `pin-project` -> `__private::pin_project`).
+                0 => {
+                    let mut out = cx.lex("#[pm_pin::pin_project_inner]", globals[1])?;
+                    out.extend_from_slice(input);
+                    Ok(PmOut { tokens: Ok(out), diags: vec![] })
+                }
+                // Second attr macro re-emits the enum preserving `#[default]` on `None` (without `#[derive(Default)]`).
+                1 => Ok(PmOut { tokens: Ok(input.to_vec()), diags: vec![] }),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let mut pm_crates = concorde_cpu::FxMap::default();
+    pm_crates.insert(0u16, pm_decls);
+    ex.pm_setup(Arc::new(Mutex::new(Box::new(PinHost))), pm_crates);
+    ex.check_names_from(1);
+    ex.start();
+    ex.run(&mut syn, 32).unwrap();
+    assert!(ex.syntax_errors.is_empty(), "syntax errors: {:?}", ex.syntax_errors);
+    assert!(ex.diags.is_empty(), "expand diags: {:?}", ex.diags);
+
+    let unknown = ex.unknown_names(false, None);
+    assert_eq!(
+        unknown.len(),
+        1,
+        "expected exactly 1 unknown attr (only on MissingDefaultDerive, NOT MaybeFuture): {unknown:?}"
+    );
+    assert!(unknown[0].1.contains("cannot find attribute `default`"), "unexpected diag: {:?}", unknown[0]);
+}

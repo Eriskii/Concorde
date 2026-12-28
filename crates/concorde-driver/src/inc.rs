@@ -17,15 +17,10 @@ pub const CPACK_MAGIC: &[u8; 6] = b"CCPK\x00\x01";
 /// Binary magic header for `.cinc` incremental session state files (v4: multi-crate `own_krates` + fast output hash).
 pub const CINC_MAGIC: &[u8; 6] = b"CINC\x00\x04";
 
-/// Tagged payload section IDs inside a `.cpack` container (populated by Wave 58 end-to-end fusion).
-#[allow(dead_code)]
+/// Tagged payload section IDs inside a `.cpack` container.
 pub const SECTION_FRONT_SNAPSHOT: u8 = 1;
-#[allow(dead_code)]
+#[cfg(test)]
 pub const SECTION_CHECKED_PACK: u8 = 2;
-#[allow(dead_code)]
-pub const SECTION_PRIOR_PACK: u8 = 3;
-#[allow(dead_code)]
-pub const SECTION_PATCH_MAP: u8 = 4;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -831,15 +826,14 @@ pub struct IncSession {
     pub patch_map: Option<PathBuf>,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NoOpCheck {
     Hit(Vec<PathBuf>),
     Miss { changed: Vec<PathBuf>, reason: &'static str },
 }
 
-/// High-level incremental build plan (Wave 57 executes `NoOp` directly; Wave 58/59 hook `BodyDelta` & `FromPrefix`).
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionPlan {
     NoOp(Vec<PathBuf>),
@@ -885,7 +879,6 @@ impl IncSession {
         w.0
     }
 
-    #[allow(dead_code)]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < CINC_MAGIC.len() || &bytes[..CINC_MAGIC.len()] != CINC_MAGIC {
             return Err("invalid incremental session magic".into());
@@ -1597,13 +1590,11 @@ pub fn record_check_success(
 }
 
 /// Kind of `.cpack` binary container.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PackKind {
     Std = 1,
     Library = 2,
-    Frontier = 3,
 }
 
 impl PackKind {
@@ -1611,7 +1602,6 @@ impl PackKind {
         match v {
             1 => Ok(Self::Std),
             2 => Ok(Self::Library),
-            3 => Ok(Self::Frontier),
             _ => Err(format!("unknown .cpack kind: {v}")),
         }
     }
@@ -1666,7 +1656,6 @@ impl PackFile {
         w.0
     }
 
-    #[allow(dead_code)]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < CPACK_MAGIC.len() || &bytes[..CPACK_MAGIC.len()] != CPACK_MAGIC {
             return Err("invalid .cpack magic header (expected CCPK v1)".into());
@@ -1723,7 +1712,6 @@ impl PackFile {
         write_atomic(path, &self.to_bytes())
     }
 
-    #[allow(dead_code)]
     pub fn read(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::from_bytes(&bytes)
@@ -1747,7 +1735,6 @@ impl PackFile {
         Ok((kind, target, compiler_id))
     }
 
-    #[allow(dead_code)]
     pub fn verify_files(&self) -> bool {
         diff_stamps_parallel(&self.files).is_empty()
     }
@@ -2377,6 +2364,7 @@ pub fn run_precompile_lib_ext(
     Ok((out_path, pack.files.len()))
 }
 
+#[cfg(test)]
 #[cfg(test)]
 pub fn run_precompile_lib(cfg: &Cfg, out_override: Option<&str>) -> Result<(PathBuf, usize), String> {
     run_precompile_lib_ext(cfg, out_override, false)

@@ -386,6 +386,9 @@ pub fn compile(
         (concorde_load::Arch::Aarch64, concorde_load::Os::Linux, concorde_load::Env::Musl) => {
             Mode::Arm64Elf(elf_cfg(concorde_codegen::elf::ElfConfig::AARCH64_LINUX_MUSL, true))
         }
+        (concorde_load::Arch::Aarch64, concorde_load::Os::Android, _) => {
+            Mode::Arm64Elf(elf_cfg(concorde_codegen::elf::ElfConfig::AARCH64_LINUX_ANDROID, false))
+        }
         (concorde_load::Arch::Aarch64, concorde_load::Os::None, _) => {
             Mode::Arm64Elf(elf_cfg(concorde_codegen::elf::ElfConfig::AARCH64_NONE, false))
         }

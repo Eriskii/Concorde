@@ -51,11 +51,13 @@ pub mod ek {
     pub const GAT_ARITY: u8 = 18;
     /// Generic argument kind mismatch (type vs const, rustc: E0747).
     pub const GENERIC_KIND: u8 = 19;
+    /// Rust 2024 match ergonomics (RFC 3627): explicit `ref`/`mut`/`&` within an implicitly-borrowing pattern.
+    pub const PAT_BIND_MODE: u8 = 20;
     /// Bit on a kind: an error of a group whose strict check is off by default (`Chk::lenient`, rules 253-254 and
     /// 500-519): listed by `CONCORDE_TYPE_ERRORS` (and only recorded then), never failing a build or making a body
     /// unclean; `CONCORDE_STRICT_ALL=1` makes them errors.
     pub const LENIENT: u8 = 0x80;
-    pub const N: usize = 20;
+    pub const N: usize = 21;
     pub const NAMES: [&str; N] = [
         "?",
         "mismatched types",
@@ -77,6 +79,7 @@ pub mod ek {
         "closure kind mismatch",
         "associated type argument count",
         "generic argument kind",
+        "binding mode",
     ];
 
     /// Rustc diagnostic error code for an `ek::*` kind (`None` for internal/unsupported kinds).
@@ -277,6 +280,14 @@ impl Chk<'_> {
         }
     }
 
+    #[inline]
+    pub(crate) fn ref_pat_2024(&self, bi: usize) -> bool {
+        self.crate_flag(bi, cf::REF_PAT_2024).unwrap_or_else(|| {
+            self.crate_feature(bi, "ref_pat_eat_one_layer_2024")
+                || self.crate_feature(bi, "ref_pat_eat_one_layer_2024_structural")
+        })
+    }
+
     /// Whether the errors at global node `g` of body `bi` belong to a group whose strict check is off by default
     /// (`CONCORDE_STRICT_ALL=1` turns it on): a destructuring assignment (`(a, .., b) = t`, `[c, ..] = a`, `(..) = t`),
     /// whose left side the checker types as an expression (a `..` is a `RangeFull`, `_` has no type), so its mismatches
@@ -293,11 +304,7 @@ impl Chk<'_> {
         let mut n = g - self.bi[bi].base;
         // A reference pattern under the unstable `ref_pat_eat_one_layer_2024(_structural)`, which lets `&` / `&mut`
         // match an inherited reference (`Some(&mut x)` against `&mut Some(0)`): the checker has its stable rules only.
-        let ref_pat_2024 = self.crate_flag(bi, cf::REF_PAT_2024).unwrap_or_else(|| {
-            self.crate_feature(bi, "ref_pat_eat_one_layer_2024")
-                || self.crate_feature(bi, "ref_pat_eat_one_layer_2024_structural")
-        });
-        if b.kind[n as usize] == k::PAT_REF && ref_pat_2024 {
+        if b.kind[n as usize] == k::PAT_REF && self.ref_pat_2024(bi) {
             return true;
         }
         for _ in 0..256 {
@@ -432,7 +439,12 @@ impl Chk<'_> {
                     "type annotations needed".to_string()
                 }
             }
-            ek::NO_METHOD | ek::UNRESOLVED | ek::NO_FIELD | ek::NO_STRUCT_FIELD | ek::CLOSURE_KIND => {
+            ek::NO_METHOD
+            | ek::UNRESOLVED
+            | ek::NO_FIELD
+            | ek::NO_STRUCT_FIELD
+            | ek::CLOSURE_KIND
+            | ek::PAT_BIND_MODE => {
                 self.err_msgs.get(e.a as usize).cloned().unwrap_or_else(|| {
                     ek::NAMES.get((e.kind & !ek::LENIENT) as usize).copied().unwrap_or("?").to_string()
                 })

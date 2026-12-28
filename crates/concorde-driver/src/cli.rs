@@ -908,7 +908,7 @@ Run `concorde <subcommand> --help` for subcommand-specific options.
 Supported --target triples:
   aarch64-apple-darwin, x86_64-apple-darwin, aarch64-unknown-linux-gnu,
   x86_64-unknown-linux-gnu, aarch64-unknown-linux-musl, x86_64-unknown-linux-musl,
-  aarch64-unknown-none
+  aarch64-linux-android, aarch64-unknown-none
 Supported --crate-type values:
   bin, lib, rlib, dylib, cdylib, staticlib, proc-macro";
 
@@ -923,7 +923,7 @@ Options:
   --target <triple>            aarch64-apple-darwin (default), x86_64-apple-darwin,
                                aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu,
                                aarch64-unknown-linux-musl, x86_64-unknown-linux-musl,
-                               aarch64-unknown-none
+                               aarch64-linux-android, aarch64-unknown-none
   --edition <year>             Rust edition (2015, 2018, 2021 [default], 2024)
   --cfg <spec>                 Pass a cfg predicate (`name` or `name=\"value\"`)
   --test                       Compile the #[test] harness
@@ -1496,6 +1496,8 @@ mod tests {
         assert!(bare.panic_abort);
         assert!(bare.target.no_std_only);
         assert!(parse_target(&args(&["--target", "aarch64-unknown-linux-gnu"])).unwrap().is_elf());
+        let android = parse_target(&args(&["--target", "aarch64-linux-android"])).unwrap();
+        assert!(android.is_elf() && android.os == concorde_load::Os::Android);
         assert!(parse_target(&args(&["--target=sparc64-unknown-none"])).is_err());
     }
 

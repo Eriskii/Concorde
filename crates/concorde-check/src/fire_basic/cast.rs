@@ -166,6 +166,16 @@ impl Chk<'_> {
                 } else if self.kind(fp) == tk::SLICE {
                     let fe = self.ent(fp)[1];
                     if self.is_unresolved_var(fe) || self.is_unresolved_var(te) {
+                        // Raw-pointer slice casts (`*mut [MaybeUninit<T>] as *mut [T]`) allow differing element types,
+                        // so wait until phase 2 before unifying an unresolved raw-slice element type with the target.
+                        if matches!(self.kind(from), tk::PTR_CONST | tk::PTR_MUT) {
+                            if self.phase < 2 {
+                                return Fire::Wait;
+                            }
+                            if self.is_unresolved_var(fe) && self.drain_own_resolves(fe) {
+                                return Fire::Wait;
+                            }
+                        }
                         self.unify(te, fe);
                     }
                 } else if self.is_unresolved_var(fp) && self.phase < 2 {

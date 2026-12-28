@@ -40,6 +40,8 @@ struct Phase<'a> {
     statics: &'a BaseMap<u32, u32>,
     static_list: &'a [(u32, u32, u32)],
     static_vals: &'a Option<BaseMap<u32, ()>>,
+    link_sections: &'a Arc<concorde_cpu::FxMap<String, (u32, u32)>>,
+    empty_section_off: u32,
     user_krate: u32,
     libs: &'a std::sync::Arc<[crate::inst::LibKrate]>,
     krate_table: &'a Option<std::sync::Arc<crate::cx::KrateTable>>,
@@ -451,6 +453,8 @@ fn start_cx<'a>(
         locs: ph.locs.share(),
         owners,
         static_vals: ph.static_vals.as_ref().map(BaseMap::share),
+        link_sections: ph.link_sections.clone(),
+        empty_section_off: ph.empty_section_off,
         prior,
         ..Cx::new_with_shared(f, w, sess, prov, hcx, ph.sh.clone())
     };
@@ -639,6 +643,8 @@ pub(crate) fn run<'a>(
         statics: &cx.statics,
         static_list: &cx.static_list,
         static_vals: &cx.static_vals,
+        link_sections: &cx.link_sections,
+        empty_section_off: cx.empty_section_off,
         user_krate: cx.user_krate,
         libs: &cx.libs,
         krate_table: &cx.krate_table,

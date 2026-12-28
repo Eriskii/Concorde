@@ -813,7 +813,7 @@ fn clone_specialized(
 ///
 /// Returns `(spec_fid, orig_fid)` pairs so symbol naming can give every kept specialized clone a clean
 /// `{orig_name}$spec{spec_fid}` symbol.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn specialize_const_arg_calls(m: &mut ModuleBuf, aggressive: bool) -> Vec<(u32, u32)> {
     specialize_const_arg_calls_live(m, aggressive, None)
 }

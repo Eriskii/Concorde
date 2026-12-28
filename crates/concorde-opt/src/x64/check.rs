@@ -66,7 +66,10 @@ pub(super) fn reads_writes(inst: &X64Inst) -> (u32, u32) {
             (x(*lhs) | mem(m), x(*dst))
         }
         X64Inst::Fma { dst, acc, a, b, .. } => (x(*acc) | x(*a) | x(*b), x(*dst)),
-        X64Inst::FltUn { dst, src, .. } | X64Inst::VecUn { dst, src, .. } | X64Inst::FpCvt { dst, src, .. } => {
+        X64Inst::FltUn { dst, src, .. }
+        | X64Inst::VecUn { dst, src, .. }
+        | X64Inst::VecRot32Imm16 { dst, src }
+        | X64Inst::FpCvt { dst, src, .. } => {
             (x(*src), x(*dst))
         }
         X64Inst::UComi { lhs, rhs, .. } => (x(*lhs) | x(*rhs), 0),
@@ -363,7 +366,8 @@ fn flags_after(inst: &X64Inst, before: Flags) -> Flags {
         | X64Inst::VecExtract { .. }
         | X64Inst::VecInsert { .. }
         | X64Inst::VecTbl { .. }
-        | X64Inst::VecUnpackLo64 { .. } => before,
+        | X64Inst::VecUnpackLo64 { .. }
+        | X64Inst::VecRot32Imm16 { .. } => before,
         _ => Flags::Lost,
     }
 }
@@ -555,24 +559,7 @@ mod tests {
 
     /// Where `insts`, run in this order, read flags that are not theirs.
     fn lost(insts: Vec<X64Inst>) -> Option<usize> {
-        let mf = X64Func {
-            func_id: 0,
-            blocks: vec![X64Block { insts, succs: vec![], loop_depth: 0, is_cold: false }],
-            vreg_class: vec![],
-            vreg_hint: vec![],
-            slots: vec![],
-            slot_offs: vec![],
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            has_fp: false,
-            frameless: true,
-            pinned_entry_gpr_mask: 0,
-            features: super::super::X64Features::LINUX,
-        };
+        let mf = X64Func::test_new(0, vec![X64Block { insts, succs: vec![], loop_depth: 0, is_cold: false }], super::super::X64Features::LINUX);
         lost_flags(&mf).map(|(_, i)| i)
     }
 

@@ -232,6 +232,7 @@ pub fn select_fn_with_context_pin(
 
     let entry_prefix_len = mf.blocks[0].insts.len();
     let mut rem_uses = use_cnt.clone();
+    let mut vec_lo64_only = vec![false; n_vals];
     let mut ctx = SelCx {
         f,
         mf: &mut mf,
@@ -239,6 +240,7 @@ pub fn select_fn_with_context_pin(
         val_hi: &val_hi,
         use_cnt: &use_cnt,
         rem_uses: &mut rem_uses,
+        vec_lo64_only: &mut vec_lo64_only,
         def_loc: &def_loc,
         fused: &mut fused,
         blk_consts: FxMap::default(),
@@ -250,6 +252,9 @@ pub fn select_fn_with_context_pin(
         pin_info: &pin_info,
     };
 
+    for bi in (0..n_blocks).rev() {
+        ctx.premark_fusions(bi);
+    }
     for bi in 0..n_blocks {
         ctx.select_block(bi)?;
     }
@@ -280,6 +285,7 @@ struct SelCx<'a> {
     val_hi: &'a [X64Reg],
     use_cnt: &'a [u32],
     rem_uses: &'a mut [u32],
+    vec_lo64_only: &'a mut [bool],
     def_loc: &'a [Option<(usize, usize)>],
     fused: &'a mut [Vec<bool>],
     blk_consts: FxMap<(bool, u64), X64Reg>,
@@ -317,19 +323,19 @@ impl<'a> SelCx<'a> {
     }
 
     /// Reference-counted pure-DAG fusion helper: marks `old_ops` as replaced by `new_ops`, recursively fusing
-    /// any pure instruction in block `bi` whose remaining live use count drops to `0`!
-    fn replace_pure_operands(&mut self, bi: usize, new_ops: &[Val], old_ops: &[Val]) {
+    /// any pure instruction across the function whose remaining live use count drops to `0`!
+    fn replace_pure_operands(&mut self, _bi: usize, new_ops: &[Val], old_ops: &[Val]) {
         for &v in new_ops {
             if v.is_valid() && v.index() < self.rem_uses.len() {
                 self.rem_uses[v.index()] = self.rem_uses[v.index()].saturating_add(1);
             }
         }
         for &v in old_ops {
-            self.consume_pure_in_block(bi, v);
+            self.consume_pure(v);
         }
     }
 
-    fn consume_pure_in_block(&mut self, bi: usize, v: Val) {
+    fn consume_pure(&mut self, v: Val) {
         if !v.is_valid() || v.index() >= self.rem_uses.len() {
             return;
         }
@@ -344,13 +350,14 @@ impl<'a> SelCx<'a> {
         let Some((db, di)) = self.def_loc[idx] else {
             return;
         };
-        if db != bi || self.fused[bi][di] {
+        if self.fused[db][di] {
             return;
         }
-        let inst = &self.f.blocks[bi].insts[di];
+        let inst = &self.f.blocks[db].insts[di];
         let is_pure = matches!(
             inst,
             Inst::Const { .. }
+                | Inst::Copy { .. }
                 | Inst::IntBin {
                     op: IntBinOp::Add
                         | IntBinOp::Sub
@@ -392,7 +399,7 @@ impl<'a> SelCx<'a> {
         if !is_pure {
             return;
         }
-        self.fused[bi][di] = true;
+        self.fused[db][di] = true;
         let mut ops = [Val::INVALID; 4];
         let mut n = 0usize;
         inst.for_each_use(|u| {
@@ -402,16 +409,34 @@ impl<'a> SelCx<'a> {
             }
         });
         for &u in &ops[..n] {
-            self.consume_pure_in_block(bi, u);
+            self.consume_pure(u);
         }
+    }
+
+    /// Looks through up to 6 `Inst::Copy` hops to reach the defining SSA value.
+    #[inline]
+    fn strip_copies(&self, mut v: Val) -> Val {
+        for _ in 0..6 {
+            let Some((db, di)) = self.def_loc.get(v.index()).copied().flatten() else {
+                break;
+            };
+            if let Inst::Copy { src, .. } = self.f.blocks[db].insts[di] {
+                v = src;
+            } else {
+                break;
+            }
+        }
+        v
     }
 
     /// Returns the repeated 64-bit lane value if `v` is a constant `V128` splat (`VecSplat`/`VecConst` with `lo == hi`).
     fn vec_splat_u64(&self, v: Val) -> Option<u64> {
+        let v = self.strip_copies(v);
         let (db, di) = self.def_loc.get(v.index()).copied().flatten()?;
         match self.f.blocks[db].insts[di] {
             Inst::VecConst { lo, hi, .. } if lo == hi => Some(lo),
             Inst::VecSplat { elem, src, .. } => {
+                let src = self.strip_copies(src);
                 let (cb, ci) = self.def_loc.get(src.index()).copied().flatten()?;
                 let Inst::Const { ty, val, .. } = self.f.blocks[cb].insts[ci] else {
                     return None;
@@ -434,6 +459,7 @@ impl<'a> SelCx<'a> {
         if !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
             return None;
         }
+        let src = self.strip_copies(src);
         let (db, di) = self.def_loc.get(src.index()).copied().flatten()?;
         match self.f.blocks[db].insts[di] {
             Inst::IntUn { ty: rty, op: IntUnOp::Rbit, src: inner, .. } if rty == ty => Some(inner),
@@ -441,20 +467,16 @@ impl<'a> SelCx<'a> {
         }
     }
 
-    /// Matches 8-byte SWAR `simd_bitmask`: `((w & 0x8080_8080_8080_8080) * 0x0002_0408_1020_4081) >> 56` -> `Some(w)`.
-    fn match_swar_movemask_u8x8(&self, v: Val) -> Option<Val> {
-        let (db, di) = self.def_loc.get(v.index()).copied().flatten()?;
-        let prod = match self.f.blocks[db].insts[di] {
-            Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, lhs, imm, .. } if (imm & 63) == 56 => lhs,
-            Inst::IntBin { ty: Ty::I64, op: IntBinOp::LShr, lhs, rhs, .. }
-                if self.const_gpr_val(rhs, Ty::I64).is_some_and(|c| (c & 63) == 56) =>
+    /// Matches `(w & 0x8080_8080_8080_8080) * 0x0002_0408_1020_4081` (handling both `IntBin` and `IntBinImm`) -> `Some(w)`.
+    fn match_swar_movemask_mul_u8x8(&self, prod: Val) -> Option<Val> {
+        let prod = self.strip_copies(prod);
+        let (pb, pi) = self.def_loc.get(prod.index()).copied().flatten()?;
+        let msbs = match self.f.blocks[pb].insts[pi] {
+            Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::Mul, lhs, imm, .. }
+                if imm == 0x0002_0408_1020_4081 =>
             {
                 lhs
             }
-            _ => return None,
-        };
-        let (pb, pi) = self.def_loc.get(prod.index()).copied().flatten()?;
-        let msbs = match self.f.blocks[pb].insts[pi] {
             Inst::IntBin { ty: Ty::I64, op: IntBinOp::Mul, lhs, rhs, .. } => {
                 if self.const_gpr_val(rhs, Ty::I64) == Some(0x0002_0408_1020_4081) {
                     lhs
@@ -466,8 +488,14 @@ impl<'a> SelCx<'a> {
             }
             _ => return None,
         };
+        let msbs = self.strip_copies(msbs);
         let (ab, ai) = self.def_loc.get(msbs.index()).copied().flatten()?;
         match self.f.blocks[ab].insts[ai] {
+            Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::And, lhs, imm, .. }
+                if imm == 0x8080_8080_8080_8080 =>
+            {
+                Some(lhs)
+            }
             Inst::IntBin { ty: Ty::I64, op: IntBinOp::And, lhs, rhs, .. } => {
                 if self.const_gpr_val(rhs, Ty::I64) == Some(0x8080_8080_8080_8080) {
                     Some(lhs)
@@ -481,17 +509,35 @@ impl<'a> SelCx<'a> {
         }
     }
 
+    /// Matches 8-byte SWAR `simd_bitmask`: `((w & 0x8080_8080_8080_8080) * 0x0002_0408_1020_4081) >> 56` -> `Some(w)`.
+    fn match_swar_movemask_u8x8(&self, v: Val) -> Option<Val> {
+        let v = self.strip_copies(v);
+        let (db, di) = self.def_loc.get(v.index()).copied().flatten()?;
+        let prod = match self.f.blocks[db].insts[di] {
+            Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, lhs, imm, .. } if (imm & 63) == 56 => lhs,
+            Inst::IntBin { ty: Ty::I64, op: IntBinOp::LShr, lhs, rhs, .. }
+                if self.const_gpr_val(rhs, Ty::I64).is_some_and(|c| (c & 63) == 56) =>
+            {
+                lhs
+            }
+            _ => return None,
+        };
+        self.match_swar_movemask_mul_u8x8(prod)
+    }
+
     /// Strips sign-bit-preserving `VecExtract(I64, CmLtS(x, 0))` / `VecSplat(I64, gpr)` around a SWAR movemask input:
     /// returns `Ok((vec, lane))` when the 8 bytes live in `V128` lane `0`/`1`, or `Err(gpr)` when they live in a GPR.
     fn strip_sign_byte_source(&self, w: Val) -> Result<(Val, u8), Val> {
+        let w = self.strip_copies(w);
         let Some((db, di)) = self.def_loc.get(w.index()).copied().flatten() else {
             return Err(w);
         };
         let Inst::VecExtract { elem: crate::ir::VecElem::I64, vec, lane, .. } = self.f.blocks[db].insts[di] else {
             return Err(w);
         };
-        let mut cur = vec;
-        for _ in 0..3 {
+        let mut cur = self.strip_copies(vec);
+        for _ in 0..4 {
+            cur = self.strip_copies(cur);
             let Some((vb, vi)) = self.def_loc.get(cur.index()).copied().flatten() else {
                 break;
             };
@@ -507,7 +553,7 @@ impl<'a> SelCx<'a> {
                     cur = rhs;
                 }
                 Inst::VecSplat { elem: crate::ir::VecElem::I64, src, .. } => {
-                    return Err(src);
+                    return Err(self.strip_copies(src));
                 }
                 _ => break,
             }
@@ -515,7 +561,7 @@ impl<'a> SelCx<'a> {
         Ok((cur, lane & 1))
     }
 
-    /// Matches 16-byte SWAR `simd_bitmask`: `b_lo | (b_hi << 8)` (or `Add`) -> returns `(src_lo, src_hi)`!
+    /// Matches 16-byte SWAR `simd_bitmask`: `b_lo | (b_hi << 8)` (or `Add` or `(hi_prod >> 48) & 0xFF00`) -> `(src_lo, src_hi)`!
     fn match_swar_movemask_u8x16(&self, ty: Ty, lhs: Val, rhs: Val) -> Option<(Result<(Val, u8), Val>, Result<(Val, u8), Val>)> {
         if ty != Ty::I64 {
             return None;
@@ -524,14 +570,29 @@ impl<'a> SelCx<'a> {
             let Some(w_lo) = self.match_swar_movemask_u8x8(lo_cand) else {
                 continue;
             };
-            let Some((sb, si)) = self.def_loc.get(hi_sh_cand.index()).copied().flatten() else {
+            let hi_sh = self.strip_copies(hi_sh_cand);
+            let Some((sb, si)) = self.def_loc.get(hi_sh.index()).copied().flatten() else {
                 continue;
             };
-            let hi_mm = match self.f.blocks[sb].insts[si] {
-                Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::Shl, lhs: x, imm, .. } if (imm & 63) == 8 => x,
-                _ => continue,
+            let w_hi = match self.f.blocks[sb].insts[si] {
+                Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::Shl, lhs: x, imm, .. } if (imm & 63) == 8 => {
+                    self.match_swar_movemask_u8x8(x)
+                }
+                Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::And, lhs: x, imm, .. } if imm == 0xFF00 => {
+                    let x = self.strip_copies(x);
+                    if let Some((xb, xi)) = self.def_loc.get(x.index()).copied().flatten()
+                        && let Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, lhs: prod, imm: s, .. } =
+                            self.f.blocks[xb].insts[xi]
+                        && (s & 63) == 48
+                    {
+                        self.match_swar_movemask_mul_u8x8(prod)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
             };
-            if let Some(w_hi) = self.match_swar_movemask_u8x8(hi_mm) {
+            if let Some(w_hi) = w_hi {
                 return Some((self.strip_sign_byte_source(w_lo), self.strip_sign_byte_source(w_hi)));
             }
         }
@@ -592,19 +653,21 @@ impl<'a> SelCx<'a> {
     /// `((a & 0x7FFF_FFFF_7FFF_FFFF) +_i64 (b & 0x7FFF_FFFF_7FFF_FFFF)) ^ ((a ^ b) & 0x8000_0000_8000_0000)` -> `paddd(a, b)`.
     fn match_swar_vec_add_i32(&self, lhs: Val, rhs: Val) -> Option<(Val, Val)> {
         let match_and_mask = |v: Val, want: u64| -> Option<Val> {
+            let v = self.strip_copies(v);
             let (db, di) = self.def_loc.get(v.index()).copied().flatten()?;
             let Inst::VecBin { op: VecBinOp::And, lhs: a, rhs: b, .. } = self.f.blocks[db].insts[di] else {
                 return None;
             };
             if self.vec_splat_u64(b) == Some(want) {
-                Some(a)
+                Some(self.strip_copies(a))
             } else if self.vec_splat_u64(a) == Some(want) {
-                Some(b)
+                Some(self.strip_copies(b))
             } else {
                 None
             }
         };
         for (sum_v, hi_v) in [(lhs, rhs), (rhs, lhs)] {
+            let sum_v = self.strip_copies(sum_v);
             let Some((sb, si)) = self.def_loc.get(sum_v.index()).copied().flatten() else {
                 continue;
             };
@@ -627,6 +690,7 @@ impl<'a> SelCx<'a> {
             let Inst::VecBin { op: VecBinOp::Xor, lhs: a2, rhs: b2, .. } = self.f.blocks[xb].insts[xi] else {
                 continue;
             };
+            let (a2, b2) = (self.strip_copies(a2), self.strip_copies(b2));
             if (a2 == a && b2 == b) || (a2 == b && b2 == a) {
                 return Some((a, b));
             }
@@ -641,6 +705,7 @@ impl<'a> SelCx<'a> {
             let Some(m) = self.vec_splat_u64(mask_v) else {
                 continue;
             };
+            let sh_v = self.strip_copies(sh_v);
             let Some((sb, si)) = self.def_loc.get(sh_v.index()).copied().flatten() else {
                 continue;
             };
@@ -649,17 +714,104 @@ impl<'a> SelCx<'a> {
                     if (1..=31).contains(&k)
                         && m == (((0xFFFF_FFFFu64 << k) & 0xFFFF_FFFF) * 0x0000_0001_0000_0001) =>
                 {
-                    return Some((crate::ir::VecUnOp::ShlImm(k), src));
+                    return Some((crate::ir::VecUnOp::ShlImm(k), self.strip_copies(src)));
                 }
                 Inst::VecUn { elem: crate::ir::VecElem::I64, op: crate::ir::VecUnOp::UShrImm(k), src, .. }
                     if (1..=31).contains(&k) && m == ((0xFFFF_FFFFu64 >> k) * 0x0000_0001_0000_0001) =>
                 {
-                    return Some((crate::ir::VecUnOp::UShrImm(k), src));
+                    return Some((crate::ir::VecUnOp::UShrImm(k), self.strip_copies(src)));
                 }
                 _ => {}
             }
         }
         None
+    }
+
+    /// Matches 32-bit lane rotate-by-16 (`(x << 16) | (x >>u 16)` in native `I32` or SWAR `I64` form)
+    /// -> 2-instruction baseline SSE2 `pshuflw $0xB1; pshufhw $0xB1` (`VecRot32Imm16`, 0 extra XMM regs!).
+    fn match_swar_vec_rot16_i32(&self, lhs: Val, rhs: Val) -> Option<Val> {
+        let match_sh16 = |v: Val| -> Option<(bool, Val)> {
+            let v = self.strip_copies(v);
+            let (db, di) = self.def_loc.get(v.index()).copied().flatten()?;
+            match self.f.blocks[db].insts[di] {
+                Inst::VecUn { elem: crate::ir::VecElem::I32, op: VecUnOp::ShlImm(16), src, .. } => {
+                    Some((true, self.strip_copies(src)))
+                }
+                Inst::VecUn { elem: crate::ir::VecElem::I32, op: VecUnOp::UShrImm(16), src, .. } => {
+                    Some((false, self.strip_copies(src)))
+                }
+                Inst::VecBin { op: VecBinOp::And, lhs: a, rhs: b, .. } => match self.match_swar_vec_shift_i32(a, b) {
+                    Some((VecUnOp::ShlImm(16), src)) => Some((true, src)),
+                    Some((VecUnOp::UShrImm(16), src)) => Some((false, src)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let (l_shl, l_src) = match_sh16(lhs)?;
+        let (r_shl, r_src) = match_sh16(rhs)?;
+        (l_shl != r_shl && l_src == r_src).then_some(l_src)
+    }
+
+    /// If `idx` is `VecBin(And, inner, 0x8F8F...)` (emitted by `lift.rs` for `_mm_shuffle_epi8`), returns `Some(inner)`:
+    /// hardware SSSE3 `pshufb` ALREADY ignores bits `4..6` (`0x70`) and zeroes when bit `7` is set!
+    fn match_vec_tbl_strip_0x8f_mask(&self, idx: Val) -> Option<Val> {
+        let idx = self.strip_copies(idx);
+        let (db, di) = self.def_loc.get(idx.index()).copied().flatten()?;
+        let Inst::VecBin { op: VecBinOp::And, lhs, rhs, .. } = self.f.blocks[db].insts[di] else {
+            return None;
+        };
+        const M8F: u64 = 0x8F8F_8F8F_8F8F_8F8F;
+        if self.vec_splat_u64(rhs) == Some(M8F) {
+            Some(self.strip_copies(lhs))
+        } else if self.vec_splat_u64(lhs) == Some(M8F) {
+            Some(self.strip_copies(rhs))
+        } else {
+            None
+        }
+    }
+
+    /// True if every byte of `idx` is provably in `0..16` OR `128..=255`, where hardware SSSE3 `pshufb` is bit-identical
+    /// to ARM64 `tbl` (zero-on-OOB) with ZERO `paddusb` range clamp!
+    fn vec_tbl_idx_is_pshufb_exact(&self, idx: Val) -> bool {
+        let all_bytes = |lo: u64, hi: u64, pred: fn(u8) -> bool| -> bool {
+            lo.to_le_bytes().into_iter().all(pred) && hi.to_le_bytes().into_iter().all(pred)
+        };
+        let idx = self.strip_copies(idx);
+        let Some((db, di)) = self.def_loc.get(idx.index()).copied().flatten() else {
+            return false;
+        };
+        match self.f.blocks[db].insts[di] {
+            Inst::VecConst { lo, hi, .. } => all_bytes(lo, hi, |b| b < 16 || b >= 128),
+            Inst::VecSplat { elem: crate::ir::VecElem::I8, src, .. } => {
+                self.const_gpr_val(self.strip_copies(src), Ty::I64).is_some_and(|v| {
+                    let b = (v & 0xFF) as u8;
+                    b < 16 || b >= 128
+                })
+            }
+            Inst::VecUn { elem: crate::ir::VecElem::I8, op: VecUnOp::UShrImm(amt), .. } if amt >= 4 => true,
+            Inst::VecBin { op: VecBinOp::And, lhs, rhs, .. } => {
+                for cand in [rhs, lhs] {
+                    let c = self.strip_copies(cand);
+                    let Some((sb, si)) = self.def_loc.get(c.index()).copied().flatten() else {
+                        continue;
+                    };
+                    match self.f.blocks[sb].insts[si] {
+                        Inst::VecConst { lo, hi, .. } if all_bytes(lo, hi, |b| (b & 0x70) == 0) => return true,
+                        Inst::VecSplat { elem: crate::ir::VecElem::I8, src, .. }
+                            if self
+                                .const_gpr_val(self.strip_copies(src), Ty::I64)
+                                .is_some_and(|v| ((v as u8) & 0x70) == 0) =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Matches `ZExt(I32->I64, [Bitcast(F32->I32),] VecExtract(F32|I32, vec, lane))` -> `(vec, lane)`.
@@ -1765,6 +1917,15 @@ impl<'a> SelCx<'a> {
                         let v_lo = match s_lo { Ok((v, _)) => v, Err(g) => g };
                         let v_hi = match s_hi { Ok((v, _)) => v, Err(g) => g };
                         self.replace_pure_operands(bi, &[v_lo, v_hi], &[lhs, rhs]);
+                        let same_full_vec = matches!((s_lo, s_hi), (Ok((a, 0)), Ok((b, 1))) if a == b);
+                        if !same_full_vec {
+                            if let Ok((v, 0)) = s_lo && self.rem_uses[v.index()] == 1 {
+                                self.vec_lo64_only[v.index()] = true;
+                            }
+                            if let Ok((v, 0)) = s_hi && self.rem_uses[v.index()] == 1 {
+                                self.vec_lo64_only[v.index()] = true;
+                            }
+                        }
                         continue;
                     }
                     // Wave 128: `glam` 2x32-bit `VecExtract` -> 1-instruction `VecExtract(I64)` (`movq`/`pextrq`).
@@ -2080,8 +2241,14 @@ impl<'a> SelCx<'a> {
                         }
                     }
                 }
-                // `VecBin`: SWAR 32-bit `paddd`/`pslld`/`psrld` recovery, else 16B-aligned `StackSlot` `VecLoad` -> `VecBinMem`!
-                Inst::VecBin { elem, op, lhs, rhs, .. } => {
+                // `VecBin`: SWAR 32-bit `rotr16`/`paddd`/`pslld`/`psrld` recovery, else 16B-aligned `StackSlot` `VecLoad` -> `VecBinMem`!
+                Inst::VecBin { dst, elem, op, lhs, rhs } => {
+                    if op == VecBinOp::Or
+                        && let Some(src) = self.match_swar_vec_rot16_i32(lhs, rhs)
+                    {
+                        self.replace_pure_operands(bi, &[src], &[lhs, rhs]);
+                        continue;
+                    }
                     if op == VecBinOp::Xor
                         && let Some((a, b)) = self.match_swar_vec_add_i32(lhs, rhs)
                     {
@@ -2094,21 +2261,15 @@ impl<'a> SelCx<'a> {
                         self.replace_pure_operands(bi, &[src], &[lhs, rhs]);
                         continue;
                     }
-                    let comm = matches!(
-                        op,
-                        VecBinOp::Add
-                            | VecBinOp::Mul
-                            | VecBinOp::And
-                            | VecBinOp::Or
-                            | VecBinOp::Xor
-                            | VecBinOp::MinS
-                            | VecBinOp::MinU
-                            | VecBinOp::MaxS
-                            | VecBinOp::MaxU
-                            | VecBinOp::CmEq
-                            | VecBinOp::FAdd
-                            | VecBinOp::FMul
-                    );
+                    if self.vec_lo64_only[dst.index()] {
+                        if lhs.is_valid() && self.rem_uses[lhs.index()] == 1 {
+                            self.vec_lo64_only[lhs.index()] = true;
+                        }
+                        if rhs.is_valid() && self.rem_uses[rhs.index()] == 1 {
+                            self.vec_lo64_only[rhs.index()] = true;
+                        }
+                    }
+                    let comm = X64Inst::vec_bin_is_comm(op);
                     let fold_li = if super::regalloc::can_fold_vec_bin_mem(self.target.features, elem, op) {
                         self.fusible_aligned16_vec_load(bi, rhs, ii)
                             .or_else(|| if comm { self.fusible_aligned16_vec_load(bi, lhs, ii) } else { None })
@@ -2201,6 +2362,26 @@ impl<'a> SelCx<'a> {
                         self.replace_pure_operands(bi, &[w0, w1], &[vec, val]);
                     }
                 }
+                Inst::VecExtract { elem: crate::ir::VecElem::I64, vec, lane: 0, .. } => {
+                    if vec.is_valid() && self.rem_uses[vec.index()] == 1 {
+                        self.vec_lo64_only[vec.index()] = true;
+                    }
+                }
+                Inst::VecSplat { dst, elem: crate::ir::VecElem::I64, src } => {
+                    if self.vec_lo64_only[dst.index()]
+                        && let Some(li) = self.fusible_any_mem_load(bi, src, Ty::I64, ii)
+                    {
+                        self.mark_fused(bi, li);
+                        if let Inst::Load { ptr, off, .. } = self.f.blocks[bi].insts[li] {
+                            self.premark_mem_addr(bi, ptr, off);
+                        }
+                    }
+                }
+                Inst::VecTbl { idx, .. } => {
+                    if let Some(inner) = self.match_vec_tbl_strip_0x8f_mask(idx) {
+                        self.replace_pure_operands(bi, &[inner], &[idx]);
+                    }
+                }
                 Inst::Load { ty, ptr, off, .. } if ty != Ty::I128 => {
                     self.premark_mem_addr(bi, ptr, off);
                 }
@@ -2220,7 +2401,6 @@ impl<'a> SelCx<'a> {
     fn select_block(&mut self, bi: usize) -> Option<()> {
         self.cur_bi = bi;
         self.blk_consts.clear();
-        self.premark_fusions(bi);
         let n_insts = self.f.blocks[bi].insts.len();
         let mut out = std::mem::take(&mut self.mf.blocks[bi].insts);
 
@@ -4445,6 +4625,19 @@ impl<'a> SelCx<'a> {
                         return Some(());
                     }
                 }
+                if elem == crate::ir::VecElem::I64 && self.vec_lo64_only[dst.index()] {
+                    if let Some(mem) = self.resolve_fused_load_mem(bi, src) {
+                        out.push(X64Inst::Load { dst: self.vreg(dst), size: X64MemSize::F64, mem });
+                    } else {
+                        out.push(X64Inst::MovGprXmm {
+                            dst: self.vreg(dst),
+                            src: self.vreg(src),
+                            is64: true,
+                            to_xmm: true,
+                        });
+                    }
+                    return Some(());
+                }
                 out.push(X64Inst::VecSplat { dst: self.vreg(dst), elem, src: self.vreg(src) });
             }
             Inst::VecLoad { dst, ptr, off } => {
@@ -4457,6 +4650,12 @@ impl<'a> SelCx<'a> {
             }
             Inst::VecBin { dst, elem, op, lhs, rhs } => {
                 let d = self.vreg(dst);
+                if op == VecBinOp::Or
+                    && let Some(src) = self.match_swar_vec_rot16_i32(lhs, rhs)
+                {
+                    out.push(X64Inst::VecRot32Imm16 { dst: d, src: self.vreg(src) });
+                    return Some(());
+                }
                 if op == VecBinOp::Xor
                     && let Some((a, b)) = self.match_swar_vec_add_i32(lhs, rhs)
                 {
@@ -4485,21 +4684,7 @@ impl<'a> SelCx<'a> {
                         out.push(X64Inst::VecBinMem { dst: d, elem, op, lhs: self.vreg(lhs), mem });
                         return Some(());
                     }
-                    let comm = matches!(
-                        op,
-                        VecBinOp::Add
-                            | VecBinOp::Mul
-                            | VecBinOp::And
-                            | VecBinOp::Or
-                            | VecBinOp::Xor
-                            | VecBinOp::MinS
-                            | VecBinOp::MinU
-                            | VecBinOp::MaxS
-                            | VecBinOp::MaxU
-                            | VecBinOp::CmEq
-                            | VecBinOp::FAdd
-                            | VecBinOp::FMul
-                    );
+                    let comm = X64Inst::vec_bin_is_comm(op);
                     if comm && let Some(mem) = self.resolve_fused_aligned16_vec_load(bi, lhs) {
                         out.push(X64Inst::VecBinMem { dst: d, elem, op, lhs: self.vreg(rhs), mem });
                         return Some(());
@@ -4593,38 +4778,16 @@ impl<'a> SelCx<'a> {
                 out.push(X64Inst::VecFirstTrue { dst: self.vreg(dst), elem, mask: self.vreg(mask) });
             }
             Inst::VecTbl { dst, table, idx } => {
-                if !self.target.has(super::X64Features::SSSE3) {
-                    return None;
+                if let Some(inner) = self.match_vec_tbl_strip_0x8f_mask(idx) {
+                    out.push(X64Inst::VecTbl {
+                        dst: self.vreg(dst),
+                        table: self.vreg(table),
+                        idx: self.vreg(inner),
+                        idx_lt16: true,
+                    });
+                    return Some(());
                 }
-                // Check if every index byte is provably in `0..16` (e.g. `v & 0x0F` or `v >> 4`) so `pshufb`
-                // runs in 1 single SSSE3 instruction with zero `paddusb` range clamp!
-                let idx_lt16 = if let Some((db, di)) = self.def_loc[idx.index()] {
-                    match self.f.blocks[db].insts[di] {
-                        Inst::VecUn {
-                            elem:
-                                crate::ir::VecElem::I8
-                                | crate::ir::VecElem::I16
-                                | crate::ir::VecElem::I32
-                                | crate::ir::VecElem::I64,
-                            op: VecUnOp::UShrImm(amt),
-                            ..
-                        } if amt >= 4 => true,
-                        Inst::VecBin { op: VecBinOp::And, rhs, .. } => {
-                            if let Some((sb, si)) = self.def_loc[rhs.index()]
-                                && let Inst::VecSplat { elem: crate::ir::VecElem::I8, src, .. } =
-                                    self.f.blocks[sb].insts[si]
-                                && let Some(v) = self.const_gpr_val(src, Ty::I64)
-                            {
-                                (v & 0xFF) <= 0x0F
-                            } else {
-                                false
-                            }
-                        }
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
+                let idx_lt16 = self.vec_tbl_idx_is_pshufb_exact(idx);
                 out.push(X64Inst::VecTbl {
                     dst: self.vreg(dst),
                     table: self.vreg(table),

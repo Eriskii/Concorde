@@ -23,6 +23,7 @@ impl Arch {
 pub enum Os {
     MacOs,
     Linux,
+    Android,
     None,
 }
 
@@ -31,6 +32,7 @@ impl Os {
         match self {
             Os::MacOs => "macos",
             Os::Linux => "linux",
+            Os::Android => "android",
             Os::None => "none",
         }
     }
@@ -118,11 +120,13 @@ impl TargetSpec {
         spec("x86_64-unknown-linux-gnu", Arch::X86_64, Os::Linux, Env::Gnu, ObjFormat::Elf, "", 4_096, false);
     pub const X86_64_UNKNOWN_LINUX_MUSL: TargetSpec =
         spec("x86_64-unknown-linux-musl", Arch::X86_64, Os::Linux, Env::Musl, ObjFormat::Elf, "", 4_096, false);
+    pub const AARCH64_LINUX_ANDROID: TargetSpec =
+        spec("aarch64-linux-android", Arch::Aarch64, Os::Android, Env::None, ObjFormat::Elf, "", 4_096, false);
 
     /// The Apple Silicon macOS host target.
     pub const HOST: TargetSpec = Self::AARCH64_APPLE_DARWIN;
 
-    /// All 7 Concorde 1.0 target triples.
+    /// All 8 Concorde target triples.
     pub const ALL: &'static [TargetSpec] = &[
         Self::AARCH64_APPLE_DARWIN,
         Self::AARCH64_UNKNOWN_LINUX_GNU,
@@ -131,9 +135,10 @@ impl TargetSpec {
         Self::X86_64_APPLE_DARWIN,
         Self::X86_64_UNKNOWN_LINUX_GNU,
         Self::X86_64_UNKNOWN_LINUX_MUSL,
+        Self::AARCH64_LINUX_ANDROID,
     ];
 
-    /// Looks up a Concorde 1.0 target by its LLVM/rustc target triple string.
+    /// Looks up a Concorde target by its LLVM/rustc target triple string.
     pub fn from_triple(s: &str) -> Option<TargetSpec> {
         Self::ALL.iter().copied().find(|t| t.triple == s)
     }
@@ -148,6 +153,7 @@ impl TargetSpec {
             (Arch::X86_64, Os::MacOs, _) => 4,
             (Arch::X86_64, Os::Linux, Env::Gnu | Env::None) | (Arch::X86_64, Os::None, _) => 5,
             (Arch::X86_64, Os::Linux, Env::Musl) => 6,
+            (Arch::Aarch64, Os::Android, _) | (Arch::X86_64, Os::Android, _) => 7,
         }
     }
 
@@ -310,7 +316,15 @@ target_cfgs!(CFG_X86_64_UNKNOWN_LINUX_MUSL, PRINT_X86_64_UNKNOWN_LINUX_MUSL {
     reliable: ["f128", "f16", "f16_math"],
 });
 
-const CFG_TABLES: [&[&str]; 7] = [
+target_cfgs!(CFG_AARCH64_LINUX_ANDROID, PRINT_AARCH64_LINUX_ANDROID {
+    panic: "unwind", reloc: "pic", arch: "aarch64", env: "", os: "android", obj: "elf", vendor: "unknown",
+    unix: [unix], tls: [], a128: [128],
+    cfg_feats: ["neon"],
+    print_feats: ["neon"],
+    reliable: ["f128", "f16", "f16_math"],
+});
+
+const CFG_TABLES: [&[&str]; 8] = [
     CFG_AARCH64_APPLE_DARWIN,
     CFG_AARCH64_UNKNOWN_LINUX_GNU,
     CFG_AARCH64_UNKNOWN_LINUX_MUSL,
@@ -318,9 +332,10 @@ const CFG_TABLES: [&[&str]; 7] = [
     CFG_X86_64_APPLE_DARWIN,
     CFG_X86_64_UNKNOWN_LINUX_GNU,
     CFG_X86_64_UNKNOWN_LINUX_MUSL,
+    CFG_AARCH64_LINUX_ANDROID,
 ];
 
-const PRINT_TABLES: [&[&str]; 7] = [
+const PRINT_TABLES: [&[&str]; 8] = [
     PRINT_AARCH64_APPLE_DARWIN,
     PRINT_AARCH64_UNKNOWN_LINUX_GNU,
     PRINT_AARCH64_UNKNOWN_LINUX_MUSL,
@@ -328,6 +343,7 @@ const PRINT_TABLES: [&[&str]; 7] = [
     PRINT_X86_64_APPLE_DARWIN,
     PRINT_X86_64_UNKNOWN_LINUX_GNU,
     PRINT_X86_64_UNKNOWN_LINUX_MUSL,
+    PRINT_AARCH64_LINUX_ANDROID,
 ];
 
 #[cfg(test)]
@@ -336,7 +352,7 @@ mod tests {
 
     #[test]
     fn roundtrip_and_indices() {
-        assert_eq!(TargetSpec::ALL.len(), 7);
+        assert_eq!(TargetSpec::ALL.len(), 8);
         for (i, &t) in TargetSpec::ALL.iter().enumerate() {
             assert_eq!(t.index(), i, "index mismatch for {}", t.triple);
             assert_eq!(TargetSpec::from_triple(t.triple), Some(t));

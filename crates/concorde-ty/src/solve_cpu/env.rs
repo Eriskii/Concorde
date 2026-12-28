@@ -319,16 +319,9 @@ impl Solver<'_> {
         Some(Clause::Proj { item: e[1], args: l, term })
     }
 
-    /// Item bounds of the associated types of every trait clause (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`):
-    /// what rustc's alias-bound candidates provide for rigid projections, elaborated transitively (bounded).
-    #[allow(dead_code)]
-    pub(crate) fn add_item_bounds(&mut self, clauses: &mut Vec<Clause>) {
-        let mut seen = ClauseSet::from_clauses(clauses);
-        self.add_item_bounds_from(clauses, &mut seen, 0);
-    }
-
-    /// `add_item_bounds` with `seen` the set of `clauses` (kept up to date), elaborating from index `start` onward
-    /// (callers extending an already-elaborated base env pass `start = base_len` to skip re-elaborating `0..base_len`).
+    /// Item bounds of the associated types of every trait clause (`<I as IntoIterator>::IntoIter: Iterator<Item = ..>`),
+    /// elaborated transitively from index `start` onward (`seen` is kept up to date; callers extending an
+    /// already-elaborated base env pass `start = base_len` to skip re-elaborating `0..base_len`).
     pub(crate) fn add_item_bounds_from(&mut self, clauses: &mut Vec<Clause>, seen: &mut ClauseSet, start: usize) {
         let mut i = start;
         let mut targs_buf: Vec<u32> = Vec::new();

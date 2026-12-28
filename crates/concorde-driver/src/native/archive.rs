@@ -14,6 +14,22 @@ const MUSL_SYSTEM_LIBS: &[&str] = &["crypt", "resolv", "xnet"];
 /// Libraries of glibc and GCC under the names that programs load them by, which never changed: they need no file here.
 const LINUX_SONAMES: &[(&str, &str)] =
     &[("resolv", "libresolv.so.2"), ("anl", "libanl.so.1"), ("stdc++", "libstdc++.so.6")];
+/// Standard Android NDK / Bionic dynamic libraries present on every API 24+ arm64-v8a device.
+const ANDROID_SONAMES: &[(&str, &str)] = &[
+    ("log", "liblog.so"),
+    ("android", "libandroid.so"),
+    ("EGL", "libEGL.so"),
+    ("GLESv2", "libGLESv2.so"),
+    ("GLESv3", "libGLESv3.so"),
+    ("vulkan", "libvulkan.so"),
+    ("z", "libz.so"),
+    ("c++_shared", "libc++_shared.so"),
+    ("aaudio", "libaaudio.so"),
+    ("OpenSLES", "libOpenSLES.so"),
+    ("camera2ndk", "libcamera2ndk.so"),
+    ("mediandk", "libmediandk.so"),
+    ("jnigraphics", "libjnigraphics.so"),
+];
 
 /// The library a `-l` or `#[link]` asks for (`static=NAME` where it has to be an archive), without the kind.
 pub fn lib_name(lib: &str) -> &str {
@@ -104,7 +120,11 @@ pub fn find_elf_libs(
         if !files.is_empty() {
             continue;
         }
-        let soname = LINUX_SONAMES.iter().find(|s| s.0 == name && !only_static && target.os == Os::Linux);
+        let soname = match target.os {
+            Os::Linux if !only_static => LINUX_SONAMES.iter().find(|s| s.0 == name),
+            Os::Android if !only_static => ANDROID_SONAMES.iter().find(|s| s.0 == name),
+            _ => None,
+        };
         if let Some((_, soname)) = soname {
             out.sonames.push(soname.to_string());
             continue;

@@ -554,6 +554,34 @@ impl MFunc {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_new(blocks: Vec<MBlock>) -> Self {
+        Self {
+            func_id: 0,
+            blocks,
+            vreg_class: Vec::new(),
+            vreg_hint: Vec::new(),
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            saved_fpr_mask: 0,
+            has_fp_lr: false,
+            frameless: true,
+        }
+    }
+}
+
+#[cfg(test)]
+impl MBlock {
+    pub(crate) fn test_new(insts: Vec<MInst>, succs: Vec<u32>) -> Self {
+        Self { insts, succs, loop_depth: 0, is_cold: false }
+    }
 }
 
 /// Encodes an ARM64 bitmask immediate (`(N<<12)|(immr<<6)|imms`), returning `None` if not representable in 1 insn.

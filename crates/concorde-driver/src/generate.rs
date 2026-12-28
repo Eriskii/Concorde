@@ -295,7 +295,7 @@ fn ssa_opt_mode_for(cfg: &Cfg, no_ssa_env: bool, allow_bs_env: bool) -> Option<(
     }
     let opt_target = match (cfg.target.arch, cfg.target.os) {
         (concorde_load::Arch::Aarch64, concorde_load::Os::MacOs) => concorde_opt::OptTarget::Arm64Macos,
-        (concorde_load::Arch::Aarch64, concorde_load::Os::Linux | concorde_load::Os::None) => {
+        (concorde_load::Arch::Aarch64, concorde_load::Os::Linux | concorde_load::Os::Android | concorde_load::Os::None) => {
             concorde_opt::OptTarget::Arm64Linux
         }
         (concorde_load::Arch::X86_64, concorde_load::Os::Linux) => concorde_opt::OptTarget::X86_64Linux,
@@ -1165,6 +1165,8 @@ mod tests {
         assert_eq!(ssa_opt_mode_for(&arm64_linux, false, false), Some((3, OptTarget::Arm64Linux)));
         let arm64_musl = cfg_for("aarch64-unknown-linux-musl", &["-O2"]);
         assert_eq!(ssa_opt_mode_for(&arm64_musl, false, false), Some((2, OptTarget::Arm64Linux)));
+        let arm64_android = cfg_for("aarch64-linux-android", &["-O3"]);
+        assert_eq!(ssa_opt_mode_for(&arm64_android, false, false), Some((3, OptTarget::Arm64Linux)));
         let x64_linux = cfg_for("x86_64-unknown-linux-gnu", &["-O3"]);
         assert_eq!(ssa_opt_mode_for(&x64_linux, false, false), Some((3, OptTarget::X86_64Linux)));
         let x64_musl = cfg_for("x86_64-unknown-linux-musl", &["-O4"]);

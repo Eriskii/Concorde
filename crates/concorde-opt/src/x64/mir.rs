@@ -578,6 +578,8 @@ pub enum X64Inst {
     /// Baseline SSE2 `punpcklqdq dst, hi` (tied `dst == lo`, or 3-op `vpunpcklqdq` under `+avx`): packs low 64 bits
     /// of `lo` and low 64 bits of `hi` into `dst[0..64]` and `dst[64..128]`.
     VecUnpackLo64 { dst: X64Reg, lo: X64Reg, hi: X64Reg },
+    /// Baseline SSE2 32-bit lane rotate-by-16 (`pshuflw d, s, 0xB1; pshufhw d, d, 0xB1`, non-destructive, 0 scratch).
+    VecRot32Imm16 { dst: X64Reg, src: X64Reg },
 
     // ---- Calls & Control Flow ----
     /// Function call. Live ABI arg regs are placed right before via `ParCopy`; returns copied out right after.
@@ -769,6 +771,26 @@ impl X64Inst {
         }
     }
 
+    /// True if `op` is commutative on 128-bit vector lanes (`a op b == b op a`).
+    #[inline]
+    pub fn vec_bin_is_comm(op: VecBinOp) -> bool {
+        matches!(
+            op,
+            VecBinOp::Add
+                | VecBinOp::Mul
+                | VecBinOp::And
+                | VecBinOp::Or
+                | VecBinOp::Xor
+                | VecBinOp::MinS
+                | VecBinOp::MinU
+                | VecBinOp::MaxS
+                | VecBinOp::MaxU
+                | VecBinOp::CmEq
+                | VecBinOp::FAdd
+                | VecBinOp::FMul
+        )
+    }
+
     /// Whether the emitted form of this instruction overwrites `SCRATCH_GPR` / `SCRATCH_XMM`. None of its operands may
     /// then be in that register, and what the register held is gone afterwards.
     pub fn scratch_use(&self) -> (bool, bool) {
@@ -851,12 +873,6 @@ impl X64Inst {
         matches!(self, X64Inst::Call { .. })
     }
 
-    /// True for zero-side-effect instructions safe to rematerialize instead of spilling (`MovImm`, `Lea(Slot)`).
-    #[inline]
-    pub fn is_pure_remat(&self) -> bool {
-        matches!(self, X64Inst::MovImm { .. } | X64Inst::Lea { mem: X64Mem::Slot { .. }, .. })
-    }
-
     /// Visits every register read by this instruction (including implicit fixed physical regs like `RAX`, `RCX`,
     /// and call/return ABI masks!).
     pub fn for_each_use(&self, mut f: impl FnMut(X64Reg)) {
@@ -894,6 +910,7 @@ impl X64Inst {
             | X64Inst::AtomicLoad { ptr: src, .. }
             | X64Inst::VecSplat { src, .. }
             | X64Inst::VecUn { src, .. }
+            | X64Inst::VecRot32Imm16 { src, .. }
             | X64Inst::VecExtract { vec: src, .. }
             | X64Inst::VecReduceAdd { vec: src, .. }
             | X64Inst::VecAnyTrue { vec: src, .. }
@@ -1069,6 +1086,7 @@ impl X64Inst {
             | X64Inst::AtomicLoad { ptr: src, .. }
             | X64Inst::VecSplat { src, .. }
             | X64Inst::VecUn { src, .. }
+            | X64Inst::VecRot32Imm16 { src, .. }
             | X64Inst::VecExtract { vec: src, .. }
             | X64Inst::VecReduceAdd { vec: src, .. }
             | X64Inst::VecAnyTrue { vec: src, .. }
@@ -1251,7 +1269,8 @@ impl X64Inst {
             | X64Inst::VecAnyTrue { dst, .. }
             | X64Inst::VecFirstTrue { dst, .. }
             | X64Inst::VecTbl { dst, .. }
-            | X64Inst::VecUnpackLo64 { dst, .. } => f(*dst),
+            | X64Inst::VecUnpackLo64 { dst, .. }
+            | X64Inst::VecRot32Imm16 { dst, .. } => f(*dst),
             X64Inst::ParCopy(moves) => {
                 for m in moves {
                     f(m.dst);
@@ -1380,7 +1399,8 @@ impl X64Inst {
             | X64Inst::VecAnyTrue { dst, .. }
             | X64Inst::VecFirstTrue { dst, .. }
             | X64Inst::VecTbl { dst, .. }
-            | X64Inst::VecUnpackLo64 { dst, .. } => f(dst),
+            | X64Inst::VecUnpackLo64 { dst, .. }
+            | X64Inst::VecRot32Imm16 { dst, .. } => f(dst),
             X64Inst::ParCopy(moves) => {
                 for m in moves {
                     f(&mut m.dst);
@@ -1458,5 +1478,34 @@ impl X64Func {
                 self.vreg_hint[idx] = phys;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_new(func_id: u32, blocks: Vec<X64Block>, features: super::X64Features) -> Self {
+        Self {
+            func_id,
+            blocks,
+            vreg_class: Vec::new(),
+            vreg_hint: Vec::new(),
+            slots: Vec::new(),
+            slot_offs: Vec::new(),
+            out_args: 0,
+            has_calls: false,
+            uses_fp: false,
+            frame_bytes: 0,
+            local_bytes: 0,
+            saved_gpr_mask: 0,
+            has_fp: false,
+            frameless: true,
+            pinned_entry_gpr_mask: 0,
+            features,
+        }
+    }
+}
+
+#[cfg(test)]
+impl X64Block {
+    pub(crate) fn test_new(insts: Vec<X64Inst>) -> Self {
+        Self { insts, succs: Vec::new(), loop_depth: 0, is_cold: false }
     }
 }

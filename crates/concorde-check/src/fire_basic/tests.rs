@@ -2717,6 +2717,93 @@ mod m_referencing_lazy_array {
         MyLazy::new(|| [("draft4", &*DRAFT4)])
     }
 }
+
+// 43. n0-error-1.0.3 (`spez!` autoref specialization): `impl Match1 for &&&Match<AnyError>` must NOT
+// eagerly bind `&&&Match<?T>` to `AnyError` in Phase 0 before `Cell::new(Some(expr))` resolves `?T`.
+mod m_n0_error_spez {
+    use core::cell::Cell;
+    use core::fmt::Display;
+    pub struct AnyError;
+    pub trait StackError {}
+    pub struct MyStackErr;
+    impl StackError for MyStackErr {}
+    pub struct MyStdErr;
+    impl core::fmt::Debug for MyStdErr { fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { Ok(()) } }
+    impl Display for MyStdErr { fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { Ok(()) } }
+    impl core::error::Error for MyStdErr {}
+
+    fn spez_to_any_string(s: String) -> AnyError {
+        struct Match<T>(Cell<Option<T>>);
+        trait Match1 { type Return; fn spez(&self) -> Self::Return; }
+        impl Match1 for &&&Match<AnyError> { type Return = AnyError; fn spez(&self) -> AnyError { self.0.take().unwrap() } }
+        trait Match2 { type Return; fn spez(&self) -> Self::Return; }
+        impl<T: StackError> Match2 for &&Match<T> { type Return = AnyError; fn spez(&self) -> AnyError { let _ = self.0.take().unwrap(); AnyError } }
+        trait Match3 { type Return; fn spez(&self) -> Self::Return; }
+        impl<T: core::error::Error> Match3 for &Match<T> { type Return = AnyError; fn spez(&self) -> AnyError { let _ = self.0.take().unwrap(); AnyError } }
+        trait Match4 { type Return; fn spez(&self) -> Self::Return; }
+        impl<T: Display> Match4 for Match<T> { type Return = AnyError; fn spez(&self) -> AnyError { let _ = self.0.take().unwrap(); AnyError } }
+        (&&&&Match(Cell::new(Some(s)))).spez()
+    }
+    pub fn n0_error_spez_dispatch() -> (AnyError, AnyError, AnyError, AnyError) {
+        let a = spez_to_any_string(String::from("sad face"));
+        let b = {
+            struct Match<T>(Cell<Option<T>>);
+            trait Match1 { type Return; fn spez(&self) -> Self::Return; }
+            impl Match1 for &&&Match<AnyError> { type Return = AnyError; fn spez(&self) -> AnyError { self.0.take().unwrap() } }
+            trait Match2 { type Return; fn spez(&self) -> Self::Return; }
+            impl<T: StackError> Match2 for &&Match<T> { type Return = AnyError; fn spez(&self) -> AnyError { let _ = self.0.take().unwrap(); AnyError } }
+            (&&&Match(Cell::new(Some(MyStackErr)))).spez()
+        };
+        let c = {
+            struct Match<T>(Cell<Option<T>>);
+            trait Match1 { type Return; fn spez(&self) -> Self::Return; }
+            impl Match1 for &&&Match<AnyError> { type Return = AnyError; fn spez(&self) -> AnyError { self.0.take().unwrap() } }
+            trait Match2 { type Return; fn spez(&self) -> Self::Return; }
+            impl<T: core::error::Error> Match2 for &Match<T> { type Return = AnyError; fn spez(&self) -> AnyError { let _ = self.0.take().unwrap(); AnyError } }
+            (&&Match(Cell::new(Some(MyStdErr)))).spez()
+        };
+        let d = {
+            struct Match<T>(Cell<Option<T>>);
+            trait Match1 { type Return; fn spez(&self) -> Self::Return; }
+            impl Match1 for &&&Match<AnyError> { type Return = AnyError; fn spez(&self) -> AnyError { self.0.take().unwrap() } }
+            trait Match2 { type Return; fn spez(&self) -> Self::Return; }
+            impl<T: Display> Match2 for Match<T> { type Return = AnyError; fn spez(&self) -> AnyError { let _ = self.0.take().unwrap(); AnyError } }
+            (&&&&Match(Cell::new(Some(AnyError)))).spez()
+        };
+        (a, b, c, d)
+    }
+}
+
+// 44. iroh-relay-1.7.0 (`src/http.rs:179`, `n0-error-macros`): bare unit-struct `Self` pattern (`let Self = self;`).
+mod m_iroh_unit_self_pat {
+    pub struct UnsupportedRelayProtocolVersion;
+    impl UnsupportedRelayProtocolVersion {
+        pub fn fmt_message(&self) -> &'static str {
+            let Self = self;
+            "unsupported"
+        }
+        pub fn match_self(self) -> u32 {
+            match self {
+                Self => 42,
+            }
+        }
+    }
+}
+
+// 45. futures-buffered-0.2.14 (`src/join_output.rs:85`): `*mut [?E] as *mut [T]` raw slice pointer cast
+// must wait until phase 2 before unifying `?E` with `T` so `core::mem::replace` binds `?E = MaybeUninit<T>` first.
+mod m_futures_buffered_raw_slice_cast {
+    use core::mem::MaybeUninit;
+    pub struct JoinOutput<T> {
+        values: Box<[MaybeUninit<T>]>,
+    }
+    impl<T> JoinOutput<T> {
+        pub unsafe fn take_vec(&mut self) -> Vec<T> {
+            let values = core::mem::replace(&mut self.values, Vec::new().into_boxed_slice());
+            unsafe { Box::from_raw(Box::into_raw(values) as *mut [T]) }.into_vec()
+        }
+    }
+}
 "#;
     let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
     let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -2784,6 +2871,11 @@ mod m_referencing_lazy_array {
         "w122_chk::m_zerocopy_macro_const_arg::check_tuple2_is_safe",
         "w122_chk::m_unsynn_enum_defaults::unsynn_either_into2",
         "w122_chk::m_referencing_lazy_array::referencing_lazy_meta",
+        "w122_chk::m_n0_error_spez::spez_to_any_string",
+        "w122_chk::m_n0_error_spez::n0_error_spez_dispatch",
+        "w122_chk::m_iroh_unit_self_pat::{impl#0}::fmt_message",
+        "w122_chk::m_iroh_unit_self_pat::{impl#0}::match_self",
+        "w122_chk::m_futures_buffered_raw_slice_cast::{impl#0}::take_vec",
     ]
     .into_iter()
     .map(String::from)

@@ -12,7 +12,7 @@ use crate::gpu_eval::{
     GpuSuperCand, GpuSuperInst, GpuSuperVecs, GpuVal128, MAX_SUPER_GPU_CONSTS, MAX_SUPER_GPU_INPUTS,
     MAX_SUPER_GPU_OPS, N_FAST_VECS, SUPER_OP_CONST_POOL, SUPER_OP_CONST_VEC_POOL,
 };
-use crate::slice::{Inst, Program, Width, op as legacy_op};
+use crate::slice::Width;
 
 /// Maximum live inputs supported by a [`SuperProg`] (scalar 64-bit or 128-bit NEON).
 pub const MAX_SUPER_INPUTS: usize = 8;
@@ -213,15 +213,7 @@ impl Val128 {
         Self { lo, hi }
     }
 
-    #[inline]
-    pub const fn to_lanes_u64(self) -> [u64; 2] {
-        [self.lo, self.hi]
-    }
 
-    #[inline]
-    pub const fn from_lanes_u64(lanes: [u64; 2]) -> Self {
-        Self { lo: lanes[0], hi: lanes[1] }
-    }
 }
 
 /// 128-op Apple Silicon ARM64 + 128-bit NEON SIMD Superoptimizer ISA (`0..=127`).
@@ -1053,146 +1045,7 @@ impl SuperProg {
         h
     }
 
-    /// Converts a legacy [`Program`] (`slice.rs`) into a [`SuperProg`].
-    pub fn from_legacy(prog: &Program) -> Self {
-        let ty = SuperType::from_width(prog.width);
-        let mut insts = Vec::with_capacity(prog.insts.len());
-        for i in &prog.insts {
-            let si = match i.op {
-                legacy_op::NOP => SuperInst::nop(),
-                legacy_op::CONST => SuperInst::konst(i.imm),
-                legacy_op::COPY => SuperInst::unary(SuperOp::Copy, i.a),
-                legacy_op::ADD => SuperInst::binary(SuperOp::Add, i.a, i.b),
-                legacy_op::SUB => SuperInst::binary(SuperOp::Sub, i.a, i.b),
-                legacy_op::MUL => SuperInst::binary(SuperOp::Mul, i.a, i.b),
-                legacy_op::AND => SuperInst::binary(SuperOp::And, i.a, i.b),
-                legacy_op::OR => SuperInst::binary(SuperOp::Or, i.a, i.b),
-                legacy_op::XOR => SuperInst::binary(SuperOp::Xor, i.a, i.b),
-                legacy_op::BIC => SuperInst::binary(SuperOp::Bic, i.a, i.b),
-                legacy_op::ORN => SuperInst::binary(SuperOp::Orn, i.a, i.b),
-                legacy_op::EON => SuperInst::binary(SuperOp::Eon, i.a, i.b),
-                legacy_op::LSL => SuperInst::binary(SuperOp::Shl, i.a, i.b),
-                legacy_op::LSR => SuperInst::binary(SuperOp::LShr, i.a, i.b),
-                legacy_op::ASR => SuperInst::binary(SuperOp::AShr, i.a, i.b),
-                legacy_op::ROR => SuperInst::binary(SuperOp::Ror, i.a, i.b),
-                legacy_op::NEG => SuperInst::unary(SuperOp::Neg, i.a),
-                legacy_op::MVN => SuperInst::unary(SuperOp::Not, i.a),
-                legacy_op::CLZ => SuperInst::unary(SuperOp::Clz, i.a),
-                legacy_op::RBIT => SuperInst::unary(SuperOp::Rbit, i.a),
-                legacy_op::REV => SuperInst::unary(SuperOp::Rev64, i.a),
-                legacy_op::MADD => SuperInst::ternary(SuperOp::MAdd, i.a, i.b, i.c),
-                legacy_op::MSUB => SuperInst::ternary(SuperOp::MSub, i.a, i.b, i.c),
-                legacy_op::CMP_EQ => SuperInst::binary(SuperOp::ICmpEq, i.a, i.b),
-                legacy_op::CMP_NE => SuperInst::binary(SuperOp::ICmpNe, i.a, i.b),
-                legacy_op::CMP_SLT => SuperInst::binary(SuperOp::ICmpSLt, i.a, i.b),
-                legacy_op::CMP_ULT => SuperInst::binary(SuperOp::ICmpULt, i.a, i.b),
-                legacy_op::CMP_SLE => SuperInst::binary(SuperOp::ICmpSLe, i.a, i.b),
-                legacy_op::CMP_ULE => SuperInst::binary(SuperOp::ICmpULe, i.a, i.b),
-                legacy_op::CSEL => SuperInst::ternary(SuperOp::CSel, i.a, i.b, i.c),
-                legacy_op::CSINC => SuperInst::ternary(SuperOp::CSInc, i.a, i.b, i.c),
-                legacy_op::CSINV => SuperInst::ternary(SuperOp::CSInv, i.a, i.b, i.c),
-                legacy_op::CSNEG => SuperInst::ternary(SuperOp::CSNeg, i.a, i.b, i.c),
-                legacy_op::ADD_IMM => SuperInst::reg_imm(SuperOp::AddImm, i.a, i.imm),
-                legacy_op::SUB_IMM => SuperInst::reg_imm(SuperOp::SubImm, i.a, i.imm),
-                legacy_op::AND_IMM => SuperInst::reg_imm(SuperOp::AndImm, i.a, i.imm),
-                legacy_op::OR_IMM => SuperInst::reg_imm(SuperOp::OrImm, i.a, i.imm),
-                legacy_op::XOR_IMM => SuperInst::reg_imm(SuperOp::XorImm, i.a, i.imm),
-                legacy_op::LSL_IMM => SuperInst::reg_imm(SuperOp::ShlImm, i.a, i.imm),
-                legacy_op::LSR_IMM => SuperInst::reg_imm(SuperOp::LShrImm, i.a, i.imm),
-                legacy_op::ASR_IMM => SuperInst::reg_imm(SuperOp::AShrImm, i.a, i.imm),
-                legacy_op::ROR_IMM => SuperInst::reg_imm(SuperOp::RorImm, i.a, i.imm),
-                legacy_op::UBFX => SuperInst::bitfield(SuperOp::Ubfx, i.a, i.b, i.c),
-                legacy_op::SBFX => SuperInst::bitfield(SuperOp::Sbfx, i.a, i.b, i.c),
-                legacy_op::CMP_SGE0 => SuperInst::unary(SuperOp::ICmpSGe0, i.a),
-                legacy_op::CMP_EQ0 => SuperInst::unary(SuperOp::ICmpEq0, i.a),
-                legacy_op::ADD_LSL => SuperInst::shifted(SuperOp::AddLsl, i.a, i.b, i.c),
-                legacy_op::ADD_LSR => SuperInst::shifted(SuperOp::AddLsr, i.a, i.b, i.c),
-                legacy_op::SUB_LSL => SuperInst::shifted(SuperOp::SubLsl, i.a, i.b, i.c),
-                legacy_op::SUB_LSR => SuperInst::shifted(SuperOp::SubLsr, i.a, i.b, i.c),
-                legacy_op::AND_LSL => SuperInst::shifted(SuperOp::AndLsl, i.a, i.b, i.c),
-                legacy_op::AND_LSR => SuperInst::shifted(SuperOp::AndLsr, i.a, i.b, i.c),
-                legacy_op::OR_LSL => SuperInst::shifted(SuperOp::OrLsl, i.a, i.b, i.c),
-                legacy_op::OR_LSR => SuperInst::shifted(SuperOp::OrLsr, i.a, i.b, i.c),
-                legacy_op::XOR_LSL => SuperInst::shifted(SuperOp::XorLsl, i.a, i.b, i.c),
-                legacy_op::XOR_LSR => SuperInst::shifted(SuperOp::XorLsr, i.a, i.b, i.c),
-                _ => SuperInst::nop(),
-            };
-            insts.push(si);
-        }
-        Self::new(ty, prog.n_inputs, insts, prog.out_reg)
-    }
 
-    /// Down-converts a scalar [`SuperProg`] back into a legacy [`Program`] if all ops fit the legacy subset.
-    pub fn to_legacy(&self) -> Option<Program> {
-        let width = self.ty.to_width()?;
-        if (self.n_inputs as usize) > crate::slice::MAX_INPUTS || self.insts.len() > crate::slice::MAX_WINDOW_INSTS {
-            return None;
-        }
-        let mut insts = Vec::with_capacity(self.insts.len());
-        for i in &self.insts {
-            let li = match i.op {
-                SuperOp::Nop => Inst::default(),
-                SuperOp::Const => Inst::konst(i.imm),
-                SuperOp::Copy => Inst::unary(legacy_op::COPY, i.a),
-                SuperOp::Add => Inst::binary(legacy_op::ADD, i.a, i.b),
-                SuperOp::Sub => Inst::binary(legacy_op::SUB, i.a, i.b),
-                SuperOp::Mul => Inst::binary(legacy_op::MUL, i.a, i.b),
-                SuperOp::And => Inst::binary(legacy_op::AND, i.a, i.b),
-                SuperOp::Or => Inst::binary(legacy_op::OR, i.a, i.b),
-                SuperOp::Xor => Inst::binary(legacy_op::XOR, i.a, i.b),
-                SuperOp::Bic => Inst::binary(legacy_op::BIC, i.a, i.b),
-                SuperOp::Orn => Inst::binary(legacy_op::ORN, i.a, i.b),
-                SuperOp::Eon => Inst::binary(legacy_op::EON, i.a, i.b),
-                SuperOp::Shl => Inst::binary(legacy_op::LSL, i.a, i.b),
-                SuperOp::LShr => Inst::binary(legacy_op::LSR, i.a, i.b),
-                SuperOp::AShr => Inst::binary(legacy_op::ASR, i.a, i.b),
-                SuperOp::Ror => Inst::binary(legacy_op::ROR, i.a, i.b),
-                SuperOp::Neg => Inst::unary(legacy_op::NEG, i.a),
-                SuperOp::Not => Inst::unary(legacy_op::MVN, i.a),
-                SuperOp::Clz => Inst::unary(legacy_op::CLZ, i.a),
-                SuperOp::Rbit => Inst::unary(legacy_op::RBIT, i.a),
-                SuperOp::Rev64 => Inst::unary(legacy_op::REV, i.a),
-                SuperOp::MAdd => Inst::ternary(legacy_op::MADD, i.a, i.b, i.c),
-                SuperOp::MSub => Inst::ternary(legacy_op::MSUB, i.a, i.b, i.c),
-                SuperOp::ICmpEq => Inst::binary(legacy_op::CMP_EQ, i.a, i.b),
-                SuperOp::ICmpNe => Inst::binary(legacy_op::CMP_NE, i.a, i.b),
-                SuperOp::ICmpSLt => Inst::binary(legacy_op::CMP_SLT, i.a, i.b),
-                SuperOp::ICmpULt => Inst::binary(legacy_op::CMP_ULT, i.a, i.b),
-                SuperOp::ICmpSLe => Inst::binary(legacy_op::CMP_SLE, i.a, i.b),
-                SuperOp::ICmpULe => Inst::binary(legacy_op::CMP_ULE, i.a, i.b),
-                SuperOp::CSel => Inst::ternary(legacy_op::CSEL, i.a, i.b, i.c),
-                SuperOp::CSInc => Inst::ternary(legacy_op::CSINC, i.a, i.b, i.c),
-                SuperOp::CSInv => Inst::ternary(legacy_op::CSINV, i.a, i.b, i.c),
-                SuperOp::CSNeg => Inst::ternary(legacy_op::CSNEG, i.a, i.b, i.c),
-                SuperOp::AddImm => Inst::reg_imm(legacy_op::ADD_IMM, i.a, i.imm),
-                SuperOp::SubImm => Inst::reg_imm(legacy_op::SUB_IMM, i.a, i.imm),
-                SuperOp::AndImm => Inst::reg_imm(legacy_op::AND_IMM, i.a, i.imm),
-                SuperOp::OrImm => Inst::reg_imm(legacy_op::OR_IMM, i.a, i.imm),
-                SuperOp::XorImm => Inst::reg_imm(legacy_op::XOR_IMM, i.a, i.imm),
-                SuperOp::ShlImm => Inst::reg_imm(legacy_op::LSL_IMM, i.a, i.imm),
-                SuperOp::LShrImm => Inst::reg_imm(legacy_op::LSR_IMM, i.a, i.imm),
-                SuperOp::AShrImm => Inst::reg_imm(legacy_op::ASR_IMM, i.a, i.imm),
-                SuperOp::RorImm => Inst::reg_imm(legacy_op::ROR_IMM, i.a, i.imm),
-                SuperOp::Ubfx => Inst::bitfield(legacy_op::UBFX, i.a, i.bf_lsb() as u8, i.bf_width() as u8),
-                SuperOp::Sbfx => Inst::bitfield(legacy_op::SBFX, i.a, i.bf_lsb() as u8, i.bf_width() as u8),
-                SuperOp::ICmpSGe0 => Inst::unary(legacy_op::CMP_SGE0, i.a),
-                SuperOp::ICmpEq0 => Inst::unary(legacy_op::CMP_EQ0, i.a),
-                SuperOp::AddLsl => Inst::shifted_alu(legacy_op::ADD_LSL, i.a, i.b, i.imm as u8),
-                SuperOp::AddLsr => Inst::shifted_alu(legacy_op::ADD_LSR, i.a, i.b, i.imm as u8),
-                SuperOp::SubLsl => Inst::shifted_alu(legacy_op::SUB_LSL, i.a, i.b, i.imm as u8),
-                SuperOp::SubLsr => Inst::shifted_alu(legacy_op::SUB_LSR, i.a, i.b, i.imm as u8),
-                SuperOp::AndLsl => Inst::shifted_alu(legacy_op::AND_LSL, i.a, i.b, i.imm as u8),
-                SuperOp::AndLsr => Inst::shifted_alu(legacy_op::AND_LSR, i.a, i.b, i.imm as u8),
-                SuperOp::OrLsl => Inst::shifted_alu(legacy_op::OR_LSL, i.a, i.b, i.imm as u8),
-                SuperOp::OrLsr => Inst::shifted_alu(legacy_op::OR_LSR, i.a, i.b, i.imm as u8),
-                SuperOp::XorLsl => Inst::shifted_alu(legacy_op::XOR_LSL, i.a, i.b, i.imm as u8),
-                SuperOp::XorLsr => Inst::shifted_alu(legacy_op::XOR_LSR, i.a, i.b, i.imm as u8),
-                _ => return None,
-            };
-            insts.push(li);
-        }
-        Some(Program { width, n_inputs: self.n_inputs, insts, out_reg: self.out_reg })
-    }
 }
 
 // ============================================================================
@@ -1687,15 +1540,6 @@ pub fn eval_prog_cpu(prog: &SuperProg, inputs: &[Val128]) -> Val128 {
     regs.get(prog.out_reg as usize).copied().unwrap_or(Val128::ZERO).mask_for(prog.ty)
 }
 
-/// Evaluates `prog` across every vector in `bank`, writing outputs into `out`.
-pub fn eval_prog_on_bank(prog: &SuperProg, bank: &VecBank, out: &mut Vec<Val128>) {
-    out.clear();
-    out.reserve(bank.inputs.len());
-    let n_in = (prog.n_inputs as usize).min(MAX_SUPER_INPUTS);
-    for inp in &bank.inputs {
-        out.push(eval_prog_cpu(prog, &inp[..n_in]));
-    }
-}
 
 /// Fast early-exit check whether `prog` matches all vectors in `bank`.
 pub fn matches_bank(prog: &SuperProg, bank: &VecBank) -> bool {
@@ -1760,22 +1604,6 @@ pub fn semantic_fingerprint(outputs: &[Val128]) -> u128 {
     (h0 as u128) | ((h1 as u128) << 64)
 }
 
-/// Computes the 128-bit Observational-Equivalence fingerprint of `prog` over the first `n_vecs` vectors of `bank`.
-pub fn prog_fingerprint(prog: &SuperProg, bank: &VecBank, n_vecs: usize) -> u128 {
-    let n = bank.inputs.len().min(n_vecs);
-    let n_in = (prog.n_inputs as usize).min(MAX_SUPER_INPUTS);
-    let mut h0 = 0x9E37_79B9_7F4A_7C15u64 ^ (n as u64);
-    let mut h1 = 0xC2B2_AE3D_27D4_EB4Fu64 ^ ((n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    for idx in 0..n {
-        let v = eval_prog_cpu(prog, &bank.inputs[idx][..n_in]);
-        let step = (idx as u64).wrapping_add(1).wrapping_mul(0x517C_C1B7_2722_0A95);
-        h0 = mix64(h0 ^ v.lo.wrapping_add(step));
-        h1 = mix64(h1 ^ v.hi.wrapping_add(v.lo.rotate_left(17)) ^ step.rotate_left(31));
-        h0 = h0.wrapping_add(h1);
-        h1 = h1.rotate_left(23) ^ h0;
-    }
-    (h0 as u128) | ((h1 as u128) << 64)
-}
 
 // ============================================================================
 // Adversarial + CEGIS Test Vector Bank (`64 -> 256 -> 1024` scalable tiers)

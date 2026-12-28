@@ -468,6 +468,8 @@ fn print(what: &str, args: &[String], cfg: &Cfg, name: &str, types: &[String], e
             }
             if cfg.target.is_darwin() {
                 flags.extend(["-lSystem".into(), "-lc".into(), "-lm".into()]);
+            } else if cfg.target.os == concorde_load::Os::Android {
+                flags.extend(["-llog".into(), "-lm".into(), "-ldl".into(), "-lc".into()]);
             } else if cfg.target.is_elf() && !cfg.target.no_std_only {
                 flags.extend(["-lgcc_s".into(), "-lutil".into(), "-lrt".into(), "-lpthread".into(), "-lm".into(), "-ldl".into(), "-lc".into()]);
             }
@@ -946,6 +948,22 @@ mod tests {
         assert_eq!(file_name("dylib", "foo", "", TargetSpec::HOST), "libfoo.dylib");
         let nsl = print("native-static-libs", &[], &host, "x", &["staticlib".into()], "").unwrap();
         assert!(nsl.contains("native-static-libs:") && nsl.contains("-lSystem"), "{nsl}");
+        let android_args = v(&["--target", "aarch64-linux-android"]);
+        let android_cfg = crate::cfg_of(&android_args, 2021, TargetSpec::AARCH64_LINUX_ANDROID);
+        let android_cfgs = print("cfg", &android_args, &android_cfg, "x", &["cdylib".into()], "").unwrap();
+        assert!(android_cfgs.contains("target_os=\"android\"\n"), "{android_cfgs}");
+        assert!(android_cfgs.contains("target_env=\"\"\n"), "{android_cfgs}");
+        assert!(android_cfgs.contains("target_family=\"unix\"\n"), "{android_cfgs}");
+        assert!(android_cfgs.contains("target_feature=\"neon\"\n"), "{android_cfgs}");
+        assert!(!android_cfgs.contains("target_os=\"linux\""), "{android_cfgs}");
+        assert_eq!(
+            file_name("cdylib", "splat_node_android", "", TargetSpec::AARCH64_LINUX_ANDROID),
+            "libsplat_node_android.so"
+        );
+        let android_libdir = print("target-libdir", &android_args, &android_cfg, "x", &["cdylib".into()], "").unwrap();
+        assert!(android_libdir.ends_with("/lib/rustlib/aarch64-linux-android/lib\n"), "{android_libdir}");
+        let android_nsl = print("native-static-libs", &android_args, &android_cfg, "x", &["staticlib".into()], "").unwrap();
+        assert!(android_nsl.contains("-llog") && android_nsl.contains("-lc") && !android_nsl.contains("-lgcc_s"), "{android_nsl}");
         let cpus = print("target-cpus", &[], &host, "x", &["bin".into()], "").unwrap();
         assert!(cpus.contains("apple-m1"), "{cpus}");
         let feats = print("target-features", &[], &host, "x", &["bin".into()], "").unwrap();

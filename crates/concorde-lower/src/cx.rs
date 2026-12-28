@@ -140,6 +140,10 @@ pub struct Cx<'a> {
     pub static_list: Vec<(u32, u32, u32)>,
     /// Statics initialized as compile-time data (`None` in scratch modules).
     pub static_vals: Option<BaseMap<u32, ()>>,
+    /// Base-data byte ranges `(start_off, end_off)` for grouped custom `#[link_section]` statics.
+    pub link_sections: std::sync::Arc<FxMap<String, (u32, u32)>>,
+    /// 16-byte-aligned base-data anchor offset returned for empty custom sections (`u32::MAX` if uninitialized).
+    pub empty_section_off: u32,
     pub user_krate: u32,
     pub libs: std::sync::Arc<[crate::inst::LibKrate]>,
     /// Precomputed O(1) per-crate flags (`is_user_crate`, `user_crate_ovf`, `optimize`), avoiding O(libs) linear scans
@@ -535,6 +539,8 @@ impl<'a> Cx<'a> {
             cur_has_infer: false,
             static_refs: vec![],
             static_vals: None,
+            link_sections: Default::default(),
+            empty_section_off: u32::MAX,
             prior: None,
         }
     }
@@ -1215,6 +1221,23 @@ impl<'a> Cx<'a> {
             return None;
         }
         self.exported_def(def).filter(|&d| self.w.kind(d) == dk::STATIC)
+    }
+
+    /// Base `m.data` offset for a synthetic Mach-O (`section$start$` / `section$end$`) or ELF (`__start_` / `__stop_`)
+    /// custom-section boundary static, if `def` is such a foreign static.
+    pub fn link_section_bound_offset(&self, def: u32) -> Option<u32> {
+        if !self.is_foreign(def) || self.w.kind(def) != dk::STATIC {
+            return None;
+        }
+        let raw = self.link_name(def).unwrap_or_else(|| self.name_of(def));
+        let (key, is_end) = crate::item::parse_section_bound_sym(&raw, self.target.is_elf())?;
+        if let Some(&(start, end)) = self.link_sections.get(&key) {
+            Some(if is_end { end } else { start })
+        } else if self.empty_section_off != u32::MAX {
+            Some(self.empty_section_off)
+        } else {
+            None
+        }
     }
 
     /// The fn or static of the user crate and its libraries exported under the symbol foreign item `def` imports.

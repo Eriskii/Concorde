@@ -102,17 +102,6 @@ impl PatchMap {
         self.fns.iter().find(|f| f.sym_hash == hash)
     }
 
-    #[inline]
-    pub fn find_mut(&mut self, hash: u64) -> Option<&mut PatchFnEntry> {
-        self.fns.iter_mut().find(|f| f.sym_hash == hash)
-    }
-
-    /// Look up a patchable function entry by `FuncId`.
-    #[inline]
-    pub fn find_by_id(&self, func_id: u32) -> Option<&PatchFnEntry> {
-        self.fns.iter().find(|f| f.func_id == func_id)
-    }
-
     /// Reconstruct the `N_LAYOUT` table needed by ARM64 `EmitCtx`.
     pub fn emit_layout(&self) -> [u64; N_LAYOUT] {
         let mut l = [0u64; N_LAYOUT];

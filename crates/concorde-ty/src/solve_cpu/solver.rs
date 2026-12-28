@@ -272,10 +272,6 @@ impl<'w> Solver<'w> {
         }
     }
 
-    pub fn has_revealed_consts(&self) -> bool {
-        !self.tcx.revealed_consts.is_empty()
-    }
-
     /// Collects all unique ground `ck::UNEVAL` consts (`CONST_TAG | list_id`, no free params) appearing in the
     /// trait-ref headers of impls of `trait_def`. Callers with a const evaluator (e.g. `concorde-lower`) can evaluate
     /// these and feed them back via [`Solver::reveal_const`] to disambiguate `Ambig` impl selection.

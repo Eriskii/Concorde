@@ -26,6 +26,11 @@ impl Cx<'_> {
     /// room holds its value, evaluated at compile time (`static_value`), or zeros until its initializer runs before
     /// `main`.
     pub fn static_data(&mut self, m: &mut ModuleBuf, def: u32, t: u32) -> R<u32> {
+        if !self.ceval.mode
+            && let Some(off) = self.link_section_bound_offset(def)
+        {
+            return Ok(off);
+        }
         // An implemented EII declaration is its implementation (one address); an extern static the program defines
         // (`#[no_mangle]`) is that static.
         let (def, t) = match self.exported_static(def) {
@@ -605,25 +610,32 @@ impl Fx<'_, '_, '_> {
     /// `SIG_BIT`) the array length at that header node of its signature, or (with `PROMOTED_BIT`) the operand of a
     /// promoted `&` after its adjustments.
     pub fn lower_anon_const(cx: &mut Cx<'_>, m: &mut ModuleBuf, key: Key, fid: FuncId) -> R<()> {
-        use crate::ceval::{PROMOTED_BIT, SIG_BIT};
+        use crate::ceval::{PROMOTED_BIT, PROMOTED_RAW_BIT, SIG_BIT};
         let promoted = key.args[0] & SIG_BIT == 0 && key.args[0] & PROMOTED_BIT != 0;
+        let promoted_raw = key.args[0] & SIG_BIT == 0 && key.args[0] & PROMOTED_RAW_BIT != 0;
         let (tb, node) = if key.args[0] & SIG_BIT != 0 {
             let tb = cx.sig_const_body(key.def, key.args[0] & !SIG_BIT)?;
             let blk = tb.body.kids(0).into_iter().rev().find(|&c| tb.body.kind[c as usize] == k::E_BLOCK);
             (tb.clone(), blk.ok_or("signature const without a body")?)
         } else {
-            (cx.body_of(key.def)?, key.args[0] & !PROMOTED_BIT)
+            (cx.body_of(key.def)?, key.args[0] & !(PROMOTED_BIT | PROMOTED_RAW_BIT))
         };
         let mut fx = Fx::new(cx, m, fid, tb, key.args[1..].to_vec());
         fx.promote = true;
         // (A const block is its value before its adjustments, `block_expr`; a const generic argument after them:
         // `b"AAAA"` as a `&'static [u8]`, `anon_arg_ty`.)
         let const_block = fx.nk(node) == k::E_BLOCK && fx.fl(node) & k::F_CONST != 0;
-        let ret = if promoted || (key.args[0] & SIG_BIT == 0 && !const_block) { fx.ety(node)? } else { fx.nty(node)? };
+        let ret = if promoted_raw {
+            fx.nty(node)?
+        } else if promoted || (key.args[0] & SIG_BIT == 0 && !const_block) {
+            fx.ety(node)?
+        } else {
+            fx.nty(node)?
+        };
         fx.ret_ty = ret;
         fx.incoming(&[], ret)?;
         fx.begin_body();
-        let (v, vt) = fx.expr_t(node)?;
+        let (v, vt) = if promoted_raw { (fx.expr_raw(node)?, ret) } else { fx.expr_t(node)? };
         fx.emit_return(Some((v, vt)))?;
         fx.finish()
     }
@@ -841,7 +853,151 @@ pub(crate) fn is_rooted_link_section(s: &str) -> bool {
         || s.contains("no_dead_strip")
 }
 
+/// Canonical key for a custom `#[link_section = ".."]` attribute, returning `None` for standard compiler sections.
+///
+/// Mach-O attributes (`"<SEG>,<SECT>[,<flags>...]"`) normalize to `"<SEG>,<SECT>"`; ELF single-name sections
+/// normalize to `"<SECT>"`.
+pub(crate) fn parse_link_section_key(attr: &str) -> Option<String> {
+    let s = attr.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((seg, rest)) = s.split_once(',') {
+        let seg = seg.trim();
+        let sect = rest.split(',').next().unwrap_or("").trim();
+        if seg.is_empty() || sect.is_empty() {
+            return None;
+        }
+        if matches!(
+            (seg, sect),
+            ("__TEXT", "__text" | "__const" | "__cstring")
+                | ("__DATA", "__data" | "__const" | "__bss" | "__common" | "__thread_data" | "__thread_bss")
+        ) {
+            return None;
+        }
+        return Some(format!("{seg},{sect}"));
+    }
+    if matches!(s, ".text" | ".rodata" | ".data" | ".bss" | ".tdata" | ".tbss")
+        || s.starts_with(".text.")
+        || s.starts_with(".rodata.")
+        || s.starts_with(".data.")
+        || s.starts_with(".bss.")
+        || s.starts_with(".tdata.")
+        || s.starts_with(".tbss.")
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Parses a synthetic linker section-boundary symbol into `(canonical_section_key, is_end)`:
+/// - Mach-O: `[\x01]section$start$<SEG>$<SECT>` / `[\x01]section$end$<SEG>$<SECT>`
+/// - ELF (`is_elf == true`): `[\x01]__start_<C_IDENT>` / `[\x01]__stop_<C_IDENT>`
+pub(crate) fn parse_section_bound_sym(raw_sym: &str, is_elf: bool) -> Option<(String, bool)> {
+    let s = raw_sym.strip_prefix('\x01').unwrap_or(raw_sym);
+    if let Some(rest) = s.strip_prefix("section$start$") {
+        let (seg, sect) = rest.split_once('$')?;
+        return (!seg.is_empty() && !sect.is_empty()).then(|| (format!("{seg},{sect}"), false));
+    }
+    if let Some(rest) = s.strip_prefix("section$end$") {
+        let (seg, sect) = rest.split_once('$')?;
+        return (!seg.is_empty() && !sect.is_empty()).then(|| (format!("{seg},{sect}"), true));
+    }
+    if is_elf {
+        let is_c_ident = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if let Some(sect) = s.strip_prefix("__start_") {
+            return is_c_ident(sect).then(|| (sect.to_string(), false));
+        }
+        if let Some(sect) = s.strip_prefix("__stop_") {
+            return is_c_ident(sect).then(|| (sect.to_string(), true));
+        }
+    }
+    None
+}
+
 impl Cx<'_> {
+    /// Roots `#[used]` and custom `#[link_section]` statics into base `m.data` (outside `ModuleBuf::data_items`, so
+    /// `strip.rs` never drops or moves them). Custom-section statics are packed contiguously by natural alignment per
+    /// section key so synthetic `section$start$`/`section$end$` and `__start_`/`__stop_` pointers span exact elements.
+    pub(crate) fn layout_rooted_and_link_section_statics(
+        &mut self,
+        m: &mut ModuleBuf,
+        used_cands: &[u32],
+        args_ctor: Option<u32>,
+    ) {
+        let mut grouped: std::collections::BTreeMap<String, Vec<u32>> = std::collections::BTreeMap::new();
+        let mut plain: Vec<u32> = Vec::new();
+        for &d in used_cands {
+            if let Some(sec) = self.attr_str(d, "link_section") {
+                if let Some(key) = parse_link_section_key(&sec) {
+                    grouped.entry(key).or_default().push(d);
+                    continue;
+                }
+                if self.item_attr(d, "used") || is_rooted_link_section(&sec) {
+                    plain.push(d);
+                }
+            } else if self.item_attr(d, "used") {
+                plain.push(d);
+            }
+        }
+        if let Some(d) = args_ctor {
+            plain.push(d);
+        }
+
+        // 16B-aligned anchor for empty custom sections (`start == end`, non-null and aligned for `slice::from_raw_parts`).
+        self.empty_section_off = m.add_data(&[0u8; 16], 16);
+
+        let mut sections: concorde_cpu::FxMap<String, (u32, u32)> = concorde_cpu::FxMap::default();
+        let mut to_eval: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for (key, defs) in grouped {
+            let mut entries = Vec::with_capacity(defs.len());
+            for d in defs {
+                if self.statics.contains_key(&d) {
+                    continue;
+                }
+                if let Ok(t) = self.static_ty(d)
+                    && let Ok(tl) = self.tl(t)
+                {
+                    entries.push((d, t, tl));
+                }
+            }
+            if entries.is_empty() {
+                continue;
+            }
+            let sec_align = entries.iter().map(|(_, _, tl)| tl.align).max().unwrap_or(1).max(16) as usize;
+            let start = (m.data.len() + sec_align - 1) & !(sec_align - 1);
+            m.data.resize(start, 0);
+            for (d, t, tl) in entries {
+                let a = tl.align.max(1) as usize;
+                let off = (m.data.len() + a - 1) & !(a - 1);
+                let sz = tl.size as usize;
+                m.data.resize(off + sz, 0);
+                let off_u32 = off as u32;
+                self.statics.insert(d, off_u32);
+                self.static_list.push((d, off_u32, t));
+                self.log_static(d);
+                to_eval.push((d, off_u32, t, tl.size));
+            }
+            let end = m.data.len() as u32;
+            // Trailing guard byte ensures `end < m.data.len()` for in-bounds relocations targeting `section$end$`.
+            m.data.push(0);
+            sections.insert(key, (start as u32, end));
+        }
+        self.link_sections = std::sync::Arc::new(sections);
+
+        // Phase 2: const-evaluate grouped statics in place AFTER all section ranges are finalized, so any `CTarget::Own`
+        // or `CTarget::Mem` allocations append AFTER `end` instead of creating holes inside the section array.
+        for (d, off, t, size) in to_eval {
+            self.static_value_in_place(m, d, t, off, size);
+        }
+
+        for d in plain {
+            if let Ok(t) = self.static_ty(d) {
+                let _ = self.static_data(m, d, t);
+            }
+        }
+    }
+
     /// The `#[used]` statics of the program in constructor sections (`__DATA,__mod_init_func`, `.init_array*`, etc.),
     /// by priority (`init_priority`), then in def order.
     pub fn init_func_statics(&self) -> Vec<u32> {
@@ -863,19 +1019,6 @@ impl Cx<'_> {
     /// `std::env::args`. (In a program `lang_start` has them.)
     pub(crate) fn args_constructor(&self) -> Option<u32> {
         self.f.def("std::sys::args::unix::imp::ARGV_INIT_ARRAY")
-    }
-
-    /// Pre-scanned user/lib statics that must stay rooted in the base data image (outside `ModuleBuf::data_items`, so
-    /// `strip.rs` keeps their relocations and referenced functions live): `#[used]` statics and statics placed in
-    /// rooted Mach-O sections (`__DATA,__mod_init_func`, `objc2` `__objc_*`, `no_dead_strip`).
-    pub(crate) fn used_rooted_statics_of(&self, cands: &[u32]) -> Vec<u32> {
-        cands
-            .iter()
-            .copied()
-            .filter(|&d| {
-                self.item_attr(d, "used") || self.attr_str(d, "link_section").is_some_and(|s| is_rooted_link_section(&s))
-            })
-            .collect()
     }
 }
 
@@ -1026,7 +1169,9 @@ impl Fx<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{init_priority, is_init_link_section, is_rooted_link_section};
+    use super::{
+        init_priority, is_init_link_section, is_rooted_link_section, parse_link_section_key, parse_section_bound_sym,
+    };
 
     #[test]
     fn constructors_with_a_number_run_first() {
@@ -1062,5 +1207,38 @@ mod tests {
         assert!(!is_rooted_link_section("__DATA,__data"));
         assert!(!is_rooted_link_section(".rodata"));
         assert!(!is_rooted_link_section(".data"));
+    }
+
+    #[test]
+    fn custom_link_section_keys_and_bound_symbols() {
+        assert_eq!(
+            parse_link_section_key("__DATA,_CTOR0_ISIZE_FN,regular,no_dead_strip").as_deref(),
+            Some("__DATA,_CTOR0_ISIZE_FN")
+        );
+        assert_eq!(parse_link_section_key("__DATA,__MY_TEST").as_deref(), Some("__DATA,__MY_TEST"));
+        assert_eq!(parse_link_section_key("_data_link_section_foo").as_deref(), Some("_data_link_section_foo"));
+        assert_eq!(parse_link_section_key("__DATA,__data"), None);
+        assert_eq!(parse_link_section_key("__TEXT,__cstring,cstring_literals"), None);
+        assert_eq!(parse_link_section_key(".rodata"), None);
+        assert_eq!(parse_link_section_key(".data.rel.ro"), None);
+
+        assert_eq!(
+            parse_section_bound_sym("\x01section$start$__DATA$_CTOR0_ISIZE_FN", false),
+            Some(("__DATA,_CTOR0_ISIZE_FN".into(), false))
+        );
+        assert_eq!(
+            parse_section_bound_sym("section$end$__DATA$__MY_TEST", false),
+            Some(("__DATA,__MY_TEST".into(), true))
+        );
+        assert_eq!(
+            parse_section_bound_sym("__start__data_link_section_foo", true),
+            Some(("_data_link_section_foo".into(), false))
+        );
+        assert_eq!(
+            parse_section_bound_sym("\x01__stop__data_link_section_foo", true),
+            Some(("_data_link_section_foo".into(), true))
+        );
+        assert_eq!(parse_section_bound_sym("__start__data_link_section_foo", false), None);
+        assert_eq!(parse_section_bound_sym("puts", true), None);
     }
 }

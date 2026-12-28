@@ -132,6 +132,7 @@ const MEMO_KEEP_MAX: usize = 262_144;
 const MEMO_SCRATCH_MAX: usize = 4096;
 
 /// Drops the current thread's cached `merge::Export` TLS memo immediately.
+#[cfg(test)]
 pub fn clear_current_worker_memo() {
     MEMO.with(|m| *m.borrow_mut() = Memo::default());
 }

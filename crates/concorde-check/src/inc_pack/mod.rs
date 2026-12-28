@@ -249,6 +249,7 @@ impl CheckedPack {
     }
 
     /// Checks whether all `expected` crate stamps match this pack's recorded prefix stamps.
+    #[cfg(test)]
     pub fn verify_crates(&self, expected: &[CrateStamp]) -> bool {
         expected.iter().all(|want| {
             self.crates

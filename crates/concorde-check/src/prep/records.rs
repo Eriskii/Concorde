@@ -9,6 +9,7 @@ use crate::ast::{Body, NONE, k};
 use concorde_resolve::bodies::BodyRes;
 use concorde_resolve::consts::{dk, pf, res};
 use concorde_ty::solve_cpu::World as SWorld;
+#[cfg(test)]
 use concorde_ty::solve_cpu::world::DefInfo;
 
 /// The record index of every body leaf, by its expander node.
@@ -47,14 +48,6 @@ pub fn leaf_index(br: &BodyRes, merged_old: &[u32]) -> concorde_cpu::FxMap<u32, 
 pub fn apply(b: &mut Body, recs: &[[u32; 3]], blocks: &[(u32, u32)], merged_old: &[u32], sw: &SWorld) -> usize {
     let mut buf = Vec::new();
     apply_with_buf(b, recs, blocks, merged_old, &sw.defs, &mut buf)
-}
-
-/// `apply` with the block traits left out, for a caller that has the records before the facts' block traits: the
-/// solver world's `defs` are all it reads of it (kinds and parents, final once it is built). `add_blocks` adds the
-/// block traits later, with the same result.
-pub fn apply_records(b: &mut Body, recs: &[[u32; 3]], merged_old: &[u32], defs: &[DefInfo]) -> usize {
-    let mut buf = Vec::new();
-    apply_with_buf(b, recs, &[], merged_old, defs, &mut buf)
 }
 
 const fn kind_mask(kinds: &[u16]) -> [u64; 4] {

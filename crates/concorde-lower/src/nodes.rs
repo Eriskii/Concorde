@@ -76,8 +76,18 @@ impl Fx<'_, '_, '_> {
     /// tuple constructors, and tuples, arrays, struct literals, fields, casts and negations of those, of a type that
     /// needs no drop and has no interior mutability.
     pub(crate) fn promotable(&mut self, n: u32) -> R<bool> {
+        self.promotable_inner(n, true)
+    }
+
+    /// Like [`Self::promotable`], ignoring top-level adjustments on `n` itself (for immutable autoref receivers like
+    /// `[A, B, C].iter()` whose own adjustments are `[Deref, Borrow { mutable: false }, Unsize]`).
+    pub(crate) fn promotable_autoref(&mut self, n: u32) -> R<bool> {
+        self.promotable_inner(n, false)
+    }
+
+    fn promotable_inner(&mut self, n: u32, check_top_adj: bool) -> R<bool> {
         let mut nested = vec![];
-        if !self.promotable_expr(n, &mut nested) {
+        if !self.promotable_expr_inner(n, &mut nested, check_top_adj) {
             return Ok(false);
         }
         // The operand, and the operand of each `&` inside it (`&&D(..)` makes a `D` temporary).
@@ -278,12 +288,18 @@ impl Fx<'_, '_, '_> {
     /// consts, unit and tuple constructors, and tuples, arrays, struct literals, fields, casts and negations of those.
     /// The operands of `&`s inside it go to `nested`.
     fn promotable_expr(&self, n: u32, nested: &mut Vec<u32>) -> bool {
+        self.promotable_expr_inner(n, nested, true)
+    }
+
+    fn promotable_expr_inner(&self, n: u32, nested: &mut Vec<u32>, check_adj: bool) -> bool {
         let (cx, tb) = (&*self.cx, &self.tb);
         let tcx = &cx.lc.tcx.solver.tcx;
         let (kind, fl) = (tb.body.kind[n as usize], tb.body.flags[n as usize]);
         // Adjustments that keep a constant constant: a fn item reified to a fn pointer, an unsizing, and the reborrow
         // of a shared reference (`&*"x"`: a string literal coerced in `&["x"]`).
-        if let Some(a) = tb.adj.get(&n) {
+        if check_adj
+            && let Some(a) = tb.adj.get(&n)
+        {
             // (A deref alone, autoderef to a field of `*S`, makes a place in the referent, not a constant.)
             let shared = tcx.kind(tb.ty[n as usize]) == tk::REF;
             let mut derefs = 0u32;

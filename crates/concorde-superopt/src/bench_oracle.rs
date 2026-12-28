@@ -85,20 +85,6 @@ impl OracleConfig {
         }
     }
 
-    /// Thorough preset for hours-long deep superoptimization (full schedule + `1x/2x/4x/8x` + `align64`).
-    pub fn thorough() -> Self {
-        Self {
-            iters: 16_384,
-            trials: 5,
-            max_schedules: 6,
-            unroll_factors: vec![1, 2, 4, 8],
-            search_alignment: true,
-            mode: BenchMode::Latency,
-            verify_vectors: 32,
-            nominal_ghz: 3.5,
-            prefer_size: false,
-        }
-    }
 }
 
 /// Measured live hardware benchmark metrics for a single `(schedule, unroll, align64)` point.
@@ -1783,9 +1769,6 @@ impl BenchOracle {
         Self { cfg }
     }
 
-    pub fn with_defaults() -> Self {
-        Self::new(OracleConfig::default())
-    }
 
     #[inline]
     pub fn config(&self) -> &OracleConfig {

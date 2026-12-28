@@ -728,6 +728,45 @@ impl Fx<'_, '_, '_> {
             // SSSE3 / AVX2 `pshufb`: lane-local 16-byte table shuffle (`b[i] & 0x80 != 0 ? 0 : a_lane[b[i] & 15]`).
             "llvm.x86.ssse3.pshuf.b.128" | "llvm.x86.avx2.pshuf.b" => {
                 let (ap, bp, out, rtl) = self.vec_args2_out(argn, ret)?;
+                if self.cx.target.arch == concorde_load::Arch::X86_64 && !self.cx.ceval.mode {
+                    for lane in 0..(rtl.size / 16) {
+                        let base = lane * 16;
+                        let a_pl = ap.at(base);
+                        let a_slot = if let Base::Fr(s) = a_pl.b
+                            && a_pl.meta.is_none()
+                        {
+                            s + a_pl.off
+                        } else {
+                            let tmp = self.b.slot_bytes(16, 16);
+                            self.fr_top = self.fr_top.max(tmp.saturating_add(16));
+                            self.copy(Pl { b: Base::Fr(tmp), off: 0, meta: None }, a_pl, 16);
+                            tmp
+                        };
+                        let b_pl = bp.at(base);
+                        let b_slot = if let Base::Fr(s) = b_pl.b
+                            && b_pl.meta.is_none()
+                        {
+                            s + b_pl.off
+                        } else {
+                            let tmp = self.b.slot_bytes(16, 16);
+                            self.fr_top = self.fr_top.max(tmp.saturating_add(16));
+                            self.copy(Pl { b: Base::Fr(tmp), off: 0, meta: None }, b_pl, 16);
+                            tmp
+                        };
+                        let d_pl = out.at(base);
+                        if let Base::Fr(s) = d_pl.b
+                            && d_pl.meta.is_none()
+                        {
+                            self.b.op(OP_SIMD64, TY_I128, 0, s + d_pl.off, a_slot, b_slot);
+                        } else {
+                            let d_slot = self.b.slot_bytes(16, 16);
+                            self.fr_top = self.fr_top.max(d_slot.saturating_add(16));
+                            self.b.op(OP_SIMD64, TY_I128, 0, d_slot, a_slot, b_slot);
+                            self.copy(d_pl, Pl { b: Base::Fr(d_slot), off: 0, meta: None }, 16);
+                        }
+                    }
+                    return Ok(Some(self.load_v(out, &rtl)));
+                }
                 let (hi_bit, mask, zero) = (self.konst(TY_I8, 0x80), self.konst(TY_I8, 0x0F), self.konst(TY_I8, 0));
                 for lane in 0..(rtl.size / 16) {
                     let base = lane * 16;

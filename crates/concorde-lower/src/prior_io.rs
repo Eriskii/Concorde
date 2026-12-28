@@ -3,17 +3,18 @@
 //! Enables precompiled `std` / dependency `.cpack` frontiers and incremental compilation sessions to reload
 //! pre-lowered IR modules and canonical `Prior` tables in milliseconds without re-lowering unchanged functions.
 //!
-//! Wire format (`CCPR\x00\x03\x00\x00`):
-//! - 24-byte header: 8-byte magic + `dirty_mod_off: u64` + `full_tail_off: u64`
-//! - `[24..dirty_mod_off]`: `Settings` + `Prior` dirty-essential tables (`tcx`, `prefix`, flat `forms`, `fid`, `items`,
+//! Wire format (`CCPR\x00\x06\x00\x00`):
+//! - 8-byte magic header (`HEADER_LEN = 8`)
+//! - `[8..dirty_mod_off]`: `Settings` + `Prior` dirty-essential tables (`tcx`, `prefix`, flat `forms`, `fid`, `items`,
 //!   `statics`, `init_of`, `val_of`, `n_funcs`, `adts`, `attr_bits`)
 //! - `[dirty_mod_off..full_tail_off]`: `ModuleBuf` dirty-essential tables (`n_funcs`, `entry_func`, `rodata`,
 //!   `rodata_items`, `data`, `relocs`, `tdata`, `imports`, `dylibs`, `import_lib`, `tlvs`, `tdata_relocs`, `tbss_len`,
 //!   `personality`, `data_items`, flat `names`)
-//! - `[full_tail_off..body_len]`: full-only cold tail (`Prior` `keys`/`logs`/`lowered`/`stubs`/`what`/`ext_calls` +
+//! - `[full_tail_off..footer_off]`: full-only cold tail (`Prior` `keys`/`logs`/`lowered`/`stubs`/`what`/`ext_calls` +
 //!   `ModuleBuf` `ops`/`func_first_op`/`block_first_op`/`measured`/`exports`/`raw_a64`) — skipped completely without
 //!   paging in by `PriorPack::load_for_dirty_patch` via zero-copy `MappedFile` `mmap`!
-//! - Trailing 8-byte FNV-1a64 integrity checksum over all preceding bytes (verified by full `from_bytes`/`load`).
+//! - 24-byte footer (`FOOTER_LEN = 24`): `dirty_mod_off: u64` + `full_tail_off: u64` + trailing 8-byte hardware
+//!   CRC32C integrity checksum over all preceding bytes (enabling single-pass streaming save with zero seek/re-read).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,8 +43,9 @@ use crate::refs::{Ev, Refs};
 use crate::shared::Shared;
 use crate::worklist::{OptPolicy, Stub, What, class};
 
-const MAGIC: [u8; 8] = *b"CCPR\x00\x05\x00\x00";
-const HEADER_LEN: usize = 24;
+const MAGIC: [u8; 8] = *b"CCPR\x00\x06\x00\x00";
+const HEADER_LEN: usize = 8;
+const FOOTER_LEN: usize = 24; // `dirty_mod_off: u64` + `full_tail_off: u64` + `csum: u64`
 
 /// Binary persistence handle for pre-lowered `(Prior, ModuleBuf)` packs.
 pub struct PriorPack;
@@ -62,8 +64,6 @@ impl PriorPack {
             + prior.tcx.pool_len() * 4;
         let mut w = Writer::vec(est);
         w.bytes(&MAGIC);
-        w.u64(0); // placeholder for `dirty_mod_off` at [8..16]
-        w.u64(0); // placeholder for `full_tail_off` at [16..24]
         write_settings(&mut w, &prior.settings);
         write_prior_dirty(&mut w, prior);
         let dirty_mod_off = w.pos();
@@ -71,10 +71,10 @@ impl PriorPack {
         let full_tail_off = w.pos();
         write_prior_tail(&mut w, prior);
         write_module_tail(&mut w, m);
+        w.u64(dirty_mod_off);
+        w.u64(full_tail_off);
         let mut buf = w.into_vec();
-        buf[8..16].copy_from_slice(&dirty_mod_off.to_le_bytes());
-        buf[16..24].copy_from_slice(&full_tail_off.to_le_bytes());
-        let csum = fnv1a64(&buf);
+        let csum = pack_csum(&buf);
         buf.extend_from_slice(&csum.to_le_bytes());
         buf
     }
@@ -87,21 +87,22 @@ impl PriorPack {
     /// Deserializes `(Prior, ModuleBuf)` with additional capacity headroom (`extra_caps`) so subsequent lowering can
     /// append directly into the loaded `ModuleBuf` without reallocating.
     pub fn from_bytes_with_caps(bytes: &[u8], ctx: Option<&MetalContext>, extra_caps: Caps) -> R<(Prior, ModuleBuf)> {
-        if bytes.len() < HEADER_LEN + 8 {
+        if bytes.len() < HEADER_LEN + FOOTER_LEN {
             return Err("PriorPack: truncated buffer".into());
         }
         if bytes[..8] != MAGIC {
             return Err("PriorPack: invalid magic or unsupported version".into());
         }
-        let body_len = bytes.len() - 8;
-        let expect_csum = u64::from_le_bytes(bytes[body_len..].try_into().unwrap());
-        let actual_csum = fnv1a64(&bytes[..body_len]);
+        let csum_off = bytes.len() - 8;
+        let footer_off = bytes.len() - FOOTER_LEN;
+        let expect_csum = u64::from_le_bytes(bytes[csum_off..].try_into().unwrap());
+        let actual_csum = pack_csum(&bytes[..csum_off]);
         if expect_csum != actual_csum {
             return Err(format!("PriorPack: checksum mismatch (expected {expect_csum:#018x}, got {actual_csum:#018x})"));
         }
-        let dirty_mod_off = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
-        let full_tail_off = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
-        if dirty_mod_off < HEADER_LEN || full_tail_off < dirty_mod_off || full_tail_off > body_len {
+        let dirty_mod_off = u64::from_le_bytes(bytes[footer_off..footer_off + 8].try_into().unwrap()) as usize;
+        let full_tail_off = u64::from_le_bytes(bytes[footer_off + 8..csum_off].try_into().unwrap()) as usize;
+        if dirty_mod_off < HEADER_LEN || full_tail_off < dirty_mod_off || full_tail_off > footer_off {
             return Err("PriorPack: corrupt section offsets".into());
         }
 
@@ -118,7 +119,7 @@ impl PriorPack {
             return Err(format!("PriorPack: {} unread bytes in module dirty section", rm.data.len() - rm.pos));
         }
 
-        let mut rt = Reader { data: &bytes[full_tail_off..body_len], pos: 0 };
+        let mut rt = Reader { data: &bytes[full_tail_off..footer_off], pos: 0 };
         read_prior_tail(&mut rt, &mut prior)?;
         let m = read_module_tail(&mut rt, dirty_mod, ctx, extra_caps)?;
         if rt.pos != rt.data.len() {
@@ -128,26 +129,27 @@ impl PriorPack {
     }
 
     /// Zero-copy `mmap` fast-path loader strictly for [`lower_dirty_fns_pack_only`]: skips full-file checksum and
-    /// skips the entire `[full_tail_off..]` section (`ops`, `block_first_op`, `logs`, `measured`, `stubs`, `what`),
-    /// decoding the `Prior` and `ModuleBuf` dirty-essential metadata sections in parallel on 2 threads.
+    /// skips the entire `[full_tail_off..footer_off]` section (`ops`, `block_first_op`, `logs`, `measured`, `stubs`,
+    /// `what`), decoding the `Prior` and `ModuleBuf` dirty-essential metadata sections in parallel on 2 threads.
     pub fn load_for_dirty_patch(path: &Path) -> R<(Prior, ModuleBuf)> {
         let map = MappedFile::open(path).map_err(|e| format!("PriorPack::load_for_dirty_patch {}: {e}", path.display()))?;
         Self::from_bytes_for_dirty_patch(map.as_slice())
     }
 
-    /// Slice counterpart of [`Self::load_for_dirty_patch`]: decodes ONLY `[24..full_tail_off]` in parallel without
-    /// touching `[full_tail_off..]` (returning a host-only `ModuleBuf` with `n_ops == 0`, `n_blocks == 0`).
+    /// Slice counterpart of [`Self::load_for_dirty_patch`]: decodes ONLY `[8..full_tail_off]` in parallel without
+    /// touching `[full_tail_off..footer_off]` (returning a host-only `ModuleBuf` with `n_ops == 0`, `n_blocks == 0`).
     pub fn from_bytes_for_dirty_patch(bytes: &[u8]) -> R<(Prior, ModuleBuf)> {
-        if bytes.len() < HEADER_LEN + 8 {
+        if bytes.len() < HEADER_LEN + FOOTER_LEN {
             return Err("PriorPack: truncated buffer".into());
         }
         if bytes[..8] != MAGIC {
             return Err("PriorPack: invalid magic or unsupported version".into());
         }
-        let body_len = bytes.len() - 8;
-        let dirty_mod_off = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
-        let full_tail_off = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
-        if dirty_mod_off < HEADER_LEN || full_tail_off < dirty_mod_off || full_tail_off > body_len {
+        let csum_off = bytes.len() - 8;
+        let footer_off = bytes.len() - FOOTER_LEN;
+        let dirty_mod_off = u64::from_le_bytes(bytes[footer_off..footer_off + 8].try_into().unwrap()) as usize;
+        let full_tail_off = u64::from_le_bytes(bytes[footer_off + 8..csum_off].try_into().unwrap()) as usize;
+        if dirty_mod_off < HEADER_LEN || full_tail_off < dirty_mod_off || full_tail_off > footer_off {
             return Err("PriorPack: corrupt section offsets".into());
         }
 
@@ -183,10 +185,10 @@ impl PriorPack {
         Ok((prior, m))
     }
 
-    /// Atomically saves `(prior, m)` to `path` by streaming directly into a buffered sibling temp file (64 KiB heap
-    /// buffer instead of materializing a second multi-hundred-MiB `Vec<u8>` in RAM), then atomically renaming.
+    /// Atomically saves `(prior, m)` to `path` in one single streaming pass (1 MiB `BufWriter` + in-flight hardware
+    /// CRC32C checksum, zero `seek(0)` / re-read, and zero multi-hundred-MiB heap buffer), then atomically renames.
     pub fn save(path: &Path, prior: &Prior, m: &ModuleBuf) -> R<()> {
-        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::io::Write;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -194,11 +196,9 @@ impl PriorPack {
         }
         let tmp = path.with_extension(format!("cpack.tmp.{}", std::process::id()));
         let res = (|| -> std::io::Result<()> {
-            let f = std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&tmp)?;
+            let f = std::fs::File::create(&tmp)?;
             let mut w = Writer::file(f);
             w.bytes(&MAGIC);
-            w.u64(0); // placeholder for `dirty_mod_off` at [8..16]
-            w.u64(0); // placeholder for `full_tail_off` at [16..24]
             write_settings(&mut w, &prior.settings);
             write_prior_dirty(&mut w, prior);
             let dirty_mod_off = w.pos();
@@ -206,22 +206,12 @@ impl PriorPack {
             let full_tail_off = w.pos();
             write_prior_tail(&mut w, prior);
             write_module_tail(&mut w, m);
-            let mut file = w.into_file()?;
-            file.seek(SeekFrom::Start(8))?;
-            file.write_all(&dirty_mod_off.to_le_bytes())?;
-            file.write_all(&full_tail_off.to_le_bytes())?;
-            file.seek(SeekFrom::Start(0))?;
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            let mut chunk = [0u8; 64 * 1024];
-            loop {
-                let n = file.read(&mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                h = fnv1a64_update(h, &chunk[..n]);
-            }
-            file.write_all(&h.to_le_bytes())?;
-            file.flush()?;
+            w.u64(dirty_mod_off);
+            w.u64(full_tail_off);
+            let mut hf = w.into_hashing_file()?;
+            let csum = finish_csum(hf.crc, hf.len);
+            hf.f.write_all(&csum.to_le_bytes())?;
+            hf.f.flush()?;
             Ok(())
         })();
         if let Err(e) = res {
@@ -262,23 +252,105 @@ impl PriorPack {
     }
 }
 
-#[inline]
-fn fnv1a64_update(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+const CRC32C_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
     }
-    h
+    t
+};
+
+#[inline]
+fn crc32c_sw(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        crc = (crc >> 8) ^ CRC32C_TABLE[((crc ^ b as u32) & 0xFF) as usize];
+    }
+    crc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32c_aarch64(mut crc: u32, mut bytes: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
+    while bytes.len() >= 8 {
+        let w = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        crc = __crc32cd(crc, w);
+        bytes = &bytes[8..];
+    }
+    if bytes.len() >= 4 {
+        let w = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        crc = __crc32cw(crc, w);
+        bytes = &bytes[4..];
+    }
+    if bytes.len() >= 2 {
+        let w = u16::from_le_bytes(bytes[..2].try_into().unwrap());
+        crc = __crc32ch(crc, w);
+        bytes = &bytes[2..];
+    }
+    if let Some(&b) = bytes.first() {
+        crc = __crc32cb(crc, b);
+    }
+    crc
 }
 
 #[inline]
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    fnv1a64_update(0xcbf2_9ce4_8422_2325u64, bytes)
+fn crc32c_update(crc: u32, bytes: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: runtime-verified AArch64 `crc` feature.
+            return unsafe { crc32c_aarch64(crc, bytes) };
+        }
+    }
+    crc32c_sw(crc, bytes)
+}
+
+#[inline]
+fn finish_csum(crc: u32, len: u64) -> u64 {
+    ((!crc) as u64) | (len.wrapping_mul(0x9E37_79B9_7F4A_7C15) & 0xFFFF_FFFF_0000_0000)
+}
+
+#[inline]
+fn pack_csum(bytes: &[u8]) -> u64 {
+    finish_csum(crc32c_update(!0u32, bytes), bytes.len() as u64)
+}
+
+/// Sink underneath a 1 MiB `BufWriter` that hashes each flushed chunk in-flight with hardware CRC32C (zero per-word
+/// dispatch overhead, zero second-pass `seek`/`read`).
+struct HashingFile {
+    f: std::fs::File,
+    crc: u32,
+    len: u64,
+}
+
+impl std::io::Write for HashingFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.f.write(buf)?;
+        self.crc = crc32c_update(self.crc, &buf[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.crc = crc32c_update(self.crc, buf);
+        self.len += buf.len() as u64;
+        self.f.write_all(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.f.flush()
+    }
 }
 
 enum WriterSink {
     Vec(Vec<u8>),
-    File { w: std::io::BufWriter<std::fs::File>, pos: u64, err: Option<std::io::Error> },
+    File { w: std::io::BufWriter<HashingFile>, pos: u64, err: Option<std::io::Error> },
 }
 
 struct Writer {
@@ -290,7 +362,8 @@ impl Writer {
         Self { sink: WriterSink::Vec(Vec::with_capacity(cap)) }
     }
     fn file(f: std::fs::File) -> Self {
-        Self { sink: WriterSink::File { w: std::io::BufWriter::with_capacity(64 * 1024, f), pos: 0, err: None } }
+        let hf = HashingFile { f, crc: !0u32, len: 0 };
+        Self { sink: WriterSink::File { w: std::io::BufWriter::with_capacity(1 << 20, hf), pos: 0, err: None } }
     }
     #[inline]
     fn pos(&self) -> u64 {
@@ -311,7 +384,7 @@ impl Writer {
             WriterSink::File { .. } => unreachable!(),
         }
     }
-    fn into_file(self) -> std::io::Result<std::fs::File> {
+    fn into_hashing_file(self) -> std::io::Result<HashingFile> {
         use std::io::Write;
         match self.sink {
             WriterSink::File { mut w, err, .. } => {
@@ -2077,12 +2150,14 @@ mod tests {
         assert!(m_dirty.measured.is_none());
         assert!(m_dirty.exports.is_empty());
 
-        // Prove `from_bytes_for_dirty_patch` never reads `[full_tail_off..]`: overwrite the entire cold tail + checksum
+        // Prove `from_bytes_for_dirty_patch` never reads `[full_tail_off..footer_off]` or checksum: overwrite them
         // with `0xFF` and verify dirty load still succeeds identically while full `from_bytes` rejects it.
-        let full_tail_off = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
-        assert!(full_tail_off > HEADER_LEN && full_tail_off < bytes.len() - 8);
+        let footer_off = bytes.len() - FOOTER_LEN;
+        let full_tail_off = u64::from_le_bytes(bytes[footer_off + 8..bytes.len() - 8].try_into().unwrap()) as usize;
+        assert!(full_tail_off > HEADER_LEN && full_tail_off < footer_off);
         let mut poison_tail = bytes.clone();
-        poison_tail[full_tail_off..].fill(0xFF);
+        poison_tail[full_tail_off..footer_off].fill(0xFF);
+        poison_tail[bytes.len() - 8..].fill(0xFF);
         let (p_pt, m_pt) = PriorPack::from_bytes_for_dirty_patch(&poison_tail).unwrap();
         assert_eq!(p_pt.forms, prior.forms);
         assert_eq!(p_pt.items, prior.items);
@@ -2090,6 +2165,16 @@ mod tests {
         assert_eq!(m_pt.rodata, m.rodata);
         assert_eq!(m_pt.n_ops, 0);
         assert!(PriorPack::from_bytes(&poison_tail, None).is_err());
+
+        // Verify hardware CRC32C matches software Castagnoli table bit-for-bit across arbitrary split boundaries.
+        let sw = crc32c_sw(!0u32, &bytes);
+        let hw = crc32c_update(!0u32, &bytes);
+        assert_eq!(hw, sw);
+        let mut split = !0u32;
+        for ch in bytes.chunks(13) {
+            split = crc32c_update(split, ch);
+        }
+        assert_eq!(split, sw);
 
         // Verify streaming `PriorPack::save` produces bit-for-bit identical bytes to `PriorPack::to_bytes`.
         let save_path = std::env::temp_dir().join(format!("concorde_prior_stream_test_{}.cpack", std::process::id()));

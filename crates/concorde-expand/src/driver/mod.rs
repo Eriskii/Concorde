@@ -251,6 +251,9 @@ pub struct Expander {
     pub(crate) attr_uses_rev: u64,
     /// Items with an attribute naming an attribute macro, found by the scan, not expanded yet.
     pub(crate) attr_pending: Vec<u32>,
+    /// Built-in derive helper attribute bitmask (`default`, `pointee`, `coerce_shared`) recorded on items whose
+    /// `#[derive(...)]` ran before a following attribute macro (`derives_before`) so re-emitted items keep them inert.
+    pub(crate) builtin_item_helpers: concorde_cpu::FxMap<u32, u8>,
     /// Semantic `k::ATTR` nodes (`link_name`, `export_name`, `link_section`, `path`, `unsafe`, `cfg_attr`) whose
     /// value contains a macro invocation (`= ...!(...)`) pending eager expansion.
     pub(crate) attr_value_pending: Vec<u32>,
@@ -395,6 +398,7 @@ impl Expander {
             attr_names_scanned: 0,
             attr_uses_rev: 0,
             attr_pending: vec![],
+            builtin_item_helpers: Default::default(),
             attr_value_pending: vec![],
             generic_assert: Default::default(),
             lanes: vec![],
@@ -518,6 +522,7 @@ impl Expander {
             attr_names_scanned: self.attr_names_scanned,
             attr_uses_rev: self.attr_uses_rev,
             attr_pending: vec![],
+            builtin_item_helpers: Default::default(),
             attr_value_pending: vec![],
             generic_assert: self.generic_assert.clone(),
             lanes: vec![],

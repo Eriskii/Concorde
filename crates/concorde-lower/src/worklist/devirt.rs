@@ -296,7 +296,7 @@ struct PolySite {
 /// Whole-program closed-world vtable devirtualization (1-impl direct + optional 2-impl & 3-impl exact guarded
 /// polymorphic dispatch when `allow_poly` is true).
 /// Returns total virtual call sites rewritten (`1-impl + 2-impl + 3-impl`).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn devirt_vtable_calls(
     m: &mut ModuleBuf,
     ceval_blocked: impl Fn(u32) -> bool,

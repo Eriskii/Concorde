@@ -607,20 +607,49 @@ impl<'w> Chk<'w> {
             heap.resize(ng, 0);
             &mut heap
         };
+        let self_has_infer = cache_key.is_none()
+            && pbind.first().is_some_and(|&a| {
+                if a == 0 || a == UNSET {
+                    return false;
+                }
+                let r = self.resolve(a);
+                self.s.tcx.arg_flags(r) & tf::HAS_INFER != 0
+            });
+        let mut n_fresh_tail = 0usize;
         for (i, slot) in args.iter_mut().enumerate() {
             let t = pbind.get(i).copied().unwrap_or(UNSET);
             // A const parameter of the trait (`SpecNextChunk<T, const N: usize>`) gets a const variable.
             *slot = match t {
-                UNSET if self.is_const_arg(tr, i) => self.fresh_const(),
-                UNSET => self.fresh(),
+                UNSET if self.is_const_arg(tr, i) => {
+                    if i > 0 {
+                        n_fresh_tail += 1;
+                    }
+                    self.fresh_const()
+                }
+                UNSET => {
+                    if i > 0 {
+                        n_fresh_tail += 1;
+                    }
+                    self.fresh()
+                }
                 _ => t,
             };
         }
         self.use_eval = true;
-        let st = self.solve_trait_ans(bi, tr, args, false).status;
+        let ans = self.solve_trait_ans(bi, tr, args, false);
         self.use_eval = false;
-        let out = match st {
-            Status::Ok => Some(true),
+        // If `Self` holds an unresolved infer var and the impl only succeeded by constraining a caller infer var
+        // (e.g. `spez!` autoref specialization `impl Match1 for &&&Match<AnyError>` on `&&&Match<?T>`), treat the
+        // candidate as unproven so Phase 0 waits for the receiver's type to settle before committing.
+        let binds_self = self_has_infer
+            && ans.binds != 0
+            && ans.binds != UNSET
+            && {
+                let l = self.s.tcx.list(ans.binds);
+                l.len() > n_fresh_tail && l[..l.len() - n_fresh_tail].iter().any(|&t| t != UNSET)
+            };
+        let out = match ans.status {
+            Status::Ok => Some(!binds_self),
             Status::Ambig => Some(false),
             _ => None,
         };

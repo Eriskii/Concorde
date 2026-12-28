@@ -23,7 +23,6 @@ use crate::fx::{Base, DropEnt, Fx, Pl};
 use concorde_codegen::far::operands;
 use concorde_codegen::ir::{Block, LPAD_CATCH, Op, Slot, op_bound};
 use concorde_codegen::opcodes::*;
-use concorde_cpu::FxSet;
 use concorde_layout::abi::{Integer, Niche, Primitive, WrappingRange};
 use concorde_layout::calc_coro::{CoroLayout, CoroShape, SavedLocal, coroutine_layout};
 use concorde_ty::solve_cpu::tcx::FxMap;
@@ -580,24 +579,59 @@ impl Analysis {
             s..e
         };
         let nu = units.len();
-        // Split 16-byte `TY_I128` ABI pairs and 2-word `TY_I64` copies/loads create two 8-byte units; taking `&d`
-        // via `OP_FRAMEADDR(d)` reaches all 16 bytes, so both halves must escape and be read together.
-        let mut pair16: FxSet<u32> = FxSet::default();
-        for w in ops.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            if a.code == b.code && a.ty == TY_I64 && b.ty == TY_I64 && b.d == a.d + 8 {
-                let is_pair = match a.code {
-                    OP_RETVAL => (a.flags & 7) == 0 && (b.flags & 7) == 1,
-                    OP_PARAM => (a.flags & 7) <= 6 && (b.flags & 7) == (a.flags & 7) + 1 && a.d.is_multiple_of(16),
-                    OP_PARAMSTK => a.d.is_multiple_of(16) && b.a == a.a + 8,
-                    OP_COPY => a.d.is_multiple_of(8) && b.a == a.a + 8,
-                    OP_LOAD => a.d.is_multiple_of(8) && b.a == a.a && b.b == a.b + 8,
-                    _ => false,
-                };
-                if is_pair {
-                    pair16.insert(a.d);
+        // Multi-word `TY_I64` runs (`RetAbi::W16..=W64` `OP_RETVAL` 0..n, multi-word `OP_PARAM`/`OP_PARAMSTK`,
+        // unrolled `OP_COPY`/`OP_LOAD` aggregate moves) and `OP_COPYN` frame spans split a single frame aggregate into
+        // multiple units; taking `&d` via `OP_FRAMEADDR(d)` reaches the entire span, so every covered unit must escape
+        // and be read together across suspension points.
+        let mut multi_word_len: FxMap<u32, u32> = FxMap::default();
+        let mut i = 0usize;
+        while i < ops.len() {
+            let a = ops[i];
+            if a.code == OP_COPYN && a.b > 8 {
+                let ed = multi_word_len.entry(a.d).or_insert(0);
+                *ed = (*ed).max(a.b);
+                let ea = multi_word_len.entry(a.a).or_insert(0);
+                *ea = (*ea).max(a.b);
+                i += 1;
+                continue;
+            }
+            if i + 1 < ops.len()
+                && a.ty == TY_I64
+                && matches!(a.code, OP_RETVAL | OP_PARAM | OP_PARAMSTK | OP_COPY | OP_LOAD)
+            {
+                let mut run = 1usize;
+                while i + run < ops.len() {
+                    let prev = ops[i + run - 1];
+                    let cur = ops[i + run];
+                    let cont = cur.code == a.code
+                        && cur.ty == TY_I64
+                        && cur.d == prev.d + 8
+                        && match a.code {
+                            OP_RETVAL => (a.flags & 7) == 0 && (cur.flags & 7) == (prev.flags & 7) + 1 && run < 8,
+                            OP_PARAM => {
+                                a.d.is_multiple_of(8)
+                                    && (prev.flags & 7) < 7
+                                    && (cur.flags & 7) == (prev.flags & 7) + 1
+                            }
+                            OP_PARAMSTK => a.d.is_multiple_of(8) && cur.a == prev.a + 8,
+                            OP_COPY => a.d.is_multiple_of(8) && cur.a == prev.a + 8,
+                            OP_LOAD => a.d.is_multiple_of(8) && cur.a == prev.a && cur.b == prev.b + 8,
+                            _ => false,
+                        };
+                    if !cont {
+                        break;
+                    }
+                    run += 1;
+                }
+                if run >= 2 {
+                    let bytes = (run as u32) * 8;
+                    let e = multi_word_len.entry(a.d).or_insert(0);
+                    *e = (*e).max(bytes);
+                    i += run;
+                    continue;
                 }
             }
+            i += 1;
         }
         // Per op: flat CSR of unit reads and writes (eliminating `2 * ops.len()` heap `Vec` allocations), units
         // whose address is taken (never constant), and entry-defined units.
@@ -639,8 +673,15 @@ impl Analysis {
                     }
                 }
                 OP_FRAMEADDR => {
-                    if pair16.contains(&op.a) {
-                        for u in units_in(op.a, 16) {
+                    let span_bytes = multi_word_len.get(&op.a).copied().or_else(|| {
+                        multi_word_len
+                            .iter()
+                            .filter(|&(&base, &len)| op.a > base && op.a < base + len)
+                            .map(|(&base, &len)| base + len - op.a)
+                            .max()
+                    });
+                    if let Some(bytes) = span_bytes {
+                        for u in units_in(op.a, bytes) {
                             escaped[u] = true;
                             op_reads.push(u as u32);
                         }
@@ -1754,5 +1795,40 @@ mod tests {
             assert_eq!(jit.call_i64(sym_hash("_entry"), 0, 4).expect("jit"), 0);
             assert_eq!(jit.call_i64(sym_hash("_entry"), 1, 4).expect("jit"), 46);
         }
+    }
+
+    #[test]
+    fn wave129_coro_live_preserves_w32_retval_aggregate_across_suspension() {
+        use super::{Analysis, Flow, FxMap};
+        use concorde_codegen::ir::{Block, Op};
+        use concorde_codegen::opcodes::{OP_BR, OP_CALL, OP_FRAMEADDR, OP_RET, OP_RETVAL, TY_I64, TY_PTR};
+
+        // Simulates `for x in vec.into_iter() { fut.await; }` at `-O1+`:
+        // `into_iter` returns a 32-byte `IntoIter` via `RetAbi::W32` (`OP_RETVAL` 0..=3 into slots 64..96),
+        // then the loop suspends (`save = Block(1) -> resume = Block(2)`) and takes `OP_FRAMEADDR(64)` after resume.
+        // All 4 8-byte words (`64, 72, 80, 88`) must be saved across the suspension point!
+        let mut c = crate::fx::CoroFx::colour();
+        c.saves.push((Block(1), Block(2)));
+        let ops = vec![
+            // Block 0 (entry): W32 call + 4-word OP_RETVAL into [64..96), then suspend (`OP_BR` to save Block(1)).
+            Op { code: OP_CALL, ty: TY_I64, flags: 0, d: 0, a: 1, b: 0 },
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 0, d: 64, a: 0, b: 0 },
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 1, d: 72, a: 0, b: 0 },
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 2, d: 80, a: 0, b: 0 },
+            Op { code: OP_RETVAL, ty: TY_I64, flags: 3, d: 88, a: 0, b: 0 },
+            Op { code: OP_BR, ty: 0, flags: 0, d: 0, a: 1, b: 0 },
+            // Block 1 (resume Block(2)): takes `&mut iter` via OP_FRAMEADDR(64), then returns.
+            Op { code: OP_FRAMEADDR, ty: TY_PTR, flags: 0, d: 96, a: 64, b: 0 },
+            Op { code: OP_RET, ty: 0, flags: 0, d: 0, a: 0, b: 0 },
+        ];
+        let mut of_id = FxMap::default();
+        of_id.insert(0, 0);
+        of_id.insert(2, 1);
+        let mut logical = FxMap::default();
+        logical.insert(1, (2, u32::MAX));
+        let flow = Flow { ops, base: 0, blocks: vec![(0, 6), (6, 8)], of_id, logical };
+        let an = Analysis::run(&c, &flow, 0).expect("analysis");
+        let saved_offs: Vec<u32> = an.saved_units[0].iter().map(|&u| an.units[u].off).collect();
+        assert_eq!(saved_offs, vec![64, 72, 80, 88], "all 4 words of W32 OP_RETVAL must be saved across suspension");
     }
 }

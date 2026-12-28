@@ -4375,10 +4375,17 @@ pub fn analyze_and_prune(fns: &mut [Option<SsaFn>], m: &ModuleBuf) -> (Vec<FnAtt
     let (attrs, pruned, _) = analyze_and_prune_tracking(fns, m);
     (attrs, pruned)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn new_blocks<const N: usize>(f: &mut SsaFn) -> [BlockId; N] { core::array::from_fn(|_| f.new_block()) }
+    fn new_vals<const N: usize>(f: &mut SsaFn, ty: Ty) -> [Val; N] { core::array::from_fn(|_| f.new_val(ty)) }
+    fn mk_call(target: CallTarget, args: Vec<(AbiReg, Ty, Val)>, rets: Vec<(AbiReg, Ty, Val)>) -> Inst {
+        Inst::Call(Box::new(CallInfo { target, args, rets, lpad: None, lpad_catch: false }))
+    }
+    fn mk_call_lp(target: CallTarget, args: Vec<(AbiReg, Ty, Val)>, rets: Vec<(AbiReg, Ty, Val)>, lpad: BlockId, lpad_catch: bool) -> Inst {
+        Inst::Call(Box::new(CallInfo { target, args, rets, lpad: Some(lpad), lpad_catch }))
+    }
     use crate::ir::{AbiReg, CallInfo, Phi, Ty};
     use concorde_codegen::ir::Caps;
     use concorde_gpu::MetalContext;
@@ -4390,198 +4397,99 @@ mod tests {
         let imp_unwind = m.import("_Unwind_Resume").0;
         let imp_memcmp = m.import("_memcmp").0;
         let imp_memcpy = m.import("_memcpy").0;
-
-        // f0 & f1: mutually recursive pure leaf functions (no mem, no traps, no unwinds) -> ALL bits!
         let mut f0 = SsaFn::new(0, "rec_a".into());
         let b0 = f0.new_block();
-        let x0 = f0.new_val(Ty::I64);
-        let r0 = f0.new_val(Ty::I64);
+        let [x0, r0] = new_vals(&mut f0, Ty::I64);
         f0.params = vec![(AbiReg::Gpr(0), Ty::I64, x0)];
-        f0.blocks[b0.index()].insts = vec![
-            Inst::Param { dst: x0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(1),
-                args: vec![(AbiReg::Gpr(0), Ty::I64, x0)],
-                rets: vec![(AbiReg::Gpr(0), Ty::I64, r0)],
-                lpad: None,
-                lpad_catch: false,
-            })),
-        ];
+        f0.blocks[b0.index()].insts = vec![Inst::Param { dst: x0, ty: Ty::I64, reg: AbiReg::Gpr(0) }, mk_call(CallTarget::Direct(1), vec![(AbiReg::Gpr(0), Ty::I64, x0)], vec![(AbiReg::Gpr(0), Ty::I64, r0)])];
         f0.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]);
-
         let mut f1 = SsaFn::new(1, "rec_b".into());
         let b1 = f1.new_block();
-        let x1 = f1.new_val(Ty::I64);
-        let y1 = f1.new_val(Ty::I64);
-        let r1 = f1.new_val(Ty::I64);
+        let [x1, y1, r1] = new_vals(&mut f1, Ty::I64);
         let s_local = f1.new_slot(8, 8, 0);
         f1.params = vec![(AbiReg::Gpr(0), Ty::I64, x1)];
         f1.blocks[b1.index()].insts = vec![
             Inst::Param { dst: x1, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-            // Local stack slot ops must NOT disqualify `NO_MEM | PURE`!
             Inst::SlotStore { ty: Ty::I64, slot: s_local, off: 0, val: x1 },
             Inst::SlotLoad { dst: y1, ty: Ty::I64, slot: s_local, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(0),
-                args: vec![(AbiReg::Gpr(0), Ty::I64, y1)],
-                rets: vec![(AbiReg::Gpr(0), Ty::I64, r1)],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(0), vec![(AbiReg::Gpr(0), Ty::I64, y1)], vec![(AbiReg::Gpr(0), Ty::I64, r1)]),
         ];
         f1.blocks[b1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r1)]);
-
-        // f2: calls `_memcmp` -> `NO_UNWIND | READ_ONLY` (NOT `NO_MEM`, NOT `PURE`).
         let mut f2 = SsaFn::new(2, "reader".into());
         let b2 = f2.new_block();
-        let p2 = f2.new_val(Ty::Ptr);
-        let c2 = f2.new_val(Ty::I64);
-        let r2 = f2.new_val(Ty::I32);
+        let (p2, c2, r2) = (f2.new_val(Ty::Ptr), f2.new_val(Ty::I64), f2.new_val(Ty::I32));
         f2.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p2)];
         f2.blocks[b2.index()].insts = vec![
             Inst::Param { dst: p2, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Const { dst: c2, ty: Ty::I64, val: 8 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(imp_memcmp),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, p2),
-                    (AbiReg::Gpr(1), Ty::Ptr, p2),
-                    (AbiReg::Gpr(2), Ty::I64, c2),
-                ],
-                rets: vec![(AbiReg::Gpr(0), Ty::I32, r2)],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(imp_memcmp), vec![ (AbiReg::Gpr(0), Ty::Ptr, p2), (AbiReg::Gpr(1), Ty::Ptr, p2), (AbiReg::Gpr(2), Ty::I64, c2), ], vec![(AbiReg::Gpr(0), Ty::I32, r2)]),
         ];
         f2.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I32, r2)]);
-
-        // f3: calls `_memcpy` -> `NO_UNWIND` only (writes memory).
         let mut f3 = SsaFn::new(3, "writer".into());
         let b3 = f3.new_block();
-        let p3 = f3.new_val(Ty::Ptr);
-        let c3 = f3.new_val(Ty::I64);
+        let (p3, c3) = (f3.new_val(Ty::Ptr), f3.new_val(Ty::I64));
         f3.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p3)];
         f3.blocks[b3.index()].insts = vec![
             Inst::Param { dst: p3, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Const { dst: c3, ty: Ty::I64, val: 16 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(imp_memcpy),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, p3),
-                    (AbiReg::Gpr(1), Ty::Ptr, p3),
-                    (AbiReg::Gpr(2), Ty::I64, c3),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(imp_memcpy), vec![ (AbiReg::Gpr(0), Ty::Ptr, p3), (AbiReg::Gpr(1), Ty::Ptr, p3), (AbiReg::Gpr(2), Ty::I64, c3), ], vec![]),
         ];
         f3.blocks[b3.index()].term = Terminator::Ret(vec![]);
-
-        // f4: calls f0 with a dead cleanup landing pad (which calls `_Unwind_Resume`)!
-        // Initially `f4` appears to unwind because its reachable lpad calls `_Unwind_Resume`,
-        // then `prune_nounwind_lpads` strips the lpad from `Call(f0)`, deleting the lpad block!
         let mut f4 = SsaFn::new(4, "caller_with_dead_lpad".into());
-        let b4_entry = f4.new_block();
-        let b4_lpad = f4.new_block();
-        let x4 = f4.new_val(Ty::I64);
-        let r4 = f4.new_val(Ty::I64);
-        let lp_phi = f4.new_val(Ty::I64);
+        let [b4_entry, b4_lpad] = new_blocks(&mut f4);
+        let [x4, r4, lp_phi] = new_vals(&mut f4, Ty::I64);
         f4.params = vec![(AbiReg::Gpr(0), Ty::I64, x4)];
         f4.blocks[b4_entry.index()].insts = vec![
             Inst::Param { dst: x4, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(0),
-                args: vec![(AbiReg::Gpr(0), Ty::I64, x4)],
-                rets: vec![(AbiReg::Gpr(0), Ty::I64, r4)],
-                lpad: Some(b4_lpad),
-                lpad_catch: false,
-            })),
+            mk_call_lp(CallTarget::Direct(0), vec![(AbiReg::Gpr(0), Ty::I64, x4)], vec![(AbiReg::Gpr(0), Ty::I64, r4)], b4_lpad, false),
         ];
         f4.blocks[b4_entry.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r4)]);
         f4.blocks[b4_lpad.index()].phis = vec![Phi { dst: lp_phi, ty: Ty::I64, args: vec![(b4_entry, x4)] }];
-        f4.blocks[b4_lpad.index()].insts = vec![Inst::Call(Box::new(CallInfo {
-            target: CallTarget::Ext(imp_unwind),
-            args: vec![(AbiReg::Gpr(0), Ty::I64, lp_phi)],
-            rets: vec![],
-            lpad: None,
-            lpad_catch: false,
-        }))];
+        f4.blocks[b4_lpad.index()].insts = vec![mk_call(CallTarget::Ext(imp_unwind), vec![(AbiReg::Gpr(0), Ty::I64, lp_phi)], vec![])];
         f4.blocks[b4_lpad.index()].term = Terminator::Trap;
-
         let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3), Some(f4)];
         let attrs = analyze(&fns, &m);
-
         assert!(attrs[0].is_nounwind() && attrs[0].is_readonly() && attrs[0].is_nomem() && attrs[0].is_pure());
         assert!(attrs[1].is_nounwind() && attrs[1].is_readonly() && attrs[1].is_nomem() && attrs[1].is_pure());
         assert!(attrs[2].is_nounwind() && attrs[2].is_readonly() && !attrs[2].is_nomem() && !attrs[2].is_pure());
         assert!(attrs[3].is_nounwind() && !attrs[3].is_readonly() && !attrs[3].is_nomem() && !attrs[3].is_pure());
         assert!(!attrs[4].is_nounwind(), "f4 initially has reachable _Unwind_Resume lpad");
-
-        // Prune dead NO_UNWIND landing pad on f4!
         let pruned = prune_nounwind_lpads(&mut fns, &attrs);
         assert_eq!(pruned, 1, "expected 1 dead NO_UNWIND lpad pruned");
         let f4_after = fns[4].as_ref().unwrap();
         assert!(f4_after.verify().is_ok());
         assert_eq!(f4_after.blocks.len(), 1, "dead cleanup lpad block must be deleted by simplify_cfg");
-
-        // Re-running `analyze` after lpad pruning now certifies `f4` itself as `NO_UNWIND | NO_MEM | PURE`!
         let attrs2 = analyze(&fns, &m);
-        assert!(
-            attrs2[4].is_nounwind() && attrs2[4].is_nomem() && attrs2[4].is_pure(),
-            "f4 must become NO_UNWIND | PURE after dead lpad removal, got {:?}",
-            attrs2[4]
-        );
+        assert!(attrs2[4].is_nounwind() && attrs2[4].is_nomem() && attrs2[4].is_pure(), "f4 must become NO_UNWIND | PURE after dead lpad removal, got {:?}", attrs2[4]);
     }
 
     #[test]
     fn wave81_no_capture_sret_copy_from_elem_eliminates_loop_bounds_checks_and_hoists_ptr() {
         use crate::ir::ICmpOp;
-
         let ctx = MetalContext::host_only();
         let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 4, blocks: 16 }).unwrap();
         let imp_malloc = m.import("_malloc").0;
         let imp_free = m.import("_free").0;
-
-        // f0: `spec_from_elem(x8 = sret, x0 = init, x1 = n)` -> allocates ptr, writes `[x8+0]=ptr, [x8+16]=n`!
         let mut f0 = SsaFn::new(0, "spec_from_elem".into());
         let b0 = f0.new_block();
         let sret0 = f0.new_val(Ty::Ptr);
-        let init0 = f0.new_val(Ty::I64);
-        let n0 = f0.new_val(Ty::I64);
+        let [init0, n0] = new_vals(&mut f0, Ty::I64);
         let p0 = f0.new_val(Ty::Ptr);
-        f0.params = vec![
-            (AbiReg::Gpr(8), Ty::Ptr, sret0),
-            (AbiReg::Gpr(0), Ty::I64, init0),
-            (AbiReg::Gpr(1), Ty::I64, n0),
-        ];
+        f0.params = vec![(AbiReg::Gpr(8), Ty::Ptr, sret0), (AbiReg::Gpr(0), Ty::I64, init0), (AbiReg::Gpr(1), Ty::I64, n0)];
         f0.blocks[b0.index()].insts = vec![
             Inst::Param { dst: sret0, ty: Ty::Ptr, reg: AbiReg::Gpr(8) },
             Inst::Param { dst: init0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: n0, ty: Ty::I64, reg: AbiReg::Gpr(1) },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(imp_malloc),
-                args: vec![(AbiReg::Gpr(0), Ty::I64, n0)],
-                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p0)],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(imp_malloc), vec![(AbiReg::Gpr(0), Ty::I64, n0)], vec![(AbiReg::Gpr(0), Ty::Ptr, p0)]),
             Inst::Store { ty: Ty::Ptr, ptr: sret0, off: 0, val: p0 },
             Inst::Store { ty: Ty::I64, ptr: sret0, off: 16, val: n0 },
         ];
         f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
-
-        // f1: `from_elem` wrapper tail-calling `spec_from_elem` (proves interprocedural propagation!).
         let mut f1 = SsaFn::new(1, "from_elem".into());
         let b1 = f1.new_block();
         let sret1 = f1.new_val(Ty::Ptr);
-        let init1 = f1.new_val(Ty::I64);
-        let n1 = f1.new_val(Ty::I64);
-        f1.params = vec![
-            (AbiReg::Gpr(8), Ty::Ptr, sret1),
-            (AbiReg::Gpr(0), Ty::I64, init1),
-            (AbiReg::Gpr(1), Ty::I64, n1),
-        ];
+        let [init1, n1] = new_vals(&mut f1, Ty::I64);
+        f1.params = vec![(AbiReg::Gpr(8), Ty::Ptr, sret1), (AbiReg::Gpr(0), Ty::I64, init1), (AbiReg::Gpr(1), Ty::I64, n1)];
         f1.blocks[b1.index()].insts = vec![
             Inst::Param { dst: sret1, ty: Ty::Ptr, reg: AbiReg::Gpr(8) },
             Inst::Param { dst: init1, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -4589,99 +4497,46 @@ mod tests {
         ];
         f1.blocks[b1.index()].term = Terminator::TailCall {
             target: CallTarget::Direct(0),
-            args: vec![
-                (AbiReg::Gpr(8), Ty::Ptr, sret1),
-                (AbiReg::Gpr(0), Ty::I64, init1),
-                (AbiReg::Gpr(1), Ty::I64, n1),
-            ],
+            args: vec![(AbiReg::Gpr(8), Ty::Ptr, sret1), (AbiReg::Gpr(0), Ty::I64, init1), (AbiReg::Gpr(1), Ty::I64, n1)],
         };
-
-        // f2: `drop_vec(x0 = &mut Vec)` -> loads ptr and calls `_free(ptr)` (proves `no_capture` on Gpr(0)!).
         let mut f2 = SsaFn::new(2, "drop_vec".into());
         let b2 = f2.new_block();
-        let vp2 = f2.new_val(Ty::Ptr);
-        let hp2 = f2.new_val(Ty::Ptr);
+        let [vp2, hp2] = new_vals(&mut f2, Ty::Ptr);
         f2.params = vec![(AbiReg::Gpr(0), Ty::Ptr, vp2)];
         f2.blocks[b2.index()].insts = vec![
             Inst::Param { dst: vp2, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Load { dst: hp2, ty: Ty::Ptr, ptr: vp2, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(imp_free),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, hp2)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(imp_free), vec![(AbiReg::Gpr(0), Ty::Ptr, hp2)], vec![]),
         ];
         f2.blocks[b2.index()].term = Terminator::Ret(vec![]);
-
-        // f3: caller creating `v = from_elem(0, n)`, looping `for bi in 0..n { if bi >= v.len { trap }; v.ptr[bi] = bi }`,
-        // then `drop_vec(&mut v)` at exit!
         let mut f3 = SsaFn::new(3, "mem2reg_like".into());
         let s_vec = f3.new_slot(24, 8, 0);
         f3.slots[s_vec.index()].escaped = true;
-        let b_ent = f3.new_block();
-        let b_hdr = f3.new_block();
-        let b_body = f3.new_block();
-        let b_ok = f3.new_block();
-        let b_oob = f3.new_block();
-        let b_exit = f3.new_block();
-
-        let n = f3.new_val(Ty::I64);
-        let c0 = f3.new_val(Ty::I64);
+        let [b_ent, b_hdr, b_body, b_ok, b_oob, b_exit] = new_blocks(&mut f3);
+        let [n, c0] = new_vals(&mut f3, Ty::I64);
         let v_addr = f3.new_val(Ty::Ptr);
-        let bi_phi = f3.new_val(Ty::I64);
-        let v_len = f3.new_val(Ty::I64);
-        let v_ptr = f3.new_val(Ty::Ptr);
-        let bi_next = f3.new_val(Ty::I64);
-
+        let [bi_phi, v_len] = new_vals(&mut f3, Ty::I64);
+        let (v_ptr, bi_next) = (f3.new_val(Ty::Ptr), f3.new_val(Ty::I64));
         f3.params = vec![(AbiReg::Gpr(0), Ty::I64, n)];
         f3.blocks[b_ent.index()].insts = vec![
             Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(0) },
             Inst::Const { dst: c0, ty: Ty::I64, val: 0 },
             Inst::StackAddr { dst: v_addr, slot: s_vec, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(1),
-                args: vec![
-                    (AbiReg::Gpr(8), Ty::Ptr, v_addr),
-                    (AbiReg::Gpr(0), Ty::I64, c0),
-                    (AbiReg::Gpr(1), Ty::I64, n),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(1), vec![ (AbiReg::Gpr(8), Ty::Ptr, v_addr), (AbiReg::Gpr(0), Ty::I64, c0), (AbiReg::Gpr(1), Ty::I64, n), ], vec![]),
         ];
         f3.blocks[b_ent.index()].term = Terminator::Jump(b_hdr);
-
         f3.blocks[b_hdr.index()].phis = vec![Phi { dst: bi_phi, ty: Ty::I64, args: vec![(b_ent, c0), (b_ok, bi_next)] }];
-        f3.blocks[b_hdr.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: bi_phi, rhs: n, then_bb: b_body, else_bb: b_exit };
-
-        f3.blocks[b_body.index()].insts = vec![
-            Inst::SlotLoad { dst: v_len, ty: Ty::I64, slot: s_vec, off: 16 },
-            Inst::SlotLoad { dst: v_ptr, ty: Ty::Ptr, slot: s_vec, off: 0 },
-        ];
-        f3.blocks[b_body.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: bi_phi, rhs: v_len, then_bb: b_ok, else_bb: b_oob };
-
+        f3.blocks[b_hdr.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: bi_phi, rhs: n, then_bb: b_body, else_bb: b_exit };
+        f3.blocks[b_body.index()].insts = vec![Inst::SlotLoad { dst: v_len, ty: Ty::I64, slot: s_vec, off: 16 }, Inst::SlotLoad { dst: v_ptr, ty: Ty::Ptr, slot: s_vec, off: 0 }];
+        f3.blocks[b_body.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: bi_phi, rhs: v_len, then_bb: b_ok, else_bb: b_oob };
         f3.blocks[b_ok.index()].insts = vec![
             Inst::StoreIdx { ty: Ty::I64, base: v_ptr, idx: bi_phi, scale: 3, val: bi_phi },
             Inst::IntBinImm { dst: bi_next, ty: Ty::I64, op: IntBinOp::Add, lhs: bi_phi, imm: 1 },
         ];
         f3.blocks[b_ok.index()].term = Terminator::Jump(b_hdr);
-
         f3.blocks[b_oob.index()].term = Terminator::Trap;
-
-        f3.blocks[b_exit.index()].insts = vec![Inst::Call(Box::new(CallInfo {
-            target: CallTarget::Direct(2),
-            args: vec![(AbiReg::Gpr(0), Ty::Ptr, v_addr)],
-            rets: vec![],
-            lpad: None,
-            lpad_catch: false,
-        }))];
+        f3.blocks[b_exit.index()].insts = vec![mk_call(CallTarget::Direct(2), vec![(AbiReg::Gpr(0), Ty::Ptr, v_addr)], vec![])];
         f3.blocks[b_exit.index()].term = Terminator::Ret(vec![]);
-
         let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3)];
         let attrs = analyze(&fns, &m);
         assert!(attrs[0].arg_no_capture(8), "spec_from_elem must prove sret x8 no_capture");
@@ -4689,62 +4544,35 @@ mod tests {
         assert!(attrs[1].arg_no_capture(8), "from_elem wrapper must propagate x8 no_capture");
         assert_eq!(attrs[1].sret_copy(), Some(SretCopy { sret_gpr: 8, arg_gpr: 1, off: 16 }));
         assert!(attrs[2].arg_no_capture(0), "drop_vec must prove &mut Vec x0 no_capture");
-
         let caller = fns[3].as_mut().unwrap();
         assert!(crate::mem_opt::run_with_attrs(caller, Some(&attrs)));
         let cfg = crate::OptConfig::for_mode(3);
         crate::loop_opt::run_with_attrs(caller, &cfg, Some(&attrs));
         crate::gvn::run_with_attrs(caller, 3, Some(&attrs));
         caller.verify().expect("valid SSA");
-        assert!(
-            !caller.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
-            "sret_copy `v.len == n` + uncaptured LICM must eliminate the loop panic_bounds_check Trap: {:?}",
-            caller.blocks
-        );
+        assert!(!caller.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)), "sret_copy `v.len == n` + uncaptured LICM must eliminate the loop panic_bounds_check Trap: {:?}", caller.blocks);
     }
 
     #[test]
     fn wave82_set_len_on_drop_no_capture_and_once_written_slot_header_forward() {
         use crate::ir::ICmpOp;
-
-        // Reproduces `mem2reg::run`'s `vec![u32::MAX; nb]` pattern:
-        // `f0` (`from_elem_setlen`) stores `&mut sret->len` into an unescaped `SetLenOnDrop` local slot
-        // and sets `sret->len` from a runtime value (so `sret_copy == NONE`), yet MUST still prove
-        // `arg_no_capture(0)`. Then `f1` calls `f0(&mut v, ...)` ONCE outside a loop/diamond, loads `v.len`,
-        // branches, does a heap `StoreIdx` + unrelated external call, and loads `v.len` again — the second
-        // load MUST forward to the first via `slot_once_written` and collapse the duplicate bounds check!
         let ctx = MetalContext::host_only();
         let mut m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 4, blocks: 16 }).unwrap();
         let imp_alloc = m.import("_alloc_buf").0;
         let imp_side = m.import("_side_effect").0;
-
-        // f0(sret: x0, elem: x1, n: x2): SetLenOnDrop local slot + heap alloc store into sret.
         let mut f0 = SsaFn::new(0, "from_elem_setlen".into());
         let s_guard = f0.new_slot(16, 8, 0); // unescaped `SetLenOnDrop { len: &mut v.len, local_len: 0 }`
         let b0 = f0.new_block();
         let p_sret = f0.new_val(Ty::Ptr);
-        let p_elem = f0.new_val(Ty::I64);
-        let p_n = f0.new_val(Ty::I64);
-        let buf = f0.new_val(Ty::Ptr);
-        let len_ptr = f0.new_val(Ty::Ptr);
-        let len_ptr_reloaded = f0.new_val(Ty::Ptr);
+        let [p_elem, p_n] = new_vals(&mut f0, Ty::I64);
+        let [buf, len_ptr, len_ptr_reloaded] = new_vals(&mut f0, Ty::Ptr);
         let len_computed = f0.new_val(Ty::I64);
-        f0.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, p_sret),
-            (AbiReg::Gpr(1), Ty::I64, p_elem),
-            (AbiReg::Gpr(2), Ty::I64, p_n),
-        ];
+        f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p_sret), (AbiReg::Gpr(1), Ty::I64, p_elem), (AbiReg::Gpr(2), Ty::I64, p_n)];
         f0.blocks[b0.index()].insts = vec![
             Inst::Param { dst: p_sret, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: p_elem, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::Param { dst: p_n, ty: Ty::I64, reg: AbiReg::Gpr(2) },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(imp_alloc),
-                args: vec![(AbiReg::Gpr(0), Ty::I64, p_n)],
-                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, buf)],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(imp_alloc), vec![(AbiReg::Gpr(0), Ty::I64, p_n)], vec![(AbiReg::Gpr(0), Ty::Ptr, buf)]),
             Inst::Store { ty: Ty::Ptr, ptr: p_sret, off: 0, val: buf },
             Inst::IntBinImm { dst: len_ptr, ty: Ty::Ptr, op: IntBinOp::Add, lhs: p_sret, imm: 16 },
             Inst::SlotStore { ty: Ty::Ptr, slot: s_guard, off: 0, val: len_ptr },
@@ -4753,119 +4581,53 @@ mod tests {
             Inst::Store { ty: Ty::I64, ptr: len_ptr_reloaded, off: 0, val: len_computed },
         ];
         f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
-
-        // f1(elem: x0, n: x1, idx: x2, cond: x3) -> i64:
-        // Calls f0(&mut v, elem, n) once, checks `idx < v.len`, branches on `cond` (one side stores to heap
-        // + calls `_side_effect`), merges, checks `idx < v.len` AGAIN (must be eliminated!) and returns `v.ptr`.
         let mut f1 = SsaFn::new(1, "once_written_vec_caller".into());
         let s_vec = f1.new_slot(24, 8, 0);
         f1.slots[s_vec.index()].escaped = true;
-        let b_ent = f1.new_block();
-        let b_chk1_ok = f1.new_block();
-        let b_trap1 = f1.new_block();
-        let b_side = f1.new_block();
-        let b_merge = f1.new_block();
-        let b_chk2_ok = f1.new_block();
-        let b_trap2 = f1.new_block();
-
-        let elem = f1.new_val(Ty::I64);
-        let n = f1.new_val(Ty::I64);
-        let idx = f1.new_val(Ty::I64);
-        let cond = f1.new_val(Ty::I8);
-        let v_addr = f1.new_val(Ty::Ptr);
-        let len1 = f1.new_val(Ty::I64);
-        let ptr1 = f1.new_val(Ty::Ptr);
-        let len2 = f1.new_val(Ty::I64);
-        let ptr2 = f1.new_val(Ty::Ptr);
-        let elem_out = f1.new_val(Ty::I64);
-
-        f1.params = vec![
-            (AbiReg::Gpr(0), Ty::I64, elem),
-            (AbiReg::Gpr(1), Ty::I64, n),
-            (AbiReg::Gpr(2), Ty::I64, idx),
-            (AbiReg::Gpr(3), Ty::I8, cond),
-        ];
+        let [b_ent, b_chk1_ok, b_trap1, b_side, b_merge, b_chk2_ok, b_trap2] = new_blocks(&mut f1);
+        let [elem, n, idx] = new_vals(&mut f1, Ty::I64);
+        let (cond, v_addr, len1, ptr1) = (f1.new_val(Ty::I8), f1.new_val(Ty::Ptr), f1.new_val(Ty::I64), f1.new_val(Ty::Ptr));
+        let (len2, ptr2, elem_out) = (f1.new_val(Ty::I64), f1.new_val(Ty::Ptr), f1.new_val(Ty::I64));
+        f1.params = vec![(AbiReg::Gpr(0), Ty::I64, elem), (AbiReg::Gpr(1), Ty::I64, n), (AbiReg::Gpr(2), Ty::I64, idx), (AbiReg::Gpr(3), Ty::I8, cond)];
         f1.blocks[b_ent.index()].insts = vec![
             Inst::Param { dst: elem, ty: Ty::I64, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::Param { dst: idx, ty: Ty::I64, reg: AbiReg::Gpr(2) },
             Inst::Param { dst: cond, ty: Ty::I8, reg: AbiReg::Gpr(3) },
             Inst::StackAddr { dst: v_addr, slot: s_vec, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(0),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, v_addr),
-                    (AbiReg::Gpr(1), Ty::I64, elem),
-                    (AbiReg::Gpr(2), Ty::I64, n),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(0), vec![ (AbiReg::Gpr(0), Ty::Ptr, v_addr), (AbiReg::Gpr(1), Ty::I64, elem), (AbiReg::Gpr(2), Ty::I64, n), ], vec![]),
             Inst::SlotLoad { dst: len1, ty: Ty::I64, slot: s_vec, off: 16 },
             Inst::SlotLoad { dst: ptr1, ty: Ty::Ptr, slot: s_vec, off: 0 },
         ];
-        f1.blocks[b_ent.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx, rhs: len1, then_bb: b_chk1_ok, else_bb: b_trap1 };
+        f1.blocks[b_ent.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx, rhs: len1, then_bb: b_chk1_ok, else_bb: b_trap1 };
         f1.blocks[b_trap1.index()].term = Terminator::Trap;
-
-        f1.blocks[b_chk1_ok.index()].term =
-            Terminator::BrIf { cond, then_bb: b_side, else_bb: b_merge };
-        f1.blocks[b_side.index()].insts = vec![
-            Inst::StoreIdx { ty: Ty::I64, base: ptr1, idx, scale: 3, val: elem },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(imp_side),
-                args: vec![],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-        ];
+        f1.blocks[b_chk1_ok.index()].term = Terminator::BrIf { cond, then_bb: b_side, else_bb: b_merge };
+        f1.blocks[b_side.index()].insts = vec![Inst::StoreIdx { ty: Ty::I64, base: ptr1, idx, scale: 3, val: elem }, mk_call(CallTarget::Ext(imp_side), vec![], vec![])];
         f1.blocks[b_side.index()].term = Terminator::Jump(b_merge);
-
-        f1.blocks[b_merge.index()].insts = vec![
-            Inst::SlotLoad { dst: len2, ty: Ty::I64, slot: s_vec, off: 16 },
-            Inst::SlotLoad { dst: ptr2, ty: Ty::Ptr, slot: s_vec, off: 0 },
-        ];
-        f1.blocks[b_merge.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx, rhs: len2, then_bb: b_chk2_ok, else_bb: b_trap2 };
+        f1.blocks[b_merge.index()].insts = vec![Inst::SlotLoad { dst: len2, ty: Ty::I64, slot: s_vec, off: 16 }, Inst::SlotLoad { dst: ptr2, ty: Ty::Ptr, slot: s_vec, off: 0 }];
+        f1.blocks[b_merge.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: idx, rhs: len2, then_bb: b_chk2_ok, else_bb: b_trap2 };
         f1.blocks[b_trap2.index()].term = Terminator::Trap;
-
-        f1.blocks[b_chk2_ok.index()].insts = vec![
-            Inst::LoadIdx { dst: elem_out, ty: Ty::I64, base: ptr2, idx, scale: 3 },
-        ];
+        f1.blocks[b_chk2_ok.index()].insts = vec![Inst::LoadIdx { dst: elem_out, ty: Ty::I64, base: ptr2, idx, scale: 3 }];
         f1.blocks[b_chk2_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, elem_out)]);
-
         let mut fns = vec![Some(f0), Some(f1)];
         let attrs = analyze(&fns, &m);
-        assert!(
-            attrs[0].arg_no_capture(0),
-            "SetLenOnDrop unescaped local-slot pointer store MUST NOT poison arg_no_capture(0)!"
-        );
+        assert!(attrs[0].arg_no_capture(0), "SetLenOnDrop unescaped local-slot pointer store MUST NOT poison arg_no_capture(0)!" );
         assert_eq!(attrs[0].sret_copy(), None, "sanity: computed len has no sret_copy");
-
         let caller = fns[1].as_mut().unwrap();
         assert!(crate::mem_opt::run_with_attrs(caller, Some(&attrs)));
         crate::gvn::run_with_attrs(caller, 3, Some(&attrs));
         caller.verify().expect("valid SSA");
         let trap_count = caller.blocks.iter().filter(|b| matches!(b.term, Terminator::Trap)).count();
-        assert_eq!(
-            trap_count, 1,
-            "once-written Vec slot header (len2/ptr2) MUST forward across merge + heap store + unrelated call and collapse 2nd Trap: {:?}",
-            caller.blocks
-        );
+        assert_eq!(trap_count, 1, "once-written Vec slot header (len2/ptr2) MUST forward across merge + heap store + unrelated call and collapse 2nd Trap: {:?}", caller.blocks);
     }
 
     #[test]
     fn wave83_arg_readonly_preserves_uncaptured_slot_across_mutating_call_in_mem_opt_and_licm() {
-        // Helper `f0(src: &VecHdr, dst: &mut u64)`: reads `[src + 16]` and writes `*dst = len`.
-        // It is NOT whole-function `READ_ONLY`, yet `Gpr(0)` is `arg_readonly(0) == true` while `Gpr(1)` is `false`!
         let ctx = MetalContext::host_only();
         let m = ModuleBuf::new(&ctx, Caps { ops: 16, funcs: 4, blocks: 16 }).unwrap();
         let mut f0 = SsaFn::new(0, "_copy_len_to_out".into());
         let hb0 = f0.new_block();
-        let h_src = f0.new_val(Ty::Ptr);
-        let h_dst = f0.new_val(Ty::Ptr);
+        let [h_src, h_dst] = new_vals(&mut f0, Ty::Ptr);
         let h_len = f0.new_val(Ty::I64);
         f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, h_src), (AbiReg::Gpr(1), Ty::Ptr, h_dst)];
         f0.blocks[hb0.index()].insts = vec![
@@ -4875,29 +4637,14 @@ mod tests {
             Inst::Store { ty: Ty::I64, ptr: h_dst, off: 0, val: h_len },
         ];
         f0.blocks[hb0.index()].term = Terminator::Ret(vec![]);
-
-        // Caller `f1(n)`: initializes uncaptured `src_slot` (`off=16 <- n`) and `dst_slot`, then loops calling
-        // `f0(&src_slot, &mut dst_slot)` and loading `src_slot[16]` + `dst_slot[0]` every iteration.
         let mut f1 = SsaFn::new(1, "_caller_loop_arg_ro".into());
-        let b0 = f1.new_block();
-        let bhdr = f1.new_block();
-        let bbody = f1.new_block();
-        let bexit = f1.new_block();
-        let n = f1.new_val(Ty::I64);
-        let c0 = f1.new_val(Ty::I64);
-        let iv = f1.new_val(Ty::I64);
-        let acc = f1.new_val(Ty::I64);
-        let s_src = f1.new_slot(24, 8, 0);
-        let s_dst = f1.new_slot(8, 8, 24);
+        let [b0, bhdr, bbody, bexit] = new_blocks(&mut f1);
+        let [n, c0, iv, acc] = new_vals(&mut f1, Ty::I64);
+        let (s_src, s_dst) = (f1.new_slot(24, 8, 0), f1.new_slot(8, 8, 24));
         f1.slots[s_src.index()].escaped = true;
         f1.slots[s_dst.index()].escaped = true;
-        let p_src = f1.new_val(Ty::Ptr);
-        let p_dst = f1.new_val(Ty::Ptr);
-        let ld_src = f1.new_val(Ty::I64);
-        let ld_dst = f1.new_val(Ty::I64);
-        let sum1 = f1.new_val(Ty::I64);
-        let sum2 = f1.new_val(Ty::I64);
-        let next_iv = f1.new_val(Ty::I64);
+        let [p_src, p_dst] = new_vals(&mut f1, Ty::Ptr);
+        let [ld_src, ld_dst, sum1, sum2, next_iv] = new_vals(&mut f1, Ty::I64);
         f1.params.push((AbiReg::Gpr(0), Ty::I64, n));
         f1.blocks[b0.index()].insts = vec![
             Inst::Param { dst: n, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -4908,20 +4655,10 @@ mod tests {
             Inst::StackAddr { dst: p_dst, slot: s_dst, off: 0 },
         ];
         f1.blocks[b0.index()].term = Terminator::Jump(bhdr);
-        f1.blocks[bhdr.index()].phis = vec![
-            crate::ir::Phi { dst: iv, ty: Ty::I64, args: vec![(b0, c0), (bbody, next_iv)] },
-            crate::ir::Phi { dst: acc, ty: Ty::I64, args: vec![(b0, c0), (bbody, sum2)] },
-        ];
-        f1.blocks[bhdr.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: crate::ir::ICmpOp::ULt, lhs: iv, rhs: n, then_bb: bbody, else_bb: bexit };
+        f1.blocks[bhdr.index()].phis = vec![crate::ir::Phi { dst: iv, ty: Ty::I64, args: vec![(b0, c0), (bbody, next_iv)] }, crate::ir::Phi { dst: acc, ty: Ty::I64, args: vec![(b0, c0), (bbody, sum2)] }];
+        f1.blocks[bhdr.index()].term = Terminator::BrICmp { ty: Ty::I64, op: crate::ir::ICmpOp::ULt, lhs: iv, rhs: n, then_bb: bbody, else_bb: bexit };
         f1.blocks[bbody.index()].insts = vec![
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(0),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_src), (AbiReg::Gpr(1), Ty::Ptr, p_dst)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(0), vec![(AbiReg::Gpr(0), Ty::Ptr, p_src), (AbiReg::Gpr(1), Ty::Ptr, p_dst)], vec![]),
             Inst::SlotLoad { dst: ld_src, ty: Ty::I64, slot: s_src, off: 16 },
             Inst::SlotLoad { dst: ld_dst, ty: Ty::I64, slot: s_dst, off: 0 },
             Inst::IntBin { dst: sum1, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: ld_src },
@@ -4930,154 +4667,71 @@ mod tests {
         ];
         f1.blocks[bbody.index()].term = Terminator::Jump(bhdr);
         f1.blocks[bexit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
-
         let fns = vec![Some(f0), Some(f1.clone())];
         let attrs = analyze(&fns, &m);
         assert!(!attrs[0].is_readonly(), "f0 writes through Gpr(1)");
         assert!(attrs[0].arg_no_capture(0) && attrs[0].arg_readonly(0), "Gpr(0) must be arg_readonly");
         assert!(attrs[0].arg_no_capture(1) && !attrs[0].arg_readonly(1), "Gpr(1) is written and must NOT be arg_readonly");
-
-        // 1. LICM must hoist `SlotLoad(s_src, 16)` out of `bbody`, while keeping `SlotLoad(s_dst, 0)` inside `bbody`!
         let mut f_licm = f1.clone();
         let cfg = crate::OptConfig::for_mode(2);
         let _ = crate::loop_opt::run_with_attrs(&mut f_licm, &cfg, Some(&attrs));
         f_licm.verify().expect("valid SSA after LICM");
-        assert!(
-            !f_licm.blocks[bbody.index()]
-                .insts
-                .iter()
-                .any(|i| matches!(*i, Inst::SlotLoad { slot, .. } if slot == s_src)),
-            "arg_readonly(0) must allow LICM to hoist SlotLoad(s_src) out of loop: {:?}",
-            f_licm.blocks[bbody.index()].insts
-        );
-        assert!(
-            f_licm.blocks[bbody.index()]
-                .insts
-                .iter()
-                .any(|i| matches!(*i, Inst::SlotLoad { slot, .. } if slot == s_dst)),
-            "mutated s_dst must NOT be hoisted out of loop!"
-        );
-
-        // 2. `mem_opt` must forward `SlotLoad(s_src, 16)` -> `n` across `f0(&s_src, &mut s_dst)`, while keeping `SlotLoad(s_dst, 0)`!
+        assert!(!f_licm.blocks[bbody.index()] .insts .iter() .any(|i| matches!(*i, Inst::SlotLoad { slot, .. } if slot == s_src)), "arg_readonly(0) must allow LICM to hoist SlotLoad(s_src) out of loop: {:?}", f_licm.blocks[bbody.index()].insts);
+        assert!(f_licm.blocks[bbody.index()] .insts .iter() .any(|i| matches!(*i, Inst::SlotLoad { slot, .. } if slot == s_dst)), "mutated s_dst must NOT be hoisted out of loop!");
         let mut f_mem = f1;
         assert!(crate::mem_opt::run_with_attrs(&mut f_mem, Some(&attrs)));
         f_mem.verify().expect("valid SSA after mem_opt");
-        assert!(
-            !f_mem.blocks[bbody.index()]
-                .insts
-                .iter()
-                .any(|i| matches!(*i, Inst::SlotLoad { slot, .. } if slot == s_src)),
-            "arg_readonly(0) must allow mem_opt to forward SlotLoad(s_src, 16) -> n: {:?}",
-            f_mem.blocks[bbody.index()].insts
-        );
-        assert!(
-            f_mem.blocks[bbody.index()]
-                .insts
-                .iter()
-                .any(|i| matches!(*i, Inst::SlotLoad { slot, .. } if slot == s_dst)),
-            "mutated s_dst SlotLoad must remain live!"
-        );
+        assert!(!f_mem.blocks[bbody.index()] .insts .iter() .any(|i| matches!(*i, Inst::SlotLoad { slot, .. } if slot == s_src)), "arg_readonly(0) must allow mem_opt to forward SlotLoad(s_src, 16) -> n: {:?}", f_mem.blocks[bbody.index()].insts);
+        assert!(f_mem.blocks[bbody.index()] .insts .iter() .any(|i| matches!(*i, Inst::SlotLoad { slot, .. } if slot == s_dst)), "mutated s_dst SlotLoad must remain live!");
     }
 
     #[test]
     fn wave84_vec_from_elem_with_capacity_and_extend_with_eliminates_parallel_bounds_checks() {
-        // Reproduces Rust 1.99's exact `vec![init; ns]` call graph (`mem2reg::run` 78 bounds checks):
-        // - f0: `RawVecInner::reserve(&mut self, cap, add)` calls ext `_realloc`, writes `[self+0..16]`, preserves `[self+16]`!
-        // - f1: `Vec::with_capacity_in(sret=Gpr(8), n=Gpr(1))` writes `cap=n` at `[sret+0]` AND `len=0` at `[sret+16]`!
-        // - f2: `Vec::extend_with(&mut self=Gpr(0), n=Gpr(1))` calls `f0(self)`, loads `old_len=[self+16]`,
-        //       runs `for _ in 1..n` lockstep loop + `if n > 0 { local_len += 1 }`, writes `Store(self, 16, local_len)`!
-        // - f3: `alloc::vec::from_elem(sret=Gpr(8), n=Gpr(1))` calls `f1(v, n)` + `f2(v, n)` + `MemCpy(sret, v, 24)`!
-        // - f4: caller allocates TWO parallel Vecs via `f3` AND one via direct `f1`+`f2`, then indexes all 3 in `0..ns`
-        //       -> ALL 3 `Trap` bounds checks vanish!
         let ctx = concorde_gpu::MetalContext::host_only();
         let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 8, blocks: 32 }).unwrap();
         m.imports.push("_realloc".into()); // Ext(0)
-
-        // f0: RawVecInner::reserve(&mut self=Gpr(0), add=Gpr(1))
         let mut f0 = SsaFn::new(0, "_rawvec_reserve".into());
         let r0 = f0.new_block();
-        let r_self = f0.new_val(Ty::Ptr);
-        let r_add = f0.new_val(Ty::I64);
-        let r_old_ptr = f0.new_val(Ty::Ptr);
-        let r_new_ptr = f0.new_val(Ty::Ptr);
+        let (r_self, r_add) = (f0.new_val(Ty::Ptr), f0.new_val(Ty::I64));
+        let [r_old_ptr, r_new_ptr] = new_vals(&mut f0, Ty::Ptr);
         f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, r_self), (AbiReg::Gpr(1), Ty::I64, r_add)];
         f0.blocks[r0.index()].insts = vec![
             Inst::Param { dst: r_self, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: r_add, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::Load { dst: r_old_ptr, ty: Ty::Ptr, ptr: r_self, off: 8 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(0),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, r_old_ptr), (AbiReg::Gpr(1), Ty::I64, r_add)],
-                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, r_new_ptr)],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(0), vec![(AbiReg::Gpr(0), Ty::Ptr, r_old_ptr), (AbiReg::Gpr(1), Ty::I64, r_add)], vec![(AbiReg::Gpr(0), Ty::Ptr, r_new_ptr)]),
             Inst::Store { ty: Ty::I64, ptr: r_self, off: 0, val: r_add },
             Inst::Store { ty: Ty::Ptr, ptr: r_self, off: 8, val: r_new_ptr },
         ];
         f0.blocks[r0.index()].term = Terminator::Ret(vec![]);
-
-        // f1: Vec::with_capacity_in(sret=Gpr(8), n=Gpr(1))
         let mut f1 = SsaFn::new(1, "_vec_with_capacity".into());
         let w0 = f1.new_block();
         let w_sret = f1.new_val(Ty::Ptr);
-        let w_n = f1.new_val(Ty::I64);
-        let w_z = f1.new_val(Ty::I64);
+        let [w_n, w_z] = new_vals(&mut f1, Ty::I64);
         let w_ptr = f1.new_val(Ty::Ptr);
         f1.params = vec![(AbiReg::Gpr(8), Ty::Ptr, w_sret), (AbiReg::Gpr(1), Ty::I64, w_n)];
         f1.blocks[w0.index()].insts = vec![
             Inst::Param { dst: w_sret, ty: Ty::Ptr, reg: AbiReg::Gpr(8) },
             Inst::Param { dst: w_n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::Const { dst: w_z, ty: Ty::I64, val: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(0),
-                args: vec![(AbiReg::Gpr(0), Ty::I64, w_z), (AbiReg::Gpr(1), Ty::I64, w_n)],
-                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, w_ptr)],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(0), vec![(AbiReg::Gpr(0), Ty::I64, w_z), (AbiReg::Gpr(1), Ty::I64, w_n)], vec![(AbiReg::Gpr(0), Ty::Ptr, w_ptr)]),
             Inst::Store { ty: Ty::I64, ptr: w_sret, off: 0, val: w_n },
             Inst::Store { ty: Ty::Ptr, ptr: w_sret, off: 8, val: w_ptr },
             Inst::Store { ty: Ty::I64, ptr: w_sret, off: 16, val: w_z },
         ];
         f1.blocks[w0.index()].term = Terminator::Ret(vec![]);
-
-        // f2: Vec::extend_with(&mut self=Gpr(0), n=Gpr(1), elem=Gpr(2))
         let mut f2 = SsaFn::new(2, "_vec_extend_with".into());
-        let e0 = f2.new_block();
-        let e_hdr = f2.new_block();
-        let e_body = f2.new_block();
-        let e_after = f2.new_block();
-        let e_last = f2.new_block();
-        let e_done = f2.new_block();
+        let [e0, e_hdr, e_body, e_after, e_last, e_done] = new_blocks(&mut f2);
         let e_self = f2.new_val(Ty::Ptr);
-        let e_n = f2.new_val(Ty::I64);
-        let e_elem = f2.new_val(Ty::I64);
-        let e_c1 = f2.new_val(Ty::I64);
-        let e_old_len = f2.new_val(Ty::I64);
+        let [e_n, e_elem, e_c1, e_old_len] = new_vals(&mut f2, Ty::I64);
         let e_buf = f2.new_val(Ty::Ptr);
-        let e_iv = f2.new_val(Ty::I64);
-        let e_llen = f2.new_val(Ty::I64);
-        let e_iv_n = f2.new_val(Ty::I64);
-        let e_llen_n = f2.new_val(Ty::I64);
-        let e_llen_last = f2.new_val(Ty::I64);
-        let e_final_len = f2.new_val(Ty::I64);
-        f2.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, e_self),
-            (AbiReg::Gpr(1), Ty::I64, e_n),
-            (AbiReg::Gpr(2), Ty::I64, e_elem),
-        ];
+        let [e_iv, e_llen, e_iv_n, e_llen_n, e_llen_last, e_final_len] = new_vals(&mut f2, Ty::I64);
+        f2.params = vec![(AbiReg::Gpr(0), Ty::Ptr, e_self), (AbiReg::Gpr(1), Ty::I64, e_n), (AbiReg::Gpr(2), Ty::I64, e_elem)];
         f2.blocks[e0.index()].insts = vec![
             Inst::Param { dst: e_self, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: e_n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::Param { dst: e_elem, ty: Ty::I64, reg: AbiReg::Gpr(2) },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(0),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, e_self), (AbiReg::Gpr(1), Ty::I64, e_n)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(0), vec![(AbiReg::Gpr(0), Ty::Ptr, e_self), (AbiReg::Gpr(1), Ty::I64, e_n)], vec![]),
             Inst::Load { dst: e_old_len, ty: Ty::I64, ptr: e_self, off: 16 },
             Inst::Load { dst: e_buf, ty: Ty::Ptr, ptr: e_self, off: 8 },
             Inst::Const { dst: e_c1, ty: Ty::I64, val: 1 },
@@ -5087,104 +4741,49 @@ mod tests {
             crate::ir::Phi { dst: e_iv, ty: Ty::I64, args: vec![(e0, e_c1), (e_body, e_iv_n)] },
             crate::ir::Phi { dst: e_llen, ty: Ty::I64, args: vec![(e0, e_old_len), (e_body, e_llen_n)] },
         ];
-        f2.blocks[e_hdr.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: e_iv, rhs: e_n, then_bb: e_body, else_bb: e_after };
+        f2.blocks[e_hdr.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: e_iv, rhs: e_n, then_bb: e_body, else_bb: e_after };
         f2.blocks[e_body.index()].insts = vec![
             Inst::StoreIdx { ty: Ty::I64, base: e_buf, idx: e_llen, scale: 3, val: e_elem },
             Inst::IntBinImm { dst: e_iv_n, ty: Ty::I64, op: IntBinOp::Add, lhs: e_iv, imm: 1 },
             Inst::IntBinImm { dst: e_llen_n, ty: Ty::I64, op: IntBinOp::Add, lhs: e_llen, imm: 1 },
         ];
         f2.blocks[e_body.index()].term = Terminator::Jump(e_hdr);
-        f2.blocks[e_after.index()].term = Terminator::BrICmpImm {
-            ty: Ty::I64,
-            op: ICmpOp::Ne,
-            lhs: e_n,
-            imm: 0,
-            then_bb: e_last,
-            else_bb: e_done,
-        };
+        f2.blocks[e_after.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Ne, lhs: e_n, imm: 0, then_bb: e_last, else_bb: e_done };
         f2.blocks[e_last.index()].insts = vec![
             Inst::StoreIdx { ty: Ty::I64, base: e_buf, idx: e_llen, scale: 3, val: e_elem },
             Inst::IntBinImm { dst: e_llen_last, ty: Ty::I64, op: IntBinOp::Add, lhs: e_llen, imm: 1 },
         ];
         f2.blocks[e_last.index()].term = Terminator::Jump(e_done);
-        f2.blocks[e_done.index()].phis = vec![crate::ir::Phi {
-            dst: e_final_len,
-            ty: Ty::I64,
-            args: vec![(e_last, e_llen_last), (e_after, e_llen)],
-        }];
+        f2.blocks[e_done.index()].phis = vec![crate::ir::Phi { dst: e_final_len, ty: Ty::I64, args: vec![(e_last, e_llen_last), (e_after, e_llen)] }];
         f2.blocks[e_done.index()].insts = vec![Inst::Store { ty: Ty::I64, ptr: e_self, off: 16, val: e_final_len }];
         f2.blocks[e_done.index()].term = Terminator::Ret(vec![]);
-
-        // f3: alloc::vec::from_elem(sret=Gpr(8), n=Gpr(1), elem=Gpr(2))
         let mut f3 = SsaFn::new(3, "_vec_from_elem".into());
         let fe0 = f3.new_block();
         let fe_sret = f3.new_val(Ty::Ptr);
-        let fe_n = f3.new_val(Ty::I64);
-        let fe_elem = f3.new_val(Ty::I64);
+        let [fe_n, fe_elem] = new_vals(&mut f3, Ty::I64);
         let fe_slot = f3.new_slot(24, 8, 0);
         f3.slots[fe_slot.index()].escaped = true;
         let fe_p = f3.new_val(Ty::Ptr);
-        f3.params = vec![
-            (AbiReg::Gpr(8), Ty::Ptr, fe_sret),
-            (AbiReg::Gpr(1), Ty::I64, fe_n),
-            (AbiReg::Gpr(2), Ty::I64, fe_elem),
-        ];
+        f3.params = vec![(AbiReg::Gpr(8), Ty::Ptr, fe_sret), (AbiReg::Gpr(1), Ty::I64, fe_n), (AbiReg::Gpr(2), Ty::I64, fe_elem)];
         f3.blocks[fe0.index()].insts = vec![
             Inst::Param { dst: fe_sret, ty: Ty::Ptr, reg: AbiReg::Gpr(8) },
             Inst::Param { dst: fe_n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::Param { dst: fe_elem, ty: Ty::I64, reg: AbiReg::Gpr(2) },
             Inst::StackAddr { dst: fe_p, slot: fe_slot, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(1),
-                args: vec![(AbiReg::Gpr(8), Ty::Ptr, fe_p), (AbiReg::Gpr(1), Ty::I64, fe_n)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(2),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, fe_p),
-                    (AbiReg::Gpr(1), Ty::I64, fe_n),
-                    (AbiReg::Gpr(2), Ty::I64, fe_elem),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(1), vec![(AbiReg::Gpr(8), Ty::Ptr, fe_p), (AbiReg::Gpr(1), Ty::I64, fe_n)], vec![]),
+            mk_call(CallTarget::Direct(2), vec![ (AbiReg::Gpr(0), Ty::Ptr, fe_p), (AbiReg::Gpr(1), Ty::I64, fe_n), (AbiReg::Gpr(2), Ty::I64, fe_elem), ], vec![]),
             Inst::MemCpy { dst: fe_sret, src: fe_p, len: 24 },
         ];
         f3.blocks[fe0.index()].term = Terminator::Ret(vec![]);
-
-        // f4: caller creating v1, v2 via `from_elem` and v3 via `with_capacity_in` + `extend_with`, indexing all 3 in `0..ns`!
         let mut f4 = SsaFn::new(4, "_mem2reg_parallel_vecs".into());
-        let c0_b = f4.new_block();
-        let c_hdr = f4.new_block();
-        let c_b1 = f4.new_block();
-        let c_b2 = f4.new_block();
-        let c_b3 = f4.new_block();
-        let c_trap = f4.new_block();
-        let c_exit = f4.new_block();
-        let ns = f4.new_val(Ty::I64);
-        let elem = f4.new_val(Ty::I64);
-        let cz = f4.new_val(Ty::I64);
-        let sv1 = f4.new_slot(24, 8, 0);
-        let sv2 = f4.new_slot(24, 8, 24);
-        let sv3 = f4.new_slot(24, 8, 48);
+        let [c0_b, c_hdr, c_b1, c_b2, c_b3, c_trap, c_exit] = new_blocks(&mut f4);
+        let [ns, elem, cz] = new_vals(&mut f4, Ty::I64);
+        let (sv1, sv2, sv3) = (f4.new_slot(24, 8, 0), f4.new_slot(24, 8, 24), f4.new_slot(24, 8, 48));
         f4.slots[sv1.index()].escaped = true;
         f4.slots[sv2.index()].escaped = true;
         f4.slots[sv3.index()].escaped = true;
-        let pv1 = f4.new_val(Ty::Ptr);
-        let pv2 = f4.new_val(Ty::Ptr);
-        let pv3 = f4.new_val(Ty::Ptr);
-        let iv = f4.new_val(Ty::I64);
-        let acc = f4.new_val(Ty::I64);
-        let l1 = f4.new_val(Ty::I64);
-        let l2 = f4.new_val(Ty::I64);
-        let l3 = f4.new_val(Ty::I64);
-        let next_iv = f4.new_val(Ty::I64);
-        let next_acc = f4.new_val(Ty::I64);
+        let [pv1, pv2, pv3] = new_vals(&mut f4, Ty::Ptr);
+        let [iv, acc, l1, l2, l3, next_iv, next_acc] = new_vals(&mut f4, Ty::I64);
         f4.params = vec![(AbiReg::Gpr(0), Ty::I64, ns), (AbiReg::Gpr(1), Ty::I64, elem)];
         f4.blocks[c0_b.index()].insts = vec![
             Inst::Param { dst: ns, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -5193,46 +4792,10 @@ mod tests {
             Inst::StackAddr { dst: pv1, slot: sv1, off: 0 },
             Inst::StackAddr { dst: pv2, slot: sv2, off: 0 },
             Inst::StackAddr { dst: pv3, slot: sv3, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(3),
-                args: vec![
-                    (AbiReg::Gpr(8), Ty::Ptr, pv1),
-                    (AbiReg::Gpr(1), Ty::I64, ns),
-                    (AbiReg::Gpr(2), Ty::I64, elem),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(3),
-                args: vec![
-                    (AbiReg::Gpr(8), Ty::Ptr, pv2),
-                    (AbiReg::Gpr(1), Ty::I64, ns),
-                    (AbiReg::Gpr(2), Ty::I64, elem),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(1),
-                args: vec![(AbiReg::Gpr(8), Ty::Ptr, pv3), (AbiReg::Gpr(1), Ty::I64, ns)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(2),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, pv3),
-                    (AbiReg::Gpr(1), Ty::I64, ns),
-                    (AbiReg::Gpr(2), Ty::I64, elem),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(3), vec![ (AbiReg::Gpr(8), Ty::Ptr, pv1), (AbiReg::Gpr(1), Ty::I64, ns), (AbiReg::Gpr(2), Ty::I64, elem), ], vec![]),
+            mk_call(CallTarget::Direct(3), vec![ (AbiReg::Gpr(8), Ty::Ptr, pv2), (AbiReg::Gpr(1), Ty::I64, ns), (AbiReg::Gpr(2), Ty::I64, elem), ], vec![]),
+            mk_call(CallTarget::Direct(1), vec![(AbiReg::Gpr(8), Ty::Ptr, pv3), (AbiReg::Gpr(1), Ty::I64, ns)], vec![]),
+            mk_call(CallTarget::Direct(2), vec![ (AbiReg::Gpr(0), Ty::Ptr, pv3), (AbiReg::Gpr(1), Ty::I64, ns), (AbiReg::Gpr(2), Ty::I64, elem), ], vec![]),
         ];
         f4.blocks[c0_b.index()].term = Terminator::Jump(c_hdr);
         f4.blocks[c_hdr.index()].phis = vec![
@@ -5240,77 +4803,43 @@ mod tests {
             crate::ir::Phi { dst: acc, ty: Ty::I64, args: vec![(c0_b, cz), (c_b3, next_acc)] },
         ];
         f4.blocks[c_hdr.index()].insts = vec![Inst::SlotLoad { dst: l1, ty: Ty::I64, slot: sv1, off: 16 }];
-        f4.blocks[c_hdr.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: ns, then_bb: c_b1, else_bb: c_exit };
-        f4.blocks[c_b1.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: l1, then_bb: c_b2, else_bb: c_trap };
+        f4.blocks[c_hdr.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: ns, then_bb: c_b1, else_bb: c_exit };
+        f4.blocks[c_b1.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: l1, then_bb: c_b2, else_bb: c_trap };
         f4.blocks[c_b2.index()].insts = vec![Inst::SlotLoad { dst: l2, ty: Ty::I64, slot: sv2, off: 16 }];
-        f4.blocks[c_b2.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: l2, then_bb: c_b3, else_bb: c_trap };
+        f4.blocks[c_b2.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: l2, then_bb: c_b3, else_bb: c_trap };
         f4.blocks[c_b3.index()].insts = vec![
             Inst::SlotLoad { dst: l3, ty: Ty::I64, slot: sv3, off: 16 },
             Inst::IntBin { dst: next_acc, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: l3 },
             Inst::IntBinImm { dst: next_iv, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
         ];
-        f4.blocks[c_b3.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: l3, then_bb: c_hdr, else_bb: c_trap };
+        f4.blocks[c_b3.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: l3, then_bb: c_hdr, else_bb: c_trap };
         f4.blocks[c_trap.index()].term = Terminator::Trap;
         f4.blocks[c_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
-
         let fns = vec![Some(f0), Some(f1), Some(f2), Some(f3), Some(f4.clone())];
         let attrs = analyze(&fns, &m);
         assert_eq!(attrs[1].sret_zero_effect(), Some((8, 1u8 << 2)), "with_capacity_in must prove [sret+16] == 0");
-        assert_eq!(
-            attrs[2].sret_param_effect(),
-            Some((SretOp::AddParam, SretCopy { sret_gpr: 0, arg_gpr: 1, off: 16 }, 1u8 << 2)),
-            "extend_with must prove [self+16] += n across RawVec::reserve + 1..n loop + if n > 0!"
-        );
-        assert_eq!(
-            attrs[3].sret_copy(),
-            Some(SretCopy { sret_gpr: 8, arg_gpr: 1, off: 16 }),
-            "from_elem must compose with_capacity_in (0) + extend_with (+n) -> [sret+16] == n!"
-        );
-
+        assert_eq!(attrs[2].sret_param_effect(), Some((SretOp::AddParam, SretCopy { sret_gpr: 0, arg_gpr: 1, off: 16 }, 1u8 << 2)), "extend_with must prove [self+16] += n across RawVec::reserve + 1..n loop + if n > 0!");
+        assert_eq!(attrs[3].sret_copy(), Some(SretCopy { sret_gpr: 8, arg_gpr: 1, off: 16 }), "from_elem must compose with_capacity_in (0) + extend_with (+n) -> [sret+16] == n!");
         let mut opt_f4 = f4;
         assert!(crate::mem_opt::run_with_attrs(&mut opt_f4, Some(&attrs)));
         assert!(crate::gvn::run_with_attrs(&mut opt_f4, 3, Some(&attrs)));
         opt_f4.verify().expect("valid SSA");
-        assert!(
-            !opt_f4.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
-            "ALL 3 parallel vec![init; ns] bounds checks (both from_elem and inlined with_capacity+extend_with) must vanish: {:?}",
-            opt_f4.blocks
-        );
+        assert!(!opt_f4.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)), "ALL 3 parallel vec![init; ns] bounds checks (both from_elem and inlined with_capacity+extend_with) must vanish: {:?}", opt_f4.blocks);
     }
 
     #[test]
     fn wave84_sret_soundness_clobbers_on_untracked_alias_call_and_catching_lpad() {
-        // Regression for `#2122`:
-        // 1. A function `f1(self, other)` that writes `[self+0] = 0` and then calls a `g0_words`-tracked mutator `f0`
-        //    on `other` (which may alias `self` or derive from `self` untracked!) MUST clobber `cur_sret` and NOT
-        //    falsely claim `sret_zero_effect`!
-        // 2. A function `f2(sret, n)` whose `Call` sets `[sret+0] = n` on normal return MUST NOT inherit that post-call
-        //    fact into a catching `lpad` that also returns normally!
         let ctx = concorde_gpu::MetalContext::host_only();
         let m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 4, blocks: 16 }).unwrap();
-
-        // f0(p: Ptr): writes [p+0] = 42 (`g0_words = 0b01`, `no_capture(0) = true`)
         let mut f0 = SsaFn::new(0, "_mut_word0".into());
         let b0 = f0.new_block();
-        let p0 = f0.new_val(Ty::Ptr);
-        let c42 = f0.new_val(Ty::I64);
+        let (p0, c42) = (f0.new_val(Ty::Ptr), f0.new_val(Ty::I64));
         f0.params.push((AbiReg::Gpr(0), Ty::Ptr, p0));
-        f0.blocks[b0.index()].insts = vec![
-            Inst::Param { dst: p0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-            Inst::Const { dst: c42, ty: Ty::I64, val: 42 },
-            Inst::Store { ty: Ty::I64, ptr: p0, off: 0, val: c42 },
-        ];
+        f0.blocks[b0.index()].insts = vec![Inst::Param { dst: p0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }, Inst::Const { dst: c42, ty: Ty::I64, val: 42 }, Inst::Store { ty: Ty::I64, ptr: p0, off: 0, val: c42 }];
         f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
-
-        // f1(self: Ptr, other: Ptr): stores 0 at [self+0], then calls f0(other) — `other` may alias `self`!
         let mut f1 = SsaFn::new(1, "_alias_clobber".into());
         let a0 = f1.new_block();
-        let s1 = f1.new_val(Ty::Ptr);
-        let o1 = f1.new_val(Ty::Ptr);
+        let [s1, o1] = new_vals(&mut f1, Ty::Ptr);
         let z1 = f1.new_val(Ty::I64);
         f1.params = vec![(AbiReg::Gpr(0), Ty::Ptr, s1), (AbiReg::Gpr(1), Ty::Ptr, o1)];
         f1.blocks[a0.index()].insts = vec![
@@ -5318,21 +4847,12 @@ mod tests {
             Inst::Param { dst: o1, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
             Inst::Const { dst: z1, ty: Ty::I64, val: 0 },
             Inst::Store { ty: Ty::I64, ptr: s1, off: 0, val: z1 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(0),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, o1)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(0), vec![(AbiReg::Gpr(0), Ty::Ptr, o1)], vec![]),
         ];
         f1.blocks[a0.index()].term = Terminator::Ret(vec![]);
-
-        // f2(sret: Ptr, n: I64): stores n at [sret+0] via Call(f3) with catching lpad that returns without storing n!
         let mut f3 = SsaFn::new(2, "_set_sret".into());
         let d0 = f3.new_block();
-        let d_s = f3.new_val(Ty::Ptr);
-        let d_n = f3.new_val(Ty::I64);
+        let (d_s, d_n) = (f3.new_val(Ty::Ptr), f3.new_val(Ty::I64));
         f3.params = vec![(AbiReg::Gpr(8), Ty::Ptr, d_s), (AbiReg::Gpr(1), Ty::I64, d_n)];
         f3.blocks[d0.index()].insts = vec![
             Inst::Param { dst: d_s, ty: Ty::Ptr, reg: AbiReg::Gpr(8) },
@@ -5340,96 +4860,52 @@ mod tests {
             Inst::Store { ty: Ty::I64, ptr: d_s, off: 0, val: d_n },
         ];
         f3.blocks[d0.index()].term = Terminator::Ret(vec![]);
-
         let mut f2 = SsaFn::new(3, "_catching_lpad_caller".into());
-        let c0 = f2.new_block();
-        let c_lp = f2.new_block();
-        let c_s = f2.new_val(Ty::Ptr);
-        let c_n = f2.new_val(Ty::I64);
+        let [c0, c_lp] = new_blocks(&mut f2);
+        let (c_s, c_n) = (f2.new_val(Ty::Ptr), f2.new_val(Ty::I64));
         f2.params = vec![(AbiReg::Gpr(8), Ty::Ptr, c_s), (AbiReg::Gpr(1), Ty::I64, c_n)];
         f2.blocks[c0.index()].insts = vec![
             Inst::Param { dst: c_s, ty: Ty::Ptr, reg: AbiReg::Gpr(8) },
             Inst::Param { dst: c_n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(2),
-                args: vec![(AbiReg::Gpr(8), Ty::Ptr, c_s), (AbiReg::Gpr(1), Ty::I64, c_n)],
-                rets: vec![],
-                lpad: Some(c_lp),
-                lpad_catch: true,
-            })),
+            mk_call_lp(CallTarget::Direct(2), vec![(AbiReg::Gpr(8), Ty::Ptr, c_s), (AbiReg::Gpr(1), Ty::I64, c_n)], vec![], c_lp, true),
         ];
         f2.blocks[c0.index()].term = Terminator::Ret(vec![]);
         f2.blocks[c_lp.index()].term = Terminator::Ret(vec![]);
-
         let fns = vec![Some(f0), Some(f1), Some(f3), Some(f2)];
         let attrs = analyze(&fns, &m);
-        assert_eq!(
-            attrs[1].sret_zero_effect(),
-            None,
-            "calling mutator f0(other) MUST clobber [self+0] = 0!"
-        );
-        assert_eq!(
-            attrs[3].sret_copy(),
-            None,
-            "catching lpad returning without storing n MUST NOT inherit post-call sret_copy!"
-        );
+        assert_eq!(attrs[1].sret_zero_effect(), None, "calling mutator f0(other) MUST clobber [self+0] = 0!" );
+        assert_eq!(attrs[3].sret_copy(), None, "catching lpad returning without storing n MUST NOT inherit post-call sret_copy!" );
     }
 
     #[test]
     fn wave85_shared_frame_slot_subrange_sret_bce_and_licm_mem2reg_pattern() {
-        // Reproduces `#2126` §2 (`mem2reg::run` exact IR pattern):
-        // All locals live at disjoint offsets of ONE giant shared `lift.rs` `frame_slot` `s0`:
-        // - `v1` at `s0+0x50..0x68` (`from_elem(Gpr(0)=s0+0x50, Gpr(1)=elem, Gpr(2)=ns)`)
-        // - `v2` at `s0+0x68..0x80` (`from_elem(Gpr(0)=s0+0x68, Gpr(1)=elem, Gpr(2)=ns)`)
-        // - `v_push` at `s0+0x80..0x98` (mutated INSIDE loop by `vec_push(Gpr(0)=s0+0x80, iv)`)
-        // - `n_saved` at `s0+0x98..0xa0` (scalar stored once in `B0`)
-        // - `esc_obj` at `s0+0xc0..0xd0` (CAPTURED by external call `Ext(1)`, so `slot_min_cap[s0] == 0xc0`!)
         let ctx = concorde_gpu::MetalContext::host_only();
         let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 8, blocks: 32 }).unwrap();
         m.imports.push("_realloc".into()); // Ext(0): allocator
         m.imports.push("_unknown_esc".into()); // Ext(1): captures arg!
         m.imports.push("_free".into()); // Ext(2): dealloc
-
-        // f0: `from_elem(sret=Gpr(0), elem=Gpr(1), n=Gpr(2))` -> writes `[0..24)` + heap `StoreIdx`!
         let mut f0 = SsaFn::new(0, "_from_elem_g0".into());
         let a0 = f0.new_block();
         let a_sret = f0.new_val(Ty::Ptr);
-        let a_elem = f0.new_val(Ty::I64);
-        let a_n = f0.new_val(Ty::I64);
-        let a_z = f0.new_val(Ty::I64);
+        let [a_elem, a_n, a_z] = new_vals(&mut f0, Ty::I64);
         let a_buf = f0.new_val(Ty::Ptr);
-        f0.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, a_sret),
-            (AbiReg::Gpr(1), Ty::I64, a_elem),
-            (AbiReg::Gpr(2), Ty::I64, a_n),
-        ];
+        f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, a_sret), (AbiReg::Gpr(1), Ty::I64, a_elem), (AbiReg::Gpr(2), Ty::I64, a_n)];
         f0.blocks[a0.index()].insts = vec![
             Inst::Param { dst: a_sret, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: a_elem, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::Param { dst: a_n, ty: Ty::I64, reg: AbiReg::Gpr(2) },
             Inst::Const { dst: a_z, ty: Ty::I64, val: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(0),
-                args: vec![(AbiReg::Gpr(0), Ty::I64, a_z), (AbiReg::Gpr(1), Ty::I64, a_n)],
-                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, a_buf)],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(0), vec![(AbiReg::Gpr(0), Ty::I64, a_z), (AbiReg::Gpr(1), Ty::I64, a_n)], vec![(AbiReg::Gpr(0), Ty::Ptr, a_buf)]),
             Inst::StoreIdx { ty: Ty::I64, base: a_buf, idx: a_z, scale: 3, val: a_elem },
             Inst::Store { ty: Ty::I64, ptr: a_sret, off: 0, val: a_n },
             Inst::Store { ty: Ty::Ptr, ptr: a_sret, off: 8, val: a_buf },
             Inst::Store { ty: Ty::I64, ptr: a_sret, off: 16, val: a_n },
         ];
         f0.blocks[a0.index()].term = Terminator::Ret(vec![]);
-
-        // f1: `vec_push(&mut self=Gpr(0), val=Gpr(1))` -> writes heap `StoreIdx` + `[self+16]` (`max_bytes == 24`)!
         let mut f1 = SsaFn::new(1, "_vec_push_g0".into());
         let p0 = f1.new_block();
-        let p_self = f1.new_val(Ty::Ptr);
-        let p_val = f1.new_val(Ty::I64);
-        let p_buf = f1.new_val(Ty::Ptr);
-        let p_len = f1.new_val(Ty::I64);
-        let p_nlen = f1.new_val(Ty::I64);
+        let (p_self, p_val, p_buf) = (f1.new_val(Ty::Ptr), f1.new_val(Ty::I64), f1.new_val(Ty::Ptr));
+        let [p_len, p_nlen] = new_vals(&mut f1, Ty::I64);
         f1.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p_self), (AbiReg::Gpr(1), Ty::I64, p_val)];
         f1.blocks[p0.index()].insts = vec![
             Inst::Param { dst: p_self, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
@@ -5441,56 +4917,25 @@ mod tests {
             Inst::Store { ty: Ty::I64, ptr: p_self, off: 16, val: p_nlen },
         ];
         f1.blocks[p0.index()].term = Terminator::Ret(vec![]);
-
-        // f2: `drop_vec(&mut self=Gpr(0))` -> calls `_free(self.ptr)`, writes 0 bytes to `self` (`max_bytes == 0`)!
         let mut f2 = SsaFn::new(2, "_drop_vec_g0".into());
         let d0 = f2.new_block();
-        let d_self = f2.new_val(Ty::Ptr);
-        let d_buf = f2.new_val(Ty::Ptr);
+        let [d_self, d_buf] = new_vals(&mut f2, Ty::Ptr);
         f2.params = vec![(AbiReg::Gpr(0), Ty::Ptr, d_self)];
         f2.blocks[d0.index()].insts = vec![
             Inst::Param { dst: d_self, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Load { dst: d_buf, ty: Ty::Ptr, ptr: d_self, off: 8 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(2),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, d_buf)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(2), vec![(AbiReg::Gpr(0), Ty::Ptr, d_buf)], vec![]),
         ];
         f2.blocks[d0.index()].term = Terminator::Ret(vec![]);
-
-        // f3: caller with ONE shared `frame_slot` `s0` holding `v1`, `v2`, `v_push`, `n_saved`, and `esc_obj`!
         let mut f3 = SsaFn::new(3, "_mem2reg_shared_frame".into());
-        let c0 = f3.new_block();
-        let c_hdr = f3.new_block();
-        let c_b1 = f3.new_block();
-        let c_b2 = f3.new_block();
-        let c_trap = f3.new_block();
-        let c_exit = f3.new_block();
-        let ns = f3.new_val(Ty::I64);
-        let elem = f3.new_val(Ty::I64);
-        let cz = f3.new_val(Ty::I64);
+        let [c0, c_hdr, c_b1, c_b2, c_trap, c_exit] = new_blocks(&mut f3);
+        let [ns, elem, cz] = new_vals(&mut f3, Ty::I64);
         let s0 = f3.new_slot(256, 8, 0);
         f3.slots[s0.index()].escaped = true;
-        let pv1 = f3.new_val(Ty::Ptr);
-        let pv2 = f3.new_val(Ty::Ptr);
-        let pvp = f3.new_val(Ty::Ptr);
-        let pesc = f3.new_val(Ty::Ptr);
-        let iv = f3.new_val(Ty::I64);
-        let acc = f3.new_val(Ty::I64);
-        let l1 = f3.new_val(Ty::I64);
-        let l2 = f3.new_val(Ty::I64);
-        let ptr1 = f3.new_val(Ty::Ptr);
-        let ptrp = f3.new_val(Ty::Ptr);
-        let lenp = f3.new_val(Ty::I64);
-        let n_rel = f3.new_val(Ty::I64);
-        let e1 = f3.new_val(Ty::I64);
-        let sum1 = f3.new_val(Ty::I64);
-        let sum2 = f3.new_val(Ty::I64);
-        let sum3 = f3.new_val(Ty::I64);
-        let next_iv = f3.new_val(Ty::I64);
+        let [pv1, pv2, pvp, pesc] = new_vals(&mut f3, Ty::Ptr);
+        let [iv, acc, l1, l2] = new_vals(&mut f3, Ty::I64);
+        let [ptr1, ptrp] = new_vals(&mut f3, Ty::Ptr);
+        let [lenp, n_rel, e1, sum1, sum2, sum3, next_iv] = new_vals(&mut f3, Ty::I64);
         f3.params = vec![(AbiReg::Gpr(0), Ty::I64, ns), (AbiReg::Gpr(1), Ty::I64, elem)];
         f3.blocks[c0.index()].insts = vec![
             Inst::Param { dst: ns, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -5501,71 +4946,22 @@ mod tests {
             Inst::StackAddr { dst: pvp, slot: s0, off: 0x80 },
             Inst::StackAddr { dst: pesc, slot: s0, off: 0xc0 },
             Inst::SlotStore { ty: Ty::I64, slot: s0, off: 0x98, val: ns },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(0),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, pv1),
-                    (AbiReg::Gpr(1), Ty::I64, elem),
-                    (AbiReg::Gpr(2), Ty::I64, ns),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(0),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, pv2),
-                    (AbiReg::Gpr(1), Ty::I64, elem),
-                    (AbiReg::Gpr(2), Ty::I64, ns),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(0),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, pvp),
-                    (AbiReg::Gpr(1), Ty::I64, elem),
-                    (AbiReg::Gpr(2), Ty::I64, ns),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            // Capturing call at offset `0xc0` -> `slot_min_cap[s0] == 0xc0` (whole-slot `uncaptured` is FALSE!)
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(1),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, pesc)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(0), vec![ (AbiReg::Gpr(0), Ty::Ptr, pv1), (AbiReg::Gpr(1), Ty::I64, elem), (AbiReg::Gpr(2), Ty::I64, ns), ], vec![]),
+            mk_call(CallTarget::Direct(0), vec![ (AbiReg::Gpr(0), Ty::Ptr, pv2), (AbiReg::Gpr(1), Ty::I64, elem), (AbiReg::Gpr(2), Ty::I64, ns), ], vec![]),
+            mk_call(CallTarget::Direct(0), vec![ (AbiReg::Gpr(0), Ty::Ptr, pvp), (AbiReg::Gpr(1), Ty::I64, elem), (AbiReg::Gpr(2), Ty::I64, ns), ], vec![]),
+            mk_call(CallTarget::Ext(1), vec![(AbiReg::Gpr(0), Ty::Ptr, pesc)], vec![]),
         ];
         f3.blocks[c0.index()].term = Terminator::Jump(c_hdr);
-        f3.blocks[c_hdr.index()].phis = vec![
-            crate::ir::Phi { dst: iv, ty: Ty::I64, args: vec![(c0, cz), (c_b2, next_iv)] },
-            crate::ir::Phi { dst: acc, ty: Ty::I64, args: vec![(c0, cz), (c_b2, sum3)] },
-        ];
+        f3.blocks[c_hdr.index()].phis = vec![crate::ir::Phi { dst: iv, ty: Ty::I64, args: vec![(c0, cz), (c_b2, next_iv)] }, crate::ir::Phi { dst: acc, ty: Ty::I64, args: vec![(c0, cz), (c_b2, sum3)] }];
         f3.blocks[c_hdr.index()].insts = vec![Inst::SlotLoad { dst: n_rel, ty: Ty::I64, slot: s0, off: 0x98 }];
-        f3.blocks[c_hdr.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n_rel, then_bb: c_b1, else_bb: c_exit };
+        f3.blocks[c_hdr.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: n_rel, then_bb: c_b1, else_bb: c_exit };
         f3.blocks[c_b1.index()].insts = vec![Inst::SlotLoad { dst: l1, ty: Ty::I64, slot: s0, off: 0x60 }];
-        f3.blocks[c_b1.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: l1, then_bb: c_b2, else_bb: c_trap };
+        f3.blocks[c_b1.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: l1, then_bb: c_b2, else_bb: c_trap };
         f3.blocks[c_b2.index()].insts = vec![
             Inst::SlotLoad { dst: l2, ty: Ty::I64, slot: s0, off: 0x78 },
             Inst::SlotLoad { dst: ptr1, ty: Ty::Ptr, slot: s0, off: 0x58 },
             Inst::LoadIdx { dst: e1, ty: Ty::I64, base: ptr1, idx: iv, scale: 3 },
-            // Mutate `v_push` at `0x80..0x98` inside the loop!
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(1),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, pvp), (AbiReg::Gpr(1), Ty::I64, iv)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(1), vec![(AbiReg::Gpr(0), Ty::Ptr, pvp), (AbiReg::Gpr(1), Ty::I64, iv)], vec![]),
             Inst::SlotLoad { dst: ptrp, ty: Ty::Ptr, slot: s0, off: 0x88 },
             Inst::SlotLoad { dst: lenp, ty: Ty::I64, slot: s0, off: 0x90 },
             Inst::IntBin { dst: sum1, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: e1 },
@@ -5573,97 +4969,42 @@ mod tests {
             Inst::IntBin { dst: sum3, ty: Ty::I64, op: IntBinOp::Add, lhs: sum2, rhs: ptrp },
             Inst::IntBinImm { dst: next_iv, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
         ];
-        f3.blocks[c_b2.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: l2, then_bb: c_hdr, else_bb: c_trap };
+        f3.blocks[c_b2.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: l2, then_bb: c_hdr, else_bb: c_trap };
         f3.blocks[c_trap.index()].term = Terminator::Trap;
         f3.blocks[c_exit.index()].insts = vec![
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(2),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, pv1)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(2),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, pv2)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(2),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, pvp)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(2), vec![(AbiReg::Gpr(0), Ty::Ptr, pv1)], vec![]),
+            mk_call(CallTarget::Direct(2), vec![(AbiReg::Gpr(0), Ty::Ptr, pv2)], vec![]),
+            mk_call(CallTarget::Direct(2), vec![(AbiReg::Gpr(0), Ty::Ptr, pvp)], vec![]),
         ];
         f3.blocks[c_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
-
         let fns = vec![Some(f0), Some(f1), Some(f2), Some(f3.clone())];
         let attrs = analyze(&fns, &m);
         assert_eq!(attrs[0].arg_write_max_bytes(0), Some(24), "from_elem must prove 24B direct write bound");
         assert_eq!(attrs[0].sret_copy(), Some(SretCopy { sret_gpr: 0, arg_gpr: 2, off: 16 }));
         assert_eq!(attrs[1].arg_write_max_bytes(0), Some(24), "vec_push must prove 24B direct write bound");
         assert_eq!(attrs[2].arg_write_max_bytes(0), Some(0), "drop_vec must prove 0B direct write bound");
-
-        // 1. `mem_opt` + `gvn`: forward `v1.len`, `v2.len`, `n_saved` across `vec_push` & capturing `Ext(1)` at `0xc0`
-        //    -> BOTH `Trap` bounds checks vanish, while mutated `v_push.len` (`0x90`) remains live!
         let mut opt_f = f3;
         assert!(crate::mem_opt::run_with_attrs(&mut opt_f, Some(&attrs)));
         assert!(crate::gvn::run_with_attrs(&mut opt_f, 3, Some(&attrs)));
         let cfg = crate::OptConfig::for_mode(3);
         let _ = crate::loop_opt::run_with_attrs(&mut opt_f, &cfg, Some(&attrs));
         opt_f.verify().expect("valid SSA");
-        assert!(
-            !opt_f.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
-            "shared frame_slot per-subrange sret+BCE must eliminate ALL parallel Vec Trap checks: {:?}",
-            opt_f.blocks
-        );
-        // `n_saved` (`0x98`) must forward to `ns` (0 reloads) AND `v1.ptr` (`0x58`) must be hoisted out of the loop!
-        assert!(
-            !opt_f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(*i, Inst::SlotLoad { off: 0x98, .. }))),
-            "n_saved (0x98) must forward directly to ns with 0 reloads: {:?}",
-            opt_f.blocks
-        );
-        assert!(
-            opt_f
-                .blocks
-                .iter()
-                .all(|b| b.loop_depth == 0 || !b.insts.iter().any(|i| matches!(*i, Inst::SlotLoad { off: 0x58, .. }))),
-            "v1.ptr (0x58) must be LICM-hoisted out of the loop across sibling vec_push: {:?}",
-            opt_f.blocks
-        );
-        // Mutated `v_push.len` (`0x90`) MUST remain live (not falsely forwarded)!
-        assert!(
-            opt_f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(*i, Inst::SlotLoad { off: 0x90, .. }))),
-            "mutated v_push.len (0x90) MUST NOT be falsely forwarded: {:?}",
-            opt_f.blocks
-        );
-
-        // Soundness check: `p_mid = StackAddr(s0, 0x40) + 40` passed to capturing `Ext(1)` MUST clamp
-        // `slot_min_cap[s0]` to `0x40` (origin of `arr`), NOT `0x68`, so `arr[0]` at `0x40` is NOT uncaptured!
+        assert!(!opt_f.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)), "shared frame_slot per-subrange sret+BCE must eliminate ALL parallel Vec Trap checks: {:?}", opt_f.blocks);
+        assert!(!opt_f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(*i, Inst::SlotLoad { off: 0x98, .. }))), "n_saved (0x98) must forward directly to ns with 0 reloads: {:?}", opt_f.blocks);
+        assert!(opt_f .blocks .iter() .all(|b| b.loop_depth == 0 || !b.insts.iter().any(|i| matches!(*i, Inst::SlotLoad { off: 0x58, .. }))), "v1.ptr (0x58) must be LICM-hoisted out of the loop across sibling vec_push: {:?}", opt_f.blocks);
+        assert!(opt_f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(*i, Inst::SlotLoad { off: 0x90, .. }))), "mutated v_push.len (0x90) MUST NOT be falsely forwarded: {:?}", opt_f.blocks);
         let mut f_arr = SsaFn::new(0, "arr_mid_cap".into());
         let b0 = f_arr.new_block();
         let sa = f_arr.new_slot(128, 8, 0);
         f_arr.slots[sa.index()].escaped = true;
-        let p_base = f_arr.new_val(Ty::Ptr);
-        let p_mid = f_arr.new_val(Ty::Ptr);
-        let c1 = f_arr.new_val(Ty::I64);
-        let ld0 = f_arr.new_val(Ty::I64);
+        let [p_base, p_mid] = new_vals(&mut f_arr, Ty::Ptr);
+        let [c1, ld0] = new_vals(&mut f_arr, Ty::I64);
         f_arr.blocks[b0.index()].insts = vec![
             Inst::Const { dst: c1, ty: Ty::I64, val: 7 },
             Inst::SlotStore { ty: Ty::I64, slot: sa, off: 0x40, val: c1 },
             Inst::StackAddr { dst: p_base, slot: sa, off: 0x40 },
             Inst::IntBinImm { dst: p_mid, ty: Ty::Ptr, op: IntBinOp::Add, lhs: p_base, imm: 40 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(1),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_mid)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(1), vec![(AbiReg::Gpr(0), Ty::Ptr, p_mid)], vec![]),
             Inst::SlotLoad { dst: ld0, ty: Ty::I64, slot: sa, off: 0x40 },
         ];
         f_arr.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ld0)]);
@@ -5671,10 +5012,7 @@ mod tests {
         let min_cap = crate::mem_opt::compute_slot_min_cap_off(&f_arr, &ptrs_arr, Some(&attrs));
         assert_eq!(min_cap[sa.index()], 0x40, "StackAddr(0x40)+40 capture must clamp min_cap to 0x40, not 0x68");
         assert!(!crate::mem_opt::run_with_attrs(&mut f_arr, Some(&attrs)));
-        assert!(
-            f_arr.blocks[0].insts.iter().any(|i| matches!(*i, Inst::SlotLoad { off: 0x40, .. })),
-            "arr[0] at 0x40 MUST NOT forward across Ext(1)(&arr[5])!"
-        );
+        assert!(f_arr.blocks[0].insts.iter().any(|i| matches!(*i, Inst::SlotLoad { off: 0x40, .. })), "arr[0] at 0x40 MUST NOT forward across Ext(1)(&arr[5])!");
     }
 
     #[test]
@@ -5685,136 +5023,56 @@ mod tests {
         m.imports.push("_malloc".to_string()); // Ext(1)
         m.imports.push("_memcpy".to_string()); // Ext(2)
         m.imports.push("_free".to_string()); // Ext(3)
-
-        // fn 0: `System::alloc_impl(&System [Gpr0], align: I64 [Gpr1], size: I64 [Gpr2]) -> Ptr`
-        //   - size == 0 -> returns `align` (ZST dangling align ptr); else `posix_memalign(&mut local, align, size)`!
         let mut f_alloc = SsaFn::new(0, "alloc_impl".into());
-        let a0 = f_alloc.new_block();
-        let a_pm = f_alloc.new_block();
-        let a_zst = f_alloc.new_block();
+        let [a0, a_pm, a_zst] = new_blocks(&mut f_alloc);
         let a_slot = f_alloc.new_slot(8, 8, 0);
         f_alloc.slots[a_slot.index()].escaped = true;
         let a_sys = f_alloc.new_val(Ty::Ptr);
-        let a_align = f_alloc.new_val(Ty::I64);
-        let a_size = f_alloc.new_val(Ty::I64);
-        let a_zero = f_alloc.new_val(Ty::I64);
-        let a_pout = f_alloc.new_val(Ty::Ptr);
-        let a_rc = f_alloc.new_val(Ty::I32);
-        let a_ld = f_alloc.new_val(Ty::Ptr);
-        let a_zptr = f_alloc.new_val(Ty::Ptr);
-        f_alloc.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, a_sys),
-            (AbiReg::Gpr(1), Ty::I64, a_align),
-            (AbiReg::Gpr(2), Ty::I64, a_size),
-        ];
+        let [a_align, a_size, a_zero] = new_vals(&mut f_alloc, Ty::I64);
+        let (a_pout, a_rc) = (f_alloc.new_val(Ty::Ptr), f_alloc.new_val(Ty::I32));
+        let [a_ld, a_zptr] = new_vals(&mut f_alloc, Ty::Ptr);
+        f_alloc.params = vec![(AbiReg::Gpr(0), Ty::Ptr, a_sys), (AbiReg::Gpr(1), Ty::I64, a_align), (AbiReg::Gpr(2), Ty::I64, a_size)];
         f_alloc.blocks[a0.index()].insts = vec![
             Inst::Param { dst: a_sys, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: a_align, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::Param { dst: a_size, ty: Ty::I64, reg: AbiReg::Gpr(2) },
             Inst::Const { dst: a_zero, ty: Ty::I64, val: 0 },
         ];
-        f_alloc.blocks[a0.index()].term = Terminator::BrICmpImm {
-            ty: Ty::I64,
-            op: ICmpOp::Eq,
-            lhs: a_size,
-            imm: 0,
-            then_bb: a_zst,
-            else_bb: a_pm,
-        };
-        f_alloc.blocks[a_zst.index()].insts =
-            vec![Inst::Bitcast { dst: a_zptr, dst_ty: Ty::Ptr, src: a_align }];
+        f_alloc.blocks[a0.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: a_size, imm: 0, then_bb: a_zst, else_bb: a_pm };
+        f_alloc.blocks[a_zst.index()].insts = vec![Inst::Bitcast { dst: a_zptr, dst_ty: Ty::Ptr, src: a_align }];
         f_alloc.blocks[a_zst.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, a_zptr)]);
         f_alloc.blocks[a_pm.index()].insts = vec![
             Inst::SlotStore { ty: Ty::I64, slot: a_slot, off: 0, val: a_zero },
             Inst::StackAddr { dst: a_pout, slot: a_slot, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(0),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, a_pout),
-                    (AbiReg::Gpr(1), Ty::I64, a_align),
-                    (AbiReg::Gpr(2), Ty::I64, a_size),
-                ],
-                rets: vec![(AbiReg::Gpr(0), Ty::I32, a_rc)],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(0), vec![ (AbiReg::Gpr(0), Ty::Ptr, a_pout), (AbiReg::Gpr(1), Ty::I64, a_align), (AbiReg::Gpr(2), Ty::I64, a_size), ], vec![(AbiReg::Gpr(0), Ty::I32, a_rc)]),
             Inst::SlotLoad { dst: a_ld, ty: Ty::Ptr, slot: a_slot, off: 0 },
         ];
         f_alloc.blocks[a_pm.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, a_ld)]);
-
-        // fn 1: `System::grow_impl(&System [Gpr0], old_ptr: Ptr [Gpr1], old_sz: I64 [Gpr2], new_align: I64 [Gpr3], new_sz: I64 [Gpr4]) -> Ptr`
-        //   Calls `alloc_impl`, `_memcpy(new_ptr, old_ptr, old_sz)`, `_free(old_ptr)`.
         let mut f_grow_impl = SsaFn::new(1, "grow_impl".into());
         let g0 = f_grow_impl.new_block();
-        let g_sys = f_grow_impl.new_val(Ty::Ptr);
-        let g_oldp = f_grow_impl.new_val(Ty::Ptr);
-        let g_oldsz = f_grow_impl.new_val(Ty::I64);
-        let g_nal = f_grow_impl.new_val(Ty::I64);
-        let g_nsz = f_grow_impl.new_val(Ty::I64);
+        let [g_sys, g_oldp] = new_vals(&mut f_grow_impl, Ty::Ptr);
+        let [g_oldsz, g_nal, g_nsz] = new_vals(&mut f_grow_impl, Ty::I64);
         let g_newp = f_grow_impl.new_val(Ty::Ptr);
-        f_grow_impl.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, g_sys),
-            (AbiReg::Gpr(1), Ty::Ptr, g_oldp),
-            (AbiReg::Gpr(2), Ty::I64, g_oldsz),
-            (AbiReg::Gpr(3), Ty::I64, g_nal),
-            (AbiReg::Gpr(4), Ty::I64, g_nsz),
-        ];
+        f_grow_impl.params = vec![(AbiReg::Gpr(0), Ty::Ptr, g_sys), (AbiReg::Gpr(1), Ty::Ptr, g_oldp), (AbiReg::Gpr(2), Ty::I64, g_oldsz), (AbiReg::Gpr(3), Ty::I64, g_nal), (AbiReg::Gpr(4), Ty::I64, g_nsz)];
         f_grow_impl.blocks[g0.index()].insts = vec![
             Inst::Param { dst: g_sys, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: g_oldp, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
             Inst::Param { dst: g_oldsz, ty: Ty::I64, reg: AbiReg::Gpr(2) },
             Inst::Param { dst: g_nal, ty: Ty::I64, reg: AbiReg::Gpr(3) },
             Inst::Param { dst: g_nsz, ty: Ty::I64, reg: AbiReg::Gpr(4) },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(0),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, g_sys),
-                    (AbiReg::Gpr(1), Ty::I64, g_nal),
-                    (AbiReg::Gpr(2), Ty::I64, g_nsz),
-                ],
-                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, g_newp)],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(2),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, g_newp),
-                    (AbiReg::Gpr(1), Ty::Ptr, g_oldp),
-                    (AbiReg::Gpr(2), Ty::I64, g_oldsz),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(3),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, g_oldp)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(0), vec![ (AbiReg::Gpr(0), Ty::Ptr, g_sys), (AbiReg::Gpr(1), Ty::I64, g_nal), (AbiReg::Gpr(2), Ty::I64, g_nsz), ], vec![(AbiReg::Gpr(0), Ty::Ptr, g_newp)]),
+            mk_call(CallTarget::Ext(2), vec![ (AbiReg::Gpr(0), Ty::Ptr, g_newp), (AbiReg::Gpr(1), Ty::Ptr, g_oldp), (AbiReg::Gpr(2), Ty::I64, g_oldsz), ], vec![]),
+            mk_call(CallTarget::Ext(3), vec![(AbiReg::Gpr(0), Ty::Ptr, g_oldp)], vec![]),
         ];
         f_grow_impl.blocks[g0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, g_newp)]);
-
-        // fn 2: `RawVecInner::finish_grow(sret [Gpr0], &RawVecInner [Gpr1], new_cap [Gpr2])`
-        //   Reads `old_cap`/`old_ptr` from `Gpr1`, calls `grow_impl(Gpr1 + 16, old_ptr, old_cap, 8, new_cap)`, stores `(0, new_ptr, new_cap)` to `sret`.
         let mut f_fin = SsaFn::new(2, "finish_grow".into());
         let fn0 = f_fin.new_block();
-        let fn_sret = f_fin.new_val(Ty::Ptr);
-        let fn_self = f_fin.new_val(Ty::Ptr);
-        let fn_ncap = f_fin.new_val(Ty::I64);
-        let fn_ocap = f_fin.new_val(Ty::I64);
-        let fn_optr = f_fin.new_val(Ty::Ptr);
-        let fn_sysp = f_fin.new_val(Ty::Ptr);
-        let fn_c8 = f_fin.new_val(Ty::I64);
-        let fn_cz = f_fin.new_val(Ty::I64);
+        let [fn_sret, fn_self] = new_vals(&mut f_fin, Ty::Ptr);
+        let [fn_ncap, fn_ocap] = new_vals(&mut f_fin, Ty::I64);
+        let [fn_optr, fn_sysp] = new_vals(&mut f_fin, Ty::Ptr);
+        let [fn_c8, fn_cz] = new_vals(&mut f_fin, Ty::I64);
         let fn_np = f_fin.new_val(Ty::Ptr);
-        f_fin.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, fn_sret),
-            (AbiReg::Gpr(1), Ty::Ptr, fn_self),
-            (AbiReg::Gpr(2), Ty::I64, fn_ncap),
-        ];
+        f_fin.params = vec![(AbiReg::Gpr(0), Ty::Ptr, fn_sret), (AbiReg::Gpr(1), Ty::Ptr, fn_self), (AbiReg::Gpr(2), Ty::I64, fn_ncap)];
         f_fin.blocks[fn0.index()].insts = vec![
             Inst::Param { dst: fn_sret, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: fn_self, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
@@ -5824,88 +5082,41 @@ mod tests {
             Inst::Load { dst: fn_ocap, ty: Ty::I64, ptr: fn_self, off: 0 },
             Inst::Load { dst: fn_optr, ty: Ty::Ptr, ptr: fn_self, off: 8 },
             Inst::IntBinImm { dst: fn_sysp, ty: Ty::Ptr, op: IntBinOp::Add, lhs: fn_self, imm: 16 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(1),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, fn_sysp),
-                    (AbiReg::Gpr(1), Ty::Ptr, fn_optr),
-                    (AbiReg::Gpr(2), Ty::I64, fn_ocap),
-                    (AbiReg::Gpr(3), Ty::I64, fn_c8),
-                    (AbiReg::Gpr(4), Ty::I64, fn_ncap),
-                ],
-                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, fn_np)],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(1), vec![ (AbiReg::Gpr(0), Ty::Ptr, fn_sysp), (AbiReg::Gpr(1), Ty::Ptr, fn_optr), (AbiReg::Gpr(2), Ty::I64, fn_ocap), (AbiReg::Gpr(3), Ty::I64, fn_c8), (AbiReg::Gpr(4), Ty::I64, fn_ncap), ], vec![(AbiReg::Gpr(0), Ty::Ptr, fn_np)]),
             Inst::Store { ty: Ty::I64, ptr: fn_sret, off: 0, val: fn_cz },
             Inst::Store { ty: Ty::Ptr, ptr: fn_sret, off: 8, val: fn_np },
             Inst::Store { ty: Ty::I64, ptr: fn_sret, off: 16, val: fn_ncap },
         ];
         f_fin.blocks[fn0.index()].term = Terminator::Ret(vec![]);
-
-        // fn 3: `RawVecInner::grow_amortized(&mut self [Gpr0], new_cap [Gpr1])`
-        //   Passes `self` in `Gpr(1)` to `finish_grow(local_sret, self, new_cap)`, stores ONLY `[self+0], [self+8]` (`g0_words == 0x03`, NOT word 2 `len`!).
         let mut f_ga = SsaFn::new(3, "grow_amortized".into());
         let ga0 = f_ga.new_block();
         let ga_res = f_ga.new_slot(24, 8, 0);
         f_ga.slots[ga_res.index()].escaped = true;
-        let ga_self = f_ga.new_val(Ty::Ptr);
-        let ga_ncap = f_ga.new_val(Ty::I64);
-        let ga_pres = f_ga.new_val(Ty::Ptr);
-        let ga_np = f_ga.new_val(Ty::Ptr);
+        let (ga_self, ga_ncap) = (f_ga.new_val(Ty::Ptr), f_ga.new_val(Ty::I64));
+        let [ga_pres, ga_np] = new_vals(&mut f_ga, Ty::Ptr);
         f_ga.params = vec![(AbiReg::Gpr(0), Ty::Ptr, ga_self), (AbiReg::Gpr(1), Ty::I64, ga_ncap)];
         f_ga.blocks[ga0.index()].insts = vec![
             Inst::Param { dst: ga_self, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: ga_ncap, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::StackAddr { dst: ga_pres, slot: ga_res, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(2),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, ga_pres),
-                    (AbiReg::Gpr(1), Ty::Ptr, ga_self),
-                    (AbiReg::Gpr(2), Ty::I64, ga_ncap),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(2), vec![ (AbiReg::Gpr(0), Ty::Ptr, ga_pres), (AbiReg::Gpr(1), Ty::Ptr, ga_self), (AbiReg::Gpr(2), Ty::I64, ga_ncap), ], vec![]),
             Inst::SlotLoad { dst: ga_np, ty: Ty::Ptr, slot: ga_res, off: 8 },
             Inst::Store { ty: Ty::I64, ptr: ga_self, off: 0, val: ga_ncap },
             Inst::Store { ty: Ty::Ptr, ptr: ga_self, off: 8, val: ga_np },
         ];
         f_ga.blocks[ga0.index()].term = Terminator::Ret(vec![]);
-
-        // fn 4: `Vec::extend_with(&mut self [Gpr0], n [Gpr1])` — branches to slow path `grow_amortized(self, n)` if `cap < n`, then reloads `self.len` and adds `n`!
         let mut f_ext = SsaFn::new(4, "extend_with".into());
-        let e0 = f_ext.new_block();
-        let e_slow = f_ext.new_block();
-        let e_join = f_ext.new_block();
+        let [e0, e_slow, e_join] = new_blocks(&mut f_ext);
         let e_self = f_ext.new_val(Ty::Ptr);
-        let e_n = f_ext.new_val(Ty::I64);
-        let e_cap = f_ext.new_val(Ty::I64);
-        let e_l0 = f_ext.new_val(Ty::I64);
-        let e_l1 = f_ext.new_val(Ty::I64);
+        let [e_n, e_cap, e_l0, e_l1] = new_vals(&mut f_ext, Ty::I64);
         f_ext.params = vec![(AbiReg::Gpr(0), Ty::Ptr, e_self), (AbiReg::Gpr(1), Ty::I64, e_n)];
         f_ext.blocks[e0.index()].insts = vec![
             Inst::Param { dst: e_self, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: e_n, ty: Ty::I64, reg: AbiReg::Gpr(1) },
             Inst::Load { dst: e_cap, ty: Ty::I64, ptr: e_self, off: 0 },
         ];
-        f_ext.blocks[e0.index()].term = Terminator::BrICmp {
-            ty: Ty::I64,
-            op: ICmpOp::ULt,
-            lhs: e_cap,
-            rhs: e_n,
-            then_bb: e_slow,
-            else_bb: e_join,
-        };
-        f_ext.blocks[e_slow.index()].insts = vec![Inst::Call(Box::new(CallInfo {
-            target: CallTarget::Direct(3),
-            args: vec![(AbiReg::Gpr(0), Ty::Ptr, e_self), (AbiReg::Gpr(1), Ty::I64, e_n)],
-            rets: vec![],
-            lpad: None,
-            lpad_catch: false,
-        }))];
+        f_ext.blocks[e0.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: e_cap, rhs: e_n, then_bb: e_slow, else_bb: e_join };
+        f_ext.blocks[e_slow.index()].insts = vec![mk_call(CallTarget::Direct(3), vec![(AbiReg::Gpr(0), Ty::Ptr, e_self), (AbiReg::Gpr(1), Ty::I64, e_n)], vec![])];
         f_ext.blocks[e_slow.index()].term = Terminator::Jump(e_join);
         f_ext.blocks[e_join.index()].insts = vec![
             Inst::Load { dst: e_l0, ty: Ty::I64, ptr: e_self, off: 16 },
@@ -5913,25 +5124,14 @@ mod tests {
             Inst::Store { ty: Ty::I64, ptr: e_self, off: 16, val: e_l1 },
         ];
         f_ext.blocks[e_join.index()].term = Terminator::Ret(vec![]);
-
-        // fn 5: `alloc::vec::from_elem(sret [Gpr0], elem [Gpr1], n [Gpr2])` using local `Vec` + `extend_with`!
         let mut f_fe = SsaFn::new(5, "from_elem".into());
         let fe0 = f_fe.new_block();
         let fe_loc = f_fe.new_slot(24, 8, 0);
         f_fe.slots[fe_loc.index()].escaped = true;
         let fe_sret = f_fe.new_val(Ty::Ptr);
-        let fe_elem = f_fe.new_val(Ty::I64);
-        let fe_n = f_fe.new_val(Ty::I64);
-        let fe_cz = f_fe.new_val(Ty::I64);
-        let fe_ploc = f_fe.new_val(Ty::Ptr);
-        let fe_c = f_fe.new_val(Ty::I64);
-        let fe_p = f_fe.new_val(Ty::Ptr);
-        let fe_l = f_fe.new_val(Ty::I64);
-        f_fe.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, fe_sret),
-            (AbiReg::Gpr(1), Ty::I64, fe_elem),
-            (AbiReg::Gpr(2), Ty::I64, fe_n),
-        ];
+        let [fe_elem, fe_n, fe_cz] = new_vals(&mut f_fe, Ty::I64);
+        let (fe_ploc, fe_c, fe_p, fe_l) = (f_fe.new_val(Ty::Ptr), f_fe.new_val(Ty::I64), f_fe.new_val(Ty::Ptr), f_fe.new_val(Ty::I64));
+        f_fe.params = vec![(AbiReg::Gpr(0), Ty::Ptr, fe_sret), (AbiReg::Gpr(1), Ty::I64, fe_elem), (AbiReg::Gpr(2), Ty::I64, fe_n)];
         f_fe.blocks[fe0.index()].insts = vec![
             Inst::Param { dst: fe_sret, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: fe_elem, ty: Ty::I64, reg: AbiReg::Gpr(1) },
@@ -5941,13 +5141,7 @@ mod tests {
             Inst::SlotStore { ty: Ty::I64, slot: fe_loc, off: 8, val: fe_cz },
             Inst::SlotStore { ty: Ty::I64, slot: fe_loc, off: 16, val: fe_cz },
             Inst::StackAddr { dst: fe_ploc, slot: fe_loc, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(4),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, fe_ploc), (AbiReg::Gpr(1), Ty::I64, fe_n)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(4), vec![(AbiReg::Gpr(0), Ty::Ptr, fe_ploc), (AbiReg::Gpr(1), Ty::I64, fe_n)], vec![]),
             Inst::SlotLoad { dst: fe_c, ty: Ty::I64, slot: fe_loc, off: 0 },
             Inst::SlotLoad { dst: fe_p, ty: Ty::Ptr, slot: fe_loc, off: 8 },
             Inst::SlotLoad { dst: fe_l, ty: Ty::I64, slot: fe_loc, off: 16 },
@@ -5956,15 +5150,11 @@ mod tests {
             Inst::Store { ty: Ty::I64, ptr: fe_sret, off: 16, val: fe_l },
         ];
         f_fe.blocks[fe0.index()].term = Terminator::Ret(vec![]);
-
-        // fn 6: `Option::or_else(tag: I8 [Gpr0], closure_ptr: Ptr [Gpr1]) -> I8` — `READ_ONLY`, returns `Ty::I8`!
         let mut f_or = SsaFn::new(6, "option_or_else".into());
         let o0 = f_or.new_block();
         let o_tag = f_or.new_val(Ty::I8);
-        let o_cl = f_or.new_val(Ty::Ptr);
-        let o_psi = f_or.new_val(Ty::Ptr);
-        let o_si = f_or.new_val(Ty::I64);
-        let o_res = f_or.new_val(Ty::I8);
+        let [o_cl, o_psi] = new_vals(&mut f_or, Ty::Ptr);
+        let (o_si, o_res) = (f_or.new_val(Ty::I64), f_or.new_val(Ty::I8));
         f_or.params = vec![(AbiReg::Gpr(0), Ty::I8, o_tag), (AbiReg::Gpr(1), Ty::Ptr, o_cl)];
         f_or.blocks[o0.index()].insts = vec![
             Inst::Param { dst: o_tag, ty: Ty::I8, reg: AbiReg::Gpr(0) },
@@ -5974,48 +5164,22 @@ mod tests {
             Inst::Trunc { dst: o_res, dst_ty: Ty::I8, src_ty: Ty::I64, src: o_si },
         ];
         f_or.blocks[o0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, o_res)]);
-
-        // fn 7: `ro_ret_ptr(closure_ptr: Ptr [Gpr0]) -> Ptr` — `READ_ONLY` BUT returns `Ty::Ptr` (MUST capture!).
         let mut f_retp = SsaFn::new(7, "ro_ret_ptr".into());
         let rp0 = f_retp.new_block();
-        let rp_cl = f_retp.new_val(Ty::Ptr);
-        let rp_p = f_retp.new_val(Ty::Ptr);
+        let [rp_cl, rp_p] = new_vals(&mut f_retp, Ty::Ptr);
         f_retp.params = vec![(AbiReg::Gpr(0), Ty::Ptr, rp_cl)];
-        f_retp.blocks[rp0.index()].insts = vec![
-            Inst::Param { dst: rp_cl, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-            Inst::Load { dst: rp_p, ty: Ty::Ptr, ptr: rp_cl, off: 0 },
-        ];
+        f_retp.blocks[rp0.index()].insts = vec![Inst::Param { dst: rp_cl, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }, Inst::Load { dst: rp_p, ty: Ty::Ptr, ptr: rp_cl, off: 0 }];
         f_retp.blocks[rp0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, rp_p)]);
-
-        // fn 8: `mem2reg::run`-style caller: `si` at `s0+0x10`, `v1` at `s0+0x60`, `v2` at `s0+0x78`,
-        //       closure at `s0+0x128..0x138` copied to `s0+0x140..0x150` passed to `Option::or_else`!
         let mut f_m2r = SsaFn::new(8, "mem2reg_closure_caller".into());
-        let c0 = f_m2r.new_block();
-        let c_hdr = f_m2r.new_block();
-        let c_b1 = f_m2r.new_block();
-        let c_b2 = f_m2r.new_block();
-        let c_trap = f_m2r.new_block();
-        let c_exit = f_m2r.new_block();
+        let [c0, c_hdr, c_b1, c_b2, c_trap, c_exit] = new_blocks(&mut f_m2r);
         let s0 = f_m2r.new_slot(0x180, 8, 0);
         f_m2r.slots[s0.index()].escaped = true;
-        let ns = f_m2r.new_val(Ty::I64);
-        let cz = f_m2r.new_val(Ty::I64);
-        let pv1 = f_m2r.new_val(Ty::Ptr);
-        let pv2 = f_m2r.new_val(Ty::Ptr);
-        let psi = f_m2r.new_val(Ty::Ptr);
-        let pcl = f_m2r.new_val(Ty::Ptr);
-        let iv = f_m2r.new_val(Ty::I64);
-        let acc = f_m2r.new_val(Ty::I64);
-        let l1 = f_m2r.new_val(Ty::I64);
-        let l2 = f_m2r.new_val(Ty::I64);
-        let cp0 = f_m2r.new_val(Ty::Ptr);
-        let cp1 = f_m2r.new_val(Ty::Ptr);
-        let tag0 = f_m2r.new_val(Ty::I8);
-        let or_out = f_m2r.new_val(Ty::I8);
-        let si_rel = f_m2r.new_val(Ty::I64);
-        let or_z = f_m2r.new_val(Ty::I64);
-        let next_acc = f_m2r.new_val(Ty::I64);
-        let next_iv = f_m2r.new_val(Ty::I64);
+        let [ns, cz] = new_vals(&mut f_m2r, Ty::I64);
+        let [pv1, pv2, psi, pcl] = new_vals(&mut f_m2r, Ty::Ptr);
+        let [iv, acc, l1, l2] = new_vals(&mut f_m2r, Ty::I64);
+        let [cp0, cp1] = new_vals(&mut f_m2r, Ty::Ptr);
+        let [tag0, or_out] = new_vals(&mut f_m2r, Ty::I8);
+        let [si_rel, or_z, next_acc, next_iv] = new_vals(&mut f_m2r, Ty::I64);
         f_m2r.params = vec![(AbiReg::Gpr(0), Ty::I64, ns)];
         f_m2r.blocks[c0.index()].insts = vec![
             Inst::Param { dst: ns, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -6025,201 +5189,97 @@ mod tests {
             Inst::StackAddr { dst: pv1, slot: s0, off: 0x60 },
             Inst::StackAddr { dst: pv2, slot: s0, off: 0x78 },
             Inst::StackAddr { dst: pcl, slot: s0, off: 0x140 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(5),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, pv1), (AbiReg::Gpr(1), Ty::I64, cz), (AbiReg::Gpr(2), Ty::I64, ns)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(5),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, pv2), (AbiReg::Gpr(1), Ty::I64, cz), (AbiReg::Gpr(2), Ty::I64, ns)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(5), vec![(AbiReg::Gpr(0), Ty::Ptr, pv1), (AbiReg::Gpr(1), Ty::I64, cz), (AbiReg::Gpr(2), Ty::I64, ns)], vec![]),
+            mk_call(CallTarget::Direct(5), vec![(AbiReg::Gpr(0), Ty::Ptr, pv2), (AbiReg::Gpr(1), Ty::I64, cz), (AbiReg::Gpr(2), Ty::I64, ns)], vec![]),
         ];
         f_m2r.blocks[c0.index()].term = Terminator::Jump(c_hdr);
-        f_m2r.blocks[c_hdr.index()].phis = vec![
-            crate::ir::Phi { dst: iv, ty: Ty::I64, args: vec![(c0, cz), (c_b2, next_iv)] },
-            crate::ir::Phi { dst: acc, ty: Ty::I64, args: vec![(c0, cz), (c_b2, next_acc)] },
-        ];
-        f_m2r.blocks[c_hdr.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: ns, then_bb: c_b1, else_bb: c_exit };
-        f_m2r.blocks[c_b1.index()].insts = vec![
-            Inst::SlotStore { ty: Ty::I64, slot: s0, off: 0x10, val: iv },
-            Inst::SlotLoad { dst: l1, ty: Ty::I64, slot: s0, off: 0x70 },
-        ];
-        f_m2r.blocks[c_b1.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: l1, then_bb: c_b2, else_bb: c_trap };
+        f_m2r.blocks[c_hdr.index()].phis = vec![crate::ir::Phi { dst: iv, ty: Ty::I64, args: vec![(c0, cz), (c_b2, next_iv)] }, crate::ir::Phi { dst: acc, ty: Ty::I64, args: vec![(c0, cz), (c_b2, next_acc)] }];
+        f_m2r.blocks[c_hdr.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: ns, then_bb: c_b1, else_bb: c_exit };
+        f_m2r.blocks[c_b1.index()].insts = vec![Inst::SlotStore { ty: Ty::I64, slot: s0, off: 0x10, val: iv }, Inst::SlotLoad { dst: l1, ty: Ty::I64, slot: s0, off: 0x70 }];
+        f_m2r.blocks[c_b1.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: iv, rhs: l1, then_bb: c_b2, else_bb: c_trap };
         f_m2r.blocks[c_b2.index()].insts = vec![
-            // Build & copy closure `{ &v1, &si }` at `0x128..0x138 -> 0x140..0x150` and call `Option::or_else`!
             Inst::SlotStore { ty: Ty::Ptr, slot: s0, off: 0x128, val: pv1 },
             Inst::SlotStore { ty: Ty::Ptr, slot: s0, off: 0x130, val: psi },
             Inst::SlotLoad { dst: cp0, ty: Ty::Ptr, slot: s0, off: 0x128 },
             Inst::SlotLoad { dst: cp1, ty: Ty::Ptr, slot: s0, off: 0x130 },
             Inst::SlotStore { ty: Ty::Ptr, slot: s0, off: 0x140, val: cp0 },
             Inst::SlotStore { ty: Ty::Ptr, slot: s0, off: 0x148, val: cp1 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(6),
-                args: vec![(AbiReg::Gpr(0), Ty::I8, tag0), (AbiReg::Gpr(1), Ty::Ptr, pcl)],
-                rets: vec![(AbiReg::Gpr(0), Ty::I8, or_out)],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            // Reload `si` (`0x10`) and `v2.len` (`0x88`) after `Option::or_else`!
+            mk_call(CallTarget::Direct(6), vec![(AbiReg::Gpr(0), Ty::I8, tag0), (AbiReg::Gpr(1), Ty::Ptr, pcl)], vec![(AbiReg::Gpr(0), Ty::I8, or_out)]),
             Inst::SlotLoad { dst: si_rel, ty: Ty::I64, slot: s0, off: 0x10 },
             Inst::SlotLoad { dst: l2, ty: Ty::I64, slot: s0, off: 0x88 },
             Inst::ZExt { dst: or_z, src_ty: Ty::I8, dst_ty: Ty::I64, src: or_out },
             Inst::IntBin { dst: next_acc, ty: Ty::I64, op: IntBinOp::Add, lhs: acc, rhs: or_z },
             Inst::IntBinImm { dst: next_iv, ty: Ty::I64, op: IntBinOp::Add, lhs: iv, imm: 1 },
         ];
-        f_m2r.blocks[c_b2.index()].term =
-            Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: si_rel, rhs: l2, then_bb: c_hdr, else_bb: c_trap };
+        f_m2r.blocks[c_b2.index()].term = Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::ULt, lhs: si_rel, rhs: l2, then_bb: c_hdr, else_bb: c_trap };
         f_m2r.blocks[c_trap.index()].term = Terminator::Trap;
         f_m2r.blocks[c_exit.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, acc)]);
-
-        let fns = vec![
-            Some(f_alloc),
-            Some(f_grow_impl),
-            Some(f_fin),
-            Some(f_ga),
-            Some(f_ext),
-            Some(f_fe),
-            Some(f_or),
-            Some(f_retp),
-            Some(f_m2r.clone()),
-        ];
+        let fns = vec![Some(f_alloc), Some(f_grow_impl), Some(f_fin), Some(f_ga), Some(f_ext), Some(f_fe), Some(f_or), Some(f_retp), Some(f_m2r.clone())];
         let attrs = analyze(&fns, &m);
         assert!(attrs[2].arg_readonly(1), "finish_grow must prove arg_readonly(1)");
-        assert_eq!(
-            attrs[4].sret_param_effect(),
-            Some((SretOp::AddParam, SretCopy { sret_gpr: 0, arg_gpr: 1, off: 16 }, 1u8 << 2)),
-            "extend_with must prove AddParam across grow_amortized -> finish_grow -> grow_impl -> alloc_impl!"
-        );
-        assert_eq!(
-            attrs[5].sret_copy(),
-            Some(SretCopy { sret_gpr: 0, arg_gpr: 2, off: 16 }),
-            "from_elem must prove sret_copy len == n through extend_with!"
-        );
+        assert_eq!(attrs[4].sret_param_effect(), Some((SretOp::AddParam, SretCopy { sret_gpr: 0, arg_gpr: 1, off: 16 }, 1u8 << 2)), "extend_with must prove AddParam across grow_amortized -> finish_grow -> grow_impl -> alloc_impl!");
+        assert_eq!(attrs[5].sret_copy(), Some(SretCopy { sret_gpr: 0, arg_gpr: 2, off: 16 }), "from_elem must prove sret_copy len == n through extend_with!");
         assert_eq!(attrs[5].arg_access_max_bytes(0), Some(24), "from_elem must prove 24B access bound");
         assert!(attrs[6].is_readonly(), "Option::or_else must be READ_ONLY");
-
         let ptrs_m2r = crate::mem_opt::PtrTable::build(&f_m2r);
         let min_cap = crate::mem_opt::compute_slot_min_cap_off(&f_m2r, &ptrs_m2r, Some(&attrs));
-        assert_eq!(
-            min_cap[s0.index()],
-            u32::MAX,
-            "READ_ONLY non-ptr-returning Option::or_else closure must NOT clamp slot_min_cap[s0] to 0x10!"
-        );
-
+        assert_eq!(min_cap[s0.index()], u32::MAX, "READ_ONLY non-ptr-returning Option::or_else closure must NOT clamp slot_min_cap[s0] to 0x10!");
         let mut opt_f = f_m2r;
         assert!(crate::mem_opt::run_with_attrs(&mut opt_f, Some(&attrs)));
         assert!(crate::gvn::run_with_attrs(&mut opt_f, 3, Some(&attrs)));
         let cfg = crate::OptConfig::for_mode(3);
         let _ = crate::loop_opt::run_with_attrs(&mut opt_f, &cfg, Some(&attrs));
         opt_f.verify().expect("valid SSA");
-        assert!(
-            !opt_f.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
-            "ALL bounds checks on v1[si] & v2[si] across Option::or_else must vanish: {:?}",
-            opt_f.blocks
-        );
-
-        // Negative soundness test: `READ_ONLY` callee returning `Ty::Ptr` (`fn 7`) MUST clamp `slot_min_cap` to `0x10`!
+        assert!(!opt_f.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)), "ALL bounds checks on v1[si] & v2[si] across Option::or_else must vanish: {:?}", opt_f.blocks);
         let mut f_bad = SsaFn::new(0, "ro_ret_ptr_capture".into());
         let b0 = f_bad.new_block();
         let sb = f_bad.new_slot(0x80, 8, 0);
         f_bad.slots[sb.index()].escaped = true;
-        let b_psi = f_bad.new_val(Ty::Ptr);
-        let b_pcl = f_bad.new_val(Ty::Ptr);
-        let b_ret = f_bad.new_val(Ty::Ptr);
+        let [b_psi, b_pcl, b_ret] = new_vals(&mut f_bad, Ty::Ptr);
         f_bad.blocks[b0.index()].insts = vec![
             Inst::StackAddr { dst: b_psi, slot: sb, off: 0x10 },
             Inst::StackAddr { dst: b_pcl, slot: sb, off: 0x40 },
             Inst::SlotStore { ty: Ty::Ptr, slot: sb, off: 0x40, val: b_psi },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(7),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, b_pcl)],
-                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, b_ret)],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(7), vec![(AbiReg::Gpr(0), Ty::Ptr, b_pcl)], vec![(AbiReg::Gpr(0), Ty::Ptr, b_ret)]),
         ];
         f_bad.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, b_ret)]);
         let ptrs_bad = crate::mem_opt::PtrTable::build(&f_bad);
         let bad_cap = crate::mem_opt::compute_slot_min_cap_off(&f_bad, &ptrs_bad, Some(&attrs));
         assert_eq!(bad_cap[sb.index()], 0x10, "READ_ONLY callee returning Ty::Ptr MUST clamp slot_min_cap to 0x10!");
-
-        // Regression (`#2143` `prepare_over_slices_par` pattern):
-        // (a) 3-hop `SlotCopy` chain (`0x100 -> 0x120 -> 0x140 -> 0x160`) of `Bitcast(I64, StackAddr(s, 0x40))`
-        //     passed to non-readonly `Ext(3)` MUST disqualify & clamp `min_cap` to `0x40`;
-        // (b) That lowered `min_cap = 0x40` MUST cascade to disqualify sibling candidate stored at `0x80`
-        //     (`>= 0x40`) pointing to `0x10` (even though its direct reader is `READ_ONLY` `Option::or_else`!),
-        //     clamping `min_cap` all the way down to `0x10`!
         let mut f_par = SsaFn::new(0, "prepare_over_slices_par_reg".into());
         let p0 = f_par.new_block();
         let sp = f_par.new_slot(0x200, 8, 0);
         f_par.slots[sp.index()].escaped = true;
-        let p_low = f_par.new_val(Ty::Ptr);
-        let p_part = f_par.new_val(Ty::Ptr);
+        let [p_low, p_part] = new_vals(&mut f_par, Ty::Ptr);
         let p_part_i64 = f_par.new_val(Ty::I64);
-        let p_cl_ro = f_par.new_val(Ty::Ptr);
-        let p_cl_mut = f_par.new_val(Ty::Ptr);
-        let p_tag = f_par.new_val(Ty::I8);
-        let p_ro_out = f_par.new_val(Ty::I8);
+        let [p_cl_ro, p_cl_mut] = new_vals(&mut f_par, Ty::Ptr);
+        let [p_tag, p_ro_out] = new_vals(&mut f_par, Ty::I8);
         f_par.blocks[p0.index()].insts = vec![
             Inst::Const { dst: p_tag, ty: Ty::I8, val: 0xff },
             Inst::StackAddr { dst: p_low, slot: sp, off: 0x10 },
             Inst::StackAddr { dst: p_part, slot: sp, off: 0x40 },
             Inst::Bitcast { dst: p_part_i64, dst_ty: Ty::I64, src: p_part },
-            // Sibling RO closure stored at `0x80` (`>= 0x40`), pointing to `0x10`!
             Inst::SlotStore { ty: Ty::Ptr, slot: sp, off: 0x80, val: p_low },
             Inst::StackAddr { dst: p_cl_ro, slot: sp, off: 0x80 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(6),
-                args: vec![(AbiReg::Gpr(0), Ty::I8, p_tag), (AbiReg::Gpr(1), Ty::Ptr, p_cl_ro)],
-                rets: vec![(AbiReg::Gpr(0), Ty::I8, p_ro_out)],
-                lpad: None,
-                lpad_catch: false,
-            })),
-            // 3-hop `SlotCopy` chain carrying `p_part_i64` (`0x40`) to mutating `Ext(3)`!
+            mk_call(CallTarget::Direct(6), vec![(AbiReg::Gpr(0), Ty::I8, p_tag), (AbiReg::Gpr(1), Ty::Ptr, p_cl_ro)], vec![(AbiReg::Gpr(0), Ty::I8, p_ro_out)]),
             Inst::SlotStore { ty: Ty::I64, slot: sp, off: 0x100, val: p_part_i64 },
             Inst::SlotCopy { dst_slot: sp, dst_off: 0x120, src_slot: sp, src_off: 0x100, len: 16 },
             Inst::SlotCopy { dst_slot: sp, dst_off: 0x140, src_slot: sp, src_off: 0x120, len: 16 },
             Inst::SlotCopy { dst_slot: sp, dst_off: 0x160, src_slot: sp, src_off: 0x140, len: 16 },
             Inst::StackAddr { dst: p_cl_mut, slot: sp, off: 0x160 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(3),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_cl_mut)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(3), vec![(AbiReg::Gpr(0), Ty::Ptr, p_cl_mut)], vec![]),
         ];
         f_par.blocks[p0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, p_ro_out)]);
         let ptrs_par = crate::mem_opt::PtrTable::build(&f_par);
         let par_cap = crate::mem_opt::compute_slot_min_cap_off(&f_par, &ptrs_par, Some(&attrs));
-        assert_eq!(
-            par_cap[sp.index()],
-            0x10,
-            "3-hop SlotCopy escape (0x40) MUST cascade through sibling closure at 0x80 to clamp min_cap to 0x10!"
-        );
-
-        // Regression (`#2145` DSE vs READ_ONLY closure indirect read):
-        // `s_val` is initialized by `SlotStore(s_val, 0, 42)` and its address is stored into a SEPARATE closure
-        // slot `s_cl` passed to `READ_ONLY` `Option::or_else`. `dead_store_elim` MUST NOT delete `SlotStore(s_val)`!
+        assert_eq!(par_cap[sp.index()], 0x10, "3-hop SlotCopy escape (0x40) MUST cascade through sibling closure at 0x80 to clamp min_cap to 0x10!");
         let mut f_dse = SsaFn::new(0, "ro_closure_dse_preserve".into());
-        let d0 = f_dse.new_block();
-        let d1 = f_dse.new_block();
-        let s_val = f_dse.new_slot(8, 8, 0);
-        let s_cl = f_dse.new_slot(16, 8, 8);
+        let [d0, d1] = new_blocks(&mut f_dse);
+        let (s_val, s_cl) = (f_dse.new_slot(8, 8, 0), f_dse.new_slot(16, 8, 8));
         f_dse.slots[s_val.index()].escaped = true;
         f_dse.slots[s_cl.index()].escaped = true;
-        let d_c42 = f_dse.new_val(Ty::I64);
-        let d_tag = f_dse.new_val(Ty::I8);
-        let d_pval = f_dse.new_val(Ty::Ptr);
-        let d_pcl = f_dse.new_val(Ty::Ptr);
+        let (d_c42, d_tag) = (f_dse.new_val(Ty::I64), f_dse.new_val(Ty::I8));
+        let [d_pval, d_pcl] = new_vals(&mut f_dse, Ty::Ptr);
         let d_out = f_dse.new_val(Ty::I8);
         f_dse.blocks[d0.index()].insts = vec![
             Inst::Const { dst: d_c42, ty: Ty::I64, val: 42 },
@@ -6230,40 +5290,22 @@ mod tests {
             Inst::StackAddr { dst: d_pcl, slot: s_cl, off: 0 },
         ];
         f_dse.blocks[d0.index()].term = Terminator::Jump(d1);
-        f_dse.blocks[d1.index()].insts = vec![Inst::Call(Box::new(CallInfo {
-            target: CallTarget::Direct(6),
-            args: vec![(AbiReg::Gpr(0), Ty::I8, d_tag), (AbiReg::Gpr(1), Ty::Ptr, d_pcl)],
-            rets: vec![(AbiReg::Gpr(0), Ty::I8, d_out)],
-            lpad: None,
-            lpad_catch: false,
-        }))];
+        f_dse.blocks[d1.index()].insts = vec![mk_call(CallTarget::Direct(6), vec![(AbiReg::Gpr(0), Ty::I8, d_tag), (AbiReg::Gpr(1), Ty::Ptr, d_pcl)], vec![(AbiReg::Gpr(0), Ty::I8, d_out)])];
         f_dse.blocks[d1.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I8, d_out)]);
         let ptrs_dse = crate::mem_opt::PtrTable::build(&f_dse);
         let strict_uncap = crate::mem_opt::compute_uncaptured_slots(&f_dse, &ptrs_dse, Some(&attrs));
-        assert!(
-            !strict_uncap[s_val.index()],
-            "strict compute_uncaptured_slots for DSE MUST treat closure-stored s_val as captured!"
-        );
+        assert!(!strict_uncap[s_val.index()], "strict compute_uncaptured_slots for DSE MUST treat closure-stored s_val as captured!" );
         let _ = crate::mem_opt::run_with_attrs(&mut f_dse, Some(&attrs));
-        assert!(
-            f_dse.blocks[d0.index()]
-                .insts
-                .iter()
-                .any(|i| matches!(*i, Inst::SlotStore { slot, off: 0, .. } if slot == s_val)),
-            "DSE MUST NOT delete live SlotStore(s_val, 0, 42) read indirectly through READ_ONLY closure s_cl: {:?}",
-            f_dse.blocks
-        );
+        assert!(f_dse.blocks[d0.index()] .insts .iter() .any(|i| matches!(*i, Inst::SlotStore { slot, off: 0, .. } if slot == s_val)), "DSE MUST NOT delete live SlotStore(s_val, 0, 42) read indirectly through READ_ONLY closure s_cl: {:?}", f_dse.blocks);
     }
 
     #[test]
     fn wave89_attrs_infers_writes_g0_g8_only_and_rejects_non_g0_writes() {
         let ctx = concorde_gpu::MetalContext::host_only();
         let m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 4, blocks: 16 }).unwrap();
-        // f0(g0): writes ONLY [g0+0] = 0, [g0+8] = 0 -> WRITES_G0_G8_ONLY == true
         let mut f0 = SsaFn::new(0, "vec_init".into());
         let b0 = f0.new_block();
-        let g0 = f0.new_val(Ty::Ptr);
-        let z0 = f0.new_val(Ty::I64);
+        let (g0, z0) = (f0.new_val(Ty::Ptr), f0.new_val(Ty::I64));
         f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, g0)];
         f0.blocks[b0.index()].insts = vec![
             Inst::Param { dst: g0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
@@ -6272,12 +5314,9 @@ mod tests {
             Inst::Store { ty: Ty::I64, ptr: g0, off: 8, val: z0 },
         ];
         f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
-
-        // f1(g0, g1): writes [g1+0] = 1 -> WRITES_G0_G8_ONLY == false
         let mut f1 = SsaFn::new(1, "writes_g1".into());
         let b1 = f1.new_block();
-        let p0 = f1.new_val(Ty::Ptr);
-        let p1 = f1.new_val(Ty::Ptr);
+        let [p0, p1] = new_vals(&mut f1, Ty::Ptr);
         let c1 = f1.new_val(Ty::I64);
         f1.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p0), (AbiReg::Gpr(1), Ty::Ptr, p1)];
         f1.blocks[b1.index()].insts = vec![
@@ -6287,12 +5326,9 @@ mod tests {
             Inst::Store { ty: Ty::I64, ptr: p1, off: 0, val: c1 },
         ];
         f1.blocks[b1.index()].term = Terminator::Ret(vec![]);
-
-        // f2(g0): loads buf = [g0+0], writes [buf+0] = 1 (like Vec::push) -> WRITES_G0_G8_ONLY == false
         let mut f2 = SsaFn::new(2, "writes_loaded_buf".into());
         let b2 = f2.new_block();
-        let q0 = f2.new_val(Ty::Ptr);
-        let buf = f2.new_val(Ty::Ptr);
+        let [q0, buf] = new_vals(&mut f2, Ty::Ptr);
         let c2 = f2.new_val(Ty::I64);
         f2.params = vec![(AbiReg::Gpr(0), Ty::Ptr, q0)];
         f2.blocks[b2.index()].insts = vec![
@@ -6302,19 +5338,12 @@ mod tests {
             Inst::Store { ty: Ty::I64, ptr: buf, off: 0, val: c2 },
         ];
         f2.blocks[b2.index()].term = Terminator::Ret(vec![]);
-
-        // f3(g0): read-only -> is_readonly() == true, writes_g0_g8_only() == false
         let mut f3 = SsaFn::new(3, "readonly_fn".into());
         let b3 = f3.new_block();
-        let r0 = f3.new_val(Ty::Ptr);
-        let v3 = f3.new_val(Ty::I64);
+        let (r0, v3) = (f3.new_val(Ty::Ptr), f3.new_val(Ty::I64));
         f3.params = vec![(AbiReg::Gpr(0), Ty::Ptr, r0)];
-        f3.blocks[b3.index()].insts = vec![
-            Inst::Param { dst: r0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-            Inst::Load { dst: v3, ty: Ty::I64, ptr: r0, off: 0 },
-        ];
+        f3.blocks[b3.index()].insts = vec![Inst::Param { dst: r0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }, Inst::Load { dst: v3, ty: Ty::I64, ptr: r0, off: 0 }];
         f3.blocks[b3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v3)]);
-
         let attrs = analyze(&[Some(f0), Some(f1), Some(f2), Some(f3)], &m);
         assert!(attrs[0].writes_g0_g8_only(), "vec_init must infer WRITES_G0_G8_ONLY");
         assert_eq!(attrs[0].arg_write_max_bytes(0), Some(16));
@@ -6328,66 +5357,35 @@ mod tests {
         let ctx = concorde_gpu::MetalContext::host_only();
         let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 4, blocks: 16 }).unwrap();
         m.imports = vec!["_free".into(), "_realloc".into()];
-
-        // f0 (`Box::drop`): loads heap ptr `p = *g0` and calls `_free(p)`.
         let mut f0 = SsaFn::new(0, "box_drop".into());
         let b0 = f0.new_block();
-        let g0 = f0.new_val(Ty::Ptr);
-        let hp = f0.new_val(Ty::Ptr);
+        let [g0, hp] = new_vals(&mut f0, Ty::Ptr);
         f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, g0)];
         f0.blocks[b0.index()].insts = vec![
             Inst::Param { dst: g0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Load { dst: hp, ty: Ty::Ptr, ptr: g0, off: 0 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(0),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, hp)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(0), vec![(AbiReg::Gpr(0), Ty::Ptr, hp)], vec![]),
         ];
         f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
-
-        // f1 (transitive wrapper calling `Box::drop(g0)`).
         let mut f1 = SsaFn::new(1, "drop_wrapper".into());
         let b1 = f1.new_block();
         let w0 = f1.new_val(Ty::Ptr);
         f1.params = vec![(AbiReg::Gpr(0), Ty::Ptr, w0)];
-        f1.blocks[b1.index()].insts = vec![
-            Inst::Param { dst: w0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(0),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, w0)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
-        ];
+        f1.blocks[b1.index()].insts = vec![Inst::Param { dst: w0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }, mk_call(CallTarget::Direct(0), vec![(AbiReg::Gpr(0), Ty::Ptr, w0)], vec![])];
         f1.blocks[b1.index()].term = Terminator::Ret(vec![]);
-
-        // f2 (`realloc` wrapper): loads `p = *g0`, calls `_realloc(p, 128)`, stores new ptr to `*g0`.
         let mut f2 = SsaFn::new(2, "realloc_wrapper".into());
         let b2 = f2.new_block();
-        let r0 = f2.new_val(Ty::Ptr);
-        let oldp = f2.new_val(Ty::Ptr);
-        let sz = f2.new_val(Ty::I64);
-        let newp = f2.new_val(Ty::Ptr);
+        let [r0, oldp] = new_vals(&mut f2, Ty::Ptr);
+        let (sz, newp) = (f2.new_val(Ty::I64), f2.new_val(Ty::Ptr));
         f2.params = vec![(AbiReg::Gpr(0), Ty::Ptr, r0)];
         f2.blocks[b2.index()].insts = vec![
             Inst::Param { dst: r0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Load { dst: oldp, ty: Ty::Ptr, ptr: r0, off: 0 },
             Inst::Const { dst: sz, ty: Ty::I64, val: 128 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(1),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, oldp), (AbiReg::Gpr(1), Ty::I64, sz)],
-                rets: vec![(AbiReg::Gpr(0), Ty::Ptr, newp)],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Ext(1), vec![(AbiReg::Gpr(0), Ty::Ptr, oldp), (AbiReg::Gpr(1), Ty::I64, sz)], vec![(AbiReg::Gpr(0), Ty::Ptr, newp)]),
             Inst::Store { ty: Ty::Ptr, ptr: r0, off: 0, val: newp },
         ];
         f2.blocks[b2.index()].term = Terminator::Ret(vec![]);
-
         let attrs = analyze(&[Some(f0), Some(f1), Some(f2)], &m);
         assert!(!attrs[0].writes_g0_g8_only(), "Box::drop calling _free MUST NOT infer WRITES_G0_G8_ONLY!");
         assert_eq!(attrs[0].arg_write_max_bytes(0), Some(0), "Box::drop still writes 0 direct bytes of g0 slot");
@@ -6398,27 +5396,14 @@ mod tests {
 
     #[test]
     fn wave107_multi_param_gpr1_gpr2_access_and_write_bounds() {
-        // Models `&self` (`Gpr(1)`) + `&key` (`Gpr(2)`) + `sret` (`Gpr(0)`) method:
-        // - `f0(sret: Gpr(0), self: Gpr(1), key: Gpr(2))`: reads `[self + 0..16)`, reads `[key + 0..8)`,
-        //   writes `[sret + 0..8)`, writes `[self + 8..16)`.
-        // - `f1(a: Gpr(1), b: Gpr(2))` forwards `b` into `f0`'s `Gpr(1)` at `+8` (testing cross-register propagation!).
         let ctx = concorde_gpu::MetalContext::host_only();
         let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 16, funcs: 2, blocks: 4 }).unwrap();
         m.n_funcs = 2;
-
         let mut f0 = SsaFn::new(0, "sret_method".into());
         let b0 = f0.new_block();
-        let p0 = f0.new_val(Ty::Ptr);
-        let p1 = f0.new_val(Ty::Ptr);
-        let p2 = f0.new_val(Ty::Ptr);
-        let v1 = f0.new_val(Ty::I64);
-        let v2 = f0.new_val(Ty::I64);
-        let sum = f0.new_val(Ty::I64);
-        f0.params = vec![
-            (AbiReg::Gpr(0), Ty::Ptr, p0),
-            (AbiReg::Gpr(1), Ty::Ptr, p1),
-            (AbiReg::Gpr(2), Ty::Ptr, p2),
-        ];
+        let [p0, p1, p2] = new_vals(&mut f0, Ty::Ptr);
+        let [v1, v2, sum] = new_vals(&mut f0, Ty::I64);
+        f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p0), (AbiReg::Gpr(1), Ty::Ptr, p1), (AbiReg::Gpr(2), Ty::Ptr, p2)];
         f0.blocks[b0.index()].insts = vec![
             Inst::Param { dst: p0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
             Inst::Param { dst: p1, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
@@ -6430,34 +5415,19 @@ mod tests {
             Inst::Store { ty: Ty::I64, ptr: p1, off: 8, val: sum },
         ];
         f0.blocks[b0.index()].term = Terminator::Ret(vec![]);
-
         let mut f1 = SsaFn::new(1, "forwarder".into());
         let b1 = f1.new_block();
         let s_loc = f1.new_slot(8, 8, 0);
-        let q1 = f1.new_val(Ty::Ptr);
-        let q2 = f1.new_val(Ty::Ptr);
-        let loc_p = f1.new_val(Ty::Ptr);
-        let q2_off = f1.new_val(Ty::Ptr);
+        let [q1, q2, loc_p, q2_off] = new_vals(&mut f1, Ty::Ptr);
         f1.params = vec![(AbiReg::Gpr(1), Ty::Ptr, q1), (AbiReg::Gpr(2), Ty::Ptr, q2)];
         f1.blocks[b1.index()].insts = vec![
             Inst::Param { dst: q1, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
             Inst::Param { dst: q2, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
             Inst::StackAddr { dst: loc_p, slot: s_loc, off: 0 },
             Inst::IntBinImm { dst: q2_off, ty: Ty::Ptr, op: IntBinOp::Add, lhs: q2, imm: 8 },
-            Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Direct(0),
-                args: vec![
-                    (AbiReg::Gpr(0), Ty::Ptr, loc_p),
-                    (AbiReg::Gpr(1), Ty::Ptr, q2_off),
-                    (AbiReg::Gpr(2), Ty::Ptr, q1),
-                ],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            })),
+            mk_call(CallTarget::Direct(0), vec![ (AbiReg::Gpr(0), Ty::Ptr, loc_p), (AbiReg::Gpr(1), Ty::Ptr, q2_off), (AbiReg::Gpr(2), Ty::Ptr, q1), ], vec![]),
         ];
         f1.blocks[b1.index()].term = Terminator::Ret(vec![]);
-
         let attrs = analyze(&[Some(f0), Some(f1)], &m);
         assert_eq!(attrs[0].arg_write_max_bytes(0), Some(8));
         assert_eq!(attrs[0].arg_write_max_bytes(1), Some(16));
@@ -6465,9 +5435,6 @@ mod tests {
         assert_eq!(attrs[0].arg_access_max_bytes(0), Some(8));
         assert_eq!(attrs[0].arg_access_max_bytes(1), Some(16));
         assert_eq!(attrs[0].arg_access_max_bytes(2), Some(8));
-        // Transitive cross-register propagation in `f1`:
-        // - `q1` (`Gpr(1)`) passed to `f0`'s `Gpr(2)` -> 0B write, 8B access!
-        // - `q2 + 8` (`Gpr(2)`) passed to `f0`'s `Gpr(1)` -> 8 + 16 = 24B write & 24B access!
         assert_eq!(attrs[1].arg_write_max_bytes(1), Some(0));
         assert_eq!(attrs[1].arg_access_max_bytes(1), Some(8));
         assert_eq!(attrs[1].arg_write_max_bytes(2), Some(24));
@@ -6482,129 +5449,68 @@ mod tests {
         let mut m = ModuleBuf::new(&ctx, concorde_codegen::ir::Caps { ops: 8, funcs: 5, blocks: 8 }).unwrap();
         m.n_funcs = 5;
         m.imports = vec!["_malloc".into()];
-
-        // f0: `box_alloc(sz)` — calls `_malloc`, checks `p == 0 -> Trap`, returns `p` -> MUST infer `RET_NONNULL`!
         let mut f0 = SsaFn::new(0, "box_alloc".into());
         {
-            let b0 = f0.new_block();
-            let b_oom = f0.new_block();
-            let b_ok = f0.new_block();
-            let sz = f0.new_val(Ty::I64);
-            let p = f0.new_val(Ty::Ptr);
+            let [b0, b_oom, b_ok] = new_blocks(&mut f0);
+            let (sz, p) = (f0.new_val(Ty::I64), f0.new_val(Ty::Ptr));
             f0.params = vec![(AbiReg::Gpr(0), Ty::I64, sz)];
-            f0.blocks[b0.index()].insts = vec![
-                Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Ext(0),
-                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
-            ];
-            f0.blocks[b0.index()].term =
-                Terminator::BrICmpImm { ty: Ty::Ptr, op: ICmpOp::Eq, lhs: p, imm: 0, then_bb: b_oom, else_bb: b_ok };
+            f0.blocks[b0.index()].insts = vec![Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) }, mk_call(CallTarget::Ext(0), vec![(AbiReg::Gpr(0), Ty::I64, sz)], vec![(AbiReg::Gpr(0), Ty::Ptr, p)])];
+            f0.blocks[b0.index()].term = Terminator::BrICmpImm { ty: Ty::Ptr, op: ICmpOp::Eq, lhs: p, imm: 0, then_bb: b_oom, else_bb: b_ok };
             f0.blocks[b_oom.index()].term = Terminator::Trap;
             f0.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, p)]);
         }
-
-        // f1: `deref_and_return(p)` — derefs `*p` (`Load(p, 0)`) then returns `p` -> MUST infer `RET_NONNULL`!
         let mut f1 = SsaFn::new(1, "deref_and_return".into());
         {
             let b0 = f1.new_block();
-            let p = f1.new_val(Ty::Ptr);
-            let v = f1.new_val(Ty::I64);
+            let (p, v) = (f1.new_val(Ty::Ptr), f1.new_val(Ty::I64));
             f1.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p)];
-            f1.blocks[b0.index()].insts = vec![
-                Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-                Inst::Load { dst: v, ty: Ty::I64, ptr: p, off: 0 },
-            ];
+            f1.blocks[b0.index()].insts = vec![Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }, Inst::Load { dst: v, ty: Ty::I64, ptr: p, off: 0 }];
             f1.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, p)]);
         }
-
-        // f2: `nullable_alloc(sz)` — returns raw `_malloc(sz)` WITHOUT null check -> MUST NOT infer `RET_NONNULL`!
         let mut f2 = SsaFn::new(2, "nullable_alloc".into());
         {
             let b0 = f2.new_block();
-            let sz = f2.new_val(Ty::I64);
-            let p = f2.new_val(Ty::Ptr);
+            let (sz, p) = (f2.new_val(Ty::I64), f2.new_val(Ty::Ptr));
             f2.params = vec![(AbiReg::Gpr(0), Ty::I64, sz)];
-            f2.blocks[b0.index()].insts = vec![
-                Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Ext(0),
-                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
-            ];
+            f2.blocks[b0.index()].insts = vec![Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) }, mk_call(CallTarget::Ext(0), vec![(AbiReg::Gpr(0), Ty::I64, sz)], vec![(AbiReg::Gpr(0), Ty::Ptr, p)])];
             f2.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, p)]);
         }
-
-        // f3: `wrapper(sz)` — calls `box_alloc(sz)` -> transitive SCC `RET_NONNULL`!
         let mut f3 = SsaFn::new(3, "wrapper".into());
         {
             let b0 = f3.new_block();
-            let sz = f3.new_val(Ty::I64);
-            let p = f3.new_val(Ty::Ptr);
+            let (sz, p) = (f3.new_val(Ty::I64), f3.new_val(Ty::Ptr));
             f3.params = vec![(AbiReg::Gpr(0), Ty::I64, sz)];
             f3.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Direct(0),
-                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
+                mk_call(CallTarget::Direct(0), vec![(AbiReg::Gpr(0), Ty::I64, sz)], vec![(AbiReg::Gpr(0), Ty::Ptr, p)]),
             ];
             f3.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, p)]);
         }
-
-        // f4: caller calls `wrapper(sz)` and redundantly checks `if p == 0 { Trap } else { return *p }`
         let mut f4 = SsaFn::new(4, "caller".into());
         {
-            let b0 = f4.new_block();
-            let b_null = f4.new_block();
-            let b_ok = f4.new_block();
-            let sz = f4.new_val(Ty::I64);
-            let p = f4.new_val(Ty::Ptr);
-            let v = f4.new_val(Ty::I64);
+            let [b0, b_null, b_ok] = new_blocks(&mut f4);
+            let (sz, p, v) = (f4.new_val(Ty::I64), f4.new_val(Ty::Ptr), f4.new_val(Ty::I64));
             f4.params = vec![(AbiReg::Gpr(0), Ty::I64, sz)];
             f4.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Direct(3),
-                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
+                mk_call(CallTarget::Direct(3), vec![(AbiReg::Gpr(0), Ty::I64, sz)], vec![(AbiReg::Gpr(0), Ty::Ptr, p)]),
             ];
-            f4.blocks[b0.index()].term =
-                Terminator::BrICmpImm { ty: Ty::Ptr, op: ICmpOp::Eq, lhs: p, imm: 0, then_bb: b_null, else_bb: b_ok };
+            f4.blocks[b0.index()].term = Terminator::BrICmpImm { ty: Ty::Ptr, op: ICmpOp::Eq, lhs: p, imm: 0, then_bb: b_null, else_bb: b_ok };
             f4.blocks[b_null.index()].term = Terminator::Trap;
             f4.blocks[b_ok.index()].insts = vec![Inst::Load { dst: v, ty: Ty::I64, ptr: p, off: 0 }];
             f4.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v)]);
         }
-
         let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3), Some(f4)];
         let (attrs, _, _) = analyze_and_prune_tracking_opts(&mut fns, &m, true);
         assert!(attrs[0].returns_nonnull(), "OOM-guarded box_alloc must infer RET_NONNULL");
         assert!(attrs[1].returns_nonnull(), "deref_and_return must infer RET_NONNULL");
         assert!(!attrs[2].returns_nonnull(), "raw nullable_alloc must NOT infer RET_NONNULL");
         assert!(attrs[3].returns_nonnull(), "wrapper calling RET_NONNULL callee must infer RET_NONNULL");
-
         let caller = fns[4].as_mut().unwrap();
         crate::gvn::run_with_attrs(caller, 2, Some(&attrs));
         crate::sccp::run(caller);
         caller.verify().unwrap();
-        assert!(
-            !caller.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)),
-            "RET_NONNULL call return must eliminate redundant null-check Trap:\n{}",
-            crate::dump::text(caller)
-        );
+        assert!(!caller.blocks.iter().any(|b| matches!(b.term, Terminator::Trap)), "RET_NONNULL call return must eliminate redundant null-check Trap:\n{}", crate::dump::text(caller));
     }
 
     /// Wave 127 (`FTLC #6` / `#3138`):
@@ -6620,76 +5526,37 @@ mod tests {
         let imp_free = m.import("_free").0;
         let imp_rdl = m.import("___rdl_dealloc").0;
         let imp_resume = m.import("_Unwind_Resume").0;
-
-        // f0: checks `x == 0 -> Trap`, else returns `x` -> MUST infer `NO_UNWIND` (and `!PURE`)!
         let mut f0 = SsaFn::new(0, "_w127_trapping_leaf".into());
         {
-            let b0 = f0.new_block();
-            let b_trap = f0.new_block();
-            let b_ok = f0.new_block();
+            let [b0, b_trap, b_ok] = new_blocks(&mut f0);
             let x = f0.new_val(Ty::I64);
             f0.params.push((AbiReg::Gpr(0), Ty::I64, x));
             f0.blocks[b0.index()].insts = vec![Inst::Param { dst: x, reg: AbiReg::Gpr(0), ty: Ty::I64 }];
-            f0.blocks[b0.index()].term =
-                Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: x, imm: 0, then_bb: b_trap, else_bb: b_ok };
+            f0.blocks[b0.index()].term = Terminator::BrICmpImm { ty: Ty::I64, op: ICmpOp::Eq, lhs: x, imm: 0, then_bb: b_trap, else_bb: b_ok };
             f0.blocks[b_trap.index()].term = Terminator::Trap;
             f0.blocks[b_ok.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, x)]);
         }
-
-        // f1: calls f0 (with lpad), `_free` (with lpad), and `___rdl_dealloc` (with lpad) -> ALL 3 dead lpads MUST vanish!
         let mut f1 = SsaFn::new(1, "_w127_caller_with_ext_lpads".into());
         {
-            let b0 = f1.new_block();
-            let b1 = f1.new_block();
-            let b2 = f1.new_block();
-            let b3 = f1.new_block();
-            let b_lp = f1.new_block();
+            let [b0, b1, b2, b3, b_lp] = new_blocks(&mut f1);
             let p = f1.new_val(Ty::Ptr);
-            let x = f1.new_val(Ty::I64);
-            let y = f1.new_val(Ty::I64);
-            let c8 = f1.new_val(Ty::I64);
-            f1.params.push((AbiReg::Gpr(0), Ty::Ptr, p));
-            f1.params.push((AbiReg::Gpr(1), Ty::I64, x));
+            let [x, y, c8] = new_vals(&mut f1, Ty::I64);
+            f1.params.extend([(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, x)]);
             f1.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: p, reg: AbiReg::Gpr(0), ty: Ty::Ptr },
                 Inst::Param { dst: x, reg: AbiReg::Gpr(1), ty: Ty::I64 },
                 Inst::Const { dst: c8, ty: Ty::I64, val: 8 },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Direct(0),
-                    args: vec![(AbiReg::Gpr(0), Ty::I64, x)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::I64, y)],
-                    lpad: Some(b_lp),
-                    lpad_catch: false,
-                })),
+                mk_call_lp(CallTarget::Direct(0), vec![(AbiReg::Gpr(0), Ty::I64, x)], vec![(AbiReg::Gpr(0), Ty::I64, y)], b_lp, false),
             ];
             f1.blocks[b0.index()].term = Terminator::Jump(b1);
-            f1.blocks[b1.index()].insts = vec![Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(imp_free),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
-                rets: vec![],
-                lpad: Some(b_lp),
-                lpad_catch: false,
-            }))];
+            f1.blocks[b1.index()].insts = vec![mk_call_lp(CallTarget::Ext(imp_free), vec![(AbiReg::Gpr(0), Ty::Ptr, p)], vec![], b_lp, false)];
             f1.blocks[b1.index()].term = Terminator::Jump(b2);
-            f1.blocks[b2.index()].insts = vec![Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(imp_rdl),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, c8), (AbiReg::Gpr(2), Ty::I64, c8)],
-                rets: vec![],
-                lpad: Some(b_lp),
-                lpad_catch: false,
-            }))];
+            f1.blocks[b2.index()].insts = vec![mk_call_lp(CallTarget::Ext(imp_rdl), vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, c8), (AbiReg::Gpr(2), Ty::I64, c8)], vec![], b_lp, false)];
             f1.blocks[b2.index()].term = Terminator::Jump(b3);
             f1.blocks[b3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, y)]);
-            f1.blocks[b_lp.index()].insts = vec![Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(imp_resume),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            }))];
+            f1.blocks[b_lp.index()].insts = vec![mk_call(CallTarget::Ext(imp_resume), vec![(AbiReg::Gpr(0), Ty::Ptr, p)], vec![])];
             f1.blocks[b_lp.index()].term = Terminator::Trap;
         }
-
         let mut fns = vec![Some(f0), Some(f1)];
         let (attrs, pruned, _) = analyze_and_prune_tracking_opts(&mut fns, &m, false);
         assert!(attrs[0].is_nounwind(), "trapping leaf must infer NO_UNWIND");
@@ -6716,18 +5583,12 @@ mod tests {
         m.n_funcs = 5;
         let imp_iter_next = m.import("_fluent_iter_next").0;
         let imp_malloc = m.import("_malloc").0;
-
-        // f0 (1-hop `SlotStore(s_tmp, v2) -> SlotCopy(s_esc, s_tmp) -> call ext(&s_esc)` — exact `remove_dot_segments$spec6717` shape!):
         let mut f0 = SsaFn::new(0, "_w123_slotcopy_1hop".into());
         {
             let b0 = f0.new_block();
-            let s_tmp = f0.new_slot(16, 8, 0);
-            let s_esc = f0.new_slot(16, 8, 16);
+            let (s_tmp, s_esc) = (f0.new_slot(16, 8, 0), f0.new_slot(16, 8, 16));
             f0.slots[s_esc.index()].escaped = true;
-            let v0 = f0.new_val(Ty::Ptr);
-            let v2 = f0.new_val(Ty::I64);
-            let v_sa = f0.new_val(Ty::Ptr);
-            let v_out = f0.new_val(Ty::I64);
+            let (v0, v2, v_sa, v_out) = (f0.new_val(Ty::Ptr), f0.new_val(Ty::I64), f0.new_val(Ty::Ptr), f0.new_val(Ty::I64));
             f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, v0), (AbiReg::Gpr(2), Ty::I64, v2)];
             f0.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: v0, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
@@ -6735,27 +5596,15 @@ mod tests {
                 Inst::SlotStore { ty: Ty::I64, slot: s_tmp, off: 0, val: v2 },
                 Inst::SlotCopy { dst_slot: s_esc, dst_off: 0, src_slot: s_tmp, src_off: 0, len: 16 },
                 Inst::StackAddr { dst: v_sa, slot: s_esc, off: 0 },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Ext(imp_iter_next),
-                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, v_sa)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::I64, v_out)],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
+                mk_call(CallTarget::Ext(imp_iter_next), vec![(AbiReg::Gpr(0), Ty::Ptr, v_sa)], vec![(AbiReg::Gpr(0), Ty::I64, v_out)]),
             ];
             f0.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_out)]);
         }
-
-        // f1 (2-hop `s_tmp -> s_mid -> s_esc` with stale `s_esc.escaped == false` but live `StackAddr(s_esc)`!):
         let mut f1 = SsaFn::new(1, "_w123_slotcopy_2hop_stale_esc".into());
         {
             let b0 = f1.new_block();
-            let s_tmp = f1.new_slot(16, 8, 0);
-            let s_mid = f1.new_slot(16, 8, 16);
-            let s_esc = f1.new_slot(16, 8, 32);
-            // Deliberately leave `s_esc.escaped = false` to test `StackAddr`-backed `slot_esc` defense-in-depth!
-            let v2 = f1.new_val(Ty::Ptr);
-            let v_sa = f1.new_val(Ty::Ptr);
+            let (s_tmp, s_mid, s_esc) = (f1.new_slot(16, 8, 0), f1.new_slot(16, 8, 16), f1.new_slot(16, 8, 32));
+            let [v2, v_sa] = new_vals(&mut f1, Ty::Ptr);
             let v_out = f1.new_val(Ty::I64);
             f1.params = vec![(AbiReg::Gpr(2), Ty::Ptr, v2)];
             f1.blocks[b0.index()].insts = vec![
@@ -6764,30 +5613,19 @@ mod tests {
                 Inst::SlotCopy { dst_slot: s_mid, dst_off: 0, src_slot: s_tmp, src_off: 0, len: 16 },
                 Inst::SlotCopy { dst_slot: s_esc, dst_off: 0, src_slot: s_mid, src_off: 0, len: 16 },
                 Inst::StackAddr { dst: v_sa, slot: s_esc, off: 0 },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Ext(imp_iter_next),
-                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, v_sa)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::I64, v_out)],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
+                mk_call(CallTarget::Ext(imp_iter_next), vec![(AbiReg::Gpr(0), Ty::Ptr, v_sa)], vec![(AbiReg::Gpr(0), Ty::I64, v_out)]),
             ];
             f1.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v_out)]);
         }
-
-        // f2 (caller like `fluent_uri::normalize::normalize`: initializes `s_slice = [buf_ptr, buf_len]`
-        // and passes `&s_slice` in `Gpr(2)` to `f0` — `mem_opt` DSE MUST NOT delete `SlotStore(s_slice)`!):
         let mut f2 = SsaFn::new(2, "_w123_normalize_caller".into());
         {
             let b0 = f2.new_block();
             let s_slice = f2.new_slot(16, 8, 0);
             f2.slots[s_slice.index()].escaped = true;
             let p_buf = f2.new_val(Ty::Ptr);
-            let c_ptr = f2.new_val(Ty::I64);
-            let c_len = f2.new_val(Ty::I64);
+            let [c_ptr, c_len] = new_vals(&mut f2, Ty::I64);
             let p_slice = f2.new_val(Ty::Ptr);
-            let p_slice_i64 = f2.new_val(Ty::I64);
-            let ret = f2.new_val(Ty::I64);
+            let [p_slice_i64, ret] = new_vals(&mut f2, Ty::I64);
             f2.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p_buf), (AbiReg::Gpr(1), Ty::I64, c_ptr)];
             f2.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: p_buf, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
@@ -6797,86 +5635,44 @@ mod tests {
                 Inst::SlotStore { ty: Ty::I64, slot: s_slice, off: 8, val: c_len },
                 Inst::StackAddr { dst: p_slice, slot: s_slice, off: 0 },
                 Inst::Bitcast { dst: p_slice_i64, dst_ty: Ty::I64, src: p_slice },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Direct(0),
-                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, p_buf), (AbiReg::Gpr(2), Ty::I64, p_slice_i64)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::I64, ret)],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
+                mk_call(CallTarget::Direct(0), vec![(AbiReg::Gpr(0), Ty::Ptr, p_buf), (AbiReg::Gpr(2), Ty::I64, p_slice_i64)], vec![(AbiReg::Gpr(0), Ty::I64, ret)]),
             ];
             f2.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]);
         }
-
-        // f3 (`local_ret_fresh_noalias` escape via `SlotStore(!escaped) -> SlotCopy(escaped) -> Call`):
-        // Returns fresh `_malloc` ptr, but leaks a copy of it into an escaped slot passed to an ext call!
         let mut f3 = SsaFn::new(3, "_w123_fresh_escapes_via_slotcopy".into());
         {
             let b0 = f3.new_block();
-            let s_tmp = f3.new_slot(8, 8, 0);
-            let s_esc = f3.new_slot(8, 8, 8);
+            let (s_tmp, s_esc) = (f3.new_slot(8, 8, 0), f3.new_slot(8, 8, 8));
             f3.slots[s_esc.index()].escaped = true;
             let sz = f3.new_val(Ty::I64);
-            let ptr = f3.new_val(Ty::Ptr);
-            let sa = f3.new_val(Ty::Ptr);
+            let [ptr, sa] = new_vals(&mut f3, Ty::Ptr);
             let ignored = f3.new_val(Ty::I64);
             f3.params = vec![(AbiReg::Gpr(0), Ty::I64, sz)];
             f3.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Ext(imp_malloc),
-                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, ptr)],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
+                mk_call(CallTarget::Ext(imp_malloc), vec![(AbiReg::Gpr(0), Ty::I64, sz)], vec![(AbiReg::Gpr(0), Ty::Ptr, ptr)]),
                 Inst::SlotStore { ty: Ty::Ptr, slot: s_tmp, off: 0, val: ptr },
                 Inst::SlotCopy { dst_slot: s_esc, dst_off: 0, src_slot: s_tmp, src_off: 0, len: 8 },
                 Inst::StackAddr { dst: sa, slot: s_esc, off: 0 },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Ext(imp_iter_next),
-                    args: vec![(AbiReg::Gpr(0), Ty::Ptr, sa)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::I64, ignored)],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
+                mk_call(CallTarget::Ext(imp_iter_next), vec![(AbiReg::Gpr(0), Ty::Ptr, sa)], vec![(AbiReg::Gpr(0), Ty::I64, ignored)]),
             ];
             f3.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, ptr)]);
         }
-
         let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3), None];
         let (attrs, _, _) = analyze_and_prune_tracking_opts(&mut fns, &m, true);
-
         assert!(attrs[0].arg_no_capture(0), "untouched Gpr(0) proves full alias analysis ran");
         assert!(!attrs[0].arg_no_capture(2), "1-hop SlotCopy into escaped slot MUST clear no_capture on Gpr(2)");
         assert!(!attrs[0].arg_readonly(2), "1-hop SlotCopy into escaped slot MUST clear arg_readonly on Gpr(2)");
-        assert_eq!(
-            attrs[0].arg_access_max_bytes(2),
-            None,
-            "1-hop SlotCopy into escaped slot MUST leave arg_access_max_bytes(2) unbounded (None), not Some(0)!"
-        );
-
-        assert!(
-            !attrs[1].arg_no_capture(2),
-            "2-hop SlotCopy into StackAddr-escaped slot MUST clear no_capture on Gpr(2)"
-        );
+        assert_eq!(attrs[0].arg_access_max_bytes(2), None, "1-hop SlotCopy into escaped slot MUST leave arg_access_max_bytes(2) unbounded (None), not Some(0)!");
+        assert!(!attrs[1].arg_no_capture(2), "2-hop SlotCopy into StackAddr-escaped slot MUST clear no_capture on Gpr(2)" );
         assert_eq!(attrs[1].arg_access_max_bytes(2), None);
-
-        assert!(
-            !attrs[3].returns_fresh_alloc(),
-            "fresh _malloc ptr copied via SlotStore->SlotCopy(escaped)->Call MUST NOT infer RET_FRESH!"
-        );
-
+        assert!(!attrs[3].returns_fresh_alloc(), "fresh _malloc ptr copied via SlotStore->SlotCopy(escaped)->Call MUST NOT infer RET_FRESH!" );
         let caller = fns[2].as_mut().unwrap();
         let _ = crate::mem_opt::run_with_attrs(caller, Some(&attrs));
         caller.verify().unwrap();
         let kept_0 = caller.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotStore { off: 0, .. }));
         let kept_8 = caller.blocks[0].insts.iter().any(|i| matches!(i, Inst::SlotStore { off: 8, .. }));
-        assert!(
-            kept_0 && kept_8,
-            "DSE MUST preserve caller's &[&buf] SlotStores (off 0 & 8) before calling f0:\n{}",
-            crate::dump::text(caller)
-        );
+        assert!(kept_0 && kept_8, "DSE MUST preserve caller's &[&buf] SlotStores (off 0 & 8) before calling f0:\n{}", crate::dump::text(caller));
     }
 
     /// Wave 124:
@@ -6893,60 +5689,31 @@ mod tests {
         let imp_slab_alloc = m.import("_concorde_slab_alloc").0;
         let imp_slab_dealloc = m.import("_concorde_slab_dealloc").0;
         let imp_resume = m.import("_Unwind_Resume").0;
-
-        // f0: calls `_concorde_slab_alloc` & `_concorde_slab_dealloc` with dead lpads -> BOTH lpads pruned, NO_UNWIND!
         let mut f0 = SsaFn::new(0, "_w124_slab_lpad_prune".into());
         {
-            let b0 = f0.new_block();
-            let b1 = f0.new_block();
-            let b2 = f0.new_block();
-            let b_lp = f0.new_block();
+            let [b0, b1, b2, b_lp] = new_blocks(&mut f0);
             let p = f0.new_val(Ty::Ptr);
-            let sz = f0.new_val(Ty::I64);
-            let al = f0.new_val(Ty::I64);
+            let [sz, al] = new_vals(&mut f0, Ty::I64);
             let q = f0.new_val(Ty::Ptr);
             f0.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, sz)];
             f0.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
                 Inst::Param { dst: sz, ty: Ty::I64, reg: AbiReg::Gpr(1) },
                 Inst::Const { dst: al, ty: Ty::I64, val: 8 },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Ext(imp_slab_alloc),
-                    args: vec![(AbiReg::Gpr(0), Ty::I64, sz), (AbiReg::Gpr(1), Ty::I64, al)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::Ptr, q)],
-                    lpad: Some(b_lp),
-                    lpad_catch: false,
-                })),
+                mk_call_lp(CallTarget::Ext(imp_slab_alloc), vec![(AbiReg::Gpr(0), Ty::I64, sz), (AbiReg::Gpr(1), Ty::I64, al)], vec![(AbiReg::Gpr(0), Ty::Ptr, q)], b_lp, false),
             ];
             f0.blocks[b0.index()].term = Terminator::Jump(b1);
-            f0.blocks[b1.index()].insts = vec![Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(imp_slab_dealloc),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, sz), (AbiReg::Gpr(2), Ty::I64, al)],
-                rets: vec![],
-                lpad: Some(b_lp),
-                lpad_catch: false,
-            }))];
+            f0.blocks[b1.index()].insts = vec![mk_call_lp(CallTarget::Ext(imp_slab_dealloc), vec![(AbiReg::Gpr(0), Ty::Ptr, p), (AbiReg::Gpr(1), Ty::I64, sz), (AbiReg::Gpr(2), Ty::I64, al)], vec![], b_lp, false)];
             f0.blocks[b1.index()].term = Terminator::Jump(b2);
             f0.blocks[b2.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, q)]);
-            f0.blocks[b_lp.index()].insts = vec![Inst::Call(Box::new(CallInfo {
-                target: CallTarget::Ext(imp_resume),
-                args: vec![(AbiReg::Gpr(0), Ty::Ptr, p)],
-                rets: vec![],
-                lpad: None,
-                lpad_catch: false,
-            }))];
+            f0.blocks[b_lp.index()].insts = vec![mk_call(CallTarget::Ext(imp_resume), vec![(AbiReg::Gpr(0), Ty::Ptr, p)], vec![])];
             f0.blocks[b_lp.index()].term = Terminator::Trap;
         }
-
-        // f1 (`TaggedPtr` read-only untag `(p & !7)` -> `Load`): preserves `no_capture(0)` + `arg_readonly(0)`,
-        // keeps `arg_access_max_bytes(0) == None`!
         let mut f1 = SsaFn::new(1, "_w124_tagged_ptr_read".into());
         {
             let b0 = f1.new_block();
-            let p = f1.new_val(Ty::I64);
-            let untagged = f1.new_val(Ty::I64);
-            let uptr = f1.new_val(Ty::Ptr);
-            let loaded = f1.new_val(Ty::I64);
+            let [p, untagged] = new_vals(&mut f1, Ty::I64);
+            let (uptr, loaded) = (f1.new_val(Ty::Ptr), f1.new_val(Ty::I64));
             f1.params = vec![(AbiReg::Gpr(0), Ty::I64, p)];
             f1.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -6956,28 +5723,18 @@ mod tests {
             ];
             f1.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, loaded)]);
         }
-
-        // f2 (negative guard: returns `(p & !7)` -> MUST clear `no_capture(0)`!):
         let mut f2 = SsaFn::new(2, "_w124_tagged_ptr_return_escapes".into());
         {
             let b0 = f2.new_block();
-            let p = f2.new_val(Ty::I64);
-            let untagged = f2.new_val(Ty::I64);
+            let [p, untagged] = new_vals(&mut f2, Ty::I64);
             f2.params = vec![(AbiReg::Gpr(0), Ty::I64, p)];
-            f2.blocks[b0.index()].insts = vec![
-                Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-                Inst::IntBinImm { dst: untagged, ty: Ty::I64, op: IntBinOp::And, lhs: p, imm: !7u64 },
-            ];
+            f2.blocks[b0.index()].insts = vec![Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) }, Inst::IntBinImm { dst: untagged, ty: Ty::I64, op: IntBinOp::And, lhs: p, imm: !7u64 }];
             f2.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, untagged)]);
         }
-
-        // f3 (negative guard: stores `(p | 1)` into `[out]` -> MUST clear `no_capture(0)`!):
         let mut f3 = SsaFn::new(3, "_w124_tagged_ptr_store_escapes".into());
         {
             let b0 = f3.new_block();
-            let p = f3.new_val(Ty::I64);
-            let out = f3.new_val(Ty::Ptr);
-            let tagged = f3.new_val(Ty::I64);
+            let (p, out, tagged) = (f3.new_val(Ty::I64), f3.new_val(Ty::Ptr), f3.new_val(Ty::I64));
             f3.params = vec![(AbiReg::Gpr(0), Ty::I64, p), (AbiReg::Gpr(1), Ty::Ptr, out)];
             f3.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: p, ty: Ty::I64, reg: AbiReg::Gpr(0) },
@@ -6987,24 +5744,15 @@ mod tests {
             ];
             f3.blocks[b0.index()].term = Terminator::Ret(vec![]);
         }
-
         let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3)];
         let (attrs, pruned, _) = analyze_and_prune_tracking_opts(&mut fns, &m, true);
-
         assert_eq!(pruned, 2, "both _concorde_slab_alloc and _concorde_slab_dealloc dead lpads must prune");
         assert!(attrs[0].is_nounwind(), "slab alloc+dealloc wrapper must infer NO_UNWIND");
-        // Once the dead `_Unwind_Resume(p)` lpad is pruned, re-running alias analysis proves `no_capture(0)`!
         let (attrs_post, _, _) = analyze_and_prune_tracking_opts(&mut fns, &m, true);
         assert!(attrs_post[0].arg_no_capture(0), "_concorde_slab_dealloc must preserve arg_no_capture(0)");
-
         assert!(attrs[1].arg_no_capture(0), "TaggedPtr read-only untag (p & !7) -> Load must preserve no_capture(0)");
         assert!(attrs[1].arg_readonly(0), "TaggedPtr read-only untag (p & !7) -> Load must preserve arg_readonly(0)");
-        assert_eq!(
-            attrs[1].arg_access_max_bytes(0),
-            None,
-            "untagged Load(p & !7) has unknown offset and must leave arg_access_max_bytes(0) unbounded"
-        );
-
+        assert_eq!(attrs[1].arg_access_max_bytes(0), None, "untagged Load(p & !7) has unknown offset and must leave arg_access_max_bytes(0) unbounded");
         assert!(!attrs[2].arg_no_capture(0), "returning (p & !7) MUST clear no_capture(0)");
         assert!(!attrs[3].arg_no_capture(0), "storing (p | 1) to memory MUST clear no_capture(0)");
     }
@@ -7023,18 +5771,14 @@ mod tests {
         m.n_funcs = 6;
         let imp_multi3 = m.import("___multi3").0;
         let imp_udivti3 = m.import("___udivti3").0;
-
-        // f0: `PtrIdx(Rodata, idx) -> Load` + `StackAddr -> PtrIdx -> Store/Load` + `MemCpy(stack, rodata, 16)` -> PURE!
         let mut f0 = SsaFn::new(0, "rodata_stack_lut".into());
         {
             let b0 = f0.new_block();
             let s = f0.new_slot(32, 8, 0);
             let idx = f0.new_val(Ty::I64);
-            let ro = f0.new_val(Ty::Ptr);
-            let ro_p = f0.new_val(Ty::Ptr);
+            let [ro, ro_p] = new_vals(&mut f0, Ty::Ptr);
             let lv = f0.new_val(Ty::I64);
-            let sp = f0.new_val(Ty::Ptr);
-            let sp_i = f0.new_val(Ty::Ptr);
+            let [sp, sp_i] = new_vals(&mut f0, Ty::Ptr);
             let rv = f0.new_val(Ty::I64);
             f0.params = vec![(AbiReg::Gpr(0), Ty::I64, idx)];
             f0.blocks[b0.index()].insts = vec![
@@ -7050,68 +5794,40 @@ mod tests {
             ];
             f0.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rv)]);
         }
-
-        // f1: calls `___multi3` -> PURE | NO_MEM!
         let mut f1 = SsaFn::new(1, "mul_i128".into());
         {
             let b0 = f1.new_block();
-            let a = f1.new_val(Ty::I64);
-            let r = f1.new_val(Ty::I64);
+            let [a, r] = new_vals(&mut f1, Ty::I64);
             f1.params = vec![(AbiReg::Gpr(0), Ty::I64, a)];
             f1.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Ext(imp_multi3),
-                    args: vec![(AbiReg::Gpr(0), Ty::I64, a)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r)],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
+                mk_call(CallTarget::Ext(imp_multi3), vec![(AbiReg::Gpr(0), Ty::I64, a)], vec![(AbiReg::Gpr(0), Ty::I64, r)]),
             ];
             f1.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
         }
-
-        // f2: calls `___udivti3` -> NO_UNWIND | READ_ONLY | NO_MEM, NOT PURE!
         let mut f2 = SsaFn::new(2, "div_i128".into());
         {
             let b0 = f2.new_block();
-            let a = f2.new_val(Ty::I64);
-            let r = f2.new_val(Ty::I64);
+            let [a, r] = new_vals(&mut f2, Ty::I64);
             f2.params = vec![(AbiReg::Gpr(0), Ty::I64, a)];
             f2.blocks[b0.index()].insts = vec![
                 Inst::Param { dst: a, ty: Ty::I64, reg: AbiReg::Gpr(0) },
-                Inst::Call(Box::new(CallInfo {
-                    target: CallTarget::Ext(imp_udivti3),
-                    args: vec![(AbiReg::Gpr(0), Ty::I64, a)],
-                    rets: vec![(AbiReg::Gpr(0), Ty::I64, r)],
-                    lpad: None,
-                    lpad_catch: false,
-                })),
+                mk_call(CallTarget::Ext(imp_udivti3), vec![(AbiReg::Gpr(0), Ty::I64, a)], vec![(AbiReg::Gpr(0), Ty::I64, r)]),
             ];
             f2.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r)]);
         }
-
-        // f3: `VecStore(Gpr(0), 0, VecConst(0, 0))` -> WRITES_G0_G8_ONLY & arg_write_max_bytes(0) == Some(16)!
         let mut f3 = SsaFn::new(3, "zero_self_16b".into());
         {
             let b0 = f3.new_block();
-            let p = f3.new_val(Ty::Ptr);
-            let z = f3.new_val(Ty::V128);
+            let (p, z) = (f3.new_val(Ty::Ptr), f3.new_val(Ty::V128));
             f3.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p)];
-            f3.blocks[b0.index()].insts = vec![
-                Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
-                Inst::VecConst { dst: z, lo: 0, hi: 0 },
-                Inst::VecStore { ptr: p, off: 0, val: z },
-            ];
+            f3.blocks[b0.index()].insts = vec![Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) }, Inst::VecConst { dst: z, lo: 0, hi: 0 }, Inst::VecStore { ptr: p, off: 0, val: z }];
             f3.blocks[b0.index()].term = Terminator::Ret(vec![]);
         }
-
-        // f4: `VecStore(Gpr(1), 0, VecConst(0, 0))` -> must NOT infer WRITES_G0_G8_ONLY!
         let mut f4 = SsaFn::new(4, "zero_arg1_16b".into());
         {
             let b0 = f4.new_block();
-            let p0 = f4.new_val(Ty::Ptr);
-            let p1 = f4.new_val(Ty::Ptr);
+            let [p0, p1] = new_vals(&mut f4, Ty::Ptr);
             let z = f4.new_val(Ty::V128);
             f4.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p0), (AbiReg::Gpr(1), Ty::Ptr, p1)];
             f4.blocks[b0.index()].insts = vec![
@@ -7122,18 +5838,12 @@ mod tests {
             ];
             f4.blocks[b0.index()].term = Terminator::Ret(vec![]);
         }
-
-        // f5: `core::hint::black_box` shape (`AtomicLoad` from local stack + `Store` to local stack) ->
-        // MUST NEVER infer `READ_ONLY`, `NO_MEM`, `PURE`, or `WRITES_G0_G8_ONLY` (prevents LICM/DCE from
-        // hoisting or deleting work across `black_box` or `ptr::read_volatile`!).
         let mut f5 = SsaFn::new(5, "black_box_barrier".into());
         {
             let b0 = f5.new_block();
-            let s_src = f5.new_slot(16, 8, 0);
-            let s_dst = f5.new_slot(16, 8, 16);
+            let (s_src, s_dst) = (f5.new_slot(16, 8, 0), f5.new_slot(16, 8, 16));
             let x = f5.new_val(Ty::I64);
-            let p_src = f5.new_val(Ty::Ptr);
-            let p_dst = f5.new_val(Ty::Ptr);
+            let [p_src, p_dst] = new_vals(&mut f5, Ty::Ptr);
             let v = f5.new_val(Ty::I64);
             f5.params = vec![(AbiReg::Gpr(0), Ty::I64, x)];
             f5.blocks[b0.index()].insts = vec![
@@ -7146,10 +5856,8 @@ mod tests {
             ];
             f5.blocks[b0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, v)]);
         }
-
         let mut fns = vec![Some(f0), Some(f1), Some(f2), Some(f3), Some(f4), Some(f5)];
         let (attrs, _, _) = analyze_and_prune_tracking_opts(&mut fns, &m, true);
-
         assert!(attrs[0].is_pure() && attrs[0].is_nomem() && attrs[0].is_readonly(), "rodata PtrIdx + local stack ops must infer PURE");
         assert!(attrs[1].is_pure() && attrs[1].is_nomem(), "___multi3 wrapper must infer PURE | NO_MEM");
         assert!(attrs[2].is_nounwind() && attrs[2].is_readonly() && attrs[2].is_nomem(), "___udivti3 wrapper must infer NO_UNWIND | READ_ONLY | NO_MEM");

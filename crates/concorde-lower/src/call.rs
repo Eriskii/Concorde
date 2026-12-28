@@ -2080,6 +2080,7 @@ impl Fx<'_, '_, '_> {
                     self.cx.sh.mark_virt_called(method);
                     Key::new(kind::VIRT, def, args)
                 }
+                Instance::Shim { args, builtin: "coroutine", .. } => self.cx.coro_key(args[0], kind::CORO_SHIM),
                 other => return Err(format!("fn pointer to {other:?}")),
             }
         };

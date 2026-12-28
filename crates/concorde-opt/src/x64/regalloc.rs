@@ -115,7 +115,8 @@ fn inst_preserves_flags_x64(inst: &X64Inst) -> bool {
         | X64Inst::VecExtract { .. }
         | X64Inst::VecInsert { .. }
         | X64Inst::VecTbl { .. }
-        | X64Inst::VecUnpackLo64 { .. } => true,
+        | X64Inst::VecUnpackLo64 { .. }
+        | X64Inst::VecRot32Imm16 { .. } => true,
         _ => false,
     }
 }
@@ -320,6 +321,7 @@ fn for_each_phys_use(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
         | X64Inst::FltToInt { src, .. }
         | X64Inst::FpCvt { src, .. }
         | X64Inst::VecUn { src, .. }
+        | X64Inst::VecRot32Imm16 { src, .. }
         | X64Inst::VecExtract { vec: src, .. }
         | X64Inst::VecReduceAdd { vec: src, .. }
         | X64Inst::VecAnyTrue { vec: src, .. }
@@ -442,7 +444,8 @@ fn for_each_phys_def(inst: &X64Inst, mut f: impl FnMut(bool, u8)) {
         | X64Inst::VecBlendv { dst, .. }
         | X64Inst::VecInsert { dst, .. }
         | X64Inst::VecTbl { dst, .. }
-        | X64Inst::VecUnpackLo64 { dst, .. } => {
+        | X64Inst::VecUnpackLo64 { dst, .. }
+        | X64Inst::VecRot32Imm16 { dst, .. } => {
             if dst.is_phys() {
                 f(false, dst.phys_num());
             }
@@ -4086,6 +4089,10 @@ fn rewrite_inst(
                 X64Inst::VecUnpackLo64 { dst: d, lo: d, hi: h_phys }
             }
         }
+        X64Inst::VecRot32Imm16 { dst, src } => {
+            let s = cx.r(src);
+            X64Inst::VecRot32Imm16 { dst: cx.w(dst), src: s }
+        }
 
         // ---- Calls & Control Flow ----
         X64Inst::Call { target: X64CallTarget::Indirect(v), .. } => {
@@ -4172,24 +4179,7 @@ mod tests {
     use crate::x64::mir::{X64Block, X64Cc};
 
     fn empty_fn() -> X64Func {
-        X64Func {
-            func_id: 0,
-            blocks: Vec::new(),
-            vreg_class: Vec::new(),
-            vreg_hint: Vec::new(),
-            slots: Vec::new(),
-            slot_offs: Vec::new(),
-            out_args: 0,
-            has_calls: false,
-            uses_fp: false,
-            frame_bytes: 0,
-            local_bytes: 0,
-            saved_gpr_mask: 0,
-            has_fp: false,
-            frameless: false,
-            pinned_entry_gpr_mask: 0,
-            features: super::super::X64Features::LINUX,
-        }
+        X64Func { frameless: false, ..X64Func::test_new(0, Vec::new(), super::super::X64Features::LINUX) }
     }
 
     fn assert_all_phys_and_tied(mf: &X64Func) {
@@ -4303,8 +4293,7 @@ mod tests {
             is_cold: true,
         });
         // bb2 (hot): `sh = x << y; q = sh / y`
-        mf.blocks.push(X64Block {
-            insts: vec![
+        mf.blocks.push(X64Block::test_new(vec![
                 X64Inst::Mov { dst: X64Reg::phys(RCX), src: y, class: X64RegClass::Gpr },
                 X64Inst::ShiftCl { dst: sh, is64: true, op: crate::x64::mir::X64ShiftOp::Shl, lhs: x },
                 X64Inst::Mov { dst: X64Reg::phys(RAX), src: sh, class: X64RegClass::Gpr },
@@ -4312,11 +4301,7 @@ mod tests {
                 X64Inst::Mov { dst: q, src: X64Reg::phys(RAX), class: X64RegClass::Gpr },
                 X64Inst::Mov { dst: X64Reg::phys(RAX), src: q, class: X64RegClass::Gpr },
                 X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        });
+            ]));
 
         assert!(allocate(&mut mf));
         assert_all_phys_and_tied(&mf);
@@ -4421,19 +4406,14 @@ mod tests {
         let x = mf.new_vreg(X64RegClass::Gpr);
         let z = mf.new_vreg(X64RegClass::Gpr);
         let out = mf.new_vreg(X64RegClass::Gpr);
-        mf.blocks.push(X64Block {
-            insts: vec![
+        mf.blocks.push(X64Block::test_new(vec![
                 X64Inst::Mov { dst: x, src: X64Reg::phys(RDI), class: X64RegClass::Gpr },
                 X64Inst::MovImm { dst: z, is64: true, val: 0 },
                 X64Inst::CmpImm { is64: true, lhs: x, imm: 5 },
                 X64Inst::CMov { dst: out, is64: true, cc: X64Cc::G, fval: z, tval: x },
                 X64Inst::Mov { dst: X64Reg::phys(RAX), src: out, class: X64RegClass::Gpr },
                 X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        });
+            ]));
 
         assert!(allocate(&mut mf));
         assert_all_phys_and_tied(&mf);
@@ -4510,7 +4490,7 @@ mod tests {
             }
             b2_insts.push(X64Inst::Mov { dst: X64Reg::phys(RAX), src: acc, class: X64RegClass::Gpr });
             b2_insts.push(X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 });
-            mf.blocks.push(X64Block { insts: b2_insts, succs: vec![], loop_depth: 0, is_cold: false });
+            mf.blocks.push(X64Block::test_new(b2_insts));
             mf
         };
 
@@ -4692,8 +4672,7 @@ mod tests {
         let zero32 = mf.new_vreg(X64RegClass::Gpr);
         let ptr = mf.new_vreg(X64RegClass::Gpr);
         let res = mf.new_vreg(X64RegClass::Gpr);
-        mf.blocks.push(X64Block {
-            insts: vec![
+        mf.blocks.push(X64Block::test_new(vec![
                 X64Inst::Mov { dst: base, src: X64Reg::phys(RDI), class: X64RegClass::Gpr },
                 X64Inst::Mov { dst: len, src: X64Reg::phys(RSI), class: X64RegClass::Gpr },
                 X64Inst::MovImm { dst: zero, is64: true, val: 0 },
@@ -4703,11 +4682,7 @@ mod tests {
                 X64Inst::CMov { dst: res, is64: true, cc: crate::x64::mir::X64Cc::Ae, fval: zero32, tval: ptr },
                 X64Inst::Mov { dst: X64Reg::phys(RAX), src: res, class: X64RegClass::Gpr },
                 X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        });
+            ]));
         assert!(allocate(&mut mf));
         assert_all_phys_and_tied(&mf);
         assert_eq!(
@@ -4728,19 +4703,14 @@ mod tests {
         let fval = mf.new_vreg(X64RegClass::Xmm);
         let zvec = mf.new_vreg(X64RegClass::Xmm);
         let dst = mf.new_vreg(X64RegClass::Xmm);
-        mf.blocks.push(X64Block {
-            insts: vec![
+        mf.blocks.push(X64Block::test_new(vec![
                 X64Inst::Mov { dst: mask, src: X64Reg::phys(0), class: X64RegClass::Xmm },
                 X64Inst::Mov { dst: fval, src: X64Reg::phys(1), class: X64RegClass::Xmm },
                 X64Inst::VecConst { dst: zvec, all_ones: false },
                 X64Inst::VecBsl { dst, mask, tval: zvec, fval },
                 X64Inst::Mov { dst: X64Reg::phys(0), src: dst, class: X64RegClass::Xmm },
                 X64Inst::Ret { ret_gpr_mask: 0, ret_xmm_mask: 1 },
-            ],
-            succs: vec![],
-            loop_depth: 0,
-            is_cold: false,
-        });
+            ]));
         assert!(allocate(&mut mf));
         assert_all_phys_and_tied(&mf);
         assert_eq!(mf.frame_bytes, 0, "frameless VecBsl must not allocate emergency stack frame: {:?}", mf.blocks[0].insts);
@@ -4795,7 +4765,7 @@ mod tests {
             }
             bi.push(X64Inst::Mov { dst: X64Reg::phys(RAX), src: acc, class: X64RegClass::Gpr });
             bi.push(X64Inst::Ret { ret_gpr_mask: 1 << RAX, ret_xmm_mask: 0 });
-            mf.blocks.push(X64Block { insts: bi, succs: vec![], loop_depth: 0, is_cold: false });
+            mf.blocks.push(X64Block::test_new(bi));
         }
 
         assert!(allocate(&mut mf));
@@ -4848,7 +4818,7 @@ mod tests {
             arg_gpr_mask: 1 << RDI,
             arg_xmm_mask: 0,
         });
-        mf_tc.blocks.push(X64Block { insts: t0, succs: vec![], loop_depth: 0, is_cold: false });
+        mf_tc.blocks.push(X64Block::test_new(t0));
         assert!(allocate(&mut mf_tc));
         assert_all_phys_and_tied(&mf_tc);
         assert_eq!(super::super::check::dead_after_terminator(&mf_tc), None);

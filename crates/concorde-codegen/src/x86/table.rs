@@ -1913,6 +1913,14 @@ fn build_tables() -> X86Tables {
         cmpge.slice(&[0x66, 0x0F, 0xEF, 0xC1]); // pxor xmm0, xmm1 (!(b >s a))
         cmpge.stf_rsp(0, true, S_D);
         b.def(OP_SIMD64, TY_I64, 3, cmpge);
+
+        // 128-bit SSSE3 `pshufb` (`OP_SIMD64`, `ty = TY_I128`, `sub = 0`): `_mm_shuffle_epi8(a, b)`!
+        let mut pshufb = XAsm::new();
+        pshufb.b(0xF3).slice(&[0x0F, 0x6F]).mem_rsp_hole(0, S_A); // movdqu xmm0, [rsp + S_A]
+        pshufb.b(0xF3).slice(&[0x0F, 0x6F]).mem_rsp_hole(1, S_B); // movdqu xmm1, [rsp + S_B]
+        pshufb.slice(&[0x66, 0x0F, 0x38, 0x00, 0xC1]); // pshufb xmm0, xmm1
+        pshufb.b(0xF3).slice(&[0x0F, 0x7F]).mem_rsp_hole(0, S_D); // movdqu [rsp + S_D], xmm0
+        b.def(OP_SIMD64, TY_I128, 0, pshufb);
     }
 
     let lut_u32 = b.lut.chunks_exact(2).map(|c| (c[0] as u32) | ((c[1] as u32) << 16)).collect();

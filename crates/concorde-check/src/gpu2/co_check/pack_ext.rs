@@ -30,6 +30,8 @@ impl Packer<'_> {
                 let rr = self.b.res[n as usize];
                 if rr != 0 && res::class(rr) == res::DEF {
                     self.pack_pat_def(n, t, res::payload(rr))?;
+                } else if rr != 0 && matches!(res::class(rr), res::SELF_TY_ALIAS | res::SELF_CTOR) {
+                    return None;
                 } else {
                     self.pairs.push((t, self.pexp_var[n as usize], 0));
                 }

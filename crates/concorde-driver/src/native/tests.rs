@@ -273,6 +273,18 @@ fn finds_elf_libraries_as_a_linker_does() {
     assert_eq!((found.files.len(), found.sonames), (0, toks(&["libresolv.so.2", "libstdc++.so.6"])));
     let musl = find_elf_libs(TargetSpec::AARCH64_UNKNOWN_LINUX_MUSL, &toks(&["resolv"]), &dirs, false);
     assert_eq!(musl, Ok(ElfLibs::default()));
+    // Android NDK/Bionic system libs and standard dynamic sonames (`liblog.so`, `libandroid.so`, `libvulkan.so`, etc.).
+    let android = find_elf_libs(
+        TargetSpec::AARCH64_LINUX_ANDROID,
+        &toks(&["c", "m", "dl", "log", "android", "vulkan", "EGL", "GLESv3", "z"]),
+        &[],
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        (android.files.len(), android.sonames),
+        (0, toks(&["liblog.so", "libandroid.so", "libvulkan.so", "libEGL.so", "libGLESv3.so", "libz.so"]))
+    );
 
     // What is missing is named, all of it, with the files that did not fit.
     let err = find(&["foo", "gone", "static=late2", "x64", "script"], false).unwrap_err();

@@ -594,20 +594,9 @@ fn run_impl<R: Send, S: Fn(&Expander, Option<u16>) -> R + Sync, H: FnOnce(Front,
     let (non_std_toks, non_std_nodes, eager_non_std_toks, eager_non_std_nodes): (usize, usize, usize, usize) =
         if opts.lazy_std_bodies {
             let std_n = concorde_load::graph::STD_GRAPH.len();
-            let user_ld = if lazy_libs_on { ld.crates.iter().rposition(|c| c.user) } else { None };
+            let user_ld = lazy_libs_on.then(|| ld.crates.iter().rposition(|c| c.user)).flatten();
             let is_lazy_ld: Vec<bool> = (0..ld.crates.len())
-                .map(|ld_u| {
-                    if ld_u < std_n {
-                        return true;
-                    }
-                    if !lazy_libs_on || user_ld == Some(ld_u) {
-                        return false;
-                    }
-                    if opts.pm_host_crates.iter().any(|&lib| ld_u == std_n + lib) {
-                        return false;
-                    }
-                    ld.files.get(ld.crates[ld_u].root_file as usize).is_some_and(|f| in_registry(&f.path))
-                })
+                .map(|ld_u| is_lazy_loaded_crate(opts, &ld, std_n, lazy_libs_on, user_ld, ld_u))
                 .collect();
             let sizes = ld.size();
             ld.files.iter().enumerate().filter(|(_, f)| (f.crate_id as usize) >= std_n).fold(
@@ -1122,6 +1111,24 @@ pub(crate) fn in_registry(root: &std::path::Path) -> bool {
     false
 }
 
+#[inline]
+fn is_lazy_loaded_crate(
+    opts: &Options,
+    ld: &Loaded,
+    std_n: usize,
+    lazy_libs: bool,
+    user_ld: Option<usize>,
+    ld_u: usize,
+) -> bool {
+    if ld_u < std_n {
+        return true;
+    }
+    lazy_libs
+        && user_ld != Some(ld_u)
+        && !opts.pm_host_crates.iter().any(|&lib| ld_u == std_n + lib)
+        && ld.crates.get(ld_u).and_then(|cr| ld.files.get(cr.root_file as usize)).is_some_and(|f| in_registry(&f.path))
+}
+
 /// Mask of expander crates eligible for selective lazy body skipping (`Options::lazy_std_bodies`): always includes
 /// std-graph crates (`0..STD_GRAPH.len()`), and on decoupled builds with a user crate also includes non-user,
 /// non-proc-macro-host Cargo registry dependencies (`in_registry`) so 100–450-crate workspaces skip eagerly parsing,
@@ -1135,25 +1142,9 @@ pub(crate) fn lazy_std_crates(opts: &Options, ld: &Loaded, map: &CrateMap, n_cra
     let std_n = concorde_load::graph::STD_GRAPH.len();
     let lazy_libs = lazy_lib_bodies_enabled(opts);
     // The crate under compilation is always the last `user == true` crate in `ld.crates` (`test_harness` invariant).
-    let user_ld = if lazy_libs { ld.crates.iter().rposition(|c| c.user) } else { None };
+    let user_ld = lazy_libs.then(|| ld.crates.iter().rposition(|c| c.user)).flatten();
     (0..n_crates)
-        .map(|c| {
-            let Some(&ld_c) = map.to_load.get(c) else { return false };
-            let ld_u = ld_c as usize;
-            if ld_u < std_n {
-                return true;
-            }
-            if !lazy_libs || user_ld == Some(ld_u) {
-                return false;
-            }
-            if opts.pm_host_crates.iter().any(|&lib| ld_u == std_n + lib) {
-                return false;
-            }
-            ld.crates
-                .get(ld_u)
-                .and_then(|cr| ld.files.get(cr.root_file as usize))
-                .is_some_and(|f| in_registry(&f.path))
-        })
+        .map(|c| map.to_load.get(c).is_some_and(|&ld_c| is_lazy_loaded_crate(opts, ld, std_n, lazy_libs, user_ld, ld_c as usize)))
         .collect()
 }
 

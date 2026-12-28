@@ -149,7 +149,8 @@ impl CfgSet {
 
     /// The cfgs every crate has on `target`.
     pub fn for_target(target: TargetSpec) -> Self {
-        static BASE: [std::sync::OnceLock<CfgSet>; 7] = [const { std::sync::OnceLock::new() }; 7];
+        static BASE: [std::sync::OnceLock<CfgSet>; TargetSpec::ALL.len()] =
+            [const { std::sync::OnceLock::new() }; TargetSpec::ALL.len()];
         BASE[target.index()]
             .get_or_init(|| {
                 let mut s = CfgSet::new();
@@ -163,7 +164,8 @@ impl CfgSet {
 
     /// The target cfgs plus `DEBUG_CFG`.
     pub fn for_target_debug(target: TargetSpec) -> Self {
-        static BASE_DEBUG: [std::sync::OnceLock<CfgSet>; 7] = [const { std::sync::OnceLock::new() }; 7];
+        static BASE_DEBUG: [std::sync::OnceLock<CfgSet>; TargetSpec::ALL.len()] =
+            [const { std::sync::OnceLock::new() }; TargetSpec::ALL.len()];
         BASE_DEBUG[target.index()]
             .get_or_init(|| {
                 let mut s = Self::for_target(target);
@@ -243,5 +245,11 @@ mod tests {
         assert!(s.contains(b"target_abi", Some(b"")));
         assert!(!s.contains(b"debug_assertions", None));
         assert!(s.contains(b"target_has_atomic", None) && s.contains(b"target_has_atomic", Some(b"ptr")));
+        for &t in TargetSpec::ALL {
+            let rel = CfgSet::for_target(t);
+            let dbg = CfgSet::for_target_debug(t);
+            assert!(rel.contains(b"target_os", Some(t.os.as_str().as_bytes())));
+            assert!(dbg.contains(b"debug_assertions", None));
+        }
     }
 }

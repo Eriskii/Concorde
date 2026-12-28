@@ -30,6 +30,9 @@ pub const SIG_BIT: u32 = 1 << 31;
 /// `args[0]` of an `ANON_CONST` instance with this bit names the operand of a promoted `&` in a body (rustc's promoted
 /// constant): its value after its adjustments (`Fx::promoted_const`).
 pub const PROMOTED_BIT: u32 = 1 << 30;
+/// `args[0]` of an `ANON_CONST` instance with this bit names a promotable rvalue before its own autoref adjustments
+/// (e.g. `[A, B, C]` in `[A, B, C].iter().cloned()` -> `&'static [T]` in `noq-proto` `SpaceId::iter`).
+pub const PROMOTED_RAW_BIT: u32 = 1 << 29;
 
 /// What const evaluation keeps in a `Cx` from one evaluation to the next. A new scratch module (Metal buffers) and
 /// interpreter stack (8 MiB) per evaluation cost more than most evaluations: the kernel's VM work behind allocating
@@ -266,6 +269,10 @@ impl Cx<'_> {
     /// The value of the promoted operand `node` of `owner`'s body (of type `t`, after adjustments).
     pub fn eval_promoted(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<CVal>> {
         self.eval_anon_tagged(owner, node, PROMOTED_BIT | node, args, t)
+    }
+
+    pub fn eval_promoted_raw(&mut self, owner: u32, node: u32, args: &[u32], t: u32) -> R<Rc<CVal>> {
+        self.eval_anon_tagged(owner, node, PROMOTED_RAW_BIT | node, args, t)
     }
 
     /// The count `_` of an array repeat `[x; _]` (panic_unwind's `private: [ptr::null(); _]`), which the checker leaves
@@ -583,8 +590,8 @@ impl Cx<'_> {
             // `B` pointing back at `A`).
             while statics < self.static_list.len() {
                 let (def, off, t) = self.static_list[statics];
-                // (An extern static's address is no value the data image can hold here.)
-                if self.is_foreign(def) {
+                // (An extern static's address is no value the data image can hold here, except synthetic section bounds.)
+                if self.is_foreign(def) && self.link_section_bound_offset(def).is_none() {
                     return Err(format!("takes the address of extern static {}", self.path(def)));
                 }
                 let len = self.tl(t)?.size;
@@ -787,6 +794,29 @@ impl Cx<'_> {
         {
             self.items[item].kind |= crate::merge::ik::IMMUT;
         }
+        if let Some(s) = self.static_vals.as_mut() {
+            s.insert(def, ());
+        }
+    }
+
+    /// Const-evaluates static `def` into its already-reserved base-data slot `[off..off + size)` without appending
+    /// `CTarget::Own` bytes inside a packed custom `#[link_section]` range (any out-of-line allocations append after).
+    pub(crate) fn static_value_in_place(&mut self, m: &mut ModuleBuf, def: u32, t: u32, off: u32, size: u32) {
+        if self.static_vals.is_none() {
+            return;
+        }
+        let Ok(v) = self.eval_key(Key::item(def, vec![]), t) else { return };
+        if v.bytes.len() != size as usize || !self.placeable(&v) {
+            return;
+        }
+        let o = off as usize;
+        if o + v.bytes.len() > m.data.len() {
+            return;
+        }
+        if self.relocate_into(m, off, &v, false).is_err() {
+            return;
+        }
+        m.data[o..o + v.bytes.len()].copy_from_slice(&v.bytes);
         if let Some(s) = self.static_vals.as_mut() {
             s.insert(def, ());
         }

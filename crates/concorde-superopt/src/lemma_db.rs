@@ -84,10 +84,6 @@ impl BudgetTracker {
         Self { start: Instant::now(), budget }
     }
 
-    /// Creates a finite-budget tracker for `budget`.
-    pub fn finite(budget: Duration) -> Self {
-        Self::new(Some(budget))
-    }
 
     /// Creates an infinite-budget tracker that runs until `SIGINT` / [`request_stop`].
     pub fn infinite() -> Self {
@@ -182,15 +178,6 @@ impl BudgetTracker {
         self.budget
     }
 
-    /// Fraction of budget consumed in `0.0..=1.0` (`0.0` for unlimited budgets).
-    #[inline]
-    pub fn fraction_used(&self) -> f64 {
-        match self.budget {
-            None => 0.0,
-            Some(b) if b.is_zero() => 1.0,
-            Some(b) => (self.start.elapsed().as_secs_f64() / b.as_secs_f64()).clamp(0.0, 1.0),
-        }
-    }
 }
 
 // ============================================================================
@@ -288,17 +275,6 @@ pub struct LemmaKey {
 }
 
 impl LemmaKey {
-    /// Builds the canonical key for `orig` under `prefer_size`.
-    #[inline]
-    pub fn from_prog(orig: &SuperProg, prefer_size: bool) -> Self {
-        let canon = orig.dce();
-        Self {
-            orig_hash: canon.canonical_hash(),
-            ty: canon.ty,
-            n_inputs: canon.n_inputs,
-            prefer_size,
-        }
-    }
 }
 
 /// Single persisted superoptimization lemma mapping an original spec to its best proven rewrite.
@@ -466,11 +442,6 @@ impl LemmaDb {
         if entry.orig == canon { Some(entry) } else { None }
     }
 
-    /// O(1) lookup by precomputed [`LemmaKey`].
-    #[inline]
-    pub fn lookup_by_key(&self, key: LemmaKey) -> Option<&LemmaEntry> {
-        self.entries.get(&key)
-    }
 
     /// Looks up `orig`, increments its hit counter if found, and returns the entry.
     pub fn lookup_and_hit(&mut self, orig: &SuperProg, prefer_size: bool) -> Option<&LemmaEntry> {
@@ -686,9 +657,6 @@ impl CheckpointManager {
         Self { path, interval, last_flush: Instant::now(), flushes: 0 }
     }
 
-    pub fn with_default_interval(path: Option<PathBuf>) -> Self {
-        Self::new(path, Self::DEFAULT_INTERVAL)
-    }
 
     #[inline]
     pub fn path(&self) -> Option<&Path> {

@@ -23,6 +23,34 @@ const fn swar_masks(esz: u32) -> Option<(u64, u64, u32)> {
     }
 }
 
+/// True if `code` terminates or begins a basic block / call boundary (stops intra-block backward def scans).
+#[inline]
+const fn is_bb_barrier(code: u8) -> bool {
+    matches!(
+        code,
+        OP_PROLOGUE
+            | OP_BR
+            | OP_JMPNZ
+            | OP_JMPZ
+            | OP_BR_OVF
+            | OP_JMP_EQ..=OP_JMP_SLE
+            | OP_RET
+            | OP_RETI
+            | OP_TRAP
+            | OP_CALL
+            | OP_CALLIND
+            | OP_CALLEXT
+            | OP_TAILCALL
+            | OP_TAILCALLIND
+    )
+}
+
+/// True if `code` writes its `op.d` frame slot (rather than reading `op.d` as a store address or taking no dest).
+#[inline]
+const fn op_writes_d(code: u8) -> bool {
+    !matches!(code, OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK | OP_STORE | OP_STORE_IDX | OP_MEMCPY)
+}
+
 impl Fx<'_, '_, '_> {
     fn lane(&mut self, p: Pl, i: u64, esz: u32, ety: u8) -> Slot {
         self.ld(p.at(i as u32 * esz), ety)
@@ -39,25 +67,10 @@ impl Fx<'_, '_, '_> {
         let mut mask = if sz >= 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
         for i in (lo..end).rev() {
             let op = ops[i];
+            if is_bb_barrier(op.code) || matches!(op.code, OP_STORE | OP_STORE_IDX | OP_MEMCPY | OP_FRAMEADDR) {
+                return None;
+            }
             match op.code {
-                OP_PROLOGUE
-                | OP_BR
-                | OP_JMPNZ
-                | OP_JMPZ
-                | OP_BR_OVF
-                | OP_JMP_EQ..=OP_JMP_SLE
-                | OP_RET
-                | OP_RETI
-                | OP_TRAP
-                | OP_CALL
-                | OP_CALLIND
-                | OP_CALLEXT
-                | OP_TAILCALL
-                | OP_TAILCALLIND
-                | OP_STORE
-                | OP_STORE_IDX
-                | OP_MEMCPY
-                | OP_FRAMEADDR => return None,
                 OP_CONST if op.d == slot && (1u32 << TY_LOG2[op.ty as usize]) >= sz => {
                     return Some(((op.a as u64) | ((op.b as u64) << 32)) & mask);
                 }
@@ -122,25 +135,10 @@ impl Fx<'_, '_, '_> {
                         break;
                     }
                     let op = ops[i];
+                    if is_bb_barrier(op.code) || matches!(op.code, OP_STORE | OP_STORE_IDX | OP_MEMCPY | OP_FRAMEADDR) {
+                        return None;
+                    }
                     match op.code {
-                        OP_PROLOGUE
-                        | OP_BR
-                        | OP_JMPNZ
-                        | OP_JMPZ
-                        | OP_BR_OVF
-                        | OP_JMP_EQ..=OP_JMP_SLE
-                        | OP_RET
-                        | OP_RETI
-                        | OP_TRAP
-                        | OP_CALL
-                        | OP_CALLIND
-                        | OP_CALLEXT
-                        | OP_TAILCALL
-                        | OP_TAILCALLIND
-                        | OP_STORE
-                        | OP_STORE_IDX
-                        | OP_MEMCPY
-                        | OP_FRAMEADDR => return None,
                         OP_CONST => {
                             let d_sz = 1u32 << TY_LOG2[op.ty as usize];
                             let val = (op.a as u64) | ((op.b as u64) << 32);
@@ -228,75 +226,40 @@ impl Fx<'_, '_, '_> {
                 let first = found[0]?;
                 found.iter().all(|&x| x == Some(first)).then_some(first)
             }
-            crate::fx::Base::Ptr(mut ptr_slot) => {
-                let mut add = pl.off as u64;
-                for i in (lo..end).rev() {
-                    let op = ops[i];
-                    match op.code {
-                        OP_PROLOGUE
-                        | OP_BR
-                        | OP_JMPNZ
-                        | OP_JMPZ
-                        | OP_BR_OVF
-                        | OP_JMP_EQ..=OP_JMP_SLE
-                        | OP_RET
-                        | OP_RETI
-                        | OP_TRAP
-                        | OP_CALL
-                        | OP_CALLIND
-                        | OP_CALLEXT
-                        | OP_TAILCALL
-                        | OP_TAILCALLIND => return None,
-                        OP_GLOBALADDR if op.d == ptr_slot => {
-                            let bytes = self.immut_global_bytes(op.flags, op.a, add, 16)?;
-                            let w0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-                            let w1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-                            return (w0 == w1).then(|| Self::uniform_lane(w0, esz)).flatten();
-                        }
-                        OP_COPY if op.d == ptr_slot && matches!(op.ty, TY_PTR | TY_I64) => {
-                            ptr_slot = op.a;
-                        }
-                        OP_ADDI if op.d == ptr_slot && matches!(op.ty, TY_PTR | TY_I64) => {
-                            add = add.checked_add(op.b as u64)?;
-                            ptr_slot = op.a;
-                        }
-                        _ => {
-                            let d_sz = 1u32 << TY_LOG2[op.ty as usize];
-                            let writes_d = !matches!(
-                                op.code,
-                                OP_NOP
-                                    | OP_FENCE
-                                    | OP_ARG
-                                    | OP_ARGS
-                                    | OP_ARGF
-                                    | OP_ARGSTK
-                                    | OP_STORE
-                                    | OP_STORE_IDX
-                                    | OP_MEMCPY
-                            );
-                            if writes_d && ptr_slot < op.d.saturating_add(d_sz) && ptr_slot.saturating_add(8) > op.d {
-                                return None;
-                            }
-                        }
-                    }
-                }
-                None
+            crate::fx::Base::Ptr(ptr_slot) => {
+                let bytes = self.resolve_immut_global_ptr(ptr_slot, pl.off as u64, 16, lo, end, false)?;
+                let w0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                let w1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                (w0 == w1).then(|| Self::uniform_lane(w0, esz)).flatten()
             }
             _ => None,
         }
     }
 
     /// Reads `byte_len` constant bytes from an immutable `OP_GLOBALADDR`: either `rodata` (`flags & 7 == 1`)
-    /// or an over-aligned (`align > 16`, e.g. `SimdShuffleIdx<8>`/`<16>`!) `ik::IMMUT` `m.data` item (`flags & 7 == 0`)
-    /// with zero relocations overlapping `[off, off + byte_len)`.
-    fn immut_global_bytes(&self, flags: u16, base: u32, add: u64, byte_len: usize) -> Option<&[u8]> {
+    /// or an over-aligned (`align > 16`, e.g. `SimdShuffleIdx<8>`/`<16>`!) `ik::IMMUT` (or `ik::CONTENT` when
+    /// `allow_content` is set for compile-time `Freeze` constants like `simd_shuffle` indices) `m.data` item
+    /// (`flags & 7 == 0`) with zero relocations overlapping `[off, off + byte_len)`.
+    fn immut_global_bytes(
+        &self,
+        flags: u16,
+        base: u32,
+        add: u64,
+        byte_len: usize,
+        allow_content: bool,
+    ) -> Option<&[u8]> {
         let off = (base as u64).checked_add(add)? as usize;
         let end = off.checked_add(byte_len)?;
         match flags & 7 {
             1 => self.b.m.rodata.get(off..end),
             0 => {
+                let want_kind = if allow_content {
+                    crate::merge::ik::IMMUT | crate::merge::ik::CONTENT
+                } else {
+                    crate::merge::ik::IMMUT
+                };
                 let is_immut = self.cx.items.iter().rev().any(|it| {
-                    (it.kind & crate::merge::ik::IMMUT) != 0
+                    (it.kind & want_kind) != 0
                         && off >= it.off as usize
                         && end <= (it.off as usize).saturating_add(it.len as usize)
                 });
@@ -316,27 +279,24 @@ impl Fx<'_, '_, '_> {
     }
 
     /// Resolves a `ptr_slot` back to an immutable `OP_GLOBALADDR` byte slice within the current basic block.
-    fn resolve_immut_global_ptr(&self, mut ptr_slot: Slot, mut add: u64, byte_len: usize, lo: usize, end: usize) -> Option<&[u8]> {
+    fn resolve_immut_global_ptr(
+        &self,
+        mut ptr_slot: Slot,
+        mut add: u64,
+        byte_len: usize,
+        lo: usize,
+        end: usize,
+        allow_content: bool,
+    ) -> Option<&[u8]> {
         let ops = self.b.m.ops.as_slice();
         for i in (lo..end).rev() {
             let op = ops[i];
+            if is_bb_barrier(op.code) {
+                return None;
+            }
             match op.code {
-                OP_PROLOGUE
-                | OP_BR
-                | OP_JMPNZ
-                | OP_JMPZ
-                | OP_BR_OVF
-                | OP_JMP_EQ..=OP_JMP_SLE
-                | OP_RET
-                | OP_RETI
-                | OP_TRAP
-                | OP_CALL
-                | OP_CALLIND
-                | OP_CALLEXT
-                | OP_TAILCALL
-                | OP_TAILCALLIND => return None,
                 OP_GLOBALADDR if op.d == ptr_slot => {
-                    return self.immut_global_bytes(op.flags, op.a, add, byte_len);
+                    return self.immut_global_bytes(op.flags, op.a, add, byte_len, allow_content);
                 }
                 OP_COPY if op.d == ptr_slot && matches!(op.ty, TY_PTR | TY_I64) => {
                     ptr_slot = op.a;
@@ -347,19 +307,7 @@ impl Fx<'_, '_, '_> {
                 }
                 _ => {
                     let d_sz = 1u32 << TY_LOG2[op.ty as usize];
-                    let writes_d = !matches!(
-                        op.code,
-                        OP_NOP
-                            | OP_FENCE
-                            | OP_ARG
-                            | OP_ARGS
-                            | OP_ARGF
-                            | OP_ARGSTK
-                            | OP_STORE
-                            | OP_STORE_IDX
-                            | OP_MEMCPY
-                    );
-                    if writes_d && ptr_slot < op.d.saturating_add(d_sz) && ptr_slot.saturating_add(8) > op.d {
+                    if op_writes_d(op.code) && ptr_slot < op.d.saturating_add(d_sz) && ptr_slot.saturating_add(8) > op.d {
                         return None;
                     }
                 }
@@ -390,23 +338,10 @@ impl Fx<'_, '_, '_> {
                         break;
                     }
                     let op = ops[i];
+                    if is_bb_barrier(op.code) || matches!(op.code, OP_STORE | OP_STORE_IDX) {
+                        break;
+                    }
                     match op.code {
-                        OP_PROLOGUE
-                        | OP_BR
-                        | OP_JMPNZ
-                        | OP_JMPZ
-                        | OP_BR_OVF
-                        | OP_JMP_EQ..=OP_JMP_SLE
-                        | OP_RET
-                        | OP_RETI
-                        | OP_TRAP
-                        | OP_CALL
-                        | OP_CALLIND
-                        | OP_CALLEXT
-                        | OP_TAILCALL
-                        | OP_TAILCALLIND
-                        | OP_STORE
-                        | OP_STORE_IDX => break,
                         OP_MEMCPY => {
                             // Check if `OP_MEMCPY` directly initializes our `[base .. base + len*4]` from an immutable global!
                             let mut dst_slot = op.d;
@@ -422,10 +357,7 @@ impl Fx<'_, '_, '_> {
                                 } else if dop.code == OP_ADDI && dop.d == dst_slot && matches!(dop.ty, TY_PTR | TY_I64) {
                                     dst_add = dst_add.checked_add(dop.b as u64)?;
                                     dst_slot = dop.a;
-                                } else if !matches!(
-                                    dop.code,
-                                    OP_NOP | OP_FENCE | OP_ARG | OP_ARGS | OP_ARGF | OP_ARGSTK | OP_STORE | OP_STORE_IDX | OP_MEMCPY
-                                ) {
+                                } else if op_writes_d(dop.code) {
                                     let d_sz = 1u32 << TY_LOG2[dop.ty as usize];
                                     if dst_slot < dop.d.saturating_add(d_sz) && dst_slot.saturating_add(8) > dop.d {
                                         break;
@@ -445,7 +377,7 @@ impl Fx<'_, '_, '_> {
                                     }
                                 }
                                 if touches {
-                                    let bytes = self.resolve_immut_global_ptr(op.a, 0, op.b as usize, lo, i)?;
+                                    let bytes = self.resolve_immut_global_ptr(op.a, 0, op.b as usize, lo, i, true)?;
                                     for k in 0..len {
                                         if let Some(t) = targets[k]
                                             && t >= dfr
@@ -547,7 +479,7 @@ impl Fx<'_, '_, '_> {
                 }
             }
             crate::fx::Base::Ptr(ptr_slot) => {
-                let bytes = self.resolve_immut_global_ptr(ptr_slot, pl.off as u64, len * 4, lo, end)?;
+                let bytes = self.resolve_immut_global_ptr(ptr_slot, pl.off as u64, len * 4, lo, end, true)?;
                 Some(bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
             }
             _ => None,

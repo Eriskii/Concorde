@@ -2137,7 +2137,7 @@ fn propagate_single_const_returns(
 /// Whole-crate closed-world unused-return/sret elimination, single-constant-return propagation, dead-parameter
 /// elimination & read-only small `&T` argument promotion (`I-01`).
 /// Returns `(dead_params_stripped, ro_1w_promoted, ro_2w_promoted, unused_ret_elim, unused_sret_elim, const_ret_prop)`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn promote_dead_and_readonly_args(
     m: &mut ModuleBuf,
     is_x86: bool,

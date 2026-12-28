@@ -1496,6 +1496,58 @@ mod m_jiff_posix {
         }
     }
 }
+
+// 26. n0-error-macros-1.0.3 (`src/lib.rs:422,465`): `Option<&'local T>::as_ref().map(|f| (*f).clone())`
+// splits outer `&&` borrows into `TOP` (`VF_DOUBLE_REF_TOP`) while keeping `T`'s interior regions in `INNER`,
+// rejecting `*f`, `&**f`, and inner-local-borrowing clones.
+mod m_n0_error_macros {
+    #[derive(Clone)]
+    pub struct FieldInfo<'a> {
+        pub name: &'a str,
+        pub is_source: bool,
+        pub is_from: bool,
+    }
+    pub struct SourceField<'a> {
+        pub field: FieldInfo<'a>,
+    }
+    pub struct VariantInfo<'a> {
+        pub from: Option<FieldInfo<'a>>,
+        pub source: Option<SourceField<'a>>,
+        pub fields: Vec<FieldInfo<'a>>,
+    }
+    pub fn parse_variant<'a>(fields: Vec<FieldInfo<'a>>, from_sources: bool) -> VariantInfo<'a> {
+        let source_field = fields
+            .iter()
+            .find(|f| f.is_source)
+            .or_else(|| fields.first());
+        let source = source_field.as_ref().map(|field| SourceField {
+            field: (*field).clone(),
+        });
+        let from_field = fields
+            .iter()
+            .find(|f| f.is_from)
+            .or_else(|| from_sources.then_some(source_field).flatten());
+        VariantInfo {
+            from: from_field.cloned(),
+            source,
+            fields,
+        }
+    }
+    pub fn as_ref_map_deref_leak_must_reject<'a>(fields: Vec<FieldInfo<'a>>) -> Option<&'a FieldInfo<'a>> {
+        let source_field = fields.iter().find(|f| f.is_source);
+        source_field.as_ref().map(|field| *field)
+    }
+    pub fn as_ref_map_reborrow_leak_must_reject<'a>(fields: Vec<FieldInfo<'a>>) -> Option<&'a FieldInfo<'a>> {
+        let source_field = fields.iter().find(|f| f.is_source);
+        source_field.as_ref().map(|field| &**field)
+    }
+    pub fn as_ref_map_clone_inner_local_must_reject<'a>() -> Option<FieldInfo<'a>> {
+        let local_s = String::from("local");
+        let f = FieldInfo { name: &local_s, is_source: true, is_from: false };
+        let opt = Some(&f);
+        opt.as_ref().map(|field| (*field).clone())
+    }
+}
 "#;
         let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -1570,6 +1622,10 @@ mod m_jiff_posix {
             "w122_bck::m_tree_sitter::{impl#1}::advance_borrowing_must_reject",
             "w122_bck::m_jiff_posix::{impl#1}::previous_transition",
             "w122_bck::m_jiff_posix::{impl#1}::previous_transition_leak_offset_must_reject",
+            "w122_bck::m_n0_error_macros::parse_variant",
+            "w122_bck::m_n0_error_macros::as_ref_map_deref_leak_must_reject",
+            "w122_bck::m_n0_error_macros::as_ref_map_reborrow_leak_must_reject",
+            "w122_bck::m_n0_error_macros::as_ref_map_clone_inner_local_must_reject",
         ]
         .into_iter()
         .map(String::from)
@@ -1634,6 +1690,9 @@ mod m_jiff_posix {
             "w122_bck::m_ruff_ast::slice_find_map_leak_outer_ref_must_reject",
             "w122_bck::m_tree_sitter::{impl#1}::advance_borrowing_must_reject",
             "w122_bck::m_jiff_posix::{impl#1}::previous_transition_leak_offset_must_reject",
+            "w122_bck::m_n0_error_macros::as_ref_map_deref_leak_must_reject",
+            "w122_bck::m_n0_error_macros::as_ref_map_reborrow_leak_must_reject",
+            "w122_bck::m_n0_error_macros::as_ref_map_clone_inner_local_must_reject",
         ];
         let mut rejected = vec![];
         for be in &errs {

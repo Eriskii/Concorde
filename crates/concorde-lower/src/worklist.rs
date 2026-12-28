@@ -724,14 +724,10 @@ fn lower_all_inner<'a>(
     for (d, e) in cx.thread_locals_parallel(&mut m, env.dump, &tls_defs, opts.shards) {
         st.tls_zeroed.push(format!("{}: {e}", cx.path(d)));
     }
-    // Root `#[used]` and rooted-section (`__DATA,__mod_init_func`, `objc2` `__objc_*`, `no_dead_strip`) statics in the
-    // base data image (outside `ModuleBuf::data_items`), so `strip.rs` preserves their relocations and referenced items.
+    // Root `#[used]` and custom `#[link_section]` statics in the base data image (outside `ModuleBuf::data_items`),
+    // packing custom sections contiguously for `section$start$`/`section$end$` and `__start_`/`__stop_` bounds.
     let args_ctor = if is_lib { cx.args_constructor() } else { None };
-    for d in cx.used_rooted_statics_of(&used_cands).into_iter().chain(args_ctor) {
-        if let Ok(t) = cx.static_ty(d) {
-            let _ = cx.static_data(&mut m, d, t);
-        }
-    }
+    cx.layout_rooted_and_link_section_statics(&mut m, &used_cands, args_ctor);
     // Root `#[no_mangle]`/`#[export_name]` non-TLS statics in user/lib crates so native C/asm code (and `cdylib` /
     // `staticlib` exports) keeps them live even under reachability-driven (`main_only_lower`) lowering.
     {

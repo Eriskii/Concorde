@@ -741,11 +741,18 @@ impl Rw<'_, '_> {
                     new[i] = self.walk_kid(tcx, c, m);
                 }
             } else if tcx.kind(t) == tk::ADT
-                && c & CONST_TAG != 0
-                && is_expr(tcx, c)
+                && self
+                    .paths
+                    .get(n)
+                    .is_none_or(|rs| res::class(rs) == res::DEF && res::payload(rs) == tcx.ent(t)[1])
                 && let Some(dt) = param_default_of(self.facts, tcx.ent(t)[1], i as u32)
-                && dt & CONST_TAG != 0
-                && !is_expr(tcx, dt)
+                && if c & CONST_TAG != 0 {
+                    is_expr(tcx, c) && dt & CONST_TAG != 0 && !is_expr(tcx, dt)
+                } else {
+                    (new[..i] != kids[..i] || has_candidate_with_memo(tcx, c, self.memo))
+                        && dt & CONST_TAG == 0
+                        && !has_candidate_with_memo(tcx, dt, self.memo)
+                }
             {
                 new[i] = tcx.subst(dt, &new[..i]);
             }

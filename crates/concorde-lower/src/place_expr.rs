@@ -218,17 +218,25 @@ impl Fx<'_, '_, '_> {
     pub fn static_place(&mut self, def: u32) -> R<(Pl, u32)> {
         let t = self.cx.static_ty(def)?;
         if self.cx.is_foreign(def) && self.cx.exported_static(def).is_none() && !self.cx.item_attr(def, "thread_local") {
-            let raw = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
-            let imp = self.import_c(&raw);
-            if self.cx.import_linkage(def).as_deref() == Some("extern_weak") {
-                self.b.m.weaken_import(imp);
+            if let Some(off) = self.cx.link_section_bound_offset(def) {
+                if !self.cx.ceval.mode {
+                    let p = self.tmp(TY_PTR);
+                    self.b.global_addr(p, false, off);
+                    return Ok((Pl::ptr(p), t));
+                }
+            } else {
+                let raw = self.cx.link_name(def).unwrap_or_else(|| self.cx.name_of(def));
+                let imp = self.import_c(&raw);
+                if self.cx.import_linkage(def).as_deref() == Some("extern_weak") {
+                    self.b.m.weaken_import(imp);
+                }
+                let p = self.tmp(TY_PTR);
+                self.b.got_addr(p, imp);
+                if self.cx.import_linkage(def).is_some() {
+                    return Ok((self.linkage_static(def, t, p)?, t));
+                }
+                return Ok((Pl::ptr(p), t));
             }
-            let p = self.tmp(TY_PTR);
-            self.b.got_addr(p, imp);
-            if self.cx.import_linkage(def).is_some() {
-                return Ok((self.linkage_static(def, t, p)?, t));
-            }
-            return Ok((Pl::ptr(p), t));
         }
         let off = self.cx.static_data(self.b.m, def, t)?;
         let p = if off & crate::item::TLV != 0 {

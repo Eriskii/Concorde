@@ -346,22 +346,9 @@ impl Chk<'_> {
             tk::ARRAY => {
                 self.fits(ea[1], eb[1], depth + 1) && self.fits(ea[2] | CONST_TAG, eb[2] | CONST_TAG, depth + 1)
             }
-            tk::TUPLE => {
-                let (la, lb) = (ea[1], eb[1]);
-                let n = self.s.tcx.list(la).len();
-                if n != self.s.tcx.list(lb).len() {
-                    return false;
-                }
-                for k in 0..n {
-                    let (x, y) = (self.s.tcx.list(la)[k], self.s.tcx.list(lb)[k]);
-                    if !self.fits(x, y, depth + 1) {
-                        return false;
-                    }
-                }
-                true
-            }
-            tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
-                let (la, lb) = (ea[2], eb[2]);
+            tk::TUPLE | tk::ADT | tk::FN_DEF | tk::CLOSURE | tk::ALIAS_OPAQUE | tk::ALIAS_INHERENT | tk::ALIAS_FREE => {
+                let idx = if ea[0] == tk::TUPLE { 1 } else { 2 };
+                let (la, lb) = (ea[idx], eb[idx]);
                 let n = self.s.tcx.list(la).len();
                 if n != self.s.tcx.list(lb).len() {
                     return false;

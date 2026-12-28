@@ -76,23 +76,6 @@ pub struct ModifiedFile {
     pub content: Option<Vec<u8>>,
 }
 
-impl ModifiedFile {
-    /// Reads `path` from disk (`content: None` if the file no longer exists).
-    pub fn from_disk(
-        path: impl Into<PathBuf>,
-        crate_name: impl Into<String>,
-        mod_path: impl Into<String>,
-    ) -> Result<Self, String> {
-        let path = path.into();
-        let content = match std::fs::read(&path) {
-            Ok(b) => Some(b),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("read {}: {e}", path.display())),
-        };
-        Ok(Self { path, crate_name: crate_name.into(), mod_path: mod_path.into(), content })
-    }
-}
-
 /// One function whose body changed while all signatures across the crate stayed identical.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangedFnBody {

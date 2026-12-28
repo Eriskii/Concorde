@@ -314,25 +314,6 @@ impl ObsEquivEngine {
         self.stats.unique_classes = self.classes.len();
     }
 
-    /// Injects an external program (e.g. from E-Graph, MCTS, or STOKE) so its sub-expressions enrich the semantic pool!
-    pub fn inject_program(&mut self, prog: &SuperProg, bank: &mut VecBank) {
-        if prog.ty != self.ty || prog.n_inputs != self.spec.n_inputs || !prog.is_valid() {
-            return;
-        }
-        let n_in = prog.n_inputs as usize;
-        let mut reg_node: Vec<usize> = Vec::with_capacity(n_in + prog.insts.len());
-        for i in 0..n_in {
-            reg_node.push(i); // inputs were pushed first at indices `0..n_in`
-        }
-        for inst in &prog.insts {
-            let ar = inst.op.arity();
-            let a = if ar >= 1 { reg_node[inst.a as usize] } else { 0 };
-            let b = if ar >= 2 { reg_node[inst.b as usize] } else { 0 };
-            let c = if ar >= 3 { reg_node[inst.c as usize] } else { 0 };
-            let nid = self.eval_and_try(inst.op, a, b, c, inst.imm, inst.imm_hi, 1, bank);
-            reg_node.push(nid.unwrap_or(0));
-        }
-    }
 
     /// Widens the maximum allowed DAG instruction count and class cap (for hours-long scaling).
     pub fn widen(&mut self, new_max_ops: usize, new_max_classes: usize) {

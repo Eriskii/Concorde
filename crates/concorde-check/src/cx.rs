@@ -462,6 +462,8 @@ pub(crate) struct ChkTmp {
     /// Per-worker cache of `inherent_impl_def -> has_non_implied_predicate`, avoiding repeated `implied_sized`
     /// scans and `xform_match_into` binding writes on ubiquitous `impl<T> Vec<T>`/`Option<T>`/`Result<T, E>` calls.
     pub(crate) inh_imp_bounded: FxMap<u32, bool>,
+    /// Per-worker cache of `(krate, raw_env) -> normalized_env` across warm single-body `on_demand` checks.
+    pub(crate) norm_envs: FxMap<(Option<u32>, u32), u32>,
 }
 
 /// Per-worker reusable storage pooled across chunks (`Chk::new_with_scratch` / `Chk::into_parts`), eliminating

@@ -38,6 +38,7 @@ enum RematDef {
     ParamAddr { off: u32 },
     GlobalAddr { kind: GlobalKind },
     AddImm { base_r: u8, is_sub: bool, imm12: u16, shift12: bool },
+    VecMovi { word: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -95,6 +96,9 @@ fn emit_remat(dst: u8, rd: RematDef, out: &mut Vec<MInst>) {
                 imm12,
                 shift12,
             });
+        }
+        RematDef::VecMovi { word } => {
+            out.push(MInst::VecMovi { dst: VReg::phys(dst), word });
         }
     }
 }
@@ -1867,6 +1871,9 @@ fn allocate_with_reserved_inner(
                 MInst::MovImm { dst, is64, val } if !dst.is_phys() => {
                     remat_cand[dst.index()] = Some(RematDef::MovImm { is64, val });
                 }
+                MInst::VecMovi { dst, word } if !dst.is_phys() => {
+                    remat_cand[dst.index()] = Some(RematDef::VecMovi { word });
+                }
                 MInst::SlotAddr { dst, slot, off } if !dst.is_phys() => {
                     remat_cand[dst.index()] = Some(RematDef::SlotAddr { slot, off });
                 }
@@ -2188,8 +2195,9 @@ fn allocate_with_reserved_inner(
         let live_in_entry = (live_in[v >> 6] & (1u64 << (v & 63))) != 0;
         if def_count[v] == 1
             && !live_in_entry
-            && mf.vreg_class[v] == RegClass::Gpr
             && let Some(rd) = remat_cand[v]
+            && (matches!(rd, RematDef::VecMovi { .. }) == (mf.vreg_class[v] == RegClass::Vec))
+            && matches!(mf.vreg_class[v], RegClass::Gpr | RegClass::Vec)
         {
             remat_def[v] = Some(rd);
             let use_d = max_use_loop_depth[v];
@@ -2203,12 +2211,13 @@ fn allocate_with_reserved_inner(
                     RematDef::MovImm { is64, val } if mov_imm_words(val, is64) >= 2 => 8.0 * scale,
                     RematDef::GlobalAddr { .. } => 8.0 * scale,
                     RematDef::SlotAddr { .. } | RematDef::ParamAddr { .. } | RematDef::AddImm { .. } => 5.0 * scale,
-                    RematDef::MovImm { .. } => 4.0 * scale,
+                    RematDef::MovImm { .. } | RematDef::VecMovi { .. } => 4.0 * scale,
                 }
             } else {
                 match rd {
                     RematDef::MovImm { val: 0, .. } => 0.5,
                     RematDef::MovImm { is64, val } if mov_imm_words(val, is64) == 1 => 1.0,
+                    RematDef::VecMovi { .. } => 1.0,
                     RematDef::SlotAddr { .. } | RematDef::ParamAddr { .. } | RematDef::AddImm { .. } => 1.5,
                     RematDef::MovImm { is64, val } if mov_imm_words(val, is64) >= 3 => 3.0,
                     RematDef::MovImm { .. } | RematDef::GlobalAddr { .. } => 2.0,
@@ -3234,19 +3243,36 @@ impl<'a> RewriteCx<'a> {
                 }
             }
             Loc::Remat(rd) => {
-                for &(prev, phys) in &self.loaded_gpr[..self.loaded_gpr_len] {
-                    if prev == v {
-                        return phys;
+                let cls = self.class_of(v);
+                if cls == RegClass::Gpr {
+                    for &(prev, phys) in &self.loaded_gpr[..self.loaded_gpr_len] {
+                        if prev == v {
+                            return phys;
+                        }
                     }
+                    let sr = self.take_scratch(RegClass::Gpr);
+                    let phys = VReg::phys(sr);
+                    emit_remat(sr, rd, &mut self.pre);
+                    if self.loaded_gpr_len < 3 {
+                        self.loaded_gpr[self.loaded_gpr_len] = (v, phys);
+                        self.loaded_gpr_len += 1;
+                    }
+                    phys
+                } else {
+                    for &(prev, phys) in &self.loaded_fpr[..self.loaded_fpr_len] {
+                        if prev == v {
+                            return phys;
+                        }
+                    }
+                    let sr = self.take_scratch(cls);
+                    let phys = VReg::phys(sr);
+                    emit_remat(sr, rd, &mut self.pre);
+                    if self.loaded_fpr_len < 3 {
+                        self.loaded_fpr[self.loaded_fpr_len] = (v, phys);
+                        self.loaded_fpr_len += 1;
+                    }
+                    phys
                 }
-                let sr = self.take_scratch(RegClass::Gpr);
-                let phys = VReg::phys(sr);
-                emit_remat(sr, rd, &mut self.pre);
-                if self.loaded_gpr_len < 3 {
-                    self.loaded_gpr[self.loaded_gpr_len] = (v, phys);
-                    self.loaded_gpr_len += 1;
-                }
-                phys
             }
         }
     }
@@ -3261,7 +3287,15 @@ impl<'a> RewriteCx<'a> {
                 self.post.push(MInst::StrSpill { src: VReg::phys(sr), size: spill_mem_size(cls), off });
                 VReg::phys(sr)
             }
-            Loc::Remat(_) => VReg::phys(SCRATCH_GPR[slot_idx.min(2)]),
+            Loc::Remat(_) => {
+                let cls = self.class_of(v);
+                let sr = if cls == RegClass::Gpr {
+                    SCRATCH_GPR[slot_idx.min(2)]
+                } else {
+                    SCRATCH_FPR[slot_idx.min(2)]
+                };
+                VReg::phys(sr)
+            }
         }
     }
 
@@ -3659,7 +3693,12 @@ fn rewrite_inst(inst: MInst, alloc: &[Option<Loc>], classes: &[RegClass], out: &
             let r = if rhs == VReg::INVALID { rhs } else { cx.r(rhs) };
             MInst::NeonAcc { dst: cx.w(dst, 0), acc: a, lhs: l, rhs: r, word }
         }
-        MInst::VecMovi { dst, word } => MInst::VecMovi { dst: cx.w(dst, 0), word },
+        MInst::VecMovi { dst, word } => {
+            if matches!(loc_of(dst, alloc), Loc::Remat(_)) {
+                return;
+            }
+            MInst::VecMovi { dst: cx.w(dst, 0), word }
+        }
         MInst::Call {
             target,
             arg_gpr_mask,
@@ -5487,6 +5526,58 @@ mod tests {
         assert!(
             mf.blocks[0].insts.iter().any(|i| matches!(i, MInst::TlsAddr { dst, .. } if *dst == VReg::phys(0))),
             "TlsAddr dst should coalesce directly into x0 (0 trailing mov): {:?}",
+            mf.blocks[0].insts
+        );
+    }
+
+    #[test]
+    fn wave133_vec_movi_remat_across_call_zero_spills() {
+        let mut mf = MFunc {
+            has_calls: true,
+            has_fp_lr: true,
+            frameless: false,
+            ..MFunc::test_new(Vec::new())
+        };
+        let v_mask = mf.new_vreg(RegClass::Vec);
+        let v_in = mf.new_vreg(RegClass::Vec);
+        let v_res = mf.new_vreg(RegClass::Vec);
+        let movi_ff_word = 0x4F07_E7E0u32; // `movi vD.16b, #0xff`
+        mf.blocks.push(MBlock::test_new(
+            vec![
+                MInst::VecMovi { dst: v_mask, word: movi_ff_word },
+                MInst::Call {
+                    target: MCallTarget::Direct(0),
+                    arg_gpr_mask: 0,
+                    arg_fpr_mask: 0,
+                    ret_gpr_mask: 0,
+                    ret_fpr_mask: 1,
+                    lpad: None,
+                    lpad_catch: false,
+                    clobber_gpr: u32::MAX,
+                    clobber_fpr: u32::MAX,
+                },
+                MInst::Mov { dst: v_in, src: VReg::phys(0), class: RegClass::Vec },
+                MInst::VecBin {
+                    dst: v_res,
+                    op: crate::ir::VecBinOp::And,
+                    elem: crate::ir::VecElem::I8,
+                    lhs: v_in,
+                    rhs: v_mask,
+                },
+                MInst::Mov { dst: VReg::phys(0), src: v_res, class: RegClass::Vec },
+                MInst::Ret { ret_gpr_mask: 0, ret_fpr_mask: 1 },
+            ],
+            vec![],
+        ));
+        allocate(&mut mf).expect("allocate vec_movi remat");
+        assert!(
+            !mf.blocks[0].insts.iter().any(|i| matches!(i, MInst::StrSpill { .. } | MInst::LdrSpill { .. })),
+            "call-crossing VecMovi must rematerialize (0 stack spills!): {:?}",
+            mf.blocks[0].insts
+        );
+        assert!(
+            mf.blocks[0].insts.iter().any(|i| matches!(i, MInst::VecMovi { word, .. } if *word == movi_ff_word)),
+            "VecMovi must be rematerialized after the Call: {:?}",
             mf.blocks[0].insts
         );
     }

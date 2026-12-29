@@ -427,6 +427,9 @@ fn run_with_attrs_pass(
         if f.blocks.len() > 1 && fold_split_word_phi_repack(f, &dom) {
             changed = true;
         }
+        if f.blocks.len() > 1 && fold_select_on_const_phi(f, &dom) {
+            changed = true;
+        }
         if f.blocks.len() > 2 && split_packed_i64_phi(f, &dom) {
             changed = true;
         }
@@ -1136,6 +1139,158 @@ fn ends_with_unwinding_call(b: &crate::ir::Block) -> bool {
 
 fn fold_split_word_phi_repack(f: &mut SsaFn, dom: &DomTree) -> bool {
     crate::check::pass(f, "gvn.fold_split_phi", |f| fold_split_word_phi_repack_pass(f, dom))
+}
+
+/// Wave 133: Collapses `Select(cond, tval, fval)` driven by a same-block constant-armed `Phi`
+/// (e.g. `slice.get(i).copied().unwrap_or(0x7fff)` lowering to `tag = Phi(1, 0); val = Phi(loaded, undef);
+/// c = ICmpImm(Eq, tag, 0); res = Select(c, 0x7fff, val)`) directly into `res = Phi(loaded, 0x7fff)`!
+fn fold_select_on_const_phi(f: &mut SsaFn, dom: &DomTree) -> bool {
+    crate::check::pass(f, "gvn.fold_select_const_phi", |f| fold_select_on_const_phi_pass(f, dom))
+}
+
+fn fold_select_on_const_phi_pass(f: &mut SsaFn, dom: &DomTree) -> bool {
+    let has_cand = f
+        .blocks
+        .iter()
+        .any(|b| !b.phis.is_empty() && b.insts.iter().any(|i| matches!(i, Inst::Select { .. })));
+    if !has_cand {
+        return false;
+    }
+    let nv = f.val_ty.len();
+    let mut const_val: Vec<Option<u64>> = vec![None; nv];
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let Inst::Const { dst, ty, val } = *inst
+                && ty.is_scalar_gpr()
+            {
+                const_val[dst.index()] = Some(val & ty.mask_u64());
+            }
+        }
+    }
+
+    let mut changed = false;
+    for &bid in &dom.rpo {
+        let bi = bid.index();
+        if f.blocks[bi].phis.is_empty()
+            || !f.blocks[bi].insts.iter().any(|i| matches!(i, Inst::Select { .. }))
+        {
+            continue;
+        }
+        let mut phi_idx: FxMap<u32, usize> = FxMap::default();
+        for (pi, phi) in f.blocks[bi].phis.iter().enumerate() {
+            phi_idx.insert(phi.dst.0, pi);
+        }
+        let mut in_blk_def: FxSet<u32> = FxSet::default();
+        let mut local_icmp: FxMap<u32, (Ty, ICmpOp, Val, u64)> = FxMap::default();
+        for inst in &f.blocks[bi].insts {
+            inst.for_each_def(|d| {
+                in_blk_def.insert(d.0);
+            });
+            match *inst {
+                Inst::ICmpImm { dst, ty, op, lhs, imm } if ty.is_scalar_gpr() => {
+                    local_icmp.insert(dst.0, (ty, op, lhs, imm & ty.mask_u64()));
+                }
+                Inst::ICmp { dst, ty, op, lhs, rhs } if ty.is_scalar_gpr() => {
+                    if let Some(rc) = const_val.get(rhs.index()).copied().flatten() {
+                        local_icmp.insert(dst.0, (ty, op, lhs, rc & ty.mask_u64()));
+                    } else if let Some(lc) = const_val.get(lhs.index()).copied().flatten() {
+                        local_icmp.insert(dst.0, (ty, op.swap(), rhs, lc & ty.mask_u64()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let old_insts = std::mem::take(&mut f.blocks[bi].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        for inst in old_insts {
+            if let Inst::Select { dst, ty, cond, tval, fval } = inst
+                && !in_blk_def.contains(&tval.0)
+                && !in_blk_def.contains(&fval.0)
+            {
+                let cond_spec = if let Some(&pi) = phi_idx.get(&cond.0) {
+                    Some((pi, None))
+                } else if let Some(&(cty, op, lhs, imm)) = local_icmp.get(&cond.0)
+                    && let Some(&pi) = phi_idx.get(&lhs.0)
+                {
+                    Some((pi, Some((cty, op, imm))))
+                } else {
+                    None
+                };
+
+                if let Some((cond_pi, cmp_opt)) = cond_spec {
+                    let cond_phi = &f.blocks[bi].phis[cond_pi];
+                    let cond_ty = cond_phi.ty;
+                    if !cond_phi.args.is_empty() && cond_ty.is_scalar_gpr() {
+                        let mut new_args: Vec<(BlockId, Val)> = Vec::with_capacity(cond_phi.args.len());
+                        let mut ok = true;
+                        for (ai, &(pred_bb, cond_arg)) in cond_phi.args.iter().enumerate() {
+                            let Some(cv) = const_val.get(cond_arg.index()).copied().flatten() else {
+                                ok = false;
+                                break;
+                            };
+                            let take_true = match cmp_opt {
+                                None => (cv & cond_ty.mask_u64()) != 0,
+                                Some((cty, op, imm)) => {
+                                    let Some(r) = crate::sccp::fold_icmp(
+                                        cty,
+                                        op,
+                                        cv & cty.mask_u64(),
+                                        imm & cty.mask_u64(),
+                                    ) else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    r != 0
+                                }
+                            };
+                            let chosen = if take_true { tval } else { fval };
+                            let arm_v = if let Some(&spi) = phi_idx.get(&chosen.0) {
+                                let sp = &f.blocks[bi].phis[spi];
+                                if sp.args.get(ai).is_some_and(|&(pb, _)| pb == pred_bb) {
+                                    sp.args[ai].1
+                                } else {
+                                    let mut found = None;
+                                    let mut count = 0usize;
+                                    for &(pb, pv) in &sp.args {
+                                        if pb == pred_bb {
+                                            found = Some(pv);
+                                            count += 1;
+                                        }
+                                    }
+                                    if count == 1 {
+                                        found.unwrap()
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                chosen
+                            };
+                            new_args.push((pred_bb, arm_v));
+                        }
+                        if ok && !new_args.is_empty() {
+                            let first = new_args[0].1;
+                            if new_args.iter().all(|&(_, v)| v == first) {
+                                new_insts.push(Inst::Copy { dst, ty, src: first });
+                            } else {
+                                let new_pi = f.blocks[bi].phis.len();
+                                f.blocks[bi].phis.push(crate::ir::Phi { dst, ty, args: new_args });
+                                phi_idx.insert(dst.0, new_pi);
+                                in_blk_def.remove(&dst.0);
+                            }
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            new_insts.push(inst);
+        }
+        f.blocks[bi].insts = new_insts;
+    }
+    changed
 }
 
 fn fold_split_word_phi_repack_pass(f: &mut SsaFn, dom: &DomTree) -> bool {
@@ -4270,6 +4425,42 @@ fn sync_ic_vals(n: usize, defs: &mut Vec<DefInfo>, use_cnt: &mut Vec<u32>, repl:
     }
 }
 
+/// Wave 133: Folds `Load`/`Store`/`VecLoad`/`VecStore` through transparent 64-bit `Bitcast(Ptr <-> I64)` and
+/// `IntBinImm(Add|Sub, base, imm)` directly into the instruction's displacement `off` when the resulting offset
+/// fits ARM64's unscaled `[-256, 255]` (`ldur`/`stur`) or scaled unsigned `[0, 4095 * bytes]` addressing mode.
+#[inline]
+fn try_fold_mem_imm_off(ty: Ty, ptr: Val, off: i32, defs: &[DefInfo], val_ty: &[Ty]) -> Option<(Val, i32)> {
+    let mut cur = ptr;
+    for _ in 0..3 {
+        if let Some(DefInfo::Bitcast(inner)) = defs.get(cur.index()).copied()
+            && matches!(val_ty.get(inner.index()).copied(), Some(Ty::Ptr | Ty::I64))
+        {
+            cur = inner;
+        } else {
+            break;
+        }
+    }
+    let DefInfo::BinImm(bty, op @ (IntBinOp::Add | IntBinOp::Sub), base, imm) = defs.get(cur.index()).copied()? else {
+        return None;
+    };
+    if !matches!(bty, Ty::Ptr | Ty::I64) || !matches!(val_ty.get(base.index()).copied(), Some(Ty::Ptr | Ty::I64)) {
+        return None;
+    }
+    let delta: i64 = match op {
+        IntBinOp::Add => imm as i64,
+        IntBinOp::Sub => (imm as i64).checked_neg()?,
+        _ => return None,
+    };
+    let new_off = i32::try_from((off as i64).checked_add(delta)?).ok()?;
+    let bytes = ty.bytes();
+    let fits = (-256..=255).contains(&new_off)
+        || (new_off >= 0
+            && bytes > 0
+            && ((new_off as u32) & (bytes - 1)) == 0
+            && ((new_off as u32) >> ty.log2()) < 4096);
+    fits.then_some((base, new_off))
+}
+
 fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<BlockId>]) -> (bool, bool) {
     with_gvn_scratch(|scratch| {
     let rpo = &dom.rpo;
@@ -6176,52 +6367,90 @@ fn instcombine_pass(f: &mut SsaFn, opt_mode: u8, dom: &DomTree, preds: &[Vec<Blo
                         changed = true;
                     }
                 }
-                Inst::Load { dst, ty, ptr, off: 0 } => {
-                    if let Some(DefInfo::PtrIdx(base, idx, scale)) = defs.get(ptr.index()).copied()
-                        && (scale == 0 || scale == ty.log2())
-                    {
-                        inst = Inst::LoadIdx { dst, ty, base, idx, scale };
-                        changed = true;
-                    } else if ty.log2() >= 1
-                        && let Some(DefInfo::Add(aty, a, b)) = defs.get(ptr.index()).copied()
-                        && matches!(aty, Ty::I64 | Ty::Ptr)
-                    {
-                        let s_want = ty.log2() as u64;
-                        if let Some(DefInfo::BinImm(_, IntBinOp::Shl, idx, s)) = defs.get(b.index()).copied()
-                            && s == s_want
+                Inst::Load { dst, ty, ptr, off } => {
+                    let mut folded = false;
+                    if off == 0 {
+                        if let Some(DefInfo::PtrIdx(base, idx, scale)) = defs.get(ptr.index()).copied()
+                            && (scale == 0 || scale == ty.log2())
                         {
-                            inst = Inst::LoadIdx { dst, ty, base: a, idx, scale: ty.log2() };
+                            inst = Inst::LoadIdx { dst, ty, base, idx, scale };
                             changed = true;
-                        } else if let Some(DefInfo::BinImm(_, IntBinOp::Shl, idx, s)) = defs.get(a.index()).copied()
-                            && s == s_want
+                            folded = true;
+                        } else if ty.log2() >= 1
+                            && let Some(DefInfo::Add(aty, a, b)) = defs.get(ptr.index()).copied()
+                            && matches!(aty, Ty::I64 | Ty::Ptr)
                         {
-                            inst = Inst::LoadIdx { dst, ty, base: b, idx, scale: ty.log2() };
-                            changed = true;
+                            let s_want = ty.log2() as u64;
+                            if let Some(DefInfo::BinImm(_, IntBinOp::Shl, idx, s)) = defs.get(b.index()).copied()
+                                && s == s_want
+                            {
+                                inst = Inst::LoadIdx { dst, ty, base: a, idx, scale: ty.log2() };
+                                changed = true;
+                                folded = true;
+                            } else if let Some(DefInfo::BinImm(_, IntBinOp::Shl, idx, s)) = defs.get(a.index()).copied()
+                                && s == s_want
+                            {
+                                inst = Inst::LoadIdx { dst, ty, base: b, idx, scale: ty.log2() };
+                                changed = true;
+                                folded = true;
+                            }
                         }
                     }
-                }
-                Inst::Store { ty, ptr, off: 0, val } => {
-                    if let Some(DefInfo::PtrIdx(base, idx, scale)) = defs.get(ptr.index()).copied()
-                        && (scale == 0 || scale == ty.log2())
+                    if !folded
+                        && ty != Ty::I128
+                        && let Some((base, new_off)) = try_fold_mem_imm_off(ty, ptr, off, &defs, &f.val_ty)
                     {
-                        inst = Inst::StoreIdx { ty, base, idx, scale, val };
+                        inst = Inst::Load { dst, ty, ptr: base, off: new_off };
                         changed = true;
-                    } else if ty.log2() >= 1
-                        && let Some(DefInfo::Add(aty, a, b)) = defs.get(ptr.index()).copied()
-                        && matches!(aty, Ty::I64 | Ty::Ptr)
-                    {
-                        let s_want = ty.log2() as u64;
-                        if let Some(DefInfo::BinImm(_, IntBinOp::Shl, idx, s)) = defs.get(b.index()).copied()
-                            && s == s_want
+                    }
+                }
+                Inst::Store { ty, ptr, off, val } => {
+                    let mut folded = false;
+                    if off == 0 {
+                        if let Some(DefInfo::PtrIdx(base, idx, scale)) = defs.get(ptr.index()).copied()
+                            && (scale == 0 || scale == ty.log2())
                         {
-                            inst = Inst::StoreIdx { ty, base: a, idx, scale: ty.log2(), val };
+                            inst = Inst::StoreIdx { ty, base, idx, scale, val };
                             changed = true;
-                        } else if let Some(DefInfo::BinImm(_, IntBinOp::Shl, idx, s)) = defs.get(a.index()).copied()
-                            && s == s_want
+                            folded = true;
+                        } else if ty.log2() >= 1
+                            && let Some(DefInfo::Add(aty, a, b)) = defs.get(ptr.index()).copied()
+                            && matches!(aty, Ty::I64 | Ty::Ptr)
                         {
-                            inst = Inst::StoreIdx { ty, base: b, idx, scale: ty.log2(), val };
-                            changed = true;
+                            let s_want = ty.log2() as u64;
+                            if let Some(DefInfo::BinImm(_, IntBinOp::Shl, idx, s)) = defs.get(b.index()).copied()
+                                && s == s_want
+                            {
+                                inst = Inst::StoreIdx { ty, base: a, idx, scale: ty.log2(), val };
+                                changed = true;
+                                folded = true;
+                            } else if let Some(DefInfo::BinImm(_, IntBinOp::Shl, idx, s)) = defs.get(a.index()).copied()
+                                && s == s_want
+                            {
+                                inst = Inst::StoreIdx { ty, base: b, idx, scale: ty.log2(), val };
+                                changed = true;
+                                folded = true;
+                            }
                         }
+                    }
+                    if !folded
+                        && ty != Ty::I128
+                        && let Some((base, new_off)) = try_fold_mem_imm_off(ty, ptr, off, &defs, &f.val_ty)
+                    {
+                        inst = Inst::Store { ty, ptr: base, off: new_off, val };
+                        changed = true;
+                    }
+                }
+                Inst::VecLoad { dst, ptr, off } => {
+                    if let Some((base, new_off)) = try_fold_mem_imm_off(Ty::V128, ptr, off, &defs, &f.val_ty) {
+                        inst = Inst::VecLoad { dst, ptr: base, off: new_off };
+                        changed = true;
+                    }
+                }
+                Inst::VecStore { ptr, off, val } => {
+                    if let Some((base, new_off)) = try_fold_mem_imm_off(Ty::V128, ptr, off, &defs, &f.val_ty) {
+                        inst = Inst::VecStore { ptr: base, off: new_off, val };
+                        changed = true;
                     }
                 }
                 _ => {}
@@ -17705,6 +17934,107 @@ mod tests {
             for v in [0u64, 1, 0x7fff, 0x8000, 0x8001, 0x1_0000, u64::MAX] {
                 assert_eq!(fun(v), v.min(0x8000));
             }
+        }
+    }
+
+    #[test]
+    fn wave133_select_on_const_phi_and_bitcast_sub_load_fold_live_jit() {
+        // Part 1 (`miniz_oxide` Huffman fallback `slice.get(i).copied().unwrap_or(0x7fff)`):
+        // `tag = Phi(b_hit: 1, b_miss: 0); val = Phi(b_hit: loaded, b_miss: prev);
+        //  c = ICmpImm(Eq, tag, 0); res = Select(c, 0x7fff, val)` -> `res = Phi(b_hit: loaded, b_miss: 0x7fff)`!
+        let mut f_sel = SsaFn::new(0, "_w133_sel_const_phi".into());
+        let [b0, b_hit, b_merge] = new_blocks(&mut f_sel);
+        let ptr = f_sel.new_val(Ty::Ptr);
+        let idx = f_sel.new_val(Ty::I64);
+        let [c1, c0, c7fff, prev, ld, tag_p, val_p, res] = new_vals(&mut f_sel, Ty::I16);
+        let cmp = f_sel.new_val(Ty::I8);
+        let out = f_sel.new_val(Ty::I64);
+        f_sel.params = vec![
+            (AbiReg::Gpr(0), Ty::Ptr, ptr),
+            (AbiReg::Gpr(1), Ty::I64, idx),
+            (AbiReg::Gpr(2), Ty::I16, prev),
+        ];
+        f_sel.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: ptr, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: idx, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: prev, ty: Ty::I16, reg: AbiReg::Gpr(2) },
+            Inst::Const { dst: c1, ty: Ty::I16, val: 1 },
+            Inst::Const { dst: c0, ty: Ty::I16, val: 0 },
+            Inst::Const { dst: c7fff, ty: Ty::I16, val: 0x7fff },
+        ];
+        f_sel.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::UGe,
+            lhs: idx,
+            imm: 4,
+            then_bb: b_merge,
+            else_bb: b_hit,
+        };
+        f_sel.blocks[b_hit.index()].insts = vec![
+            Inst::LoadIdx { dst: ld, ty: Ty::I16, base: ptr, idx, scale: 1 },
+        ];
+        f_sel.blocks[b_hit.index()].term = Terminator::Jump(b_merge);
+        f_sel.blocks[b_merge.index()].phis = vec![
+            Phi { dst: tag_p, ty: Ty::I16, args: vec![(b_hit, c1), (b0, c0)] },
+            Phi { dst: val_p, ty: Ty::I16, args: vec![(b_hit, ld), (b0, prev)] },
+        ];
+        f_sel.blocks[b_merge.index()].insts = vec![
+            Inst::ICmpImm { dst: cmp, ty: Ty::I16, op: ICmpOp::Eq, lhs: tag_p, imm: 0 },
+            Inst::Select { dst: res, ty: Ty::I16, cond: cmp, tval: c7fff, fval: val_p },
+            Inst::ZExt { dst: out, dst_ty: Ty::I64, src_ty: Ty::I16, src: res },
+        ];
+        f_sel.blocks[b_merge.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, out)]);
+        assert!(run(&mut f_sel, 3));
+        f_sel.verify().unwrap();
+        let has_sel = f_sel.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::Select { .. })));
+        assert!(!has_sel, "Select on constant-armed tag Phi must collapse into a direct Phi!");
+        assert_eq!(f_sel.blocks[b_merge.index()].phis.len(), 1, "dead tag and payload Phis must DCE away!");
+
+        // Part 2 (`hashbrown` `Sub(I64, base, 16) -> Bitcast(Ptr) -> Load(0)` + `Add(Ptr, base, -8) -> Load(0)`):
+        let mut f_mem = SsaFn::new(1, "_w133_bitcast_sub_load".into());
+        let mb0 = f_mem.new_block();
+        let [base, sub16, k, v, sum] = new_vals(&mut f_mem, Ty::I64);
+        let [p16, p8] = new_vals(&mut f_mem, Ty::Ptr);
+        f_mem.params = vec![(AbiReg::Gpr(0), Ty::I64, base)];
+        f_mem.blocks[mb0.index()].insts = vec![
+            Inst::Param { dst: base, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::IntBinImm { dst: sub16, ty: Ty::I64, op: IntBinOp::Sub, lhs: base, imm: 16 },
+            Inst::Bitcast { dst: p16, dst_ty: Ty::Ptr, src: sub16 },
+            Inst::Load { dst: k, ty: Ty::I64, ptr: p16, off: 0 },
+            Inst::IntBinImm { dst: p8, ty: Ty::Ptr, op: IntBinOp::Add, lhs: base, imm: (-8i64) as u64 },
+            Inst::Load { dst: v, ty: Ty::I64, ptr: p8, off: 0 },
+            Inst::IntBin { dst: sum, ty: Ty::I64, op: IntBinOp::Add, lhs: k, rhs: v },
+        ];
+        f_mem.blocks[mb0.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, sum)]);
+        assert!(run(&mut f_mem, 3));
+        f_mem.verify().unwrap();
+        let has_addr_arith = f_mem.blocks[0].insts.iter().any(|i| {
+            matches!(i, Inst::IntBinImm { op: IntBinOp::Add | IntBinOp::Sub, .. } | Inst::Bitcast { .. })
+        });
+        assert!(!has_addr_arith, "Sub(16)+Bitcast and Add(-8) must fold into Load offsets -16 and -8!");
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let nf_sel = crate::emit_a64::compile_fn(&f_sel).expect("compile _w133_sel_const_phi");
+            let nf_mem = crate::emit_a64::compile_fn(&f_mem).expect("compile _w133_bitcast_sub_load");
+            let jit = jit_load_natives(vec![
+                ("_w133_sel_const_phi", nf_sel),
+                ("_w133_bitcast_sub_load", nf_mem),
+            ]);
+            let a_sel = jit.fn_addr(sym_hash("_w133_sel_const_phi")).unwrap() as usize;
+            let fn_sel: extern "C" fn(*const u16, u64, u16) -> u64 = unsafe { std::mem::transmute(a_sel) };
+            let tbl = [11u16, 22, 33, 44];
+            assert_eq!(fn_sel(tbl.as_ptr(), 0, 999), 11);
+            assert_eq!(fn_sel(tbl.as_ptr(), 3, 999), 44);
+            assert_eq!(fn_sel(tbl.as_ptr(), 4, 999), 0x7fff);
+            assert_eq!(fn_sel(tbl.as_ptr(), 100, 999), 0x7fff);
+
+            let a_mem = jit.fn_addr(sym_hash("_w133_bitcast_sub_load")).unwrap() as usize;
+            let fn_mem: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(a_mem) };
+            let pair = [1234u64, 5678u64];
+            let end_ptr = unsafe { pair.as_ptr().add(2) as u64 };
+            assert_eq!(fn_mem(end_ptr), 1234 + 5678);
         }
     }
 }

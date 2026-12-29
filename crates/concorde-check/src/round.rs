@@ -8,7 +8,6 @@ use crate::stats::WaveStats;
 use concorde_resolve::consts::dk;
 use concorde_ty::consts::{CONST_TAG, NONE, UNSET, pk as ppk, tf, tk, ty};
 use concorde_ty::solve_cpu::goal::Clause;
-use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Solver, Status, World};
 
 pub const MAX_ROUNDS: usize = 400;
@@ -172,7 +171,7 @@ fn reset_vec<T: Clone>(v: &mut Vec<T>, n: usize, val: T) {
 }
 
 macro_rules! clear_all {
-    ($($e:expr),+ $(,)?) => { $($e.clear();)+ };
+    ($($e:expr),+ $(,)?) => { $(if !$e.is_empty() { $e.clear(); })+ };
 }
 
 macro_rules! scratch_move {
@@ -254,7 +253,11 @@ impl<'w> Chk<'w> {
         let mut last_tr: Option<TraitScope<'w>> = None;
         let mut last_has_deref_pred = true;
         let has_crate_flags = !lang.crate_flags.is_empty();
-        let mut norm_envs: FxMap<(Option<u32>, u32), u32> = FxMap::default();
+        if !keep_solver_caches || sc.tmp.norm_envs.len() > 8192 {
+            if !sc.tmp.norm_envs.is_empty() {
+                sc.tmp.norm_envs.clear();
+            }
+        }
         for b in &bodies {
             let def = b.def;
             let bk = f.krate.get(def as usize).copied();
@@ -266,7 +269,11 @@ impl<'w> Chk<'w> {
                 last_kr = Some(bk);
             }
             let raw_env = s.env_of_def(def);
-            let env = *norm_envs.entry((bk, raw_env)).or_insert_with(|| normalize_env_clauses(&mut s, raw_env));
+            let env = if raw_env == 0 {
+                0
+            } else {
+                *sc.tmp.norm_envs.entry((bk, raw_env)).or_insert_with(|| normalize_env_clauses(&mut s, raw_env))
+            };
             let (mut params, mut ret, mut unsup) = (vec![], ty::ERROR, None);
             let sig = w.ty_of[def as usize];
             if b.ret_override != 0 {

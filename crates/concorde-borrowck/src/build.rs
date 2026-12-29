@@ -165,7 +165,9 @@ fn build_with(
     let krate = cx.f.krate.get(tb.def as usize).copied().unwrap_or(0);
     let edition_2024 = cx.f.crate_edition.get(krate as usize).is_some_and(|&e| e >= 2024);
     let is_fn_body = matches!(cx.w.kind(tb.def), dk::FN | dk::ASSOC_FN);
-    sc.copy.clear();
+    if !sc.copy.is_empty() {
+        sc.copy.clear();
+    }
     let mut keep = std::mem::take(&mut sc.keep);
     let body_len = tb.body.len();
     if keep.local_of.len() < body_len {
@@ -179,15 +181,29 @@ fn build_with(
     keep.exits.clear();
     keep.pending.clear();
     keep.val_flags.clear();
-    keep.val_closures.clear();
-    keep.tuple_inner_only_vals.clear();
-    keep.tuple_elem_vals.clear();
-    keep.tuple_elem_poison.clear();
-    keep.temp_ref_vals.clear();
+    if !keep.val_closures.is_empty() {
+        keep.val_closures.clear();
+    }
+    if !keep.tuple_inner_only_vals.is_empty() {
+        keep.tuple_inner_only_vals.clear();
+    }
+    if !keep.tuple_elem_vals.is_empty() {
+        keep.tuple_elem_vals.clear();
+    }
+    if !keep.tuple_elem_poison.is_empty() {
+        keep.tuple_elem_poison.clear();
+    }
+    if !keep.temp_ref_vals.is_empty() {
+        keep.temp_ref_vals.clear();
+    }
     keep.summary_edges.clear();
     keep.split_fut_refs.clear();
-    keep.path_ix.clear();
-    keep.closures.clear();
+    if !keep.path_ix.is_empty() {
+        keep.path_ix.clear();
+    }
+    if !keep.closures.is_empty() {
+        keep.closures.clear();
+    }
     keep.env_copy_tys.clear();
     let mut env_has_concrete_copy = false;
     if !env.is_empty() && cx.tys.copy_trait != 0 && cx.tys.copy_trait != concorde_ty::consts::UNSET {

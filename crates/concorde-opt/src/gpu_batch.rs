@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use concorde_codegen::ir::{NativeFn, NativeUnwind};
 use concorde_cpu::shared_pool;
-use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, ensure_cap};
+use concorde_gpu::{GpuBuffer, LibrarySpec, MetalContext, PendingBatch, ensure_cap};
 
 use crate::ir::{
     AbiReg, Block, BlockId, GlobalKind, ICmpOp, Inst, IntBinOp, IntUnOp, Phi, SlotId, SsaFn,
@@ -36,8 +36,10 @@ pub const MAX_PHI_ARGS: usize = 4;
 pub const MAX_RETS: usize = 2;
 /// Maximum ARM64 `u32` instruction words emitted per leaf function by `arm64_codegen_small_fns`.
 pub const MAX_CODEGEN_WORDS: usize = 256;
-/// Minimum eligible small functions required before the live `-O3` pipeline dispatches to Metal GPU.
-pub const MIN_PIPELINE_BATCH: usize = 64;
+/// Minimum eligible small functions required before the live `-O3` pipeline pays a cold shader build.
+pub const MIN_PIPELINE_BATCH: usize = 2048;
+/// Minimum eligible small functions once the Metal library & PSOs are already warm (`~0 ms` build cost).
+pub const MIN_WARM_PIPELINE_BATCH: usize = 256;
 /// Minimum batch size before `pack`/`unpack` fan out across `concorde_cpu::shared_pool()`.
 const PAR_PACK_THRESHOLD: usize = 256;
 
@@ -382,6 +384,8 @@ impl<T> DisjointPtr<T> {
 struct GpuBatchSession {
     ctx: MetalContext,
     scratch: ScratchBatch,
+    opt_warm: bool,
+    cg_warm: bool,
 }
 
 thread_local! {
@@ -396,10 +400,66 @@ fn with_gpu_session<R>(f: impl FnOnce(&mut GpuBatchSession) -> Result<R, String>
             if ctx.has_device() {
                 register(&mut ctx)?;
             }
-            *slot = Some(GpuBatchSession { ctx, scratch: ScratchBatch::default() });
+            *slot = Some(GpuBatchSession { ctx, scratch: ScratchBatch::default(), opt_warm: false, cg_warm: false });
         }
         f(slot.as_mut().expect("session initialized"))
     })
+}
+
+fn session_opt_warm() -> bool {
+    THREAD_SESSION.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.opt_warm))
+}
+
+fn session_cg_warm() -> bool {
+    THREAD_SESSION.with(|cell| cell.borrow().as_ref().is_some_and(|s| s.cg_warm))
+}
+
+/// Handle to an asynchronously committed Metal GPU small-function optimization batch (`P1-3`).
+///
+/// While an `InFlightGpuBatch` is live, the Apple Silicon GPU executes `sccp_const_fold`,
+/// `instcombine`, and `dce_liveness` in hardware **concurrently** with the CPU P-cores running
+/// Stage 3 on big/cyclic functions (`!batch.gpu_claimed()[fid]`). Call [`finish_small_fns_gpu`]
+/// once the CPU loop completes to wait (if still running), release `concorde-gpu.lock`, and
+/// parallel-unpack modified functions back into `fns`.
+pub struct InFlightGpuBatch {
+    pending: Option<PendingBatch>,
+    gpu_claimed: Vec<bool>,
+    pure_complete: Vec<bool>,
+    n_total: usize,
+    eligible_fns: usize,
+    pack_ms: f64,
+    t_total: Instant,
+}
+
+impl InFlightGpuBatch {
+    /// Indexed by `fid` (`0..fns.len()`): `true` for every function currently executing on Metal GPU.
+    /// Stage 3 CPU workers skip `gpu_claimed[fid]` during the concurrent pass.
+    #[inline]
+    pub fn gpu_claimed(&self) -> &[bool] {
+        &self.gpu_claimed
+    }
+
+    /// Indexed by `fid` (`0..fns.len()`): `true` for pure acyclic functions (zero slots/mem/calls/
+    /// traps/globals) that need at most a single lightweight post-GPU cleanup pass on CPU.
+    #[inline]
+    pub fn pure_complete(&self) -> &[bool] {
+        &self.pure_complete
+    }
+
+    /// Number of eligible functions currently executing on the GPU in this batch.
+    #[inline]
+    pub fn num_fns(&self) -> usize {
+        self.eligible_fns
+    }
+}
+
+impl Drop for InFlightGpuBatch {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            let _ = pending.wait();
+            concorde_gpu::release_lock_when_idle();
+        }
+    }
 }
 
 /// Unified-memory SoA container holding a batch of eligible small acyclic functions.
@@ -450,16 +510,64 @@ impl FlatSsaBatch {
     }
 }
 
-/// Metal library specification for the P1-3 small-function optimizer & ARM64 codegen kernels.
-pub const SPEC: LibrarySpec<'static> = LibrarySpec {
-    label: "concorde-opt/gpu_batch",
-    sources: &[("gpu_batch.metal", GPU_BATCH_METAL)],
-    kernels: &["sccp_const_fold", "instcombine", "dce_liveness", "arm64_codegen_small_fns"],
+/// Split Metal library specification for the 3 P1-3 small-function optimizer kernels.
+pub const SPEC_OPT: LibrarySpec<'static> = LibrarySpec {
+    label: "concorde-opt/gpu_batch_opt",
+    sources: &[
+        ("gpu_batch_common.metal", GPU_BATCH_COMMON_METAL),
+        ("gpu_batch_opt.metal", GPU_BATCH_OPT_METAL),
+    ],
+    kernels: &["sccp_const_fold", "instcombine", "dce_liveness"],
 };
 
-/// Registers the P1-3 Metal compute kernels lazily with `ctx`. Idempotent.
+/// Split Metal library specification for the P1-3 Phase-3 ARM64 machine-code generator kernel.
+pub const SPEC_CODEGEN: LibrarySpec<'static> = LibrarySpec {
+    label: "concorde-opt/gpu_batch_codegen",
+    sources: &[
+        ("gpu_batch_common.metal", GPU_BATCH_COMMON_METAL),
+        ("gpu_batch_codegen.metal", GPU_BATCH_CODEGEN_METAL),
+    ],
+    kernels: &["arm64_codegen_small_fns"],
+};
+
+/// Combined Metal library specification alias (`SPEC_OPT` for callers referencing `gpu_batch::SPEC`).
+pub const SPEC: LibrarySpec<'static> = SPEC_OPT;
+
+/// Registers both split P1-3 Metal compute libraries lazily with `ctx`. Idempotent.
 pub fn register(ctx: &mut MetalContext) -> Result<(), String> {
-    ctx.declare_libraries(&[SPEC])
+    ctx.declare_libraries(&[SPEC_OPT, SPEC_CODEGEN])
+}
+
+/// Starts compiling `SPEC_OPT` and `SPEC_CODEGEN` asynchronously on `concorde-gpu` background boot
+/// threads (non-blocking, `< 0.01 ms`). Call at the start of `optimize_module_with_hook` (Stage 1)
+/// so both Metal libraries + all 4 PSOs are 100% warm (`0 ms` build cost!) by Stage 3 & Stage 5.
+pub fn prewarm_async() {
+    if !gpu_batch_pipeline_enabled() {
+        return;
+    }
+    if gpu_codegen_pipeline_enabled() {
+        concorde_gpu::boot::prewarm(&[SPEC_OPT, SPEC_CODEGEN]);
+    } else {
+        concorde_gpu::boot::prewarm(&[SPEC_OPT]);
+    }
+}
+
+#[inline]
+fn effective_opt_min_batch() -> usize {
+    if session_opt_warm() || concorde_gpu::boot::is_spec_ready(&SPEC_OPT) {
+        MIN_WARM_PIPELINE_BATCH
+    } else {
+        MIN_PIPELINE_BATCH
+    }
+}
+
+#[inline]
+fn effective_cg_min_batch() -> usize {
+    if session_cg_warm() || concorde_gpu::boot::is_spec_ready(&SPEC_CODEGEN) {
+        MIN_WARM_PIPELINE_BATCH
+    } else {
+        MIN_PIPELINE_BATCH
+    }
 }
 
 /// Returns `false` when `CONCORDE_UNITS` disables GPU execution (`no-gpu`).
@@ -850,117 +958,201 @@ pub fn is_eligible(f: &SsaFn) -> bool {
     count_eligible(f).is_some()
 }
 
-/// Returns `true` if `f` is a straight-line pure scalar GPR leaf function eligible for direct
-/// Apple Silicon Metal GPU ARM64 machine-code emission (`arm64_codegen_small_fns`).
-pub fn is_codegen_leaf_eligible(f: &SsaFn) -> bool {
-    if f.blocks.len() != 1 || f.has_sret || !f.slots.iter().all(|s| s.dead) {
-        return false;
+/// Single-pass eligibility + count scan for `arm64_codegen_small_fns`.
+///
+/// Accepts `1..=4`-block strictly forward-DAG acyclic frameless leaf functions with pure scalar
+/// GPR ops, `Load`/`Store`/`PtrIdx`/`LoadIdx`/`StoreIdx`, `Phi`s, and `Jump`/`BrIf`/`BrICmp`/
+/// `BrICmpImm`/`Ret`/`Trap`/`Unreachable`. Returns `(bb_len, inst_len, phi_len, val_len)`.
+fn count_codegen_leaf_eligible(f: &SsaFn) -> Option<(u32, u32, u32, u32)> {
+    let n_blocks = f.blocks.len();
+    if n_blocks == 0 || n_blocks > MAX_BLOCKS || f.has_sret || !f.slots.iter().all(|s| s.dead) {
+        return None;
     }
     if !f.params.iter().all(|&(reg, ty, _)| matches!(reg, AbiReg::Gpr(r) if r < 8) && ty.is_scalar_gpr()) {
-        return false;
+        return None;
     }
     let n_vals = f.val_ty.len();
     if n_vals == 0 || n_vals > MAX_VALS {
-        return false;
+        return None;
     }
-    let bb = &f.blocks[0];
-    if !bb.phis.is_empty() || bb.insts.len() > MAX_INSTS {
-        return false;
-    }
-    match &bb.term {
-        Terminator::Ret(vals) if vals.len() <= MAX_RETS => {
-            let mut seen_regs = 0u8;
-            for &(reg, ty, v) in vals {
-                if !ty.is_scalar_gpr() || v.index() >= n_vals {
-                    return false;
-                }
-                match reg {
-                    AbiReg::Gpr(r) if r < 2 => {
-                        let bit = 1u8 << r;
-                        if (seen_regs & bit) != 0 {
-                            return false;
-                        }
-                        seen_regs |= bit;
-                    }
-                    _ => return false,
-                }
-            }
-        }
-        _ => return false,
-    }
-    let mut seen_non_param = false;
+    let mut total_insts = 0usize;
+    let mut total_phis = 0usize;
     let mut seen_param_regs = 0u8;
-    for inst in &bb.insts {
-        let mut ok = true;
-        inst.for_each_def(|v| {
-            if v.index() >= n_vals {
-                ok = false;
-            }
-        });
-        inst.for_each_use(|v| {
-            if v.index() >= n_vals {
-                ok = false;
-            }
-        });
-        if !ok {
-            return false;
+
+    for (bb_idx, bb) in f.blocks.iter().enumerate() {
+        total_insts += bb.insts.len();
+        total_phis += bb.phis.len();
+        if total_insts > MAX_INSTS || total_phis > MAX_PHIS {
+            return None;
         }
-        match *inst {
-            Inst::Param { ty, reg: AbiReg::Gpr(r), .. } if !seen_non_param && ty.is_scalar_gpr() && r < 8 => {
-                let bit = 1u8 << r;
-                if (seen_param_regs & bit) != 0 {
-                    return false;
-                }
-                seen_param_regs |= bit;
+        for phi in &bb.phis {
+            if phi.args.len() > MAX_PHI_ARGS || !phi.ty.is_scalar_gpr() || phi.dst.index() >= n_vals {
+                return None;
             }
-            Inst::Param { .. } => return false,
-            Inst::Const { ty, .. } | Inst::Copy { ty, .. } | Inst::Select { ty, .. } => {
-                seen_non_param = true;
-                if !ty.is_scalar_gpr() {
-                    return false;
+            for &(pred, v) in &phi.args {
+                if pred.index() >= bb_idx || v.index() >= n_vals {
+                    return None;
                 }
             }
-            Inst::IntBin { ty, op, .. } | Inst::IntBinImm { ty, op, .. } => {
-                seen_non_param = true;
-                if !ty.is_scalar_gpr() {
-                    return false;
+        }
+        match &bb.term {
+            Terminator::Jump(b) => {
+                let s = b.index();
+                if s <= bb_idx || s >= n_blocks {
+                    return None;
                 }
-                if matches!(op, IntBinOp::MulHU | IntBinOp::MulHS)
-                    && !matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr)
+            }
+            Terminator::BrIf { cond, then_bb, else_bb } => {
+                let t = then_bb.index();
+                let e = else_bb.index();
+                if cond.index() >= n_vals || !f.val_ty[cond.index()].is_scalar_gpr() {
+                    return None;
+                }
+                if t <= bb_idx || t >= n_blocks || e <= bb_idx || e >= n_blocks {
+                    return None;
+                }
+            }
+            Terminator::BrICmp { ty, lhs, rhs, then_bb, else_bb, .. } => {
+                let t = then_bb.index();
+                let e = else_bb.index();
+                if !ty.is_scalar_gpr() || lhs.index() >= n_vals || rhs.index() >= n_vals {
+                    return None;
+                }
+                if t <= bb_idx || t >= n_blocks || e <= bb_idx || e >= n_blocks {
+                    return None;
+                }
+            }
+            Terminator::BrICmpImm { ty, lhs, then_bb, else_bb, .. } => {
+                let t = then_bb.index();
+                let e = else_bb.index();
+                if !ty.is_scalar_gpr() || lhs.index() >= n_vals {
+                    return None;
+                }
+                if t <= bb_idx || t >= n_blocks || e <= bb_idx || e >= n_blocks {
+                    return None;
+                }
+            }
+            Terminator::Ret(vals) if vals.len() <= MAX_RETS => {
+                let mut seen_regs = 0u8;
+                for &(reg, ty, v) in vals {
+                    if !ty.is_scalar_gpr() || v.index() >= n_vals {
+                        return None;
+                    }
+                    match reg {
+                        AbiReg::Gpr(r) if r < 2 => {
+                            let bit = 1u8 << r;
+                            if (seen_regs & bit) != 0 {
+                                return None;
+                            }
+                            seen_regs |= bit;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            Terminator::Trap | Terminator::Unreachable => {}
+            _ => return None,
+        }
+
+        let mut seen_non_param = bb_idx != 0;
+        for inst in &bb.insts {
+            let mut ok = true;
+            inst.for_each_def(|v| {
+                if v.index() >= n_vals {
+                    ok = false;
+                }
+            });
+            inst.for_each_use(|v| {
+                if v.index() >= n_vals {
+                    ok = false;
+                }
+            });
+            if !ok {
+                return None;
+            }
+            match *inst {
+                Inst::Param { ty, reg: AbiReg::Gpr(r), .. }
+                    if !seen_non_param && ty.is_scalar_gpr() && r < 8 =>
                 {
-                    return false;
+                    let bit = 1u8 << r;
+                    if (seen_param_regs & bit) != 0 {
+                        return None;
+                    }
+                    seen_param_regs |= bit;
                 }
-            }
-            Inst::IntUn { ty, op, .. } => {
-                seen_non_param = true;
-                if !ty.is_scalar_gpr() || op == IntUnOp::Popcnt {
-                    return false;
+                Inst::Param { .. } => return None,
+                Inst::Const { ty, .. } | Inst::Copy { ty, .. } | Inst::Select { ty, .. } => {
+                    seen_non_param = true;
+                    if !ty.is_scalar_gpr() {
+                        return None;
+                    }
                 }
-            }
-            Inst::ICmp { ty, .. } | Inst::ICmpImm { ty, .. } => {
-                seen_non_param = true;
-                if !ty.is_scalar_gpr() {
-                    return false;
+                Inst::IntBin { ty, op, .. } | Inst::IntBinImm { ty, op, .. } => {
+                    seen_non_param = true;
+                    if !ty.is_scalar_gpr() {
+                        return None;
+                    }
+                    if matches!(op, IntBinOp::MulHU | IntBinOp::MulHS)
+                        && !matches!(ty, Ty::I32 | Ty::I64 | Ty::Ptr)
+                    {
+                        return None;
+                    }
                 }
-            }
-            Inst::ZExt { dst_ty, src_ty, .. }
-            | Inst::SExt { dst_ty, src_ty, .. }
-            | Inst::Trunc { dst_ty, src_ty, .. } => {
-                seen_non_param = true;
-                if !dst_ty.is_scalar_gpr() || !src_ty.is_scalar_gpr() {
-                    return false;
+                Inst::IntUn { ty, op, .. } => {
+                    seen_non_param = true;
+                    if !ty.is_scalar_gpr() || op == IntUnOp::Popcnt {
+                        return None;
+                    }
                 }
-            }
-            Inst::Bitcast { dst_ty, src, .. } => {
-                seen_non_param = true;
-                if !dst_ty.is_scalar_gpr() || !f.val_ty[src.index()].is_scalar_gpr() {
-                    return false;
+                Inst::ICmp { ty, .. } | Inst::ICmpImm { ty, .. } => {
+                    seen_non_param = true;
+                    if !ty.is_scalar_gpr() {
+                        return None;
+                    }
                 }
+                Inst::ZExt { dst_ty, src_ty, .. }
+                | Inst::SExt { dst_ty, src_ty, .. }
+                | Inst::Trunc { dst_ty, src_ty, .. } => {
+                    seen_non_param = true;
+                    if !dst_ty.is_scalar_gpr() || !src_ty.is_scalar_gpr() {
+                        return None;
+                    }
+                }
+                Inst::Bitcast { dst_ty, src, .. } => {
+                    seen_non_param = true;
+                    if !dst_ty.is_scalar_gpr() || !f.val_ty[src.index()].is_scalar_gpr() {
+                        return None;
+                    }
+                }
+                Inst::PtrIdx { scale, .. } => {
+                    seen_non_param = true;
+                    if scale > 4 {
+                        return None;
+                    }
+                }
+                Inst::Load { ty, .. } | Inst::Store { ty, .. } => {
+                    seen_non_param = true;
+                    if !ty.is_scalar_gpr() {
+                        return None;
+                    }
+                }
+                Inst::LoadIdx { ty, scale, .. } | Inst::StoreIdx { ty, scale, .. } => {
+                    seen_non_param = true;
+                    if !ty.is_scalar_gpr() || scale > 4 {
+                        return None;
+                    }
+                }
+                _ => return None,
             }
-            _ => return false,
         }
     }
-    true
+    Some((n_blocks as u32, total_insts as u32, total_phis as u32, n_vals as u32))
+}
+
+/// Returns `true` if `f` is a frameless `1..=4`-block acyclic scalar GPR leaf function eligible
+/// for direct Apple Silicon Metal GPU ARM64 machine-code emission (`arm64_codegen_small_fns`).
+pub fn is_codegen_leaf_eligible(f: &SsaFn) -> bool {
+    count_codegen_leaf_eligible(f).is_some()
 }
 
 fn pack_inst(inst: &Inst) -> FlatInst {
@@ -1441,17 +1633,16 @@ fn pack_opt_fns_into(
                 return;
             }
             if leaf_codegen_only {
-                if is_codegen_leaf_eligible(f) {
-                    let bb = &f.blocks[0];
+                if let Some((b, i, p, v)) = count_codegen_leaf_eligible(f) {
                     // SAFETY: `idx` is uniquely claimed.
                     unsafe {
                         meta_ptr.write(
                             idx,
                             FnPackMeta {
-                                bb_len: 1,
-                                inst_len: bb.insts.len() as u8,
-                                phi_len: 0,
-                                val_len: f.val_ty.len() as u8,
+                                bb_len: b as u8,
+                                inst_len: i as u8,
+                                phi_len: p as u8,
+                                val_len: v as u8,
                                 flags: 3,
                             },
                         );
@@ -1477,13 +1668,12 @@ fn pack_opt_fns_into(
                 continue;
             }
             if leaf_codegen_only {
-                if is_codegen_leaf_eligible(f) {
-                    let bb = &f.blocks[0];
+                if let Some((b, i, p, v)) = count_codegen_leaf_eligible(f) {
                     meta[idx] = FnPackMeta {
-                        bb_len: 1,
-                        inst_len: bb.insts.len() as u8,
-                        phi_len: 0,
-                        val_len: f.val_ty.len() as u8,
+                        bb_len: b as u8,
+                        inst_len: i as u8,
+                        phi_len: p as u8,
+                        val_len: v as u8,
                         flags: 3,
                     };
                 }
@@ -1911,6 +2101,7 @@ pub fn dispatch_gpu(ctx: &mut MetalContext, batch: &mut FlatSsaBatch) -> Result<
         return Err("MetalContext has no GPU device".to_string());
     }
     register(ctx)?;
+    ctx.prewarm(&["sccp_const_fold", "instcombine", "dce_liveness"])?;
     let n_fns = batch.num_fns() as u32;
     let cmd = ctx.begin_batch()?;
 
@@ -1929,14 +2120,15 @@ pub fn dispatch_gpu(ctx: &mut MetalContext, batch: &mut FlatSsaBatch) -> Result<
     cmd.commit_and_wait()
 }
 
-fn dispatch_scratch_gpu(ctx: &mut MetalContext, scratch: &mut ScratchBatch) -> Result<f64, String> {
-    if scratch.is_empty() {
-        return Ok(0.0);
-    }
+fn dispatch_scratch_gpu_async(
+    ctx: &mut MetalContext,
+    scratch: &ScratchBatch,
+) -> Result<PendingBatch, String> {
     if !ctx.has_device() {
         return Err("MetalContext has no GPU device".to_string());
     }
     register(ctx)?;
+    ctx.prewarm(&["sccp_const_fold", "instcombine", "dce_liveness"])?;
     let n_fns = scratch.n_fns as u32;
     let cmd = ctx.begin_batch()?;
     let fns = scratch.fns.as_ref().unwrap();
@@ -1958,11 +2150,19 @@ fn dispatch_scratch_gpu(ctx: &mut MetalContext, scratch: &mut ScratchBatch) -> R
         cmd.dispatch_threads(scratch.n_fns, TG_SIZE);
     }
 
-    cmd.commit_and_wait()
+    Ok(cmd.commit())
+}
+
+#[cfg(test)]
+fn dispatch_scratch_gpu(ctx: &mut MetalContext, scratch: &mut ScratchBatch) -> Result<f64, String> {
+    if scratch.is_empty() {
+        return Ok(0.0);
+    }
+    dispatch_scratch_gpu_async(ctx, scratch)?.wait()
 }
 
 /// Dispatches the Phase-3 `arm64_codegen_small_fns` Metal compute kernel over `batch`, emitting
-/// ARM64 machine-code words directly in unified memory for straight-line pure leaf functions.
+/// ARM64 machine-code words directly in unified memory for `1..=4`-block acyclic leaf functions.
 pub fn dispatch_arm64_codegen_gpu(
     ctx: &mut MetalContext,
     batch: &FlatSsaBatch,
@@ -1979,6 +2179,7 @@ pub fn dispatch_arm64_codegen_gpu(
         return Err("MetalContext has no GPU device".to_string());
     }
     register(ctx)?;
+    ctx.prewarm(&["arm64_codegen_small_fns"])?;
     let descs = ctx.alloc_buffer::<FlatCodegenDesc>(n)?;
     let words = ctx.alloc_buffer::<u32>(n.saturating_mul(MAX_CODEGEN_WORDS))?;
     let n_fns = n as u32;
@@ -1987,10 +2188,11 @@ pub fn dispatch_arm64_codegen_gpu(
     cmd.set_buffer(0, &batch.fns);
     cmd.set_buffer(1, &batch.blocks);
     cmd.set_buffer(2, &batch.insts);
-    cmd.set_buffer(3, &batch.val_tys);
-    cmd.set_buffer(4, &descs);
-    cmd.set_buffer(5, &words);
-    cmd.set_bytes(6, &n_fns);
+    cmd.set_buffer(3, &batch.phis);
+    cmd.set_buffer(4, &batch.val_tys);
+    cmd.set_buffer(5, &descs);
+    cmd.set_buffer(6, &words);
+    cmd.set_bytes(7, &n_fns);
     cmd.dispatch_threads(n, TG_SIZE);
     let ms = cmd.commit_and_wait()?;
     Ok((FlatCodegenOut { descs, words }, ms))
@@ -2007,16 +2209,18 @@ fn dispatch_scratch_arm64_codegen_gpu(
         return Err("MetalContext has no GPU device".to_string());
     }
     register(ctx)?;
+    ctx.prewarm(&["arm64_codegen_small_fns"])?;
     let n_fns = scratch.n_fns as u32;
     let cmd = ctx.begin_batch()?;
     cmd.bind_pipeline(ctx.pipeline("arm64_codegen_small_fns"));
     cmd.set_buffer(0, scratch.fns.as_ref().unwrap());
     cmd.set_buffer(1, scratch.blocks.as_ref().unwrap());
     cmd.set_buffer(2, scratch.insts.as_ref().unwrap());
-    cmd.set_buffer(3, scratch.val_tys.as_ref().unwrap());
-    cmd.set_buffer(4, scratch.cg_descs.as_ref().unwrap());
-    cmd.set_buffer(5, scratch.cg_words.as_ref().unwrap());
-    cmd.set_bytes(6, &n_fns);
+    cmd.set_buffer(3, scratch.phis.as_ref().unwrap());
+    cmd.set_buffer(4, scratch.val_tys.as_ref().unwrap());
+    cmd.set_buffer(5, scratch.cg_descs.as_ref().unwrap());
+    cmd.set_buffer(6, scratch.cg_words.as_ref().unwrap());
+    cmd.set_bytes(7, &n_fns);
     cmd.dispatch_threads(scratch.n_fns, TG_SIZE);
     cmd.commit_and_wait()
 }
@@ -3249,18 +3453,6 @@ pub fn optimize_small_fns_auto(
     optimize_small_fns_cpu(fns)
 }
 
-/// Live `-O3` pipeline entrypoint for `concorde-opt/src/lib.rs` (Stage 3).
-///
-/// Packs eligible small acyclic functions from `fns` in parallel into thread-local reusable
-/// unified-memory buffers (`StorageModeShared`, zero buffer reallocations after warmup), runs
-/// `sccp_const_fold -> instcombine -> dce_liveness` in a single Metal `CommandBatch`, and unpacks
-/// modified functions back in-place. Returns immediately with zero GPU work when disabled
-/// (`CONCORDE_NO_GPU_BATCH=1` / `CONCORDE_UNITS=no-gpu`) or fewer than [`MIN_PIPELINE_BATCH`]
-/// functions are eligible.
-pub fn optimize_small_fns_pipeline(fns: &mut [Option<SsaFn>]) -> GpuBatchPipelineResult {
-    optimize_small_fns_pipeline_with_min(fns, MIN_PIPELINE_BATCH)
-}
-
 struct ReleaseGpuLockGuard;
 
 impl Drop for ReleaseGpuLockGuard {
@@ -3269,88 +3461,156 @@ impl Drop for ReleaseGpuLockGuard {
     }
 }
 
-/// Same as [`optimize_small_fns_pipeline`] with an explicit minimum batch threshold (for tests).
-pub fn optimize_small_fns_pipeline_with_min(
-    fns: &mut [Option<SsaFn>],
+/// Starts the P1-3 small-function Metal GPU optimization batch asynchronously (Stage 3).
+///
+/// Packs eligible small acyclic functions from `fns` in parallel into thread-local reusable
+/// unified-memory buffers (`StorageModeShared`), commits `sccp_const_fold -> instcombine ->
+/// dce_liveness` asynchronously via `CommandBatch::commit()`, and returns immediately so the
+/// Apple Silicon GPU runs in parallel with CPU P-cores optimizing big/cyclic functions.
+///
+/// Uses [`MIN_WARM_PIPELINE_BATCH`] (`256`) when `SPEC_OPT` is already warm and
+/// [`MIN_PIPELINE_BATCH`] (`2048`) when cold so small single-shot builds never stall on cold
+/// shader compilation. Call [`finish_small_fns_gpu`] on the same thread once the CPU loop ends.
+pub fn begin_small_fns_gpu(fns: &[Option<SsaFn>]) -> Option<InFlightGpuBatch> {
+    begin_small_fns_gpu_with_min(fns, effective_opt_min_batch())
+}
+
+/// Same as [`begin_small_fns_gpu`] with an explicit minimum batch threshold (for tests).
+pub fn begin_small_fns_gpu_with_min(
+    fns: &[Option<SsaFn>],
     min_batch: usize,
-) -> GpuBatchPipelineResult {
+) -> Option<InFlightGpuBatch> {
     let n_total = fns.len();
     if !gpu_batch_pipeline_enabled() || n_total < min_batch {
-        return GpuBatchPipelineResult {
-            report: GpuBatchReport { total_fns: n_total, ..Default::default() },
-            ..Default::default()
-        };
+        return None;
     }
 
-    let _release_lock = ReleaseGpuLockGuard;
+    let release_on_bail = ReleaseGpuLockGuard;
     let t_total = Instant::now();
     let res = with_gpu_session(|sess| {
         if !sess.ctx.has_device() {
-            return Ok(GpuBatchPipelineResult {
-                report: GpuBatchReport { total_fns: n_total, ..Default::default() },
-                ..Default::default()
-            });
+            return Ok(None);
         }
         let t_pack = Instant::now();
         let allow_all = |_: usize| true;
         let ready = pack_opt_fns_into(&sess.ctx, fns, &mut sess.scratch, false, &allow_all, min_batch)?;
         let pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
         if !ready {
-            return Ok(GpuBatchPipelineResult {
-                report: GpuBatchReport {
-                    total_fns: n_total,
-                    eligible_fns: 0,
-                    used_gpu: false,
-                    pack_ms,
-                    total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
+            return Ok(None);
         }
 
-        let exec_ms = dispatch_scratch_gpu(&mut sess.ctx, &mut sess.scratch)?;
-        concorde_gpu::release_lock_when_idle();
-        let (consts_folded, insts_simplified, insts_killed, branches_folded, phis_folded, fns_changed) =
-            sess.scratch.aggregate_stats();
+        let pending = dispatch_scratch_gpu_async(&mut sess.ctx, &sess.scratch)?;
+        sess.opt_warm = true;
         let eligible_fns = sess.scratch.num_fns();
 
-        let t_unpack = Instant::now();
-        unpack_scratch_into_opt_fns(&sess.scratch, fns);
-        let unpack_ms = t_unpack.elapsed().as_secs_f64() * 1000.0;
-
-        let mut gpu_optimized = vec![false; n_total];
+        let mut gpu_claimed = vec![false; n_total];
         let mut pure_complete = vec![false; n_total];
         for (&orig_idx, &pure) in sess.scratch.orig_indices.iter().zip(&sess.scratch.pure_flags) {
-            gpu_optimized[orig_idx] = true;
+            gpu_claimed[orig_idx] = true;
             pure_complete[orig_idx] = pure;
         }
 
-        Ok(GpuBatchPipelineResult {
-            report: GpuBatchReport {
-                total_fns: n_total,
-                eligible_fns,
-                used_gpu: true,
-                pack_ms,
-                exec_ms,
-                unpack_ms,
-                total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
-                consts_folded,
-                insts_simplified,
-                insts_killed,
-                branches_folded,
-                phis_folded,
-                fns_changed,
-            },
-            gpu_optimized,
+        Ok(Some(InFlightGpuBatch {
+            pending: Some(pending),
+            gpu_claimed,
             pure_complete,
-        })
+            n_total,
+            eligible_fns,
+            pack_ms,
+            t_total,
+        }))
     });
 
-    res.unwrap_or_else(|_| GpuBatchPipelineResult {
-        report: GpuBatchReport { total_fns: n_total, ..Default::default() },
-        ..Default::default()
-    })
+    match res {
+        Ok(Some(in_flight)) => {
+            std::mem::forget(release_on_bail);
+            Some(in_flight)
+        }
+        _ => None,
+    }
+}
+
+/// Waits for an asynchronously committed [`InFlightGpuBatch`] (if not already finished on GPU),
+/// releases `concorde-gpu.lock` immediately, and parallel-unpacks modified functions into `fns`.
+pub fn finish_small_fns_gpu(
+    mut in_flight: InFlightGpuBatch,
+    fns: &mut [Option<SsaFn>],
+) -> GpuBatchPipelineResult {
+    let _release_lock = ReleaseGpuLockGuard;
+    let exec_ms = match in_flight.pending.take() {
+        Some(pending) => match pending.wait() {
+            Ok(ms) => ms,
+            Err(_) => {
+                concorde_gpu::release_lock_when_idle();
+                return GpuBatchPipelineResult {
+                    report: GpuBatchReport {
+                        total_fns: in_flight.n_total,
+                        pack_ms: in_flight.pack_ms,
+                        total_ms: in_flight.t_total.elapsed().as_secs_f64() * 1000.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+            }
+        },
+        None => 0.0,
+    };
+    concorde_gpu::release_lock_when_idle();
+
+    let (consts_folded, insts_simplified, insts_killed, branches_folded, phis_folded, fns_changed, unpack_ms) =
+        with_gpu_session(|sess| {
+            let (cf, simp, kill, br, phi, chg) = sess.scratch.aggregate_stats();
+            let t_unpack = Instant::now();
+            unpack_scratch_into_opt_fns(&sess.scratch, fns);
+            let unpack_ms = t_unpack.elapsed().as_secs_f64() * 1000.0;
+            Ok((cf, simp, kill, br, phi, chg, unpack_ms))
+        })
+        .unwrap_or((0, 0, 0, 0, 0, 0, 0.0));
+
+    let gpu_optimized = std::mem::take(&mut in_flight.gpu_claimed);
+    let pure_complete = std::mem::take(&mut in_flight.pure_complete);
+
+    GpuBatchPipelineResult {
+        report: GpuBatchReport {
+            total_fns: in_flight.n_total,
+            eligible_fns: in_flight.eligible_fns,
+            used_gpu: true,
+            pack_ms: in_flight.pack_ms,
+            exec_ms,
+            unpack_ms,
+            total_ms: in_flight.t_total.elapsed().as_secs_f64() * 1000.0,
+            consts_folded,
+            insts_simplified,
+            insts_killed,
+            branches_folded,
+            phis_folded,
+            fns_changed,
+        },
+        gpu_optimized,
+        pure_complete,
+    }
+}
+
+/// Live `-O3` synchronous pipeline entrypoint for `concorde-opt/src/lib.rs` (Stage 3).
+///
+/// Equivalent to [`begin_small_fns_gpu`] followed immediately by [`finish_small_fns_gpu`].
+pub fn optimize_small_fns_pipeline(fns: &mut [Option<SsaFn>]) -> GpuBatchPipelineResult {
+    optimize_small_fns_pipeline_with_min(fns, effective_opt_min_batch())
+}
+
+/// Same as [`optimize_small_fns_pipeline`] with an explicit minimum batch threshold (for tests).
+pub fn optimize_small_fns_pipeline_with_min(
+    fns: &mut [Option<SsaFn>],
+    min_batch: usize,
+) -> GpuBatchPipelineResult {
+    let n_total = fns.len();
+    match begin_small_fns_gpu_with_min(fns, min_batch) {
+        Some(in_flight) => finish_small_fns_gpu(in_flight, fns),
+        None => GpuBatchPipelineResult {
+            report: GpuBatchReport { total_fns: n_total, ..Default::default() },
+            ..Default::default()
+        },
+    }
 }
 
 // ============================================================================
@@ -3484,6 +3744,101 @@ impl<'a> A64Emit<'a> {
             1 => self.uxth(rd, rs),
             2 => self.mov_reg(false, rd, rs),
             _ => self.mov_reg(true, rd, rs),
+        }
+    }
+
+    fn emit_mem_imm(&mut self, is_store: bool, ty: u8, rt: u32, rn: u32, off: i32) {
+        let shift: u32 = match ty {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 3,
+        };
+        let sz_bits = shift << 30;
+        let align_mask = (1i32 << shift) - 1;
+        if off >= 0 && (off & align_mask) == 0 && ((off as u32) >> shift) <= 4095 {
+            let opc = if is_store { 0x3900_0000 } else { 0x3940_0000 };
+            let imm12 = (off as u32) >> shift;
+            self.push(sz_bits | opc | (imm12 << 10) | (rn << 5) | rt);
+        } else if (-256..=255).contains(&off) {
+            let opc = if is_store { 0x3800_0000 } else { 0x3840_0000 };
+            let imm9 = (off as u32) & 0x1FF;
+            self.push(sz_bits | opc | (imm9 << 12) | (rn << 5) | rt);
+        } else {
+            self.mov_imm(TMP0, true, off as i64 as u64);
+            self.push(0x8B00_0000 | (TMP0 << 16) | (rn << 5) | TMP0);
+            self.mark(TMP0);
+            let opc = if is_store { 0x3900_0000 } else { 0x3940_0000 };
+            self.push(sz_bits | opc | (TMP0 << 5) | rt);
+        }
+        if !is_store {
+            self.mark(rt);
+        }
+    }
+
+    fn emit_icmp_cmp(&mut self, ty: u8, op: u8, ra: u32, rb: u32) {
+        let is64 = ty == 3 || ty == 7;
+        let sf = u32::from(is64);
+        let signed = op >= 6;
+        let mut ea = ra;
+        let mut eb = rb;
+        if ty == 0 {
+            if signed {
+                self.sxtb(false, TMP0, ra);
+                self.sxtb(false, TMP1, rb);
+            } else {
+                self.uxtb(TMP0, ra);
+                self.uxtb(TMP1, rb);
+            }
+            ea = TMP0;
+            eb = TMP1;
+        } else if ty == 1 {
+            if signed {
+                self.sxth(false, TMP0, ra);
+                self.sxth(false, TMP1, rb);
+            } else {
+                self.uxth(TMP0, ra);
+                self.uxth(TMP1, rb);
+            }
+            ea = TMP0;
+            eb = TMP1;
+        }
+        self.push((sf << 31) | 0x6B00_001F | (eb << 16) | (ea << 5));
+    }
+
+    fn emit_icmp_imm_cmp(&mut self, ty: u8, op: u8, ra: u32, raw_imm: u64) {
+        let is64 = ty == 3 || ty == 7;
+        let sf = u32::from(is64);
+        let signed = op >= 6;
+        let imm = raw_imm & ty_mask(ty);
+        if ty == 0 || ty == 1 {
+            if signed {
+                if ty == 0 {
+                    self.sxtb(false, TMP0, ra);
+                } else {
+                    self.sxth(false, TMP0, ra);
+                }
+                let simm = (cpu_sext_i64(ty, imm) as u64) & 0xFFFF_FFFF;
+                self.mov_imm(TMP1, false, simm);
+                self.push(0x6B00_001F | (TMP1 << 16) | (TMP0 << 5));
+            } else {
+                if ty == 0 {
+                    self.uxtb(TMP0, ra);
+                } else {
+                    self.uxth(TMP0, ra);
+                }
+                if imm <= 4095 {
+                    self.push(0x7100_001F | ((imm as u32) << 10) | (TMP0 << 5));
+                } else {
+                    self.mov_imm(TMP1, false, imm);
+                    self.push(0x6B00_001F | (TMP1 << 16) | (TMP0 << 5));
+                }
+            }
+        } else if imm <= 4095 {
+            self.push((sf << 31) | 0x7100_001F | ((imm as u32) << 10) | (ra << 5));
+        } else {
+            self.mov_imm(TMP1, is64, imm);
+            self.push((sf << 31) | 0x6B00_001F | (TMP1 << 16) | (ra << 5));
         }
     }
 }
@@ -3748,80 +4103,176 @@ fn codegen_leaf_fn_cpu(
     desc: FlatFnDesc,
     blocks: &[FlatBlock],
     insts: &[FlatInst],
+    phis: &[FlatPhi],
     val_tys: &[u8],
     word_off: u32,
     words_out: &mut [u32],
 ) -> FlatCodegenDesc {
-    if desc.bb_len != 1 || desc.phi_len != 0 || desc.val_len as usize > MAX_VALS {
-        return FlatCodegenDesc { word_off, word_len: 0, clobber_mask: 0, status: CODEGEN_STATUS_INELIGIBLE };
+    let ineligible = || FlatCodegenDesc {
+        word_off,
+        word_len: 0,
+        clobber_mask: 0,
+        status: CODEGEN_STATUS_INELIGIBLE,
+    };
+    let bb_len = desc.bb_len as usize;
+    if bb_len == 0 || bb_len > MAX_BLOCKS || desc.val_len as usize > MAX_VALS {
+        return ineligible();
     }
-    let fb = &blocks[desc.bb_off as usize];
-    if fb.term_kind != TERM_RET || fb.ret_len as usize > MAX_RETS {
-        return FlatCodegenDesc { word_off, word_len: 0, clobber_mask: 0, status: CODEGEN_STATUS_INELIGIBLE };
-    }
-
-    let i0 = fb.inst_off as usize;
-    let i_len = fb.inst_len as usize;
+    let bb_base = desc.bb_off as usize;
     let val_base = desc.val_off as usize;
 
-    // 1. Compute exact last-use index per SSA value (`0..i_len`, `i_len` for `Ret`, `u8::MAX` = unused).
-    let mut last_use = [INVALID_BB; MAX_VALS];
-    let mut ret_pref = [INVALID_BB; MAX_VALS];
-    let ret_pos = i_len as u8;
-    for k in 0..(fb.ret_len as usize) {
-        let v = fb.ret_vals[k];
-        if v < MAX_VALS as u16 {
-            last_use[v as usize] = ret_pos;
-            let r = (fb.ret_regs[k] & 0xFF) as u8;
-            if r < 2 {
-                ret_pref[v as usize] = r;
+    // 1. Validate forward-DAG CFG + compute exact reachable block mask & linear instruction positions.
+    let mut reach_mask: u8 = 1u8;
+    let mut bb_inst_pos = [0u8; MAX_BLOCKS];
+    let mut bb_term_pos = [0u8; MAX_BLOCKS];
+    let mut cur_pos: u32 = 0;
+    for b in 0..bb_len {
+        let fb = &blocks[bb_base + b];
+        bb_inst_pos[b] = cur_pos as u8;
+        cur_pos += fb.inst_len;
+        bb_term_pos[b] = cur_pos as u8;
+        cur_pos += 1;
+        if cur_pos > 250 {
+            return ineligible();
+        }
+        if (reach_mask & (1u8 << b)) == 0 {
+            continue;
+        }
+        match fb.term_kind {
+            TERM_JUMP => {
+                let s0 = fb.succ0 as usize;
+                if s0 <= b || s0 >= bb_len {
+                    return ineligible();
+                }
+                reach_mask |= 1u8 << s0;
             }
+            TERM_BR_IF | TERM_BR_ICMP | TERM_BR_ICMP_IMM => {
+                let s0 = fb.succ0 as usize;
+                let s1 = fb.succ1 as usize;
+                if s0 <= b || s0 >= bb_len || s1 <= b || s1 >= bb_len {
+                    return ineligible();
+                }
+                reach_mask |= (1u8 << s0) | (1u8 << s1);
+            }
+            TERM_RET => {
+                if fb.ret_len as usize > MAX_RETS {
+                    return ineligible();
+                }
+            }
+            TERM_TRAP | TERM_UNREACHABLE => {}
+            _ => return ineligible(),
         }
     }
 
-    for local_i in (0..i_len).rev() {
-        let fi = &insts[i0 + local_i];
-        if (fi.flags & INST_FLAG_DEAD) != 0 {
+    // 2. Reverse topological scan for exact last-use position per SSA value across all reachable blocks.
+    let mut last_use = [INVALID_BB; MAX_VALS];
+    let mut ret_pref = [INVALID_BB; MAX_VALS];
+    for b in (0..bb_len).rev() {
+        if (reach_mask & (1u8 << b)) == 0 {
             continue;
         }
-        let has_se = (fi.flags & INST_FLAG_SIDE_EFFECT) != 0;
-        let dst_used = fi.dst < MAX_VALS as u16 && last_use[fi.dst as usize] != INVALID_BB;
-        if !has_se && !dst_used {
-            continue;
-        }
-        let pos = local_i as u8;
-        let mut mark_u = |v: u16| {
+        let fb = &blocks[bb_base + b];
+        let tpos = bb_term_pos[b];
+        let mark_at = |last_use: &mut [u8; MAX_VALS], v: u16, pos: u8| {
             if v < MAX_VALS as u16 && last_use[v as usize] == INVALID_BB {
                 last_use[v as usize] = pos;
             }
         };
-        match fi.opcode {
-            OP_COPY | OP_INT_BIN_IMM | OP_INT_UN | OP_ICMP_IMM | OP_ZEXT | OP_SEXT | OP_TRUNC
-            | OP_BITCAST => mark_u(fi.a),
-            OP_INT_BIN | OP_ICMP => {
-                mark_u(fi.a);
-                mark_u(fi.b);
+
+        // Mark outgoing edge Phi incoming args used at `b`'s terminator.
+        let succs = match fb.term_kind {
+            TERM_JUMP => [fb.succ0, INVALID_BB],
+            TERM_BR_IF | TERM_BR_ICMP | TERM_BR_ICMP_IMM => {
+                [fb.succ0, if fb.succ1 != fb.succ0 { fb.succ1 } else { INVALID_BB }]
             }
-            OP_SELECT => {
-                mark_u(fi.a);
-                mark_u(fi.b);
-                mark_u(fi.c);
+            _ => [INVALID_BB, INVALID_BB],
+        };
+        for succ in succs {
+            if succ == INVALID_BB {
+                continue;
+            }
+            let sfb = &blocks[bb_base + succ as usize];
+            let p0 = sfb.phi_off as usize;
+            let p1 = p0 + sfb.phi_len as usize;
+            for fp in &phis[p0..p1] {
+                if (fp.flags & (PHI_FLAG_DEAD | PHI_FLAG_FOLDED_CONST)) != 0 {
+                    continue;
+                }
+                if fp.dst >= MAX_VALS as u16 || last_use[fp.dst as usize] == INVALID_BB {
+                    continue;
+                }
+                for k in 0..(fp.n_args as usize) {
+                    if fp.pred_bb[k] == b as u8 {
+                        mark_at(&mut last_use, fp.arg_val[k], tpos);
+                        break;
+                    }
+                }
+            }
+        }
+
+        match fb.term_kind {
+            TERM_BR_IF | TERM_BR_ICMP_IMM => mark_at(&mut last_use, fb.term_a, tpos),
+            TERM_BR_ICMP => {
+                mark_at(&mut last_use, fb.term_a, tpos);
+                mark_at(&mut last_use, fb.term_b, tpos);
+            }
+            TERM_RET => {
+                for k in 0..(fb.ret_len as usize) {
+                    let v = fb.ret_vals[k];
+                    mark_at(&mut last_use, v, tpos);
+                    if v < MAX_VALS as u16 && ret_pref[v as usize] == INVALID_BB {
+                        let r = (fb.ret_regs[k] & 0xFF) as u8;
+                        if r < 2 {
+                            ret_pref[v as usize] = r;
+                        }
+                    }
+                }
             }
             _ => {}
         }
+
+        let i0 = fb.inst_off as usize;
+        let i_len = fb.inst_len as usize;
+        for local_i in (0..i_len).rev() {
+            let fi = &insts[i0 + local_i];
+            if (fi.flags & INST_FLAG_DEAD) != 0 {
+                continue;
+            }
+            let has_se = (fi.flags & INST_FLAG_SIDE_EFFECT) != 0;
+            let dst_used = fi.dst < MAX_VALS as u16 && last_use[fi.dst as usize] != INVALID_BB;
+            if !has_se && !dst_used {
+                continue;
+            }
+            let pos = bb_inst_pos[b] + local_i as u8;
+            match fi.opcode {
+                OP_COPY | OP_INT_BIN_IMM | OP_INT_UN | OP_ICMP_IMM | OP_ZEXT | OP_SEXT | OP_TRUNC
+                | OP_BITCAST | OP_LOAD => mark_at(&mut last_use, fi.a, pos),
+                OP_INT_BIN | OP_ICMP | OP_PTR_IDX | OP_LOAD_IDX | OP_STORE => {
+                    mark_at(&mut last_use, fi.a, pos);
+                    mark_at(&mut last_use, fi.b, pos);
+                }
+                OP_SELECT | OP_STORE_IDX => {
+                    mark_at(&mut last_use, fi.a, pos);
+                    mark_at(&mut last_use, fi.b, pos);
+                    mark_at(&mut last_use, fi.c, pos);
+                }
+                _ => {}
+            }
+        }
     }
 
-    // 2. Initialize caller-saved register pool `x0..=x13`, reserving live incoming Param regs first.
+    // 3. Initialize caller-saved register pool `x0..=x13`, reserving live incoming Param regs in block 0.
     let mut free_mask: u16 = (1u16 << ALLOC_GPRS) - 1;
     let mut val_reg = [INVALID_BB; MAX_VALS];
-    for local_i in 0..i_len {
-        let fi = &insts[i0 + local_i];
+    let fb0 = &blocks[bb_base];
+    for local_i in 0..(fb0.inst_len as usize) {
+        let fi = &insts[fb0.inst_off as usize + local_i];
         if (fi.flags & INST_FLAG_DEAD) != 0 || fi.opcode != OP_PARAM {
             continue;
         }
         let r = (fi.aux & 0xFF) as u8;
         if r >= 8 || fi.dst >= MAX_VALS as u16 {
-            return FlatCodegenDesc { word_off, word_len: 0, clobber_mask: 0, status: CODEGEN_STATUS_INELIGIBLE };
+            return ineligible();
         }
         if last_use[fi.dst as usize] != INVALID_BB {
             val_reg[fi.dst as usize] = r;
@@ -3830,314 +4281,514 @@ fn codegen_leaf_fn_cpu(
     }
 
     let mut em = A64Emit { out: words_out, len: 0, clobber_mask: 0, overflow: false };
+    let mut bb_start_word = [0u16; MAX_BLOCKS];
+    let mut fixup_pos = [0u16; 8];
+    let mut fixup_bb = [0u8; 8];
+    let mut fixup_uncond = [false; 8];
+    let mut n_fixups: usize = 0;
 
-    // 3. Linear-scan allocation + direct ARM64 machine-word emission.
-    for local_i in 0..i_len {
-        let fi = &insts[i0 + local_i];
-        if (fi.flags & INST_FLAG_DEAD) != 0 || fi.opcode == OP_PARAM {
+    // 4. Forward block-by-block linear-scan allocation + direct ARM64 emission with forward fixups.
+    for b in 0..bb_len {
+        if (reach_mask & (1u8 << b)) == 0 {
             continue;
         }
-        let has_se = (fi.flags & INST_FLAG_SIDE_EFFECT) != 0;
-        let dst_used = fi.dst < MAX_VALS as u16 && last_use[fi.dst as usize] != INVALID_BB;
-        if !has_se && !dst_used {
-            continue;
-        }
+        bb_start_word[b] = em.len as u16;
+        let fb = &blocks[bb_base + b];
 
-        let pos = local_i as u8;
-        let ra = if fi.a < MAX_VALS as u16 { val_reg[fi.a as usize] as u32 } else { 0 };
-        let rb = if fi.b < MAX_VALS as u16 { val_reg[fi.b as usize] as u32 } else { 0 };
-        let rc = if fi.c < MAX_VALS as u16 { val_reg[fi.c as usize] as u32 } else { 0 };
-
-        // Free registers of operands whose last use is this instruction (safe because every op writes
-        // `rd` strictly as its final instruction, using `TMP0/TMP1/TMP2` for intermediates!).
-        let mut release_if_last = |v: u16| {
-            if v < MAX_VALS as u16 && last_use[v as usize] == pos {
-                let r = val_reg[v as usize];
-                if r < ALLOC_GPRS {
-                    free_mask |= 1u16 << r;
-                }
+        // Materialize any live folded-const Phis in `b`; verify non-folded Phis were populated by preds.
+        let p0 = fb.phi_off as usize;
+        let p1 = p0 + fb.phi_len as usize;
+        for fp in &phis[p0..p1] {
+            if (fp.flags & PHI_FLAG_DEAD) != 0
+                || fp.dst >= MAX_VALS as u16
+                || last_use[fp.dst as usize] == INVALID_BB
+            {
+                continue;
             }
-        };
-        match fi.opcode {
-            OP_COPY | OP_INT_BIN_IMM | OP_INT_UN | OP_ICMP_IMM | OP_ZEXT | OP_SEXT | OP_TRUNC
-            | OP_BITCAST => release_if_last(fi.a),
-            OP_INT_BIN | OP_ICMP => {
-                release_if_last(fi.a);
-                release_if_last(fi.b);
-            }
-            OP_SELECT => {
-                release_if_last(fi.a);
-                release_if_last(fi.b);
-                release_if_last(fi.c);
-            }
-            _ => {}
-        }
-
-        let rd: u32 = if dst_used {
-            let pref = ret_pref[fi.dst as usize];
-            let Some(r) = cpu_cg_alloc_reg(&mut free_mask, pref) else {
-                return FlatCodegenDesc { word_off, word_len: 0, clobber_mask: 0, status: CODEGEN_STATUS_SPILL };
-            };
-            val_reg[fi.dst as usize] = r;
-            r as u32
-        } else {
-            TMP2
-        };
-
-        let is64 = fi.ty == 3 || fi.ty == 7;
-        let sf = u32::from(is64);
-
-        match fi.opcode {
-            OP_CONST => {
-                em.mov_imm(rd, is64, fi.imm & ty_mask(fi.ty));
-            }
-            OP_COPY => {
-                em.mov_reg(is64, rd, ra);
-            }
-            OP_INT_BIN => {
-                cpu_cg_emit_int_bin(&mut em, fi.ty, fi.subop, rd, ra, rb, false, 0);
-            }
-            OP_INT_BIN_IMM => {
-                cpu_cg_emit_int_bin(&mut em, fi.ty, fi.subop, rd, ra, 0, true, fi.imm);
-            }
-            OP_INT_UN => match fi.subop {
-                0 => {
-                    // Neg
-                    em.push((sf << 31) | 0x4B00_03E0 | (ra << 16) | rd);
-                    em.mark(rd);
-                }
-                1 => {
-                    // Not
-                    em.push((sf << 31) | 0x2A20_03E0 | (ra << 16) | rd);
-                    em.mark(rd);
-                }
-                2 => {
-                    // Clz
-                    if fi.ty == 0 {
-                        em.push(0x5308_1C00 | (ra << 5) | TMP0); // lsl w14, wa, #24
-                        em.mark(TMP0);
-                        em.push(0x52A0_1000 | TMP1); // movz w15, #0x0080, lsl #16 -> 0x0080_0000
-                        em.mark(TMP1);
-                        em.push(0x2A00_0000 | (TMP1 << 16) | (TMP0 << 5) | TMP0);
-                        em.push(0x5AC0_1000 | (TMP0 << 5) | rd);
-                        em.mark(rd);
-                    } else if fi.ty == 1 {
-                        em.push(0x5310_3C00 | (ra << 5) | TMP0); // lsl w14, wa, #16
-                        em.mark(TMP0);
-                        em.push(0x5290_0000 | TMP1); // movz w15, #0x8000
-                        em.mark(TMP1);
-                        em.push(0x2A00_0000 | (TMP1 << 16) | (TMP0 << 5) | TMP0);
-                        em.push(0x5AC0_1000 | (TMP0 << 5) | rd);
-                        em.mark(rd);
-                    } else {
-                        em.push((sf << 31) | 0x5AC0_1000 | (ra << 5) | rd);
-                        em.mark(rd);
-                    }
-                }
-                3 => {
-                    // Rbit
-                    if fi.ty == 0 {
-                        em.push(0x5AC0_0000 | (ra << 5) | TMP0);
-                        em.mark(TMP0);
-                        em.push(0x5318_7C00 | (TMP0 << 5) | rd); // lsr wd, w14, #24
-                        em.mark(rd);
-                    } else if fi.ty == 1 {
-                        em.push(0x5AC0_0000 | (ra << 5) | TMP0);
-                        em.mark(TMP0);
-                        em.push(0x5310_7C00 | (TMP0 << 5) | rd); // lsr wd, w14, #16
-                        em.mark(rd);
-                    } else {
-                        em.push((sf << 31) | 0x5AC0_0000 | (ra << 5) | rd);
-                        em.mark(rd);
-                    }
-                }
-                4 => {
-                    // Bswap
-                    if fi.ty == 0 {
-                        em.uxtb(rd, ra);
-                    } else if fi.ty == 1 {
-                        em.push(0x5AC0_0400 | (ra << 5) | TMP0); // rev16 w14, wa
-                        em.mark(TMP0);
-                        em.uxth(rd, TMP0);
-                    } else if fi.ty == 2 {
-                        em.push(0x5AC0_0800 | (ra << 5) | rd); // rev wd, wa
-                        em.mark(rd);
-                    } else {
-                        em.push(0xDAC0_0C00 | (ra << 5) | rd); // rev xd, xa
-                        em.mark(rd);
-                    }
-                }
-                _ => {
+            if (fp.flags & PHI_FLAG_FOLDED_CONST) != 0 {
+                let Some(r) = cpu_cg_alloc_reg(&mut free_mask, ret_pref[fp.dst as usize]) else {
                     return FlatCodegenDesc {
                         word_off,
                         word_len: 0,
                         clobber_mask: 0,
-                        status: CODEGEN_STATUS_INELIGIBLE,
+                        status: CODEGEN_STATUS_SPILL,
                     };
-                }
-            },
-            OP_ICMP => {
-                let signed = fi.subop >= 6;
-                let mut ea = ra;
-                let mut eb = rb;
-                if fi.ty == 0 {
-                    if signed {
-                        em.sxtb(false, TMP0, ra);
-                        em.sxtb(false, TMP1, rb);
-                    } else {
-                        em.uxtb(TMP0, ra);
-                        em.uxtb(TMP1, rb);
-                    }
-                    ea = TMP0;
-                    eb = TMP1;
-                } else if fi.ty == 1 {
-                    if signed {
-                        em.sxth(false, TMP0, ra);
-                        em.sxth(false, TMP1, rb);
-                    } else {
-                        em.uxth(TMP0, ra);
-                        em.uxth(TMP1, rb);
-                    }
-                    ea = TMP0;
-                    eb = TMP1;
-                }
-                em.push((sf << 31) | 0x6B00_001F | (eb << 16) | (ea << 5));
-                let cond = icmp_to_a64_cond(fi.subop);
-                em.push(0x1A9F_07E0 | ((cond ^ 1) << 12) | rd);
-                em.mark(rd);
-            }
-            OP_ICMP_IMM => {
-                let signed = fi.subop >= 6;
-                let imm = fi.imm & ty_mask(fi.ty);
-                if fi.ty == 0 || fi.ty == 1 {
-                    if signed {
-                        if fi.ty == 0 {
-                            em.sxtb(false, TMP0, ra);
-                        } else {
-                            em.sxth(false, TMP0, ra);
-                        }
-                        let simm = (cpu_sext_i64(fi.ty, imm) as u64) & 0xFFFF_FFFF;
-                        em.mov_imm(TMP1, false, simm);
-                        em.push(0x6B00_001F | (TMP1 << 16) | (TMP0 << 5));
-                    } else {
-                        if fi.ty == 0 {
-                            em.uxtb(TMP0, ra);
-                        } else {
-                            em.uxth(TMP0, ra);
-                        }
-                        if imm <= 4095 {
-                            em.push(0x7100_001F | ((imm as u32) << 10) | (TMP0 << 5));
-                        } else {
-                            em.mov_imm(TMP1, false, imm);
-                            em.push(0x6B00_001F | (TMP1 << 16) | (TMP0 << 5));
-                        }
-                    }
-                } else if imm <= 4095 {
-                    em.push((sf << 31) | 0x7100_001F | ((imm as u32) << 10) | (ra << 5));
-                } else {
-                    em.mov_imm(TMP1, is64, imm);
-                    em.push((sf << 31) | 0x6B00_001F | (TMP1 << 16) | (ra << 5));
-                }
-                let cond = icmp_to_a64_cond(fi.subop);
-                em.push(0x1A9F_07E0 | ((cond ^ 1) << 12) | rd);
-                em.mark(rd);
-            }
-            OP_SELECT => {
-                let cond_ty = if fi.a < MAX_VALS as u16 { val_tys[val_base + fi.a as usize] } else { 0 };
-                let cmp_r = if cond_ty == 0 {
-                    em.uxtb(TMP0, ra);
-                    TMP0
-                } else if cond_ty == 1 {
-                    em.uxth(TMP0, ra);
-                    TMP0
-                } else {
-                    ra
                 };
-                let c_sf = u32::from(cond_ty == 3 || cond_ty == 7);
-                em.push((c_sf << 31) | 0x7100_001F | (cmp_r << 5)); // cmp cond, #0
-                em.push((sf << 31) | 0x1A80_0000 | (rc << 16) | (1u32 << 12) | (rb << 5) | rd); // csel ne
-                em.mark(rd);
-            }
-            OP_ZEXT => match fi.src_ty {
-                0 => em.uxtb(rd, ra),
-                1 => em.uxth(rd, ra),
-                2 => em.mov_reg(false, rd, ra),
-                _ => em.mov_reg(true, rd, ra),
-            },
-            OP_SEXT => match fi.src_ty {
-                0 => em.sxtb(is64, rd, ra),
-                1 => em.sxth(is64, rd, ra),
-                2 => {
-                    if is64 {
-                        em.sxtw(rd, ra);
-                    } else {
-                        em.mov_reg(false, rd, ra);
-                    }
-                }
-                _ => em.mov_reg(true, rd, ra),
-            },
-            OP_TRUNC | OP_BITCAST => match fi.ty {
-                0 => em.uxtb(rd, ra),
-                1 => em.uxth(rd, ra),
-                2 => em.mov_reg(false, rd, ra),
-                _ => em.mov_reg(true, rd, ra),
-            },
-            _ => {
-                return FlatCodegenDesc {
-                    word_off,
-                    word_len: 0,
-                    clobber_mask: 0,
-                    status: CODEGEN_STATUS_INELIGIBLE,
-                };
+                val_reg[fp.dst as usize] = r;
+                em.mov_imm(r as u32, fp.ty == 3 || fp.ty == 7, fp.folded_const & ty_mask(fp.ty));
+            } else if val_reg[fp.dst as usize] >= ALLOC_GPRS {
+                return ineligible();
             }
         }
-    }
 
-    // 4. Emit parallel return moves (`x0`, `x1`) with ABI width zero-extension + `ret`.
-    if fb.ret_len == 1 {
-        let dst = (fb.ret_regs[0] & 0xFF) as u32;
-        let rs = val_reg[fb.ret_vals[0] as usize] as u32;
-        em.ext_for_ret(fb.ret_tys[0], dst, rs);
-    } else if fb.ret_len == 2 {
-        let r0 = (fb.ret_regs[0] & 0xFF) as u32;
-        let (s0, t0, s1, t1) = if r0 == 0 {
-            (
-                val_reg[fb.ret_vals[0] as usize] as u32,
-                fb.ret_tys[0],
-                val_reg[fb.ret_vals[1] as usize] as u32,
-                fb.ret_tys[1],
-            )
-        } else {
-            (
-                val_reg[fb.ret_vals[1] as usize] as u32,
-                fb.ret_tys[1],
-                val_reg[fb.ret_vals[0] as usize] as u32,
-                fb.ret_tys[0],
-            )
+        let i0 = fb.inst_off as usize;
+        let i_len = fb.inst_len as usize;
+        for local_i in 0..i_len {
+            let fi = &insts[i0 + local_i];
+            if (fi.flags & INST_FLAG_DEAD) != 0 || fi.opcode == OP_PARAM {
+                continue;
+            }
+            let has_se = (fi.flags & INST_FLAG_SIDE_EFFECT) != 0;
+            let dst_used = fi.dst < MAX_VALS as u16 && last_use[fi.dst as usize] != INVALID_BB;
+            if !has_se && !dst_used {
+                continue;
+            }
+
+            let pos = bb_inst_pos[b] + local_i as u8;
+            let ra = if fi.a < MAX_VALS as u16 { val_reg[fi.a as usize] as u32 } else { INVALID_BB as u32 };
+            let rb = if fi.b < MAX_VALS as u16 { val_reg[fi.b as usize] as u32 } else { INVALID_BB as u32 };
+            let rc = if fi.c < MAX_VALS as u16 { val_reg[fi.c as usize] as u32 } else { INVALID_BB as u32 };
+
+            let mut release_if_last = |v: u16| {
+                if v < MAX_VALS as u16 && last_use[v as usize] == pos {
+                    let r = val_reg[v as usize];
+                    if r < ALLOC_GPRS {
+                        free_mask |= 1u16 << r;
+                    }
+                }
+            };
+            match fi.opcode {
+                OP_COPY | OP_INT_BIN_IMM | OP_INT_UN | OP_ICMP_IMM | OP_ZEXT | OP_SEXT | OP_TRUNC
+                | OP_BITCAST | OP_LOAD => {
+                    if ra >= ALLOC_GPRS as u32 {
+                        return ineligible();
+                    }
+                    release_if_last(fi.a);
+                }
+                OP_INT_BIN | OP_ICMP | OP_PTR_IDX | OP_LOAD_IDX | OP_STORE => {
+                    if ra >= ALLOC_GPRS as u32 || rb >= ALLOC_GPRS as u32 {
+                        return ineligible();
+                    }
+                    release_if_last(fi.a);
+                    release_if_last(fi.b);
+                }
+                OP_SELECT | OP_STORE_IDX => {
+                    if ra >= ALLOC_GPRS as u32 || rb >= ALLOC_GPRS as u32 || rc >= ALLOC_GPRS as u32 {
+                        return ineligible();
+                    }
+                    release_if_last(fi.a);
+                    release_if_last(fi.b);
+                    release_if_last(fi.c);
+                }
+                OP_CONST => {}
+                _ => return ineligible(),
+            }
+
+            let rd: u32 = if dst_used {
+                let pref = ret_pref[fi.dst as usize];
+                let Some(r) = cpu_cg_alloc_reg(&mut free_mask, pref) else {
+                    return FlatCodegenDesc {
+                        word_off,
+                        word_len: 0,
+                        clobber_mask: 0,
+                        status: CODEGEN_STATUS_SPILL,
+                    };
+                };
+                val_reg[fi.dst as usize] = r;
+                r as u32
+            } else {
+                TMP2
+            };
+
+            let is64 = fi.ty == 3 || fi.ty == 7;
+            let sf = u32::from(is64);
+
+            match fi.opcode {
+                OP_CONST => {
+                    em.mov_imm(rd, is64, fi.imm & ty_mask(fi.ty));
+                }
+                OP_COPY => {
+                    em.mov_reg(is64, rd, ra);
+                }
+                OP_INT_BIN => {
+                    cpu_cg_emit_int_bin(&mut em, fi.ty, fi.subop, rd, ra, rb, false, 0);
+                }
+                OP_INT_BIN_IMM => {
+                    cpu_cg_emit_int_bin(&mut em, fi.ty, fi.subop, rd, ra, 0, true, fi.imm);
+                }
+                OP_INT_UN => match fi.subop {
+                    0 => {
+                        em.push((sf << 31) | 0x4B00_03E0 | (ra << 16) | rd);
+                        em.mark(rd);
+                    }
+                    1 => {
+                        em.push((sf << 31) | 0x2A20_03E0 | (ra << 16) | rd);
+                        em.mark(rd);
+                    }
+                    2 => {
+                        if fi.ty == 0 {
+                            em.push(0x5308_1C00 | (ra << 5) | TMP0);
+                            em.mark(TMP0);
+                            em.push(0x52A0_1000 | TMP1);
+                            em.mark(TMP1);
+                            em.push(0x2A00_0000 | (TMP1 << 16) | (TMP0 << 5) | TMP0);
+                            em.push(0x5AC0_1000 | (TMP0 << 5) | rd);
+                            em.mark(rd);
+                        } else if fi.ty == 1 {
+                            em.push(0x5310_3C00 | (ra << 5) | TMP0);
+                            em.mark(TMP0);
+                            em.push(0x5290_0000 | TMP1);
+                            em.mark(TMP1);
+                            em.push(0x2A00_0000 | (TMP1 << 16) | (TMP0 << 5) | TMP0);
+                            em.push(0x5AC0_1000 | (TMP0 << 5) | rd);
+                            em.mark(rd);
+                        } else {
+                            em.push((sf << 31) | 0x5AC0_1000 | (ra << 5) | rd);
+                            em.mark(rd);
+                        }
+                    }
+                    3 => {
+                        if fi.ty == 0 {
+                            em.push(0x5AC0_0000 | (ra << 5) | TMP0);
+                            em.mark(TMP0);
+                            em.push(0x5318_7C00 | (TMP0 << 5) | rd);
+                            em.mark(rd);
+                        } else if fi.ty == 1 {
+                            em.push(0x5AC0_0000 | (ra << 5) | TMP0);
+                            em.mark(TMP0);
+                            em.push(0x5310_7C00 | (TMP0 << 5) | rd);
+                            em.mark(rd);
+                        } else {
+                            em.push((sf << 31) | 0x5AC0_0000 | (ra << 5) | rd);
+                            em.mark(rd);
+                        }
+                    }
+                    4 => {
+                        if fi.ty == 0 {
+                            em.uxtb(rd, ra);
+                        } else if fi.ty == 1 {
+                            em.push(0x5AC0_0400 | (ra << 5) | TMP0);
+                            em.mark(TMP0);
+                            em.uxth(rd, TMP0);
+                        } else if fi.ty == 2 {
+                            em.push(0x5AC0_0800 | (ra << 5) | rd);
+                            em.mark(rd);
+                        } else {
+                            em.push(0xDAC0_0C00 | (ra << 5) | rd);
+                            em.mark(rd);
+                        }
+                    }
+                    _ => return ineligible(),
+                },
+                OP_ICMP => {
+                    em.emit_icmp_cmp(fi.ty, fi.subop, ra, rb);
+                    let cond = icmp_to_a64_cond(fi.subop);
+                    em.push(0x1A9F_07E0 | ((cond ^ 1) << 12) | rd);
+                    em.mark(rd);
+                }
+                OP_ICMP_IMM => {
+                    em.emit_icmp_imm_cmp(fi.ty, fi.subop, ra, fi.imm);
+                    let cond = icmp_to_a64_cond(fi.subop);
+                    em.push(0x1A9F_07E0 | ((cond ^ 1) << 12) | rd);
+                    em.mark(rd);
+                }
+                OP_SELECT => {
+                    let cond_ty = if fi.a < MAX_VALS as u16 { val_tys[val_base + fi.a as usize] } else { 0 };
+                    let cmp_r = if cond_ty == 0 {
+                        em.uxtb(TMP0, ra);
+                        TMP0
+                    } else if cond_ty == 1 {
+                        em.uxth(TMP0, ra);
+                        TMP0
+                    } else {
+                        ra
+                    };
+                    let c_sf = u32::from(cond_ty == 3 || cond_ty == 7);
+                    em.push((c_sf << 31) | 0x7100_001F | (cmp_r << 5));
+                    em.push((sf << 31) | 0x1A80_0000 | (rc << 16) | (1u32 << 12) | (rb << 5) | rd);
+                    em.mark(rd);
+                }
+                OP_ZEXT => match fi.src_ty {
+                    0 => em.uxtb(rd, ra),
+                    1 => em.uxth(rd, ra),
+                    2 => em.mov_reg(false, rd, ra),
+                    _ => em.mov_reg(true, rd, ra),
+                },
+                OP_SEXT => match fi.src_ty {
+                    0 => em.sxtb(is64, rd, ra),
+                    1 => em.sxth(is64, rd, ra),
+                    2 => {
+                        if is64 {
+                            em.sxtw(rd, ra);
+                        } else {
+                            em.mov_reg(false, rd, ra);
+                        }
+                    }
+                    _ => em.mov_reg(true, rd, ra),
+                },
+                OP_TRUNC | OP_BITCAST => match fi.ty {
+                    0 => em.uxtb(rd, ra),
+                    1 => em.uxth(rd, ra),
+                    2 => em.mov_reg(false, rd, ra),
+                    _ => em.mov_reg(true, rd, ra),
+                },
+                OP_PTR_IDX => {
+                    if fi.subop > 4 {
+                        return ineligible();
+                    }
+                    em.push(0x8B00_0000 | (rb << 16) | ((fi.subop as u32) << 10) | (ra << 5) | rd);
+                    em.mark(rd);
+                }
+                OP_LOAD => {
+                    em.emit_mem_imm(false, fi.ty, rd, ra, fi.imm as i32);
+                }
+                OP_LOAD_IDX => {
+                    if fi.subop > 4 {
+                        return ineligible();
+                    }
+                    em.push(0x8B00_0000 | (rb << 16) | ((fi.subop as u32) << 10) | (ra << 5) | TMP0);
+                    em.mark(TMP0);
+                    em.emit_mem_imm(false, fi.ty, rd, TMP0, 0);
+                }
+                OP_STORE => {
+                    em.emit_mem_imm(true, fi.ty, rb, ra, fi.imm as i32);
+                }
+                OP_STORE_IDX => {
+                    if fi.subop > 4 {
+                        return ineligible();
+                    }
+                    em.push(0x8B00_0000 | (rb << 16) | ((fi.subop as u32) << 10) | (ra << 5) | TMP0);
+                    em.mark(TMP0);
+                    em.emit_mem_imm(true, fi.ty, rc, TMP0, 0);
+                }
+                _ => return ineligible(),
+            }
+        }
+
+        // Emit zero-conflict outgoing edge Phi copies BEFORE `b`'s branch.
+        let succs = match fb.term_kind {
+            TERM_JUMP => [fb.succ0, INVALID_BB],
+            TERM_BR_IF | TERM_BR_ICMP | TERM_BR_ICMP_IMM => {
+                [fb.succ0, if fb.succ1 != fb.succ0 { fb.succ1 } else { INVALID_BB }]
+            }
+            _ => [INVALID_BB, INVALID_BB],
         };
-        if s0 == 1 && s1 == 0 {
-            em.mov_reg(true, TMP0, 0);
-            em.ext_for_ret(t0, 0, 1);
-            em.ext_for_ret(t1, 1, TMP0);
-        } else if s1 == 0 {
-            em.ext_for_ret(t1, 1, 0);
-            em.ext_for_ret(t0, 0, s0);
-        } else {
-            em.ext_for_ret(t0, 0, s0);
-            em.ext_for_ret(t1, 1, s1);
+        for succ in succs {
+            if succ == INVALID_BB {
+                continue;
+            }
+            let sfb = &blocks[bb_base + succ as usize];
+            let sp0 = sfb.phi_off as usize;
+            let sp1 = sp0 + sfb.phi_len as usize;
+            for fp in &phis[sp0..sp1] {
+                if (fp.flags & (PHI_FLAG_DEAD | PHI_FLAG_FOLDED_CONST)) != 0 {
+                    continue;
+                }
+                if fp.dst >= MAX_VALS as u16 || last_use[fp.dst as usize] == INVALID_BB {
+                    continue;
+                }
+                let mut arg = INVALID_VAL;
+                for k in 0..(fp.n_args as usize) {
+                    if fp.pred_bb[k] == b as u8 {
+                        arg = fp.arg_val[k];
+                        break;
+                    }
+                }
+                if arg >= MAX_VALS as u16 || val_reg[arg as usize] >= ALLOC_GPRS {
+                    return ineligible();
+                }
+                let dst_r = if val_reg[fp.dst as usize] == INVALID_BB {
+                    let Some(r) = cpu_cg_alloc_reg(&mut free_mask, ret_pref[fp.dst as usize]) else {
+                        return FlatCodegenDesc {
+                            word_off,
+                            word_len: 0,
+                            clobber_mask: 0,
+                            status: CODEGEN_STATUS_SPILL,
+                        };
+                    };
+                    val_reg[fp.dst as usize] = r;
+                    r as u32
+                } else {
+                    val_reg[fp.dst as usize] as u32
+                };
+                em.mov_reg(true, dst_r, val_reg[arg as usize] as u32);
+            }
+        }
+
+        // Compute next reachable block for fallthrough elimination.
+        let mut next_reach = INVALID_BB;
+        for nb in (b + 1)..bb_len {
+            if (reach_mask & (1u8 << nb)) != 0 {
+                next_reach = nb as u8;
+                break;
+            }
+        }
+
+        match fb.term_kind {
+            TERM_JUMP => {
+                if fb.succ0 != next_reach {
+                    fixup_pos[n_fixups] = em.len as u16;
+                    fixup_bb[n_fixups] = fb.succ0;
+                    fixup_uncond[n_fixups] = true;
+                    n_fixups += 1;
+                    em.push(0x1400_0000);
+                }
+            }
+            TERM_BR_IF | TERM_BR_ICMP | TERM_BR_ICMP_IMM => {
+                if fb.succ0 == fb.succ1 {
+                    if fb.succ0 != next_reach {
+                        fixup_pos[n_fixups] = em.len as u16;
+                        fixup_bb[n_fixups] = fb.succ0;
+                        fixup_uncond[n_fixups] = true;
+                        n_fixups += 1;
+                        em.push(0x1400_0000);
+                    }
+                } else {
+                    let cond = if fb.term_kind == TERM_BR_IF {
+                        if fb.term_a >= MAX_VALS as u16 || val_reg[fb.term_a as usize] >= ALLOC_GPRS {
+                            return ineligible();
+                        }
+                        let ra = val_reg[fb.term_a as usize] as u32;
+                        let cond_ty = val_tys[val_base + fb.term_a as usize];
+                        let cmp_r = if cond_ty == 0 {
+                            em.uxtb(TMP0, ra);
+                            TMP0
+                        } else if cond_ty == 1 {
+                            em.uxth(TMP0, ra);
+                            TMP0
+                        } else {
+                            ra
+                        };
+                        let c_sf = u32::from(cond_ty == 3 || cond_ty == 7);
+                        em.push((c_sf << 31) | 0x7100_001F | (cmp_r << 5));
+                        1u32 // NE
+                    } else if fb.term_kind == TERM_BR_ICMP {
+                        if fb.term_a >= MAX_VALS as u16
+                            || fb.term_b >= MAX_VALS as u16
+                            || val_reg[fb.term_a as usize] >= ALLOC_GPRS
+                            || val_reg[fb.term_b as usize] >= ALLOC_GPRS
+                        {
+                            return ineligible();
+                        }
+                        em.emit_icmp_cmp(
+                            fb.term_ty,
+                            fb.term_op,
+                            val_reg[fb.term_a as usize] as u32,
+                            val_reg[fb.term_b as usize] as u32,
+                        );
+                        icmp_to_a64_cond(fb.term_op)
+                    } else {
+                        if fb.term_a >= MAX_VALS as u16 || val_reg[fb.term_a as usize] >= ALLOC_GPRS {
+                            return ineligible();
+                        }
+                        em.emit_icmp_imm_cmp(
+                            fb.term_ty,
+                            fb.term_op,
+                            val_reg[fb.term_a as usize] as u32,
+                            fb.term_imm,
+                        );
+                        icmp_to_a64_cond(fb.term_op)
+                    };
+
+                    if fb.succ1 == next_reach {
+                        fixup_pos[n_fixups] = em.len as u16;
+                        fixup_bb[n_fixups] = fb.succ0;
+                        fixup_uncond[n_fixups] = false;
+                        n_fixups += 1;
+                        em.push(0x5400_0000 | cond);
+                    } else if fb.succ0 == next_reach {
+                        fixup_pos[n_fixups] = em.len as u16;
+                        fixup_bb[n_fixups] = fb.succ1;
+                        fixup_uncond[n_fixups] = false;
+                        n_fixups += 1;
+                        em.push(0x5400_0000 | (cond ^ 1));
+                    } else {
+                        fixup_pos[n_fixups] = em.len as u16;
+                        fixup_bb[n_fixups] = fb.succ0;
+                        fixup_uncond[n_fixups] = false;
+                        n_fixups += 1;
+                        em.push(0x5400_0000 | cond);
+                        fixup_pos[n_fixups] = em.len as u16;
+                        fixup_bb[n_fixups] = fb.succ1;
+                        fixup_uncond[n_fixups] = true;
+                        n_fixups += 1;
+                        em.push(0x1400_0000);
+                    }
+                }
+            }
+            TERM_RET => {
+                if fb.ret_len == 1 {
+                    let v0 = fb.ret_vals[0];
+                    if v0 >= MAX_VALS as u16 || val_reg[v0 as usize] >= ALLOC_GPRS {
+                        return ineligible();
+                    }
+                    let dst = (fb.ret_regs[0] & 0xFF) as u32;
+                    em.ext_for_ret(fb.ret_tys[0], dst, val_reg[v0 as usize] as u32);
+                } else if fb.ret_len == 2 {
+                    let v0 = fb.ret_vals[0];
+                    let v1 = fb.ret_vals[1];
+                    if v0 >= MAX_VALS as u16
+                        || v1 >= MAX_VALS as u16
+                        || val_reg[v0 as usize] >= ALLOC_GPRS
+                        || val_reg[v1 as usize] >= ALLOC_GPRS
+                    {
+                        return ineligible();
+                    }
+                    let r0 = (fb.ret_regs[0] & 0xFF) as u32;
+                    let (s0, t0, s1, t1) = if r0 == 0 {
+                        (
+                            val_reg[v0 as usize] as u32,
+                            fb.ret_tys[0],
+                            val_reg[v1 as usize] as u32,
+                            fb.ret_tys[1],
+                        )
+                    } else {
+                        (
+                            val_reg[v1 as usize] as u32,
+                            fb.ret_tys[1],
+                            val_reg[v0 as usize] as u32,
+                            fb.ret_tys[0],
+                        )
+                    };
+                    if s0 == 1 && s1 == 0 {
+                        em.mov_reg(true, TMP0, 0);
+                        em.ext_for_ret(t0, 0, 1);
+                        em.ext_for_ret(t1, 1, TMP0);
+                    } else if s1 == 0 {
+                        em.ext_for_ret(t1, 1, 0);
+                        em.ext_for_ret(t0, 0, s0);
+                    } else {
+                        em.ext_for_ret(t0, 0, s0);
+                        em.ext_for_ret(t1, 1, s1);
+                    }
+                }
+                em.push(0xD65F_03C0);
+            }
+            TERM_TRAP => em.push(0xD420_0020),
+            TERM_UNREACHABLE => em.push(0xD420_0000),
+            _ => return ineligible(),
+        }
+
+        // Release registers of values whose final use was at `b`'s terminator / outgoing Phi copies.
+        let tpos = bb_term_pos[b];
+        for v in 0..(desc.val_len as usize) {
+            if last_use[v] == tpos && val_reg[v] < ALLOC_GPRS {
+                free_mask |= 1u16 << val_reg[v];
+            }
         }
     }
-    em.push(0xD65F_03C0); // ret
 
     if em.overflow {
-        FlatCodegenDesc { word_off, word_len: 0, clobber_mask: 0, status: CODEGEN_STATUS_OVERFLOW }
-    } else {
-        FlatCodegenDesc {
-            word_off,
-            word_len: em.len as u32,
-            clobber_mask: em.clobber_mask,
-            status: CODEGEN_STATUS_OK,
+        return FlatCodegenDesc { word_off, word_len: 0, clobber_mask: 0, status: CODEGEN_STATUS_OVERFLOW };
+    }
+
+    // 5. Patch forward branch displacements.
+    for fi in 0..n_fixups {
+        let pos = fixup_pos[fi] as usize;
+        let target = bb_start_word[fixup_bb[fi] as usize] as i32;
+        let delta = target - (pos as i32);
+        if fixup_uncond[fi] {
+            em.out[pos] |= (delta as u32) & 0x03FF_FFFF;
+        } else {
+            em.out[pos] |= ((delta as u32) & 0x7FFFF) << 5;
         }
+    }
+
+    FlatCodegenDesc {
+        word_off,
+        word_len: em.len as u32,
+        clobber_mask: em.clobber_mask,
+        status: CODEGEN_STATUS_OK,
     }
 }
 
@@ -4159,6 +4810,7 @@ pub fn codegen_batch_cpu(
     let fns_s = batch.fns.as_slice();
     let bb_s = batch.blocks.as_slice();
     let inst_s = batch.insts.as_slice();
+    let phi_s = batch.phis.as_slice();
     let val_s = batch.val_tys.as_slice();
     let desc_s = descs.as_mut_slice();
     let word_s = words.as_mut_slice();
@@ -4169,6 +4821,7 @@ pub fn codegen_batch_cpu(
             fns_s[i],
             bb_s,
             inst_s,
+            phi_s,
             val_s,
             off as u32,
             &mut word_s[off..off + MAX_CODEGEN_WORDS],
@@ -4215,13 +4868,15 @@ fn unpack_codegen_results(
 
 /// Live Stage-5 pipeline entrypoint for `concorde-opt/src/lib.rs` (ARM64 targets only).
 ///
-/// Compiles straight-line pure scalar GPR leaf functions directly on the Apple Silicon Metal GPU
-/// into `NativeFn` ARM64 machine words (`0` spills, frameless `ret`, exact `clobber_gpr_mask`).
+/// Compiles `1..=4`-block acyclic scalar GPR leaf functions (incl. `Phi`s and `Load`/`Store`)
+/// directly on the Apple Silicon Metal GPU into `NativeFn` ARM64 machine words (`0` spills,
+/// frameless `ret`, exact `clobber_gpr_mask`). Uses [`MIN_WARM_PIPELINE_BATCH`] (`256`) when
+/// `SPEC_CODEGEN` is warm and [`MIN_PIPELINE_BATCH`] (`2048`) when cold.
 pub fn codegen_small_leaf_fns_pipeline(
     fns: &[Option<SsaFn>],
     allow_fid: impl Fn(usize) -> bool + Sync,
 ) -> GpuCodegenPipelineResult {
-    codegen_small_leaf_fns_pipeline_with_min(fns, allow_fid, MIN_PIPELINE_BATCH)
+    codegen_small_leaf_fns_pipeline_with_min(fns, allow_fid, effective_cg_min_batch())
 }
 
 /// Same as [`codegen_small_leaf_fns_pipeline`] with an explicit minimum batch threshold.
@@ -4264,6 +4919,7 @@ pub fn codegen_small_leaf_fns_pipeline_with_min(
 
         let eligible_fns = sess.scratch.num_fns();
         let exec_ms = dispatch_scratch_arm64_codegen_gpu(&mut sess.ctx, &mut sess.scratch)?;
+        sess.cg_warm = true;
         concorde_gpu::release_lock_when_idle();
 
         let t_unpack = Instant::now();
@@ -4301,7 +4957,7 @@ pub fn codegen_small_leaf_fns_pipeline_with_min(
 // Metal Shading Language (MSL) Compute Kernels
 // ============================================================================
 
-const GPU_BATCH_METAL: &str = r#"
+const GPU_BATCH_COMMON_METAL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
@@ -4341,6 +4997,8 @@ constant uint8_t TERM_BR_IF = 1u;
 constant uint8_t TERM_BR_ICMP = 2u;
 constant uint8_t TERM_BR_ICMP_IMM = 3u;
 constant uint8_t TERM_RET = 4u;
+constant uint8_t TERM_TRAP = 5u;
+constant uint8_t TERM_UNREACHABLE = 6u;
 
 struct FlatFnDesc {
     uint32_t inst_off;
@@ -4433,7 +5091,9 @@ inline int64_t sext_i64(uint8_t ty, uint64_t v) {
     if (ty == 2u) return int64_t(int32_t(v & 0xFFFFFFFFull));
     return int64_t(v);
 }
+"#;
 
+const GPU_BATCH_OPT_METAL: &str = r#"
 inline int64_t min_signed(uint8_t ty) {
     if (ty == 0u) return -128ll;
     if (ty == 1u) return -32768ll;
@@ -5470,9 +6130,11 @@ kernel void dce_liveness(
 
     stats[tid] = st;
 }
+"#;
 
+const GPU_BATCH_CODEGEN_METAL: &str = r#"
 // ============================================================================
-// P1-3 Phase 3: Metal GPU Direct ARM64 Machine-Code Generator (Leaf Functions)
+// P1-3 Phase 3: Metal GPU Direct ARM64 Machine-Code Generator (1..=4-Block Leaf Functions)
 // ============================================================================
 
 constant uint MAX_CODEGEN_WORDS = 256u;
@@ -5602,6 +6264,88 @@ inline void cg_ext_for_ret(thread A64Emit& em, uint8_t ty, uint32_t rd, uint32_t
     else if (ty == 1u) cg_uxth(em, rd, rs);
     else if (ty == 2u) cg_mov_reg(em, false, rd, rs);
     else cg_mov_reg(em, true, rd, rs);
+}
+
+inline void cg_emit_mem_imm(thread A64Emit& em, bool is_store, uint8_t ty, uint32_t rt, uint32_t rn, int32_t off) {
+    uint32_t shift = (ty == 0u) ? 0u : ((ty == 1u) ? 1u : ((ty == 2u) ? 2u : 3u));
+    uint32_t sz_bits = shift << 30u;
+    int32_t align_mask = (1 << shift) - 1;
+    if (off >= 0 && (off & align_mask) == 0 && (uint32_t(off) >> shift) <= 4095u) {
+        uint32_t opc = is_store ? 0x39000000u : 0x39400000u;
+        uint32_t imm12 = uint32_t(off) >> shift;
+        cg_push(em, sz_bits | opc | (imm12 << 10u) | (rn << 5u) | rt);
+    } else if (off >= -256 && off <= 255) {
+        uint32_t opc = is_store ? 0x38000000u : 0x38400000u;
+        uint32_t imm9 = uint32_t(off) & 0x1FFu;
+        cg_push(em, sz_bits | opc | (imm9 << 12u) | (rn << 5u) | rt);
+    } else {
+        cg_mov_imm(em, TMP0, true, uint64_t(int64_t(off)));
+        cg_push(em, 0x8B000000u | (TMP0 << 16u) | (rn << 5u) | TMP0);
+        cg_mark(em, TMP0);
+        uint32_t opc = is_store ? 0x39000000u : 0x39400000u;
+        cg_push(em, sz_bits | opc | (TMP0 << 5u) | rt);
+    }
+    if (!is_store) cg_mark(em, rt);
+}
+
+inline void cg_emit_icmp_cmp(thread A64Emit& em, uint8_t ty, uint8_t op, uint32_t ra, uint32_t rb) {
+    bool is64 = (ty == 3u || ty == 7u);
+    uint32_t sf = is64 ? 1u : 0u;
+    bool is_signed = (op >= 6u);
+    uint32_t ea = ra;
+    uint32_t eb = rb;
+    if (ty == 0u) {
+        if (is_signed) {
+            cg_sxtb(em, false, TMP0, ra);
+            cg_sxtb(em, false, TMP1, rb);
+        } else {
+            cg_uxtb(em, TMP0, ra);
+            cg_uxtb(em, TMP1, rb);
+        }
+        ea = TMP0;
+        eb = TMP1;
+    } else if (ty == 1u) {
+        if (is_signed) {
+            cg_sxth(em, false, TMP0, ra);
+            cg_sxth(em, false, TMP1, rb);
+        } else {
+            cg_uxth(em, TMP0, ra);
+            cg_uxth(em, TMP1, rb);
+        }
+        ea = TMP0;
+        eb = TMP1;
+    }
+    cg_push(em, (sf << 31u) | 0x6B00001Fu | (eb << 16u) | (ea << 5u));
+}
+
+inline void cg_emit_icmp_imm_cmp(thread A64Emit& em, uint8_t ty, uint8_t op, uint32_t ra, uint64_t raw_imm) {
+    bool is64 = (ty == 3u || ty == 7u);
+    uint32_t sf = is64 ? 1u : 0u;
+    bool is_signed = (op >= 6u);
+    uint64_t imm = raw_imm & ty_mask(ty);
+    if (ty == 0u || ty == 1u) {
+        if (is_signed) {
+            if (ty == 0u) cg_sxtb(em, false, TMP0, ra);
+            else cg_sxth(em, false, TMP0, ra);
+            uint64_t simm = uint64_t(sext_i64(ty, imm)) & 0xFFFFFFFFull;
+            cg_mov_imm(em, TMP1, false, simm);
+            cg_push(em, 0x6B00001Fu | (TMP1 << 16u) | (TMP0 << 5u));
+        } else {
+            if (ty == 0u) cg_uxtb(em, TMP0, ra);
+            else cg_uxth(em, TMP0, ra);
+            if (imm <= 4095ull) {
+                cg_push(em, 0x7100001Fu | (uint32_t(imm) << 10u) | (TMP0 << 5u));
+            } else {
+                cg_mov_imm(em, TMP1, false, imm);
+                cg_push(em, 0x6B00001Fu | (TMP1 << 16u) | (TMP0 << 5u));
+            }
+        }
+    } else if (imm <= 4095ull) {
+        cg_push(em, (sf << 31u) | 0x7100001Fu | (uint32_t(imm) << 10u) | (ra << 5u));
+    } else {
+        cg_mov_imm(em, TMP1, is64, imm);
+        cg_push(em, (sf << 31u) | 0x6B00001Fu | (TMP1 << 16u) | (ra << 5u));
+    }
 }
 
 inline uint32_t cg_icmp_to_cond(uint8_t op) {
@@ -5849,29 +6593,62 @@ kernel void arm64_codegen_small_fns(
     device const FlatFnDesc* fns [[buffer(0)]],
     device const FlatBlock* blocks [[buffer(1)]],
     device const FlatInst* insts [[buffer(2)]],
-    device const uint8_t* val_tys [[buffer(3)]],
-    device FlatCodegenDesc* cg_descs [[buffer(4)]],
-    device uint32_t* cg_words [[buffer(5)]],
-    constant uint32_t& num_fns [[buffer(6)]],
+    device const FlatPhi* phis [[buffer(3)]],
+    device const uint8_t* val_tys [[buffer(4)]],
+    device FlatCodegenDesc* cg_descs [[buffer(5)]],
+    device uint32_t* cg_words [[buffer(6)]],
+    constant uint32_t& num_fns [[buffer(7)]],
     uint tid [[thread_position_in_grid]]
 ) {
     if (tid >= num_fns) return;
     FlatFnDesc desc = fns[tid];
     uint32_t word_off = tid * MAX_CODEGEN_WORDS;
-
-    if (desc.bb_len != 1u || desc.phi_len != 0u || desc.val_len > MAX_VALS) {
+    uint32_t bb_len = desc.bb_len;
+    if (bb_len == 0u || bb_len > MAX_BLOCKS || desc.val_len > MAX_VALS) {
         cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
         return;
     }
-    device const FlatBlock& fb = blocks[desc.bb_off];
-    if (fb.term_kind != TERM_RET || fb.ret_len > 2u) {
-        cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
-        return;
-    }
-
-    uint32_t i0 = fb.inst_off;
-    uint32_t i_len = fb.inst_len;
+    uint32_t bb_base = desc.bb_off;
     uint32_t val_base = desc.val_off;
+
+    uint8_t reach_mask = 1u;
+    uint8_t bb_inst_pos[MAX_BLOCKS];
+    uint8_t bb_term_pos[MAX_BLOCKS];
+    uint32_t cur_pos = 0u;
+    for (uint b = 0u; b < bb_len; ++b) {
+        device const FlatBlock& fb = blocks[bb_base + b];
+        bb_inst_pos[b] = uint8_t(cur_pos);
+        cur_pos += fb.inst_len;
+        bb_term_pos[b] = uint8_t(cur_pos);
+        cur_pos += 1u;
+        if (cur_pos > 250u) {
+            cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+            return;
+        }
+        if ((reach_mask & uint8_t(1u << b)) == 0u) continue;
+        if (fb.term_kind == TERM_JUMP) {
+            if (fb.succ0 <= b || fb.succ0 >= bb_len) {
+                cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                return;
+            }
+            reach_mask |= uint8_t(1u << fb.succ0);
+        } else if (fb.term_kind == TERM_BR_IF || fb.term_kind == TERM_BR_ICMP ||
+                   fb.term_kind == TERM_BR_ICMP_IMM) {
+            if (fb.succ0 <= b || fb.succ0 >= bb_len || fb.succ1 <= b || fb.succ1 >= bb_len) {
+                cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                return;
+            }
+            reach_mask |= uint8_t((1u << fb.succ0) | (1u << fb.succ1));
+        } else if (fb.term_kind == TERM_RET) {
+            if (fb.ret_len > 2u) {
+                cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                return;
+            }
+        } else if (fb.term_kind != TERM_TRAP && fb.term_kind != TERM_UNREACHABLE) {
+            cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+            return;
+        }
+    }
 
     uint8_t last_use[MAX_VALS];
     uint8_t ret_pref[MAX_VALS];
@@ -5882,52 +6659,103 @@ kernel void arm64_codegen_small_fns(
         val_reg[i] = INVALID_BB;
     }
 
-    uint8_t ret_pos = uint8_t(i_len);
-    for (uint k = 0u; k < fb.ret_len; ++k) {
-        uint16_t v = fb.ret_vals[k];
-        if (v < MAX_VALS) {
-            last_use[v] = ret_pos;
-            uint8_t r = uint8_t(fb.ret_regs[k] & 0xFFu);
-            if (r < 2u) ret_pref[v] = r;
-        }
-    }
+    for (int bi = int(bb_len) - 1; bi >= 0; --bi) {
+        uint b = uint(bi);
+        if ((reach_mask & uint8_t(1u << b)) == 0u) continue;
+        device const FlatBlock& fb = blocks[bb_base + b];
+        uint8_t tpos = bb_term_pos[b];
 
-    for (int li = int(i_len) - 1; li >= 0; --li) {
-        device const FlatInst& fi = insts[i0 + uint32_t(li)];
-        if ((fi.flags & INST_FLAG_DEAD) != 0u) continue;
-        bool has_se = (fi.flags & INST_FLAG_SIDE_EFFECT) != 0u;
-        bool dst_used = (fi.dst < MAX_VALS) && (last_use[fi.dst] != INVALID_BB);
-        if (!has_se && !dst_used) continue;
-        uint8_t pos = uint8_t(li);
-        switch (fi.opcode) {
-            case OP_COPY:
-            case OP_INT_BIN_IMM:
-            case OP_INT_UN:
-            case OP_ICMP_IMM:
-            case OP_ZEXT:
-            case OP_SEXT:
-            case OP_TRUNC:
-            case OP_BITCAST:
-                if (fi.a < MAX_VALS && last_use[fi.a] == INVALID_BB) last_use[fi.a] = pos;
-                break;
-            case OP_INT_BIN:
-            case OP_ICMP:
-                if (fi.a < MAX_VALS && last_use[fi.a] == INVALID_BB) last_use[fi.a] = pos;
-                if (fi.b < MAX_VALS && last_use[fi.b] == INVALID_BB) last_use[fi.b] = pos;
-                break;
-            case OP_SELECT:
-                if (fi.a < MAX_VALS && last_use[fi.a] == INVALID_BB) last_use[fi.a] = pos;
-                if (fi.b < MAX_VALS && last_use[fi.b] == INVALID_BB) last_use[fi.b] = pos;
-                if (fi.c < MAX_VALS && last_use[fi.c] == INVALID_BB) last_use[fi.c] = pos;
-                break;
-            default:
-                break;
+        uint8_t succs[2] = {INVALID_BB, INVALID_BB};
+        if (fb.term_kind == TERM_JUMP) {
+            succs[0] = fb.succ0;
+        } else if (fb.term_kind == TERM_BR_IF || fb.term_kind == TERM_BR_ICMP ||
+                   fb.term_kind == TERM_BR_ICMP_IMM) {
+            succs[0] = fb.succ0;
+            if (fb.succ1 != fb.succ0) succs[1] = fb.succ1;
+        }
+        for (uint si = 0u; si < 2u; ++si) {
+            uint8_t succ = succs[si];
+            if (succ == INVALID_BB) continue;
+            device const FlatBlock& sfb = blocks[bb_base + succ];
+            uint32_t p0 = sfb.phi_off;
+            uint32_t p1 = p0 + sfb.phi_len;
+            for (uint32_t pi = p0; pi < p1; ++pi) {
+                device const FlatPhi& fp = phis[pi];
+                if ((fp.flags & (PHI_FLAG_DEAD | PHI_FLAG_FOLDED_CONST)) != 0u) continue;
+                if (fp.dst >= MAX_VALS || last_use[fp.dst] == INVALID_BB) continue;
+                for (uint k = 0u; k < fp.n_args; ++k) {
+                    if (fp.pred_bb[k] == uint8_t(b)) {
+                        uint16_t v = fp.arg_val[k];
+                        if (v < MAX_VALS && last_use[v] == INVALID_BB) last_use[v] = tpos;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (fb.term_kind == TERM_BR_IF || fb.term_kind == TERM_BR_ICMP_IMM) {
+            if (fb.term_a < MAX_VALS && last_use[fb.term_a] == INVALID_BB) last_use[fb.term_a] = tpos;
+        } else if (fb.term_kind == TERM_BR_ICMP) {
+            if (fb.term_a < MAX_VALS && last_use[fb.term_a] == INVALID_BB) last_use[fb.term_a] = tpos;
+            if (fb.term_b < MAX_VALS && last_use[fb.term_b] == INVALID_BB) last_use[fb.term_b] = tpos;
+        } else if (fb.term_kind == TERM_RET) {
+            for (uint k = 0u; k < fb.ret_len; ++k) {
+                uint16_t v = fb.ret_vals[k];
+                if (v < MAX_VALS) {
+                    if (last_use[v] == INVALID_BB) last_use[v] = tpos;
+                    if (ret_pref[v] == INVALID_BB) {
+                        uint8_t r = uint8_t(fb.ret_regs[k] & 0xFFu);
+                        if (r < 2u) ret_pref[v] = r;
+                    }
+                }
+            }
+        }
+
+        uint32_t i0 = fb.inst_off;
+        uint32_t i_len = fb.inst_len;
+        for (int li = int(i_len) - 1; li >= 0; --li) {
+            device const FlatInst& fi = insts[i0 + uint32_t(li)];
+            if ((fi.flags & INST_FLAG_DEAD) != 0u) continue;
+            bool has_se = (fi.flags & INST_FLAG_SIDE_EFFECT) != 0u;
+            bool dst_used = (fi.dst < MAX_VALS) && (last_use[fi.dst] != INVALID_BB);
+            if (!has_se && !dst_used) continue;
+            uint8_t pos = uint8_t(bb_inst_pos[b] + uint8_t(li));
+            switch (fi.opcode) {
+                case OP_COPY:
+                case OP_INT_BIN_IMM:
+                case OP_INT_UN:
+                case OP_ICMP_IMM:
+                case OP_ZEXT:
+                case OP_SEXT:
+                case OP_TRUNC:
+                case OP_BITCAST:
+                case OP_LOAD:
+                    if (fi.a < MAX_VALS && last_use[fi.a] == INVALID_BB) last_use[fi.a] = pos;
+                    break;
+                case OP_INT_BIN:
+                case OP_ICMP:
+                case OP_PTR_IDX:
+                case OP_LOAD_IDX:
+                case OP_STORE:
+                    if (fi.a < MAX_VALS && last_use[fi.a] == INVALID_BB) last_use[fi.a] = pos;
+                    if (fi.b < MAX_VALS && last_use[fi.b] == INVALID_BB) last_use[fi.b] = pos;
+                    break;
+                case OP_SELECT:
+                case OP_STORE_IDX:
+                    if (fi.a < MAX_VALS && last_use[fi.a] == INVALID_BB) last_use[fi.a] = pos;
+                    if (fi.b < MAX_VALS && last_use[fi.b] == INVALID_BB) last_use[fi.b] = pos;
+                    if (fi.c < MAX_VALS && last_use[fi.c] == INVALID_BB) last_use[fi.c] = pos;
+                    break;
+                default:
+                    break;
+            }
         }
     }
 
     uint16_t free_mask = uint16_t((1u << ALLOC_GPRS) - 1u);
-    for (uint32_t li = 0u; li < i_len; ++li) {
-        device const FlatInst& fi = insts[i0 + li];
+    device const FlatBlock& fb0 = blocks[bb_base];
+    for (uint32_t li = 0u; li < fb0.inst_len; ++li) {
+        device const FlatInst& fi = insts[fb0.inst_off + li];
         if ((fi.flags & INST_FLAG_DEAD) != 0u || fi.opcode != OP_PARAM) continue;
         uint8_t r = uint8_t(fi.aux & 0xFFull);
         if (r >= 8u || fi.dst >= MAX_VALS) {
@@ -5946,274 +6774,481 @@ kernel void arm64_codegen_small_fns(
     em.clobber_mask = 0u;
     em.overflow = false;
 
-    for (uint32_t li = 0u; li < i_len; ++li) {
-        device const FlatInst& fi = insts[i0 + li];
-        if ((fi.flags & INST_FLAG_DEAD) != 0u || fi.opcode == OP_PARAM) continue;
-        bool has_se = (fi.flags & INST_FLAG_SIDE_EFFECT) != 0u;
-        bool dst_used = (fi.dst < MAX_VALS) && (last_use[fi.dst] != INVALID_BB);
-        if (!has_se && !dst_used) continue;
+    uint16_t bb_start_word[MAX_BLOCKS];
+    uint16_t fixup_pos[8];
+    uint8_t fixup_bb[8];
+    bool fixup_uncond[8];
+    uint32_t n_fixups = 0u;
 
-        uint8_t pos = uint8_t(li);
-        uint32_t ra = (fi.a < MAX_VALS) ? uint32_t(val_reg[fi.a]) : 0u;
-        uint32_t rb = (fi.b < MAX_VALS) ? uint32_t(val_reg[fi.b]) : 0u;
-        uint32_t rc = (fi.c < MAX_VALS) ? uint32_t(val_reg[fi.c]) : 0u;
+    for (uint b = 0u; b < bb_len; ++b) {
+        if ((reach_mask & uint8_t(1u << b)) == 0u) continue;
+        bb_start_word[b] = uint16_t(em.len);
+        device const FlatBlock& fb = blocks[bb_base + b];
 
-        switch (fi.opcode) {
-            case OP_COPY:
-            case OP_INT_BIN_IMM:
-            case OP_INT_UN:
-            case OP_ICMP_IMM:
-            case OP_ZEXT:
-            case OP_SEXT:
-            case OP_TRUNC:
-            case OP_BITCAST:
-                if (fi.a < MAX_VALS && last_use[fi.a] == pos && val_reg[fi.a] < ALLOC_GPRS) {
-                    free_mask |= uint16_t(1u << val_reg[fi.a]);
+        uint32_t p0 = fb.phi_off;
+        uint32_t p1 = p0 + fb.phi_len;
+        for (uint32_t pi = p0; pi < p1; ++pi) {
+            device const FlatPhi& fp = phis[pi];
+            if ((fp.flags & PHI_FLAG_DEAD) != 0u || fp.dst >= MAX_VALS ||
+                last_use[fp.dst] == INVALID_BB) continue;
+            if ((fp.flags & PHI_FLAG_FOLDED_CONST) != 0u) {
+                uint8_t r = cg_alloc_reg(free_mask, ret_pref[fp.dst]);
+                if (r == INVALID_BB) {
+                    cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_SPILL};
+                    return;
                 }
-                break;
-            case OP_INT_BIN:
-            case OP_ICMP:
-                if (fi.a < MAX_VALS && last_use[fi.a] == pos && val_reg[fi.a] < ALLOC_GPRS) {
-                    free_mask |= uint16_t(1u << val_reg[fi.a]);
-                }
-                if (fi.b < MAX_VALS && last_use[fi.b] == pos && val_reg[fi.b] < ALLOC_GPRS) {
-                    free_mask |= uint16_t(1u << val_reg[fi.b]);
-                }
-                break;
-            case OP_SELECT:
-                if (fi.a < MAX_VALS && last_use[fi.a] == pos && val_reg[fi.a] < ALLOC_GPRS) {
-                    free_mask |= uint16_t(1u << val_reg[fi.a]);
-                }
-                if (fi.b < MAX_VALS && last_use[fi.b] == pos && val_reg[fi.b] < ALLOC_GPRS) {
-                    free_mask |= uint16_t(1u << val_reg[fi.b]);
-                }
-                if (fi.c < MAX_VALS && last_use[fi.c] == pos && val_reg[fi.c] < ALLOC_GPRS) {
-                    free_mask |= uint16_t(1u << val_reg[fi.c]);
-                }
-                break;
-            default:
-                break;
-        }
-
-        uint32_t rd = TMP2;
-        if (dst_used) {
-            uint8_t r = cg_alloc_reg(free_mask, ret_pref[fi.dst]);
-            if (r == INVALID_BB) {
-                cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_SPILL};
+                val_reg[fp.dst] = r;
+                cg_mov_imm(em, uint32_t(r), (fp.ty == 3u || fp.ty == 7u), fp.folded_const & ty_mask(fp.ty));
+            } else if (val_reg[fp.dst] >= ALLOC_GPRS) {
+                cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
                 return;
             }
-            val_reg[fi.dst] = r;
-            rd = uint32_t(r);
         }
 
-        bool is64 = (fi.ty == 3u || fi.ty == 7u);
-        uint32_t sf = is64 ? 1u : 0u;
-        uint8_t opc = fi.opcode;
+        uint32_t i0 = fb.inst_off;
+        uint32_t i_len = fb.inst_len;
+        for (uint32_t li = 0u; li < i_len; ++li) {
+            device const FlatInst& fi = insts[i0 + li];
+            if ((fi.flags & INST_FLAG_DEAD) != 0u || fi.opcode == OP_PARAM) continue;
+            bool has_se = (fi.flags & INST_FLAG_SIDE_EFFECT) != 0u;
+            bool dst_used = (fi.dst < MAX_VALS) && (last_use[fi.dst] != INVALID_BB);
+            if (!has_se && !dst_used) continue;
 
-        if (opc == OP_CONST) {
-            cg_mov_imm(em, rd, is64, fi.imm & ty_mask(fi.ty));
-        } else if (opc == OP_COPY) {
-            cg_mov_reg(em, is64, rd, ra);
-        } else if (opc == OP_INT_BIN) {
-            cg_emit_int_bin(em, fi.ty, fi.subop, rd, ra, rb, false, 0ull);
-        } else if (opc == OP_INT_BIN_IMM) {
-            cg_emit_int_bin(em, fi.ty, fi.subop, rd, ra, 0u, true, fi.imm);
-        } else if (opc == OP_INT_UN) {
-            if (fi.subop == 0u) {
-                cg_push(em, (sf << 31u) | 0x4B0003E0u | (ra << 16u) | rd);
+            uint8_t pos = uint8_t(bb_inst_pos[b] + uint8_t(li));
+            uint32_t ra = (fi.a < MAX_VALS) ? uint32_t(val_reg[fi.a]) : uint32_t(INVALID_BB);
+            uint32_t rb = (fi.b < MAX_VALS) ? uint32_t(val_reg[fi.b]) : uint32_t(INVALID_BB);
+            uint32_t rc = (fi.c < MAX_VALS) ? uint32_t(val_reg[fi.c]) : uint32_t(INVALID_BB);
+
+            switch (fi.opcode) {
+                case OP_COPY:
+                case OP_INT_BIN_IMM:
+                case OP_INT_UN:
+                case OP_ICMP_IMM:
+                case OP_ZEXT:
+                case OP_SEXT:
+                case OP_TRUNC:
+                case OP_BITCAST:
+                case OP_LOAD:
+                    if (ra >= ALLOC_GPRS) {
+                        cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                        return;
+                    }
+                    if (fi.a < MAX_VALS && last_use[fi.a] == pos && val_reg[fi.a] < ALLOC_GPRS) {
+                        free_mask |= uint16_t(1u << val_reg[fi.a]);
+                    }
+                    break;
+                case OP_INT_BIN:
+                case OP_ICMP:
+                case OP_PTR_IDX:
+                case OP_LOAD_IDX:
+                case OP_STORE:
+                    if (ra >= ALLOC_GPRS || rb >= ALLOC_GPRS) {
+                        cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                        return;
+                    }
+                    if (fi.a < MAX_VALS && last_use[fi.a] == pos && val_reg[fi.a] < ALLOC_GPRS) {
+                        free_mask |= uint16_t(1u << val_reg[fi.a]);
+                    }
+                    if (fi.b < MAX_VALS && last_use[fi.b] == pos && val_reg[fi.b] < ALLOC_GPRS) {
+                        free_mask |= uint16_t(1u << val_reg[fi.b]);
+                    }
+                    break;
+                case OP_SELECT:
+                case OP_STORE_IDX:
+                    if (ra >= ALLOC_GPRS || rb >= ALLOC_GPRS || rc >= ALLOC_GPRS) {
+                        cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                        return;
+                    }
+                    if (fi.a < MAX_VALS && last_use[fi.a] == pos && val_reg[fi.a] < ALLOC_GPRS) {
+                        free_mask |= uint16_t(1u << val_reg[fi.a]);
+                    }
+                    if (fi.b < MAX_VALS && last_use[fi.b] == pos && val_reg[fi.b] < ALLOC_GPRS) {
+                        free_mask |= uint16_t(1u << val_reg[fi.b]);
+                    }
+                    if (fi.c < MAX_VALS && last_use[fi.c] == pos && val_reg[fi.c] < ALLOC_GPRS) {
+                        free_mask |= uint16_t(1u << val_reg[fi.c]);
+                    }
+                    break;
+                case OP_CONST:
+                    break;
+                default:
+                    cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                    return;
+            }
+
+            uint32_t rd = TMP2;
+            if (dst_used) {
+                uint8_t r = cg_alloc_reg(free_mask, ret_pref[fi.dst]);
+                if (r == INVALID_BB) {
+                    cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_SPILL};
+                    return;
+                }
+                val_reg[fi.dst] = r;
+                rd = uint32_t(r);
+            }
+
+            bool is64 = (fi.ty == 3u || fi.ty == 7u);
+            uint32_t sf = is64 ? 1u : 0u;
+            uint8_t opc = fi.opcode;
+
+            if (opc == OP_CONST) {
+                cg_mov_imm(em, rd, is64, fi.imm & ty_mask(fi.ty));
+            } else if (opc == OP_COPY) {
+                cg_mov_reg(em, is64, rd, ra);
+            } else if (opc == OP_INT_BIN) {
+                cg_emit_int_bin(em, fi.ty, fi.subop, rd, ra, rb, false, 0ull);
+            } else if (opc == OP_INT_BIN_IMM) {
+                cg_emit_int_bin(em, fi.ty, fi.subop, rd, ra, 0u, true, fi.imm);
+            } else if (opc == OP_INT_UN) {
+                if (fi.subop == 0u) {
+                    cg_push(em, (sf << 31u) | 0x4B0003E0u | (ra << 16u) | rd);
+                    cg_mark(em, rd);
+                } else if (fi.subop == 1u) {
+                    cg_push(em, (sf << 31u) | 0x2A2003E0u | (ra << 16u) | rd);
+                    cg_mark(em, rd);
+                } else if (fi.subop == 2u) {
+                    if (fi.ty == 0u) {
+                        cg_push(em, 0x53081C00u | (ra << 5u) | TMP0);
+                        cg_mark(em, TMP0);
+                        cg_push(em, 0x52A01000u | TMP1);
+                        cg_mark(em, TMP1);
+                        cg_push(em, 0x2A000000u | (TMP1 << 16u) | (TMP0 << 5u) | TMP0);
+                        cg_push(em, 0x5AC01000u | (TMP0 << 5u) | rd);
+                        cg_mark(em, rd);
+                    } else if (fi.ty == 1u) {
+                        cg_push(em, 0x53103C00u | (ra << 5u) | TMP0);
+                        cg_mark(em, TMP0);
+                        cg_push(em, 0x52900000u | TMP1);
+                        cg_mark(em, TMP1);
+                        cg_push(em, 0x2A000000u | (TMP1 << 16u) | (TMP0 << 5u) | TMP0);
+                        cg_push(em, 0x5AC01000u | (TMP0 << 5u) | rd);
+                        cg_mark(em, rd);
+                    } else {
+                        cg_push(em, (sf << 31u) | 0x5AC01000u | (ra << 5u) | rd);
+                        cg_mark(em, rd);
+                    }
+                } else if (fi.subop == 3u) {
+                    if (fi.ty == 0u) {
+                        cg_push(em, 0x5AC00000u | (ra << 5u) | TMP0);
+                        cg_mark(em, TMP0);
+                        cg_push(em, 0x53187C00u | (TMP0 << 5u) | rd);
+                        cg_mark(em, rd);
+                    } else if (fi.ty == 1u) {
+                        cg_push(em, 0x5AC00000u | (ra << 5u) | TMP0);
+                        cg_mark(em, TMP0);
+                        cg_push(em, 0x53107C00u | (TMP0 << 5u) | rd);
+                        cg_mark(em, rd);
+                    } else {
+                        cg_push(em, (sf << 31u) | 0x5AC00000u | (ra << 5u) | rd);
+                        cg_mark(em, rd);
+                    }
+                } else if (fi.subop == 4u) {
+                    if (fi.ty == 0u) {
+                        cg_uxtb(em, rd, ra);
+                    } else if (fi.ty == 1u) {
+                        cg_push(em, 0x5AC00400u | (ra << 5u) | TMP0);
+                        cg_mark(em, TMP0);
+                        cg_uxth(em, rd, TMP0);
+                    } else if (fi.ty == 2u) {
+                        cg_push(em, 0x5AC00800u | (ra << 5u) | rd);
+                        cg_mark(em, rd);
+                    } else {
+                        cg_push(em, 0xDAC00C00u | (ra << 5u) | rd);
+                        cg_mark(em, rd);
+                    }
+                } else {
+                    cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                    return;
+                }
+            } else if (opc == OP_ICMP) {
+                cg_emit_icmp_cmp(em, fi.ty, fi.subop, ra, rb);
+                uint32_t cond = cg_icmp_to_cond(fi.subop);
+                cg_push(em, 0x1A9F07E0u | ((cond ^ 1u) << 12u) | rd);
                 cg_mark(em, rd);
-            } else if (fi.subop == 1u) {
-                cg_push(em, (sf << 31u) | 0x2A2003E0u | (ra << 16u) | rd);
+            } else if (opc == OP_ICMP_IMM) {
+                cg_emit_icmp_imm_cmp(em, fi.ty, fi.subop, ra, fi.imm);
+                uint32_t cond = cg_icmp_to_cond(fi.subop);
+                cg_push(em, 0x1A9F07E0u | ((cond ^ 1u) << 12u) | rd);
                 cg_mark(em, rd);
-            } else if (fi.subop == 2u) {
-                if (fi.ty == 0u) {
-                    cg_push(em, 0x53081C00u | (ra << 5u) | TMP0);
-                    cg_mark(em, TMP0);
-                    cg_push(em, 0x52A01000u | TMP1);
-                    cg_mark(em, TMP1);
-                    cg_push(em, 0x2A000000u | (TMP1 << 16u) | (TMP0 << 5u) | TMP0);
-                    cg_push(em, 0x5AC01000u | (TMP0 << 5u) | rd);
-                    cg_mark(em, rd);
-                } else if (fi.ty == 1u) {
-                    cg_push(em, 0x53103C00u | (ra << 5u) | TMP0);
-                    cg_mark(em, TMP0);
-                    cg_push(em, 0x52900000u | TMP1);
-                    cg_mark(em, TMP1);
-                    cg_push(em, 0x2A000000u | (TMP1 << 16u) | (TMP0 << 5u) | TMP0);
-                    cg_push(em, 0x5AC01000u | (TMP0 << 5u) | rd);
-                    cg_mark(em, rd);
-                } else {
-                    cg_push(em, (sf << 31u) | 0x5AC01000u | (ra << 5u) | rd);
-                    cg_mark(em, rd);
+            } else if (opc == OP_SELECT) {
+                uint8_t cond_ty = (fi.a < MAX_VALS) ? val_tys[val_base + uint32_t(fi.a)] : 0u;
+                uint32_t cmp_r = ra;
+                if (cond_ty == 0u) {
+                    cg_uxtb(em, TMP0, ra);
+                    cmp_r = TMP0;
+                } else if (cond_ty == 1u) {
+                    cg_uxth(em, TMP0, ra);
+                    cmp_r = TMP0;
                 }
-            } else if (fi.subop == 3u) {
-                if (fi.ty == 0u) {
-                    cg_push(em, 0x5AC00000u | (ra << 5u) | TMP0);
-                    cg_mark(em, TMP0);
-                    cg_push(em, 0x53187C00u | (TMP0 << 5u) | rd);
-                    cg_mark(em, rd);
-                } else if (fi.ty == 1u) {
-                    cg_push(em, 0x5AC00000u | (ra << 5u) | TMP0);
-                    cg_mark(em, TMP0);
-                    cg_push(em, 0x53107C00u | (TMP0 << 5u) | rd);
-                    cg_mark(em, rd);
+                uint32_t c_sf = (cond_ty == 3u || cond_ty == 7u) ? 1u : 0u;
+                cg_push(em, (c_sf << 31u) | 0x7100001Fu | (cmp_r << 5u));
+                cg_push(em, (sf << 31u) | 0x1A800000u | (rc << 16u) | (1u << 12u) | (rb << 5u) | rd);
+                cg_mark(em, rd);
+            } else if (opc == OP_ZEXT) {
+                if (fi.src_ty == 0u) cg_uxtb(em, rd, ra);
+                else if (fi.src_ty == 1u) cg_uxth(em, rd, ra);
+                else if (fi.src_ty == 2u) cg_mov_reg(em, false, rd, ra);
+                else cg_mov_reg(em, true, rd, ra);
+            } else if (opc == OP_SEXT) {
+                if (fi.src_ty == 0u) cg_sxtb(em, is64, rd, ra);
+                else if (fi.src_ty == 1u) cg_sxth(em, is64, rd, ra);
+                else if (fi.src_ty == 2u) {
+                    if (is64) cg_sxtw(em, rd, ra);
+                    else cg_mov_reg(em, false, rd, ra);
                 } else {
-                    cg_push(em, (sf << 31u) | 0x5AC00000u | (ra << 5u) | rd);
-                    cg_mark(em, rd);
+                    cg_mov_reg(em, true, rd, ra);
                 }
-            } else if (fi.subop == 4u) {
-                if (fi.ty == 0u) {
-                    cg_uxtb(em, rd, ra);
-                } else if (fi.ty == 1u) {
-                    cg_push(em, 0x5AC00400u | (ra << 5u) | TMP0);
-                    cg_mark(em, TMP0);
-                    cg_uxth(em, rd, TMP0);
-                } else if (fi.ty == 2u) {
-                    cg_push(em, 0x5AC00800u | (ra << 5u) | rd);
-                    cg_mark(em, rd);
-                } else {
-                    cg_push(em, 0xDAC00C00u | (ra << 5u) | rd);
-                    cg_mark(em, rd);
+            } else if (opc == OP_TRUNC || opc == OP_BITCAST) {
+                if (fi.ty == 0u) cg_uxtb(em, rd, ra);
+                else if (fi.ty == 1u) cg_uxth(em, rd, ra);
+                else if (fi.ty == 2u) cg_mov_reg(em, false, rd, ra);
+                else cg_mov_reg(em, true, rd, ra);
+            } else if (opc == OP_PTR_IDX) {
+                if (fi.subop > 4u) {
+                    cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                    return;
                 }
+                cg_push(em, 0x8B000000u | (rb << 16u) | (uint32_t(fi.subop) << 10u) | (ra << 5u) | rd);
+                cg_mark(em, rd);
+            } else if (opc == OP_LOAD) {
+                cg_emit_mem_imm(em, false, fi.ty, rd, ra, int32_t(fi.imm));
+            } else if (opc == OP_LOAD_IDX) {
+                if (fi.subop > 4u) {
+                    cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                    return;
+                }
+                cg_push(em, 0x8B000000u | (rb << 16u) | (uint32_t(fi.subop) << 10u) | (ra << 5u) | TMP0);
+                cg_mark(em, TMP0);
+                cg_emit_mem_imm(em, false, fi.ty, rd, TMP0, 0);
+            } else if (opc == OP_STORE) {
+                cg_emit_mem_imm(em, true, fi.ty, rb, ra, int32_t(fi.imm));
+            } else if (opc == OP_STORE_IDX) {
+                if (fi.subop > 4u) {
+                    cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                    return;
+                }
+                cg_push(em, 0x8B000000u | (rb << 16u) | (uint32_t(fi.subop) << 10u) | (ra << 5u) | TMP0);
+                cg_mark(em, TMP0);
+                cg_emit_mem_imm(em, true, fi.ty, rc, TMP0, 0);
             } else {
                 cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
                 return;
             }
-        } else if (opc == OP_ICMP) {
-            bool is_signed = (fi.subop >= 6u);
-            uint32_t ea = ra;
-            uint32_t eb = rb;
-            if (fi.ty == 0u) {
-                if (is_signed) {
-                    cg_sxtb(em, false, TMP0, ra);
-                    cg_sxtb(em, false, TMP1, rb);
-                } else {
-                    cg_uxtb(em, TMP0, ra);
-                    cg_uxtb(em, TMP1, rb);
-                }
-                ea = TMP0;
-                eb = TMP1;
-            } else if (fi.ty == 1u) {
-                if (is_signed) {
-                    cg_sxth(em, false, TMP0, ra);
-                    cg_sxth(em, false, TMP1, rb);
-                } else {
-                    cg_uxth(em, TMP0, ra);
-                    cg_uxth(em, TMP1, rb);
-                }
-                ea = TMP0;
-                eb = TMP1;
-            }
-            cg_push(em, (sf << 31u) | 0x6B00001Fu | (eb << 16u) | (ea << 5u));
-            uint32_t cond = cg_icmp_to_cond(fi.subop);
-            cg_push(em, 0x1A9F07E0u | ((cond ^ 1u) << 12u) | rd);
-            cg_mark(em, rd);
-        } else if (opc == OP_ICMP_IMM) {
-            bool is_signed = (fi.subop >= 6u);
-            uint64_t imm = fi.imm & ty_mask(fi.ty);
-            if (fi.ty == 0u || fi.ty == 1u) {
-                if (is_signed) {
-                    if (fi.ty == 0u) cg_sxtb(em, false, TMP0, ra);
-                    else cg_sxth(em, false, TMP0, ra);
-                    uint64_t simm = uint64_t(sext_i64(fi.ty, imm)) & 0xFFFFFFFFull;
-                    cg_mov_imm(em, TMP1, false, simm);
-                    cg_push(em, 0x6B00001Fu | (TMP1 << 16u) | (TMP0 << 5u));
-                } else {
-                    if (fi.ty == 0u) cg_uxtb(em, TMP0, ra);
-                    else cg_uxth(em, TMP0, ra);
-                    if (imm <= 4095ull) {
-                        cg_push(em, 0x7100001Fu | (uint32_t(imm) << 10u) | (TMP0 << 5u));
-                    } else {
-                        cg_mov_imm(em, TMP1, false, imm);
-                        cg_push(em, 0x6B00001Fu | (TMP1 << 16u) | (TMP0 << 5u));
+        }
+
+        uint8_t succs[2] = {INVALID_BB, INVALID_BB};
+        if (fb.term_kind == TERM_JUMP) {
+            succs[0] = fb.succ0;
+        } else if (fb.term_kind == TERM_BR_IF || fb.term_kind == TERM_BR_ICMP ||
+                   fb.term_kind == TERM_BR_ICMP_IMM) {
+            succs[0] = fb.succ0;
+            if (fb.succ1 != fb.succ0) succs[1] = fb.succ1;
+        }
+        for (uint si = 0u; si < 2u; ++si) {
+            uint8_t succ = succs[si];
+            if (succ == INVALID_BB) continue;
+            device const FlatBlock& sfb = blocks[bb_base + succ];
+            uint32_t sp0 = sfb.phi_off;
+            uint32_t sp1 = sp0 + sfb.phi_len;
+            for (uint32_t pi = sp0; pi < sp1; ++pi) {
+                device const FlatPhi& fp = phis[pi];
+                if ((fp.flags & (PHI_FLAG_DEAD | PHI_FLAG_FOLDED_CONST)) != 0u) continue;
+                if (fp.dst >= MAX_VALS || last_use[fp.dst] == INVALID_BB) continue;
+                uint16_t arg = INVALID_VAL;
+                for (uint k = 0u; k < fp.n_args; ++k) {
+                    if (fp.pred_bb[k] == uint8_t(b)) {
+                        arg = fp.arg_val[k];
+                        break;
                     }
                 }
-            } else if (imm <= 4095ull) {
-                cg_push(em, (sf << 31u) | 0x7100001Fu | (uint32_t(imm) << 10u) | (ra << 5u));
+                if (arg >= MAX_VALS || val_reg[arg] >= ALLOC_GPRS) {
+                    cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                    return;
+                }
+                uint32_t dst_r;
+                if (val_reg[fp.dst] == INVALID_BB) {
+                    uint8_t r = cg_alloc_reg(free_mask, ret_pref[fp.dst]);
+                    if (r == INVALID_BB) {
+                        cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_SPILL};
+                        return;
+                    }
+                    val_reg[fp.dst] = r;
+                    dst_r = uint32_t(r);
+                } else {
+                    dst_r = uint32_t(val_reg[fp.dst]);
+                }
+                cg_mov_reg(em, true, dst_r, uint32_t(val_reg[arg]));
+            }
+        }
+
+        uint8_t next_reach = INVALID_BB;
+        for (uint nb = b + 1u; nb < bb_len; ++nb) {
+            if ((reach_mask & uint8_t(1u << nb)) != 0u) {
+                next_reach = uint8_t(nb);
+                break;
+            }
+        }
+
+        if (fb.term_kind == TERM_JUMP) {
+            if (fb.succ0 != next_reach) {
+                fixup_pos[n_fixups] = uint16_t(em.len);
+                fixup_bb[n_fixups] = fb.succ0;
+                fixup_uncond[n_fixups] = true;
+                n_fixups += 1u;
+                cg_push(em, 0x14000000u);
+            }
+        } else if (fb.term_kind == TERM_BR_IF || fb.term_kind == TERM_BR_ICMP ||
+                   fb.term_kind == TERM_BR_ICMP_IMM) {
+            if (fb.succ0 == fb.succ1) {
+                if (fb.succ0 != next_reach) {
+                    fixup_pos[n_fixups] = uint16_t(em.len);
+                    fixup_bb[n_fixups] = fb.succ0;
+                    fixup_uncond[n_fixups] = true;
+                    n_fixups += 1u;
+                    cg_push(em, 0x14000000u);
+                }
             } else {
-                cg_mov_imm(em, TMP1, is64, imm);
-                cg_push(em, (sf << 31u) | 0x6B00001Fu | (TMP1 << 16u) | (ra << 5u));
+                uint32_t cond = 1u;
+                if (fb.term_kind == TERM_BR_IF) {
+                    if (fb.term_a >= MAX_VALS || val_reg[fb.term_a] >= ALLOC_GPRS) {
+                        cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                        return;
+                    }
+                    uint32_t ra = uint32_t(val_reg[fb.term_a]);
+                    uint8_t cond_ty = val_tys[val_base + uint32_t(fb.term_a)];
+                    uint32_t cmp_r = ra;
+                    if (cond_ty == 0u) {
+                        cg_uxtb(em, TMP0, ra);
+                        cmp_r = TMP0;
+                    } else if (cond_ty == 1u) {
+                        cg_uxth(em, TMP0, ra);
+                        cmp_r = TMP0;
+                    }
+                    uint32_t c_sf = (cond_ty == 3u || cond_ty == 7u) ? 1u : 0u;
+                    cg_push(em, (c_sf << 31u) | 0x7100001Fu | (cmp_r << 5u));
+                    cond = 1u;
+                } else if (fb.term_kind == TERM_BR_ICMP) {
+                    if (fb.term_a >= MAX_VALS || fb.term_b >= MAX_VALS ||
+                        val_reg[fb.term_a] >= ALLOC_GPRS || val_reg[fb.term_b] >= ALLOC_GPRS) {
+                        cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                        return;
+                    }
+                    cg_emit_icmp_cmp(
+                        em, fb.term_ty, fb.term_op, uint32_t(val_reg[fb.term_a]), uint32_t(val_reg[fb.term_b])
+                    );
+                    cond = cg_icmp_to_cond(fb.term_op);
+                } else {
+                    if (fb.term_a >= MAX_VALS || val_reg[fb.term_a] >= ALLOC_GPRS) {
+                        cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                        return;
+                    }
+                    cg_emit_icmp_imm_cmp(em, fb.term_ty, fb.term_op, uint32_t(val_reg[fb.term_a]), fb.term_imm);
+                    cond = cg_icmp_to_cond(fb.term_op);
+                }
+
+                if (fb.succ1 == next_reach) {
+                    fixup_pos[n_fixups] = uint16_t(em.len);
+                    fixup_bb[n_fixups] = fb.succ0;
+                    fixup_uncond[n_fixups] = false;
+                    n_fixups += 1u;
+                    cg_push(em, 0x54000000u | cond);
+                } else if (fb.succ0 == next_reach) {
+                    fixup_pos[n_fixups] = uint16_t(em.len);
+                    fixup_bb[n_fixups] = fb.succ1;
+                    fixup_uncond[n_fixups] = false;
+                    n_fixups += 1u;
+                    cg_push(em, 0x54000000u | (cond ^ 1u));
+                } else {
+                    fixup_pos[n_fixups] = uint16_t(em.len);
+                    fixup_bb[n_fixups] = fb.succ0;
+                    fixup_uncond[n_fixups] = false;
+                    n_fixups += 1u;
+                    cg_push(em, 0x54000000u | cond);
+                    fixup_pos[n_fixups] = uint16_t(em.len);
+                    fixup_bb[n_fixups] = fb.succ1;
+                    fixup_uncond[n_fixups] = true;
+                    n_fixups += 1u;
+                    cg_push(em, 0x14000000u);
+                }
             }
-            uint32_t cond = cg_icmp_to_cond(fi.subop);
-            cg_push(em, 0x1A9F07E0u | ((cond ^ 1u) << 12u) | rd);
-            cg_mark(em, rd);
-        } else if (opc == OP_SELECT) {
-            uint8_t cond_ty = (fi.a < MAX_VALS) ? val_tys[val_base + uint32_t(fi.a)] : 0u;
-            uint32_t cmp_r = ra;
-            if (cond_ty == 0u) {
-                cg_uxtb(em, TMP0, ra);
-                cmp_r = TMP0;
-            } else if (cond_ty == 1u) {
-                cg_uxth(em, TMP0, ra);
-                cmp_r = TMP0;
+        } else if (fb.term_kind == TERM_RET) {
+            if (fb.ret_len == 1u) {
+                uint16_t v0 = fb.ret_vals[0];
+                if (v0 >= MAX_VALS || val_reg[v0] >= ALLOC_GPRS) {
+                    cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                    return;
+                }
+                uint32_t dst = uint32_t(fb.ret_regs[0] & 0xFFu);
+                cg_ext_for_ret(em, fb.ret_tys[0], dst, uint32_t(val_reg[v0]));
+            } else if (fb.ret_len == 2u) {
+                uint16_t v0 = fb.ret_vals[0];
+                uint16_t v1 = fb.ret_vals[1];
+                if (v0 >= MAX_VALS || v1 >= MAX_VALS ||
+                    val_reg[v0] >= ALLOC_GPRS || val_reg[v1] >= ALLOC_GPRS) {
+                    cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
+                    return;
+                }
+                uint32_t r0 = uint32_t(fb.ret_regs[0] & 0xFFu);
+                uint32_t s0, s1;
+                uint8_t t0, t1;
+                if (r0 == 0u) {
+                    s0 = uint32_t(val_reg[v0]);
+                    t0 = fb.ret_tys[0];
+                    s1 = uint32_t(val_reg[v1]);
+                    t1 = fb.ret_tys[1];
+                } else {
+                    s0 = uint32_t(val_reg[v1]);
+                    t0 = fb.ret_tys[1];
+                    s1 = uint32_t(val_reg[v0]);
+                    t1 = fb.ret_tys[0];
+                }
+                if (s0 == 1u && s1 == 0u) {
+                    cg_mov_reg(em, true, TMP0, 0u);
+                    cg_ext_for_ret(em, t0, 0u, 1u);
+                    cg_ext_for_ret(em, t1, 1u, TMP0);
+                } else if (s1 == 0u) {
+                    cg_ext_for_ret(em, t1, 1u, 0u);
+                    cg_ext_for_ret(em, t0, 0u, s0);
+                } else {
+                    cg_ext_for_ret(em, t0, 0u, s0);
+                    cg_ext_for_ret(em, t1, 1u, s1);
+                }
             }
-            uint32_t c_sf = (cond_ty == 3u || cond_ty == 7u) ? 1u : 0u;
-            cg_push(em, (c_sf << 31u) | 0x7100001Fu | (cmp_r << 5u));
-            cg_push(em, (sf << 31u) | 0x1A800000u | (rc << 16u) | (1u << 12u) | (rb << 5u) | rd);
-            cg_mark(em, rd);
-        } else if (opc == OP_ZEXT) {
-            if (fi.src_ty == 0u) cg_uxtb(em, rd, ra);
-            else if (fi.src_ty == 1u) cg_uxth(em, rd, ra);
-            else if (fi.src_ty == 2u) cg_mov_reg(em, false, rd, ra);
-            else cg_mov_reg(em, true, rd, ra);
-        } else if (opc == OP_SEXT) {
-            if (fi.src_ty == 0u) cg_sxtb(em, is64, rd, ra);
-            else if (fi.src_ty == 1u) cg_sxth(em, is64, rd, ra);
-            else if (fi.src_ty == 2u) {
-                if (is64) cg_sxtw(em, rd, ra);
-                else cg_mov_reg(em, false, rd, ra);
-            } else {
-                cg_mov_reg(em, true, rd, ra);
-            }
-        } else if (opc == OP_TRUNC || opc == OP_BITCAST) {
-            if (fi.ty == 0u) cg_uxtb(em, rd, ra);
-            else if (fi.ty == 1u) cg_uxth(em, rd, ra);
-            else if (fi.ty == 2u) cg_mov_reg(em, false, rd, ra);
-            else cg_mov_reg(em, true, rd, ra);
+            cg_push(em, 0xD65F03C0u);
+        } else if (fb.term_kind == TERM_TRAP) {
+            cg_push(em, 0xD4200020u);
+        } else if (fb.term_kind == TERM_UNREACHABLE) {
+            cg_push(em, 0xD4200000u);
         } else {
             cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_INELIGIBLE};
             return;
         }
-    }
 
-    if (fb.ret_len == 1u) {
-        uint32_t dst = uint32_t(fb.ret_regs[0] & 0xFFu);
-        uint32_t rs = uint32_t(val_reg[fb.ret_vals[0]]);
-        cg_ext_for_ret(em, fb.ret_tys[0], dst, rs);
-    } else if (fb.ret_len == 2u) {
-        uint32_t r0 = uint32_t(fb.ret_regs[0] & 0xFFu);
-        uint32_t s0, s1;
-        uint8_t t0, t1;
-        if (r0 == 0u) {
-            s0 = uint32_t(val_reg[fb.ret_vals[0]]);
-            t0 = fb.ret_tys[0];
-            s1 = uint32_t(val_reg[fb.ret_vals[1]]);
-            t1 = fb.ret_tys[1];
-        } else {
-            s0 = uint32_t(val_reg[fb.ret_vals[1]]);
-            t0 = fb.ret_tys[1];
-            s1 = uint32_t(val_reg[fb.ret_vals[0]]);
-            t1 = fb.ret_tys[0];
-        }
-        if (s0 == 1u && s1 == 0u) {
-            cg_mov_reg(em, true, TMP0, 0u);
-            cg_ext_for_ret(em, t0, 0u, 1u);
-            cg_ext_for_ret(em, t1, 1u, TMP0);
-        } else if (s1 == 0u) {
-            cg_ext_for_ret(em, t1, 1u, 0u);
-            cg_ext_for_ret(em, t0, 0u, s0);
-        } else {
-            cg_ext_for_ret(em, t0, 0u, s0);
-            cg_ext_for_ret(em, t1, 1u, s1);
+        uint8_t tpos = bb_term_pos[b];
+        for (uint v = 0u; v < desc.val_len; ++v) {
+            if (last_use[v] == tpos && val_reg[v] < ALLOC_GPRS) {
+                free_mask |= uint16_t(1u << val_reg[v]);
+            }
         }
     }
-    cg_push(em, 0xD65F03C0u);
 
     if (em.overflow) {
         cg_descs[tid] = FlatCodegenDesc{word_off, 0u, 0u, CODEGEN_STATUS_OVERFLOW};
-    } else {
-        cg_descs[tid] = FlatCodegenDesc{word_off, em.len, em.clobber_mask, CODEGEN_STATUS_OK};
+        return;
     }
+
+    for (uint32_t fi = 0u; fi < n_fixups; ++fi) {
+        uint32_t pos = uint32_t(fixup_pos[fi]);
+        int32_t target = int32_t(bb_start_word[fixup_bb[fi]]);
+        int32_t delta = target - int32_t(pos);
+        if (fixup_uncond[fi]) {
+            em.out[pos] |= uint32_t(delta) & 0x03FFFFFFu;
+        } else {
+            em.out[pos] |= (uint32_t(delta) & 0x7FFFFu) << 5u;
+        }
+    }
+
+    cg_descs[tid] = FlatCodegenDesc{word_off, em.len, em.clobber_mask, CODEGEN_STATUS_OK};
 }
 "#;
 
@@ -7380,5 +8415,451 @@ mod tests {
         let mut none_fns: Vec<Option<SsaFn>> = vec![None; 64];
         let _ = optimize_small_fns_pipeline_with_min(&mut none_fns, 16);
         assert!(concorde_gpu::lock_held().now.is_zero(), "early-return pipeline leaked concorde-gpu.lock");
+    }
+
+    #[test]
+    fn async_overlap_begin_finish_and_prewarm_release_lock() {
+        prewarm_async();
+
+        let mut rng = Rng(0xA57C_0133_2026_1229);
+        let mut fns: Vec<Option<SsaFn>> = Vec::with_capacity(64);
+        let mut cpu_small: Vec<SsaFn> = Vec::with_capacity(48);
+        for i in 0..48u32 {
+            let f = build_random_small_fn(&mut rng, i);
+            cpu_small.push(f.clone());
+            fns.push(Some(f));
+        }
+        // Add 16 non-eligible functions (backedge loop -> skipped by GPU, owned by CPU in parallel!).
+        for i in 48..64u32 {
+            let mut f = SsaFn::new(i, format!("_loop_{i}"));
+            let p0 = f.new_val(Ty::I64);
+            f.params.push((AbiReg::Gpr(0), Ty::I64, p0));
+            let mut b0 = Block::empty();
+            b0.insts.push(Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+            b0.term = Terminator::Jump(BlockId(1));
+            let mut b1 = Block::empty();
+            b1.term = Terminator::BrICmpImm {
+                ty: Ty::I64,
+                op: ICmpOp::Eq,
+                lhs: p0,
+                imm: 0,
+                then_bb: BlockId(2),
+                else_bb: BlockId(1), // backedge -> not GPU-eligible
+            };
+            let mut b2 = Block::empty();
+            b2.term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, p0)]);
+            f.blocks = vec![b0, b1, b2];
+            assert!(!is_eligible(&f));
+            fns.push(Some(f));
+        }
+
+        let cpu_rep = optimize_small_fns_cpu(&mut cpu_small);
+        if let Some(in_flight) = begin_small_fns_gpu_with_min(&fns, 16) {
+            assert_eq!(in_flight.num_fns(), 48);
+            assert_eq!(in_flight.gpu_claimed().iter().filter(|&&b| b).count(), 48);
+            assert!(in_flight.gpu_claimed()[..48].iter().all(|&b| b));
+            assert!(in_flight.gpu_claimed()[48..].iter().all(|&b| !b));
+
+            // Simulate concurrent Stage-3 CPU optimization on non-claimed functions while GPU runs!
+            let mut cpu_touched = 0usize;
+            for (fid, slot) in fns.iter_mut().enumerate() {
+                if in_flight.gpu_claimed()[fid] {
+                    continue;
+                }
+                if let Some(f) = slot.as_mut() {
+                    f.verify().unwrap();
+                    cpu_touched += 1;
+                }
+            }
+            assert_eq!(cpu_touched, 16);
+
+            let res = finish_small_fns_gpu(in_flight, &mut fns);
+            assert!(concorde_gpu::lock_held().now.is_zero(), "finish_small_fns_gpu leaked lock");
+            assert!(res.report.used_gpu);
+            assert_eq!(res.report.eligible_fns, 48);
+            assert_eq!(res.report.consts_folded, cpu_rep.consts_folded);
+            assert_eq!(res.report.insts_killed, cpu_rep.insts_killed);
+            for (idx, (g_opt, c)) in fns[..48].iter().zip(&cpu_small).enumerate() {
+                let g = g_opt.as_ref().unwrap();
+                g.verify().unwrap();
+                assert_eq!(g.blocks.len(), c.blocks.len(), "fn {idx} block count mismatch");
+                for (bg, bc) in g.blocks.iter().zip(&c.blocks) {
+                    assert_eq!(bg.insts, bc.insts, "fn {idx} insts mismatch");
+                    assert_eq!(bg.term, bc.term, "fn {idx} term mismatch");
+                }
+            }
+        } else {
+            assert!(concorde_gpu::lock_held().now.is_zero(), "skipped begin_small_fns_gpu leaked lock");
+        }
+    }
+
+    fn build_random_multiblock_cfg_fn(rng: &mut Rng, id: u32) -> SsaFn {
+        let tys = [Ty::I8, Ty::I16, Ty::I32, Ty::I64];
+        let ty = tys[rng.range(tys.len())];
+        let mut f = SsaFn::new(id, format!("_mb_cfg_{id}"));
+        let p0 = f.new_val(ty);
+        let p1 = f.new_val(ty);
+        f.params.push((AbiReg::Gpr(0), ty, p0));
+        f.params.push((AbiReg::Gpr(1), ty, p1));
+
+        let ops = [IntBinOp::Add, IntBinOp::Sub, IntBinOp::Xor, IntBinOp::Or, IntBinOp::And];
+        let cmps = [
+            ICmpOp::Eq, ICmpOp::Ne, ICmpOp::ULt, ICmpOp::ULe, ICmpOp::UGt,
+            ICmpOp::UGe, ICmpOp::SLt, ICmpOp::SLe, ICmpOp::SGt, ICmpOp::SGe,
+        ];
+        let kind = id % 3;
+
+        if kind == 0 {
+            // 4-block diamond: B0 -> (B1, B2) -> B3 with 2 Phis in B3.
+            let mut b0 = Block::empty();
+            b0.insts.push(Inst::Param { dst: p0, ty, reg: AbiReg::Gpr(0) });
+            b0.insts.push(Inst::Param { dst: p1, ty, reg: AbiReg::Gpr(1) });
+            let cmp = cmps[rng.range(cmps.len())];
+            match rng.range(3) {
+                0 => {
+                    let c = f.new_val(Ty::I8);
+                    b0.insts.push(Inst::ICmp { dst: c, ty, op: cmp, lhs: p0, rhs: p1 });
+                    b0.term = Terminator::BrIf { cond: c, then_bb: BlockId(1), else_bb: BlockId(2) };
+                }
+                1 => {
+                    b0.term = Terminator::BrICmp {
+                        ty,
+                        op: cmp,
+                        lhs: p0,
+                        rhs: p1,
+                        then_bb: BlockId(1),
+                        else_bb: BlockId(2),
+                    };
+                }
+                _ => {
+                    let imm = rng.next() & ty.mask_u64();
+                    b0.term = Terminator::BrICmpImm {
+                        ty,
+                        op: cmp,
+                        lhs: p0,
+                        imm,
+                        then_bb: BlockId(1),
+                        else_bb: BlockId(2),
+                    };
+                }
+            }
+
+            let mut b1 = Block::empty();
+            let v1a = f.new_val(ty);
+            let v1b = f.new_val(ty);
+            let op1 = ops[rng.range(ops.len())];
+            b1.insts.push(Inst::IntBin { dst: v1a, ty, op: op1, lhs: p0, rhs: p1 });
+            b1.insts.push(Inst::IntBinImm {
+                dst: v1b,
+                ty,
+                op: IntBinOp::Add,
+                lhs: v1a,
+                imm: (rng.next() & 0xFF) | 1,
+            });
+            b1.term = Terminator::Jump(BlockId(3));
+
+            let mut b2 = Block::empty();
+            let v2a = f.new_val(ty);
+            let v2b = f.new_val(ty);
+            let op2 = ops[rng.range(ops.len())];
+            b2.insts.push(Inst::IntBin { dst: v2a, ty, op: op2, lhs: p1, rhs: p0 });
+            b2.insts.push(Inst::IntBinImm {
+                dst: v2b,
+                ty,
+                op: IntBinOp::Xor,
+                lhs: v2a,
+                imm: (rng.next() & 0xFFF) | 3,
+            });
+            b2.term = Terminator::Jump(BlockId(3));
+
+            let mut b3 = Block::empty();
+            let phi0 = f.new_val(ty);
+            let phi1 = f.new_val(ty);
+            let res = f.new_val(ty);
+            b3.phis.push(Phi {
+                dst: phi0,
+                ty,
+                args: vec![(BlockId(1), v1a), (BlockId(2), v2a)],
+            });
+            b3.phis.push(Phi {
+                dst: phi1,
+                ty,
+                args: vec![(BlockId(1), v1b), (BlockId(2), v2b)],
+            });
+            b3.insts.push(Inst::IntBin { dst: res, ty, op: IntBinOp::Add, lhs: phi0, rhs: phi1 });
+            b3.term = Terminator::Ret(vec![(AbiReg::Gpr(0), ty, res)]);
+            f.blocks = vec![b0, b1, b2, b3];
+        } else if kind == 1 {
+            // 3-block triangle with critical edge: B0 -> (B1, B2), B1 -> B2, Phi in B2 from (B0, B1).
+            let mut b0 = Block::empty();
+            b0.insts.push(Inst::Param { dst: p0, ty, reg: AbiReg::Gpr(0) });
+            b0.insts.push(Inst::Param { dst: p1, ty, reg: AbiReg::Gpr(1) });
+            let init = f.new_val(ty);
+            b0.insts.push(Inst::IntBinImm {
+                dst: init,
+                ty,
+                op: IntBinOp::Xor,
+                lhs: p0,
+                imm: (rng.next() & 0x3FF) + 5,
+            });
+            let cmp = cmps[rng.range(cmps.len())];
+            b0.term = Terminator::BrICmp {
+                ty,
+                op: cmp,
+                lhs: p0,
+                rhs: p1,
+                then_bb: BlockId(1),
+                else_bb: BlockId(2),
+            };
+
+            let mut b1 = Block::empty();
+            let modv = f.new_val(ty);
+            b1.insts.push(Inst::IntBin { dst: modv, ty, op: ops[rng.range(ops.len())], lhs: init, rhs: p1 });
+            b1.term = Terminator::Jump(BlockId(2));
+
+            let mut b2 = Block::empty();
+            let merged = f.new_val(ty);
+            let fin = f.new_val(ty);
+            b2.phis.push(Phi {
+                dst: merged,
+                ty,
+                args: vec![(BlockId(0), init), (BlockId(1), modv)],
+            });
+            b2.insts.push(Inst::IntBin { dst: fin, ty, op: IntBinOp::Add, lhs: merged, rhs: p0 });
+            b2.term = Terminator::Ret(vec![(AbiReg::Gpr(0), ty, fin)]);
+            f.blocks = vec![b0, b1, b2];
+        } else {
+            // 4-block early-return cascade: B0 -> (B1=Ret, B2) -> (B3=Ret, Ret-in-B2).
+            let mut b0 = Block::empty();
+            b0.insts.push(Inst::Param { dst: p0, ty, reg: AbiReg::Gpr(0) });
+            b0.insts.push(Inst::Param { dst: p1, ty, reg: AbiReg::Gpr(1) });
+            b0.term = Terminator::BrICmpImm {
+                ty,
+                op: cmps[rng.range(cmps.len())],
+                lhs: p0,
+                imm: rng.next() & 0xFF,
+                then_bb: BlockId(1),
+                else_bb: BlockId(2),
+            };
+
+            let mut b1 = Block::empty();
+            let r1 = f.new_val(ty);
+            b1.insts.push(Inst::IntBinImm { dst: r1, ty, op: IntBinOp::Add, lhs: p1, imm: 17 });
+            b1.term = Terminator::Ret(vec![(AbiReg::Gpr(0), ty, r1)]);
+
+            let mut b2 = Block::empty();
+            let t2 = f.new_val(ty);
+            b2.insts.push(Inst::IntBin { dst: t2, ty, op: IntBinOp::Sub, lhs: p0, rhs: p1 });
+            b2.term = Terminator::BrICmp {
+                ty,
+                op: cmps[rng.range(cmps.len())],
+                lhs: t2,
+                rhs: p1,
+                then_bb: BlockId(3),
+                else_bb: BlockId(3), // also tests degenerate same-target BrICmp!
+            };
+
+            let mut b3 = Block::empty();
+            let r3 = f.new_val(ty);
+            b3.insts.push(Inst::IntBinImm { dst: r3, ty, op: IntBinOp::Xor, lhs: t2, imm: 0x55 });
+            b3.term = Terminator::Ret(vec![(AbiReg::Gpr(0), ty, r3)]);
+            f.blocks = vec![b0, b1, b2, b3];
+        }
+        f.verify().unwrap();
+        f
+    }
+
+    fn build_mem_leaf_fn(id: u32, ty: Ty, off: i32, scale: u8) -> SsaFn {
+        // fn(buf: *mut u8, idx: u64) -> u64
+        // Reads from `buf + 256 + off`, reads via `LoadIdx(buf, idx, scale)`, stores via `Store`
+        // & `StoreIdx`, and computes a `PtrIdx` load to verify every memory addressing mode!
+        let mut f = SsaFn::new(id, format!("_mem_leaf_{id}"));
+        let base_in = f.new_val(Ty::Ptr);
+        let idx = f.new_val(Ty::I64);
+        f.params.push((AbiReg::Gpr(0), Ty::Ptr, base_in));
+        f.params.push((AbiReg::Gpr(1), Ty::I64, idx));
+
+        let mut b0 = Block::empty();
+        b0.insts.push(Inst::Param { dst: base_in, ty: Ty::Ptr, reg: AbiReg::Gpr(0) });
+        b0.insts.push(Inst::Param { dst: idx, ty: Ty::I64, reg: AbiReg::Gpr(1) });
+        let mid = f.new_val(Ty::Ptr);
+        let v_off = f.new_val(ty);
+        let v_idx = f.new_val(ty);
+        let sum = f.new_val(ty);
+        let p_elem = f.new_val(Ty::Ptr);
+        let v_back = f.new_val(ty);
+        let res64 = f.new_val(Ty::I64);
+
+        b0.insts.push(Inst::IntBinImm { dst: mid, ty: Ty::Ptr, op: IntBinOp::Add, lhs: base_in, imm: 512 });
+        b0.insts.push(Inst::Load { dst: v_off, ty, ptr: mid, off });
+        b0.insts.push(Inst::LoadIdx { dst: v_idx, ty, base: base_in, idx, scale });
+        b0.insts.push(Inst::IntBin { dst: sum, ty, op: IntBinOp::Add, lhs: v_off, rhs: v_idx });
+        b0.insts.push(Inst::Store { ty, ptr: mid, off, val: sum });
+        b0.insts.push(Inst::StoreIdx { ty, base: base_in, idx, scale, val: sum });
+        b0.insts.push(Inst::PtrIdx { dst: p_elem, base: base_in, idx, scale });
+        b0.insts.push(Inst::Load { dst: v_back, ty, ptr: p_elem, off: 0 });
+        if ty == Ty::I64 {
+            b0.insts.push(Inst::Copy { dst: res64, ty: Ty::I64, src: v_back });
+        } else {
+            b0.insts.push(Inst::ZExt { dst: res64, dst_ty: Ty::I64, src_ty: ty, src: v_back });
+        }
+        b0.term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, res64)]);
+        f.blocks.push(b0);
+        f.verify().unwrap();
+        f
+    }
+
+    #[test]
+    fn arm64_gpu_codegen_multiblock_diamonds_phis_and_mem_live_map_jit() {
+        use crate::emit_a64;
+        use concorde_codegen::patch::sym_hash;
+
+        const N_CFG: usize = 512;
+        let mut rng = Rng(0x2026_1229_0133_CF60);
+        let mut fns: Vec<SsaFn> = (0..N_CFG as u32)
+            .map(|i| build_random_multiblock_cfg_fn(&mut rng, i))
+            .collect();
+
+        // Add memory-op leaf functions covering I8/I16/I32/I64, u12/s9/negative/large offsets, scales 0..=4.
+        let mem_specs: [(Ty, i32, u8); 12] = [
+            (Ty::I8, 0, 0),
+            (Ty::I8, -17, 1),
+            (Ty::I8, 4100, 2),
+            (Ty::I16, 16, 1),
+            (Ty::I16, -64, 2),
+            (Ty::I16, 5000, 3),
+            (Ty::I32, 32, 2),
+            (Ty::I32, -128, 3),
+            (Ty::I32, -400, 4),
+            (Ty::I64, 64, 3),
+            (Ty::I64, -248, 3),
+            (Ty::I64, 6144, 4),
+        ];
+        for (k, &(ty, off, scale)) in mem_specs.iter().enumerate() {
+            fns.push(build_mem_leaf_fn((N_CFG + k) as u32, ty, off, scale));
+        }
+        let n_total = fns.len();
+        for f in &fns {
+            assert!(is_codegen_leaf_eligible(f), "fn {} must be eligible", f.name);
+        }
+
+        let host = MetalContext::host_only();
+        let cpu_batch = pack_small_fns(&host, &fns).unwrap();
+        let (cpu_out, cpu_ms) = codegen_batch_cpu(&host, &cpu_batch).unwrap();
+
+        let mut ctx = MetalContext::empty().expect("MetalContext::empty");
+        let (active_out, gpu_ms, used_gpu) = if ctx.has_device() {
+            let gpu_batch = pack_small_fns(&ctx, &fns).unwrap();
+            let (gpu_out, ms) = dispatch_arm64_codegen_gpu(&mut ctx, &gpu_batch).expect("arm64_codegen_small_fns");
+            assert_eq!(gpu_out.descs.as_slice(), cpu_out.descs.as_slice(), "multiblock+mem descs GPU != CPU");
+            for (i, d) in gpu_out.descs.as_slice().iter().enumerate() {
+                assert_eq!(d.status, CODEGEN_STATUS_OK, "fn {i} ({}) failed codegen: {d:?}", fns[i].name);
+                let s = d.word_off as usize;
+                let e = s + d.word_len as usize;
+                assert_eq!(
+                    &gpu_out.words.as_slice()[s..e],
+                    &cpu_out.words.as_slice()[s..e],
+                    "fn {i} ({}) machine words GPU != CPU",
+                    fns[i].name
+                );
+            }
+            (gpu_out, ms, true)
+        } else {
+            (cpu_out, cpu_ms, false)
+        };
+
+        let (compiled, spilled, overflow, total_words) = unpack_codegen_results(
+            &cpu_batch.orig_indices,
+            active_out.descs.as_slice(),
+            active_out.words.as_slice(),
+        );
+        assert_eq!(spilled, 0);
+        assert_eq!(overflow, 0);
+        assert_eq!(compiled.len(), n_total);
+
+        let mut unique_words: std::collections::HashMap<Vec<u32>, usize> = std::collections::HashMap::new();
+        let mut unique_names: Vec<String> = Vec::new();
+        let mut unique_nfs: Vec<NativeFn> = Vec::new();
+        let mut gpu_hashes: Vec<u64> = Vec::with_capacity(n_total);
+        let mut a64_hashes: Vec<u64> = Vec::with_capacity(n_total);
+        let mut intern_nf = |nf: NativeFn| -> u64 {
+            if let Some(&id) = unique_words.get(&nf.words) {
+                sym_hash(&unique_names[id])
+            } else {
+                let id = unique_nfs.len();
+                let name = format!("_w133_jit_{id}");
+                let h = sym_hash(&name);
+                unique_words.insert(nf.words.clone(), id);
+                unique_names.push(name);
+                unique_nfs.push(nf);
+                h
+            }
+        };
+        for &(idx, ref gpu_nf, _) in &compiled {
+            gpu_hashes.push(intern_nf(gpu_nf.clone()));
+            a64_hashes.push(intern_nf(emit_a64::compile_fn(&fns[idx]).expect("emit_a64")));
+        }
+
+        let entries: Vec<(&str, NativeFn)> = unique_names
+            .iter()
+            .zip(unique_nfs)
+            .map(|(n, nf)| (n.as_str(), nf))
+            .collect();
+        let mut jit = emit_a64::tests::load_native_jit(entries);
+
+        // 1. Verify all 512 randomized multi-block diamonds / triangles / early-returns live on M5 MAP_JIT!
+        let inputs: [(u64, u64); 5] = [
+            (0, 0),
+            (1, 2),
+            (0xFFFF_FFFF_FFFF_FFFF, 7),
+            (0x8000_0000_0000_0000, 0x7FFF_FFFF_FFFF_FFFF),
+            (0x1357_9BDF_2468_ACE0, 0x0246_8ACE_1357_9BDF),
+        ];
+        let mut cfg_checks = 0usize;
+        for idx in 0..N_CFG {
+            let f = &fns[idx];
+            let ret_ty = f.params[0].1;
+            let mask = ret_ty.mask_u64();
+            for &(a0, a1) in &inputs {
+                let got_gpu = jit.call_i64(gpu_hashes[idx], a0 as i64, a1 as i64).unwrap() as u64;
+                let got_a64 = jit.call_i64(a64_hashes[idx], a0 as i64, a1 as i64).unwrap() as u64;
+                let want = match interp::run_with(f, &[a0, a1], 16, |_, _| {}).end {
+                    interp::End::Ret(ref vs) => vs[0] & mask,
+                    other => panic!("fn {idx} unexpected interp end: {other:?}"),
+                };
+                assert_eq!(got_gpu, want, "fn {idx} ({}) GPU != interp on ({a0:#x}, {a1:#x})", f.name);
+                assert_eq!(got_gpu, got_a64 & mask, "fn {idx} ({}) GPU != emit_a64", f.name);
+                cfg_checks += 1;
+            }
+        }
+
+        // 2. Verify all 12 memory-op functions live on M5 MAP_JIT (both return value AND mutated buffer)!
+        let mut mem_checks = 0usize;
+        for k in 0..mem_specs.len() {
+            let idx = N_CFG + k;
+            let mut buf_gpu = vec![0u8; 8192];
+            for (bi, b) in buf_gpu.iter_mut().enumerate() {
+                *b = ((bi.wrapping_mul(37) ^ (bi >> 3) ^ k) & 0xFF) as u8;
+            }
+            let mut buf_a64 = buf_gpu.clone();
+            let g_addr = jit.fn_addr(gpu_hashes[idx]).unwrap();
+            let a_addr = jit.fn_addr(a64_hashes[idx]).unwrap();
+            // SAFETY: both addresses are valid executable AAPCS64 machine code for `fn(*mut u8, u64) -> u64`.
+            let g_fn: extern "C" fn(*mut u8, u64) -> u64 = unsafe { std::mem::transmute(g_addr as usize) };
+            let a_fn: extern "C" fn(*mut u8, u64) -> u64 = unsafe { std::mem::transmute(a_addr as usize) };
+            for test_idx in [0u64, 3, 7, 15] {
+                let r_gpu = g_fn(buf_gpu.as_mut_ptr(), test_idx);
+                let r_a64 = a_fn(buf_a64.as_mut_ptr(), test_idx);
+                assert_eq!(r_gpu, r_a64, "mem fn {k} ({:?}) ret mismatch on idx={test_idx}", mem_specs[k]);
+                assert_eq!(buf_gpu, buf_a64, "mem fn {k} ({:?}) memory state mismatch", mem_specs[k]);
+                mem_checks += 1;
+            }
+        }
+
+        eprintln!(
+            "[gpu_batch] W133 1..=4-block CFG + Phi + Mem LIVE M5 MAP_JIT 100% BIT-EXACT! \
+             fns={n_total} words={total_words} cfg_calls={cfg_checks} mem_calls={mem_checks} \
+             (used_gpu={used_gpu}, {gpu_ms:.3} ms)"
+        );
     }
 }

@@ -120,6 +120,7 @@ pub struct StoreStats {
     pub type_world_count: u64,
     pub std_pack_count: u64,
     pub pm_host_count: u64,
+    pub bs_count: u64,
     pub total_bytes: u64,
 }
 
@@ -176,26 +177,37 @@ impl Store {
         self.root.join("pm")
     }
 
+    /// Directory inside the store holding immutable registry `build_script_build` binaries (`<root>/bs/`).
+    pub fn bs_dir(&self) -> PathBuf {
+        self.root.join("bs")
+    }
+
+    /// Directory inside the store holding `.cctw` checked type-world prefix images (`<root>/tw/`).
+    pub fn tw_dir(&self) -> PathBuf {
+        self.root.join("tw")
+    }
+
     /// Returns a [`WorldStore`] rooted at `self.root` (`<root>/world/v1/<hh>/<hex>.ccw`).
     pub fn front_world_store(&self) -> WorldStore {
         WorldStore::open_dir(&self.root)
     }
 
-    /// Inspects store disk usage and object counts across `world/`, `tw/` / `typeworld/`, `std/`, and `pm/`.
+    /// Inspects store disk usage and object counts across `world/`, `tw/` / `typeworld/`, `std/`, `pm/`, and `bs/`.
     pub fn stats(&self) -> StoreStats {
         let mut st = StoreStats { root: self.root.clone(), ..Default::default() };
         walk_dir_stats(&self.root.join("world"), &mut st.world_count, &mut st.total_bytes);
-        walk_dir_stats(&self.root.join("tw"), &mut st.type_world_count, &mut st.total_bytes);
+        walk_dir_stats(&self.tw_dir(), &mut st.type_world_count, &mut st.total_bytes);
         walk_dir_stats(&self.root.join("typeworld"), &mut st.type_world_count, &mut st.total_bytes);
         walk_dir_stats(&self.std_dir(), &mut st.std_pack_count, &mut st.total_bytes);
         walk_dir_stats(&self.pm_dir(), &mut st.pm_host_count, &mut st.total_bytes);
+        walk_dir_stats(&self.bs_dir(), &mut st.bs_count, &mut st.total_bytes);
         st
     }
 
-    /// Removes all cached artifacts (`world`, `tw`, `typeworld`, `std`, `pm`) under `self.root`, returning freed bytes.
+    /// Removes all cached artifacts (`world`, `tw`, `typeworld`, `std`, `pm`, `bs`) under `self.root`.
     pub fn clear(&self) -> Result<u64, String> {
         let before = self.stats().total_bytes;
-        for sub in ["world", "tw", "typeworld", "std", "pm"] {
+        for sub in ["world", "tw", "typeworld", "std", "pm", "bs"] {
             let p = self.root.join(sub);
             if p.exists() {
                 std::fs::remove_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -486,7 +498,14 @@ fn collect_dir_files_depth(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
             continue;
         };
         if ft.is_file() {
-            out.push(p);
+            // Skip native linker/object archives (`.a`/`.o` embed wall-clock `ar` timestamps on macOS) and
+            // Cargo dep-info/stamp files that front-end `include!` / `include_str!` / `include_bytes!` never read.
+            let skip_ext = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(e, "a" | "o" | "obj" | "d" | "lib" | "so" | "dylib" | "pdb" | "timestamp")
+            });
+            if !skip_ext {
+                out.push(p);
+            }
         } else if ft.is_dir() && depth < 2 {
             collect_dir_files_depth(&p, depth + 1, out);
         }
@@ -529,9 +548,14 @@ pub(crate) fn sanitize_prefix_env(env: &[(String, String)]) -> Vec<(String, Stri
         if k == "OUT_DIR" {
             let digest = hash_dir_contents(Path::new(v));
             out.push(("OUT_DIR_CONTENT_BLAKE3".into(), hex_encode(&digest)));
-        } else if k.starts_with("CARGO_TARGET_") {
+        } else if k.starts_with("CARGO_TARGET_")
+            || matches!(
+                k.as_str(),
+                "CARGO_MAKEFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "RUSTFLAGS" | "NUM_JOBS"
+            )
+        {
             continue;
-        } else if k.starts_with("DEP_") && v.contains("/build/") {
+        } else if v.contains("/build/") {
             let p = Path::new(v);
             if p.is_dir() {
                 let digest = hash_dir_contents(p);
@@ -546,6 +570,8 @@ pub(crate) fn sanitize_prefix_env(env: &[(String, String)]) -> Vec<(String, Stri
             out.push((k.clone(), v.clone()));
         }
     }
+    out.sort_unstable();
+    out.dedup();
     out
 }
 
@@ -557,39 +583,153 @@ pub(crate) fn has_immutable_registry_libs(graph: &Graph) -> bool {
         .any(|m| is_immutable_crate(&m.root) && !crate::inc::is_sysroot_crate_name(&m.name))
 }
 
-/// Captures content-addressed [`StoreKey`]s for immutable proc-macro crates in `pms` BEFORE `pm::prepare`
-/// replaces their `m.root` with ephemeral `/tmp/concorde-pm-*/stub_N.rs` files.
-pub(crate) fn capture_orig_pm_keys(
-    cfg: &Cfg,
-    graph: &Graph,
-    pms: &[usize],
-) -> concorde_cpu::FxMap<PathBuf, StoreKey> {
-    let mut out = concorde_cpu::FxMap::default();
-    if pms.is_empty() || Store::is_disabled() {
+/// Fast pre-check before hashing crate trees for `.ccw` registry-prefix partitioning: skips standalone builds
+/// without Cargo/store, `build_script_build` crates (cached directly as executables in `<store>/bs/`), sysroot /
+/// `rustc_bootstrap` / `force_unstable_if_unmarked` builds, and graphs without any immutable registry libs.
+pub(crate) fn store_prefix_eligible_pre(cfg: &Cfg, graph: &Graph) -> bool {
+    if cfg.pm_host
+        || cfg.std_pack.is_some()
+        || cfg.precompiled_std
+        || graph.libs.is_empty()
+        || Store::is_disabled()
+        || crate::inc::no_std_pack_env()
+        || cfg.target.no_std_only
+        || crate::inc::is_cargo_build_script_cfg(cfg)
+    {
+        return false;
+    }
+    let has_store_ctx = crate::inc::cargo_cache_root(cfg).is_some()
+        || std::env::var_os("CONCORDE_STORE_DIR").is_some_and(|s| !s.is_empty());
+    if !has_store_ctx {
+        return false;
+    }
+    if cfg.crate_name.as_deref().is_some_and(crate::inc::is_sysroot_crate_name)
+        || graph.libs.iter().any(|m| crate::inc::is_sysroot_crate_name(&m.name))
+    {
+        return false;
+    }
+    if cfg.force_unstable_if_unmarked
+        || crate::inc::has_rustc_bootstrap_cfg(&cfg.cfgs)
+        || graph.libs.iter().any(|m| crate::inc::has_rustc_bootstrap_cfg(&m.cfgs))
+    {
+        return false;
+    }
+    has_immutable_registry_libs(graph)
+}
+
+/// Pre-stub immutable proc-macro keys plus already-computed crate tree hashes reused by `partition_immutable_prefix`.
+#[derive(Default)]
+pub(crate) struct OrigPmKeys {
+    pub keys: concorde_cpu::FxMap<PathBuf, StoreKey>,
+    pub tree_hashes: concorde_cpu::FxMap<PathBuf, [u8; 32]>,
+}
+
+/// Captures content-addressed [`StoreKey`]s for immutable proc-macro crates in `pms` (and ONLY their transitive
+/// dependencies, reusing tree hashes later in `partition_immutable_prefix`) BEFORE `pm::prepare` replaces their
+/// `m.root` with ephemeral `/tmp/concorde-pm-*/stub_N.rs` files.
+pub(crate) fn capture_orig_pm_keys(cfg: &Cfg, graph: &Graph, pms: &[usize]) -> OrigPmKeys {
+    let mut out = OrigPmKeys::default();
+    if pms.is_empty() || !store_prefix_eligible_pre(cfg, graph) {
         return out;
     }
-    let all_keys = compute_crate_keys(cfg, graph);
+    let n = graph.libs.len();
+    let compiler_id = crate::inc::compiler_exe_id();
+    let mut keys: Vec<Option<StoreKey>> = vec![None; n];
+    let mut visited: Vec<u8> = vec![0; n];
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        idx: usize,
+        cfg: &Cfg,
+        graph: &Graph,
+        compiler_id: u64,
+        keys: &mut [Option<StoreKey>],
+        visited: &mut [u8],
+        tree_hashes: &mut concorde_cpu::FxMap<PathBuf, [u8; 32]>,
+    ) -> Option<StoreKey> {
+        if visited[idx] == 2 {
+            return keys[idx];
+        }
+        if visited[idx] == 1 {
+            return None;
+        }
+        visited[idx] = 1;
+        let m = &graph.libs[idx];
+        let mut dep_keys = Vec::with_capacity(graph.deps.get(idx).map_or(0, Vec::len));
+        let mut all_deps_immutable = true;
+        if let Some(deps) = graph.deps.get(idx) {
+            for (ext_name, dep_idx) in deps {
+                if let Some(dk) = visit(*dep_idx, cfg, graph, compiler_id, keys, visited, tree_hashes) {
+                    dep_keys.push((ext_name.clone(), dk));
+                } else {
+                    all_deps_immutable = false;
+                }
+            }
+        }
+        let key = if all_deps_immutable && is_immutable_crate(&m.root) && !crate::inc::is_sysroot_crate_name(&m.name) {
+            let th = if let Some(&h) = tree_hashes.get(&m.root) {
+                Some(h)
+            } else {
+                hash_crate_tree(&m.root).ok().map(|(h, _)| {
+                    tree_hashes.insert(m.root.clone(), h);
+                    h
+                })
+            };
+            th.map(|tree_hash| {
+                StoreKeyInput {
+                    abi_version: STORE_ABI_VERSION,
+                    compiler_id,
+                    target_triple: cfg.target.triple.to_string(),
+                    opt_mode: 0,
+                    panic_abort: false,
+                    crate_name: m.name.clone(),
+                    edition: m.edition,
+                    source_tree_hash: tree_hash,
+                    cfgs: m.cfgs.clone(),
+                    dep_keys,
+                }
+                .compute()
+            })
+        } else {
+            None
+        };
+        keys[idx] = key;
+        visited[idx] = 2;
+        key
+    }
+
     for &idx in pms {
-        if let Some(key) = all_keys.get(idx).copied().flatten()
+        if idx < n
+            && let Some(key) = visit(idx, cfg, graph, compiler_id, &mut keys, &mut visited, &mut out.tree_hashes)
             && let Some(path) = graph.paths.get(idx)
             && !path.as_os_str().is_empty()
         {
-            out.insert(path.clone(), key);
+            out.keys.insert(path.clone(), key);
         }
     }
     out
 }
 
-/// Hashes all candidate immutable crate source trees in `graph` in parallel (`shared_pool` when `>= 4` crates).
-fn hash_immutable_trees_parallel(graph: &Graph) -> Vec<Option<[u8; 32]>> {
+/// Hashes all candidate immutable crate source trees in `graph` in parallel (`shared_pool` when `>= 4` crates),
+/// skipping any roots already hashed in `cached_hashes`.
+fn hash_immutable_trees_parallel(
+    graph: &Graph,
+    cached_hashes: &concorde_cpu::FxMap<PathBuf, [u8; 32]>,
+) -> Vec<Option<[u8; 32]>> {
     let n = graph.libs.len();
-    let candidates: Vec<usize> = (0..n)
-        .filter(|&i| {
-            let m = &graph.libs[i];
-            !crate::pm::is_pm(m) && is_immutable_crate(&m.root) && !crate::inc::is_sysroot_crate_name(&m.name)
-        })
-        .collect();
     let mut out = vec![None; n];
+    let mut candidates = Vec::new();
+    for i in 0..n {
+        let m = &graph.libs[i];
+        if crate::pm::is_pm(m) || !is_immutable_crate(&m.root) || crate::inc::is_sysroot_crate_name(&m.name) {
+            continue;
+        }
+        if let Some(&h) = cached_hashes.get(&m.root) {
+            out[i] = Some(h);
+        } else {
+            candidates.push(i);
+        }
+    }
     if candidates.len() < 4 {
         for &i in &candidates {
             out[i] = hash_crate_tree(&graph.libs[i].root).ok().map(|(h, _)| h);
@@ -612,19 +752,20 @@ fn hash_immutable_trees_parallel(graph: &Graph) -> Vec<Option<[u8; 32]>> {
 }
 
 /// Partitions `graph` in place so all immutable registry crates (including stubs of immutable proc-macro crates)
-/// whose transitive dependencies are also immutable sit at `0..prefix.len` in strict topological order, remapping
-/// `graph.deps`, `graph.user`, and `pm_crates` consistently.
+/// whose transitive dependencies are also immutable sit at `0..prefix.len` in **strict canonical topological order**
+/// (independent of Cargo discovery order so `.ccw`/`.cctw` keys are 100% deterministic across parallel builds),
+/// remapping `graph.deps`, `graph.user`, and `pm_crates` consistently.
 pub(crate) fn partition_immutable_prefix(
     cfg: &Cfg,
     graph: &mut Graph,
-    orig_pm_keys: &concorde_cpu::FxMap<PathBuf, StoreKey>,
+    orig_pm: &OrigPmKeys,
     pm_crates: &mut [(usize, Vec<concorde_expand::procmacro::PmDecl>)],
 ) -> ImmutablePrefix {
     let n = graph.libs.len();
     if n == 0 {
         return ImmutablePrefix::default();
     }
-    let tree_hashes = hash_immutable_trees_parallel(graph);
+    let tree_hashes = hash_immutable_trees_parallel(graph, &orig_pm.tree_hashes);
     let compiler_id = crate::inc::compiler_exe_id();
     let mut keys: Vec<Option<StoreKey>> = vec![None; n];
     let mut visited: Vec<u8> = vec![0; n];
@@ -717,11 +858,19 @@ pub(crate) fn partition_immutable_prefix(
     }
 
     for i in 0..n {
-        visit(i, cfg, graph, &tree_hashes, orig_pm_keys, compiler_id, &mut keys, &mut visited);
+        visit(i, cfg, graph, &tree_hashes, &orig_pm.keys, compiler_id, &mut keys, &mut visited);
     }
 
-    // Build deterministic topological order for all prefix-eligible crates (`keys[i].is_some()`).
-    let mut prefix_order: Vec<usize> = Vec::with_capacity(n);
+    // Build canonical deterministic topological order (sorted by `(name, StoreKey)` both at top-level and per
+    // crate's deps) so parallel Cargo builds never permute `prefix_order` and miss the `.ccw`/`.cctw` cache!
+    let mut eligible: Vec<usize> = (0..n).filter(|&i| keys[i].is_some()).collect();
+    eligible.sort_unstable_by(|&a, &b| {
+        graph.libs[a]
+            .name
+            .cmp(&graph.libs[b].name)
+            .then_with(|| keys[a].cmp(&keys[b]))
+    });
+    let mut prefix_order: Vec<usize> = Vec::with_capacity(eligible.len());
     let mut placed = vec![false; n];
     fn topo_place(i: usize, graph: &Graph, keys: &[Option<StoreKey>], placed: &mut [bool], out: &mut Vec<usize>) {
         if placed[i] || keys[i].is_none() {
@@ -729,16 +878,20 @@ pub(crate) fn partition_immutable_prefix(
         }
         placed[i] = true;
         if let Some(deps) = graph.deps.get(i) {
-            for &(_, d) in deps {
+            let mut sorted_deps: Vec<(&str, usize)> = deps.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+            sorted_deps.sort_unstable_by(|&(na, da), &(nb, db)| {
+                na.cmp(nb)
+                    .then_with(|| graph.libs[da].name.cmp(&graph.libs[db].name))
+                    .then_with(|| keys[da].cmp(&keys[db]))
+            });
+            for (_, d) in sorted_deps {
                 topo_place(d, graph, keys, placed, out);
             }
         }
         out.push(i);
     }
-    for i in 0..n {
-        if keys[i].is_some() {
-            topo_place(i, graph, &keys, &mut placed, &mut prefix_order);
-        }
+    for i in eligible {
+        topo_place(i, graph, &keys, &mut placed, &mut prefix_order);
     }
     let prefix_len = prefix_order.len();
     if prefix_len == 0 {
@@ -763,11 +916,12 @@ pub(crate) fn partition_immutable_prefix(
     graph.paths.reserve(n);
     for &old_idx in &new_order {
         graph.libs.push(old.libs[old_idx].clone());
-        let remapped_deps: Vec<(String, usize)> = old
+        let mut remapped_deps: Vec<(String, usize)> = old
             .deps
             .get(old_idx)
             .map(|ds| ds.iter().map(|(name, d)| (name.clone(), old_to_new[*d])).collect())
             .unwrap_or_default();
+        remapped_deps.sort_unstable();
         graph.deps.push(remapped_deps);
         if let Some(p) = old.paths.get(old_idx) {
             graph.paths.push(p.clone());
@@ -828,6 +982,473 @@ pub(crate) fn registry_prefix_world_key(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Zero-Copy `.cctw` Checked Type-World Registry Prefix Integration (P1-1A Phase 3)
+// ---------------------------------------------------------------------------
+
+/// Context passed from `pipeline::stages` into `back::back` when a verified `.ccw` / `std` prefix snapshot
+/// was mounted from the global store, enabling zero-copy `.cctw` type-world mounting and monotonic publish.
+#[derive(Clone, Debug)]
+pub(crate) struct TypeWorldCtx {
+    pub front_key: FrontStoreKey,
+    pub prefix_lib_count: usize,
+    pub crates: Vec<concorde_check::inc_pack::CrateStamp>,
+}
+
+/// Computes the deterministic `.cctw` [`concorde_check::world_store::TypeWorldKey`] bound to `ctx.front_key`,
+/// target triple, compiler executable identity, checking mode (`on_demand`), and semantic check flags.
+pub(crate) fn compute_type_world_key(
+    cfg: &Cfg,
+    ctx: &TypeWorldCtx,
+    on_demand: bool,
+) -> concorde_check::world_store::TypeWorldKey {
+    let mut extra = Vec::with_capacity(64);
+    extra.extend_from_slice(b"concorde-tw-v1");
+    extra.extend_from_slice(&STORE_ABI_VERSION.to_le_bytes());
+    extra.extend_from_slice(&crate::inc::compiler_exe_id().to_le_bytes());
+    extra.extend_from_slice(&ctx.front_key.0);
+    extra.push(u8::from(on_demand));
+    extra.push(u8::from(cfg.overflow_checks));
+    extra.push(u8::from(cfg.debug_assertions));
+    extra.push(u8::from(cfg.ub_checks));
+    let panic = if cfg.panic_abort { "abort" } else { "unwind" };
+    concorde_check::world_store::TypeWorldKey::compute(
+        cfg.target.triple,
+        0,
+        panic,
+        2021,
+        &ctx.crates,
+        &extra,
+    )
+}
+
+/// Attempts a zero-copy `mmap` mount of the `.cctw` checked type-world prefix for `(cfg, ctx)`.
+/// Auto-evicts corrupt `.cctw` files cleanly and returns `None` on miss or corruption.
+pub(crate) fn try_mount_type_world(
+    cfg: &Cfg,
+    ctx: &TypeWorldCtx,
+    on_demand: bool,
+) -> Option<(std::sync::Arc<concorde_check::world_store::MmapCheckedWorld>, PathBuf)> {
+    let store = Store::open_default()?;
+    let key = compute_type_world_key(cfg, ctx, on_demand);
+    let tw_path = key.store_path(store.root());
+    if !tw_path.is_file() {
+        return None;
+    }
+    let debug = cfg.timings || std::env::var_os("CONCORDE_STORE_DEBUG").is_some();
+    match concorde_check::world_store::MmapCheckedWorld::open_trusted(&tw_path) {
+        Ok(w) if w.is_prefix_entries_only() && w.target() == cfg.target.triple => {
+            if debug {
+                eprintln!(
+                    "[type-world] HIT {} ({} entries, {} prefix libs)",
+                    tw_path.display(),
+                    w.n_entries(),
+                    ctx.prefix_lib_count
+                );
+            }
+            Some((std::sync::Arc::new(w), tw_path))
+        }
+        Ok(_) => {
+            if debug {
+                eprintln!("[type-world] stale/incompatible {}, evicting", tw_path.display());
+            }
+            let _ = std::fs::remove_file(&tw_path);
+            None
+        }
+        Err(e) => {
+            if debug {
+                eprintln!("[type-world] corrupt {} ({e}), evicting and rebuilding", tw_path.display());
+            }
+            let _ = std::fs::remove_file(&tw_path);
+            None
+        }
+    }
+}
+
+/// Monotonically publishes newly checked prefix bodies (`def < max_prefix_def`) from `od` into `<store>/tw/`
+/// under a non-blocking `FileLock` (0 B I/O on warm hits with 0 prefix misses).
+pub(crate) fn publish_on_demand_type_world(
+    cfg: &Cfg,
+    ctx: &TypeWorldCtx,
+    od: &concorde_check::on_demand::OnDemand,
+    max_prefix_def: u32,
+    src_n_real: u32,
+    sworld: &concorde_ty::solve_cpu::World,
+) {
+    let Some(store) = Store::open_default() else {
+        return;
+    };
+    let key = compute_type_world_key(cfg, ctx, true);
+    let tw_path = key.store_path(store.root());
+    // Lock-free fast exit when an already-mounted `.cctw` had zero new prefix checks.
+    if tw_path.is_file() && od.checked_count.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let lock_path = tw_path.with_extension("lock");
+    let Ok(Some(_guard)) = crate::inc::FileLock::try_acquire(&lock_path) else {
+        return;
+    };
+    let t0 = std::time::Instant::now();
+    let debug = cfg.timings || std::env::var_os("CONCORDE_STORE_DEBUG").is_some();
+    match od.save_prefix_store(&tw_path, &key, cfg.target.triple, &ctx.crates, max_prefix_def, src_n_real, sworld) {
+        Ok(0) => {}
+        Ok(bytes) => {
+            if debug {
+                eprintln!(
+                    "[type-world] SAVED {} ({:.1} KiB) in {:.1} ms",
+                    tw_path.display(),
+                    bytes as f64 / 1024.0,
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+            }
+        }
+        Err(e) => {
+            if debug {
+                eprintln!("[type-world] save skipped ({e})");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global Immutable Registry `build_script_build` Executable Cache (`<store>/bs/`)
+// ---------------------------------------------------------------------------
+
+const BS_META_MAGIC: &[u8; 6] = b"CCBS\x00\x01";
+
+/// Result of probing `<store>/bs/` before Metal GPU boot for an immutable Cargo registry `build_script_build`.
+pub(crate) enum BuildScriptLookup {
+    NotEligible,
+    Hit(Vec<PathBuf>),
+    Miss(StoreKey),
+}
+
+fn clonefile_or_copy_exec(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("bin");
+    let tmp = dst.with_file_name(format!(".{fname}.bs.{}.{seq}", std::process::id()));
+    #[cfg(target_os = "macos")]
+    let cloned = {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        match (CString::new(src.as_os_str().as_bytes()), CString::new(tmp.as_os_str().as_bytes())) {
+            (Ok(c_src), Ok(c_tmp)) => unsafe { libc::clonefile(c_src.as_ptr(), c_tmp.as_ptr(), 0) == 0 },
+            _ => false,
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let cloned = false;
+    if !cloned {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::copy(src, &tmp).map_err(|e| format!("copy {} -> {}: {e}", src.display(), tmp.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename {} -> {}: {e}", tmp.display(), dst.display()));
+    }
+    Ok(())
+}
+
+fn bs_artifact_paths(store: &Store, key: StoreKey) -> (PathBuf, PathBuf) {
+    let hex = key.to_hex();
+    let dir = store.bs_dir().join(&hex[..2]);
+    (dir.join(format!("{hex}.bin")), dir.join(format!("{hex}.meta")))
+}
+
+fn encode_bs_meta(bin_len: u64, bin_crc: u32, files: &[(PathBuf, [u8; 32])]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(24 + files.len() * 80);
+    buf.extend_from_slice(BS_META_MAGIC);
+    buf.extend_from_slice(&bin_len.to_le_bytes());
+    buf.extend_from_slice(&bin_crc.to_le_bytes());
+    buf.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    for (p, digest) in files {
+        let pb = p.as_os_str().as_encoded_bytes();
+        buf.extend_from_slice(&(pb.len() as u32).to_le_bytes());
+        buf.extend_from_slice(pb);
+        buf.extend_from_slice(digest);
+    }
+    let meta_crc = crc32c(&buf);
+    buf.extend_from_slice(&meta_crc.to_le_bytes());
+    buf
+}
+
+fn decode_bs_meta(bytes: &[u8]) -> Option<(u64, u32, Vec<(PathBuf, [u8; 32])>)> {
+    if bytes.len() < 26 || &bytes[..6] != BS_META_MAGIC {
+        return None;
+    }
+    let body = &bytes[..bytes.len() - 4];
+    let want_crc = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().ok()?);
+    if crc32c(body) != want_crc {
+        return None;
+    }
+    let bin_len = u64::from_le_bytes(body[6..14].try_into().ok()?);
+    let bin_crc = u32::from_le_bytes(body[14..18].try_into().ok()?);
+    let n_files = u32::from_le_bytes(body[18..22].try_into().ok()?) as usize;
+    let mut off = 22usize;
+    let mut files = Vec::with_capacity(n_files.min(4096));
+    for _ in 0..n_files {
+        let plen = u32::from_le_bytes(body.get(off..off + 4)?.try_into().ok()?) as usize;
+        off += 4;
+        let pb = body.get(off..off + plen)?;
+        off += plen;
+        let digest: [u8; 32] = body.get(off..off + 32)?.try_into().ok()?;
+        off += 32;
+        // SAFETY: `pb` was encoded directly from `OsStr::as_encoded_bytes()` in `encode_bs_meta`.
+        let p = PathBuf::from(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(pb) });
+        files.push((p, digest));
+    }
+    (off == body.len()).then_some((bin_len, bin_crc, files))
+}
+
+fn build_script_store_key(cfg: &Cfg) -> Option<StoreKey> {
+    if Store::is_disabled()
+        || !crate::inc::is_cargo_build_script_cfg(cfg)
+        || cfg.output_kind != crate::pipeline::OutputKind::Bin
+        || cfg.check_only
+        || cfg.in_memory
+        || cfg.dump_ir
+        || cfg.pm_host
+        || cfg.keep_going
+        || cfg.test.is_some()
+        || cfg.pgo_profile.is_some()
+        || cfg.out.is_empty()
+        || !cfg.libs.is_empty()
+        || !cfg.frameworks.is_empty()
+    {
+        return None;
+    }
+    let abs = std::fs::canonicalize(&cfg.file).ok()?;
+    if !is_immutable_crate(&abs) {
+        return None;
+    }
+    let src_bytes = std::fs::read(&abs).ok()?;
+    let (lib_dir, _) = crate::sysroot::library_paths(cfg.sysroot.as_deref()).ok()?;
+    let sysroot_h = crate::inc::std_sysroot_source_hash(Path::new(&lib_dir));
+
+    let mut h = Blake3Hasher::new();
+    h.update(b"concorde-bs-store-v1");
+    h.update_u32(STORE_ABI_VERSION);
+    h.update_u64(crate::inc::compiler_exe_id());
+    h.update_len_bytes(crate::rustc::compiler_version_str().as_bytes());
+    h.update(&sysroot_h.to_le_bytes());
+    h.update_len_bytes(cfg.target.triple.as_bytes());
+    h.update_u16(cfg.edition);
+    h.update_u8(cfg.opt_mode);
+    h.update_u8(u8::from(cfg.panic_abort));
+    h.update_u8(u8::from(cfg.overflow_checks));
+    h.update_u8(u8::from(cfg.debug_assertions));
+    h.update_u8(u8::from(cfg.ub_checks));
+    h.update_u8(u8::from(cfg.strip_syms));
+    h.update_u8(u8::from(cfg.static_pie));
+    h.update_u8(u8::from(cfg.force_unstable_if_unmarked));
+    let cname = cfg.crate_name.as_deref().unwrap_or("build_script_build");
+    h.update_len_bytes(cname.as_bytes());
+    h.update(&blake3_256(&src_bytes));
+
+    let mut cfgs = cfg.user_cfgs();
+    cfgs.sort_unstable();
+    cfgs.dedup();
+    h.update_u64(cfgs.len() as u64);
+    for c in &cfgs {
+        h.update_len_bytes(c.as_bytes());
+    }
+    let mut f_on = cfg.target_features_on.clone();
+    f_on.sort_unstable();
+    f_on.dedup();
+    h.update_u64(f_on.len() as u64);
+    for f in &f_on {
+        h.update_len_bytes(f.as_bytes());
+    }
+    let mut f_off = cfg.target_features_off.clone();
+    f_off.sort_unstable();
+    f_off.dedup();
+    h.update_u64(f_off.len() as u64);
+    for f in &f_off {
+        h.update_len_bytes(f.as_bytes());
+    }
+
+    // Bind compile-time Cargo metadata env vars (`env!("CARGO_PKG_*")`, `CARGO_FEATURE_*`, `CARGO_MANIFEST_DIR`,
+    // `CARGO_CFG_*`, `CARGO_CRATE_NAME`) while excluding `CARGO_TARGET_*` paths so fresh target dirs hit cleanly.
+    let mut env_pairs: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| {
+            k.starts_with("CARGO_PKG_")
+                || k.starts_with("CARGO_FEATURE_")
+                || k.starts_with("CARGO_CFG_")
+                || k == "CARGO_MANIFEST_DIR"
+                || k == "CARGO_CRATE_NAME"
+        })
+        .collect();
+    env_pairs.sort_unstable();
+    h.update_u64(env_pairs.len() as u64);
+    for (k, v) in &env_pairs {
+        h.update_len_bytes(k.as_bytes());
+        h.update_len_bytes(v.as_bytes());
+    }
+
+    if !cfg.externs.is_empty() {
+        let user_src = std::str::from_utf8(&src_bytes).ok();
+        let graph = crate::libs::graph(&abs, user_src, cfg).ok()?;
+        for m in &graph.libs {
+            if !is_immutable_crate(&m.root)
+                || crate::inc::is_sysroot_crate_name(&m.name)
+                || crate::pm::is_pm(m)
+                || !m.link.is_empty()
+                || !m.frameworks.is_empty()
+            {
+                return None;
+            }
+        }
+        let dep_keys = compute_crate_keys(cfg, &graph);
+        let mut ext_entries: Vec<(String, StoreKey, Vec<(String, String)>)> = Vec::with_capacity(graph.libs.len());
+        for (i, m) in graph.libs.iter().enumerate() {
+            let dk = dep_keys[i]?;
+            ext_entries.push((m.name.clone(), dk, sanitize_prefix_env(&m.env)));
+        }
+        ext_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        h.update_u64(ext_entries.len() as u64);
+        for (name, dk, env) in &ext_entries {
+            h.update_len_bytes(name.as_bytes());
+            h.update(&dk.0);
+            h.update_u64(env.len() as u64);
+            for (k, v) in env {
+                h.update_len_bytes(k.as_bytes());
+                h.update_len_bytes(v.as_bytes());
+            }
+        }
+        let mut user_deps: Vec<(String, StoreKey)> = Vec::with_capacity(graph.user.len());
+        for (alias, idx) in &graph.user {
+            let dk = dep_keys[*idx]?;
+            user_deps.push((alias.clone(), dk));
+        }
+        user_deps.sort_unstable();
+        h.update_u64(user_deps.len() as u64);
+        for (alias, dk) in &user_deps {
+            h.update_len_bytes(alias.as_bytes());
+            h.update(&dk.0);
+        }
+    } else {
+        h.update_u64(0);
+    }
+
+    Some(StoreKey(h.finalize()))
+}
+
+/// Probes `<store>/bs/` for an immutable registry `build_script_build` executable BEFORE Metal GPU boot.
+/// Verifies `.meta` CRC32C, every source file's BLAKE3-256 digest, and `.bin` hardware CRC32C; on hit,
+/// restores the executable via APFS `clonefile` into `cfg.out` in `< 2 ms`. Auto-evicts corrupt entries cleanly.
+pub(crate) fn lookup_build_script_store(cfg: &Cfg) -> BuildScriptLookup {
+    let Some(store) = Store::open_default() else {
+        return BuildScriptLookup::NotEligible;
+    };
+    let Some(key) = build_script_store_key(cfg) else {
+        return BuildScriptLookup::NotEligible;
+    };
+    lookup_build_script_store_in(&store, key, Path::new(&cfg.out), cfg.timings)
+}
+
+pub(crate) fn lookup_build_script_store_in(
+    store: &Store,
+    key: StoreKey,
+    out_path: &Path,
+    timings: bool,
+) -> BuildScriptLookup {
+    let (bin_path, meta_path) = bs_artifact_paths(store, key);
+    let debug = timings || std::env::var_os("CONCORDE_STORE_DEBUG").is_some();
+    let Ok(meta_bytes) = std::fs::read(&meta_path) else {
+        return BuildScriptLookup::Miss(key);
+    };
+    let Some((bin_len, bin_crc, files)) = decode_bs_meta(&meta_bytes) else {
+        if debug {
+            eprintln!("[bs-store] corrupt meta {}, evicting", meta_path.display());
+        }
+        let _ = std::fs::remove_file(&meta_path);
+        let _ = std::fs::remove_file(&bin_path);
+        return BuildScriptLookup::Miss(key);
+    };
+    for (p, expected_hash) in &files {
+        let Ok(src) = std::fs::read(p) else {
+            return BuildScriptLookup::Miss(key);
+        };
+        if blake3_256(&src) != *expected_hash {
+            return BuildScriptLookup::Miss(key);
+        }
+    }
+    let Ok(bin_bytes) = std::fs::read(&bin_path) else {
+        let _ = std::fs::remove_file(&meta_path);
+        return BuildScriptLookup::Miss(key);
+    };
+    if bin_bytes.len() as u64 != bin_len || crc32c(&bin_bytes) != bin_crc {
+        if debug {
+            eprintln!("[bs-store] corrupt binary {}, evicting", bin_path.display());
+        }
+        let _ = std::fs::remove_file(&bin_path);
+        let _ = std::fs::remove_file(&meta_path);
+        return BuildScriptLookup::Miss(key);
+    }
+    if let Err(e) = clonefile_or_copy_exec(&bin_path, out_path) {
+        if debug {
+            eprintln!("[bs-store] clone failed ({e}); rebuilding");
+        }
+        return BuildScriptLookup::Miss(key);
+    }
+    if debug {
+        eprintln!("[bs-store] HIT {} -> {}", bin_path.display(), out_path.display());
+    }
+    BuildScriptLookup::Hit(files.into_iter().map(|(p, _)| p).collect())
+}
+
+/// Atomically publishes a compiled immutable registry `build_script_build` executable and its verified source-hash
+/// metadata into `<store>/bs/` under a non-blocking `FileLock`.
+pub(crate) fn publish_build_script_store(key: StoreKey, bin_src: &Path, user_files: &[PathBuf]) {
+    let Some(store) = Store::open_default() else {
+        return;
+    };
+    publish_build_script_store_in(&store, key, bin_src, user_files);
+}
+
+pub(crate) fn publish_build_script_store_in(store: &Store, key: StoreKey, bin_src: &Path, user_files: &[PathBuf]) {
+    let (bin_dst, meta_dst) = bs_artifact_paths(store, key);
+    if meta_dst.is_file() && bin_dst.is_file() {
+        return;
+    }
+    let lock_path = meta_dst.with_extension("lock");
+    let Ok(Some(_guard)) = crate::inc::FileLock::try_acquire(&lock_path) else {
+        return;
+    };
+    if meta_dst.is_file() && bin_dst.is_file() {
+        return;
+    }
+    let Ok(bin_bytes) = std::fs::read(bin_src) else {
+        return;
+    };
+    let bin_len = bin_bytes.len() as u64;
+    let bin_crc = crc32c(&bin_bytes);
+    let mut hashed_files = Vec::with_capacity(user_files.len());
+    for p in user_files {
+        let Ok(src) = std::fs::read(p) else {
+            return;
+        };
+        hashed_files.push((p.clone(), blake3_256(&src)));
+    }
+    if clonefile_or_copy_exec(bin_src, &bin_dst).is_err() {
+        return;
+    }
+    let meta = encode_bs_meta(bin_len, bin_crc, &hashed_files);
+    if write_file_atomic(&meta_dst, &meta).is_err() {
+        let _ = std::fs::remove_file(&bin_dst);
+    }
+}
+
 /// Optional diagnostic hook logging immutable crate store keys when `CONCORDE_STORE_DEBUG=1` is set (0 ns when unset).
 pub(crate) fn debug_log_crate_keys(cfg: &Cfg, graph: &Graph) {
     if std::env::var_os("CONCORDE_STORE_DEBUG").is_none() || graph.libs.is_empty() {
@@ -853,12 +1474,14 @@ pub fn run_store_cli(args: &[String]) -> Result<(), String> {
                  \x20 type (.cctw):   {}\n\
                  \x20 std packs:      {}\n\
                  \x20 pm hosts:       {}\n\
+                 \x20 build scripts:  {}\n\
                  \x20 size:           {:.2} MiB ({} bytes)",
                 st.root.display(),
                 st.world_count,
                 st.type_world_count,
                 st.std_pack_count,
                 st.pm_host_count,
+                st.bs_count,
                 (st.total_bytes as f64) / (1024.0 * 1024.0),
                 st.total_bytes
             );
@@ -1129,11 +1752,11 @@ mod tests {
                 base.join("tgt/leaf.rmeta"),
             ],
         };
-        let mut orig_pm_keys = concorde_cpu::FxMap::default();
-        orig_pm_keys.insert(pm_manifest, StoreKey(blake3_256(b"orig-serde-derive-1.0")));
+        let mut orig_pm = OrigPmKeys::default();
+        orig_pm.keys.insert(pm_manifest, StoreKey(blake3_256(b"orig-serde-derive-1.0")));
         let mut pm_crates = vec![(2usize, vec![])];
         let cfg = Cfg::default();
-        let pref = partition_immutable_prefix(&cfg, &mut graph, &orig_pm_keys, &mut pm_crates);
+        let pref = partition_immutable_prefix(&cfg, &mut graph, &orig_pm, &mut pm_crates);
         assert_eq!(pref.len, 3, "leaf + serde_derive stub + mid must form immutable prefix");
         assert_eq!(pref.crate_keys.len(), 3);
         assert_eq!(graph.libs[3].name, "local_a", "mutable workspace crate must move after prefix");
@@ -1212,9 +1835,147 @@ mod tests {
         }
         let mut graph = Graph { libs, deps, user: vec![], paths };
         let cfg = Cfg::default();
-        let pref = partition_immutable_prefix(&cfg, &mut graph, &concorde_cpu::FxMap::default(), &mut []);
+        let pref = partition_immutable_prefix(&cfg, &mut graph, &OrigPmKeys::default(), &mut []);
         assert_eq!(pref.len, 6);
         assert_eq!(pref.crate_keys.len(), 6);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partition_immutable_prefix_canonical_order_is_permutation_invariant() {
+        let base = std::env::temp_dir().join(format!("concorde-store-canon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths_rs: Vec<PathBuf> = ["alpha", "beta", "gamma", "delta"]
+            .iter()
+            .map(|name| {
+                let p = base.join(format!("registry/src/index/{name}-1.0.0/src/lib.rs"));
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, format!("pub fn f_{name}() -> u32 {{ 1 }}\n")).unwrap();
+                p
+            })
+            .collect();
+        let mk = |name: &str, root: &Path| Manifest {
+            name: name.into(),
+            crate_type: "lib".into(),
+            edition: 2021,
+            root: root.to_path_buf(),
+            ..Default::default()
+        };
+        // Graph 1: alpha(0), beta(1), gamma(2)->[alpha, beta], delta(3)->[beta]
+        let mut g1 = Graph {
+            libs: vec![
+                mk("alpha", &paths_rs[0]),
+                mk("beta", &paths_rs[1]),
+                mk("gamma", &paths_rs[2]),
+                mk("delta", &paths_rs[3]),
+            ],
+            deps: vec![
+                vec![],
+                vec![],
+                vec![("beta".into(), 1), ("alpha".into(), 0)],
+                vec![("beta".into(), 1)],
+            ],
+            user: vec![],
+            paths: vec![PathBuf::new(); 4],
+        };
+        // Graph 2: completely reversed discovery order + reversed deps!
+        let mut g2 = Graph {
+            libs: vec![
+                mk("delta", &paths_rs[3]),
+                mk("gamma", &paths_rs[2]),
+                mk("beta", &paths_rs[1]),
+                mk("alpha", &paths_rs[0]),
+            ],
+            deps: vec![
+                vec![("beta".into(), 2)],
+                vec![("alpha".into(), 3), ("beta".into(), 2)],
+                vec![],
+                vec![],
+            ],
+            user: vec![],
+            paths: vec![PathBuf::new(); 4],
+        };
+        let cfg = Cfg::default();
+        let p1 = partition_immutable_prefix(&cfg, &mut g1, &OrigPmKeys::default(), &mut []);
+        let p2 = partition_immutable_prefix(&cfg, &mut g2, &OrigPmKeys::default(), &mut []);
+        assert_eq!(p1.crate_keys, p2.crate_keys, "canonical prefix keys must be independent of discovery order");
+        let names1: Vec<&str> = g1.libs.iter().map(|m| m.name.as_str()).collect();
+        let names2: Vec<&str> = g2.libs.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names1, names2);
+        assert_eq!(g1.deps, g2.deps);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_script_store_roundtrip_edit_cfg_and_corruption_recovery() {
+        let base = std::env::temp_dir().join(format!("concorde-store-bs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let store_dir = base.join("store");
+        let store = Store::at(store_dir);
+
+        let build_rs = base.join("registry/src/index/serde-1.0.0/build.rs");
+        std::fs::create_dir_all(build_rs.parent().unwrap()).unwrap();
+        std::fs::write(&build_rs, "fn main() { println!(\"cargo:rustc-cfg=ok\"); }\n").unwrap();
+
+        let src_bin = base.join("tgt1/build_script_build");
+        std::fs::create_dir_all(src_bin.parent().unwrap()).unwrap();
+        let fake_exe = b"#!/bin/sh\necho ok\n";
+        std::fs::write(&src_bin, fake_exe).unwrap();
+
+        let out_bin = base.join("tgt2/build_script_build");
+        let mut cfg = Cfg::default();
+        cfg.file = build_rs.to_string_lossy().into_owned();
+        cfg.out = out_bin.to_string_lossy().into_owned();
+        cfg.crate_name = Some("build_script_build".into());
+        cfg.build_script = true;
+
+        let key1 = build_script_store_key(&cfg).expect("immutable build.rs key");
+        // Cold miss
+        assert!(matches!(lookup_build_script_store_in(&store, key1, &out_bin, false), BuildScriptLookup::Miss(_)));
+
+        // Publish and verify warm hit
+        publish_build_script_store_in(&store, key1, &src_bin, std::slice::from_ref(&build_rs));
+        assert!(store.stats().bs_count >= 2);
+        match lookup_build_script_store_in(&store, key1, &out_bin, false) {
+            BuildScriptLookup::Hit(files) => assert_eq!(files, vec![build_rs.clone()]),
+            _ => panic!("expected warm build script store hit"),
+        }
+        assert_eq!(std::fs::read(&out_bin).unwrap(), fake_exe);
+
+        // `--cfg` flip changes key -> miss
+        let mut cfg_flipped = Cfg::default();
+        cfg_flipped.file = cfg.file.clone();
+        cfg_flipped.out = cfg.out.clone();
+        cfg_flipped.crate_name = cfg.crate_name.clone();
+        cfg_flipped.build_script = true;
+        cfg_flipped.cfgs.push("feature=\"derive\"".into());
+        let key_cfg = build_script_store_key(&cfg_flipped).expect("cfg-flipped key");
+        assert_ne!(key1, key_cfg);
+
+        // 1-byte source edit invalidates BOTH key AND stored meta digest!
+        std::fs::write(&build_rs, "fn main() { println!(\"cargo:rustc-cfg=ok2\"); }\n").unwrap();
+        let key_edited = build_script_store_key(&cfg).expect("edited key");
+        assert_ne!(key1, key_edited);
+        assert!(matches!(lookup_build_script_store_in(&store, key1, &out_bin, false), BuildScriptLookup::Miss(_)));
+
+        // Restore source, then corrupt `.bin` -> must reject and auto-evict cleanly!
+        std::fs::write(&build_rs, "fn main() { println!(\"cargo:rustc-cfg=ok\"); }\n").unwrap();
+        let (cached_bin, cached_meta) = bs_artifact_paths(&store, key1);
+        let mut raw = std::fs::read(&cached_bin).unwrap();
+        raw[0] ^= 0xFF;
+        std::fs::write(&cached_bin, &raw).unwrap();
+        assert!(matches!(lookup_build_script_store_in(&store, key1, &out_bin, false), BuildScriptLookup::Miss(_)));
+        assert!(!cached_bin.exists() && !cached_meta.exists(), "corrupt bs entry must be auto-evicted");
+
+        // Re-publish, then corrupt `.meta` -> must reject and auto-evict cleanly!
+        publish_build_script_store_in(&store, key1, &src_bin, std::slice::from_ref(&build_rs));
+        let mut mraw = std::fs::read(&cached_meta).unwrap();
+        let last = mraw.len() - 1;
+        mraw[last] ^= 0xAA;
+        std::fs::write(&cached_meta, &mraw).unwrap();
+        assert!(matches!(lookup_build_script_store_in(&store, key1, &out_bin, false), BuildScriptLookup::Miss(_)));
+        assert!(!cached_bin.exists() && !cached_meta.exists(), "corrupt bs meta must be auto-evicted");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

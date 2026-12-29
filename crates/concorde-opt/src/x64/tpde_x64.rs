@@ -410,6 +410,7 @@ fn analyze(f: &SsaFn, abi: TpdeAbi, s: &mut TpdeScratch) -> Option<Pass1Plan> {
     }
 
     // Record exact last_use + cross-block flags across all reachable blocks.
+    let mut bad_use = false;
     let mut loop_end: Vec<(u32, u32)> = Vec::new();
     for &bi_u32 in &s.rpo {
         let bi = bi_u32 as usize;
@@ -418,7 +419,9 @@ fn analyze(f: &SsaFn, abi: TpdeAbi, s: &mut TpdeScratch) -> Option<Pass1Plan> {
         for inst in &blk.insts {
             inst.for_each_use(|v| {
                 let vi = v.index();
-                if vi < n_vals {
+                if vi >= n_vals || s.def_blk[vi] == u32::MAX {
+                    bad_use = true;
+                } else {
                     if p > s.last_use[vi] {
                         s.last_use[vi] = p;
                     }
@@ -432,7 +435,9 @@ fn analyze(f: &SsaFn, abi: TpdeAbi, s: &mut TpdeScratch) -> Option<Pass1Plan> {
         let term_pos = p;
         blk.term.for_each_use(|v| {
             let vi = v.index();
-            if vi < n_vals {
+            if vi >= n_vals || s.def_blk[vi] == u32::MAX {
+                bad_use = true;
+            } else {
                 if term_pos > s.last_use[vi] {
                     s.last_use[vi] = term_pos;
                 }
@@ -454,7 +459,9 @@ fn analyze(f: &SsaFn, abi: TpdeAbi, s: &mut TpdeScratch) -> Option<Pass1Plan> {
             for phi in &f.blocks[si].phis {
                 if let Some(&(_, arg)) = phi.args.iter().find(|&&(pred, _)| pred == BlockId(bi_u32)) {
                     let vi = arg.index();
-                    if vi < n_vals {
+                    if vi >= n_vals || s.def_blk[vi] == u32::MAX {
+                        bad_use = true;
+                    } else {
                         if term_pos > s.last_use[vi] {
                             s.last_use[vi] = term_pos;
                         }
@@ -463,6 +470,9 @@ fn analyze(f: &SsaFn, abi: TpdeAbi, s: &mut TpdeScratch) -> Option<Pass1Plan> {
                 }
             }
         });
+    }
+    if bad_use {
+        return None;
     }
 
     // Loop-exit lifetime extension for loop-invariant values live across backedges.
@@ -490,6 +500,10 @@ fn analyze(f: &SsaFn, abi: TpdeAbi, s: &mut TpdeScratch) -> Option<Pass1Plan> {
     for (si, slot) in f.slots.iter().enumerate() {
         if slot.dead || slot.size == 0 {
             continue;
+        }
+        // `rbp` is guaranteed 16-byte aligned; fall back cleanly for over-aligned slots (`align > 16`).
+        if slot.align > 16 {
+            return None;
         }
         let sz = align_up(slot.size, slot.align.max(1));
         local_bytes = align_up(local_bytes.checked_add(sz)?, slot.align.max(1));
@@ -2499,6 +2513,7 @@ impl<'a> TpdeGen<'a> {
         }
         // 2. Load register arguments cleanly from `[rbp - off]` (zero parallel-copy hazards!).
         let is_direct = matches!(ci.target, CallTarget::Direct(_));
+        let mut n_xmm_args = 0u64;
         for &(reg, ty, val) in &ci.args {
             let src_off = self.s.val_home[val.index()];
             match reg {
@@ -2515,9 +2530,14 @@ impl<'a> TpdeGen<'a> {
                 AbiReg::Fpr(k) => {
                     let px = self.abi.arg_xmms()[k as usize];
                     self.emit_load_xmm(px, ty == Ty::F64, RBP, src_off);
+                    n_xmm_args += 1;
                 }
                 AbiReg::Stack { .. } => {}
             }
+        }
+        // SysV AMD64 variadic C ABI requires `%al` = number of XMM vector args on external calls.
+        if self.abi == TpdeAbi::SysV && matches!(ci.target, CallTarget::Ext(_)) {
+            self.emit_mov_imm(false, RAX, n_xmm_args);
         }
         // 3. Emit direct, GOT-indirect, or register-indirect call.
         match ci.target {
@@ -2698,6 +2718,7 @@ impl<'a> TpdeGen<'a> {
             Terminator::TailCall { target, args } => {
                 self.flush_all_live(false);
                 let is_direct = matches!(target, CallTarget::Direct(_));
+                let mut n_xmm_args = 0u64;
                 for &(reg, ty, val) in args {
                     let src_off = self.s.val_home[val.index()];
                     match reg {
@@ -2713,9 +2734,13 @@ impl<'a> TpdeGen<'a> {
                         AbiReg::Fpr(k) => {
                             let px = self.abi.arg_xmms()[k as usize];
                             self.emit_load_xmm(px, ty == Ty::F64, RBP, src_off);
+                            n_xmm_args += 1;
                         }
                         AbiReg::Stack { .. } => unreachable!(),
                     }
+                }
+                if self.abi == TpdeAbi::SysV && matches!(target, CallTarget::Ext(_)) {
+                    self.emit_mov_imm(false, RAX, n_xmm_args);
                 }
                 if let CallTarget::Indirect(fn_ptr) = *target {
                     self.emit_load_gpr(SCRATCH_GPR, Ty::Ptr, RBP, self.s.val_home[fn_ptr.index()]);

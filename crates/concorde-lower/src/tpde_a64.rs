@@ -241,6 +241,7 @@ impl TpdeScratch {
 /// Pass 1 summary passed directly into Pass 2 without any intermediate IR.
 struct FnPlan {
     frame_size: u32,
+    frame_shift: u32,
     has_calls: bool,
     has_paramstk: bool,
     saved_gpr_pairs: u8,
@@ -340,6 +341,7 @@ fn analyze_fn(
     let mut has_calls = false;
     let mut has_paramstk = false;
     let mut out_args = 0u32;
+    let mut min_slot = u32::MAX;
 
     sc.is_head.clear();
     sc.is_head.resize(n, false);
@@ -354,11 +356,17 @@ fn analyze_fn(
             OP_CALL | OP_CALLIND | OP_CALLEXT => has_calls = true,
             OP_TLSADDR if is_darwin => has_calls = true,
             OP_PARAMSTK | OP_PARAMADDR => has_paramstk = true,
+            OP_FRAMEADDR => min_slot = min_slot.min(op.a),
+            OP_COPYN => min_slot = min_slot.min(op.d).min(op.a),
             OP_ARGSTK => {
                 let sz = if (op.flags & 7) == 1 { ty_size(op.ty) } else { ty_size(op.ty).max(8) };
                 out_args = out_args.max(op.b.saturating_add(sz));
             }
             _ => {}
+        }
+        let (acc, na) = op_accesses(op);
+        for a in &acc[..na] {
+            min_slot = min_slot.min(slot_of(op, a.field));
         }
         if let Some(bid) = target_block_of(op) {
             let rel = resolve_rel_target(bid, block_first_op, fn_start, n)?;
@@ -372,6 +380,21 @@ fn analyze_fn(
     if out_args > frame_size {
         return None;
     }
+    let shift_step = if ops[0].d == 2 {
+        16u32
+    } else if (ops[0].d & crate::peephole::COMPACT_FAR_BIT) != 0 {
+        (1u32 << ((ops[0].d >> 24) & 7)).max(16)
+    } else {
+        0u32
+    };
+    let (eff_frame_size, frame_shift) = if shift_step > 0 && min_slot != u32::MAX && min_slot >= out_args {
+        let sh = (min_slot - out_args) & !(shift_step - 1);
+        (frame_size.saturating_sub(sh), sh)
+    } else if shift_step > 0 && min_slot == u32::MAX {
+        (out_args, 0)
+    } else {
+        (frame_size, 0)
+    };
 
     // Build basic blocks in layout order.
     sc.block_starts.clear();
@@ -683,7 +706,8 @@ fn analyze_fn(
         || has_calls;
 
     Some(FnPlan {
-        frame_size: if needs_stack { frame_size } else { 0 },
+        frame_size: if needs_stack { eff_frame_size } else { 0 },
+        frame_shift: if needs_stack { frame_shift } else { 0 },
         has_calls,
         has_paramstk,
         saved_gpr_pairs,
@@ -996,45 +1020,55 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_load_slot_gpr(&mut self, rt: u8, slot: u32, ty: u8) {
+        let sp_off = slot - self.plan.frame_shift;
         let size = TY_LOG2[ty as usize] as u32;
-        if (slot & ((1 << size) - 1)) == 0 && (slot >> size) < 4096 {
-            self.emit(ldr_uimm(size, rt, SP, slot));
+        if (sp_off & ((1 << size) - 1)) == 0 && (sp_off >> size) < 4096 {
+            self.emit(ldr_uimm(size, rt, SP, sp_off));
         } else {
-            self.emit_sp_add(SCRATCH1, SP, slot, false);
+            self.emit_sp_add(SCRATCH1, SP, sp_off, false);
             self.emit(ldr_uimm(size, rt, SCRATCH1, 0));
         }
     }
 
-    fn emit_store_slot_gpr(&mut self, rt: u8, slot: u32, ty: u8) {
+    fn emit_store_raw_sp_gpr(&mut self, rt: u8, sp_off: u32, ty: u8) {
         let size = TY_LOG2[ty as usize] as u32;
-        if (slot & ((1 << size) - 1)) == 0 && (slot >> size) < 4096 {
-            self.emit(str_uimm(size, rt, SP, slot));
+        if (sp_off & ((1 << size) - 1)) == 0 && (sp_off >> size) < 4096 {
+            self.emit(str_uimm(size, rt, SP, sp_off));
         } else {
-            self.emit_sp_add(SCRATCH1, SP, slot, false);
+            self.emit_sp_add(SCRATCH1, SP, sp_off, false);
             self.emit(str_uimm(size, rt, SCRATCH1, 0));
         }
     }
 
+    fn emit_store_slot_gpr(&mut self, rt: u8, slot: u32, ty: u8) {
+        self.emit_store_raw_sp_gpr(rt, slot - self.plan.frame_shift, ty);
+    }
+
     fn emit_load_slot_fpr(&mut self, ft: u8, slot: u32, ty: u8) {
+        let sp_off = slot - self.plan.frame_shift;
         let is_f64 = ty == TY_F64;
         let size = if is_f64 { 3u32 } else { 2u32 };
-        if (slot & ((1 << size) - 1)) == 0 && (slot >> size) < 4096 {
-            self.emit(ldr_fp_uimm(is_f64, ft, SP, slot));
+        if (sp_off & ((1 << size) - 1)) == 0 && (sp_off >> size) < 4096 {
+            self.emit(ldr_fp_uimm(is_f64, ft, SP, sp_off));
         } else {
-            self.emit_sp_add(SCRATCH1, SP, slot, false);
+            self.emit_sp_add(SCRATCH1, SP, sp_off, false);
             self.emit(ldr_fp_uimm(is_f64, ft, SCRATCH1, 0));
         }
     }
 
-    fn emit_store_slot_fpr(&mut self, ft: u8, slot: u32, ty: u8) {
+    fn emit_store_raw_sp_fpr(&mut self, ft: u8, sp_off: u32, ty: u8) {
         let is_f64 = ty == TY_F64;
         let size = if is_f64 { 3u32 } else { 2u32 };
-        if (slot & ((1 << size) - 1)) == 0 && (slot >> size) < 4096 {
-            self.emit(str_fp_uimm(is_f64, ft, SP, slot));
+        if (sp_off & ((1 << size) - 1)) == 0 && (sp_off >> size) < 4096 {
+            self.emit(str_fp_uimm(is_f64, ft, SP, sp_off));
         } else {
-            self.emit_sp_add(SCRATCH1, SP, slot, false);
+            self.emit_sp_add(SCRATCH1, SP, sp_off, false);
             self.emit(str_fp_uimm(is_f64, ft, SCRATCH1, 0));
         }
+    }
+
+    fn emit_store_slot_fpr(&mut self, ft: u8, slot: u32, ty: u8) {
+        self.emit_store_raw_sp_fpr(ft, slot - self.plan.frame_shift, ty);
     }
 
     fn emit_prologue(&mut self) -> NativeUnwind {
@@ -1509,12 +1543,13 @@ impl<'a> Emitter<'a> {
             }
             OP_COPYN => {
                 // Direct `[sp + a .. +b] -> [sp + d .. +b]` copy; flush nothing (both ranges poisoned in Pass 1).
+                let sh = self.plan.frame_shift;
                 let mut off = 0u32;
                 let mut rem = op.b;
                 for &(sz, step) in &[(3u32, 8u32), (2, 4), (1, 2), (0, 1)] {
                     while rem >= step {
-                        let s_off = op.a + off;
-                        let d_off = op.d + off;
+                        let s_off = op.a - sh + off;
+                        let d_off = op.d - sh + off;
                         if (s_off & (step - 1)) == 0 && (s_off >> sz) < 4096 {
                             self.emit(ldr_uimm(sz, SCRATCH0, SP, s_off));
                         } else {
@@ -1563,7 +1598,7 @@ impl<'a> Emitter<'a> {
             }
             OP_FRAMEADDR => {
                 let (rd, wt) = self.def_gpr(op.d, TY_PTR, 0);
-                self.emit_sp_add(rd, SP, op.a, false);
+                self.emit_sp_add(rd, SP, op.a - self.plan.frame_shift, false);
                 self.commit_gpr(rd, op.d, TY_PTR, wt);
             }
             OP_PARAMADDR => {
@@ -2357,9 +2392,9 @@ impl<'a> Emitter<'a> {
                     let fa = self.read_fpr(op.a, op.ty, next_uses[0], 0);
                     if !packed && op.ty == TY_F32 {
                         self.emit(fmov_fpr_to_gpr(false, SCRATCH0, fa));
-                        self.emit_store_slot_gpr(SCRATCH0, op.b, TY_I64);
+                        self.emit_store_raw_sp_gpr(SCRATCH0, op.b, TY_I64);
                     } else {
-                        self.emit_store_slot_fpr(fa, op.b, op.ty);
+                        self.emit_store_raw_sp_fpr(fa, op.b, op.ty);
                     }
                     if (last_use & 1) != 0 {
                         self.free_fpr_slot(op.a);
@@ -2367,7 +2402,7 @@ impl<'a> Emitter<'a> {
                 } else {
                     let ra = self.read_gpr(op.a, op.ty, next_uses[0], 0);
                     if packed {
-                        self.emit_store_slot_gpr(ra, op.b, op.ty);
+                        self.emit_store_raw_sp_gpr(ra, op.b, op.ty);
                     } else {
                         let ea = match op.ty {
                             TY_I8 => {
@@ -2384,7 +2419,7 @@ impl<'a> Emitter<'a> {
                             }
                             _ => ra,
                         };
-                        self.emit_store_slot_gpr(ea, op.b, TY_I64);
+                        self.emit_store_raw_sp_gpr(ea, op.b, TY_I64);
                     }
                     if (last_use & 1) != 0 {
                         self.free_gpr_slot(op.a);
@@ -3370,6 +3405,102 @@ mod tests {
             (i64::MIN, -1),
         ] {
             assert_eq!(get2(&jit_tpde, "_h_mulovf")(a, b), get2(&jit_std, "_h_mulovf")(a, b), "mulovf({a},{b})");
+        }
+    }
+
+    #[test]
+    fn wave133_tpde_a64_frame_shift_reclaims_unused_out_args_live_jit() {
+        let ctx = MetalContext::host_only();
+        let build = || {
+            let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 4, blocks: 16 }).unwrap();
+            let f_sum10 = m.declare_func();
+            let f_no_stk = m.declare_func();
+            let f_with_stk = m.declare_func();
+            m.exports.push(("_fs_no_stk".into(), f_no_stk.0));
+            m.exports.push(("_fs_with_stk".into(), f_with_stk.0));
+            m.names = vec!["_sum10".into(), "_fs_no_stk".into(), "_fs_with_stk".into()];
+            m.entry_func = f_no_stk.0;
+
+            // Callee taking 10 i64 args (8 in x0..x7 + 2 on stack at [fp+16], [fp+24]).
+            {
+                let mut b = FuncBuilder::new(&mut m, f_sum10, 192);
+                let ps = b.params(&[TY_I64; 10]);
+                let mut acc = ps[0];
+                for &p in &ps[1..] {
+                    acc = b.bin_new(OP_ADD, TY_I64, acc, p);
+                }
+                b.ret_val(TY_I64, acc);
+                b.finish();
+            }
+            // Function with `OP_PROLOGUE.d = 2` (certifying align <= 16), `OP_FRAMEADDR`, `OP_COPYN`, zero `OP_ARGSTK`.
+            {
+                let mut b = FuncBuilder::new(&mut m, f_no_stk, 192);
+                let ps = b.params(&[TY_I64]);
+                let buf1 = b.slot_bytes(16, 8);
+                let buf2 = b.slot_bytes(16, 8);
+                let p1 = b.slot(TY_PTR);
+                b.op(OP_FRAMEADDR, TY_PTR, 0, p1, buf1, 0);
+                b.op(OP_STORE, TY_I64, 0, p1, ps[0], 0);
+                b.op(OP_COPYN, TY_I8, 0, buf2, buf1, 8);
+                let p2 = b.slot(TY_PTR);
+                b.op(OP_FRAMEADDR, TY_PTR, 0, p2, buf2, 0);
+                let loaded = b.slot(TY_I64);
+                b.op(OP_LOAD, TY_I64, 0, loaded, p2, 0);
+                let c7 = b.konst_new(TY_I64, 7);
+                let out = b.bin_new(OP_ADD, TY_I64, loaded, c7);
+                b.ret_val(TY_I64, out);
+                let s = b.first_op();
+                b.finish();
+                m.ops.as_mut_slice()[s].d = 2;
+            }
+            // Function with `OP_PROLOGUE.d = 2` AND active 16 B `OP_ARGSTK` (`call f_sum10`).
+            {
+                let mut b = FuncBuilder::new(&mut m, f_with_stk, 192);
+                let ps = b.params(&[TY_I64]);
+                let mut args = Vec::with_capacity(10);
+                for k in 0..10u64 {
+                    let ck = b.konst_new(TY_I64, k + 1);
+                    let v = b.bin_new(OP_ADD, TY_I64, ps[0], ck);
+                    args.push((TY_I64, v));
+                }
+                let r = b.call(f_sum10, &args, Some(TY_I64)).unwrap();
+                b.ret_val(TY_I64, r);
+                let s = b.first_op();
+                b.finish();
+                m.ops.as_mut_slice()[s].d = 2;
+            }
+            m
+        };
+
+        let m_std = build();
+        let mut m_tpde = build();
+        let plan = Funcs::reachable(&m_tpde);
+        let stats = compile_module_tpde_a64(&mut m_tpde, &plan, true);
+        assert_eq!(stats.compiled, 3);
+        let nf_no_stk = m_tpde.native_fns[1].as_ref().expect("f_no_stk compiled");
+        let nf_with_stk = m_tpde.native_fns[2].as_ref().expect("f_with_stk compiled");
+        let orig_no_stk = m_std.ops.as_slice()[m_std.func_first_op.as_slice()[1] as usize].a;
+        let orig_with_stk = m_std.ops.as_slice()[m_std.func_first_op.as_slice()[2] as usize].a;
+        assert!(
+            nf_no_stk.unwind.frame_bytes + 176 <= orig_no_stk,
+            "f_no_stk must reclaim unused 192 B out_args (orig={orig_no_stk} B, got={} B)",
+            nf_no_stk.unwind.frame_bytes
+        );
+        assert!(
+            nf_with_stk.unwind.frame_bytes >= 16 && nf_with_stk.unwind.frame_bytes + 112 <= orig_with_stk,
+            "f_with_stk must preserve 16 B OP_ARGSTK and reclaim unused out_args (orig={orig_with_stk} B, got={} B)",
+            nf_with_stk.unwind.frame_bytes
+        );
+
+        let jit_std = JitImage::load(&m_std, JitConfig::default()).expect("std JIT");
+        let jit_tpde = JitImage::load(&m_tpde, JitConfig::default()).expect("TPDE JIT");
+        let get1 = |j: &JitImage, name: &str| -> extern "C" fn(i64) -> i64 {
+            let p = j.fn_addr(sym_hash(name)).expect(name);
+            unsafe { std::mem::transmute(p) }
+        };
+        for x in [0, 1, -13, 42, 9999] {
+            assert_eq!(get1(&jit_tpde, "_fs_no_stk")(x), get1(&jit_std, "_fs_no_stk")(x));
+            assert_eq!(get1(&jit_tpde, "_fs_with_stk")(x), get1(&jit_std, "_fs_with_stk")(x));
         }
     }
 

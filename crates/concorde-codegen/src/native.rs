@@ -19,7 +19,7 @@ use crate::cpu::{
     measure_op_at, par_chunks, reloc, sha256, write_file,
 };
 use crate::ir::{
-    FN_HINT_COLD, LPAD_CATCH, ModuleBuf, NativeCallSite, NativeFn, NativeReloc, NativeUnwind, Op,
+    FN_HINT_COLD, FN_HINT_PGO_HOT, LPAD_CATCH, ModuleBuf, NativeCallSite, NativeFn, NativeReloc, NativeUnwind, Op,
     RelocTarget, is_near_call, safe_far_reach, with_far_call, with_short_branch,
 };
 use crate::macho_fixups::TLV_DESC;
@@ -331,6 +331,13 @@ fn partition_hot_cold_order(m: &ModuleBuf, fs: Option<&Funcs>, order: &mut Vec<u
             mark_root(fid as u32, &mut is_root);
         }
     }
+    // Pin every PGO-profiled hot function (and its ICF canonical) strictly inside `__TEXT,__text` so live hot
+    // functions like `drop_glue<...>` or `RawTable::reserve_rehash` are never demoted to `__TEXT,__text_cold`!
+    for fid in 0..n_funcs as u32 {
+        if (m.fn_hint(fid) & FN_HINT_PGO_HOT) != 0 {
+            mark_root(fid, &mut is_root);
+        }
+    }
 
     // If ANY hot (non-cold) function was ICF-folded into canonical `c`, pin `c` as hot so ICF never drags hot
     // helpers (`FxHasher::write_u8`, `Option::unwrap_or`, `Ty::new_param`) into `__TEXT,__text_cold`!
@@ -501,6 +508,41 @@ fn partition_hot_cold_order(m: &ModuleBuf, fs: Option<&Funcs>, order: &mut Vec<u
     }
     *order = split;
     hot_count
+}
+
+/// Stably moves all `FN_HINT_PGO_HOT` functions (including canonicals with a `FN_HINT_PGO_HOT` ICF alias) to the
+/// front `hot_order[..pgo_n]` preserving their exact Stage-4 PGO Hot-Ribbon ExtTSP order, and returns `pgo_n`.
+/// Returns `0` in O(1) (zero allocations) when no `FN_HINT_PGO_HOT` hint is present.
+fn preserve_pgo_hot_ribbon(m: &ModuleBuf, hot_order: &mut [u32], alias_of: &[u32]) -> usize {
+    if hot_order.is_empty()
+        || m.fn_hints.is_empty()
+        || !m.fn_hints.iter().any(|&h| (h & FN_HINT_PGO_HOT) != 0)
+    {
+        return 0;
+    }
+    let n_funcs = m.n_funcs;
+    let mut is_pgo_hot = vec![false; n_funcs];
+    for fid in 0..n_funcs as u32 {
+        if (m.fn_hint(fid) & FN_HINT_PGO_HOT) != 0 {
+            let c = resolve_alias(fid, alias_of) as usize;
+            if c < n_funcs {
+                is_pgo_hot[c] = true;
+            }
+        }
+    }
+    let mut pgo = Vec::new();
+    let mut rest = Vec::with_capacity(hot_order.len());
+    for &fid in hot_order.iter() {
+        if is_pgo_hot.get(fid as usize).copied().unwrap_or(false) {
+            pgo.push(fid);
+        } else {
+            rest.push(fid);
+        }
+    }
+    let pgo_n = pgo.len();
+    hot_order[..pgo_n].copy_from_slice(&pgo);
+    hot_order[pgo_n..].copy_from_slice(&rest);
+    pgo_n
 }
 
 /// Post-ICF Call-Chain Clustering (BOLT C³ / Pettis-Hansen) on the hot slice `hot_order`:
@@ -1420,10 +1462,13 @@ pub(crate) fn plan_native_layout_impl(
         // while keeping `order` in strictly ascending address order (`[hot..., cold...]`).
         let hc = partition_hot_cold_order(m, fs, &mut order, &alias_of);
 
-        // Post-ICF C³ / Pettis-Hansen hot clustering: packs universal high-fan-in kernels and tight hot
-        // caller->callee chains into the front Apple Silicon 16 KiB iTLB / L1i pages while ignoring split cold tails.
-        if hc >= 64 {
-            cluster_hot_order_c3(m, &mut order[..hc], &alias_of);
+        // Preserve Stage-4 PGO Hot-Ribbon ExtTSP ordering for `FN_HINT_PGO_HOT` functions ahead of C³ clustering
+        // (zero overhead / `pgo_n == 0` when PGO is off).
+        let pgo_n = preserve_pgo_hot_ribbon(m, &mut order[..hc], &alias_of);
+        // Post-ICF C³ / Pettis-Hansen hot clustering on the unprofiled hot tail: packs universal high-fan-in kernels
+        // and tight hot caller->callee chains into front Apple Silicon 16 KiB iTLB / L1i pages.
+        if hc.saturating_sub(pgo_n) >= 64 {
+            cluster_hot_order_c3(m, &mut order[pgo_n..hc], &alias_of);
         }
         hc
     };
@@ -4396,5 +4441,60 @@ mod tests {
             bin2.windows(b"__unwind_info".len()).any(|w| w == b"__unwind_info"),
             "executable importing _Unwind_Resume must emit __unwind_info"
         );
+    }
+
+    #[test]
+    fn wave133_pgo_hot_ribbon_preserved_ahead_of_c3_and_protected_from_text_cold() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 8, funcs: 6, blocks: 1 }).expect("ModuleBuf");
+        m.n_funcs = 6;
+        m.entry_func = 0;
+        let mk_leaf = || {
+            Some(NativeFn {
+                words: vec![0xD280_0000, 0xD65F_03C0],
+                bytes: Vec::new(),
+                relocs: Vec::new(),
+                unwind: NativeUnwind {
+                    frame_bytes: 0,
+                    saved_gpr_mask: 0,
+                    saved_fpr_mask: 0,
+                    has_fp_lr: false,
+                    frameless: true,
+                },
+                call_sites: Vec::new(),
+            })
+        };
+        m.native_fns = (0..6).map(|_| mk_leaf()).collect();
+        // 1: cold-looking `drop_in_place` marked `FN_HINT_PGO_HOT` directly.
+        // 2: `RawTable::reserve_rehash` with `FN_HINT_COLD`, aliased by `5` which is `FN_HINT_PGO_HOT`.
+        // 3: genuinely cold `DiagCtxt::emit` (not PGO-hot).
+        // 4: unprofiled warm helper.
+        m.names = vec![
+            "_main".into(),
+            "__RNvC_4core3ptr13drop_in_place".into(),
+            "__RNvC_9hashbrown8RawTable14reserve_rehash".into(),
+            "__RNvC_13rustc_errors8DiagCtxt4emit".into(),
+            "__RNvC_4warm6helper".into(),
+            "__RNvC_3pgo11alias_entry".into(),
+        ];
+        m.set_fn_hint(1, FN_HINT_PGO_HOT);
+        m.set_fn_hint(2, FN_HINT_COLD);
+        m.set_fn_hint(5, FN_HINT_PGO_HOT);
+        let mut alias_of = vec![u32::MAX; 6];
+        alias_of[5] = 2; // ICF folded PGO-hot `5` into `2`.
+
+        // Stage-4 PGO ExtTSP order places `[2, 1]` before `_main`/`4`/`3`.
+        let mut order = vec![0u32, 4, 2, 1, 3];
+        let hc = partition_hot_cold_order(&m, None, &mut order, &alias_of);
+        let hot = &order[..hc];
+        let cold = &order[hc..];
+        assert!(hot.contains(&1), "PGO-hot drop_in_place must remain in __TEXT,__text");
+        assert!(hot.contains(&2), "ICF canonical of PGO-hot alias must remain in __TEXT,__text");
+        assert!(cold.contains(&3), "unprofiled DiagCtxt must move to __TEXT,__text_cold");
+
+        let pgo_n = preserve_pgo_hot_ribbon(&m, &mut order[..hc], &alias_of);
+        assert_eq!(pgo_n, 2, "exactly 2 PGO-hot canonicals expected");
+        assert_eq!(&order[..pgo_n], &[2, 1], "exact Stage-4 PGO Hot-Ribbon order must be preserved");
+        assert_eq!(&order[pgo_n..hc], &[0, 4], "unprofiled hot tail follows the PGO ribbon");
     }
 }

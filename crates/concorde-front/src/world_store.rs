@@ -15,7 +15,9 @@ use crate::snapshot::{
     FrontSnapshot, SNAPSHOT_MAGIC, SNAPSHOT_SCHEMA_VERSION, run_from_snapshot, run_from_snapshot_with,
 };
 use concorde_expand::driver::Expander;
-use concorde_load::elastic_hash::{Blake3Hasher, MmapElasticTable, blake3_hash, crc32c_update};
+use concorde_load::elastic_hash::{
+    Blake3Hasher, MmapElasticTable, blake3_hash, blake3_hash_parallel, crc32c_update,
+};
 use concorde_load::{LibCrate, MappedFile, StdTier};
 use std::fmt;
 use std::io::Write;
@@ -532,7 +534,7 @@ impl CratePrefixBuilder {
             out[snap_off..snap_off + snap_len].copy_from_slice(&snap_bytes);
         }
 
-        let digest = blake3_hash(&out[..body_end]);
+        let digest = blake3_hash_parallel(&out[..body_end]);
         out[body_end..total_bytes].copy_from_slice(&digest);
         out
     }
@@ -635,7 +637,7 @@ impl<'a> CratePrefixImage<'a> {
         let body_end = hdr.total_bytes - CCW_TRAILER_BYTES;
         if verify_blake3 {
             let expected = &raw[body_end..hdr.total_bytes];
-            let actual = blake3_hash(&raw[..body_end]);
+            let actual = blake3_hash_parallel(&raw[..body_end]);
             if actual.as_slice() != expected {
                 return Err("CratePrefixImage BLAKE3-256 integrity mismatch".into());
             }
@@ -927,7 +929,6 @@ impl WorldStore {
         let write_res = (|| -> Result<(), String> {
             let mut f = std::fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
             f.write_all(image_bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-            f.sync_data().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
             Ok(())
         })();
         if let Err(e) = write_res {
@@ -1014,47 +1015,83 @@ impl WorldStore {
         let tmp = dst.with_extension(format!("ccw.tmp.{}.{seq}", std::process::id()));
         const ZERO_PAD: [u8; 8] = [0u8; 8];
 
-        let write_res = (|| -> Result<(), String> {
+        let snap_hdr_len = (snap_hdr.len() as u64).to_le_bytes();
+        let snap_payload_len = (snap_payload.len() as u64).to_le_bytes();
+        let snap_csum_le = snap_csum.to_le_bytes();
+
+        // Overlap parallel BLAKE3-256 hashing across `shared_pool()` with sequential buffered I/O to `tmp`
+        // (zero heap duplication of `snap_payload`; bit-exact vs `CratePrefixBuilder::with_front_snapshot`).
+        let write_res = std::thread::scope(|s| -> Result<(), String> {
+            let h_digest = s.spawn(|| {
+                let mut hasher = Blake3Hasher::new();
+                let mut pos = 0usize;
+                let mut feed = |chunk: &[u8], pad_to_off: Option<usize>, par: bool| {
+                    if let Some(target) = pad_to_off {
+                        let pad = target.saturating_sub(pos);
+                        if pad > 0 {
+                            hasher.update(&ZERO_PAD[..pad]);
+                            pos += pad;
+                        }
+                    }
+                    if !chunk.is_empty() {
+                        if par {
+                            hasher.update_parallel(chunk);
+                        } else {
+                            hasher.update(chunk);
+                        }
+                        pos += chunk.len();
+                    }
+                };
+                feed(&hdr, None, false);
+                feed(&sym_bytes, None, false);
+                feed(&def_bytes, Some(def_off), false);
+                feed(&str_pool, Some(str_off), false);
+                feed(&SNAPSHOT_MAGIC, Some(snap_off), false);
+                feed(&snap_hdr_len, None, false);
+                feed(&snap_hdr, None, false);
+                feed(&snap_payload_len, None, false);
+                feed(snap_payload, None, true);
+                feed(&snap_csum_le, None, false);
+                feed(&[], Some(body_end), false);
+                debug_assert_eq!(pos, body_end);
+                hasher.finalize()
+            });
+
             let f = std::fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-            let mut w = std::io::BufWriter::with_capacity(256 << 10, f);
-            let mut hasher = Blake3Hasher::new();
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
             let mut pos = 0usize;
             let mut emit = |chunk: &[u8], pad_to_off: Option<usize>| -> Result<(), String> {
                 if let Some(target) = pad_to_off {
                     let pad = target.saturating_sub(pos);
                     if pad > 0 {
                         w.write_all(&ZERO_PAD[..pad]).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-                        hasher.update(&ZERO_PAD[..pad]);
                         pos += pad;
                     }
                 }
                 if !chunk.is_empty() {
                     w.write_all(chunk).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-                    hasher.update(chunk);
                     pos += chunk.len();
                 }
                 Ok(())
             };
-
             emit(&hdr, None)?;
             emit(&sym_bytes, None)?;
             emit(&def_bytes, Some(def_off))?;
             emit(&str_pool, Some(str_off))?;
             emit(&SNAPSHOT_MAGIC, Some(snap_off))?;
-            emit(&(snap_hdr.len() as u64).to_le_bytes(), None)?;
+            emit(&snap_hdr_len, None)?;
             emit(&snap_hdr, None)?;
-            emit(&(snap_payload.len() as u64).to_le_bytes(), None)?;
+            emit(&snap_payload_len, None)?;
             emit(snap_payload, None)?;
-            emit(&snap_csum.to_le_bytes(), None)?;
+            emit(&snap_csum_le, None)?;
             emit(&[], Some(body_end))?;
             debug_assert_eq!(pos, body_end);
 
-            let digest = hasher.finalize();
+            let digest = h_digest.join().map_err(|_| "world_store BLAKE3 thread panicked".to_string())?;
             w.write_all(&digest).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-            let f = w.into_inner().map_err(|e| format!("flush {}: {}", tmp.display(), e.error()))?;
-            f.sync_data().map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+            w.flush().map_err(|e| format!("flush {}: {e}", tmp.display()))?;
             Ok(())
-        })();
+        });
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
@@ -1125,12 +1162,17 @@ impl WorldStore {
         base_snap: Option<&FrontSnapshot>,
         prefix_opts: &Options,
     ) -> Result<(FrontSnapshot, MappedWorldImage), String> {
-        let snap = match base_snap {
+        let owned_snap = match base_snap {
             Some(base) => FrontSnapshot::capture_prefix_on_base(base, prefix_opts)?,
             None => FrontSnapshot::capture_prefix(prefix_opts)?,
         };
-        let path = self.put_front_snapshot_atomic(key, &snap)?;
+        let path = self.put_front_snapshot_atomic(key, &owned_snap)?;
+        // Drop the owned heap payload immediately and mount zero-copy straight from the newly published mmap image.
+        drop(owned_snap);
         let mapped = MappedWorldImage::open(path, false)?;
+        let snap = mapped
+            .mount_front_snapshot(false)?
+            .ok_or_else(|| "WorldStore: published image missing embedded FrontSnapshot".to_string())?;
         Ok((snap, mapped))
     }
 

@@ -1316,7 +1316,7 @@ impl MmapCheckedWorld {
             rm.body(&mut tb);
             for cl in &tb.closures {
                 closures.push((cl.def, (tb.def, cl.node)));
-                if cl.def >= max_closure_def {
+                if cl.def & crate::on_demand::ON_DEMAND_CLOSURE_BIT == 0 && cl.def >= max_closure_def {
                     max_closure_def = cl.def + 1;
                 }
             }

@@ -722,6 +722,88 @@ pub fn hot_rust_seed_specs() -> Vec<SuperProg> {
             ],
             3,
         ),
+        // 7. `adler2` / modulo reduction `c - (a * b)` -> ARM64 `msub` (`MSub`)
+        SuperProg::new(
+            SuperType::I64,
+            3,
+            vec![
+                SuperInst::binary(SuperOp::Mul, 0, 1),
+                SuperInst::binary(SuperOp::Sub, 2, 3),
+            ],
+            4,
+        ),
+        // 8. `rustc` `TyFlags` / bitset `a | (!b)` -> ARM64 `orn` (`Orn`)
+        SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::unary(SuperOp::Not, 1),
+                SuperInst::binary(SuperOp::Or, 0, 2),
+            ],
+            3,
+        ),
+        // 9. `IndexVec` / `u32` slice indexing `(x << 2) + y` -> ARM64 `add y, x, lsl #2` (`AddLsl`)
+        SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::ShlImm, 1, 2),
+                SuperInst::binary(SuperOp::Add, 0, 2),
+            ],
+            3,
+        ),
+        // 10. `hashbrown` 16B `(K, V)` bucket address `ctrl - (idx << 4)` -> ARM64 `sub ctrl, idx, lsl #4` (`SubLsl`)
+        SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::ShlImm, 1, 4),
+                SuperInst::binary(SuperOp::Sub, 0, 2),
+            ],
+            3,
+        ),
+        // 11. `hashbrown` 8B bucket address `ctrl - (idx << 3)` -> ARM64 `sub ctrl, idx, lsl #3` (`SubLsl`)
+        SuperProg::new(
+            SuperType::I64,
+            2,
+            vec![
+                SuperInst::reg_imm(SuperOp::ShlImm, 1, 3),
+                SuperInst::binary(SuperOp::Sub, 0, 2),
+            ],
+            3,
+        ),
+        // 12. `hashbrown` / `FxHash` 64-bit rotate-left-7 `(x << 7) | (x >> 57)` -> ARM64 `ror x, #57` (`RorImm`)
+        SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::ShlImm, 0, 7),
+                SuperInst::reg_imm(SuperOp::LShrImm, 0, 57),
+                SuperInst::binary(SuperOp::Or, 1, 2),
+            ],
+            3,
+        ),
+        // 13. 64-bit half-swap `(x >> 32) | (x << 32)` -> ARM64 `ror x, #32` (`RorImm`)
+        SuperProg::new(
+            SuperType::I64,
+            1,
+            vec![
+                SuperInst::reg_imm(SuperOp::LShrImm, 0, 32),
+                SuperInst::reg_imm(SuperOp::ShlImm, 0, 32),
+                SuperInst::binary(SuperOp::Or, 1, 2),
+            ],
+            3,
+        ),
+        // 14. 128-bit NEON bit-clear `a & (!b)` -> ARM64 `bic.16b` (`VecBic`)
+        SuperProg::new(
+            SuperType::V128,
+            2,
+            vec![
+                SuperInst::unary(SuperOp::VecNot, 1),
+                SuperInst::binary(SuperOp::VecAnd, 0, 2),
+            ],
+            3,
+        ),
     ]
 }
 

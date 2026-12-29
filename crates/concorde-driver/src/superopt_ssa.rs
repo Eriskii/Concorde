@@ -2888,6 +2888,46 @@ fn build_one_fn_view(fid: usize, f: &SsaFn, loops_only: bool, call_heat: u32) ->
     if blocks.is_empty() {
         return None;
     }
+    // Wave 133: Any value defined inside an included block and used by a skipped block (e.g. a 1-op exit block or
+    // non-loop block when `loops_only == true`) is live-out and must appear in `term_uses` so `extract_hot_cones`
+    // never duplicates a live-out arithmetic chain across blocks!
+    if blocks.len() < n_blocks {
+        let mut included = vec![false; n_blocks];
+        let mut def_view = vec![u32::MAX; f.val_ty.len()];
+        for (vi, bv) in blocks.iter().enumerate() {
+            included[bv.block_id as usize] = true;
+            for node in &bv.insts {
+                if let Some(dst) = node.dst() {
+                    let d = dst.0 as usize;
+                    if d < def_view.len() {
+                        def_view[d] = vi as u32;
+                    }
+                }
+            }
+        }
+        let mut mark_use = |v: concorde_opt::Val| {
+            let idx = v.0 as usize;
+            if let Some(&vi) = def_view.get(idx)
+                && vi != u32::MAX
+            {
+                blocks[vi as usize].term_uses.push(SsaVal(v.0));
+            }
+        };
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            if included[bi] {
+                continue;
+            }
+            for phi in &blk.phis {
+                for &(_, v) in &phi.args {
+                    mark_use(v);
+                }
+            }
+            for inst in &blk.insts {
+                inst.for_each_use(&mut mark_use);
+            }
+            blk.term.for_each_use(&mut mark_use);
+        }
+    }
     let val_tys = f.val_ty.iter().copied().map(to_ssa_ty).collect();
     let mut view = SsaFnView { func_id: fid as u32, is_cold: false, call_heat, val_tys, blocks };
     if !loops_only && has_edges {

@@ -14,12 +14,15 @@
 
 use crate::ast::{Body, NONE, k};
 use crate::cx::{Chk, ChkScratch, Lang};
-use crate::exec::typed_node;
+use crate::exec::{Verdict, typed_node};
 use crate::facts::Facts;
+use crate::inc_pack::CrateStamp;
 use crate::merge::{Base, Delta, Export, Import, ImportState};
 use crate::prep::{bodies, deleg_body, flatten, for_await, records};
+use crate::remap::{DefMap, Remap, RemapScratch};
 use crate::session::Provider;
 use crate::typed::TypedBody;
+use crate::world_store::{MmapCheckedWorld, TypeWorldKey};
 use concorde_expand::expand::ExpandScratch;
 use concorde_expand::syntax_glue::Syn;
 use concorde_resolve::consts::{NS_VALUE, dk};
@@ -27,6 +30,7 @@ use concorde_resolve::query::Query;
 use concorde_ty::consts::{CONST_TAG, UNSET, tk};
 use concorde_ty::solve_cpu::tcx::FxMap;
 use concorde_ty::solve_cpu::{Solver, Tcx, World};
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
@@ -74,6 +78,7 @@ pub(crate) struct ShardCheckCache<'w> {
     imp_stack: Vec<u32>,
     imp_tys: Vec<u32>,
     imp_lists: Vec<u32>,
+    remap_scratch: RemapScratch,
     q1: Vec<Query>,
     q1_at: Vec<u32>,
     is_path: FxMap<u32, u32>,
@@ -83,7 +88,7 @@ pub(crate) struct ShardCheckCache<'w> {
 }
 
 impl<'w> ShardCheckCache<'w> {
-    const MAX_CRATES: usize = 16;
+    const MAX_CRATES: usize = 24;
 
     fn take_for(&mut self, krate: u32, w: &'w World, base_tcx: &Tcx) -> (Solver<'w>, ChkScratch, bool) {
         if let Some(pos) = self.solvers.iter().position(|(k, _, _)| *k == krate) {
@@ -109,6 +114,17 @@ impl<'w> ShardCheckCache<'w> {
 /// build when on-demand checking touches only ~1-2% of std defs (matches `DefPaths::MADE_CHUNK`).
 const SLOT_CHUNK: usize = 256;
 
+/// Mounted immutable-prefix `.cctw` backing attached to [`OnDemand`] for zero-recheck cache hits.
+struct PrefixStoreState {
+    world: Arc<MmapCheckedWorld>,
+    /// Exclusive upper bound on prefix crate resolver defs (`def < max_prefix_def`).
+    max_prefix_def: u32,
+    /// Destination world's real resolver def count (where synthetic opaques begin in `dst_sworld.defs`).
+    dst_n_real: u32,
+    src_tcx: OnceLock<Tcx>,
+    def_map: OnceLock<DefMap>,
+}
+
 /// Shared, lock-free on-demand checker attached to [`crate::session::Session::on_demand`].
 pub struct OnDemand {
     /// Frozen base interner shared by all lowering shards (`env.tcx` right before lowering).
@@ -119,6 +135,8 @@ pub struct OnDemand {
     n_defs: usize,
     /// Per-def lock-free cache chunked into `SLOT_CHUNK`-def blocks (`~14 KB` upfront instead of `~3.5 MB`).
     slots: Vec<OnceLock<Box<[OnceLock<Option<Box<CheckedDef>>>]>>>,
+    /// Optional mounted immutable-prefix `.cctw` store for lock-free O(1) zero-recheck hits.
+    prefix_store: OnceLock<PrefixStoreState>,
     /// Well-known `for await` / `do yeet` defs, resolved once lazily only if an on-demand body has `b.wk == true`.
     wk_defs: OnceLock<[u32; for_await::N_WK]>,
     /// Overflow closure allocator & table (`owner >= MAX_PACKED_DEF` or `> 512` closures in a single body).
@@ -126,6 +144,8 @@ pub struct OnDemand {
     overflow_closures: RwLock<FxMap<u32, (u32, u32)>>,
     /// Diagnostics / counters (relaxed).
     pub checked_count: AtomicUsize,
+    pub store_hit_count: AtomicUsize,
+    pub prefix_miss_count: AtomicUsize,
     pub closed_count: AtomicUsize,
     pub delta_count: AtomicUsize,
     pub missing_count: AtomicUsize,
@@ -147,16 +167,41 @@ impl OnDemand {
             base,
             n_defs,
             slots,
+            prefix_store: OnceLock::new(),
             wk_defs: OnceLock::new(),
             overflow_next: AtomicU32::new(0),
             overflow_closures: RwLock::new(FxMap::default()),
             checked_count: AtomicUsize::new(0),
+            store_hit_count: AtomicUsize::new(0),
+            prefix_miss_count: AtomicUsize::new(0),
             closed_count: AtomicUsize::new(0),
             delta_count: AtomicUsize::new(0),
             missing_count: AtomicUsize::new(0),
             lazy_parsed_count: AtomicUsize::new(0),
             check_ns: AtomicU64::new(0),
         })
+    }
+
+    /// Attaches a zero-copy mounted immutable-prefix `.cctw` image (`std` + immutable Cargo registry
+    /// crates) to satisfy `def < max_prefix_def` without parsing, flattening, or typechecking.
+    ///
+    /// - `max_prefix_def`: exclusive upper bound on immutable prefix crate resolver defs
+    ///   (`world.defs.partition_point(|d| d.krate < prefix_ex_crates)`).
+    /// - `dst_n_real`: total real resolver def count in this build's `World` (before synthetic opaques).
+    pub fn attach_prefix_store(&self, world: Arc<MmapCheckedWorld>, max_prefix_def: u32, dst_n_real: u32) {
+        let _ = self.prefix_store.set(PrefixStoreState {
+            world,
+            max_prefix_def,
+            dst_n_real,
+            src_tcx: OnceLock::new(),
+            def_map: OnceLock::new(),
+        });
+    }
+
+    /// Number of on-demand bodies satisfied directly from an attached `.cctw` prefix store.
+    #[inline]
+    pub fn store_hits(&self) -> usize {
+        self.store_hit_count.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -272,12 +317,19 @@ impl OnDemand {
         }
         let cached = slot.get_or_init(|| {
             let t0 = Instant::now();
+            if let Some(cd) = self.try_load_from_prefix_store(def, w, cache) {
+                self.store_hit_count.fetch_add(1, Ordering::Relaxed);
+                return Some(Box::new(cd));
+            }
             let Some(body) = self.prepare_one(prov, f, w, def, cache) else {
                 self.missing_count.fetch_add(1, Ordering::Relaxed);
                 return None;
             };
             let cd = self.check_body_inner(def, body, f, w, lang, cache);
             self.checked_count.fetch_add(1, Ordering::Relaxed);
+            if self.prefix_store.get().is_some_and(|ps| def < ps.max_prefix_def) {
+                self.prefix_miss_count.fetch_add(1, Ordering::Relaxed);
+            }
             self.check_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             Some(Box::new(cd))
         });
@@ -301,9 +353,16 @@ impl OnDemand {
         let slot = self.slot_or_init(def)?;
         let cached = slot.get_or_init(|| {
             let t0 = Instant::now();
+            if let Some(cd) = self.try_load_from_prefix_store(def, w, cache) {
+                self.store_hit_count.fetch_add(1, Ordering::Relaxed);
+                return Some(Box::new(cd));
+            }
             let lang = Lang::new(f);
             let cd = self.check_body_inner(def, body, f, w, &lang, cache);
             self.checked_count.fetch_add(1, Ordering::Relaxed);
+            if self.prefix_store.get().is_some_and(|ps| def < ps.max_prefix_def) {
+                self.prefix_miss_count.fetch_add(1, Ordering::Relaxed);
+            }
             self.check_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             Some(Box::new(cd))
         });
@@ -500,6 +559,200 @@ impl OnDemand {
             tb: Arc::new(TypedBody { def, unsupported: Some("solver panic".into()), ..Default::default() }),
             closure_nodes: Box::default(),
         }
+    }
+
+    /// Attempts a lock-free O(1) lookup of `def` from an attached `.cctw` prefix store, remapping
+    /// its types into a lightweight clone of `self.base_tcx` via reusable per-shard scratch buffers
+    /// (O(body size), zero per-hit `Vec` allocations) and re-exporting its compact delta.
+    fn try_load_from_prefix_store(
+        &self,
+        def: u32,
+        dst_sworld: &World,
+        cache: &mut ShardCheckCache<'_>,
+    ) -> Option<CheckedDef> {
+        let ps = self.prefix_store.get()?;
+        if def >= ps.max_prefix_def || !ps.world.has_entry(def) {
+            return None;
+        }
+        let ent = ps.world.load_entry(def).ok()??;
+        let mut tb = ent.typed;
+        if ent.def != def || tb.unsupported.is_some() || !tb.errors.is_empty() {
+            return None;
+        }
+        // Only cache-hit bodies whose closures use deterministic packed `ON_DEMAND_CLOSURE_BIT` IDs.
+        let mut closure_nodes = Box::<[u32]>::default();
+        if !tb.closures.is_empty() {
+            if def >= MAX_PACKED_DEF {
+                return None;
+            }
+            let base_clo = ON_DEMAND_CLOSURE_BIT | (def << CLOSURE_SHIFT);
+            let mut max_ord = 0usize;
+            for c in &tb.closures {
+                if c.def & ON_DEMAND_CLOSURE_BIT == 0 || c.def & OVERFLOW_CLOSURE_BIT != 0 || c.def < base_clo {
+                    return None;
+                }
+                let ord = (c.def - base_clo) as usize;
+                if ord >= CLOSURE_CAP {
+                    return None;
+                }
+                max_ord = max_ord.max(ord);
+            }
+            let mut nodes = vec![NONE; max_ord + 1];
+            for c in &tb.closures {
+                nodes[(c.def - base_clo) as usize] = c.node;
+            }
+            closure_nodes = nodes.into_boxed_slice();
+        }
+        let src_tcx = ps.src_tcx.get_or_init(|| ps.world.materialize_tcx());
+        let def_map = ps.def_map.get_or_init(|| {
+            let n_synth = ps.world.prefix_n_defs().saturating_sub(ps.world.prefix_n_real()) as usize;
+            let mut synth = vec![UNSET; n_synth];
+            if n_synth > 0 {
+                let mut dst_by_key: FxMap<(u32, u32), u32> = FxMap::default();
+                for (d, info) in dst_sworld.defs.iter().enumerate().skip(ps.dst_n_real as usize) {
+                    if info.parent < ps.max_prefix_def {
+                        dst_by_key.insert((info.parent, info.node), d as u32);
+                    }
+                }
+                for (i, &(owner, node)) in ps.world.synth_opaques().iter().enumerate().take(n_synth) {
+                    if owner < ps.max_prefix_def
+                        && let Some(&mapped) = dst_by_key.get(&(owner, node))
+                    {
+                        synth[i] = mapped;
+                    }
+                }
+            }
+            DefMap {
+                n_real: ps.world.prefix_n_real(),
+                n_defs: ps.world.prefix_n_defs(),
+                synth,
+                closure_base: dst_sworld.defs.len() as u32,
+            }
+        });
+        let mut work_tcx = self.base_tcx.clone();
+        let missing = Remap::body_with_scratch(src_tcx, &mut work_tcx, def_map, &mut cache.remap_scratch, &mut tb);
+        if missing > 0 {
+            return None;
+        }
+        let mut ex = Export::new(&work_tcx, self.base);
+        ex.body(&mut tb);
+        let mut delta = ex.finish();
+        delta.closures.clear();
+        delta.body_needs_fix.clear();
+        Some(self.finish_checked(tb, delta, closure_nodes))
+    }
+
+    /// Exports all clean, deterministic on-demand checked bodies with `def < max_prefix_def`
+    /// materialized into a single frozen [`Tcx`], ready for `.cctw` publishing.
+    ///
+    /// If a `.cctw` prefix store was attached via [`Self::attach_prefix_store`], previously cached
+    /// entries from that store are preserved monotonically alongside newly checked bodies.
+    pub fn export_checked_prefix(&self, max_prefix_def: u32, sworld: &World) -> (Tcx, Vec<(u32, TypedBody)>) {
+        let mut export_tcx = self.base_tcx.clone();
+        let mut by_def: FxMap<u32, TypedBody> = FxMap::default();
+
+        // 1. Carry forward any previously cached entries from an attached prefix store so the
+        //    on-disk `.cctw` grows monotonically across builds touching different subsets of `std`/deps.
+        if let Some(ps) = self.prefix_store.get()
+            && let Ok(prev_defs) = ps.world.entry_defs()
+        {
+            let keep: Vec<u32> = prev_defs.into_iter().filter(|&d| d < max_prefix_def).collect();
+            if !keep.is_empty()
+                && let Ok(imp) = ps.world.import_entries_into(
+                    &keep,
+                    &mut export_tcx,
+                    sworld,
+                    ps.dst_n_real,
+                    sworld.defs.len() as u32,
+                )
+            {
+                for tb in imp.typed {
+                    if tb.unsupported.is_none() && tb.errors.is_empty() {
+                        by_def.insert(tb.def, tb);
+                    }
+                }
+            }
+        }
+
+        // 2. Materialize every clean body checked in this build with `def < max_prefix_def`.
+        let limit = (max_prefix_def as usize).min(self.n_defs);
+        let max_chunks = limit.div_ceil(SLOT_CHUNK).min(self.slots.len());
+        let (mut imp_stack, mut imp_tys, mut imp_lists) = (Vec::new(), Vec::new(), Vec::new());
+        for ci in 0..max_chunks {
+            let Some(chunk) = self.slots[ci].get() else {
+                continue;
+            };
+            let base_def = ci * SLOT_CHUNK;
+            let end_j = (limit - base_def).min(chunk.len());
+            for (j, slot) in chunk.iter().enumerate().take(end_j) {
+                let Some(Some(cd)) = slot.get() else {
+                    continue;
+                };
+                let def = (base_def + j) as u32;
+                let (tb_arc, _) = self.materialize(cd, &mut export_tcx, &mut imp_stack, &mut imp_tys, &mut imp_lists);
+                if tb_arc.unsupported.is_some()
+                    || !tb_arc.errors.is_empty()
+                    || tb_arc
+                        .closures
+                        .iter()
+                        .any(|c| c.def & ON_DEMAND_CLOSURE_BIT == 0 || c.def & OVERFLOW_CLOSURE_BIT != 0)
+                {
+                    continue;
+                }
+                by_def.insert(def, (*tb_arc).clone());
+            }
+        }
+
+        export_tcx.freeze();
+        let mut entries: Vec<(u32, TypedBody)> = by_def.into_iter().collect();
+        entries.sort_unstable_by_key(|&(d, _)| d);
+        (export_tcx, entries)
+    }
+
+    /// Monotonically publishes all checked prefix bodies (`def < max_prefix_def`) to a slim `.cctw`
+    /// image via [`MmapCheckedWorld::save_prefix_typed`]. Returns `Ok(0)` without disk I/O if an
+    /// attached prefix store already satisfied 100% of requested prefix bodies (`prefix_miss_count == 0`).
+    ///
+    /// - `max_prefix_def`: exclusive upper bound on immutable prefix crate resolver defs.
+    /// - `src_n_real`: total real resolver def count in `sworld` (where synthetic opaques start in
+    ///   `sworld.defs[src_n_real..]`), so `DefMap` stays exact across builds with different workspace
+    ///   def counts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_prefix_store(
+        &self,
+        path: impl AsRef<Path>,
+        key: &TypeWorldKey,
+        target: &str,
+        crates: &[CrateStamp],
+        max_prefix_def: u32,
+        src_n_real: u32,
+        sworld: &World,
+    ) -> Result<usize, String> {
+        // Fast warm-hit short-circuit: nothing new was checked for prefix crates (`def < max_prefix_def`).
+        if self.prefix_store.get().is_some() && self.prefix_miss_count.load(Ordering::Relaxed) == 0 {
+            return Ok(0);
+        }
+        let (export_tcx, entries) = self.export_checked_prefix(max_prefix_def, sworld);
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let clean = Verdict::Clean;
+        let borrowed: Vec<(&TypedBody, &Verdict)> = entries.iter().map(|(_, tb)| (tb, &clean)).collect();
+        let lo = (src_n_real as usize).min(sworld.defs.len());
+        let synth_opaques: Vec<(u32, u32)> = sworld.defs[lo..].iter().map(|info| (info.parent, info.node)).collect();
+        let src_n_defs = sworld.defs.len() as u32;
+        MmapCheckedWorld::save_prefix_typed(
+            path,
+            key,
+            target,
+            crates,
+            src_n_real,
+            src_n_defs,
+            src_n_defs,
+            &export_tcx,
+            &borrowed,
+            &synth_opaques,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -788,5 +1041,108 @@ mod tests {
         assert_eq!(d, ON_DEMAND_CLOSURE_BIT | OVERFLOW_CLOSURE_BIT | (OVERFLOW_CLOSURE_BIT - 4));
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| od.alloc_overflow_block(1)));
         assert!(res.is_err(), "overflow past OVERFLOW_CLOSURE_BIT must panic instead of colliding");
+    }
+
+    #[test]
+    fn on_demand_prefix_store_roundtrip_and_zero_recheck_hit() {
+        // Cold workspace A: prefix defs `0..4`, workspace defs `4..6` (`src_n_real = 6`),
+        // and a prefix synthetic opaque at `def 6` (`owner = 1, node = 777`).
+        let (f_base, w_base, _, bodies) = make_world_with_closure_and_tuple();
+        let mut base_a = base_tcx();
+        let i32_ty = ty::INT0 + 2;
+        let tup_a = base_a.tuple(&[i32_ty, ty::BOOL]);
+        let opaque_a = base_a.mk(tk::ALIAS_OPAQUE, 6, 0);
+        let mut w_a = empty_world(7);
+        for i in 0..4 {
+            w_a.defs[i] = w_base.defs[i];
+        }
+        w_a.defs[4] = def(dk::MOD, NONE, 0);
+        w_a.defs[5] = def(dk::FN, 4, 5);
+        w_a.defs[6] = def(dk::TY_ALIAS, 1, 0);
+        w_a.defs[6].node = 777;
+        w_a.ty_of[1] = fn_sig(&mut base_a, &[], i32_ty);
+        w_a.ty_of[2] = fn_sig(&mut base_a, &[i32_ty], tup_a);
+        w_a.ty_of[3] = fn_sig(&mut base_a, &[i32_ty], i32_ty);
+        w_a.ty_of[5] = fn_sig(&mut base_a, &[], i32_ty);
+        let _ = opaque_a;
+        let mut f_a = empty_facts(&w_a);
+        f_a.paths = f_base.paths;
+        base_a.freeze();
+
+        let od_cold = OnDemand::new(base_a.clone(), w_a.defs.len());
+        let mut cache_a = ShardCheckCache::default();
+        let mut tcx_a = base_a.clone();
+        od_cold.check_prepared(1, bodies[0].clone(), &f_a, &w_a, &mut tcx_a, &mut cache_a).unwrap();
+        od_cold.check_prepared(2, bodies[1].clone(), &f_a, &w_a, &mut tcx_a, &mut cache_a).unwrap();
+        od_cold.check_prepared(3, bodies[2].clone(), &f_a, &w_a, &mut tcx_a, &mut cache_a).unwrap();
+        assert_eq!(od_cold.stats().0, 3);
+
+        let dir = std::env::temp_dir().join(format!("concorde_w133_od_ws_{}", std::process::id()));
+        let crates = vec![CrateStamp { krate: 0, name: "std".into(), edition: 2021, fingerprint: 77 }];
+        let key = TypeWorldKey::compute("aarch64-apple-darwin", 0, "unwind", 2021, &crates, b"od_test");
+        let path = key.store_path(&dir);
+        let saved = od_cold
+            .save_prefix_store(&path, &key, "aarch64-apple-darwin", &crates, 4, 6, &w_a)
+            .expect("save_prefix_store");
+        assert!(saved > 0);
+
+        // Warm workspace B: DIFFERENT interleaved `base_tcx` AND DIFFERENT workspace def count
+        // (`4..9`, `dst_n_real = 9`) with the matching prefix synthetic opaque shifted to `def 9`.
+        let mut base_b = base_tcx();
+        let _ws_extra = base_b.mk(tk::REF_MUT, ty::BOOL, 0);
+        let _ws_extra2 = base_b.tuple(&[ty::CHAR, ty::UINT0]);
+        let tup_b = base_b.tuple(&[i32_ty, ty::BOOL]);
+        let mut w_b = empty_world(10);
+        for i in 0..4 {
+            w_b.defs[i] = w_base.defs[i];
+        }
+        w_b.defs[4] = def(dk::MOD, NONE, 0);
+        w_b.defs[5] = def(dk::FN, 4, 5);
+        w_b.defs[9] = def(dk::TY_ALIAS, 1, 0);
+        w_b.defs[9].node = 777;
+        w_b.ty_of[1] = fn_sig(&mut base_b, &[], i32_ty);
+        w_b.ty_of[2] = fn_sig(&mut base_b, &[i32_ty], tup_b);
+        w_b.ty_of[3] = fn_sig(&mut base_b, &[i32_ty], i32_ty);
+        w_b.ty_of[5] = fn_sig(&mut base_b, &[], i32_ty);
+        let f_b = empty_facts(&w_b);
+        base_b.freeze();
+
+        let mounted = Arc::new(MmapCheckedWorld::open_trusted(&path).expect("open_trusted"));
+        let od_warm = OnDemand::new(base_b.clone(), w_b.defs.len());
+        od_warm.attach_prefix_store(mounted, 4, 9);
+
+        let mut cache_b = ShardCheckCache::default();
+        let mut shard_tcx = base_b.clone();
+        // Dummy empty bodies prove `OnDemand` NEVER parses/checks prefix defs — 100% `.cctw` hits!
+        let d1 = Body { def: 1, ..Default::default() };
+        let d2 = Body { def: 2, ..Default::default() };
+        let d3 = Body { def: 3, ..Default::default() };
+        let (tb1, _) = od_warm.check_prepared(1, d1, &f_b, &w_b, &mut shard_tcx, &mut cache_b).unwrap();
+        let (tb2, _) = od_warm.check_prepared(2, d2, &f_b, &w_b, &mut shard_tcx, &mut cache_b).unwrap();
+        let (tb3, _) = od_warm.check_prepared(3, d3, &f_b, &w_b, &mut shard_tcx, &mut cache_b).unwrap();
+        assert_eq!(od_warm.store_hits(), 3);
+        assert_eq!(od_warm.stats().0, 0, "warm .cctw hits must perform zero typechecks");
+        assert_eq!(tb1.ret, i32_ty);
+        let ref_node = tb2.body.kind.iter().position(|&kd| kd == k::E_REF).unwrap();
+        assert_eq!(shard_tcx.kind(tb2.ty[ref_node]), tk::REF);
+        assert_eq!(shard_tcx.ent(tb2.ty[ref_node])[1], i32_ty);
+        let expected_clo_def = ON_DEMAND_CLOSURE_BIT | (3 << CLOSURE_SHIFT);
+        assert_eq!(tb3.closures.len(), 1);
+        assert_eq!(tb3.closures[0].def, expected_clo_def);
+        assert_eq!(od_warm.closure(expected_clo_def), Some((3, tb3.closures[0].node)));
+        assert_eq!(shard_tcx.kind(tb3.closures[0].ty), tk::CLOSURE);
+        assert_eq!(shard_tcx.ent(tb3.closures[0].ty)[1], expected_clo_def);
+
+        // Checking a workspace def (`def = 5 >= max_prefix_def`) must NOT trigger a prefix `.cctw` rewrite.
+        let (ws_body, _) = Ast::fn_lit(5, 99, false);
+        let (tb5, _) = od_warm.check_prepared(5, ws_body, &f_b, &w_b, &mut shard_tcx, &mut cache_b).unwrap();
+        assert_eq!(tb5.ret, i32_ty);
+        assert_eq!(od_warm.stats().0, 1);
+        assert_eq!(od_warm.prefix_miss_count.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            od_warm.save_prefix_store(&path, &key, "aarch64-apple-darwin", &crates, 4, 9, &w_b).unwrap(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

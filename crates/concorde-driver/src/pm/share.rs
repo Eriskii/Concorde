@@ -255,7 +255,7 @@ pub fn build(
                     let HostJob(front, side) = job;
                     let _span = trace::span("proc-macro host's back end (in the shared world)");
                     let mut hsc = Score { threads, ..Default::default() };
-                    let out = back(host_cfg, &mut hsc, host_cr, front, side, Some(&ho), None);
+                    let out = back(host_cfg, &mut hsc, host_cr, front, side, Some(&ho), None, None);
                     crate::codegen::join_unlinks();
                     crate::pipeline::host_report(host_cfg, &hsc, out.as_ref().err());
                     // Handed over by now unless the back end ran whole (one shard) or failed.
@@ -349,7 +349,7 @@ pub fn build(
             if matches!(prev, State::Ready(_)) {
                 hosts_cleanup = std::thread::Builder::new().name("pm-hosts-cleanup".into()).spawn(move || drop(prev)).ok();
             }
-            back(cfg, sc, &program, front, side, None, host_typed)
+            back(cfg, sc, &program, front, side, None, host_typed, None)
         });
         if let Err(e) = &out {
             // An invocation that would wait for a host that never comes up fails instead.

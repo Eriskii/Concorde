@@ -400,7 +400,9 @@ fn main() {
     }
     cli::apply_units(args);
     let env_inc = std::env::var("CONCORDE_INCREMENTAL").ok();
-    if !defer_gpu_boot_for_incremental(args, env_inc.as_deref()) {
+    let defer_for_bs = rustc_args
+        .is_some_and(|rargs| cli::is_cargo_build_script(rargs) && !store::Store::is_disabled());
+    if !defer_gpu_boot_for_incremental(args, env_inc.as_deref()) && !defer_for_bs {
         concorde_gpu::boot::main_entered();
     }
     let t0 = std::time::Instant::now();

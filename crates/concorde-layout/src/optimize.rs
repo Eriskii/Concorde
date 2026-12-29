@@ -2153,12 +2153,38 @@ fn thin_nonnull_pointee_align<C: crate::tycx::TyCx>(
     thin_nonnull_pointee_align_rec(cx, ty, depth, false, false)
 }
 
+/// Returns `true` if `ty` is (or by value contains) a [`crate::tycx::Kind::Coroutine`] whose layout
+/// depends on per-shard body measurement order. Never calls `LayoutCx::layout_of`, so it can never
+/// trigger or cache transient unmeasured-coroutine errors.
+fn contains_coroutine_ty<C: crate::tycx::TyCx>(tcx: &mut C, ty: C::Ty, depth: u32) -> bool {
+    if depth >= 12 {
+        return false;
+    }
+    match tcx.kind(ty) {
+        crate::tycx::Kind::Coroutine(..) => true,
+        crate::tycx::Kind::Pat(base, _) | crate::tycx::Kind::Array(base, _) => {
+            contains_coroutine_ty(tcx, base, depth + 1)
+        }
+        crate::tycx::Kind::Tuple(fs) | crate::tycx::Kind::Closure(fs) => {
+            fs.into_iter().any(|ft| contains_coroutine_ty(tcx, ft, depth + 1))
+        }
+        crate::tycx::Kind::Adt(a) => a
+            .variants
+            .iter()
+            .flatten()
+            .any(|&ft| contains_coroutine_ty(tcx, ft, depth + 1)),
+        _ => false,
+    }
+}
+
 /// Recursively peels multi-layer single-non-ZST newtypes (`Ty<'tcx>(Interned<'tcx, WithCachedTypeInfo<...>>)`,
 /// `Region<'tcx>`, `Const<'tcx>`, `#[repr(C)]`/`#[repr(transparent)]` single-field wrappers, `Box<T>`/`Unique<T>`,
 /// single-inhabited-variant enums like `Result<&T, !>`, tuples, and `[T; 1]`) while strictly verifying:
 /// 1. Every peeled wrapper has `size == 8 && align == 8` with the unique non-ZST field at byte offset `0`.
 /// 2. Guaranteed pointee alignment comes ONLY from `&T`/`&mut T` (`Kind::Ref`) or owned `Box<T>` (`repr.linear`),
 ///    never from standalone unaligned `NonNull<T>`!
+/// 3. Wave 133 (`#3941`): Skips `Kind::Coroutine` pointees (direct or nested by value) so user-crate enums
+///    holding `Box<Coro>` / `&Coro` are 100% shard-order-independent.
 fn thin_nonnull_pointee_align_rec<C: crate::tycx::TyCx>(
     cx: &mut crate::ty::LayoutCx<C>,
     ty: C::Ty,
@@ -2179,11 +2205,17 @@ fn thin_nonnull_pointee_align_rec<C: crate::tycx::TyCx>(
     }
     match cx.tcx.kind(ty) {
         crate::tycx::Kind::Ref(pointee) => {
+            if contains_coroutine_ty(&mut cx.tcx, pointee, 0) {
+                return None;
+            }
             let pl = cx.layout_of(pointee).ok()?;
             pl.is_sized().then_some(pl.align)
         }
         crate::tycx::Kind::RawPtr(pointee) => {
             if !is_nn || !inside_box {
+                return None;
+            }
+            if contains_coroutine_ty(&mut cx.tcx, pointee, 0) {
                 return None;
             }
             let pl = cx.layout_of(pointee).ok()?;
@@ -3291,5 +3323,57 @@ mod tests {
             16,
             "2-variant 16B ScalarPair MUST be skipped under HighRoi default!"
         );
+    }
+
+    #[test]
+    fn wave133_i05b_skips_coroutine_pointees_for_shard_order_determinism() {
+        let mut t = OptToy::default();
+        let u64_ = t.int(Integer::I64);
+        let r64 = t.add(Kind::Ref(u64_));
+
+        // 1. Unmeasured coroutine (`shape == None`) vs measured coroutine (`shape == Some(...)`).
+        let coro_unmeasured = t.add(Kind::Coroutine(vec![u64_], None));
+        let measured_shape = Rc::new(crate::calc_coro::CoroShape {
+            locals: vec![crate::calc_coro::SavedLocal { size: 8, align: 8, niche: None }],
+            variant_fields: vec![vec![0]],
+            conflicts: vec![0],
+        });
+        let coro_measured = t.add(Kind::Coroutine(vec![u64_], Some(measured_shape)));
+
+        // Direct `Box<Coro>` (`repr.linear` + `NonNull` pat) and nested `Box<(u64, Coro)>`.
+        let mk_box = |toy: &mut OptToy, pointee: usize| -> usize {
+            let raw = toy.add(Kind::RawPtr(pointee));
+            let nn_pat = toy.add(Kind::Pat(raw, WrappingRange { start: 1, end: u128::MAX }));
+            let nn = toy.structure(Repr::default(), vec![nn_pat], None);
+            toy.structure(Repr { linear: true, ..Repr::default() }, vec![nn], None)
+        };
+        let box_unmeas = mk_box(&mut t, coro_unmeasured);
+        let box_meas = mk_box(&mut t, coro_measured);
+        let tup_coro = t.add(Kind::Tuple(vec![u64_, coro_measured]));
+        let box_nested = mk_box(&mut t, tup_coro);
+        let ref_coro = t.add(Kind::Ref(coro_measured));
+
+        let e_unmeas = t.enum_adt(Repr::default(), vec![vec![box_unmeas], vec![r64], vec![]]);
+        let e_meas = t.enum_adt(Repr::default(), vec![vec![box_meas], vec![r64], vec![]]);
+        let e_nested = t.enum_adt(Repr::default(), vec![vec![box_nested], vec![r64], vec![]]);
+        let e_ref = t.enum_adt(Repr::default(), vec![vec![ref_coro], vec![r64], vec![]]);
+
+        let cert_ids = vec![e_unmeas, e_meas, e_nested, e_ref];
+        let mut cx = LayoutCx::with_policy(
+            t.with_certified(cert_ids),
+            LayoutPolicy::Optimized(OptimizeConfig::high_roi_ptr_tag()),
+        );
+
+        let l_unmeas = cx.layout_of(e_unmeas).unwrap();
+        let l_meas = cx.layout_of(e_meas).unwrap();
+        let l_nested = cx.layout_of(e_nested).unwrap();
+        let l_ref = cx.layout_of(e_ref).unwrap();
+
+        // Both unmeasured and measured `Box<Coro>` MUST produce the exact same 16B layout (shard-order independent!).
+        assert_eq!(l_unmeas.size, 16, "Box<unmeasured Coro> enum must skip I-05b");
+        assert_eq!(l_meas.size, 16, "Box<measured Coro> enum must also skip I-05b for shard determinism");
+        assert_eq!(l_unmeas.size, l_meas.size);
+        assert_eq!(l_nested.size, 16, "Box<(u64, Coro)> nested coroutine pointee must skip I-05b");
+        assert_eq!(l_ref.size, 16, "&Coro pointee must skip I-05b");
     }
 }

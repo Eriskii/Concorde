@@ -234,6 +234,17 @@ pub(super) fn device_failed(error: &str) {
     concorde_cpu::note_boot_done();
 }
 
+/// Non-blocking check returning `true` iff `spec` was previously submitted to [`prewarm`] and its library plus all
+/// compute pipeline states have finished compiling cleanly (so adopting them incurs ~0 ms wall time).
+pub fn is_spec_ready(spec: &LibrarySpec) -> bool {
+    let source = combine(spec, "");
+    let Some(b) = find_build(spec.label, &source) else {
+        return false;
+    };
+    let st = b.lock();
+    st.done && st.error.is_none()
+}
+
 /// Non-blocking lookup of the boot build for this exact library `(label, source)`, if one was registered.
 pub(crate) fn find_build(label: &str, source: &str) -> Option<Arc<LibBuild>> {
     let source_hash = fnv64(source.as_bytes());
@@ -466,6 +477,7 @@ mod tests {
         assert!(ctx.startup().boot, "boot is running, so the context must take its device");
         ctx.declare_libraries(&[SPEC]).unwrap();
         let built = adopt(SPEC.label, &combine(&SPEC, "")).expect("boot build succeeded");
+        assert!(is_spec_ready(&SPEC), "prewarmed spec must report ready after build completes");
         assert_eq!(built.psos.len(), 1);
 
         ctx.prewarm(&["boot_unit_fill"]).unwrap();
@@ -495,6 +507,7 @@ mod tests {
         };
         prewarm(&[BAD]);
         assert!(adopt(BAD.label, &combine(&BAD, "")).is_none(), "a failed build is never adopted");
+        assert!(!is_spec_ready(&BAD), "a failed build must never report ready");
         let mut ctx = MetalContext::empty().unwrap();
         ctx.declare_libraries(&[BAD]).unwrap();
         let err = ctx.prewarm(&["boot_unit_nothing"]).unwrap_err();

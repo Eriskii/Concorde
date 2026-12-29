@@ -90,8 +90,6 @@ const B3_ROOT: u32 = 1 << 3;
 const B3_IV: [u32; 8] =
     [0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19];
 
-const B3_MSG_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-
 #[inline(always)]
 fn b3_g(st: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
     st[a] = st[a].wrapping_add(st[b]).wrapping_add(mx);
@@ -116,6 +114,15 @@ fn b3_round(st: &mut [u32; 16], m: &[u32; 16]) {
     b3_g(st, 3, 4, 9, 14, m[14], m[15]);
 }
 
+#[inline(always)]
+fn b3_permute(m: [u32; 16]) -> [u32; 16] {
+    [
+        m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13],
+        m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8],
+    ]
+}
+
+#[inline(always)]
 fn b3_compress(cv: &[u32; 8], block_words: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
     let mut st = [
         cv[0],
@@ -136,16 +143,19 @@ fn b3_compress(cv: &[u32; 8], block_words: &[u32; 16], counter: u64, block_len: 
         flags,
     ];
     let mut m = *block_words;
-    for r in 0..7 {
-        b3_round(&mut st, &m);
-        if r < 6 {
-            let mut next = [0u32; 16];
-            for i in 0..16 {
-                next[i] = m[B3_MSG_PERM[i]];
-            }
-            m = next;
-        }
-    }
+    b3_round(&mut st, &m);
+    m = b3_permute(m);
+    b3_round(&mut st, &m);
+    m = b3_permute(m);
+    b3_round(&mut st, &m);
+    m = b3_permute(m);
+    b3_round(&mut st, &m);
+    m = b3_permute(m);
+    b3_round(&mut st, &m);
+    m = b3_permute(m);
+    b3_round(&mut st, &m);
+    m = b3_permute(m);
+    b3_round(&mut st, &m);
     for i in 0..8 {
         st[i] ^= st[i + 8];
         st[i + 8] ^= cv[i];
@@ -153,16 +163,39 @@ fn b3_compress(cv: &[u32; 8], block_words: &[u32; 16], counter: u64, block_len: 
     st
 }
 
+#[inline(always)]
 fn b3_first_8(words: [u32; 16]) -> [u32; 8] {
-    words[..8].try_into().unwrap()
+    [words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]]
 }
 
-fn b3_words_from_le(block: &[u8; B3_BLOCK_LEN]) -> [u32; 16] {
+#[inline(always)]
+fn b3_words_from_le(block: &[u8]) -> [u32; 16] {
+    debug_assert!(block.len() >= B3_BLOCK_LEN);
     let mut w = [0u32; 16];
-    for (dst, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
-        *dst = u32::from_le_bytes(chunk.try_into().unwrap());
+    for (i, dst) in w.iter_mut().enumerate() {
+        let off = i * 4;
+        *dst = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
     }
     w
+}
+
+/// Compresses one complete 1024-byte BLAKE3 chunk directly from `chunk` into its 8-word chaining value.
+#[inline]
+fn b3_hash_full_chunk(chunk: &[u8], counter: u64) -> [u32; 8] {
+    debug_assert_eq!(chunk.len(), B3_CHUNK_LEN);
+    let mut cv = B3_IV;
+    for b in 0..16 {
+        let words = b3_words_from_le(&chunk[b * B3_BLOCK_LEN..]);
+        let flags = if b == 0 {
+            B3_CHUNK_START
+        } else if b == 15 {
+            B3_CHUNK_END
+        } else {
+            0
+        };
+        cv = b3_first_8(b3_compress(&cv, &words, counter, B3_BLOCK_LEN as u32, flags));
+    }
+    cv
 }
 
 struct B3Output {
@@ -301,6 +334,58 @@ impl Blake3Hasher {
         self
     }
 
+    /// Parallel streaming update across `concorde_cpu::shared_pool()` for large inputs (`>= 64 KiB`),
+    /// producing bit-exact identical BLAKE3-256 digests to [`Blake3Hasher::update`].
+    ///
+    /// Must only be called from top-level code (not from inside a `shared_pool()` worker).
+    pub fn update_parallel(&mut self, mut input: &[u8]) -> &mut Self {
+        const PAR_MIN_BYTES: usize = 64 * B3_CHUNK_LEN;
+        const SLAB_CHUNKS: usize = 64;
+        if input.len() < PAR_MIN_BYTES || concorde_cpu::shared_pool().threads() <= 1 {
+            return self.update(input);
+        }
+        // Finish any partially filled chunk so the parallel region begins cleanly on a chunk boundary.
+        if self.chunk.len() > 0 {
+            let need = B3_CHUNK_LEN - self.chunk.len();
+            if need > 0 {
+                self.chunk.update(&input[..need]);
+                input = &input[need..];
+            }
+            if !input.is_empty() {
+                let cv = self.chunk.output().chaining_value();
+                let total_chunks = self.chunk.chunk_counter + 1;
+                self.add_chunk_cv(cv, total_chunks);
+                self.chunk = B3ChunkState::new(total_chunks);
+            }
+        }
+        if input.len() <= B3_CHUNK_LEN {
+            return self.update(input);
+        }
+        // Keep at least 1 trailing byte (up to 1024 bytes when aligned) for `self.chunk` so a final
+        // chunk is never prematurely pushed as non-root.
+        let full_chunks = (input.len() - 1) / B3_CHUNK_LEN;
+        let base_counter = self.chunk.chunk_counter;
+        let mut cvs = vec![[0u32; 8]; full_chunks];
+        let n_slabs = full_chunks.div_ceil(SLAB_CHUNKS);
+        let cvs_ptr = cvs.as_mut_ptr() as usize;
+        concorde_cpu::shared_pool().for_each_claimed(n_slabs, 0, |si| {
+            let lo = si * SLAB_CHUNKS;
+            let hi = (lo + SLAB_CHUNKS).min(full_chunks);
+            // SAFETY: `for_each_claimed` assigns each slab `si` to at most one worker, so `lo..hi` is disjoint.
+            let dst = unsafe { std::slice::from_raw_parts_mut((cvs_ptr as *mut [u32; 8]).add(lo), hi - lo) };
+            for (j, slot) in dst.iter_mut().enumerate() {
+                let c = lo + j;
+                let off = c * B3_CHUNK_LEN;
+                *slot = b3_hash_full_chunk(&input[off..off + B3_CHUNK_LEN], base_counter + c as u64);
+            }
+        });
+        for (c, cv) in cvs.into_iter().enumerate() {
+            self.add_chunk_cv(cv, base_counter + c as u64 + 1);
+        }
+        self.chunk = B3ChunkState::new(base_counter + full_chunks as u64);
+        self.update(&input[full_chunks * B3_CHUNK_LEN..])
+    }
+
     pub fn update_u32(&mut self, v: u32) -> &mut Self {
         self.update(&v.to_le_bytes())
     }
@@ -328,6 +413,15 @@ impl Blake3Hasher {
 pub fn blake3_hash(data: &[u8]) -> [u8; B3_OUT_LEN] {
     let mut h = Blake3Hasher::new();
     h.update(data);
+    h.finalize()
+}
+
+/// Computes the standard BLAKE3-256 digest of `data` in parallel across `concorde_cpu::shared_pool()`.
+///
+/// Must only be called from top-level code (not from inside a `shared_pool()` worker).
+pub fn blake3_hash_parallel(data: &[u8]) -> [u8; B3_OUT_LEN] {
+    let mut h = Blake3Hasher::new();
+    h.update_parallel(data);
     h.finalize()
 }
 
@@ -2028,5 +2122,35 @@ mod tests {
         let empty = MmapElasticTable::from_bytes(&empty_bytes).expect("empty table valid");
         assert!(empty.is_empty());
         assert_eq!(empty.get(42), None);
+    }
+
+    #[test]
+    fn blake3_parallel_matches_scalar_across_boundaries() {
+        let big_len = 512 * 1024 + 137;
+        let data: Vec<u8> = (0..big_len).map(|i: usize| ((i.wrapping_mul(131) ^ (i >> 5)) & 0xFF) as u8).collect();
+        for &len in &[0usize, 1, 63, 64, 1023, 1024, 1025, 65_535, 65_536, 65_537, 131_072, 262_144, big_len] {
+            assert_eq!(
+                blake3_hash_parallel(&data[..len]),
+                blake3_hash(&data[..len]),
+                "mismatch at len={len}"
+            );
+        }
+        // Unaligned prefix + parallel bulk payload + trailer (mirrors `.ccw` streaming layout).
+        for &prefix in &[0usize, 17, 128, 1023, 1024, 1025, 2500] {
+            for &tail in &[0usize, 8, 32, 1024] {
+                let mid = 200 * 1024 + 19;
+                let mut h_seq = Blake3Hasher::new();
+                h_seq.update(&data[..prefix]);
+                h_seq.update(&data[prefix..prefix + mid]);
+                h_seq.update(&data[prefix + mid..prefix + mid + tail]);
+
+                let mut h_par = Blake3Hasher::new();
+                h_par.update(&data[..prefix]);
+                h_par.update_parallel(&data[prefix..prefix + mid]);
+                h_par.update(&data[prefix + mid..prefix + mid + tail]);
+
+                assert_eq!(h_par.finalize(), h_seq.finalize(), "prefix={prefix} tail={tail}");
+            }
+        }
     }
 }

@@ -2466,13 +2466,39 @@ impl Emitter {
                     self.emit_sse_rr(Some(0x66), None, 0x6C, d, eff_h);
                 }
             }
-            X64Inst::VecRot32Imm { dst, src, ror_amt } => {
+            X64Inst::VecRot32Imm { dst, src, ror_amt, pshufb } => {
                 let (d, s) = (r(dst)?, r(src)?);
                 let k = ror_amt & 31;
                 if k == 0 {
                     if d != s {
                         self.emit_movaps_rr(d, s);
                     }
+                } else if pshufb && matches!(k, 8 | 24) {
+                    let (lo, hi) = if k == 8 {
+                        (0x0407_0605_0003_0201u64, 0x0C0F_0E0D_080B_0A09u64)
+                    } else {
+                        (0x0605_0407_0201_0003u64, 0x0E0D_0C0F_0A09_080Bu64)
+                    };
+                    if mf.features.has(super::X64Features::AVX) {
+                        // 1-insn non-destructive `vpshufb d, s, [rip + disp32]` (map 0F 38, pp=66, L=0).
+                        self.b(0xC4);
+                        self.b(((if d >= 8 { 0 } else { 1 }) << 7) | 0x62);
+                        self.b(((!s & 0x0F) << 3) | 0x01);
+                        self.b(0x00);
+                        self.b(((d & 7) << 3) | 5);
+                    } else {
+                        if d != s {
+                            self.emit_movaps_rr(d, s);
+                        }
+                        self.b(0x66);
+                        if d >= 8 {
+                            self.b(0x44);
+                        }
+                        self.slice(&[0x0F, 0x38, 0x00, ((d & 7) << 3) | 5]);
+                    }
+                    let disp_off = self.pc();
+                    self.i32(0);
+                    self.vec_consts.push(PendingVecConst { disp_off, lo, hi });
                 } else if k == 16 {
                     // Baseline SSE2 / AVX 32-bit lane rotate-by-16 (`[v]pshuflw d, s, 0xB1; [v]pshufhw d, d, 0xB1`).
                     if mf.features.has(super::X64Features::AVX) {
@@ -4125,7 +4151,10 @@ pub fn emit_fn_with_cold_split(mf: &X64Func, allow_cold_split: bool) -> Option<X
         for blk in &mf.blocks {
             for inst in &blk.insts {
                 match *inst {
-                    X64Inst::JmpTable { .. } | X64Inst::FltToInt { .. } | X64Inst::VecConst128 { .. } => {
+                    X64Inst::JmpTable { .. }
+                    | X64Inst::FltToInt { .. }
+                    | X64Inst::VecConst128 { .. }
+                    | X64Inst::VecRot32Imm { pshufb: true, .. } => {
                         has_unsupported = true;
                         break;
                     }

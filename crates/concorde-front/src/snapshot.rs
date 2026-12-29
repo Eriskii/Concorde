@@ -187,11 +187,11 @@ impl FrontSnapshot {
         ex.expand_header_types(&mut syn, opts.max_rounds)?;
         syntax_errors(&ex)?;
 
+        let mut used_gpu = false;
         if opts.bodies {
             let lazy = lazy_std_crates(opts, &ld, &map, ex.crates.len());
-            // Use CPU body parser in `capture_prefix` when no GPU is available or `lazy_std_bodies` is on; when a
-            // Metal device is ready and full bodies are requested, reuse the GPU body parser for maximum speed.
-            let gpu_pair = if !opts.lazy_std_bodies
+            // Use Metal GPU body parser when full bodies are requested OR non-std library crates are present.
+            let gpu_pair = if (!opts.lazy_std_bodies || !opts.libs.is_empty())
                 && concorde_cpu::Capabilities::global().has_gpu()
                 && !std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu")
             {
@@ -205,6 +205,7 @@ impl FrontSnapshot {
             } else {
                 None
             };
+            used_gpu = gpu_pair.is_some();
             let gpu = gpu_pair.as_ref().map(|(c, p)| (c, p));
             crate::bodies::expand_all_with_hook(&mut ex, &mut syn, gpu, None, None, 0, &[], None, &lazy, &mut || Ok(()))?;
             syntax_errors(&ex)?;
@@ -212,9 +213,12 @@ impl FrontSnapshot {
         missing_modules(&ld, &ex, None)?;
         unknown_names(&ex, opts.bodies, None)?;
         // Drain background body-parse drop threads (`early`/`deferred`/`late_gpu` Metal & `PageBuf` buffers) before
-        // tearing down `PageBuf` recycling.
+        // tearing down `PageBuf` recycling, and release `concorde-gpu.lock` before snapshot serialization.
         ex.join_bg_drops();
         drop(recycling);
+        if used_gpu {
+            concorde_gpu::release_lock_when_idle();
+        }
         if concorde_cpu::boot_done() {
             concorde_cpu::shared_pool().set_qos_others(concorde_cpu::after_boot());
         }
@@ -643,22 +647,77 @@ impl FrontSnapshot {
         let (mut ld, mut map, mut ex, _) = unpacked?;
         let extra_ld = extra_ld?;
         let mut syn = syn_res?;
+        if concorde_cpu::boot_done() {
+            syn.set_qos(concorde_cpu::after_boot());
+        }
         let prefix_ex_crates = ex.crates.len();
         let prefix_arena_len = self.header.prefix_arena_len as usize;
 
-        if let Some(ld_extra) = extra_ld {
+        let (extra_nodes, extra_toks) = if let Some(ld_extra) = extra_ld {
             load_syntax_errors(&ld_extra)?;
+            let dims = (ld_extra.n_nodes, ld_extra.n_tokens);
             merge_extra_into_prefix(&mut ld, &mut map, &mut ex, &ld_extra, extra_libs, user_opts)?;
+            dims
         } else {
             ex.mod_resolver = Some(ModResolver::new(adapt::mod_resolver(&ld)));
-        }
+            (0, 0)
+        };
         configure_extended(self, extra_libs, user_opts, &map, &mut ex);
 
-        let recycling = Recycling::start();
+        let prefix_bodies_ready =
+            self.header.bodies && (!self.header.lazy_std_bodies || user_opts.lazy_std_bodies);
+        let recycling = (!prefix_bodies_ready || extra_toks >= 65_536).then(Recycling::start);
+        let lazy = if user_opts.bodies { lazy_std_crates(user_opts, &ld, &map, ex.crates.len()) } else { Vec::new() };
+        let prefix_done_vec: Vec<bool> = (0..ex.crates.len()).map(|c| c < prefix_ex_crates).collect();
+        let done_before = prefix_bodies_ready.then_some((prefix_arena_len, prefix_done_vec.as_slice()));
+        let start_from = if prefix_bodies_ready { prefix_arena_len } else { 0 };
+        let want_gpu_parser = allow_gpu_bodies
+            && user_opts.bodies
+            && concorde_cpu::Capabilities::global().has_gpu()
+            && !std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu")
+            && (extra_toks >= crate::bodies::GPU_MIN_TOKENS || (!user_opts.lazy_std_bodies && !prefix_bodies_ready));
+        let gpu_pair = if want_gpu_parser {
+            if ex.crates.len() > prefix_ex_crates {
+                std::thread::scope(|s| {
+                    let h = s.spawn(|| ex.start_crates(prefix_ex_crates..ex.crates.len()));
+                    let gp = MetalContext::empty()
+                        .and_then(|mut ctx| {
+                            concorde_syntax::register(&mut ctx)?;
+                            let p = concorde_syntax::parse::Parser::new(&ctx)?;
+                            Ok((ctx, p))
+                        })
+                        .ok();
+                    h.join().expect("expander start_crates thread panicked");
+                    gp
+                })
+            } else {
+                MetalContext::empty()
+                    .and_then(|mut ctx| {
+                        concorde_syntax::register(&mut ctx)?;
+                        let p = concorde_syntax::parse::Parser::new(&ctx)?;
+                        Ok((ctx, p))
+                    })
+                    .ok()
+            }
+        } else {
+            if ex.crates.len() > prefix_ex_crates {
+                ex.start_crates(prefix_ex_crates..ex.crates.len());
+            }
+            None
+        };
+        let mut early = match &gpu_pair {
+            Some((ctx, p)) => crate::early::Early::start_filtered_from(&ex, (ctx, p), start_from, &lazy, done_before)?,
+            None => None,
+        };
         let mut rounds = self.header.rounds as usize;
         if ex.crates.len() > prefix_ex_crates {
-            ex.start_crates(prefix_ex_crates..ex.crates.len());
-            rounds += ex.run(&mut syn, user_opts.max_rounds)?;
+            let first = user_opts.max_rounds > 0 && ex.round(&mut syn)?.is_some();
+            if let Some(e) = early.as_mut() {
+                e.start_cpu(&syn);
+            }
+            if first {
+                rounds += 1 + ex.run(&mut syn, user_opts.max_rounds.saturating_sub(1))?;
+            }
             ex.expand_header_types(&mut syn, user_opts.max_rounds)?;
         }
         let harness_crate = match user_opts.harness {
@@ -667,34 +726,14 @@ impl FrontSnapshot {
         };
         syntax_errors(&ex)?;
         if user_opts.bodies {
-            let lazy = lazy_std_crates(user_opts, &ld, &map, ex.crates.len());
-            let prefix_done_vec: Vec<bool> = (0..ex.crates.len()).map(|c| c < prefix_ex_crates).collect();
-            let prefix_bodies_ready =
-                self.header.bodies && (!self.header.lazy_std_bodies || user_opts.lazy_std_bodies);
-            let done_before = prefix_bodies_ready.then_some((prefix_arena_len, prefix_done_vec.as_slice()));
-            let start_from = if prefix_bodies_ready { prefix_arena_len } else { 0 };
-            let gpu_pair = if allow_gpu_bodies
-                && !user_opts.lazy_std_bodies
-                && concorde_cpu::Capabilities::global().has_gpu()
-                && !std::env::var("CONCORDE_BODY_PARSE").is_ok_and(|v| v == "cpu")
-            {
-                MetalContext::empty()
-                    .and_then(|mut ctx| {
-                        concorde_syntax::register(&mut ctx)?;
-                        let p = concorde_syntax::parse::Parser::new(&ctx)?;
-                        Ok((ctx, p))
-                    })
-                    .ok()
-            } else {
-                None
-            };
             let gpu = gpu_pair.as_ref().map(|(c, p)| (c, p));
+            let room = (extra_toks >= 32_768).then_some((extra_toks / 2, extra_nodes * 2));
             crate::bodies::expand_all_with_hook(
                 &mut ex,
                 &mut syn,
                 gpu,
-                None,
-                None,
+                early,
+                room,
                 start_from,
                 &[],
                 done_before,
@@ -702,16 +741,24 @@ impl FrontSnapshot {
                 &mut || Ok(()),
             )?;
             syntax_errors(&ex)?;
+        } else {
+            drop(early);
         }
+        let used_gpu = gpu_pair.is_some();
+        drop(gpu_pair);
+        drop(prefix_done_vec);
         missing_modules(&ld, &ex, None)?;
         unknown_names(&ex, user_opts.bodies, None)?;
         if let Some(krate) = harness_crate {
             ex.clean_entry_points(krate);
         }
         // Drain background body-parse drop threads (`early`/`deferred`/`late_gpu` Metal & `PageBuf` buffers) before
-        // tearing down `PageBuf` recycling.
+        // tearing down `PageBuf` recycling, and release `concorde-gpu.lock` before snapshot serialization / disk I/O.
         ex.join_bg_drops();
         drop(recycling);
+        if used_gpu {
+            concorde_gpu::release_lock_when_idle();
+        }
         Ok((ld, map, ex, rounds))
     }
 }

@@ -190,6 +190,7 @@ fn generate(
     g.find_fixed(&seen);
     g.unordered_rev = p.search.is_none()
         && g.ivs.is_empty()
+        && p.bundles.is_empty()
         && !p.reds.is_empty()
         && p.reds
             .iter()
@@ -458,7 +459,9 @@ fn preheader(f: &SsaFn, p: &Plan, preds: &[Vec<BlockId>]) -> Result<(Option<Bloc
     if outside.iter().any(|&b| unwinds(b)) {
         return Err("a loop at a landing pad");
     }
-    let only = outside.len() == 1 && matches!(f.blocks[outside[0].index()].term, Terminator::Jump(_));
+    let only = outside.len() == 1
+        && matches!(f.blocks[outside[0].index()].term, Terminator::Jump(_))
+        && !f.blocks[outside[0].index()].insts.iter().any(|i| matches!(i, Inst::Call(c) if c.lpad.is_some()));
     Ok((only.then(|| outside[0]), outside))
 }
 
@@ -1531,7 +1534,12 @@ impl<'a> Gen<'a> {
     fn offset(&self, a: &Access, k: u32) -> i32 {
         let size = a.elem.bits() as i64 / 8;
         (match a.stride {
-            Stride::Next(true) => a.off - (k as i64 + 1) * 16 + size,
+            Stride::Next(true) => {
+                // Under `unordered_rev` (`Reverse` skipped), load chunks in ascending address order so lane `j`
+                // corresponds to ascending elements across all widths AND matches `tail()`'s `0..left` mask!
+                let idx = if self.unordered_rev { self.parts(a.elem).saturating_sub(1 + k) } else { k };
+                a.off - (idx as i64 + 1) * 16 + size
+            }
             _ => a.off + k as i64 * 16,
         }) as i32
     }

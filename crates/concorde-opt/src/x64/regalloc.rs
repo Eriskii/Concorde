@@ -2161,6 +2161,11 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
             remat_def[v],
             Some(RematDef::MovImm { is64, val }) if !is_small_imm32(val, is64)
         );
+        // Pin high-reuse 10-byte `movabs` constants (>= 4 loop uses, e.g. `blake3::hash4` 32x mask) against
+        // blind eviction by low-weight temps; if still evicted by density weight, `remat_def[v]` still remats!
+        let pin_hot_movabs = is_movabs_remat
+            && max_use_loop_depth[v] >= 1
+            && raw_weight[v] >= 4.0 * 64.0f64.powi(max_use_loop_depth[v].min(4) as i32);
         let iv = Interval {
             vreg: v as u32,
             class: mf.vreg_class[v],
@@ -2171,7 +2176,7 @@ pub fn allocate_with_reserved(mf: &mut X64Func, reserved_gpr_mask: u16, pinned_s
             weight,
             crosses_call: xcall,
             used_in_hot: used_in_hot[v],
-            is_remat: remat_def[v].is_some(),
+            is_remat: remat_def[v].is_some() && !pin_hot_movabs,
             // Only 10-byte loop-invariant `movabs` constants in non-frameless functions justify dirtying a fresh
             // callee-saved GPR (`push`/`pop` stack ops); small constants reuse free caller/already-dirty regs only!
             in_loop: max_use_loop_depth[v] >= 1 && is_movabs_remat && (mf.has_calls || mf.uses_fp),
@@ -2967,6 +2972,7 @@ struct RewriteCx<'a> {
     avoid_gpr_mask: u16,
     avoid_xmm_mask: u16,
     avoid_scratch_gpr: bool,
+    avoid_scratch_xmm: bool,
     scratch_gpr_free: bool,
     scratch_xmm_free: bool,
     emer_gpr_cnt: u32,
@@ -3042,6 +3048,7 @@ impl<'a> RewriteCx<'a> {
             avoid_gpr_mask,
             avoid_xmm_mask,
             avoid_scratch_gpr,
+            avoid_scratch_xmm,
             scratch_gpr_free: !avoid_scratch_gpr,
             scratch_xmm_free: !avoid_scratch_xmm,
             emer_gpr_cnt: 0,
@@ -3261,6 +3268,25 @@ impl<'a> RewriteCx<'a> {
             self.post_store.push(X64Inst::Store {
                 src: phys,
                 size: X64MemSize::U64,
+                mem: X64Mem::Spill { off },
+            });
+            return phys;
+        }
+        self.w(v)
+    }
+
+    /// XMM counterpart of [`Self::w_reuse_scratch`] for ops whose encoding reads `src` before overwriting `dst`
+    /// and never needs `SCRATCH_XMM` internally (e.g. SSSE3 `pshufb` / `pshuflw+pshufhw` `VecRot32Imm`).
+    fn w_reuse_scratch_xmm(&mut self, v: X64Reg) -> X64Reg {
+        if let Loc::Spill(off) = loc_of(v, self.alloc)
+            && self.class_of(v) == X64RegClass::Xmm
+            && !self.avoid_scratch_xmm
+        {
+            self.scratch_xmm_free = false;
+            let phys = X64Reg::phys(SCRATCH_XMM);
+            self.post_store.push(X64Inst::Store {
+                src: phys,
+                size: X64MemSize::V128,
                 mem: X64Mem::Spill { off },
             });
             return phys;
@@ -4099,9 +4125,14 @@ fn rewrite_inst(
                 X64Inst::VecUnpackLo64 { dst: d, lo: d, hi: h_phys }
             }
         }
-        X64Inst::VecRot32Imm { dst, src, ror_amt } => {
+        X64Inst::VecRot32Imm { dst, src, ror_amt, pshufb } => {
             let s = cx.r(src);
-            X64Inst::VecRot32Imm { dst: cx.w(dst), src: s, ror_amt }
+            let d = if pshufb || (ror_amt & 31) == 16 || (ror_amt & 31) == 0 {
+                cx.w_reuse_scratch_xmm(dst)
+            } else {
+                cx.w(dst)
+            };
+            X64Inst::VecRot32Imm { dst: d, src: s, ror_amt, pshufb }
         }
 
         // ---- Calls & Control Flow ----

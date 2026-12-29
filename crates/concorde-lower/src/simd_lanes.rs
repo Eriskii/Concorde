@@ -266,6 +266,22 @@ impl Fx<'_, '_, '_> {
                 self.b.imm(OP_SHLI, TY_I64, b_hi_sh, b_hi, 8);
                 self.b.bin_new(OP_OR, TY_I64, b_lo, b_hi_sh)
             }
+            (1, 32) => {
+                let swar16 = |fx: &mut Self, base: u32| -> Slot {
+                    let lo = fx.ld(m.at(base), TY_I64);
+                    let hi = fx.ld(m.at(base + 8), TY_I64);
+                    let b_lo = bitmask_u8x8(fx, lo);
+                    let b_hi = bitmask_u8x8(fx, hi);
+                    let b_hi_sh = fx.tmp(TY_I64);
+                    fx.b.imm(OP_SHLI, TY_I64, b_hi_sh, b_hi, 8);
+                    fx.b.bin_new(OP_OR, TY_I64, b_lo, b_hi_sh)
+                };
+                let lo16 = swar16(self, 0);
+                let hi16 = swar16(self, 16);
+                let hi16_sh = self.tmp(TY_I64);
+                self.b.imm(OP_SHLI, TY_I64, hi16_sh, hi16, 16);
+                self.b.bin_new(OP_OR, TY_I64, lo16, hi16_sh)
+            }
             (2, 4) => {
                 let w = self.ld(m, TY_I64);
                 bitmask_u16x4(self, w)

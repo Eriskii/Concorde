@@ -682,6 +682,26 @@ fn map_icmp_op(op: SsaICmpOp) -> (SuperOp, bool) {
     }
 }
 
+/// Computes function-wide SSA value use counts across all blocks and terminators of `f`.
+fn compute_fn_use_counts(f: &SsaFnView) -> Vec<u32> {
+    let mut counts = vec![0u32; f.val_tys.len()];
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            inst.for_each_use(|u| {
+                if let Some(c) = counts.get_mut(u.0 as usize) {
+                    *c = c.saturating_add(1);
+                }
+            });
+        }
+        for &u in &blk.term_uses {
+            if let Some(c) = counts.get_mut(u.0 as usize) {
+                *c = c.saturating_add(1);
+            }
+        }
+    }
+    counts
+}
+
 /// Extracts and deduplicates hot-loop-prioritized scalar & 128-bit NEON DAG cones up to `max_ops`
 /// (clamped to `2..=MAX_SUPER_OPS`) across `fns`, sorted by descending `(max_loop_depth, total_weight)`.
 pub fn extract_hot_cones(
@@ -706,8 +726,9 @@ pub fn extract_hot_cones(
                 if f.is_cold {
                     continue;
                 }
+                let fn_uses = compute_fn_use_counts(f);
                 for blk in &f.blocks {
-                    extract_block_cones(f, blk, max_ops, cost_model, &mut local_by_key, &mut local_cones);
+                    extract_block_cones(f, blk, &fn_uses, max_ops, cost_model, &mut local_by_key, &mut local_cones);
                 }
             }
             *slots[ci].lock().unwrap_or_else(|e| e.into_inner()) = local_cones;
@@ -733,8 +754,9 @@ pub fn extract_hot_cones(
             if f.is_cold {
                 continue;
             }
+            let fn_uses = compute_fn_use_counts(f);
             for blk in &f.blocks {
-                extract_block_cones(f, blk, max_ops, cost_model, &mut by_key, &mut cones);
+                extract_block_cones(f, blk, &fn_uses, max_ops, cost_model, &mut by_key, &mut cones);
             }
         }
     }
@@ -757,6 +779,7 @@ pub fn extract_hot_cones(
 fn extract_block_cones(
     f: &SsaFnView,
     blk: &SsaBlockView,
+    fn_uses: &[u32],
     max_ops: usize,
     cost_model: AppleCostModel,
     by_key: &mut FxMap<u64, usize>,
@@ -835,7 +858,7 @@ fn extract_block_cones(
 
         // BFS backward from `root_idx` collecting a pure intra-block DAG cone up to `max_ops` ops & `MAX_SUPER_INPUTS` inputs.
         let Some((prog, live_ins, covered)) =
-            grow_cone(f, blk, root_idx, cone_ty, max_ops, &def_idx, &known_consts)
+            grow_cone(f, blk, root_idx, cone_ty, max_ops, &def_idx, &known_consts, &use_count, fn_uses)
         else {
             continue;
         };
@@ -1296,6 +1319,11 @@ fn node_super_ops(node: &SsaNode) -> usize {
     }
 }
 
+fn is_cheap_clone_node(n: &SsaNode) -> bool {
+    matches!(n, SsaNode::Const { .. } | SsaNode::Const128 { .. } | SsaNode::Copy { .. })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn grow_cone(
     f: &SsaFnView,
     blk: &SsaBlockView,
@@ -1304,7 +1332,14 @@ fn grow_cone(
     max_ops: usize,
     def_idx: &FxMap<SsaVal, usize>,
     known_consts: &FxMap<SsaVal, u64>,
+    blk_uses: &FxMap<SsaVal, u32>,
+    fn_uses: &[u32],
 ) -> Option<(SuperProg, Vec<SsaVal>, Vec<usize>)> {
+    let total_uses = |u: SsaVal| -> u32 {
+        let fu = fn_uses.get(u.0 as usize).copied().unwrap_or(0);
+        let bu = blk_uses.get(&u).copied().unwrap_or(0);
+        fu.max(bu)
+    };
     // Wave 114: Track exact `SuperInst` count (`est_ops <= cap <= MAX_SUPER_OPS`) AND atomically pair every
     // `SsaNode::Select` with its same-block `ICmp`/`ICmpImm` `cond` (stopping cleanly before pulling a `Select`
     // whose narrow `I8` `cond` is cross-block/unliftable) so multi-node `clamp`, 3-way `Ord::cmp`, `saturating_*`,
@@ -1340,6 +1375,13 @@ fn grow_cone(
             }
             let Some(&di) = def_idx.get(&u) else { return };
             if selected.contains(&di) || !can_lift_node(&blk.insts[di], cone_ty, known_consts) {
+                return;
+            }
+            // Wave 133 (`#3972` `hashbrown` 1.34× -> 0.96× fix): Never cross a non-cheap value that has
+            // any cross-block live-out use (`fn_uses[u] > blk_uses[u]`) — cloning it inside a rewritten cone
+            // would duplicate the entire live-out chain (e.g. `rbit;clz;lsr;add;and;shl;sub` twice per probe!).
+            let bu = blk_uses.get(&u).copied().unwrap_or(0);
+            if !is_cheap_clone_node(&blk.insts[di]) && total_uses(u) > bu {
                 return;
             }
             // Wave 110: Never pull a width-changing `ZExt`/`SExt`/`Trunc` into `selected` when its `src`
@@ -1393,6 +1435,59 @@ fn grow_cone(
             }
         });
     }
+    // Wave 133 (`#3972`): Iteratively prune any non-root, non-cheap node whose SSA value has uses OUTSIDE
+    // `selected` (preserving intra-cone diamonds while forbidding external multi-use chain duplication!).
+    // Keep narrow `I8` `Select` conditions paired with their `Select` (drop the `Select` too if its narrow cond
+    // has external uses), and finally drop any unreachable orphaned nodes no longer feeding `root_idx`.
+    loop {
+        let mut cone_uses: FxMap<SsaVal, u32> = FxMap::default();
+        let mut narrow_cond_vals: FxSet<SsaVal> = FxSet::default();
+        for &idx in &selected {
+            blk.insts[idx].for_each_use(|u| {
+                *cone_uses.entry(u).or_insert(0) += 1;
+            });
+            if let SsaNode::Select { cond, .. } = blk.insts[idx]
+                && f.val_tys.get(cond.0 as usize).copied().and_then(SsaTy::to_super) != Some(cone_ty)
+            {
+                narrow_cond_vals.insert(cond);
+            }
+        }
+        let mut removed = false;
+        selected.retain(|&idx| {
+            if idx == root_idx || is_cheap_clone_node(&blk.insts[idx]) {
+                return true;
+            }
+            let Some(d) = blk.insts[idx].dst() else { return true };
+            if narrow_cond_vals.contains(&d) {
+                return true;
+            }
+            let in_cone = cone_uses.get(&d).copied().unwrap_or(0);
+            if total_uses(d) > in_cone {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if !removed {
+            break;
+        }
+    }
+    // Drop any nodes orphaned after pruning an intermediate multi-use node so `selected` stays a connected root DAG.
+    let mut keep_set: FxSet<usize> = FxSet::default();
+    let mut work: Vec<usize> = vec![root_idx];
+    keep_set.insert(root_idx);
+    while let Some(cur) = work.pop() {
+        blk.insts[cur].for_each_use(|u| {
+            if let Some(&di) = def_idx.get(&u)
+                && selected.contains(&di)
+                && keep_set.insert(di)
+            {
+                work.push(di);
+            }
+        });
+    }
+    selected.retain(|idx| keep_set.contains(idx));
     if selected.len() < 2 {
         return None;
     }
@@ -3733,6 +3828,10 @@ pub fn run_portfolio_live_with_engines(
     engines: &mut ConcretePortfolioEngines,
 ) -> (Vec<SsaConePatch>, PortfolioStats) {
     let enable_epath = cfg.enable_epath;
+    let epath_deadline = match cfg.budget {
+        BudgetSpec::Duration(d) => Instant::now() + d.min(Duration::from_millis(50)),
+        _ => Instant::now() + Duration::from_millis(50),
+    };
     let long_run = (cfg.budget == BudgetSpec::Infinite && cfg.cycles.is_none())
         || matches!(cfg.budget, BudgetSpec::Duration(d) if d >= Duration::from_secs(5));
     let stop_flag = AtomicBool::new(false);
@@ -3745,8 +3844,16 @@ pub fn run_portfolio_live_with_engines(
         runner.run_parallel(fns, engines, if long_run { Some(&stop_flag) } else { None });
     if enable_epath {
         let eopts = crate::epath::EPathCfgOpts::default();
+        let mut epath_visited = 0usize;
         for f in fns {
+            if epath_visited >= 256
+                || crate::lemma_db::stop_requested()
+                || Instant::now() >= epath_deadline
+            {
+                break;
+            }
             if !f.is_cold && f.blocks.len() >= 2 && f.blocks.iter().any(|b| b.loop_depth >= 1) {
+                epath_visited += 1;
                 let nb = f.blocks.len();
                 let mut succs = Vec::with_capacity(nb);
                 for (bi, blk) in f.blocks.iter().enumerate() {
@@ -7674,5 +7781,90 @@ mod tests {
         assert!(!fast_o3_proof_timed_out(&orig, &cand));
         record_fast_o3_proof_timeout(&orig, &cand);
         assert!(fast_o3_proof_timed_out(&orig, &cand));
+    }
+
+    #[test]
+    fn wave133_no_cross_block_live_out_cone_duplication() {
+        // Exact `#3972` `hashbrown` regression: `v6 = sub(ctrl, shl(and(add(lsr(clz(rbit(m)), 3), pos), mask), 4))`
+        // is live-out to `bb1` (`v8 = add(v6, -8)`), while `bb0` also computes `v7 = sub(v6, 16)`.
+        // `grow_cone` rooted at `v7` must NEVER absorb the live-out `v6` chain (which would duplicate
+        // `rbit..sub` twice per probe!), while `v6` itself STILL extracts cleanly as its own shared cone root!
+        let f = SsaFnView {
+            func_id: 77,
+            is_cold: false,
+            call_heat: 8,
+            val_tys: vec![SsaTy::I64; 12],
+            blocks: vec![
+                SsaBlockView {
+                    block_id: 0,
+                    loop_depth: 1,
+                    insts: vec![
+                        SsaNode::IntUn { dst: SsaVal(3), ty: SsaTy::I64, op: SsaUnOp::Rbit, src: SsaVal(0) },
+                        SsaNode::IntUn { dst: SsaVal(4), ty: SsaTy::I64, op: SsaUnOp::Clz, src: SsaVal(3) },
+                        SsaNode::IntBinImm {
+                            dst: SsaVal(5),
+                            ty: SsaTy::I64,
+                            op: SsaBinOp::LShr,
+                            lhs: SsaVal(4),
+                            imm: 3,
+                        },
+                        SsaNode::IntBin {
+                            dst: SsaVal(6),
+                            ty: SsaTy::I64,
+                            op: SsaBinOp::And,
+                            lhs: SsaVal(5),
+                            rhs: SsaVal(1),
+                        },
+                        SsaNode::IntBinImm {
+                            dst: SsaVal(7),
+                            ty: SsaTy::I64,
+                            op: SsaBinOp::Sub,
+                            lhs: SsaVal(6),
+                            imm: 16,
+                        },
+                    ],
+                    term_uses: vec![SsaVal(7)],
+                },
+                SsaBlockView {
+                    block_id: 1,
+                    loop_depth: 1,
+                    insts: vec![
+                        SsaNode::IntBinImm {
+                            dst: SsaVal(8),
+                            ty: SsaTy::I64,
+                            op: SsaBinOp::Add,
+                            lhs: SsaVal(6),
+                            imm: -8i64 as u64,
+                        },
+                        SsaNode::IntBin {
+                            dst: SsaVal(9),
+                            ty: SsaTy::I64,
+                            op: SsaBinOp::Add,
+                            lhs: SsaVal(8),
+                            rhs: SsaVal(2),
+                        },
+                    ],
+                    term_uses: vec![SsaVal(9)],
+                },
+            ],
+        };
+        let cones = extract_hot_cones(&[f], 16, AppleCostModel::new(false));
+        // No cone rooted at `v7` (`root_val == SsaVal(7)`) may cover `v6` (`inst_idx 3`) or `rbit` (`inst_idx 0`)!
+        for cone in &cones {
+            for site in &cone.sites {
+                if site.root_val == SsaVal(7) {
+                    assert!(
+                        !site.covered_insts.contains(&3) && !site.covered_insts.contains(&0),
+                        "cone rooted at v7 must NOT absorb cross-block live-out v6 chain: {:?}",
+                        site.covered_insts
+                    );
+                }
+            }
+        }
+        // And `v6` itself MUST still extract as its own single shared cone (`rbit -> clz -> lsr -> and`)!
+        assert!(
+            cones.iter().any(|c| c.sites.iter().any(|s| s.root_val == SsaVal(6) && s.covered_insts.len() == 4)),
+            "shared live-out chain rooted at v6 should still extract once as its own cone: {cones:?}"
+        );
     }
 }

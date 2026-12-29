@@ -162,6 +162,46 @@ fn order_blocks_with_cold_and_profile(
             }
         }
     }
+    // Wave 133 (`P2-1`): PGO-guided intra-function cold-arm splitting for hot profiled functions.
+    // When a hot function with strong sample evidence has a 0-sample non-loop arm guarded by a
+    // >= 97% hot sibling branch, mark that cold arm `soft_cold` so `emit_a64` splits it into
+    // `__TEXT,__text_cold`, keeping the hot L1i/iTLB working set compact!
+    if let Some(prof) = profile
+        && !fn_names.is_empty()
+        && prof.is_hot_func(&f.name)
+        && prof.func(&f.name).is_some_and(|fp| {
+            fp.total_samples >= 16 || (!prof.is_sample_based() && fp.entry_count >= 20)
+        })
+        && let Some(inferred) = prof.infer_cfg_profile(f, fn_names, imports)
+    {
+        for bi in 1..n {
+            if hard_cold[bi] || soft_cold[bi] || f.blocks[bi].loop_depth > 0 {
+                continue;
+            }
+            if inferred.block_weights.get(bi).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            if preds[bi].len() != 1 {
+                continue;
+            }
+            let pbi = preds[bi][0];
+            let Some(then_pm) = inferred.cond_then_probs.get(pbi).copied().flatten() else {
+                continue;
+            };
+            let is_pgo_cold_edge = match f.blocks[pbi].term {
+                Terminator::BrIf { then_bb, else_bb, .. }
+                | Terminator::BrICmp { then_bb, else_bb, .. }
+                | Terminator::BrICmpImm { then_bb, else_bb, .. } => {
+                    (then_bb.index() == bi && then_pm <= 30)
+                        || (else_bb.index() == bi && then_pm >= 970)
+                }
+                _ => false,
+            };
+            if is_pgo_cold_edge {
+                soft_cold[bi] = true;
+            }
+        }
+    }
     // Tier 1: Backward-propagate `hard_cold` (multi-block panic formatting setup chains ending in `Trap`).
     loop {
         let mut changed = false;
@@ -869,12 +909,50 @@ pub(crate) fn compute_func_order_with_ranges(
     compute_func_order_with_ranges_and_profile(fns, m, fn_ranges_hint, active.as_deref())
 }
 
+/// Computes `m.func_order` and marks profiled PGO hot+warm prefix functions with
+/// [`concorde_codegen::ir::FN_HINT_PGO_HOT`] so `concorde-codegen`'s post-ICF `native.rs`
+/// layout preserves our exact Stage-4 ExtTSP Hot Ribbon verbatim at the front of `__TEXT,__text`
+/// and protects profiled-hot helpers (e.g. hot `drop_glue`/`reserve_rehash`) from `__text_cold`!
+pub(crate) fn apply_func_order_with_ranges(
+    fns: &[Option<SsaFn>],
+    m: &mut ModuleBuf,
+    fn_ranges_hint: Option<&[(u32, u32)]>,
+) {
+    let active = crate::pgo_profile::active_profile();
+    apply_func_order_with_ranges_and_profile(fns, m, fn_ranges_hint, active.as_deref());
+}
+
+fn apply_func_order_with_ranges_and_profile(
+    fns: &[Option<SsaFn>],
+    m: &mut ModuleBuf,
+    fn_ranges_hint: Option<&[(u32, u32)]>,
+    profile: Option<&crate::pgo_profile::ProfileData>,
+) {
+    let (order, pgo_hot_n) =
+        compute_func_order_with_ranges_and_profile_counted(fns, m, fn_ranges_hint, profile);
+    if pgo_hot_n > 0 {
+        for &fid in &order[..pgo_hot_n.min(order.len())] {
+            m.set_fn_hint(fid, concorde_codegen::ir::FN_HINT_PGO_HOT);
+        }
+    }
+    m.func_order = order;
+}
+
 fn compute_func_order_with_ranges_and_profile(
     fns: &[Option<SsaFn>],
     m: &ModuleBuf,
     fn_ranges_hint: Option<&[(u32, u32)]>,
     profile: Option<&crate::pgo_profile::ProfileData>,
 ) -> Vec<u32> {
+    compute_func_order_with_ranges_and_profile_counted(fns, m, fn_ranges_hint, profile).0
+}
+
+fn compute_func_order_with_ranges_and_profile_counted(
+    fns: &[Option<SsaFn>],
+    m: &ModuleBuf,
+    fn_ranges_hint: Option<&[(u32, u32)]>,
+    profile: Option<&crate::pgo_profile::ProfileData>,
+) -> (Vec<u32>, usize) {
     // Greedy hottest-edge C³ clusters up to 32 KiB (2 Apple Silicon 16 KiB iTLB pages, maximizing 192 KiB L1i
     // pure-hot density!) with 3-hop PageRank call-graph heat propagation so hot caller↔callee chains (`intern_ty <->
     // Sharded::lock`, `mk_args`, `mk_type_list`, `writeback`, `RawTable::find`) pack tightly at the front of `__TEXT.__text`!
@@ -884,10 +962,10 @@ fn compute_func_order_with_ranges_and_profile(
 
     let n = m.n_funcs;
     if n == 0 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     if n == 1 {
-        return vec![0];
+        return (vec![0], 0);
     }
 
     // 1. Classify cold (Tier 3: panics/aborts/grow/contended) and warm-cold (Tier 2: diagnostics/lint/pretty/Debug)
@@ -1056,10 +1134,10 @@ fn compute_func_order_with_ranges_and_profile(
     // first `2 MiB` superpage of `__TEXT.__text`) whenever `profile` matches functions in `m`.
     if let Some(prof) = profile
         && !prof.is_empty()
-        && let Some(pgo_order) =
+        && let Some((pgo_order, pgo_hot_n)) =
             compute_pgo_hot_ribbon_order(m, prof, &adj, &est_bytes, &is_cold, &is_warm_cold)
     {
-        return pgo_order;
+        return (pgo_order, pgo_hot_n);
     }
 
     // 3. Separate incoming fan-in demand (`in_callers`, `in_loop_callers`, `in_weight`) from outgoing call weight
@@ -1403,7 +1481,7 @@ fn compute_func_order_with_ranges_and_profile(
     }
 
     debug_assert_eq!(order.len(), n);
-    order
+    (order, 0)
 }
 
 /// Evaluates the ExtTSP (Extended Traveling Salesman Problem) call-proximity score for a
@@ -1459,7 +1537,7 @@ fn compute_pgo_hot_ribbon_order(
     est_bytes: &[u64],
     is_cold: &[bool],
     is_warm_cold: &[bool],
-) -> Option<Vec<u32>> {
+) -> Option<(Vec<u32>, usize)> {
     const MAX_PGO_CLUSTER_BYTES: u64 = 64 * 1024;
     const MAX_PGO_CLUSTER_FUNCS: usize = 128;
     const SUPERPAGE_BYTES: u64 = 2 * 1024 * 1024;
@@ -1467,28 +1545,57 @@ fn compute_pgo_hot_ribbon_order(
     let n = m.n_funcs;
     let entry_u32 = m.entry_func;
     let mut name_to_fid: FxMap<u64, Vec<u32>> = FxMap::default();
+    let mut stripped_to_fid: FxMap<u64, Vec<u32>> = FxMap::default();
     name_to_fid.reserve(n);
+    stripped_to_fid.reserve(n);
     for (fid, name) in m.names.iter().enumerate().take(n) {
         if !name.is_empty() {
             let h = crate::pgo_profile::fn_name_hash(name);
             name_to_fid.entry(h).or_default().push(fid as u32);
+            let sh = crate::pgo_profile::stripped_fn_name_hash(name);
+            stripped_to_fid.entry(sh).or_default().push(fid as u32);
         }
     }
 
-    let mut pgo_samples = vec![0u64; n];
+    let sample_self_mode = prof.is_sample_based();
+    let mut pgo_self = vec![0u64; n];
+    let mut pgo_incl = vec![0u64; n];
     let mut pgo_heat = vec![0u64; n];
     let mut matched = 0usize;
+    let mut exact_matches = 0usize;
+    let mut stripped_matches = 0usize;
     for fid in 0..n {
         let name = m.names.get(fid).map(|s| s.as_ref()).unwrap_or("");
         if name.is_empty() {
             continue;
         }
-        if let Some(fp) = prof.func(name) {
-            let s = fp.entry_count.max(fp.total_samples);
-            if s > 0 {
-                pgo_samples[fid] = s;
-                pgo_heat[fid] = s.saturating_add(fp.miss_samples.saturating_mul(2));
+        if let Some((fp, is_exact)) = prof.func_match_kind(name) {
+            let dup_cnt = if is_exact {
+                let h = crate::pgo_profile::fn_name_hash(name);
+                name_to_fid.get(&h).map_or(1, Vec::len)
+            } else {
+                let sh = crate::pgo_profile::stripped_fn_name_hash(name);
+                stripped_to_fid.get(&sh).map_or(1, Vec::len)
+            };
+            // Prevent un-specialized local-symbol collisions (e.g. 40+ identical `Copied::try_fold`
+            // monomorphizations sharing one mangled name) from flooding the Tier-0 Hot Ribbon!
+            let self_s = if dup_cnt > 2 { 0 } else { fp.total_samples / (dup_cnt as u64).max(1) };
+            let incl_s = fp.entry_count.max(fp.total_samples) / (dup_cnt as u64).max(1);
+            if incl_s > 0 || self_s > 0 {
+                pgo_self[fid] = self_s;
+                pgo_incl[fid] = incl_s.max(self_s);
+                let base_heat = if sample_self_mode {
+                    if self_s > 0 { self_s } else { 1 }
+                } else {
+                    incl_s.max(self_s)
+                };
+                pgo_heat[fid] = base_heat.saturating_add(fp.miss_samples.saturating_mul(2));
                 matched += 1;
+                if is_exact {
+                    exact_matches += 1;
+                } else {
+                    stripped_matches += 1;
+                }
             }
         }
     }
@@ -1496,27 +1603,48 @@ fn compute_pgo_hot_ribbon_order(
         return None;
     }
 
-    // 1. Classify into 4 strict PGO tiers:
-    //    Tier 0 = hot ribbon (`>= hot_threshold_samples`, never demoted by static heuristics),
-    //    Tier 1 = warm profiled (`0 < samples < hot_threshold_samples`),
-    //    Tier 2 = unprofiled non-cold,
-    //    Tier 3 = structurally cold (`is_cold[fid]`).
-    let hot_cut = prof.hot_threshold_samples.max(1);
-    let mut tier = vec![2u8; n];
+    // 1. Classify into 5 strict PGO tiers:
+    //    Tier 0 = hot ribbon (exclusive self samples >= `hot_cut` under sample-based profiles,
+    //             never polluted by `0 self | high incl` 1-shot wrappers or multi-copy ambiguous names),
+    //    Tier 1 = warm profiled (`0 < samples < hot_cut`, or active call-tree wrappers),
+    //    Tier 2 = 1-hop static direct callees of Tier-0 hot functions (keeps hot->unprofiled calls close!),
+    //    Tier 3 = unprofiled non-cold (module co-located),
+    //    Tier 4 = structurally cold (`is_cold[fid]`).
+    let hot_cut = if sample_self_mode {
+        prof.hot_threshold_samples.max(2)
+    } else {
+        prof.hot_threshold_samples.max(1)
+    };
+    let mut tier = vec![3u8; n];
     for fid in 0..n {
-        if is_cold[fid] && pgo_samples[fid] < hot_cut {
-            tier[fid] = 3;
-        } else if pgo_samples[fid] >= hot_cut {
+        let hot_metric = if sample_self_mode { pgo_self[fid] } else { pgo_incl[fid] };
+        if is_cold[fid] && hot_metric < hot_cut {
+            tier[fid] = 4;
+        } else if hot_metric >= hot_cut {
             tier[fid] = 0;
-        } else if pgo_samples[fid] > 0 {
+        } else if pgo_incl[fid] > 0 {
             tier[fid] = 1;
         } else if is_warm_cold[fid] {
-            tier[fid] = 2;
+            tier[fid] = 3;
+        }
+    }
+    let mut one_hop_cnt = 0usize;
+    for fid in 0..n {
+        if tier[fid] != 0 {
+            continue;
+        }
+        for &(v, sw) in &adj[fid] {
+            let vi = v as usize;
+            if sw >= 1 && vi < n && tier[vi] == 3 && !is_cold[vi] && !is_warm_cold[vi] {
+                tier[vi] = 2;
+                one_hop_cnt += 1;
+            }
         }
     }
 
     // 2. Build real directed PGO call-edge list (both direct + profiled indirect `dyn Trait` edges!).
     let mut edge_map: FxMap<(u32, u32), u64> = FxMap::default();
+    let mut pgo_edges_matched = 0usize;
     for fid in 0..n {
         if tier[fid] > 1 {
             continue;
@@ -1527,29 +1655,57 @@ fn compute_pgo_hot_ribbon_order(
                 if ce.count == 0 {
                     continue;
                 }
+                let mut found_callee: Option<u32> = None;
                 if let Some(cands) = name_to_fid.get(&ce.callee_hash) {
                     for &callee_fid in cands {
                         let ci = callee_fid as usize;
                         if ci != fid
                             && tier[ci] <= 1
-                            && m.names
-                                .get(ci)
-                                .is_some_and(|cn| {
-                                    crate::pgo_profile::canonical_symbol_name(cn) == ce.callee_name
-                                })
+                            && m.names.get(ci).is_some_and(|cn| {
+                                crate::pgo_profile::canonical_symbol_name(cn) == ce.callee_name
+                            })
                         {
-                            *edge_map.entry((fid as u32, callee_fid)).or_insert(0) += ce.count;
+                            found_callee = Some(callee_fid);
                             break;
                         }
                     }
                 }
+                if found_callee.is_none() {
+                    let stripped = crate::pgo_profile::strip_symbol_disambiguators(&ce.callee_name);
+                    let sh = crate::pgo_profile::stripped_fn_name_hash(&ce.callee_name);
+                    if let Some(cands) = stripped_to_fid.get(&sh) {
+                        for &callee_fid in cands {
+                            let ci = callee_fid as usize;
+                            if ci != fid
+                                && tier[ci] <= 1
+                                && m.names.get(ci).is_some_and(|cn| {
+                                    crate::pgo_profile::strip_symbol_disambiguators(cn) == stripped
+                                })
+                            {
+                                found_callee = Some(callee_fid);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(callee_fid) = found_callee {
+                    *edge_map.entry((fid as u32, callee_fid)).or_insert(0) += ce.count;
+                    pgo_edges_matched += 1;
+                }
             }
         }
-        // Backfill static direct call edges between profiled functions that lack explicit stack edges.
+        // Backfill static direct call edges among Tier-0 hot functions (and strong Tier-1 edges)
+        // so caller-callee chains inside the hot ribbon cluster together even without explicit stack edges.
         for &(v, sw) in &adj[fid] {
             let vi = v as usize;
-            if sw >= 2 && vi != fid && tier[vi] <= 1 {
-                let fallback_w = pgo_samples[fid].min(pgo_samples[vi]) / 16;
+            if vi == fid || tier[vi] > 1 {
+                continue;
+            }
+            if tier[fid] == 0 && tier[vi] == 0 && sw >= 1 {
+                let fallback_w = pgo_heat[fid].min(pgo_heat[vi]).max(1);
+                edge_map.entry((fid as u32, v)).or_insert(fallback_w);
+            } else if sw >= 2 {
+                let fallback_w = pgo_heat[fid].min(pgo_heat[vi]) / 16;
                 if fallback_w > 0 {
                     edge_map.entry((fid as u32, v)).or_insert(fallback_w);
                 }
@@ -1714,24 +1870,35 @@ fn compute_pgo_hot_ribbon_order(
             .then_with(|| ca.members[0].cmp(&cb.members[0]))
     });
 
-    // Pack the `2 MiB` superpage ribbon strictly contiguously, preferring high-density hot clusters.
+    // Pack the L1-iTLB-sized hot ribbon (`<= 1.25 MiB` of 16 KiB pages = ~80 pages!) strictly
+    // contiguously at the front of `__TEXT,__text`; warm/overflow functions flow into Stage-5
+    // `cluster_hot_order_c3` + `partition_hot_cold_order` so they get full static C3 clustering
+    // and cold-splitting without bloating `__TEXT,__text`!
+    let ribbon_budget_bytes: u64 = if sample_self_mode { 1_280 * 1024 } else { SUPERPAGE_BYTES };
     let mut order = Vec::with_capacity(n);
     let mut ribbon_bytes = 0u64;
+    let mut ribbon_funcs = 0usize;
+    let mut warm_bytes = 0u64;
+    let mut warm_funcs = 0usize;
     let mut overflow_warm: Vec<usize> = Vec::new();
     for ci in profiled_clusters {
         let c = &clusters[ci];
-        if c.tier == 0 && ribbon_bytes.saturating_add(c.bytes) <= SUPERPAGE_BYTES {
+        if c.tier == 0 && ribbon_bytes.saturating_add(c.bytes) <= ribbon_budget_bytes {
             order.extend_from_slice(&c.members);
             ribbon_bytes = ribbon_bytes.saturating_add(c.bytes);
+            ribbon_funcs += c.members.len();
         } else {
             overflow_warm.push(ci);
         }
     }
     for ci in overflow_warm {
-        order.extend_from_slice(&clusters[ci].members);
+        let c = &clusters[ci];
+        order.extend_from_slice(&c.members);
+        warm_bytes = warm_bytes.saturating_add(c.bytes);
+        warm_funcs += c.members.len();
     }
 
-    // 5. Tier 2: Unprofiled non-cold functions grouped by defining Rust module for clean locality.
+    // 5. Tier 2: 1-hop static direct callees of Tier-0 hot functions (grouped by module).
     let mut tier2: Vec<(u32, (&str, &str, &str, &str))> = (0..n as u32)
         .filter(|&fid| tier[fid as usize] == 2)
         .map(|fid| {
@@ -1744,15 +1911,43 @@ fn compute_pgo_hot_ribbon_order(
         order.push(fid);
     }
 
-    // 6. Tier 3: Cold panic/trap/abort slow paths strictly at the tail of `__TEXT.__text`.
+    // 6. Tier 3: Unprofiled non-cold functions grouped by defining Rust module for clean locality.
+    let mut tier3: Vec<(u32, (&str, &str, &str, &str))> = (0..n as u32)
+        .filter(|&fid| tier[fid as usize] == 3)
+        .map(|fid| {
+            let name = m.names.get(fid as usize).map(|s| s.as_ref()).unwrap_or("");
+            (fid, parse_module_locality_key(name))
+        })
+        .collect();
+    tier3.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    for (fid, _) in tier3 {
+        order.push(fid);
+    }
+
+    // 7. Tier 4: Cold panic/trap/abort slow paths strictly at the tail of `__TEXT.__text`.
     for fid in 0..n as u32 {
-        if tier[fid as usize] == 3 {
+        if tier[fid as usize] == 4 {
             order.push(fid);
         }
     }
 
+    if std::env::var_os("CONCORDE_PGO_LAYOUT_STATS").is_some() {
+        eprintln!(
+            "[pgo-layout] matched={matched}/{} (exact={exact_matches} stripped={stripped_matches}) \
+             hot_ribbon={ribbon_funcs} ({} KiB, cut>={hot_cut}) warm={warm_funcs} ({} KiB) \
+             1hop={one_hop_cnt} edges={pgo_edges_matched} sample_self={sample_self_mode}",
+            prof.funcs.len(),
+            ribbon_bytes / 1024,
+            warm_bytes / 1024
+        );
+    }
+
     debug_assert_eq!(order.len(), n);
-    Some(order)
+    // Protect ONLY the Tier-0 Hot Ribbon (`FN_HINT_PGO_HOT`) so `native.rs::preserve_pgo_hot_ribbon`
+    // pins the real hot working set at the front of `__text` while still running full static C3
+    // clustering and hot/cold splitting on all remaining warm/unprofiled functions!
+    let pgo_hot_prefix_len = ribbon_funcs;
+    Some((order, pgo_hot_prefix_len))
 }
 
 /// Zero-allocation parser extracting `(crate, mod1, mod2, mod3)` from Rust v0 (`_RN...C[s<hash>_]<len><crate>...`)
@@ -3181,5 +3376,108 @@ mod tests {
             ref other => panic!("expected inverted BrICmpImm at bb1, got {other:?}"),
         }
         let _nf = crate::emit_a64::compile_fn(&f_pgo).expect("emit_a64 compiles call-stack PGO fn");
+    }
+
+    #[test]
+    fn wave133_pgo_self_sample_hot_ribbon_demotes_zero_self_wrappers_and_splits_cold_arm() {
+        use crate::pgo_profile::{FuncProfile, ProfileData};
+
+        // 1. Hot-ribbon order: `0 self | 5000 incl` startup wrappers must NOT beat real on-CPU fns!
+        let mut m = empty_mod(5, 0);
+        m.names = vec![
+            "_startup_main".into(),
+            "_startup_catch_unwind".into(),
+            "_rustc_hot_a".into(),
+            "_rustc_hot_b".into(),
+            "_unexecuted_cold".into(),
+        ];
+        let mut prof = ProfileData::new();
+        for wname in ["startup_main", "startup_catch_unwind"] {
+            let mut fp = FuncProfile::new(wname);
+            fp.entry_count = 5000;
+            fp.total_samples = 0;
+            prof.add_func(fp);
+        }
+        for (hname, s) in [("rustc_hot_a", 80), ("rustc_hot_b", 60)] {
+            let mut fp = FuncProfile::new(hname);
+            fp.entry_count = s;
+            fp.total_samples = s;
+            prof.add_func(fp);
+        }
+        prof.record_call_edge("rustc_hot_a", "rustc_hot_b", 55, false);
+        prof.finalize();
+
+        let fns: Vec<Option<SsaFn>> = vec![None; 5];
+        apply_func_order_with_ranges_and_profile(&fns, &mut m, None, Some(&prof));
+        let order = &m.func_order;
+        let pos = |fid: u32| order.iter().position(|&x| x == fid).unwrap();
+        assert!(
+            pos(2) < pos(0) && pos(3) < pos(0) && pos(2) < pos(1) && pos(3) < pos(1),
+            "real on-CPU hot fns (2, 3) must sit ahead of 0-self wrappers (0, 1): order={order:?}"
+        );
+        assert!(
+            pos(0) < pos(4) && pos(1) < pos(4),
+            "warm wrappers (0, 1) must sit ahead of unexecuted fn (4): order={order:?}"
+        );
+        assert_ne!(m.fn_hint(2) & concorde_codegen::ir::FN_HINT_PGO_HOT, 0);
+        assert_ne!(m.fn_hint(3) & concorde_codegen::ir::FN_HINT_PGO_HOT, 0);
+        assert_eq!(m.fn_hint(4) & concorde_codegen::ir::FN_HINT_PGO_HOT, 0);
+
+        // 2. Intra-function PGO cold-arm splitting: 0-sample rare arm gets `is_cold = true`!
+        let fn_names: Vec<Box<str>> = vec![
+            "__RNvC3pgo7hot_qry".into(),
+            "__RNvC3pgo8fast_hit".into(),
+            "__RNvC3pgo9slow_miss".into(),
+        ];
+        let mut f = SsaFn::new(0, "__RNvC3pgo7hot_qry".into());
+        let b0 = f.new_block();
+        let b_fast = f.new_block();
+        let b_slow = f.new_block();
+        let cond = f.new_val(Ty::I64);
+        let r_fast = f.new_val(Ty::I64);
+        let r_slow = f.new_val(Ty::I64);
+        f.blocks[b0.index()].insts.push(Inst::Param { dst: cond, ty: Ty::I64, reg: AbiReg::Gpr(0) });
+        f.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I64,
+            op: ICmpOp::Ne,
+            lhs: cond,
+            imm: 0,
+            then_bb: b_fast,
+            else_bb: b_slow,
+        };
+        f.blocks[b_fast.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(1),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, cond)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r_fast)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b_fast.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_fast)]);
+        f.blocks[b_slow.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Direct(2),
+            args: vec![(AbiReg::Gpr(0), Ty::I64, cond)],
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r_slow)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f.blocks[b_slow.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r_slow)]);
+        f.verify().unwrap();
+
+        let mut prof2 = ProfileData::new();
+        prof2.record_sample("__RNvC3pgo7hot_qry", 500);
+        prof2.record_sample("__RNvC3pgo8fast_hit", 495);
+        prof2.record_call_edge("__RNvC3pgo7hot_qry", "__RNvC3pgo8fast_hit", 495, false);
+        prof2.finalize();
+
+        order_blocks_with_profile_and_names(&mut f, Some(&prof2), &fn_names, &[]);
+        f.verify().unwrap();
+        let slow_blk = f
+            .blocks
+            .iter()
+            .find(|b| {
+                b.insts.iter().any(|i| matches!(i, Inst::Call(ci) if matches!(ci.target, CallTarget::Direct(2))))
+            })
+            .expect("slow_miss block");
+        assert!(slow_blk.is_cold, "0-sample rare arm inside hot PGO fn must be marked is_cold for __text_cold split!");
     }
 }

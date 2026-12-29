@@ -580,9 +580,10 @@ pub enum X64Inst {
     /// Baseline SSE2 `punpcklqdq dst, hi` (tied `dst == lo`, or 3-op `vpunpcklqdq` under `+avx`): packs low 64 bits
     /// of `lo` and low 64 bits of `hi` into `dst[0..64]` and `dst[64..128]`.
     VecUnpackLo64 { dst: X64Reg, lo: X64Reg, hi: X64Reg },
-    /// Baseline SSE2/AVX 32-bit lane rotate-right by `ror_amt` (`1..=31`, non-destructive):
-    /// `ror_amt == 16`: `pshuflw+pshufhw 0xB1` (0 scratch); else `psrld + pslld + por` via `SCRATCH_XMM` (0 spills!).
-    VecRot32Imm { dst: X64Reg, src: X64Reg, ror_amt: u8 },
+    /// Baseline SSE2/SSSE3/AVX 32-bit lane rotate-right by `ror_amt` (`1..=31`):
+    /// `ror_amt == 16`: `pshuflw+pshufhw 0xB1`; `pshufb`: 1-insn SSSE3/AVX `[v]pshufb [rip+mask]` (`ror_amt = 8|24`);
+    /// else `psrld + pslld + por` via `SCRATCH_XMM` (0 spills!).
+    VecRot32Imm { dst: X64Reg, src: X64Reg, ror_amt: u8, pshufb: bool },
 
     // ---- Calls & Control Flow ----
     /// Function call. Live ABI arg regs are placed right before via `ParCopy`; returns copied out right after.
@@ -688,6 +689,7 @@ impl X64Inst {
             X64Inst::CMov { dst, tval, .. } => Some((dst, tval)),
             X64Inst::FltBin { dst, op, rhs, .. } if matches!(op, FltBinOp::FAdd | FltBinOp::FMul) => Some((dst, rhs)),
             X64Inst::VecBin { dst, op, rhs, .. } if Self::vec_bin_is_comm(op) => Some((dst, rhs)),
+            X64Inst::VecRot32Imm { dst, src, .. } => Some((dst, src)),
             _ => None,
         }
     }
@@ -822,7 +824,9 @@ impl X64Inst {
                 };
                 (false, needs_sx)
             }
-            X64Inst::VecRot32Imm { ror_amt, .. } => (false, ror_amt != 16),
+            X64Inst::VecRot32Imm { ror_amt, pshufb, .. } => {
+                (false, !pshufb && (ror_amt & 31) != 0 && (ror_amt & 31) != 16)
+            }
             X64Inst::VecBsl { .. } => (false, true),
             X64Inst::VecExtract { elem: VecElem::I64, lane, .. } => (false, lane & 1 != 0),
             X64Inst::VecAnyTrue { is_mask, .. } => (false, !is_mask),

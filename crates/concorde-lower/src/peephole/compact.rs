@@ -7,10 +7,106 @@ use concorde_codegen::opcodes::*;
 use super::classify::{classify_slots, op_accesses, reach, slot_mut, slot_of, target_block_of};
 use super::{MAX_SLOT_TABLE, Scratch};
 
-/// Compacts clean non-aliased scalar slots (`1, 2, 4, 8` B) on oversized (`>= 4 KiB`) frames via exact CFG cross-BB
+/// Exact outgoing stack-argument reservation (multiple of 16 B) actually written by `OP_ARGSTK` in `body`.
+#[inline]
+fn used_out_args(body: &[Op]) -> usize {
+    let mut out = 0usize;
+    for op in body {
+        if op.code == OP_ARGSTK {
+            let sz = if (op.flags & 7) == 1 {
+                crate::peephole::classify::tsz(op.ty) as usize
+            } else {
+                (crate::peephole::classify::tsz(op.ty) as usize).max(8)
+            };
+            let end = (op.b as usize).saturating_add(sz);
+            if end > out {
+                out = end;
+            }
+        }
+    }
+    out.next_multiple_of(16)
+}
+
+/// Zero-allocation O(n_ops) pass for sub-compaction frames: reclaims unused outgoing stack-argument space
+/// (`[used_out_args, min_slot)`) by sliding every frame slot, `OP_FRAMEADDR`, and `OP_COPYN` down by an exact
+/// multiple of `far_align.max(16)`, shrinking `OP_PROLOGUE.a` by up to `192 B` (ARM64) / `256 B` (x86_64) per frame.
+pub(super) fn trim_unused_out_args(
+    sc: &mut Scratch,
+    ops: &mut [Op],
+    new_len: usize,
+    max_off: usize,
+    far_align: u32,
+) -> usize {
+    let orig_frame = ops[0].a as usize;
+    let body = &ops[1..new_len];
+    if orig_frame == 0
+        || orig_frame > MAX_SLOT_TABLE
+        || body.iter().any(|o| matches!(o.code, OP_INSN | OP_RAW_A64))
+    {
+        return max_off;
+    }
+    let out_args = used_out_args(body);
+    let step = (far_align as usize).max(16);
+    debug_assert!(step.is_power_of_two());
+    let mut min_slot = usize::MAX;
+    for op in body {
+        match op.code {
+            OP_FRAMEADDR => {
+                min_slot = min_slot.min(op.a as usize);
+            }
+            OP_COPYN => {
+                min_slot = min_slot.min(op.d as usize).min(op.a as usize);
+            }
+            _ => {}
+        }
+        let (acc, n) = op_accesses(op);
+        for a in &acc[..n] {
+            min_slot = min_slot.min(slot_of(op, a.field) as usize);
+        }
+    }
+    let (new_frame, delta) = if min_slot == usize::MAX {
+        if out_args >= orig_frame {
+            return max_off;
+        }
+        (out_args, 0usize)
+    } else {
+        if min_slot < out_args {
+            return max_off;
+        }
+        let d = (min_slot - out_args) & !(step - 1);
+        if d == 0 || d > orig_frame {
+            return max_off;
+        }
+        (orig_frame - d, d)
+    };
+    if delta > 0 {
+        let d32 = delta as u32;
+        for op in &mut ops[1..new_len] {
+            match op.code {
+                OP_FRAMEADDR => op.a -= d32,
+                OP_COPYN => {
+                    op.d -= d32;
+                    op.a -= d32;
+                }
+                _ => {}
+            }
+            let (acc, n) = op_accesses(op);
+            for a in &acc[..n] {
+                *slot_mut(op, a.field) -= d32;
+            }
+        }
+    }
+    ops[0].a = new_frame as u32;
+    ops[0].b = 0;
+    ops[0].flags = if (new_frame as u64) >= concorde_codegen::builder::PROBE_MIN { 1 } else { 0 };
+    sc.reset_epoch(0);
+    classify_slots(sc, &ops[1..new_len])
+}
+
+/// Compacts clean non-aliased scalar slots (`1, 2, 4, 8` B) on frames `>= 1024 B` via exact CFG cross-BB
 /// bitset liveness + intra-BB linear scan. Keeps `Base::Fr` `OP_FRAMEADDR`/`OP_COPYN`/poisoned ranges pinned at their
-/// original offsets, and when `far_base > 0` slides the contiguous `Base::Far` block `[far_base, orig_frame)` down
-/// onto the compacted scalar top (updating `OP_FRAMEADDR.a >= far_base`).
+/// original offsets (packed down toward `used_out_args`), and when `far_base > 0` slides the contiguous `Base::Far`
+/// block `[far_base, orig_frame)` down onto the compacted scalar top (updating `OP_FRAMEADDR.a >= far_base`).
 /// Re-runs Pass A slot classification + `reads`/`writes` when the frame shrinks and returns the updated `max_off`.
 pub(super) fn compact_clean_scalar_slots(
     sc: &mut Scratch,
@@ -19,33 +115,18 @@ pub(super) fn compact_clean_scalar_slots(
     block_first_ops: &[u32],
     fn_start: usize,
     max_off: usize,
-    is_x86: bool,
     far_base: u32,
     far_align: u32,
 ) -> usize {
     let orig_frame = ops[0].a as usize;
-    let mut out_args = crate::fx::out_args_for(is_x86) as usize;
-    for op in &ops[1..new_len] {
-        if op.code == OP_ARGSTK {
-            let sz = if (op.flags & 7) == 1 {
-                crate::peephole::classify::tsz(op.ty) as usize
-            } else {
-                (crate::peephole::classify::tsz(op.ty) as usize).max(8)
-            };
-            let end = (op.b as usize).saturating_add(sz);
-            if end > out_args {
-                out_args = end;
-            }
-        }
-    }
-    out_args = out_args.next_multiple_of(16);
+    let out_args = used_out_args(&ops[1..new_len]);
     let has_far = far_base > 0;
     let scalar_lim = if has_far { far_base as usize } else { orig_frame };
     if orig_frame <= out_args
         || orig_frame > MAX_SLOT_TABLE
         || scalar_lim <= out_args
         || (has_far && scalar_lim >= orig_frame)
-        || ops[1..new_len].iter().any(|o| o.code == OP_INSN)
+        || ops[1..new_len].iter().any(|o| matches!(o.code, OP_INSN | OP_RAW_A64))
     {
         return max_off;
     }

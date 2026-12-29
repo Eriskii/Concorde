@@ -220,7 +220,21 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> 
         }
         return Ok(files);
     }
-    // Open the Metal shader boot gate immediately on cold builds or incremental misses (idempotent if already open).
+    // Global immutable Cargo registry `build_script_build` cache (`<store>/bs/`, `< 2 ms` via APFS clonefile,
+    // zero Metal GPU boot, bypassed cleanly by `CONCORDE_NO_STORE=1`).
+    let bs_store_miss_key = match crate::store::lookup_build_script_store(cfg) {
+        crate::store::BuildScriptLookup::Hit(files) => {
+            sc.stage("build script store hit (<store>/bs/, APFS clonefile) [cpu]", ms(t0));
+            sc.total_ms = ms(t0);
+            if cfg.timings {
+                sc.print(&cfg.file, None);
+            }
+            return Ok(files);
+        }
+        crate::store::BuildScriptLookup::Miss(key) => Some(key),
+        crate::store::BuildScriptLookup::NotEligible => None,
+    };
+    // Open the Metal shader boot gate immediately on cold builds or cache misses (idempotent if already open).
     concorde_gpu::boot::main_entered();
     let mut tracked_inputs = Vec::new();
     let mut r = stages(cfg, None, t0, &mut sc).map(|(files, tracked)| {
@@ -233,6 +247,11 @@ pub fn build(cfg: &Cfg, t0: Instant) -> Result<Vec<std::path::PathBuf>, String> 
             let _ = std::fs::remove_file(&cfg.out);
         }
         r = Err(sc.reach_stub_error().unwrap_or_else(|| "reachable user functions failed to compile".into()));
+    }
+    if let (Ok(files), Some(bs_key)) = (&r, bs_store_miss_key)
+        && sc.reach_user_stubs == 0
+    {
+        crate::store::publish_build_script_store(bs_key, std::path::Path::new(&cfg.out), files);
     }
     if let Ok(files) = &r
         && cfg.incremental.is_some()
@@ -496,10 +515,11 @@ fn stages(
             return Ok(files);
         }
     }
-    let orig_pm_keys = if !used.is_empty() && !cfg.pm_host {
+    let store_prefix_active = crate::store::store_prefix_eligible_pre(cfg, &graph);
+    let orig_pm_keys = if store_prefix_active && !used.is_empty() && !cfg.pm_host {
         crate::store::capture_orig_pm_keys(cfg, &graph, &used)
     } else {
-        concorde_cpu::FxMap::default()
+        crate::store::OrigPmKeys::default()
     };
     let mut pm = if !used.is_empty() {
         let span = trace::span("proc-macro host: wait for its macro list");
@@ -524,13 +544,6 @@ fn stages(
     } else {
         None
     };
-    let store_prefix_active = !cfg.pm_host
-        && cfg.std_pack.is_none()
-        && !cfg.precompiled_std
-        && !graph.libs.is_empty()
-        && !crate::store::Store::is_disabled()
-        && (crate::inc::cargo_cache_root(cfg).is_some()
-            || std::env::var_os("CONCORDE_STORE_DIR").is_some_and(|s| !s.is_empty()));
     let immutable_prefix = if store_prefix_active {
         let pm_crates: &mut [(usize, Vec<concorde_expand::procmacro::PmDecl>)] =
             pm.as_mut().map_or(&mut [], |p| p.setup.crates.as_mut_slice());
@@ -563,10 +576,12 @@ fn stages(
     let skip_preflat = crate::back::eager_own_only(cfg, false, false);
     let sj = side_job(cfg.threads, !skip_preflat);
     let mut used_std_pack: Option<std::path::PathBuf> = None;
-    let (mut front, side) = if let Some((snap, pack_path)) =
+    let mut tw_ctx: Option<crate::store::TypeWorldCtx> = None;
+    let (mut front, side) = if let Some((snap, pack_path, tw)) =
         crate::inc::load_front_snapshot_with_prefix(cfg, &opts, immutable_prefix.as_ref())
     {
         used_std_pack = Some(pack_path);
+        tw_ctx = tw;
         let p = snap.header.prefix_lib_count as usize;
         let extra = opts.libs.get(p..).unwrap_or(&[]);
         let res = concorde_front::run_from_snapshot_with(&snap, extra, &opts, t0, |ex| sj(ex, None))?;
@@ -601,7 +616,7 @@ fn stages(
     } else {
         None
     };
-    let res = back(cfg, sc, &cr, front, side, None, None).map(|mut b| {
+    let res = back(cfg, sc, &cr, front, side, None, None, tw_ctx.as_ref()).map(|mut b| {
         if let Some(pack) = used_std_pack
             && !b.tracked_inputs.is_empty()
         {

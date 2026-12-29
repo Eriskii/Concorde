@@ -16,7 +16,7 @@
 //!    26-GPR + 32-FPR linear-scan register allocator with coalescing & frameless leaves, post-RA peephole, and native
 //!    machine-code emission into `m.native_fns`.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use concorde_codegen::ir::{ModuleBuf, NativeFn};
@@ -498,6 +498,11 @@ where
     // Wave 132 (`P2-1`): Install function-name table for call-stack-driven AutoFDO (0 ns no-op unless PGO is active).
     let _pgo_names = pgo_profile::ActiveFnNamesGuard::install(&m.names);
 
+    // Wave 133 (`P1-3`): Non-blocking (<0.01ms) Metal shader prewarm overlapping Stage 1 lift & Stage 2 inline!
+    if cfg.opt_mode >= 2 {
+        gpu_batch::prewarm_async();
+    }
+
     let bisect = OptBisect::from_env();
     let pool = shared_pool();
     let n_funcs = m.n_funcs;
@@ -972,23 +977,18 @@ where
         .collect();
     let cold_fns_ref: &[bool] = &cold_fns;
     let imports_ref: &[String] = &m.imports;
-    // Wave 132 (`P1-3`): Batched Apple Silicon Metal GPU Flat-SoA small-fn optimizer (`sccp + instcombine + dce`
-    // in one unified-memory CommandBatch; honors `CONCORDE_NO_GPU_BATCH=1` / `CONCORDE_UNITS=no-gpu`).
-    let gpu_pipe = if cfg.opt_mode >= 2 && !bisect.skip_sccp && !bisect.skip_gvn {
-        gpu_batch::optimize_small_fns_pipeline(&mut fns)
+    // Wave 133 (`P1-3` True CPU+GPU Concurrent Overlap): Pack & commit small acyclic functions asynchronously
+    // to Metal GPU BEFORE Stage 3 CPU begins, so the GPU executes `sccp + instcombine + dce` concurrently with
+    // the 16 P-cores optimizing big/cyclic functions (`CONCORDE_NO_GPU_BATCH=1` / `CONCORDE_UNITS=no-gpu` opt-out).
+    let gpu_in_flight = if cfg.opt_mode >= 2 && !bisect.skip_sccp && !bisect.skip_gvn {
+        gpu_batch::begin_small_fns_gpu(&fns)
     } else {
-        gpu_batch::GpuBatchPipelineResult::default()
+        None
     };
-    let gpu_pure_complete: &[bool] = &gpu_pipe.pure_complete;
     // Wave 125 (`#3076`): `I-10` ROB-aware automatic prefetching is ON BY DEFAULT at `-O3`+ (opt-out via
     // `CONCORDE_PREFETCH=0|off|false|no` or `CONCORDE_NO_PREFETCH=1`; opt-in at `-O2` via `CONCORDE_PREFETCH=1`).
     let run_prefetch = alloc_opt::prefetch_enabled_for_opt_mode(cfg.opt_mode);
-    let fns_raw = DisjointMut::new(&mut fns);
-    pool.for_each_claimed(n_funcs, 4, |idx| {
-        let fid = lpt_ref[idx];
-        // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
-        let slot = unsafe { fns_raw.get_mut(fid) };
-        let Some(f) = slot.as_mut() else { return };
+    let opt_one_stage3 = |fid: usize, f: &mut SsaFn, gpu_fast: bool| {
         let _t = timing::function("3: middle", f);
         let stamp_ret_bools = |f: &mut SsaFn| {
             if !any_ret_bool && fn_attrs_opt.is_none() {
@@ -1071,7 +1071,6 @@ where
                 prom_cnt.fetch_add(p_tot, Ordering::Relaxed);
             }
         }
-        let gpu_fast = gpu_pure_complete.get(fid).copied().unwrap_or(false);
         let rounds = if gpu_fast {
             1
         } else if alloc_opt::is_speed_o3_mode(cfg.opt_mode) && !f.is_cold {
@@ -1308,7 +1307,44 @@ where
         if !bisect.skip_layout {
             layout::order_blocks_with_cold(f, cold_fns_ref, imports_ref);
         }
-    });
+    };
+    // Pass 3a: 16 P-cores optimize all big/cyclic functions concurrently while Metal GPU runs small acyclic fns!
+    {
+        let fns_raw = DisjointMut::new(&mut fns);
+        let gpu_claimed_ref: &[bool] = gpu_in_flight.as_ref().map_or(&[], |b| b.gpu_claimed());
+        pool.for_each_claimed(n_funcs, 4, |idx| {
+            let fid = lpt_ref[idx];
+            if gpu_claimed_ref.get(fid).copied().unwrap_or(false) {
+                return;
+            }
+            // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread and disjoint from GPU-claimed fids.
+            let slot = unsafe { fns_raw.get_mut(fid) };
+            let Some(f) = slot.as_mut() else { return };
+            opt_one_stage3(fid, f, false);
+        });
+    }
+    // Pass 3b: Await Metal GPU completion, release GPU lock, parallel-unpack, and run lightweight cleanup on GPU fns.
+    if let Some(in_flight) = gpu_in_flight {
+        let claimed_fids: Vec<usize> = in_flight
+            .gpu_claimed()
+            .iter()
+            .enumerate()
+            .filter_map(|(fid, &c)| c.then_some(fid))
+            .collect();
+        let gpu_pipe = gpu_batch::finish_small_fns_gpu(in_flight, &mut fns);
+        if !claimed_fids.is_empty() {
+            let fns_raw = DisjointMut::new(&mut fns);
+            let claimed_ref: &[usize] = &claimed_fids;
+            let pure_ref: &[bool] = &gpu_pipe.pure_complete;
+            pool.for_each_claimed(claimed_ref.len(), 8, |ci| {
+                let fid = claimed_ref[ci];
+                // SAFETY: `claimed_ref` holds strictly distinct `fid`s.
+                let slot = unsafe { fns_raw.get_mut(fid) };
+                let Some(f) = slot.as_mut() else { return };
+                opt_one_stage3(fid, f, pure_ref.get(fid).copied().unwrap_or(false));
+            });
+        }
+    }
     drop(ro_data_post);
     if !pe_pending_ro.is_empty() {
         partial_eval::commit_rodata_luts(&mut fns, m, pe_pending_ro);
@@ -1327,22 +1363,26 @@ where
     post_mid_hook(&mut fns, &cfg);
     check::finish(&fns);
 
-    // Stage 4: BOLT-style hot/cold `__TEXT.__text` function layout order.
+    // Stage 4: BOLT-style hot/cold `__TEXT.__text` function layout order (+ `FN_HINT_PGO_HOT` ribbon marks).
     if cfg.hot_cold_layout && !bisect.skip_layout {
-        m.func_order = layout::compute_func_order_with_ranges(&fns, m, Some(fn_ranges_ref));
+        layout::apply_func_order_with_ranges(&fns, m, Some(fn_ranges_ref));
     }
 
     // Stage 5: Parallel native backend (ARM64 Mach-O/ELF or x86_64 SysV AMD64 ELF).
     let t_back = Instant::now();
+    let time_back = timing::on();
     let mut native: Vec<Option<NativeFn>> = vec![None; n_funcs];
     let native_cnt = AtomicUsize::new(0);
     let target = cfg.target;
     let run_peep = !bisect.skip_peep;
     let run_sched = !bisect.skip_sched && cfg.opt_mode >= 2;
     // Compute `canon` ONCE for Trace Allocation, IPRA, and `I-02` Context Pinning (zero duplicate 236k-fn scan!).
+    let t_canon = time_back.then(Instant::now);
     let canon_opt = (cfg.opt_mode >= 2).then(|| inline::compute_canon_of(m, &fns));
+    let canon_ms = t_canon.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
     // Wave 132 (`P2-3`): Default-ON `-O3` ARM64 Interprocedural Trace Allocation (caller-matched arg alignment +
     // depth-disjoint caller-saved banks; `CONCORDE_NO_TRACE_ALLOC=1` opt-out; 0 overhead on non-cluster/cold fns).
+    let t_ta = time_back.then(Instant::now);
     let mut trace_undo = canon_opt
         .as_deref()
         .map(|canon| {
@@ -1360,9 +1400,11 @@ where
             .1
         })
         .unwrap_or_default();
+    let ta_ms = t_ta.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
     // `I-02` Interprocedural Triple-Register Context Register Pinning (ARM64 `x28`/`x27`/`x26` + x86_64 `r15`/`r14`/`r13`):
     // Wave 118 (`#2766`): ON BY DEFAULT at `-O3`+ (`~32 ms` on 236k fns via `analyze_context_pinning_multi_with_pool`,
     // `-4.03M` insns!), opt-out via `CONCORDE_CONTEXT_PIN=0`, opt-in at `-O2` via `CONCORDE_CONTEXT_PIN=1`!
+    let t_ctx = time_back.then(Instant::now);
     let enable_ctx_pin = match std::env::var("CONCORDE_CONTEXT_PIN").ok().as_deref() {
         Some(s)
             if s.eq_ignore_ascii_case("0")
@@ -1392,25 +1434,43 @@ where
                 addr_taken.push(fid.0);
             }
         }
-        for fid in 0..n_funcs {
-            if !bisect.allow_native_fid(fid) {
-                addr_taken.push(fid as u32);
-            }
-            if canon[fid] as usize != fid {
-                addr_taken.push(fid as u32);
-                addr_taken.push(canon[fid]);
-            }
-            if fns[fid].is_none()
-                && let Some(&(st, en)) = fn_ranges_ref.get(fid)
-                && en > st
-            {
-                for op in &m.ops.as_slice()[st as usize..en as usize] {
-                    if matches!(op.code, OP_CALL | OP_TAILCALL | OP_FUNCADDR) && (op.a as usize) < n_funcs {
-                        addr_taken.push(op.a);
-                        addr_taken.push(canon[op.a as usize]);
+        let ops = m.ops.as_slice();
+        const CHUNK: usize = 512;
+        let n_chunks = n_funcs.div_ceil(CHUNK);
+        let chunk_res: Vec<std::sync::Mutex<Vec<u32>>> =
+            (0..n_chunks).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let fns_ref: &[Option<SsaFn>] = &fns;
+        pool.for_each_claimed(n_chunks, 2, |ci| {
+            let start = ci * CHUNK;
+            let end = (start + CHUNK).min(n_funcs);
+            let mut local_at: Vec<u32> = Vec::new();
+            for fid in start..end {
+                if !bisect.allow_native_fid(fid) {
+                    local_at.push(fid as u32);
+                    local_at.push(canon[fid]);
+                }
+                if canon[fid] as usize != fid {
+                    local_at.push(fid as u32);
+                    local_at.push(canon[fid]);
+                }
+                if fns_ref[fid].is_none()
+                    && let Some(&(st, en)) = fn_ranges_ref.get(fid)
+                    && en > st
+                {
+                    for op in &ops[st as usize..en as usize] {
+                        if matches!(op.code, OP_CALL | OP_TAILCALL | OP_FUNCADDR) && (op.a as usize) < n_funcs {
+                            local_at.push(op.a);
+                            local_at.push(canon[op.a as usize]);
+                        }
                     }
                 }
             }
+            if !local_at.is_empty() {
+                *chunk_res[ci].lock().unwrap_or_else(|e| e.into_inner()) = local_at;
+            }
+        });
+        for mtx in chunk_res {
+            addr_taken.extend(mtx.into_inner().unwrap_or_else(|e| e.into_inner()));
         }
         let pin_regs = match target {
             OptTarget::Arm64Macos | OptTarget::Arm64Linux => prefetch::PinnedAbiReg::triple_arm64(),
@@ -1425,14 +1485,17 @@ where
             slab_pin_meta,
         );
         p.print_stats_if_env();
-        (p, exports, addr_taken, pin_regs, canon.to_vec())
+        (p, canon.to_vec())
     });
+    let ctx_ms = t_ctx.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
     // Small callees first, so that a caller's register allocation knows what their code overwrites (ARM64 + x86-64 IPRA).
+    let t_ipra = time_back.then(Instant::now);
     let ipra = canon_opt.as_ref().map(|canon| {
         let order = ipra::Order::of_program(pool, &fns, canon);
         let clobbers = ipra::Clobbers::new(&order, canon.clone());
         (order, clobbers)
     });
+    let ipra_ms = t_ipra.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
     let clobbers = ipra.as_ref().map(|(_, c)| c);
     let compile_one = |f: &SsaFn, pin_opt: Option<&prefetch::ContextPinPlan>| -> Option<NativeFn> {
         let _t = timing::function("5: back end", f);
@@ -1472,12 +1535,15 @@ where
     };
     // Wave 132 (`P1-3` Phase 3): Batched Apple Silicon Metal GPU ARM64 leaf codegen for straight-line pure
     // frameless leaf functions (publishes exact `x0..x16` clobber mask into IPRA; `CONCORDE_NO_GPU_CODEGEN=1` opt-out).
+    let t_gpucg = time_back.then(Instant::now);
     let mut gpu_cg_done = vec![false; n_funcs];
+    let mut gpu_cg_count = 0usize;
     if matches!(target, OptTarget::Arm64Macos | OptTarget::Arm64Linux) {
         let gpu_cg = gpu_batch::codegen_small_leaf_fns_pipeline(&fns, |fid| {
             bisect.allow_native_fid(fid)
                 && ctx_pin_state.as_ref().is_none_or(|(p, ..)| !ctx_pin_has_any_role(p, fid))
         });
+        gpu_cg_count = gpu_cg.compiled.len();
         for (fid, nf, clobber_gpr) in gpu_cg.compiled {
             if fid < n_funcs {
                 native[fid] = Some(nf);
@@ -1489,21 +1555,41 @@ where
             }
         }
     }
+    let gpucg_ms = t_gpucg.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
     let gpu_cg_done_ref: &[bool] = &gpu_cg_done;
-    // Wave 127 (`FTLC #3` / `#3139`): Stream-release each `SsaFn` immediately after native backend emission
-    // whenever `ctx_pin_state` won't need repair recompilation and `CONCORDE_OPT_RUN` is off (`-1.5..2.0 GiB`
-    // `-O1`/`-O2` peak RSS on `rustc` by eliminating `SsaFn_all + NativeFn_all` residency overlap!).
-    let stream_release =
-        ctx_pin_state.is_none() && !trace_undo.is_active() && std::env::var_os("CONCORDE_OPT_RUN").is_none();
+    // Wave 127 (`FTLC #3`) + Wave 133 (`#3957`): Per-function `SsaFn` stream-release at ALL opt levels (`-O1`..`-O3`)!
+    // Retains ONLY functions that may need Stage-5 repair (`trace_undo.needs_retained`, `ctx_pin_has_any_role`,
+    // IPRA clear-callee waiters of retained fns, and rare fallback fns restored when `compile_one` returns `None`).
+    // Immediately drops the other ~80%+ of `SsaFn`s right after emission (`-1.2+ GiB` peak RSS on `rustc-main` `-O3`!).
+    let t_compile = time_back.then(Instant::now);
+    let can_stream_release = std::env::var_os("CONCORDE_OPT_RUN").is_none();
+    let has_repair_passes = ctx_pin_state.is_some() || trace_undo.is_active();
+    let retain_ssa: Vec<AtomicBool> = if can_stream_release && has_repair_passes {
+        let ctx_pin_ref = ctx_pin_state.as_ref().map(|(p, ..)| p);
+        (0..n_funcs)
+            .map(|fid| {
+                let need = trace_undo.needs_retained(fid)
+                    || ctx_pin_ref.is_some_and(|p| ctx_pin_has_any_role(p, fid));
+                AtomicBool::new(need)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let released_cnt = AtomicUsize::new(0);
     {
         let fns_raw = DisjointMut::new(&mut fns);
         let nat_raw = DisjointMut::new(&mut native);
         let ctx_pin_ref = ctx_pin_state.as_ref().map(|(p, ..)| p);
+        let canon_slice = canon_opt.as_deref().unwrap_or(&[]);
+        let retain_ref: &[AtomicBool] = &retain_ssa;
         let compile = |fid: usize| {
             if gpu_cg_done_ref[fid] {
-                if stream_release {
+                if can_stream_release && (retain_ref.is_empty() || !retain_ref[fid].load(Ordering::Acquire)) {
                     // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
-                    let _ = unsafe { fns_raw.get_mut(fid) }.take();
+                    if unsafe { fns_raw.get_mut(fid) }.take().is_some() {
+                        released_cnt.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 return;
             }
@@ -1512,9 +1598,32 @@ where
             }
             // SAFETY: each `fid` in `0..n_funcs` is claimed by at most one thread.
             let slot = unsafe { fns_raw.get_mut(fid) };
-            let res = if stream_release {
+            let retain = if !can_stream_release {
+                true
+            } else if retain_ref.is_empty() {
+                false
+            } else if retain_ref[fid].load(Ordering::Acquire) {
+                true
+            } else if let (Some(c), Some(f)) = (clobbers, slot.as_ref())
+                && fn_waits_on_retained_ipra(f, fid as u32, canon_slice, c, retain_ref)
+            {
+                retain_ref[fid].store(true, Ordering::Release);
+                true
+            } else {
+                false
+            };
+            let res = if !retain {
                 let Some(f) = slot.take() else { return };
-                compile_one(&f, ctx_pin_ref)
+                let out = compile_one(&f, ctx_pin_ref);
+                if out.is_none() {
+                    *slot = Some(f);
+                    if !retain_ref.is_empty() {
+                        retain_ref[fid].store(true, Ordering::Release);
+                    }
+                } else {
+                    released_cnt.fetch_add(1, Ordering::Relaxed);
+                }
+                out
             } else {
                 let Some(f) = slot.as_ref() else { return };
                 compile_one(f, ctx_pin_ref)
@@ -1532,11 +1641,14 @@ where
             None => pool.for_each_claimed(n_funcs, 4, |idx| compile(lpt_ref[idx])),
         }
     }
-    // Wave 122 (`#2980`) + Wave 132 (`#3952`): Joint `(P2-3 Trace-Alloc × I-02 Context-Pin) × Stencil-Fallback`
+    let compile_ms = t_compile.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    // Wave 122 (`#2980`) + Wave 132 (`#3952`) + Wave 133 (`#3957`): Joint `(Trace-Alloc × Context-Pin)` fixed-point!
     // ABI soundness fixed-point! Any lifted function that fell back to pre-opt `-O0` stencils (`native[fid].is_none()`)
     // executes standard-ABI calls (`x0..x7`), so we revert any trace-allocated callees reachable from fallback stencils
-    // AND repair `I-02` roles until BOTH reach a strict fixed point with zero ABI mismatches.
+    // AND repair `I-02` roles in parallel until BOTH reach a strict fixed point with zero ABI mismatches.
+    let t_repair = time_back.then(Instant::now);
     let mut trace_rev_callers: Option<Vec<Vec<usize>>> = None;
+    let mut repair_recompiled = 0usize;
     loop {
         let mut any_repaired = false;
         if trace_undo.is_active() {
@@ -1544,38 +1656,22 @@ where
             if !dirty.is_empty() {
                 any_repaired = true;
                 let mut recompile_list = dirty;
-                if let Some((ref mut plan, ref exports, ref mut addr_taken, ref pin_regs, ref canon)) =
-                    ctx_pin_state
-                {
+                if let Some((ref mut plan, ref canon)) = ctx_pin_state {
+                    let mut poisoned: Vec<usize> = Vec::with_capacity(recompile_list.len() * 2);
                     for &fid in &recompile_list {
-                        addr_taken.push(fid as u32);
+                        poisoned.push(fid);
                         if let Some(&cf) = canon.get(fid) {
-                            addr_taken.push(cf);
+                            poisoned.push(cf as usize);
                         }
                     }
-                    let new_plan = prefetch::analyze_context_pinning_with_slab(
-                        Some(pool),
-                        &fns,
-                        exports,
-                        addr_taken,
-                        pin_regs,
-                        slab_pin_meta,
-                    );
-                    for fid in 0..n_funcs {
-                        if native[fid].is_some()
-                            && let Some(ref f) = fns[fid]
-                            && ctx_pin_fn_lowering_changed(plan, &new_plan, fid, f)
-                        {
-                            recompile_list.push(fid);
-                        }
-                    }
-                    *plan = new_plan;
+                    recompile_list.extend(demote_ctx_pin_clusters(plan, &poisoned));
                 }
                 recompile_list.sort_unstable();
                 recompile_list.dedup();
                 let pin_ref = ctx_pin_state.as_ref().map(|(p, ..)| p);
                 let canon_slice = canon_opt.as_deref().unwrap_or(&[]);
-                recompile_dirty_with_ipra(
+                repair_recompiled += recompile_dirty_with_ipra(
+                    pool,
                     &fns,
                     &mut native,
                     &native_cnt,
@@ -1592,9 +1688,9 @@ where
                 );
             }
         }
-        if let Some((ref mut plan, ref exports, ref mut addr_taken, ref pin_regs, ref canon)) = ctx_pin_state {
+        if let Some((ref mut plan, ref canon)) = ctx_pin_state {
             let before_native = native_cnt.load(Ordering::Relaxed);
-            repair_ctx_pin_for_stencil_fallbacks(
+            repair_recompiled += repair_ctx_pin_for_stencil_fallbacks(
                 pool,
                 m,
                 &fn_ranges,
@@ -1602,11 +1698,7 @@ where
                 &mut native,
                 &native_cnt,
                 plan,
-                exports,
-                addr_taken,
-                pin_regs,
                 canon,
-                slab_pin_meta,
                 clobbers,
                 &|fid, f, pin| {
                     if !bisect.allow_native_fid(fid) {
@@ -1622,6 +1714,24 @@ where
         if !any_repaired {
             break;
         }
+    }
+    let repair_ms = t_repair.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    if time_back {
+        eprintln!(
+            "[opt-time-back] canon={:.1}ms trace_alloc={:.1}ms ctx_pin={:.1}ms ipra={:.1}ms \
+             gpu_cg={:.1}ms({}) compile={:.1}ms repair={:.1}ms({}) released={}/{}",
+            canon_ms,
+            ta_ms,
+            ctx_ms,
+            ipra_ms,
+            gpucg_ms,
+            gpu_cg_count,
+            compile_ms,
+            repair_ms,
+            repair_recompiled,
+            released_cnt.load(Ordering::Relaxed),
+            stats.lifted_fns,
+        );
     }
     stats.native_fns = native_cnt.load(Ordering::Relaxed);
     stats.fallback_fns = n_funcs.saturating_sub(stats.native_fns);
@@ -1739,86 +1849,156 @@ fn ctx_pin_is_pinned_callee(plan: &prefetch::ContextPinPlan, fid: usize) -> bool
         || matches!(plan.global_bases.roles.get(fid), Some(prefetch::GlobalBaseRole::PinnedCallee { .. }))
 }
 
-/// Compares the exact backend-observable `ContextPinPlan` state for `fid` (independent of arbitrary `cluster_id`
-/// renumbering so removing one broken cluster never triggers spurious recompiles of unrelated clusters!).
-fn ctx_pin_fn_lowering_changed(
-    old: &prefetch::ContextPinPlan,
-    new: &prefetch::ContextPinPlan,
-    fid: usize,
+/// Surgically demotes ONLY the `ContextPinPlan` / `GlobalBasePinPlan` clusters poisoned by `poisoned_fids`
+/// (leaving all unrelated clusters 100% intact in O(n_funcs) with zero re-analysis and full compatibility
+/// with per-function `stream_release`!). Returns sorted deduplicated dirty function IDs to recompile.
+fn demote_ctx_pin_clusters(plan: &mut prefetch::ContextPinPlan, poisoned_fids: &[usize]) -> Vec<usize> {
+    use concorde_cpu::FxSet;
+    use prefetch::{FnContextRole, GlobalBaseRole};
+
+    let mut bad_ctx: FxSet<u32> = FxSet::default();
+    let mut bad_gb: FxSet<u32> = FxSet::default();
+    let mut demoted_callees: FxSet<u32> = FxSet::default();
+    let mut demoted_gb: FxSet<u32> = FxSet::default();
+    let mut dirty: Vec<usize> = Vec::new();
+
+    for &fid in poisoned_fids {
+        match plan.roles.get(fid) {
+            Some(FnContextRole::PinnedCallee { cluster_id, .. }) => {
+                bad_ctx.insert(*cluster_id);
+                demoted_callees.insert(fid as u32);
+            }
+            Some(FnContextRole::BoundaryRoot { setup_sites }) => {
+                for s in setup_sites {
+                    bad_ctx.insert(s.cluster_id);
+                    if let Some(FnContextRole::PinnedCallee { cluster_id, .. }) = plan.roles.get(s.callee as usize) {
+                        bad_ctx.insert(*cluster_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+        match plan.global_bases.roles.get(fid) {
+            Some(GlobalBaseRole::PinnedCallee { cluster_id, .. }) => {
+                bad_gb.insert(*cluster_id);
+                demoted_gb.insert(fid as u32);
+            }
+            Some(GlobalBaseRole::BoundaryRoot { setup_sites }) => {
+                for s in setup_sites {
+                    bad_gb.insert(s.cluster_id);
+                    if let Some(GlobalBaseRole::PinnedCallee { cluster_id, .. }) =
+                        plan.global_bases.roles.get(s.callee as usize)
+                    {
+                        bad_gb.insert(*cluster_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Demote ALL `PinnedCallee`s in poisoned clusters BEFORE clearing `poisoned_fids` so every demoted
+    // callee (including ones directly named in `poisoned_fids`) is recorded in `demoted_callees`/`demoted_gb`!
+    if !bad_ctx.is_empty() {
+        for (fid, role) in plan.roles.iter_mut().enumerate() {
+            if let FnContextRole::PinnedCallee { cluster_id, .. } = *role
+                && bad_ctx.contains(&cluster_id)
+            {
+                *role = FnContextRole::Unpinned;
+                demoted_callees.insert(fid as u32);
+                dirty.push(fid);
+            }
+        }
+    }
+    if !bad_gb.is_empty() {
+        for (fid, role) in plan.global_bases.roles.iter_mut().enumerate() {
+            if let GlobalBaseRole::PinnedCallee { cluster_id, .. } = *role
+                && bad_gb.contains(&cluster_id)
+            {
+                *role = GlobalBaseRole::Unpinned;
+                demoted_gb.insert(fid as u32);
+                dirty.push(fid);
+            }
+        }
+    }
+
+    // Clear any remaining non-`Unpinned` role (e.g. `BoundaryRoot`) on `poisoned_fids` themselves.
+    for &fid in poisoned_fids {
+        if let Some(r) = plan.roles.get_mut(fid)
+            && !matches!(*r, FnContextRole::Unpinned)
+        {
+            *r = FnContextRole::Unpinned;
+            dirty.push(fid);
+        }
+        if let Some(r) = plan.global_bases.roles.get_mut(fid)
+            && !matches!(*r, GlobalBaseRole::Unpinned)
+        {
+            *r = GlobalBaseRole::Unpinned;
+            dirty.push(fid);
+        }
+    }
+
+    // Prune EVERY `BoundaryRoot` setup site targeting a demoted cluster OR demoted callee!
+    if !bad_ctx.is_empty() || !demoted_callees.is_empty() {
+        for (fid, role) in plan.roles.iter_mut().enumerate() {
+            if let FnContextRole::BoundaryRoot { setup_sites } = role {
+                let before = setup_sites.len();
+                setup_sites.retain(|s| !bad_ctx.contains(&s.cluster_id) && !demoted_callees.contains(&s.callee));
+                if setup_sites.len() != before {
+                    if setup_sites.is_empty() {
+                        *role = FnContextRole::Unpinned;
+                    }
+                    dirty.push(fid);
+                }
+            }
+        }
+    }
+    if !bad_gb.is_empty() || !demoted_gb.is_empty() {
+        for (fid, role) in plan.global_bases.roles.iter_mut().enumerate() {
+            if let GlobalBaseRole::BoundaryRoot { setup_sites } = role {
+                let before = setup_sites.len();
+                setup_sites.retain(|s| !bad_gb.contains(&s.cluster_id) && !demoted_gb.contains(&s.callee));
+                if setup_sites.len() != before {
+                    if setup_sites.is_empty() {
+                        *role = GlobalBaseRole::Unpinned;
+                    }
+                    dirty.push(fid);
+                }
+            }
+        }
+    }
+
+    dirty.sort_unstable();
+    dirty.dedup();
+    dirty
+}
+
+/// Returns `true` iff `f` makes any direct `Call`/`TailCall` to a callee whose `SsaFn` is retained for
+/// late Stage-5 repair AND whose IPRA clobber mask `caller` may observe (`of_call != ALL`).
+fn fn_waits_on_retained_ipra(
     f: &SsaFn,
+    caller: u32,
+    canon: &[u32],
+    clobbers: &ipra::Clobbers,
+    retain: &[AtomicBool],
 ) -> bool {
-    if !ctx_pin_has_any_role(old, fid) && !ctx_pin_has_any_role(new, fid) {
-        return false;
-    }
-    let role_eq = match (old.roles.get(fid), new.roles.get(fid)) {
-        (None | Some(prefetch::FnContextRole::Unpinned), None | Some(prefetch::FnContextRole::Unpinned)) => true,
-        (
-            Some(prefetch::FnContextRole::PinnedCallee { reg: r1, param_gpr: p1, ctx_param_val: v1, .. }),
-            Some(prefetch::FnContextRole::PinnedCallee { reg: r2, param_gpr: p2, ctx_param_val: v2, .. }),
-        ) => r1 == r2 && p1 == p2 && v1 == v2,
-        (
-            Some(prefetch::FnContextRole::BoundaryRoot { setup_sites: s1 }),
-            Some(prefetch::FnContextRole::BoundaryRoot { setup_sites: s2 }),
-        ) => {
-            s1.len() == s2.len()
-                && s1.iter().zip(s2.iter()).all(|(a, b)| {
-                    a.block == b.block
-                        && a.inst_idx == b.inst_idx
-                        && a.callee == b.callee
-                        && a.callee_param_gpr == b.callee_param_gpr
-                        && a.reg == b.reg
-                        && a.ctx_arg == b.ctx_arg
-                })
-        }
-        _ => false,
-    };
-    if !role_eq {
-        return true;
-    }
-    let g_eq = match (old.global_bases.roles.get(fid), new.global_bases.roles.get(fid)) {
-        (None | Some(prefetch::GlobalBaseRole::Unpinned), None | Some(prefetch::GlobalBaseRole::Unpinned)) => true,
-        (
-            Some(prefetch::GlobalBaseRole::PinnedCallee { reg: r1, global: g1, .. }),
-            Some(prefetch::GlobalBaseRole::PinnedCallee { reg: r2, global: g2, .. }),
-        ) => r1 == r2 && g1 == g2,
-        (
-            Some(prefetch::GlobalBaseRole::BoundaryRoot { setup_sites: s1 }),
-            Some(prefetch::GlobalBaseRole::BoundaryRoot { setup_sites: s2 }),
-        ) => {
-            s1.len() == s2.len()
-                && s1.iter().zip(s2.iter()).all(|(a, b)| {
-                    a.block == b.block
-                        && a.inst_idx == b.inst_idx
-                        && a.callee == b.callee
-                        && a.reg == b.reg
-                        && a.global == b.global
-                })
-        }
-        _ => false,
-    };
-    if !g_eq {
-        return true;
-    }
-    let caller = fid as u32;
-    let call_changed = |callee: u32| -> bool {
-        if old.should_drop_arg(caller, callee) != new.should_drop_arg(caller, callee) {
-            return true;
-        }
-        let og = old.global_base_info_for(callee);
-        let ng = new.global_base_info_for(callee);
-        og.pinned_global != ng.pinned_global || og.reserved_gpr_mask != ng.reserved_gpr_mask
+    let check_callee = |callee: u32| -> bool {
+        let cc = canon.get(callee as usize).copied().unwrap_or(callee) as usize;
+        cc < retain.len()
+            && retain[cc].load(Ordering::Acquire)
+            && clobbers.of_call(caller, callee) != ipra::RegSet::ALL
     };
     for b in &f.blocks {
         for inst in &b.insts {
             if let ir::Inst::Call(ci) = inst
                 && let ir::CallTarget::Direct(callee) = ci.target
-                && call_changed(callee)
+                && check_callee(callee)
             {
                 return true;
             }
         }
         if let ir::Terminator::TailCall { target: ir::CallTarget::Direct(callee), .. } = b.term
-            && call_changed(callee)
+            && check_callee(callee)
         {
             return true;
         }
@@ -1826,10 +2006,12 @@ fn ctx_pin_fn_lowering_changed(
     false
 }
 
-/// Recompiles `initial_dirty` native functions after a late Stage-5 ABI repair (e.g. `TraceAllocUndo`),
-/// updating `native`, `native_cnt`, and propagating IPRA clobber-mask growth to affected callers.
+/// Recompiles `initial_dirty` native functions in parallel after a late Stage-5 ABI repair (`TraceAllocUndo`
+/// or `repair_ctx_pin_for_stencil_fallbacks`), updating `native`, `native_cnt`, and propagating IPRA
+/// clobber-mask growth to affected callers. Returns total functions recompiled across all waves.
 #[allow(clippy::too_many_arguments)]
 fn recompile_dirty_with_ipra(
+    pool: &concorde_cpu::Pool,
     fns: &[Option<SsaFn>],
     native: &mut [Option<NativeFn>],
     native_cnt: &AtomicUsize,
@@ -1837,31 +2019,73 @@ fn recompile_dirty_with_ipra(
     clobbers: Option<&ipra::Clobbers>,
     rev_callers: &mut Option<Vec<Vec<usize>>>,
     initial_dirty: Vec<usize>,
-    compile_one: &dyn Fn(usize, &SsaFn) -> Option<NativeFn>,
-) {
+    compile_one: &(dyn Fn(usize, &SsaFn) -> Option<NativeFn> + Sync),
+) -> usize {
     let n_funcs = fns.len();
     let mut wave = initial_dirty;
+    wave.sort_unstable();
+    wave.dedup();
+    let mut total_recompiled = 0usize;
     while !wave.is_empty() {
         let mut grew: Vec<usize> = Vec::new();
-        for &fid in &wave {
-            if fid >= n_funcs || native[fid].is_none() {
-                continue;
-            }
-            let Some(ref f) = fns[fid] else { continue };
-            let old_clob = clobbers.map(|c| c.of_own(fid as u32));
-            if let Some(nf) = compile_one(fid, f) {
-                native[fid] = Some(nf);
-            } else {
-                native[fid] = None;
-                native_cnt.fetch_sub(1, Ordering::Relaxed);
-                if let Some(c) = clobbers {
-                    c.publish(fid as u32, ipra::RegSet::ALL);
+        if wave.len() >= 8 {
+            let nat_raw = DisjointMut::new(native);
+            let grew_mtx = std::sync::Mutex::new(Vec::<usize>::new());
+            let recompiled_cnt = AtomicUsize::new(0);
+            let wave_ref: &[usize] = &wave;
+            pool.for_each_claimed(wave_ref.len(), 2, |wi| {
+                let fid = wave_ref[wi];
+                if fid >= n_funcs {
+                    return;
                 }
-            }
-            if let (Some(c), Some(old_c)) = (clobbers, old_clob) {
-                let new_c = c.of_own(fid as u32);
-                if (new_c.gpr & !old_c.gpr) != 0 || (new_c.fpr & !old_c.fpr) != 0 {
-                    grew.push(fid);
+                // SAFETY: `wave_ref` is strictly deduplicated so each `fid` is owned by at most one thread.
+                let nat_slot = unsafe { nat_raw.get_mut(fid) };
+                if nat_slot.is_none() {
+                    return;
+                }
+                let Some(ref f) = fns[fid] else { return };
+                recompiled_cnt.fetch_add(1, Ordering::Relaxed);
+                let old_clob = clobbers.map(|c| c.of_own(fid as u32));
+                if let Some(nf) = compile_one(fid, f) {
+                    *nat_slot = Some(nf);
+                } else {
+                    *nat_slot = None;
+                    native_cnt.fetch_sub(1, Ordering::Relaxed);
+                    if let Some(c) = clobbers {
+                        c.publish(fid as u32, ipra::RegSet::ALL);
+                    }
+                }
+                if let (Some(c), Some(old_c)) = (clobbers, old_clob) {
+                    let new_c = c.of_own(fid as u32);
+                    if (new_c.gpr & !old_c.gpr) != 0 || (new_c.fpr & !old_c.fpr) != 0 {
+                        grew_mtx.lock().unwrap_or_else(|e| e.into_inner()).push(fid);
+                    }
+                }
+            });
+            total_recompiled += recompiled_cnt.load(Ordering::Relaxed);
+            grew = grew_mtx.into_inner().unwrap_or_else(|e| e.into_inner());
+        } else {
+            for &fid in &wave {
+                if fid >= n_funcs || native[fid].is_none() {
+                    continue;
+                }
+                let Some(ref f) = fns[fid] else { continue };
+                total_recompiled += 1;
+                let old_clob = clobbers.map(|c| c.of_own(fid as u32));
+                if let Some(nf) = compile_one(fid, f) {
+                    native[fid] = Some(nf);
+                } else {
+                    native[fid] = None;
+                    native_cnt.fetch_sub(1, Ordering::Relaxed);
+                    if let Some(c) = clobbers {
+                        c.publish(fid as u32, ipra::RegSet::ALL);
+                    }
+                }
+                if let (Some(c), Some(old_c)) = (clobbers, old_clob) {
+                    let new_c = c.of_own(fid as u32);
+                    if (new_c.gpr & !old_c.gpr) != 0 || (new_c.fpr & !old_c.fpr) != 0 {
+                        grew.push(fid);
+                    }
                 }
             }
         }
@@ -1916,19 +2140,16 @@ fn recompile_dirty_with_ipra(
         next_wave.dedup();
         wave = next_wave;
     }
+    total_recompiled
 }
 
-/// Wave 122 (`#2980`): Post-compile `I-02 × Stencil-Fallback` ABI soundness fixed-point!
+/// Wave 122 (`#2980`) + Wave 133 (`#3957`): Surgical O(N) parallel `I-02 × Stencil-Fallback` soundness fixed-point!
 ///
 /// Any function whose SSA lifted (`fns[fid].is_some()`) but whose native backend returned `None` falls back to
-/// standard-ABI stencils (`x0..x7` / `rdi..r9`). If such a function received a non-`Unpinned` role (or calls a
-/// `PinnedCallee` via its stencil body), we:
-/// 1. Mask every stencil-fallback `fid` out of `fns` (zero-clone via `std::mem::take` into `saved_fallbacks`),
-/// 2. Add every fallback `fid`, `canon[fid]`, and all stencil-op + SSA direct call/funcaddr targets to `addr_taken`,
-/// 3. Re-run `prefetch::analyze_context_pinning_with_slab`,
-/// 4. Recompile ONLY native functions whose backend-observable `ContextPinPlan` state changed (plus any IPRA callers
-///    whose callee's clobber mask grew, publishing `ipra::RegSet::ALL` for any newly fallen-back function),
-/// 5. Restore `saved_fallbacks` and assert `native[fid].is_none() => Unpinned` for every `fid`.
+/// standard-ABI stencils (`x0..x7` / `rdi..r9`). We collect every fallback `fid`, `canon[fid]`, and all stencil-op
+/// + SSA direct call/funcaddr targets, surgically demote ONLY the affected cluster(s) via `demote_ctx_pin_clusters`
+/// (leaving all unrelated clusters intact and 100% compatible with `-O3` per-fn `stream_release`!), and recompile
+/// only the mutated native functions in parallel via `recompile_dirty_with_ipra`.
 #[allow(clippy::too_many_arguments)]
 fn repair_ctx_pin_for_stencil_fallbacks(
     pool: &concorde_cpu::Pool,
@@ -1938,213 +2159,112 @@ fn repair_ctx_pin_for_stencil_fallbacks(
     native: &mut [Option<NativeFn>],
     native_cnt: &AtomicUsize,
     plan: &mut prefetch::ContextPinPlan,
-    exports: &[u32],
-    addr_taken: &mut Vec<u32>,
-    pin_regs: &[prefetch::PinnedAbiReg],
     canon: &[u32],
-    slab_pin_meta: Option<alloc_opt::SlabPinMeta>,
     clobbers: Option<&ipra::Clobbers>,
-    compile_one: &dyn Fn(usize, &SsaFn, &prefetch::ContextPinPlan) -> Option<NativeFn>,
-) {
+    compile_one: &(dyn Fn(usize, &SsaFn, &prefetch::ContextPinPlan) -> Option<NativeFn> + Sync),
+) -> usize {
     use concorde_codegen::opcodes::{OP_CALL, OP_FUNCADDR, OP_TAILCALL};
 
     let n_funcs = fns.len();
     let ops = m.ops.as_slice();
-    let mut saved_fallbacks: Vec<(usize, SsaFn)> = Vec::new();
     let mut rev_callers: Option<Vec<Vec<usize>>> = None;
+    let mut total_recompiled = 0usize;
 
     loop {
-        // Fast check: does ANY unmasked stencil-fallback `fid` hold a pinned role or reference a `PinnedCallee`?
-        let mut need_repair = false;
-        for fid in 0..n_funcs {
-            if fns[fid].is_some() && native[fid].is_none() {
-                if ctx_pin_has_any_role(plan, fid) {
-                    need_repair = true;
-                    break;
-                }
-                if let Some(&(st, en)) = fn_ranges.get(fid)
-                    && en > st
+        let mut poisoned: Vec<usize> = Vec::new();
+        let push_fid = |poisoned: &mut Vec<usize>, raw: usize| {
+            if raw < n_funcs {
+                poisoned.push(raw);
+                if let Some(&ct) = canon.get(raw)
+                    && (ct as usize) < n_funcs
                 {
-                    for op in &ops[st as usize..en as usize] {
-                        if matches!(op.code, OP_CALL | OP_TAILCALL | OP_FUNCADDR) && (op.a as usize) < n_funcs {
-                            let t = op.a as usize;
-                            let ct = canon.get(t).copied().unwrap_or(op.a) as usize;
-                            if ctx_pin_is_pinned_callee(plan, t) || ctx_pin_is_pinned_callee(plan, ct) {
-                                need_repair = true;
-                                break;
-                            }
+                    poisoned.push(ct as usize);
+                }
+            }
+        };
+        for fid in 0..n_funcs {
+            let Some(ref f) = fns[fid] else { continue };
+            if native[fid].is_some() {
+                continue;
+            }
+            if ctx_pin_has_any_role(plan, fid) {
+                push_fid(&mut poisoned, fid);
+            }
+            if let Some(&(st, en)) = fn_ranges.get(fid)
+                && en > st
+            {
+                for op in &ops[st as usize..en as usize] {
+                    if matches!(op.code, OP_CALL | OP_TAILCALL | OP_FUNCADDR) && (op.a as usize) < n_funcs {
+                        let t = op.a as usize;
+                        let ct = canon.get(t).copied().unwrap_or(op.a) as usize;
+                        if ctx_pin_is_pinned_callee(plan, t) || ctx_pin_is_pinned_callee(plan, ct) {
+                            push_fid(&mut poisoned, t);
                         }
                     }
-                    if need_repair {
-                        break;
+                }
+            }
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    match *inst {
+                        ir::Inst::Call(ref ci) => {
+                            if let ir::CallTarget::Direct(t) = ci.target
+                                && (t as usize) < n_funcs
+                            {
+                                let ti = t as usize;
+                                let ct = canon.get(ti).copied().unwrap_or(t) as usize;
+                                if ctx_pin_is_pinned_callee(plan, ti) || ctx_pin_is_pinned_callee(plan, ct) {
+                                    push_fid(&mut poisoned, ti);
+                                }
+                            }
+                        }
+                        ir::Inst::GlobalAddr { kind: ir::GlobalKind::Func(t), .. } if (t as usize) < n_funcs => {
+                            let ti = t as usize;
+                            let ct = canon.get(ti).copied().unwrap_or(t) as usize;
+                            if ctx_pin_is_pinned_callee(plan, ti) || ctx_pin_is_pinned_callee(plan, ct) {
+                                push_fid(&mut poisoned, ti);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let ir::Terminator::TailCall { target: ir::CallTarget::Direct(t), .. } = b.term
+                    && (t as usize) < n_funcs
+                {
+                    let ti = t as usize;
+                    let ct = canon.get(ti).copied().unwrap_or(t) as usize;
+                    if ctx_pin_is_pinned_callee(plan, ti) || ctx_pin_is_pinned_callee(plan, ct) {
+                        push_fid(&mut poisoned, ti);
                     }
                 }
             }
         }
-        if !need_repair {
+        if poisoned.is_empty() {
             break;
         }
-
-        // Mask ALL current stencil-fallback `fid`s out of `fns` (zero-clone!) and poison `addr_taken` with every
-        // fallback `fid`, its canonical target, and every direct call/funcaddr target in both its stencil ops & SSA.
-        for fid in 0..n_funcs {
-            if fns[fid].is_some() && native[fid].is_none() {
-                let f = fns[fid].take().unwrap();
-                addr_taken.push(fid as u32);
-                if let Some(&cf) = canon.get(fid) {
-                    addr_taken.push(cf);
-                }
-                if let Some(&(st, en)) = fn_ranges.get(fid)
-                    && en > st
-                {
-                    for op in &ops[st as usize..en as usize] {
-                        if matches!(op.code, OP_CALL | OP_TAILCALL | OP_FUNCADDR) && (op.a as usize) < n_funcs {
-                            addr_taken.push(op.a);
-                            if let Some(&ct) = canon.get(op.a as usize) {
-                                addr_taken.push(ct);
-                            }
-                        }
-                    }
-                }
-                for b in &f.blocks {
-                    for inst in &b.insts {
-                        match *inst {
-                            ir::Inst::Call(ref ci) => {
-                                if let ir::CallTarget::Direct(t) = ci.target
-                                    && (t as usize) < n_funcs
-                                {
-                                    addr_taken.push(t);
-                                    if let Some(&ct) = canon.get(t as usize) {
-                                        addr_taken.push(ct);
-                                    }
-                                }
-                            }
-                            ir::Inst::GlobalAddr { kind: ir::GlobalKind::Func(t), .. } if (t as usize) < n_funcs => {
-                                addr_taken.push(t);
-                                if let Some(&ct) = canon.get(t as usize) {
-                                    addr_taken.push(ct);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let ir::Terminator::TailCall { target: ir::CallTarget::Direct(t), .. } = b.term
-                        && (t as usize) < n_funcs
-                    {
-                        addr_taken.push(t);
-                        if let Some(&ct) = canon.get(t as usize) {
-                            addr_taken.push(ct);
-                        }
-                    }
-                }
-                saved_fallbacks.push((fid, f));
-            }
+        poisoned.sort_unstable();
+        poisoned.dedup();
+        let dirty = demote_ctx_pin_clusters(plan, &poisoned);
+        if dirty.is_empty() {
+            break;
         }
-
-        let new_plan = prefetch::analyze_context_pinning_with_slab(
-            Some(pool),
+        let plan_ref: &prefetch::ContextPinPlan = plan;
+        total_recompiled += recompile_dirty_with_ipra(
+            pool,
             fns,
-            exports,
-            addr_taken,
-            pin_regs,
-            slab_pin_meta,
+            native,
+            native_cnt,
+            canon,
+            clobbers,
+            &mut rev_callers,
+            dirty,
+            &|fid, f| compile_one(fid, f, plan_ref),
         );
-
-        let mut dirty: Vec<usize> = Vec::new();
-        for fid in 0..n_funcs {
-            if native[fid].is_some()
-                && let Some(ref f) = fns[fid]
-                && ctx_pin_fn_lowering_changed(plan, &new_plan, fid, f)
-            {
-                dirty.push(fid);
-            }
-        }
-
-        *plan = new_plan;
-
-        // Recompile `dirty` native functions (and propagate to any IPRA callers whose callee clobber mask grew!).
-        let mut wave = dirty;
-        while !wave.is_empty() {
-            let mut grew: Vec<usize> = Vec::new();
-            for &fid in &wave {
-                let Some(ref f) = fns[fid] else { continue };
-                let old_clob = clobbers.map(|c| c.of_own(fid as u32));
-                if let Some(nf) = compile_one(fid, f, plan) {
-                    native[fid] = Some(nf);
-                } else {
-                    if native[fid].take().is_some() {
-                        native_cnt.fetch_sub(1, Ordering::Relaxed);
-                    }
-                    if let Some(c) = clobbers {
-                        c.publish(fid as u32, ipra::RegSet::ALL);
-                    }
-                }
-                if let (Some(c), Some(old_c)) = (clobbers, old_clob) {
-                    let new_c = c.of_own(fid as u32);
-                    if (new_c.gpr & !old_c.gpr) != 0 || (new_c.fpr & !old_c.fpr) != 0 {
-                        grew.push(fid);
-                    }
-                }
-            }
-            if grew.is_empty() {
-                break;
-            }
-            let Some(c) = clobbers else { break };
-            let callers_map = rev_callers.get_or_insert_with(|| {
-                let mut rev = vec![Vec::new(); n_funcs];
-                for caller in 0..n_funcs {
-                    let Some(ref f) = fns[caller] else { continue };
-                    for b in &f.blocks {
-                        for inst in &b.insts {
-                            if let ir::Inst::Call(ci) = inst
-                                && let ir::CallTarget::Direct(callee) = ci.target
-                                && (callee as usize) < n_funcs
-                            {
-                                let cc = canon.get(callee as usize).copied().unwrap_or(callee) as usize;
-                                if cc < n_funcs {
-                                    rev[cc].push(caller);
-                                }
-                            }
-                        }
-                        if let ir::Terminator::TailCall { target: ir::CallTarget::Direct(callee), .. } = b.term
-                            && (callee as usize) < n_funcs
-                        {
-                            let cc = canon.get(callee as usize).copied().unwrap_or(callee) as usize;
-                            if cc < n_funcs {
-                                rev[cc].push(caller);
-                            }
-                        }
-                    }
-                }
-                for v in &mut rev {
-                    v.sort_unstable();
-                    v.dedup();
-                }
-                rev
-            });
-            let mut next_wave: Vec<usize> = Vec::new();
-            for &callee in &grew {
-                for &caller in &callers_map[callee] {
-                    if native[caller].is_some()
-                        && fns[caller].is_some()
-                        && c.of_call(caller as u32, callee as u32) != ipra::RegSet::ALL
-                    {
-                        next_wave.push(caller);
-                    }
-                }
-            }
-            next_wave.sort_unstable();
-            next_wave.dedup();
-            wave = next_wave;
-        }
     }
 
-    // Restore masked fallback `SsaFn`s so post-backend debug checks see the original `fns` slice intact.
-    for (fid, f) in saved_fallbacks {
-        fns[fid] = Some(f);
-    }
-
-    // Hard post-condition invariant: NO stencil-fallback function may retain ANY non-`Unpinned` `I-02` role!
+    // Hard post-condition invariants:
+    //   1. NO stencil-fallback function may retain ANY non-`Unpinned` `I-02` role.
+    //   2. EVERY surviving `BoundaryRoot` setup site MUST target an active `PinnedCallee` with matching
+    //      `(cluster_id, reg, param_gpr/global)` — catching any stale setup-site / ABI split immediately!
     for fid in 0..n_funcs {
         if native[fid].is_none() {
             assert!(
@@ -2154,7 +2274,44 @@ fn repair_ctx_pin_for_stencil_fallbacks(
                 plan.global_bases.roles.get(fid),
             );
         }
+        if let Some(prefetch::FnContextRole::BoundaryRoot { setup_sites }) = plan.roles.get(fid) {
+            assert!(!setup_sites.is_empty(), "I-02 soundness bug: empty BoundaryRoot on fid={fid}");
+            for s in setup_sites {
+                assert!(
+                    matches!(
+                        plan.roles.get(s.callee as usize),
+                        Some(prefetch::FnContextRole::PinnedCallee {
+                            cluster_id,
+                            reg,
+                            param_gpr,
+                            ..
+                        }) if *cluster_id == s.cluster_id && *reg == s.reg && *param_gpr == s.callee_param_gpr
+                    ),
+                    "I-02 soundness bug: BoundaryRoot fid={fid} has stale setup site {s:?} for callee role {:?}",
+                    plan.roles.get(s.callee as usize),
+                );
+            }
+        }
+        if let Some(prefetch::GlobalBaseRole::BoundaryRoot { setup_sites }) = plan.global_bases.roles.get(fid) {
+            assert!(!setup_sites.is_empty(), "I-02 soundness bug: empty GlobalBase BoundaryRoot on fid={fid}");
+            for s in setup_sites {
+                assert!(
+                    matches!(
+                        plan.global_bases.roles.get(s.callee as usize),
+                        Some(prefetch::GlobalBaseRole::PinnedCallee {
+                            cluster_id,
+                            reg,
+                            global,
+                            ..
+                        }) if *cluster_id == s.cluster_id && *reg == s.reg && *global == s.global
+                    ),
+                    "I-02 soundness bug: GlobalBase BoundaryRoot fid={fid} has stale site {s:?} for callee role {:?}",
+                    plan.global_bases.roles.get(s.callee as usize),
+                );
+            }
+        }
     }
+    total_recompiled
 }
 
 #[cfg(test)]
@@ -2905,8 +3062,11 @@ mod tests {
         let pin_regs = crate::prefetch::PinnedAbiReg::triple_arm64();
         let data = [100u64, 200u64, 300u64];
 
-        // Test BOTH Crash #1 (`fallback_fid = 2`, a `PinnedCallee`) AND Crash #2 (`fallback_fid = 0`, `BoundaryRoot`)!
-        for fallback_fid in [2usize, 0usize] {
+        // Test ALL three failure positions:
+        //   - `fallback_fid = 1` (`PinnedCallee` directly called by `BoundaryRoot` `f0` — catches stale setup_site!),
+        //   - `fallback_fid = 2` (interior `PinnedCallee`),
+        //   - `fallback_fid = 0` (`BoundaryRoot` itself)!
+        for fallback_fid in [1usize, 2usize, 0usize] {
             let mut m = build_tree();
             let n_funcs = m.n_funcs as usize;
             let fn_ranges = lift::LiftView::from_module(&m).fn_ranges;
@@ -2918,7 +3078,7 @@ mod tests {
                 })
                 .collect();
             let exports = vec![0u32];
-            let mut addr_taken: Vec<u32> = Vec::new();
+            let addr_taken: Vec<u32> = Vec::new();
             let canon: Vec<u32> = (0..n_funcs as u32).collect();
             let mut plan = crate::prefetch::analyze_context_pinning_with_slab(
                 Some(&pool),
@@ -2962,11 +3122,7 @@ mod tests {
                 &mut native,
                 &native_cnt,
                 &mut plan,
-                &exports,
-                &mut addr_taken,
-                &pin_regs,
                 &canon,
-                None,
                 None,
                 &|fid, f, p| {
                     if fid == fallback_fid {

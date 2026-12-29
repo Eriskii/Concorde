@@ -5489,6 +5489,93 @@ fn wave128_bottom_tested_is_ascii_16b_and_basic_latin_32b_direct_hit_live_jit() 
     }
 }
 
+/// Wave 133 P0 (`#3970` / `optfuzz` Seed 250): reverse-iterated narrowing reduction (`slice.iter().rev()` over `&[i64]`
+/// counted as `u8 & 1 -> u32`, `vf = 16`, `parts(I64) = 8`) must load chunks in ascending memory order under
+/// `unordered_rev` so overlapped `tail()`'s `0..left` mask keeps the exact `left` remaining low-address elements!
+#[test]
+fn wave133_p0_reverse_narrowing_reduction_unordered_rev_tail_exact() {
+    // Exact SSA shape of `s1.iter().rev().copied().map(|x| ((x as u8 & 1 != 0) as u32)).fold(0u32, wrapping_add)`:
+    let mut f = SsaFn::new(0, "count_odd_rev_w133".into());
+    let (b0, b1, b2, b3) = (f.new_block(), f.new_block(), f.new_block(), f.new_block());
+    let (p0, len, base, end_p, z32) =
+        (f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::Ptr), f.new_val(Ty::Ptr), f.new_val(Ty::I32));
+    let (cur, acc, cur_i, next_p, ld, tr, masked, zext, acc_n) = (
+        f.new_val(Ty::Ptr),
+        f.new_val(Ty::I32),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::Ptr),
+        f.new_val(Ty::I64),
+        f.new_val(Ty::I8),
+        f.new_val(Ty::I8),
+        f.new_val(Ty::I32),
+        f.new_val(Ty::I32),
+    );
+    f.params = vec![(AbiReg::Gpr(0), Ty::I64, p0), (AbiReg::Gpr(1), Ty::I64, len)];
+    f.blocks[b0.index()].insts.extend([
+        Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+        Inst::Bitcast { dst: base, dst_ty: Ty::Ptr, src: p0 },
+        Inst::Param { dst: len, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+        Inst::PtrIdx { dst: end_p, base, idx: len, scale: 3 },
+        Inst::Const { dst: z32, ty: Ty::I32, val: 0 },
+    ]);
+    f.blocks[b0.index()].term = Terminator::Jump(b1);
+    f.blocks[b1.index()].phis.push(Phi { dst: cur, ty: Ty::Ptr, args: vec![(b0, end_p), (b2, next_p)] });
+    f.blocks[b1.index()].phis.push(Phi { dst: acc, ty: Ty::I32, args: vec![(b0, z32), (b2, acc_n)] });
+    f.blocks[b1.index()].insts.push(Inst::Bitcast { dst: cur_i, dst_ty: Ty::I64, src: cur });
+    f.blocks[b1.index()].term =
+        Terminator::BrICmp { ty: Ty::I64, op: ICmpOp::Eq, lhs: cur_i, rhs: p0, then_bb: b3, else_bb: b2 };
+    f.blocks[b2.index()].insts.extend([
+        Inst::IntBinImm { dst: next_p, ty: Ty::Ptr, op: IntBinOp::Sub, lhs: cur, imm: 8 },
+        Inst::Load { dst: ld, ty: Ty::I64, ptr: next_p, off: 0 },
+        Inst::Trunc { dst: tr, dst_ty: Ty::I8, src_ty: Ty::I64, src: ld },
+        Inst::IntBinImm { dst: masked, ty: Ty::I8, op: IntBinOp::And, lhs: tr, imm: 1 },
+        Inst::ZExt { dst: zext, dst_ty: Ty::I32, src_ty: Ty::I8, src: masked },
+        Inst::IntBin { dst: acc_n, ty: Ty::I32, op: IntBinOp::Add, lhs: acc, rhs: zext },
+    ]);
+    f.blocks[b2.index()].term = Terminator::Jump(b1);
+    f.blocks[b3.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I32, acc)]);
+    f.verify().unwrap();
+
+    for target in [OptTarget::Arm64Macos, OptTarget::X86_64Macos] {
+        let mut fv = f.clone();
+        crate::rotate::run(&mut fv);
+        crate::sccp::run(&mut fv);
+        assert_eq!(vectorize_loops(&mut fv, target, None, &mut |_, _, _| ()), 1, "must vectorize {target:?}");
+        fv.verify().unwrap();
+        for n in 0..=40usize {
+            let mut bytes = Vec::with_capacity(n * 8);
+            let mut exp = 0u32;
+            for i in 0..n {
+                let x = (i as i64) * 3 + (i as i64 / 2);
+                bytes.extend_from_slice(&x.to_le_bytes());
+                exp = exp.wrapping_add((x & 1) as u32);
+            }
+            let got = {
+                let mut mem = Mem::new(vec![Region { base: 0x10_0000, data: bytes.clone(), writable: false }]);
+                run(&fv, &[0x10_0000, n as u128], &mut mem, 200_000).unwrap().end
+            };
+            assert_eq!(got, End::Ret(vec![exp as u128]), "reverse narrowing reduction mismatch {target:?} len={n}");
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        use concorde_codegen::patch::sym_hash;
+        let mut fv = f.clone();
+        crate::rotate::run(&mut fv);
+        crate::sccp::run(&mut fv);
+        assert_eq!(vectorize_loops(&mut fv, OptTarget::Arm64Macos, None, &mut |_, _, _| ()), 1);
+        let jit = crate::vectorize::neon_tests::jit(vec![crate::emit_a64::compile_fn(&fv).unwrap()]);
+        let jfn: extern "C" fn(*const i64, usize) -> u32 =
+            unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+        for n in 0..=65usize {
+            let v: Vec<i64> = (0..n).map(|i| (i as i64) * 3 + (i as i64 / 2)).collect();
+            let exp: u32 = v.iter().map(|&x| (x & 1) as u32).sum();
+            assert_eq!(jfn(v.as_ptr(), n), exp, "live ARM64 JIT count_odd_rev mismatch len={n}");
+        }
+    }
+}
+
 #[test]
 fn show_case() {
     let k: usize = std::env::var("CASE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);

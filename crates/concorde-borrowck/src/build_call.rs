@@ -1385,6 +1385,18 @@ fn assoc_item_drops_self_regions(
         return true;
     }
     let tr = cx.w.parent(assoc_item);
+    // An associated type explicitly bounded `: 'static` on its trait declaration
+    // (`trait DynInfoType { type VTable: Copy + 'static; }`) cannot carry any non-`'static`
+    // region from `Self` (e.g. `equator::traits::DynInfo::vtable(&self) -> &'static Self::VTable`).
+    if cx.w.kind(tr) == dk::TRAIT
+        && let Some(an) = cx.w.defs.get(assoc_item as usize).map(|d| d.node)
+        && cx.ar.kind(an) == concorde_syntax::ast::TYPE_ALIAS
+        && cx.ar.kids(an).any(|c| {
+            cx.ar.kind(c) == concorde_syntax::ast::LIFETIME_BOUND && cx.ar.payload(c) == cx.ar.sym_static
+        })
+    {
+        return true;
+    }
     let Some(assoc_sym) = cx.w.defs.get(assoc_item as usize).map(|d| d.name) else { return false };
     let Some(trait_sym) = cx.w.defs.get(tr as usize).map(|d| d.name) else { return false };
     let Some(&seg) = cx.w.tseg.get(tr as usize) else { return false };

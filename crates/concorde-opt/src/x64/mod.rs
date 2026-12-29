@@ -6612,4 +6612,185 @@ mod tests {
             .count();
         assert_eq!(n_be, 2, "SetCc(A) + FltBin + Test + 2x CMov(E) must fuse into 2x CMov(Be)");
     }
+
+    #[test]
+    fn w133_pshufb_rot8_24_bitcast_load_split_and_movd_cse_live_rosetta() {
+        use crate::ir::{CallInfo, CallTarget, VecElem};
+        let t = X64Target::MACOS;
+
+        // 1. `VecRot32Imm(8)` and `VecRot32Imm(24)` must emit SSSE3 `pshufb [rip+disp32]` (0 `SCRATCH_XMM`)
+        //    and execute bit-exact under live Rosetta 2!
+        let mut fr = SsaFn::new(1, "_w133_rot8_24".into());
+        let b0 = fr.new_block();
+        let [px, py] = new_vals(&mut fr, Ty::Ptr);
+        let [vx, shl24, shr8, r8, shl8, shr24, r24, vsum] = new_vals(&mut fr, Ty::V128);
+        fr.params = vec![(AbiReg::Gpr(0), Ty::Ptr, px), (AbiReg::Gpr(1), Ty::Ptr, py)];
+        fr.blocks[b0.index()].insts = vec![
+            Inst::Param { dst: px, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: py, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::VecLoad { dst: vx, ptr: px, off: 0 },
+            Inst::VecUn { dst: shl24, elem: VecElem::I32, op: crate::ir::VecUnOp::ShlImm(24), src: vx },
+            Inst::VecUn { dst: shr8, elem: VecElem::I32, op: crate::ir::VecUnOp::UShrImm(8), src: vx },
+            Inst::VecBin { dst: r8, elem: VecElem::I32, op: crate::ir::VecBinOp::Or, lhs: shl24, rhs: shr8 },
+            Inst::VecUn { dst: shl8, elem: VecElem::I32, op: crate::ir::VecUnOp::ShlImm(8), src: vx },
+            Inst::VecUn { dst: shr24, elem: VecElem::I32, op: crate::ir::VecUnOp::UShrImm(24), src: vx },
+            Inst::VecBin { dst: r24, elem: VecElem::I32, op: crate::ir::VecBinOp::Or, lhs: shl8, rhs: shr24 },
+            Inst::VecBin { dst: vsum, elem: VecElem::I32, op: crate::ir::VecBinOp::Xor, lhs: r8, rhs: r24 },
+            Inst::VecStore { ptr: py, off: 0, val: vsum },
+        ];
+        fr.blocks[b0.index()].term = Terminator::Ret(Vec::new());
+        let mfr = isel::select_fn(&fr, &t).expect("select rot8_24");
+        let n_pshufb = mfr.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, mir::X64Inst::VecRot32Imm { pshufb: true, .. }))
+            .count();
+        assert_eq!(n_pshufb, 2, "ror8 and ror24 must use SSSE3 pshufb VecRot32Imm");
+        let nr = compile_fn(&fr, &t).expect("compile rot8_24");
+        let t_avx = X64Target { features: X64Features::V3, ..t };
+        let nr_avx = compile_fn(&fr, &t_avx).expect("compile rot8_24 avx");
+        assert!(!nr_avx.bytes.is_empty());
+
+        // 2. `Bitcast(F32, Trunc(Or(And(w64, 0xFFFF_FFFF_0000_0000), hi64)))` must bypass `And`+`Or`+`movabsq`
+        //    straight to `hi64` via `low32_is_zero`, keeping 1 fast GPR `Load(U64)` and 0 `And`/`Or`!
+        let mut fl = SsaFn::new(2, "_w133_f32_hi_bypass".into());
+        let bl = fl.new_block();
+        let p = fl.new_val(Ty::Ptr);
+        let [w64, hi64, masked, packed] = new_vals(&mut fl, Ty::I64);
+        let [lo32, hi32] = new_vals(&mut fl, Ty::I32);
+        let [fa, fb, fsum] = new_vals(&mut fl, Ty::F32);
+        fl.params = vec![(AbiReg::Gpr(0), Ty::Ptr, p)];
+        fl.blocks[bl.index()].insts = vec![
+            Inst::Param { dst: p, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Load { dst: w64, ty: Ty::I64, ptr: p, off: 0 },
+            Inst::Trunc { dst: lo32, dst_ty: Ty::I32, src_ty: Ty::I64, src: w64 },
+            Inst::Bitcast { dst: fa, dst_ty: Ty::F32, src: lo32 },
+            Inst::IntBinImm { dst: hi64, ty: Ty::I64, op: IntBinOp::LShr, lhs: w64, imm: 32 },
+            Inst::IntBinImm {
+                dst: masked,
+                ty: Ty::I64,
+                op: IntBinOp::And,
+                lhs: w64,
+                imm: 0xFFFF_FFFF_0000_0000,
+            },
+            Inst::IntBin { dst: packed, ty: Ty::I64, op: IntBinOp::Or, lhs: masked, rhs: hi64 },
+            Inst::Trunc { dst: hi32, dst_ty: Ty::I32, src_ty: Ty::I64, src: packed },
+            Inst::Bitcast { dst: fb, dst_ty: Ty::F32, src: hi32 },
+            Inst::FltBin { dst: fsum, ty: Ty::F32, op: crate::ir::FltBinOp::FAdd, lhs: fa, rhs: fb },
+        ];
+        fl.blocks[bl.index()].term = Terminator::Ret(vec![(AbiReg::Fpr(0), Ty::F32, fsum)]);
+        let mfl = isel::select_fn(&fl, &t).expect("select f32_hi_bypass");
+        let n_and_or = mfl.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    mir::X64Inst::Alu { op: mir::X64AluOp::And | mir::X64AluOp::Or, .. }
+                        | mir::X64Inst::AluImm { op: mir::X64AluOp::And | mir::X64AluOp::Or, .. }
+                )
+            })
+            .count();
+        assert_eq!(n_and_or, 0, "low32_is_zero bypass must eliminate hi-mask And+Or+movabsq");
+
+        // 3. `peep::run` fuses `SetCc + Test + CMov + Mov + CMov` AND deduplicates `MovGprXmm(to_xmm)` -> `Mov(Xmm)`.
+        let mut mfp = mir::X64Func::test_new(
+            3,
+            vec![mir::X64Block::test_new(vec![
+                mir::X64Inst::MovGprXmm {
+                    dst: mir::X64Reg::phys(4),
+                    src: mir::X64Reg::phys(mir::RDI),
+                    is64: false,
+                    to_xmm: true,
+                },
+                mir::X64Inst::MovGprXmm {
+                    dst: mir::X64Reg::phys(5),
+                    src: mir::X64Reg::phys(mir::RDI),
+                    is64: false,
+                    to_xmm: true,
+                },
+                mir::X64Inst::UComi { is64: false, lhs: mir::X64Reg::phys(4), rhs: mir::X64Reg::phys(5) },
+                mir::X64Inst::SetCc { dst: mir::X64Reg::phys(mir::RBX), cc: mir::X64Cc::A },
+                mir::X64Inst::Extend {
+                    dst: mir::X64Reg::phys(mir::RBX),
+                    src: mir::X64Reg::phys(mir::RBX),
+                    dst_64: false,
+                    src_bits: 8,
+                    signed: false,
+                },
+                mir::X64Inst::Test { is64: false, lhs: mir::X64Reg::phys(mir::RBX), rhs: mir::X64Reg::phys(mir::RBX) },
+                mir::X64Inst::CMov {
+                    dst: mir::X64Reg::phys(mir::RAX),
+                    is64: false,
+                    cc: mir::X64Cc::E,
+                    fval: mir::X64Reg::phys(mir::RAX),
+                    tval: mir::X64Reg::phys(mir::RSI),
+                },
+                mir::X64Inst::Mov {
+                    dst: mir::X64Reg::phys(mir::R10),
+                    src: mir::X64Reg::phys(mir::RSI),
+                    class: mir::X64RegClass::Gpr,
+                },
+                mir::X64Inst::CMov {
+                    dst: mir::X64Reg::phys(mir::R10),
+                    is64: false,
+                    cc: mir::X64Cc::Ne,
+                    fval: mir::X64Reg::phys(mir::R10),
+                    tval: mir::X64Reg::phys(mir::RDX),
+                },
+                mir::X64Inst::Ret {
+                    ret_gpr_mask: (1 << mir::RAX) | (1 << mir::R10),
+                    ret_xmm_mask: (1 << 4) | (1 << 5),
+                },
+            ])],
+            X64Features::MACOS,
+        );
+        peep::run(&mut mfp);
+        let ins = &mfp.blocks[0].insts;
+        let n_movd = ins.iter().filter(|i| matches!(i, mir::X64Inst::MovGprXmm { to_xmm: true, .. })).count();
+        assert_eq!(n_movd, 1, "duplicate movd %edi -> %xmm5 must CSE to movaps");
+        assert!(!ins.iter().any(|i| matches!(i, mir::X64Inst::SetCc { .. } | mir::X64Inst::Test { .. })));
+
+        // 4. Live Rosetta 2 execution of `_w133_rot8_24`: `0x11223344.rotr(8) ^ 0x11223344.rotr(24)`.
+        let mut fm = SsaFn::new(0, "_main".into());
+        let bm = fm.new_block();
+        let s_in = fm.new_slot(16, 16, 0);
+        let s_out = fm.new_slot(16, 16, 16);
+        let [pin, pout] = new_vals(&mut fm, Ty::Ptr);
+        let [c0, c1, got0, exp0] = new_vals(&mut fm, Ty::I64);
+        let [ok, c77, c1r, ret] = new_vals(&mut fm, Ty::I64);
+        let ok8 = fm.new_val(Ty::I8);
+        let w0: u32 = 0x1122_3344;
+        let w1: u32 = 0xAABB_CCDD;
+        let in0 = (w0 as u64) | ((w1 as u64) << 32);
+        let e0 = (w0.rotate_right(8) ^ w0.rotate_right(24)) as u64
+            | (((w1.rotate_right(8) ^ w1.rotate_right(24)) as u64) << 32);
+        fm.blocks[bm.index()].insts = vec![
+            Inst::StackAddr { dst: pin, slot: s_in, off: 0 },
+            Inst::StackAddr { dst: pout, slot: s_out, off: 0 },
+            Inst::Const { dst: c0, ty: Ty::I64, val: in0 },
+            Inst::Const { dst: c1, ty: Ty::I64, val: in0 },
+            Inst::Store { ty: Ty::I64, ptr: pin, off: 0, val: c0 },
+            Inst::Store { ty: Ty::I64, ptr: pin, off: 8, val: c1 },
+            Inst::Call(Box::new(CallInfo {
+                target: CallTarget::Direct(1),
+                args: vec![(AbiReg::Gpr(0), Ty::Ptr, pin), (AbiReg::Gpr(1), Ty::Ptr, pout)],
+                rets: Vec::new(),
+                lpad: None,
+                lpad_catch: false,
+            })),
+            Inst::Load { dst: got0, ty: Ty::I64, ptr: pout, off: 0 },
+            Inst::Const { dst: exp0, ty: Ty::I64, val: e0 },
+            Inst::ICmp { dst: ok8, ty: Ty::I64, op: ICmpOp::Eq, lhs: got0, rhs: exp0 },
+            Inst::ZExt { dst: ok, dst_ty: Ty::I64, src_ty: Ty::I8, src: ok8 },
+            Inst::Const { dst: c77, ty: Ty::I64, val: 77 },
+            Inst::Const { dst: c1r, ty: Ty::I64, val: 1 },
+            Inst::Select { dst: ret, ty: Ty::I64, cond: ok, tval: c77, fval: c1r },
+        ];
+        fm.blocks[bm.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, ret)]);
+        let nm = compile_fn(&fm, &t).expect("main");
+        if let Some(code) = run_rosetta_code("w133_rot", &["_main", "_w133_rot8_24"], vec![Some(nm), Some(nr)]) {
+            assert_eq!(code, 77, "Rosetta 2 SSSE3 pshufb ror8/ror24 mismatch: {code}");
+        }
+    }
 }

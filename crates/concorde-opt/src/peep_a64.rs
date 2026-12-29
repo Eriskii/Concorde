@@ -5432,7 +5432,11 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
     if has_loop {
         hoist_loop_invariant_imms_a64(mf, &slot_offs);
     }
-    let fwd_preds_p1 = compute_forward_preds_a64(mf);
+    let fwd_preds_p1 = if n_blocks > 1 {
+        compute_forward_preds_a64(mf)
+    } else {
+        vec![ForwardPreds::EMPTY; n_blocks]
+    };
     psc.reset(n_blocks);
     let exit_zero_gprs = &mut psc.exit_zero_gprs;
     let exit_const_gprs = &mut psc.exit_const_gprs;
@@ -5445,6 +5449,7 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
     // Pass 1 & 2 per block: delete Nop, self-moves, redundant extends, fuse sign-extending loads,
     // forward store-to-load, fuse `cmp #0; b.eq/ne` -> `cbz`/`cbnz`, and pair `ldp`/`stp` (incl. stack slots/spills!).
     let mut out: Vec<MInst> = Vec::new();
+    let mut pass1_changed_cfg = false;
     let mut has_spill_store = false;
     let mut has_fpr_vec_mov = false;
     let mut has_vec_splat_f64 = false;
@@ -6212,6 +6217,7 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
                 }
                 // Fold `BCond` when preceding `CmpImm`/`CmpReg`/`TstImm`/`TstReg` had constant operands!
                 MInst::BCond { cond, target } if !has_jump_table && let Some(nzcv) = const_nzcv => {
+                    pass1_changed_cfg = true;
                     let taken = nzcv.eval(cond);
                     if nzcv_dead_after(&old, idx) {
                         remove_dead_const_cmp(&mut out);
@@ -6806,6 +6812,7 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
                 }
                 MInst::Cbz { reg, is64, nonzero, target } => {
                     if !has_jump_table && let Some(cv) = const_gpr_val(reg, &const_gprs) {
+                        pass1_changed_cfg = true;
                         let v = if is64 { cv } else { cv & 0xFFFF_FFFF };
                         let taken = if nonzero { v != 0 } else { v == 0 };
                         if !taken {
@@ -6818,6 +6825,7 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
                 }
                 MInst::Tbz { reg, bit, nonzero, target } => {
                     if let Some(cv) = const_gpr_val(reg, &const_gprs) {
+                        pass1_changed_cfg = true;
                         let taken = if nonzero { ((cv >> bit) & 1) != 0 } else { ((cv >> bit) & 1) == 0 };
                         if !taken {
                             continue;
@@ -6967,7 +6975,11 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
     // multi-pred copy propagation across blocks so `mov x21, x1; ... [bb1] mov x0, x21` -> `mov x0, x1` (and kills
     // newly-dead `mov x21, x1` in `bb0` on the follow-up backward sweep!), then SwissTable SWAR cleanup & `ldp`/`stp`!
     let live_in_gpr = compute_live_in_gpr(mf);
-    let fwd_preds_p15 = compute_forward_preds_a64(mf);
+    let fwd_preds_p15 = if pass1_changed_cfg && n_blocks > 1 {
+        compute_forward_preds_a64(mf)
+    } else {
+        fwd_preds_p1
+    };
     let exit_copy = &mut psc.exit_copy;
     let mut any_cross_block_prop = false;
     for bi in 0..n_blocks {
@@ -7642,15 +7654,16 @@ fn run_with_opts_for_target_inner(mf: &mut MFunc, run_sched: bool, is_macos: boo
         }
     }
 
-    // Pass 4.25: ARM64 `ccmp` conditional-compare synthesis — collapses short-circuit `&&`/`||` branch chains
-    // (`cmp; b.cc T; cmp; b.cc T` -> `cmp; ccmp; b.cc T`) BEFORE if-conversion, tail-dup, shrink-wrapping & scheduling!
-    synthesize_ccmp_chains_a64(mf);
+    if n_blocks >= 2 {
+        // Pass 4.25: ARM64 `ccmp` conditional-compare synthesis — collapses short-circuit `&&`/`||` branch chains
+        // (`cmp; b.cc T; cmp; b.cc T` -> `cmp; ccmp; b.cc T`) BEFORE if-conversion, tail-dup, shrink-wrapping & sched!
+        synthesize_ccmp_chains_a64(mf);
 
-    // Pass 4.26: Post-regalloc branchless ARM64 `CSel`/`CSinc`/`CSinv`/`CSneg`/`FCSel` if-conversion —
-    // converts tiny pure half-diamonds (`if cond { count += 1; sum += x * y; }`, `if v < mn { mn = v; }`) and
-    // full diamonds (`if cond { d = a } else { d = b }`) into 0-branch conditional selects + merges sole-pred `join`!
-    // Runs BEFORE Pass 4.3 tiny-`Ret` tail-dup so `if cond { return a } else { return b }` collapses to `csel + ret`!
-    if_convert_a64(mf);
+        // Pass 4.26: Post-regalloc branchless ARM64 `CSel`/`CSinc`/`CSinv`/`CSneg`/`FCSel` if-conversion —
+        // converts tiny pure half-diamonds and full diamonds into 0-branch conditional selects + merges `join`!
+        // Runs BEFORE Pass 4.3 tiny-`Ret` tail-dup so `if cond { return a } else { return b }` -> `csel + ret`!
+        if_convert_a64(mf);
+    }
 
     // Pass 4.3: Tail-duplicate tiny (`<= 2`-insn) frameless `Ret` blocks into hot blocks ending in `Jump(ret_bb)`
     // (replaces unconditional `b .Lret` with direct `ret` / `mov + ret` — zero prologue/epilogue bloat!).

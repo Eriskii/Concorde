@@ -45,6 +45,138 @@ enum Lk {
     Words = 4,
 }
 
+/// Reusable per-shard scratch buffers for O(body size) single-body remapping with zero per-call
+/// `Vec` allocations (dirty-list reset instead of `vec![UNSET; src.n_ents()]` memset).
+#[derive(Default)]
+pub struct RemapScratch {
+    tys: Vec<u32>,
+    touched: Vec<u32>,
+    lists: FxMap<u64, u32>,
+    stack: Vec<u32>,
+}
+
+impl RemapScratch {
+    fn reset(&mut self) {
+        for idx in self.touched.drain(..) {
+            self.tys[idx as usize] = UNSET;
+        }
+        self.lists.clear();
+        self.stack.clear();
+    }
+}
+
+struct SparseRemap<'a> {
+    src: &'a Tcx,
+    dst: &'a mut Tcx,
+    defs: &'a DefMap,
+    scratch: &'a mut RemapScratch,
+    missing: usize,
+}
+
+impl<'a> SparseRemap<'a> {
+    fn def(&mut self, d: u32) -> u32 {
+        let r = self.defs.def(d);
+        if r == UNSET && d != UNSET {
+            self.missing += 1;
+        }
+        r
+    }
+
+    fn ty(&mut self, t: u32) -> u32 {
+        if t == 0 || t == UNSET {
+            return t;
+        }
+        if t & CONST_TAG != 0 {
+            return CONST_TAG | self.list(t & !CONST_TAG, Lk::Const);
+        }
+        let i = t as usize;
+        match self.scratch.tys.get(i) {
+            Some(&r) if r != UNSET => return r,
+            Some(_) => {}
+            None => return t,
+        }
+        let [k, a, b, _] = self.src.ent(t);
+        let (a, b) = match k {
+            tk::TUPLE => (self.list(a, Lk::Args), b),
+            tk::ARRAY => (self.ty(a), self.list(b, Lk::Const)),
+            tk::SLICE | tk::PTR_CONST | tk::PTR_MUT | tk::REF | tk::REF_MUT => (self.ty(a), b),
+            tk::FN_DEF
+            | tk::CLOSURE
+            | tk::ADT
+            | tk::ALIAS_PROJ
+            | tk::ALIAS_OPAQUE
+            | tk::ALIAS_INHERENT
+            | tk::ALIAS_FREE => (self.def(a), self.list(b, Lk::Args)),
+            tk::FN_PTR => (self.list(a, Lk::FnPtr), self.list(b, Lk::Words)),
+            tk::DYN => (self.list(a, Lk::Dyn), self.list(b, Lk::Words)),
+            _ => (a, b),
+        };
+        let r = self.dst.mk(k, a, b);
+        self.scratch.tys[i] = r;
+        self.scratch.touched.push(i as u32);
+        r
+    }
+
+    fn list(&mut self, l: u32, lk: Lk) -> u32 {
+        if l == 0 || l == UNSET || l == EMPTY_LIST {
+            return l;
+        }
+        let key = (l as u64) << 3 | lk as u64;
+        if let Some(&r) = self.scratch.lists.get(&key) {
+            return r;
+        }
+        let src: &'a Tcx = self.src;
+        let words = src.list(l);
+        let at = self.scratch.stack.len();
+        match lk {
+            Lk::Args => {
+                for &e in words {
+                    let v = self.ty(e);
+                    self.scratch.stack.push(v);
+                }
+            }
+            Lk::FnPtr => {
+                self.scratch.stack.push(words[0]);
+                for &e in &words[1..] {
+                    let v = self.ty(e);
+                    self.scratch.stack.push(v);
+                }
+            }
+            Lk::Dyn => {
+                let p = dyn_parts(words);
+                self.scratch.stack.extend_from_slice(words);
+                for j in p.args.clone() {
+                    let v = self.ty(words[j]);
+                    self.scratch.stack[at + j] = v;
+                }
+                for j in p.binds.clone().step_by(2) {
+                    let v = self.ty(words[j + 1]);
+                    self.scratch.stack[at + j + 1] = v;
+                }
+            }
+            Lk::Words => self.scratch.stack.extend_from_slice(words),
+            Lk::Const => {
+                self.scratch.stack.extend_from_slice(words);
+                match words.first().copied() {
+                    Some(ck::VALUE) if words.len() > 1 => {
+                        let v = self.ty(words[1]);
+                        self.scratch.stack[at + 1] = v;
+                    }
+                    Some(ck::UNEVAL) if words.len() > 2 => {
+                        let v = self.list(words[2], Lk::Args);
+                        self.scratch.stack[at + 2] = v;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let r = self.dst.intern_list(&self.scratch.stack[at..]);
+        self.scratch.stack.truncate(at);
+        self.scratch.lists.insert(key, r);
+        r
+    }
+}
+
 pub struct Remap<'a> {
     src: &'a Tcx,
     pub dst: &'a mut Tcx,
@@ -162,6 +294,26 @@ impl<'a> Remap<'a> {
         self.stack.truncate(at);
         self.lists.insert(key, r);
         r
+    }
+
+    /// Rewrites a single `TypedBody` into `dst` reusing `scratch` (O(body size), zero per-call
+    /// `Vec` allocations). Returns the count of missing synthetic opaque types (`0` on clean hit).
+    pub fn body_with_scratch(
+        src: &Tcx,
+        dst: &mut Tcx,
+        defs: &DefMap,
+        scratch: &mut RemapScratch,
+        tb: &mut TypedBody,
+    ) -> usize {
+        if scratch.tys.len() < src.n_ents() {
+            scratch.tys.resize(src.n_ents(), UNSET);
+        }
+        let mut rm = SparseRemap { src, dst, defs, scratch, missing: 0 };
+        crate::merge::rewrite(tb, &mut |t| rm.ty(t));
+        Remap::defs_of(defs, tb);
+        let missing = rm.missing;
+        rm.scratch.reset();
+        missing
     }
 
     /// Rewrites a source typed body into the destination: every type id, the callees' defs, the closures' defs.

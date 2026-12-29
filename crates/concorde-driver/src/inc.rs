@@ -1974,12 +1974,12 @@ fn has_no_core_attr(src: &str) -> bool {
     })
 }
 
-fn has_rustc_bootstrap_cfg(cfgs: &[String]) -> bool {
+pub(crate) fn has_rustc_bootstrap_cfg(cfgs: &[String]) -> bool {
     cfgs.iter().any(|c| c == "rustc_bootstrap" || c.starts_with("rustc_bootstrap="))
 }
 
 /// Whether `cfg` is a Cargo host build script (`build_script_*` / `build-script-*`, even if threads were pinned).
-fn is_cargo_build_script_cfg(cfg: &Cfg) -> bool {
+pub(crate) fn is_cargo_build_script_cfg(cfg: &Cfg) -> bool {
     if cfg.build_script {
         return true;
     }
@@ -2246,11 +2246,27 @@ pub fn load_front_snapshot_for(
     cfg: &Cfg,
     opts: &concorde_front::Options,
 ) -> Option<(concorde_front::FrontSnapshot, PathBuf)> {
-    load_front_snapshot_with_prefix(cfg, opts, None)
+    load_front_snapshot_with_prefix(cfg, opts, None).map(|(s, p, _)| (s, p))
+}
+
+fn std_type_world_ctx(opts: &concorde_front::Options) -> crate::store::TypeWorldCtx {
+    let front_key = crate::store::std_world_key(opts).as_front_key();
+    let fp = u64::from_le_bytes(front_key.0[..8].try_into().unwrap());
+    crate::store::TypeWorldCtx {
+        front_key,
+        prefix_lib_count: 0,
+        crates: vec![concorde_check::inc_pack::CrateStamp {
+            krate: 0,
+            name: "std".into(),
+            edition: 2021,
+            fingerprint: fp,
+        }],
+    }
 }
 
 /// Loads (or lazily captures + atomically publishes into `~/.concorde/store/world/v1/*.ccw`) a precompiled
-/// [`concorde_front::FrontSnapshot`] for `std` or `std + opts.libs[0..prefix.len]` (`P1-1A` Phase 2).
+/// [`concorde_front::FrontSnapshot`] for `std` or `std + opts.libs[0..prefix.len]` (`P1-1A` Phase 2/3), returning
+/// an optional [`crate::store::TypeWorldCtx`] for zero-copy `.cctw` mounting in `back()`.
 ///
 /// Cold standalone `concorde build` / `concorde check` without `CONCORDE_STORE_DIR` or Cargo env vars return `None`
 /// in 0 ns with zero filesystem touches.
@@ -2258,11 +2274,11 @@ pub(crate) fn load_front_snapshot_with_prefix(
     cfg: &Cfg,
     opts: &concorde_front::Options,
     prefix: Option<&crate::store::ImmutablePrefix>,
-) -> Option<(concorde_front::FrontSnapshot, PathBuf)> {
+) -> Option<(concorde_front::FrontSnapshot, PathBuf, Option<crate::store::TypeWorldCtx>)> {
     if cfg.std_pack.is_some() || cfg.precompiled_std {
         let pack_path = resolve_std_pack(cfg)?;
         let snap = try_load_verified_std_pack(&pack_path, cfg.target, opts, false)?;
-        return Some((snap, pack_path));
+        return Some((snap, pack_path, None));
     }
     if no_std_pack_env() {
         return None;
@@ -2275,23 +2291,27 @@ pub(crate) fn load_front_snapshot_with_prefix(
     if (explicit_store_dir.is_some() || cargo_dir.is_some())
         && let Some(store) = crate::store::Store::open_default()
     {
+        let allow_tw = skip_auto_std_pack_reason(cfg, opts).is_none() && !is_cargo_build_script_cfg(cfg);
         if skip_auto_std_pack_reason(cfg, opts).is_none() {
-            if let Some(pref) = prefix
+            if !is_cargo_build_script_cfg(cfg)
+                && let Some(pref) = prefix
                 && pref.len > 0
                 && let Some(hit) = load_or_capture_registry_prefix(&store, cfg, opts, pref)
             {
                 return Some(hit);
             }
-            if let Some(hit) = crate::store::try_mount_std_world(&store, opts) {
-                return Some(hit);
+            if let Some((snap, path)) = crate::store::try_mount_std_world(&store, opts) {
+                let tw = allow_tw.then(|| std_type_world_ctx(opts));
+                return Some((snap, path, tw));
             }
         }
-        if let Some(hit) = load_or_build_cargo_std_pack_in(&store.std_dir(), cfg, opts) {
-            return Some(hit);
+        if let Some((snap, path)) = load_or_build_cargo_std_pack_in(&store.std_dir(), cfg, opts) {
+            let tw = allow_tw.then(|| std_type_world_ctx(opts));
+            return Some((snap, path, tw));
         }
     }
     let dir = cargo_dir?;
-    load_or_build_cargo_std_pack_in(&dir, cfg, opts)
+    load_or_build_cargo_std_pack_in(&dir, cfg, opts).map(|(s, p)| (s, p, None))
 }
 
 fn load_or_capture_registry_prefix(
@@ -2299,18 +2319,30 @@ fn load_or_capture_registry_prefix(
     cfg: &Cfg,
     opts: &concorde_front::Options,
     pref: &crate::store::ImmutablePrefix,
-) -> Option<(concorde_front::FrontSnapshot, PathBuf)> {
+) -> Option<(concorde_front::FrontSnapshot, PathBuf, Option<crate::store::TypeWorldCtx>)> {
     let debug = cfg.timings || std::env::var_os("CONCORDE_STORE_DEBUG").is_some();
     let ws = store.front_world_store();
     let key = crate::store::registry_prefix_world_key(opts, &pref.crate_keys);
     let ccw_path = ws.image_path(&key);
+    let make_tw_ctx = || {
+        let mut crates = Vec::with_capacity(pref.len);
+        for (i, (lib, ck)) in opts.libs[..pref.len].iter().zip(&pref.crate_keys).enumerate() {
+            crates.push(concorde_check::inc_pack::CrateStamp {
+                krate: i as u32,
+                name: lib.krate.name.clone(),
+                edition: lib.krate.edition,
+                fingerprint: u64::from_le_bytes(ck.0[..8].try_into().unwrap()),
+            });
+        }
+        crate::store::TypeWorldCtx { front_key: key, prefix_lib_count: pref.len, crates }
+    };
 
     // 1. Lock-free zero-copy mmap warm hit (`< 0.15 ms`).
     if let Ok(Some((snap, _mapped))) = ws.try_mount_prefix(&key, opts, pref.len) {
         if debug {
             eprintln!("[world-store] HIT {} ({} registry crates)", ccw_path.display(), pref.len);
         }
-        return Some((snap, ccw_path));
+        return Some((snap, ccw_path, Some(make_tw_ctx())));
     }
 
     // 2. Cold miss: reuse cached `std` base snapshot so `std` is never re-parsed.
@@ -2328,7 +2360,7 @@ fn load_or_capture_registry_prefix(
         if debug {
             eprintln!("[world-store] HIT (post-lock) {} ({} registry crates)", ccw_path.display(), pref.len);
         }
-        return Some((snap, ccw_path));
+        return Some((snap, ccw_path, Some(make_tw_ctx())));
     }
 
     let t_cap = std::time::Instant::now();
@@ -2360,7 +2392,7 @@ fn load_or_capture_registry_prefix(
                     t_cap.elapsed().as_secs_f64() * 1e3
                 );
             }
-            Some((snap, ccw_path))
+            Some((snap, ccw_path, Some(make_tw_ctx())))
         }
         Err(e) => {
             if debug {

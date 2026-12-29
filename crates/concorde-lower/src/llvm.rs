@@ -675,22 +675,55 @@ impl Fx<'_, '_, '_> {
                 Ok(Some(V::Sc(self.int_conv(bit, TY_I8, TY_I32, false), TY_I32)))
             }
             // SSE2 / AVX2 `pmovmskb`: bit `i` of `i32` result is the MSB of byte `i` (`16` or `32` lanes).
+            // Uses 64-bit SWAR per 8B lane (`((w & 0x80..80) * 0x0002_0408_1020_4081) >> 56`) grouped into 16B pairs
+            // `(m0 | (m1 << 8))` so `memchr`/`bstr` wrappers inline cleanly and x64 `match_swar_movemask_u8x16`
+            // lowers each 16B half directly to hardware `pmovmskb`.
             "llvm.x86.sse2.pmovmskb.128" | "llvm.x86.avx2.pmovmskb" => {
                 let (ap, atl) = self.vec_arg(argn[0])?;
-                let (seven, mut acc) = (self.konst(TY_I32, 7), self.konst(TY_I32, 0));
-                for i in 0..atl.size {
-                    let lb = self.ld(ap.at(i), TY_I8);
-                    let b32 = self.int_conv(lb, TY_I8, TY_I32, false);
-                    let msb = self.b.bin_new(OP_LSHR, TY_I32, b32, seven);
-                    let bit = if i == 0 {
-                        msb
-                    } else {
-                        let sh = self.konst(TY_I32, i as u64);
-                        self.b.bin_new(OP_SHL, TY_I32, msb, sh)
+                if matches!(atl.size, 16 | 32) {
+                    let hi_mask = self.konst(TY_I64, 0x8080_8080_8080_8080);
+                    let magic = self.konst(TY_I64, 0x0002_0408_1020_4081);
+                    let swar8 = |fx: &mut Self, off: u32| -> Slot {
+                        let w = fx.ld(ap.at(off), TY_I64);
+                        let msbs = fx.b.bin_new(OP_AND, TY_I64, w, hi_mask);
+                        let prod = fx.b.bin_new(OP_MUL, TY_I64, msbs, magic);
+                        let out = fx.tmp(TY_I64);
+                        fx.b.imm(OP_LSHRI, TY_I64, out, prod, 56);
+                        out
                     };
-                    acc = self.b.bin_new(OP_OR, TY_I32, acc, bit);
+                    let swar16 = |fx: &mut Self, base: u32| -> Slot {
+                        let lo = swar8(fx, base);
+                        let hi = swar8(fx, base + 8);
+                        let his = fx.tmp(TY_I64);
+                        fx.b.imm(OP_SHLI, TY_I64, his, hi, 8);
+                        fx.b.bin_new(OP_OR, TY_I64, lo, his)
+                    };
+                    let acc64 = if atl.size == 16 {
+                        swar16(self, 0)
+                    } else {
+                        let lo16 = swar16(self, 0);
+                        let hi16 = swar16(self, 16);
+                        let hi16s = self.tmp(TY_I64);
+                        self.b.imm(OP_SHLI, TY_I64, hi16s, hi16, 16);
+                        self.b.bin_new(OP_OR, TY_I64, lo16, hi16s)
+                    };
+                    Ok(Some(V::Sc(self.int_conv(acc64, TY_I64, TY_I32, false), TY_I32)))
+                } else {
+                    let (seven, mut acc) = (self.konst(TY_I32, 7), self.konst(TY_I32, 0));
+                    for i in 0..atl.size {
+                        let lb = self.ld(ap.at(i), TY_I8);
+                        let b32 = self.int_conv(lb, TY_I8, TY_I32, false);
+                        let msb = self.b.bin_new(OP_LSHR, TY_I32, b32, seven);
+                        let bit = if i == 0 {
+                            msb
+                        } else {
+                            let sh = self.konst(TY_I32, i as u64);
+                            self.b.bin_new(OP_SHL, TY_I32, msb, sh)
+                        };
+                        acc = self.b.bin_new(OP_OR, TY_I32, acc, bit);
+                    }
+                    Ok(Some(V::Sc(acc, TY_I32)))
                 }
-                Ok(Some(V::Sc(acc, TY_I32)))
             }
             // SSE2 / AVX2 saturating add/sub (`psubus.{b,w}`, `paddus.{b,w}`, `psubs.{b,w}`, `padds.{b,w}`).
             "llvm.x86.sse2.psubus.b"

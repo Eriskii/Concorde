@@ -573,10 +573,10 @@ fn frame_compaction_shrinks_oversized_disjoint_scalars_and_preserves_loops_and_f
     assert!(ops[0].a < 512, "expected compacted frame < 512 B, got {}", ops[0].a);
     // `OP_FRAMEADDR` cluster `[256, 288)` shifts rigidly by a multiple of 16 bytes (preserving alignment & bounds).
     let fa = ops[1..n].iter().find(|o| o.code == OP_FRAMEADDR).expect("OP_FRAMEADDR present");
-    assert!(fa.a >= 192 && fa.a <= 256 && (256 - fa.a).is_multiple_of(16), "bad relocated fa.a={}", fa.a);
-    // No clean scalar slot may overlap `[0, 192)` or relocated `[fa.a, fa.a + 32)`, nor collide with cross-BB slots.
+    assert!(fa.a <= 256 && (256 - fa.a).is_multiple_of(16), "bad relocated fa.a={}", fa.a);
+    // No clean scalar slot may overlap relocated `[fa.a, fa.a + 32)`, nor collide with cross-BB slots.
     let param_slot = ops[1].d;
-    assert!(param_slot >= 192 && (param_slot + 8 <= fa.a || param_slot >= fa.a + 32));
+    assert!(param_slot + 8 <= fa.a || param_slot >= fa.a + 32);
     assert_ne!(fa.d, param_slot, "cross-BB `5000` and `4096` are live simultaneously and must not collide");
 
     // Also verify high `Base::Fr` cluster (`[6400, 6432)` with direct field store at `+8`) AND contiguous
@@ -600,7 +600,7 @@ fn frame_compaction_shrinks_oversized_disjoint_scalars_and_preserves_loops_and_f
     assert_eq!(fas.len(), 3);
     let cp_dst = far_ops[1..fn2].iter().find(|o| o.code == OP_COPY).expect("cluster store").d;
     assert_eq!(cp_dst - fas[0], 8, "direct field store inside relocated Base::Fr cluster must keep +8 offset");
-    assert!(fas[0] >= 192 && (6400 - fas[0]).is_multiple_of(16));
+    assert!((6400 - fas[0]).is_multiple_of(16));
     assert_eq!(fas[2] - fas[1], 48, "relative offset inside Base::Far block must stay exact");
     assert!(fas[1] >= fas[0] + 32 && fas[1] < 384 && (fas[1] as usize).is_multiple_of(16));
 }
@@ -1314,6 +1314,7 @@ fn wave120_frameaddr_48b_w40_w48_pins_all_6_words_during_compaction() {
 #[test]
 fn wave122d_x86_compacts_sub_4k_frames_above_1536b_down_to_out_args_x86() {
     assert_eq!(crate::fx::OUT_ARGS_X86, 256);
+    // Case 1: no `OP_ARGSTK` -> reclaims unused outgoing-arg space too (`<= 64 B`).
     let mut sc = Scratch::default();
     let mut ops = vec![
         pro(2048),
@@ -1327,8 +1328,72 @@ fn wave122d_x86_compacts_sub_4k_frames_above_1536b_down_to_out_args_x86() {
     ];
     let _n = optimize_ops(&mut sc, &mut ops, &mut [], 0, false, true, true, Some((0, 16)));
     assert!(
-        ops[0].a >= crate::fx::OUT_ARGS_X86 && ops[0].a <= 384,
-        "x86_64 2048 B frame with disjoint scalars must compact into [256, 384] B, got {}",
+        ops[0].a <= 64,
+        "x86_64 2048 B frame with no OP_ARGSTK must compact to <= 64 B, got {}",
         ops[0].a
     );
+    // Case 2: active `OP_ARGSTK` at offset 248 (needs 256 B) -> preserves `[0, 256)` strictly!
+    let mut ops2 = vec![
+        pro(2048),
+        op(OP_CONST, TY_I64, 1024, 1, 0),
+        opf(OP_ARGSTK, TY_I64, 0, 0, 1024, 248),
+        call(1),
+        op(OP_CONST, TY_I64, 1984, 2, 0),
+        opf(OP_ARG, TY_I64, 0, 0, 1984, 0),
+        call(2),
+        ret(),
+    ];
+    let _n2 = optimize_ops(&mut sc, &mut ops2, &mut [], 0, false, true, true, Some((0, 16)));
+    assert!(
+        ops2[0].a >= crate::fx::OUT_ARGS_X86 && ops2[0].a <= 384,
+        "x86_64 2048 B frame with 256 B OP_ARGSTK must compact into [256, 384] B, got {}",
+        ops2[0].a
+    );
+}
+
+#[test]
+fn wave133_arm64_compacts_1024b_recursive_frame_and_trims_unused_out_args() {
+    let mut sc = Scratch::default();
+    // 1. ARM64 1744 B recursive parser-like frame with disjoint dead temporaries compacts below 64 B.
+    let mut ops = vec![
+        pro(1744),
+        op(OP_CONST, TY_I64, 256, 11, 0),
+        opf(OP_ARG, TY_I64, 0, 0, 256, 0),
+        call(1),
+        op(OP_CONST, TY_I64, 960, 22, 0),
+        opf(OP_ARG, TY_I64, 0, 0, 960, 0),
+        call(2),
+        op(OP_CONST, TY_I64, 1680, 33, 0),
+        opf(OP_ARG, TY_I64, 0, 0, 1680, 0),
+        call(3),
+        ret(),
+    ];
+    let _n = optimize_ops(&mut sc, &mut ops, &mut [], 0, false, true, false, Some((0, 16)));
+    assert!(ops[0].a <= 64, "ARM64 1744 B disjoint-temp frame must compact to <= 64 B, got {}", ops[0].a);
+
+    // 2. Small 240 B non-leaf frame with zero `OP_ARGSTK` reclaims unused 192 B outgoing-arg reservation -> 48 B.
+    let mut small = vec![
+        pro(240),
+        opf(OP_PARAM, TY_I64, 0, 192, 0, 0),
+        op(OP_FRAMEADDR, TY_PTR, 200, 208, 0),
+        opf(OP_ARG, TY_I64, 0, 0, 192, 0),
+        opf(OP_ARG, TY_PTR, 1, 0, 200, 0),
+        call(1),
+        ret(),
+    ];
+    let _ns = optimize_ops(&mut sc, &mut small, &mut [], 0, false, true, false, Some((0, 16)));
+    assert_eq!(small[0].a, 48, "240 B frame with zero OP_ARGSTK must trim 192 B -> 48 B");
+    let fa = small.iter().find(|o| o.code == OP_FRAMEADDR).expect("OP_FRAMEADDR present");
+    assert_eq!(fa.a, 16, "OP_FRAMEADDR offset 208 must shift down by 192 -> 16");
+
+    // 3. Small 240 B frame WITH `OP_ARGSTK` at byte 16 (needs 32 B) and `far_align = 32` shifts by multiple of 32.
+    let mut with_stk = vec![
+        pro(240),
+        opf(OP_PARAM, TY_I64, 0, 192, 0, 0),
+        opf(OP_ARGSTK, TY_I64, 0, 0, 192, 16),
+        call(1),
+        ret(),
+    ];
+    let _nw = optimize_ops(&mut sc, &mut with_stk, &mut [], 0, false, true, false, Some((0, 32)));
+    assert_eq!(with_stk[0].a, 80, "240 B frame with 32 B OP_ARGSTK & align 32 must trim 160 B -> 80 B");
 }

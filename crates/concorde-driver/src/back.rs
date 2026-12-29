@@ -68,6 +68,7 @@ macro_rules! world_refs {
 }
 
 /// Everything after the front: tables, bodies, type check, lowering, and code generation for `cr`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn back(
     cfg: &Cfg,
     sc: &mut Score,
@@ -76,6 +77,7 @@ pub(crate) fn back(
     side: Side,
     host: Option<&Handoff>,
     from_host: Option<HostTyped>,
+    tw_ctx: Option<&crate::store::TypeWorldCtx>,
 ) -> Result<BackOut, String> {
     let keep = host.is_some();
     let check_only = cfg.check_only && host.is_none() && !cfg.pm_host;
@@ -135,7 +137,7 @@ pub(crate) fn back(
     let user = user_crate(&dump)?;
     let lib_ids = lib_crates(&world.ld, &cr.libs);
     let user_files = user_files(&world.ld);
-    let tracked_inputs = if cfg.incremental.is_some() && !cfg.pm_host {
+    let mut tracked_inputs = if cfg.incremental.is_some() && !cfg.pm_host {
         crate::pipeline::tracked_inputs(&world.ld, cfg)
     } else {
         Vec::new()
@@ -161,6 +163,26 @@ pub(crate) fn back(
     let host_on_demand = host.is_some_and(|h| h.on_demand);
     let on_demand = host_on_demand || use_on_demand(cfg, keep, from_host.is_some());
     let eager_own = own_only_check || on_demand;
+    // Verified crate boundary separating immutable prefix crates (`std + opts.libs[0..prefix_lib_count]`) from
+    // mutable workspace/user crates for zero-copy `.cctw` prefix mounting (`P1-1A` Phase 3).
+    let tw_min_non_prefix_krate: Option<u32> = if on_demand
+        && !keep
+        && !cfg.pm_host
+        && !cfg.keep_going
+        && from_host.is_none()
+        && let Some(ctx) = tw_ctx
+        && ctx.prefix_lib_count <= lib_ids.len()
+        && lib_ids[..ctx.prefix_lib_count].iter().all(Option::is_some)
+    {
+        let min_non = std::iter::once(user)
+            .chain(lib_ids[ctx.prefix_lib_count..].iter().flatten().copied())
+            .min()
+            .unwrap_or(user);
+        let max_pref = lib_ids[..ctx.prefix_lib_count].iter().flatten().copied().max();
+        max_pref.is_none_or(|m| m < min_non).then_some(min_non)
+    } else {
+        None
+    };
     let lib_ids: Vec<u32> = lib_ids.into_iter().flatten().collect();
     let env_phase = EnvPhase::start(cfg.threads);
     let specs = &world.corpus.specs;
@@ -672,9 +694,23 @@ pub(crate) fn back(
     fingerprint("signature consts", &p.tcx, &p.sworld, std::iter::empty());
     // `std`/registry bodies the eager check skipped are checked when lowering first reaches them (`OnDemand`), over
     // the interner as lowering starts from it (frozen so every shard shares its prefix).
+    let src_n_real = dump.defs.len() as u32;
+    let tw_max_prefix_def: Option<u32> = tw_min_non_prefix_krate.and_then(|min_non| {
+        let krates = p.facts.krate.get(..src_n_real as usize)?;
+        let split = krates.partition_point(|&k| k < min_non);
+        (split > 0 && krates[split..].iter().all(|&k| k >= min_non)).then_some(split as u32)
+    });
     let od = on_demand.then(|| {
         p.tcx.freeze();
         let od = concorde_check::on_demand::OnDemand::new(p.tcx.clone(), p.sworld.defs.len());
+        if let (Some(ctx), Some(max_prefix_def)) = (tw_ctx, tw_max_prefix_def)
+            && let Some((tw_world, tw_path)) = crate::store::try_mount_type_world(cfg, ctx, true)
+        {
+            od.attach_prefix_store(tw_world, max_prefix_def, src_n_real);
+            if !tracked_inputs.is_empty() {
+                tracked_inputs.push(tw_path);
+            }
+        }
         sess.set_on_demand(od.clone());
         od
     });
@@ -869,11 +905,24 @@ pub(crate) fn back(
     let mut reclaim_od: Option<std::sync::Arc<concorde_check::on_demand::OnDemand>> = None;
     if let Some(od) = od {
         let (checked, closed, delta, missing_bodies, od_ms) = od.stats();
-        sc.checked += checked;
-        sc.notes.push(format!(
-            "check on demand (std/registry bodies lowering reached): {checked} bodies ({closed} on the shared \
-             interner, {delta} with new types), {missing_bodies} without a body; {od_ms:.1} ms summed over the shards"
-        ));
+        let tw_hits = od.store_hits();
+        if let (Some(ctx), Some(max_prefix_def)) = (tw_ctx, tw_max_prefix_def) {
+            crate::store::publish_on_demand_type_world(cfg, ctx, &od, max_prefix_def, src_n_real, &p.sworld);
+        }
+        sc.checked += checked + tw_hits;
+        if tw_hits > 0 {
+            sc.notes.push(format!(
+                "check on demand (std/registry bodies lowering reached): {checked} checked + {tw_hits} .cctw store \
+                 hits ({closed} on the shared interner, {delta} with new types), {missing_bodies} without a body; \
+                 {od_ms:.1} ms summed over the shards"
+            ));
+        } else {
+            sc.notes.push(format!(
+                "check on demand (std/registry bodies lowering reached): {checked} bodies ({closed} on the shared \
+                 interner, {delta} with new types), {missing_bodies} without a body; \
+                 {od_ms:.1} ms summed over the shards"
+            ));
+        }
         if capture_inc && !cfg.in_memory {
             inc_od = Some(od);
         } else if bg_reclaim && !capture_inc {

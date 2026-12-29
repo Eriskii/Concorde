@@ -2849,7 +2849,238 @@ pub fn lift_fn_from_view(v: &LiftView<'_>, func_id: u32) -> Option<SsaFn> {
         1 => trap_null(&mut f),
         _ => f.nonnull.clear(),
     }
+    try_rewrite_x86_stdarch_widening_intrinsic(&mut f);
     Some(f)
+}
+
+/// Recognizes Rust 1.99 `core::core_arch::x86::{sse2,sse41,avx2}` intrinsics (`_mm{,256}_avg_epu{8,16}`,
+/// `_mm{,256}_mulhi_epu16`, `_mm{,256}_{adds,subs}_ep{u,i}16`, `_mm{,256}_{min,max}_ep{u,i}{8,16,32}`) and
+/// their `concorde-lower` leaf-inlined `vsimd::isa::{SSE2,SSSE3,SSE41,AVX2}` 128/256-bit wrappers that stdarch
+/// lowered via generic `simd_cast`/`simd_imax`/`simd_imin`/`simd_saturating_*` (85–300 scalar ops -> blocked
+/// Stage-2 inlining and left out-of-line calls in `base64-simd`!). Rewrites them pre-inline into 6–8 SSA
+/// `V128` ops (`VecBin`) so Stage-2 inlines them cleanly into native SSE2/SSE4.1/AVX2 instructions.
+fn try_rewrite_x86_stdarch_widening_intrinsic(f: &mut SsaFn) {
+    if f.blocks.is_empty() {
+        return;
+    }
+    let is_core_x86 = f.name.contains("core_arch3x86");
+    let is_vsimd_x86 = !is_core_x86
+        && f.name.contains("5vsimd3isa")
+        && (f.name.contains("4SSE2")
+            || f.name.contains("5SSSE3")
+            || f.name.contains("5SSE41")
+            || f.name.contains("4AVX2"));
+    if !is_core_x86 && !is_vsimd_x86 {
+        return;
+    }
+    const CORE_TABLE: &[(&str, bool, VecElem, VecBinOp)] = &[
+        ("12__mm_avg_epu8", false, VecElem::I8, VecBinOp::AvgU),
+        ("15__mm256_avg_epu8", true, VecElem::I8, VecBinOp::AvgU),
+        ("13__mm_avg_epu16", false, VecElem::I16, VecBinOp::AvgU),
+        ("16__mm256_avg_epu16", true, VecElem::I16, VecBinOp::AvgU),
+        ("15__mm_mulhi_epu16", false, VecElem::I16, VecBinOp::MulHiU),
+        ("18__mm256_mulhi_epu16", true, VecElem::I16, VecBinOp::MulHiU),
+        ("14__mm_adds_epu16", false, VecElem::I16, VecBinOp::AddSatU),
+        ("17__mm256_adds_epu16", true, VecElem::I16, VecBinOp::AddSatU),
+        ("14__mm_subs_epu16", false, VecElem::I16, VecBinOp::SubSatU),
+        ("17__mm256_subs_epu16", true, VecElem::I16, VecBinOp::SubSatU),
+        ("14__mm_adds_epi16", false, VecElem::I16, VecBinOp::AddSatS),
+        ("17__mm256_adds_epi16", true, VecElem::I16, VecBinOp::AddSatS),
+        ("14__mm_subs_epi16", false, VecElem::I16, VecBinOp::SubSatS),
+        ("17__mm256_subs_epi16", true, VecElem::I16, VecBinOp::SubSatS),
+        ("12__mm_min_epu8", false, VecElem::I8, VecBinOp::MinU),
+        ("15__mm256_min_epu8", true, VecElem::I8, VecBinOp::MinU),
+        ("12__mm_max_epu8", false, VecElem::I8, VecBinOp::MaxU),
+        ("15__mm256_max_epu8", true, VecElem::I8, VecBinOp::MaxU),
+        ("12__mm_min_epi8", false, VecElem::I8, VecBinOp::MinS),
+        ("15__mm256_min_epi8", true, VecElem::I8, VecBinOp::MinS),
+        ("12__mm_max_epi8", false, VecElem::I8, VecBinOp::MaxS),
+        ("15__mm256_max_epi8", true, VecElem::I8, VecBinOp::MaxS),
+        ("13__mm_min_epi16", false, VecElem::I16, VecBinOp::MinS),
+        ("16__mm256_min_epi16", true, VecElem::I16, VecBinOp::MinS),
+        ("13__mm_max_epi16", false, VecElem::I16, VecBinOp::MaxS),
+        ("16__mm256_max_epi16", true, VecElem::I16, VecBinOp::MaxS),
+        ("13__mm_min_epu16", false, VecElem::I16, VecBinOp::MinU),
+        ("16__mm256_min_epu16", true, VecElem::I16, VecBinOp::MinU),
+        ("13__mm_max_epu16", false, VecElem::I16, VecBinOp::MaxU),
+        ("16__mm256_max_epu16", true, VecElem::I16, VecBinOp::MaxU),
+        ("13__mm_min_epi32", false, VecElem::I32, VecBinOp::MinS),
+        ("16__mm256_min_epi32", true, VecElem::I32, VecBinOp::MinS),
+        ("13__mm_max_epi32", false, VecElem::I32, VecBinOp::MaxS),
+        ("16__mm256_max_epi32", true, VecElem::I32, VecBinOp::MaxS),
+        ("13__mm_min_epu32", false, VecElem::I32, VecBinOp::MinU),
+        ("16__mm256_min_epu32", true, VecElem::I32, VecBinOp::MinU),
+        ("13__mm_max_epu32", false, VecElem::I32, VecBinOp::MaxU),
+        ("16__mm256_max_epu32", true, VecElem::I32, VecBinOp::MaxU),
+    ];
+    const VSIMD_TABLE: &[(&str, bool, VecElem, VecBinOp)] = &[
+        ("10u8x16_avgr", false, VecElem::I8, VecBinOp::AvgU),
+        ("10u8x32_avgr", true, VecElem::I8, VecBinOp::AvgU),
+        ("12u16x8_mul_hi", false, VecElem::I16, VecBinOp::MulHiU),
+        ("13u16x16_mul_hi", true, VecElem::I16, VecBinOp::MulHiU),
+    ];
+    let table = if is_core_x86 { CORE_TABLE } else { VSIMD_TABLE };
+    let Some(&(_, is_256, elem, bop)) = table.iter().find(|&&(sfx, _, _, _)| f.name.ends_with(sfx)) else {
+        return;
+    };
+
+    let ret_terms: Vec<&[(AbiReg, Ty, Val)]> = f
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.term {
+            Terminator::Ret(rets) => Some(rets.as_slice()),
+            _ => None,
+        })
+        .collect();
+    if ret_terms.is_empty() {
+        return;
+    }
+
+    if !is_256 {
+        if f.has_sret || f.params.len() != 4 {
+            return;
+        }
+        let ok_params = (0..4u8).all(|i| f.params[i as usize].0 == AbiReg::Gpr(i) && f.params[i as usize].1 == Ty::I64);
+        let ok_ret = ret_terms.iter().all(|rets| {
+            rets.len() == 2
+                && rets[0].0 == AbiReg::Gpr(0)
+                && rets[0].1 == Ty::I64
+                && rets[1].0 == AbiReg::Gpr(1)
+                && rets[1].1 == Ty::I64
+        });
+        if !ok_params || !ok_ret {
+            return;
+        }
+        f.blocks.truncate(1);
+        f.blocks[0].phis.clear();
+        f.blocks[0].is_cold = false;
+        f.slots.clear();
+        f.val_ty.clear();
+        f.params.clear();
+        f.nonnull.clear();
+        f.param_noalias.clear();
+        f.param_readonly.clear();
+        f.param_word_freeze.clear();
+        f.out_args = 0;
+        let (p0, p1, p2, p3) = (f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64), f.new_val(Ty::I64));
+        let (va0, va, vb0, vb, vr) =
+            (f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128), f.new_val(Ty::V128));
+        let (r0, r1) = (f.new_val(Ty::I64), f.new_val(Ty::I64));
+        f.params = vec![
+            (AbiReg::Gpr(0), Ty::I64, p0),
+            (AbiReg::Gpr(1), Ty::I64, p1),
+            (AbiReg::Gpr(2), Ty::I64, p2),
+            (AbiReg::Gpr(3), Ty::I64, p3),
+        ];
+        f.blocks[0].insts = vec![
+            Inst::Param { dst: p0, ty: Ty::I64, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: p1, ty: Ty::I64, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: p2, ty: Ty::I64, reg: AbiReg::Gpr(2) },
+            Inst::Param { dst: p3, ty: Ty::I64, reg: AbiReg::Gpr(3) },
+            Inst::VecSplat { dst: va0, elem: VecElem::I64, src: p0 },
+            Inst::VecInsert { dst: va, elem: VecElem::I64, vec: va0, lane: 1, val: p1 },
+            Inst::VecSplat { dst: vb0, elem: VecElem::I64, src: p2 },
+            Inst::VecInsert { dst: vb, elem: VecElem::I64, vec: vb0, lane: 1, val: p3 },
+            Inst::VecBin { dst: vr, elem, op: bop, lhs: va, rhs: vb },
+            Inst::VecExtract { dst: r0, dst_ty: Ty::I64, elem: VecElem::I64, vec: vr, lane: 0 },
+            Inst::VecExtract { dst: r1, dst_ty: Ty::I64, elem: VecElem::I64, vec: vr, lane: 1 },
+        ];
+        f.blocks[0].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0), (AbiReg::Gpr(1), Ty::I64, r1)]);
+    } else {
+        if f.params.len() != 3 {
+            return;
+        }
+        let ok_params = (0..3u8).all(|i| f.params[i as usize].0 == AbiReg::Gpr(i) && f.params[i as usize].1 == Ty::Ptr);
+        if !ok_params {
+            return;
+        }
+        let orig_sret = f.params[0].2;
+        let traces_to_sret = |mut cur: Val| -> bool {
+            for _ in 0..8 {
+                if cur == orig_sret {
+                    return true;
+                }
+                let next = f.blocks.iter().flat_map(|b| &b.insts).find_map(|inst| match *inst {
+                    Inst::Bitcast { dst, src, .. } | Inst::Copy { dst, src, .. } if dst == cur => Some(src),
+                    Inst::SlotLoad { dst, slot, off: 0, .. } if dst == cur => {
+                        let mut found = None;
+                        for st in f.blocks.iter().flat_map(|b| &b.insts) {
+                            if let Inst::SlotStore { slot: s, off: 0, val, .. } = *st
+                                && s == slot
+                            {
+                                found = Some(val);
+                            }
+                        }
+                        found
+                    }
+                    _ => None,
+                });
+                match next {
+                    Some(s) => cur = s,
+                    None => break,
+                }
+            }
+            cur == orig_sret
+        };
+        let sret_ret_ty: Option<Ty> = if ret_terms.iter().all(|r| r.is_empty()) && f.has_sret {
+            None
+        } else if ret_terms.iter().all(|r| {
+            r.len() == 1 && r[0].0 == AbiReg::Gpr(0) && matches!(r[0].1, Ty::I64 | Ty::Ptr) && traces_to_sret(r[0].2)
+        }) {
+            Some(ret_terms[0][0].1)
+        } else {
+            return;
+        };
+        let keep_noalias = f.has_sret;
+        f.blocks.truncate(1);
+        f.blocks[0].phis.clear();
+        f.blocks[0].is_cold = false;
+        f.slots.clear();
+        f.val_ty.clear();
+        f.params.clear();
+        f.nonnull.clear();
+        f.param_noalias.clear();
+        f.param_readonly.clear();
+        f.param_word_freeze.clear();
+        f.out_args = 0;
+        let (sret, pa, pb) = (f.new_val(Ty::Ptr), f.new_val(Ty::Ptr), f.new_val(Ty::Ptr));
+        let (a0, b0, a1, b1, r0, r1) = (
+            f.new_val(Ty::V128),
+            f.new_val(Ty::V128),
+            f.new_val(Ty::V128),
+            f.new_val(Ty::V128),
+            f.new_val(Ty::V128),
+            f.new_val(Ty::V128),
+        );
+        f.params = vec![(AbiReg::Gpr(0), Ty::Ptr, sret), (AbiReg::Gpr(1), Ty::Ptr, pa), (AbiReg::Gpr(2), Ty::Ptr, pb)];
+        if keep_noalias {
+            f.param_noalias.insert(sret);
+        }
+        let mut insts = vec![
+            Inst::Param { dst: sret, ty: Ty::Ptr, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: pa, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+            Inst::Param { dst: pb, ty: Ty::Ptr, reg: AbiReg::Gpr(2) },
+            Inst::VecLoad { dst: a0, ptr: pa, off: 0 },
+            Inst::VecLoad { dst: b0, ptr: pb, off: 0 },
+            Inst::VecLoad { dst: a1, ptr: pa, off: 16 },
+            Inst::VecLoad { dst: b1, ptr: pb, off: 16 },
+            Inst::VecBin { dst: r0, elem, op: bop, lhs: a0, rhs: b0 },
+            Inst::VecBin { dst: r1, elem, op: bop, lhs: a1, rhs: b1 },
+            Inst::VecStore { ptr: sret, off: 0, val: r0 },
+            Inst::VecStore { ptr: sret, off: 16, val: r1 },
+        ];
+        f.blocks[0].term = match sret_ret_ty {
+            None => Terminator::Ret(Vec::new()),
+            Some(Ty::Ptr) => Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::Ptr, sret)]),
+            Some(Ty::I64) => {
+                let rv = f.new_val(Ty::I64);
+                insts.push(Inst::Bitcast { dst: rv, dst_ty: Ty::I64, src: sret });
+                Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, rv)])
+            }
+            _ => unreachable!(),
+        };
+        f.blocks[0].insts = insts;
+    }
 }
 
 #[cfg(test)]
@@ -5013,6 +5244,123 @@ mod tests {
             let mut p_out = [0u32; 2];
             fn_addp(p_a.as_ptr(), p_b.as_ptr(), p_out.as_mut_ptr());
             assert_eq!(p_out, [p_a[0].wrapping_add(p_a[1]), p_b[0].wrapping_add(p_b[1])], "addp.2s live JIT mismatch");
+        }
+    }
+
+    /// Wave 133: Rust 1.99 `core::core_arch::x86::{sse2,avx2}` widening intrinsics (`_mm{,256}_avg_epu{8,16}`,
+    /// `_mm{,256}_mulhi_epu16`) rewrite pre-inline to 6–7 SSA `V128` ops (`AvgU` / `MulHiU`) and execute bit-exact!
+    #[test]
+    fn wave133_rewrite_x86_stdarch_avg_and_mulhi_intrinsics() {
+        let ctx = MetalContext::host_only();
+        let mut m = ModuleBuf::new(&ctx, Caps { ops: 256, funcs: 8, blocks: 16 }).unwrap();
+        let f_avg128 = m.declare_func();
+        let f_mulhi128 = m.declare_func();
+        let f_avg256 = m.declare_func();
+        let f_mulhi256 = m.declare_func();
+        let f_sysv_avg256 = m.declare_func();
+        let f_vsimd_avgr = m.declare_func();
+        m.names = vec![
+            "__RNvNtNtNtC4core9core_arch3x864sse212__mm_avg_epu8".into(),
+            "__RNvNtNtNtC4core9core_arch3x864sse215__mm_mulhi_epu16".into(),
+            "__RNvNtNtNtC4core9core_arch3x864avx215__mm256_avg_epu8".into(),
+            "__RNvNtNtNtC4core9core_arch3x864avx218__mm256_mulhi_epu16".into(),
+            "__RNvNtNtNtC4core9core_arch3x864avx215__mm256_avg_epu8".into(),
+            "__RNvYNtNtCsaH9AdBOSNwU_5vsimd3isa5SSSE3NtNtB6_7simd1287SIMD12810u8x16_avgr".into(),
+        ];
+        m.fn_hints = vec![0, 0, concorde_codegen::ir::FN_HINT_SRET, concorde_codegen::ir::FN_HINT_SRET, 0, 0];
+        for fid in [f_avg128, f_mulhi128, f_vsimd_avgr] {
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let (a0, a1, b0, b1) = (b.param(TY_I64, 0), b.param(TY_I64, 1), b.param(TY_I64, 2), b.param(TY_I64, 3));
+            let _ = (b0, b1);
+            b.op(OP_ARG, TY_I64, 0, 0, a0, 0);
+            b.op(OP_ARG, TY_I64, 1, 0, a1, 0);
+            b.ret();
+            b.finish();
+        }
+        for fid in [f_avg256, f_mulhi256] {
+            let mut b = FuncBuilder::new(&mut m, fid, 0);
+            let _ = (b.param(TY_PTR, 0), b.param(TY_PTR, 1), b.param(TY_PTR, 2));
+            b.ret();
+            b.finish();
+        }
+        {
+            // Multi-block x86_64 SysV ABI: `bb0 -> bb1` where sret returns `sret` pointer in `Gpr(0)` (`Ty::I64`)!
+            let mut b = FuncBuilder::new(&mut m, f_sysv_avg256, 0);
+            let (sret, _, _) = (b.param(TY_PTR, 0), b.param(TY_PTR, 1), b.param(TY_PTR, 2));
+            let bb1 = b.new_block();
+            b.br(bb1);
+            b.place(bb1);
+            b.op(OP_RETI, TY_I64, 0, 0, sret, 0);
+            b.finish();
+        }
+        let view = LiftView::from_module(&m);
+        let s_avg128 = lift_fn_from_view(&view, f_avg128.0).expect("lift avg128");
+        let s_mulhi128 = lift_fn_from_view(&view, f_mulhi128.0).expect("lift mulhi128");
+        let s_avg256 = lift_fn_from_view(&view, f_avg256.0).expect("lift avg256");
+        let s_mulhi256 = lift_fn_from_view(&view, f_mulhi256.0).expect("lift mulhi256");
+        let s_sysv_avg256 = lift_fn_from_view(&view, f_sysv_avg256.0).expect("lift sysv avg256");
+        let s_vsimd_avgr = lift_fn_from_view(&view, f_vsimd_avgr.0).expect("lift vsimd avgr");
+        for s in [&s_avg128, &s_mulhi128, &s_avg256, &s_mulhi256, &s_sysv_avg256, &s_vsimd_avgr] {
+            s.verify().unwrap();
+        }
+        assert!(matches!(
+            &s_sysv_avg256.blocks[0].term,
+            Terminator::Ret(rets) if rets.len() == 1 && rets[0].0 == AbiReg::Gpr(0) && rets[0].1 == Ty::I64
+        ));
+        assert_eq!(
+            s_sysv_avg256.blocks[0]
+                .insts
+                .iter()
+                .filter(|i| matches!(i, Inst::VecBin { elem: VecElem::I8, op: VecBinOp::AvgU, .. }))
+                .count(),
+            2
+        );
+        assert!(
+            s_vsimd_avgr.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::VecBin { elem: VecElem::I8, op: VecBinOp::AvgU, .. }))
+        );
+        assert!(
+            s_avg128.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::VecBin { elem: VecElem::I8, op: VecBinOp::AvgU, .. }))
+        );
+        assert!(
+            s_mulhi128.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, Inst::VecBin { elem: VecElem::I16, op: VecBinOp::MulHiU, .. }))
+        );
+        assert_eq!(
+            s_avg256.blocks[0]
+                .insts
+                .iter()
+                .filter(|i| matches!(i, Inst::VecBin { elem: VecElem::I8, op: VecBinOp::AvgU, .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            s_mulhi256.blocks[0]
+                .insts
+                .iter()
+                .filter(|i| matches!(i, Inst::VecBin { elem: VecElem::I16, op: VecBinOp::MulHiU, .. }))
+                .count(),
+            2
+        );
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            use concorde_codegen::patch::sym_hash;
+            let jit = crate::vectorize::neon_tests::jit(vec![crate::emit_a64::compile_fn(&s_avg256).unwrap()]);
+            let fn_avg: extern "C" fn(*mut u8, *const u8, *const u8) =
+                unsafe { std::mem::transmute(jit.fn_addr(sym_hash("_f0")).unwrap()) };
+            let a: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(19).wrapping_add(7));
+            let b: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(200));
+            let mut out = [0u8; 32];
+            fn_avg(out.as_mut_ptr(), a.as_ptr(), b.as_ptr());
+            let want: [u8; 32] = std::array::from_fn(|i| (((a[i] as u16) + (b[i] as u16) + 1) >> 1) as u8);
+            assert_eq!(out, want, "_mm256_avg_epu8 rewritten V128 AvgU live JIT mismatch");
         }
     }
 }

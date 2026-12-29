@@ -209,6 +209,9 @@ pub const FN_HINT_COLD: u8 = 1 << 3;
 pub const FN_HINT_SRET: u8 = 1 << 4;
 /// Internal Rust function whose Rust return type is `bool` (value strictly `0` or `1` in `Gpr(0)`).
 pub const FN_HINT_RET_BOOL: u8 = 1 << 5;
+/// Function observed hot in a live PGO profile (`--pgo-profile`): pinned inside `__TEXT,__text`
+/// (never demoted to `__TEXT,__text_cold`) and kept in exact Stage-4 ExtTSP Hot-Ribbon order ahead of C³.
+pub const FN_HINT_PGO_HOT: u8 = 1 << 6;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Caps {

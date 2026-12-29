@@ -10,7 +10,7 @@ use super::classify::{
     int_kind_1_4, is_ovf_cand_op, is_pure_scalar_def, is_slotless_op, mark_block_targets, narrow_bitwise_direct_ok,
     op_accesses, op_writes_single_scalar_d, slot_of, store_idx_cons_fd_ok, sz_to_kind,
 };
-use super::compact::compact_clean_scalar_slots;
+use super::compact::{compact_clean_scalar_slots, trim_unused_out_args};
 use super::fuse::{coalesce_dest_copies, fuse_icmp_jmp, fuse_ovf_jmp, fuse_ptridx_mem, pass_b_copy_const_fold};
 use super::{
     BbDefInfo, BbUseSlot, MAX_SLOT_TABLE, NOP, NORMAL_MAX_OPS, PIN_TAGS, PinSlot, SCRATCH_TAGS, Scratch, is_scratch_tag,
@@ -640,32 +640,36 @@ pub(super) fn optimize_ops_inner(
         return new_len;
     }
 
-    // --- Pass D1.5: Oversized clean scalar frame compaction (zero cost on small frames) ---
-    // On `x86_64` (2 MiB Rosetta/thread stacks + larger `OUT_ARGS_X86 = 256`), compact from `>= 1536 B` so deep
-    // recursive `-O0` parsers/demanglers (`rustc-demangle::v0::Printer`, `regex-syntax::ParserI`) stay 3×–4× leaner.
-    // Cap O(BB × slots) bitset liveness at `<= 4096` ops on normal `-O0` builds to avoid single-fn tail stragglers.
-    let compact_min = if is_x86 { 1536 } else { 4096 };
+    // --- Pass D1.5: Clean scalar frame compaction + unused outgoing-arg trimming ---
+    // Compact from `>= 1024 B` on both ARM64 and x86_64 so deep recursive `-O0` parsers (`askama_parser`,
+    // `rustc-demangle::v0::Printer`, `regex-syntax::ParserI`) reuse dead temporary stack slots and stay well inside
+    // 2 MiB test thread stacks. For smaller frames (or functions above the 4096-op liveness cap), run the O(n_ops)
+    // zero-alloc `trim_unused_out_args` pass to reclaim unused outgoing stack-argument reservation (`192 B` / `256 B`).
+    const COMPACT_MIN: u32 = 1024;
     if let Some((far_base, far_align)) = compact_cfg
         && after_b_finish
-        && (unlimited || new_len <= 4096)
         && ops[0].code == OP_PROLOGUE
         && ops[0].ty == TY_I64
         && matches!(ops[0].flags & 7, 0 | 1)
         && ops[0].b == 0
-        && ops[0].a >= compact_min
         && ops[0].a <= MAX_SLOT_TABLE as u32
     {
-        max_off = compact_clean_scalar_slots(
-            sc,
-            ops,
-            new_len,
-            block_first_ops,
-            fn_start,
-            max_off,
-            is_x86,
-            far_base,
-            far_align,
-        );
+        let prev_frame = ops[0].a;
+        if ops[0].a >= COMPACT_MIN && (unlimited || new_len <= 4096) {
+            max_off = compact_clean_scalar_slots(
+                sc,
+                ops,
+                new_len,
+                block_first_ops,
+                fn_start,
+                max_off,
+                far_base,
+                far_align,
+            );
+        }
+        if ops[0].a == prev_frame && ops[0].a >= 16 {
+            max_off = trim_unused_out_args(sc, ops, new_len, max_off, far_align);
+        }
         if max_off == 0 {
             return new_len;
         }

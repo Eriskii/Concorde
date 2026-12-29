@@ -190,8 +190,10 @@ fn run_with_attrs_pass(
 
     // Wave 127: `opt_mode` encodes `0=O0, 1=O1, 2=O2, 3=O3, 4=O4, 5=Os, 6=Oz`!
     // Never let `opt_mode >= 2` / `>= 3` trigger code-duplicating / loop-cloning / unrolling passes at `-Os=5`/`-Oz=6`!
+    // Wave 133 (`P2-1`): Skip aggressive `-O3` loop peeling on PGO-cold (`0`-sample) functions to curb cold bloat.
+    let pgo_cold = crate::pgo_profile::active_profile().is_some_and(|p| p.is_cold_func(&f.name));
     let speed_o2 = matches!(cfg.opt_mode, 2 | 3 | 4);
-    let speed_o3 = matches!(cfg.opt_mode, 3 | 4);
+    let speed_o3 = matches!(cfg.opt_mode, 3 | 4) && !pgo_cold;
 
     // 2. One copy of the loop per state, where that leaves ordinary loops: above all, the first iteration on its own.
     if speed_o2 {

@@ -49,12 +49,67 @@ pub fn canonical_symbol_name(name: &str) -> &str {
 /// Deterministic, cross-process 64-bit FNV-1a hash of a canonical symbol name.
 #[inline]
 pub fn fn_name_hash(name: &str) -> u64 {
+    fnv1a_bytes(canonical_symbol_name(name).as_bytes())
+}
+
+#[inline]
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in canonical_symbol_name(name).as_bytes() {
+    for &b in bytes {
         h ^= b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+/// Strips build-flag-dependent Cargo crate disambiguators (`Cs<6..=16 base62>_` in Rust v0
+/// mangling and trailing `17h<16hex>E` hashes in legacy mangling) from a canonical symbol name.
+/// Used strictly as an unambiguous fallback when exact symbol matching misses across different
+/// `-C metadata` / `RUSTFLAGS` builds.
+pub fn strip_symbol_disambiguators(name: &str) -> String {
+    let canon = canonical_symbol_name(name);
+    let b = canon.as_bytes();
+    let mut out = String::with_capacity(canon.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        // Rust v0 crate disambiguator: `C` + `s<6..=16 base62>_` + `<1..9 digit>`
+        if b[i] == b'C' && i + 9 < b.len() && b[i + 1] == b's' {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            let run = j - (i + 2);
+            if (6..=16).contains(&run)
+                && j + 1 < b.len()
+                && b[j] == b'_'
+                && matches!(b[j + 1], b'1'..=b'9')
+            {
+                out.push('C');
+                i = j + 1;
+                continue;
+            }
+        }
+        // Legacy Rust symbol hash suffix: `17h<16 lower-hex>E`
+        if i + 20 == b.len()
+            && b[i] == b'1'
+            && b[i + 1] == b'7'
+            && b[i + 2] == b'h'
+            && b[i + 19] == b'E'
+            && b[i + 3..i + 19].iter().all(|c| c.is_ascii_hexdigit())
+        {
+            out.push('E');
+            break;
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// Deterministic FNV-1a hash of [`strip_symbol_disambiguators`].
+#[inline]
+pub fn stripped_fn_name_hash(name: &str) -> u64 {
+    fnv1a_bytes(strip_symbol_disambiguators(name).as_bytes())
 }
 
 /// One profiled outgoing direct or indirect call edge from a caller function.
@@ -227,8 +282,12 @@ pub struct ProfileData {
     pub cold_threshold_samples: u64,
     /// Deterministically sorted per-function profile records.
     pub funcs: Vec<FuncProfile>,
+    /// True when `FLAG_SAMPLE_BASED` is active and exclusive self-sample counts are populated.
+    sample_self_mode: bool,
     /// Fast `O(1)` lookup from [`fn_name_hash`] -> index in `funcs`.
     by_hash: HashMap<u64, Vec<usize>>,
+    /// Build-flag-invariant fallback index from [`stripped_fn_name_hash`] -> index in `funcs`.
+    by_stripped_hash: HashMap<u64, Vec<usize>>,
 }
 
 impl Default for ProfileData {
@@ -247,7 +306,9 @@ impl ProfileData {
             hot_threshold_samples: 0,
             cold_threshold_samples: 0,
             funcs: Vec::new(),
+            sample_self_mode: false,
             by_hash: HashMap::new(),
+            by_stripped_hash: HashMap::new(),
         }
     }
 
@@ -397,11 +458,23 @@ impl ProfileData {
 
         self.by_hash.clear();
         self.by_hash.reserve(self.funcs.len());
+        self.by_stripped_hash.clear();
+        self.by_stripped_hash.reserve(self.funcs.len());
+        let sample_self_mode = (self.flags & FLAG_SAMPLE_BASED) != 0
+            && self.funcs.iter().any(|fp| fp.total_samples > 0);
+        self.sample_self_mode = sample_self_mode;
+
         let mut weights: Vec<u64> = Vec::with_capacity(self.funcs.len());
         let mut sum: u64 = 0;
         for (idx, fp) in self.funcs.iter().enumerate() {
             self.by_hash.entry(fp.name_hash).or_default().push(idx);
-            let w = fp.total_samples.max(fp.entry_count);
+            let sh = stripped_fn_name_hash(&fp.name);
+            self.by_stripped_hash.entry(sh).or_default().push(idx);
+            let w = if sample_self_mode {
+                fp.total_samples
+            } else {
+                fp.total_samples.max(fp.entry_count)
+            };
             if w > 0 {
                 weights.push(w);
                 sum = sum.saturating_add(w);
@@ -436,22 +509,61 @@ impl ProfileData {
             }
         }
         self.hot_threshold_samples = hot_cut.max(1);
-        let pct_floor = (sum / 200).min(self.hot_threshold_samples.saturating_sub(1));
-        self.cold_threshold_samples = cold_cut.max(pct_floor).min(self.hot_threshold_samples.saturating_sub(1));
+        if sample_self_mode {
+            // Flat compiler/server profiles spread time across thousands of hot functions each
+            // taking < 0.5% of total CPU; never apply a `sum / 200` floor that demotes them!
+            self.cold_threshold_samples =
+                cold_cut.min(self.hot_threshold_samples.saturating_sub(1));
+        } else {
+            let pct_floor = (sum / 200).min(self.hot_threshold_samples.saturating_sub(1));
+            self.cold_threshold_samples =
+                cold_cut.max(pct_floor).min(self.hot_threshold_samples.saturating_sub(1));
+        }
     }
 
-    /// Looks up a function profile by symbol name (normalizing leading `_`).
+    /// Returns `true` when this profile uses exclusive self-sample heat (call-stack sampling).
     #[inline]
-    pub fn func(&self, name: &str) -> Option<&FuncProfile> {
+    pub fn is_sample_based(&self) -> bool {
+        self.sample_self_mode
+    }
+
+    /// Looks up a function profile by symbol name, returning `(profile, is_exact_match)`.
+    /// Tries O(1) exact canonical hash first; falls back to unambiguous disambiguator-stripped
+    /// lookup when Cargo crate metadata hashes differ between profile capture and rebuild.
+    pub fn func_match_kind(&self, name: &str) -> Option<(&FuncProfile, bool)> {
         let canon = canonical_symbol_name(name);
         let h = fn_name_hash(canon);
-        let indices = self.by_hash.get(&h)?;
-        for &idx in indices {
-            if self.funcs[idx].name == canon {
-                return Some(&self.funcs[idx]);
+        if let Some(indices) = self.by_hash.get(&h) {
+            for &idx in indices {
+                if self.funcs[idx].name == canon {
+                    return Some((&self.funcs[idx], true));
+                }
             }
         }
-        None
+        if self.by_stripped_hash.is_empty() {
+            return None;
+        }
+        let stripped = strip_symbol_disambiguators(canon);
+        let sh = fnv1a_bytes(stripped.as_bytes());
+        let indices = self.by_stripped_hash.get(&sh)?;
+        let mut matched_idx: Option<usize> = None;
+        for &idx in indices {
+            if strip_symbol_disambiguators(&self.funcs[idx].name) == stripped {
+                if matched_idx.is_some() {
+                    // Ambiguous stripped collision -> refuse to guess!
+                    return None;
+                }
+                matched_idx = Some(idx);
+            }
+        }
+        matched_idx.map(|idx| (&self.funcs[idx], false))
+    }
+
+    /// Looks up a function profile by symbol name (normalizing leading `_`, with
+    /// disambiguator-stripped fallback).
+    #[inline]
+    pub fn func(&self, name: &str) -> Option<&FuncProfile> {
+        self.func_match_kind(name).map(|(fp, _)| fp)
     }
 
     /// Looks up a function profile by precomputed [`fn_name_hash`].
@@ -459,6 +571,12 @@ impl ProfileData {
     pub fn func_by_hash(&self, hash: u64) -> Option<&FuncProfile> {
         let idx = *self.by_hash.get(&hash)?.first()?;
         self.funcs.get(idx)
+    }
+
+    /// Returns exclusive self-sample count for `name`, or `0`.
+    #[inline]
+    pub fn self_samples(&self, name: &str) -> u64 {
+        self.func(name).map_or(0, |fp| fp.total_samples)
     }
 
     /// Returns the measured weight (`entry_count.max(total_samples)`) for `name`, or `0`.
@@ -470,7 +588,14 @@ impl ProfileData {
     /// Returns `true` if `name` falls inside the top-90% hot working set.
     #[inline]
     pub fn is_hot_func(&self, name: &str) -> bool {
-        self.hot_threshold_samples > 0 && self.entry_count(name) >= self.hot_threshold_samples
+        if self.hot_threshold_samples == 0 {
+            return false;
+        }
+        if self.sample_self_mode {
+            self.self_samples(name) >= self.hot_threshold_samples
+        } else {
+            self.entry_count(name) >= self.hot_threshold_samples
+        }
     }
 
     /// Returns `true` if `self` is non-empty and `name` falls below the cold cutoff.
@@ -479,8 +604,22 @@ impl ProfileData {
         if self.is_empty() || self.total_samples == 0 {
             return false;
         }
-        let c = self.entry_count(name);
-        c == 0 || c <= self.cold_threshold_samples
+        if self.sample_self_mode {
+            let Some(fp) = self.func(name) else {
+                return true;
+            };
+            if fp.total_samples == 0 && fp.entry_count == 0 {
+                return true;
+            }
+            // Active call-tree frames (`0 self | >0 incl`) are warm, never cold!
+            if fp.entry_count > fp.total_samples {
+                return false;
+            }
+            fp.total_samples <= self.cold_threshold_samples
+        } else {
+            let c = self.entry_count(name);
+            c == 0 || c <= self.cold_threshold_samples
+        }
     }
 
     /// Returns the total profiled call count from `caller` to `callee` (all callsites).
@@ -493,6 +632,15 @@ impl ProfileData {
         let mut total = 0u64;
         for e in &fp.call_edges {
             if e.callee_hash == target_hash && e.callee_name == canon_callee {
+                total = total.saturating_add(e.count);
+            }
+        }
+        if total > 0 || fp.call_edges.is_empty() {
+            return total;
+        }
+        let stripped_target = strip_symbol_disambiguators(canon_callee);
+        for e in &fp.call_edges {
+            if strip_symbol_disambiguators(&e.callee_name) == stripped_target {
                 total = total.saturating_add(e.count);
             }
         }
@@ -766,7 +914,9 @@ impl ProfileData {
             hot_threshold_samples,
             cold_threshold_samples,
             funcs,
+            sample_self_mode: false,
             by_hash: HashMap::new(),
+            by_stripped_hash: HashMap::new(),
         };
         prof.finalize();
         Ok(prof)
@@ -819,6 +969,7 @@ impl ProfileData {
 
         // 1. Scan `f` for direct/external callees, per-callee site counts, and indirect callsites.
         let mut direct_hashes: HashSet<u64> = HashSet::new();
+        let mut direct_stripped: HashSet<u64> = HashSet::new();
         let mut callee_site_counts: HashMap<u64, u32> = HashMap::new();
         let mut blk_direct: Vec<Vec<(&str, u64)>> = vec![Vec::new(); n];
         let mut blk_has_indirect = vec![false; n];
@@ -879,12 +1030,19 @@ impl ProfileData {
         let mut indirect_targets: Vec<(String, u64, u16)> = Vec::new();
         let mut indirect_total: u64 = 0;
         if n_indirect_blks > 0 && !fp.call_edges.is_empty() {
+            for bl in &blk_direct {
+                for &(cname, _) in bl {
+                    direct_stripped.insert(stripped_fn_name_hash(cname));
+                }
+            }
             let mut ind_agg: HashMap<&str, u64> = HashMap::new();
             for ce in &fp.call_edges {
                 if ce.count == 0 {
                     continue;
                 }
-                if ce.is_indirect || !direct_hashes.contains(&ce.callee_hash) {
+                let is_direct_callee = direct_hashes.contains(&ce.callee_hash)
+                    || direct_stripped.contains(&stripped_fn_name_hash(&ce.callee_name));
+                if ce.is_indirect || !is_direct_callee {
                     *ind_agg.entry(ce.callee_name.as_str()).or_insert(0) += ce.count;
                     indirect_total = indirect_total.saturating_add(ce.count);
                 }
@@ -1011,8 +1169,10 @@ impl ProfileData {
                 summarize_exclusive_arm(f, &dom, &reg_t, &reg_e, &raw_blk_w, &has_call_blk, bi);
             let (w_e, call_e, loop_e, cold_e) =
                 summarize_exclusive_arm(f, &dom, &reg_e, &reg_t, &raw_blk_w, &has_call_blk, bi);
+            let unres_ind_t = indirect_total == 0 && reg_t.iter().any(|&b| blk_has_indirect[b]);
+            let unres_ind_e = indirect_total == 0 && reg_e.iter().any(|&b| blk_has_indirect[b]);
 
-            let inferred_p: Option<u16> = if w_t > 0 && w_e > 0 {
+            let inferred_p: Option<u16> = if w_t > 0 && w_e > 0 && w_t.saturating_add(w_e) >= 4 {
                 let mut eff_t = w_t;
                 let mut eff_e = w_e;
                 // Conservation of flow at function entry guard (`bi == 0`): when one arm's
@@ -1028,10 +1188,38 @@ impl ProfileData {
                 let tot = eff_t.saturating_add(eff_e);
                 let p = ((eff_t as u128 * 1000) / tot as u128) as u16;
                 Some(p.clamp(5, 995))
-            } else if w_t > 0 && w_e == 0 && call_e {
+            } else if bi == 0
+                && caller_inclusive >= 20
+                && w_e > 0
+                && w_t == 0
+                && (!call_t || unres_ind_t)
+                && !cold_t
+                && !loop_e
+                && w_e.saturating_mul(5) <= caller_inclusive
+            {
+                // Entry-guard conservation of flow: minor arm `e` accounts for <= 20% of caller,
+                // while arm `t` is a leaf or unresolved-indirect fast path taking the rest!
+                let eff_t = caller_inclusive.saturating_sub(w_e).max(1);
+                let denom = eff_t.saturating_add(w_e);
+                let p = ((eff_t as u128 * 1000) / denom as u128) as u16;
+                Some(p.clamp(800, 995))
+            } else if bi == 0
+                && caller_inclusive >= 20
+                && w_t > 0
+                && w_e == 0
+                && (!call_e || unres_ind_e)
+                && !cold_e
+                && !loop_t
+                && w_t.saturating_mul(5) <= caller_inclusive
+            {
+                let eff_e = caller_inclusive.saturating_sub(w_t).max(1);
+                let denom = eff_e.saturating_add(w_t);
+                let pe = ((eff_e as u128 * 1000) / denom as u128) as u16;
+                Some(1000u16.saturating_sub(pe.clamp(800, 995)))
+            } else if w_t >= 3 && w_e == 0 && call_e && !unres_ind_e {
                 let p = ((w_t as u128 * 1000) / (w_t.saturating_add(1) as u128)) as u16;
                 Some(p.clamp(500, 995))
-            } else if w_e > 0 && w_t == 0 && call_t {
+            } else if w_e >= 3 && w_t == 0 && call_t && !unres_ind_t {
                 let pe = ((w_e as u128 * 1000) / (w_e.saturating_add(1) as u128)) as u16;
                 Some(1000u16.saturating_sub(pe.clamp(500, 995)))
             } else if bi == 0 && caller_inclusive >= 20 {
@@ -1715,5 +1903,106 @@ mod tests {
         assert_eq!(canonical_symbol_name("_RNvC3pgo9eval_step"), "RNvC3pgo9eval_step");
         assert_eq!(canonical_symbol_name("RNvC3pgo9eval_step"), "RNvC3pgo9eval_step");
         assert_eq!(fn_name_hash("__RNvC3pgo9eval_step"), fn_name_hash("RNvC3pgo9eval_step"));
+    }
+
+    #[test]
+    fn wave133_sample_self_mode_thresholds_and_disambiguator_stripped_fallback() {
+        use crate::ir::{AbiReg, CallInfo, ICmpOp, Ty};
+
+        let mut prof = ProfileData::new();
+        // 40 deep startup wrappers (`0 self | 2000 incl`), mimicking real `rustc-main` call stacks!
+        for i in 0..40u32 {
+            let mut fp = FuncProfile::new(&format!("startup_wrapper_{i}"));
+            fp.entry_count = 2000;
+            fp.total_samples = 0;
+            prof.add_func(fp);
+        }
+        // Real on-CPU `rustc` functions with exclusive self samples `1..=60`.
+        let infer_sym = "RNvMNtCs26XE1rynPLq_11rustc_infer5inferNtB2_16InferCtxtBuilder5build";
+        let mut fp_infer = FuncProfile::new(infer_sym);
+        fp_infer.entry_count = 60;
+        fp_infer.total_samples = 60;
+        prof.add_func(fp_infer);
+        for i in 1..=40u64 {
+            let mut fp = FuncProfile::new(&format!("rustc_hot_fn_{i}"));
+            fp.entry_count = i * 2;
+            fp.total_samples = i;
+            prof.add_func(fp);
+        }
+        prof.finalize();
+
+        // Exclusive self sum = 60 + 820 = 880 (NOT 80,000+ inflated by 40 wrappers!).
+        assert!(prof.is_sample_based());
+        assert_eq!(prof.total_samples, 880);
+        assert!(
+            prof.hot_threshold_samples <= 16,
+            "hot cutoff must reflect real self samples, got {}",
+            prof.hot_threshold_samples
+        );
+        // Startup wrappers (`0 self | 2000 incl`) must be WARM (`!hot && !cold`), never hot!
+        assert!(!prof.is_hot_func("startup_wrapper_0"));
+        assert!(!prof.is_cold_func("startup_wrapper_0"));
+        // Real on-CPU hot functions must be HOT and NOT cold!
+        assert!(prof.is_hot_func("rustc_hot_fn_25"));
+        assert!(!prof.is_cold_func("rustc_hot_fn_25"));
+        assert!(!prof.is_cold_func("rustc_hot_fn_5"));
+        // Unexecuted functions must be COLD!
+        assert!(prof.is_cold_func("never_executed_diag_fn"));
+
+        // Cross-RUSTFLAGS metadata hash fallback (`CsZZZZZZZZZZ_` != `Cs26XE1rynPLq_`) must match!
+        let alt_sym = "__RNvMNtCsZZZZZZZZZZ_11rustc_infer5inferNtB2_16InferCtxtBuilder5build";
+        assert_eq!(
+            strip_symbol_disambiguators(infer_sym),
+            strip_symbol_disambiguators(alt_sym)
+        );
+        let (matched, is_exact) = prof.func_match_kind(alt_sym).expect("stripped fallback match");
+        assert!(!is_exact);
+        assert_eq!(matched.total_samples, 60);
+        assert!(prof.is_hot_func(alt_sym));
+
+        // Unresolved-indirect entry-guard conservation of flow: `bb0` branches to `b_fast`
+        // (indirect call with 0 explicit edges, e.g. frameless leaf) vs `b_cold` (tailcall `cold_slow`
+        // with 58 samples out of 572 caller samples) -> `b_fast` MUST be inferred hot (>= 850 pm)!
+        let fn_names: Vec<Box<str>> = vec!["__RNvC3pgo9eval_step".into(), "__RNvC3pgo14cold_slow_path".into()];
+        let mut f_ind = SsaFn::new(0, "__RNvC3pgo9eval_step".into());
+        let b0 = f_ind.new_block();
+        let b_fast = f_ind.new_block();
+        let b_cold = f_ind.new_block();
+        let tag = f_ind.new_val(Ty::I8);
+        let fp_v = f_ind.new_val(Ty::Ptr);
+        let r0 = f_ind.new_val(Ty::I64);
+        f_ind.blocks[b0.index()].insts.extend([
+            Inst::Param { dst: tag, ty: Ty::I8, reg: AbiReg::Gpr(0) },
+            Inst::Param { dst: fp_v, ty: Ty::Ptr, reg: AbiReg::Gpr(1) },
+        ]);
+        f_ind.blocks[b0.index()].term = Terminator::BrICmpImm {
+            ty: Ty::I8,
+            op: ICmpOp::ULt,
+            lhs: tag,
+            imm: 250,
+            then_bb: b_fast,
+            else_bb: b_cold,
+        };
+        f_ind.blocks[b_fast.index()].insts.push(Inst::Call(Box::new(CallInfo {
+            target: CallTarget::Indirect(fp_v),
+            args: Vec::new(),
+            rets: vec![(AbiReg::Gpr(0), Ty::I64, r0)],
+            lpad: None,
+            lpad_catch: false,
+        })));
+        f_ind.blocks[b_fast.index()].term = Terminator::Ret(vec![(AbiReg::Gpr(0), Ty::I64, r0)]);
+        f_ind.blocks[b_cold.index()].term = Terminator::TailCall {
+            target: CallTarget::Direct(1),
+            args: Vec::new(),
+        };
+        f_ind.verify().unwrap();
+
+        let mut prof_ind = ProfileData::new();
+        prof_ind.record_sample("__RNvC3pgo9eval_step", 572);
+        prof_ind.record_sample("__RNvC3pgo14cold_slow_path", 58);
+        prof_ind.finalize();
+        let inf = prof_ind.infer_cfg_profile(&f_ind, &fn_names, &[]).expect("inferred");
+        let p_fast = inf.cond_then_probs[b0.index()].expect("entry guard prob");
+        assert!(p_fast >= 850, "unresolved-indirect fast arm must be >= 850 pm, got {p_fast}");
     }
 }

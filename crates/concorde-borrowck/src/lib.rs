@@ -1939,6 +1939,74 @@ mod m_libloading {
         var.0
     }
 }
+mod m_aligned_vec {
+    pub struct WithSource<S, V> {
+        pub source: S,
+        pub vtable: V,
+    }
+    pub trait DynInfoType {
+        type VTable: Copy + 'static;
+        const NULL_VTABLE: &'static Self::VTable;
+    }
+    pub trait DynInfo: DynInfoType {
+        const VTABLE: &'static Self::VTable;
+        fn vtable(&self) -> &'static Self::VTable {
+            Self::VTABLE
+        }
+    }
+    pub struct Wrapper<'a>(pub &'a usize);
+    impl DynInfoType for Wrapper<'_> {
+        type VTable = ();
+        const NULL_VTABLE: &'static Self::VTable = &();
+    }
+    impl DynInfo for Wrapper<'_> {
+        const VTABLE: &'static Self::VTable = &();
+    }
+    pub struct Source<'a, V>(pub &'a V);
+    impl<V: DynInfoType> DynInfoType for &Source<'_, V> {
+        type VTable = WithSource<&'static str, &'static V::VTable>;
+        const NULL_VTABLE: &'static Self::VTable = &WithSource { source: "", vtable: V::NULL_VTABLE };
+    }
+    impl<V: DynInfo> DynInfo for &Source<'_, V> {
+        const VTABLE: &'static Self::VTable = &WithSource { source: "align", vtable: V::VTABLE };
+    }
+    fn sink_static<T: 'static>(_x: &'static T) {}
+    pub fn equator_static_vtable_ok(align: usize) {
+        match (&align, &(align + 1)) {
+            (a, b) => {
+                let w = Wrapper(a);
+                let w2 = Wrapper(b);
+                sink_static((&&Source(&w)).vtable());
+                sink_static((&&Source(&w2)).vtable());
+            }
+        }
+    }
+    pub trait NonStaticAssoc {
+        type Out;
+        fn get(&self) -> Self::Out;
+    }
+    impl<'a> NonStaticAssoc for Wrapper<'a> {
+        type Out = &'a usize;
+        fn get(&self) -> Self::Out {
+            self.0
+        }
+    }
+    pub fn non_static_assoc_leak_must_reject() -> &'static usize {
+        let local = 42usize;
+        let w = Wrapper(&local);
+        w.get()
+    }
+    fn bare_static_ref<'a>(x: &'a String) -> &'static &'a String {
+        let _ = x;
+        loop {}
+    }
+    pub fn bare_static_ref_leak_must_reject() -> usize {
+        let local = String::new();
+        let r = bare_static_ref(&local);
+        drop(local);
+        r.len()
+    }
+}
 "#;
         let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().expect("rustc");
         let sysroot = String::from_utf8(out.stdout).unwrap().trim().to_string();
@@ -2043,6 +2111,9 @@ mod m_libloading {
             "w122_bck::m_libloading::write_through_deref_raw_ptr",
             "w122_bck::m_libloading::write_through_deref_mut_ref_must_reject",
             "w122_bck::m_libloading::write_through_deref_value_must_reject",
+            "w122_bck::m_aligned_vec::equator_static_vtable_ok",
+            "w122_bck::m_aligned_vec::non_static_assoc_leak_must_reject",
+            "w122_bck::m_aligned_vec::bare_static_ref_leak_must_reject",
         ]
         .into_iter()
         .map(String::from)
@@ -2130,6 +2201,8 @@ mod m_libloading {
             "w122_bck::m_askama_parser::bad_elided_outer_ref_must_reject",
             "w122_bck::m_libloading::write_through_deref_mut_ref_must_reject",
             "w122_bck::m_libloading::write_through_deref_value_must_reject",
+            "w122_bck::m_aligned_vec::non_static_assoc_leak_must_reject",
+            "w122_bck::m_aligned_vec::bare_static_ref_leak_must_reject",
         ];
         let mut rejected = vec![];
         for be in &errs {

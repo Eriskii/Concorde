@@ -133,7 +133,11 @@ impl<C: TyCx> LayoutCx<C> {
         if let (Ok(l), Some(tb), Some(i)) = (&r, &self.table, self.tcx.shared_index(t)) {
             tb.put(i, l);
         }
-        self.cache.insert(t, r.clone());
+        // Never poison `self.cache` with transient `Unsupported` errors (e.g. an unmeasured
+        // coroutine probed speculatively before its body is measured on another shard).
+        if !matches!(r, Err(LayoutError::Unsupported(_))) {
+            self.cache.insert(t, r.clone());
+        }
         r
     }
 

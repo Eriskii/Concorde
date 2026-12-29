@@ -421,15 +421,94 @@ fn propagate_copies(f: &mut SsaFn) {
     }
 }
 
-/// Hoists non-trivial (`lo != hi`, 10-insn ARM64 materialization) `VecConst` tables out of call-free loops into
-/// `before_loops` (capped at 8 per preheader so SIMD register pressure stays well below 32 V-regs).
-fn hoist_loop_vconsts(f: &mut SsaFn, forest: &LoopForest, preds: &[Vec<BlockId>], loop_has_call: &[bool]) -> usize {
-    if forest.loops.is_empty()
-        || !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, Inst::VecConst { lo, hi, .. } if lo != hi)))
-    {
+/// Matches a 64-bit SWAR uniform lane shift `((src >> k) & mask)` or `((src << k) & mask)` for `I16` or `I32` lanes
+/// (both natively supported by ARM64 NEON and baseline x86_64 SSE2 `psrlw`/`psrld`/`psllw`/`pslld`!).
+fn match_swar_const_shift64(f: &SsaFn, defs: &Defs, v: Val) -> Option<(Val, VecElem, crate::ir::VecUnOp)> {
+    let v = strip_copy_val(f, defs, v);
+    let (sh_v, mask) = match defs.inst(f, v) {
+        Some(&Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::And, lhs, imm, .. }) => (lhs, imm),
+        Some(&Inst::IntBin { ty: Ty::I64, op: IntBinOp::And, lhs, rhs, .. }) => {
+            if let Some(&Inst::Const { val, .. }) = defs.inst(f, strip_copy_val(f, defs, rhs)) {
+                (lhs, val)
+            } else if let Some(&Inst::Const { val, .. }) = defs.inst(f, strip_copy_val(f, defs, lhs)) {
+                (rhs, val)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let (is_shl, src, k) = match defs.inst(f, strip_copy_val(f, defs, sh_v)) {
+        Some(&Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::LShr, lhs, imm, .. }) if imm > 0 && imm < 32 => {
+            (false, strip_copy_val(f, defs, lhs), imm as u32)
+        }
+        Some(&Inst::IntBinImm { ty: Ty::I64, op: IntBinOp::Shl, lhs, imm, .. }) if imm > 0 && imm < 32 => {
+            (true, strip_copy_val(f, defs, lhs), imm as u32)
+        }
+        _ => return None,
+    };
+    let mask32 = if is_shl { (0xFFFF_FFFFu64 << k) & 0xFFFF_FFFF } else { 0xFFFF_FFFFu64 >> k };
+    if mask == (mask32 | (mask32 << 32)) {
+        let uop = if is_shl { crate::ir::VecUnOp::ShlImm(k as u8) } else { crate::ir::VecUnOp::UShrImm(k as u8) };
+        return Some((src, VecElem::I32, uop));
+    }
+    if k < 16 {
+        let mask16 = if is_shl { (0xFFFFu64 << k) & 0xFFFF } else { 0xFFFFu64 >> k };
+        if mask == mask16.wrapping_mul(0x0001_0001_0001_0001) {
+            let uop = if is_shl { crate::ir::VecUnOp::ShlImm(k as u8) } else { crate::ir::VecUnOp::UShrImm(k as u8) };
+            return Some((src, VecElem::I16, uop));
+        }
+    }
+    None
+}
+
+/// Matches a 64-bit bitwise `And`/`Or`/`Xor` instruction and returns `(VecBinOp, lhs, rhs)`.
+fn match_i64_bitwise(f: &SsaFn, defs: &Defs, v: Val) -> Option<(VecBinOp, Val, Val, Option<u64>)> {
+    match defs.inst(f, strip_copy_val(f, defs, v)) {
+        Some(&Inst::IntBin {
+            ty: Ty::I64, op: op @ (IntBinOp::And | IntBinOp::Or | IntBinOp::Xor), lhs, rhs, ..
+        }) => {
+            let vop = match op {
+                IntBinOp::And => VecBinOp::And,
+                IntBinOp::Or => VecBinOp::Or,
+                _ => VecBinOp::Xor,
+            };
+            Some((vop, strip_copy_val(f, defs, lhs), strip_copy_val(f, defs, rhs), None))
+        }
+        Some(&Inst::IntBinImm {
+            ty: Ty::I64,
+            op: op @ (IntBinOp::And | IntBinOp::Or | IntBinOp::Xor),
+            lhs,
+            imm,
+            ..
+        }) => {
+            let vop = match op {
+                IntBinOp::And => VecBinOp::And,
+                IntBinOp::Or => VecBinOp::Or,
+                _ => VecBinOp::Xor,
+            };
+            Some((vop, strip_copy_val(f, defs, lhs), Val::INVALID, Some(imm)))
+        }
+        _ => None,
+    }
+}
+
+/// Hoists non-trivial (`lo != hi`) `VecConst` tables and loop-invariant `VecSplat`/`VecInsert` vector builds
+/// out of call-free loops into `before_loops` (capped at 12 per preheader so SIMD register pressure stays low).
+fn hoist_loop_vconsts(
+    f: &mut SsaFn,
+    dom: &DomTree,
+    forest: &LoopForest,
+    preds: &[Vec<BlockId>],
+    loop_has_call: &[bool],
+) -> usize {
+    if forest.loops.is_empty() {
         return 0;
     }
+    let defs = Defs::new(f);
     let mut pre_hoisted: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut hoisted_vals: std::collections::HashMap<usize, std::collections::HashSet<Val>> =
+        std::collections::HashMap::new();
     let mut moved = 0usize;
     for bi in 0..f.blocks.len() {
         let l = forest.of_block[bi];
@@ -449,14 +528,32 @@ fn hoist_loop_vconsts(f: &mut SsaFn, forest: &LoopForest, preds: &[Vec<BlockId>]
             continue;
         };
         let pi = pre.index();
+        let inv_val = |v: Val, hv: &std::collections::HashSet<Val>| -> bool {
+            if hv.contains(&v) {
+                return true;
+            }
+            let def_id = defs.block(v);
+            if def_id.index() >= f.blocks.len() {
+                return false;
+            }
+            !forest.contains(outer_l, def_id) && dom.dominates(def_id, pre)
+        };
         let mut to_move: Vec<(usize, Inst)> = Vec::new();
+        let hv = hoisted_vals.entry(pi).or_default();
         for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
-            if let Inst::VecConst { lo, hi, .. } = *inst
-                && lo != hi
-            {
+            let can_hoist = match *inst {
+                Inst::VecConst { lo, hi, .. } => lo != hi,
+                Inst::VecSplat { src, .. } => inv_val(src, hv),
+                Inst::VecInsert { vec, val, .. } => inv_val(vec, hv) && inv_val(val, hv),
+                _ => false,
+            };
+            if can_hoist {
                 let cnt = pre_hoisted.entry(pi).or_insert(0);
-                if *cnt < 8 {
+                if *cnt < 12 {
                     *cnt += 1;
+                    if let Some(d) = inst.dst() {
+                        hv.insert(d);
+                    }
                     to_move.push((ii, inst.clone()));
                 }
             }
@@ -523,7 +620,9 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                 dfs.push((kid.index(), false));
             }
             let mut local_keys: Vec<PureVecKey> = Vec::new();
+            let mut seen_vloads: std::collections::HashMap<(Val, i32), (Val, u32)> = std::collections::HashMap::new();
             let mut cur_epoch = 0u32;
+            let mut mem_epoch = 0u32;
             let n_insts = f.blocks[bi].insts.len();
             let mut skip_next = false;
             for ii in 0..n_insts {
@@ -534,7 +633,11 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                 let inst = f.blocks[bi].insts[ii].clone();
                 if matches!(inst, Inst::Call(_)) {
                     cur_epoch += 1;
+                    mem_epoch += 1;
                     continue;
+                }
+                if inst.may_write_mem() {
+                    mem_epoch += 1;
                 }
                 let mut rewrote = false;
                 match inst {
@@ -597,6 +700,23 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                                 round_done += 1;
                                 rewrote = true;
                             }
+                        }
+                    }
+                    Inst::VecBin { dst, op: op @ (VecBinOp::And | VecBinOp::Or | VecBinOp::Xor), lhs, rhs, .. } => {
+                        let (l, r) = (strip_copy_val(f, &defs, lhs), strip_copy_val(f, &defs, rhs));
+                        if let (
+                            Some(&Inst::VecConst { lo: a0, hi: a1, .. }),
+                            Some(&Inst::VecConst { lo: b0, hi: b1, .. }),
+                        ) = (defs.inst(f, l), defs.inst(f, r))
+                        {
+                            let (lo, hi) = match op {
+                                VecBinOp::And => (a0 & b0, a1 & b1),
+                                VecBinOp::Or => (a0 | b0, a1 | b1),
+                                _ => (a0 ^ b0, a1 ^ b1),
+                            };
+                            f.blocks[bi].insts[ii] = Inst::VecConst { dst, lo, hi };
+                            round_done += 1;
+                            rewrote = true;
                         }
                     }
                     Inst::VecBin {
@@ -774,6 +894,117 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                                 replaced_loads.insert(hi);
                                 round_done += 1;
                                 rewrote = true;
+                            } else if let (Some((s0, e0, u0)), Some((s1, e1, u1))) =
+                                (match_swar_const_shift64(f, &defs, lo), match_swar_const_shift64(f, &defs, hi))
+                                && e0 == e1
+                                && u0 == u1
+                            {
+                                // Paired 64-bit SWAR const shift (`u32x4_shr::<3>` in `base64-simd`, `u16x8_shl/shr`)
+                                // -> single native `VecUn(UShrImm | ShlImm)` (`psrld`/`psrlw`/`ushr`)!
+                                let src_vec = if let (Some((rv0, 0)), Some((rv1, 1))) =
+                                    (extract_half(f, &defs, s0), extract_half(f, &defs, s1))
+                                    && rv0 == rv1
+                                {
+                                    Some(rv0)
+                                } else if let Some((b0, i0)) = defs.pos(s0)
+                                    && let Some((b1, i1)) = defs.pos(s1)
+                                    && b0 == bi
+                                    && b1 == bi
+                                    && i0 < ii
+                                    && i1 < ii
+                                    && let Inst::Load { ty: Ty::I64, ptr: p0, off: off0, .. } = f.blocks[bi].insts[i0]
+                                    && let Inst::Load { ty: Ty::I64, ptr: p1, off: off1, .. } = f.blocks[bi].insts[i1]
+                                    && strip_copy_val(f, &defs, p0) == strip_copy_val(f, &defs, p1)
+                                    && off0.checked_add(8) == Some(off1)
+                                    && no_mem_write(&f.blocks[bi].insts[i0.min(i1) + 1..ii])
+                                {
+                                    let p_clean = strip_copy_val(f, &defs, p0);
+                                    let vl = if let Some(&(prev, ep)) = seen_vloads.get(&(p_clean, off0))
+                                        && ep == mem_epoch
+                                    {
+                                        prev
+                                    } else {
+                                        let v = f.new_val(Ty::V128);
+                                        insert_before.push((bi, ii, Inst::VecLoad { dst: v, ptr: p0, off: off0 }));
+                                        seen_vloads.insert((p_clean, off0), (v, mem_epoch));
+                                        v
+                                    };
+                                    replaced_loads.insert(s0);
+                                    replaced_loads.insert(s1);
+                                    Some(vl)
+                                } else {
+                                    None
+                                };
+                                if let Some(sv) = src_vec {
+                                    f.blocks[bi].insts[ii] = Inst::VecUn { dst, elem: e0, op: u0, src: sv };
+                                    round_done += 1;
+                                    rewrote = true;
+                                }
+                            } else if let (Some((op0, a0, b0, im0)), Some((op1, a1, b1, im1))) =
+                                (match_i64_bitwise(f, &defs, lo), match_i64_bitwise(f, &defs, hi))
+                                && op0 == op1
+                            {
+                                // Paired 64-bit `And`/`Or`/`Xor` over `V128` halves (`x0 & m1`, `x3 | x4` in
+                                // `base64-simd`!) -> single native `VecBin(I64, And|Or|Xor)` (`pand`/`por`/`pxor`).
+                                #[derive(Clone, Copy)]
+                                enum BitSrc {
+                                    Vec(Val),
+                                    Const(u64, u64),
+                                }
+                                let resolve_pair =
+                                    |x0: Val, x1: Val, i0: Option<u64>, i1: Option<u64>| -> Option<BitSrc> {
+                                        if let (Some(c0), Some(c1)) = (i0, i1) {
+                                            return Some(BitSrc::Const(c0, c1));
+                                        }
+                                        if x0.is_valid() && x1.is_valid() {
+                                            if let (Some((rv0, 0)), Some((rv1, 1))) =
+                                                (extract_half(f, &defs, x0), extract_half(f, &defs, x1))
+                                                && rv0 == rv1
+                                            {
+                                                return Some(BitSrc::Vec(rv0));
+                                            }
+                                            if let (
+                                                Some(&Inst::Const { val: c0, .. }),
+                                                Some(&Inst::Const { val: c1, .. }),
+                                            ) = (defs.inst(f, x0), defs.inst(f, x1))
+                                            {
+                                                return Some(BitSrc::Const(c0, c1));
+                                            }
+                                        }
+                                        None
+                                    };
+                                let pair = resolve_pair(a0, a1, None, None)
+                                    .and_then(|la| resolve_pair(b0, b1, im0, im1).map(|rb| (la, rb)))
+                                    .or_else(|| {
+                                        if im0.is_none() && im1.is_none() {
+                                            resolve_pair(a0, b1, None, None)
+                                                .and_then(|la| resolve_pair(b0, a1, None, None).map(|rb| (la, rb)))
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                if let Some((ls, rs)) = pair {
+                                    let lv = match ls {
+                                        BitSrc::Vec(v) => v,
+                                        BitSrc::Const(c0, c1) => {
+                                            let vc = f.new_val(Ty::V128);
+                                            insert_before.push((bi, ii, Inst::VecConst { dst: vc, lo: c0, hi: c1 }));
+                                            vc
+                                        }
+                                    };
+                                    let rv = match rs {
+                                        BitSrc::Vec(v) => v,
+                                        BitSrc::Const(c0, c1) => {
+                                            let vc = f.new_val(Ty::V128);
+                                            insert_before.push((bi, ii, Inst::VecConst { dst: vc, lo: c0, hi: c1 }));
+                                            vc
+                                        }
+                                    };
+                                    f.blocks[bi].insts[ii] =
+                                        Inst::VecBin { dst, elem: VecElem::I64, op: op0, lhs: lv, rhs: rv };
+                                    round_done += 1;
+                                    rewrote = true;
+                                }
                             }
                         }
                     }
@@ -793,6 +1024,21 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
                         }
                     }
                     _ => {}
+                }
+                // Same-block store-free `VecLoad` CSE (eliminates duplicate `ldr`/`ldp`/`movdqu` created by
+                // `VecInsert -> VecLoad` folding in `base64-simd::decode_simd` & `memchr::Three::find_raw`!).
+                if let Inst::VecLoad { dst, ptr, off } = f.blocks[bi].insts[ii] {
+                    let key = (strip_copy_val(f, &defs, ptr), off);
+                    if let Some(&(prev, ep)) = seen_vloads.get(&key)
+                        && ep == mem_epoch
+                    {
+                        f.blocks[bi].insts[ii] = Inst::Copy { dst, ty: Ty::V128, src: prev };
+                        if !rewrote {
+                            round_done += 1;
+                        }
+                    } else {
+                        seen_vloads.insert(key, (dst, mem_epoch));
+                    }
                 }
                 // Dominator-scoped pure `V128` CSE (catches newly-identical `VecConst`/`VecBin`/`VecTbl`/`VecExtract`
                 // cascades both within a block and across call-free dominated child blocks — `uuid-simd` & `glam`!).
@@ -868,7 +1114,7 @@ fn fold_vec_packs(f: &mut SsaFn) -> usize {
             break;
         }
     }
-    total += hoist_loop_vconsts(f, &forest, &preds, &loop_has_call);
+    total += hoist_loop_vconsts(f, &dom, &forest, &preds, &loop_has_call);
     if total > 0 {
         // Propagate every `Copy` created by `fold_vec_packs` so `isel_vec` sees direct `VecSplat(F32) -> FMul`
         // (unlocking ARM64 NEON by-element `fmul.4s v, v_m, v_s[0]` in `glam`!) and DCE drops dead copies/loads.

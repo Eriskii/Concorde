@@ -46,7 +46,7 @@ use objc2_metal::{
 };
 
 pub(crate) use prewarm::{Built, LibBuild, find_build};
-pub use prewarm::prewarm;
+pub use prewarm::{is_spec_ready, prewarm};
 
 use crate::build::LibrarySpec;
 use crate::context::MetalContext;

@@ -141,6 +141,13 @@ fn parse_sample_tree_line(line: &str) -> Option<SampleLine<'_>> {
     Some(SampleLine { depth, count, symbol, image, load_offset, pc_addr })
 }
 
+/// Returns `true` for macOS `sample` thread header lines (`2000 Thread_99999   DispatchQueue_1: ...`),
+/// without false-matching function symbols whose names happen to contain `"Thread_"`.
+fn is_sample_thread_header(trimmed: &str) -> bool {
+    let rest = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.len() < trimmed.len() && rest.trim_start().starts_with("Thread_")
+}
+
 /// Scans the `Binary Images:` section of macOS `sample` output for the runtime load base of `binary_filter`.
 fn find_binary_image_load_base(text: &str, binary_filter: Option<&str>) -> Option<u64> {
     let want = binary_filter?;
@@ -154,9 +161,14 @@ fn find_binary_image_load_base(text: &str, binary_filter: Option<&str>) -> Optio
         if !in_images || trimmed.is_empty() {
             continue;
         }
-        let first_tok = trimmed.split_whitespace().next()?;
-        let base = parse_hex_addr(first_tok)?;
-        if trimmed.contains(&format!(" {want} "))
+        let Some(first_tok) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        let Some(base) = parse_hex_addr(first_tok) else {
+            continue;
+        };
+        if trimmed.contains(&format!(" +{want} "))
+            || trimmed.contains(&format!(" {want} "))
             || trimmed.ends_with(&format!("/{want}"))
             || trimmed.ends_with(&format!(" {want}"))
         {
@@ -232,7 +244,7 @@ pub fn parse_macos_sample_output_with_symtab(
         if !in_call_graph {
             continue;
         }
-        if trimmed.contains("Thread_") {
+        if is_sample_thread_header(trimmed) {
             while let Some(top) = stack.pop() {
                 flush_frame(top, &mut func_map);
             }
@@ -249,11 +261,22 @@ pub fn parse_macos_sample_output_with_symtab(
                 break;
             }
         }
-        let in_target = match (binary_filter, parsed.image) {
-            (Some(want), Some(img)) => img == want || img.ends_with(&format!("/{want}")),
-            (Some(_), None) => true,
-            (None, _) => true,
-        };
+        let unknown_in_target = parsed.image == Some("<unknown binary>")
+            && image_base.is_some()
+            && parsed.pc_addr.is_some()
+            && symtab.is_some_and(|st| {
+                let base = image_base.unwrap();
+                let pc = parsed.pc_addr.unwrap();
+                pc.checked_sub(base)
+                    .and_then(|off| st.text_vmaddr.checked_add(off))
+                    .is_some_and(|vm| st.contains_code_addr(vm))
+            });
+        let in_target = unknown_in_target
+            || match (binary_filter, parsed.image) {
+                (Some(want), Some(img)) => img == want || img.ends_with(&format!("/{want}")),
+                (Some(_), None) => true,
+                (None, _) => true,
+            };
         let resolved_sym: Option<String> = match parsed.symbol {
             Some(s) => Some(s.to_string()),
             None if in_target => symtab.and_then(|st| {
@@ -308,24 +331,56 @@ pub fn parse_macos_sample_output_with_symtab(
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const LC_SYMTAB: u32 = 0x02;
 const LC_SEGMENT_64: u32 = 0x19;
+const N_EXT: u8 = 0x01;
 const N_TYPE_MASK: u8 = 0x0E;
 const N_SECT: u8 = 0x0E;
 const N_STAB_MASK: u8 = 0xE0;
+const SECTION_TYPE_MASK: u32 = 0xFF;
+const S_REGULAR: u32 = 0x00;
+const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
+const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
+
+/// Returns `true` for linker/assembler synthetic local labels (`ltmp*`, `GCC_except_table*`, etc.)
+/// that sit inside code sections and would steal PC samples from their enclosing Rust/C function.
+fn is_non_func_macho_label(raw_name: &str) -> bool {
+    let s = raw_name.strip_prefix('_').unwrap_or(raw_name);
+    s.starts_with("ltmp")
+        || s.starts_with("l_anon")
+        || s.starts_with("l_.str")
+        || s.starts_with("l_switch")
+        || s.starts_with("GCC_except_table")
+        || s.starts_with("EH_frame")
+        || s.starts_with("Lfunc_")
+        || s.starts_with(".L")
+        || s == "mh_execute_header"
+        || s == "_mh_execute_header"
+        || s == "mh_dylib_header"
+        || s == "_mh_dylib_header"
+}
 
 /// Sorted Mach-O symbol table `(vm_addr, canonical_symbol_name)` for fast PC -> function mapping.
 #[derive(Clone, Debug, Default)]
 pub struct MachoSymtab {
     /// `__TEXT` segment virtual address (`0x1_0000_0000` on standard 64-bit Mach-O executables).
     pub text_vmaddr: u64,
+    /// Executable `__TEXT` code section half-open ranges `[start, end)` (e.g. `__text`, `__text_cold`).
+    /// Empty only for synthetic Mach-O headers lacking `LC_SEGMENT_64` section tables.
+    pub code_ranges: Vec<(u64, u64)>,
     /// Sorted strictly ascending by `addr`.
     pub syms: Vec<(u64, String)>,
 }
 
 impl MachoSymtab {
+    /// Returns `true` if `vm_addr` lies inside one of this binary's executable `__TEXT` code sections.
+    pub fn contains_code_addr(&self, vm_addr: u64) -> bool {
+        self.code_ranges.is_empty()
+            || self.code_ranges.iter().any(|&(lo, hi)| vm_addr >= lo && vm_addr < hi)
+    }
+
     /// Resolves a runtime PC (adjusted by `slide`) to its enclosing function symbol name.
     pub fn resolve(&self, pc: u64, slide: u64) -> Option<&str> {
         let target = pc.checked_sub(slide)?;
-        if self.syms.is_empty() {
+        if self.syms.is_empty() || !self.contains_code_addr(target) {
             return None;
         }
         let idx = self.syms.partition_point(|&(addr, _)| addr <= target);
@@ -336,7 +391,8 @@ impl MachoSymtab {
     }
 }
 
-/// Parses 64-bit Mach-O `LC_SYMTAB` (`nlist_64` entries in defined sections) into a sorted [`MachoSymtab`].
+/// Parses 64-bit Mach-O `LC_SYMTAB` (restricted to executable `__TEXT` code sections such as `__text`
+/// and `__text_cold` when `LC_SEGMENT_64` section headers are present) into a sorted [`MachoSymtab`].
 pub fn parse_macho_symtab_bytes(bytes: &[u8]) -> Result<MachoSymtab, String> {
     if bytes.len() < 32 {
         return Err("Mach-O file too short".into());
@@ -351,6 +407,9 @@ pub fn parse_macho_symtab_bytes(bytes: &[u8]) -> Result<MachoSymtab, String> {
 
     let mut off = 32usize;
     let mut text_vmaddr: u64 = 0x1_0000_0000;
+    let mut total_sects: usize = 0;
+    let mut code_sects: Vec<u8> = Vec::new();
+    let mut code_ranges: Vec<(u64, u64)> = Vec::new();
     let mut symoff = 0usize;
     let mut nsyms = 0usize;
     let mut stroff = 0usize;
@@ -370,6 +429,35 @@ pub fn parse_macho_symtab_bytes(bytes: &[u8]) -> Result<MachoSymtab, String> {
             let segname = &bytes[off + 8..off + 24];
             if segname.starts_with(b"__TEXT\0") {
                 text_vmaddr = u64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
+            }
+            if cmdsize >= 72 {
+                let nsects = u32::from_le_bytes(bytes[off + 64..off + 68].try_into().unwrap()) as usize;
+                let seg_end = off + cmdsize;
+                for s in 0..nsects {
+                    let sec_off = off + 72 + s * 80;
+                    if sec_off + 80 > seg_end {
+                        break;
+                    }
+                    total_sects += 1;
+                    let sectname = &bytes[sec_off..sec_off + 16];
+                    let s_segname = &bytes[sec_off + 16..sec_off + 32];
+                    let addr = u64::from_le_bytes(bytes[sec_off + 32..sec_off + 40].try_into().unwrap());
+                    let size = u64::from_le_bytes(bytes[sec_off + 40..sec_off + 48].try_into().unwrap());
+                    let flags = u32::from_le_bytes(bytes[sec_off + 64..sec_off + 68].try_into().unwrap());
+                    let is_regular = (flags & SECTION_TYPE_MASK) == S_REGULAR;
+                    let is_code = is_regular
+                        && s_segname.starts_with(b"__TEXT\0")
+                        && ((flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0
+                            || sectname.starts_with(b"__text"));
+                    if is_code {
+                        if let Ok(sect_u8) = u8::try_from(total_sects) {
+                            code_sects.push(sect_u8);
+                        }
+                        if size > 0 {
+                            code_ranges.push((addr, addr.saturating_add(size)));
+                        }
+                    }
+                }
             }
         } else if cmd == LC_SYMTAB && cmdsize >= 24 {
             symoff = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
@@ -391,13 +479,17 @@ pub fn parse_macho_symtab_bytes(bytes: &[u8]) -> Result<MachoSymtab, String> {
         .get(symoff..symoff.saturating_add(nsyms.saturating_mul(16)))
         .ok_or_else(|| "Mach-O LC_SYMTAB symbol table out of bounds".to_string())?;
 
-    let mut syms: Vec<(u64, String)> = Vec::with_capacity(nsyms);
+    let filter_sects = total_sects > 0 && !code_sects.is_empty();
+    let mut ranked: Vec<(u64, u8, String)> = Vec::with_capacity(nsyms);
     for entry in sym_bytes.chunks_exact(16) {
         let n_strx = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as usize;
         let n_type = entry[4];
         let n_sect = entry[5];
         let n_value = u64::from_le_bytes(entry[8..16].try_into().unwrap());
         if (n_type & N_STAB_MASK) != 0 || (n_type & N_TYPE_MASK) != N_SECT || n_sect == 0 || n_value == 0 {
+            continue;
+        }
+        if filter_sects && !code_sects.contains(&n_sect) {
             continue;
         }
         if n_strx >= strtab.len() {
@@ -408,14 +500,21 @@ pub fn parse_macho_symtab_bytes(bytes: &[u8]) -> Result<MachoSymtab, String> {
         let Ok(raw_name) = std::str::from_utf8(&rest[..end]) else {
             continue;
         };
+        if is_non_func_macho_label(raw_name) {
+            continue;
+        }
         let canon = canonical_symbol_name(raw_name);
-        if !canon.is_empty() {
-            syms.push((n_value, canon.to_string()));
+        if !canon.is_empty() && !is_non_func_macho_label(canon) {
+            // Prefer external symbols (`N_EXT`) over private aliases sharing the same address.
+            let rank = if (n_type & N_EXT) != 0 { 0u8 } else { 1u8 };
+            ranked.push((n_value, rank, canon.to_string()));
         }
     }
-    syms.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    syms.dedup_by_key(|e| e.0);
-    Ok(MachoSymtab { text_vmaddr, syms })
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    ranked.dedup_by_key(|e| e.0);
+    let syms = ranked.into_iter().map(|(addr, _, name)| (addr, name)).collect();
+    code_ranges.sort_unstable();
+    Ok(MachoSymtab { text_vmaddr, code_ranges, syms })
 }
 
 /// Reads a 64-bit Mach-O binary from disk and extracts its sorted [`MachoSymtab`].
@@ -599,6 +698,24 @@ fn format_profile_summary(prof: &ProfileData) -> String {
     s
 }
 
+/// Resolves a command executable path directly or via `$PATH` so `read_macho_symtab_addrs` finds it.
+fn resolve_executable_path(cmd: &Path) -> Option<PathBuf> {
+    if cmd.is_file() {
+        return Some(cmd.to_path_buf());
+    }
+    if cmd.components().count() == 1
+        && let Some(paths) = std::env::var_os("PATH")
+    {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(cmd);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 /// Executes `concorde pgo-sample ...`.
 pub fn run_pgo_sample_cli(args: &[String]) -> Result<(), String> {
     let opts = parse_pgo_sample_args(args)?;
@@ -631,11 +748,8 @@ pub fn run_pgo_sample_cli(args: &[String]) -> Result<(), String> {
         let bin_name = opts.filter.clone().or_else(|| {
             bin_path.file_name().and_then(|n| n.to_str()).map(str::to_string)
         });
-        let symtab = opts
-            .binary
-            .as_deref()
-            .or(Some(bin_path))
-            .and_then(|b| read_macho_symtab_addrs(b).ok());
+        let resolved_bin = opts.binary.clone().or_else(|| resolve_executable_path(bin_path));
+        let symtab = resolved_bin.as_deref().and_then(|b| read_macho_symtab_addrs(b).ok());
         let tmp_sample = std::env::temp_dir().join(format!(
             "concorde-pgo-sample-{}-{}.txt",
             std::process::id(),
@@ -875,6 +989,7 @@ Binary Images:
 ";
         let symtab = MachoSymtab {
             text_vmaddr: 0x1_0000_0000,
+            code_ranges: vec![(0x1_0002_7000, 0x1_0002_8000)],
             syms: vec![
                 (0x1_0002_7000, "_RNvC3pgo4main".into()),
                 (0x1_0002_7400, "_RNvC3pgo9eval_step".into()),
@@ -891,5 +1006,189 @@ Binary Images:
         assert_eq!(prof.func("_RNvC3pgo14cold_slow_path").unwrap().total_samples, 20);
         assert_eq!(prof.call_edge_count("_RNvC3pgo9eval_step", "_RNvXC3pgoNtB2_7FastAddNtB2_2Op5apply"), 400);
         assert_eq!(prof.call_edge_count("_RNvC3pgo9eval_step", "_RNvC3pgo14cold_slow_path"), 20);
+    }
+
+    #[test]
+    fn macho_symtab_includes_text_and_text_cold_and_filters_data_stubs_and_ltmp() {
+        fn pad16(s: &[u8]) -> [u8; 16] {
+            let mut b = [0u8; 16];
+            b[..s.len().min(16)].copy_from_slice(&s[..s.len().min(16)]);
+            b
+        }
+        fn push_section(
+            out: &mut Vec<u8>,
+            sect: &[u8],
+            seg: &[u8],
+            addr: u64,
+            size: u64,
+            flags: u32,
+        ) {
+            out.extend_from_slice(&pad16(sect));
+            out.extend_from_slice(&pad16(seg));
+            out.extend_from_slice(&addr.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // offset
+            out.extend_from_slice(&4u32.to_le_bytes()); // align
+            out.extend_from_slice(&0u32.to_le_bytes()); // reloff
+            out.extend_from_slice(&0u32.to_le_bytes()); // nreloc
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&[0u8; 12]);
+        }
+        fn push_nlist(out: &mut Vec<u8>, strx: u32, n_type: u8, n_sect: u8, n_value: u64) {
+            out.extend_from_slice(&strx.to_le_bytes());
+            out.push(n_type);
+            out.push(n_sect);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&n_value.to_le_bytes());
+        }
+
+        // Sections: 1=__TEXT,__text, 2=__TEXT,__text_cold, 3=__TEXT,__stubs, 4=__TEXT,__const, 5=__DATA,__data
+        let text_seg_size = (72 + 4 * 80) as u32;
+        let data_seg_size = (72 + 80) as u32;
+        let symtab_cmd_size = 24u32;
+        let sizeofcmds = text_seg_size + data_seg_size + symtab_cmd_size;
+        let symoff = 32u32 + sizeofcmds;
+
+        let mut strtab = vec![0u8];
+        let mut add_str = |s: &str| -> u32 {
+            let off = strtab.len() as u32;
+            strtab.extend_from_slice(s.as_bytes());
+            strtab.push(0);
+            off
+        };
+        let s_ltmp = add_str("ltmp0");
+        let s_hot = add_str("__RNvC5rustc7hot_fn");
+        let s_local_alias = add_str("_local_alias");
+        let s_cold = add_str("__RNvC5rustc7cold_fn");
+        let s_const = add_str("_CONST_TABLE");
+        let s_data = add_str("_GLOBAL_DATA");
+        let s_stub = add_str("_dyld_stub");
+
+        let mut syms = Vec::new();
+        // Same addr tie: local alias + ltmp0 vs external _RNvC5rustc7hot_fn -> hot_fn must win!
+        push_nlist(&mut syms, s_ltmp, N_SECT, 1, 0x1_0000_4000);
+        push_nlist(&mut syms, s_local_alias, N_SECT, 1, 0x1_0000_4000);
+        push_nlist(&mut syms, s_hot, N_SECT | N_EXT, 1, 0x1_0000_4000);
+        // Mid-function ltmp label must be dropped so PCs after it still resolve to hot_fn.
+        push_nlist(&mut syms, s_ltmp, N_SECT, 1, 0x1_0000_4080);
+        // Cold function in __TEXT,__text_cold (section 2) MUST be kept!
+        push_nlist(&mut syms, s_cold, N_SECT | N_EXT, 2, 0x1_0002_0000);
+        // Stub / const / data symbols MUST be filtered out.
+        push_nlist(&mut syms, s_stub, N_SECT | N_EXT, 3, 0x1_0003_0000);
+        push_nlist(&mut syms, s_const, N_SECT | N_EXT, 4, 0x1_0003_1000);
+        push_nlist(&mut syms, s_data, N_SECT | N_EXT, 5, 0x1_0004_0000);
+
+        let nsyms = (syms.len() / 16) as u32;
+        let stroff = symoff + syms.len() as u32;
+
+        let mut bin = Vec::new();
+        bin.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+        bin.extend_from_slice(&0x0100_000Cu32.to_le_bytes());
+        bin.extend_from_slice(&0u32.to_le_bytes());
+        bin.extend_from_slice(&2u32.to_le_bytes());
+        bin.extend_from_slice(&3u32.to_le_bytes()); // ncmds = 3
+        bin.extend_from_slice(&sizeofcmds.to_le_bytes());
+        bin.extend_from_slice(&0u32.to_le_bytes());
+        bin.extend_from_slice(&0u32.to_le_bytes());
+
+        // LC_SEGMENT_64 __TEXT
+        bin.extend_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        bin.extend_from_slice(&text_seg_size.to_le_bytes());
+        bin.extend_from_slice(&pad16(b"__TEXT"));
+        bin.extend_from_slice(&0x1_0000_0000u64.to_le_bytes()); // vmaddr
+        bin.extend_from_slice(&0x0004_0000u64.to_le_bytes()); // vmsize
+        bin.extend_from_slice(&0u64.to_le_bytes()); // fileoff
+        bin.extend_from_slice(&0x0004_0000u64.to_le_bytes()); // filesize
+        bin.extend_from_slice(&5u32.to_le_bytes()); // maxprot
+        bin.extend_from_slice(&5u32.to_le_bytes()); // initprot
+        bin.extend_from_slice(&4u32.to_le_bytes()); // nsects = 4
+        bin.extend_from_slice(&0u32.to_le_bytes()); // flags
+        let code_flags = S_REGULAR | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS;
+        push_section(&mut bin, b"__text", b"__TEXT", 0x1_0000_4000, 0x1000, code_flags);
+        push_section(&mut bin, b"__text_cold", b"__TEXT", 0x1_0002_0000, 0x2000, code_flags);
+        push_section(&mut bin, b"__stubs", b"__TEXT", 0x1_0003_0000, 0x400, 0x08 | S_ATTR_PURE_INSTRUCTIONS);
+        push_section(&mut bin, b"__const", b"__TEXT", 0x1_0003_1000, 0x400, S_REGULAR);
+
+        // LC_SEGMENT_64 __DATA
+        bin.extend_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        bin.extend_from_slice(&data_seg_size.to_le_bytes());
+        bin.extend_from_slice(&pad16(b"__DATA"));
+        bin.extend_from_slice(&0x1_0004_0000u64.to_le_bytes());
+        bin.extend_from_slice(&0x0001_0000u64.to_le_bytes());
+        bin.extend_from_slice(&0u64.to_le_bytes());
+        bin.extend_from_slice(&0u64.to_le_bytes());
+        bin.extend_from_slice(&3u32.to_le_bytes());
+        bin.extend_from_slice(&3u32.to_le_bytes());
+        bin.extend_from_slice(&1u32.to_le_bytes());
+        bin.extend_from_slice(&0u32.to_le_bytes());
+        push_section(&mut bin, b"__data", b"__DATA", 0x1_0004_0000, 0x400, S_REGULAR);
+
+        // LC_SYMTAB
+        bin.extend_from_slice(&LC_SYMTAB.to_le_bytes());
+        bin.extend_from_slice(&symtab_cmd_size.to_le_bytes());
+        bin.extend_from_slice(&symoff.to_le_bytes());
+        bin.extend_from_slice(&nsyms.to_le_bytes());
+        bin.extend_from_slice(&stroff.to_le_bytes());
+        bin.extend_from_slice(&(strtab.len() as u32).to_le_bytes());
+        bin.extend_from_slice(&syms);
+        bin.extend_from_slice(&strtab);
+
+        let st = parse_macho_symtab_bytes(&bin).expect("parse_macho_symtab_bytes");
+        assert_eq!(st.code_ranges, vec![(0x1_0000_4000, 0x1_0000_5000), (0x1_0002_0000, 0x1_0002_2000)]);
+        assert_eq!(st.syms.len(), 2);
+        assert_eq!(st.resolve(0x1_0000_4090, 0), Some("RNvC5rustc7hot_fn"));
+        assert_eq!(st.resolve(0x1_0002_0120, 0), Some("RNvC5rustc7cold_fn"));
+        // Out-of-code-range addresses (__stubs, __const, __DATA) must NOT falsely resolve!
+        assert_eq!(st.resolve(0x1_0003_0010, 0), None);
+        assert_eq!(st.resolve(0x1_0003_1010, 0), None);
+        assert_eq!(st.resolve(0x1_0004_0010, 0), None);
+    }
+
+    #[test]
+    fn parse_macos_sample_multithreaded_workers_and_thread_symbol_name() {
+        let mt_sample = "\
+Analysis of sampling rustc_main (pid 4242) every 1 millisecond
+Call graph:
+    1000 Thread_10001   DispatchQueue_1: com.apple.main-thread
+    + 1000 start  (in dyld) + 2840  [0x190001000]
+    +   900 ???  (in rustc_main)  load address 0x104000000 + 0x4010  [0x104004010]
+    +     700 ???  (in rustc_main)  load address 0x104000000 + 0x4420  [0x104004420]
+    1000 Thread_10002: rayon-worker-1
+    + 1000 _pthread_start  (in libsystem_pthread.dylib) + 136  [0x190002000]
+    +   950 _Thread_worker_entry  (in rustc_main) + 16  [0x104004810]
+    +     800 ???  (in rustc_main)  load address 0x104000000 + 0x4420  [0x104004420]
+    +       300 ???  (in <unknown binary>)  [0x104020040]
+    1000 Thread_10003: rayon-worker-2
+    + 1000 _pthread_start  (in libsystem_pthread.dylib) + 136  [0x190002000]
+    +   920 ???  (in rustc_main)  load address 0x104000000 + 0x4420  [0x104004420]
+
+Binary Images:
+    # header noise line must not abort Binary Images scan
+       0x104000000 -        0x104100000 +rustc_main (0) <UUID> /tmp/rustc_main
+";
+        let symtab = MachoSymtab {
+            text_vmaddr: 0x1_0000_0000,
+            code_ranges: vec![(0x1_0000_4000, 0x1_0000_5000), (0x1_0002_0000, 0x1_0002_1000)],
+            syms: vec![
+                (0x1_0000_4000, "_RNvC5rustc4main".into()),
+                (0x1_0000_4400, "_RNvC5rustc8type_chk".into()),
+                (0x1_0000_4800, "Thread_worker_entry".into()),
+                (0x1_0002_0000, "_RNvC5rustc9cold_diag".into()),
+            ],
+        };
+        let prof = parse_macos_sample_output_with_symtab(mt_sample, Some("rustc_main"), Some(&symtab));
+        // `type_chk` ran across all 3 threads: 700 + 800 + 920 = 2420 incl; (700 + 500 + 920) = 2120 self!
+        let tc = prof.func("_RNvC5rustc8type_chk").expect("type_chk");
+        assert_eq!(tc.entry_count, 2420);
+        assert_eq!(tc.total_samples, 2120);
+        // Symbol containing `Thread_` was NOT mistaken for a thread header!
+        let we = prof.func("Thread_worker_entry").expect("Thread_worker_entry");
+        assert_eq!(we.entry_count, 950);
+        assert_eq!(we.total_samples, 150);
+        assert_eq!(prof.call_edge_count("Thread_worker_entry", "_RNvC5rustc8type_chk"), 800);
+        // `<unknown binary>` frame inside `__text_cold` resolved via Binary Images base + symtab!
+        let cold = prof.func("_RNvC5rustc9cold_diag").expect("cold_diag");
+        assert_eq!(cold.total_samples, 300);
+        assert_eq!(prof.call_edge_count("_RNvC5rustc8type_chk", "_RNvC5rustc9cold_diag"), 300);
     }
 }
